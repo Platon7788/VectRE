@@ -4,3 +4,7 @@
 //! релокаций. Декомпилятору нужны RVA↔адрес, права страниц и границы функций.
 
 #![forbid(unsafe_code)]
+
+mod pe;
+
+pub use pe::{Image, ImageError, Section};
