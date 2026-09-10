@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 /// `u32`, а не указатель: граф хранится плоско, обход идёт линейно по кэшу, а
 /// клонирование CFG для «а что если» — это `memcpy`, а не обход структуры.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockId(pub u32);
+pub struct BlockId(u32);
 
 impl BlockId {
     pub fn index(self) -> usize {
@@ -29,16 +29,33 @@ pub struct BasicBlock {
 #[derive(Debug, Clone)]
 pub struct Cfg {
     blocks: Vec<BasicBlock>,
-    entry: BlockId,
+    entry: Option<BlockId>,
     /// Начало блока → его идентификатор. Заполняется один раз при `build`.
     by_start: FxHashMap<u64, BlockId>,
 }
 
 impl Cfg {
-    pub fn entry(&self) -> BlockId {
+    /// Входной блок, если он есть.
+    ///
+    /// `Option`, а не `BlockId`, потому что пустой граф — законное значение:
+    /// `recover_cfg` возвращает его для точки входа, которая не является
+    /// исполняемым кодом. У такого графа входного блока не существует, и
+    /// подпись обязана это признавать. Возврат `BlockId(0)` «за неимением
+    /// лучшего» превращал бы `cfg.block(cfg.entry())` в панику при обращении —
+    /// то есть переносил бы ошибку с места, где её видно, туда, где не видно.
+    pub fn entry(&self) -> Option<BlockId> {
         self.entry
     }
 
+    /// Блок по идентификатору.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если `id` получен от другого графа. Плоская арена — решение
+    /// ради скорости обхода, и поколенческих меток у идентификаторов нет; но
+    /// `BlockId` не сконструировать снаружи — единственный источник —
+    /// [`CfgBuilder::add_block`], — так что перепутать графы можно только
+    /// намеренно.
     pub fn block(&self, id: BlockId) -> &BasicBlock {
         &self.blocks[id.index()]
     }
@@ -94,6 +111,13 @@ impl CfgBuilder {
     }
 
     /// Добавить дугу. Повторная дуга между теми же блоками игнорируется.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если `from` получен от другого графа. Плоская арена — решение
+    /// ради скорости обхода, и поколенческих меток у идентификаторов нет; но
+    /// `BlockId` не сконструировать снаружи — единственный источник —
+    /// [`add_block`], — так что перепутать графы можно только намеренно.
     pub fn add_edge(&mut self, from: BlockId, to: BlockId) {
         let succs = &mut self.blocks[from.index()].succs;
         if !succs.contains(&to) {
@@ -109,14 +133,16 @@ impl CfgBuilder {
             .map(|(i, b)| (b.start, BlockId(i as u32)))
             .collect();
 
-        // Блок, начинающийся с точки входа. Если такого нет (функция пуста или
-        // её первый байт не декодировался), берём нулевой — граф всё равно
-        // пустой, и падать здесь не на чем.
+        // Блок, начинающийся с точки входа, — если он есть. Его может не быть:
+        // у функции, чья точка входа не декодировалась, блоков нет вовсе.
+        // Именно поэтому `entry` здесь `Option`, а не «нулевой за неимением
+        // лучшего»: индекс, не указывающий ни на что, паникует не здесь, а у
+        // того, кто им воспользуется.
         let entry = self
             .blocks
             .iter()
             .position(|b| b.start == self.entry_addr)
-            .map_or(BlockId(0), |i| BlockId(i as u32));
+            .map(|i| BlockId(i as u32));
 
         Cfg { blocks: self.blocks, entry, by_start }
     }
