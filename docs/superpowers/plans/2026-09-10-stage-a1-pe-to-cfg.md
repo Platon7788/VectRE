@@ -374,14 +374,21 @@ impl Fixture {
         write32(&mut f, tail + 28, SIZE_OF_HEADERS);
         write16(&mut f, tail + 36, 3); // Subsystem = CONSOLE
 
-        // Числовые поля стека и кучи: 4 значения указательной ширины, затем
-        // LoaderFlags (u32) и NumberOfRvaAndSizes (u32).
+        // Числовые поля стека и кучи — четыре значения указательной ширины,
+        // затем LoaderFlags (u32) и NumberOfRvaAndSizes (u32). Отсюда и вся
+        // разница в смещениях: у PE32+ эта четвёрка занимает 32 байта, у PE32 —
+        // 16, так что директории начинаются на 16 байт раньше.
+        //
+        // Абсолютные смещения от начала optional header, для сверки с SDM:
+        //   PE32+ : 0x68 LoaderFlags, 0x6C NumberOfRvaAndSizes, 0x70 DataDirectory
+        //   PE32  : 0x58 LoaderFlags, 0x5C NumberOfRvaAndSizes, 0x60 DataDirectory
+        // `tail` = oh + 0x20 в обоих случаях.
         let dirs = if self.bits64 {
-            write32(&mut f, tail + 0x50, 16); // NumberOfRvaAndSizes
-            tail + 0x58
+            write32(&mut f, tail + 0x4C, 16); // NumberOfRvaAndSizes @ oh+0x6C
+            tail + 0x50 // DataDirectory @ oh+0x70
         } else {
-            write32(&mut f, tail + 0x40, 16);
-            tail + 0x48
+            write32(&mut f, tail + 0x3C, 16); // NumberOfRvaAndSizes @ oh+0x5C
+            tail + 0x40 // DataDirectory @ oh+0x60
         };
 
         if !self.pdata.is_empty() {
