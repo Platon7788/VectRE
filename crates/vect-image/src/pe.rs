@@ -17,7 +17,6 @@ pub struct Section {
     pub start: u64,
     pub end: u64,
     pub executable: bool,
-    pub writable: bool,
 }
 
 impl Section {
@@ -33,7 +32,6 @@ pub struct Image {
 }
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 impl Image {
     /// Разобрать `file` и отобразить его по предпочитаемой базе.
@@ -74,7 +72,6 @@ impl Image {
                 start,
                 end,
                 executable: s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
-                writable: s.characteristics & IMAGE_SCN_MEM_WRITE != 0,
             });
         }
 

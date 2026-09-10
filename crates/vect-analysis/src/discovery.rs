@@ -60,12 +60,14 @@ fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> 
     for (_, block) in cfg.blocks() {
         let mut addr = block.start;
         while addr < block.end {
-            // Окно сужается у самого конца блока — там полных 15 байт может не
-            // быть, и это нормальный случай, а не ошибка.
-            let Some(bytes) = (1..=15usize)
-                .rev()
-                .find_map(|n| code.bytes_at(addr, n))
-            else {
+            // Окно сужается и границей блока, и концом доступной памяти. Верхняя
+            // граница — та же, что у `recover_cfg`: без неё этот проход мог бы
+            // прочитать инструкцию, начавшуюся внутри блока, но уходящую хвостом
+            // за `block.end` в следующий, и разойтись с тем, как блок был нарезан.
+            let want = dis
+                .max_insn_len()
+                .min(usize::try_from(block.end - addr).unwrap_or(dis.max_insn_len()));
+            let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
                 break;
             };
             let d = dis.decode_at(bytes, addr);
@@ -74,9 +76,10 @@ fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> 
             {
                 out.push(target);
             }
-            if d.len == 0 {
-                break;
-            }
+            // Нет ветки на `d.len == 0`: `decode_at` гарантирует ненулевую длину
+            // на каждом пути (нерасшифруемые байты — это `Invalid` длины 1), так
+            // что `next_addr()` всегда двигает курсор вперёд. Ветка была бы
+            // мёртвой; не возвращать её.
             addr = d.next_addr();
         }
     }

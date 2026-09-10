@@ -42,7 +42,11 @@ fn block_at_finds_the_block_containing_an_address_not_only_its_start() {
     let cfg = b.build();
 
     assert_eq!(cfg.block_at(0x1000), Some(first));
-    assert_eq!(cfg.block_at(0x1008), Some(first), "an address inside the block");
+    assert_eq!(
+        cfg.block_at(0x1008),
+        Some(first),
+        "an address inside the block"
+    );
     assert_eq!(cfg.block_at(0x1010), Some(second), "end is exclusive");
     assert_eq!(cfg.block_at(0x0FFF), None);
     assert_eq!(cfg.block_at(0x1020), None);

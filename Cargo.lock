@@ -952,7 +952,6 @@ dependencies = [
  "vect-analysis",
  "vect-disasm",
  "vect-image",
- "vect-ir",
 ]
 
 [[package]]
@@ -967,10 +966,12 @@ dependencies = [
 name = "vect-image"
 version = "0.1.0"
 dependencies = [
+ "iced-x86",
  "proptest",
  "rdex",
  "thiserror",
  "vect-analysis",
+ "vect-disasm",
 ]
 
 [[package]]

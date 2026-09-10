@@ -5,6 +5,8 @@
 //! будущие запросы `func_starts` и `cfg(func)`, и переименовывать их потом не
 //! придётся.
 
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use vect_analysis::{discover_functions, recover_cfg};

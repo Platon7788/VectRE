@@ -27,17 +27,28 @@ impl Image {
             return Vec::new();
         };
 
-        let declared = read32(dir, 24) as usize; // NumberOfNames
-        let addr_rva = read32(dir, 28); // AddressOfFunctions
-        let names_rva = read32(dir, 32); // AddressOfNames
-        let ordinals_rva = read32(dir, 36); // AddressOfNameOrdinals
+        let (Some(declared), Some(addr_rva), Some(names_rva), Some(ordinals_rva)) = (
+            read32(dir, 24), // NumberOfNames
+            read32(dir, 28), // AddressOfFunctions
+            read32(dir, 32), // AddressOfNames
+            read32(dir, 36), // AddressOfNameOrdinals
+        ) else {
+            return Vec::new();
+        };
+        let declared = declared as usize;
 
-        // Потолок на `NumberOfNames`: каждое имя стоит минимум четырёх байт в
-        // таблице указателей, так что больше, чем образ вмещает таких записей,
-        // их быть не может. Без потолка объявленное число под `u32::MAX`
-        // означало бы резерв на гигабайты по одному полю из файла.
-        let count = declared.min(self.pe().image().len() / 4);
+        // Потолок на `NumberOfNames`: `Vec::with_capacity(count)` ниже
+        // резервирует `count` штук `ExportedSymbol`, и вот суммарный резерв не
+        // должен превышать размер самого образа. Поэтому делим на размер
+        // резервируемого элемента, а не на размер читаемого поля-указателя:
+        // объявленное число под `u32::MAX` иначе означало бы резерв на многие
+        // размеры образа по одному полю из файла.
+        let count = declared.min(self.pe().image().len() / std::mem::size_of::<ExportedSymbol>());
 
+        // Оба слагаемых — `u32`, расширенные до `u64`: их сумма не переполняет
+        // `u64` никогда, поэтому здесь обычный `+`, а не `checked_add`, — в
+        // отличие от адресных сложений ниже, где база из файла ничем не
+        // ограничена.
         let forwarder = u64::from(dir_rva)..u64::from(dir_rva) + u64::from(dir_size);
         let mut out = Vec::with_capacity(count);
 
@@ -54,13 +65,19 @@ impl Image {
             let Some(func) = self.entry(base, addr_rva, ordinal, 4, 4) else {
                 continue;
             };
-            let func_rva = u64::from(read32(func, 0));
+            let Some(func_rva) = read32(func, 0) else {
+                continue;
+            };
+            let func_rva = u64::from(func_rva);
             if func_rva == 0 || forwarder.contains(&func_rva) {
                 continue;
             }
 
+            let Some(name_rva) = read32(name_ptr, 0) else {
+                continue;
+            };
             let Some(name) = base
-                .checked_add(u64::from(read32(name_ptr, 0)))
+                .checked_add(u64::from(name_rva))
                 .and_then(|at| self.read_c_string(at))
             else {
                 continue;
@@ -111,6 +128,15 @@ impl Image {
     }
 }
 
-fn read32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+/// Прочитать little-endian `u32` по смещению `at`, или `None`, если четырёх
+/// байт там нет.
+///
+/// `Option`, а не индексация: этот крейт обязан не паниковать ни на каком
+/// входе, а голое `bytes[at]` — паника по форме, даже если сегодня все
+/// вызывающие передают достаточно длинный срез. `None` тут — то же событие,
+/// что и неудавшееся чтение у вызывающего.
+fn read32(bytes: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let b = bytes.get(at..end)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }

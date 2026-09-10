@@ -16,10 +16,13 @@ const SAMPLES_64: &[&str] = &[
 ];
 const SAMPLES_32: &[&str] = &[r"C:\Windows\SysWOW64\wintrust.dll"];
 
-fn check(path: &str) {
+/// Прогнать оракул на одном образе. Возвращает `false`, если образа на хосте
+/// нет: отдельный отсутствующий сэмпл — законный пропуск, а вот прогон, где не
+/// нашлось *ни одного*, обязан провалиться, а не молча позеленеть.
+fn check(path: &str) -> bool {
     if !Path::new(path).exists() {
         eprintln!("skipping {path}: not present on this host");
-        return;
+        return false;
     }
     let file = std::fs::read(path).expect("readable");
     let image = Image::open(&file).expect("a system DLL is a valid PE");
@@ -46,20 +49,26 @@ fn check(path: &str) {
         let cfg = recover_cfg(&image, &dis, start, limit);
         assert!(!cfg.is_empty(), "{path}: empty CFG at {start:#x}");
     }
+
+    true
 }
 
 #[test]
 fn x64_system_dlls_yield_plausible_function_sets() {
-    for path in SAMPLES_64 {
-        check(path);
-    }
+    let checked = SAMPLES_64.iter().filter(|p| check(p)).count();
+    assert!(
+        checked > 0,
+        "none of the x64 samples were present — the oracle proved nothing: {SAMPLES_64:?}"
+    );
 }
 
 #[test]
 fn x86_system_dlls_yield_plausible_function_sets() {
     // На x86 `.pdata` нет — весь набор приходит из экспортов и спуска. Это тот
     // путь, которым пойдёт половина целевых образов.
-    for path in SAMPLES_32 {
-        check(path);
-    }
+    let checked = SAMPLES_32.iter().filter(|p| check(p)).count();
+    assert!(
+        checked > 0,
+        "none of the x86 samples were present — the oracle proved nothing: {SAMPLES_32:?}"
+    );
 }

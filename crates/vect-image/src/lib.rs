@@ -5,10 +5,10 @@
 
 #![forbid(unsafe_code)]
 
-mod pe;
-mod pdata;
 mod exports;
+mod pdata;
+mod pe;
 
-pub use pe::{Image, ImageError, Section};
-pub use pdata::FunctionBounds;
 pub use exports::ExportedSymbol;
+pub use pdata::FunctionBounds;
+pub use pe::{Image, ImageError, Section};

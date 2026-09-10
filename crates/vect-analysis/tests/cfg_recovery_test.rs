@@ -25,7 +25,10 @@ impl CodeSource for Slice {
 fn source(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Slice {
     let mut a = CodeAssembler::new(64).expect("assembler");
     f(&mut a).expect("assembles");
-    Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") }
+    Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    }
 }
 
 #[test]
@@ -50,12 +53,15 @@ fn a_conditional_branch_splits_into_three_blocks() {
     let mut taken = a.create_label();
     a.test(rax, rax).expect("test");
     a.jz(taken).expect("jz");
-    a.mov(rax, 1i64).expect("mov");     // fallthrough
+    a.mov(rax, 1i64).expect("mov"); // fallthrough
     a.ret().expect("ret");
     a.set_label(&mut taken).expect("label");
-    a.mov(rax, 2i64).expect("mov");     // taken
+    a.mov(rax, 2i64).expect("mov"); // taken
     a.ret().expect("ret");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    let code = Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
@@ -66,6 +72,48 @@ fn a_conditional_branch_splits_into_three_blocks() {
 }
 
 #[test]
+fn conditional_branch_successors_are_taken_then_fallthrough() {
+    // Тот же граф, что и выше, но здесь важен порядок дуг: `succs[0]` — взятая
+    // ветвь (цель `jz`), `succs[1]` — проваливание (следующая инструкция).
+    // Следующая стадия без этого не отличит ветви `if`.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut taken = a.create_label();
+    a.test(rax, rax).expect("test");
+    a.jz(taken).expect("jz");
+    a.mov(rax, 1i64).expect("mov"); // fallthrough
+    a.ret().expect("ret");
+    a.set_label(&mut taken).expect("label");
+    a.mov(rax, 2i64).expect("mov"); // taken
+    a.ret().expect("ret");
+    let code = Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    };
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+
+    let entry = cfg.entry().expect("a non-empty graph has an entry");
+    let head = cfg.block(entry);
+    assert_eq!(
+        head.succs.len(),
+        2,
+        "the two targets differ, so two successors"
+    );
+
+    let branch = cfg.block(head.succs[0]);
+    let fallthrough = cfg.block(head.succs[1]);
+    assert_eq!(
+        fallthrough.start, head.end,
+        "succs[1] is the not-taken branch: the instruction right after the jz"
+    );
+    assert!(
+        branch.start > head.end,
+        "succs[0] is the taken branch, placed past the fall-through block"
+    );
+}
+
+#[test]
 fn a_jump_backwards_closes_a_loop_without_looping_forever() {
     let mut a = CodeAssembler::new(64).expect("assembler");
     let mut top = a.create_label();
@@ -73,7 +121,10 @@ fn a_jump_backwards_closes_a_loop_without_looping_forever() {
     a.dec(rax).expect("dec");
     a.jnz(top).expect("jnz");
     a.ret().expect("ret");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    let code = Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
@@ -93,7 +144,10 @@ fn a_call_does_not_leave_the_function() {
     a.ret().expect("ret");
     a.set_label(&mut callee).expect("label");
     a.ret().expect("ret");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    let code = Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);

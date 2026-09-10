@@ -29,7 +29,9 @@ fn bytes_at_returns_the_code_that_was_put_there() {
     let file = pe_fixture::x64().with_text(text.clone()).build();
     let image = Image::open(&file).expect("valid fixture");
 
-    let entry = image.entry_point().expect("fixture declares an entry point");
+    let entry = image
+        .entry_point()
+        .expect("fixture declares an entry point");
     assert_eq!(image.bytes_at(entry, text.len()), Some(&text[..]));
 }
 

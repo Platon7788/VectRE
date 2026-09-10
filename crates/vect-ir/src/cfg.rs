@@ -22,6 +22,13 @@ impl BlockId {
 pub struct BasicBlock {
     pub start: u64,
     pub end: u64,
+    /// Преемники в порядке «взятая ветвь, затем проваливание» — но только
+    /// когда они различны. У блока, кончающегося условным переходом,
+    /// `succs[0]` — цель перехода (ветвь взята), `succs[1]` — следующая
+    /// инструкция (ветвь не взята); этот порядок и позволяет следующей стадии
+    /// отличить ветви `if`. Когда обе цели совпадают — условный переход целит
+    /// в собственную следующую инструкцию, — [`CfgBuilder::add_edge`] их
+    /// схлопывает, и преемник остаётся один.
     pub succs: SmallVec<[BlockId; 2]>,
 }
 
@@ -101,12 +108,19 @@ pub struct CfgBuilder {
 
 impl CfgBuilder {
     pub fn new(entry_addr: u64) -> Self {
-        Self { blocks: Vec::new(), entry_addr }
+        Self {
+            blocks: Vec::new(),
+            entry_addr,
+        }
     }
 
     pub fn add_block(&mut self, start: u64, end: u64) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
-        self.blocks.push(BasicBlock { start, end, succs: SmallVec::new() });
+        self.blocks.push(BasicBlock {
+            start,
+            end,
+            succs: SmallVec::new(),
+        });
         id
     }
 
@@ -117,7 +131,7 @@ impl CfgBuilder {
     /// Паникует, если `from` получен от другого графа. Плоская арена — решение
     /// ради скорости обхода, и поколенческих меток у идентификаторов нет; но
     /// `BlockId` не сконструировать снаружи — единственный источник —
-    /// [`add_block`], — так что перепутать графы можно только намеренно.
+    /// [`CfgBuilder::add_block`], — так что перепутать графы можно только намеренно.
     pub fn add_edge(&mut self, from: BlockId, to: BlockId) {
         let succs = &mut self.blocks[from.index()].succs;
         if !succs.contains(&to) {
@@ -144,6 +158,10 @@ impl CfgBuilder {
             .position(|b| b.start == self.entry_addr)
             .map(|i| BlockId(i as u32));
 
-        Cfg { blocks: self.blocks, entry, by_start }
+        Cfg {
+            blocks: self.blocks,
+            entry,
+            by_start,
+        }
     }
 }

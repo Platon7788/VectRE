@@ -30,7 +30,10 @@ fn a_direct_call_makes_its_target_a_function() {
     a.set_label(&mut callee).expect("label");
     a.mov(rax, 7i64).expect("mov");
     a.ret().expect("ret");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    let code = Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
@@ -49,13 +52,19 @@ fn results_are_sorted_and_deduplicated() {
     a.ret().expect("ret");
     a.set_label(&mut callee).expect("label");
     a.ret().expect("ret");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    let code = Slice {
+        base: ORIGIN,
+        bytes: a.assemble(ORIGIN).expect("encodes"),
+    };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
 
     assert_eq!(found.len(), 2);
-    assert!(found.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+    assert!(
+        found.windows(2).all(|w| w[0] < w[1]),
+        "sorted, no duplicates"
+    );
 }
 
 #[test]
@@ -69,13 +78,19 @@ fn pdata_bounds_are_seeds_on_their_own() {
     a.ret().expect("ret");
     let bytes = a.assemble(ORIGIN).expect("encodes");
     let orphan = ORIGIN + 2;
-    let code = Slice { base: ORIGIN, bytes };
+    let code = Slice {
+        base: ORIGIN,
+        bytes,
+    };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let found = discover_functions(&code, &dis, &[ORIGIN], &[(orphan, orphan + 8)]);
 
     assert!(found.contains(&ORIGIN));
-    assert!(found.contains(&orphan), ".pdata declares it, so it is a function");
+    assert!(
+        found.contains(&orphan),
+        ".pdata declares it, so it is a function"
+    );
 }
 
 #[test]

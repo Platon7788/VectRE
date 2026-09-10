@@ -4,10 +4,6 @@ use vect_ir::{BlockId, Cfg, CfgBuilder};
 
 use crate::CodeSource;
 
-/// Сколько байт максимум пробуем декодировать за одну инструкцию.
-/// Длиннее валидной инструкции x86 не бывает.
-const MAX_INSN: usize = 15;
-
 /// Восстановить CFG функции, начинающейся в `entry`, рекурсивным спуском.
 ///
 /// `limit` — верхняя граница функции, когда она известна из `.pdata`. Без него
@@ -19,6 +15,13 @@ const MAX_INSN: usize = 15;
 /// прийти; второй режет по ним. Одним проходом это не делается: переход назад,
 /// в середину уже разобранного блока, обязан этот блок расколоть, а к моменту
 /// его обнаружения блок уже записан.
+///
+/// **Предел.** Блоки режутся только по границам инструкций, до которых дошёл
+/// сам обход. Переход, целящийся *внутрь* уже разобранной инструкции — приём
+/// анти-дизассемблирования, где один байт читается и как хвост одной
+/// инструкции, и как начало другой, — такой границей не является, и на выходе
+/// получаются два блока с перекрывающимися диапазонами. Это свойство спуска по
+/// лидерам вообще; разрешение перекрытий — работа стадии G.
 pub fn recover_cfg(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -47,7 +50,9 @@ pub fn recover_cfg(
             if !within(addr) || !seen.insert(addr) {
                 break;
             }
-            let Some(bytes) = window(code, addr, limit) else { break };
+            let Some(bytes) = window(code, addr, limit, dis.max_insn_len()) else {
+                break;
+            };
             let d = dis.decode_at(bytes, addr);
             insns.insert(addr, (d.len, d.flow, d.target));
 
@@ -80,7 +85,11 @@ pub fn recover_cfg(
     }
 
     // ── Проход 2: нарезка блоков по лидерам ──────────────────────────────────
-    let mut sorted: Vec<u64> = leaders.iter().copied().filter(|a| insns.contains_key(a)).collect();
+    let mut sorted: Vec<u64> = leaders
+        .iter()
+        .copied()
+        .filter(|a| insns.contains_key(a))
+        .collect();
     sorted.sort_unstable();
 
     let mut builder = CfgBuilder::new(entry);
@@ -140,12 +149,12 @@ pub fn recover_cfg(
     builder.build()
 }
 
-/// Окно байтов под одну инструкцию: до 15 байт, обрезанное границей функции и
-/// концом доступной памяти.
-fn window(code: &dyn CodeSource, addr: u64, limit: Option<u64>) -> Option<&[u8]> {
-    let mut want = MAX_INSN;
+/// Окно байтов под одну инструкцию: до `max_len` байт, обрезанное границей
+/// функции и концом доступной памяти.
+fn window(code: &dyn CodeSource, addr: u64, limit: Option<u64>, max_len: usize) -> Option<&[u8]> {
+    let mut want = max_len;
     if let Some(limit) = limit {
-        want = want.min(usize::try_from(limit.saturating_sub(addr)).unwrap_or(MAX_INSN));
+        want = want.min(usize::try_from(limit.saturating_sub(addr)).unwrap_or(max_len));
     }
     // У последней инструкции образа полных 15 байт может не быть — сужаем окно,
     // пока что-то не отдастся.

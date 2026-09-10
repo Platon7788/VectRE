@@ -45,8 +45,14 @@ const INTERESTING_U64: &[u64] = &[
 /// директории, перенесённой, а не сдвинутой на байт.
 fn mutated_pe() -> impl Strategy<Value = Vec<u8>> {
     let original = pe_fixture::x64()
-        .with_pdata(vec![pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
-        .with_exports(vec![pe_fixture::Export { name: "f", rva: 0x1000 }])
+        .with_pdata(vec![pe_fixture::RuntimeFunction {
+            begin_rva: 0x1000,
+            end_rva: 0x1020,
+        }])
+        .with_exports(vec![pe_fixture::Export {
+            name: "f",
+            rva: 0x1000,
+        }])
         .build();
     let len = original.len();
 
@@ -69,14 +75,13 @@ fn mutated_pe() -> impl Strategy<Value = Vec<u8>> {
         })
     };
 
-    let one_u64 = (0..len / 8, prop::sample::select(INTERESTING_U64)).prop_map(
-        move |(slot, value)| {
+    let one_u64 =
+        (0..len / 8, prop::sample::select(INTERESTING_U64)).prop_map(move |(slot, value)| {
             let mut file = original.clone();
             let at = slot * 8;
             file[at..at + 8].copy_from_slice(&value.to_le_bytes());
             file
-        },
-    );
+        });
 
     prop_oneof![one_byte, one_u32, one_u64]
 }

@@ -43,7 +43,10 @@ pub enum Flow {
 impl Flow {
     /// Продолжается ли поток на следующей инструкции.
     pub fn falls_through(self) -> bool {
-        matches!(self, Flow::Next | Flow::CondJump | Flow::Call | Flow::IndirectCall)
+        matches!(
+            self,
+            Flow::Next | Flow::CondJump | Flow::Call | Flow::IndirectCall
+        )
     }
 
     /// Заканчивает ли эта инструкция базовый блок.
@@ -90,8 +93,13 @@ impl Disassembler {
         }
     }
 
-    pub fn bits(&self) -> u32 {
-        self.bits
+    /// Наибольшая длина инструкции в байтах.
+    ///
+    /// Живёт здесь, потому что это факт об архитектуре, а `vect-analysis`
+    /// о ней знать не должен: обходу нужно лишь «сколько байт максимум может
+    /// занять одна инструкция».
+    pub fn max_insn_len(&self) -> usize {
+        15
     }
 
     /// Декодировать одну инструкцию из начала `bytes`, считая, что она лежит по
@@ -136,9 +144,9 @@ impl Disassembler {
             // Прерывание, `xbegin` и исключение обрывают линейный поток так, что
             // статически продолжить его нечем. Для восстановления CFG это то же
             // самое, что косвенный переход без известной цели.
-            FlowControl::Interrupt
-            | FlowControl::XbeginXabortXend
-            | FlowControl::Exception => Flow::IndirectJump,
+            FlowControl::Interrupt | FlowControl::XbeginXabortXend | FlowControl::Exception => {
+                Flow::IndirectJump
+            }
         };
 
         let target = matches!(flow, Flow::Jump | Flow::CondJump | Flow::Call)
