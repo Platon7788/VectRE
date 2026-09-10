@@ -7,6 +7,8 @@
 
 mod pe;
 mod pdata;
+mod exports;
 
 pub use pe::{Image, ImageError, Section};
 pub use pdata::FunctionBounds;
+pub use exports::ExportedSymbol;
