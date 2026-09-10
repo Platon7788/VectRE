@@ -55,11 +55,12 @@ pub fn recover_cfg(
                 break;
             }
 
-            if let Some(target) = d.target {
-                if matches!(d.flow, Flow::Jump | Flow::CondJump) && within(target) {
-                    leaders.insert(target);
-                    queue.push(target);
-                }
+            if let Some(target) = d.target
+                && matches!(d.flow, Flow::Jump | Flow::CondJump)
+                && within(target)
+            {
+                leaders.insert(target);
+                queue.push(target);
             }
 
             let next = d.next_addr();
@@ -106,10 +107,11 @@ pub fn recover_cfg(
             if flow == Flow::Invalid {
                 break next;
             }
-            if let Some(target) = target {
-                if matches!(flow, Flow::Jump | Flow::CondJump) && leaders.contains(&target) {
-                    edges.push((start, target));
-                }
+            if let Some(target) = target
+                && matches!(flow, Flow::Jump | Flow::CondJump)
+                && leaders.contains(&target)
+            {
+                edges.push((start, target));
             }
             if flow.terminates_block() {
                 if flow.falls_through() && leaders.contains(&next) {
@@ -140,7 +142,7 @@ pub fn recover_cfg(
 
 /// Окно байтов под одну инструкцию: до 15 байт, обрезанное границей функции и
 /// концом доступной памяти.
-fn window<'a>(code: &'a dyn CodeSource, addr: u64, limit: Option<u64>) -> Option<&'a [u8]> {
+fn window(code: &dyn CodeSource, addr: u64, limit: Option<u64>) -> Option<&[u8]> {
     let mut want = MAX_INSN;
     if let Some(limit) = limit {
         want = want.min(usize::try_from(limit.saturating_sub(addr)).unwrap_or(MAX_INSN));

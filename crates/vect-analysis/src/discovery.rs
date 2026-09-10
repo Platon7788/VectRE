@@ -69,10 +69,10 @@ fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> 
                 break;
             };
             let d = dis.decode_at(bytes, addr);
-            if d.flow == Flow::Call {
-                if let Some(target) = d.target {
-                    out.push(target);
-                }
+            if d.flow == Flow::Call
+                && let Some(target) = d.target
+            {
+                out.push(target);
             }
             if d.len == 0 {
                 break;

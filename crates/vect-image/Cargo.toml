@@ -8,8 +8,9 @@ license.workspace      = true
 publish.workspace      = true
 
 [dependencies]
-rdex.workspace      = true
-thiserror.workspace = true
+rdex.workspace          = true
+thiserror.workspace     = true
+vect-analysis.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

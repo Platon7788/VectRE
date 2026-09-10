@@ -130,3 +130,18 @@ impl Image {
         &self.pe
     }
 }
+
+/// Образ как источник кода для анализов.
+///
+/// Направление зависимости именно такое: `vect-image` знает про
+/// `vect-analysis`, а не наоборот. Анализ не должен знать, что бывают форматы
+/// образов, — иначе его нельзя будет прогнать на голом срезе в тесте.
+impl vect_analysis::CodeSource for Image {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        Image::bytes_at(self, addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        Image::is_executable(self, addr)
+    }
+}
