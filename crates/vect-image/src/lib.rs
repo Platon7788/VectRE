@@ -6,5 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod pe;
+mod pdata;
 
 pub use pe::{Image, ImageError, Section};
+pub use pdata::FunctionBounds;
