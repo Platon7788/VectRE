@@ -16,6 +16,8 @@
 - **`vect-ir` не знает, что существует x86.** Знание об архитектуре живёт только в `vect-disasm` и `vect-lift` (спек §3).
 - **Ядра анализов — обычные функции без базы данных**, принимающие явные входы. Никаких лайфтаймов `'db`, никакого `salsa` вне `vect-db` (спек §5.3).
 - **`vect-image` не паникует никогда.** Все ошибки через `Result`. Паника в парсере образа — баг уровня CVE (спек §6.5).
+- **Ни одного `+` на адресах.** `base` — это `ImageBase`, взятый из файла как есть; нижележащий загрузчик его величину не ограничивает (проверено: `rdex/src/pe_image.rs` пропускает базу у самого потолка `u64`). Поэтому **любое** сложение адреса с величиной, пришедшей из файла, идёт через `checked_add`, а переполнение трактуется как «этого адреса нет» — `break`, `continue` или `None`, — а не как ошибка формата. Обычный `+` роняет нас паникой переполнения в debug и молча заворачивает адреса в release; обе ветки запрещены. Это правило нарушалось справочным кодом самого плана в задачах 3 и 4 и было поймано ревью оба раза.
+- **Ни одного `Vec::with_capacity` от величины из файла** без потолка. Директория, объявившая размер под `u32::MAX`, иначе попросит резерв в гигабайты ещё до того, как прочитан первый байт таблицы. Потолок берётся из того, что физически помещается в образ.
 - **`iced-x86` строго `1.21`** — тот же, что в remu64. Расхождение декодера превратилось бы в «расхождение семантики» в оракуле A2 (спек §10.3).
 - **Все внешние пути объявляются один раз** в `[workspace.dependencies]` корневого `Cargo.toml`; крейты ссылаются через `.workspace = true` (спек §10.2).
 - **`rdex` подключается с `default-features = false`** — это отключает его git-зависимость `pdb`; типы из PDB придут через `pdb2` на стадии C.
@@ -863,6 +865,45 @@ fn entries_with_end_before_begin_are_dropped_rather_than_trusted() {
     assert_eq!(bounds.len(), 1, "only the well-formed entry survives");
     assert_eq!(bounds[0].start, image.base() + 0x1000);
 }
+
+#[test]
+fn a_table_that_runs_past_the_end_of_the_image_stops_rather_than_reading_garbage() {
+    // Директория объявляет больше записей, чем помещается в секцию. Читаем
+    // столько, сколько реально есть, и останавливаемся — а не берём то, что
+    // лежит за краем, и не резервируем память под объявленный размер.
+    let mut file = pe_fixture::x64()
+        .with_pdata(vec![RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
+        .build();
+
+    // Раздуть объявленный размер директории исключений до предела `u32`.
+    let dir_size_at = pe_fixture::exception_directory_size_offset();
+    file[dir_size_at..dir_size_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let image = Image::open(&file).expect("the header itself is still well-formed");
+    let bounds = image.function_bounds();
+    assert!(
+        bounds.len() < 16,
+        "a forged size must not turn into that many entries, got {}",
+        bounds.len()
+    );
+}
+```
+
+Тесту нужен один помощник в фикстуре — файловое смещение поля `Size` директории
+исключений. Добавить в `crates/vect-image/tests/pe_fixture/mod.rs`:
+
+```rust
+/// Файловое смещение поля `Size` у директории исключений в 64-битной фикстуре.
+///
+/// Существует ради одного теста — про объявленный размер, которому нельзя
+/// верить. Считается из той же раскладки, что и `build`, а не переписывается
+/// числом: константа здесь разъехалась бы с раскладкой молча.
+pub fn exception_directory_size_offset() -> usize {
+    let nt = 0x80usize;
+    let oh = nt + 4 + 20;
+    let dirs = oh + 0x70; // PE32+: DataDirectory
+    dirs + DIR_EXCEPTION * 8 + 4 // +4 — поле Size, после Rva
+}
 ```
 
 - [ ] **Step 2: Запустить и убедиться, что падает**
@@ -908,25 +949,46 @@ impl Image {
         };
 
         let base = self.base();
-        let count = size as usize / RUNTIME_FUNCTION_SIZE;
+
+        // Сколько записей объявляет директория — и сколько их может быть на
+        // самом деле. `size` пришёл из файла и не проверен ничем: директория,
+        // объявившая размер под `u32::MAX`, попросила бы резерв на гигабайты
+        // ещё до того, как прочитан первый байт таблицы. Потолок — то, что
+        // физически помещается в образ.
+        let declared = size as usize / RUNTIME_FUNCTION_SIZE;
+        let possible = self.pe().image().len() / RUNTIME_FUNCTION_SIZE;
+        let count = declared.min(possible);
         let mut out = Vec::with_capacity(count);
 
         for i in 0..count {
-            let at = base + u64::from(rva) + (i * RUNTIME_FUNCTION_SIZE) as u64;
+            // checked, потому что `base` — это `ImageBase` из файла, ничем не
+            // ограниченный. Переполнение означает, что таблица не адресуема, и
+            // дальше читать нечего.
+            let Some(at) = base
+                .checked_add(u64::from(rva))
+                .and_then(|a| a.checked_add((i * RUNTIME_FUNCTION_SIZE) as u64))
+            else {
+                break;
+            };
             let Some(entry) = self.bytes_at(at, RUNTIME_FUNCTION_SIZE) else {
                 // Таблица уходит за край образа — дальше читать нечего.
                 break;
             };
-            let begin = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-            let end = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let begin_rva = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+            let end_rva = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
 
-            if end <= begin {
+            if end_rva <= begin_rva {
                 continue;
             }
-            out.push(FunctionBounds {
-                start: base + u64::from(begin),
-                end: base + u64::from(end),
-            });
+            let (Some(start), Some(end)) = (
+                base.checked_add(u64::from(begin_rva)),
+                base.checked_add(u64::from(end_rva)),
+            ) else {
+                // Запись указывает за край адресного пространства: функции по
+                // такому адресу нет, но следующая запись может быть в порядке.
+                continue;
+            };
+            out.push(FunctionBounds { start, end });
         }
 
         out
@@ -1039,31 +1101,35 @@ impl Image {
             return Vec::new();
         };
         let base = self.base();
-        let Some(dir) = self.bytes_at(base + u64::from(dir_rva), 40) else {
+        let Some(dir) = self.entry(base, dir_rva, 0, 0, 40) else {
             return Vec::new();
         };
 
-        let count = read32(dir, 24) as usize; // NumberOfNames
+        let declared = read32(dir, 24) as usize; // NumberOfNames
         let addr_rva = read32(dir, 28); // AddressOfFunctions
         let names_rva = read32(dir, 32); // AddressOfNames
         let ordinals_rva = read32(dir, 36); // AddressOfNameOrdinals
+
+        // Потолок на `NumberOfNames`: каждое имя стоит минимум четырёх байт в
+        // таблице указателей, так что больше, чем образ вмещает таких записей,
+        // их быть не может. Без потолка объявленное число под `u32::MAX`
+        // означало бы резерв на гигабайты по одному полю из файла.
+        let count = declared.min(self.pe().image().len() / 4);
 
         let forwarder = u64::from(dir_rva)..u64::from(dir_rva) + u64::from(dir_size);
         let mut out = Vec::with_capacity(count);
 
         for i in 0..count {
-            let Some(name_ptr) = self.bytes_at(base + u64::from(names_rva) + (i * 4) as u64, 4)
-            else {
+            let i = i as u64;
+            let Some(name_ptr) = self.entry(base, names_rva, i, 4, 4) else {
                 break;
             };
-            let Some(ordinal) =
-                self.bytes_at(base + u64::from(ordinals_rva) + (i * 2) as u64, 2)
-            else {
+            let Some(ordinal) = self.entry(base, ordinals_rva, i, 2, 2) else {
                 break;
             };
-            let ordinal = u16::from_le_bytes([ordinal[0], ordinal[1]]) as u64;
+            let ordinal = u64::from(u16::from_le_bytes([ordinal[0], ordinal[1]]));
 
-            let Some(func) = self.bytes_at(base + u64::from(addr_rva) + ordinal * 4, 4) else {
+            let Some(func) = self.entry(base, addr_rva, ordinal, 4, 4) else {
                 continue;
             };
             let func_rva = u64::from(read32(func, 0));
@@ -1071,13 +1137,35 @@ impl Image {
                 continue;
             }
 
-            let Some(name) = self.read_c_string(base + u64::from(read32(name_ptr, 0))) else {
+            let Some(name) = base
+                .checked_add(u64::from(read32(name_ptr, 0)))
+                .and_then(|at| self.read_c_string(at))
+            else {
                 continue;
             };
-            out.push(ExportedSymbol { name, addr: base + func_rva });
+            let Some(addr) = base.checked_add(func_rva) else {
+                continue;
+            };
+            out.push(ExportedSymbol { name, addr });
         }
 
         out
+    }
+
+    /// `len` байт элемента `index` таблицы, начинающейся с `rva`, с шагом
+    /// `stride`.
+    ///
+    /// Существует потому, что каждое из этих сложений берёт слагаемые из файла:
+    /// `base` — это `ImageBase`, ничем не ограниченный, `rva` и `index` тоже
+    /// пришли из разбираемых байтов. Обычный `+` здесь роняет нас паникой
+    /// переполнения в debug и молча заворачивает адрес в release. Переполнение
+    /// и выход за край образа — одно и то же событие для вызывающего: такого
+    /// элемента нет.
+    fn entry(&self, base: u64, rva: u32, index: u64, stride: u64, len: usize) -> Option<&[u8]> {
+        let at = base
+            .checked_add(u64::from(rva))?
+            .checked_add(index.checked_mul(stride)?)?;
+        self.bytes_at(at, len)
     }
 
     /// Строка до нулевого байта, не длиннее [`MAX_NAME`].
@@ -1086,7 +1174,12 @@ impl Image {
     /// кончаться» до конца образа, и без него один экспорт стоил бы мегабайта.
     fn read_c_string(&self, addr: u64) -> Option<String> {
         let bytes = (0..MAX_NAME)
-            .map_while(|i| self.bytes_at(addr + i as u64, 1).map(|b| b[0]))
+            .map_while(|i| {
+                // checked: `addr` уже собран из величин файла и может стоять у
+                // самого потолка адресного пространства.
+                let at = addr.checked_add(i as u64)?;
+                self.bytes_at(at, 1).map(|b| b[0])
+            })
             .take_while(|&b| b != 0)
             .collect::<Vec<u8>>();
         if bytes.is_empty() {
@@ -1512,8 +1605,15 @@ pub struct Decoded {
 
 impl Decoded {
     /// Адрес следующей инструкции.
+    ///
+    /// `saturating`, а не `+`: адрес приходит из образа, чья база не
+    /// ограничена ничем, и инструкция у самого потолка адресного пространства
+    /// иначе роняет нас переполнением. Насыщение здесь — верный ответ: за
+    /// `u64::MAX` следующей инструкции нет, и вызывающий отбросит этот адрес
+    /// как неисполняемый. Вызывающие обязаны считать `next_addr() <= addr`
+    /// концом обхода — см. `recover_cfg`.
     pub fn next_addr(&self) -> u64 {
-        self.addr + u64::from(self.len)
+        self.addr.saturating_add(u64::from(self.len))
     }
 }
 
@@ -2169,7 +2269,14 @@ pub fn recover_cfg(
             let Some(&(len, flow, target)) = insns.get(&addr) else {
                 break addr;
             };
-            let next = addr + u64::from(len);
+            let next = addr.saturating_add(u64::from(len));
+            if next <= addr {
+                // Инструкция нулевой длины или адрес у самого потолка `u64`:
+                // и то и другое означает, что курсор не двинется, а цикл
+                // никогда не кончится. Ни одно из двух не должно случаться,
+                // но «не должно» — не то, на чём стоит вешать зависание.
+                break next;
+            }
 
             if flow == Flow::Invalid {
                 break next;
