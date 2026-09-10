@@ -1823,9 +1823,22 @@ fn a_diamond_has_four_blocks_and_the_edges_that_make_it_one() {
     let cfg = b.build();
 
     assert_eq!(cfg.len(), 4);
-    assert_eq!(cfg.entry(), entry);
+    assert_eq!(cfg.entry(), Some(entry));
     assert_eq!(cfg.block(entry).succs.len(), 2);
     assert_eq!(cfg.block(join).succs.len(), 0);
+}
+
+#[test]
+fn an_empty_builder_yields_a_graph_with_no_entry_rather_than_a_dangling_one() {
+    // Пустой граф — законное значение: `recover_cfg` возвращает его для точки
+    // входа, которая не является кодом. Раз входного блока нет, `entry()`
+    // обязан сказать `None`, а не выдать индекс, по которому `block()`
+    // запаникует.
+    let cfg = CfgBuilder::new(0x1000).build();
+
+    assert!(cfg.is_empty());
+    assert_eq!(cfg.entry(), None);
+    assert_eq!(cfg.block_at(0x1000), None);
 }
 
 #[test]
@@ -1853,7 +1866,10 @@ fn a_duplicate_edge_is_recorded_once() {
     b.add_edge(one, two);
     let cfg = b.build();
 
+    // Проверяем не только количество: строитель, который просто выбрасывает
+    // каждую вторую дугу независимо от цели, дал бы ту же единицу.
     assert_eq!(cfg.block(one).succs.len(), 1);
+    assert_eq!(cfg.block(one).succs[0], two);
 }
 ```
 
@@ -1892,7 +1908,7 @@ use smallvec::SmallVec;
 /// `u32`, а не указатель: граф хранится плоско, обход идёт линейно по кэшу, а
 /// клонирование CFG для «а что если» — это `memcpy`, а не обход структуры.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockId(pub u32);
+pub struct BlockId(u32);
 
 impl BlockId {
     pub fn index(self) -> usize {
@@ -1915,16 +1931,33 @@ pub struct BasicBlock {
 #[derive(Debug, Clone)]
 pub struct Cfg {
     blocks: Vec<BasicBlock>,
-    entry: BlockId,
+    entry: Option<BlockId>,
     /// Начало блока → его идентификатор. Заполняется один раз при `build`.
     by_start: FxHashMap<u64, BlockId>,
 }
 
 impl Cfg {
-    pub fn entry(&self) -> BlockId {
+    /// Входной блок, если он есть.
+    ///
+    /// `Option`, а не `BlockId`, потому что пустой граф — законное значение:
+    /// `recover_cfg` возвращает его для точки входа, которая не является
+    /// исполняемым кодом. У такого графа входного блока не существует, и
+    /// подпись обязана это признавать. Возврат `BlockId(0)` «за неимением
+    /// лучшего» превращал бы `cfg.block(cfg.entry())` в панику при обращении —
+    /// то есть переносил бы ошибку с места, где её видно, туда, где не видно.
+    pub fn entry(&self) -> Option<BlockId> {
         self.entry
     }
 
+    /// Блок по идентификатору.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если `id` получен от другого графа. Плоская арена — решение
+    /// ради скорости обхода, и поколенческих меток у идентификаторов нет; но
+    /// `BlockId` не сконструировать снаружи — единственный источник —
+    /// [`CfgBuilder::add_block`], — так что перепутать графы можно только
+    /// намеренно.
     pub fn block(&self, id: BlockId) -> &BasicBlock {
         &self.blocks[id.index()]
     }
@@ -1995,14 +2028,16 @@ impl CfgBuilder {
             .map(|(i, b)| (b.start, BlockId(i as u32)))
             .collect();
 
-        // Блок, начинающийся с точки входа. Если такого нет (функция пуста или
-        // её первый байт не декодировался), берём нулевой — граф всё равно
-        // пустой, и падать здесь не на чем.
+        // Блок, начинающийся с точки входа, — если он есть. Его может не быть:
+        // у функции, чья точка входа не декодировалась, блоков нет вовсе.
+        // Именно поэтому `entry` здесь `Option`, а не «нулевой за неимением
+        // лучшего»: индекс, не указывающий ни на что, паникует не здесь, а у
+        // того, кто им воспользуется.
         let entry = self
             .blocks
             .iter()
             .position(|b| b.start == self.entry_addr)
-            .map_or(BlockId(0), |i| BlockId(i as u32));
+            .map(|i| BlockId(i as u32));
 
         Cfg { blocks: self.blocks, entry, by_start }
     }
@@ -2104,8 +2139,9 @@ fn a_straight_line_function_is_one_block() {
 
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
     assert_eq!(cfg.len(), 1);
-    assert_eq!(cfg.block(cfg.entry()).start, ORIGIN);
-    assert!(cfg.block(cfg.entry()).succs.is_empty(), "ret has no successor");
+    let entry = cfg.entry().expect("a one-block graph has an entry");
+    assert_eq!(cfg.block(entry).start, ORIGIN);
+    assert!(cfg.block(entry).succs.is_empty(), "ret has no successor");
 }
 
 #[test]
@@ -2125,7 +2161,8 @@ fn a_conditional_branch_splits_into_three_blocks() {
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
 
     assert_eq!(cfg.len(), 3, "head, fallthrough, taken");
-    assert_eq!(cfg.block(cfg.entry()).succs.len(), 2);
+    let entry = cfg.entry().expect("a non-empty graph has an entry");
+    assert_eq!(cfg.block(entry).succs.len(), 2);
 }
 
 #[test]
@@ -2141,7 +2178,7 @@ fn a_jump_backwards_closes_a_loop_without_looping_forever() {
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
 
-    let entry = cfg.entry();
+    let entry = cfg.entry().expect("a non-empty graph has an entry");
     assert!(
         cfg.block(entry).succs.contains(&entry),
         "the loop head is its own successor"
@@ -2179,7 +2216,8 @@ fn recovery_stops_at_the_limit_even_if_the_code_runs_on() {
     // Граница из `.pdata` обрезает функцию раньше, чем встретится `ret`.
     let cfg = recover_cfg(&code, &dis, ORIGIN, Some(ORIGIN + 2));
     assert_eq!(cfg.len(), 1);
-    assert!(cfg.block(cfg.entry()).end <= ORIGIN + 2);
+    let entry = cfg.entry().expect("a one-block graph has an entry");
+    assert!(cfg.block(entry).end <= ORIGIN + 2);
 }
 
 #[test]
@@ -2926,7 +2964,7 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
             .iter()
             .map(|s| format!("{:#x}", cfg.block(*s).start))
             .collect();
-        let marker = if id == cfg.entry() { "*" } else { " " };
+        let marker = if Some(id) == cfg.entry() { "*" } else { " " };
         println!(
             "{marker} {:#x}..{:#x} -> [{}]",
             block.start,
