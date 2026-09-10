@@ -9,6 +9,8 @@
 
 mod cfg_recovery;
 mod code_source;
+mod discovery;
 
 pub use cfg_recovery::recover_cfg;
 pub use code_source::CodeSource;
+pub use discovery::discover_functions;
