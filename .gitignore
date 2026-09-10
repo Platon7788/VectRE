@@ -1,0 +1,33 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# NOTE: deliberately NO global `*.pdb` rule. Build-time PDBs live under
+# /target, which is already ignored, while VectRE's test fixtures ARE PDB
+# files — a blanket rule would silently drop them.
+
+# Generated at every compile from a template in app/build.rs — do not commit.
+app/VectRE.rc
+
+# Project files produced by VectRE itself
+*.vectre
+*.vectre-cache
+
+# Logs / dumps
+*.log
+*.dmp
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Local machine config — may contain a real secret (XFLOW_TOKEN), never commit
+.claude/settings.json
+.claude/settings.local.json
+.claude/settings.json.bak.*
+
+# Local assistant scratch, not part of the project
+/.xflow/
+/.superpowers/
