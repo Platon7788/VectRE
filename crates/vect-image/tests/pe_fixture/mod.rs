@@ -91,6 +91,15 @@ impl Fixture {
         self
     }
 
+    /// Переопределить предпочитаемую базу образа.
+    ///
+    /// Существует ради одного теста — про базу у потолка адресного
+    /// пространства, где обычное сложение переполняется.
+    pub fn with_base(mut self, base: u64) -> Self {
+        self.base = base;
+        self
+    }
+
     pub fn build(&self) -> Vec<u8> {
         let optional_size: u16 = if self.bits64 { 0xF0 } else { 0xE0 };
         let section_count: u16 = 3;

@@ -59,3 +59,9 @@ fn a_file_that_is_not_a_pe_is_an_error_not_a_panic() {
     assert!(Image::open(b"MZ but nothing after it").is_err());
     assert!(Image::open(&[]).is_err());
 }
+
+#[test]
+fn a_base_at_the_top_of_the_address_space_is_an_error_not_an_overflow() {
+    let file = pe_fixture::x64().with_base(u64::MAX - 0x1000).build();
+    assert!(Image::open(&file).is_err());
+}
