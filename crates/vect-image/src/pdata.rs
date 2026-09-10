@@ -31,25 +31,46 @@ impl Image {
         };
 
         let base = self.base();
-        let count = size as usize / RUNTIME_FUNCTION_SIZE;
+
+        // Сколько записей объявляет директория — и сколько их может быть на
+        // самом деле. `size` пришёл из файла и не проверен ничем: директория,
+        // объявившая размер под `u32::MAX`, попросила бы резерв на гигабайты
+        // ещё до того, как прочитан первый байт таблицы. Потолок — то, что
+        // физически помещается в образ.
+        let declared = size as usize / RUNTIME_FUNCTION_SIZE;
+        let possible = self.pe().image().len() / RUNTIME_FUNCTION_SIZE;
+        let count = declared.min(possible);
         let mut out = Vec::with_capacity(count);
 
         for i in 0..count {
-            let at = base + u64::from(rva) + (i * RUNTIME_FUNCTION_SIZE) as u64;
+            // checked, потому что `base` — это `ImageBase` из файла, ничем не
+            // ограниченный. Переполнение означает, что таблица не адресуема, и
+            // дальше читать нечего.
+            let Some(at) = base
+                .checked_add(u64::from(rva))
+                .and_then(|a| a.checked_add((i * RUNTIME_FUNCTION_SIZE) as u64))
+            else {
+                break;
+            };
             let Some(entry) = self.bytes_at(at, RUNTIME_FUNCTION_SIZE) else {
                 // Таблица уходит за край образа — дальше читать нечего.
                 break;
             };
-            let begin = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-            let end = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let begin_rva = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+            let end_rva = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
 
-            if end <= begin {
+            if end_rva <= begin_rva {
                 continue;
             }
-            out.push(FunctionBounds {
-                start: base + u64::from(begin),
-                end: base + u64::from(end),
-            });
+            let (Some(start), Some(end)) = (
+                base.checked_add(u64::from(begin_rva)),
+                base.checked_add(u64::from(end_rva)),
+            ) else {
+                // Запись указывает за край адресного пространства: функции по
+                // такому адресу нет, но следующая запись может быть в порядке.
+                continue;
+            };
+            out.push(FunctionBounds { start, end });
         }
 
         out

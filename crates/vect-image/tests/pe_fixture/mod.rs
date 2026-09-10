@@ -26,8 +26,8 @@ const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 
-const DIR_EXPORT: usize = 0;
-const DIR_EXCEPTION: usize = 3;
+pub const DIR_EXPORT: usize = 0;
+pub const DIR_EXCEPTION: usize = 3;
 
 /// Одна запись `RUNTIME_FUNCTION` (x64): начало, конец, ссылка на unwind-данные.
 #[derive(Clone, Copy)]
@@ -262,6 +262,18 @@ impl Fixture {
             string_at += bytes.len() as u32 + 1;
         }
     }
+}
+
+/// Файловое смещение поля `Size` у директории исключений в 64-битной фикстуре.
+///
+/// Существует ради одного теста — про объявленный размер, которому нельзя
+/// верить. Считается из той же раскладки, что и `build`, а не переписывается
+/// числом: константа здесь разъехалась бы с раскладкой молча.
+pub fn exception_directory_size_offset() -> usize {
+    let nt = 0x80usize;
+    let oh = nt + 4 + 20;
+    let dirs = oh + 0x70; // PE32+: DataDirectory
+    dirs + DIR_EXCEPTION * 8 + 4 // +4 — поле Size, после Rva
 }
 
 fn put_section(f: &mut [u8], at: usize, name: &[u8], rva: u32, raw: u32, characteristics: u32) {
