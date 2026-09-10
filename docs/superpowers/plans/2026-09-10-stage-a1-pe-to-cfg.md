@@ -603,6 +603,20 @@ fn a_file_that_is_not_a_pe_is_an_error_not_a_panic() {
     assert!(Image::open(b"MZ but nothing after it").is_err());
     assert!(Image::open(&[]).is_err());
 }
+
+#[test]
+fn a_base_at_the_top_of_the_address_space_is_an_error_not_an_overflow() {
+    // `ImageBase` приходит из файла и ничем не ограничен. Обычное сложение
+    // `base + rva` на такой базе паникует переполнением в debug и молча
+    // заворачивается в release. Обе ветки запрещены спеком §6.5.
+    //
+    // Требует `Fixture::with_base` (добавляется в pe_fixture вместе с этим
+    // тестом). Если нижележащий загрузчик сам отвергает такой образ раньше
+    // нас, тест всё равно проходит — `is_err()` верно в обоих случаях, а
+    // наша проверка остаётся эшелонированной обороной; отметить это в отчёте.
+    let file = pe_fixture::x64().with_base(u64::MAX - 0x1000).build();
+    assert!(Image::open(&file).is_err());
+}
 ```
 
 - [ ] **Step 2: Запустить и убедиться, что падает**
@@ -661,17 +675,39 @@ impl Image {
         let pe = PeImage::load(file).map_err(|e| ImageError::NotAPe(e.to_string()))?;
         let base = pe.base();
 
-        let sections = pe
-            .sections()
-            .iter()
-            .map(|s| Section {
+        // Арифметика адресов секций — checked, и это не педантизм.
+        // `base` — это `OptionalHeader.ImageBase`, взятый из файла как есть:
+        // нижележащий загрузчик его величину ничем не ограничивает. Образ,
+        // объявивший базу у самого потолка `u64`, при обычном `+` роняет нас
+        // паникой переполнения в debug и молча заворачивает адреса в release.
+        // Спек §6.5 не оставляет тут выбора: паника в `vect-image` — баг
+        // уровня CVE.
+        //
+        // Отказ целиком, а не пропуск отдельной секции: секция, чей диапазон
+        // не помещается в адресное пространство, недостижима, и молчаливое
+        // выбрасывание заставило бы `is_executable` врать про остальной файл.
+        let mut sections = Vec::with_capacity(pe.sections().len());
+        for s in pe.sections() {
+            let start = base.checked_add(u64::from(s.rva)).ok_or_else(|| {
+                ImageError::NotAPe(format!(
+                    "section {:?} starts past the end of the address space",
+                    s.name
+                ))
+            })?;
+            let end = start.checked_add(u64::from(s.mapped_size)).ok_or_else(|| {
+                ImageError::NotAPe(format!(
+                    "section {:?} ends past the end of the address space",
+                    s.name
+                ))
+            })?;
+            sections.push(Section {
                 name: s.name.clone(),
-                start: base + u64::from(s.rva),
-                end: base + u64::from(s.rva) + u64::from(s.mapped_size),
+                start,
+                end,
                 executable: s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
                 writable: s.characteristics & IMAGE_SCN_MEM_WRITE != 0,
-            })
-            .collect();
+            });
+        }
 
         Ok(Self { pe, sections })
     }
@@ -680,8 +716,11 @@ impl Image {
         self.pe.base()
     }
 
-    /// Разрядность как число, а не как перечисление: ровно в этом виде её ждёт
-    /// `iced_x86::Decoder::with_ip`, и лишний тип по дороге ничего не ловит.
+    /// Ширина указателя в битах — 32 или 64.
+    ///
+    /// Число, а не перечисление: этот крейт не знает и не должен знать, какая
+    /// архитектура за этой шириной стоит. Своё перечисление здесь означало бы
+    /// ровно то знание, которое живёт в `vect-disasm`.
     pub fn bits(&self) -> u32 {
         if self.pe.is_64_bit() { 64 } else { 32 }
     }
@@ -718,6 +757,11 @@ impl Image {
 
     /// Доступ к нижележащему образу — нужен разборщикам директорий внутри
     /// этого крейта (`pdata`, `exports`), но не наружу.
+    ///
+    /// `allow(dead_code)` — потому что первый вызывающий приезжает следующей
+    /// задачей: `pdata.rs` (задача 4), затем `exports.rs` (задача 5). Снять
+    /// атрибут обязана задача 4, вместе с этим абзацем.
+    #[allow(dead_code)]
     pub(crate) fn pe(&self) -> &PeImage {
         &self.pe
     }
