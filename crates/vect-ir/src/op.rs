@@ -152,6 +152,23 @@ impl Op {
     }
 }
 
+/// Операция в виде `выход = ОПКОД вход, вход`.
+///
+/// Операции без выхода печатаются без стрелки — это `Store` и передачи
+/// управления, и отсутствие выхода у них не умолчание, а часть смысла.
+impl std::fmt::Display for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(out) = self.output {
+            write!(f, "{out} = ")?;
+        }
+        write!(f, "{:?}", self.code)?;
+        for (i, input) in self.inputs.iter().enumerate() {
+            write!(f, "{} {input}", if i == 0 { "" } else { "," })?;
+        }
+        Ok(())
+    }
+}
+
 /// Индекс операции в арене.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(u32);

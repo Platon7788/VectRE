@@ -91,3 +91,21 @@ impl Varnode {
             && other.end() <= self.end()
     }
 }
+
+/// Варнод в виде, пригодном для чтения человеком.
+///
+/// Имён регистров здесь нет и быть не может: `vect-ir` не знает, что x86
+/// существует, и `reg[0]:8` — это честно всё, что ему известно. Расшифровку
+/// в `rax` даст тот, кто знает таблицу, — а до тех пор смещение и ширина
+/// говорят ровно то, что варнод и есть.
+impl std::fmt::Display for Varnode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.space {
+            Space::Const => write!(f, "{:#x}:{}", self.offset, self.size),
+            Space::Register => write!(f, "reg[{}]:{}", self.offset, self.size),
+            Space::Temp => write!(f, "t{}:{}", self.offset, self.size),
+            Space::Stack => write!(f, "stack[{}]:{}", self.offset, self.size),
+            Space::Ram => write!(f, "ram[{:#x}]:{}", self.offset, self.size),
+        }
+    }
+}

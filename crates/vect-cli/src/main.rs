@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 use vect_analysis::{discover_functions, recover_cfg};
 use vect_disasm::Disassembler;
 use vect_image::Image;
+use vect_lift::x86::X86Lifter;
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -34,6 +35,14 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Напечатать VIR одного базового блока рядом с породившими его
+    /// инструкциями.
+    Vir {
+        path: String,
+        /// Адрес начала блока.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
 }
 
 fn parse_addr(s: &str) -> Result<u64, String> {
@@ -45,6 +54,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Functions { path } => functions(&path),
         Command::Cfg { path, addr } => cfg(&path, addr),
+        Command::Vir { path, addr } => vir(&path, addr),
     }
 }
 
@@ -90,6 +100,53 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
             block.succs.iter().map(|s| format!("{:#x}", cfg.block(*s).start)).collect();
         let marker = if Some(id) == cfg.entry() { "*" } else { " " };
         println!("{marker} {:#x}..{:#x} -> [{}]", block.start, block.end, succs.join(", "));
+    }
+    Ok(())
+}
+
+/// Один базовый блок в VIR, инструкция за инструкцией.
+///
+/// Печать идёт парами «машинный текст — операции, которые он породил»,
+/// потому что в этом виде расхождение видно глазом: список операций сам по
+/// себе не с чем сравнить.
+fn vir(path: &str, addr: u64) -> Result<()> {
+    let (image, dis, _, bounds) = load(path)?;
+    let limit = bounds.iter().find(|(b, _)| *b == addr).map(|(_, e)| *e);
+    let cfg = recover_cfg(&image, &dis, addr, limit);
+
+    let entry = cfg.entry().context("не код")?;
+    let block = cfg.block(entry);
+    let lifter = X86Lifter::new(image.bits());
+
+    println!("{path}: {}-bit, блок {:#x}..{:#x}", image.bits(), block.start, block.end);
+
+    let mut at = block.start;
+    while at < block.end {
+        // Инструкция у границы секции может не поместиться целиком — тогда
+        // байт для разбора просто нет, и это конец обхода, а не ошибка.
+        let Some(bytes) = image.bytes_at(at, dis.max_insn_len()) else { break };
+        let decoded = dis.decode_at(bytes, at);
+
+        println!("{at:#018x}  {}", decoded.text);
+
+        let mut ir = vect_ir::FuncIr::new();
+        match lifter.lift_bytes(bytes, at, &mut ir) {
+            Ok(_) if ir.is_empty() => println!("      (без операций)"),
+            Ok(_) => {
+                for (_, op) in ir.ops() {
+                    println!("      {op}");
+                }
+            }
+            // Отказ печатается, а не прерывает обход: в блоке из двадцати
+            // инструкций полезно увидеть все девятнадцать поднятых и ровно
+            // ту одну, что стадии пока не по зубам.
+            Err(e) => println!("      ОТКАЗ: {e}"),
+        }
+
+        at = decoded.next_addr();
+        if at <= decoded.addr {
+            break;
+        }
     }
     Ok(())
 }

@@ -15,5 +15,7 @@ path = "src/main.rs"
 vect-image.workspace    = true
 vect-disasm.workspace   = true
 vect-analysis.workspace = true
+vect-lift.workspace     = true
+vect-ir.workspace       = true
 anyhow.workspace        = true
 clap.workspace          = true
