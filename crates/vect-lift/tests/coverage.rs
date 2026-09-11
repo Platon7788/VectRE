@@ -238,10 +238,26 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lock or", &|a| a.lock().or(dword_ptr(esp + 8), ecx));
         add("lock inc", &|a| a.lock().inc(dword_ptr(esp + 8)));
         add("lock bts", &|a| a.lock().bts(dword_ptr(esp + 8), 3u32));
-        // Семейство `loop`: в 32-битном режиме счётчик — `ecx`.
+        // Семейство `loop`: в 32-битном режиме счётчик — `ecx`. `loope`/
+        // `loopne` кодируются в 32-битном режиме точно так же, как в
+        // 64-битном, и раньше здесь не были названы — пробел самой
+        // переписи, а не диспетчера: обе формы уже поднимались, просто
+        // никто их здесь не считал.
         add("loop", &|a| {
             let mut l = a.create_label();
             a.loop_(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loope", &|a| {
+            let mut l = a.create_label();
+            a.loope(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loopne", &|a| {
+            let mut l = a.create_label();
+            a.loopne(l)?;
             a.set_label(&mut l)?;
             a.nop()
         });
@@ -1024,4 +1040,16 @@ fn a_nop_is_accepted_and_produces_nothing_which_is_not_the_same_as_refused() {
     a.nop().expect("nop");
     let code = a.assemble(0x1000).expect("encodes");
     assert_eq!(lift_one(64, &code), Lifted::Empty);
+}
+
+#[test]
+fn a_loop_with_a_16_bit_counter_is_refused() {
+    // Префикс размера адреса `67` в 32-битном режиме даёт `loop`/`jcxz` с
+    // 16-битным счётчиком (`cx`, не `ecx`) — `counter_of` знает только
+    // 32- и 64-битный счётчик и отказывает, как задокументировано в
+    // `x86/mod.rs`. `67 E2 00` — именно эта форма (`Loop_rel8_16_CX` в
+    // терминах iced, если разобрать), не «обычный» `loop` с посторонним
+    // байтом впереди.
+    assert_eq!(lift_one(32, &[0x67, 0xE2, 0x00]), Lifted::Refused, "67 E2 00 (loop, cx)");
+    assert_eq!(lift_one(32, &[0x67, 0xE3, 0x00]), Lifted::Refused, "67 E3 00 (jcxz)");
 }

@@ -14,6 +14,13 @@ publish      = false
 # внутрь VectRE (см. спек §10.2) меняются ровно эти две строки на
 # `path = "crates/remu64"` и `path = "crates/rdex"`, и ни один крейт-манифест
 # не трогается.
+#
+# Оракулу стадии A2c нужен remu64 не раньше коммита `b26880b` (в него входит
+# и `ae06a7e`) в `../remu64` на `main` — оба коммита локальные, не
+# запушенные, и решение о пуше не за этой сессией. Без них падают
+# `double_shifts_agree_on_result_cf_and_of_at_one`,
+# `double_shifts_agree_in_32_bit_mode` и
+# `xadd_on_one_register_agrees_with_the_corrected_emulator`.
 [workspace.dependencies]
 remu64 = { path = "../remu64/remu64" }
 # `default-features = false` убирает из графа его git-зависимость `pdb`.

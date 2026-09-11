@@ -253,8 +253,9 @@ impl super::X86Lifter {
             }
             // Сегментный регистр: варнода нет, и это не отказ — узел честно
             // не называет вход, которого в модели нет. Только как источник:
-            // `mov sreg, r/m16` сюда не попадает (отказ по имени в
-            // диспетчере).
+            // `mov sreg, r/m16` сюда не попадает — это честная ветка `Mov`
+            // диспетчера, и отказывает она позже, в `write_operand`, где для
+            // сегментного регистра-приёмника варнода тоже нет.
             if kind == OpKind::Register && insn.op_register(i).is_segment_register() {
                 if writes(info.op_access(i)) {
                     return Err(unsupported_operand(insn, i));
