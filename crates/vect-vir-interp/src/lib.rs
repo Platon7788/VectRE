@@ -119,8 +119,18 @@ impl Machine {
                 Ok(())
             }
             Space::Ram => {
+                // Запись в неотображённую память — ошибка, ровно как чтение.
+                //
+                // Асимметрия тут была бы хуже, чем кажется: оракул сравнивает
+                // нас с эмулятором, который запись мимо отображения отвергает.
+                // Молча приняв её, мы бы потеряли сигнал именно там, где он
+                // нужен, — лифтер, посчитавший неверный адрес записи, выглядел
+                // бы исправным.
                 for i in 0..u64::from(vn.size) {
                     let at = vn.offset.checked_add(i).ok_or(InterpError::Unmapped { addr: vn.offset })?;
+                    if !self.ram.contains_key(&at) {
+                        return Err(InterpError::Unmapped { addr: at });
+                    }
                     self.ram.insert(at, (value >> (i * 8)) as u8);
                 }
                 Ok(())

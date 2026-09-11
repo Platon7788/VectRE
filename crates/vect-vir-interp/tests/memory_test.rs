@@ -4,7 +4,9 @@ use vect_vir_interp::{InterpError, Machine};
 #[test]
 fn a_store_then_a_load_round_trips_through_memory() {
     let mut m = Machine::new(256);
-    m.map(0x2000, 16);
+    // Ровно четыре байта: пятый обязан остаться неотображённым, иначе
+    // проверка ниже ничего не докажет.
+    m.map(0x2000, 4);
 
     let addr = Varnode::reg(32, 8);
     m.write(&addr, 0x2000).unwrap();
@@ -16,6 +18,16 @@ fn a_store_then_a_load_round_trips_through_memory() {
     m.step_op(&Op::with_output(OpCode::Load, out, &[addr])).unwrap();
 
     assert_eq!(m.read(&out).unwrap(), 0xDEAD_BEEF);
+
+    // Обратный ход сам по себе слеп к одинаковой ошибке в обе стороны: если бы
+    // и `Store`, и `Load` брали ширину адресного операнда вместо ширины
+    // значения, восемь байт легли бы и восемь же прочитались, а маска на
+    // записи в четырёхбайтовый регистр срезала бы разницу. Поэтому проверяется
+    // ещё и то, что за краем значения не записано ничего.
+    assert!(
+        m.read(&Varnode::ram(0x2004, 1)).is_err(),
+        "запись четырёх байт не должна трогать пятый"
+    );
 }
 
 #[test]
@@ -56,6 +68,17 @@ fn a_conditional_branch_is_taken_only_when_the_predicate_is_set() {
     m.write(&cond, 1).unwrap();
     m.step_op(&Op::new(OpCode::CBranch, &[Varnode::constant(0x1000, 8), cond])).unwrap();
     assert_eq!(m.taken_branch(), Some(0x1000));
+
+    // А теперь то, что порядок «сначала не взят» скрывает: ложный предикат при
+    // уже выставленной цели. В настоящей трассе это обычный случай, и здесь
+    // проверяется, что невзятый переход её не подменяет.
+    m.write(&cond, 0).unwrap();
+    m.step_op(&Op::new(OpCode::CBranch, &[Varnode::constant(0x9999, 8), cond])).unwrap();
+    assert_eq!(
+        m.taken_branch(),
+        Some(0x1000),
+        "невзятый переход не должен ни ставить свою цель, ни стирать чужую"
+    );
 }
 
 #[test]
@@ -72,7 +95,12 @@ fn an_unconditional_branch_is_always_taken() {
 fn an_operation_with_too_few_inputs_is_an_error() {
     let mut m = Machine::new(256);
     let err = m.step_op(&Op::new(OpCode::Store, &[Varnode::constant(0x2000, 8)]));
-    assert!(matches!(err, Err(InterpError::Arity { .. })));
+    // Не `matches!` с `..`: тот пропустил бы ошибку, называющую чужой опкод
+    // или бессмысленные числа, а имя теста обещает большее.
+    assert_eq!(
+        err,
+        Err(InterpError::Arity { code: OpCode::Store, expected: 2, got: 1 })
+    );
 }
 
 #[test]
