@@ -204,6 +204,29 @@ impl Oracle {
             }
         }
 
+        use remu64::Flags;
+        let emulated_flags = engine.flags_read();
+        for (vn, bit, name) in [
+            (regfile::CF, Flags::CF, "CF"),
+            (regfile::PF, Flags::PF, "PF"),
+            (regfile::AF, Flags::AF, "AF"),
+            (regfile::ZF, Flags::ZF, "ZF"),
+            (regfile::SF, Flags::SF, "SF"),
+            (regfile::OF, Flags::OF, "OF"),
+        ] {
+            let emulated = u64::from(emulated_flags.contains(bit));
+            let lifted = machine
+                .read(&vn)
+                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            if emulated != lifted {
+                return Err(OracleError::Diverged(Divergence {
+                    what: name.into(),
+                    emulated,
+                    lifted,
+                }));
+            }
+        }
+
         Ok(())
     }
 }

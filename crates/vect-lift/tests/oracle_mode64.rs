@@ -87,3 +87,88 @@ fn writing_ah_leaves_al_alone() {
     let mut o = Oracle::new(64);
     o.check(|a| a.mov(ah, cl)).expect("mov ah, cl");
 }
+
+#[test]
+fn addition_sets_every_flag_the_processor_sets() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.add(rax, rcx)).expect("add rax, rcx");
+}
+
+#[test]
+fn addition_that_carries_agrees_on_cf() {
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.add(rax, 1i32)
+    })
+    .expect("add с переносом");
+}
+
+#[test]
+fn addition_that_overflows_signed_agrees_on_of() {
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, 0x7FFF_FFFF_FFFF_FFFFi64)?;
+        a.add(rax, 1i32)
+    })
+    .expect("add со знаковым переполнением");
+}
+
+#[test]
+fn subtraction_agrees() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.sub(rax, rcx)).expect("sub rax, rcx");
+}
+
+#[test]
+fn comparison_writes_flags_and_nothing_else() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmp(rax, rcx)).expect("cmp rax, rcx");
+}
+
+#[test]
+fn logical_operations_clear_carry_and_overflow() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.and(rax, rcx)).expect("and");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.or(rax, rcx)).expect("or");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.xor(rax, rcx)).expect("xor");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.test(rax, rcx)).expect("test");
+}
+
+#[test]
+fn increment_and_decrement_leave_carry_alone() {
+    // inc и dec — единственные арифметические инструкции, не трогающие CF.
+    // Если бы оракул сравнивал флаги выборочно, это и осталось бы незамеченным.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.inc(rax)).expect("inc rax");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.dec(rax)).expect("dec rax");
+}
+
+#[test]
+fn negation_and_complement_agree() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.neg(rax)).expect("neg rax");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.not(rax)).expect("not rax");
+}
+
+#[test]
+fn byte_width_arithmetic_agrees() {
+    // Узкая ширина — там, где перепутанная маска видна.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.add(al, cl)).expect("add al, cl");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.sub(ah, cl)).expect("sub ah, cl");
+}
+
+#[test]
+fn arithmetic_with_a_memory_operand_agrees() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.add(rax, qword_ptr(rsp))).expect("add rax, [rsp]");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.sub(qword_ptr(rsp), rcx)).expect("sub [rsp], rcx");
+}

@@ -1,6 +1,7 @@
 //! Лифтер x86 — одно из двух мест в VectRE, знающих, что такая архитектура
 //! существует.
 
+mod alu;
 mod operand;
 pub mod regfile;
 
@@ -32,6 +33,17 @@ impl Lifter for X86Lifter {
     fn lift(&self, insn: &Instruction, out: &mut FuncIr) -> Result<(), LiftError> {
         match insn.mnemonic() {
             Mnemonic::Mov => self.lift_mov(insn, out),
+            Mnemonic::Add
+            | Mnemonic::Sub
+            | Mnemonic::Cmp
+            | Mnemonic::And
+            | Mnemonic::Or
+            | Mnemonic::Xor
+            | Mnemonic::Test
+            | Mnemonic::Inc
+            | Mnemonic::Dec
+            | Mnemonic::Neg
+            | Mnemonic::Not => self.lift_alu(insn, out),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),
         }
     }
@@ -48,5 +60,15 @@ impl X86Lifter {
         let mut e = Emitter::new(out, insn.ip());
         let src = operand::read_operand(&mut e, insn, 1, self.pointer_size())?;
         operand::write_operand(&mut e, insn, 0, src, self.pointer_size(), self.bits)
+    }
+}
+
+impl X86Lifter {
+    pub(super) fn bits_inner(&self) -> u32 {
+        self.bits
+    }
+
+    pub(super) fn pointer_size_inner(&self) -> u16 {
+        (self.bits / 8) as u16
     }
 }
