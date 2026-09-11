@@ -793,6 +793,16 @@ fn xadd_on_one_register_doubles_it_as_the_processor_does() {
 }
 
 #[test]
+fn xadd_on_one_register_agrees_with_the_corrected_emulator() {
+    // remu64 исправлен в A2c (порядок SRC → DEST); до этого форма
+    // проверялась только интерпретаторным тестом с измеренным на хосте
+    // значением.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.xadd(rax, rax)).expect("xadd rax, rax");
+    o.check(|a| a.xadd(ecx, ecx)).expect("xadd ecx, ecx");
+}
+
+#[test]
 fn cmpxchg_writes_the_destination_always_and_the_accumulator_only_on_mismatch() {
     // Состояния с равными rax и [m] — не случайность: `mov [rsp+8], rax`
     // перед половиной форм делает сравнение успешным, вторая половина
