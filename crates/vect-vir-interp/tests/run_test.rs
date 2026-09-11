@@ -100,6 +100,41 @@ fn an_entry_without_ops_is_a_departure_before_the_first_step() {
 }
 
 #[test]
+fn a_branch_onto_an_address_without_ops_continues_at_the_next_op() {
+    // Переход на 0x105, где операций нет (там был бы `nop`), продолжает с
+    // первой операции по большему адресу — 0x106.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Branch, &[c(0x105, 8)]));
+    ir.push(0x106, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut m = Machine::new(REGS);
+    let stop = m.run(&ir, 0x100, 0x10B, 100).expect("runs");
+    assert_eq!(stop, Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 1);
+}
+
+#[test]
+fn a_branch_onto_a_trailing_nop_before_exit_is_an_exit() {
+    // Переход на 0x105 до выхода 0x106, но следующей операции нет: адрес
+    // 0x103 лежит РАНЬШЕ цели и не исполняется. Это хвостовой `nop` — выход.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Branch, &[c(0x105, 8)]));
+    ir.push(0x103, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut m = Machine::new(REGS);
+    let stop = m.run(&ir, 0x100, 0x106, 100).expect("runs");
+    assert_eq!(stop, Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 0, "операция раньше цели не исполняется");
+}
+
+#[test]
+fn a_branch_below_the_first_op_leaves() {
+    // Цель ниже первой операции — уход наружу, а не продолжение с неё.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Branch, &[c(0x50, 8)]));
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x110, 100).unwrap(), Stop::Left(0x50));
+}
+
+#[test]
 fn a_not_taken_cbranch_falls_through_to_the_next_op() {
     let mut ir = FuncIr::new();
     ir.push(0x100, Op::new(OpCode::CBranch, &[c(0x9000, 8), c(0, 1)]));

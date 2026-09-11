@@ -313,9 +313,23 @@ impl Machine {
 impl Machine {
     /// Исполнить `ir` с `entry` до `exit`, прыгая по взятым переходам.
     ///
-    /// Карта «адрес → первая операция» строится здесь же, на каждом вызове:
-    /// оракул исполняет одну сборку один раз, и хранить карту дольше вызова
-    /// незачем. `fuel` — верхняя граница числа операций.
+    /// Операции в `ir` лежат в порядке адресов — так их кладёт лифтер, разбирая
+    /// инструкции подряд, — и разбор промаха на этом порядке и держится.
+    ///
+    /// Инструкция без операций (тот же `nop`) собственного адреса не заводит:
+    /// в карте «адрес → первая операция» её нет. Поэтому переход на адрес,
+    /// которого в карте нет, разбирается так — цель `t`:
+    /// * `t == exit` — выход;
+    /// * `t` есть в карте — прыжок туда;
+    /// * иначе первая операция с адресом `>= t` и `< exit` — исполнение с неё
+    ///   (переход попал на `nop`, продолжаем со следующей настоящей операции);
+    /// * такой операции нет, но `t` в пределах кода (не ниже первой операции и
+    ///   не за `exit`) — это хвостовой `nop`, то есть выход;
+    /// * `t > exit` или `t` ниже первой операции — уход наружу, `Left(t)`.
+    ///
+    /// `entry` разбирается так же, с одним отличием: если за ним операций уже
+    /// нет, это не хвостовой `nop`, а вход мимо кода — `Left(entry)`. `fuel` —
+    /// верхняя граница числа операций.
     pub fn run(
         &mut self,
         ir: &FuncIr,
@@ -324,23 +338,40 @@ impl Machine {
         fuel: usize,
     ) -> Result<Stop, InterpError> {
         let mut first: FxHashMap<u64, usize> = FxHashMap::default();
-        let ops: Vec<&Op> = ir
-            .ops()
-            .map(|(id, op)| {
-                first.entry(ir.addr_of(id)).or_insert(id.index());
-                op
-            })
-            .collect();
-        // Пустую сборку исполнять нечего. Инструкция без операций — тот же
-        // `nop` — адреса не заводит, и если она единственная, карта пуста;
-        // «пройти сборку до конца» тогда сразу выход, а не уход наружу.
+        let mut ops: Vec<&Op> = Vec::new();
+        let mut addrs: Vec<u64> = Vec::new();
+        for (id, op) in ir.ops() {
+            let addr = ir.addr_of(id);
+            first.entry(addr).or_insert(id.index());
+            ops.push(op);
+            addrs.push(addr);
+        }
+        // Пустую сборку исполнять нечего. Единственный `nop` не даёт операций,
+        // карта пуста, и «пройти сборку до конца» — это сразу выход.
         if ops.is_empty() {
             return Ok(Stop::Exit);
         }
-        let Some(&start) = first.get(&entry) else {
-            return Ok(if entry == exit { Stop::Exit } else { Stop::Left(entry) });
+
+        // Первая операция с адресом `>= addr`. Порядок адресов делает это
+        // двоичным поиском; равные адреса (несколько операций одной инструкции)
+        // ему не мешают.
+        let next_at = |addr: u64| -> Option<usize> {
+            let idx = addrs.partition_point(|&a| a < addr);
+            (idx < ops.len()).then_some(idx)
         };
-        let mut pc = start;
+
+        let mut pc = if let Some(&at) = first.get(&entry) {
+            at
+        } else if entry == exit {
+            return Ok(Stop::Exit);
+        } else {
+            // Вход не на операцию: если дальше операции есть — это ведущий
+            // `nop`, начинаем с первой из них; если нет — вход мимо кода.
+            match next_at(entry) {
+                Some(at) => at,
+                None => return Ok(Stop::Left(entry)),
+            }
+        };
         let mut spent = 0usize;
         loop {
             if spent == fuel {
@@ -351,15 +382,21 @@ impl Machine {
             self.step_op(ops[pc])?;
             match self.next.take() {
                 Some(target) if target == exit => return Ok(Stop::Exit),
-                Some(target) => match first.get(&target) {
-                    Some(&at) => pc = at,
-                    // Цели нет среди операций. До выхода — это адрес
-                    // инструкции, не давшей операций (ближний `call`/`jmp` на
-                    // следующий `nop`): исполнять там нечего, а дальше конец,
-                    // то есть выход. За выходом — настоящий уход наружу, и его
-                    // оракул сверяет с RIP эмулятора.
-                    None => return Ok(if target < exit { Stop::Exit } else { Stop::Left(target) }),
-                },
+                Some(target) => {
+                    if let Some(&at) = first.get(&target) {
+                        pc = at;
+                    } else if target > exit || target < addrs[0] {
+                        return Ok(Stop::Left(target));
+                    } else {
+                        // Цель в пределах кода, но не на операции: продолжаем со
+                        // следующей операции до `exit`, а если её нет — это
+                        // хвостовой `nop`, то есть выход.
+                        match next_at(target) {
+                            Some(at) if addrs[at] < exit => pc = at,
+                            _ => return Ok(Stop::Exit),
+                        }
+                    }
+                }
                 None => {
                     pc += 1;
                     if pc == ops.len() {
