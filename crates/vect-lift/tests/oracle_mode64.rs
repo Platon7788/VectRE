@@ -606,6 +606,42 @@ fn signed_and_unsigned_conditions_agree_where_they_differ() {
 }
 
 #[test]
+fn the_loop_family_decrements_the_counter_and_branches_on_it() {
+    let mut o = Oracle::new(64);
+    // loop: rcx − 1 ≠ 0. rcx = 1 → не взят; 2 → взят; 0 → взят (оборот).
+    assert!(!o.check_branch(5, 1, |a, l| a.loop_(*l)).expect("loop, rcx = 1"));
+    assert!(o.check_branch(5, 2, |a, l| a.loop_(*l)).expect("loop, rcx = 2"));
+    assert!(o.check_branch(5, 0, |a, l| a.loop_(*l)).expect("loop, rcx = 0"));
+    // loope: и ZF. cmp rax, rcx перед переходом — ZF от пары.
+    assert!(o.check_branch(5, 5, |a, l| a.loope(*l)).expect("loope, equal"));
+    assert!(!o.check_branch(3, 5, |a, l| a.loope(*l)).expect("loope, not equal"));
+    assert!(!o.check_branch(1, 1, |a, l| a.loope(*l)).expect("loope, rcx→0"));
+    assert!(o.check_branch(3, 5, |a, l| a.loopne(*l)).expect("loopne, not equal"));
+    assert!(!o.check_branch(5, 5, |a, l| a.loopne(*l)).expect("loopne, equal"));
+    // jrcxz: без декремента.
+    assert!(o.check_branch(5, 0, |a, l| a.jrcxz(*l)).expect("jrcxz, 0"));
+    assert!(!o.check_branch(5, 1, |a, l| a.jrcxz(*l)).expect("jrcxz, 1"));
+    // jecxz в 64-битном режиме смотрит на ecx. Собирается байтами, а не
+    // `a.jecxz(*l)`: `code_asm` жёстко кодирует `jecxz` как `Jecxz_rel8_32`,
+    // которого в 64-битном режиме нет, а до `Jecxz_rel8_64` (`67 E3 cb`)
+    // через метку не добраться — `CodeLabel::id()` виден только внутри iced.
+    // Префикс `67` форсирует 32-битный счётчик; смещение `+1` перепрыгивает
+    // единственный `nop`, который `branch_once` ставит перед меткой `taken`.
+    assert!(
+        o.check_branch(5, 0x1_0000_0000, |a, _l| a.db(&[0x67, 0xE3, 0x01]))
+            .expect("jecxz, ecx = 0")
+    );
+    // Счётчик после loop — через check: rcx сравнивается регистром.
+    o.check(|a| {
+        let mut end = a.create_label();
+        a.loop_(end)?;
+        a.set_label(&mut end)?;
+        a.nop()
+    })
+    .expect("loop decrements rcx");
+}
+
+#[test]
 fn a_divergence_on_a_later_state_is_reported_with_its_number() {
     // Испорченный подъём ломается на состоянии #0, поэтому проверяем
     // не его, а то, что номер состояния доезжает до сообщения.

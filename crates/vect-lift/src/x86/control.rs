@@ -71,26 +71,45 @@ impl super::X86Lifter {
                 e.push(Op::new(OpCode::Return, &[target]));
                 Ok(())
             }
-            // Семейство `loop` — тоже условные переходы по `flow_control`, но
-            // их условие не флаговое: они уменьшают счётчик в RCX и смотрят
-            // на него. Флаговый предикат ниже поднял бы их в синтаксически
-            // безупречный переход, потерявший и уменьшение счётчика, и
-            // настоящее условие, — а у `loope` и `loopne` код условия к тому
-            // же есть, так что сами по себе они бы не отказались и разница
-            // ничем бы не выдала себя.
+            // Семейство `loop`: условие живёт в счётчике, а не во флагах —
+            // но `CBranch` принимает любой однобайтовый предикат, и
+            // «условие в регистре» не причина отказа, а другая формула.
+            // Прежняя редакция отказывала им; отказ, объяснённый неверно,
+            // хуже отказа по имени.
             //
-            // Перечислены поимённо, потому что отличает их не свойство, а
-            // именно они: это и есть весь список инструкций, у которых
-            // условие живёт в регистре.
+            // Ширина счётчика — адресная, и у `loop` мнемоника одна на обе:
+            // префикс размера адреса меняет `rcx` на `ecx`, и различает их
+            // только `Code` (`Loop_rel8_64_RCX` против `Loop_rel8_64_ECX`).
+            // Отсюда `counter_of` — по коду, не по режиму.
             Mnemonic::Loop
             | Mnemonic::Loope
             | Mnemonic::Loopne
             | Mnemonic::Jcxz
             | Mnemonic::Jecxz
-            | Mnemonic::Jrcxz => Err(LiftError::Unsupported(format!(
-                "{:?}: условие в счётчике, а не во флагах",
-                insn.mnemonic()
-            ))),
+            | Mnemonic::Jrcxz => {
+                let cx = counter_of(insn)?;
+                let m = insn.mnemonic();
+                let cond = e.temp(1);
+                if matches!(m, Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz) {
+                    e.binary(OpCode::IntEqual, cond, cx, Varnode::constant(0, cx.size));
+                } else {
+                    e.binary(OpCode::IntSub, cx, cx, Varnode::constant(1, cx.size));
+                    let nonzero = e.temp(1);
+                    e.binary(OpCode::IntNotEqual, nonzero, cx, Varnode::constant(0, cx.size));
+                    match m {
+                        Mnemonic::Loope => e.binary(OpCode::BoolAnd, cond, nonzero, ZF),
+                        Mnemonic::Loopne => {
+                            let nz = e.temp(1);
+                            e.unary(OpCode::BoolNot, nz, ZF);
+                            e.binary(OpCode::BoolAnd, cond, nonzero, nz);
+                        }
+                        _ => e.unary(OpCode::Copy, cond, nonzero),
+                    }
+                }
+                let target = Varnode::constant(insn.near_branch_target(), 8);
+                e.push(Op::new(OpCode::CBranch, &[target, cond]));
+                Ok(())
+            }
             _ => {
                 let cond = condition(&mut e, insn.condition_code())?;
                 let target = Varnode::constant(insn.near_branch_target(), 8);
@@ -200,4 +219,28 @@ pub(super) fn condition(e: &mut Emitter<'_>, cc: ConditionCode) -> Result<Varnod
         other => return Err(LiftError::Unsupported(format!("condition {other:?}"))),
     }
     Ok(out)
+}
+
+/// Счётчик семейства `loop` — по коду, а не по режиму: префикс размера
+/// адреса меняет его с `rcx` на `ecx`, и декодер это уже учёл в имени кода.
+fn counter_of(insn: &Instruction) -> Result<Varnode, LiftError> {
+    use iced_x86::Code;
+    let size: u16 = match insn.code() {
+        Code::Loop_rel8_64_RCX
+        | Code::Loope_rel8_64_RCX
+        | Code::Loopne_rel8_64_RCX
+        | Code::Jrcxz_rel8_64 => 8,
+        Code::Loop_rel8_64_ECX
+        | Code::Loope_rel8_64_ECX
+        | Code::Loopne_rel8_64_ECX
+        | Code::Loop_rel8_32_ECX
+        | Code::Loope_rel8_32_ECX
+        | Code::Loopne_rel8_32_ECX
+        | Code::Jecxz_rel8_64
+        | Code::Jecxz_rel8_32 => 4,
+        other => {
+            return Err(LiftError::Unsupported(format!("{other:?}: 16-битный счётчик")));
+        }
+    };
+    Ok(Varnode::reg(8, size))
 }

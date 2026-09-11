@@ -135,6 +135,31 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lock or", &|a| a.lock().or(qword_ptr(rsp + 8), rcx));
         add("lock inc", &|a| a.lock().inc(qword_ptr(rsp + 8)));
         add("lock bts", &|a| a.lock().bts(qword_ptr(rsp + 8), 3u32));
+        // Семейство `loop`: условие в счётчике, каждой нужна своя метка.
+        add("loop", &|a| {
+            let mut l = a.create_label();
+            a.loop_(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loope", &|a| {
+            let mut l = a.create_label();
+            a.loope(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loopne", &|a| {
+            let mut l = a.create_label();
+            a.loopne(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("jrcxz", &|a| {
+            let mut l = a.create_label();
+            a.jrcxz(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
     } else {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
@@ -213,6 +238,19 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lock or", &|a| a.lock().or(dword_ptr(esp + 8), ecx));
         add("lock inc", &|a| a.lock().inc(dword_ptr(esp + 8)));
         add("lock bts", &|a| a.lock().bts(dword_ptr(esp + 8), 3u32));
+        // Семейство `loop`: в 32-битном режиме счётчик — `ecx`.
+        add("loop", &|a| {
+            let mut l = a.create_label();
+            a.loop_(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("jecxz", &|a| {
+            let mut l = a.create_label();
+            a.jecxz(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
     }
 
     // SSE между регистрами — одним списком на оба режима: `xmm0..7` и
@@ -764,23 +802,23 @@ fn cmovcc_reads_its_memory_source_whether_or_not_it_will_use_it() {
 }
 
 #[test]
-fn the_loop_family_is_refused_because_its_condition_lives_in_a_register() {
-    // `loop` уменьшает RCX и переходит, пока тот не ноль; `loope` добавляет к
-    // этому ещё и ZF. Флаговый предикат поднял бы их в безупречный с виду
-    // переход, потерявший и уменьшение счётчика, и половину условия.
-    //
-    // Коварнее всех `loope` и `loopne`: код условия у них настоящий, так что
-    // они прошли бы через сборщик предикатов без единой жалобы. Отказ у них
-    // не следствие общего правила, а отдельное решение.
-    let cases: &[(&str, &[u8])] = &[
-        ("loop", &[0xE2, 0x00]),
+fn the_loop_family_is_lifted_with_the_counter_as_its_condition() {
+    use vect_ir::OpCode;
+    for (name, code) in [
+        ("loop", &[0xE2u8, 0x00][..]),
         ("loope", &[0xE1, 0x00]),
         ("loopne", &[0xE0, 0x00]),
         ("jrcxz", &[0xE3, 0x00]),
-    ];
-
-    for (name, code) in cases {
-        assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
+    ] {
+        let ir = ir_of(code);
+        assert!(ir.ops().any(|(_, op)| op.code == OpCode::CBranch), "{name}: нет CBranch");
+        assert!(
+            ir.ops().any(|(_, op)| op
+                .inputs
+                .iter()
+                .any(|v| v.space == vect_ir::Space::Register && v.offset == 8)),
+            "{name}: не читает rcx"
+        );
     }
 }
 

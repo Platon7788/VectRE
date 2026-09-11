@@ -678,3 +678,29 @@ fn pushfd_and_popfd_agree_in_32_bit_mode() {
     })
     .expect("push ecx; popfd");
 }
+
+#[test]
+fn loop_and_jecxz_agree_in_32_bit_mode() {
+    // check_branch в 32-битном оракуле нет — исход виден по eax.
+    let mut o = Oracle::new(32);
+    for n in [0i32, 1, 2] {
+        o.check(|a| {
+            let mut skip = a.create_label();
+            a.mov(ecx, n)?;
+            a.loop_(skip)?;
+            a.mov(eax, 1i32)?;
+            a.set_label(&mut skip)?;
+            a.nop()
+        })
+        .unwrap_or_else(|e| panic!("loop, ecx = {n}: {e:?}"));
+        o.check(|a| {
+            let mut skip = a.create_label();
+            a.mov(ecx, n)?;
+            a.jecxz(skip)?;
+            a.mov(eax, 1i32)?;
+            a.set_label(&mut skip)?;
+            a.nop()
+        })
+        .unwrap_or_else(|e| panic!("jecxz, ecx = {n}: {e:?}"));
+    }
+}
