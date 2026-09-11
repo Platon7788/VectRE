@@ -1800,6 +1800,16 @@ fn gp_size(reg: R) -> Option<u16> {
 fn is_high_byte(reg: R) -> bool {
     matches!(reg, R::AH | R::CH | R::DH | R::BH)
 }
+
+/// Общий ли это регистр — любой ширины, включая байтовые формы.
+///
+/// Нужен там, где правило формулируется про общие регистры, а не про ширину
+/// варнода. Эти две вещи легко спутать: `EIP` тоже даёт четырёхбайтовый
+/// варнод, и правило «запись 32-битного имени обнуляет старшую половину» к
+/// нему не относится.
+pub fn is_general_purpose(reg: R) -> bool {
+    gp_index(reg).is_some()
+}
 ```
 
 `crates/vect-lift/src/x86/mod.rs`:
@@ -2414,6 +2424,23 @@ pub fn effective_address(
         return Ok(addr);
     }
 
+    // Префикс переопределения размера адреса (`0x67`) заставляет декодер
+    // отдавать базу и индекс 32-битными именами, а считать адрес всё равно
+    // пришлось бы в указательной ширине. Смешивать варноды разной ширины в
+    // одном сложении — значит посчитать неверный адрес молча, поэтому такая
+    // форма отвергается. Поддержка адресации с переопределением — работа A2b;
+    // до тех пор лучше отказ, чем правдоподобный неверный адрес.
+    for reg in [base, index] {
+        if reg != iced_x86::Register::None {
+            let width = regfile::varnode_of(reg).map_or(0, |v| v.size);
+            if width != ptr_size {
+                return Err(LiftError::Unsupported(format!(
+                    "{mnemonic} with an address-size override"
+                )));
+            }
+        }
+    }
+
     let mut have_term = false;
 
     if base != iced_x86::Register::None {
@@ -2496,6 +2523,12 @@ pub fn read_operand(
 /// операнда, с которым он считается.
 fn other_operand_size(insn: &Instruction, i: u32, ptr_size: u16) -> u16 {
     let other = if i == 0 { 1 } else { 0 };
+    // У одноместной инструкции с непосредственным операндом второго операнда
+    // нет, и спрашивать его вид — это `debug_assert` внутри декодера. Ширина
+    // указателя тут верный ответ по умолчанию.
+    if other >= insn.op_count() {
+        return ptr_size;
+    }
     op_size(insn, other).unwrap_or(ptr_size)
 }
 
@@ -2515,9 +2548,12 @@ pub fn write_operand(
     let mnemonic = format!("{:?}", insn.mnemonic());
     match insn.op_kind(i) {
         OpKind::Register => {
-            let dst = regfile::varnode_of(insn.op_register(i))
+            let reg = insn.op_register(i);
+            let dst = regfile::varnode_of(reg)
                 .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i })?;
-            if bits == 64 && dst.size == 4 {
+            // Про общий регистр, а не про ширину: `EIP` тоже четырёхбайтовый,
+            // и обнулять «старшую половину» ему нечего.
+            if bits == 64 && dst.size == 4 && regfile::is_general_purpose(reg) {
                 let full = Varnode::reg(dst.offset, 8);
                 e.unary(OpCode::IntZExt, full, value);
             } else {
