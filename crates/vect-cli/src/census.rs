@@ -121,8 +121,11 @@ pub fn take(
     census
 }
 
-/// Есть ли среди операций интринсик. До задачи 12 — всегда `false`:
-/// `OpCode::Intrinsic` ещё никем не порождается.
+/// Есть ли среди операций интринсик.
+///
+/// Инструкция с интринсиком считается поднятой, но отдельно: узел в IR
+/// есть, семантики за ним нет, и смешивать его с честным подъёмом значило
+/// бы отчитываться о том, чего стадия не делала.
 fn has_intrinsic(ir: &vect_ir::FuncIr) -> bool {
-    ir.ops().any(|(_, op)| matches!(op.code, vect_ir::OpCode::Intrinsic))
+    ir.ops().any(|(_, op)| matches!(op.code, vect_ir::OpCode::Intrinsic(_)))
 }

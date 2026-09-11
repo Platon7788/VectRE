@@ -241,7 +241,7 @@ impl Machine {
                 }
                 Ok(())
             }
-            OpCode::Intrinsic => Err(InterpError::Unsupported(op.code)),
+            OpCode::Intrinsic(_) => Err(InterpError::Unsupported(op.code)),
             // Деление — единственная арифметика, у которой есть исход «нет
             // значения». `eval` такого исхода не знает и знать не должен:
             // его `None` значит «опкод не вычисляется». Поэтому перехват

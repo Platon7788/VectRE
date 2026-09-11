@@ -1,4 +1,4 @@
-use vect_ir::{FuncIr, Op, OpCode, Varnode};
+use vect_ir::{FuncIr, IntrinsicId, Op, OpCode, Varnode};
 
 #[test]
 fn an_operation_records_its_inputs_and_output() {
@@ -127,7 +127,9 @@ const ALL: &[OpCode] = &[
     OpCode::Call,
     OpCode::CallInd,
     OpCode::Return,
-    OpCode::Intrinsic,
+    // Представитель: номер здесь не значит ничего, кроме того, что вариант в
+    // списке есть.
+    OpCode::Intrinsic(IntrinsicId(0)),
 ];
 
 /// Место опкода в `ALL` — исчерпывающим сопоставлением.
@@ -183,7 +185,7 @@ fn index_in_all(code: OpCode) -> usize {
         OpCode::Call => 37,
         OpCode::CallInd => 38,
         OpCode::Return => 39,
-        OpCode::Intrinsic => 40,
+        OpCode::Intrinsic(_) => 40,
     }
 }
 
@@ -250,6 +252,33 @@ fn every_predicate_produces_a_value_and_no_other_opcode_claims_to() {
     for code in predicates {
         assert!(code.has_output(), "{code:?} — предикат без выхода");
     }
+}
+
+#[test]
+fn an_intrinsic_without_an_output_is_legal_and_prints_its_id() {
+    // `has_output` отвечает «может»: у `int3` приёмника нет, у `cpuid` —
+    // четыре. Опкод один, и `Op::output` у него — честный `Option`.
+    assert!(OpCode::Intrinsic(IntrinsicId(7)).has_output());
+
+    let op = Op::new(OpCode::Intrinsic(IntrinsicId(7)), &[]);
+    assert_eq!(op.output, None);
+    assert_eq!(op.to_string(), "INTRINSIC#7");
+
+    let with = Op::with_output(
+        OpCode::Intrinsic(IntrinsicId(7)),
+        Varnode::temp(0, 8),
+        &[Varnode::reg(0, 8), Varnode::constant(1, 4)],
+    );
+    assert_eq!(with.to_string(), "t0:8 = INTRINSIC#7 reg[0]:8, 0x1:4");
+}
+
+#[test]
+fn intrinsics_with_different_ids_are_different_opcodes() {
+    // Идентичность интринсика — его номер: два узла с разными номерами —
+    // разные операции, и `OpCode` обязан это различать, а не склеивать в
+    // один «непрозрачный» вариант.
+    assert_ne!(OpCode::Intrinsic(IntrinsicId(1)), OpCode::Intrinsic(IntrinsicId(2)));
+    assert_eq!(OpCode::Intrinsic(IntrinsicId(1)), OpCode::Intrinsic(IntrinsicId(1)));
 }
 
 #[test]

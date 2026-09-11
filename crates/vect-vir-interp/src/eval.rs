@@ -136,7 +136,7 @@ pub(crate) fn eval(
         | OpCode::Call
         | OpCode::CallInd
         | OpCode::Return
-        | OpCode::Intrinsic => return None,
+        | OpCode::Intrinsic(_) => return None,
     };
 
     Some(mask(value, out_size))

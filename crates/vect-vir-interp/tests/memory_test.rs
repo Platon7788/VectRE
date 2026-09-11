@@ -1,4 +1,4 @@
-use vect_ir::{Op, OpCode, Varnode};
+use vect_ir::{IntrinsicId, Op, OpCode, Varnode};
 use vect_vir_interp::{InterpError, Machine};
 
 #[test]
@@ -127,9 +127,9 @@ fn an_intrinsic_is_refused_rather_than_guessed() {
     // оракуле хуже отсутствия ответа.
     let mut m = Machine::new(256);
     let err = m.step_op(&Op::with_output(
-        OpCode::Intrinsic,
+        OpCode::Intrinsic(IntrinsicId(0)),
         Varnode::temp(0, 8),
         &[Varnode::constant(0, 8)],
     ));
-    assert_eq!(err, Err(InterpError::Unsupported(OpCode::Intrinsic)));
+    assert_eq!(err, Err(InterpError::Unsupported(OpCode::Intrinsic(IntrinsicId(0)))));
 }
