@@ -1007,7 +1007,9 @@ pub(crate) fn eval(code: OpCode, a: u64, b: u64, in_size: u16, out_size: u16) ->
         OpCode::IntSRight => {
             let bits = u64::from(in_size) * 8;
             if b >= bits {
-                if sa as i64 < 0 { u64::MAX } else { 0 }
+                // Скобки обязательны: `as` связывает крепче, чем `<`, но
+                // сравнение с приведением парсер без них не берёт.
+                if (sa as i64) < 0 { u64::MAX } else { 0 }
             } else {
                 ((sa as i64) >> b) as u64
             }
