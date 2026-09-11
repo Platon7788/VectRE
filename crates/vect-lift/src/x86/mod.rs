@@ -5,6 +5,7 @@ mod alu;
 mod bits;
 mod control;
 mod data;
+mod intrinsic;
 mod mul;
 mod operand;
 pub mod regfile;
@@ -56,6 +57,15 @@ use alu::alu_result_flags;
 /// - Одиночные строковые: `stos`, `movs`, `lods`, `scas`, `cmps` в ширинах
 ///   b/w/d/q; `rep`-формы — отказ. `cld`, `std`.
 /// - Префикс `lock` не меняет подъёма: ни одна ветка на него не смотрит.
+/// - Подсказки без архитектурного эффекта — `prefetch*`, `pause`, `lfence`,
+///   `mfence`, `sfence`, `endbr64`, `endbr32` — принимаются, как `nop`, и не
+///   производят ни одной операции.
+/// - `INTRINSIC`: `cpuid`, `rdtsc`, `rdtscp`, `xgetbv`, `int3`, `int n`,
+///   скалярная и упакованная арифметика SSE с плавающей точкой, сравнения,
+///   преобразования, перестановки и сдвиги xmm (перечень — в
+///   `intrinsic::is_intrinsic`). Это не подъём: узел называет, что
+///   инструкция читает и пишет, и ничего о том, как. Перепись считает их
+///   отдельно, оракул не гоняет.
 ///
 /// Всё это — для обеих ширин, 32 и 64 бит. Список здесь и перепись в
 /// `tests/coverage.rs` обязаны совпадать: перепись эту таблицу проверяет
@@ -109,8 +119,8 @@ impl Lifter for X86Lifter {
     fn lift(&self, insn: &Instruction, out: &mut FuncIr) -> Result<(), LiftError> {
         // Строковые `movsd` и `cmpsd` делят мнемонику с SSE, и различает их
         // только кодировка: по мнемонике `Movsd` уходит в SSE, `Cmpsd` — в
-        // отказ до задачи 12. Поэтому эти две кодировки отбираются раньше
-        // всякого имени.
+        // интринсик. Поэтому эти две кодировки отбираются раньше всякого
+        // имени.
         if matches!(insn.code(), iced_x86::Code::Movsd_m32_m32 | iced_x86::Code::Cmpsd_m32_m32) {
             return self.lift_string(insn, out);
         }
@@ -266,6 +276,10 @@ impl Lifter for X86Lifter {
             | Mnemonic::Orps
             | Mnemonic::Orpd
             | Mnemonic::Por => self.lift_sse(insn, out),
+            // После всех честных веток и до отказа: что инструкция не
+            // поднимается, ещё не значит, что её можно не назвать.
+            m if intrinsic::is_hint(m) => Ok(()),
+            m if intrinsic::is_intrinsic(m) => self.lift_intrinsic(insn, out),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),
         }
     }

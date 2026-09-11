@@ -5,7 +5,7 @@
 
 use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, Instruction};
-use vect_ir::FuncIr;
+use vect_ir::{FuncIr, OpCode};
 use vect_lift::Lifter;
 use vect_lift::x86::X86Lifter;
 
@@ -342,17 +342,163 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     out
 }
 
+/// Инструкции, которые стадия отдаёт в `INTRINSIC`: по одной кодировке на
+/// мнемонику из `intrinsic::is_intrinsic`, плюс вторые формы там, где
+/// ширина приёмника меняет кодировку.
+///
+/// Отдельная таблица, а не строки в `covered`: интринсик — не подъём, и
+/// перепись обязана считать его отдельно, иначе доля «честно поднятого»
+/// росла бы от узлов, за которыми нет семантики.
+fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut add = |name: &'static str, f: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        let mut a = CodeAssembler::new(bits).expect("assembler");
+        f(&mut a).expect(name);
+        out.push((name, a.assemble(0x1000).expect("encodes")));
+    };
+
+    add("cpuid", &|a| a.cpuid());
+    add("rdtsc", &|a| a.rdtsc());
+    add("rdtscp", &|a| a.rdtscp());
+    add("xgetbv", &|a| a.xgetbv());
+    add("int3", &|a| a.int3());
+    add("int", &|a| a.int(0x29));
+
+    add("addsd", &|a| a.addsd(xmm0, xmm1));
+    add("subsd", &|a| a.subsd(xmm0, xmm1));
+    add("mulsd", &|a| a.mulsd(xmm0, xmm1));
+    add("divsd", &|a| a.divsd(xmm0, xmm1));
+    add("sqrtsd", &|a| a.sqrtsd(xmm0, xmm1));
+    add("minsd", &|a| a.minsd(xmm0, xmm1));
+    add("maxsd", &|a| a.maxsd(xmm0, xmm1));
+    add("addss", &|a| a.addss(xmm0, xmm1));
+    add("subss", &|a| a.subss(xmm0, xmm1));
+    add("mulss", &|a| a.mulss(xmm0, xmm1));
+    add("divss", &|a| a.divss(xmm0, xmm1));
+    add("sqrtss", &|a| a.sqrtss(xmm0, xmm1));
+    add("comisd", &|a| a.comisd(xmm0, xmm1));
+    add("ucomisd", &|a| a.ucomisd(xmm0, xmm1));
+    add("comiss", &|a| a.comiss(xmm0, xmm1));
+    add("ucomiss", &|a| a.ucomiss(xmm0, xmm1));
+    add("cvtsi2sd r32", &|a| a.cvtsi2sd(xmm0, eax));
+    add("cvtsi2ss r32", &|a| a.cvtsi2ss(xmm0, eax));
+    add("cvttsd2si r32", &|a| a.cvttsd2si(eax, xmm0));
+    add("cvtsd2si r32", &|a| a.cvtsd2si(eax, xmm0));
+    add("cvttss2si r32", &|a| a.cvttss2si(eax, xmm0));
+    add("cvtss2si r32", &|a| a.cvtss2si(eax, xmm0));
+    add("cvtss2sd", &|a| a.cvtss2sd(xmm0, xmm1));
+    add("cvtsd2ss", &|a| a.cvtsd2ss(xmm0, xmm1));
+    add("cmpsd xmm", &|a| a.cmpsd_3(xmm0, xmm1, 0));
+    add("cmpss xmm", &|a| a.cmpss(xmm0, xmm1, 0));
+
+    add("addpd", &|a| a.addpd(xmm0, xmm1));
+    add("mulpd", &|a| a.mulpd(xmm0, xmm1));
+    add("subpd", &|a| a.subpd(xmm0, xmm1));
+    add("addps", &|a| a.addps(xmm0, xmm1));
+    add("mulps", &|a| a.mulps(xmm0, xmm1));
+    add("subps", &|a| a.subps(xmm0, xmm1));
+    add("psrldq", &|a| a.psrldq(xmm0, 4));
+    add("pslldq", &|a| a.pslldq(xmm0, 4));
+    add("psrlq", &|a| a.psrlq(xmm0, 4));
+    add("psllq", &|a| a.psllq(xmm0, 4));
+    add("psrld", &|a| a.psrld(xmm0, 4));
+    add("pslld", &|a| a.pslld(xmm0, 4));
+    add("psrlw", &|a| a.psrlw(xmm0, 4));
+    add("psllw", &|a| a.psllw(xmm0, 4));
+    add("pshufd", &|a| a.pshufd(xmm0, xmm1, 0x1b));
+    add("pshufb", &|a| a.pshufb(xmm0, xmm1));
+    add("shufps", &|a| a.shufps(xmm0, xmm1, 0x1b));
+    add("shufpd", &|a| a.shufpd(xmm0, xmm1, 1));
+    add("punpcklbw", &|a| a.punpcklbw(xmm0, xmm1));
+    add("punpcklwd", &|a| a.punpcklwd(xmm0, xmm1));
+    add("punpckldq", &|a| a.punpckldq(xmm0, xmm1));
+    add("punpcklqdq", &|a| a.punpcklqdq(xmm0, xmm1));
+    add("punpckhbw", &|a| a.punpckhbw(xmm0, xmm1));
+    add("punpckhwd", &|a| a.punpckhwd(xmm0, xmm1));
+    add("punpckhdq", &|a| a.punpckhdq(xmm0, xmm1));
+    add("punpckhqdq", &|a| a.punpckhqdq(xmm0, xmm1));
+    add("pcmpeqb", &|a| a.pcmpeqb(xmm0, xmm1));
+    add("pcmpeqw", &|a| a.pcmpeqw(xmm0, xmm1));
+    add("pcmpeqd", &|a| a.pcmpeqd(xmm0, xmm1));
+    add("pcmpgtb", &|a| a.pcmpgtb(xmm0, xmm1));
+    add("pcmpgtw", &|a| a.pcmpgtw(xmm0, xmm1));
+    add("pcmpgtd", &|a| a.pcmpgtd(xmm0, xmm1));
+    add("pmovmskb", &|a| a.pmovmskb(eax, xmm0));
+    add("movmskps", &|a| a.movmskps(eax, xmm0));
+    add("movmskpd", &|a| a.movmskpd(eax, xmm0));
+    add("paddb", &|a| a.paddb(xmm0, xmm1));
+    add("paddw", &|a| a.paddw(xmm0, xmm1));
+    add("paddd", &|a| a.paddd(xmm0, xmm1));
+    add("paddq", &|a| a.paddq(xmm0, xmm1));
+    add("psubb", &|a| a.psubb(xmm0, xmm1));
+    add("psubw", &|a| a.psubw(xmm0, xmm1));
+    add("psubd", &|a| a.psubd(xmm0, xmm1));
+    add("psubq", &|a| a.psubq(xmm0, xmm1));
+    add("cvtdq2pd", &|a| a.cvtdq2pd(xmm0, xmm1));
+    add("cvtdq2ps", &|a| a.cvtdq2ps(xmm0, xmm1));
+    add("cvtps2pd", &|a| a.cvtps2pd(xmm0, xmm1));
+    add("cvtpd2ps", &|a| a.cvtpd2ps(xmm0, xmm1));
+
+    // Формы с 64-битным общим регистром — другая кодировка, другой
+    // интринсик; в 32-битном режиме их нет.
+    if bits == 64 {
+        add("cvtsi2sd r64", &|a| a.cvtsi2sd(xmm0, rax));
+        add("cvtsi2ss r64", &|a| a.cvtsi2ss(xmm0, rax));
+        add("cvttsd2si r64", &|a| a.cvttsd2si(rax, xmm0));
+        add("cvtsd2si r64", &|a| a.cvtsd2si(rax, xmm0));
+        add("cvttss2si r64", &|a| a.cvttss2si(rax, xmm0));
+        add("cvtss2si r64", &|a| a.cvtss2si(rax, xmm0));
+    }
+
+    out
+}
+
+/// Подсказки: принимаются, как `nop`, и не дают ни одной операции.
+fn hints(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut add = |name: &'static str, f: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        let mut a = CodeAssembler::new(bits).expect("assembler");
+        f(&mut a).expect(name);
+        out.push((name, a.assemble(0x1000).expect("encodes")));
+    };
+    if bits == 64 {
+        add("prefetchw", &|a| a.prefetchw(byte_ptr(rax)));
+        add("prefetcht0", &|a| a.prefetcht0(byte_ptr(rax)));
+        add("prefetcht1", &|a| a.prefetcht1(byte_ptr(rax)));
+        add("prefetcht2", &|a| a.prefetcht2(byte_ptr(rax)));
+        add("prefetchnta", &|a| a.prefetchnta(byte_ptr(rax)));
+    } else {
+        add("prefetchw", &|a| a.prefetchw(byte_ptr(eax)));
+        add("prefetcht0", &|a| a.prefetcht0(byte_ptr(eax)));
+        add("prefetcht1", &|a| a.prefetcht1(byte_ptr(eax)));
+        add("prefetcht2", &|a| a.prefetcht2(byte_ptr(eax)));
+        add("prefetchnta", &|a| a.prefetchnta(byte_ptr(eax)));
+    }
+    add("pause", &|a| a.pause());
+    add("lfence", &|a| a.lfence());
+    add("mfence", &|a| a.mfence());
+    add("sfence", &|a| a.sfence());
+    add("endbr64", &|a| a.endbr64());
+    add("endbr32", &|a| a.endbr32());
+    out
+}
+
 /// Что лифтер сделал с одной инструкцией.
 ///
-/// Три исхода, а не два: «отказался», «поднял в операции» и «принял, но не
-/// произвёл ни одной операции». Последний законен ровно для `nop` и обязан
-/// быть отличим от отказа — иначе тест, названный «отказ, а не молчаливое
-/// выпадение», не умеет отличить одно от другого и проходит по обоим.
+/// Четыре исхода, а не два: «отказался», «поднял в операции», «принял, но
+/// не произвёл ни одной операции» и «выдал интринсик». Третий законен для
+/// `nop` и подсказок и обязан быть отличим от отказа — иначе тест,
+/// названный «отказ, а не молчаливое выпадение», не умеет отличить одно от
+/// другого и проходит по обоим. Четвёртый отличим от подъёма по той же
+/// причине, что и в переписи по образу: узел без семантики — не подъём,
+/// и считать его подъёмом значило бы отчитываться о том, чего нет.
 #[derive(Debug, PartialEq, Eq)]
 enum Lifted {
     Refused,
     Empty,
     Ops(usize),
+    /// Сколько узлов `INTRINSIC` среди операций; обязан быть ровно один.
+    Intrinsic(usize),
 }
 
 fn lift_one(bits: u32, code: &[u8]) -> Lifted {
@@ -363,7 +509,10 @@ fn lift_one(bits: u32, code: &[u8]) -> Lifted {
     match X86Lifter::new(bits).lift(&insn, &mut ir) {
         Err(_) => Lifted::Refused,
         Ok(()) if ir.is_empty() => Lifted::Empty,
-        Ok(()) => Lifted::Ops(ir.len()),
+        Ok(()) => {
+            let nodes = ir.ops().filter(|(_, op)| matches!(op.code, OpCode::Intrinsic(_))).count();
+            if nodes == 0 { Lifted::Ops(ir.len()) } else { Lifted::Intrinsic(nodes) }
+        }
     }
 }
 
@@ -374,7 +523,8 @@ fn every_mnemonic_this_stage_claims_is_actually_lifted() {
         for (name, code) in covered(bits) {
             // Ни одна мнемоника переписи не безоперационна, поэтому здесь
             // требуются именно операции: `Empty` для них — такой же провал,
-            // как отказ.
+            // как отказ. И `Intrinsic` — тоже: обещание этого списка —
+            // подъём, а не узел с честно названными входами.
             if !matches!(lift_one(bits, &code), Lifted::Ops(_)) {
                 missing.push(format!("{name} ({bits}-bit)"));
             }
@@ -384,11 +534,39 @@ fn every_mnemonic_this_stage_claims_is_actually_lifted() {
 }
 
 #[test]
+fn every_intrinsic_mnemonic_yields_exactly_one_opaque_node() {
+    for bits in [64u32, 32] {
+        let mut wrong = Vec::new();
+        for (name, code) in intrinsics(bits) {
+            // Ровно один узел: инструкция — одна операция, сколько бы
+            // приёмников она ни раздавала. Ноль — выпадение, два — двойной
+            // счёт в переписи.
+            let got = lift_one(bits, &code);
+            if got != Lifted::Intrinsic(1) {
+                wrong.push(format!("{name} ({bits}-bit): {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "не интринсик или не один: {wrong:?}");
+    }
+}
+
+#[test]
+fn every_hint_is_accepted_and_produces_nothing() {
+    for bits in [64u32, 32] {
+        for (name, code) in hints(bits) {
+            assert_eq!(lift_one(bits, &code), Lifted::Empty, "{name} ({bits}-bit)");
+        }
+    }
+}
+
+#[test]
 fn an_instruction_outside_the_stage_is_refused_not_silently_dropped() {
     // Инструкция, выпавшая из VIR без отказа, превращается в анализ,
-    // уверенно рассуждающий о коде, которого он не видел.
+    // уверенно рассуждающий о коде, которого он не видел. `hlt` —
+    // привилегированная, и в коде пользовательского режима ей делать
+    // нечего; интринсиком она не станет.
     let mut a = CodeAssembler::new(64).expect("assembler");
-    a.cpuid().expect("cpuid");
+    a.hlt().expect("hlt");
     let code = a.assemble(0x1000).expect("encodes");
     assert_eq!(lift_one(64, &code), Lifted::Refused);
 }
@@ -696,9 +874,10 @@ fn ds_and_es_overrides_are_accepted_because_their_base_is_zero() {
 
 #[test]
 fn a_nop_is_accepted_and_produces_nothing_which_is_not_the_same_as_refused() {
-    // `nop` — единственная инструкция стадии, законно дающая ноль операций.
-    // Тест закрепляет, что это отдельный исход: если однажды `nop` начнёт
-    // отказываться, разница будет видна здесь, а не в чужом падении.
+    // `nop` — первая инструкция стадии, законно дающая ноль операций;
+    // подсказки из `hints` получили тот же исход позже. Тест закрепляет,
+    // что это отдельный исход: если однажды `nop` начнёт отказываться,
+    // разница будет видна здесь, а не в чужом падении.
     let mut a = CodeAssembler::new(64).expect("assembler");
     a.nop().expect("nop");
     let code = a.assemble(0x1000).expect("encodes");

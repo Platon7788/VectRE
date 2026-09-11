@@ -1,0 +1,335 @@
+//! Инструкции, чью семантику стадия намеренно не описывает.
+//!
+//! Идентичность — `iced::Code`, точная форма кодирования. Не мнемоника:
+//! `cvtsi2sd xmm, r32` и `cvtsi2sd xmm, r64` — разные операции. И не строка:
+//! после слияния remu64 интерпретатор передаст ту же инструкцию движку по
+//! этому же номеру, и число сравнивается, а имя пришлось бы разбирать.
+//!
+//! Один узел на инструкцию. Входы — всё, что инструкция читает: явные
+//! операнды-источники (память — через `Load`, непосредственные — константой
+//! своей ширины) и неявные регистры. Выход — одна величина суммарной ширины
+//! всех приёмников, которую `SubPiece` раздаёт по кускам: явный приёмник
+//! первым, затем неявные в порядке, закреплённом здесь, затем флаги.
+//!
+//! Что читается и что пишется, говорит декодер (`OpAccess`), а не таблица в
+//! этом файле: у `cvttsd2si rax, xmm0` приёмник только пишется, у `addsd`
+//! читается и пишется, у `ucomisd` — только читается, и переписывать это от
+//! руки значило бы завести вторую редакцию того, что iced уже знает. То же
+//! с флагами: какие `comisd` пишет, а какие обнуляет, декодер называет
+//! битами. Скалярные `*sd`/`*ss` — исключение по ширине, не по доступу:
+//! декодер называет весь xmm, а инструкция трогает только младшую дорожку,
+//! и дорожка здесь — то, что записано.
+
+use iced_x86::{
+    Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register, RflagsBits,
+};
+use vect_ir::{IntrinsicId, Op, OpCode, Varnode};
+
+use super::operand::{Emitter, op_size, read_operand, write_operand, write_register};
+use super::regfile;
+use crate::LiftError;
+
+/// Мнемоники, которые эта стадия отдаёт в `INTRINSIC`.
+///
+/// `Cmpsd`/`Cmpss` здесь — SSE-формы: строковая `cmpsd` уходит в
+/// `lift_string` по кодировке раньше всякой мнемоники.
+pub(super) fn is_intrinsic(m: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        m,
+        M::Cpuid | M::Rdtsc | M::Rdtscp | M::Xgetbv | M::Int3 | M::Int
+            // Скалярный FP.
+            | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Sqrtsd | M::Minsd | M::Maxsd
+            | M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss
+            | M::Comisd | M::Ucomisd | M::Comiss | M::Ucomiss
+            | M::Cvtsi2sd | M::Cvtsi2ss | M::Cvttsd2si | M::Cvtsd2si | M::Cvtss2sd | M::Cvtsd2ss
+            | M::Cvttss2si | M::Cvtss2si
+            | M::Cmpsd | M::Cmpss
+            // Упакованное.
+            | M::Addpd | M::Mulpd | M::Subpd | M::Addps | M::Mulps | M::Subps
+            | M::Psrldq | M::Pslldq | M::Psrlq | M::Psllq | M::Psrld | M::Pslld | M::Psrlw | M::Psllw
+            | M::Pshufd | M::Pshufb | M::Shufps | M::Shufpd
+            | M::Punpcklbw | M::Punpcklwd | M::Punpckldq | M::Punpcklqdq
+            | M::Punpckhbw | M::Punpckhwd | M::Punpckhdq | M::Punpckhqdq
+            | M::Pcmpeqb | M::Pcmpeqw | M::Pcmpeqd | M::Pcmpgtb | M::Pcmpgtw | M::Pcmpgtd
+            | M::Pmovmskb | M::Movmskps | M::Movmskpd
+            | M::Paddb | M::Paddw | M::Paddd | M::Paddq | M::Psubb | M::Psubw | M::Psubd | M::Psubq
+            | M::Cvtdq2pd | M::Cvtdq2ps | M::Cvtps2pd | M::Cvtpd2ps
+    )
+}
+
+/// Ноль операций: подсказки и барьеры без архитектурного эффекта в
+/// однопоточной семантике. Тот же исход, что у `nop`.
+///
+/// `prefetch*` сюда же, хотя у них есть операнд памяти: адрес вычисляется,
+/// но по нему ни читают, ни пишут, и `Load` был бы чтением, которого
+/// процессор не делал.
+pub(super) fn is_hint(m: Mnemonic) -> bool {
+    use Mnemonic as M;
+    matches!(
+        m,
+        M::Prefetchw
+            | M::Prefetcht0
+            | M::Prefetcht1
+            | M::Prefetcht2
+            | M::Prefetchnta
+            | M::Pause
+            | M::Lfence
+            | M::Mfence
+            | M::Sfence
+            | M::Endbr64
+            | M::Endbr32
+    )
+}
+
+/// Неявные регистры: что инструкция читает и пишет, не называя.
+///
+/// Порядок выходов — контракт IR, а не декодера: `cpuid` раздаёт куски в
+/// eax, ebx, ecx, edx, счётчики — старшую половину раньше младшей. Имена
+/// 32-битные: инструкции пишут 32 бита, а обнуление старшей половины в
+/// 64-битном режиме — дело `write_register`, как у всех.
+fn implicit(m: Mnemonic) -> (&'static [Register], &'static [Register]) {
+    use Register as R;
+    match m {
+        Mnemonic::Cpuid => (&[R::EAX, R::ECX], &[R::EAX, R::EBX, R::ECX, R::EDX]),
+        Mnemonic::Rdtsc => (&[], &[R::EDX, R::EAX]),
+        Mnemonic::Rdtscp => (&[], &[R::EDX, R::EAX, R::ECX]),
+        Mnemonic::Xgetbv => (&[R::ECX], &[R::EDX, R::EAX]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Ширина дорожки, которую скалярная инструкция трогает в операнде `i`;
+/// `None` — операнд берётся целиком.
+///
+/// Скалярные инструкции трогают в xmm только младшие восемь (`sd`) или
+/// четыре (`ss`) байта. У преобразований между ширинами дорожка приёмника
+/// и источника разная — по типу с каждой стороны имени.
+fn scalar_lane(m: Mnemonic, i: u32) -> Option<u16> {
+    use Mnemonic as M;
+    match m {
+        M::Addsd
+        | M::Subsd
+        | M::Mulsd
+        | M::Divsd
+        | M::Sqrtsd
+        | M::Minsd
+        | M::Maxsd
+        | M::Comisd
+        | M::Ucomisd
+        | M::Cmpsd
+        | M::Cvtsi2sd
+        | M::Cvttsd2si
+        | M::Cvtsd2si => Some(8),
+        M::Addss
+        | M::Subss
+        | M::Mulss
+        | M::Divss
+        | M::Sqrtss
+        | M::Comiss
+        | M::Ucomiss
+        | M::Cmpss
+        | M::Cvtsi2ss
+        | M::Cvttss2si
+        | M::Cvtss2si => Some(4),
+        M::Cvtss2sd => Some(if i == 0 { 8 } else { 4 }),
+        M::Cvtsd2ss => Some(if i == 0 { 4 } else { 8 }),
+        _ => None,
+    }
+}
+
+/// Дорожка xmm-операнда `i`, если это xmm и инструкция скалярная.
+fn xmm_lane(insn: &Instruction, i: u32) -> Option<u16> {
+    let is_xmm = insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_xmm();
+    scalar_lane(insn.mnemonic(), i).filter(|_| is_xmm)
+}
+
+/// Младшие `lane` байт регистра в операнде `i`.
+fn lane_of(insn: &Instruction, i: u32, lane: u16) -> Result<Varnode, LiftError> {
+    regfile::varnode_of(insn.op_register(i))
+        .map(|full| Varnode::reg(full.offset, lane))
+        .ok_or_else(|| unsupported_operand(insn, i))
+}
+
+/// Ширина непосредственного операнда по его кодировке.
+///
+/// Не `read_operand`: тот берёт ширину у соседнего операнда, что верно для
+/// арифметики (`add rax, 1` считает в восьми байтах) и неверно здесь —
+/// `pshufd xmm, xmm, imm8` сделало бы из байта шестнадцатибайтовую константу.
+fn immediate_width(kind: OpKind) -> Option<u16> {
+    match kind {
+        OpKind::Immediate8 => Some(1),
+        OpKind::Immediate16 | OpKind::Immediate8to16 => Some(2),
+        OpKind::Immediate32 | OpKind::Immediate8to32 => Some(4),
+        OpKind::Immediate64 | OpKind::Immediate8to64 | OpKind::Immediate32to64 => Some(8),
+        _ => None,
+    }
+}
+
+fn reads(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// Флаги маски iced — варнодами, в порядке регистрового файла.
+///
+/// Флаг вне модели (IF, AC, флаги x87) — отказ всей инструкции: узел,
+/// молча не назвавший один из своих выходов, был бы неполной правдой.
+fn flags_in(mask: u32, m: Mnemonic) -> Result<Vec<Varnode>, LiftError> {
+    let mut out = Vec::new();
+    for bit in (0..u32::BITS).map(|i| 1u32 << i).filter(|b| mask & b != 0) {
+        let flag = match bit {
+            RflagsBits::CF => regfile::CF,
+            RflagsBits::PF => regfile::PF,
+            RflagsBits::AF => regfile::AF,
+            RflagsBits::ZF => regfile::ZF,
+            RflagsBits::SF => regfile::SF,
+            RflagsBits::OF => regfile::OF,
+            RflagsBits::DF => regfile::DF,
+            _ => {
+                return Err(LiftError::Unsupported(format!("{m:?} трогает флаг вне модели")));
+            }
+        };
+        out.push(flag);
+    }
+    out.sort_by_key(|v| v.offset);
+    Ok(out)
+}
+
+fn unsupported_operand(insn: &Instruction, index: u32) -> LiftError {
+    LiftError::UnsupportedOperand { mnemonic: format!("{:?}", insn.mnemonic()), index }
+}
+
+impl super::X86Lifter {
+    /// Имя интринсика — точная кодировка iced, как её печатает `Debug`.
+    ///
+    /// `None` для номера, за которым нет кодировки: такой мог прийти только
+    /// не от этого лифтера, и выдумывать ему имя незачем.
+    pub fn intrinsic_name(id: IntrinsicId) -> Option<String> {
+        Code::try_from(id.0 as usize).ok().map(|c| format!("{c:?}"))
+    }
+
+    pub(super) fn lift_intrinsic(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let bits = self.bits_inner();
+        let m = insn.mnemonic();
+        let mut e = Emitter::new(out, insn.ip());
+        let id = IntrinsicId(insn.code() as u32);
+        let mut factory = InstructionInfoFactory::new();
+        let info = factory.info(insn);
+
+        let (implicit_ins, implicit_outs) = implicit(m);
+        let mut inputs: Vec<Varnode> = Vec::new();
+        // Явный приёмник — не больше одного: операнд и его ширина. Второй
+        // был бы формой, которой этот файл не ждал, — отказ.
+        let mut explicit_out: Option<(u32, u16)> = None;
+
+        for i in 0..insn.op_count() {
+            let kind = insn.op_kind(i);
+            if !matches!(kind, OpKind::Register | OpKind::Memory) {
+                let width = immediate_width(kind).ok_or_else(|| unsupported_operand(insn, i))?;
+                inputs.push(Varnode::constant(insn.immediate(i), width));
+                continue;
+            }
+            // Память у скалярной инструкции декодер называет шириной дорожки
+            // (`m64` у `sd`, `m32` у `ss`); иная ширина — не та форма, что
+            // здесь предполагается.
+            if let (Some(lane), OpKind::Memory) = (scalar_lane(m, i), kind)
+                && op_size(insn, i) != Some(lane)
+            {
+                return Err(unsupported_operand(insn, i));
+            }
+            let access = info.op_access(i);
+            if reads(access) {
+                inputs.push(match xmm_lane(insn, i) {
+                    Some(lane) => lane_of(insn, i, lane)?,
+                    None => read_operand(&mut e, insn, i, ptr)?,
+                });
+            }
+            if writes(access) {
+                if explicit_out.is_some() {
+                    return Err(unsupported_operand(insn, i));
+                }
+                let width = match xmm_lane(insn, i) {
+                    Some(lane) => lane,
+                    None => op_size(insn, i).ok_or_else(|| unsupported_operand(insn, i))?,
+                };
+                explicit_out = Some((i, width));
+            }
+        }
+        for &r in implicit_ins {
+            inputs.push(regfile::varnode_of(r).expect("неявный регистр есть в модели"));
+        }
+
+        // Флаги: записанные и неопределённые — выходы узла (значение
+        // неизвестно в обоих случаях), обнулённые и установленные —
+        // константы. Кто из них кто, декодер говорит прямо.
+        let flag_outs = flags_in(insn.rflags_written() | insn.rflags_undefined(), m)?;
+        let flag_cleared = flags_in(insn.rflags_cleared(), m)?;
+        let flag_set = flags_in(insn.rflags_set(), m)?;
+
+        let implicit_outs: Vec<Varnode> = implicit_outs
+            .iter()
+            .map(|&r| regfile::varnode_of(r).expect("неявный регистр есть в модели"))
+            .collect();
+        let total: u16 = explicit_out.map_or(0, |(_, width)| width)
+            + implicit_outs.iter().chain(&flag_outs).map(|v| v.size).sum::<u16>();
+
+        if total == 0 {
+            // `int3`, `int n`: узел без выхода — это и есть правда о них.
+            e.push(Op::new(OpCode::Intrinsic(id), &inputs));
+        } else {
+            let result = e.temp(total);
+            e.push(Op::with_output(OpCode::Intrinsic(id), result, &inputs));
+
+            // Раздать куски: явный приёмник — первый (младший), затем
+            // неявные, затем флаги.
+            let mut off: u64 = 0;
+            let mut take = |e: &mut Emitter<'_>, size: u16| {
+                let piece = e.temp(size);
+                e.binary(OpCode::SubPiece, piece, result, Varnode::constant(off, 1));
+                off += u64::from(size);
+                piece
+            };
+            if let Some((i, width)) = explicit_out {
+                let piece = take(&mut e, width);
+                match xmm_lane(insn, i) {
+                    Some(lane) => {
+                        let dst = lane_of(insn, i, lane)?;
+                        e.unary(OpCode::Copy, dst, piece);
+                    }
+                    None => write_operand(&mut e, insn, i, piece, ptr, bits)?,
+                }
+            }
+            for (&r, dst) in implicit(m).1.iter().zip(&implicit_outs) {
+                let piece = take(&mut e, dst.size);
+                write_register(&mut e, r, piece, bits).expect("неявный регистр есть в модели");
+            }
+            for f in &flag_outs {
+                let piece = take(&mut e, f.size);
+                e.unary(OpCode::Copy, *f, piece);
+            }
+        }
+
+        for f in flag_cleared {
+            e.unary(OpCode::Copy, f, Varnode::constant(0, 1));
+        }
+        for f in flag_set {
+            e.unary(OpCode::Copy, f, Varnode::constant(1, 1));
+        }
+        Ok(())
+    }
+}

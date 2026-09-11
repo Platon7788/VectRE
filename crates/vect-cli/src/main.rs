@@ -147,7 +147,17 @@ fn vir(path: &str, addr: u64) -> Result<()> {
             Ok(_) if ir.is_empty() => println!("      (без операций)"),
             Ok(_) => {
                 for (_, op) in ir.ops() {
-                    println!("      {op}");
+                    // Номер интринсика человеку ничего не говорит, а его имя
+                    // знает только лифтер: `vect-ir` печатает `INTRINSIC#n`,
+                    // расшифровку добавляет тот, кто знает таблицу.
+                    match op.code {
+                        vect_ir::OpCode::Intrinsic(id) => {
+                            let name =
+                                X86Lifter::intrinsic_name(id).unwrap_or_else(|| "?".to_owned());
+                            println!("      {op}  ; {name}");
+                        }
+                        _ => println!("      {op}"),
+                    }
                 }
             }
             // Отказ печатается, а не прерывает обход: в блоке из двадцати
