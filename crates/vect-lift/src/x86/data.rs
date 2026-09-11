@@ -254,6 +254,73 @@ impl super::X86Lifter {
             other => Err(LiftError::Unsupported(format!("{other:?}"))),
         }
     }
+
+    /// `setcc r/m8`: единица или ноль в байт по условию. Флагов не пишет.
+    pub(super) fn lift_setcc(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let mut e = Emitter::new(out, insn.ip());
+        let cond = super::control::condition(&mut e, insn.condition_code())?;
+        // Предикат уже однобайтовый 0/1 — ровно то, что `setcc` пишет, без
+        // единого преобразования между ними.
+        write_operand(&mut e, insn, 0, cond, ptr, self.bits_inner())
+    }
+
+    /// `cmovcc r, r/m`: приёмник получает источник, если условие истинно, и
+    /// остаётся прежним иначе. Флагов не пишет.
+    pub(super) fn lift_cmovcc(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let bits = self.bits_inner();
+        let mut e = Emitter::new(out, insn.ip());
+        let dst = read_operand(&mut e, insn, 0, ptr)?;
+        // Источник читается безусловно, и это не упрощение: `cmov r, m` на
+        // x86 обращается к памяти и при ложном условии — может дать #PF
+        // там, где ветвление бы не тронуло страницу. `Load` без условия
+        // говорит ровно это.
+        let src = read_operand(&mut e, insn, 1, ptr)?;
+        same_width(insn, dst, src)?;
+        let cond = super::control::condition(&mut e, insn.condition_code())?;
+        let chosen = select(&mut e, cond, src, dst);
+        // Запись — всегда, а не только при истине: в 64-битном режиме
+        // 32-битный приёмник обнуляет верх «regardless» (SDM) — и при лжи
+        // тоже. Это правило записи в регистр, и живёт оно в `write_operand`;
+        // писать старое значение назад — единственный способ дать ему
+        // сработать, не заводя второй редакции. 16-битное имя при лжи
+        // получает себя же, что наблюдаемо неотличимо от «не тронуто».
+        write_operand(&mut e, insn, 0, chosen, ptr, bits)
+    }
+}
+
+/// `cond ? a : b` для значений любой ширины, без ветвления.
+///
+/// IR не умеет ветвиться внутри инструкции, а `mux_flag` из сдвигов
+/// умножает на предикат и потому годится лишь однобайтовым флагам. Здесь
+/// маска: `0 − ZExt(cond)` — все единицы при истине, ноль при лжи, и выбор
+/// сводится к `(a & mask) | (b & !mask)`. Отрицание — `IntNegate`, а не
+/// вычитание из константы: это одна и та же операция, но у первой имя
+/// говорит, что делается, а у второй его надо восстанавливать из нуля.
+fn select(e: &mut Emitter<'_>, cond: Varnode, a: Varnode, b: Varnode) -> Varnode {
+    let width = a.size;
+    let wide = e.temp(width);
+    e.unary(OpCode::IntZExt, wide, cond);
+    let mask = e.temp(width);
+    e.unary(OpCode::IntNegate, mask, wide);
+    let not_mask = e.temp(width);
+    e.unary(OpCode::IntNot, not_mask, mask);
+    let take_a = e.temp(width);
+    e.binary(OpCode::IntAnd, take_a, a, mask);
+    let keep_b = e.temp(width);
+    e.binary(OpCode::IntAnd, keep_b, b, not_mask);
+    let chosen = e.temp(width);
+    e.binary(OpCode::IntOr, chosen, take_a, keep_b);
+    chosen
 }
 
 /// Отказ для неявного регистра, которого нет в модели.

@@ -309,3 +309,53 @@ fn rotates_through_carry_agree_in_32_bit_mode() {
     o.check(|a| a.rcr(dword_ptr(esp + 8), 1u32)).expect("rcr m32, 1");
     o.check(|a| a.rcl(dword_ptr(esp + 8), cl)).expect("rcl m32, cl");
 }
+
+#[test]
+fn every_setcc_agrees_on_both_outcomes_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.sete(al)).expect("sete");
+    o.check(|a| a.setne(cl)).expect("setne");
+    o.check(|a| a.setb(al)).expect("setb");
+    o.check(|a| a.setae(al)).expect("setae");
+    o.check(|a| a.setl(al)).expect("setl");
+    o.check(|a| a.setge(al)).expect("setge");
+    o.check(|a| a.setle(al)).expect("setle");
+    o.check(|a| a.setg(al)).expect("setg");
+    o.check(|a| a.seta(al)).expect("seta");
+    o.check(|a| a.setbe(al)).expect("setbe");
+    o.check(|a| a.sets(al)).expect("sets");
+    o.check(|a| a.setns(al)).expect("setns");
+    o.check(|a| a.seto(al)).expect("seto");
+    o.check(|a| a.setno(al)).expect("setno");
+    o.check(|a| a.setp(al)).expect("setp");
+    o.check(|a| a.setnp(al)).expect("setnp");
+    o.check(|a| a.setl(ah)).expect("setl ah");
+    o.check(|a| a.setne(byte_ptr(esp + 8))).expect("setne m8");
+}
+
+#[test]
+fn cmovcc_moves_only_when_the_condition_holds_in_32_bit_mode() {
+    // В 32-битном режиме обнулять нечего: `eax` — весь регистр. Тест
+    // существует потому, что правило «верх обнуляется» здесь обязано НЕ
+    // сработать, а это отдельный путь в `write_register`.
+    let mut o = Oracle::new(32);
+    o.check(|a| a.cmove(eax, ecx)).expect("cmove");
+    o.check(|a| a.cmovne(eax, ecx)).expect("cmovne");
+    o.check(|a| a.cmovb(eax, ecx)).expect("cmovb");
+    o.check(|a| a.cmovae(eax, ecx)).expect("cmovae");
+    o.check(|a| a.cmovl(eax, ecx)).expect("cmovl");
+    o.check(|a| a.cmovge(eax, ecx)).expect("cmovge");
+    o.check(|a| a.cmovle(eax, ecx)).expect("cmovle");
+    o.check(|a| a.cmovg(eax, ecx)).expect("cmovg");
+    o.check(|a| a.cmova(eax, ecx)).expect("cmova");
+    o.check(|a| a.cmovbe(eax, ecx)).expect("cmovbe");
+    o.check(|a| a.cmovs(eax, ecx)).expect("cmovs");
+    o.check(|a| a.cmovns(eax, ecx)).expect("cmovns");
+    o.check(|a| a.cmovo(eax, ecx)).expect("cmovo");
+    o.check(|a| a.cmovno(eax, ecx)).expect("cmovno");
+    o.check(|a| a.cmovp(eax, ecx)).expect("cmovp");
+    o.check(|a| a.cmovnp(eax, ecx)).expect("cmovnp");
+    o.check(|a| a.cmovl(eax, dword_ptr(esp + 8))).expect("cmovl r32, m32");
+    o.check(|a| a.cmovns(ax, cx)).expect("cmovns r16");
+    o.check(|a| a.cmovs(ax, word_ptr(esp + 8))).expect("cmovs r16, m16");
+}

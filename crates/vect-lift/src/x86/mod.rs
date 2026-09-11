@@ -36,7 +36,10 @@ use alu::alu_result_flags;
 ///   32-битном тот же опкод декодер читает как другую инструкцию, а у двух
 ///   других 64-битной ширины без `REX.W` попросту нет.
 /// - Передача управления: `jmp`, `call`, `ret` и все шестнадцать условных
-///   переходов (`condition_code()` отличает их от прочего, а не список имён).
+///   переходов (`flow_control()` отличает их от прочего, а не список имён).
+/// - Условные пересылки: шестнадцать `setcc` и шестнадцать `cmovcc` — те же
+///   условия, что у переходов, но без передачи управления; перечислены
+///   поимённо.
 /// - `nop` — принимается и не производит ни одной операции; это законный
 ///   исход, отдельный от отказа.
 ///
@@ -129,6 +132,44 @@ impl Lifter for X86Lifter {
             | Mnemonic::Xadd
             | Mnemonic::Bswap => self.lift_data(insn, out),
             Mnemonic::Jmp | Mnemonic::Call | Mnemonic::Ret => self.lift_control(insn, out),
+            // `setcc` и `cmovcc` — поимённо, шестнадцать и шестнадцать, хотя
+            // и у них есть `condition_code()`. Свойством было бы «код условия
+            // есть, а перехода нет» — два признака, один с отрицанием, и на
+            // первом из них эта стадия уже обжигалась (см. ниже). Список
+            // длиннее свойства, зато его проверяет перепись — каждое имя, в
+            // обоих режимах; пропуск в свойстве не проверил бы никто.
+            Mnemonic::Seta
+            | Mnemonic::Setae
+            | Mnemonic::Setb
+            | Mnemonic::Setbe
+            | Mnemonic::Sete
+            | Mnemonic::Setg
+            | Mnemonic::Setge
+            | Mnemonic::Setl
+            | Mnemonic::Setle
+            | Mnemonic::Setne
+            | Mnemonic::Setno
+            | Mnemonic::Setnp
+            | Mnemonic::Setns
+            | Mnemonic::Seto
+            | Mnemonic::Setp
+            | Mnemonic::Sets => self.lift_setcc(insn, out),
+            Mnemonic::Cmova
+            | Mnemonic::Cmovae
+            | Mnemonic::Cmovb
+            | Mnemonic::Cmovbe
+            | Mnemonic::Cmove
+            | Mnemonic::Cmovg
+            | Mnemonic::Cmovge
+            | Mnemonic::Cmovl
+            | Mnemonic::Cmovle
+            | Mnemonic::Cmovne
+            | Mnemonic::Cmovno
+            | Mnemonic::Cmovnp
+            | Mnemonic::Cmovns
+            | Mnemonic::Cmovo
+            | Mnemonic::Cmovp
+            | Mnemonic::Cmovs => self.lift_cmovcc(insn, out),
             // Условные переходы не перечисляются поимённо: их шестнадцать.
             // Но отбирать их по `condition_code()` нельзя, и это стоило
             // отдельной находки: код условия есть ещё у `setcc` и `cmovcc`,
@@ -136,7 +177,9 @@ impl Lifter for X86Lifter {
             // как условный переход по адресу ноль — пересылка данных,
             // превращённая в ветвление, с выдуманной целью впридачу. Нашлось
             // это не тестом, а прогоном по настоящему `notepad.exe`: в
-            // тысяче инструкций таких оказалось шесть.
+            // тысяче инструкций таких оказалось шесть. Теперь у них свои
+            // ветки выше, но правило осталось: свойство здесь — не код
+            // условия.
             //
             // `flow_control()` отвечает на тот вопрос, который здесь и
             // задаётся, — уходит ли отсюда управление условно. `loop` и

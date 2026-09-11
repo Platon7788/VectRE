@@ -927,3 +927,71 @@ fn rotates_through_carry_agree() {
     o.check(|a| a.rcr(qword_ptr(rsp + 8), 1u32)).expect("rcr m64, 1");
     o.check(|a| a.rcl(dword_ptr(rsp + 8), cl)).expect("rcl m32, cl");
 }
+
+#[test]
+fn every_setcc_agrees_on_both_outcomes() {
+    // Состояния различаются флагами — восемь граничных и двадцать четыре со
+    // случайными, — так что каждое из шестнадцати условий получает на
+    // тридцати двух прогонах и истину, и ложь. Одно состояние поймало бы
+    // только предикат, неверный на нём самом.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.sete(al)).expect("sete");
+    o.check(|a| a.setne(cl)).expect("setne");
+    o.check(|a| a.setb(al)).expect("setb");
+    o.check(|a| a.setae(al)).expect("setae");
+    o.check(|a| a.setl(al)).expect("setl");
+    o.check(|a| a.setge(al)).expect("setge");
+    o.check(|a| a.setle(al)).expect("setle");
+    o.check(|a| a.setg(al)).expect("setg");
+    o.check(|a| a.seta(al)).expect("seta");
+    o.check(|a| a.setbe(al)).expect("setbe");
+    o.check(|a| a.sets(al)).expect("sets");
+    o.check(|a| a.setns(al)).expect("setns");
+    o.check(|a| a.seto(al)).expect("seto");
+    o.check(|a| a.setno(al)).expect("setno");
+    o.check(|a| a.setp(al)).expect("setp");
+    o.check(|a| a.setnp(al)).expect("setnp");
+    // Старший байт и память: приёмник — любой `r/m8`, а не только `al`.
+    o.check(|a| a.setl(ah)).expect("setl ah — al не тронут");
+    o.check(|a| a.setne(byte_ptr(rsp + 8))).expect("setne m8");
+}
+
+#[test]
+fn cmovcc_moves_only_when_the_condition_holds() {
+    // Те же шестнадцать условий, что у `setcc`, но выбор между старым и
+    // новым значением: при лжи приёмник обязан остаться прежним, и это
+    // видно только на состояниях, где он отличается от источника.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmove(rax, rcx)).expect("cmove");
+    o.check(|a| a.cmovne(rax, rcx)).expect("cmovne");
+    o.check(|a| a.cmovb(rax, rcx)).expect("cmovb");
+    o.check(|a| a.cmovae(rax, rcx)).expect("cmovae");
+    o.check(|a| a.cmovl(rax, rcx)).expect("cmovl");
+    o.check(|a| a.cmovge(rax, rcx)).expect("cmovge");
+    o.check(|a| a.cmovle(rax, rcx)).expect("cmovle");
+    o.check(|a| a.cmovg(rax, rcx)).expect("cmovg");
+    o.check(|a| a.cmova(rax, rcx)).expect("cmova");
+    o.check(|a| a.cmovbe(rax, rcx)).expect("cmovbe");
+    o.check(|a| a.cmovs(rax, rcx)).expect("cmovs");
+    o.check(|a| a.cmovns(rax, rcx)).expect("cmovns");
+    o.check(|a| a.cmovo(rax, rcx)).expect("cmovo");
+    o.check(|a| a.cmovno(rax, rcx)).expect("cmovno");
+    o.check(|a| a.cmovp(rax, rcx)).expect("cmovp");
+    o.check(|a| a.cmovnp(rax, rcx)).expect("cmovnp");
+}
+
+#[test]
+fn cmovcc_zeroes_the_upper_half_of_a_32_bit_name_even_when_it_does_not_move() {
+    // SDM: «the upper 32 bits are cleared regardless» — обнуление верха у
+    // 32-битного имени случается и при ложном условии. Это правило записи в
+    // регистр, не инструкции; лифтер пишет приёмник всегда — старое или
+    // новое значение — и правило срабатывает само. 16-битное имя, напротив,
+    // при лжи не тронуто вовсе.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmovne(eax, ecx)).expect("cmovne r32 — верх обнуляется в обоих случаях");
+    o.check(|a| a.cmove(eax, dword_ptr(rsp + 8))).expect("cmove r32, m32");
+    o.check(|a| a.cmovns(ax, cx)).expect("cmovns r16 — верх при лжи прежний");
+    o.check(|a| a.cmovs(ax, word_ptr(rsp + 8))).expect("cmovs r16, m16");
+    o.check(|a| a.cmovl(rax, qword_ptr(rsp + 8))).expect("cmovl r64, m64");
+    o.check(|a| a.cmovg(r8d, r9d)).expect("cmovg r8d, r9d — обнуление и у старших восьми");
+}

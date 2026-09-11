@@ -112,6 +112,51 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("idiv", &|a| a.idiv(ecx));
     }
 
+    // Условные пересылки — тоже списком: их тридцать две, и различает их
+    // только код условия. Диспетчер отбирает их поимённо, а не по коду
+    // условия, поэтому перепись обязана назвать каждую: пропущенное имя в
+    // диспетчере иначе не заметил бы никто. Формы одни на оба режима, как у
+    // передач управления: `al` и `eax` кодируются одинаково в обоих, а
+    // ширина приёмника — дело оракула, не переписи.
+    type Plain = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    const CONDITIONAL_MOVES: &[(&str, Plain)] = &[
+        ("sete", |a| a.sete(al)),
+        ("setne", |a| a.setne(al)),
+        ("setb", |a| a.setb(al)),
+        ("setae", |a| a.setae(al)),
+        ("setbe", |a| a.setbe(al)),
+        ("seta", |a| a.seta(al)),
+        ("setl", |a| a.setl(al)),
+        ("setge", |a| a.setge(al)),
+        ("setle", |a| a.setle(al)),
+        ("setg", |a| a.setg(al)),
+        ("sets", |a| a.sets(al)),
+        ("setns", |a| a.setns(al)),
+        ("seto", |a| a.seto(al)),
+        ("setno", |a| a.setno(al)),
+        ("setp", |a| a.setp(al)),
+        ("setnp", |a| a.setnp(al)),
+        ("cmove", |a| a.cmove(eax, ecx)),
+        ("cmovne", |a| a.cmovne(eax, ecx)),
+        ("cmovb", |a| a.cmovb(eax, ecx)),
+        ("cmovae", |a| a.cmovae(eax, ecx)),
+        ("cmovbe", |a| a.cmovbe(eax, ecx)),
+        ("cmova", |a| a.cmova(eax, ecx)),
+        ("cmovl", |a| a.cmovl(eax, ecx)),
+        ("cmovge", |a| a.cmovge(eax, ecx)),
+        ("cmovle", |a| a.cmovle(eax, ecx)),
+        ("cmovg", |a| a.cmovg(eax, ecx)),
+        ("cmovs", |a| a.cmovs(eax, ecx)),
+        ("cmovns", |a| a.cmovns(eax, ecx)),
+        ("cmovo", |a| a.cmovo(eax, ecx)),
+        ("cmovno", |a| a.cmovno(eax, ecx)),
+        ("cmovp", |a| a.cmovp(eax, ecx)),
+        ("cmovnp", |a| a.cmovnp(eax, ecx)),
+    ];
+    for &(name, build) in CONDITIONAL_MOVES {
+        add(name, &build);
+    }
+
     // Передачи управления — отдельным списком, потому что каждой нужна метка,
     // и повторить эту обвязку восемнадцать раз значило бы спрятать список за
     // обвязкой. Кодируются одинаково в обоих режимах, поэтому ветвления по
@@ -238,15 +283,24 @@ fn an_indirect_transfer_says_the_target_is_computed_not_that_it_is_zero() {
 }
 
 #[test]
-fn an_instruction_with_a_condition_code_that_does_not_branch_is_refused() {
+fn an_instruction_with_a_condition_code_that_does_not_branch_is_a_move_not_a_branch() {
+    use vect_ir::{OpCode, Space};
+
     // `setcc` и `cmovcc` несут код условия и никуда не переходят. Отбор
     // условных переходов по наличию кода условия захватывал и их: `cmovs
     // eax, ecx` поднимался как `CBranch 0x0, SF` — пересылка данных,
     // превращённая в ветвление, да ещё с выдуманной целью.
     //
     // Нашлось это прогоном по настоящему notepad.exe, а не тестом: в тысяче
-    // инструкций таких нашлось шесть. Поэтому тест и стоит здесь — чтобы
-    // второй раз искать не пришлось.
+    // инструкций таких нашлось шесть. Пока лифтер их не умел, тест требовал
+    // отказа; теперь они поднимаются, и он требует того, ради чего стоял
+    // с самого начала: ни одной передачи управления в подъёме и ни одной
+    // выдуманной цели. Что пересылка при этом верна, — дело оракула; здесь
+    // проверяется её вид.
+    //
+    // Заодно — что ни одна операция не пишет во флаг: у обеих семей флаги
+    // только читаются, и запись туда была бы побочным эффектом, которого у
+    // процессора нет.
     let cases: &[(&str, &[u8])] = &[
         // 0f 45 c1 — cmovne eax, ecx
         ("cmovne eax, ecx", &[0x0F, 0x45, 0xC1]),
@@ -255,10 +309,62 @@ fn an_instruction_with_a_condition_code_that_does_not_branch_is_refused() {
         // 0f 95 c0 — setne al
         ("setne al", &[0x0F, 0x95, 0xC0]),
     ];
+    let flags = vect_lift::x86::regfile::CF.offset..=vect_lift::x86::regfile::OF.offset;
 
     for (name, code) in cases {
-        assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
+        let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+        let mut ir = FuncIr::new();
+        X86Lifter::new(64).lift(&insn, &mut ir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!ir.is_empty(), "{name}: пересылка без единой операции");
+
+        for (_, op) in ir.ops() {
+            assert!(
+                !matches!(
+                    op.code,
+                    OpCode::Branch
+                        | OpCode::CBranch
+                        | OpCode::BranchInd
+                        | OpCode::Call
+                        | OpCode::CallInd
+                        | OpCode::Return
+                ),
+                "{name}: пересылка данных поднята как передача управления ({:?})",
+                op.code
+            );
+            if let Some(out) = op.output {
+                assert!(
+                    !(out.space == Space::Register && flags.contains(&out.offset)),
+                    "{name}: запись во флаг по смещению {}",
+                    out.offset
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn cmovcc_reads_its_memory_source_whether_or_not_it_will_use_it() {
+    use vect_ir::OpCode;
+
+    // `cmov r, m` при ложном условии на x86 всё равно обращается к памяти
+    // (SDM; на невыделенной странице это #PF). Оракул этого не видит: в его
+    // мире чтение без последствий, а страница всегда есть. Поэтому свойство
+    // проверяется по виду подъёма: IR не умеет ветвиться внутри инструкции,
+    // и `Load` в нём — безусловный по построению. Достаточно, чтобы он был.
+    //
+    // 48 0f 44 04 24 — cmove rax, [rsp].
+    let code = [0x48, 0x0F, 0x44, 0x04, 0x24];
+    let mut decoder = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    decoder.decode_out(&mut insn);
+    let mut ir = FuncIr::new();
+    X86Lifter::new(64).lift(&insn, &mut ir).expect("cmove rax, [rsp]");
+    assert!(
+        ir.ops().any(|(_, op)| op.code == OpCode::Load),
+        "источник в памяти не прочитан — а процессор его читает при любом условии"
+    );
 }
 
 #[test]
