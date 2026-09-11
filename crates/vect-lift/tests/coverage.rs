@@ -543,6 +543,26 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     add("cvtdq2ps", &|a| a.cvtdq2ps(xmm0, xmm1));
     add("cvtps2pd", &|a| a.cvtps2pd(xmm0, xmm1));
     add("cvtpd2ps", &|a| a.cvtpd2ps(xmm0, xmm1));
+    add("unpckhpd", &|a| a.unpckhpd(xmm0, xmm1));
+    add("unpcklpd", &|a| a.unpcklpd(xmm0, xmm1));
+    add("unpckhps", &|a| a.unpckhps(xmm0, xmm1));
+    add("unpcklps", &|a| a.unpcklps(xmm0, xmm1));
+    add("pextrb", &|a| a.pextrb(eax, xmm0, 1u32));
+    add("pextrw", &|a| a.pextrw(eax, xmm0, 1u32));
+    add("pextrd", &|a| a.pextrd(eax, xmm0, 1u32));
+    add("pinsrb", &|a| a.pinsrb(xmm0, eax, 1u32));
+    add("pinsrw", &|a| a.pinsrw(xmm0, eax, 1u32));
+    add("pinsrd", &|a| a.pinsrd(xmm0, eax, 1u32));
+
+    // `mov r/m, sreg` — три кода одной честной мнемоники `Mov`, отобранные
+    // диспетчером по `Code` раньше неё; здесь все три ширины приёмника.
+    add("mov r16, sreg", &|a| a.mov(ax, ds));
+    if bits == 64 {
+        add("mov m16, sreg", &|a| a.mov(word_ptr(rsp + 8), fs));
+    } else {
+        add("mov m16, sreg", &|a| a.mov(word_ptr(esp + 8), fs));
+    }
+    add("mov r32, sreg", &|a| a.mov(eax, gs));
     if bits == 64 {
         add("paddq m128", &|a| a.paddq(xmm0, xmmword_ptr(rax)));
         add("cvtdq2pd m64", &|a| a.cvtdq2pd(xmm0, qword_ptr(rax)));
@@ -560,6 +580,9 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("cvtsd2si r64", &|a| a.cvtsd2si(rax, xmm0));
         add("cvttss2si r64", &|a| a.cvttss2si(rax, xmm0));
         add("cvtss2si r64", &|a| a.cvtss2si(rax, xmm0));
+        add("mov r64, sreg", &|a| a.mov(rax, fs));
+        add("pextrq", &|a| a.pextrq(rax, xmm0, 1u32));
+        add("pinsrq", &|a| a.pinsrq(xmm0, rax, 1u32));
     }
 
     out

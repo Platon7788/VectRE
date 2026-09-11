@@ -417,3 +417,63 @@ Census (`vectre census`, все пять образов, до → после):
 Итого отказов 32 → 32 (без изменений): семейство `loop` ни в одном из пяти
 образов не встречается, и перепись это подтверждает — задача расширяет покрытие,
 а не census.
+
+### Задача 9 — `INTRINSIC`: `mov r/m, sreg`, `unpck*`, `pextr*`, `pinsr*`
+
+Два независимых довеска к интринсику, оба — «инструкция есть, а входа/семантики
+для неё в модели нет», не отказ.
+
+`unpckhpd`/`unpcklpd`/`unpckhps`/`unpcklps` и `pextrb`/`pextrw`/`pextrd`/`pextrq`/
+`pinsrb`/`pinsrw`/`pinsrd`/`pinsrq` добавлены в `is_intrinsic` как обычные
+упакованные формы — общий механизм `lift_intrinsic` (входы/выходы/дорожки по
+`OpAccess`) их уже покрывал, отдельного кода не потребовалось.
+
+`mov r/m, sreg` — другой случай: мнемоника `Mov` честная, и `Mnemonic::Mov`
+в диспетчере уже занята обычным подъёмом. Три кодировки этой формы
+(`Mov_rm16_Sreg`, `Mov_r32m16_Sreg`, `Mov_r64m16_Sreg`) отбираются по `Code` в
+`lift` до ветки `Mnemonic::Mov` — тем же приёмом, что у строковых `movsd`/
+`cmpsd` — и уходят в `lift_intrinsic`. Сегментный регистр как источник не
+заводит варнода (`regfile` его не знает), и в цикле по операндам
+`lift_intrinsic` он теперь пропускается: не отказ, а честное умолчание об
+одном явном входе, которого сама модель не носит; как приёмник тот же
+сегментный регистр — отказ (в этой форме такого не бывает, но правило общее и
+защищает от будущей формы «оба сегментными»). Ширина явного приёмника —
+`op_size`: 2 у `word ptr`, 4 у `r32` (расширенный селектор в 64-битном
+регистре — как у процессора, `write_operand` зовёт `write_register`, которая
+зануляет верх), 8 у `r64` только в 64-битном режиме.
+
+`mov sreg, r/m16` (обратная форма) — по-прежнему отказ, но проверено, каким
+именно путём: мнемоника `Mov` та же самая честная ветка, `write_operand` для
+регистра-приёмника не находит варнода сегментного регистра и возвращает
+`UnsupportedOperand { mnemonic: "Mov", index: 0 }` — та же порода отказа, что
+у `pxor`/`movd`/`movq` с `mm`, а не отдельная кодировка-исключение, как у
+прямой формы. Строка «чего стадия не поднимает» в `mod.rs` переписана под
+это: было общее «`mov r/m16, sreg`, `hlt` и всё, что не названо выше», стало
+отдельным пунктом с механизмом отказа плюс `hlt` отдельно.
+
+TDD. RED: `mov_from_a_segment_register_is_an_intrinsic_with_no_inputs_and_the_
+destination_as_output` и `mov_a_segment_register_to_memory_is_narrower_and_
+touches_no_register` (`intrinsic_test.rs`) падали с `UnsupportedOperand { mnemonic:
+"Mov", ... }` — сегментный регистр не пропускался; `every_intrinsic_mnemonic_
+yields_exactly_one_opaque_node` (`coverage.rs`) с новыми формами в
+`intrinsics(bits)` падал со списком `Refused` для всех шестнадцати новых строк
+(`unpck*` ×4, `pextr*`/`pinsr*` ×9 общих + `pextrq`/`pinsrq` в 64-битном, три
+формы `mov ..., sreg`). После реализации — зелёные без изменений в тестах.
+
+GREEN: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
+warnings`, `cargo test --workspace` — весь набор зелёный.
+
+Census (`vectre census`, все пять образов, до → после):
+
+| Образ | До | После | Ушло |
+|---|---|---|---|
+| `System32\notepad.exe` (64) | 0 | 0 | — |
+| `System32\kernel32.dll` (64) | 2 | 0 | `Unpckhpd_xmm_xmmm128` 1, `Pextrw_r32_xmm_imm8` 1 |
+| `System32\wintrust.dll` (64) | 0 | 0 | — |
+| `SysWOW64\wintrust.dll` (32) | 12 | 0 | `Mov_rm16_Sreg` 12 |
+| `SysWOW64\notepad.exe` (32) | 18 | 0 | `Mov_rm16_Sreg` 18 |
+
+Итого отказов 32 → 0: `Mov_rm16_Sreg` −30 (12 + 18 на двух 32-битных
+образах), `Unpckhpd_xmm_xmmm128` −1, `Pextrw_r32_xmm_imm8` −1 — ровно план.
+Ворота стадии (`vectre census`) на всех пяти образах теперь печатают ноль
+отказов.
