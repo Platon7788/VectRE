@@ -453,3 +453,45 @@ fn an_immediate_push_fills_the_whole_slot() {
         .unwrap_or_else(|e| panic!("push {imm} / pop rcx: {e:?}"));
     }
 }
+
+#[test]
+fn signed_and_unsigned_conditions_agree_where_they_differ() {
+    // Пара, на которой знаковое и беззнаковое сравнение расходятся: -1 меньше
+    // единицы знаково и больше беззнаково. Условие, собранное не из тех
+    // флагов, здесь и вылезет.
+    let pairs: &[(u64, u64)] =
+        &[(0, 0), (1, 0), (0, 1), (u64::MAX, 1), (1, u64::MAX), (0x7FFF_FFFF_FFFF_FFFF, u64::MAX)];
+
+    // Тип указан явно: без него массив разнородных замыканий не собрать.
+    // Указатель на функцию `Copy`, поэтому `*build` в цикле законно.
+    type Build = fn(&mut CodeAssembler, &mut CodeLabel) -> Result<(), IcedError>;
+    let conditions: &[(&str, Build)] = &[
+        ("jl", |a, t| a.jl(*t)),
+        ("jb", |a, t| a.jb(*t)),
+        ("jg", |a, t| a.jg(*t)),
+        ("ja", |a, t| a.ja(*t)),
+        ("je", |a, t| a.je(*t)),
+        ("jle", |a, t| a.jle(*t)),
+    ];
+
+    for &(name, build) in conditions {
+        let mut outcomes = Vec::new();
+        for &(lhs, rhs) in pairs {
+            let mut o = Oracle::new(64);
+            let taken = o
+                .check_branch(lhs, rhs, build)
+                .unwrap_or_else(|e| panic!("{name} {lhs:#x},{rhs:#x}: {e:?}"));
+            outcomes.push(taken);
+        }
+
+        // Ворота, неспособные упасть, — не ворота. Лифтер, который вовсе не
+        // сообщает о переходе, отвечает «провалились» всегда и совпал бы с
+        // эмулятором на каждой паре, где переход не берётся. Поэтому от
+        // шести пар требуются обе развязки: тогда совпадение что-то значит.
+        assert!(
+            outcomes.iter().any(|&t| t) && outcomes.iter().any(|&t| !t),
+            "{name}: все шесть пар дали одну развязку ({outcomes:?}) — \
+             тест не отличает взятый переход от провала"
+        );
+    }
+}

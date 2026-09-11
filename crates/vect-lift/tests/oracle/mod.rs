@@ -105,6 +105,93 @@ impl Oracle {
         self.run(build, true)
     }
 
+    /// Собрать `cmp` с заданными операндами и `jcc`, затем сравнить, взят ли
+    /// переход.
+    ///
+    /// Эмулятор отвечает своим `RIP` после исполнения; лифтер — тем, что
+    /// сказал `taken_branch`. Это единственный наблюдаемый эффект условного
+    /// перехода, и сравнивать его надо отдельно от регистров.
+    ///
+    /// Возвращает, был ли переход взят, — не ради самого факта, а чтобы тест
+    /// мог потребовать обе развязки. Без этого лифтер, вовсе не сообщающий о
+    /// переходе, прошёл бы все пары, на которых переход не берётся.
+    pub fn check_branch(
+        &mut self,
+        lhs: u64,
+        rhs: u64,
+        build: impl FnOnce(
+            &mut CodeAssembler,
+            &mut iced_x86::code_asm::CodeLabel,
+        ) -> Result<(), IcedError>,
+    ) -> Result<bool, OracleError> {
+        use iced_x86::code_asm::*;
+
+        let mut asm = CodeAssembler::new(self.bits).map_err(OracleError::Assemble)?;
+        let mut taken = asm.create_label();
+        asm.mov(rax, lhs as i64).map_err(OracleError::Assemble)?;
+        asm.mov(rcx, rhs as i64).map_err(OracleError::Assemble)?;
+        asm.cmp(rax, rcx).map_err(OracleError::Assemble)?;
+        build(&mut asm, &mut taken).map_err(OracleError::Assemble)?;
+        asm.nop().map_err(OracleError::Assemble)?;
+        asm.set_label(&mut taken).map_err(OracleError::Assemble)?;
+        asm.nop().map_err(OracleError::Assemble)?;
+        let code = asm.assemble(CODE).map_err(OracleError::Assemble)?;
+
+        // Эмулятор: исполнить всё и посмотреть, где оказался RIP относительно
+        // инструкции, следующей за переходом.
+        let mode = if self.bits == 64 { EngineMode::Mode64 } else { EngineMode::Mode32 };
+        let mut engine = Engine::new(mode);
+        engine
+            .memory
+            .map(CODE, PAGE, Permission::ALL)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine
+            .memory
+            .map(DATA, PAGE, Permission::ALL)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine.memory.write(CODE, &code).map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine.reg_write(RemuReg::RSP, DATA + 0x800);
+
+        // Три инструкции подготовки, затем переход: останавливаемся сразу
+        // после него и читаем RIP.
+        engine
+            .emu_start(CODE, CODE + code.len() as u64, 0, 4)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        let emulated_rip = engine.reg_read(RemuReg::RIP);
+
+        // Лифтер: поднять те же четыре инструкции и исполнить их.
+        let mut decoder = Decoder::with_ip(self.bits, &code, CODE, DecoderOptions::NONE);
+        let lifter = X86Lifter::new(self.bits);
+        let mut machine = Machine::new(regfile::REG_FILE_BYTES);
+        machine.map(DATA, PAGE);
+        machine
+            .write(&Varnode::reg(32, 8), DATA + 0x800)
+            .map_err(|e| OracleError::Interpret(e.to_string()))?;
+
+        let mut fallthrough = CODE;
+        for _ in 0..4 {
+            let mut insn = Instruction::default();
+            decoder.decode_out(&mut insn);
+            let mut ir = FuncIr::new();
+            lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+            machine.clear_branch();
+            for (_, op) in ir.ops() {
+                machine.step_op(op).map_err(|e| OracleError::Interpret(e.to_string()))?;
+            }
+            fallthrough = insn.next_ip();
+        }
+        let lifted_rip = machine.taken_branch().unwrap_or(fallthrough);
+
+        if emulated_rip != lifted_rip {
+            return Err(OracleError::Diverged(Divergence {
+                what: "rip после условного перехода".into(),
+                emulated: emulated_rip,
+                lifted: lifted_rip,
+            }));
+        }
+        Ok(emulated_rip != fallthrough)
+    }
+
     fn run(
         &mut self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
