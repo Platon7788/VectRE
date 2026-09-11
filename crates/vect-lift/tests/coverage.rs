@@ -64,6 +64,12 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("xchg", &|a| a.xchg(rax, rcx));
         add("xadd", &|a| a.xadd(rax, rcx));
         add("bswap", &|a| a.bswap(rax));
+        add("cmpxchg", &|a| a.cmpxchg(rax, rcx));
+        add("cmpxchg m, r", &|a| a.cmpxchg(qword_ptr(rsp + 8), rcx));
+        add("cmpxchg8b", &|a| a.cmpxchg8b(qword_ptr(rsp + 8)));
+        // `cmpxchg16b` требует `REX.W`: как `cdqe`/`cqo`, в 32-битном режиме
+        // этой кодировки не существует.
+        add("cmpxchg16b", &|a| a.cmpxchg16b(xmmword_ptr(rsp + 16)));
         // `imul` — три формы с разной арностью, и одной строкой перепись
         // засвидетельствовала бы только одну из них.
         add("imul", &|a| a.imul(rcx));
@@ -163,6 +169,9 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("xchg", &|a| a.xchg(eax, ecx));
         add("xadd", &|a| a.xadd(eax, ecx));
         add("bswap", &|a| a.bswap(eax));
+        add("cmpxchg", &|a| a.cmpxchg(eax, ecx));
+        add("cmpxchg m, r", &|a| a.cmpxchg(dword_ptr(esp + 8), ecx));
+        add("cmpxchg8b", &|a| a.cmpxchg8b(qword_ptr(esp + 8)));
         add("imul", &|a| a.imul(ecx));
         add("imul r, r/m", &|a| a.imul_2(eax, ecx));
         add("imul r, r/m, imm", &|a| a.imul_3(eax, ecx, 0x1234i32));

@@ -316,7 +316,7 @@ impl super::X86Lifter {
 /// сводится к `(a & mask) | (b & !mask)`. Отрицание — `IntNegate`, а не
 /// вычитание из константы: это одна и та же операция, но у первой имя
 /// говорит, что делается, а у второй его надо восстанавливать из нуля.
-fn select(e: &mut Emitter<'_>, cond: Varnode, a: Varnode, b: Varnode) -> Varnode {
+pub(super) fn select(e: &mut Emitter<'_>, cond: Varnode, a: Varnode, b: Varnode) -> Varnode {
     let width = a.size;
     let wide = e.temp(width);
     e.unary(OpCode::IntZExt, wide, cond);

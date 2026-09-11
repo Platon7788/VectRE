@@ -631,3 +631,25 @@ fn rep_string_ops_agree_in_32_bit_mode() {
     })
     .expect("repne scasb");
 }
+
+#[test]
+fn cmpxchg_agrees_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.cmpxchg(ecx, edx)).expect("cmpxchg r32, r32");
+    o.check(|a| a.cmpxchg(dword_ptr(esp + 8), edx)).expect("cmpxchg m32, r32");
+    o.check(|a| {
+        a.mov(dword_ptr(esp + 8), eax)?;
+        a.cmpxchg(dword_ptr(esp + 8), edx)
+    })
+    .expect("cmpxchg m32 on success");
+    // Приёмник — сам аккумулятор: как и в 64-битном режиме, сравнение
+    // вырождается в тождество, ZF всегда единица.
+    o.check(|a| a.cmpxchg(eax, ecx)).expect("cmpxchg eax, ecx (приёмник — аккумулятор)");
+    o.check(|a| a.cmpxchg8b(qword_ptr(esp + 8))).expect("cmpxchg8b");
+    o.check(|a| {
+        a.mov(dword_ptr(esp + 8), eax)?;
+        a.mov(dword_ptr(esp + 12), edx)?;
+        a.cmpxchg8b(qword_ptr(esp + 8))
+    })
+    .expect("cmpxchg8b on success");
+}

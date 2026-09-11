@@ -717,6 +717,71 @@ fn xadd_on_one_register_doubles_it_as_the_processor_does() {
 }
 
 #[test]
+fn cmpxchg_writes_the_destination_always_and_the_accumulator_only_on_mismatch() {
+    // Состояния с равными rax и [m] — не случайность: `mov [rsp+8], rax`
+    // перед половиной форм делает сравнение успешным, вторая половина
+    // сравнивает со случайной страницей. Измерено на хосте: при успехе
+    // rax не тронут (верх 32-битной формы сохраняется), при неудаче — eax
+    // пишется с обнулением верха.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmpxchg(rcx, rdx)).expect("cmpxchg r64, r64");
+    o.check(|a| a.cmpxchg(ecx, edx)).expect("cmpxchg r32, r32");
+    o.check(|a| a.cmpxchg(cx, dx)).expect("cmpxchg r16, r16");
+    o.check(|a| a.cmpxchg(cl, dl)).expect("cmpxchg r8, r8");
+    o.check(|a| a.cmpxchg(qword_ptr(rsp + 8), rdx)).expect("cmpxchg m64, r64");
+    o.check(|a| a.cmpxchg(dword_ptr(rsp + 8), edx)).expect("cmpxchg m32, r32");
+    o.check(|a| {
+        a.mov(qword_ptr(rsp + 8), rax)?;
+        a.cmpxchg(qword_ptr(rsp + 8), rdx)
+    })
+    .expect("cmpxchg m64 on success");
+    o.check(|a| {
+        a.mov(dword_ptr(rsp + 8), eax)?;
+        a.cmpxchg(dword_ptr(rsp + 8), edx)
+    })
+    .expect("cmpxchg m32 on success keeps the upper half of rax");
+    o.check(|a| {
+        a.mov(rcx, rax)?;
+        a.lock().cmpxchg(qword_ptr(rsp + 8), rcx)
+    })
+    .expect("lock cmpxchg");
+    // Приёмник — сам аккумулятор: сравнение вырождается в тождество, и
+    // ZF обязан быть единицей на каждом из тридцати двух состояний.
+    o.check(|a| a.cmpxchg(rax, rax)).expect("cmpxchg rax, rax");
+    o.check(|a| a.cmpxchg(eax, ecx)).expect("cmpxchg eax, ecx (приёмник — аккумулятор)");
+}
+
+#[test]
+fn cmpxchg8b_and_16b_compare_the_pair_and_write_only_zf() {
+    // `cmpxchg16b` требует 16-байтного выравнивания: `STACK = DATA + 0x800`
+    // выровнен, и `rsp + 16` остаётся выровненным вместе с ним.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmpxchg8b(qword_ptr(rsp + 8))).expect("cmpxchg8b");
+    o.check(|a| {
+        a.mov(dword_ptr(rsp + 8), eax)?;
+        a.mov(dword_ptr(rsp + 12), edx)?;
+        a.cmpxchg8b(qword_ptr(rsp + 8))
+    })
+    .expect("cmpxchg8b on success");
+    o.check(|a| a.cmpxchg16b(xmmword_ptr(rsp + 16))).expect("cmpxchg16b");
+    o.check(|a| {
+        a.mov(qword_ptr(rsp + 16), rax)?;
+        a.mov(qword_ptr(rsp + 24), rdx)?;
+        a.cmpxchg16b(xmmword_ptr(rsp + 16))
+    })
+    .expect("cmpxchg16b on success");
+}
+
+#[test]
+fn the_cmpxchg_gate_can_fail() {
+    let mut o = Oracle::new(64);
+    assert!(matches!(
+        o.check_against_wrong_lift(|a| a.cmpxchg(rcx, rdx)),
+        Err(OracleError::Diverged(_))
+    ));
+}
+
+#[test]
 fn bswap_reverses_bytes_in_both_widths() {
     let mut o = Oracle::new(64);
     o.check(|a| a.bswap(rax)).expect("bswap r64");
