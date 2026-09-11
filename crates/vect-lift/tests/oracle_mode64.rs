@@ -141,19 +141,43 @@ fn logical_operations_clear_carry_and_overflow() {
 #[test]
 fn increment_and_decrement_leave_carry_alone() {
     // inc и dec — единственные арифметические инструкции, не трогающие CF.
-    // Если бы оракул сравнивал флаги выборочно, это и осталось бы незамеченным.
+    //
+    // Проверять это на значении, которое при ±1 не переносится, бессмысленно:
+    // и «флаг оставлен как был», и «флаг пересчитан и вышел ноль» дают ноль,
+    // и тест их не различает. Поэтому CF сперва выставляется в единицу
+    // настоящим сложением, и только потом спрашивается, пережил ли он inc.
     let mut o = Oracle::new(64);
-    o.check(|a| a.inc(rax)).expect("inc rax");
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.add(rax, 1i32)?;
+        a.inc(rcx)
+    })
+    .expect("inc сохраняет CF");
+
     let mut o = Oracle::new(64);
-    o.check(|a| a.dec(rax)).expect("dec rax");
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.add(rax, 1i32)?;
+        a.dec(rcx)
+    })
+    .expect("dec сохраняет CF");
 }
 
 #[test]
 fn negation_and_complement_agree() {
     let mut o = Oracle::new(64);
     o.check(|a| a.neg(rax)).expect("neg rax");
+
+    // `not` не трогает ни одного флага — единственная логическая инструкция,
+    // которая этого не делает. И доказывается это только на ненулевом
+    // состоянии флагов, по той же причине, что у inc и dec выше.
     let mut o = Oracle::new(64);
-    o.check(|a| a.not(rax)).expect("not rax");
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.add(rax, 1i32)?;
+        a.not(rcx)
+    })
+    .expect("not сохраняет флаги");
 }
 
 #[test]

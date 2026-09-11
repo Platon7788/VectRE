@@ -106,15 +106,19 @@ impl super::X86Lifter {
         // Двухместные.
         let a = read_operand(&mut e, insn, 0, ptr)?;
         let b_raw = read_operand(&mut e, insn, 1, ptr)?;
-        // Непосредственный операнд приходит в ширине кодировки; приводим к
-        // ширине приёмника, потому что вся арифметика идёт в ней.
-        let b = if b_raw.size == a.size {
-            b_raw
-        } else {
-            let widened = e.temp(a.size);
-            e.unary(OpCode::IntSExt, widened, b_raw);
-            widened
-        };
+        // Непосредственный операнд приходит из `read_operand` уже приведённым
+        // к ширине приёмника, так что ширины обязаны совпасть. Молча расширять
+        // здесь — значит завести ветку, которая никогда не исполняется и
+        // потому никогда не проверяется; а если она вдруг исполнится, это
+        // означает, что изменился конвейер операндов, и узнать об этом надо
+        // громко.
+        if b_raw.size != a.size {
+            return Err(LiftError::Unsupported(format!(
+                "{m:?}: ширины операндов {} и {} разошлись",
+                a.size, b_raw.size
+            )));
+        }
+        let b = b_raw;
         let result = e.temp(a.size);
 
         match m {
