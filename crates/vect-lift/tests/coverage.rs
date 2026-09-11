@@ -68,6 +68,33 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("movsxd", &|a| a.movsxd(rax, ecx));
         add("cdqe", &|a| a.cdqe());
         add("cqo", &|a| a.cqo());
+        // SSE-формы с памятью: адрес через `rsp`, и потому по режимам.
+        add("movups r, m", &|a| a.movups(xmm0, xmmword_ptr(rsp + 0x10)));
+        add("movups m, r", &|a| a.movups(xmmword_ptr(rsp + 0x10), xmm0));
+        add("movaps m, r", &|a| a.movaps(xmmword_ptr(rsp + 0x10), xmm0));
+        add("movdqa r, m", &|a| a.movdqa(xmm0, xmmword_ptr(rsp + 0x10)));
+        add("movdqu m, r", &|a| a.movdqu(xmmword_ptr(rsp + 0x10), xmm0));
+        add("movsd r, m", &|a| a.movsd_2(xmm0, qword_ptr(rsp + 8)));
+        add("movsd m, r", &|a| a.movsd_2(qword_ptr(rsp + 8), xmm0));
+        add("movss r, m", &|a| a.movss(xmm0, dword_ptr(rsp + 8)));
+        add("movss m, r", &|a| a.movss(dword_ptr(rsp + 8), xmm0));
+        add("movlpd r, m", &|a| a.movlpd(xmm0, qword_ptr(rsp + 8)));
+        add("movlpd m, r", &|a| a.movlpd(qword_ptr(rsp + 8), xmm0));
+        add("movlps r, m", &|a| a.movlps(xmm0, qword_ptr(rsp + 8)));
+        add("movlps m, r", &|a| a.movlps(qword_ptr(rsp + 8), xmm0));
+        add("movhpd r, m", &|a| a.movhpd(xmm0, qword_ptr(rsp + 8)));
+        add("movhpd m, r", &|a| a.movhpd(qword_ptr(rsp + 8), xmm0));
+        add("movhps r, m", &|a| a.movhps(xmm0, qword_ptr(rsp + 8)));
+        add("movhps m, r", &|a| a.movhps(qword_ptr(rsp + 8), xmm0));
+        add("movd xmm, m32", &|a| a.movd(xmm0, dword_ptr(rsp + 8)));
+        add("movd m32, xmm", &|a| a.movd(dword_ptr(rsp + 8), xmm0));
+        add("movq xmm, m64", &|a| a.movq(xmm0, qword_ptr(rsp + 8)));
+        add("movq m64, xmm", &|a| a.movq(qword_ptr(rsp + 8), xmm0));
+        add("pxor r, m", &|a| a.pxor(xmm0, xmmword_ptr(rsp + 0x10)));
+        add("andnps r, m", &|a| a.andnps(xmm0, xmmword_ptr(rsp + 0x10)));
+        // Только с REX.W: 64-битного общего регистра в 32-битном режиме нет.
+        add("movq xmm, r64", &|a| a.movq(xmm0, rax));
+        add("movq r64, xmm", &|a| a.movq(rax, xmm0));
     } else {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
@@ -110,6 +137,63 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("mul", &|a| a.mul(ecx));
         add("div", &|a| a.div(ecx));
         add("idiv", &|a| a.idiv(ecx));
+        add("movups r, m", &|a| a.movups(xmm0, xmmword_ptr(esp + 0x10)));
+        add("movups m, r", &|a| a.movups(xmmword_ptr(esp + 0x10), xmm0));
+        add("movaps m, r", &|a| a.movaps(xmmword_ptr(esp + 0x10), xmm0));
+        add("movdqa r, m", &|a| a.movdqa(xmm0, xmmword_ptr(esp + 0x10)));
+        add("movdqu m, r", &|a| a.movdqu(xmmword_ptr(esp + 0x10), xmm0));
+        add("movsd r, m", &|a| a.movsd_2(xmm0, qword_ptr(esp + 8)));
+        add("movsd m, r", &|a| a.movsd_2(qword_ptr(esp + 8), xmm0));
+        add("movss r, m", &|a| a.movss(xmm0, dword_ptr(esp + 8)));
+        add("movss m, r", &|a| a.movss(dword_ptr(esp + 8), xmm0));
+        add("movlpd r, m", &|a| a.movlpd(xmm0, qword_ptr(esp + 8)));
+        add("movlpd m, r", &|a| a.movlpd(qword_ptr(esp + 8), xmm0));
+        add("movlps r, m", &|a| a.movlps(xmm0, qword_ptr(esp + 8)));
+        add("movlps m, r", &|a| a.movlps(qword_ptr(esp + 8), xmm0));
+        add("movhpd r, m", &|a| a.movhpd(xmm0, qword_ptr(esp + 8)));
+        add("movhpd m, r", &|a| a.movhpd(qword_ptr(esp + 8), xmm0));
+        add("movhps r, m", &|a| a.movhps(xmm0, qword_ptr(esp + 8)));
+        add("movhps m, r", &|a| a.movhps(qword_ptr(esp + 8), xmm0));
+        add("movd xmm, m32", &|a| a.movd(xmm0, dword_ptr(esp + 8)));
+        add("movd m32, xmm", &|a| a.movd(dword_ptr(esp + 8), xmm0));
+        add("movq xmm, m64", &|a| a.movq(xmm0, qword_ptr(esp + 8)));
+        add("movq m64, xmm", &|a| a.movq(qword_ptr(esp + 8), xmm0));
+        add("pxor r, m", &|a| a.pxor(xmm0, xmmword_ptr(esp + 0x10)));
+        add("andnps r, m", &|a| a.andnps(xmm0, xmmword_ptr(esp + 0x10)));
+    }
+
+    // SSE между регистрами — одним списком на оба режима: `xmm0..7` и
+    // `eax` кодируются одинаково в обоих. Каждая мнемоника с регистровой
+    // формой названа, потому что диспетчер отбирает их поимённо; формы с
+    // памятью — выше, по режимам, из-за базы адреса.
+    type Plain = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    const VECTOR_REGISTER_FORMS: &[(&str, Plain)] = &[
+        ("movups", |a| a.movups(xmm0, xmm1)),
+        ("movaps", |a| a.movaps(xmm0, xmm1)),
+        ("movupd", |a| a.movupd(xmm0, xmm1)),
+        ("movapd", |a| a.movapd(xmm0, xmm1)),
+        ("movdqa", |a| a.movdqa(xmm0, xmm1)),
+        ("movdqu", |a| a.movdqu(xmm0, xmm1)),
+        ("movsd r, r", |a| a.movsd_2(xmm0, xmm1)),
+        ("movss r, r", |a| a.movss(xmm0, xmm1)),
+        ("movd xmm, r32", |a| a.movd(xmm0, eax)),
+        ("movd r32, xmm", |a| a.movd(eax, xmm0)),
+        ("movq xmm, xmm", |a| a.movq(xmm0, xmm1)),
+        ("xorps", |a| a.xorps(xmm0, xmm1)),
+        ("xorpd", |a| a.xorpd(xmm0, xmm1)),
+        ("pxor", |a| a.pxor(xmm0, xmm1)),
+        ("andps", |a| a.andps(xmm0, xmm1)),
+        ("andpd", |a| a.andpd(xmm0, xmm1)),
+        ("pand", |a| a.pand(xmm0, xmm1)),
+        ("andnps", |a| a.andnps(xmm0, xmm1)),
+        ("andnpd", |a| a.andnpd(xmm0, xmm1)),
+        ("pandn", |a| a.pandn(xmm0, xmm1)),
+        ("orps", |a| a.orps(xmm0, xmm1)),
+        ("orpd", |a| a.orpd(xmm0, xmm1)),
+        ("por", |a| a.por(xmm0, xmm1)),
+    ];
+    for &(name, build) in VECTOR_REGISTER_FORMS {
+        add(name, &build);
     }
 
     // Условные пересылки — тоже списком: их тридцать две, и различает их
@@ -118,7 +202,6 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     // диспетчере иначе не заметил бы никто. Формы одни на оба режима, как у
     // передач управления: `al` и `eax` кодируются одинаково в обоих, а
     // ширина приёмника — дело оракула, не переписи.
-    type Plain = fn(&mut CodeAssembler) -> Result<(), IcedError>;
     const CONDITIONAL_MOVES: &[(&str, Plain)] = &[
         ("sete", |a| a.sete(al)),
         ("setne", |a| a.setne(al)),
@@ -383,6 +466,37 @@ fn the_loop_family_is_refused_because_its_condition_lives_in_a_register() {
         ("jrcxz", &[0xE3, 0x00]),
     ];
 
+    for (name, code) in cases {
+        assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
+    }
+}
+
+#[test]
+fn the_string_movsd_is_refused_and_the_vector_one_is_not() {
+    // У iced обе — `Mnemonic::Movsd`: `a5` — `movs dword [rdi], [rsi]`, а
+    // `f2 0f 10 c1` — `movsd xmm0, xmm1`. Диспетчер отправляет мнемонику в
+    // SSE, и там строковая форма обязана получить отказ, а не подъём как
+    // векторной пересылки с двумя памятными операндами. Различает их вид
+    // операндов: у строковой нет xmm.
+    assert_eq!(lift_one(64, &[0xA5]), Lifted::Refused, "строковая movsd");
+    assert!(matches!(lift_one(64, &[0xF2, 0x0F, 0x10, 0xC1]), Lifted::Ops(_)), "векторная movsd");
+}
+
+#[test]
+fn the_mmx_forms_of_shared_mnemonics_are_refused() {
+    // `pxor`, `movd`, `movq` существуют и для mm-регистров, под теми же
+    // мнемониками. У MMX варнода нет, и формы с ним отказывают на операнде,
+    // а не поднимаются в запись куда попало.
+    let cases: &[(&str, &[u8])] = &[
+        // 0f ef c1 — pxor mm0, mm1
+        ("pxor mm0, mm1", &[0x0F, 0xEF, 0xC1]),
+        // 0f 6e c0 — movd mm0, eax
+        ("movd mm0, eax", &[0x0F, 0x6E, 0xC0]),
+        // 0f 7e c0 — movd eax, mm0
+        ("movd eax, mm0", &[0x0F, 0x7E, 0xC0]),
+        // 0f 6f c1 — movq mm0, mm1
+        ("movq mm0, mm1", &[0x0F, 0x6F, 0xC1]),
+    ];
     for (name, code) in cases {
         assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
     }

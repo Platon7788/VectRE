@@ -1009,3 +1009,127 @@ fn cmovcc_zeroes_the_upper_half_of_a_32_bit_name_even_when_it_does_not_move() {
     o.check(|a| a.cmovl(rax, qword_ptr(rsp + 8))).expect("cmovl r64, m64");
     o.check(|a| a.cmovg(r8d, r9d)).expect("cmovg r8d, r9d — обнуление и у старших восьми");
 }
+
+#[test]
+fn full_width_vector_moves_agree() {
+    // Шестнадцать байт целиком, во всех формах операндов. Шесть мнемоник
+    // различаются только тем, как процессор обращается с выравниванием и
+    // с портами исполнения, — семантика у них одна, и здесь она одна.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movups(xmm0, xmm1)).expect("movups r, r");
+    o.check(|a| a.movups(xmm2, xmmword_ptr(rsp + 0x10))).expect("movups r, m");
+    o.check(|a| a.movups(xmmword_ptr(rsp + 0x20), xmm3)).expect("movups m, r");
+    // Невыровненный адрес: `movups` его допускает, и лифтер тоже.
+    o.check(|a| a.movups(xmm4, xmmword_ptr(rsp + 0x13))).expect("movups r, m — не по 16");
+    o.check(|a| a.movaps(xmm4, xmm5)).expect("movaps r, r");
+    o.check(|a| a.movaps(xmm6, xmmword_ptr(rsp + 0x30))).expect("movaps r, m");
+    o.check(|a| a.movaps(xmmword_ptr(rsp + 0x40), xmm7)).expect("movaps m, r");
+    o.check(|a| a.movupd(xmm0, xmm1)).expect("movupd r, r");
+    o.check(|a| a.movupd(xmm2, xmmword_ptr(rsp + 0x10))).expect("movupd r, m");
+    o.check(|a| a.movupd(xmmword_ptr(rsp + 0x20), xmm3)).expect("movupd m, r");
+    o.check(|a| a.movapd(xmm0, xmm1)).expect("movapd r, r");
+    o.check(|a| a.movapd(xmm2, xmmword_ptr(rsp + 0x10))).expect("movapd r, m");
+    o.check(|a| a.movapd(xmmword_ptr(rsp + 0x20), xmm3)).expect("movapd m, r");
+    o.check(|a| a.movdqa(xmm0, xmm1)).expect("movdqa r, r");
+    o.check(|a| a.movdqa(xmm6, xmmword_ptr(rsp + 0x30))).expect("movdqa r, m");
+    o.check(|a| a.movdqa(xmmword_ptr(rsp + 0x40), xmm7)).expect("movdqa m, r");
+    o.check(|a| a.movdqu(xmm0, xmm1)).expect("movdqu r, r");
+    o.check(|a| a.movdqu(xmm6, xmmword_ptr(rsp + 0x30))).expect("movdqu r, m");
+    o.check(|a| a.movdqu(xmmword_ptr(rsp + 0x40), xmm7)).expect("movdqu m, r");
+    // Верхние восемь: их номер приходит через REX, и смещение в файле —
+    // через ту же арифметику, что у младших.
+    o.check(|a| a.movaps(xmm15, xmm8)).expect("movaps xmm15, xmm8");
+    o.check(|a| a.movdqu(xmmword_ptr(rsp + 0x50), xmm9)).expect("movdqu m, xmm9");
+    o.check(|a| a.movups(xmm14, xmmword_ptr(rsp + 0x60))).expect("movups xmm14, m");
+}
+
+#[test]
+fn partial_vector_moves_touch_only_the_lane_they_name() {
+    // SDM, «Operation» у каждой: из регистра в регистр — только младшая
+    // дорожка, остальное приёмника сохраняется; из памяти в регистр — то же
+    // плюс обнуление всего выше дорожки; в память — дорожка и ничего кроме.
+    // Правило про верх не симметрично, и это худшее место для догадки:
+    // состояния с ненулевым верхом здесь не запас, а необходимость.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movsd_2(xmm0, xmm1)).expect("movsd r, r — верх приёмника сохраняется");
+    o.check(|a| a.movsd_2(xmm0, qword_ptr(rsp + 8))).expect("movsd r, m — верх обнуляется");
+    o.check(|a| a.movsd_2(qword_ptr(rsp + 8), xmm0)).expect("movsd m, r");
+    o.check(|a| a.movsd_2(xmm12, xmm13)).expect("movsd xmm12, xmm13");
+    o.check(|a| a.movss(xmm0, xmm1)).expect("movss r, r — выше четырёх байт сохраняется");
+    o.check(|a| a.movss(xmm0, dword_ptr(rsp + 8))).expect("movss r, m — выше четырёх обнуляется");
+    o.check(|a| a.movss(dword_ptr(rsp + 8), xmm0)).expect("movss m, r");
+    // Половины: без обнуления другой половины в любой форме.
+    o.check(|a| a.movlpd(xmm0, qword_ptr(rsp + 8))).expect("movlpd r, m — низ, верх сохраняется");
+    o.check(|a| a.movlpd(qword_ptr(rsp + 8), xmm0)).expect("movlpd m, r — низ");
+    o.check(|a| a.movlps(xmm0, qword_ptr(rsp + 8))).expect("movlps r, m");
+    o.check(|a| a.movlps(qword_ptr(rsp + 8), xmm0)).expect("movlps m, r");
+    o.check(|a| a.movhpd(xmm0, qword_ptr(rsp + 8))).expect("movhpd r, m — верх, низ сохраняется");
+    o.check(|a| a.movhpd(qword_ptr(rsp + 8), xmm0)).expect("movhpd m, r — в память идёт ВЕРХ");
+    o.check(|a| a.movhps(xmm0, qword_ptr(rsp + 8))).expect("movhps r, m");
+    o.check(|a| a.movhps(qword_ptr(rsp + 8), xmm0)).expect("movhps m, r");
+    o.check(|a| a.movhps(xmm11, qword_ptr(rsp + 8))).expect("movhps xmm11, m");
+}
+
+#[test]
+fn moves_between_vector_and_scalar_registers_zero_extend_into_the_vector() {
+    // `movd`/`movq` в xmm обнуляют всё выше дорожки — включая регистровую
+    // форму `movq xmm, xmm`, единственную пересылку регистр-регистр в этом
+    // семействе, которая верх НЕ сохраняет. Из xmm — младшие байты, и в
+    // 64-битном режиме `movd r32` подчиняется общему правилу обнуления
+    // старшей половины.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movd(xmm0, eax)).expect("movd xmm, r32 — обнуляет остальное");
+    o.check(|a| a.movd(xmm0, dword_ptr(rsp + 8))).expect("movd xmm, m32");
+    o.check(|a| a.movq(xmm0, rax)).expect("movq xmm, r64");
+    o.check(|a| a.movq(xmm0, qword_ptr(rsp + 8))).expect("movq xmm, m64");
+    o.check(|a| a.movd(eax, xmm0)).expect("movd r32, xmm — верх rax обнуляется");
+    o.check(|a| a.movd(dword_ptr(rsp + 8), xmm0)).expect("movd m32, xmm");
+    o.check(|a| a.movq(rax, xmm0)).expect("movq r64, xmm");
+    o.check(|a| a.movq(qword_ptr(rsp + 8), xmm0)).expect("movq m64, xmm");
+    o.check(|a| a.movq(xmm0, xmm1)).expect("movq xmm, xmm — обнуляет верх");
+    o.check(|a| a.movq(r9, xmm11)).expect("movq r9, xmm11");
+    o.check(|a| a.movd(xmm10, r8d)).expect("movd xmm10, r8d");
+}
+
+#[test]
+fn vector_bitwise_ops_agree() {
+    // Побитовые на 128 бит: имя различает тип данных ради портов
+    // исполнения, результат от него не зависит. `andn` — `(NOT a) AND b`,
+    // и порядок операндов тут единственное, в чём можно ошибиться.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.xorps(xmm0, xmm0)).expect("xorps self — идиома обнуления");
+    o.check(|a| a.xorps(xmm0, xmm1)).expect("xorps");
+    o.check(|a| a.xorps(xmm0, xmmword_ptr(rsp + 0x10))).expect("xorps m");
+    o.check(|a| a.xorpd(xmm0, xmm1)).expect("xorpd");
+    o.check(|a| a.pxor(xmm0, xmm1)).expect("pxor");
+    o.check(|a| a.pxor(xmm0, xmmword_ptr(rsp + 0x10))).expect("pxor m");
+    o.check(|a| a.andps(xmm0, xmm1)).expect("andps");
+    o.check(|a| a.andpd(xmm0, xmm1)).expect("andpd");
+    o.check(|a| a.pand(xmm0, xmm1)).expect("pand");
+    o.check(|a| a.pand(xmm0, xmmword_ptr(rsp + 0x10))).expect("pand m");
+    o.check(|a| a.andnps(xmm0, xmm1)).expect("andnps — NOT a AND b");
+    o.check(|a| a.andnpd(xmm0, xmm1)).expect("andnpd");
+    o.check(|a| a.pandn(xmm0, xmm1)).expect("pandn");
+    o.check(|a| a.pandn(xmm0, xmmword_ptr(rsp + 0x10))).expect("pandn m");
+    o.check(|a| a.orps(xmm0, xmm1)).expect("orps");
+    o.check(|a| a.orpd(xmm0, xmm1)).expect("orpd");
+    o.check(|a| a.por(xmm0, xmm1)).expect("por");
+    o.check(|a| a.por(xmm0, xmmword_ptr(rsp + 0x10))).expect("por m");
+    o.check(|a| a.pxor(xmm9, xmm10)).expect("pxor xmm9, xmm10");
+    o.check(|a| a.andnps(xmm15, xmm8)).expect("andnps xmm15, xmm8");
+}
+
+#[test]
+fn a_misaligned_aligned_move_faults_on_the_emulator_and_is_not_a_divergence() {
+    // `movaps` по адресу не по шестнадцати — #GP на процессоре, и remu64
+    // это воспроизводит. Лифтер выравнивание не моделирует: у него это та
+    // же пересылка, что `movups`, — исключение, а не значение, и в VIR ему
+    // пока некуда лечь. Как и у деления на ноль, это ошибка эмулятора до
+    // сравнения, а не расхождение; тест закрепляет, что решение принято
+    // сознательно, а не осталось незамеченным.
+    let mut o = Oracle::new(64);
+    let err = o.check(|a| a.movaps(xmm0, xmmword_ptr(rsp + 0x13)));
+    assert!(matches!(err, Err(OracleError::Emulate(_))), "{err:?}");
+    let err = o.check(|a| a.movdqa(xmmword_ptr(rsp + 0x13), xmm0));
+    assert!(matches!(err, Err(OracleError::Emulate(_))), "{err:?}");
+}

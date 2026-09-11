@@ -8,6 +8,7 @@ mod mul;
 mod operand;
 pub mod regfile;
 mod shift;
+mod sse;
 
 use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
@@ -42,6 +43,12 @@ use alu::alu_result_flags;
 ///   поимённо.
 /// - `nop` — принимается и не производит ни одной операции; это законный
 ///   исход, отдельный от отказа.
+/// - SSE-пересылки: `movups`, `movaps`, `movupd`, `movapd`, `movdqa`,
+///   `movdqu` целиком; `movsd`, `movss` дорожкой; `movlps`, `movlpd`,
+///   `movhps`, `movhpd` половиной; `movd`, `movq` между xmm и общими
+///   регистрами или памятью. Строковая `movsd` и формы с MMX — отказ.
+/// - SSE-побитовые: `xorps`, `xorpd`, `pxor`, `andps`, `andpd`, `pand`,
+///   `andnps`, `andnpd`, `pandn`, `orps`, `orpd`, `por`.
 ///
 /// Всё это — для обеих ширин, 32 и 64 бит. Список здесь и перепись в
 /// `tests/coverage.rs` обязаны совпадать: перепись эту таблицу проверяет
@@ -191,6 +198,36 @@ impl Lifter for X86Lifter {
             // `nop` не наблюдаем ни в одном регистре и ни в одном флаге —
             // корректный подъём для неё пуст.
             Mnemonic::Nop => Ok(()),
+            // SSE — только то, что выражается пересылкой и побитовой
+            // операцией. `movsd` здесь — и векторная, и строковая: у iced
+            // они под одной мнемоникой, и различает их `lift_sse` по
+            // операндам.
+            Mnemonic::Movups
+            | Mnemonic::Movaps
+            | Mnemonic::Movupd
+            | Mnemonic::Movapd
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Movsd
+            | Mnemonic::Movss
+            | Mnemonic::Movlpd
+            | Mnemonic::Movlps
+            | Mnemonic::Movhpd
+            | Mnemonic::Movhps
+            | Mnemonic::Movd
+            | Mnemonic::Movq
+            | Mnemonic::Xorps
+            | Mnemonic::Xorpd
+            | Mnemonic::Pxor
+            | Mnemonic::Andps
+            | Mnemonic::Andpd
+            | Mnemonic::Pand
+            | Mnemonic::Andnps
+            | Mnemonic::Andnpd
+            | Mnemonic::Pandn
+            | Mnemonic::Orps
+            | Mnemonic::Orpd
+            | Mnemonic::Por => self.lift_sse(insn, out),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),
         }
     }

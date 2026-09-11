@@ -359,3 +359,80 @@ fn cmovcc_moves_only_when_the_condition_holds_in_32_bit_mode() {
     o.check(|a| a.cmovns(ax, cx)).expect("cmovns r16");
     o.check(|a| a.cmovs(ax, word_ptr(esp + 8))).expect("cmovs r16, m16");
 }
+
+#[test]
+fn full_width_vector_moves_agree_in_32_bit_mode() {
+    // Те же шестнадцать байт; регистров восемь, адрес — `esp`.
+    let mut o = Oracle::new(32);
+    o.check(|a| a.movups(xmm0, xmm1)).expect("movups r, r");
+    o.check(|a| a.movups(xmm2, xmmword_ptr(esp + 0x10))).expect("movups r, m");
+    o.check(|a| a.movups(xmmword_ptr(esp + 0x20), xmm3)).expect("movups m, r");
+    o.check(|a| a.movaps(xmm4, xmm5)).expect("movaps r, r");
+    o.check(|a| a.movaps(xmm6, xmmword_ptr(esp + 0x30))).expect("movaps r, m");
+    o.check(|a| a.movaps(xmmword_ptr(esp + 0x40), xmm7)).expect("movaps m, r");
+    o.check(|a| a.movupd(xmm0, xmm1)).expect("movupd r, r");
+    o.check(|a| a.movupd(xmm2, xmmword_ptr(esp + 0x10))).expect("movupd r, m");
+    o.check(|a| a.movupd(xmmword_ptr(esp + 0x20), xmm3)).expect("movupd m, r");
+    o.check(|a| a.movapd(xmm0, xmm1)).expect("movapd r, r");
+    o.check(|a| a.movapd(xmm2, xmmword_ptr(esp + 0x10))).expect("movapd r, m");
+    o.check(|a| a.movapd(xmmword_ptr(esp + 0x20), xmm3)).expect("movapd m, r");
+    o.check(|a| a.movdqa(xmm0, xmm1)).expect("movdqa r, r");
+    o.check(|a| a.movdqa(xmm6, xmmword_ptr(esp + 0x30))).expect("movdqa r, m");
+    o.check(|a| a.movdqa(xmmword_ptr(esp + 0x40), xmm7)).expect("movdqa m, r");
+    o.check(|a| a.movdqu(xmm0, xmm1)).expect("movdqu r, r");
+    o.check(|a| a.movdqu(xmm6, xmmword_ptr(esp + 0x30))).expect("movdqu r, m");
+    o.check(|a| a.movdqu(xmmword_ptr(esp + 0x40), xmm7)).expect("movdqu m, r");
+}
+
+#[test]
+fn partial_vector_moves_touch_only_the_lane_they_name_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.movsd_2(xmm0, xmm1)).expect("movsd r, r — верх приёмника сохраняется");
+    o.check(|a| a.movsd_2(xmm0, qword_ptr(esp + 8))).expect("movsd r, m — верх обнуляется");
+    o.check(|a| a.movsd_2(qword_ptr(esp + 8), xmm0)).expect("movsd m, r");
+    o.check(|a| a.movss(xmm0, xmm1)).expect("movss r, r");
+    o.check(|a| a.movss(xmm0, dword_ptr(esp + 8))).expect("movss r, m");
+    o.check(|a| a.movss(dword_ptr(esp + 8), xmm0)).expect("movss m, r");
+    o.check(|a| a.movlpd(xmm0, qword_ptr(esp + 8))).expect("movlpd r, m");
+    // `Movlpd_m64_xmm` — 152 отказа в SysWOW64\wintrust.dll до этой задачи.
+    o.check(|a| a.movlpd(qword_ptr(esp + 8), xmm0)).expect("movlpd m, r");
+    o.check(|a| a.movlps(xmm0, qword_ptr(esp + 8))).expect("movlps r, m");
+    o.check(|a| a.movlps(qword_ptr(esp + 8), xmm0)).expect("movlps m, r");
+    o.check(|a| a.movhpd(xmm0, qword_ptr(esp + 8))).expect("movhpd r, m");
+    o.check(|a| a.movhpd(qword_ptr(esp + 8), xmm0)).expect("movhpd m, r");
+    o.check(|a| a.movhps(xmm0, qword_ptr(esp + 8))).expect("movhps r, m");
+    o.check(|a| a.movhps(qword_ptr(esp + 8), xmm0)).expect("movhps m, r");
+}
+
+#[test]
+fn moves_between_vector_and_scalar_registers_agree_in_32_bit_mode() {
+    // `movq xmm, r64` здесь не кодируется; `movq` остаётся с памятью и с
+    // регистровой формой xmm-xmm, а у `movd r32` нет верха, который
+    // обнулять.
+    let mut o = Oracle::new(32);
+    o.check(|a| a.movd(xmm0, eax)).expect("movd xmm, r32");
+    o.check(|a| a.movd(xmm0, dword_ptr(esp + 8))).expect("movd xmm, m32");
+    o.check(|a| a.movd(eax, xmm0)).expect("movd r32, xmm");
+    o.check(|a| a.movd(dword_ptr(esp + 8), xmm0)).expect("movd m32, xmm");
+    o.check(|a| a.movq(xmm0, qword_ptr(esp + 8))).expect("movq xmm, m64");
+    o.check(|a| a.movq(qword_ptr(esp + 8), xmm0)).expect("movq m64, xmm");
+    o.check(|a| a.movq(xmm0, xmm1)).expect("movq xmm, xmm — обнуляет верх");
+}
+
+#[test]
+fn vector_bitwise_ops_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.xorps(xmm0, xmm0)).expect("xorps self");
+    o.check(|a| a.xorps(xmm0, xmm1)).expect("xorps");
+    o.check(|a| a.xorpd(xmm0, xmm1)).expect("xorpd");
+    o.check(|a| a.pxor(xmm0, xmmword_ptr(esp + 0x10))).expect("pxor m");
+    o.check(|a| a.andps(xmm0, xmm1)).expect("andps");
+    o.check(|a| a.andpd(xmm0, xmm1)).expect("andpd");
+    o.check(|a| a.pand(xmm0, xmm1)).expect("pand");
+    o.check(|a| a.andnps(xmm0, xmm1)).expect("andnps — NOT a AND b");
+    o.check(|a| a.andnpd(xmm0, xmm1)).expect("andnpd");
+    o.check(|a| a.pandn(xmm0, xmmword_ptr(esp + 0x10))).expect("pandn m");
+    o.check(|a| a.orps(xmm0, xmm1)).expect("orps");
+    o.check(|a| a.orpd(xmm0, xmm1)).expect("orpd");
+    o.check(|a| a.por(xmm0, xmm1)).expect("por");
+}
