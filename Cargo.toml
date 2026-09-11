@@ -26,6 +26,7 @@ vect-disasm   = { path = "crates/vect-disasm" }
 vect-ir       = { path = "crates/vect-ir" }
 vect-analysis = { path = "crates/vect-analysis" }
 vect-vir-interp = { path = "crates/vect-vir-interp" }
+vect-lift     = { path = "crates/vect-lift" }
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.

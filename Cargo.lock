@@ -983,6 +983,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-lift"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "remu64",
+ "thiserror",
+ "vect-ir",
+ "vect-vir-interp",
+]
+
+[[package]]
 name = "vect-vir-interp"
 version = "0.1.0"
 dependencies = [

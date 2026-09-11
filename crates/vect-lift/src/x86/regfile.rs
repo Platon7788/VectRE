@@ -1,0 +1,87 @@
+use iced_x86::Register as R;
+use vect_ir::Varnode;
+
+/// Размер регистрового файла в байтах.
+///
+/// Шестнадцать общих регистров по восемь байт, затем флаги, затем `RIP`.
+/// Верхняя часть оставлена под то, что приедет в A2b — векторные регистры и
+/// базы сегментов, — чтобы их появление не сдвигало ничего уже написанного.
+pub const REG_FILE_BYTES: usize = 256;
+
+/// Смещение, с которого начинаются флаги.
+const FLAGS_BASE: u64 = 128;
+
+/// Флаг переноса.
+pub const CF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE, size: 1 };
+/// Флаг чётности.
+pub const PF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 1, size: 1 };
+/// Флаг вспомогательного переноса.
+pub const AF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 2, size: 1 };
+/// Флаг нуля.
+pub const ZF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 3, size: 1 };
+/// Флаг знака.
+pub const SF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 4, size: 1 };
+/// Флаг переполнения.
+pub const OF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 5, size: 1 };
+
+/// Счётчик инструкций.
+pub const RIP: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 8, size: 8 };
+
+/// Варнод регистра, или `None` для того, что стадия A2 не моделирует.
+///
+/// Раскладка: общий регистр номер `n` начинается по смещению `n * 8`, в
+/// порядке кодирования x86. Поэтому 64-, 32-, 16- и 8-битное имя одного
+/// регистра — один и тот же `offset` с разным `size`, а `AH`, `CH`, `DH` и
+/// `BH` — смещение на единицу больше.
+///
+/// `None`, а не варнод-заглушка: регистр, за которым ничего нет, обязан
+/// отказать на лифтинге, а не стать адресом, по которому лежит ноль.
+pub fn varnode_of(reg: R) -> Option<Varnode> {
+    if let Some(n) = gp_index(reg) {
+        let size = gp_size(reg)?;
+        let offset = n * 8 + if is_high_byte(reg) { 1 } else { 0 };
+        return Some(Varnode::reg(offset, size));
+    }
+    match reg {
+        R::RIP | R::EIP => Some(RIP),
+        _ => None,
+    }
+}
+
+/// Номер общего регистра в кодировке x86, независимо от ширины имени.
+fn gp_index(reg: R) -> Option<u64> {
+    let n = match reg {
+        R::RAX | R::EAX | R::AX | R::AL | R::AH => 0,
+        R::RCX | R::ECX | R::CX | R::CL | R::CH => 1,
+        R::RDX | R::EDX | R::DX | R::DL | R::DH => 2,
+        R::RBX | R::EBX | R::BX | R::BL | R::BH => 3,
+        R::RSP | R::ESP | R::SP | R::SPL => 4,
+        R::RBP | R::EBP | R::BP | R::BPL => 5,
+        R::RSI | R::ESI | R::SI | R::SIL => 6,
+        R::RDI | R::EDI | R::DI | R::DIL => 7,
+        R::R8 | R::R8D | R::R8W | R::R8L => 8,
+        R::R9 | R::R9D | R::R9W | R::R9L => 9,
+        R::R10 | R::R10D | R::R10W | R::R10L => 10,
+        R::R11 | R::R11D | R::R11W | R::R11L => 11,
+        R::R12 | R::R12D | R::R12W | R::R12L => 12,
+        R::R13 | R::R13D | R::R13W | R::R13L => 13,
+        R::R14 | R::R14D | R::R14W | R::R14L => 14,
+        R::R15 | R::R15D | R::R15W | R::R15L => 15,
+        _ => return None,
+    };
+    Some(n)
+}
+
+/// Ширина имени регистра в байтах.
+fn gp_size(reg: R) -> Option<u16> {
+    let size = reg.size();
+    match size {
+        1 | 2 | 4 | 8 => Some(size as u16),
+        _ => None,
+    }
+}
+
+/// Обозначает ли имя старший байт младшего слова — `AH`, `CH`, `DH`, `BH`.
+fn is_high_byte(reg: R) -> bool {
+    matches!(reg, R::AH | R::CH | R::DH | R::BH)
+}
