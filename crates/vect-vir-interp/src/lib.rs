@@ -10,7 +10,7 @@
 mod eval;
 
 use rustc_hash::FxHashMap;
-use vect_ir::{Op, OpCode, Space, Varnode};
+use vect_ir::{FuncIr, Op, OpCode, Space, Varnode};
 
 use eval::{divide, eval, mask};
 
@@ -33,6 +33,22 @@ pub enum InterpError {
     /// что результата нет.
     #[error("division by zero or signed overflow")]
     DivideByZero,
+    /// Исполнение не дошло до выхода за `fuel` операций. Ошибка, а не
+    /// зависание: у `rep` со случайным счётчиком витков было бы до 2⁶⁴, и
+    /// тест, формирующий счётчик, обязан это делать сам — топливо лишь
+    /// страховка от того, что он забыл.
+    #[error("ran out of fuel after {fuel} ops")]
+    OutOfFuel { fuel: usize },
+}
+
+/// Чем закончилось исполнение [`Machine::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Достигнут адрес выхода — переходом или концом операций.
+    Exit,
+    /// Взят переход на адрес, для которого в IR нет операций. Это и есть
+    /// «ушёл наружу»: оракул сверяет этот адрес с RIP эмулятора.
+    Left(u64),
 }
 
 /// Состояние, на котором исполняется VIR.
@@ -290,6 +306,67 @@ impl Machine {
             Ok(())
         } else {
             Err(InterpError::Arity { code: op.code, expected, got: op.inputs.len() })
+        }
+    }
+}
+
+impl Machine {
+    /// Исполнить `ir` с `entry` до `exit`, прыгая по взятым переходам.
+    ///
+    /// Карта «адрес → первая операция» строится здесь же, на каждом вызове:
+    /// оракул исполняет одну сборку один раз, и хранить карту дольше вызова
+    /// незачем. `fuel` — верхняя граница числа операций.
+    pub fn run(
+        &mut self,
+        ir: &FuncIr,
+        entry: u64,
+        exit: u64,
+        fuel: usize,
+    ) -> Result<Stop, InterpError> {
+        let mut first: FxHashMap<u64, usize> = FxHashMap::default();
+        let ops: Vec<&Op> = ir
+            .ops()
+            .map(|(id, op)| {
+                first.entry(ir.addr_of(id)).or_insert(id.index());
+                op
+            })
+            .collect();
+        // Пустую сборку исполнять нечего. Инструкция без операций — тот же
+        // `nop` — адреса не заводит, и если она единственная, карта пуста;
+        // «пройти сборку до конца» тогда сразу выход, а не уход наружу.
+        if ops.is_empty() {
+            return Ok(Stop::Exit);
+        }
+        let Some(&start) = first.get(&entry) else {
+            return Ok(if entry == exit { Stop::Exit } else { Stop::Left(entry) });
+        };
+        let mut pc = start;
+        let mut spent = 0usize;
+        loop {
+            if spent == fuel {
+                return Err(InterpError::OutOfFuel { fuel });
+            }
+            spent += 1;
+            self.next = None;
+            self.step_op(ops[pc])?;
+            match self.next.take() {
+                Some(target) if target == exit => return Ok(Stop::Exit),
+                Some(target) => match first.get(&target) {
+                    Some(&at) => pc = at,
+                    // Цели нет среди операций. До выхода — это адрес
+                    // инструкции, не давшей операций (ближний `call`/`jmp` на
+                    // следующий `nop`): исполнять там нечего, а дальше конец,
+                    // то есть выход. За выходом — настоящий уход наружу, и его
+                    // оракул сверяет с RIP эмулятора.
+                    None => return Ok(if target < exit { Stop::Exit } else { Stop::Left(target) }),
+                },
+                None => {
+                    pc += 1;
+                    if pc == ops.len() {
+                        return Ok(Stop::Exit);
+                    }
+                }
+            }
         }
     }
 }

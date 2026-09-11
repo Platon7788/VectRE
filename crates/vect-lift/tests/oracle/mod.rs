@@ -17,7 +17,7 @@ use state::{DATA, PAGE, State, states};
 use vect_ir::{FuncIr, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
 use vect_lift::{LiftError, Lifter};
-use vect_vir_interp::Machine;
+use vect_vir_interp::{Machine, Stop};
 
 /// Куда кладётся код под проверкой.
 const CODE: u64 = 0x1_0000;
@@ -28,6 +28,9 @@ const CODE: u64 = 0x1_0000;
 /// лифтере. Базы `fs` и `gs` — там же и по той же причине, но лежат в
 /// `State`.
 const STACK: u64 = DATA + 0x800;
+/// Топливо интерпретатора на одно состояние. `rep` со счётчиком до 64 и
+/// телом в ~30 операций — около двух тысяч; запас десятикратный.
+const FUEL: usize = 20_000;
 
 /// Регистры, которые оракул заполняет и сравнивает, в порядке нашего
 /// регистрового файла.
@@ -305,19 +308,18 @@ impl Oracle {
         machine.write(&regfile::FS_BASE, state::FS_BASE).map_err(interp)?;
         machine.write(&regfile::GS_BASE, state::GS_BASE).map_err(interp)?;
 
+        let mut ir = FuncIr::new();
         let mut fallthrough = CODE;
         for _ in 0..4 {
             let mut insn = Instruction::default();
             decoder.decode_out(&mut insn);
-            let mut ir = FuncIr::new();
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
-            machine.clear_branch();
-            for (_, op) in ir.ops() {
-                machine.step_op(op).map_err(interp)?;
-            }
             fallthrough = insn.next_ip();
         }
-        let lifted_rip = machine.taken_branch().unwrap_or(fallthrough);
+        let lifted_rip = match machine.run(&ir, CODE, fallthrough, FUEL).map_err(interp)? {
+            Stop::Exit => fallthrough,
+            Stop::Left(addr) => addr,
+        };
 
         let mask = self.reg_mask();
         if emulated_rip & mask != lifted_rip & mask {
@@ -462,8 +464,17 @@ impl Oracle {
             }
         }
 
-        for (_, op) in ir.ops() {
-            machine.step_op(op).map_err(interp)?;
+        // Через `run`, а не степпером: `rep` — цикл по адресу самой
+        // инструкции, и крутить его обязан исполнитель. Одна дорожка на все
+        // тесты, а не две. Уход наружу здесь — расхождение харнесса: сборки
+        // `check` кончаются на `exit`, и переход мимо него — не семантика,
+        // а ошибка сборки.
+        let end = CODE + code.len() as u64;
+        match machine.run(&ir, CODE, end, FUEL).map_err(interp)? {
+            Stop::Exit => {}
+            Stop::Left(addr) => {
+                return Err(OracleError::Interpret(format!("переход наружу на {addr:#x}")));
+            }
         }
 
         // ── Сравнение ────────────────────────────────────────────────────
