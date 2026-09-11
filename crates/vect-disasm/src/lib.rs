@@ -146,9 +146,24 @@ impl Disassembler {
             }
         };
 
-        let target = matches!(flow, Flow::Jump | Flow::CondJump | Flow::Call)
-            .then(|| insn.near_branch_target())
-            .filter(|&t| t != 0);
+        // Строковая с `rep`/`repe`/`repne` — цикл в одной инструкции: RIP
+        // стоит на ней, пока счётчик не обнулится, и прерывание возобновляет
+        // её с того же адреса. Для графа это условный переход с целью в
+        // себя и проваливанием дальше — ровно `CondJump`, нового варианта не
+        // нужно. Оба признака сразу: `pause`, `endbr64`, `rep ret` несут тот
+        // же байт `f3` и не циклы. `f2` на `stos`/`movs`/`lods` процессор
+        // трактует как `rep` — и здесь так же. `ins`/`outs` — тоже строковые
+        // и тоже петля; лифтер им откажет, граф о них скажет правду.
+        let repeats =
+            (insn.has_rep_prefix() || insn.has_repne_prefix()) && insn.is_string_instruction();
+        let (flow, target) = if repeats {
+            (Flow::CondJump, Some(addr))
+        } else {
+            let target = matches!(flow, Flow::Jump | Flow::CondJump | Flow::Call)
+                .then(|| insn.near_branch_target())
+                .filter(|&t| t != 0);
+            (flow, target)
+        };
 
         let mut text = String::new();
         NasmFormatter::new().format(&insn, &mut text);

@@ -92,3 +92,40 @@ fn an_empty_slice_is_invalid_rather_than_a_panic() {
 fn an_unsupported_bitness_is_an_error() {
     assert!(Disassembler::new(8).is_err());
 }
+
+#[test]
+fn a_rep_string_instruction_is_a_conditional_jump_onto_itself() {
+    // `rep movsb`: процессор держит RIP на инструкции, пока rcx не
+    // обнулится. Для CFG это условный переход с целью в самой инструкции
+    // и проваливанием дальше — ровно то, что означает `CondJump`.
+    let code = assemble(|a| a.rep().movsb());
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let d = dis.decode_at(&code, ORIGIN);
+    assert_eq!(d.flow, Flow::CondJump);
+    assert_eq!(d.target, Some(ORIGIN));
+}
+
+#[test]
+fn repne_scasb_and_repe_cmpsb_loop_onto_themselves_too() {
+    for code in [assemble(|a| a.repne().scasb()), assemble(|a| a.repe().cmpsb())] {
+        let d = Disassembler::new(64).unwrap().decode_at(&code, ORIGIN);
+        assert_eq!((d.flow, d.target), (Flow::CondJump, Some(ORIGIN)));
+    }
+}
+
+#[test]
+fn an_f3_prefix_on_a_non_string_instruction_is_not_a_loop() {
+    // `pause` (f3 90), `endbr64` (f3 0f 1e fa) и `rep ret` (f3 c3) несут
+    // тот же байт и циклами не являются.
+    let dis = Disassembler::new(64).unwrap();
+    assert_eq!(dis.decode_at(&[0xF3, 0x90], ORIGIN).flow, Flow::Next);
+    assert_eq!(dis.decode_at(&[0xF3, 0x0F, 0x1E, 0xFA], ORIGIN).flow, Flow::Next);
+    assert_eq!(dis.decode_at(&[0xF3, 0xC3], ORIGIN).flow, Flow::Return);
+}
+
+#[test]
+fn a_string_instruction_without_rep_is_plain_flow_next() {
+    let code = assemble(|a| a.movsb());
+    let d = Disassembler::new(64).unwrap().decode_at(&code, ORIGIN);
+    assert_eq!((d.flow, d.target), (Flow::Next, None));
+}

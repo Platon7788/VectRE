@@ -160,3 +160,26 @@ fn an_entry_outside_the_code_yields_an_empty_graph() {
     let cfg = recover_cfg(&code, &dis, ORIGIN + 0x1_0000, None);
     assert!(cfg.is_empty());
 }
+
+#[test]
+fn a_rep_instruction_is_its_own_block_with_an_edge_to_itself_and_onward() {
+    // mov rcx, 4 ; rep movsb ; ret  →  три блока: голова, цикл из одной
+    // инструкции с ребром на себя и на `ret`, хвост.
+    let code = source(|a| {
+        a.mov(rcx, 4i64)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    assert_eq!(cfg.len(), 3, "head, rep, ret");
+    // `rep movsb` (2 байта) + `ret` (1 байт) закрывают буфер: старт цикла —
+    // это конец буфера минус три байта, без завязки на длину `mov rcx, imm`.
+    let rep_start = ORIGIN + (code.bytes.len() - 3) as u64;
+    let rep_id = cfg.block_at(rep_start).expect("rep block");
+    let rep = cfg.block(rep_id);
+    assert_eq!(rep.end, rep_start + 2, "rep movsb — два байта, блок из одной инструкции");
+    assert!(rep.succs.iter().any(|&s| cfg.block(s).start == rep_start), "ребро на себя");
+    assert!(rep.succs.iter().any(|&s| cfg.block(s).start == rep_start + 2), "ребро дальше");
+    assert_eq!(rep.succs.len(), 2);
+}

@@ -35,3 +35,14 @@ pushfd 5, cmpxchg8b 2, shrd 2, unpckhpd 1, pextrw 1.
 `exit` операций нет, — вход мимо кода (`Left`). Пустой `ir` — сразу выход. Тесты
 интерпретатора: 13 в `run_test.rs` (всего 37 в `vect-vir-interp`); весь оракул A2/A2b
 зелёный без изменений.
+
+### Задача 2
+
+`rep`/`repe`/`repne`-строковая теперь декодируется как `Flow::CondJump` с
+`target = Some(addr)` — цикл в одной инструкции с ребром на себя и проваливанием
+дальше; нового варианта `Flow` не заведено. Признак — `has_rep_prefix() ||
+has_repne_prefix()` вместе с `is_string_instruction()`, так что `pause`,
+`endbr64` и `rep ret` (тот же байт `f3`) остаются `Next`/`Return`. Тест CFG
+собирает `mov rcx, 4 ; rep movsb ; ret` → три блока; старт цикла берётся как
+`конец буфера − 3` (без завязки на длину `mov rcx, imm`), блок находится через
+`cfg.block_at`. `real_image_test`/`census_test` не дрогнули: 38 наборов зелёные.
