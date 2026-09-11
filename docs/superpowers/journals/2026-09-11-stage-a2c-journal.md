@@ -254,23 +254,32 @@ Census не запускался: задача не меняет census (без 
 Диспетчер (`mod.rs`): ветка `Shrd | Shld => lift_double_shift`. Из «чего
 стадия не поднимает» `shrd`/`shld` убраны, в строку «Сдвиги» добавлены.
 
-Находка (формула OF, измерена оракулом, не выведена по симметрии).
-Референс брифа считал `OF` при единице для обоих направлений как
-`msb(result) XOR msb(dst)`. Для `shld` это верно и совпадает с remu64
-(`(result>>(w-1)) != (dst>>(w-1))`), но для `shrd` оракул разошёлся: mode64
-`shrd r64,1` state 3 (эмулятор 0, лифтер 1) и mode32 `shrd eax,ecx,1` state 5
-(эмулятор 1, лифтер 0). У `shrd` старший бит результата приходит из младшего
-бита `src` и к смене знака отношения не имеет; remu64 (и железо за ним)
-берут `OF = msb(dst) XOR msb(src)` (`misc.rs`: `msb != ((src>>(w-1))&1)`,
-где `msb = (dst>>(w-1))&1`). Формула в лифтере разведена по мнемонике.
+Находка (ошибка в remu64, измерено на хосте, ruling R5). `OF` при единице —
+это смена знака приёмника, `msb(dst) XOR msb(result)`, для обоих направлений,
+ровно как в SDM и как в референсе брифа. Первый заход этой машины считал
+`shrd` иначе (`msb(dst) XOR msb(src)`), потому что так делал оракул через
+remu64, и оракул на этой формуле «сходился». Но сходился он с собственной
+ошибкой: `execute_shrd` в remu64
+(`../remu64/remu64/src/engine/instructions/misc.rs`, все три арма 16/32/64)
+сравнивал `msb(dst)` со `старшим битом src` — `msb != ((src>>N)&1)`, — тогда
+как старший бит результата у `shrd` это младший бит `src`, затянутый наверх,
+а не его старший. Контроллер измерил четыре случая `shrd r32,1` на хосте
+(`asm!` + `pushfq`): `dst=0,src=0x80000000→OF=0`; `dst=0,src=1→OF=1`;
+`dst=0x80000000,src=1→OF=0`; `dst=0x80000000,src=0x80000000→OF=1` — все
+против формулы remu64. remu64 исправлен на `of = count==1 && msb(dst) !=
+msb(result)` (коммит в `../remu64` на `main`, локально, без push), с тестом
+`test_shrd_of_is_a_sign_change_of_the_destination` в `shld_shrd_test.rs`,
+прибивающим те четыре случая. Формула в `shift.rs` вернулась к SDM — одна на
+оба направления, `msb_of(result) XOR msb_of(dst)`.
 
 TDD. RED: `double_shifts_agree_on_result_cf_and_of_at_one` (mode64) и
 `double_shifts_agree_in_32_bit_mode` (mode32) падали с
-`Lift(Unsupported("Shrd"))` до реализации; после реализации с формулой брифа
-— `Diverged … "OF"` (см. находку); после правки формулы — зелёные.
-`undefined_flags` (`oracle/mod.rs`) расширен веткой `Shrd | Shld`, зеркальной
-`Shl | Shr | Sar`, но со счётчиком в операнде 2 (`op2_kind`). Перепись
-(`coverage.rs`): `shrd`/`shld` добавлены в общие `SCALAR_FORMS` (оба режима).
+`Lift(Unsupported("Shrd"))` до реализации. С формулой SDM они зелёные только
+после починки remu64: cargo пересобирает path-зависимость, и оракул теперь
+судит верным эмулятором. `undefined_flags` (`oracle/mod.rs`) расширен веткой
+`Shrd | Shld`, зеркальной `Shl | Shr | Sar`, но со счётчиком в операнде 2
+(`op2_kind`). Перепись (`coverage.rs`): `shrd`/`shld` добавлены в общие
+`SCALAR_FORMS` (оба режима).
 
 GREEN: `cargo test --workspace` — весь набор зелёный; `cargo fmt --check` и
 `cargo clippy --workspace --all-targets -- -D warnings` чисты.
