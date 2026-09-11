@@ -267,3 +267,17 @@ fn a_division_that_faults_is_not_a_divergence_in_32_bit_mode() {
     });
     assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
 }
+
+#[test]
+fn adc_and_sbb_agree_with_the_carry_both_clear_and_set_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.adc(eax, ecx)).expect("adc r, r");
+    o.check(|a| a.sbb(eax, ecx)).expect("sbb r, r");
+    o.check(|a| a.adc(eax, 1i32)).expect("adc r, imm");
+    o.check(|a| a.sbb(dword_ptr(esp + 8), ecx)).expect("sbb m, r");
+    o.check(|a| a.adc(eax, dword_ptr(esp + 8))).expect("adc r, m");
+    o.check(|a| a.sbb(eax, eax)).expect("sbb eax, eax — идиома «−CF»");
+    o.check(|a| a.adc(al, cl)).expect("adc r8");
+    o.check(|a| a.sbb(ax, cx)).expect("sbb r16");
+    o.check(|a| a.sbb(eax, -1i32)).expect("sbb r, imm8 со знаком");
+}

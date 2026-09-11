@@ -22,6 +22,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("mov", &|a| a.mov(rbx, rax));
         add("add", &|a| a.add(rax, rcx));
         add("sub", &|a| a.sub(rax, rcx));
+        add("adc", &|a| a.adc(rax, rcx));
+        add("sbb", &|a| a.sbb(rax, rcx));
         add("cmp", &|a| a.cmp(rax, rcx));
         add("and", &|a| a.and(rax, rcx));
         add("or", &|a| a.or(rax, rcx));
@@ -66,6 +68,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
         add("sub", &|a| a.sub(eax, ecx));
+        add("adc", &|a| a.adc(eax, ecx));
+        add("sbb", &|a| a.sbb(eax, ecx));
         add("cmp", &|a| a.cmp(eax, ecx));
         add("and", &|a| a.and(eax, ecx));
         add("or", &|a| a.or(eax, ecx));

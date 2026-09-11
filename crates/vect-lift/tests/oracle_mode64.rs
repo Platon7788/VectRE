@@ -864,3 +864,20 @@ fn the_lifted_division_by_zero_stops_the_interpreter_rather_than_yielding_a_valu
     // Частное не тронуто: `rax` остался делимым, а не стал чем-то.
     assert_eq!(m.read(&Varnode::reg(0, 8)).expect("rax"), 42);
 }
+
+#[test]
+fn adc_and_sbb_agree_with_the_carry_both_clear_and_set() {
+    // Состояния #1 и #6 различаются только CF; на них adc обязан дать
+    // разные результаты — иначе это add.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.adc(rax, rcx)).expect("adc r, r");
+    o.check(|a| a.sbb(rax, rcx)).expect("sbb r, r");
+    o.check(|a| a.adc(rax, 1i32)).expect("adc r, imm");
+    o.check(|a| a.sbb(qword_ptr(rsp + 8), rcx)).expect("sbb m, r");
+    o.check(|a| a.adc(rax, qword_ptr(rsp + 8))).expect("adc r, m");
+    o.check(|a| a.sbb(eax, eax)).expect("sbb eax, eax — идиома «−CF»");
+    o.check(|a| a.adc(al, cl)).expect("adc r8");
+    o.check(|a| a.sbb(ax, cx)).expect("sbb r16");
+    o.check(|a| a.adc(eax, ecx)).expect("adc r32");
+    o.check(|a| a.sbb(rax, -1i32)).expect("sbb r, imm8 со знаком");
+}

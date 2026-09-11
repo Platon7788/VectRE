@@ -92,6 +92,8 @@ impl Lifter for X86Lifter {
         match insn.mnemonic() {
             Mnemonic::Add
             | Mnemonic::Sub
+            | Mnemonic::Adc
+            | Mnemonic::Sbb
             | Mnemonic::Cmp
             | Mnemonic::And
             | Mnemonic::Or
