@@ -314,22 +314,23 @@ impl Machine {
     /// Исполнить `ir` с `entry` до `exit`, прыгая по взятым переходам.
     ///
     /// Операции в `ir` лежат в порядке адресов — так их кладёт лифтер, разбирая
-    /// инструкции подряд, — и разбор промаха на этом порядке и держится.
+    /// инструкции подряд, — и разбор адреса на этом порядке и держится.
     ///
-    /// Инструкция без операций (тот же `nop`) собственного адреса не заводит:
-    /// в карте «адрес → первая операция» её нет. Поэтому переход на адрес,
-    /// которого в карте нет, разбирается так — цель `t`:
+    /// Инструкция без операций (тот же `nop`) собственного адреса не заводит: в
+    /// карте «адрес → первая операция» её нет. Адрес перехода `t` разбирается
+    /// так:
     /// * `t == exit` — выход;
-    /// * `t` есть в карте — прыжок туда;
+    /// * `t` есть в карте — прыжок на эту операцию;
+    /// * `t > exit`, либо `t` ниже первой операции — уход наружу, `Left(t)`;
     /// * иначе первая операция с адресом `>= t` и `< exit` — исполнение с неё
     ///   (переход попал на `nop`, продолжаем со следующей настоящей операции);
-    /// * такой операции нет, но `t` в пределах кода (не ниже первой операции и
-    ///   не за `exit`) — это хвостовой `nop`, то есть выход;
-    /// * `t > exit` или `t` ниже первой операции — уход наружу, `Left(t)`.
+    /// * такой операции нет — это хвостовой `nop`, то есть выход.
     ///
-    /// `entry` разбирается так же, с одним отличием: если за ним операций уже
-    /// нет, это не хвостовой `nop`, а вход мимо кода — `Left(entry)`. `fuel` —
-    /// верхняя граница числа операций.
+    /// `entry` разбирается тем же путём, но симметрии здесь нет — два отличия:
+    /// вход ниже первой операции — это ведущий `nop`, а не уход, и исполнение
+    /// начинается с первой операции; а если настоящей операции до `exit` за
+    /// входом нет вовсе, это вход мимо кода — `Left(entry)`, а не выход. `fuel`
+    /// — верхняя граница числа операций; пустой `ir` — сразу выход.
     pub fn run(
         &mut self,
         ir: &FuncIr,
@@ -337,6 +338,19 @@ impl Machine {
         exit: u64,
         fuel: usize,
     ) -> Result<Stop, InterpError> {
+        // Разбирается один адрес — вход или цель перехода. Разница между ними
+        // ровно в двух местах ниже, и обе помечены `Kind`, чтобы вход и цель не
+        // разъехались двумя редакциями одного правила.
+        enum Kind {
+            Entry,
+            Target,
+        }
+        enum Step {
+            At(usize),
+            Exit,
+            Left(u64),
+        }
+
         let mut first: FxHashMap<u64, usize> = FxHashMap::default();
         let mut ops: Vec<&Op> = Vec::new();
         let mut addrs: Vec<u64> = Vec::new();
@@ -352,25 +366,39 @@ impl Machine {
             return Ok(Stop::Exit);
         }
 
-        // Первая операция с адресом `>= addr`. Порядок адресов делает это
-        // двоичным поиском; равные адреса (несколько операций одной инструкции)
-        // ему не мешают.
-        let next_at = |addr: u64| -> Option<usize> {
-            let idx = addrs.partition_point(|&a| a < addr);
-            (idx < ops.len()).then_some(idx)
+        let resolve = |t: u64, kind: Kind| -> Step {
+            if t == exit {
+                return Step::Exit;
+            }
+            if let Some(&at) = first.get(&t) {
+                return Step::At(at);
+            }
+            // Цель за выходом — уход наружу. Цель ниже первой операции — тоже
+            // уход, но вход ниже первой операции — это ведущий `nop`, и он
+            // продолжается с первой операции, а не уходит.
+            if t > exit || (matches!(kind, Kind::Target) && t < addrs[0]) {
+                return Step::Left(t);
+            }
+            // Первая операция с адресом `>= t`. Порядок адресов делает это
+            // двоичным поиском; равные адреса (несколько операций одной
+            // инструкции) ему не мешают.
+            let idx = addrs.partition_point(|&a| a < t);
+            if idx < ops.len() && addrs[idx] < exit {
+                Step::At(idx)
+            } else {
+                // Настоящей операции до выхода нет: для перехода это хвостовой
+                // `nop` (выход), для входа — вход мимо кода (`Left`).
+                match kind {
+                    Kind::Target => Step::Exit,
+                    Kind::Entry => Step::Left(t),
+                }
+            }
         };
 
-        let mut pc = if let Some(&at) = first.get(&entry) {
-            at
-        } else if entry == exit {
-            return Ok(Stop::Exit);
-        } else {
-            // Вход не на операцию: если дальше операции есть — это ведущий
-            // `nop`, начинаем с первой из них; если нет — вход мимо кода.
-            match next_at(entry) {
-                Some(at) => at,
-                None => return Ok(Stop::Left(entry)),
-            }
+        let mut pc = match resolve(entry, Kind::Entry) {
+            Step::At(at) => at,
+            Step::Exit => return Ok(Stop::Exit),
+            Step::Left(t) => return Ok(Stop::Left(t)),
         };
         let mut spent = 0usize;
         loop {
@@ -381,28 +409,17 @@ impl Machine {
             self.next = None;
             self.step_op(ops[pc])?;
             match self.next.take() {
-                Some(target) if target == exit => return Ok(Stop::Exit),
-                Some(target) => {
-                    if let Some(&at) = first.get(&target) {
-                        pc = at;
-                    } else if target > exit || target < addrs[0] {
-                        return Ok(Stop::Left(target));
-                    } else {
-                        // Цель в пределах кода, но не на операции: продолжаем со
-                        // следующей операции до `exit`, а если её нет — это
-                        // хвостовой `nop`, то есть выход.
-                        match next_at(target) {
-                            Some(at) if addrs[at] < exit => pc = at,
-                            _ => return Ok(Stop::Exit),
-                        }
-                    }
-                }
                 None => {
                     pc += 1;
                     if pc == ops.len() {
                         return Ok(Stop::Exit);
                     }
                 }
+                Some(target) => match resolve(target, Kind::Target) {
+                    Step::At(at) => pc = at,
+                    Step::Exit => return Ok(Stop::Exit),
+                    Step::Left(t) => return Ok(Stop::Left(t)),
+                },
             }
         }
     }

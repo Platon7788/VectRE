@@ -135,6 +135,28 @@ fn a_branch_below_the_first_op_leaves() {
 }
 
 #[test]
+fn an_entry_without_ops_continues_at_the_next_op() {
+    // Вход на 0x100, где операций нет (ведущий `nop`), продолжает с первой
+    // операции по большему адресу — 0x101.
+    let mut ir = FuncIr::new();
+    ir.push(0x101, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut m = Machine::new(REGS);
+    let stop = m.run(&ir, 0x100, 0x106, 100).expect("runs");
+    assert_eq!(stop, Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 1);
+}
+
+#[test]
+fn an_entry_whose_next_op_lies_past_exit_does_not_run_it() {
+    // Первая операция за `exit`: исполнять её нельзя, это вход мимо кода.
+    let mut ir = FuncIr::new();
+    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x108, 100).unwrap(), Stop::Left(0x100));
+    assert_eq!(m.read(&R0).unwrap(), 0, "операция за выходом не исполняется");
+}
+
+#[test]
 fn a_not_taken_cbranch_falls_through_to_the_next_op() {
     let mut ir = FuncIr::new();
     ir.push(0x100, Op::new(OpCode::CBranch, &[c(0x9000, 8), c(0, 1)]));
