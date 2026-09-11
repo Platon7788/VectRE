@@ -34,3 +34,7 @@ test_output.txt
 # Local assistant scratch, not part of the project
 /.xflow/
 /.superpowers/
+
+# Вывод тестов, если его перенаправили в файл, — не артефакт репозитория.
+full_test_output.txt
+workspace_test_output.txt

@@ -336,3 +336,97 @@ fn a_branch_target_is_what_the_lifter_says_it_is() {
     }
     assert_eq!(m.taken_branch(), Some(0x1004));
 }
+
+#[test]
+fn a_narrow_push_moves_the_stack_by_its_own_width() {
+    // `push ax` двигает указатель на два, а не на восемь. Шаг, взятый из
+    // ширины режима, здесь и вылезет: RSP — сравниваемый регистр, и
+    // расхождение в шесть байт оракул увидит сразу.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.push(ax)).expect("push ax");
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.push(ax)?;
+        a.pop(cx)
+    })
+    .expect("push ax / pop cx");
+}
+
+#[test]
+fn movsxd_widens_thirty_two_to_sixty_four() {
+    // Та же ветка, что у movzx и movsx, но единственная форма, где источник
+    // шире байта. Делит с ними код — и потому проходила бы незамеченной.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movsxd(rax, ecx)).expect("movsxd rax, ecx");
+}
+
+#[test]
+fn a_call_goes_where_the_lifter_says_it_goes() {
+    use iced_x86::{Decoder, DecoderOptions, Instruction};
+    use vect_ir::FuncIr;
+    use vect_lift::x86::{X86Lifter, regfile};
+    use vect_lift::Lifter;
+    use vect_vir_interp::Machine;
+
+    // e8 rel32 — пять байт, цель считается от конца инструкции. Тест
+    // существует, чтобы перепутанные `next_ip` и `near_branch_target`
+    // (вызов, прыгающий сам в себя) были видны: адрес возврата и цель здесь
+    // намеренно разные.
+    let code = [0xE8, 0x05, 0x00, 0x00, 0x00u8];
+    let mut decoder = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    decoder.decode_out(&mut insn);
+
+    let mut ir = FuncIr::new();
+    X86Lifter::new(64).lift(&insn, &mut ir).expect("call поднимается");
+
+    let mut m = Machine::new(regfile::REG_FILE_BYTES);
+    m.map(0x2_0000, 0x1000);
+    m.write(&vect_ir::Varnode::reg(32, 8), 0x2_0100).expect("rsp");
+    for (_, op) in ir.ops() {
+        m.step_op(op).expect("исполняется");
+    }
+    assert_eq!(m.taken_branch(), Some(0x100A), "цель, а не адрес возврата");
+}
+
+#[test]
+fn ret_takes_the_return_address_and_the_callers_arguments_with_it() {
+    use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
+    use vect_ir::{FuncIr, Varnode};
+    use vect_lift::x86::{X86Lifter, regfile};
+    use vect_lift::Lifter;
+    use vect_vir_interp::Machine;
+
+    // `ret` и `ret 8` — одна мнемоника и разный шаг стека; форма с
+    // непосредственным операндом — обычное дело в stdcall и thiscall.
+    // Оракул сюда не дотягивается: чтобы он исполнил возврат, адрес возврата
+    // должен вести в отображённый код, и тест выродился бы в проверку
+    // харнесса. Поэтому здесь проверяется наблюдаемое: куда ушло управление
+    // и где остался указатель.
+    const STACK: u64 = 0x2_0000;
+
+    for (code, extra) in [(&[0xC3u8][..], 0u64), (&[0xC2, 0x08, 0x00][..], 8)] {
+        let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+        assert_eq!(insn.mnemonic(), Mnemonic::Ret, "обе формы — один Ret");
+
+        let mut ir = FuncIr::new();
+        X86Lifter::new(64).lift(&insn, &mut ir).expect("ret поднимается");
+
+        let mut m = Machine::new(regfile::REG_FILE_BYTES);
+        m.map(STACK, 0x1000);
+        m.write(&Varnode::reg(32, 8), STACK + 0x100).expect("rsp");
+        m.write(&Varnode::ram(STACK + 0x100, 8), 0xDEAD_0000).expect("адрес возврата");
+        for (_, op) in ir.ops() {
+            m.step_op(op).expect("исполняется");
+        }
+
+        assert_eq!(m.taken_branch(), Some(0xDEAD_0000));
+        assert_eq!(
+            m.read(&Varnode::reg(32, 8)).expect("rsp"),
+            STACK + 0x100 + 8 + extra,
+            "ret с довеском {extra} обязан снять и адрес возврата, и аргументы"
+        );
+    }
+}

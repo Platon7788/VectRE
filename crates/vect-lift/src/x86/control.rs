@@ -23,9 +23,13 @@ impl super::X86Lifter {
             }
             Mnemonic::Call => {
                 // Адрес возврата ложится на стек перед передачей управления.
+                // Шаг — у декодера: у ближнего вызова он совпадает с
+                // указательной шириной, но пусть это будет следствием, а не
+                // предположением.
+                let step = super::data::stack_delta(insn)?;
                 let ret = Varnode::constant(insn.next_ip(), ptr);
                 let slot = e.temp(ptr);
-                e.binary(OpCode::IntSub, sp, sp, Varnode::constant(u64::from(ptr), sp.size));
+                e.binary(OpCode::IntSub, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.unary(OpCode::Copy, slot, sp);
                 e.push(Op::new(OpCode::Store, &[slot, ret]));
                 e.push(Op::new(
@@ -35,11 +39,21 @@ impl super::X86Lifter {
                 Ok(())
             }
             Mnemonic::Ret => {
+                // `ret 8` — это тот же `Mnemonic::Ret`: в iced нет отдельной
+                // мнемоники для формы с непосредственным операндом, есть
+                // только другой `Code`. Такая инструкция снимает со стека и
+                // адрес возврата, и аргументы вызывающего — соглашение
+                // stdcall, то есть половина 32-битного Windows-кода. Шаг у
+                // декодера уже содержит и то, и другое; указательная ширина
+                // здесь была бы молчаливой недосдвижкой.
+                let step = super::data::stack_delta(insn)?;
                 let slot = e.temp(ptr);
                 e.unary(OpCode::Copy, slot, sp);
+                // Ширина адреса возврата — указательная, а не шаг: у
+                // `ret imm16` шаг больше адреса.
                 let target = e.temp(ptr);
                 e.unary(OpCode::Load, target, slot);
-                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(u64::from(ptr), sp.size));
+                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.push(Op::new(OpCode::Return, &[target]));
                 Ok(())
             }
