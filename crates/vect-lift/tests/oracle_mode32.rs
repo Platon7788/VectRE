@@ -602,13 +602,32 @@ fn cld_and_std_agree_in_32_bit_mode() {
 }
 
 #[test]
-fn rep_string_ops_are_refused_in_32_bit_mode() {
-    use vect_lift::LiftError;
+fn rep_string_ops_agree_in_32_bit_mode() {
     let mut o = Oracle::new(32);
-    let err = o.check(|a| {
-        a.mov(ecx, 4)?;
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
         a.lea(edi, dword_ptr(esp + 0x100))?;
         a.rep().stosd()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+    })
+    .expect("rep stosd");
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
+        a.lea(esi, dword_ptr(esp - 0x300))?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.rep().movsd()
+    })
+    .expect("rep movsd");
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
+        a.lea(esi, dword_ptr(esp - 0x300))?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.repe().cmpsb()
+    })
+    .expect("repe cmpsb");
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.repne().scasb()
+    })
+    .expect("repne scasb");
 }

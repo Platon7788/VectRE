@@ -1412,28 +1412,116 @@ fn cld_and_std_write_df_and_the_string_ops_read_it() {
 }
 
 #[test]
-fn rep_string_ops_are_refused_because_a_loop_is_not_one_instruction() {
-    // Цикл в одной инструкции VIR-Low не выражается, а интринсик с
-    // невыраженным побочным эффектом в память — ложь, похожая на правду.
-    use vect_lift::LiftError;
+fn rep_stos_and_movs_run_rcx_times_and_leave_rcx_at_zero() {
+    // `and rcx, 63` — формирование счётчика внутри сборки, как делитель у
+    // `div`: случайный rcx — до 2⁶⁴ витков. Ноль тоже случается (состояние
+    // #1) — тело не должно выполниться ни разу. Адреса — внутри страницы с
+    // запасом 64·8 в обе стороны: состояние #7 поднимает DF.
     let mut o = Oracle::new(64);
-    let err = o.check(|a| {
-        a.mov(rcx, 4i64)?;
+    for (name, build) in [
+        (
+            "rep stosb",
+            (|a: &mut CodeAssembler| a.rep().stosb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("rep stosw", |a| a.rep().stosw()),
+        ("rep stosd", |a| a.rep().stosd()),
+        ("rep stosq", |a| a.rep().stosq()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+    for (name, build) in [
+        (
+            "rep movsb",
+            (|a: &mut CodeAssembler| a.rep().movsb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("rep movsw", |a| a.rep().movsw()),
+        ("rep movsd", |a| a.rep().movsd()),
+        ("rep movsq", |a| a.rep().movsq()),
+        ("rep lodsb", |a| a.rep().lodsb()),
+        ("rep lodsq", |a| a.rep().lodsq()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rsi, qword_ptr(rsp - 0x300))?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+}
+
+#[test]
+fn repe_and_repne_scas_cmps_stop_on_the_flag_or_the_counter() {
+    // Страница в состояниях #1/#2 однородна — `repe cmpsb` бежит до конца
+    // счётчика; в случайных — останавливается на первом различии. Оба исхода
+    // нужны, и оба есть. Флаги — последнего витка; при rcx = 0 — не тронуты.
+    let mut o = Oracle::new(64);
+    for (name, build) in [
+        (
+            "repe scasb",
+            (|a: &mut CodeAssembler| a.repe().scasb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("repne scasb", |a| a.repne().scasb()),
+        ("repe scasd", |a| a.repe().scasd()),
+        ("repne scasq", |a| a.repne().scasq()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+    for (name, build) in [
+        (
+            "repe cmpsb",
+            (|a: &mut CodeAssembler| a.repe().cmpsb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("repne cmpsb", |a| a.repne().cmpsb()),
+        ("repe cmpsq", |a| a.repe().cmpsq()),
+        ("repne cmpsw", |a| a.repne().cmpsw()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rsi, qword_ptr(rsp - 0x300))?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+}
+
+#[test]
+fn a_rep_with_a_zero_counter_touches_nothing() {
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.xor(rcx, rcx)?;
         a.lea(rdi, qword_ptr(rsp + 0x100))?;
-        a.rep().stosd()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
-    let err = o.check(|a| {
-        a.mov(rcx, 4i64)?;
-        a.lea(rsi, qword_ptr(rsp + 0x100))?;
-        a.lea(rdi, qword_ptr(rsp + 0x200))?;
-        a.repe().cmpsb()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
-    let err = o.check(|a| {
-        a.mov(rcx, 4i64)?;
-        a.lea(rdi, qword_ptr(rsp + 0x100))?;
-        a.repne().scasb()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+        a.rep().stosq()
+    })
+    .expect("rep stosq, rcx = 0");
+}
+
+#[test]
+fn the_rep_gate_can_fail() {
+    // Ворота, которые не могут упасть, — не ворота: испорченный подъём
+    // обязан разойтись по памяти или регистрам.
+    let mut o = Oracle::new(64);
+    assert!(matches!(
+        o.check_against_wrong_lift(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            a.rep().stosq()
+        }),
+        Err(OracleError::Diverged(_))
+    ));
 }

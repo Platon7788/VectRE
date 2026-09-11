@@ -118,6 +118,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lodsq", &|a| a.lodsq());
         add("scasq", &|a| a.scasq());
         add("cmpsq", &|a| a.cmpsq());
+        add("rep stosq", &|a| a.rep().stosq());
+        add("rep movsq", &|a| a.rep().movsq());
         // `lock` — префикс, а не мнемоника; перепись держит его здесь, чтобы
         // форма с ним оставалась поднятой, а не выпала с новым отказом на
         // префикс в какой-нибудь ветке.
@@ -262,6 +264,14 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("cmpsd (string)", |a| a.cmpsd()),
         ("cld", |a| a.cld()),
         ("std", |a| a.std()),
+        ("rep stosb", |a| a.rep().stosb()),
+        ("rep stosd", |a| a.rep().stosd()),
+        ("rep movsb", |a| a.rep().movsb()),
+        ("rep movsd", |a| a.rep().movsd()),
+        ("rep lodsb", |a| a.rep().lodsb()),
+        ("repe cmpsb", |a| a.repe().cmpsb()),
+        ("repne scasb", |a| a.repne().scasb()),
+        ("repe scasd", |a| a.repe().scasd()),
     ];
     for &(name, build) in SCALAR_FORMS {
         add(name, &build);
@@ -804,21 +814,28 @@ fn ir_of(code: &[u8]) -> FuncIr {
 }
 
 #[test]
-fn rep_string_forms_are_refused_by_the_lifter_not_by_the_decoder() {
-    // `f3 ab` — `rep stosd`, `f3 a6` — `repe cmpsb`, `f2 ae` — `repne
-    // scasb`. Все три декодируются, и отказ обязан прийти из подъёма:
-    // цикл в одной инструкции VIR-Low не выражается. Здесь — в обоих
-    // режимах и без оракула, которому для `rep` нужен ещё и счётчик.
-    let cases: &[(&str, &[u8])] = &[
-        ("rep stosd", &[0xF3, 0xAB]),
-        ("repe cmpsb", &[0xF3, 0xA6]),
-        ("repne scasb", &[0xF2, 0xAE]),
-    ];
-    for bits in [64u32, 32] {
-        for (name, code) in cases {
-            assert_eq!(lift_one(bits, code), Lifted::Refused, "{name} ({bits}-bit)");
-        }
-    }
+fn a_rep_lift_has_the_loop_shape_the_processor_has() {
+    // f3 48 ab — rep stosq. Форма: первая операция управления — CBranch на
+    // next; последняя — Branch на сам адрес; между ними ровно один
+    // декремент rcx. Мутация без декремента исчерпала бы топливо, без
+    // проверки счётчика — не тронула бы память при rcx = 0; обе формы
+    // здесь запрещены структурно, а семантика — оракулом.
+    use vect_ir::{OpCode, Space};
+    let ir = ir_of(&[0xF3, 0x48, 0xAB]);
+    let ops: Vec<_> = ir.ops().map(|(_, op)| op.clone()).collect();
+    let first_ctl = ops.iter().find(|op| op.code == OpCode::CBranch).expect("CBranch next");
+    assert_eq!(first_ctl.inputs[0].offset, 0x1000 + 3, "цель — следующая инструкция");
+    let last = ops.last().unwrap();
+    assert_eq!(last.code, OpCode::Branch);
+    assert_eq!(last.inputs[0].offset, 0x1000, "цель — сама инструкция");
+    let decrements = ops
+        .iter()
+        .filter(|op| {
+            op.code == OpCode::IntSub
+                && op.output.map(|o| o.space == Space::Register && o.offset == 8).unwrap_or(false)
+        })
+        .count();
+    assert_eq!(decrements, 1, "ровно один декремент rcx");
 }
 
 #[test]
