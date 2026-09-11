@@ -76,10 +76,7 @@ impl Cfg {
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = (BlockId, &BasicBlock)> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (BlockId(i as u32), b))
+        self.blocks.iter().enumerate().map(|(i, b)| (BlockId(i as u32), b))
     }
 
     /// Блок, содержащий `addr`, — не только тот, что с него начинается.
@@ -90,10 +87,7 @@ impl Cfg {
         if let Some(&id) = self.by_start.get(&addr) {
             return Some(id);
         }
-        self.blocks
-            .iter()
-            .position(|b| (b.start..b.end).contains(&addr))
-            .map(|i| BlockId(i as u32))
+        self.blocks.iter().position(|b| (b.start..b.end).contains(&addr)).map(|i| BlockId(i as u32))
     }
 }
 
@@ -108,19 +102,12 @@ pub struct CfgBuilder {
 
 impl CfgBuilder {
     pub fn new(entry_addr: u64) -> Self {
-        Self {
-            blocks: Vec::new(),
-            entry_addr,
-        }
+        Self { blocks: Vec::new(), entry_addr }
     }
 
     pub fn add_block(&mut self, start: u64, end: u64) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
-        self.blocks.push(BasicBlock {
-            start,
-            end,
-            succs: SmallVec::new(),
-        });
+        self.blocks.push(BasicBlock { start, end, succs: SmallVec::new() });
         id
     }
 
@@ -140,28 +127,17 @@ impl CfgBuilder {
     }
 
     pub fn build(self) -> Cfg {
-        let by_start = self
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.start, BlockId(i as u32)))
-            .collect();
+        let by_start =
+            self.blocks.iter().enumerate().map(|(i, b)| (b.start, BlockId(i as u32))).collect();
 
         // Блок, начинающийся с точки входа, — если он есть. Его может не быть:
         // у функции, чья точка входа не декодировалась, блоков нет вовсе.
         // Именно поэтому `entry` здесь `Option`, а не «нулевой за неимением
         // лучшего»: индекс, не указывающий ни на что, паникует не здесь, а у
         // того, кто им воспользуется.
-        let entry = self
-            .blocks
-            .iter()
-            .position(|b| b.start == self.entry_addr)
-            .map(|i| BlockId(i as u32));
+        let entry =
+            self.blocks.iter().position(|b| b.start == self.entry_addr).map(|i| BlockId(i as u32));
 
-        Cfg {
-            blocks: self.blocks,
-            entry,
-            by_start,
-        }
+        Cfg { blocks: self.blocks, entry, by_start }
     }
 }

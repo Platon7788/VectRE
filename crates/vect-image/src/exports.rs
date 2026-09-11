@@ -76,9 +76,8 @@ impl Image {
             let Some(name_rva) = read32(name_ptr, 0) else {
                 continue;
             };
-            let Some(name) = base
-                .checked_add(u64::from(name_rva))
-                .and_then(|at| self.read_c_string(at))
+            let Some(name) =
+                base.checked_add(u64::from(name_rva)).and_then(|at| self.read_c_string(at))
             else {
                 continue;
             };
@@ -101,9 +100,7 @@ impl Image {
     /// и выход за край образа — одно и то же событие для вызывающего: такого
     /// элемента нет.
     fn entry(&self, base: u64, rva: u32, index: u64, stride: u64, len: usize) -> Option<&[u8]> {
-        let at = base
-            .checked_add(u64::from(rva))?
-            .checked_add(index.checked_mul(stride)?)?;
+        let at = base.checked_add(u64::from(rva))?.checked_add(index.checked_mul(stride)?)?;
         self.bytes_at(at, len)
     }
 

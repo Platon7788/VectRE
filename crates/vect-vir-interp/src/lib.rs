@@ -71,8 +71,9 @@ impl Machine {
             Space::Const => Ok(mask(vn.offset, vn.size)),
             Space::Temp => Ok(mask(self.temps.get(&vn.offset).copied().unwrap_or(0), vn.size)),
             Space::Register | Space::Stack => {
-                let start = usize::try_from(vn.offset)
-                    .map_err(|_| InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size })?;
+                let start = usize::try_from(vn.offset).map_err(|_| {
+                    InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size }
+                })?;
                 let end = start
                     .checked_add(usize::from(vn.size))
                     .ok_or(InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size })?;
@@ -85,7 +86,10 @@ impl Machine {
             Space::Ram => {
                 let mut value = 0u64;
                 for i in 0..u64::from(vn.size) {
-                    let at = vn.offset.checked_add(i).ok_or(InterpError::Unmapped { addr: vn.offset })?;
+                    let at = vn
+                        .offset
+                        .checked_add(i)
+                        .ok_or(InterpError::Unmapped { addr: vn.offset })?;
                     let byte = *self.ram.get(&at).ok_or(InterpError::Unmapped { addr: at })?;
                     value |= u64::from(byte) << (i * 8);
                 }
@@ -104,8 +108,9 @@ impl Machine {
                 Ok(())
             }
             Space::Register | Space::Stack => {
-                let start = usize::try_from(vn.offset)
-                    .map_err(|_| InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size })?;
+                let start = usize::try_from(vn.offset).map_err(|_| {
+                    InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size }
+                })?;
                 let end = start
                     .checked_add(usize::from(vn.size))
                     .ok_or(InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size })?;
@@ -211,8 +216,8 @@ impl Machine {
                 let a = self.input(op, 0)?;
                 let in_size = op.inputs[0].size;
                 let b = if op.inputs.len() > 1 { self.input(op, 1)? } else { 0 };
-                let value = eval(code, a, b, in_size, out.size)
-                    .ok_or(InterpError::Unsupported(code))?;
+                let value =
+                    eval(code, a, b, in_size, out.size).ok_or(InterpError::Unsupported(code))?;
                 self.write(&out, value)
             }
         }

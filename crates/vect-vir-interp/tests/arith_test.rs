@@ -75,13 +75,21 @@ fn signed_and_unsigned_comparison_disagree_where_they_should() {
 fn arithmetic_shift_right_preserves_the_sign_bit() {
     let out = Varnode::temp(0, 4);
     let m = run(
-        Op::with_output(OpCode::IntSRight, out, &[Varnode::constant(0x8000_0000, 4), Varnode::constant(4, 4)]),
+        Op::with_output(
+            OpCode::IntSRight,
+            out,
+            &[Varnode::constant(0x8000_0000, 4), Varnode::constant(4, 4)],
+        ),
         &[],
     );
     assert_eq!(m.read(&out).unwrap(), 0xF800_0000);
 
     let m = run(
-        Op::with_output(OpCode::IntRight, out, &[Varnode::constant(0x8000_0000, 4), Varnode::constant(4, 4)]),
+        Op::with_output(
+            OpCode::IntRight,
+            out,
+            &[Varnode::constant(0x8000_0000, 4), Varnode::constant(4, 4)],
+        ),
         &[],
     );
     assert_eq!(m.read(&out).unwrap(), 0x0800_0000);
@@ -103,7 +111,11 @@ fn zero_and_sign_extension_differ_on_a_negative_value() {
 fn subpiece_takes_the_bytes_it_is_told_to() {
     let out = Varnode::temp(0, 1);
     let m = run(
-        Op::with_output(OpCode::SubPiece, out, &[Varnode::constant(0x1122_3344, 4), Varnode::constant(1, 4)]),
+        Op::with_output(
+            OpCode::SubPiece,
+            out,
+            &[Varnode::constant(0x1122_3344, 4), Varnode::constant(1, 4)],
+        ),
         &[],
     );
     assert_eq!(m.read(&out).unwrap(), 0x33, "один байт от младшего края");

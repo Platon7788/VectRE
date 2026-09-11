@@ -99,15 +99,19 @@ pub fn effective_address(
     let mut have_term = false;
 
     if base != iced_x86::Register::None {
-        let b = regfile::varnode_of(base)
-            .ok_or_else(|| LiftError::UnsupportedOperand { mnemonic: mnemonic.clone(), index: 0 })?;
+        let b = regfile::varnode_of(base).ok_or_else(|| LiftError::UnsupportedOperand {
+            mnemonic: mnemonic.clone(),
+            index: 0,
+        })?;
         e.unary(OpCode::Copy, addr, b);
         have_term = true;
     }
 
     if index != iced_x86::Register::None {
-        let idx = regfile::varnode_of(index)
-            .ok_or_else(|| LiftError::UnsupportedOperand { mnemonic: mnemonic.clone(), index: 0 })?;
+        let idx = regfile::varnode_of(index).ok_or_else(|| LiftError::UnsupportedOperand {
+            mnemonic: mnemonic.clone(),
+            index: 0,
+        })?;
         let scaled = e.temp(ptr_size);
         e.binary(
             OpCode::IntMult,

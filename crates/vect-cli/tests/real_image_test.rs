@@ -10,10 +10,8 @@ use vect_disasm::Disassembler;
 use vect_image::Image;
 
 /// Небольшие системные DLL, присутствующие на любой современной Windows.
-const SAMPLES_64: &[&str] = &[
-    r"C:\Windows\System32\wintrust.dll",
-    r"C:\Windows\System32\netapi32.dll",
-];
+const SAMPLES_64: &[&str] =
+    &[r"C:\Windows\System32\wintrust.dll", r"C:\Windows\System32\netapi32.dll"];
 const SAMPLES_32: &[&str] = &[r"C:\Windows\SysWOW64\wintrust.dll"];
 
 /// Прогнать оракул на одном образе. Возвращает `false`, если образа на хосте
@@ -28,11 +26,8 @@ fn check(path: &str) -> bool {
     let image = Image::open(&file).expect("a system DLL is a valid PE");
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
 
-    let bounds: Vec<(u64, u64)> = image
-        .function_bounds()
-        .iter()
-        .map(|b| (b.start, b.end))
-        .collect();
+    let bounds: Vec<(u64, u64)> =
+        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
     let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
 

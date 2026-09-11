@@ -35,10 +35,7 @@ pub fn discover_functions(
     }
 
     while let Some(start) = queue.pop() {
-        let limit = bounds
-            .iter()
-            .find(|(begin, _)| *begin == start)
-            .map(|(_, end)| *end);
+        let limit = bounds.iter().find(|(begin, _)| *begin == start).map(|(_, end)| *end);
         let cfg = recover_cfg(code, dis, start, limit);
 
         for target in direct_call_targets(code, dis, &cfg) {

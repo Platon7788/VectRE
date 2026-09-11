@@ -85,11 +85,7 @@ pub fn recover_cfg(
     }
 
     // ── Проход 2: нарезка блоков по лидерам ──────────────────────────────────
-    let mut sorted: Vec<u64> = leaders
-        .iter()
-        .copied()
-        .filter(|a| insns.contains_key(a))
-        .collect();
+    let mut sorted: Vec<u64> = leaders.iter().copied().filter(|a| insns.contains_key(a)).collect();
     sorted.sort_unstable();
 
     let mut builder = CfgBuilder::new(entry);

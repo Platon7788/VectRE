@@ -6,15 +6,8 @@ use vect_image::Image;
 /// Значения, на которых ломаются разборщики: границы, знаковые переходы и
 /// потолки. Случайное число почти никогда не попадает в такое, а поле,
 /// выставленное в одно из них, попадает всегда.
-const INTERESTING_U32: &[u32] = &[
-    0,
-    1,
-    0x0000_FFFF,
-    0x7FFF_FFFF,
-    0x8000_0000,
-    0xFFFF_FFF0,
-    u32::MAX,
-];
+const INTERESTING_U32: &[u32] =
+    &[0, 1, 0x0000_FFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF0, u32::MAX];
 
 const INTERESTING_U64: &[u64] = &[
     0,
@@ -45,14 +38,8 @@ const INTERESTING_U64: &[u64] = &[
 /// директории, перенесённой, а не сдвинутой на байт.
 fn mutated_pe() -> impl Strategy<Value = Vec<u8>> {
     let original = pe_fixture::x64()
-        .with_pdata(vec![pe_fixture::RuntimeFunction {
-            begin_rva: 0x1000,
-            end_rva: 0x1020,
-        }])
-        .with_exports(vec![pe_fixture::Export {
-            name: "f",
-            rva: 0x1000,
-        }])
+        .with_pdata(vec![pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
+        .with_exports(vec![pe_fixture::Export { name: "f", rva: 0x1000 }])
         .build();
     let len = original.len();
 

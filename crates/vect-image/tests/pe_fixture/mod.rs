@@ -174,11 +174,7 @@ impl Fixture {
 
         if !self.pdata.is_empty() {
             write32(&mut f, dirs + DIR_EXCEPTION * 8, PDATA_RVA);
-            write32(
-                &mut f,
-                dirs + DIR_EXCEPTION * 8 + 4,
-                (self.pdata.len() * 12) as u32,
-            );
+            write32(&mut f, dirs + DIR_EXCEPTION * 8 + 4, (self.pdata.len() * 12) as u32);
         }
         if !self.exports.is_empty() {
             write32(&mut f, dirs + DIR_EXPORT * 8, EDATA_RVA);

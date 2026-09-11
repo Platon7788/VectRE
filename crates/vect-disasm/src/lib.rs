@@ -43,10 +43,7 @@ pub enum Flow {
 impl Flow {
     /// Продолжается ли поток на следующей инструкции.
     pub fn falls_through(self) -> bool {
-        matches!(
-            self,
-            Flow::Next | Flow::CondJump | Flow::Call | Flow::IndirectCall
-        )
+        matches!(self, Flow::Next | Flow::CondJump | Flow::Call | Flow::IndirectCall)
     }
 
     /// Заканчивает ли эта инструкция базовый блок.
@@ -156,12 +153,6 @@ impl Disassembler {
         let mut text = String::new();
         NasmFormatter::new().format(&insn, &mut text);
 
-        Decoded {
-            addr,
-            len: insn.len() as u8,
-            flow,
-            target,
-            text,
-        }
+        Decoded { addr, len: insn.len() as u8, flow, target, text }
     }
 }

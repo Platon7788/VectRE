@@ -7,14 +7,8 @@ use vect_image::Image;
 fn reads_named_exports_with_their_addresses() {
     let file = pe_fixture::x64()
         .with_exports(vec![
-            Export {
-                name: "parse_header",
-                rva: 0x1000,
-            },
-            Export {
-                name: "free_header",
-                rva: 0x1040,
-            },
+            Export { name: "parse_header", rva: 0x1000 },
+            Export { name: "free_header", rva: 0x1040 },
         ])
         .build();
     let image = Image::open(&file).expect("valid fixture");

@@ -68,14 +68,8 @@ fn a_32_bit_image_yields_its_exact_call_graph() {
     let file = pe_fixture::x86()
         .with_text(text)
         .with_exports(vec![
-            Export {
-                name: "entry",
-                rva: entry_rva,
-            },
-            Export {
-                name: "third",
-                rva: third_rva,
-            },
+            Export { name: "entry", rva: entry_rva },
+            Export { name: "third", rva: third_rva },
         ])
         .build();
 
@@ -102,10 +96,7 @@ fn a_32_bit_image_yields_its_exact_call_graph() {
     assert_eq!(entry_cfg.len(), 1);
     let b = entry_cfg.block(entry_cfg.entry().expect("entry block"));
     assert_eq!((b.start, b.end), (entry, second));
-    assert!(
-        b.succs.is_empty(),
-        "call+ret is one block with no successors"
-    );
+    assert!(b.succs.is_empty(), "call+ret is one block with no successors");
 
     let second_cfg = recover_cfg(&image, &dis, second, None);
     assert_eq!(second_cfg.len(), 1);

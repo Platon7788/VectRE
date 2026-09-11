@@ -14,11 +14,7 @@ use vect_disasm::Disassembler;
 use vect_image::Image;
 
 #[derive(Parser)]
-#[command(
-    name = "vectre",
-    version,
-    about = "VectRE — reverse engineering engine"
-)]
+#[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -61,11 +57,7 @@ fn load(path: &str) -> Result<Loaded> {
     let image = Image::open(&file).with_context(|| format!("parsing {path}"))?;
     let dis = Disassembler::new(image.bits())?;
 
-    let bounds = image
-        .function_bounds()
-        .iter()
-        .map(|b| (b.start, b.end))
-        .collect();
+    let bounds = image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
     let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
 
@@ -76,12 +68,7 @@ fn functions(path: &str) -> Result<()> {
     let (image, dis, seeds, bounds) = load(path)?;
     let found = discover_functions(&image, &dis, &seeds, &bounds);
 
-    println!(
-        "{path}: {}-bit, base {:#x}, {} functions",
-        image.bits(),
-        image.base(),
-        found.len()
-    );
+    println!("{path}: {}-bit, base {:#x}, {} functions", image.bits(), image.base(), found.len());
     for addr in found {
         println!("  {addr:#018x}");
     }
@@ -99,18 +86,10 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
 
     println!("{addr:#x}: {} blocks", cfg.len());
     for (id, block) in cfg.blocks() {
-        let succs: Vec<String> = block
-            .succs
-            .iter()
-            .map(|s| format!("{:#x}", cfg.block(*s).start))
-            .collect();
+        let succs: Vec<String> =
+            block.succs.iter().map(|s| format!("{:#x}", cfg.block(*s).start)).collect();
         let marker = if Some(id) == cfg.entry() { "*" } else { " " };
-        println!(
-            "{marker} {:#x}..{:#x} -> [{}]",
-            block.start,
-            block.end,
-            succs.join(", ")
-        );
+        println!("{marker} {:#x}..{:#x} -> [{}]", block.start, block.end, succs.join(", "));
     }
     Ok(())
 }

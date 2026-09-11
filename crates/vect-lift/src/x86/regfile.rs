@@ -14,18 +14,24 @@ const FLAGS_BASE: u64 = 128;
 /// Флаг переноса.
 pub const CF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE, size: 1 };
 /// Флаг чётности.
-pub const PF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 1, size: 1 };
+pub const PF: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 1, size: 1 };
 /// Флаг вспомогательного переноса.
-pub const AF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 2, size: 1 };
+pub const AF: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 2, size: 1 };
 /// Флаг нуля.
-pub const ZF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 3, size: 1 };
+pub const ZF: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 3, size: 1 };
 /// Флаг знака.
-pub const SF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 4, size: 1 };
+pub const SF: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 4, size: 1 };
 /// Флаг переполнения.
-pub const OF: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 5, size: 1 };
+pub const OF: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 5, size: 1 };
 
 /// Счётчик инструкций.
-pub const RIP: Varnode = Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 8, size: 8 };
+pub const RIP: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 8, size: 8 };
 
 /// Варнод регистра, или `None` для того, что стадия A2 не моделирует.
 ///

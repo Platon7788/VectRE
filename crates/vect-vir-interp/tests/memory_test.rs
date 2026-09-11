@@ -50,10 +50,7 @@ fn reading_unmapped_memory_is_an_error_not_a_zero() {
     // эмулятором, у которого неотображённое чтение — отказ, и тихий ноль
     // превратил бы расхождение в совпадение.
     let m = Machine::new(256);
-    assert_eq!(
-        m.read(&Varnode::ram(0x9999, 1)),
-        Err(InterpError::Unmapped { addr: 0x9999 })
-    );
+    assert_eq!(m.read(&Varnode::ram(0x9999, 1)), Err(InterpError::Unmapped { addr: 0x9999 }));
 }
 
 #[test]
@@ -120,10 +117,7 @@ fn an_operation_with_too_few_inputs_is_an_error() {
     let err = m.step_op(&Op::new(OpCode::Store, &[Varnode::constant(0x2000, 8)]));
     // Не `matches!` с `..`: тот пропустил бы ошибку, называющую чужой опкод
     // или бессмысленные числа, а имя теста обещает большее.
-    assert_eq!(
-        err,
-        Err(InterpError::Arity { code: OpCode::Store, expected: 2, got: 1 })
-    );
+    assert_eq!(err, Err(InterpError::Arity { code: OpCode::Store, expected: 2, got: 1 }));
 }
 
 #[test]

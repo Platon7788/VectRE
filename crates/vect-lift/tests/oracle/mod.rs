@@ -65,11 +65,7 @@ pub struct Divergence {
 
 impl std::fmt::Display for Divergence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: эмулятор {:#x}, лифтер {:#x}",
-            self.what, self.emulated, self.lifted
-        )
+        write!(f, "{}: эмулятор {:#x}, лифтер {:#x}", self.what, self.emulated, self.lifted)
     }
 }
 
@@ -129,10 +125,7 @@ impl Oracle {
             .memory
             .map(DATA, PAGE, Permission::ALL)
             .map_err(|e| OracleError::Emulate(e.to_string()))?;
-        engine
-            .memory
-            .write(CODE, &code)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine.memory.write(CODE, &code).map_err(|e| OracleError::Emulate(e.to_string()))?;
 
         for (i, (_, remu, _)) in GP.iter().enumerate() {
             engine.reg_write(*remu, seed(i));
@@ -159,9 +152,7 @@ impl Oracle {
             let mut insn = Instruction::default();
             decoder.decode_out(&mut insn);
             if insn.is_invalid() {
-                return Err(OracleError::Lift(LiftError::Unsupported(
-                    "undecodable bytes".into(),
-                )));
+                return Err(OracleError::Lift(LiftError::Unsupported("undecodable bytes".into())));
             }
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
         }
@@ -215,9 +206,7 @@ impl Oracle {
             (regfile::OF, Flags::OF, "OF"),
         ] {
             let emulated = u64::from(emulated_flags.contains(bit));
-            let lifted = machine
-                .read(&vn)
-                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            let lifted = machine.read(&vn).map_err(|e| OracleError::Interpret(e.to_string()))?;
             if emulated != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: name.into(),

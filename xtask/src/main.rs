@@ -25,14 +25,7 @@ fn main() -> anyhow::Result<()> {
 /// `rust-toolchain.toml` проекта остался stable.
 fn fuzz() -> anyhow::Result<()> {
     let status = Command::new("cargo")
-        .args([
-            "+nightly",
-            "fuzz",
-            "run",
-            "image_open",
-            "--",
-            "-max_total_time=60",
-        ])
+        .args(["+nightly", "fuzz", "run", "image_open", "--", "-max_total_time=60"])
         .status()?;
     anyhow::ensure!(status.success(), "cargo-fuzz reported failure");
     Ok(())

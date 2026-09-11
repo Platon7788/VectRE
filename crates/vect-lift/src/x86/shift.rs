@@ -30,12 +30,7 @@ fn mux_flag(
 /// Старший бит значения как однобайтовый предикат.
 fn msb_of(e: &mut Emitter<'_>, v: Varnode) -> Varnode {
     let shifted = e.temp(v.size);
-    e.binary(
-        OpCode::IntRight,
-        shifted,
-        v,
-        Varnode::constant(u64::from(v.size) * 8 - 1, v.size),
-    );
+    e.binary(OpCode::IntRight, shifted, v, Varnode::constant(u64::from(v.size) * 8 - 1, v.size));
     let low = e.temp(1);
     e.binary(OpCode::SubPiece, low, shifted, Varnode::constant(0, 1));
     let bit = e.temp(1);
@@ -157,14 +152,7 @@ impl super::X86Lifter {
         }
 
         let of_when_shifted = e.temp(1);
-        mux_flag(
-            &mut e,
-            of_when_shifted,
-            of_at_one,
-            is_one,
-            Varnode::constant(0, 1),
-            not_one,
-        );
+        mux_flag(&mut e, of_when_shifted, of_at_one, is_one, Varnode::constant(0, 1), not_one);
         mux_flag(&mut e, OF, of_when_shifted, nonzero, OF, not_nonzero);
 
         // AF после сдвига не определён вовсе; эта машина его обнуляет.

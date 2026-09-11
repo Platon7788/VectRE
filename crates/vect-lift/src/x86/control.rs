@@ -32,10 +32,7 @@ impl super::X86Lifter {
                 e.binary(OpCode::IntSub, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.unary(OpCode::Copy, slot, sp);
                 e.push(Op::new(OpCode::Store, &[slot, ret]));
-                e.push(Op::new(
-                    OpCode::Call,
-                    &[Varnode::constant(insn.near_branch_target(), 8)],
-                ));
+                e.push(Op::new(OpCode::Call, &[Varnode::constant(insn.near_branch_target(), 8)]));
                 Ok(())
             }
             Mnemonic::Ret => {

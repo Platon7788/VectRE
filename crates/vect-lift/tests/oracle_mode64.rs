@@ -315,11 +315,11 @@ fn a_call_pushes_the_return_address() {
 
 #[test]
 fn a_branch_target_is_what_the_lifter_says_it_is() {
-    use vect_ir::FuncIr;
-    use vect_lift::x86::X86Lifter;
-    use vect_lift::Lifter;
-    use vect_vir_interp::Machine;
     use iced_x86::{Decoder, DecoderOptions, Instruction};
+    use vect_ir::FuncIr;
+    use vect_lift::Lifter;
+    use vect_lift::x86::X86Lifter;
+    use vect_vir_interp::Machine;
 
     // jmp +2 — два байта вперёд от конца инструкции.
     let code = [0xEB, 0x02u8];
@@ -364,8 +364,8 @@ fn movsxd_widens_thirty_two_to_sixty_four() {
 fn a_call_goes_where_the_lifter_says_it_goes() {
     use iced_x86::{Decoder, DecoderOptions, Instruction};
     use vect_ir::FuncIr;
-    use vect_lift::x86::{X86Lifter, regfile};
     use vect_lift::Lifter;
+    use vect_lift::x86::{X86Lifter, regfile};
     use vect_vir_interp::Machine;
 
     // e8 rel32 — пять байт, цель считается от конца инструкции. Тест
@@ -393,8 +393,8 @@ fn a_call_goes_where_the_lifter_says_it_goes() {
 fn ret_takes_the_return_address_and_the_callers_arguments_with_it() {
     use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
     use vect_ir::{FuncIr, Varnode};
-    use vect_lift::x86::{X86Lifter, regfile};
     use vect_lift::Lifter;
+    use vect_lift::x86::{X86Lifter, regfile};
     use vect_vir_interp::Machine;
 
     // `ret` и `ret 8` — одна мнемоника и разный шаг стека; форма с

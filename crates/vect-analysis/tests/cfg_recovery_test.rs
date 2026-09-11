@@ -25,10 +25,7 @@ impl CodeSource for Slice {
 fn source(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Slice {
     let mut a = CodeAssembler::new(64).expect("assembler");
     f(&mut a).expect("assembles");
-    Slice {
-        base: ORIGIN,
-        bytes: a.assemble(ORIGIN).expect("encodes"),
-    }
+    Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") }
 }
 
 #[test]
@@ -58,10 +55,7 @@ fn a_conditional_branch_splits_into_three_blocks() {
     a.set_label(&mut taken).expect("label");
     a.mov(rax, 2i64).expect("mov"); // taken
     a.ret().expect("ret");
-    let code = Slice {
-        base: ORIGIN,
-        bytes: a.assemble(ORIGIN).expect("encodes"),
-    };
+    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
@@ -85,21 +79,14 @@ fn conditional_branch_successors_are_taken_then_fallthrough() {
     a.set_label(&mut taken).expect("label");
     a.mov(rax, 2i64).expect("mov"); // taken
     a.ret().expect("ret");
-    let code = Slice {
-        base: ORIGIN,
-        bytes: a.assemble(ORIGIN).expect("encodes"),
-    };
+    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
 
     let entry = cfg.entry().expect("a non-empty graph has an entry");
     let head = cfg.block(entry);
-    assert_eq!(
-        head.succs.len(),
-        2,
-        "the two targets differ, so two successors"
-    );
+    assert_eq!(head.succs.len(), 2, "the two targets differ, so two successors");
 
     let branch = cfg.block(head.succs[0]);
     let fallthrough = cfg.block(head.succs[1]);
@@ -121,19 +108,13 @@ fn a_jump_backwards_closes_a_loop_without_looping_forever() {
     a.dec(rax).expect("dec");
     a.jnz(top).expect("jnz");
     a.ret().expect("ret");
-    let code = Slice {
-        base: ORIGIN,
-        bytes: a.assemble(ORIGIN).expect("encodes"),
-    };
+    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);
 
     let entry = cfg.entry().expect("a non-empty graph has an entry");
-    assert!(
-        cfg.block(entry).succs.contains(&entry),
-        "the loop head is its own successor"
-    );
+    assert!(cfg.block(entry).succs.contains(&entry), "the loop head is its own successor");
 }
 
 #[test]
@@ -144,10 +125,7 @@ fn a_call_does_not_leave_the_function() {
     a.ret().expect("ret");
     a.set_label(&mut callee).expect("label");
     a.ret().expect("ret");
-    let code = Slice {
-        base: ORIGIN,
-        bytes: a.assemble(ORIGIN).expect("encodes"),
-    };
+    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
 
     let dis = Disassembler::new(64).expect("valid bitness");
     let cfg = recover_cfg(&code, &dis, ORIGIN, None);

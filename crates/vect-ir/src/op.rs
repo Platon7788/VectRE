@@ -217,7 +217,6 @@ impl FuncIr {
 
     /// Операции, порождённые инструкцией по адресу `addr`.
     pub fn ops_at(&self, addr: u64) -> impl Iterator<Item = (OpId, &Op)> {
-        self.ops()
-            .filter(move |(id, _)| self.addrs[id.index()] == addr)
+        self.ops().filter(move |(id, _)| self.addrs[id.index()] == addr)
     }
 }

@@ -78,10 +78,7 @@ fn garbage_decodes_as_invalid_with_a_nonzero_length() {
     // 0xFF 0xFF — не образует валидной инструкции.
     let d = dis.decode_at(&[0xFF, 0xFF], ORIGIN);
     assert_eq!(d.flow, Flow::Invalid);
-    assert!(
-        d.len > 0,
-        "an invalid instruction must still advance the cursor"
-    );
+    assert!(d.len > 0, "an invalid instruction must still advance the cursor");
 }
 
 #[test]

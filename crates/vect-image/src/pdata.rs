@@ -62,10 +62,9 @@ impl Image {
             if end_rva <= begin_rva {
                 continue;
             }
-            let (Some(start), Some(end)) = (
-                base.checked_add(u64::from(begin_rva)),
-                base.checked_add(u64::from(end_rva)),
-            ) else {
+            let (Some(start), Some(end)) =
+                (base.checked_add(u64::from(begin_rva)), base.checked_add(u64::from(end_rva)))
+            else {
                 // Запись указывает за край адресного пространства: функции по
                 // такому адресу нет, но следующая запись может быть в порядке.
                 continue;

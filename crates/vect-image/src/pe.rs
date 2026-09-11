@@ -116,9 +116,7 @@ impl Image {
     }
 
     pub fn is_executable(&self, addr: u64) -> bool {
-        self.sections
-            .iter()
-            .any(|s| s.executable && s.contains(addr))
+        self.sections.iter().any(|s| s.executable && s.contains(addr))
     }
 
     /// Доступ к нижележащему образу — нужен разборщикам директорий внутри
