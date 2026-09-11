@@ -265,7 +265,10 @@ fn a_division_that_faults_is_not_a_divergence_in_32_bit_mode() {
         a.xor(ecx, ecx)?;
         a.div(ecx)
     });
-    assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
+    // `Emulate`, а не «не Diverged»: под второе подошёл бы и `Ok(())`. Что
+    // именно возвращает эмулятор на #DE, установлено прогоном, как и в
+    // 64-битном близнеце этого теста.
+    assert!(matches!(err, Err(OracleError::Emulate(_))), "{err:?}");
 }
 
 #[test]

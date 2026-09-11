@@ -645,8 +645,15 @@ fn the_sign_extension_family_agrees() {
 fn xchg_swaps_registers_and_memory() {
     let mut o = Oracle::new(64);
     o.check(|a| a.xchg(rax, rcx)).expect("xchg r, r");
+    o.check(|a| a.xchg(eax, ecx)).expect("xchg r32, r32");
     o.check(|a| a.xchg(qword_ptr(rsp + 8), rcx)).expect("xchg m, r");
     o.check(|a| a.xchg(al, ah)).expect("xchg al, ah");
+    // `87 C0` — `xchg eax, eax` через ModRM, а не однобайтовый `90`, который
+    // декодер читает как `nop`. Обмен регистра с самим собой ничего не
+    // меняет в 32 битах, но в 64-битном режиме это запись в 32-битный
+    // приёмник, и старшая половина `rax` обязана обнулиться: инструкция
+    // без видимого эффекта, у которой эффект всё-таки есть.
+    o.check(|a| a.db(&[0x87, 0xC0])).expect("xchg eax, eax (87 C0)");
     // Регистр-источник участвует в адресе. Если адрес считать заново после
     // записи в регистр, вторая половина обмена уйдёт по новому адресу —
     // ровно тот случай, ради которого адрес памятной формы берётся один раз.
@@ -661,6 +668,7 @@ fn xchg_swaps_registers_and_memory() {
 fn xadd_adds_and_hands_back_the_old_value_with_flags() {
     let mut o = Oracle::new(64);
     o.check(|a| a.xadd(rax, rcx)).expect("xadd r, r");
+    o.check(|a| a.xadd(eax, ecx)).expect("xadd r32, r32");
     o.check(|a| a.xadd(qword_ptr(rsp + 8), rcx)).expect("xadd m, r");
     // Та же ловушка с адресом, что у `xchg`: регистр в адресе меняется.
     o.check(|a| {
@@ -719,8 +727,21 @@ fn bswap_reverses_bytes_in_both_widths() {
 
 #[test]
 fn three_operand_imul_agrees_on_result_cf_and_of() {
+    use iced_x86::{Code, Decoder, DecoderOptions};
+
     let mut o = Oracle::new(64);
     o.check(|a| a.imul_3(rax, rcx, 0x1234i32)).expect("imul r64, r/m64, imm32");
+    // Однобайтовая константа при восьмибайтовом приёмнике: расширяется
+    // знаком до 64 бит, и ширину ей лифтер берёт у операнда 0. Что iced
+    // выбрал именно `imm8`-форму, а не `imm32`, — проверено декодированием,
+    // а не предположено по размеру числа: иначе тест мог бы гонять не ту
+    // кодировку, которую называет.
+    let mut asm = CodeAssembler::new(64).expect("assembler");
+    asm.imul_3(rax, rcx, -3i32).expect("imul r64, r/m64, imm8");
+    let bytes = asm.assemble(0).expect("assemble");
+    let insn = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE).decode();
+    assert_eq!(insn.code(), Code::Imul_r64_rm64_imm8, "{bytes:02x?}");
+    o.check(|a| a.imul_3(rax, rcx, -3i32)).expect("imul r64, r/m64, imm8");
     o.check(|a| a.imul_3(eax, ecx, -3i32)).expect("imul r32, r/m32, imm8");
     o.check(|a| a.imul_3(ax, cx, 0x7FFFi32)).expect("imul r16, r/m16, imm16");
     // Однобайтовая константа при двухбайтовом приёмнике: ширину константы
@@ -848,9 +869,13 @@ fn a_division_that_faults_is_an_error_on_both_sides_not_a_divergence() {
         a.xor(ecx, ecx)?;
         a.div(rcx)
     });
-    // remu64 генерирует #DE; интерпретатор — DivideByZero. Ни то, ни
-    // другое — Diverged.
-    assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
+    // remu64 генерирует #DE, и оракул отдаёт это как
+    // `Emulate("Division by zero")` — ошибку эталона до сравнения
+    // (текст установлен прогоном, не предположен). Именно её здесь и ждут,
+    // а не «что угодно, кроме Diverged»: под такое подошёл бы и `Ok(())`, а
+    // ворота, неспособные упасть, — не ворота. Интерпретатор до своего
+    // `DivideByZero` здесь не доходит: эмулятор исполняется первым.
+    assert!(matches!(err, Err(OracleError::Emulate(_))), "{err:?}");
     // Частное, не помещающееся в приёмник, — тоже #DE у процессора. Лифтер
     // исключений не порождает и усекает; оракул на такое состояние не
     // смотрит, потому что эмулятор до сравнения не доходит.
@@ -859,7 +884,7 @@ fn a_division_that_faults_is_an_error_on_both_sides_not_a_divergence() {
         a.mov(rcx, 1i64)?;
         a.div(rcx)
     });
-    assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
+    assert!(matches!(err, Err(OracleError::Emulate(_))), "{err:?}");
 }
 
 #[test]

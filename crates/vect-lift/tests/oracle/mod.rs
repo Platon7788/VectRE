@@ -128,11 +128,14 @@ fn undefined_flags(insn: &Instruction) -> Flags {
         M::Imul | M::Mul => Flags::PF | Flags::AF | Flags::ZF | Flags::SF,
         // «The CF, OF, SF, ZF, AF, and PF flags are undefined.»
         M::Div | M::Idiv => Flags::CF | Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF,
-        // «The OF, SF, ZF, AF, and PF flags are undefined.» Определён один
-        // CF — тот бит, ради которого инструкция и существует.
-        M::Bt | M::Bts | M::Btr | M::Btc => {
-            Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF
-        }
+        // «The CF flag contains the value of the selected bit. The ZF flag
+        // is unaffected. The OF, SF, AF, and PF flags are undefined.» CF —
+        // тот бит, ради которого инструкция и существует; ZF не
+        // неопределён, а нетронут, и это определённость: он обязан остаться
+        // каким был, и сравнение с него это спросит. Первая редакция
+        // исключала и ZF — цитата из SDM была искажена, и финальное ревью
+        // это заметило; лифтер всё это время писал один CF.
+        M::Bt | M::Bts | M::Btr | M::Btc => Flags::PF | Flags::AF | Flags::SF | Flags::OF,
         // «The OF flag is affected only for single-bit rotates; it is
         // undefined for multi-bit rotates.» А при нулевом счётчике после
         // маски флаги не трогаются вовсе — OF в том числе, и это
@@ -471,6 +474,29 @@ impl Oracle {
             if emulated != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: (*name).into(),
+                    state: index,
+                    emulated: u128::from(emulated),
+                    lifted: u128::from(lifted),
+                }));
+            }
+        }
+
+        // Базы сегментов — тоже после исполнения, а не только до. Ни одна
+        // инструкция стадии их не пишет, и потому обе стороны обязаны
+        // отдать то, что получили; но «обязаны» без сравнения — слепое
+        // пятно: подъём, промахнувшийся варнодом в `FS_BASE`, оракул не
+        // заметил бы. У remu64 отдельного чтения базы нет — только
+        // `set_*_base`, — но поле `cpu.segments.*.base` открыто, и читается
+        // оно же, что писалось. Без маски: база — линейный адрес, и в
+        // 32-битном режиме она просто помещается в младшие биты.
+        for (vn, emulated, name) in [
+            (regfile::FS_BASE, engine.cpu.segments.fs.base, "fs_base"),
+            (regfile::GS_BASE, engine.cpu.segments.gs.base, "gs_base"),
+        ] {
+            let lifted = machine.read(&vn).map_err(interp)?;
+            if emulated != lifted {
+                return Err(OracleError::Diverged(Divergence {
+                    what: name.into(),
                     state: index,
                     emulated: u128::from(emulated),
                     lifted: u128::from(lifted),

@@ -909,3 +909,16 @@ SSE-`cmpsd` против строковой); перепись — 17 (было 
 
 `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D
 warnings` — чисто.
+
+### Финальное ревью
+
+Оракул исключал из сравнения `ZF` у `bt`/`bts`/`btr`/`btc`, а SDM пишет
+«The ZF flag is unaffected» — неопределены только OF, SF, AF и PF. Цитата в
+`undefined_flags` была искажена, и ревью всей ветки это заметило; лифтер всё
+время писал один CF, так что после поправки оракул стал строже, а тесты
+остались зелёными. Той же волной: ворота на `#DE` ждут теперь
+`Emulate("Division by zero")`, а не «не Diverged»; оракул сверяет `fs_base`
+и `gs_base` после исполнения; у `Emitter::temp` и у суммарного выхода
+интринсика — сторож на шестнадцать байт; в оракуле добавлены
+`xchg eax, ecx`, `xadd eax, ecx`, `xchg eax, eax` через `87 C0` и
+`imul rax, rcx, -3` в `imm8`-форме.
