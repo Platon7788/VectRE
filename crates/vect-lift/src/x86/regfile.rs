@@ -43,7 +43,12 @@ pub fn varnode_of(reg: R) -> Option<Varnode> {
         return Some(Varnode::reg(offset, size));
     }
     match reg {
-        R::RIP | R::EIP => Some(RIP),
+        R::RIP => Some(RIP),
+        // То же смещение, но своя ширина — как у всякого 32-битного имени.
+        // Отдать здесь восьмибайтовый `RIP` значило бы нарушить единственное
+        // правило этой таблицы ради одной строки, и заметил бы это только
+        // 32-битный лифтер.
+        R::EIP => Some(Varnode::reg(RIP.offset, 4)),
         _ => None,
     }
 }
