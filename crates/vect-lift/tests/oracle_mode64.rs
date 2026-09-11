@@ -296,6 +296,30 @@ fn a_shift_by_cl_agrees() {
 }
 
 #[test]
+fn double_shifts_agree_on_result_cf_and_of_at_one() {
+    // Счётчики: 1 (OF определён), 3, 31, 63, 64 (маска даёт ноль — флаги не
+    // тронуты) и `cl` из состояния. Для 16-битных форм — только 1..=16:
+    // счётчик больше ширины SDM оставляет неопределённым.
+    let mut o = Oracle::new(64);
+    for n in [1u32, 3, 31, 63, 64] {
+        o.check(|a| a.shrd(rax, rcx, n)).unwrap_or_else(|e| panic!("shrd r64 by {n}: {e:?}"));
+        o.check(|a| a.shld(rax, rcx, n)).unwrap_or_else(|e| panic!("shld r64 by {n}: {e:?}"));
+    }
+    for n in [1u32, 3, 31, 32] {
+        o.check(|a| a.shrd(eax, ecx, n)).unwrap_or_else(|e| panic!("shrd r32 by {n}: {e:?}"));
+        o.check(|a| a.shld(eax, ecx, n)).unwrap_or_else(|e| panic!("shld r32 by {n}: {e:?}"));
+    }
+    for n in [1u32, 7, 16] {
+        o.check(|a| a.shrd(ax, cx, n)).unwrap_or_else(|e| panic!("shrd r16 by {n}: {e:?}"));
+        o.check(|a| a.shld(ax, cx, n)).unwrap_or_else(|e| panic!("shld r16 by {n}: {e:?}"));
+    }
+    o.check(|a| a.shrd(rax, rdx, cl)).expect("shrd r64, r64, cl");
+    o.check(|a| a.shld(rax, rdx, cl)).expect("shld r64, r64, cl");
+    o.check(|a| a.shrd(qword_ptr(rsp + 8), rcx, 5u32)).expect("shrd m64, r64, imm");
+    o.check(|a| a.shld(dword_ptr(rsp + 8), ecx, cl)).expect("shld m32, r32, cl");
+}
+
+#[test]
 fn lea_computes_an_address_without_touching_memory() {
     let mut o = Oracle::new(64);
     o.check(|a| a.lea(rax, qword_ptr(rsp + 0x20))).expect("lea");

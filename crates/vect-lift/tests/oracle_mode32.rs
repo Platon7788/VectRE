@@ -53,6 +53,15 @@ fn shifts_agree_in_32_bit_mode() {
 }
 
 #[test]
+fn double_shifts_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.shrd(eax, ecx, 1u32)).expect("shrd eax, ecx, 1");
+    o.check(|a| a.shld(eax, ecx, 7u32)).expect("shld eax, ecx, 7");
+    o.check(|a| a.shrd(eax, ecx, cl)).expect("shrd eax, ecx, cl");
+    o.check(|a| a.shrd(dword_ptr(esp + 8), ecx, 3u32)).expect("shrd m32, r32, imm");
+}
+
+#[test]
 fn there_is_no_upper_half_to_zero_in_32_bit_mode() {
     use vect_ir::{FuncIr, Varnode};
     use vect_lift::x86::{X86Lifter, regfile};

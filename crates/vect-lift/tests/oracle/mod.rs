@@ -188,6 +188,25 @@ fn undefined_flags(insn: &Instruction) -> Flags {
                 _ => Flags::OF | Flags::AF,
             }
         }
+        // «If the count is 1, OF is set if a sign change occurred; otherwise
+        // it is undefined. … AF is undefined» (при ненулевом счётчике).
+        // Счётчик — операнд 2, маскируется шириной; у формы с `cl` он в
+        // состоянии, и OF с AF не сравниваются никогда.
+        M::Shrd | M::Shld => {
+            if insn.op2_kind() != OpKind::Immediate8 {
+                return Flags::OF | Flags::AF;
+            }
+            let width = match insn.op0_kind() {
+                OpKind::Register => insn.op0_register().size(),
+                _ => insn.memory_size().size(),
+            };
+            let mask = if width == 8 { 0x3F } else { 0x1F };
+            match insn.immediate8() & mask {
+                0 => Flags::empty(),
+                1 => Flags::AF,
+                _ => Flags::OF | Flags::AF,
+            }
+        }
         _ => Flags::empty(),
     }
 }

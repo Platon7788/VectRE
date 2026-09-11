@@ -256,6 +256,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("bts", |a| a.bts(eax, ecx)),
         ("btr", |a| a.btr(eax, 3u32)),
         ("btc", |a| a.btc(ax, cx)),
+        ("shrd", |a| a.shrd(eax, ecx, 3u32)),
+        ("shld", |a| a.shld(eax, ecx, cl)),
         ("stosb", |a| a.stosb()),
         ("stosw", |a| a.stosw()),
         ("stosd", |a| a.stosd()),

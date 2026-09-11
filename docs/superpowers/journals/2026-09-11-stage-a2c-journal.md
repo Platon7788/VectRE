@@ -237,3 +237,52 @@ GREEN: `cargo test -p vect-lift` — 81 + 11 тестов, все прошли;
 
 Census не запускался: задача не меняет census (без новых инструкций),
 только флаги уже поддержанных мнемоник.
+
+### Задача 6 — `shrd`, `shld`
+
+Двойной сдвиг — родня обычному: счётчик по той же маске ширины (`0x3F` для
+восьми байт, иначе `0x1F`), ноль после маски не трогает ни одного флага,
+`OF` определён только при единице, `AF` не пишется никогда. `lift_double_shift`
+(`shift.rs`) собирает результат парой встречных сдвигов — `own` из `dst`,
+`borrowed` из `src` на `w − count`, — и объединяет их `IntOr`; `CF` — бит
+`count − 1` исходного `dst` у `shrd`, бит `w − count` у `shld`. При нулевом
+счётчике `data::select` пишет `dst` назад (для 32-битного приёмника в
+64-битном режиме это даёт `write_operand` обнулить верх «regardless», как и
+у `cmov`). `ZF`/`SF`/`PF` — как у обычного сдвига: старые снимаются до
+`alu_result_flags`, новые смешиваются `mux_flag` по предикату `nonzero`.
+
+Диспетчер (`mod.rs`): ветка `Shrd | Shld => lift_double_shift`. Из «чего
+стадия не поднимает» `shrd`/`shld` убраны, в строку «Сдвиги» добавлены.
+
+Находка (формула OF, измерена оракулом, не выведена по симметрии).
+Референс брифа считал `OF` при единице для обоих направлений как
+`msb(result) XOR msb(dst)`. Для `shld` это верно и совпадает с remu64
+(`(result>>(w-1)) != (dst>>(w-1))`), но для `shrd` оракул разошёлся: mode64
+`shrd r64,1` state 3 (эмулятор 0, лифтер 1) и mode32 `shrd eax,ecx,1` state 5
+(эмулятор 1, лифтер 0). У `shrd` старший бит результата приходит из младшего
+бита `src` и к смене знака отношения не имеет; remu64 (и железо за ним)
+берут `OF = msb(dst) XOR msb(src)` (`misc.rs`: `msb != ((src>>(w-1))&1)`,
+где `msb = (dst>>(w-1))&1`). Формула в лифтере разведена по мнемонике.
+
+TDD. RED: `double_shifts_agree_on_result_cf_and_of_at_one` (mode64) и
+`double_shifts_agree_in_32_bit_mode` (mode32) падали с
+`Lift(Unsupported("Shrd"))` до реализации; после реализации с формулой брифа
+— `Diverged … "OF"` (см. находку); после правки формулы — зелёные.
+`undefined_flags` (`oracle/mod.rs`) расширен веткой `Shrd | Shld`, зеркальной
+`Shl | Shr | Sar`, но со счётчиком в операнде 2 (`op2_kind`). Перепись
+(`coverage.rs`): `shrd`/`shld` добавлены в общие `SCALAR_FORMS` (оба режима).
+
+GREEN: `cargo test --workspace` — весь набор зелёный; `cargo fmt --check` и
+`cargo clippy --workspace --all-targets -- -D warnings` чисты.
+
+Census (`vectre census`, все пять образов, до → после):
+
+| Образ | До | После | Ушло |
+|---|---|---|---|
+| `System32\notepad.exe` (64) | 0 | 0 | — |
+| `System32\kernel32.dll` (64) | 2 | 2 | — (`Unpckhpd`, `Pextrw` — интринсики) |
+| `System32\wintrust.dll` (64) | 0 | 0 | — |
+| `SysWOW64\wintrust.dll` (32) | 16 | 14 | `Shrd_rm32_r32_imm8` 2 |
+| `SysWOW64\notepad.exe` (32) | 21 | 21 | — |
+
+Итого отказов 39 → 37 (−2), ровно как в плане.
