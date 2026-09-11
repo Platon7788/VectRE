@@ -3404,6 +3404,100 @@ fn a_branch_target_is_what_the_lifter_says_it_is() {
     }
     assert_eq!(m.taken_branch(), Some(0x1004));
 }
+
+#[test]
+fn a_narrow_push_moves_the_stack_by_its_own_width() {
+    // `push ax` двигает указатель на два, а не на восемь. Шаг, взятый из
+    // ширины режима, здесь и вылезет: RSP — сравниваемый регистр, и
+    // расхождение в шесть байт оракул увидит сразу.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.push(ax)).expect("push ax");
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.push(ax)?;
+        a.pop(cx)
+    })
+    .expect("push ax / pop cx");
+}
+
+#[test]
+fn movsxd_widens_thirty_two_to_sixty_four() {
+    // Та же ветка, что у movzx и movsx, но единственная форма, где источник
+    // шире байта. Делит с ними код — и потому проходила бы незамеченной.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movsxd(rax, ecx)).expect("movsxd rax, ecx");
+}
+
+#[test]
+fn a_call_goes_where_the_lifter_says_it_goes() {
+    use iced_x86::{Decoder, DecoderOptions, Instruction};
+    use vect_ir::FuncIr;
+    use vect_lift::x86::{X86Lifter, regfile};
+    use vect_lift::Lifter;
+    use vect_vir_interp::Machine;
+
+    // e8 rel32 — пять байт, цель считается от конца инструкции. Тест
+    // существует, чтобы перепутанные `next_ip` и `near_branch_target`
+    // (вызов, прыгающий сам в себя) были видны: адрес возврата и цель здесь
+    // намеренно разные.
+    let code = [0xE8, 0x05, 0x00, 0x00, 0x00u8];
+    let mut decoder = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    decoder.decode_out(&mut insn);
+
+    let mut ir = FuncIr::new();
+    X86Lifter::new(64).lift(&insn, &mut ir).expect("call поднимается");
+
+    let mut m = Machine::new(regfile::REG_FILE_BYTES);
+    m.map(0x2_0000, 0x1000);
+    m.write(&vect_ir::Varnode::reg(32, 8), 0x2_0100).expect("rsp");
+    for (_, op) in ir.ops() {
+        m.step_op(op).expect("исполняется");
+    }
+    assert_eq!(m.taken_branch(), Some(0x100A), "цель, а не адрес возврата");
+}
+
+#[test]
+fn ret_takes_the_return_address_and_the_callers_arguments_with_it() {
+    use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
+    use vect_ir::{FuncIr, Varnode};
+    use vect_lift::x86::{X86Lifter, regfile};
+    use vect_lift::Lifter;
+    use vect_vir_interp::Machine;
+
+    // `ret` и `ret 8` — одна мнемоника и разный шаг стека; форма с
+    // непосредственным операндом — обычное дело в stdcall и thiscall.
+    // Оракул сюда не дотягивается: чтобы он исполнил возврат, адрес возврата
+    // должен вести в отображённый код, и тест выродился бы в проверку
+    // харнесса. Поэтому здесь проверяется наблюдаемое: куда ушло управление
+    // и где остался указатель.
+    const STACK: u64 = 0x2_0000;
+
+    for (code, extra) in [(&[0xC3u8][..], 0u64), (&[0xC2, 0x08, 0x00][..], 8)] {
+        let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+        assert_eq!(insn.mnemonic(), Mnemonic::Ret, "обе формы — один Ret");
+
+        let mut ir = FuncIr::new();
+        X86Lifter::new(64).lift(&insn, &mut ir).expect("ret поднимается");
+
+        let mut m = Machine::new(regfile::REG_FILE_BYTES);
+        m.map(STACK, 0x1000);
+        m.write(&Varnode::reg(32, 8), STACK + 0x100).expect("rsp");
+        m.write(&Varnode::ram(STACK + 0x100, 8), 0xDEAD_0000).expect("адрес возврата");
+        for (_, op) in ir.ops() {
+            m.step_op(op).expect("исполняется");
+        }
+
+        assert_eq!(m.taken_branch(), Some(0xDEAD_0000));
+        assert_eq!(
+            m.read(&Varnode::reg(32, 8)).expect("rsp"),
+            STACK + 0x100 + 8 + extra,
+            "ret с довеском {extra} обязан снять и адрес возврата, и аргументы"
+        );
+    }
+}
 ```
 
 - [ ] **Step 2: Запустить и убедиться, что падает**
@@ -3465,24 +3559,71 @@ impl super::X86Lifter {
                 write_operand(&mut e, insn, 0, widened, ptr, bits)
             }
             Mnemonic::Push => {
+                let step = stack_delta(insn)?;
+                let width = slot_width(insn, step)?;
                 let value = read_operand(&mut e, insn, 0, ptr)?;
+                // Непосредственный операнд уже: `push 5` кладёт на стек целое
+                // слово, знаково расширив единицу. Регистровые и памятные
+                // формы сюда не попадают — там ширина совпадает с шагом.
+                let value = if value.size == width {
+                    value
+                } else {
+                    let widened = e.temp(width);
+                    e.unary(OpCode::IntSExt, widened, value);
+                    widened
+                };
                 let slot = e.temp(ptr);
-                e.binary(OpCode::IntSub, sp, sp, Varnode::constant(u64::from(ptr), sp.size));
+                e.binary(OpCode::IntSub, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.unary(OpCode::Copy, slot, sp);
                 e.push(Op::new(OpCode::Store, &[slot, value]));
                 Ok(())
             }
             Mnemonic::Pop => {
+                let step = stack_delta(insn)?;
+                let width = slot_width(insn, step)?;
                 let slot = e.temp(ptr);
                 e.unary(OpCode::Copy, slot, sp);
-                let value = e.temp(ptr);
+                let value = e.temp(width);
                 e.unary(OpCode::Load, value, slot);
-                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(u64::from(ptr), sp.size));
+                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 write_operand(&mut e, insn, 0, value, ptr, bits)
             }
             other => Err(LiftError::Unsupported(format!("{other:?}"))),
         }
     }
+}
+
+/// На сколько байт инструкция двигает указатель стека — со знаком.
+///
+/// Не ширина режима. `push ax` двигает его на два, `ret 8` — на восемь плюс
+/// восемь. Зашитая указательная ширина верна для самых частых форм и молча
+/// неверна для остальных, а расхождение в стеке оракул увидит, только если
+/// тест соберёт именно эту форму. Число берётся у декодера — из той же
+/// таблицы, из которой его берёт remu64, так что сравнение остаётся
+/// сравнением с железом, а не спором двух догадок.
+///
+/// Ноль означает «этой инструкции нет в таблице». Для push/pop/call/ret это
+/// невозможно; если случилось — отказ, а не движение на ноль.
+pub(super) fn stack_delta(insn: &Instruction) -> Result<i64, LiftError> {
+    let delta = i64::from(insn.stack_pointer_increment());
+    if delta == 0 {
+        return Err(LiftError::Unsupported(format!(
+            "{:?}: у декодера нет шага стека",
+            insn.mnemonic()
+        )));
+    }
+    Ok(delta)
+}
+
+/// Ширина ячейки, которую push кладёт, а pop забирает.
+///
+/// Для них она равна модулю шага: у `push`/`pop` нет формы с довеском к
+/// указателю, в отличие от `ret imm16`. Поэтому этот помощник существует
+/// отдельно и к `ret` не применяется.
+fn slot_width(insn: &Instruction, step: i64) -> Result<u16, LiftError> {
+    u16::try_from(step.unsigned_abs()).map_err(|_| {
+        LiftError::Unsupported(format!("{:?}: шаг стека не помещается в ширину", insn.mnemonic()))
+    })
 }
 ```
 
@@ -3516,9 +3657,13 @@ impl super::X86Lifter {
             }
             Mnemonic::Call => {
                 // Адрес возврата ложится на стек перед передачей управления.
+                // Шаг — у декодера: у ближнего вызова он совпадает с
+                // указательной шириной, но пусть это будет следствием, а не
+                // предположением.
+                let step = super::data::stack_delta(insn)?;
                 let ret = Varnode::constant(insn.next_ip(), ptr);
                 let slot = e.temp(ptr);
-                e.binary(OpCode::IntSub, sp, sp, Varnode::constant(u64::from(ptr), sp.size));
+                e.binary(OpCode::IntSub, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.unary(OpCode::Copy, slot, sp);
                 e.push(Op::new(OpCode::Store, &[slot, ret]));
                 e.push(Op::new(
@@ -3528,11 +3673,21 @@ impl super::X86Lifter {
                 Ok(())
             }
             Mnemonic::Ret => {
+                // `ret 8` — это тот же `Mnemonic::Ret`: в iced нет отдельной
+                // мнемоники для формы с непосредственным операндом, есть
+                // только другой `Code`. Инструкция снимает адрес возврата и
+                // сверх того сбрасывает аргументы вызывающего — обычное дело
+                // в stdcall и thiscall, то есть в половине 32-битного
+                // Windows-кода. Шаг у декодера уже содержит и то, и другое;
+                // указательная ширина здесь была бы молчаливой недосдвижкой.
+                let step = super::data::stack_delta(insn)?;
                 let slot = e.temp(ptr);
                 e.unary(OpCode::Copy, slot, sp);
+                // Ширина адреса возврата — указательная, а не шаг: шаг у
+                // `ret imm16` больше адреса.
                 let target = e.temp(ptr);
                 e.unary(OpCode::Load, target, slot);
-                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(u64::from(ptr), sp.size));
+                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.push(Op::new(OpCode::Return, &[target]));
                 Ok(())
             }
