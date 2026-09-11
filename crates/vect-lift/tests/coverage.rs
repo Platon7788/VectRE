@@ -36,6 +36,10 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("shl", &|a| a.shl(rax, 1u32));
         add("shr", &|a| a.shr(rax, 1u32));
         add("sar", &|a| a.sar(rax, 1u32));
+        add("rol", &|a| a.rol(rax, 1u32));
+        add("ror", &|a| a.ror(rax, 1u32));
+        add("rcl", &|a| a.rcl(rax, 1u32));
+        add("rcr", &|a| a.rcr(rax, 1u32));
         add("lea", &|a| a.lea(rax, qword_ptr(rsp + 8)));
         add("movzx", &|a| a.movzx(rax, cl));
         add("movsx", &|a| a.movsx(rax, cl));
@@ -82,6 +86,10 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("shl", &|a| a.shl(eax, 1u32));
         add("shr", &|a| a.shr(eax, 1u32));
         add("sar", &|a| a.sar(eax, 1u32));
+        add("rol", &|a| a.rol(eax, 1u32));
+        add("ror", &|a| a.ror(eax, 1u32));
+        add("rcl", &|a| a.rcl(eax, 1u32));
+        add("rcr", &|a| a.rcr(eax, 1u32));
         add("lea", &|a| a.lea(eax, dword_ptr(esp + 8)));
         add("movzx", &|a| a.movzx(eax, cl));
         add("movsx", &|a| a.movsx(eax, cl));

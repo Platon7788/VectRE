@@ -281,3 +281,31 @@ fn adc_and_sbb_agree_with_the_carry_both_clear_and_set_in_32_bit_mode() {
     o.check(|a| a.sbb(ax, cx)).expect("sbb r16");
     o.check(|a| a.sbb(eax, -1i32)).expect("sbb r, imm8 со знаком");
 }
+
+#[test]
+fn rotates_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.rol(eax, 1u32)).expect("rol 1 — OF определён");
+    o.check(|a| a.ror(eax, 1u32)).expect("ror 1");
+    o.check(|a| a.rol(eax, 13u32)).expect("rol 13");
+    o.check(|a| a.ror(ax, 20u32)).expect("ror r16 на 20 — счётчик по модулю 16");
+    o.check(|a| a.rol(eax, cl)).expect("rol r, cl");
+    o.check(|a| a.ror(eax, 32u32)).expect("ror на 32 — маска даёт 0, флаги не тронуты");
+    o.check(|a| a.rol(eax, 33u32)).expect("rol r32 на 33 — маска даёт 1, OF определён");
+    o.check(|a| a.ror(al, cl)).expect("ror r8, cl — счётчик по модулю 8 после маски 0x1F");
+    o.check(|a| a.rol(dword_ptr(esp + 8), cl)).expect("rol m32, cl");
+    o.check(|a| a.ror(dword_ptr(esp + 8), 3u32)).expect("ror m32, imm");
+}
+
+#[test]
+fn rotates_through_carry_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.rcl(eax, 1u32)).expect("rcl 1");
+    o.check(|a| a.rcr(eax, 1u32)).expect("rcr 1");
+    o.check(|a| a.rcl(eax, cl)).expect("rcl r32, cl");
+    o.check(|a| a.rcr(ax, 5u32)).expect("rcr r16");
+    o.check(|a| a.rcl(al, cl)).expect("rcl r8, cl — счётчик по модулю 9");
+    o.check(|a| a.rcl(ax, 17u32)).expect("rcl r16 на 17 — полный оборот кольца, CF прежний");
+    o.check(|a| a.rcr(dword_ptr(esp + 8), 1u32)).expect("rcr m32, 1");
+    o.check(|a| a.rcl(dword_ptr(esp + 8), cl)).expect("rcl m32, cl");
+}

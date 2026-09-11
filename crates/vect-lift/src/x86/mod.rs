@@ -27,6 +27,7 @@ use alu::alu_result_flags;
 /// - Арифметика и логика: `add`, `sub`, `cmp`, `and`, `or`, `xor`, `test`,
 ///   `inc`, `dec`, `neg`, `not`.
 /// - Сдвиги: `shl`, `shr`, `sar`.
+/// - Повороты: `rol`, `ror`, `rcl`, `rcr`.
 /// - Умножение и деление: `imul` во всех трёх формах, `mul`, `div`, `idiv`.
 /// - Движение данных: `mov`, `lea`, `movzx`, `movsx`, `push`, `pop`, `leave`,
 ///   `xchg`, `xadd`, `bswap`.
@@ -104,6 +105,9 @@ impl Lifter for X86Lifter {
             | Mnemonic::Neg
             | Mnemonic::Not => self.lift_alu(insn, out),
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => self.lift_shift(insn, out),
+            Mnemonic::Rol | Mnemonic::Ror | Mnemonic::Rcl | Mnemonic::Rcr => {
+                self.lift_rotate(insn, out)
+            }
             Mnemonic::Imul | Mnemonic::Mul | Mnemonic::Div | Mnemonic::Idiv => {
                 self.lift_mul(insn, out)
             }

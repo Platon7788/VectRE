@@ -881,3 +881,49 @@ fn adc_and_sbb_agree_with_the_carry_both_clear_and_set() {
     o.check(|a| a.adc(eax, ecx)).expect("adc r32");
     o.check(|a| a.sbb(rax, -1i32)).expect("sbb r, imm8 со знаком");
 }
+
+#[test]
+fn rotates_agree_including_count_zero_and_full_width() {
+    // Счётчик у поворота живёт по двум правилам сразу: сначала маска ширины
+    // (`0x3F` для восьми байт, `0x1F` для прочих), потом модуль ширины в
+    // битах. Для r32 и r64 второе правило совпадает с первым, для r16 и r8 —
+    // нет: `ror ax, 20` поворачивает на четыре. Флаги же смотрят на счётчик
+    // после маски, а не после модуля: `ror ax, 16` оставляет значение
+    // прежним и всё равно пишет CF, а `ror rax, 64` — не трогает ничего.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.rol(rax, 1u32)).expect("rol 1 — OF определён");
+    o.check(|a| a.ror(rax, 1u32)).expect("ror 1");
+    o.check(|a| a.rol(rax, 13u32)).expect("rol 13");
+    o.check(|a| a.ror(eax, 7u32)).expect("ror r32");
+    o.check(|a| a.ror(ax, 20u32)).expect("ror r16 на 20 — счётчик по модулю 16");
+    o.check(|a| a.rol(rax, cl)).expect("rol r, cl");
+    o.check(|a| a.ror(rax, 64u32)).expect("ror на 64 — маска даёт 0, флаги не тронуты");
+    o.check(|a| a.ror(eax, 33u32)).expect("ror r32 на 33 — маска даёт 1, OF определён");
+    o.check(|a| a.ror(al, cl)).expect("ror r8, cl — счётчик по модулю 8 после маски 0x1F");
+    o.check(|a| a.ror(ax, 16u32)).expect("ror r16 на 16 — значение прежнее, CF записан");
+    o.check(|a| a.rol(al, 1u32)).expect("rol r8, 1 — OF на байте");
+    o.check(|a| a.ror(ax, 1u32)).expect("ror r16, 1 — OF на слове");
+    o.check(|a| a.rol(qword_ptr(rsp + 8), cl)).expect("rol m64, cl");
+    o.check(|a| a.ror(dword_ptr(rsp + 8), 3u32)).expect("ror m32, imm");
+}
+
+#[test]
+fn rotates_through_carry_agree() {
+    // Кольцо из `w + 1` бит: старый CF входит в значение, и счётчик берётся
+    // по модулю `w + 1` — не степень двойки, так что маской не обойтись.
+    // Состояния #1 и #6 различаются только CF, и `rcl` обязан дать на них
+    // разные результаты — иначе это `rol`.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.rcl(rax, 1u32)).expect("rcl 1");
+    o.check(|a| a.rcr(rax, 1u32)).expect("rcr 1");
+    o.check(|a| a.rcl(eax, cl)).expect("rcl r32, cl");
+    o.check(|a| a.rcr(ax, 5u32)).expect("rcr r16");
+    o.check(|a| a.rcl(rax, cl)).expect("rcl r64, cl — кольцо из 65 бит в шестнадцати байтах");
+    o.check(|a| a.rcr(rax, cl)).expect("rcr r64, cl");
+    o.check(|a| a.rcl(al, cl)).expect("rcl r8, cl — счётчик по модулю 9");
+    o.check(|a| a.rcr(al, 1u32)).expect("rcr r8, 1 — OF на байте");
+    o.check(|a| a.rcl(ax, 17u32)).expect("rcl r16 на 17 — полный оборот кольца, CF прежний");
+    o.check(|a| a.rcr(rax, 64u32)).expect("rcr на 64 — маска даёт 0, флаги не тронуты");
+    o.check(|a| a.rcr(qword_ptr(rsp + 8), 1u32)).expect("rcr m64, 1");
+    o.check(|a| a.rcl(dword_ptr(rsp + 8), cl)).expect("rcl m32, cl");
+}

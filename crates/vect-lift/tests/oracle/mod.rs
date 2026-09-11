@@ -10,7 +10,7 @@
 pub mod state;
 
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
-use iced_x86::{Decoder, DecoderOptions, Instruction};
+use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
 use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{Engine, EngineMode, Flags, Permission, Register as RemuReg};
 use state::{PAGE, State, states};
@@ -105,6 +105,33 @@ fn undefined_flags(insn: &Instruction) -> Flags {
         M::Imul | M::Mul => Flags::PF | Flags::AF | Flags::ZF | Flags::SF,
         // «The CF, OF, SF, ZF, AF, and PF flags are undefined.»
         M::Div | M::Idiv => Flags::CF | Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF,
+        // «The OF flag is affected only for single-bit rotates; it is
+        // undefined for multi-bit rotates.» А при нулевом счётчике после
+        // маски флаги не трогаются вовсе — OF в том числе, и это
+        // определено. Поэтому OF исключается, только когда счётчик после
+        // маски не ноль и не единица. Счётчик берётся из кодировки и
+        // маскируется шириной операнда, как это делает процессор:
+        // `ror rax, 64` — ноль, `ror eax, 33` — единица. У формы с `cl`
+        // счётчик лежит в состоянии, и оракул не знает, что там, — OF у неё
+        // не сравнивается никогда.
+        //
+        // Первая редакция исключала OF всюду, кроме литеральной единицы, и
+        // пропускала лифтер, пишущий OF при нулевом счётчике: проверено
+        // мутацией, а не предположено.
+        M::Rol | M::Ror | M::Rcl | M::Rcr => {
+            if insn.op1_kind() != OpKind::Immediate8 {
+                return Flags::OF;
+            }
+            let width = match insn.op0_kind() {
+                OpKind::Register => insn.op0_register().size(),
+                _ => insn.memory_size().size(),
+            };
+            let mask = if width == 8 { 0x3F } else { 0x1F };
+            match insn.immediate8() & mask {
+                0 | 1 => Flags::empty(),
+                _ => Flags::OF,
+            }
+        }
         _ => Flags::empty(),
     }
 }
