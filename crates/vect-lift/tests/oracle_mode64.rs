@@ -584,3 +584,113 @@ fn initial_flags_reach_both_sides() {
     let mut o = Oracle::new(64);
     o.check(|a| a.nop()).expect("nop на всех состояниях");
 }
+
+#[test]
+fn leave_restores_rsp_and_pops_rbp() {
+    // Кадр строится тут же: `rbp = rsp; rsp -= 0x20`, чтобы `leave` было что
+    // разбирать. Стек лежит в отображённой странице, так что `pop rbp`
+    // читает то, что оракул положил в состояние, и сравнивает целиком.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rbp, rsp)?;
+        a.sub(rsp, 0x20i32)?;
+        a.leave()
+    })
+    .expect("leave");
+    // 66 c9 — `leavew`: `rsp = rbp` по-прежнему целиком, а со стека
+    // снимается два байта в `bp`. Единственная форма, где две ширины из
+    // SDM расходятся, и потому единственная, где их смешение видно.
+    o.check(|a| {
+        a.mov(rbp, rsp)?;
+        a.sub(rsp, 0x20i32)?;
+        a.db(&[0x66, 0xC9])
+    })
+    .expect("leavew");
+}
+
+#[test]
+fn the_sign_extension_family_agrees() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cdq()).expect("cdq");
+    o.check(|a| a.cqo()).expect("cqo");
+    o.check(|a| a.cwd()).expect("cwd");
+    o.check(|a| a.cdqe()).expect("cdqe");
+    o.check(|a| a.cwde()).expect("cwde");
+    o.check(|a| a.cbw()).expect("cbw");
+}
+
+#[test]
+fn xchg_swaps_registers_and_memory() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.xchg(rax, rcx)).expect("xchg r, r");
+    o.check(|a| a.xchg(qword_ptr(rsp + 8), rcx)).expect("xchg m, r");
+    o.check(|a| a.xchg(al, ah)).expect("xchg al, ah");
+    // Регистр-источник участвует в адресе. Если адрес считать заново после
+    // записи в регистр, вторая половина обмена уйдёт по новому адресу —
+    // ровно тот случай, ради которого адрес памятной формы берётся один раз.
+    o.check(|a| {
+        a.mov(rax, rsp)?;
+        a.xchg(qword_ptr(rax), rax)
+    })
+    .expect("xchg [rax], rax");
+}
+
+#[test]
+fn xadd_adds_and_hands_back_the_old_value_with_flags() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.xadd(rax, rcx)).expect("xadd r, r");
+    o.check(|a| a.xadd(qword_ptr(rsp + 8), rcx)).expect("xadd m, r");
+    // Та же ловушка с адресом, что у `xchg`: регистр в адресе меняется.
+    o.check(|a| {
+        a.mov(rax, rsp)?;
+        a.xadd(qword_ptr(rax), rax)
+    })
+    .expect("xadd [rax], rax");
+}
+
+#[test]
+fn xadd_on_one_register_doubles_it_as_the_processor_does() {
+    use vect_ir::{FuncIr, Varnode};
+    use vect_lift::x86::{X86Lifter, regfile};
+    use vect_vir_interp::Machine;
+
+    // Оба операнда — один регистр. SDM пишет `SRC ← DEST`, потом
+    // `DEST ← TEMP`, и только этот порядок удваивает `rax`; обратный
+    // возвращает старое значение и на всех прочих формах от верного
+    // неотличим.
+    //
+    // Не через оракула, и это единственная проверка стадии, где так: remu64
+    // пишет сначала приёмник, потом источник, и на этой форме отдаёт старое
+    // значение. Процессор — нет: `xadd rax, rax` с 0x1122334455667788 даёт
+    // 0x22446688AACCEF10, проверено `asm!` на хосте. Число ниже — оттуда, а
+    // не из головы; расхождение с эмулятором записано в журнал стадии.
+    const BEFORE: u64 = 0x1122_3344_5566_7788;
+    // Не `rax`: это имя здесь занято ассемблером iced.
+    let slot_a = Varnode::reg(0, 8);
+    // 48 0f c1 c0 — xadd rax, rax; без REX.W те же байты — xadd eax, eax,
+    // и в 32-битном режиме это единственная форма.
+    for (bits, code, expected) in [
+        (64u32, &[0x48, 0x0F, 0xC1, 0xC0][..], BEFORE.wrapping_mul(2)),
+        (32, &[0x0F, 0xC1, 0xC0][..], (BEFORE as u32).wrapping_mul(2) as u64),
+    ] {
+        let mut ir = FuncIr::new();
+        X86Lifter::new(bits).lift_bytes(code, 0x1000, &mut ir).expect("xadd поднимается");
+        let mut m = Machine::new(regfile::REG_FILE_BYTES);
+        m.write(&slot_a, BEFORE).expect("rax");
+        for (_, op) in ir.ops() {
+            m.step_op(op).expect("исполняется");
+        }
+        let got = m.read(&slot_a).expect("rax");
+        let mask = if bits == 64 { u64::MAX } else { 0xFFFF_FFFF };
+        assert_eq!(got & mask, expected, "{bits} бит: xadd на одном регистре обязан удваивать");
+    }
+}
+
+#[test]
+fn bswap_reverses_bytes_in_both_widths() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.bswap(rax)).expect("bswap r64");
+    // Правило регистра, не инструкции: 32-битный приёмник обнуляет
+    // старшую половину и здесь.
+    o.check(|a| a.bswap(eax)).expect("bswap r32");
+}

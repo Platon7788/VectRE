@@ -109,3 +109,67 @@ fn there_is_no_upper_half_to_zero_in_32_bit_mode() {
         );
     }
 }
+
+#[test]
+fn leave_restores_esp_and_pops_ebp() {
+    // Шаг стека — четыре, как у `pop`: если бы `leave` брал ширину указателя
+    // из константы, разошёлся бы `esp`.
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.mov(ebp, esp)?;
+        a.sub(esp, 0x20i32)?;
+        a.leave()
+    })
+    .expect("leave");
+    // 66 c9 — `leavew` и в 32-битном режиме: `esp = ebp`, а в `bp` — два байта.
+    o.check(|a| {
+        a.mov(ebp, esp)?;
+        a.sub(esp, 0x20i32)?;
+        a.db(&[0x66, 0xC9])
+    })
+    .expect("leavew");
+}
+
+#[test]
+fn the_sign_extension_family_agrees_in_32_bit_mode() {
+    // Без `cqo` и `cdqe`: у них нет 32-битной кодировки.
+    let mut o = Oracle::new(32);
+    o.check(|a| a.cdq()).expect("cdq");
+    o.check(|a| a.cwd()).expect("cwd");
+    o.check(|a| a.cwde()).expect("cwde");
+    o.check(|a| a.cbw()).expect("cbw");
+}
+
+#[test]
+fn xchg_swaps_registers_and_memory_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.xchg(eax, ecx)).expect("xchg r, r");
+    o.check(|a| a.xchg(dword_ptr(esp + 8), ecx)).expect("xchg m, r");
+    o.check(|a| a.xchg(al, ah)).expect("xchg al, ah");
+    o.check(|a| {
+        a.mov(eax, esp)?;
+        a.xchg(dword_ptr(eax), eax)
+    })
+    .expect("xchg [eax], eax");
+}
+
+#[test]
+fn xadd_adds_and_hands_back_the_old_value_with_flags_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.xadd(eax, ecx)).expect("xadd r, r");
+    // Форма с одним регистром в обоих операндах здесь не проверяется: на
+    // ней remu64 расходится с процессором, и её сверяет собственный тест в
+    // `oracle_mode64.rs` — для обоих режимов сразу.
+    o.check(|a| a.xadd(dword_ptr(esp + 8), ecx)).expect("xadd m, r");
+    o.check(|a| {
+        a.mov(eax, esp)?;
+        a.xadd(dword_ptr(eax), eax)
+    })
+    .expect("xadd [eax], eax");
+}
+
+#[test]
+fn bswap_reverses_bytes_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.bswap(eax)).expect("bswap r32");
+}

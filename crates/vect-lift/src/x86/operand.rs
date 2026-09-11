@@ -169,14 +169,7 @@ pub fn read_operand(
     match insn.op_kind(i) {
         OpKind::Register => regfile::varnode_of(insn.op_register(i))
             .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i }),
-        OpKind::Memory => {
-            let size = op_size(insn, i)
-                .ok_or(LiftError::UnsupportedOperand { mnemonic: mnemonic.clone(), index: i })?;
-            let addr = effective_address(e, insn, ptr_size)?;
-            let out = e.temp(size);
-            e.unary(OpCode::Load, out, addr);
-            Ok(out)
-        }
+        OpKind::Memory => load_memory(e, insn, i, ptr_size).map(|(value, _)| value),
         OpKind::Immediate8
         | OpKind::Immediate16
         | OpKind::Immediate32
@@ -194,6 +187,75 @@ pub fn read_operand(
     }
 }
 
+/// Прочитать операнд памяти `i`: значение и адрес, по которому оно взято.
+///
+/// Адрес возвращается вместе со значением, потому что инструкции с двумя
+/// приёмниками к нему возвращаются — и обязаны вернуться к тому же, а не к
+/// пересчитанному.
+fn load_memory(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    i: u32,
+    ptr_size: u16,
+) -> Result<(Varnode, Varnode), LiftError> {
+    let size = op_size(insn, i).ok_or(LiftError::UnsupportedOperand {
+        mnemonic: format!("{:?}", insn.mnemonic()),
+        index: i,
+    })?;
+    let addr = effective_address(e, insn, ptr_size)?;
+    let value = e.temp(size);
+    e.unary(OpCode::Load, value, addr);
+    Ok((value, addr))
+}
+
+/// Операнд, который инструкция читает, а после записи в другой операнд пишет
+/// сама.
+///
+/// У `xchg [rax], rax` регистр из адреса меняется первой же записью, и адрес,
+/// посчитанный заново для второй, был бы уже другим: вторая половина обмена
+/// ушла бы по значению, которое только что положили в `rax`. Поэтому адрес
+/// памятной формы берётся один раз, до всех записей, и хранится здесь; у
+/// регистровой формы хранить нечего — `write_operand` находит регистр по
+/// имени.
+pub struct Place {
+    /// Прочитанное значение: сам регистр или временный с результатом `Load`.
+    pub value: Varnode,
+    addr: Option<Varnode>,
+}
+
+/// Прочитать операнд `i`, запомнив, куда потом писать.
+pub fn read_place(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    i: u32,
+    ptr_size: u16,
+) -> Result<Place, LiftError> {
+    if insn.op_kind(i) != OpKind::Memory {
+        return Ok(Place { value: read_operand(e, insn, i, ptr_size)?, addr: None });
+    }
+    let (value, addr) = load_memory(e, insn, i, ptr_size)?;
+    Ok(Place { value, addr: Some(addr) })
+}
+
+/// Записать `value` туда, откуда `place` был прочитан.
+pub fn write_place(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    i: u32,
+    place: &Place,
+    value: Varnode,
+    ptr_size: u16,
+    bits: u32,
+) -> Result<(), LiftError> {
+    match place.addr {
+        Some(addr) => {
+            e.push(Op::new(OpCode::Store, &[addr, value]));
+            Ok(())
+        }
+        None => write_operand(e, insn, i, value, ptr_size, bits),
+    }
+}
+
 /// Ширина, в которой надо читать непосредственный операнд: та же, что у
 /// операнда, с которым он считается.
 fn other_operand_size(insn: &Instruction, i: u32, ptr_size: u16) -> u16 {
@@ -205,6 +267,34 @@ fn other_operand_size(insn: &Instruction, i: u32, ptr_size: u16) -> u16 {
         return ptr_size;
     }
     op_size(insn, other).unwrap_or(ptr_size)
+}
+
+/// Записать `value` в регистр `reg` по правилам режима.
+///
+/// `None` — регистр за пределами модели; вызывающий сам решает, какой это
+/// отказ, потому что у операнда есть номер, а у неявного регистра `cdq` —
+/// нет.
+///
+/// Отдельно от `write_operand`, потому что не у всякой записи в регистр
+/// есть операнд: `cdq`, `cwde`, `cbw` пишут в `edx` и `eax`, не называя их,
+/// и правило про обнуление старшей половины им нужно то же самое. Держать
+/// его в одном месте — единственный способ не завести две редакции.
+pub fn write_register(
+    e: &mut Emitter<'_>,
+    reg: iced_x86::Register,
+    value: Varnode,
+    bits: u32,
+) -> Option<()> {
+    let dst = regfile::varnode_of(reg)?;
+    // Про общий регистр, а не про ширину: `EIP` тоже четырёхбайтовый,
+    // и обнулять «старшую половину» ему нечего.
+    if bits == 64 && dst.size == 4 && regfile::is_general_purpose(reg) {
+        let full = Varnode::reg(dst.offset, 8);
+        e.unary(OpCode::IntZExt, full, value);
+    } else {
+        e.unary(OpCode::Copy, dst, value);
+    }
+    Some(())
 }
 
 /// Записать `value` в операнд `i`.
@@ -222,20 +312,8 @@ pub fn write_operand(
 ) -> Result<(), LiftError> {
     let mnemonic = format!("{:?}", insn.mnemonic());
     match insn.op_kind(i) {
-        OpKind::Register => {
-            let reg = insn.op_register(i);
-            let dst = regfile::varnode_of(reg)
-                .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i })?;
-            // Про общий регистр, а не про ширину: `EIP` тоже четырёхбайтовый,
-            // и обнулять «старшую половину» ему нечего.
-            if bits == 64 && dst.size == 4 && regfile::is_general_purpose(reg) {
-                let full = Varnode::reg(dst.offset, 8);
-                e.unary(OpCode::IntZExt, full, value);
-            } else {
-                e.unary(OpCode::Copy, dst, value);
-            }
-            Ok(())
-        }
+        OpKind::Register => write_register(e, insn.op_register(i), value, bits)
+            .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i }),
         OpKind::Memory => {
             let addr = effective_address(e, insn, ptr_size)?;
             e.push(Op::new(OpCode::Store, &[addr, value]));

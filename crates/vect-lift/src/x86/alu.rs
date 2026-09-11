@@ -37,7 +37,7 @@ pub(super) fn alu_result_flags(e: &mut Emitter<'_>, result: Varnode) {
 ///
 /// Считается по младшим полубайтам обоих операндов — то самое определение,
 /// из-за которого AF нельзя вывести из результата.
-fn aux_flag(e: &mut Emitter<'_>, a: Varnode, b: Varnode, sub: bool) {
+pub(super) fn aux_flag(e: &mut Emitter<'_>, a: Varnode, b: Varnode, sub: bool) {
     let la = e.temp(1);
     let lb = e.temp(1);
     let byte_a = e.temp(1);

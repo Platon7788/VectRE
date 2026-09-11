@@ -40,9 +40,20 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("push", &|a| a.push(rax));
         add("pop", &|a| a.pop(rax));
         add("ret", &|a| a.ret());
-        // Единственная мнемоника, которой в 32-битном режиме не бывает: тот
-        // же опкод декодер читает там как другую инструкцию.
+        add("leave", &|a| a.leave());
+        add("cbw", &|a| a.cbw());
+        add("cwde", &|a| a.cwde());
+        add("cwd", &|a| a.cwd());
+        add("cdq", &|a| a.cdq());
+        add("xchg", &|a| a.xchg(rax, rcx));
+        add("xadd", &|a| a.xadd(rax, rcx));
+        add("bswap", &|a| a.bswap(rax));
+        // Мнемоники, которых в 32-битном режиме не бывает: у `movsxd` тот же
+        // опкод декодер читает там как другую инструкцию, а у `cdqe` и `cqo`
+        // без `REX.W` нет самой 64-битной ширины.
         add("movsxd", &|a| a.movsxd(rax, ecx));
+        add("cdqe", &|a| a.cdqe());
+        add("cqo", &|a| a.cqo());
     } else {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
@@ -65,6 +76,14 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("push", &|a| a.push(eax));
         add("pop", &|a| a.pop(eax));
         add("ret", &|a| a.ret());
+        add("leave", &|a| a.leave());
+        add("cbw", &|a| a.cbw());
+        add("cwde", &|a| a.cwde());
+        add("cwd", &|a| a.cwd());
+        add("cdq", &|a| a.cdq());
+        add("xchg", &|a| a.xchg(eax, ecx));
+        add("xadd", &|a| a.xadd(eax, ecx));
+        add("bswap", &|a| a.bswap(eax));
     }
 
     // Передачи управления — отдельным списком, потому что каждой нужна метка,
@@ -235,6 +254,14 @@ fn the_loop_family_is_refused_because_its_condition_lives_in_a_register() {
     for (name, code) in cases {
         assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
     }
+}
+
+#[test]
+fn a_16_bit_bswap_is_refused_because_its_result_is_undefined() {
+    // 66 0f c8 — bswap ax. Кодируется, но SDM оставляет результат
+    // неопределённым; на разных процессорах он разный, и любой подъём был бы
+    // догадкой об одном из них.
+    assert_eq!(lift_one(64, &[0x66, 0x0F, 0xC8]), Lifted::Refused);
 }
 
 #[test]
