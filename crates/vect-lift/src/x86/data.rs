@@ -49,17 +49,35 @@ impl super::X86Lifter {
             Mnemonic::Push => {
                 let step = stack_delta(insn)?;
                 let width = slot_width(insn, step)?;
-                let value = read_operand(&mut e, insn, 0, ptr)?;
-                // Непосредственный операнд уже ячейки: `push 5` кладёт на стек
-                // целое слово, знаково расширив единицу. Регистровые и
-                // памятные формы сюда не попадают — там ширина совпадает с
-                // шагом.
-                let value = if value.size == width {
-                    value
+                // Непосредственный операнд — единственный, чья ширина не
+                // совпадает с ячейкой: `push 5` кодирует один байт, а кладёт
+                // целое слово. Декодер уже расширил значение по знаку до той
+                // ширины, которую подразумевает кодировка, так что здесь
+                // нужна только верная бирка размера, а не расширяющая
+                // операция.
+                //
+                // Через `read_operand` этот путь не идёт намеренно: ширину
+                // непосредственного он берёт у второго операнда, а у `push`
+                // второго нет, и получается указательная ширина вместо
+                // ячейки. Для 16-битной формы это была бы бирка «восемь
+                // байт» на двухбайтовой ячейке — арифметика интерпретатора
+                // погасила бы ошибку сама, и место осталось бы верным по
+                // случайности.
+                let value = if is_immediate(insn.op_kind(0)) {
+                    Varnode::constant(insn.immediate(0), width)
                 } else {
-                    let widened = e.temp(width);
-                    e.unary(OpCode::IntSExt, widened, value);
-                    widened
+                    // У регистровой и памятной форм ширина обязана совпасть
+                    // с шагом. Если однажды не совпадёт — это смена правил
+                    // кодирования, и о ней надо узнать отказом, а не тихим
+                    // сдвигом байтов.
+                    let read = read_operand(&mut e, insn, 0, ptr)?;
+                    if read.size != width {
+                        return Err(LiftError::UnsupportedOperand {
+                            mnemonic: format!("{:?}", insn.mnemonic()),
+                            index: 0,
+                        });
+                    }
+                    read
                 };
                 let slot = e.temp(ptr);
                 e.binary(OpCode::IntSub, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
@@ -80,6 +98,27 @@ impl super::X86Lifter {
             other => Err(LiftError::Unsupported(format!("{other:?}"))),
         }
     }
+}
+
+/// Непосредственный ли это операнд.
+///
+/// Перечисление, а не `_ => false` с комментарием: если iced заведёт новый
+/// вид непосредственного, компилятор об этом не скажет, но список хотя бы
+/// читается как список.
+fn is_immediate(kind: iced_x86::OpKind) -> bool {
+    use iced_x86::OpKind::*;
+    matches!(
+        kind,
+        Immediate8
+            | Immediate8_2nd
+            | Immediate16
+            | Immediate32
+            | Immediate64
+            | Immediate8to16
+            | Immediate8to32
+            | Immediate8to64
+            | Immediate32to64
+    )
 }
 
 /// На сколько байт инструкция двигает указатель стека — со знаком.
