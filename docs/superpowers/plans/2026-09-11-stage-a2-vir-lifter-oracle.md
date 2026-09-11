@@ -23,20 +23,22 @@
 - **Оракул — ворота, а не отчёт.** Расхождение с remu64 означает, что лифтер неверен, пока не доказано обратное. Подгонять ожидание под вывод запрещено.
 - **Все внешние пути — в `[workspace.dependencies]`** корневого `Cargo.toml`; крейты ссылаются через `.workspace = true`.
 
-### Два API remu64, которые надо проверить, а не предположить
+### Два API remu64 — проверены исполнением задачей 6
 
-Справочный код плана опирается на две вещи, прочитанные из сигнатур, но не подтверждённые
-исполнением. Проверить их в первой же задаче, где они используются, и **сказать в отчёте**,
-если реальность другая:
+Справочный код плана опирался на две вещи, прочитанные из сигнатур. Задача 6 подтвердила обе —
+и по исходнику, и запуском зависящего от них харнесса. Записано здесь, чтобы следующий читатель
+не перепроверял:
 
-1. **`Engine::emu_start(begin, until, timeout, count)` — что такое `count`.** План исходит из
-   того, что это предел числа инструкций, а `0` значит «без предела», как в Unicorn, чей API
-   remu64 повторяет. Задачи 6 и 11 на это опираются: первая исполняет ровно одну инструкцию,
-   вторая — ровно четыре. Если семантика другая, оракул сравнивал бы состояния после разного
-   числа шагов и молча признавал расхождения совпадениями.
-2. **`remu64::Register::RIP` существует.** Задача 11 читает счётчик инструкций после условного
-   перехода. Если такого варианта нет, взять точное имя из `remu64/src/cpu.rs` — там же, где
-   проверялся порядок перечисления.
+1. **`Engine::emu_start(begin, until, timeout, count)`: `count` — предел числа инструкций,
+   `0` значит «без предела».** Ровно семантика Unicorn, чей API remu64 повторяет. Подтверждено
+   в `remu64/src/engine.rs`: документация у объявления и проверка
+   `if self.max_instructions > 0 && instruction_count >= max`. `until` останавливает по
+   совпадению адреса, до декодирования. Задача 11 на это опирается, исполняя ровно четыре
+   инструкции; ошибись план здесь — оракул сравнивал бы состояния после разного числа шагов и
+   молча выдавал расхождения за совпадения.
+2. **`remu64::Register::RIP` существует** (`remu64/src/cpu.rs`). Там же ещё раз подтверждён
+   порядок перечисления — `RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP…`, — который и заставляет
+   таблицу оракула быть именной, а не индексной.
 
 ---
 
@@ -1891,7 +1893,7 @@ git commit -m "A register file where AH is an offset, not a special case"
 mod oracle;
 
 use iced_x86::code_asm::*;
-use oracle::Oracle;
+use oracle::{Oracle, OracleError};
 
 #[test]
 fn the_harness_agrees_with_the_emulator_on_a_register_move() {
@@ -1908,9 +1910,13 @@ fn the_harness_can_actually_fail() {
     // заметить.
     let mut o = Oracle::new(64);
     let divergence = o.check_against_wrong_lift(|a| a.mov(rbx, rax));
+
+    // Не `is_err()`: под него подошла бы и неудача сборки, и отказ подъёма —
+    // то есть ровно те исходы, которые означают, что сравнение до дела не
+    // дошло. Проверять надо, что сработало именно сравнение.
     assert!(
-        divergence.is_err(),
-        "оракул принял заведомо неверный подъём — значит он ничего не проверяет"
+        matches!(&divergence, Err(OracleError::Diverged(_))),
+        "ожидалось расхождение сравнения, получено {divergence:?}"
     );
 }
 
@@ -2167,13 +2173,26 @@ impl Oracle {
             .map_err(|e| OracleError::Emulate(e.to_string()))?;
 
         // ── Проверяемое: наш лифтер плюс интерпретатор ───────────────────
+        //
+        // Поднимаются ВСЕ собранные инструкции, а не первая. Эмулятор
+        // исполняет всё тело до `until`, и подъём одной инструкции против
+        // исполнения нескольких — не расхождение семантики, а рассинхрон
+        // харнесса. Он обычно шумит, но при хвосте, не меняющем регистры,
+        // выдаёт ложное согласие: обе стороны «сошлись», потому что вторая
+        // сторона не доделала работу.
         let mut decoder = Decoder::with_ip(self.bits, &code, CODE, DecoderOptions::NONE);
-        let mut insn = Instruction::default();
-        decoder.decode_out(&mut insn);
-
         let lifter = X86Lifter::new(self.bits);
         let mut ir = FuncIr::new();
-        lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+        while decoder.can_decode() {
+            let mut insn = Instruction::default();
+            decoder.decode_out(&mut insn);
+            if insn.is_invalid() {
+                return Err(OracleError::Lift(LiftError::Unsupported(
+                    "undecodable bytes".into(),
+                )));
+            }
+            lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+        }
 
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);
