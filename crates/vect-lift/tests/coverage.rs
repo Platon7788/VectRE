@@ -390,6 +390,32 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     add("cvtsd2ss", &|a| a.cvtsd2ss(xmm0, xmm1));
     add("cmpsd xmm", &|a| a.cmpsd_3(xmm0, xmm1, 0));
     add("cmpss xmm", &|a| a.cmpss(xmm0, xmm1, 0));
+    // Формы с памятью: у скалярных ширина памяти сверяется с дорожкой, и
+    // без них таблица не проверяла бы, что сверка не отказывает верному —
+    // в частности, что целый источник `cvtsi2s*` дорожкой не считается.
+    if bits == 64 {
+        add("addsd m64", &|a| a.addsd(xmm0, qword_ptr(rax)));
+        add("mulss m32", &|a| a.mulss(xmm0, dword_ptr(rax)));
+        add("comisd m64", &|a| a.comisd(xmm0, qword_ptr(rax)));
+        add("cvtsi2sd m32", &|a| a.cvtsi2sd(xmm0, dword_ptr(rax)));
+        add("cvtsi2ss m32", &|a| a.cvtsi2ss(xmm0, dword_ptr(rax)));
+        add("cvtsi2sd m64", &|a| a.cvtsi2sd(xmm0, qword_ptr(rax)));
+        add("cvtsi2ss m64", &|a| a.cvtsi2ss(xmm0, qword_ptr(rax)));
+        add("cvttsd2si m64", &|a| a.cvttsd2si(eax, qword_ptr(rax)));
+        add("cvtss2si m32", &|a| a.cvtss2si(rax, dword_ptr(rax)));
+        add("cvtss2sd m32", &|a| a.cvtss2sd(xmm0, dword_ptr(rax)));
+        add("cvtsd2ss m64", &|a| a.cvtsd2ss(xmm0, qword_ptr(rax)));
+    } else {
+        add("addsd m64", &|a| a.addsd(xmm0, qword_ptr(eax)));
+        add("mulss m32", &|a| a.mulss(xmm0, dword_ptr(eax)));
+        add("comisd m64", &|a| a.comisd(xmm0, qword_ptr(eax)));
+        add("cvtsi2sd m32", &|a| a.cvtsi2sd(xmm0, dword_ptr(eax)));
+        add("cvtsi2ss m32", &|a| a.cvtsi2ss(xmm0, dword_ptr(eax)));
+        add("cvttsd2si m64", &|a| a.cvttsd2si(eax, qword_ptr(eax)));
+        add("cvtss2si m32", &|a| a.cvtss2si(eax, dword_ptr(eax)));
+        add("cvtss2sd m32", &|a| a.cvtss2sd(xmm0, dword_ptr(eax)));
+        add("cvtsd2ss m64", &|a| a.cvtsd2ss(xmm0, qword_ptr(eax)));
+    }
 
     add("addpd", &|a| a.addpd(xmm0, xmm1));
     add("mulpd", &|a| a.mulpd(xmm0, xmm1));
@@ -438,6 +464,13 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     add("cvtdq2ps", &|a| a.cvtdq2ps(xmm0, xmm1));
     add("cvtps2pd", &|a| a.cvtps2pd(xmm0, xmm1));
     add("cvtpd2ps", &|a| a.cvtpd2ps(xmm0, xmm1));
+    if bits == 64 {
+        add("paddq m128", &|a| a.paddq(xmm0, xmmword_ptr(rax)));
+        add("cvtdq2pd m64", &|a| a.cvtdq2pd(xmm0, qword_ptr(rax)));
+    } else {
+        add("paddq m128", &|a| a.paddq(xmm0, xmmword_ptr(eax)));
+        add("cvtdq2pd m64", &|a| a.cvtdq2pd(xmm0, qword_ptr(eax)));
+    }
 
     // Формы с 64-битным общим регистром — другая кодировка, другой
     // интринсик; в 32-битном режиме их нет.

@@ -176,6 +176,31 @@ fn a_conversion_from_a_general_register_reads_it_whole() {
 }
 
 #[test]
+fn a_conversion_from_integer_memory_loads_the_integer_width_not_a_lane() {
+    // `cvtsi2sd xmm, m32`: источник — целое, четыре байта, и дорожка есть
+    // только у приёмника. Ревью нашло отказ здесь: дорожка `sd` (8)
+    // приписывалась и целому операнду, и `m32` не проходил сверку ширины.
+    let ir = lift(64, |a| a.cvtsi2sd(xmm0, dword_ptr(rax)));
+    let load = ir.ops().map(|(_, o)| o).find(|o| o.code == OpCode::Load).expect("есть Load");
+    let loaded = load.output.expect("Load даёт значение");
+    assert_eq!(loaded.size, 4);
+    let op = the_intrinsic(&ir);
+    let x0 = regfile::xmm(0);
+    assert_eq!(op.inputs.as_slice(), &[Varnode::reg(x0.offset, 8), loaded]);
+    let result = op.output.expect("пишет");
+    assert_eq!(result.size, 8);
+    assert_eq!(piece_lands_in(&ir, result, 0), Some((OpCode::Copy, Varnode::reg(x0.offset, 8))));
+
+    // И в другую сторону: `cvttss2si r32, m32` грузит дорожку `ss`, а
+    // пишет целый регистр.
+    let ir = lift(32, |a| a.cvttss2si(eax, dword_ptr(eax)));
+    let load = ir.ops().map(|(_, o)| o).find(|o| o.code == OpCode::Load).expect("есть Load");
+    assert_eq!(load.output.expect("Load даёт значение").size, 4);
+    let result = the_intrinsic(&ir).output.expect("пишет");
+    assert_eq!(piece_lands_in(&ir, result, 0), Some((OpCode::Copy, EAX)));
+}
+
+#[test]
 fn int3_is_an_intrinsic_without_an_output() {
     let ir = lift(64, |a| a.int3());
     let op = the_intrinsic(&ir);

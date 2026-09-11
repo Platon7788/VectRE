@@ -46,12 +46,13 @@ fn the_harness_can_fail_on_a_vector_register() {
 #[test]
 fn an_instruction_the_lifter_refuses_is_reported_as_such() {
     // Отказ лифтера — не расхождение семантики, и оракул обязан различать
-    // «мы не умеем» и «мы неправы». `cmpxchg`, а не `cpuid`: тот с задачи
+    // «мы не умеем» и «мы неправы». `enter`, а не `cpuid`: тот с задачи
     // 12 — интринсик, и отказывает на нём уже не лифтер, а интерпретатор;
     // `hlt` не годится с другой стороны — на нём отказывает эмулятор, и до
-    // лифтера оракул не доходит.
+    // лифтера оракул не доходит. `enter` эмулятор исполняет, а компилятор
+    // не порождает, так что эта стадия его не заявит.
     let mut o = Oracle::new(64);
-    let err = o.check(|a| a.cmpxchg(rcx, rax));
+    let err = o.check(|a| a.enter(0x10u32, 0u32));
     assert!(
         matches!(&err, Err(OracleError::Lift(LiftError::Unsupported(_)))),
         "ожидался отказ лифтера, получено {err:?}"
