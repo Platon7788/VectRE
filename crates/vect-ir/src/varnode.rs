@@ -62,12 +62,32 @@ impl Varnode {
     ///
     /// Разные пространства не пересекаются никогда, даже при совпадающих
     /// смещениях.
+    ///
+    /// Варнод нулевого размера не пересекается ни с чем, и проверка на это
+    /// стоит здесь не для красоты: обычная формула полуоткрытых интервалов
+    /// `a.start < b.end && b.start < a.end` молча предполагает, что оба
+    /// интервала непусты, и на пустом даёт ложное «да» — но только если он
+    /// стоит строго внутри другого, а не у края. То есть ошибка проявляется
+    /// не на границе, где её ищут, а в середине.
     pub fn overlaps(&self, other: &Varnode) -> bool {
-        self.space == other.space && self.offset < other.end() && other.offset < self.end()
+        self.size != 0
+            && other.size != 0
+            && self.space == other.space
+            && self.offset < other.end()
+            && other.offset < self.end()
     }
 
     /// Лежит ли `other` целиком внутри `self`.
+    ///
+    /// Варнод нулевого размера не содержится ни в чём и не содержит ничего:
+    /// он не обозначает ни одного байта, и трактовать его как пустое
+    /// подмножество значило бы отвечать «да» на вопрос, которого IR не
+    /// задаёт.
     pub fn contains(&self, other: &Varnode) -> bool {
-        self.space == other.space && other.offset >= self.offset && other.end() <= self.end()
+        self.size != 0
+            && other.size != 0
+            && self.space == other.space
+            && other.offset >= self.offset
+            && other.end() <= self.end()
     }
 }

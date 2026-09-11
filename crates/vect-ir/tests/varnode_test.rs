@@ -52,3 +52,42 @@ fn temporaries_are_distinguished_by_offset() {
     assert_ne!(Varnode::temp(0, 8), Varnode::temp(8, 8));
     assert!(!Varnode::temp(0, 8).overlaps(&Varnode::temp(8, 8)));
 }
+
+#[test]
+fn a_zero_sized_varnode_overlaps_nothing_even_from_inside() {
+    // Ловушка полуоткрытых интервалов: у края формула и так даёт «нет», а
+    // строго внутри — ложное «да». Поэтому проверяется именно середина.
+    let whole = Varnode::reg(0, 8);
+    let empty_inside = Varnode::reg(4, 0);
+
+    assert!(!whole.overlaps(&empty_inside));
+    assert!(!empty_inside.overlaps(&whole));
+    assert!(!whole.contains(&empty_inside));
+}
+
+#[test]
+fn a_varnode_overlaps_and_contains_itself() {
+    let vn = Varnode::reg(0, 8);
+    assert!(vn.overlaps(&vn));
+    assert!(vn.contains(&vn));
+}
+
+#[test]
+fn containment_includes_the_shared_end() {
+    // Полуоткрытый интервал: `[4,8)` лежит в `[0,8)`, хотя концы совпадают.
+    let whole = Varnode::reg(0, 8);
+    let tail = Varnode::reg(4, 4);
+
+    assert!(whole.contains(&tail));
+    assert!(!tail.contains(&whole));
+}
+
+#[test]
+fn an_address_at_the_top_of_the_space_saturates_instead_of_wrapping() {
+    // Ровно тот случай, ради которого `end()` насыщает: адрес `Ram` приходит
+    // из файла, и ничто не мешает ему стоять у самого потолка.
+    let high = Varnode::ram(u64::MAX - 2, 8);
+
+    assert_eq!(high.end(), u64::MAX);
+    assert!(high.overlaps(&Varnode::ram(u64::MAX - 1, 1)));
+}
