@@ -1,0 +1,16 @@
+//! Анализы. Каждый — обычная функция от явных входов: ни базы данных, ни
+//! лайфтаймов, ни знания о формате образа.
+//!
+//! Это не стилистическое предпочтение, а условие стадии A4: обернуть чистую
+//! функцию в запрос `salsa` стоит одной строки, а вытащить её обратно из
+//! запроса — переписывания.
+
+#![forbid(unsafe_code)]
+
+mod cfg_recovery;
+mod code_source;
+mod discovery;
+
+pub use cfg_recovery::recover_cfg;
+pub use code_source::CodeSource;
+pub use discovery::discover_functions;

@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.98"
+authors      = ["Platon"]
+license      = "UNLICENSED"
+publish      = false
+
+# Все внешние пути объявляются здесь и только здесь. После слияния remu64
+# внутрь VectRE (см. спек §10.2) меняются ровно эти две строки на
+# `path = "crates/remu64"` и `path = "crates/rdex"`, и ни один крейт-манифест
+# не трогается.
+[workspace.dependencies]
+remu64 = { path = "../remu64/remu64" }
+# `default-features = false` убирает из графа его git-зависимость `pdb`.
+# Типы из PDB придут через `pdb2` на стадии C.
+rdex   = { path = "../remu64/rdex", default-features = false }
+
+# Внутренние крейты.
+vect-image    = { path = "crates/vect-image" }
+vect-disasm   = { path = "crates/vect-disasm" }
+vect-ir       = { path = "crates/vect-ir" }
+vect-analysis = { path = "crates/vect-analysis" }
+
+# Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
+# инструкция» в «другая семантика» в оракуле стадии A2.
+iced-x86   = "1.21"
+thiserror  = "2.0"
+anyhow     = "1.0"
+rustc-hash = "2.1"
+smallvec   = "1.16"
+clap       = { version = "4.6", features = ["derive"] }
+proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
+
+[profile.release]
+debug = true

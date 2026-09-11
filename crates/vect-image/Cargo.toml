@@ -1,0 +1,21 @@
+[package]
+name = "vect-image"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+[dependencies]
+rdex.workspace          = true
+thiserror.workspace     = true
+vect-analysis.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# Сквозной тест собирает `.text` руками и прогоняет его через анализ. Это тот
+# единственный крейт, что уже видит и `vect-image`, и `vect-analysis`
+# (последний уже в [dependencies]).
+vect-disasm.workspace = true
+iced-x86 = { workspace = true, features = ["code_asm"] }

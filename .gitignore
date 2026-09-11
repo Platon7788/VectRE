@@ -17,6 +17,9 @@ app/VectRE.rc
 *.log
 *.dmp
 
+# Ad-hoc capture of a command's stdout during manual testing — not a deliverable.
+test_output.txt
+
 # Editor / OS
 .idea/
 .vscode/
