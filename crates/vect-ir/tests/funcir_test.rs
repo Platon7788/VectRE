@@ -73,11 +73,19 @@ fn a_fresh_arena_is_empty() {
     assert_eq!(ir.len(), 0);
 }
 
-/// Каждый опкод перечня — ровно один раз.
+/// Сколько опкодов в `OpCode`.
 ///
-/// Список здесь дублирует перечисление намеренно: он существует, чтобы
-/// добавленный опкод сломал компиляцию этого теста, если его забыли
-/// классифицировать.
+/// Второе место, которое придётся тронуть при добавлении варианта, — и это
+/// сделано нарочно. Первое (`index_in_all`) не даст скомпилироваться, второе
+/// уронит тест. Два громких отказа лучше одного тихого проскока.
+const OPCODE_COUNT: usize = 36;
+
+/// Каждый опкод перечня — ровно один раз и на своём месте.
+///
+/// Список дублирует перечисление намеренно. Раньше здесь стояло обещание, что
+/// забытый опкод сломает компиляцию, — и это было неправдой: массив констант
+/// такого не обещает, он спокойно скомпилируется на единицу короче.
+/// Настоящую проверку делает `index_in_all` ниже.
 const ALL: &[OpCode] = &[
     OpCode::Copy,
     OpCode::IntAdd,
@@ -116,6 +124,76 @@ const ALL: &[OpCode] = &[
     OpCode::Return,
     OpCode::Intrinsic,
 ];
+
+/// Место опкода в `ALL` — исчерпывающим сопоставлением.
+///
+/// Здесь нет ветки `_`, и в этом весь смысл функции: добавьте вариант в
+/// `OpCode`, и компилятор откажется собирать этот файл, назвав забытый
+/// вариант по имени. Три теста ниже классифицируют опкоды, обходя `ALL`, —
+/// и молча перестали бы что-либо утверждать о варианте, которого в списке
+/// нет.
+///
+/// Чего это не ловит само по себе: можно выдать новому варианту номер и не
+/// дописать его в `ALL`. Поэтому есть `OPCODE_COUNT` и тест длины — вторая
+/// ручная правка, которая падает громко.
+fn index_in_all(code: OpCode) -> usize {
+    match code {
+        OpCode::Copy => 0,
+        OpCode::IntAdd => 1,
+        OpCode::IntSub => 2,
+        OpCode::IntMult => 3,
+        OpCode::IntNegate => 4,
+        OpCode::IntNot => 5,
+        OpCode::IntAnd => 6,
+        OpCode::IntOr => 7,
+        OpCode::IntXor => 8,
+        OpCode::IntLeft => 9,
+        OpCode::IntRight => 10,
+        OpCode::IntSRight => 11,
+        OpCode::IntEqual => 12,
+        OpCode::IntNotEqual => 13,
+        OpCode::IntLess => 14,
+        OpCode::IntSLess => 15,
+        OpCode::IntLessEqual => 16,
+        OpCode::IntSLessEqual => 17,
+        OpCode::IntCarry => 18,
+        OpCode::IntSCarry => 19,
+        OpCode::IntSBorrow => 20,
+        OpCode::IntZExt => 21,
+        OpCode::IntSExt => 22,
+        OpCode::SubPiece => 23,
+        OpCode::BoolAnd => 24,
+        OpCode::BoolOr => 25,
+        OpCode::BoolNot => 26,
+        OpCode::Load => 27,
+        OpCode::Store => 28,
+        OpCode::Branch => 29,
+        OpCode::CBranch => 30,
+        OpCode::BranchInd => 31,
+        OpCode::Call => 32,
+        OpCode::CallInd => 33,
+        OpCode::Return => 34,
+        OpCode::Intrinsic => 35,
+    }
+}
+
+#[test]
+fn the_opcode_list_holds_every_opcode_exactly_once() {
+    // Каждая запись стоит там, где её место: это разом исключает и повтор, и
+    // перестановку, потому что номера выдаёт независимый источник.
+    for (i, code) in ALL.iter().copied().enumerate() {
+        assert_eq!(index_in_all(code), i, "{code:?} стоит в ALL не на своём месте");
+    }
+
+    // А это ловит недостачу: вариант, которому выдали номер, но не дописали
+    // в список.
+    assert_eq!(
+        ALL.len(),
+        OPCODE_COUNT,
+        "в ALL {} опкодов из {OPCODE_COUNT} — список разошёлся с перечислением",
+        ALL.len()
+    );
+}
 
 #[test]
 fn exactly_the_control_and_store_opcodes_have_no_output() {
