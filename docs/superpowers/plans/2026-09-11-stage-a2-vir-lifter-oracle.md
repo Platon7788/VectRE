@@ -1606,6 +1606,54 @@ fn a_register_this_stage_does_not_model_has_no_varnode() {
 }
 
 #[test]
+fn the_instruction_pointer_narrows_like_every_other_32_bit_name() {
+    let rip = regfile::varnode_of(R::RIP).expect("RIP");
+    let eip = regfile::varnode_of(R::EIP).expect("EIP");
+
+    assert_eq!(rip.size, 8);
+    assert_eq!(eip.size, 4);
+    assert_eq!(eip.offset, rip.offset, "EIP — окно в тот же регистр");
+}
+
+#[test]
+fn no_two_modelled_varnodes_share_a_byte() {
+    // Проверка на попадание в границы файла этого не ловит: неверное
+    // смещение, всё ещё помещающееся в 256 байт, проходит её насквозь. А
+    // дефект таблицы соответствий — это ровно строка, на которую случайно
+    // нет теста.
+    let mut named: Vec<(&str, Varnode)> = vec![
+        ("rax", regfile::varnode_of(R::RAX).expect("RAX")),
+        ("rcx", regfile::varnode_of(R::RCX).expect("RCX")),
+        ("rdx", regfile::varnode_of(R::RDX).expect("RDX")),
+        ("rbx", regfile::varnode_of(R::RBX).expect("RBX")),
+        ("rsp", regfile::varnode_of(R::RSP).expect("RSP")),
+        ("rbp", regfile::varnode_of(R::RBP).expect("RBP")),
+        ("rsi", regfile::varnode_of(R::RSI).expect("RSI")),
+        ("rdi", regfile::varnode_of(R::RDI).expect("RDI")),
+        ("r8", regfile::varnode_of(R::R8).expect("R8")),
+        ("r9", regfile::varnode_of(R::R9).expect("R9")),
+        ("r10", regfile::varnode_of(R::R10).expect("R10")),
+        ("r11", regfile::varnode_of(R::R11).expect("R11")),
+        ("r12", regfile::varnode_of(R::R12).expect("R12")),
+        ("r13", regfile::varnode_of(R::R13).expect("R13")),
+        ("r14", regfile::varnode_of(R::R14).expect("R14")),
+        ("r15", regfile::varnode_of(R::R15).expect("R15")),
+    ];
+    named.extend([("cf", CF), ("pf", PF), ("af", AF), ("zf", ZF), ("sf", SF), ("of", OF)]);
+    named.push(("rip", RIP));
+
+    for (i, (a_name, a)) in named.iter().enumerate() {
+        assert!(
+            a.end() <= regfile::REG_FILE_BYTES as u64,
+            "{a_name} уходит за край регистрового файла"
+        );
+        for (b_name, b) in named.iter().skip(i + 1) {
+            assert!(!a.overlaps(b), "{a_name} и {b_name} делят байт");
+        }
+    }
+}
+
+#[test]
 fn every_modelled_varnode_fits_inside_the_declared_file() {
     for reg in [R::RAX, R::R15, R::AH, R::ESP] {
         let vn = regfile::varnode_of(reg).expect("modelled");
@@ -1703,7 +1751,12 @@ pub fn varnode_of(reg: R) -> Option<Varnode> {
         return Some(Varnode::reg(offset, size));
     }
     match reg {
-        R::RIP | R::EIP => Some(RIP),
+        R::RIP => Some(RIP),
+        // То же смещение, но своя ширина — как у всякого 32-битного имени.
+        // Отдать здесь восьмибайтовый `RIP` значило бы нарушить единственное
+        // правило этой таблицы ради одной строки, и заметил бы это только
+        // 32-битный лифтер.
+        R::EIP => Some(Varnode::reg(RIP.offset, 4)),
         _ => None,
     }
 }
@@ -1801,7 +1854,7 @@ pub trait Lifter {
 - [ ] **Step 5: Запустить и убедиться, что проходит**
 
 Run: `cargo test -p vect-lift --test regfile_test`
-Expected: PASS — семь тестов.
+Expected: PASS — девять тестов.
 
 Если `R::None` не существует под этим именем в `iced-x86 1.21`, посмотреть перечисление в `src/enums.rs` вендоренного крейта и взять точное имя; сказать об этом в отчёте.
 
