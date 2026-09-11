@@ -14,6 +14,8 @@ use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
 
+mod census;
+
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
 struct Cli {
@@ -43,6 +45,16 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Перепись покрытия лифтера по всему образу.
+    Census {
+        path: String,
+        /// Сколько строк таблицы печатать.
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+        /// Печатать и таблицу интринсиков.
+        #[arg(long)]
+        intrinsics: bool,
+    },
 }
 
 fn parse_addr(s: &str) -> Result<u64, String> {
@@ -55,6 +67,7 @@ fn main() -> Result<()> {
         Command::Functions { path } => functions(&path),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Vir { path, addr } => vir(&path, addr),
+        Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
     }
 }
 
@@ -146,6 +159,46 @@ fn vir(path: &str, addr: u64) -> Result<()> {
         at = decoded.next_addr();
         if at <= decoded.addr {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// Перепись покрытия лифтера: не впечатление от пары примеров, а число по
+/// всем блокам всех найденных функций образа.
+fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
+    let (image, dis, seeds, bounds) = load(path)?;
+    let lifter = X86Lifter::new(image.bits());
+    let c = census::take(&image, &dis, &lifter, &seeds, &bounds);
+
+    println!(
+        "{path}: {}-bit, {} функций, {} блоков, {} инструкций",
+        image.bits(),
+        c.functions,
+        c.blocks,
+        c.insns
+    );
+    println!(
+        "  поднято {:.2}% (честно {}, INTRINSIC {} = {:.2}%), отказов {}",
+        100.0 * c.lifted_share(),
+        c.lifted,
+        c.intrinsic,
+        100.0 * c.intrinsic_share(),
+        c.refused
+    );
+    println!("  отказы по кодировке:");
+    for (code, t) in c.refusals().into_iter().take(top) {
+        println!(
+            "    {:<40} {:>7}  {:>5.2}%",
+            format!("{code:?}"),
+            t.refused,
+            100.0 * t.refused as f64 / c.insns as f64
+        );
+    }
+    if intrinsics {
+        println!("  интринсики по кодировке:");
+        for (code, t) in c.intrinsics().into_iter().take(top) {
+            println!("    {:<40} {:>7}", format!("{code:?}"), t.intrinsic);
         }
     }
     Ok(())
