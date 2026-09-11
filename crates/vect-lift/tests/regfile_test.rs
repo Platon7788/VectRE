@@ -58,10 +58,44 @@ fn each_flag_is_its_own_one_byte_varnode() {
 
 #[test]
 fn a_register_this_stage_does_not_model_has_no_varnode() {
-    // XMM и сегментные регистры приезжают со своими инструкциями в A2b.
-    // `None` честнее, чем варнод, за которым ничего нет.
-    assert_eq!(regfile::varnode_of(R::XMM0), None);
+    // Сегментные, MMX и ymm приезжают со своими инструкциями — или не
+    // приезжают вовсе. `None` честнее, чем варнод, за которым ничего нет.
+    // До задачи 9 в этом списке стоял `XMM0`; теперь у него есть варнод, и
+    // список держится на тех, у кого его по-прежнему нет.
+    assert_eq!(regfile::varnode_of(R::MM0), None);
+    // AVX-512 нумерует xmm до 31; наш файл кончается на пятнадцатом.
+    assert_eq!(regfile::varnode_of(R::XMM16), None);
+    assert_eq!(regfile::varnode_of(R::YMM0), None);
+    assert_eq!(regfile::varnode_of(R::ES), None);
     assert_eq!(regfile::varnode_of(R::None), None);
+}
+
+#[test]
+fn xmm_registers_are_sixteen_bytes_each_above_everything_scalar() {
+    // iced нумерует xmm подряд, и `varnode_of` на это опирается: смещение =
+    // `XMM_BASE + n * 16`. Проверяются оба края и то, что раскладка
+    // совпадает с `xmm(n)` — единственным именем, которым оракул зовёт
+    // эти регистры.
+    assert_eq!(regfile::XMM_BASE, 256);
+    assert_eq!(regfile::xmm(0), Varnode::reg(256, 16));
+    assert_eq!(regfile::xmm(15), Varnode::reg(256 + 15 * 16, 16));
+    assert_eq!(regfile::varnode_of(R::XMM0), Some(regfile::xmm(0)));
+    assert_eq!(regfile::varnode_of(R::XMM7), Some(regfile::xmm(7)));
+    assert_eq!(regfile::varnode_of(R::XMM15), Some(regfile::xmm(15)));
+    assert!(regfile::xmm(15).end() <= regfile::REG_FILE_BYTES as u64);
+    // Ничего ниже 256 не сдвинулось: xmm легли поверх, а не вместо.
+    assert!(!regfile::xmm(0).overlaps(&RIP));
+    assert!(!regfile::xmm(0).overlaps(&Varnode::reg(120, 8)));
+}
+
+#[test]
+fn an_xmm_register_is_not_general_purpose() {
+    // Правило «запись 32-битного имени обнуляет старшую половину» — про
+    // общие регистры. Четырёхбайтового имени у xmm нет, но `write_register`
+    // спрашивает именно это свойство, и ответ обязан быть отрицательным.
+    assert!(!regfile::is_general_purpose(R::XMM0));
+    assert!(!regfile::is_general_purpose(R::XMM15));
+    assert!(regfile::is_general_purpose(R::EAX));
 }
 
 #[test]
@@ -112,6 +146,11 @@ fn no_two_modelled_varnodes_share_a_byte() {
     ];
     named.extend([("cf", CF), ("pf", PF), ("af", AF), ("zf", ZF), ("sf", SF), ("of", OF)]);
     named.push(("rip", RIP));
+    let mut named: Vec<(String, Varnode)> =
+        named.into_iter().map(|(name, vn)| (name.to_owned(), vn)).collect();
+    for n in 0..16u8 {
+        named.push((format!("xmm{n}"), regfile::xmm(n)));
+    }
 
     for (i, (a_name, a)) in named.iter().enumerate() {
         assert!(

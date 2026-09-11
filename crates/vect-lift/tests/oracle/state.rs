@@ -31,8 +31,12 @@ pub struct State {
     pub flags: u64,
     /// Содержимое страницы данных.
     pub page: Vec<u8>,
-    /// Шестнадцать xmm. До задачи 9 — нули; заведены сейчас, чтобы форма
-    /// состояния не менялась посреди стадии.
+    /// Шестнадцать xmm в порядке номеров.
+    ///
+    /// Заполнены всегда, а не только в тестах про SSE: инструкция, которая
+    /// пишет в xmm мимо своего операнда — или скалярная, задевшая варнод
+    /// выше 256, — расходится с эмулятором на любом тесте, а не на том,
+    /// который случайно об этом спросил.
     pub xmm: [u128; 16],
 }
 
@@ -103,35 +107,42 @@ fn page_from(rng: &mut Rng) -> Vec<u8> {
 pub fn states() -> Vec<State> {
     let mut out = Vec::with_capacity(STATES);
     let zero_page = vec![0u8; PAGE];
-    let mut boundary = |gp: [u64; 16], flags: u64, page: Vec<u8>| {
-        out.push(State { gp, flags: flags | RESERVED, page, xmm: [0; 16] });
+    let mut boundary = |gp: [u64; 16], flags: u64, page: Vec<u8>, xmm: [u128; 16]| {
+        out.push(State { gp, flags: flags | RESERVED, page, xmm });
     };
 
     // 0: узор A2 — ровно то состояние, на котором стадия A2 проверялась.
+    // В xmm — тот же узор, две половины из соседних номеров: каждый байт
+    // всех шестнадцати регистров различим, и пересылка, перепутавшая
+    // половины или регистр, видна в разнице.
     let mut a2 = [0u64; 16];
     for (i, r) in a2.iter_mut().enumerate() {
         *r = seed(i);
     }
-    boundary(a2, 0, zero_page.clone());
+    let mut a2_xmm = [0u128; 16];
+    for (i, r) in a2_xmm.iter_mut().enumerate() {
+        *r = u128::from(seed(i)) | (u128::from(seed(i + 16)) << 64);
+    }
+    boundary(a2, 0, zero_page.clone(), a2_xmm);
     // 1: нули.
-    boundary([0; 16], 0, zero_page.clone());
+    boundary([0; 16], 0, zero_page.clone(), [0; 16]);
     // 2: все единицы.
-    boundary([u64::MAX; 16], 0, vec![0xFF; PAGE]);
+    boundary([u64::MAX; 16], 0, vec![0xFF; PAGE], [u128::MAX; 16]);
     // 3: знаковая граница сверху.
-    boundary([0x8000_0000_0000_0000; 16], 0, zero_page.clone());
+    boundary([0x8000_0000_0000_0000; 16], 0, zero_page.clone(), [0; 16]);
     // 4: знаковая граница снизу.
-    boundary([0x7FFF_FFFF_FFFF_FFFF; 16], 0, zero_page.clone());
+    boundary([0x7FFF_FFFF_FFFF_FFFF; 16], 0, zero_page.clone(), [0; 16]);
     // 5: чередование.
     let mut alt = [0u64; 16];
     for (i, r) in alt.iter_mut().enumerate() {
         *r = if i % 2 == 0 { 0xAAAA_AAAA_AAAA_AAAA } else { 0x5555_5555_5555_5555 };
     }
-    boundary(alt, 0, zero_page.clone());
+    boundary(alt, 0, zero_page.clone(), [0; 16]);
     // 6: нули при CF = 1 — то, что ловит adc/sbb/rcl без единой ненулевой
     // величины в регистрах.
-    boundary([0; 16], CF, zero_page.clone());
+    boundary([0; 16], CF, zero_page.clone(), [0; 16]);
     // 7: все флаги подняты, DF в том числе.
-    boundary([1; 16], CF | PF | AF | ZF | SF | DF | OF, zero_page);
+    boundary([1; 16], CF | PF | AF | ZF | SF | DF | OF, zero_page, [0; 16]);
 
     let mut rng = Rng::new(0xA2B0_2026_0911);
     while out.len() < STATES {
@@ -147,7 +158,15 @@ pub fn states() -> Vec<State> {
             }
         }
         let page = page_from(&mut rng);
-        out.push(State { gp, flags, page, xmm: [0; 16] });
+        // Две половины из `value()` каждая, а не одно случайное число: перекос
+        // к нулям и границам ширины нужен и здесь — `movsd xmm, m64`, не
+        // обнуливший верх, на равномерном шуме виден всегда, а на нулевом
+        // верхе не виден никогда, и обе крайности должны встречаться.
+        let mut xmm = [0u128; 16];
+        for r in xmm.iter_mut() {
+            *r = (u128::from(rng.value()) << 64) | u128::from(rng.value());
+        }
+        out.push(State { gp, flags, page, xmm });
     }
     out
 }
@@ -161,7 +180,20 @@ fn states_are_deterministic_and_the_count_is_the_constant() {
         assert_eq!(x.gp, y.gp);
         assert_eq!(x.flags, y.flags);
         assert_eq!(x.page, y.page);
+        assert_eq!(x.xmm, y.xmm);
     }
+}
+
+#[test]
+fn vector_registers_are_filled_not_left_at_zero() {
+    // Состояние с нулевыми xmm пропускает всё, что забывает обнулить верх;
+    // с одними случайными — всё, что обнуляет лишнее там, где верх и так
+    // ноль. Нужны оба края и узор, и они есть.
+    let s = states();
+    assert!(s.iter().any(|x| x.xmm.iter().all(|&r| r == 0)));
+    assert!(s.iter().any(|x| x.xmm.iter().all(|&r| r == u128::MAX)));
+    assert!(s[0].xmm.iter().all(|&r| (r >> 64) != 0 && (r as u64) != 0));
+    assert!(s.iter().skip(8).any(|x| x.xmm.iter().any(|&r| (r >> 64) != 0)));
 }
 
 #[test]

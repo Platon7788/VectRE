@@ -29,6 +29,20 @@ fn the_harness_can_actually_fail() {
 }
 
 #[test]
+fn the_harness_can_fail_on_a_vector_register() {
+    // То же для xmm: сравнение шестнадцати векторных регистров обязано
+    // уметь упасть отдельно от общих. Подменяется только `xmm0`, и общие
+    // регистры при этом сходятся, — так что расхождение, если оно есть,
+    // могло прийти только из сравнения xmm.
+    let mut o = Oracle::new(64);
+    let divergence = o.check_against_wrong_vector_lift(|a| a.mov(rbx, rax));
+    assert!(
+        matches!(&divergence, Err(OracleError::Diverged(d)) if d.what == "xmm0"),
+        "ожидалось расхождение по xmm0, получено {divergence:?}"
+    );
+}
+
+#[test]
 fn an_instruction_the_lifter_refuses_is_reported_as_such() {
     // Отказ лифтера — не расхождение семантики, и оракул обязан различать
     // «мы не умеем» и «мы неправы».

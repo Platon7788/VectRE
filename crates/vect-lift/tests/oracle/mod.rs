@@ -55,6 +55,28 @@ const GP: &[(u64, RemuReg, &str)] = &[
     (120, RemuReg::R15, "r15"),
 ];
 
+/// Векторные регистры по номерам — тоже таблицей по именам, а не
+/// арифметикой над `remu64::Register`: порядок его перечисления — его
+/// дело, и ставить на него сравнение значило бы проверять чужой enum.
+const XMM: [RemuReg; 16] = [
+    RemuReg::XMM0,
+    RemuReg::XMM1,
+    RemuReg::XMM2,
+    RemuReg::XMM3,
+    RemuReg::XMM4,
+    RemuReg::XMM5,
+    RemuReg::XMM6,
+    RemuReg::XMM7,
+    RemuReg::XMM8,
+    RemuReg::XMM9,
+    RemuReg::XMM10,
+    RemuReg::XMM11,
+    RemuReg::XMM12,
+    RemuReg::XMM13,
+    RemuReg::XMM14,
+    RemuReg::XMM15,
+];
+
 /// Чем разошлись исполнители.
 #[derive(Debug)]
 pub struct Divergence {
@@ -62,8 +84,10 @@ pub struct Divergence {
     /// Номер начального состояния из `state::states()`: по нему падение
     /// воспроизводится без генератора.
     pub state: usize,
-    pub emulated: u64,
-    pub lifted: u64,
+    /// `u128`, потому что xmm шире восьми байт; всё остальное расширяется
+    /// нулями и печатается так же.
+    pub emulated: u128,
+    pub lifted: u128,
 }
 
 impl std::fmt::Display for Divergence {
@@ -144,6 +168,20 @@ fn interp(e: vect_vir_interp::InterpError) -> OracleError {
     OracleError::Interpret(e.to_string())
 }
 
+/// Что намеренно испортить в состоянии интерпретатора после подъёма.
+///
+/// Две порчи, а не одна, потому что сравнений два — общих регистров и
+/// векторных, — и тест, доказывающий, что первое умеет падать, про второе
+/// не говорит ничего: до xmm он не доходит.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sabotage {
+    None,
+    /// Подменить `rax`.
+    Scalar,
+    /// Подменить `xmm0`, оставив общие регистры нетронутыми.
+    Vector,
+}
+
 pub struct Oracle {
     bits: u32,
 }
@@ -166,7 +204,7 @@ impl Oracle {
         &mut self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
     ) -> Result<(), OracleError> {
-        self.run(build, false)
+        self.run(build, Sabotage::None)
     }
 
     /// То же, но подъём намеренно испорчен.
@@ -176,7 +214,15 @@ impl Oracle {
         &mut self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
     ) -> Result<(), OracleError> {
-        self.run(build, true)
+        self.run(build, Sabotage::Scalar)
+    }
+
+    /// То же, но испорчен векторный регистр, а общие верны.
+    pub fn check_against_wrong_vector_lift(
+        &mut self,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> Result<(), OracleError> {
+        self.run(build, Sabotage::Vector)
     }
 
     /// Собрать `cmp` с заданными операндами и `jcc`, затем сравнить, взят ли
@@ -267,8 +313,8 @@ impl Oracle {
             return Err(OracleError::Diverged(Divergence {
                 what: format!("rip после условного перехода на паре {lhs:#x}, {rhs:#x}"),
                 state,
-                emulated: emulated_rip,
-                lifted: lifted_rip,
+                emulated: u128::from(emulated_rip),
+                lifted: u128::from(lifted_rip),
             }));
         }
         Ok(emulated_rip != fallthrough)
@@ -292,7 +338,7 @@ impl Oracle {
     fn run(
         &mut self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-        sabotage: bool,
+        sabotage: Sabotage,
     ) -> Result<(), OracleError> {
         let mut asm = CodeAssembler::new(self.bits).map_err(OracleError::Assemble)?;
         build(&mut asm).map_err(OracleError::Assemble)?;
@@ -307,7 +353,7 @@ impl Oracle {
     fn run_state(
         &mut self,
         code: &[u8],
-        sabotage: bool,
+        sabotage: Sabotage,
         index: usize,
         st: &State,
     ) -> Result<(), OracleError> {
@@ -321,6 +367,13 @@ impl Oracle {
         }
         engine.reg_write(RemuReg::RSP, STACK);
         engine.reg_write(RemuReg::RFLAGS, st.flags);
+        // Все шестнадцать и в 32-битном режиме тоже: хранилище у remu64 от
+        // режима не зависит, а код в этом режиме до `xmm8..15` не дотянется
+        // — и потому они обязаны остаться какими были, что сравнение ниже и
+        // проверит.
+        for (reg, value) in XMM.iter().zip(st.xmm) {
+            engine.xmm_write(*reg, value);
+        }
         engine.memory.write(DATA, &st.page).map_err(emulate)?;
 
         engine.emu_start(CODE, CODE + code.len() as u64, 0, 0).map_err(emulate)?;
@@ -371,14 +424,23 @@ impl Oracle {
         ] {
             machine.write(&vn, u64::from(st.flags & bit != 0)).map_err(interp)?;
         }
+        for (n, value) in st.xmm.iter().enumerate() {
+            machine.write_wide(&regfile::xmm(n as u8), *value).map_err(interp)?;
+        }
         for (i, byte) in st.page.iter().enumerate() {
             machine.write(&Varnode::ram(DATA + i as u64, 1), u64::from(*byte)).map_err(interp)?;
         }
 
-        if sabotage {
-            // Подменить один регистр после подъёма: сравнение обязано это
-            // заметить, иначе оно ничего не сравнивает.
-            machine.write(&Varnode::reg(0, 8), 0xDEAD_BEEF_DEAD_BEEF).map_err(interp)?;
+        // Подменить один регистр после подъёма: сравнение обязано это
+        // заметить, иначе оно ничего не сравнивает.
+        match sabotage {
+            Sabotage::None => {}
+            Sabotage::Scalar => {
+                machine.write(&Varnode::reg(0, 8), 0xDEAD_BEEF_DEAD_BEEF).map_err(interp)?;
+            }
+            Sabotage::Vector => {
+                machine.write_wide(&regfile::xmm(0), 0xDEAD_BEEF).map_err(interp)?;
+            }
         }
 
         for (_, op) in ir.ops() {
@@ -393,6 +455,21 @@ impl Oracle {
             if emulated != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: (*name).into(),
+                    state: index,
+                    emulated: u128::from(emulated),
+                    lifted: u128::from(lifted),
+                }));
+            }
+        }
+
+        // Векторные — целиком, без маски: у xmm нет «значащих битов режима»,
+        // все сто двадцать восемь определены в обоих.
+        for (n, remu) in XMM.iter().enumerate() {
+            let emulated = engine.xmm_read(*remu);
+            let lifted = machine.read_wide(&regfile::xmm(n as u8)).map_err(interp)?;
+            if emulated != lifted {
+                return Err(OracleError::Diverged(Divergence {
+                    what: format!("xmm{n}"),
                     state: index,
                     emulated,
                     lifted,
@@ -418,8 +495,8 @@ impl Oracle {
                 return Err(OracleError::Diverged(Divergence {
                     what: name.into(),
                     state: index,
-                    emulated,
-                    lifted,
+                    emulated: u128::from(emulated),
+                    lifted: u128::from(lifted),
                 }));
             }
         }
@@ -447,8 +524,8 @@ impl Oracle {
                 return Err(OracleError::Diverged(Divergence {
                     what: format!("память по {at:#x}"),
                     state: index,
-                    emulated: u64::from(*expected),
-                    lifted,
+                    emulated: u128::from(*expected),
+                    lifted: u128::from(lifted),
                 }));
             }
         }
