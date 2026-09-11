@@ -1,7 +1,7 @@
 mod oracle;
 
 use iced_x86::code_asm::*;
-use oracle::Oracle;
+use oracle::{Oracle, OracleError};
 
 #[test]
 fn moves_agree_in_32_bit_mode() {
@@ -172,4 +172,98 @@ fn xadd_adds_and_hands_back_the_old_value_with_flags_in_32_bit_mode() {
 fn bswap_reverses_bytes_in_32_bit_mode() {
     let mut o = Oracle::new(32);
     o.check(|a| a.bswap(eax)).expect("bswap r32");
+}
+
+#[test]
+fn imul_in_all_three_forms_agrees_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.imul_3(eax, ecx, 0x1234i32)).expect("imul r32, r/m32, imm32");
+    o.check(|a| a.imul_3(eax, ecx, -3i32)).expect("imul r32, r/m32, imm8");
+    o.check(|a| a.imul_3(ax, cx, -3i32)).expect("imul r16, r/m16, imm8");
+    o.check(|a| a.imul_3(eax, dword_ptr(esp + 8), 0x1234i32)).expect("imul r, m, imm");
+    o.check(|a| a.imul_2(eax, ecx)).expect("imul r, r");
+    o.check(|a| a.imul_2(eax, dword_ptr(esp + 8))).expect("imul r, m");
+    o.check(|a| a.imul_2(ax, cx)).expect("imul r16, r16");
+    o.check(|a| a.imul(ecx)).expect("imul r32");
+    o.check(|a| a.imul(cx)).expect("imul r16");
+    o.check(|a| a.imul(cl)).expect("imul r8");
+}
+
+#[test]
+fn mul_fills_edx_eax_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.mul(ecx)).expect("mul r32");
+    o.check(|a| a.mul(dword_ptr(esp + 8))).expect("mul m32");
+    o.check(|a| a.mul(cx)).expect("mul r16");
+    o.check(|a| a.mul(cl)).expect("mul r8 — результат в ax");
+}
+
+#[test]
+fn division_agrees_in_32_bit_mode_where_the_processor_does_not_fault() {
+    // Те же предосторожности, что в 64-битном режиме: старшая часть
+    // делимого задана, делитель ненулевой, у знакового — положительный.
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.xor(edx, edx)?;
+        a.or(ecx, 1i32)?;
+        a.div(ecx)
+    })
+    .expect("div r32");
+    o.check(|a| {
+        a.xor(edx, edx)?;
+        a.or(ecx, 1i32)?;
+        a.mov(dword_ptr(esp + 8), ecx)?;
+        a.div(dword_ptr(esp + 8))
+    })
+    .expect("div m32");
+    o.check(|a| {
+        a.xor(dx, dx)?;
+        a.or(cx, 1i32)?;
+        a.div(cx)
+    })
+    .expect("div r16");
+    o.check(|a| {
+        a.mov(ah, 0i32)?;
+        a.or(cl, 1i32)?;
+        a.div(cl)
+    })
+    .expect("div r8 — ah:al");
+    o.check(|a| {
+        a.mov(edx, 0i32)?;
+        a.mov(eax, 1000i32)?;
+        a.mov(ecx, -7i32)?;
+        a.idiv(ecx)
+    })
+    .expect("idiv r32 с известным ответом: -142, остаток 6");
+    o.check(|a| {
+        a.cdq()?;
+        a.shr(ecx, 1u32)?;
+        a.or(ecx, 1i32)?;
+        a.idiv(ecx)
+    })
+    .expect("idiv r32");
+    o.check(|a| {
+        a.cwd()?;
+        a.shr(cx, 1u32)?;
+        a.or(cx, 1i32)?;
+        a.idiv(cx)
+    })
+    .expect("idiv r16");
+    o.check(|a| {
+        a.cbw()?;
+        a.shr(cl, 1u32)?;
+        a.or(cl, 1i32)?;
+        a.idiv(cl)
+    })
+    .expect("idiv r8");
+}
+
+#[test]
+fn a_division_that_faults_is_not_a_divergence_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    let err = o.check(|a| {
+        a.xor(ecx, ecx)?;
+        a.div(ecx)
+    });
+    assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
 }

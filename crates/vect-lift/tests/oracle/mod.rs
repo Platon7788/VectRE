@@ -12,7 +12,7 @@ pub mod state;
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Instruction};
 use remu64::memory::{MemoryTrait, OwnedMemory};
-use remu64::{Engine, EngineMode, Permission, Register as RemuReg};
+use remu64::{Engine, EngineMode, Flags, Permission, Register as RemuReg};
 use state::{PAGE, State, states};
 use vect_ir::{FuncIr, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
@@ -83,6 +83,30 @@ pub enum OracleError {
     Emulate(String),
     Interpret(String),
     Diverged(Divergence),
+}
+
+/// Флаги, которые архитектура оставляет неопределёнными после `insn`
+/// (Intel SDM, том 2, раздел «Flags Affected» соответствующей инструкции).
+///
+/// Сравнивать их — тюнинг под внутренности эмулятора, не проверка
+/// семантики: процессор в этих битах отдаёт то, что удобно его схеме, и
+/// два разных процессора отдают разное. Лифтер их не пишет, и оракул за
+/// них не спрашивает.
+///
+/// Таблица — рукописная и по SDM, а не `rflags_undefined()` из iced: список
+/// исключений оракула должен быть перечислен там, где его читают, и
+/// ручаться за него — читающий, а не чужая таблица. Аргумент — инструкция,
+/// а не мнемоника, потому что у части инструкций неопределённость зависит
+/// от операнда: у поворотов OF определён только при счётчике-единице.
+fn undefined_flags(insn: &Instruction) -> Flags {
+    use iced_x86::Mnemonic as M;
+    match insn.mnemonic() {
+        // «The SF, ZF, AF, and PF flags are undefined.»
+        M::Imul | M::Mul => Flags::PF | Flags::AF | Flags::ZF | Flags::SF,
+        // «The CF, OF, SF, ZF, AF, and PF flags are undefined.»
+        M::Div | M::Idiv => Flags::CF | Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF,
+        _ => Flags::empty(),
+    }
 }
 
 fn emulate(e: impl std::fmt::Display) -> OracleError {
@@ -285,6 +309,12 @@ impl Oracle {
         let mut decoder = Decoder::with_ip(self.bits, code, CODE, DecoderOptions::NONE);
         let lifter = X86Lifter::new(self.bits);
         let mut ir = FuncIr::new();
+        // Объединение по всей сборке, а не последняя инструкция: флаг,
+        // оставленный неопределённым в середине, остаётся таким до конца,
+        // если хвост его не переписал. Обратное — хвост переписал, а
+        // проверка всё равно молчит — здесь возможно и принято: сборки
+        // оракула кончаются проверяемой инструкцией, а не начинаются ею.
+        let mut undefined = Flags::empty();
         while decoder.can_decode() {
             let mut insn = Instruction::default();
             decoder.decode_out(&mut insn);
@@ -292,6 +322,7 @@ impl Oracle {
                 return Err(OracleError::Lift(LiftError::Unsupported("undecodable bytes".into())));
             }
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+            undefined |= undefined_flags(&insn);
         }
 
         // Интерпретатор: то же состояние, что и эмулятору. Из флагов —
@@ -342,7 +373,6 @@ impl Oracle {
             }
         }
 
-        use remu64::Flags;
         let emulated_flags = engine.flags_read();
         for (vn, bit, name) in [
             (regfile::CF, Flags::CF, "CF"),
@@ -352,6 +382,9 @@ impl Oracle {
             (regfile::SF, Flags::SF, "SF"),
             (regfile::OF, Flags::OF, "OF"),
         ] {
+            if undefined.contains(bit) {
+                continue;
+            }
             let emulated = u64::from(emulated_flags.contains(bit));
             let lifted = machine.read(&vn).map_err(interp)?;
             if emulated != lifted {

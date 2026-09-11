@@ -694,3 +694,173 @@ fn bswap_reverses_bytes_in_both_widths() {
     // старшую половину и здесь.
     o.check(|a| a.bswap(eax)).expect("bswap r32");
 }
+
+#[test]
+fn three_operand_imul_agrees_on_result_cf_and_of() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.imul_3(rax, rcx, 0x1234i32)).expect("imul r64, r/m64, imm32");
+    o.check(|a| a.imul_3(eax, ecx, -3i32)).expect("imul r32, r/m32, imm8");
+    o.check(|a| a.imul_3(ax, cx, 0x7FFFi32)).expect("imul r16, r/m16, imm16");
+    // Однобайтовая константа при двухбайтовом приёмнике: ширину константы
+    // лифтер берёт у операнда 0, и здесь это проверяется исполнением.
+    o.check(|a| a.imul_3(ax, cx, -3i32)).expect("imul r16, r/m16, imm8");
+    o.check(|a| a.imul_3(rax, qword_ptr(rsp + 8), 0x1234i32)).expect("imul r, m, imm");
+}
+
+#[test]
+fn two_operand_imul_agrees() {
+    // Операнд 0 — и источник, и приёмник: оба множителя читаются до записи.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.imul_2(rax, rcx)).expect("imul r, r");
+    o.check(|a| a.imul_2(rax, qword_ptr(rsp + 8))).expect("imul r, m");
+    o.check(|a| a.imul_2(eax, ecx)).expect("imul r32, r32");
+    o.check(|a| a.imul_2(ax, cx)).expect("imul r16, r16");
+}
+
+#[test]
+fn one_operand_mul_and_imul_fill_rdx_rax() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.mul(rcx)).expect("mul r64");
+    o.check(|a| a.imul(rcx)).expect("imul r64");
+    o.check(|a| a.mul(ecx)).expect("mul r32");
+    o.check(|a| a.imul(ecx)).expect("imul r32");
+    o.check(|a| a.mul(cx)).expect("mul r16");
+    o.check(|a| a.imul(cx)).expect("imul r16");
+    o.check(|a| a.mul(qword_ptr(rsp + 8))).expect("mul m64");
+    // Байтовая форма пишет `ax` как `ah:al`, а не `dx:ax`.
+    o.check(|a| a.mul(cl)).expect("mul r8 — результат в ax");
+    o.check(|a| a.imul(cl)).expect("imul r8");
+}
+
+#[test]
+fn a_wrong_lift_of_mul_is_still_caught_with_its_flags_masked() {
+    // Оракул не сравнивает у `mul` четыре неопределённых флага. Это не
+    // должно ослепить его на регистрах: испорченный `rax` обязан быть
+    // замечен, как и прежде.
+    let mut o = Oracle::new(64);
+    let err = o.check_against_wrong_lift(|a| a.mul(rcx));
+    assert!(matches!(&err, Err(OracleError::Diverged(_))), "{err:?}");
+}
+
+#[test]
+fn division_agrees_where_the_processor_does_not_fault() {
+    // Делитель гарантированно ненулевой, и частное помещается: старшая
+    // часть делимого обнуляется (или получает знак младшей), делитель —
+    // единица плюс что-то. Для знакового деления делитель ещё и
+    // положительный: `MIN / -1` — #DE, а `-1` в состояниях встречается.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.xor(edx, edx)?;
+        a.or(rcx, 1i32)?;
+        a.div(rcx)
+    })
+    .expect("div r64");
+    o.check(|a| {
+        a.xor(edx, edx)?;
+        a.or(rcx, 1i32)?;
+        a.mov(qword_ptr(rsp + 8), rcx)?;
+        a.div(qword_ptr(rsp + 8))
+    })
+    .expect("div m64");
+    o.check(|a| {
+        a.xor(edx, edx)?;
+        a.or(ecx, 1i32)?;
+        a.div(ecx)
+    })
+    .expect("div r32");
+    o.check(|a| {
+        a.xor(dx, dx)?;
+        a.or(cx, 1i32)?;
+        a.div(cx)
+    })
+    .expect("div r16");
+    // Байтовая форма делит `ax` и кладёт частное в `al`, остаток в `ah`.
+    // `ah` обнуляется, чтобы частное помещалось в байт.
+    o.check(|a| {
+        a.mov(ah, 0i32)?;
+        a.or(cl, 1i32)?;
+        a.div(cl)
+    })
+    .expect("div r8 — ah:al");
+    o.check(|a| {
+        a.mov(rdx, 0i64)?;
+        a.mov(rax, 1000i64)?;
+        a.mov(rcx, -7i64)?;
+        a.idiv(rcx)
+    })
+    .expect("idiv r64 с известным ответом: -142, остаток 6");
+    o.check(|a| {
+        a.cqo()?;
+        a.shr(rcx, 1u32)?;
+        a.or(rcx, 1i32)?;
+        a.idiv(rcx)
+    })
+    .expect("idiv r64");
+    o.check(|a| {
+        a.cdq()?;
+        a.shr(ecx, 1u32)?;
+        a.or(ecx, 1i32)?;
+        a.idiv(ecx)
+    })
+    .expect("idiv r32");
+    o.check(|a| {
+        a.cwd()?;
+        a.shr(cx, 1u32)?;
+        a.or(cx, 1i32)?;
+        a.idiv(cx)
+    })
+    .expect("idiv r16");
+    o.check(|a| {
+        a.cbw()?;
+        a.shr(cl, 1u32)?;
+        a.or(cl, 1i32)?;
+        a.idiv(cl)
+    })
+    .expect("idiv r8");
+}
+
+#[test]
+fn a_division_that_faults_is_an_error_on_both_sides_not_a_divergence() {
+    let mut o = Oracle::new(64);
+    let err = o.check(|a| {
+        a.xor(ecx, ecx)?;
+        a.div(rcx)
+    });
+    // remu64 генерирует #DE; интерпретатор — DivideByZero. Ни то, ни
+    // другое — Diverged.
+    assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
+    // Частное, не помещающееся в приёмник, — тоже #DE у процессора. Лифтер
+    // исключений не порождает и усекает; оракул на такое состояние не
+    // смотрит, потому что эмулятор до сравнения не доходит.
+    let err = o.check(|a| {
+        a.mov(rdx, 1i64)?;
+        a.mov(rcx, 1i64)?;
+        a.div(rcx)
+    });
+    assert!(!matches!(err, Err(OracleError::Diverged(_))), "{err:?}");
+}
+
+#[test]
+fn the_lifted_division_by_zero_stops_the_interpreter_rather_than_yielding_a_value() {
+    use vect_ir::{FuncIr, Varnode};
+    use vect_lift::x86::{X86Lifter, regfile};
+    use vect_vir_interp::{InterpError, Machine};
+
+    // Оракул до этой стороны не доходит: эмулятор падает первым. Поэтому
+    // обещание «интерпретатор — DivideByZero» проверяется напрямую, а не
+    // выводится из того, что оракул не сказал `Diverged`.
+    //
+    // 48 f7 f1 — div rcx.
+    let mut ir = FuncIr::new();
+    X86Lifter::new(64).lift_bytes(&[0x48, 0xF7, 0xF1], 0x1000, &mut ir).expect("div поднимается");
+    let mut m = Machine::new(regfile::REG_FILE_BYTES);
+    m.write(&Varnode::reg(0, 8), 42).expect("rax");
+    m.write(&Varnode::reg(8, 8), 0).expect("rcx");
+    let outcome = ir.ops().map(|(_, op)| m.step_op(op)).find(Result::is_err);
+    assert!(
+        matches!(outcome, Some(Err(InterpError::DivideByZero))),
+        "ожидался DivideByZero, получено {outcome:?}"
+    );
+    // Частное не тронуто: `rax` остался делимым, а не стал чем-то.
+    assert_eq!(m.read(&Varnode::reg(0, 8)).expect("rax"), 42);
+}

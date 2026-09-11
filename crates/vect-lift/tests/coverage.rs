@@ -48,6 +48,14 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("xchg", &|a| a.xchg(rax, rcx));
         add("xadd", &|a| a.xadd(rax, rcx));
         add("bswap", &|a| a.bswap(rax));
+        // `imul` — три формы с разной арностью, и одной строкой перепись
+        // засвидетельствовала бы только одну из них.
+        add("imul", &|a| a.imul(rcx));
+        add("imul r, r/m", &|a| a.imul_2(rax, rcx));
+        add("imul r, r/m, imm", &|a| a.imul_3(rax, rcx, 0x1234i32));
+        add("mul", &|a| a.mul(rcx));
+        add("div", &|a| a.div(rcx));
+        add("idiv", &|a| a.idiv(rcx));
         // Мнемоники, которых в 32-битном режиме не бывает: у `movsxd` тот же
         // опкод декодер читает там как другую инструкцию, а у `cdqe` и `cqo`
         // без `REX.W` нет самой 64-битной ширины.
@@ -84,6 +92,12 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("xchg", &|a| a.xchg(eax, ecx));
         add("xadd", &|a| a.xadd(eax, ecx));
         add("bswap", &|a| a.bswap(eax));
+        add("imul", &|a| a.imul(ecx));
+        add("imul r, r/m", &|a| a.imul_2(eax, ecx));
+        add("imul r, r/m, imm", &|a| a.imul_3(eax, ecx, 0x1234i32));
+        add("mul", &|a| a.mul(ecx));
+        add("div", &|a| a.div(ecx));
+        add("idiv", &|a| a.idiv(ecx));
     }
 
     // Передачи управления — отдельным списком, потому что каждой нужна метка,
