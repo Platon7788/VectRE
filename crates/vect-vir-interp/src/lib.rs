@@ -126,11 +126,31 @@ impl Machine {
                 // Молча приняв её, мы бы потеряли сигнал именно там, где он
                 // нужен, — лифтер, посчитавший неверный адрес записи, выглядел
                 // бы исправным.
+                //
+                // Два прохода, а не один, и это не педантизм: отказ обязан быть
+                // атомарным. Проверяя и записывая в одном цикле, частично
+                // отображённая запись успевала бы испортить начало и только
+                // потом отказать. Обе стороны оракула сообщили бы об ошибке — и
+                // разошлись бы состоянием, что для побайтового сравнения худший
+                // из исходов: ошибка есть, а видна она не там.
                 for i in 0..u64::from(vn.size) {
-                    let at = vn.offset.checked_add(i).ok_or(InterpError::Unmapped { addr: vn.offset })?;
+                    let at = vn
+                        .offset
+                        .checked_add(i)
+                        .ok_or(InterpError::Unmapped { addr: vn.offset })?;
                     if !self.ram.contains_key(&at) {
                         return Err(InterpError::Unmapped { addr: at });
                     }
+                }
+                for i in 0..u64::from(vn.size) {
+                    // Повторный `checked_add` вместо запомненного списка
+                    // адресов: цикл выше уже доказал, что ни одно сложение не
+                    // переполнится, а выделение памяти ради восьми чисел здесь
+                    // не окупается.
+                    let at = vn
+                        .offset
+                        .checked_add(i)
+                        .ok_or(InterpError::Unmapped { addr: vn.offset })?;
                     self.ram.insert(at, (value >> (i * 8)) as u8);
                 }
                 Ok(())

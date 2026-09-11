@@ -57,6 +57,29 @@ fn reading_unmapped_memory_is_an_error_not_a_zero() {
 }
 
 #[test]
+fn writing_unmapped_memory_is_refused_and_leaves_the_mapped_part_alone() {
+    // Симметричная пара к проверке чтения — и заодно единственное место, где
+    // защита на записи вообще достижима. Без этого теста её можно было бы
+    // удалить, и ни один тест бы не упал: «ничего не сломала» и «никогда не
+    // выполняется» выглядят одинаково.
+    let mut m = Machine::new(256);
+    m.map(0x2000, 4);
+
+    let addr = Varnode::reg(32, 8);
+    m.write(&addr, 0x2000).unwrap();
+    m.write(&Varnode::reg(0, 8), 0xAAAA_AAAA_AAAA_AAAA).unwrap();
+
+    // Восемь байт туда, где отображены четыре.
+    let err = m.step_op(&Op::new(OpCode::Store, &[addr, Varnode::reg(0, 8)]));
+    assert_eq!(err, Err(InterpError::Unmapped { addr: 0x2004 }));
+
+    // И отказ атомарен: отображённое начало не тронуто. Проверка не
+    // косметическая — интерпретатор, испортивший половину записи и вернувший
+    // ошибку, разойдётся с эмулятором, который отвергает запись целиком.
+    assert_eq!(m.read(&Varnode::ram(0x2000, 4)).unwrap(), 0);
+}
+
+#[test]
 fn a_conditional_branch_is_taken_only_when_the_predicate_is_set() {
     let mut m = Machine::new(256);
     let cond = Varnode::reg(131, 1);
