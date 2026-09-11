@@ -3647,12 +3647,16 @@ git commit -m "Stack and control flow, with the SF != OF that A3 will have to fo
     /// Эмулятор отвечает своим `RIP` после исполнения; лифтер — тем, что
     /// сказал `taken_branch`. Это единственный наблюдаемый эффект условного
     /// перехода, и сравнивать его надо отдельно от регистров.
+    ///
+    /// Возвращает, был ли переход взят, — не ради самого факта, а чтобы тест
+    /// мог потребовать обе развязки. Без этого лифтер, вовсе не сообщающий о
+    /// переходе, прошёл бы все пары, на которых переход не берётся.
     pub fn check_branch(
         &mut self,
         lhs: u64,
         rhs: u64,
         build: impl FnOnce(&mut CodeAssembler, &mut iced_x86::code_asm::CodeLabel) -> Result<(), IcedError>,
-    ) -> Result<(), OracleError> {
+    ) -> Result<bool, OracleError> {
         use iced_x86::code_asm::*;
 
         let mut asm = CodeAssembler::new(self.bits).map_err(OracleError::Assemble)?;
@@ -3712,7 +3716,7 @@ git commit -m "Stack and control flow, with the SF != OF that A3 will have to fo
                 lifted: lifted_rip,
             }));
         }
-        Ok(())
+        Ok(emulated_rip != fallthrough)
     }
 ```
 
@@ -3735,19 +3739,37 @@ fn signed_and_unsigned_conditions_agree_where_they_differ() {
         (0x7FFF_FFFF_FFFF_FFFF, u64::MAX),
     ];
 
-    for &(lhs, rhs) in pairs {
-        let mut o = Oracle::new(64);
-        o.check_branch(lhs, rhs, |a, t| a.jl(*t)).unwrap_or_else(|e| panic!("jl {lhs:#x},{rhs:#x}: {e:?}"));
-        let mut o = Oracle::new(64);
-        o.check_branch(lhs, rhs, |a, t| a.jb(*t)).unwrap_or_else(|e| panic!("jb {lhs:#x},{rhs:#x}: {e:?}"));
-        let mut o = Oracle::new(64);
-        o.check_branch(lhs, rhs, |a, t| a.jg(*t)).unwrap_or_else(|e| panic!("jg {lhs:#x},{rhs:#x}: {e:?}"));
-        let mut o = Oracle::new(64);
-        o.check_branch(lhs, rhs, |a, t| a.ja(*t)).unwrap_or_else(|e| panic!("ja {lhs:#x},{rhs:#x}: {e:?}"));
-        let mut o = Oracle::new(64);
-        o.check_branch(lhs, rhs, |a, t| a.je(*t)).unwrap_or_else(|e| panic!("je {lhs:#x},{rhs:#x}: {e:?}"));
-        let mut o = Oracle::new(64);
-        o.check_branch(lhs, rhs, |a, t| a.jle(*t)).unwrap_or_else(|e| panic!("jle {lhs:#x},{rhs:#x}: {e:?}"));
+    // Тип указан явно: без него массив разнородных замыканий не собрать.
+    // Указатель на функцию `Copy`, поэтому `*build` в цикле законно.
+    type Build = fn(&mut CodeAssembler, &mut CodeLabel) -> Result<(), IcedError>;
+    let conditions: &[(&str, Build)] = &[
+        ("jl", |a, t| a.jl(*t)),
+        ("jb", |a, t| a.jb(*t)),
+        ("jg", |a, t| a.jg(*t)),
+        ("ja", |a, t| a.ja(*t)),
+        ("je", |a, t| a.je(*t)),
+        ("jle", |a, t| a.jle(*t)),
+    ];
+
+    for &(name, build) in conditions {
+        let mut outcomes = Vec::new();
+        for &(lhs, rhs) in pairs {
+            let mut o = Oracle::new(64);
+            let taken = o
+                .check_branch(lhs, rhs, build)
+                .unwrap_or_else(|e| panic!("{name} {lhs:#x},{rhs:#x}: {e:?}"));
+            outcomes.push(taken);
+        }
+
+        // Ворота, неспособные упасть, — не ворота. Лифтер, который вовсе не
+        // сообщает о переходе, отвечает «провалились» всегда и совпал бы с
+        // эмулятором на каждой паре, где переход не берётся. Поэтому от
+        // шести пар требуются обе развязки: тогда совпадение что-то значит.
+        assert!(
+            outcomes.iter().any(|&t| t) && outcomes.iter().any(|&t| !t),
+            "{name}: все шесть пар дали одну развязку ({outcomes:?}) — \
+             тест не отличает взятый переход от провала"
+        );
     }
 }
 ```
@@ -3761,7 +3783,8 @@ Run: `cargo test -p vect-lift --test oracle_mode64`
 - [ ] **Step 4: Убедиться, что проходит**
 
 Run: `cargo test -p vect-lift`
-Expected: PASS — тридцать тестов.
+Expected: PASS. Точного числа тестов здесь нет намеренно — сверяйте не цифру,
+а то, что упавших нет и что новый тест в списке присутствует.
 
 - [ ] **Step 5: Коммит**
 
