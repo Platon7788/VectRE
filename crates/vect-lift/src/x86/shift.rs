@@ -27,6 +27,22 @@ fn mux_flag(
     e.binary(OpCode::IntOr, flag, ta, tb);
 }
 
+/// Старший бит значения как однобайтовый предикат.
+fn msb_of(e: &mut Emitter<'_>, v: Varnode) -> Varnode {
+    let shifted = e.temp(v.size);
+    e.binary(
+        OpCode::IntRight,
+        shifted,
+        v,
+        Varnode::constant(u64::from(v.size) * 8 - 1, v.size),
+    );
+    let low = e.temp(1);
+    e.binary(OpCode::SubPiece, low, shifted, Varnode::constant(0, 1));
+    let bit = e.temp(1);
+    e.binary(OpCode::IntAnd, bit, low, Varnode::constant(1, 1));
+    bit
+}
+
 impl super::X86Lifter {
     pub(super) fn lift_shift(
         &self,
@@ -106,12 +122,52 @@ impl super::X86Lifter {
         // CF: новое значение при ненулевом счётчике, иначе прежнее.
         mux_flag(&mut e, CF, cf_value, nonzero, CF, not_nonzero);
 
-        // OF определён только для сдвига на единицу; при прочих ненулевых
-        // счётчиках архитектура его не задаёт, и здесь он обнуляется как
-        // приближение — оракул проверил и это. AF после сдвига не определён
-        // вовсе. Оба «неопределённых» касаются только ненулевого счётчика:
-        // при нулевом флаг обязан остаться прежним, как и все остальные.
-        mux_flag(&mut e, OF, Varnode::constant(0, 1), nonzero, OF, not_nonzero);
+        // OF при сдвиге ровно на единицу архитектура определяет — и определяет
+        // по-своему для каждой из трёх инструкций. Обнулять его и здесь, как
+        // делала первая редакция, значит расходиться с процессором на всяком
+        // `shl`/`shr` на единицу, где условие выполняется. Ревью нашло это,
+        // посмотрев в эмулятор, а не в тесты: единственный тест со счётчиком
+        // один проходил по совпадению — у его операнда оба старших бита
+        // нулевые.
+        //
+        // При счётчике больше единицы архитектура OF не задаёт, и эта машина
+        // его обнуляет; при нулевом флаг обязан остаться прежним, как и все
+        // остальные. Отсюда выбор из трёх, а не из двух.
+        let is_one = e.temp(1);
+        e.binary(OpCode::IntEqual, is_one, count, Varnode::constant(1, a.size));
+        let not_one = e.temp(1);
+        e.unary(OpCode::BoolNot, not_one, is_one);
+
+        let of_at_one = e.temp(1);
+        match m {
+            // Старший бит результата в XOR с перенесённым — то же самое, что
+            // «старшие два бита исходного различаются».
+            Mnemonic::Shl => {
+                let msb_res = msb_of(&mut e, result);
+                e.binary(OpCode::IntXor, of_at_one, msb_res, cf_value);
+            }
+            // Старший бит исходного значения.
+            Mnemonic::Shr => {
+                let msb_a = msb_of(&mut e, a);
+                e.unary(OpCode::Copy, of_at_one, msb_a);
+            }
+            // У `sar` OF ноль при любом счётчике — это точное правило, а не
+            // приближение.
+            _ => e.unary(OpCode::Copy, of_at_one, Varnode::constant(0, 1)),
+        }
+
+        let of_when_shifted = e.temp(1);
+        mux_flag(
+            &mut e,
+            of_when_shifted,
+            of_at_one,
+            is_one,
+            Varnode::constant(0, 1),
+            not_one,
+        );
+        mux_flag(&mut e, OF, of_when_shifted, nonzero, OF, not_nonzero);
+
+        // AF после сдвига не определён вовсе; эта машина его обнуляет.
         mux_flag(&mut e, AF, Varnode::constant(0, 1), nonzero, AF, not_nonzero);
 
         // ZF/SF/PF считает общий `alu_result_flags`, который пишет прямо в

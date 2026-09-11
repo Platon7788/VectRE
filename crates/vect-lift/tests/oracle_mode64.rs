@@ -229,6 +229,41 @@ fn a_shift_count_is_masked_by_the_operand_width() {
 }
 
 #[test]
+fn a_shift_by_one_sets_overflow_the_way_the_processor_does() {
+    // Единственный счётчик, при котором OF определён, и определён по-разному
+    // для трёх инструкций. Первый случай — тот, который прошлая редакция
+    // проваливала бы: старшие два бита различаются, и OF обязан стать
+    // единицей.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, 0x4000_0000_0000_0000i64)?;
+        a.shl(rax, 1u32)
+    })
+    .expect("shl на единицу, старшие биты различны");
+
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.shl(rax, 1u32)
+    })
+    .expect("shl на единицу, старшие биты одинаковы");
+
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.shr(rax, 1u32)
+    })
+    .expect("shr на единицу со старшим битом");
+
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.sar(rax, 1u32)
+    })
+    .expect("sar на единицу");
+}
+
+#[test]
 fn a_shift_by_cl_agrees() {
     let mut o = Oracle::new(64);
     o.check(|a| {
