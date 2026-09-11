@@ -55,6 +55,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("movsx", &|a| a.movsx(rax, cl));
         add("push", &|a| a.push(rax));
         add("pop", &|a| a.pop(rax));
+        add("pushfq", &|a| a.pushfq());
+        add("popfq", &|a| a.popfq());
         add("ret", &|a| a.ret());
         add("leave", &|a| a.leave());
         add("cbw", &|a| a.cbw());
@@ -160,6 +162,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("movsx", &|a| a.movsx(eax, cl));
         add("push", &|a| a.push(eax));
         add("pop", &|a| a.pop(eax));
+        add("pushfd", &|a| a.pushfd());
+        add("popfd", &|a| a.popfd());
         add("ret", &|a| a.ret());
         add("leave", &|a| a.leave());
         add("cbw", &|a| a.cbw());
@@ -275,6 +279,12 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("cmpsd (string)", |a| a.cmpsd()),
         ("cld", |a| a.cld()),
         ("std", |a| a.std()),
+        // 16-битные `pushf`/`popf` — одним списком: `66 9C`/`66 9D`
+        // кодируются одинаково в обоих режимах. В `code_asm` они зовутся
+        // `pushf`/`popf` (не `pushfw`/`popfw` — тех имён нет), мнемоника
+        // `Pushf`/`Popf`.
+        ("pushf", |a| a.pushf()),
+        ("popf", |a| a.popf()),
         ("rep stosb", |a| a.rep().stosb()),
         ("rep stosd", |a| a.rep().stosd()),
         ("rep movsb", |a| a.rep().movsb()),

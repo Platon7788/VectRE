@@ -6,6 +6,7 @@ mod bits;
 mod cmpxchg;
 mod control;
 mod data;
+mod eflags;
 mod intrinsic;
 mod mul;
 mod operand;
@@ -42,6 +43,7 @@ use alu::alu_result_flags;
 /// | Пересылки | `mov`, `lea`, `movzx`, `movsx`, `push`, `pop`, `leave` (две ширины: указатель — шириной стека, `rbp` — шириной операнда), `xchg`, `xadd` (в том числе `xadd r, r` на одном регистре — удваивает, как процессор), `bswap`. |
 /// | Расширения аккумулятора | `cbw`, `cwde`, `cwd`, `cdq`; `movsxd`, `cdqe`, `cqo` — только в 64-битном режиме: у первой в 32-битном тот же опкод декодер читает как другую инструкцию, а у двух других 64-битной ширины без `REX.W` попросту нет. |
 /// | Флаг направления | `cld`, `std` — `DF` в регистровом файле, строковые его читают. |
+/// | Слово флагов | `pushf*`, `popf*` — семь флагов модели поверх `0x202`; биты вне модели константны (`regfile::EFLAGS_FIXED`). |
 /// | Условные пересылки | шестнадцать `setcc` и шестнадцать `cmovcc`, поимённо — те же условия, что у переходов, без передачи управления. `cmov r, m` читает память при любом условии, как процессор. |
 /// | Передача управления | `jmp`, `call`, `ret` и шестнадцать условных переходов; последних отличает `flow_control()`, а не список имён и не `condition_code()` — тот есть и у `setcc`. Косвенная цель остаётся вычисляемой, не нулём. |
 /// | SSE-пересылки | `movups`, `movaps`, `movupd`, `movapd`, `movdqa`, `movdqu` целиком; `movsd`, `movss` дорожкой; `movlps`, `movlpd`, `movhps`, `movhpd` половиной; `movd`, `movq` между xmm и общими регистрами или памятью. Выравнивание не моделируется: `movaps` по невыровненному адресу поднимается как `movups`. |
@@ -72,7 +74,7 @@ use alu::alu_result_flags;
 /// - `bswap r16`: SDM оставляет результат неопределённым.
 /// - Строковые с префиксом размера адреса или `fs:`/`gs:` на источнике:
 ///   считать не тот адрес молча нельзя.
-/// - `mov r/m16, sreg`, `pushf`/`popf`, `hlt` и всё, что
+/// - `mov r/m16, sreg`, `hlt` и всё, что
 ///   не названо выше, — отказ по имени: инструкция, выпавшая из VIR без
 ///   отказа, превращается в анализ кода, которого он не видел.
 ///
@@ -178,6 +180,8 @@ impl Lifter for X86Lifter {
             | Mnemonic::Bswap
             | Mnemonic::Cld
             | Mnemonic::Std => self.lift_data(insn, out),
+            Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => self.lift_pushf(insn, out),
+            Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq => self.lift_popf(insn, out),
             Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
                 self.lift_bit_test(insn, out)
             }

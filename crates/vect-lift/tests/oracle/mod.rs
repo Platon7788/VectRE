@@ -420,7 +420,11 @@ impl Oracle {
             engine.reg_write(*remu, st.gp[i]);
         }
         engine.reg_write(RemuReg::RSP, STACK);
-        engine.reg_write(RemuReg::RFLAGS, st.flags);
+        // `IF` — в начальном RFLAGS эмулятора: `pushf` кладёт его константой
+        // (`EFLAGS_FIXED`), и без него слово эмулятора разошлось бы со словом
+        // лифтера в бите 9. Модель этот бит не хранит; ни одна инструкция
+        // стадии его не читает, так что на остальные проверки он не влияет.
+        engine.reg_write(RemuReg::RFLAGS, st.flags | state::IF);
         // Базы сегментов — вещь хоста, а не гостя: код их не грузит, их
         // задают снаружи, и обе стороны получают одни и те же.
         engine.set_fs_base(st.fs_base);

@@ -295,3 +295,55 @@ Census (`vectre census`, все пять образов, до → после):
 | `SysWOW64\notepad.exe` (32) | 21 | 21 | — |
 
 Итого отказов 39 → 37 (−2), ровно как в плане.
+
+### Задача 7 — `pushf*`, `popf*`
+
+Слово флагов на стеке — семь флагов модели поверх константы `EFLAGS_FIXED`
+(`0x202` — бит 1 зарезервирован и всегда единица, `IF` бит 9: пользовательский
+код видит прерывания включёнными, измерено на хосте `pushfq` даёт `0x206` при
+поднятом PF). Биты вне модели (`TF`, `IOPL`, `NT`, `RF`, `VM`, `AC`, `VIF`,
+`VIP`, `ID`) — нули: их состояние модель не знает, и `popf` их не читает.
+`lift_pushf`/`lift_popf` (`x86/eflags.rs`) собирают слово шириной шага стека
+(`stack_delta`, как у `push`/`pop`): `pushf` кладёт `EFLAGS_FIXED`, затем
+`IntZExt`+`IntLeft`+`IntOr` каждым флагом на его бит; `popf` для каждого флага
+берёт `(word >> bit) & 1`. Общий список бит — `regfile::FLAG_BITS`
+(`[(CF,0),(PF,2),(AF,4),(ZF,6),(SF,7),(DF,10),(OF,11)]`): два списка для
+`pushf` и `popf` разошлись бы. Диспетчер (`mod.rs`): `Pushf|Pushfd|Pushfq =>
+lift_pushf`, `Popf|Popfd|Popfq => lift_popf`; из «чего стадия не поднимает»
+`pushf`/`popf` убраны, в таблицу добавлена строка «Слово флагов».
+
+Оракул: чтобы слово эмулятора совпало со словом лифтера, `run_state` теперь
+сеет начальный RFLAGS эмулятора как `st.flags | IF` (`state::IF`, бит 9). Ни
+одна инструкция стадии `IF` не читает, так что остальные проверки не дрогнули
+(Step 1 прогнан отдельно — 82 набора `vect-lift` зелёные). `branch_once` флаги
+не задаёт — там правка не нужна.
+
+Находка (имена iced). В `code_asm` 16-битные формы зовутся `pushf`/`popf`, а
+не `pushfw`/`popfw` (тех имён нет); их мнемоника — `Mnemonic::Pushf`/`Popf`
+(не `Pushfw`). Тесты и перепись используют `pushf`/`popf`. `stack_pointer_
+increment()` отдаёт верный ненулевой шаг для всех шести кодировок (Pushfq −8,
+Pushfd −4, Pushfw −2, и обратные) — запасной путь «ширина по `Code`» из брифа
+не понадобился.
+
+TDD. RED: `pushfq_writes_the_modelled_flags_over_the_fixed_word_and_popfq_
+reads_them_back` (mode64) и `pushfd_and_popfd_agree_in_32_bit_mode` (mode32)
+падали с `Lift(Unsupported("Pushfq"))` / `Unsupported("Pushfd"))` до
+реализации; после — зелёные. Перепись (`coverage.rs`): `pushfq`/`popfq` в
+64-битный список, `pushfd`/`popfd` в 32-битный, `pushf`/`popf` в общие
+`SCALAR_FORMS`.
+
+GREEN: `cargo test --workspace` — весь набор зелёный; `cargo fmt --check` и
+`cargo clippy --workspace --all-targets -- -D warnings` чисты.
+
+Census (`vectre census`, все пять образов, до → после):
+
+| Образ | До | После | Ушло |
+|---|---|---|---|
+| `System32\notepad.exe` (64) | 0 | 0 | — |
+| `System32\kernel32.dll` (64) | 2 | 2 | — (`Unpckhpd`, `Pextrw` — интринсики) |
+| `System32\wintrust.dll` (64) | 0 | 0 | — |
+| `SysWOW64\wintrust.dll` (32) | 14 | 12 | `Pushfd` 2 |
+| `SysWOW64\notepad.exe` (32) | 21 | 18 | `Pushfd` 3 |
+
+Итого отказов 37 → 32 (−5), ровно как в плане (`Pushfd` на двух образах
+SysWOW64).

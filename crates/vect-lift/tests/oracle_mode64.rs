@@ -1614,3 +1614,38 @@ fn the_rep_gate_can_fail() {
         Err(OracleError::Diverged(_))
     ));
 }
+
+#[test]
+fn pushfq_writes_the_modelled_flags_over_the_fixed_word_and_popfq_reads_them_back() {
+    // Слово на стеке сравнивается страницей целиком: биты вне модели у
+    // обеих сторон одинаковы — `0x202` (бит 1 и IF), потому что эмулятор
+    // получает IF в начальном состоянии, а лифтер пишет его константой.
+    //
+    // 16-битная форма в `code_asm` — `pushf`/`popf`, а не `pushfw`/`popfw`
+    // (тех имён нет); её мнемоника — `Pushf`/`Popf`, и в файле она законна в
+    // обоих режимах.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.pushfq()).expect("pushfq");
+    o.check(|a| {
+        a.pushfq()?;
+        a.pop(rax)
+    })
+    .expect("pushfq; pop rax");
+    // popfq из случайного слова: изменить обязан ровно семь флагов.
+    o.check(|a| {
+        a.push(rcx)?;
+        a.popfq()
+    })
+    .expect("push rcx; popfq");
+    o.check(|a| {
+        a.pushfq()?;
+        a.popfq()
+    })
+    .expect("pushfq; popfq round-trip");
+    o.check(|a| a.pushf()).expect("pushf (16)");
+    o.check(|a| {
+        a.push(cx)?;
+        a.popf()
+    })
+    .expect("push cx; popf (16)");
+}

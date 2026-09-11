@@ -662,3 +662,19 @@ fn cmpxchg_agrees_in_32_bit_mode() {
     })
     .expect("cmpxchg8b on success");
 }
+
+#[test]
+fn pushfd_and_popfd_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.pushfd()).expect("pushfd");
+    o.check(|a| {
+        a.pushfd()?;
+        a.pop(eax)
+    })
+    .expect("pushfd; pop eax");
+    o.check(|a| {
+        a.push(ecx)?;
+        a.popfd()
+    })
+    .expect("push ecx; popfd");
+}

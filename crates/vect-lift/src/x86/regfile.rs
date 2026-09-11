@@ -58,6 +58,19 @@ pub const OF: Varnode =
 pub const DF: Varnode =
     Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 6, size: 1 };
 
+/// Биты RFLAGS, которые модель не хранит и которые `pushf` кладёт
+/// константой: бит 1 (зарезервирован, всегда единица) и `IF` (бит 9;
+/// пользовательский код видит прерывания включёнными — измерено на хосте:
+/// `pushfq` даёт `0x206` при поднятом PF). `TF`, `IOPL`, `NT`, `RF`, `VM`,
+/// `AC`, `VIF`, `VIP`, `ID` — нули: их состояние модель не знает, и
+/// `popf` их не читает.
+pub const EFLAGS_FIXED: u64 = 0x202;
+
+/// Флаги модели с их битами в RFLAGS — в порядке битов. Общий список для
+/// `pushf` и `popf`: два списка разошлись бы.
+pub const FLAG_BITS: [(Varnode, u32); 7] =
+    [(CF, 0), (PF, 2), (AF, 4), (ZF, 6), (SF, 7), (DF, 10), (OF, 11)];
+
 /// Счётчик инструкций.
 pub const RIP: Varnode =
     Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 8, size: 8 };
