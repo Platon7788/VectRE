@@ -12,7 +12,7 @@ use crate::LiftError;
 /// «старым» значением флага — умножение на предикат, а не `if`. Один и тот же
 /// варнод может быть входом и выходом: обе операции `IntMult` читают его
 /// раньше, чем финальный `IntOr` в него запишет.
-fn mux_flag(
+pub(super) fn mux_flag(
     e: &mut Emitter<'_>,
     flag: Varnode,
     a_val: Varnode,
@@ -27,15 +27,43 @@ fn mux_flag(
     e.binary(OpCode::IntOr, flag, ta, tb);
 }
 
-/// Старший бит значения как однобайтовый предикат.
-fn msb_of(e: &mut Emitter<'_>, v: Varnode) -> Varnode {
+/// Бит `index` значения как однобайтовый предикат.
+fn bit_of(e: &mut Emitter<'_>, v: Varnode, index: u64) -> Varnode {
     let shifted = e.temp(v.size);
-    e.binary(OpCode::IntRight, shifted, v, Varnode::constant(u64::from(v.size) * 8 - 1, v.size));
+    e.binary(OpCode::IntRight, shifted, v, Varnode::constant(index, v.size));
     let low = e.temp(1);
     e.binary(OpCode::SubPiece, low, shifted, Varnode::constant(0, 1));
     let bit = e.temp(1);
     e.binary(OpCode::IntAnd, bit, low, Varnode::constant(1, 1));
     bit
+}
+
+/// Старший бит значения как однобайтовый предикат.
+pub(super) fn msb_of(e: &mut Emitter<'_>, v: Varnode) -> Varnode {
+    bit_of(e, v, u64::from(v.size) * 8 - 1)
+}
+
+/// Маска счётчика сдвига и поворота: шесть бит для восьмибайтового
+/// операнда, пять для всех остальных.
+fn count_mask(size: u16) -> u64 {
+    if size == 8 { 0x3F } else { 0x1F }
+}
+
+/// Счётчик, приведённый к ширине операнда и замаскированный.
+///
+/// Общий для сдвигов и поворотов: маска у них одна, и одна же семантика
+/// нуля после маски — «флаги не тронуты». Различаются они тем, что делают
+/// со счётчиком дальше.
+fn masked_count(e: &mut Emitter<'_>, raw_count: Varnode, size: u16) -> Varnode {
+    let narrowed = e.temp(size);
+    if raw_count.size == size {
+        e.unary(OpCode::Copy, narrowed, raw_count);
+    } else {
+        e.unary(OpCode::IntZExt, narrowed, raw_count);
+    }
+    let count = e.temp(size);
+    e.binary(OpCode::IntAnd, count, narrowed, Varnode::constant(count_mask(size), size));
+    count
 }
 
 impl super::X86Lifter {
@@ -51,18 +79,7 @@ impl super::X86Lifter {
 
         let a = read_operand(&mut e, insn, 0, ptr)?;
         let raw_count = read_operand(&mut e, insn, 1, ptr)?;
-
-        // Счётчик маскируется шириной операнда: шесть бит для восьмибайтового,
-        // пять для всех остальных.
-        let mask = if a.size == 8 { 0x3F } else { 0x1F };
-        let count = e.temp(a.size);
-        let narrowed = e.temp(a.size);
-        if raw_count.size == a.size {
-            e.unary(OpCode::Copy, narrowed, raw_count);
-        } else {
-            e.unary(OpCode::IntZExt, narrowed, raw_count);
-        }
-        e.binary(OpCode::IntAnd, count, narrowed, Varnode::constant(mask, a.size));
+        let count = masked_count(&mut e, raw_count, a.size);
 
         let result = e.temp(a.size);
         let code = match m {
@@ -174,6 +191,166 @@ impl super::X86Lifter {
         mux_flag(&mut e, ZF, ZF, nonzero, old_zf, not_nonzero);
         mux_flag(&mut e, SF, SF, nonzero, old_sf, not_nonzero);
         mux_flag(&mut e, PF, PF, nonzero, old_pf, not_nonzero);
+
+        write_operand(&mut e, insn, 0, result, ptr, bits)
+    }
+
+    /// `rol`, `ror`, `rcl`, `rcr`.
+    ///
+    /// Поворот трогает только CF и OF: SF, ZF, AF и PF архитектура оставляет
+    /// прежними при любом счётчике («The SF, ZF, AF, and PF flags are not
+    /// affected»), поэтому `alu_result_flags` здесь не зовётся — он бы их
+    /// пересчитал от результата, и оракул разошёлся бы по PF на первом же
+    /// состоянии.
+    ///
+    /// Счётчик проходит два правила. Первое — маска ширины, та же, что у
+    /// сдвигов. Второе — модуль: ширина в битах для `rol`/`ror`, ширина плюс
+    /// единица для `rcl`/`rcr`, где в кольцо входит и CF. Флаги смотрят на
+    /// счётчик после маски, а не после модуля: `ror ax, 16` оставляет
+    /// значение прежним, но CF пишет, а `ror rax, 64` — маска даёт ноль — не
+    /// трогает ничего. Для r32 и r64 оба правила `rol`/`ror` совпадают, и
+    /// разница видна только на r8 и r16.
+    ///
+    /// Инвариант: `CF` читается до того, как в него что-то записано. У
+    /// `rcl`/`rcr` старый перенос — часть значения, а у `rol` новый перенос
+    /// — часть OF; первой же операцией снимается однобайтовая копия старого,
+    /// и ниже читается только она.
+    pub(super) fn lift_rotate(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let bits = self.bits_inner();
+        let mut e = Emitter::new(out, insn.ip());
+        let m = insn.mnemonic();
+
+        let old_cf = e.temp(1);
+        e.unary(OpCode::Copy, old_cf, CF);
+
+        let a = read_operand(&mut e, insn, 0, ptr)?;
+        let raw_count = read_operand(&mut e, insn, 1, ptr)?;
+        let count = masked_count(&mut e, raw_count, a.size);
+        let w = u64::from(a.size) * 8;
+
+        let result = e.temp(a.size);
+        let of_at_one = e.temp(1);
+        let cf_value = match m {
+            Mnemonic::Rol | Mnemonic::Ror => {
+                // Модуль ширины — степень двойки, то есть маска `w − 1`. Для
+                // четырёх и восьми байт она совпадает с маской счётчика, и
+                // вторая операция была бы тождеством.
+                let n = if w - 1 == count_mask(a.size) {
+                    count
+                } else {
+                    let n = e.temp(a.size);
+                    e.binary(OpCode::IntAnd, n, count, Varnode::constant(w - 1, a.size));
+                    n
+                };
+                // Поворот — пара сдвигов навстречу. При `n = 0` встречный
+                // сдвиг — на всю ширину, и в семантике `IntRight`/`IntLeft`
+                // это ноль, а не мусор: результат равен исходному.
+                let back = e.temp(a.size);
+                e.binary(OpCode::IntSub, back, Varnode::constant(w, a.size), n);
+                let (left_by, right_by) = if m == Mnemonic::Rol { (n, back) } else { (back, n) };
+                let left = e.temp(a.size);
+                e.binary(OpCode::IntLeft, left, a, left_by);
+                let right = e.temp(a.size);
+                e.binary(OpCode::IntRight, right, a, right_by);
+                e.binary(OpCode::IntOr, result, left, right);
+
+                // CF — бит, который перешёл через край: младший результата
+                // для `rol`, старший для `ror`. OF при единице: для влево —
+                // старший бит результата против CF, для вправо — два старших
+                // бита результата между собой.
+                let msb = msb_of(&mut e, result);
+                if m == Mnemonic::Rol {
+                    let lsb = bit_of(&mut e, result, 0);
+                    e.binary(OpCode::IntXor, of_at_one, msb, lsb);
+                    lsb
+                } else {
+                    let below = bit_of(&mut e, result, w - 2);
+                    e.binary(OpCode::IntXor, of_at_one, msb, below);
+                    msb
+                }
+            }
+            Mnemonic::Rcl | Mnemonic::Rcr => {
+                // Кольцо из `w + 1` бит: старый CF над значением. Ширины
+                // варнодов — байты, поэтому кольцо живёт в `2w` байтах; для
+                // восьмибайтового операнда это шестнадцать, и интерпретатор их
+                // держит. Счётчик — по модулю `w + 1`, а это не степень
+                // двойки: отсюда `IntRem`, а не маска.
+                let wide = a.size * 2;
+                let ring = w + 1;
+                let n = e.temp(a.size);
+                e.binary(OpCode::IntRem, n, count, Varnode::constant(ring, a.size));
+                let n2 = e.temp(wide);
+                e.unary(OpCode::IntZExt, n2, n);
+                let back = e.temp(wide);
+                e.binary(OpCode::IntSub, back, Varnode::constant(ring, wide), n2);
+
+                let a2 = e.temp(wide);
+                e.unary(OpCode::IntZExt, a2, a);
+                let cf2 = e.temp(wide);
+                e.unary(OpCode::IntZExt, cf2, old_cf);
+                let cf_on_top = e.temp(wide);
+                e.binary(OpCode::IntLeft, cf_on_top, cf2, Varnode::constant(w, wide));
+                let x = e.temp(wide);
+                e.binary(OpCode::IntOr, x, a2, cf_on_top);
+
+                // Та же пара встречных сдвигов, что и без переноса, только в
+                // кольце. Маски `2^(w+1) − 1` здесь нет, и не по забывчивости:
+                // выше бита `w` в `rotated` остаётся мусор от левого сдвига,
+                // но ниже читаются только младшие `w` бит (результат) и сам
+                // бит `w` (CF), а в него сверху ничего не приходит — правый
+                // сдвиг на `w + 1 − n` не дотягивает до него ни при каком
+                // `n`. Маска чистила бы биты, которых никто не смотрит, а для
+                // `w = 64` её ещё и не выразить константой.
+                let (left_by, right_by) = if m == Mnemonic::Rcl { (n2, back) } else { (back, n2) };
+                let left = e.temp(wide);
+                e.binary(OpCode::IntLeft, left, x, left_by);
+                let right = e.temp(wide);
+                e.binary(OpCode::IntRight, right, x, right_by);
+                let rotated = e.temp(wide);
+                e.binary(OpCode::IntOr, rotated, left, right);
+                e.binary(OpCode::SubPiece, result, rotated, Varnode::constant(0, 1));
+
+                // CF — то, что оказалось над значением: при `n = 0` (полный
+                // оборот кольца, `rcl ax, 17`) это прежний CF, и он же
+                // вернётся в регистр — как и должно.
+                let cf = bit_of(&mut e, rotated, w);
+                let msb = msb_of(&mut e, result);
+                if m == Mnemonic::Rcl {
+                    e.binary(OpCode::IntXor, of_at_one, msb, cf);
+                } else {
+                    let below = bit_of(&mut e, result, w - 2);
+                    e.binary(OpCode::IntXor, of_at_one, msb, below);
+                }
+                cf
+            }
+            other => return Err(LiftError::Unsupported(format!("{other:?}"))),
+        };
+
+        // Нулевой счётчик после маски не трогает ни одного флага — то же
+        // правило, что у сдвигов, и тот же приём: выбор предикатом, а не
+        // ветвлением.
+        let nonzero = e.temp(1);
+        e.binary(OpCode::IntNotEqual, nonzero, count, Varnode::constant(0, a.size));
+        let not_nonzero = e.temp(1);
+        e.unary(OpCode::BoolNot, not_nonzero, nonzero);
+        mux_flag(&mut e, CF, cf_value, nonzero, old_cf, not_nonzero);
+
+        // OF определён только при счётчике-единице; при любом другом — не
+        // определён, и эта машина оставляет его прежним, а не обнуляет, как
+        // у сдвигов: «не определён» и «не тронут» здесь сливаются в один
+        // исход, и выбор из трёх сворачивается в выбор из двух. Единица
+        // после маски — ненулевой счётчик, так что отдельного предиката
+        // «ненулевой» этому флагу не нужно.
+        let is_one = e.temp(1);
+        e.binary(OpCode::IntEqual, is_one, count, Varnode::constant(1, a.size));
+        let not_one = e.temp(1);
+        e.unary(OpCode::BoolNot, not_one, is_one);
+        mux_flag(&mut e, OF, of_at_one, is_one, OF, not_one);
 
         write_operand(&mut e, insn, 0, result, ptr, bits)
     }

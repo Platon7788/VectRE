@@ -21,10 +21,19 @@ impl<'a> Emitter<'a> {
     }
 
     /// Свежий временный варнод указанного размера.
+    ///
+    /// Не шире шестнадцати байт: это ширина xmm, самой широкой величины,
+    /// которую стадия вообще носит, и ширина шага ниже.
     pub fn temp(&mut self, size: u16) -> Varnode {
-        let vn = Varnode::temp(self.next_temp, size);
         // Шаг в 16 байт, чтобы соседние временные никогда не перекрывались,
-        // какой бы ширины ни были.
+        // какой бы ширины ни были, — «какой бы» здесь значит «до шага
+        // включительно», и это не само собой разумеется: временный в
+        // семнадцать байт лёг бы на первый байт соседа, и ни одна проверка
+        // ниже по течению этого не заметила бы — интерпретатор честно
+        // прочитал бы затёртое. Поэтому инвариант сказан здесь, где он
+        // живёт, а не полагается на то, что все вызывающие его помнят.
+        debug_assert!(size <= 16, "временный варнод в {size} байт шире шага в 16");
+        let vn = Varnode::temp(self.next_temp, size);
         self.next_temp += 16;
         vn
     }
@@ -45,7 +54,11 @@ impl<'a> Emitter<'a> {
 }
 
 /// Размер операнда в байтах.
-fn op_size(insn: &Instruction, i: u32) -> Option<u16> {
+///
+/// Открыт соседям ради тех, кому нужна ширина без чтения: `bt m, r` берёт у
+/// операнда памяти только ширину, а читает байт по другому адресу, и `Load`
+/// от `read_operand` был бы лишним чтением не того места.
+pub(super) fn op_size(insn: &Instruction, i: u32) -> Option<u16> {
     match insn.op_kind(i) {
         OpKind::Register => regfile::varnode_of(insn.op_register(i)).map(|v| v.size),
         OpKind::Memory => match insn.memory_size().size() {
@@ -69,31 +82,77 @@ pub fn effective_address(
     let addr = e.temp(ptr_size);
 
     // Сегментный префикс молчаливо выбрасывать нельзя. `gs:[0x30]` — это не
-    // линейный адрес 0x30, а смещение от базы сегмента, которую эта стадия не
-    // моделирует вовсе. Разница не теоретическая: по `gs:[0x30]` лежит TEB, а
-    // по `gs:[0x28]` — стековый маркер, и в прологах MSVC под x64 они
-    // встречаются постоянно. Подъём без префикса дал бы чтение по адресу 0x30
-    // с тем же уверенным видом, что и настоящее.
+    // линейный адрес 0x30, а смещение от базы сегмента. Разница не
+    // теоретическая: по `gs:[0x30]` лежит TEB, а по `gs:[0x28]` — стековый
+    // маркер, и в прологах MSVC под x64 они встречаются постоянно. Подъём
+    // без префикса дал бы чтение по адресу 0x30 с тем же уверенным видом,
+    // что и настоящее.
     //
-    // Отказ, а не догадка: базы сегментов — работа A2b, и до тех пор честнее
-    // сказать «не умею», чем посчитать не тот адрес.
-    if insn.segment_prefix() != iced_x86::Register::None {
-        return Err(LiftError::Unsupported(format!(
-            "{mnemonic} с сегментным префиксом {:?}",
-            insn.segment_prefix()
-        )));
-    }
+    // Поэтому база — ещё одно слагаемое адреса, и слагаемое это — варнод, а
+    // не число: чему равна база, лифтер не знает и знать не должен; это
+    // кладёт в регистровый файл тот, кто исполняет. `segment_prefix()`
+    // отвечает `None` без явного байта префикса, так что неявный `ss` у
+    // `[rsp]` сюда не попадает.
+    let seg_base = match insn.segment_prefix() {
+        iced_x86::Register::None => None,
+        // В плоской модели у `cs`, `ds`, `es`, `ss` база ноль: в 64-битном
+        // режиме — по определению архитектуры, в 32-битном — потому что
+        // единственная модель этой стадии — Windows, а там они плоские. Байт
+        // префикса при них ничего не меняет, и отказывать на нём значило бы
+        // терять обычную инструкцию.
+        iced_x86::Register::CS
+        | iced_x86::Register::DS
+        | iced_x86::Register::ES
+        | iced_x86::Register::SS => None,
+        iced_x86::Register::FS => Some(regfile::FS_BASE),
+        iced_x86::Register::GS => Some(regfile::GS_BASE),
+        // Других сегментных префиксов нет, но если декодер однажды назовёт
+        // что-то ещё — это отказ, а не нулевая база.
+        other => {
+            return Err(LiftError::Unsupported(format!("{mnemonic} с сегментом {other:?}")));
+        }
+    };
 
     let base = insn.memory_base();
-    let index = insn.memory_index();
     let disp = insn.memory_displacement64();
 
     // RIP-относительная адресация: iced уже сложила смещение с адресом
-    // следующей инструкции, так что здесь это просто константа.
+    // следующей инструкции, так что здесь это просто константа. Ветка, а не
+    // ранний `return`: `gs:[rip+x]` не встречается, но и не запрещён, и
+    // база сегмента должна сложиться с ним так же, как со всем остальным,
+    // — в общем хвосте ниже.
     if base == iced_x86::Register::RIP || base == iced_x86::Register::EIP {
         e.unary(OpCode::Copy, addr, Varnode::constant(disp, ptr_size));
-        return Ok(addr);
+    } else {
+        add_register_terms(e, insn, &mnemonic, addr, ptr_size)?;
     }
+
+    // База сегмента хранится восьмибайтовой, а складывается в ширине
+    // указателя: в 32-битном режиме это младшие четыре байта того же
+    // варнода — как `EAX` в `RAX`, — и смешивать ширины в одном сложении
+    // интерпретатор не даст.
+    if let Some(base) = seg_base {
+        let b = if ptr_size == base.size { base } else { Varnode::reg(base.offset, ptr_size) };
+        e.binary(OpCode::IntAdd, addr, addr, b);
+    }
+    Ok(addr)
+}
+
+/// Сложить в `addr` базу, масштабированный индекс и смещение операнда.
+///
+/// Всё, что в адресе зависит от регистров; сюда не попадают ни
+/// RIP-относительная форма, у которой всё известно декодеру, ни база
+/// сегмента, которая прибавляется к любой форме одинаково.
+fn add_register_terms(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    mnemonic: &str,
+    addr: Varnode,
+    ptr_size: u16,
+) -> Result<(), LiftError> {
+    let base = insn.memory_base();
+    let index = insn.memory_index();
+    let disp = insn.memory_displacement64();
 
     // Префикс переопределения размера адреса (`0x67`) заставляет декодер
     // отдавать базу и индекс 32-битными именами, а считать адрес всё равно
@@ -116,7 +175,7 @@ pub fn effective_address(
 
     if base != iced_x86::Register::None {
         let b = regfile::varnode_of(base).ok_or_else(|| LiftError::UnsupportedOperand {
-            mnemonic: mnemonic.clone(),
+            mnemonic: mnemonic.to_owned(),
             index: 0,
         })?;
         e.unary(OpCode::Copy, addr, b);
@@ -125,7 +184,7 @@ pub fn effective_address(
 
     if index != iced_x86::Register::None {
         let idx = regfile::varnode_of(index).ok_or_else(|| LiftError::UnsupportedOperand {
-            mnemonic: mnemonic.clone(),
+            mnemonic: mnemonic.to_owned(),
             index: 0,
         })?;
         let scaled = e.temp(ptr_size);
@@ -151,8 +210,7 @@ pub fn effective_address(
             e.unary(OpCode::Copy, addr, d);
         }
     }
-
-    Ok(addr)
+    Ok(())
 }
 
 /// Прочитать операнд `i` в варнод, из которого можно считать.
@@ -169,14 +227,7 @@ pub fn read_operand(
     match insn.op_kind(i) {
         OpKind::Register => regfile::varnode_of(insn.op_register(i))
             .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i }),
-        OpKind::Memory => {
-            let size = op_size(insn, i)
-                .ok_or(LiftError::UnsupportedOperand { mnemonic: mnemonic.clone(), index: i })?;
-            let addr = effective_address(e, insn, ptr_size)?;
-            let out = e.temp(size);
-            e.unary(OpCode::Load, out, addr);
-            Ok(out)
-        }
+        OpKind::Memory => load_memory(e, insn, i, ptr_size).map(|(value, _)| value),
         OpKind::Immediate8
         | OpKind::Immediate16
         | OpKind::Immediate32
@@ -194,6 +245,75 @@ pub fn read_operand(
     }
 }
 
+/// Прочитать операнд памяти `i`: значение и адрес, по которому оно взято.
+///
+/// Адрес возвращается вместе со значением, потому что инструкции с двумя
+/// приёмниками к нему возвращаются — и обязаны вернуться к тому же, а не к
+/// пересчитанному.
+fn load_memory(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    i: u32,
+    ptr_size: u16,
+) -> Result<(Varnode, Varnode), LiftError> {
+    let size = op_size(insn, i).ok_or(LiftError::UnsupportedOperand {
+        mnemonic: format!("{:?}", insn.mnemonic()),
+        index: i,
+    })?;
+    let addr = effective_address(e, insn, ptr_size)?;
+    let value = e.temp(size);
+    e.unary(OpCode::Load, value, addr);
+    Ok((value, addr))
+}
+
+/// Операнд, который инструкция читает, а после записи в другой операнд пишет
+/// сама.
+///
+/// У `xchg [rax], rax` регистр из адреса меняется первой же записью, и адрес,
+/// посчитанный заново для второй, был бы уже другим: вторая половина обмена
+/// ушла бы по значению, которое только что положили в `rax`. Поэтому адрес
+/// памятной формы берётся один раз, до всех записей, и хранится здесь; у
+/// регистровой формы хранить нечего — `write_operand` находит регистр по
+/// имени.
+pub struct Place {
+    /// Прочитанное значение: сам регистр или временный с результатом `Load`.
+    pub value: Varnode,
+    addr: Option<Varnode>,
+}
+
+/// Прочитать операнд `i`, запомнив, куда потом писать.
+pub fn read_place(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    i: u32,
+    ptr_size: u16,
+) -> Result<Place, LiftError> {
+    if insn.op_kind(i) != OpKind::Memory {
+        return Ok(Place { value: read_operand(e, insn, i, ptr_size)?, addr: None });
+    }
+    let (value, addr) = load_memory(e, insn, i, ptr_size)?;
+    Ok(Place { value, addr: Some(addr) })
+}
+
+/// Записать `value` туда, откуда `place` был прочитан.
+pub fn write_place(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    i: u32,
+    place: &Place,
+    value: Varnode,
+    ptr_size: u16,
+    bits: u32,
+) -> Result<(), LiftError> {
+    match place.addr {
+        Some(addr) => {
+            e.push(Op::new(OpCode::Store, &[addr, value]));
+            Ok(())
+        }
+        None => write_operand(e, insn, i, value, ptr_size, bits),
+    }
+}
+
 /// Ширина, в которой надо читать непосредственный операнд: та же, что у
 /// операнда, с которым он считается.
 fn other_operand_size(insn: &Instruction, i: u32, ptr_size: u16) -> u16 {
@@ -205,6 +325,34 @@ fn other_operand_size(insn: &Instruction, i: u32, ptr_size: u16) -> u16 {
         return ptr_size;
     }
     op_size(insn, other).unwrap_or(ptr_size)
+}
+
+/// Записать `value` в регистр `reg` по правилам режима.
+///
+/// `None` — регистр за пределами модели; вызывающий сам решает, какой это
+/// отказ, потому что у операнда есть номер, а у неявного регистра `cdq` —
+/// нет.
+///
+/// Отдельно от `write_operand`, потому что не у всякой записи в регистр
+/// есть операнд: `cdq`, `cwde`, `cbw` пишут в `edx` и `eax`, не называя их,
+/// и правило про обнуление старшей половины им нужно то же самое. Держать
+/// его в одном месте — единственный способ не завести две редакции.
+pub fn write_register(
+    e: &mut Emitter<'_>,
+    reg: iced_x86::Register,
+    value: Varnode,
+    bits: u32,
+) -> Option<()> {
+    let dst = regfile::varnode_of(reg)?;
+    // Про общий регистр, а не про ширину: `EIP` тоже четырёхбайтовый,
+    // и обнулять «старшую половину» ему нечего.
+    if bits == 64 && dst.size == 4 && regfile::is_general_purpose(reg) {
+        let full = Varnode::reg(dst.offset, 8);
+        e.unary(OpCode::IntZExt, full, value);
+    } else {
+        e.unary(OpCode::Copy, dst, value);
+    }
+    Some(())
 }
 
 /// Записать `value` в операнд `i`.
@@ -222,20 +370,8 @@ pub fn write_operand(
 ) -> Result<(), LiftError> {
     let mnemonic = format!("{:?}", insn.mnemonic());
     match insn.op_kind(i) {
-        OpKind::Register => {
-            let reg = insn.op_register(i);
-            let dst = regfile::varnode_of(reg)
-                .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i })?;
-            // Про общий регистр, а не про ширину: `EIP` тоже четырёхбайтовый,
-            // и обнулять «старшую половину» ему нечего.
-            if bits == 64 && dst.size == 4 && regfile::is_general_purpose(reg) {
-                let full = Varnode::reg(dst.offset, 8);
-                e.unary(OpCode::IntZExt, full, value);
-            } else {
-                e.unary(OpCode::Copy, dst, value);
-            }
-            Ok(())
-        }
+        OpKind::Register => write_register(e, insn.op_register(i), value, bits)
+            .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i }),
         OpKind::Memory => {
             let addr = effective_address(e, insn, ptr_size)?;
             e.push(Op::new(OpCode::Store, &[addr, value]));

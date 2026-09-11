@@ -1,4 +1,4 @@
-use vect_ir::{FuncIr, Op, OpCode, Varnode};
+use vect_ir::{FuncIr, IntrinsicId, Op, OpCode, Varnode};
 
 #[test]
 fn an_operation_records_its_inputs_and_output() {
@@ -78,7 +78,7 @@ fn a_fresh_arena_is_empty() {
 /// Второе место, которое придётся тронуть при добавлении варианта, — и это
 /// сделано нарочно. Первое (`index_in_all`) не даст скомпилироваться, второе
 /// уронит тест. Два громких отказа лучше одного тихого проскока.
-const OPCODE_COUNT: usize = 36;
+const OPCODE_COUNT: usize = 41;
 
 /// Каждый опкод перечня — ровно один раз и на своём месте.
 ///
@@ -99,6 +99,10 @@ const ALL: &[OpCode] = &[
     OpCode::IntLeft,
     OpCode::IntRight,
     OpCode::IntSRight,
+    OpCode::IntDiv,
+    OpCode::IntSDiv,
+    OpCode::IntRem,
+    OpCode::IntSRem,
     OpCode::IntEqual,
     OpCode::IntNotEqual,
     OpCode::IntLess,
@@ -111,6 +115,7 @@ const ALL: &[OpCode] = &[
     OpCode::IntZExt,
     OpCode::IntSExt,
     OpCode::SubPiece,
+    OpCode::Piece,
     OpCode::BoolAnd,
     OpCode::BoolOr,
     OpCode::BoolNot,
@@ -122,7 +127,9 @@ const ALL: &[OpCode] = &[
     OpCode::Call,
     OpCode::CallInd,
     OpCode::Return,
-    OpCode::Intrinsic,
+    // Представитель: номер здесь не значит ничего, кроме того, что вариант в
+    // списке есть.
+    OpCode::Intrinsic(IntrinsicId(0)),
 ];
 
 /// Место опкода в `ALL` — исчерпывающим сопоставлением.
@@ -150,30 +157,35 @@ fn index_in_all(code: OpCode) -> usize {
         OpCode::IntLeft => 9,
         OpCode::IntRight => 10,
         OpCode::IntSRight => 11,
-        OpCode::IntEqual => 12,
-        OpCode::IntNotEqual => 13,
-        OpCode::IntLess => 14,
-        OpCode::IntSLess => 15,
-        OpCode::IntLessEqual => 16,
-        OpCode::IntSLessEqual => 17,
-        OpCode::IntCarry => 18,
-        OpCode::IntSCarry => 19,
-        OpCode::IntSBorrow => 20,
-        OpCode::IntZExt => 21,
-        OpCode::IntSExt => 22,
-        OpCode::SubPiece => 23,
-        OpCode::BoolAnd => 24,
-        OpCode::BoolOr => 25,
-        OpCode::BoolNot => 26,
-        OpCode::Load => 27,
-        OpCode::Store => 28,
-        OpCode::Branch => 29,
-        OpCode::CBranch => 30,
-        OpCode::BranchInd => 31,
-        OpCode::Call => 32,
-        OpCode::CallInd => 33,
-        OpCode::Return => 34,
-        OpCode::Intrinsic => 35,
+        OpCode::IntDiv => 12,
+        OpCode::IntSDiv => 13,
+        OpCode::IntRem => 14,
+        OpCode::IntSRem => 15,
+        OpCode::IntEqual => 16,
+        OpCode::IntNotEqual => 17,
+        OpCode::IntLess => 18,
+        OpCode::IntSLess => 19,
+        OpCode::IntLessEqual => 20,
+        OpCode::IntSLessEqual => 21,
+        OpCode::IntCarry => 22,
+        OpCode::IntSCarry => 23,
+        OpCode::IntSBorrow => 24,
+        OpCode::IntZExt => 25,
+        OpCode::IntSExt => 26,
+        OpCode::SubPiece => 27,
+        OpCode::Piece => 28,
+        OpCode::BoolAnd => 29,
+        OpCode::BoolOr => 30,
+        OpCode::BoolNot => 31,
+        OpCode::Load => 32,
+        OpCode::Store => 33,
+        OpCode::Branch => 34,
+        OpCode::CBranch => 35,
+        OpCode::BranchInd => 36,
+        OpCode::Call => 37,
+        OpCode::CallInd => 38,
+        OpCode::Return => 39,
+        OpCode::Intrinsic(_) => 40,
     }
 }
 
@@ -240,6 +252,33 @@ fn every_predicate_produces_a_value_and_no_other_opcode_claims_to() {
     for code in predicates {
         assert!(code.has_output(), "{code:?} — предикат без выхода");
     }
+}
+
+#[test]
+fn an_intrinsic_without_an_output_is_legal_and_prints_its_id() {
+    // `has_output` отвечает «может»: у `int3` приёмника нет, у `cpuid` —
+    // четыре. Опкод один, и `Op::output` у него — честный `Option`.
+    assert!(OpCode::Intrinsic(IntrinsicId(7)).has_output());
+
+    let op = Op::new(OpCode::Intrinsic(IntrinsicId(7)), &[]);
+    assert_eq!(op.output, None);
+    assert_eq!(op.to_string(), "INTRINSIC#7");
+
+    let with = Op::with_output(
+        OpCode::Intrinsic(IntrinsicId(7)),
+        Varnode::temp(0, 8),
+        &[Varnode::reg(0, 8), Varnode::constant(1, 4)],
+    );
+    assert_eq!(with.to_string(), "t0:8 = INTRINSIC#7 reg[0]:8, 0x1:4");
+}
+
+#[test]
+fn intrinsics_with_different_ids_are_different_opcodes() {
+    // Идентичность интринсика — его номер: два узла с разными номерами —
+    // разные операции, и `OpCode` обязан это различать, а не склеивать в
+    // один «непрозрачный» вариант.
+    assert_ne!(OpCode::Intrinsic(IntrinsicId(1)), OpCode::Intrinsic(IntrinsicId(2)));
+    assert_eq!(OpCode::Intrinsic(IntrinsicId(1)), OpCode::Intrinsic(IntrinsicId(1)));
 }
 
 #[test]

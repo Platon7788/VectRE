@@ -12,7 +12,7 @@ mod eval;
 use rustc_hash::FxHashMap;
 use vect_ir::{Op, OpCode, Space, Varnode};
 
-use eval::{eval, mask};
+use eval::{divide, eval, mask};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InterpError {
@@ -28,6 +28,11 @@ pub enum InterpError {
     MissingOutput(OpCode),
     #[error("{0:?} is not modelled by this interpreter")]
     Unsupported(OpCode),
+    /// Делитель ноль или знаковое `MIN / -1`. Одна ошибка на оба случая:
+    /// процессор поднимает на них одно и то же #DE, и оракулу важно лишь,
+    /// что результата нет.
+    #[error("division by zero or signed overflow")]
+    DivideByZero,
 }
 
 /// Состояние, на котором исполняется VIR.
@@ -40,7 +45,9 @@ pub struct Machine {
     /// Байты памяти. Разреженно: оракул подаёт единицы страниц, а не
     /// адресное пространство.
     ram: FxHashMap<u64, u8>,
-    temps: FxHashMap<u64, u64>,
+    /// Временные — до шестнадцати байт, как и всё остальное: `mul` пишет
+    /// `rdx:rax` одним значением, и где-то оно должно поместиться целиком.
+    temps: FxHashMap<u64, u128>,
     /// Куда идти дальше, если операция управления это задала.
     next: Option<u64>,
 }
@@ -65,10 +72,22 @@ impl Machine {
         self.next = None;
     }
 
-    /// Прочитать варнод.
+    /// Прочитать варнод шириной до восьми байт.
+    ///
+    /// Узкая обёртка над [`Machine::read_wide`]: для ширин ≤ 8 результат тот
+    /// же, а вызывающих, которым шире восьми байт не нужно, — большинство, и
+    /// заставлять их усекать `u128` самим значило бы рассыпать `as u64` по
+    /// оракулу.
     pub fn read(&self, vn: &Varnode) -> Result<u64, InterpError> {
+        self.read_wide(vn).map(|v| v as u64)
+    }
+
+    /// Прочитать варнод шириной до шестнадцати байт.
+    pub fn read_wide(&self, vn: &Varnode) -> Result<u128, InterpError> {
         match vn.space {
-            Space::Const => Ok(mask(vn.offset, vn.size)),
+            // Константа несёт значение в `offset`, и он `u64`: шире восьми
+            // байт константы не бывает, а маска лишь подтверждает ширину.
+            Space::Const => Ok(mask(u128::from(vn.offset), vn.size)),
             Space::Temp => Ok(mask(self.temps.get(&vn.offset).copied().unwrap_or(0), vn.size)),
             Space::Register | Space::Stack => {
                 let start = usize::try_from(vn.offset).map_err(|_| {
@@ -81,25 +100,35 @@ impl Machine {
                     .regs
                     .get(start..end)
                     .ok_or(InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size })?;
-                Ok(le_bytes_to_u64(bytes))
+                Ok(le_bytes_to_u128(bytes))
             }
             Space::Ram => {
-                let mut value = 0u64;
+                let mut value = 0u128;
                 for i in 0..u64::from(vn.size) {
                     let at = vn
                         .offset
                         .checked_add(i)
                         .ok_or(InterpError::Unmapped { addr: vn.offset })?;
                     let byte = *self.ram.get(&at).ok_or(InterpError::Unmapped { addr: at })?;
-                    value |= u64::from(byte) << (i * 8);
+                    // Байты за шестнадцатым проверяются на отображение, как
+                    // все, но в значение не попадают: шире оно не бывает, а
+                    // сдвиг на 128 и больше в Rust — паника.
+                    if i < 16 {
+                        value |= u128::from(byte) << (i * 8);
+                    }
                 }
                 Ok(value)
             }
         }
     }
 
-    /// Записать варнод. Константа не записывается.
+    /// Записать варнод шириной до восьми байт. Константа не записывается.
     pub fn write(&mut self, vn: &Varnode, value: u64) -> Result<(), InterpError> {
+        self.write_wide(vn, u128::from(value))
+    }
+
+    /// Записать варнод шириной до шестнадцати байт. Константа не записывается.
+    pub fn write_wide(&mut self, vn: &Varnode, value: u128) -> Result<(), InterpError> {
         let value = mask(value, vn.size);
         match vn.space {
             Space::Const => Err(InterpError::WriteToConstant),
@@ -118,8 +147,10 @@ impl Machine {
                     .regs
                     .get_mut(start..end)
                     .ok_or(InterpError::RegisterOutOfRange { offset: vn.offset, size: vn.size })?;
+                // Байты за шестнадцатым получают ноль: значение шире не
+                // бывает, а сдвиг на 128 и больше в Rust — паника.
                 for (i, byte) in slot.iter_mut().enumerate() {
-                    *byte = (value >> (i * 8)) as u8;
+                    *byte = if i < 16 { (value >> (i * 8)) as u8 } else { 0 };
                 }
                 Ok(())
             }
@@ -156,7 +187,7 @@ impl Machine {
                         .offset
                         .checked_add(i)
                         .ok_or(InterpError::Unmapped { addr: vn.offset })?;
-                    self.ram.insert(at, (value >> (i * 8)) as u8);
+                    self.ram.insert(at, if i < 16 { (value >> (i * 8)) as u8 } else { 0 });
                 }
                 Ok(())
             }
@@ -181,15 +212,15 @@ impl Machine {
             OpCode::Load => {
                 let addr = self.input(op, 0)?;
                 let out = op.output.ok_or(InterpError::MissingOutput(op.code))?;
-                let value = self.read(&Varnode::ram(addr, out.size))?;
-                self.write(&out, value)
+                let value = self.read_wide(&Varnode::ram(addr, out.size))?;
+                self.write_wide(&out, value)
             }
             OpCode::Store => {
                 self.arity(op, 2)?;
                 let addr = self.input(op, 0)?;
-                let value = self.input(op, 1)?;
+                let value = self.input_wide(op, 1)?;
                 let size = op.inputs[1].size;
-                self.write(&Varnode::ram(addr, size), value)
+                self.write_wide(&Varnode::ram(addr, size), value)
             }
             OpCode::Branch | OpCode::Call => {
                 let target = self.input(op, 0)?;
@@ -210,26 +241,48 @@ impl Machine {
                 }
                 Ok(())
             }
-            OpCode::Intrinsic => Err(InterpError::Unsupported(op.code)),
+            OpCode::Intrinsic(_) => Err(InterpError::Unsupported(op.code)),
+            // Деление — единственная арифметика, у которой есть исход «нет
+            // значения». `eval` такого исхода не знает и знать не должен:
+            // его `None` значит «опкод не вычисляется». Поэтому перехват
+            // здесь, до общей ветки.
+            OpCode::IntDiv | OpCode::IntRem | OpCode::IntSDiv | OpCode::IntSRem => {
+                self.arity(op, 2)?;
+                let out = op.output.ok_or(InterpError::MissingOutput(op.code))?;
+                let size = op.inputs[0].size;
+                let a = self.read_wide(&op.inputs[0])?;
+                let b = self.read_wide(&op.inputs[1])?;
+                let value = divide(op.code, a, b, size).ok_or(InterpError::DivideByZero)?;
+                self.write_wide(&out, value)
+            }
             code => {
                 let out = op.output.ok_or(InterpError::MissingOutput(code))?;
-                let a = self.input(op, 0)?;
+                let a = self.input_wide(op, 0)?;
                 let in_size = op.inputs[0].size;
-                let b = if op.inputs.len() > 1 { self.input(op, 1)? } else { 0 };
-                let value =
-                    eval(code, a, b, in_size, out.size).ok_or(InterpError::Unsupported(code))?;
-                self.write(&out, value)
+                let (b, in1_size) = match op.inputs.get(1) {
+                    Some(vn) => (self.read_wide(vn)?, vn.size),
+                    None => (0, 0),
+                };
+                let value = eval(code, a, b, in_size, in1_size, out.size)
+                    .ok_or(InterpError::Unsupported(code))?;
+                self.write_wide(&out, value)
             }
         }
     }
 
+    /// Вход как адрес или условие — то, что шире восьми байт не бывает.
     fn input(&self, op: &Op, i: usize) -> Result<u64, InterpError> {
+        self.input_wide(op, i).map(|v| v as u64)
+    }
+
+    /// Вход как значение — до шестнадцати байт.
+    fn input_wide(&self, op: &Op, i: usize) -> Result<u128, InterpError> {
         let vn = op.inputs.get(i).ok_or(InterpError::Arity {
             code: op.code,
             expected: i + 1,
             got: op.inputs.len(),
         })?;
-        self.read(vn)
+        self.read_wide(vn)
     }
 
     fn arity(&self, op: &Op, expected: usize) -> Result<(), InterpError> {
@@ -241,10 +294,10 @@ impl Machine {
     }
 }
 
-fn le_bytes_to_u64(bytes: &[u8]) -> u64 {
-    let mut value = 0u64;
-    for (i, byte) in bytes.iter().enumerate().take(8) {
-        value |= u64::from(*byte) << (i * 8);
+fn le_bytes_to_u128(bytes: &[u8]) -> u128 {
+    let mut value = 0u128;
+    for (i, byte) in bytes.iter().enumerate().take(16) {
+        value |= u128::from(*byte) << (i * 8);
     }
     value
 }

@@ -37,7 +37,7 @@ pub(super) fn alu_result_flags(e: &mut Emitter<'_>, result: Varnode) {
 ///
 /// Считается по младшим полубайтам обоих операндов — то самое определение,
 /// из-за которого AF нельзя вывести из результата.
-fn aux_flag(e: &mut Emitter<'_>, a: Varnode, b: Varnode, sub: bool) {
+pub(super) fn aux_flag(e: &mut Emitter<'_>, a: Varnode, b: Varnode, sub: bool) {
     let la = e.temp(1);
     let lb = e.temp(1);
     let byte_a = e.temp(1);
@@ -51,6 +51,87 @@ fn aux_flag(e: &mut Emitter<'_>, a: Varnode, b: Varnode, sub: bool) {
     } else {
         let sum = e.temp(1);
         e.binary(OpCode::IntAdd, sum, la, lb);
+        e.binary(OpCode::IntLess, AF, Varnode::constant(0x0F, 1), sum);
+    }
+}
+
+/// `a ± b ± CF` с флагами через удвоенную ширину.
+///
+/// Пишет `result`, `CF`, `OF`, `AF`; ZF/SF/PF — `alu_result_flags`, как у
+/// всех. Перенос и переполнение считаются в ширине `2·w`, где трём слагаемым
+/// не тесно: `CF` — старшая половина беззнаковой точной суммы ненулевая (для
+/// вычитания — точная разность отрицательна), `OF` — знаковая точная сумма
+/// не равна знаковому расширению усечённого результата. Одна схема на оба
+/// флага. «Или» двух переносов от двух сложений здесь не годится: для `OF`
+/// оно неверно (`MIN − 0 − 1` переполняется на втором шаге, первый чист, а
+/// `SBORROW(partial, 1)` этого не видит так, как видит точная арифметика), а
+/// писать два разных приёма для двух флагов одной инструкции — лишний способ
+/// ошибиться в одном из них.
+///
+/// Инвариант: входной `CF` читается **до** любой записи в `CF`. Копия `cf`
+/// берётся первой операцией функции, и всё ниже — включая AF, который тоже
+/// зависит от переноса на входе, — читает только её. Это не случайность:
+/// `CF` здесь и вход, и выход, и стоит переставить строки — инструкция
+/// начнёт складывать со своим же переносом.
+fn add_with_carry(e: &mut Emitter<'_>, a: Varnode, b: Varnode, result: Varnode, sub: bool) {
+    let w = a.size;
+    let w2 = w * 2;
+    let cf = e.temp(1);
+    e.unary(OpCode::Copy, cf, CF);
+    let cf_w = e.temp(w2);
+    e.unary(OpCode::IntZExt, cf_w, cf);
+
+    // Беззнаковая точная величина — для результата и CF.
+    let ua = e.temp(w2);
+    let ub = e.temp(w2);
+    e.unary(OpCode::IntZExt, ua, a);
+    e.unary(OpCode::IntZExt, ub, b);
+    let ut = e.temp(w2);
+    let uexact = e.temp(w2);
+    let op = if sub { OpCode::IntSub } else { OpCode::IntAdd };
+    e.binary(op, ut, ua, ub);
+    e.binary(op, uexact, ut, cf_w);
+    e.binary(OpCode::SubPiece, result, uexact, Varnode::constant(0, 1));
+    if sub {
+        // Заём: точная разность «отрицательна» в 2·w, то есть старший бит.
+        e.binary(OpCode::IntSLess, CF, uexact, Varnode::constant(0, w2));
+    } else {
+        // Перенос: старшая половина точной суммы ненулевая.
+        let hi = e.temp(w);
+        e.binary(OpCode::SubPiece, hi, uexact, Varnode::constant(u64::from(w), 1));
+        e.binary(OpCode::IntNotEqual, CF, hi, Varnode::constant(0, w));
+    }
+
+    // Знаковая точная величина — для OF.
+    let sa = e.temp(w2);
+    let sb = e.temp(w2);
+    e.unary(OpCode::IntSExt, sa, a);
+    e.unary(OpCode::IntSExt, sb, b);
+    let st = e.temp(w2);
+    let sexact = e.temp(w2);
+    e.binary(op, st, sa, sb);
+    e.binary(op, sexact, st, cf_w);
+    let back = e.temp(w2);
+    e.unary(OpCode::IntSExt, back, result);
+    e.binary(OpCode::IntNotEqual, OF, sexact, back);
+
+    // AF: младшие полубайты плюс перенос — в байте места хватает (самое
+    // большее 15 + 15 + 1).
+    let la = e.temp(1);
+    let lb = e.temp(1);
+    let byte_a = e.temp(1);
+    let byte_b = e.temp(1);
+    e.binary(OpCode::SubPiece, byte_a, a, Varnode::constant(0, 1));
+    e.binary(OpCode::SubPiece, byte_b, b, Varnode::constant(0, 1));
+    e.binary(OpCode::IntAnd, la, byte_a, Varnode::constant(0x0F, 1));
+    e.binary(OpCode::IntAnd, lb, byte_b, Varnode::constant(0x0F, 1));
+    let lb_c = e.temp(1);
+    e.binary(OpCode::IntAdd, lb_c, lb, cf);
+    if sub {
+        e.binary(OpCode::IntLess, AF, la, lb_c);
+    } else {
+        let sum = e.temp(1);
+        e.binary(OpCode::IntAdd, sum, la, lb_c);
         e.binary(OpCode::IntLess, AF, Varnode::constant(0x0F, 1), sum);
     }
 }
@@ -128,6 +209,8 @@ impl super::X86Lifter {
                 e.binary(OpCode::IntSCarry, OF, a, b);
                 aux_flag(&mut e, a, b, false);
             }
+            Mnemonic::Adc => add_with_carry(&mut e, a, b, result, false),
+            Mnemonic::Sbb => add_with_carry(&mut e, a, b, result, true),
             Mnemonic::Sub | Mnemonic::Cmp => {
                 e.binary(OpCode::IntSub, result, a, b);
                 e.binary(OpCode::IntLess, CF, a, b);

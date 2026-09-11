@@ -2,11 +2,16 @@
 //! существует.
 
 mod alu;
+mod bits;
 mod control;
 mod data;
+mod intrinsic;
+mod mul;
 mod operand;
 pub mod regfile;
 mod shift;
+mod sse;
+mod string;
 
 use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
@@ -23,29 +28,70 @@ use alu::alu_result_flags;
 ///
 /// ## Что эта стадия поднимает
 ///
-/// - Арифметика и логика: `add`, `sub`, `cmp`, `and`, `or`, `xor`, `test`,
-///   `inc`, `dec`, `neg`, `not`.
-/// - Сдвиги: `shl`, `shr`, `sar`.
-/// - Движение данных: `mov`, `lea`, `movzx`, `movsx`, `push`, `pop`.
-/// - `movsxd` — только в 64-битном режиме: в 32-битном тот же опкод декодер
-///   читает как другую инструкцию, так что мнемоники `Movsxd` там попросту
-///   не бывает.
-/// - Передача управления: `jmp`, `call`, `ret` и все шестнадцать условных
-///   переходов (`condition_code()` отличает их от прочего, а не список имён).
-/// - `nop` — принимается и не производит ни одной операции; это законный
-///   исход, отдельный от отказа.
+/// Честно — то есть с семантикой, которую оракул сверяет с remu64 на
+/// тридцати двух состояниях, — по семействам. Всё, где не сказано иного,
+/// поднимается в обоих режимах.
 ///
-/// Всё это — для обеих ширин, 32 и 64 бит. Список здесь и перепись в
-/// `tests/coverage.rs` обязаны совпадать: перепись эту таблицу проверяет
-/// числом, и если список здесь однажды разойдётся с тем, что лифтер умеет на
-/// самом деле, тест это поймает.
+/// | Семейство | Что именно |
+/// |---|---|
+/// | Арифметика и логика | `add`, `sub`, `adc`, `sbb`, `cmp`, `and`, `or`, `xor`, `test`, `inc`, `dec`, `neg`, `not`. У `adc`/`sbb` входной перенос читается до любой записи в `CF`. |
+/// | Умножение и деление | `imul` в трёх формах, `mul`, `div`, `idiv`. Флаги, которым SDM не обещает значения, не пишутся вовсе — это правило каждого семейства A2b, не одного этого. Два семейства A2 ему пока не следуют: сдвиги обнуляют `OF` при счётчике больше единицы и `AF` всегда, логические (`and`/`or`/`xor`/`test`) обнуляют `AF` (`shift.rs`, `alu.rs`); оракул сравнивает их с remu64 как есть — записанный долг следующей стадии, здесь не тронут. |
+/// | Сдвиги | `shl`, `shr`, `sar` — счётчик по маске ширины. |
+/// | Повороты | `rol`, `ror`, `rcl`, `rcr` — та же маска; при нулевом маскированном счётчике флаги не тронуты, `OF` определён только при единице. |
+/// | Пересылки | `mov`, `lea`, `movzx`, `movsx`, `push`, `pop`, `leave` (две ширины: указатель — шириной стека, `rbp` — шириной операнда), `xchg`, `xadd` (в том числе `xadd r, r` на одном регистре — удваивает, как процессор), `bswap`. |
+/// | Расширения аккумулятора | `cbw`, `cwde`, `cwd`, `cdq`; `movsxd`, `cdqe`, `cqo` — только в 64-битном режиме: у первой в 32-битном тот же опкод декодер читает как другую инструкцию, а у двух других 64-битной ширины без `REX.W` попросту нет. |
+/// | Флаг направления | `cld`, `std` — `DF` в регистровом файле, строковые его читают. |
+/// | Условные пересылки | шестнадцать `setcc` и шестнадцать `cmovcc`, поимённо — те же условия, что у переходов, без передачи управления. `cmov r, m` читает память при любом условии, как процессор. |
+/// | Передача управления | `jmp`, `call`, `ret` и шестнадцать условных переходов; последних отличает `flow_control()`, а не список имён и не `condition_code()` — тот есть и у `setcc`. Косвенная цель остаётся вычисляемой, не нулём. |
+/// | SSE-пересылки | `movups`, `movaps`, `movupd`, `movapd`, `movdqa`, `movdqu` целиком; `movsd`, `movss` дорожкой; `movlps`, `movlpd`, `movhps`, `movhpd` половиной; `movd`, `movq` между xmm и общими регистрами или памятью. Выравнивание не моделируется: `movaps` по невыровненному адресу поднимается как `movups`. |
+/// | SSE-побитовые | `xorps`, `xorpd`, `pxor`, `andps`, `andpd`, `pand`, `andnps`, `andnpd`, `pandn`, `orps`, `orpd`, `por`. |
+/// | Битовые проверки | `bt`, `bts`, `btr`, `btc`: регистровая и памятно-непосредственная формы — бит по модулю ширины; «память + регистр» — битовая строка, адресующая биты за операндом, читается и пишется один байт. Пишется только `CF`. |
+/// | Одиночные строковые | `stos`, `movs`, `lods`, `scas`, `cmps` в ширинах b/w/d/q, шаг по `DF`. Строковые `movsd` и `cmpsd` делят мнемонику с SSE и отбираются по `Code` раньше всякого имени. |
+/// | Сегментные базы | префиксы `fs:`/`gs:` — ещё одно слагаемое адреса из `FS_BASE`/`GS_BASE`; `cs`/`ds`/`es`/`ss` — база ноль, префикс принимается и ничего не меняет. |
+/// | Префикс `lock` | не меняет подъёма: ни одна ветка на него не смотрит. |
+/// | `nop` и подсказки | `nop`, `prefetch*`, `pause`, `lfence`, `mfence`, `sfence`, `endbr64`, `endbr32` — принимаются и не производят ни одной операции; это законный исход, отдельный от отказа. |
+///
+/// Не подъём, но и не отказ — `INTRINSIC`, один узел на инструкцию с
+/// номером `Code`: `cpuid`, `rdtsc`, `rdtscp`, `xgetbv`, `int3`, `int n`;
+/// скалярная арифметика, сравнения и преобразования SSE с плавающей точкой;
+/// упакованные сложение, вычитание и умножение, сдвиги, перестановки,
+/// распаковки, сравнения, маски и преобразования xmm (перечень — в
+/// `intrinsic::is_intrinsic`). Узел называет, что инструкция читает и
+/// пишет, и ничего о том, как; неопределённые флаги и у него не пишутся.
+/// Перепись считает интринсики отдельно, оракул их не гоняет.
+///
+/// ## Чего эта стадия не поднимает — и почему
+///
+/// - `rep`/`repe`/`repne` со строковыми: цикл в одной инструкции VIR-Low
+///   не выражается.
+/// - `loop`, `loope`, `loopne`, `jrcxz`: условие живёт в регистре, а не во
+///   флаге, и флаговый предикат потерял бы половину условия.
+/// - Дальние переходы и вызовы: селектор сегмента не моделируется.
+/// - `cmpxchg`, `cmpxchg8b`: не в спеке стадии; по переписи — главный из
+///   оставшихся отказов на всех пяти образах.
+/// - x87, MMX, AVX/ymm: таких регистров в файле нет; формы `pxor`/`movd`/
+///   `movq` с `mm` отказывают на операнде.
+/// - `bswap r16`: SDM оставляет результат неопределённым.
+/// - Строковые с префиксом размера адреса или `fs:`/`gs:` на источнике:
+///   считать не тот адрес молча нельзя.
+/// - `mov r/m16, sreg`, `pushf`/`popf`, `shrd`/`shld`, `hlt` и всё, что
+///   не названо выше, — отказ по имени: инструкция, выпавшая из VIR без
+///   отказа, превращается в анализ кода, которого он не видел.
+///
+/// Список здесь и перепись в `tests/coverage.rs` обязаны совпадать:
+/// перепись эту таблицу проверяет числом, и если список здесь однажды
+/// разойдётся с тем, что лифтер умеет на самом деле, тест это поймает.
 ///
 /// Обещание проверено, а не заявлено: перепись собирает каждую мнемонику
-/// этого списка в обоих режимах, кроме `movsxd` (только 64) и `nop`, у
-/// которого свой тест — ему положено давать ноль операций, и требовать от
-/// него операций значило бы требовать неверного. Раньше здесь стояло то же
-/// обещание при переписи из двадцати одной мнемоники, то есть примерно
-/// половины списка; ревью это посчитало.
+/// честных веток диспетчера в обоих режимах — сто семьдесят шесть форм в
+/// 64-битном и сто шестьдесят шесть в 32-битном, — кроме трёх только
+/// 64-битных и `nop`, у которого свой тест: ему положено давать ноль
+/// операций, и требовать от него операций значило бы требовать неверного.
+/// Интринсики — своей таблицей, ровно один узел на кодировку; подсказки —
+/// своей, ноль операций. Раньше здесь стояло то же обещание при переписи
+/// из двадцати одной мнемоники, то есть примерно половины тогдашнего
+/// списка; ревью это посчитало, и с тех пор список рос только вместе с
+/// переписью.
 pub struct X86Lifter {
     bits: u32,
 }
@@ -85,9 +131,18 @@ impl Lifter for X86Lifter {
     type Insn = Instruction;
 
     fn lift(&self, insn: &Instruction, out: &mut FuncIr) -> Result<(), LiftError> {
+        // Строковые `movsd` и `cmpsd` делят мнемонику с SSE, и различает их
+        // только кодировка: по мнемонике `Movsd` уходит в SSE, `Cmpsd` — в
+        // интринсик. Поэтому эти две кодировки отбираются раньше всякого
+        // имени.
+        if matches!(insn.code(), iced_x86::Code::Movsd_m32_m32 | iced_x86::Code::Cmpsd_m32_m32) {
+            return self.lift_string(insn, out);
+        }
         match insn.mnemonic() {
             Mnemonic::Add
             | Mnemonic::Sub
+            | Mnemonic::Adc
+            | Mnemonic::Sbb
             | Mnemonic::Cmp
             | Mnemonic::And
             | Mnemonic::Or
@@ -98,14 +153,93 @@ impl Lifter for X86Lifter {
             | Mnemonic::Neg
             | Mnemonic::Not => self.lift_alu(insn, out),
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => self.lift_shift(insn, out),
+            Mnemonic::Rol | Mnemonic::Ror | Mnemonic::Rcl | Mnemonic::Rcr => {
+                self.lift_rotate(insn, out)
+            }
+            Mnemonic::Imul | Mnemonic::Mul | Mnemonic::Div | Mnemonic::Idiv => {
+                self.lift_mul(insn, out)
+            }
             Mnemonic::Mov
             | Mnemonic::Lea
             | Mnemonic::Movzx
             | Mnemonic::Movsx
             | Mnemonic::Movsxd
             | Mnemonic::Push
-            | Mnemonic::Pop => self.lift_data(insn, out),
+            | Mnemonic::Pop
+            | Mnemonic::Leave
+            | Mnemonic::Cbw
+            | Mnemonic::Cwde
+            | Mnemonic::Cdqe
+            | Mnemonic::Cwd
+            | Mnemonic::Cdq
+            | Mnemonic::Cqo
+            | Mnemonic::Xchg
+            | Mnemonic::Xadd
+            | Mnemonic::Bswap
+            | Mnemonic::Cld
+            | Mnemonic::Std => self.lift_data(insn, out),
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                self.lift_bit_test(insn, out)
+            }
+            // Без `Movsd` и `Cmpsd`: их строковые кодировки отобраны выше, а
+            // векторные — не отсюда.
+            Mnemonic::Stosb
+            | Mnemonic::Stosw
+            | Mnemonic::Stosd
+            | Mnemonic::Stosq
+            | Mnemonic::Movsb
+            | Mnemonic::Movsw
+            | Mnemonic::Movsq
+            | Mnemonic::Lodsb
+            | Mnemonic::Lodsw
+            | Mnemonic::Lodsd
+            | Mnemonic::Lodsq
+            | Mnemonic::Scasb
+            | Mnemonic::Scasw
+            | Mnemonic::Scasd
+            | Mnemonic::Scasq
+            | Mnemonic::Cmpsb
+            | Mnemonic::Cmpsw
+            | Mnemonic::Cmpsq => self.lift_string(insn, out),
             Mnemonic::Jmp | Mnemonic::Call | Mnemonic::Ret => self.lift_control(insn, out),
+            // `setcc` и `cmovcc` — поимённо, шестнадцать и шестнадцать, хотя
+            // и у них есть `condition_code()`. Свойством было бы «код условия
+            // есть, а перехода нет» — два признака, один с отрицанием, и на
+            // первом из них эта стадия уже обжигалась (см. ниже). Список
+            // длиннее свойства, зато его проверяет перепись — каждое имя, в
+            // обоих режимах; пропуск в свойстве не проверил бы никто.
+            Mnemonic::Seta
+            | Mnemonic::Setae
+            | Mnemonic::Setb
+            | Mnemonic::Setbe
+            | Mnemonic::Sete
+            | Mnemonic::Setg
+            | Mnemonic::Setge
+            | Mnemonic::Setl
+            | Mnemonic::Setle
+            | Mnemonic::Setne
+            | Mnemonic::Setno
+            | Mnemonic::Setnp
+            | Mnemonic::Setns
+            | Mnemonic::Seto
+            | Mnemonic::Setp
+            | Mnemonic::Sets => self.lift_setcc(insn, out),
+            Mnemonic::Cmova
+            | Mnemonic::Cmovae
+            | Mnemonic::Cmovb
+            | Mnemonic::Cmovbe
+            | Mnemonic::Cmove
+            | Mnemonic::Cmovg
+            | Mnemonic::Cmovge
+            | Mnemonic::Cmovl
+            | Mnemonic::Cmovle
+            | Mnemonic::Cmovne
+            | Mnemonic::Cmovno
+            | Mnemonic::Cmovnp
+            | Mnemonic::Cmovns
+            | Mnemonic::Cmovo
+            | Mnemonic::Cmovp
+            | Mnemonic::Cmovs => self.lift_cmovcc(insn, out),
             // Условные переходы не перечисляются поимённо: их шестнадцать.
             // Но отбирать их по `condition_code()` нельзя, и это стоило
             // отдельной находки: код условия есть ещё у `setcc` и `cmovcc`,
@@ -113,7 +247,9 @@ impl Lifter for X86Lifter {
             // как условный переход по адресу ноль — пересылка данных,
             // превращённая в ветвление, с выдуманной целью впридачу. Нашлось
             // это не тестом, а прогоном по настоящему `notepad.exe`: в
-            // тысяче инструкций таких оказалось шесть.
+            // тысяче инструкций таких оказалось шесть. Теперь у них свои
+            // ветки выше, но правило осталось: свойство здесь — не код
+            // условия.
             //
             // `flow_control()` отвечает на тот вопрос, который здесь и
             // задаётся, — уходит ли отсюда управление условно. `loop` и
@@ -125,6 +261,39 @@ impl Lifter for X86Lifter {
             // `nop` не наблюдаем ни в одном регистре и ни в одном флаге —
             // корректный подъём для неё пуст.
             Mnemonic::Nop => Ok(()),
+            // SSE — только то, что выражается пересылкой и побитовой
+            // операцией. `movsd` здесь — только векторная: строковая с той
+            // же мнемоникой ушла в `lift_string` по кодировке выше.
+            Mnemonic::Movups
+            | Mnemonic::Movaps
+            | Mnemonic::Movupd
+            | Mnemonic::Movapd
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Movsd
+            | Mnemonic::Movss
+            | Mnemonic::Movlpd
+            | Mnemonic::Movlps
+            | Mnemonic::Movhpd
+            | Mnemonic::Movhps
+            | Mnemonic::Movd
+            | Mnemonic::Movq
+            | Mnemonic::Xorps
+            | Mnemonic::Xorpd
+            | Mnemonic::Pxor
+            | Mnemonic::Andps
+            | Mnemonic::Andpd
+            | Mnemonic::Pand
+            | Mnemonic::Andnps
+            | Mnemonic::Andnpd
+            | Mnemonic::Pandn
+            | Mnemonic::Orps
+            | Mnemonic::Orpd
+            | Mnemonic::Por => self.lift_sse(insn, out),
+            // После всех честных веток и до отказа: что инструкция не
+            // поднимается, ещё не значит, что её можно не назвать.
+            m if intrinsic::is_hint(m) => Ok(()),
+            m if intrinsic::is_intrinsic(m) => self.lift_intrinsic(insn, out),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),
         }
     }

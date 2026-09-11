@@ -19,3 +19,4 @@ vect-lift.workspace     = true
 vect-ir.workspace       = true
 anyhow.workspace        = true
 clap.workspace          = true
+iced-x86.workspace      = true

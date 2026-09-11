@@ -153,11 +153,16 @@ fn transfer_target(e: &mut Emitter<'_>, insn: &Instruction, ptr: u16) -> Result<
     }
 }
 
-/// Предикат условного перехода, собранный из флагов.
+/// Предикат условия, собранный из флагов: однобайтовый 0 или 1.
 ///
 /// Именно эти выражения стадия A3 будет схлопывать обратно в `a < b`: чтобы
 /// схлопнуть, надо сначала записать.
-fn condition(e: &mut Emitter<'_>, cc: ConditionCode) -> Result<Varnode, LiftError> {
+///
+/// Общий для трёх семейств — `jcc`, `setcc`, `cmovcc`: шестнадцать условий у
+/// них одни и те же, различается лишь то, что делается с ответом. Держать
+/// таблицу в одном месте — единственный способ не завести две редакции
+/// знакового «меньше».
+pub(super) fn condition(e: &mut Emitter<'_>, cc: ConditionCode) -> Result<Varnode, LiftError> {
     let out = e.temp(1);
     match cc {
         ConditionCode::e => e.unary(OpCode::Copy, out, ZF),

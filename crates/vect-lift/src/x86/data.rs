@@ -1,8 +1,12 @@
-use iced_x86::{Instruction, Mnemonic};
+use iced_x86::{Code, Instruction, Mnemonic, Register};
 use vect_ir::{Op, OpCode, Varnode};
 
-use super::operand::{Emitter, effective_address, read_operand, write_operand};
-use super::regfile;
+use super::alu::{alu_result_flags, aux_flag};
+use super::operand::{
+    Emitter, effective_address, read_operand, read_place, write_operand, write_place,
+    write_register,
+};
+use super::regfile::{self, CF, DF, OF};
 use crate::LiftError;
 
 impl super::X86Lifter {
@@ -110,9 +114,249 @@ impl super::X86Lifter {
                 e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 write_operand(&mut e, insn, 0, value, ptr, bits)
             }
+            Mnemonic::Leave => {
+                // `rsp = rbp; pop rbp`. SDM разводит здесь две ширины: копия
+                // указателя идёт в ширине адреса стека, а `pop` — в ширине
+                // операнда. У `leaveq` и `leaved` они совпадают; расходятся
+                // только у формы с префиксом `66`, где `rsp = rbp` целиком, а
+                // со стека снимается двухбайтовый `bp`. Взять одну ширину на
+                // обе операции значило бы для неё скопировать два байта
+                // указателя вместо восьми.
+                //
+                // Ширина ячейки — не из `stack_delta`, как у `pop`: у `leave`
+                // сдвиг указателя не число, а `rbp - rsp + ячейка`, и в
+                // таблице шагов iced его нет — декодер отвечает нулём, то
+                // есть отказом. Но ту же ширину декодер называет прямо в
+                // имени кодировки, и это та же таблица, из которой её
+                // берёт remu64.
+                let width: u16 = match insn.code() {
+                    Code::Leavew => 2,
+                    Code::Leaved => 4,
+                    Code::Leaveq => 8,
+                    other => {
+                        return Err(LiftError::Unsupported(format!(
+                            "{other:?}: неизвестная форма leave"
+                        )));
+                    }
+                };
+                e.unary(OpCode::Copy, sp, Varnode::reg(40, ptr));
+                let slot = e.temp(ptr);
+                e.unary(OpCode::Copy, slot, sp);
+                let value = e.temp(width);
+                e.unary(OpCode::Load, value, slot);
+                e.binary(OpCode::IntAdd, sp, sp, Varnode::constant(u64::from(width), sp.size));
+                // Прямой `Copy`, а не `write_register`: у `leave` нет операнда,
+                // по которому регистр можно назвать, а четырёхбайтовый `ebp`
+                // здесь бывает только в 32-битном режиме, где обнулять нечего.
+                e.unary(OpCode::Copy, Varnode::reg(40, width), value);
+                Ok(())
+            }
+            Mnemonic::Cdq | Mnemonic::Cqo | Mnemonic::Cwd => {
+                // `rdx:rax = SExt(rax)`. Младшая половина — то, что в `rax`
+                // уже лежит, её не трогают; в `rdx` уходит старшая половина
+                // расширения. Регистр назван по имени, а не смещением: в
+                // 64-битном режиме запись в `edx` обнуляет верх `rdx`, и
+                // решает это `write_register`, а не эта ветка.
+                let (w, dx) = match insn.mnemonic() {
+                    Mnemonic::Cwd => (2, Register::DX),
+                    Mnemonic::Cdq => (4, Register::EDX),
+                    _ => (8, Register::RDX),
+                };
+                let wide = e.temp(w * 2);
+                e.unary(OpCode::IntSExt, wide, Varnode::reg(0, w));
+                let hi = e.temp(w);
+                e.binary(OpCode::SubPiece, hi, wide, Varnode::constant(u64::from(w), 1));
+                write_register(&mut e, dx, hi, bits).ok_or_else(|| unmodelled(insn, dx))
+            }
+            Mnemonic::Cdqe | Mnemonic::Cwde | Mnemonic::Cbw => {
+                // `rax = SExt(eax)` и уже: расширение внутри одного регистра.
+                let (from, to, ax) = match insn.mnemonic() {
+                    Mnemonic::Cbw => (1, 2, Register::AX),
+                    Mnemonic::Cwde => (2, 4, Register::EAX),
+                    _ => (4, 8, Register::RAX),
+                };
+                let widened = e.temp(to);
+                e.unary(OpCode::IntSExt, widened, Varnode::reg(0, from));
+                write_register(&mut e, ax, widened, bits).ok_or_else(|| unmodelled(insn, ax))
+            }
+            Mnemonic::Xchg => {
+                // Оба операнда читаются до любой записи: первая запись меняет
+                // регистр, который может быть и вторым операндом, и частью
+                // его адреса. Флагов у `xchg` нет — ни одного.
+                let a = read_place(&mut e, insn, 0, ptr)?;
+                let b = read_place(&mut e, insn, 1, ptr)?;
+                same_width(insn, a.value, b.value)?;
+                // Снимки нужны регистровой форме: после записи в `rax`
+                // варнод `rax` читался бы уже новым. Безусловные — по той же
+                // причине, что у `push`: разбор случаев здесь уже подводил.
+                let old_a = e.temp(a.value.size);
+                let old_b = e.temp(b.value.size);
+                e.unary(OpCode::Copy, old_a, a.value);
+                e.unary(OpCode::Copy, old_b, b.value);
+                write_place(&mut e, insn, 0, &a, old_b, ptr, bits)?;
+                write_place(&mut e, insn, 1, &b, old_a, ptr, bits)
+            }
+            Mnemonic::Xadd => {
+                let dst = read_place(&mut e, insn, 0, ptr)?;
+                let src = read_place(&mut e, insn, 1, ptr)?;
+                same_width(insn, dst.value, src.value)?;
+                let old = e.temp(dst.value.size);
+                e.unary(OpCode::Copy, old, dst.value);
+                let sum = e.temp(dst.value.size);
+                e.binary(OpCode::IntAdd, sum, dst.value, src.value);
+                // Флаги — ровно как у `add`, от тех же двух слагаемых.
+                e.binary(OpCode::IntCarry, CF, dst.value, src.value);
+                e.binary(OpCode::IntSCarry, OF, dst.value, src.value);
+                aux_flag(&mut e, dst.value, src.value, false);
+                alu_result_flags(&mut e, sum);
+                // Порядок записей — из SDM: сначала `SRC = DEST`, потом
+                // `DEST = TEMP`. Он не формальность: когда оба операнда —
+                // один регистр, `xadd rax, rax` удваивает его, потому что
+                // сумма ложится последней. Обратный порядок вернул бы старое
+                // значение и совпал бы с эмулятором на всех формах, кроме
+                // этой.
+                write_place(&mut e, insn, 1, &src, old, ptr, bits)?;
+                write_place(&mut e, insn, 0, &dst, sum, ptr, bits)
+            }
+            Mnemonic::Bswap => {
+                let a = read_operand(&mut e, insn, 0, ptr)?;
+                // Двухбайтовая форма кодируется, но SDM оставляет её результат
+                // неопределённым. Любая эмиссия была бы догадкой о конкретном
+                // процессоре — отказ.
+                if a.size != 4 && a.size != 8 {
+                    return Err(LiftError::Unsupported(format!(
+                        "{:?}: результат для ширины {} не определён",
+                        insn.mnemonic(),
+                        a.size
+                    )));
+                }
+                // Байты вырезаются `SubPiece` от младшего к старшему и
+                // приклеиваются `Piece` справа: то, что уже собрано, — это
+                // младшие байты источника, и в результате они старшие.
+                let mut acc: Option<Varnode> = None;
+                for i in 0..a.size {
+                    let byte = e.temp(1);
+                    e.binary(OpCode::SubPiece, byte, a, Varnode::constant(u64::from(i), 1));
+                    acc = Some(match acc {
+                        None => byte,
+                        Some(prev) => {
+                            let glued = e.temp(prev.size + 1);
+                            e.binary(OpCode::Piece, glued, prev, byte);
+                            glued
+                        }
+                    });
+                }
+                let reversed = acc.expect("ширина проверена выше и не ноль");
+                // 32-битный приёмник в 64-битном режиме обнуляет верх —
+                // правило регистра, не инструкции, и живёт в `write_operand`.
+                write_operand(&mut e, insn, 0, reversed, ptr, bits)
+            }
+            // Единственные, кто пишет DF: строковые его только читают, а
+            // арифметика не трогает вовсе.
+            Mnemonic::Cld => {
+                e.unary(OpCode::Copy, DF, Varnode::constant(0, 1));
+                Ok(())
+            }
+            Mnemonic::Std => {
+                e.unary(OpCode::Copy, DF, Varnode::constant(1, 1));
+                Ok(())
+            }
             other => Err(LiftError::Unsupported(format!("{other:?}"))),
         }
     }
+
+    /// `setcc r/m8`: единица или ноль в байт по условию. Флагов не пишет.
+    pub(super) fn lift_setcc(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let mut e = Emitter::new(out, insn.ip());
+        let cond = super::control::condition(&mut e, insn.condition_code())?;
+        // Предикат уже однобайтовый 0/1 — ровно то, что `setcc` пишет, без
+        // единого преобразования между ними.
+        write_operand(&mut e, insn, 0, cond, ptr, self.bits_inner())
+    }
+
+    /// `cmovcc r, r/m`: приёмник получает источник, если условие истинно, и
+    /// остаётся прежним иначе. Флагов не пишет.
+    pub(super) fn lift_cmovcc(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let bits = self.bits_inner();
+        let mut e = Emitter::new(out, insn.ip());
+        let dst = read_operand(&mut e, insn, 0, ptr)?;
+        // Источник читается безусловно, и это не упрощение: `cmov r, m` на
+        // x86 обращается к памяти и при ложном условии — может дать #PF
+        // там, где ветвление бы не тронуло страницу. `Load` без условия
+        // говорит ровно это.
+        let src = read_operand(&mut e, insn, 1, ptr)?;
+        same_width(insn, dst, src)?;
+        let cond = super::control::condition(&mut e, insn.condition_code())?;
+        let chosen = select(&mut e, cond, src, dst);
+        // Запись — всегда, а не только при истине: в 64-битном режиме
+        // 32-битный приёмник обнуляет верх «regardless» (SDM) — и при лжи
+        // тоже. Это правило записи в регистр, и живёт оно в `write_operand`;
+        // писать старое значение назад — единственный способ дать ему
+        // сработать, не заводя второй редакции. 16-битное имя при лжи
+        // получает себя же, что наблюдаемо неотличимо от «не тронуто».
+        write_operand(&mut e, insn, 0, chosen, ptr, bits)
+    }
+}
+
+/// `cond ? a : b` для значений любой ширины, без ветвления.
+///
+/// IR не умеет ветвиться внутри инструкции, а `mux_flag` из сдвигов
+/// умножает на предикат и потому годится лишь однобайтовым флагам. Здесь
+/// маска: `0 − ZExt(cond)` — все единицы при истине, ноль при лжи, и выбор
+/// сводится к `(a & mask) | (b & !mask)`. Отрицание — `IntNegate`, а не
+/// вычитание из константы: это одна и та же операция, но у первой имя
+/// говорит, что делается, а у второй его надо восстанавливать из нуля.
+fn select(e: &mut Emitter<'_>, cond: Varnode, a: Varnode, b: Varnode) -> Varnode {
+    let width = a.size;
+    let wide = e.temp(width);
+    e.unary(OpCode::IntZExt, wide, cond);
+    let mask = e.temp(width);
+    e.unary(OpCode::IntNegate, mask, wide);
+    let not_mask = e.temp(width);
+    e.unary(OpCode::IntNot, not_mask, mask);
+    let take_a = e.temp(width);
+    e.binary(OpCode::IntAnd, take_a, a, mask);
+    let keep_b = e.temp(width);
+    e.binary(OpCode::IntAnd, keep_b, b, not_mask);
+    let chosen = e.temp(width);
+    e.binary(OpCode::IntOr, chosen, take_a, keep_b);
+    chosen
+}
+
+/// Отказ для неявного регистра, которого нет в модели.
+///
+/// Недостижимо для `rax`/`rdx` любой ширины, но `write_register` отвечает
+/// `None`, и молча выбросить его — значит завести ветку, которая однажды
+/// перестанет быть недостижимой без единого предупреждения.
+fn unmodelled(insn: &Instruction, reg: Register) -> LiftError {
+    LiftError::Unsupported(format!("{:?}: регистр {reg:?} за пределами модели", insn.mnemonic()))
+}
+
+/// Два операнда одной ширины — иначе отказ.
+///
+/// Кодировка это гарантирует; проверка стоит здесь потому, что сложение или
+/// обмен разной ширины были бы неверны молча, а гарантию кодировки лифтер не
+/// видит — он видит только то, что отдал декодер.
+fn same_width(insn: &Instruction, a: Varnode, b: Varnode) -> Result<(), LiftError> {
+    if a.size != b.size {
+        return Err(LiftError::Unsupported(format!(
+            "{:?}: ширины операндов {} и {} разошлись",
+            insn.mnemonic(),
+            a.size,
+            b.size
+        )));
+    }
+    Ok(())
 }
 
 /// Непосредственный ли это операнд.
