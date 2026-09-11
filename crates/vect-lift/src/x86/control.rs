@@ -71,6 +71,26 @@ impl super::X86Lifter {
                 e.push(Op::new(OpCode::Return, &[target]));
                 Ok(())
             }
+            // Семейство `loop` — тоже условные переходы по `flow_control`, но
+            // их условие не флаговое: они уменьшают счётчик в RCX и смотрят
+            // на него. Флаговый предикат ниже поднял бы их в синтаксически
+            // безупречный переход, потерявший и уменьшение счётчика, и
+            // настоящее условие, — а у `loope` и `loopne` код условия к тому
+            // же есть, так что сами по себе они бы не отказались и разница
+            // ничем бы не выдала себя.
+            //
+            // Перечислены поимённо, потому что отличает их не свойство, а
+            // именно они: это и есть весь список инструкций, у которых
+            // условие живёт в регистре.
+            Mnemonic::Loop
+            | Mnemonic::Loope
+            | Mnemonic::Loopne
+            | Mnemonic::Jcxz
+            | Mnemonic::Jecxz
+            | Mnemonic::Jrcxz => Err(LiftError::Unsupported(format!(
+                "{:?}: условие в счётчике, а не во флагах",
+                insn.mnemonic()
+            ))),
             _ => {
                 let cond = condition(&mut e, insn.condition_code())?;
                 let target = Varnode::constant(insn.near_branch_target(), 8);

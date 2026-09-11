@@ -217,6 +217,27 @@ fn an_instruction_with_a_condition_code_that_does_not_branch_is_refused() {
 }
 
 #[test]
+fn the_loop_family_is_refused_because_its_condition_lives_in_a_register() {
+    // `loop` уменьшает RCX и переходит, пока тот не ноль; `loope` добавляет к
+    // этому ещё и ZF. Флаговый предикат поднял бы их в безупречный с виду
+    // переход, потерявший и уменьшение счётчика, и половину условия.
+    //
+    // Коварнее всех `loope` и `loopne`: код условия у них настоящий, так что
+    // они прошли бы через сборщик предикатов без единой жалобы. Отказ у них
+    // не следствие общего правила, а отдельное решение.
+    let cases: &[(&str, &[u8])] = &[
+        ("loop", &[0xE2, 0x00]),
+        ("loope", &[0xE1, 0x00]),
+        ("loopne", &[0xE0, 0x00]),
+        ("jrcxz", &[0xE3, 0x00]),
+    ];
+
+    for (name, code) in cases {
+        assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
+    }
+}
+
+#[test]
 fn a_far_transfer_is_refused_because_its_segment_is_not_modelled() {
     // У дальнего перехода есть селектор сегмента, которого стадия не знает.
     // Сделать вид, что смещения достаточно, — тот же правдоподобный неверный
