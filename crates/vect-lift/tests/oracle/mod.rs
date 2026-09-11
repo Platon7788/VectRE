@@ -1,0 +1,196 @@
+//! Дифференциальный оракул: поднятая семантика против настоящей.
+//!
+//! remu64 прошёл дифференциальную проверку против настоящего исполнения на
+//! хосте, поэтому сравнение с ним — не «две мои реализации согласны друг с
+//! другом», а «моя согласна с железом через посредника, который согласен с
+//! железом».
+
+#![allow(dead_code)]
+
+use iced_x86::code_asm::{CodeAssembler, IcedError};
+use iced_x86::{Decoder, DecoderOptions, Instruction};
+use remu64::memory::MemoryTrait;
+use remu64::{Engine, EngineMode, Permission, Register as RemuReg};
+use vect_ir::{FuncIr, Varnode};
+use vect_lift::x86::{X86Lifter, regfile};
+use vect_lift::{LiftError, Lifter};
+use vect_vir_interp::Machine;
+
+/// Куда кладётся код под проверкой.
+const CODE: u64 = 0x1_0000;
+/// Страница, которую оба исполнителя видят как записываемую память.
+const DATA: u64 = 0x2_0000;
+const PAGE: usize = 0x1000;
+
+/// Регистры, которые оракул заполняет и сравнивает, в порядке нашего
+/// регистрового файла.
+///
+/// Таблица по именам, а не по индексам: у `remu64::Register` порядок
+/// перечисления другой (`RAX, RBX, RCX, RDX, RSI, RDI, …`), и совпадения
+/// смещений с нашими нет. Это проверено, а не предположено.
+const GP: &[(u64, RemuReg, &str)] = &[
+    (0, RemuReg::RAX, "rax"),
+    (8, RemuReg::RCX, "rcx"),
+    (16, RemuReg::RDX, "rdx"),
+    (24, RemuReg::RBX, "rbx"),
+    (32, RemuReg::RSP, "rsp"),
+    (40, RemuReg::RBP, "rbp"),
+    (48, RemuReg::RSI, "rsi"),
+    (56, RemuReg::RDI, "rdi"),
+    (64, RemuReg::R8, "r8"),
+    (72, RemuReg::R9, "r9"),
+    (80, RemuReg::R10, "r10"),
+    (88, RemuReg::R11, "r11"),
+    (96, RemuReg::R12, "r12"),
+    (104, RemuReg::R13, "r13"),
+    (112, RemuReg::R14, "r14"),
+    (120, RemuReg::R15, "r15"),
+];
+
+/// Начальные значения регистров.
+///
+/// Не случайные и не нули: узоры, в которых каждый байт различим, так что
+/// перепутанная ширина или смещение видны в разнице, а не прячутся в нулях.
+fn seed(i: usize) -> u64 {
+    0x0102_0304_0506_0700u64.wrapping_add((i as u64) << 4).rotate_left((i as u32) % 17)
+}
+
+/// Чем разошлись исполнители.
+#[derive(Debug)]
+pub struct Divergence {
+    pub what: String,
+    pub emulated: u64,
+    pub lifted: u64,
+}
+
+impl std::fmt::Display for Divergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: эмулятор {:#x}, лифтер {:#x}",
+            self.what, self.emulated, self.lifted
+        )
+    }
+}
+
+#[derive(Debug)]
+pub enum OracleError {
+    Assemble(IcedError),
+    Lift(LiftError),
+    Emulate(String),
+    Interpret(String),
+    Diverged(Divergence),
+}
+
+pub struct Oracle {
+    bits: u32,
+}
+
+impl Oracle {
+    pub fn new(bits: u32) -> Self {
+        Self { bits }
+    }
+
+    /// Собрать инструкцию, исполнить её обоими способами и сравнить.
+    pub fn check(
+        &mut self,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> Result<(), OracleError> {
+        self.run(build, false)
+    }
+
+    /// То же, но подъём намеренно испорчен.
+    ///
+    /// Существует ради одного теста: ворота, неспособные упасть, — не ворота.
+    pub fn check_against_wrong_lift(
+        &mut self,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> Result<(), OracleError> {
+        self.run(build, true)
+    }
+
+    fn run(
+        &mut self,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+        sabotage: bool,
+    ) -> Result<(), OracleError> {
+        let mut asm = CodeAssembler::new(self.bits).map_err(OracleError::Assemble)?;
+        build(&mut asm).map_err(OracleError::Assemble)?;
+        let code = asm.assemble(CODE).map_err(OracleError::Assemble)?;
+
+        // ── Эталон: remu64 ───────────────────────────────────────────────
+        let mode = if self.bits == 64 { EngineMode::Mode64 } else { EngineMode::Mode32 };
+        let mut engine = Engine::new(mode);
+        engine
+            .memory
+            .map(CODE, PAGE, Permission::ALL)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine
+            .memory
+            .map(DATA, PAGE, Permission::ALL)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine
+            .memory
+            .write(CODE, &code)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+
+        for (i, (_, remu, _)) in GP.iter().enumerate() {
+            engine.reg_write(*remu, seed(i));
+        }
+        // Стек внутри отображённой страницы, чтобы push и pop были законны.
+        engine.reg_write(RemuReg::RSP, DATA + 0x800);
+
+        engine
+            .emu_start(CODE, CODE + code.len() as u64, 0, 0)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+
+        // ── Проверяемое: наш лифтер плюс интерпретатор ───────────────────
+        let mut decoder = Decoder::with_ip(self.bits, &code, CODE, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+
+        let lifter = X86Lifter::new(self.bits);
+        let mut ir = FuncIr::new();
+        lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+
+        let mut machine = Machine::new(regfile::REG_FILE_BYTES);
+        machine.map(DATA, PAGE);
+        for (i, (offset, _, _)) in GP.iter().enumerate() {
+            machine
+                .write(&Varnode::reg(*offset, 8), seed(i))
+                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+        }
+        machine
+            .write(&Varnode::reg(32, 8), DATA + 0x800)
+            .map_err(|e| OracleError::Interpret(e.to_string()))?;
+
+        if sabotage {
+            // Подменить один регистр после подъёма: сравнение обязано это
+            // заметить, иначе оно ничего не сравнивает.
+            machine
+                .write(&Varnode::reg(0, 8), 0xDEAD_BEEF_DEAD_BEEF)
+                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+        }
+
+        for (_, op) in ir.ops() {
+            machine.step_op(op).map_err(|e| OracleError::Interpret(e.to_string()))?;
+        }
+
+        // ── Сравнение ────────────────────────────────────────────────────
+        for (offset, remu, name) in GP {
+            let emulated = engine.reg_read(*remu);
+            let lifted = machine
+                .read(&Varnode::reg(*offset, 8))
+                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            if emulated != lifted {
+                return Err(OracleError::Diverged(Divergence {
+                    what: (*name).into(),
+                    emulated,
+                    lifted,
+                }));
+            }
+        }
+
+        Ok(())
+    }
+}
