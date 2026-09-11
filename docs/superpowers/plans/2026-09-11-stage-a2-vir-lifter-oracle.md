@@ -3041,6 +3041,41 @@ fn a_shift_count_is_masked_by_the_operand_width() {
 }
 
 #[test]
+fn a_shift_by_one_sets_overflow_the_way_the_processor_does() {
+    // Единственный счётчик, при котором OF определён, и определён по-разному
+    // для трёх инструкций. Первый случай — тот, который прошлая редакция
+    // проваливала бы: старшие два бита различаются, и OF обязан стать
+    // единицей.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, 0x4000_0000_0000_0000i64)?;
+        a.shl(rax, 1u32)
+    })
+    .expect("shl на единицу, старшие биты различны");
+
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.shl(rax, 1u32)
+    })
+    .expect("shl на единицу, старшие биты одинаковы");
+
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.shr(rax, 1u32)
+    })
+    .expect("shr на единицу со старшим битом");
+
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -1i64)?;
+        a.sar(rax, 1u32)
+    })
+    .expect("sar на единицу");
+}
+
+#[test]
 fn a_shift_by_cl_agrees() {
     let mut o = Oracle::new(64);
     o.check(|a| {
@@ -3065,8 +3100,46 @@ use iced_x86::{Instruction, Mnemonic};
 use vect_ir::{OpCode, Varnode};
 
 use super::operand::{Emitter, read_operand, write_operand};
-use super::regfile::{AF, CF, OF};
+use super::regfile::{AF, CF, OF, PF, SF, ZF};
 use crate::LiftError;
+
+/// Смешать два кандидата в `flag` по предикатам, которые в сумме дают
+/// единицу: `flag = a_val * a_pred + b_val * b_pred`.
+///
+/// IR не умеет ветвиться внутри инструкции, поэтому выбор между «новым» и
+/// «старым» значением флага — умножение на предикат, а не `if`. Один и тот же
+/// варнод может быть входом и выходом: обе операции `IntMult` читают его
+/// раньше, чем финальный `IntOr` в него запишет.
+fn mux_flag(
+    e: &mut Emitter<'_>,
+    flag: Varnode,
+    a_val: Varnode,
+    a_pred: Varnode,
+    b_val: Varnode,
+    b_pred: Varnode,
+) {
+    let ta = e.temp(1);
+    let tb = e.temp(1);
+    e.binary(OpCode::IntMult, ta, a_val, a_pred);
+    e.binary(OpCode::IntMult, tb, b_val, b_pred);
+    e.binary(OpCode::IntOr, flag, ta, tb);
+}
+
+/// Старший бит значения как однобайтовый предикат.
+fn msb_of(e: &mut Emitter<'_>, v: Varnode) -> Varnode {
+    let shifted = e.temp(v.size);
+    e.binary(
+        OpCode::IntRight,
+        shifted,
+        v,
+        Varnode::constant(u64::from(v.size) * 8 - 1, v.size),
+    );
+    let low = e.temp(1);
+    e.binary(OpCode::SubPiece, low, shifted, Varnode::constant(0, 1));
+    let bit = e.temp(1);
+    e.binary(OpCode::IntAnd, bit, low, Varnode::constant(1, 1));
+    bit
+}
 
 impl super::X86Lifter {
     pub(super) fn lift_shift(
@@ -3131,35 +3204,98 @@ impl super::X86Lifter {
         e.binary(OpCode::SubPiece, low, cf_bit, Varnode::constant(0, 1));
         e.binary(OpCode::IntAnd, cf_value, low, Varnode::constant(1, 1));
 
-        // Сдвиг на ноль не трогает ни одного флага. Поэтому CF пишется под
-        // условием, а не безусловно: `cf = (count != 0) ? cf_value : cf`.
+        // Сдвиг на ноль не трогает ни одного флага — архитектура формулирует
+        // это без исключений («if the count is 0, the flags are not
+        // affected»), не только для CF. Оракул подтвердил это на практике:
+        // первая версия этого файла считала CF условно, а ZF/SF/PF безусловно
+        // от результата, и `shl rax, 64` (счётчик маскируется в ноль) разошлась
+        // по PF — лифтер пересчитал чётность результата, хотя маска обнулила
+        // сдвиг и настоящий процессор флаг не тронул. Поэтому предикат общий,
+        // и под ним — все шесть флагов, а не только перенос.
         let nonzero = e.temp(1);
         e.binary(OpCode::IntNotEqual, nonzero, count, Varnode::constant(0, a.size));
-        let keep = e.temp(1);
-        let take = e.temp(1);
         let not_nonzero = e.temp(1);
         e.unary(OpCode::BoolNot, not_nonzero, nonzero);
-        e.binary(OpCode::IntMult, take, cf_value, nonzero);
-        e.binary(OpCode::IntMult, keep, CF, not_nonzero);
-        e.binary(OpCode::IntOr, CF, take, keep);
 
-        // OF определён только для сдвига на единицу; при остальных счётчиках
-        // архитектура его не задаёт. Обнуляем и полагаемся на оракул: если эта
-        // машина делает иначе, он скажет.
-        e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
-        e.unary(OpCode::Copy, AF, Varnode::constant(0, 1));
+        // CF: новое значение при ненулевом счётчике, иначе прежнее.
+        mux_flag(&mut e, CF, cf_value, nonzero, CF, not_nonzero);
+
+        // OF при сдвиге ровно на единицу архитектура определяет — и определяет
+        // по-своему для каждой из трёх инструкций. Обнулять его и здесь, как
+        // делала первая редакция, значит расходиться с процессором на всяком
+        // `shl`/`shr` на единицу, где условие выполняется. Ревью нашло это,
+        // посмотрев в эмулятор, а не в тесты: единственный тест со счётчиком
+        // один проходил по совпадению — у его операнда оба старших бита
+        // нулевые.
+        //
+        // При счётчике больше единицы архитектура OF не задаёт, и эта машина
+        // его обнуляет; при нулевом флаг обязан остаться прежним, как и все
+        // остальные. Отсюда выбор из трёх, а не из двух.
+        let is_one = e.temp(1);
+        e.binary(OpCode::IntEqual, is_one, count, Varnode::constant(1, a.size));
+        let not_one = e.temp(1);
+        e.unary(OpCode::BoolNot, not_one, is_one);
+
+        let of_at_one = e.temp(1);
+        match m {
+            // Старший бит результата в XOR с перенесённым — то же самое, что
+            // «старшие два бита исходного различаются».
+            Mnemonic::Shl => {
+                let msb_res = msb_of(&mut e, result);
+                e.binary(OpCode::IntXor, of_at_one, msb_res, cf_value);
+            }
+            // Старший бит исходного значения.
+            Mnemonic::Shr => {
+                let msb_a = msb_of(&mut e, a);
+                e.unary(OpCode::Copy, of_at_one, msb_a);
+            }
+            // У `sar` OF ноль при любом счётчике — это точное правило, а не
+            // приближение.
+            _ => e.unary(OpCode::Copy, of_at_one, Varnode::constant(0, 1)),
+        }
+
+        let of_when_shifted = e.temp(1);
+        mux_flag(
+            &mut e,
+            of_when_shifted,
+            of_at_one,
+            is_one,
+            Varnode::constant(0, 1),
+            not_one,
+        );
+        mux_flag(&mut e, OF, of_when_shifted, nonzero, OF, not_nonzero);
+
+        // AF после сдвига не определён вовсе; эта машина его обнуляет.
+        mux_flag(&mut e, AF, Varnode::constant(0, 1), nonzero, AF, not_nonzero);
+
+        // ZF/SF/PF считает общий `alu_result_flags`, который пишет прямо в
+        // регистры флагов, — поэтому старые значения снимаются заранее, а
+        // после вызова записанные им «новые» смешиваются со снятыми по тому
+        // же предикату.
+        let old_zf = e.temp(1);
+        let old_sf = e.temp(1);
+        let old_pf = e.temp(1);
+        e.unary(OpCode::Copy, old_zf, ZF);
+        e.unary(OpCode::Copy, old_sf, SF);
+        e.unary(OpCode::Copy, old_pf, PF);
 
         super::alu_result_flags(&mut e, result);
+
+        mux_flag(&mut e, ZF, ZF, nonzero, old_zf, not_nonzero);
+        mux_flag(&mut e, SF, SF, nonzero, old_sf, not_nonzero);
+        mux_flag(&mut e, PF, PF, nonzero, old_pf, not_nonzero);
+
         write_operand(&mut e, insn, 0, result, ptr, bits)
     }
 }
 ```
 
 Задача 8 уже объявила `alu_result_flags` как `pub(super)`. Реэкспортировать её из
-`mod.rs`, чтобы сосед звал через `super::`:
+`mod.rs`, чтобы сосед звал через `super::` — **обычным `use`, не `pub(super) use`**:
+реэкспорт с видимостью шире, чем у самого элемента, это ошибка E0364.
 
 ```rust
-pub(super) use alu::alu_result_flags;
+use alu::alu_result_flags;
 ```
 
 Добавить в диспетчер `lift`:
