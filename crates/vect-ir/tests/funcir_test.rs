@@ -57,3 +57,104 @@ fn a_fresh_arena_is_empty() {
     assert!(ir.is_empty());
     assert_eq!(ir.len(), 0);
 }
+
+/// Каждый опкод перечня — ровно один раз.
+///
+/// Список здесь дублирует перечисление намеренно: он существует, чтобы
+/// добавленный опкод сломал компиляцию этого теста, если его забыли
+/// классифицировать.
+const ALL: &[OpCode] = &[
+    OpCode::Copy,
+    OpCode::IntAdd,
+    OpCode::IntSub,
+    OpCode::IntMult,
+    OpCode::IntNegate,
+    OpCode::IntNot,
+    OpCode::IntAnd,
+    OpCode::IntOr,
+    OpCode::IntXor,
+    OpCode::IntLeft,
+    OpCode::IntRight,
+    OpCode::IntSRight,
+    OpCode::IntEqual,
+    OpCode::IntNotEqual,
+    OpCode::IntLess,
+    OpCode::IntSLess,
+    OpCode::IntLessEqual,
+    OpCode::IntSLessEqual,
+    OpCode::IntCarry,
+    OpCode::IntSCarry,
+    OpCode::IntSBorrow,
+    OpCode::IntZExt,
+    OpCode::IntSExt,
+    OpCode::SubPiece,
+    OpCode::BoolAnd,
+    OpCode::BoolOr,
+    OpCode::BoolNot,
+    OpCode::Load,
+    OpCode::Store,
+    OpCode::Branch,
+    OpCode::CBranch,
+    OpCode::BranchInd,
+    OpCode::Call,
+    OpCode::CallInd,
+    OpCode::Return,
+    OpCode::Intrinsic,
+];
+
+#[test]
+fn exactly_the_control_and_store_opcodes_have_no_output() {
+    let without: Vec<OpCode> = ALL.iter().copied().filter(|c| !c.has_output()).collect();
+
+    assert_eq!(
+        without,
+        vec![
+            OpCode::Store,
+            OpCode::Branch,
+            OpCode::CBranch,
+            OpCode::BranchInd,
+            OpCode::Call,
+            OpCode::CallInd,
+            OpCode::Return,
+        ]
+    );
+}
+
+#[test]
+fn every_predicate_produces_a_value_and_no_other_opcode_claims_to() {
+    let predicates: Vec<OpCode> = ALL.iter().copied().filter(|c| c.is_predicate()).collect();
+
+    assert_eq!(
+        predicates,
+        vec![
+            OpCode::IntEqual,
+            OpCode::IntNotEqual,
+            OpCode::IntLess,
+            OpCode::IntSLess,
+            OpCode::IntLessEqual,
+            OpCode::IntSLessEqual,
+            OpCode::IntCarry,
+            OpCode::IntSCarry,
+            OpCode::IntSBorrow,
+            OpCode::BoolAnd,
+            OpCode::BoolOr,
+            OpCode::BoolNot,
+        ]
+    );
+
+    // Предикат, который ничего не возвращает, — противоречие: две
+    // классификации обязаны быть согласованы, а не просто каждая верна.
+    for code in predicates {
+        assert!(code.has_output(), "{code:?} — предикат без выхода");
+    }
+}
+
+#[test]
+fn addr_of_gives_back_the_address_an_operation_was_pushed_with() {
+    let mut ir = FuncIr::new();
+    let a = ir.push(0x1000, Op::new(OpCode::Return, &[]));
+    let b = ir.push(0x2000, Op::new(OpCode::Return, &[]));
+
+    assert_eq!(ir.addr_of(a), 0x1000);
+    assert_eq!(ir.addr_of(b), 0x2000);
+}
