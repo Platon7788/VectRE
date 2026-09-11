@@ -166,6 +166,28 @@ fn undefined_flags(insn: &Instruction) -> Flags {
                 _ => Flags::OF,
             }
         }
+        // «The AF flag is undefined.» — для and/or/xor/test.
+        M::And | M::Or | M::Xor | M::Test => Flags::AF,
+        // «The OF flag is affected only for 1-bit shifts; otherwise, it is
+        // undefined. … The AF flag is undefined.» — при ненулевом счётчике;
+        // при нуле после маски флаги не тронуты, и это определено. Та же
+        // форма, что у поворотов: счётчик из кодировки маскируется шириной;
+        // у формы с `cl` счётчик в состоянии — OF и AF не сравниваются.
+        M::Shl | M::Shr | M::Sar => {
+            if insn.op1_kind() != OpKind::Immediate8 {
+                return Flags::OF | Flags::AF;
+            }
+            let width = match insn.op0_kind() {
+                OpKind::Register => insn.op0_register().size(),
+                _ => insn.memory_size().size(),
+            };
+            let mask = if width == 8 { 0x3F } else { 0x1F };
+            match insn.immediate8() & mask {
+                0 => Flags::empty(),
+                1 => Flags::AF,
+                _ => Flags::OF | Flags::AF,
+            }
+        }
         _ => Flags::empty(),
     }
 }

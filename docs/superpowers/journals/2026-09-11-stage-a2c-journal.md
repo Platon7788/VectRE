@@ -186,3 +186,54 @@ Census (`vectre census`, все пять образов, до/после):
 `kernel32.dll` остались `Unpckhpd_xmm_xmmm128` и `Pextrw_r32_xmm_imm8` — вне
 области этой задачи. Ни на одном образе не появилось новых отказов и не
 разошлась семантика.
+
+### Задача 5 — сдвиги и логика не пишут неопределённые флаги
+
+`lift_shift` (`shift.rs`) обнулял `AF` при любом ненулевом счётчике и `OF`
+при счётчике больше единицы — SDM обоих не задаёт, но «не задаёт» в
+branchless IR обязано означать «прежнее значение через `mux_flag`», как уже
+делает `lift_rotate` для своего `OF`, а не «обнулить». `lift_alu` (`alu.rs`)
+обнулял `AF` в ветках `And`/`Test`/`Or`/`Xor` тем же способом. Правка:
+у сдвига `OF` теперь смешивается между `of_at_one` (счётчик — единица) и
+прежним значением `OF` (счётчик не единица, включая ноль — предикат
+`not_one`, а не `not_nonzero`), а `AF` у сдвига и у всех четырёх логических
+не пишется вовсе. Импорт `AF` из `regfile` в `shift.rs` убран — после
+правки идентификатор там больше не встречается.
+
+RED (после правки лифтера, до расширения `undefined_flags`):
+`cargo test -p vect-lift --test oracle_mode64` — 9 упавших из 81, первым по
+имени (`--test-threads=1`, сортировка по названию теста) —
+`a_lock_prefix_changes_nothing_for_one_thread`:
+`Diverged(Divergence { what: "AF", state: 7, emulated: 0, lifted: 1 })`.
+Остальные восемь падений той же формы (`AF`, `state: 7`) — на
+`a_rep_with_a_zero_counter_touches_nothing`, `a_shift_by_cl_agrees`,
+`a_shift_by_one_sets_overflow_the_way_the_processor_does`,
+`a_shift_count_is_masked_by_the_operand_width`,
+`an_arithmetic_shift_of_a_negative_value_agrees`,
+`logical_operations_clear_carry_and_overflow`,
+`rep_stos_and_movs_run_rcx_times_and_leave_rcx_at_zero`,
+`shifts_by_an_immediate_agree` — то есть все тесты, где на пути
+исполнения встречается сдвиг или логическая операция, независимо от того,
+что называет само имя теста (`lock or`, `rep stosb/stosq` — тоже задевают
+`AF` через общий регистровый файл).
+
+`undefined_flags` расширен веткой `And | Or | Xor | Test => AF` и веткой
+`Shl | Shr | Sar`, зеркальной уже существующей для поворотов: форма не
+`Immediate8` (счётчик в `cl`, в состоянии, оракулу не виден) исключает
+`OF | AF` всегда; форма `Immediate8` берёт счётчик из кодировки, маскирует
+его шириной операнда (`0x3F` для восьми байт, иначе `0x1F`) и исключает
+`Flags::empty()` при нуле, `AF` при единице, `OF | AF` иначе. Форма
+`shl r, 1` (`D1 /4`) проверена decode-проверкой: `iced` кодирует
+`a.shl(eax, 1u32)` как `Code::Shl_rm32_1` (байты `d1 e0`), и на нём
+`insn.op1_kind() == OpKind::Immediate8`, `insn.immediate8() == 1` — ветка
+`match ... & mask { 1 => Flags::AF, ... }` берёт эту форму корректно;
+временный тест с этой проверкой запускался и был удалён, в дереве не
+остался.
+
+GREEN: `cargo test -p vect-lift` — 81 + 11 тестов, все прошли;
+`cargo test --workspace` — весь набор зелёный. `cargo fmt --check` и
+`cargo clippy --workspace --all-targets -- -D warnings` тоже чисты — лишний
+импорт `AF` в `shift.rs` не остался.
+
+Census не запускался: задача не меняет census (без новых инструкций),
+только флаги уже поддержанных мнемоник.

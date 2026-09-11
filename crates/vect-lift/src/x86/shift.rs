@@ -2,7 +2,7 @@ use iced_x86::{Instruction, Mnemonic};
 use vect_ir::{OpCode, Varnode};
 
 use super::operand::{Emitter, read_operand, write_operand};
-use super::regfile::{AF, CF, OF, PF, SF, ZF};
+use super::regfile::{CF, OF, PF, SF, ZF};
 use crate::LiftError;
 
 /// Смешать два кандидата в `flag` по предикатам, которые в сумме дают
@@ -168,12 +168,13 @@ impl super::X86Lifter {
             _ => e.unary(OpCode::Copy, of_at_one, Varnode::constant(0, 1)),
         }
 
-        let of_when_shifted = e.temp(1);
-        mux_flag(&mut e, of_when_shifted, of_at_one, is_one, Varnode::constant(0, 1), not_one);
-        mux_flag(&mut e, OF, of_when_shifted, nonzero, OF, not_nonzero);
+        // OF определён только при счётчике-единице; при большем SDM его не
+        // задаёт — и он не пишется: прежнее значение остаётся, как у
+        // поворотов. Первая редакция обнуляла его, потому что так делал
+        // remu64, — тюнинг под эмулятор, а не под архитектуру.
+        mux_flag(&mut e, OF, of_at_one, is_one, OF, not_one);
 
-        // AF после сдвига не определён вовсе; эта машина его обнуляет.
-        mux_flag(&mut e, AF, Varnode::constant(0, 1), nonzero, AF, not_nonzero);
+        // AF после сдвига не определён — и не пишется вовсе.
 
         // ZF/SF/PF считает общий `alu_result_flags`, который пишет прямо в
         // регистры флагов, — поэтому старые значения снимаются заранее, а

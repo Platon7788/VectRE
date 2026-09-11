@@ -221,22 +221,18 @@ impl super::X86Lifter {
                 e.binary(OpCode::IntAnd, result, a, b);
                 e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
                 e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
-                // AF после логической операции не определён архитектурно.
-                // Обнуляем, потому что так делает эта машина, и оракул это
-                // проверит; если разойдёмся — разойдёмся громко.
-                e.unary(OpCode::Copy, AF, Varnode::constant(0, 1));
+                // AF после логической операции SDM не задаёт — и он не
+                // пишется. Оракул его для этих мнемоник не сравнивает.
             }
             Mnemonic::Or => {
                 e.binary(OpCode::IntOr, result, a, b);
                 e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
                 e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
-                e.unary(OpCode::Copy, AF, Varnode::constant(0, 1));
             }
             Mnemonic::Xor => {
                 e.binary(OpCode::IntXor, result, a, b);
                 e.unary(OpCode::Copy, CF, Varnode::constant(0, 1));
                 e.unary(OpCode::Copy, OF, Varnode::constant(0, 1));
-                e.unary(OpCode::Copy, AF, Varnode::constant(0, 1));
             }
             other => return Err(LiftError::Unsupported(format!("{other:?}"))),
         }
