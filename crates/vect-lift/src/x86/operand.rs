@@ -68,6 +68,22 @@ pub fn effective_address(
     let mnemonic = format!("{:?}", insn.mnemonic());
     let addr = e.temp(ptr_size);
 
+    // Сегментный префикс молчаливо выбрасывать нельзя. `gs:[0x30]` — это не
+    // линейный адрес 0x30, а смещение от базы сегмента, которую эта стадия не
+    // моделирует вовсе. Разница не теоретическая: по `gs:[0x30]` лежит TEB, а
+    // по `gs:[0x28]` — стековый маркер, и в прологах MSVC под x64 они
+    // встречаются постоянно. Подъём без префикса дал бы чтение по адресу 0x30
+    // с тем же уверенным видом, что и настоящее.
+    //
+    // Отказ, а не догадка: базы сегментов — работа A2b, и до тех пор честнее
+    // сказать «не умею», чем посчитать не тот адрес.
+    if insn.segment_prefix() != iced_x86::Register::None {
+        return Err(LiftError::Unsupported(format!(
+            "{mnemonic} с сегментным префиксом {:?}",
+            insn.segment_prefix()
+        )));
+    }
+
     let base = insn.memory_base();
     let index = insn.memory_index();
     let disp = insn.memory_displacement64();

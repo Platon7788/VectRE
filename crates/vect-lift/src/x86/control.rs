@@ -16,23 +16,40 @@ impl super::X86Lifter {
         let sp = Varnode::reg(32, ptr);
 
         match insn.mnemonic() {
-            Mnemonic::Jmp => {
-                let target = Varnode::constant(insn.near_branch_target(), 8);
-                e.push(Op::new(OpCode::Branch, &[target]));
-                Ok(())
-            }
+            Mnemonic::Jmp => match transfer_target(&mut e, insn, ptr)? {
+                Target::Static(addr) => {
+                    e.push(Op::new(OpCode::Branch, &[Varnode::constant(addr, 8)]));
+                    Ok(())
+                }
+                Target::Computed(vn) => {
+                    e.push(Op::new(OpCode::BranchInd, &[vn]));
+                    Ok(())
+                }
+            },
             Mnemonic::Call => {
                 // Адрес возврата ложится на стек перед передачей управления.
                 // Шаг — у декодера: у ближнего вызова он совпадает с
                 // указательной шириной, но пусть это будет следствием, а не
                 // предположением.
                 let step = super::data::stack_delta(insn)?;
+
+                // Цель вычисляется ДО сдвига указателя: у `call [rsp+8]` она
+                // лежит в стеке, и посчитать её после — значит прочитать не
+                // ту ячейку. Та же ловушка, что у `push rsp`, и закрывается
+                // она тем же — порядком, а не разбором случаев.
+                let target = transfer_target(&mut e, insn, ptr)?;
+
                 let ret = Varnode::constant(insn.next_ip(), ptr);
                 let slot = e.temp(ptr);
                 e.binary(OpCode::IntSub, sp, sp, Varnode::constant(step.unsigned_abs(), sp.size));
                 e.unary(OpCode::Copy, slot, sp);
                 e.push(Op::new(OpCode::Store, &[slot, ret]));
-                e.push(Op::new(OpCode::Call, &[Varnode::constant(insn.near_branch_target(), 8)]));
+                match target {
+                    Target::Static(addr) => {
+                        e.push(Op::new(OpCode::Call, &[Varnode::constant(addr, 8)]))
+                    }
+                    Target::Computed(vn) => e.push(Op::new(OpCode::CallInd, &[vn])),
+                }
                 Ok(())
             }
             Mnemonic::Ret => {
@@ -60,6 +77,58 @@ impl super::X86Lifter {
                 e.push(Op::new(OpCode::CBranch, &[target, cond]));
                 Ok(())
             }
+        }
+    }
+}
+
+/// Куда уходит управление: адрес, известный на месте, или величина, которую
+/// придётся считать.
+enum Target {
+    Static(u64),
+    Computed(Varnode),
+}
+
+/// Цель `jmp` или `call`, честно разобранная по виду операнда.
+///
+/// Существует потому, что `near_branch_target()` отвечает НУЛЁМ на всякий
+/// операнд, который не является ближним переходом, — это прямо записано в
+/// iced. Спрашивать её не глядя значило бы поднимать `jmp rax` и `call [rax]`
+/// как переход по адресу ноль: адрес, которого в образе не было, поданный
+/// анализу с тем же видом, что и настоящий. У `call rax` при этом верно
+/// считается стек, отчего подделка выглядит совершенно здоровой.
+///
+/// `BranchInd` и `CallInd` в наборе опкодов есть с самого начала и до сих пор
+/// не порождались ничем — вот их место. Куда именно уйдёт управление, решит
+/// A3: здесь достаточно сказать правду о том, что адрес вычисляемый.
+///
+/// Дальний переход отвергается: у него есть ещё и селектор сегмента, которого
+/// эта стадия не моделирует, и делать вид, что смещения достаточно, — тот же
+/// самый правдоподобный неверный ответ.
+fn transfer_target(e: &mut Emitter<'_>, insn: &Instruction, ptr: u16) -> Result<Target, LiftError> {
+    use iced_x86::OpKind;
+    match insn.op0_kind() {
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            Ok(Target::Static(insn.near_branch_target()))
+        }
+        OpKind::Register | OpKind::Memory => {
+            // Ширина цели обязана быть указательной. У дальней формы
+            // (`jmp far [rax]`) операнд — тоже «память», но в нём лежат
+            // смещение И селектор сегмента, то есть шесть или десять байт;
+            // прочитать их как обычный указатель значило бы взять половину
+            // адреса за целый. Вид операнда этих двух форм не различает —
+            // различает ширина.
+            let target = super::operand::read_operand(e, insn, 0, ptr)?;
+            if target.size != ptr {
+                return Err(LiftError::Unsupported(format!(
+                    "{:?} с целью шириной {} байт вместо {ptr}",
+                    insn.mnemonic(),
+                    target.size
+                )));
+            }
+            Ok(Target::Computed(target))
+        }
+        other => {
+            Err(LiftError::Unsupported(format!("{:?} с целью вида {other:?}", insn.mnemonic())))
         }
     }
 }

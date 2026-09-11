@@ -313,6 +313,39 @@ impl Oracle {
             }
         }
 
+        // Страница данных целиком.
+        //
+        // Без этого всё, чей единственный след — запись в память, оракулом не
+        // проверялось вовсе: `mov [rsp+8], rcx` подтверждал только, что RSP
+        // не сдвинулся, а тест, названный «call кладёт на стек адрес
+        // возврата», не мог посмотреть, что именно там оказалось. Проверка
+        // стоит четыре тысячи сравнений на тест — доли миллисекунды — и
+        // первым же запуском нашла `push rsp`, который клал уже сдвинутый
+        // указатель вместо прежнего.
+        //
+        // Сравнивается вся страница, а не тронутые адреса: лишняя запись мимо
+        // цели — такое же расхождение, как отсутствующая, и перечислять
+        // заранее, куда инструкции позволено писать, значило бы проверять
+        // список вместо памяти.
+        let mut emulated_page = vec![0u8; PAGE];
+        engine
+            .memory
+            .read(DATA, &mut emulated_page)
+            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        for (i, expected) in emulated_page.iter().enumerate() {
+            let at = DATA + i as u64;
+            let lifted = machine
+                .read(&Varnode::ram(at, 1))
+                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            if u64::from(*expected) != lifted {
+                return Err(OracleError::Diverged(Divergence {
+                    what: format!("память по {at:#x}"),
+                    emulated: u64::from(*expected),
+                    lifted,
+                }));
+            }
+        }
+
         Ok(())
     }
 }

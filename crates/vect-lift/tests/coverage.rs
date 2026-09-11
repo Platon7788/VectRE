@@ -160,6 +160,82 @@ fn an_instruction_outside_the_stage_is_refused_not_silently_dropped() {
 }
 
 #[test]
+fn an_indirect_transfer_says_the_target_is_computed_not_that_it_is_zero() {
+    use vect_ir::OpCode;
+
+    // `near_branch_target()` отвечает нулём на всякий операнд, который не
+    // ближний переход. Подъём, спрашивающий её не глядя, отправлял `jmp rax`
+    // на адрес ноль — адреса, которого в образе не было, поданного анализу с
+    // тем же видом, что и настоящий. У `call rax` при этом верно считался
+    // стек, отчего подделка выглядела здоровой.
+    let cases: &[(&str, &[u8], OpCode)] = &[
+        ("jmp rax", &[0xFF, 0xE0], OpCode::BranchInd),
+        ("jmp [rax]", &[0xFF, 0x20], OpCode::BranchInd),
+        ("call rax", &[0xFF, 0xD0], OpCode::CallInd),
+        ("call [rax]", &[0xFF, 0x10], OpCode::CallInd),
+    ];
+
+    for (name, code, expected) in cases {
+        let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+        let mut ir = FuncIr::new();
+        X86Lifter::new(64).lift(&insn, &mut ir).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let (_, last) = ir.ops().last().expect("хоть одна операция");
+        assert_eq!(last.code, *expected, "{name}: не тот опкод передачи управления");
+        assert_ne!(
+            last.inputs[0].space,
+            vect_ir::Space::Const,
+            "{name}: цель осталась константой — это и был выдуманный адрес"
+        );
+    }
+}
+
+#[test]
+fn an_instruction_with_a_condition_code_that_does_not_branch_is_refused() {
+    // `setcc` и `cmovcc` несут код условия и никуда не переходят. Отбор
+    // условных переходов по наличию кода условия захватывал и их: `cmovs
+    // eax, ecx` поднимался как `CBranch 0x0, SF` — пересылка данных,
+    // превращённая в ветвление, да ещё с выдуманной целью.
+    //
+    // Нашлось это прогоном по настоящему notepad.exe, а не тестом: в тысяче
+    // инструкций таких нашлось шесть. Поэтому тест и стоит здесь — чтобы
+    // второй раз искать не пришлось.
+    let cases: &[(&str, &[u8])] = &[
+        // 0f 45 c1 — cmovne eax, ecx
+        ("cmovne eax, ecx", &[0x0F, 0x45, 0xC1]),
+        // 0f 48 c1 — cmovs eax, ecx
+        ("cmovs eax, ecx", &[0x0F, 0x48, 0xC1]),
+        // 0f 95 c0 — setne al
+        ("setne al", &[0x0F, 0x95, 0xC0]),
+    ];
+
+    for (name, code) in cases {
+        assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
+    }
+}
+
+#[test]
+fn a_far_transfer_is_refused_because_its_segment_is_not_modelled() {
+    // У дальнего перехода есть селектор сегмента, которого стадия не знает.
+    // Сделать вид, что смещения достаточно, — тот же правдоподобный неверный
+    // ответ, что и ноль вместо вычисляемой цели.
+    // ff /5 — jmp far [rax].
+    assert_eq!(lift_one(64, &[0xFF, 0x28]), Lifted::Refused);
+}
+
+#[test]
+fn a_segment_override_is_refused_not_read_as_a_linear_address() {
+    // 65 48 8b 04 25 30 00 00 00 — mov rax, gs:[0x30]. По этому адресу лежит
+    // TEB, а по gs:[0x28] — стековый маркер; в прологах MSVC под x64 они
+    // встречаются постоянно. Подъём без учёта префикса дал бы чтение по
+    // линейному адресу 0x30 с тем же уверенным видом, что и настоящее.
+    let code = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00];
+    assert_eq!(lift_one(64, &code), Lifted::Refused);
+}
+
+#[test]
 fn a_nop_is_accepted_and_produces_nothing_which_is_not_the_same_as_refused() {
     // `nop` — единственная инструкция стадии, законно дающая ноль операций.
     // Тест закрепляет, что это отдельный исход: если однажды `nop` начнёт
