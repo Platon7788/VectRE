@@ -4,12 +4,15 @@
 mod alu;
 mod operand;
 pub mod regfile;
+mod shift;
 
 use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
 
 use crate::{LiftError, Lifter};
 use operand::Emitter;
+
+use alu::alu_result_flags;
 
 /// Подъём x86 в VIR-Low.
 ///
@@ -44,6 +47,7 @@ impl Lifter for X86Lifter {
             | Mnemonic::Dec
             | Mnemonic::Neg
             | Mnemonic::Not => self.lift_alu(insn, out),
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => self.lift_shift(insn, out),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),
         }
     }

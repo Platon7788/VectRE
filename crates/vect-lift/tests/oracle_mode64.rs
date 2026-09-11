@@ -196,3 +196,44 @@ fn arithmetic_with_a_memory_operand_agrees() {
     let mut o = Oracle::new(64);
     o.check(|a| a.sub(qword_ptr(rsp), rcx)).expect("sub [rsp], rcx");
 }
+
+#[test]
+fn shifts_by_an_immediate_agree() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.shl(rax, 4u32)).expect("shl rax, 4");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.shr(rax, 4u32)).expect("shr rax, 4");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.sar(rax, 4u32)).expect("sar rax, 4");
+}
+
+#[test]
+fn an_arithmetic_shift_of_a_negative_value_agrees() {
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rax, -8i64)?;
+        a.sar(rax, 2u32)
+    })
+    .expect("sar отрицательного");
+}
+
+#[test]
+fn a_shift_count_is_masked_by_the_operand_width() {
+    // 64 маскируется в 0 при 64-битном операнде — то есть сдвига не будет, и
+    // флаги остаются нетронутыми.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.shl(rax, 64u32)).expect("shl rax, 64");
+    // А при 32-битном операнде маска пятибитная: 33 это сдвиг на 1.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.shl(eax, 33u32)).expect("shl eax, 33");
+}
+
+#[test]
+fn a_shift_by_cl_agrees() {
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rcx, 3i64)?;
+        a.shl(rax, cl)
+    })
+    .expect("shl rax, cl");
+}
