@@ -40,18 +40,71 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("push", &|a| a.push(rax));
         add("pop", &|a| a.pop(rax));
         add("ret", &|a| a.ret());
+        // Единственная мнемоника, которой в 32-битном режиме не бывает: тот
+        // же опкод декодер читает там как другую инструкцию.
+        add("movsxd", &|a| a.movsxd(rax, ecx));
     } else {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
         add("sub", &|a| a.sub(eax, ecx));
         add("cmp", &|a| a.cmp(eax, ecx));
+        add("and", &|a| a.and(eax, ecx));
+        add("or", &|a| a.or(eax, ecx));
         add("xor", &|a| a.xor(eax, ecx));
+        add("test", &|a| a.test(eax, ecx));
+        add("inc", &|a| a.inc(eax));
+        add("dec", &|a| a.dec(eax));
+        add("neg", &|a| a.neg(eax));
+        add("not", &|a| a.not(eax));
         add("shl", &|a| a.shl(eax, 1u32));
+        add("shr", &|a| a.shr(eax, 1u32));
+        add("sar", &|a| a.sar(eax, 1u32));
         add("lea", &|a| a.lea(eax, dword_ptr(esp + 8)));
+        add("movzx", &|a| a.movzx(eax, cl));
+        add("movsx", &|a| a.movsx(eax, cl));
         add("push", &|a| a.push(eax));
         add("pop", &|a| a.pop(eax));
         add("ret", &|a| a.ret());
     }
+
+    // Передачи управления — отдельным списком, потому что каждой нужна метка,
+    // и повторить эту обвязку восемнадцать раз значило бы спрятать список за
+    // обвязкой. Кодируются одинаково в обоих режимах, поэтому ветвления по
+    // ширине здесь нет.
+    //
+    // Разбирается всё равно только первая инструкция, так что хвост из метки
+    // и `nop` на перепись не влияет — он существует, чтобы ассемблеру было
+    // куда целиться.
+    type Transfer = fn(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>;
+    const TRANSFERS: &[(&str, Transfer)] = &[
+        ("jmp", |a, t| a.jmp(t)),
+        ("call", |a, t| a.call(t)),
+        ("je", |a, t| a.je(t)),
+        ("jne", |a, t| a.jne(t)),
+        ("jb", |a, t| a.jb(t)),
+        ("jae", |a, t| a.jae(t)),
+        ("jbe", |a, t| a.jbe(t)),
+        ("ja", |a, t| a.ja(t)),
+        ("jl", |a, t| a.jl(t)),
+        ("jge", |a, t| a.jge(t)),
+        ("jle", |a, t| a.jle(t)),
+        ("jg", |a, t| a.jg(t)),
+        ("js", |a, t| a.js(t)),
+        ("jns", |a, t| a.jns(t)),
+        ("jo", |a, t| a.jo(t)),
+        ("jno", |a, t| a.jno(t)),
+        ("jp", |a, t| a.jp(t)),
+        ("jnp", |a, t| a.jnp(t)),
+    ];
+    for &(name, build) in TRANSFERS {
+        let mut a = CodeAssembler::new(bits).expect("assembler");
+        let mut target = a.create_label();
+        build(&mut a, target).expect(name);
+        a.set_label(&mut target).expect("label");
+        a.nop().expect("nop");
+        out.push((name, a.assemble(0x1000).expect("encodes")));
+    }
+
     out
 }
 
