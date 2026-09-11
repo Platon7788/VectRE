@@ -3798,6 +3798,7 @@ git commit -m "Conditional branches: the one effect the state comparison cannot 
 ## Task 12: 32-битный режим и перепись покрытия
 
 **Files:**
+- Modify: `crates/vect-lift/tests/oracle/mod.rs` (сравнение регистров по ширине режима)
 - Create: `crates/vect-lift/tests/oracle_mode32.rs`
 - Create: `crates/vect-lift/tests/coverage.rs`
 - Modify: `crates/vect-lift/src/x86/mod.rs` (док-комментарий о покрытии)
@@ -3807,6 +3808,48 @@ git commit -m "Conditional branches: the one effect the state comparison cannot 
 - Produces: доказательство, что обе ширины работают, и число, показывающее, сколько именно инструкций доказано.
 
 **Почему 32 бита — не формальность.** Половина целевых образов 32-битные. Регистровый файл общий, но ширина указателя другая, стек ходит по четыре байта, а `movsxd` в этом режиме не существует. Если что-то сломано только здесь, оракул на 64 битах этого не увидит.
+
+- [ ] **Step 0: Сравнивать ровно те биты, которые режим определяет**
+
+В 32-битном режиме старшей половины регистра не существует. И у нас, и у
+эмулятора она физически есть — оба держат восьмибайтовые слоты, — но что в
+ней лежит после 32-битной записи, архитектура не говорит: у эмулятора это
+деталь его реализации, у нас — наша. Сравнивать её значит требовать, чтобы
+две реализации совпали в том, чего нет на процессоре; первое же расхождение
+такого рода было бы не находкой, а шумом, и «починка» подогнала бы лифтер
+под чужую внутреннюю кухню.
+
+Поэтому сравнение маскируется шириной режима. В `crates/vect-lift/tests/oracle/mod.rs`
+добавить в `impl Oracle`:
+
+```rust
+    /// Маска значащих битов регистра в текущем режиме.
+    ///
+    /// Флагов это не касается: они однобитные и определены в обоих режимах.
+    fn reg_mask(&self) -> u64 {
+        if self.bits == 64 { u64::MAX } else { 0xFFFF_FFFF }
+    }
+```
+
+и применить её в сравнении регистров — обе стороны одинаково:
+
+```rust
+        let mask = self.reg_mask();
+        for (offset, remu, name) in GP {
+            let emulated = engine.reg_read(*remu) & mask;
+            let lifted = machine
+                .read(&Varnode::reg(*offset, 8))
+                .map_err(|e| OracleError::Interpret(e.to_string()))?
+                & mask;
+            if emulated != lifted {
+```
+
+То же самое — в сравнении `RIP` внутри `check_branch`.
+
+Run: `cargo test -p vect-lift`
+Expected: PASS — маска на 64 битах равна `u64::MAX`, то есть для всех
+существующих тестов это тождественная правка и ни один из них не должен
+измениться.
 
 - [ ] **Step 1: Написать падающий тест**
 
@@ -3943,12 +3986,29 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     out
 }
 
-fn lifts(bits: u32, code: &[u8]) -> bool {
+/// Что лифтер сделал с одной инструкцией.
+///
+/// Три исхода, а не два: «отказался», «поднял в операции» и «принял, но не
+/// произвёл ни одной операции». Последний законен ровно для `nop` и обязан
+/// быть отличим от отказа — иначе тест, названный «отказ, а не молчаливое
+/// выпадение», не умеет отличить одно от другого и проходит по обоим.
+#[derive(Debug, PartialEq, Eq)]
+enum Lifted {
+    Refused,
+    Empty,
+    Ops(usize),
+}
+
+fn lift_one(bits: u32, code: &[u8]) -> Lifted {
     let mut decoder = Decoder::with_ip(bits, code, 0x1000, DecoderOptions::NONE);
     let mut insn = Instruction::default();
     decoder.decode_out(&mut insn);
     let mut ir = FuncIr::new();
-    X86Lifter::new(bits).lift(&insn, &mut ir).is_ok() && !ir.is_empty()
+    match X86Lifter::new(bits).lift(&insn, &mut ir) {
+        Err(_) => Lifted::Refused,
+        Ok(()) if ir.is_empty() => Lifted::Empty,
+        Ok(()) => Lifted::Ops(ir.len()),
+    }
 }
 
 #[test]
@@ -3956,7 +4016,10 @@ fn every_mnemonic_this_stage_claims_is_actually_lifted() {
     for bits in [64u32, 32] {
         let mut missing = Vec::new();
         for (name, code) in covered(bits) {
-            if !lifts(bits, &code) {
+            // Ни одна мнемоника переписи не безоперационна, поэтому здесь
+            // требуются именно операции: `Empty` для них — такой же провал,
+            // как отказ.
+            if !matches!(lift_one(bits, &code), Lifted::Ops(_)) {
                 missing.push(format!("{name} ({bits}-bit)"));
             }
         }
@@ -3971,7 +4034,18 @@ fn an_instruction_outside_the_stage_is_refused_not_silently_dropped() {
     let mut a = CodeAssembler::new(64).expect("assembler");
     a.cpuid().expect("cpuid");
     let code = a.assemble(0x1000).expect("encodes");
-    assert!(!lifts(64, &code));
+    assert_eq!(lift_one(64, &code), Lifted::Refused);
+}
+
+#[test]
+fn a_nop_is_accepted_and_produces_nothing_which_is_not_the_same_as_refused() {
+    // `nop` — единственная инструкция стадии, законно дающая ноль операций.
+    // Тест закрепляет, что это отдельный исход: если однажды `nop` начнёт
+    // отказываться, разница будет видна здесь, а не в чужом падении.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    a.nop().expect("nop");
+    let code = a.assemble(0x1000).expect("encodes");
+    assert_eq!(lift_one(64, &code), Lifted::Empty);
 }
 ```
 
