@@ -45,7 +45,11 @@ impl<'a> Emitter<'a> {
 }
 
 /// Размер операнда в байтах.
-fn op_size(insn: &Instruction, i: u32) -> Option<u16> {
+///
+/// Открыт соседям ради тех, кому нужна ширина без чтения: `bt m, r` берёт у
+/// операнда памяти только ширину, а читает байт по другому адресу, и `Load`
+/// от `read_operand` был бы лишним чтением не того места.
+pub(super) fn op_size(insn: &Instruction, i: u32) -> Option<u16> {
     match insn.op_kind(i) {
         OpKind::Register => regfile::varnode_of(insn.op_register(i)).map(|v| v.size),
         OpKind::Memory => match insn.memory_size().size() {

@@ -457,3 +457,155 @@ fn an_fs_relative_load_reads_from_the_segment_base_in_32_bit_mode() {
     // `ds:` под 32-битным Windows — плоская модель, база ноль.
     o.check(|a| a.mov(eax, dword_ptr(esp + 0x10).ds())).expect("ds:[esp+0x10]");
 }
+
+#[test]
+fn bit_tests_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.bt(eax, ecx)).expect("bt r, r — бит по модулю 32");
+    o.check(|a| a.bt(eax, 37u32)).expect("bt r32, imm за шириной");
+    o.check(|a| a.bts(eax, ecx)).expect("bts");
+    o.check(|a| a.btr(eax, 3u32)).expect("btr");
+    o.check(|a| a.btc(ax, cx)).expect("btc r16");
+    o.check(|a| a.bts(dword_ptr(esp + 8), 9u32)).expect("bts m, imm — внутри операнда");
+    o.check(|a| a.btr(word_ptr(esp + 8), 20u32)).expect("btr m16, imm — по модулю 16");
+    o.check(|a| {
+        a.mov(ecx, 100)?;
+        a.bt(dword_ptr(esp + 8), ecx)
+    })
+    .expect("bt m, r — смещение за пределы операнда");
+    o.check(|a| {
+        a.mov(ecx, -9i32)?;
+        a.bts(dword_ptr(esp + 0x20), ecx)
+    })
+    .expect("bts m, r — отрицательное смещение");
+    o.check(|a| {
+        a.mov(ecx, -0x2000i32)?;
+        a.btc(dword_ptr(esp + 0x10), ecx)
+    })
+    .expect("btc m, r — далеко назад");
+    o.check(|a| {
+        a.mov(cx, -9i32)?;
+        a.btr(word_ptr(esp + 0x20), cx)
+    })
+    .expect("btr m16, r16 — знак из шестнадцати бит");
+}
+
+#[test]
+fn a_lock_prefix_changes_nothing_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.lock().xadd(dword_ptr(esp + 8), ecx)).expect("lock xadd");
+    o.check(|a| a.lock().or(dword_ptr(esp + 8), ecx)).expect("lock or");
+    o.check(|a| a.lock().inc(dword_ptr(esp + 8))).expect("lock inc");
+}
+
+#[test]
+fn single_string_ops_step_by_df_in_32_bit_mode() {
+    // Форм с `q` здесь нет; `lodsd` пишет `eax`, и обнулять ему нечего.
+    let mut o = Oracle::new(32);
+    o.check(|a| {
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.stosd()
+    })
+    .expect("stosd");
+    o.check(|a| {
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.stosb()
+    })
+    .expect("stosb");
+    o.check(|a| {
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.stosw()
+    })
+    .expect("stosw");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lea(edi, dword_ptr(esp + 0x200))?;
+        a.movsd()
+    })
+    .expect("movsd (string)");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lea(edi, dword_ptr(esp + 0x200))?;
+        a.movsb()
+    })
+    .expect("movsb");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lea(edi, dword_ptr(esp + 0x200))?;
+        a.movsw()
+    })
+    .expect("movsw");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lodsd()
+    })
+    .expect("lodsd");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lodsb()
+    })
+    .expect("lodsb");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lodsw()
+    })
+    .expect("lodsw");
+    o.check(|a| {
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.scasb()
+    })
+    .expect("scasb");
+    o.check(|a| {
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.scasw()
+    })
+    .expect("scasw");
+    o.check(|a| {
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.scasd()
+    })
+    .expect("scasd");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lea(edi, dword_ptr(esp + 0x200))?;
+        a.cmpsd()
+    })
+    .expect("cmpsd");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lea(edi, dword_ptr(esp + 0x200))?;
+        a.cmpsb()
+    })
+    .expect("cmpsb");
+    o.check(|a| {
+        a.lea(esi, dword_ptr(esp + 0x100))?;
+        a.lea(edi, dword_ptr(esp + 0x200))?;
+        a.cmpsw()
+    })
+    .expect("cmpsw");
+}
+
+#[test]
+fn cld_and_std_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.cld()).expect("cld");
+    o.check(|a| a.std()).expect("std");
+    o.check(|a| {
+        a.std()?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.stosd()
+    })
+    .expect("std; stosd");
+}
+
+#[test]
+fn rep_string_ops_are_refused_in_32_bit_mode() {
+    use vect_lift::LiftError;
+    let mut o = Oracle::new(32);
+    let err = o.check(|a| {
+        a.mov(ecx, 4)?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.rep().stosd()
+    });
+    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+}

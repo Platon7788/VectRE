@@ -95,6 +95,26 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         // Только с REX.W: 64-битного общего регистра в 32-битном режиме нет.
         add("movq xmm, r64", &|a| a.movq(xmm0, rax));
         add("movq r64, xmm", &|a| a.movq(rax, xmm0));
+        // Битовые проверки с памятью — по режимам из-за базы адреса; форма с
+        // регистровым смещением адресует биты за операндом и потому названа
+        // отдельно от формы с непосредственным.
+        add("bt m, r", &|a| a.bt(qword_ptr(rsp + 8), rcx));
+        add("bts m, imm", &|a| a.bts(qword_ptr(rsp + 8), 3u32));
+        add("btr m, r", &|a| a.btr(dword_ptr(rsp + 8), ecx));
+        add("btc m, imm", &|a| a.btc(word_ptr(rsp + 8), 3u32));
+        // Строковые на восемь байт — только с REX.W.
+        add("stosq", &|a| a.stosq());
+        add("movsq", &|a| a.movsq());
+        add("lodsq", &|a| a.lodsq());
+        add("scasq", &|a| a.scasq());
+        add("cmpsq", &|a| a.cmpsq());
+        // `lock` — префикс, а не мнемоника; перепись держит его здесь, чтобы
+        // форма с ним оставалась поднятой, а не выпала с новым отказом на
+        // префикс в какой-нибудь ветке.
+        add("lock xadd", &|a| a.lock().xadd(qword_ptr(rsp + 8), rcx));
+        add("lock or", &|a| a.lock().or(qword_ptr(rsp + 8), rcx));
+        add("lock inc", &|a| a.lock().inc(qword_ptr(rsp + 8)));
+        add("lock bts", &|a| a.lock().bts(qword_ptr(rsp + 8), 3u32));
     } else {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
@@ -160,6 +180,14 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("movq m64, xmm", &|a| a.movq(qword_ptr(esp + 8), xmm0));
         add("pxor r, m", &|a| a.pxor(xmm0, xmmword_ptr(esp + 0x10)));
         add("andnps r, m", &|a| a.andnps(xmm0, xmmword_ptr(esp + 0x10)));
+        add("bt m, r", &|a| a.bt(dword_ptr(esp + 8), ecx));
+        add("bts m, imm", &|a| a.bts(dword_ptr(esp + 8), 3u32));
+        add("btr m, r", &|a| a.btr(dword_ptr(esp + 8), ecx));
+        add("btc m, imm", &|a| a.btc(word_ptr(esp + 8), 3u32));
+        add("lock xadd", &|a| a.lock().xadd(dword_ptr(esp + 8), ecx));
+        add("lock or", &|a| a.lock().or(dword_ptr(esp + 8), ecx));
+        add("lock inc", &|a| a.lock().inc(dword_ptr(esp + 8)));
+        add("lock bts", &|a| a.lock().bts(dword_ptr(esp + 8), 3u32));
     }
 
     // SSE между регистрами — одним списком на оба режима: `xmm0..7` и
@@ -193,6 +221,39 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("por", |a| a.por(xmm0, xmm1)),
     ];
     for &(name, build) in VECTOR_REGISTER_FORMS {
+        add(name, &build);
+    }
+
+    // Битовые проверки в регистрах, строковые до четырёх байт и флаг
+    // направления — одним списком на оба режима: `eax`/`ecx` кодируются
+    // одинаково, а у строковых операндов нет вовсе — ширину адреса
+    // ассемблер берёт из режима, и в каждом получается своя. Строковые
+    // названы поимённо все: диспетчер отбирает их так же, и `movsd` с
+    // `cmpsd` среди них — те самые, что делят мнемонику с SSE.
+    const SCALAR_FORMS: &[(&str, Plain)] = &[
+        ("bt", |a| a.bt(eax, ecx)),
+        ("bts", |a| a.bts(eax, ecx)),
+        ("btr", |a| a.btr(eax, 3u32)),
+        ("btc", |a| a.btc(ax, cx)),
+        ("stosb", |a| a.stosb()),
+        ("stosw", |a| a.stosw()),
+        ("stosd", |a| a.stosd()),
+        ("movsb", |a| a.movsb()),
+        ("movsw", |a| a.movsw()),
+        ("movsd (string)", |a| a.movsd()),
+        ("lodsb", |a| a.lodsb()),
+        ("lodsw", |a| a.lodsw()),
+        ("lodsd", |a| a.lodsd()),
+        ("scasb", |a| a.scasb()),
+        ("scasw", |a| a.scasw()),
+        ("scasd", |a| a.scasd()),
+        ("cmpsb", |a| a.cmpsb()),
+        ("cmpsw", |a| a.cmpsw()),
+        ("cmpsd (string)", |a| a.cmpsd()),
+        ("cld", |a| a.cld()),
+        ("std", |a| a.std()),
+    ];
+    for &(name, build) in SCALAR_FORMS {
         add(name, &build);
     }
 
@@ -472,14 +533,82 @@ fn the_loop_family_is_refused_because_its_condition_lives_in_a_register() {
 }
 
 #[test]
-fn the_string_movsd_is_refused_and_the_vector_one_is_not() {
+fn the_string_movsd_and_the_vector_one_are_told_apart_by_encoding() {
+    use vect_ir::{OpCode, Space, Varnode};
+    use vect_lift::x86::regfile;
+
     // У iced обе — `Mnemonic::Movsd`: `a5` — `movs dword [rdi], [rsi]`, а
-    // `f2 0f 10 c1` — `movsd xmm0, xmm1`. Диспетчер отправляет мнемонику в
-    // SSE, и там строковая форма обязана получить отказ, а не подъём как
-    // векторной пересылки с двумя памятными операндами. Различает их вид
-    // операндов: у строковой нет xmm.
-    assert_eq!(lift_one(64, &[0xA5]), Lifted::Refused, "строковая movsd");
-    assert!(matches!(lift_one(64, &[0xF2, 0x0F, 0x10, 0xC1]), Lifted::Ops(_)), "векторная movsd");
+    // `f2 0f 10 c1` — `movsd xmm0, xmm1`. Пока строковая не поднималась,
+    // тест требовал от неё отказа; теперь обе поднимаются, и проверяется,
+    // что каждая ушла своей дорогой: строковая — `Load` из `rsi` и `Store`,
+    // не тронув ни одного xmm; векторная — ни одного обращения к памяти.
+    // Значения сверяет оракул; здесь — что диспетчер их не перепутал.
+    // `cmpsd` (`a7`) — та же пара, той же проверкой, только без `Store`.
+    let si_reg = Varnode::reg(48, 8);
+    for (name, code, stores) in [("movsd", [0xA5], true), ("cmpsd", [0xA7], false)] {
+        let ir = ir_of(&code);
+        assert!(
+            ir.ops().any(|(_, op)| op.code == OpCode::Load && op.inputs[0] == si_reg),
+            "строковая {name}: нет чтения по rsi"
+        );
+        assert_eq!(
+            ir.ops().any(|(_, op)| op.code == OpCode::Store),
+            stores,
+            "строковая {name}: запись в память не там, где ей положено быть"
+        );
+        let touches_xmm = ir.ops().any(|(_, op)| {
+            op.output.is_some_and(|o| o.space == Space::Register && o.offset >= regfile::XMM_BASE)
+        });
+        assert!(!touches_xmm, "строковая {name}: запись в xmm — ушла в SSE");
+    }
+
+    let vector = ir_of(&[0xF2, 0x0F, 0x10, 0xC1]);
+    assert!(!vector.is_empty(), "векторная movsd не поднялась");
+    for (_, op) in vector.ops() {
+        assert!(
+            !matches!(op.code, OpCode::Load | OpCode::Store),
+            "векторная movsd xmm, xmm обратилась к памяти — ушла в строковую"
+        );
+    }
+}
+
+/// Подъём одной инструкции из байтов в 64-битном режиме; отказ — паника.
+fn ir_of(code: &[u8]) -> FuncIr {
+    let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    decoder.decode_out(&mut insn);
+    let mut ir = FuncIr::new();
+    X86Lifter::new(64).lift(&insn, &mut ir).unwrap_or_else(|e| panic!("{code:02x?}: {e}"));
+    ir
+}
+
+#[test]
+fn rep_string_forms_are_refused_by_the_lifter_not_by_the_decoder() {
+    // `f3 ab` — `rep stosd`, `f3 a6` — `repe cmpsb`, `f2 ae` — `repne
+    // scasb`. Все три декодируются, и отказ обязан прийти из подъёма:
+    // цикл в одной инструкции VIR-Low не выражается. Здесь — в обоих
+    // режимах и без оракула, которому для `rep` нужен ещё и счётчик.
+    let cases: &[(&str, &[u8])] = &[
+        ("rep stosd", &[0xF3, 0xAB]),
+        ("repe cmpsb", &[0xF3, 0xA6]),
+        ("repne scasb", &[0xF2, 0xAE]),
+    ];
+    for bits in [64u32, 32] {
+        for (name, code) in cases {
+            assert_eq!(lift_one(bits, code), Lifted::Refused, "{name} ({bits}-bit)");
+        }
+    }
+}
+
+#[test]
+fn a_string_op_with_an_address_size_override_or_a_segment_base_is_refused() {
+    // `67 ab` — `stosd` по `edi` в 64-битном режиме. Складывать шаг с
+    // половиной регистра значило бы считать не тот адрес молча — тот же
+    // отказ, что у `effective_address` на префиксе `67`.
+    assert_eq!(lift_one(64, &[0x67, 0xAB]), Lifted::Refused, "stosd с префиксом 67");
+    // `64 a5` — `movsd` с источником `fs:[rsi]`: базу здесь никто не
+    // прибавляет, и выбросить её молча нельзя.
+    assert_eq!(lift_one(64, &[0x64, 0xA5]), Lifted::Refused, "movsd с fs:");
 }
 
 #[test]

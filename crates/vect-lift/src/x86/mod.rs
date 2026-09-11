@@ -2,6 +2,7 @@
 //! существует.
 
 mod alu;
+mod bits;
 mod control;
 mod data;
 mod mul;
@@ -9,6 +10,7 @@ mod operand;
 pub mod regfile;
 mod shift;
 mod sse;
+mod string;
 
 use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
@@ -46,9 +48,14 @@ use alu::alu_result_flags;
 /// - SSE-пересылки: `movups`, `movaps`, `movupd`, `movapd`, `movdqa`,
 ///   `movdqu` целиком; `movsd`, `movss` дорожкой; `movlps`, `movlpd`,
 ///   `movhps`, `movhpd` половиной; `movd`, `movq` между xmm и общими
-///   регистрами или памятью. Строковая `movsd` и формы с MMX — отказ.
+///   регистрами или памятью. Формы с MMX — отказ.
 /// - SSE-побитовые: `xorps`, `xorpd`, `pxor`, `andps`, `andpd`, `pand`,
 ///   `andnps`, `andnpd`, `pandn`, `orps`, `orpd`, `por`.
+/// - Битовые проверки: `bt`, `bts`, `btr`, `btc`, включая форму с памятью
+///   и регистровым смещением, которая адресует биты за операндом.
+/// - Одиночные строковые: `stos`, `movs`, `lods`, `scas`, `cmps` в ширинах
+///   b/w/d/q; `rep`-формы — отказ. `cld`, `std`.
+/// - Префикс `lock` не меняет подъёма: ни одна ветка на него не смотрит.
 ///
 /// Всё это — для обеих ширин, 32 и 64 бит. Список здесь и перепись в
 /// `tests/coverage.rs` обязаны совпадать: перепись эту таблицу проверяет
@@ -100,6 +107,13 @@ impl Lifter for X86Lifter {
     type Insn = Instruction;
 
     fn lift(&self, insn: &Instruction, out: &mut FuncIr) -> Result<(), LiftError> {
+        // Строковые `movsd` и `cmpsd` делят мнемонику с SSE, и различает их
+        // только кодировка: по мнемонике `Movsd` уходит в SSE, `Cmpsd` — в
+        // отказ до задачи 12. Поэтому эти две кодировки отбираются раньше
+        // всякого имени.
+        if matches!(insn.code(), iced_x86::Code::Movsd_m32_m32 | iced_x86::Code::Cmpsd_m32_m32) {
+            return self.lift_string(insn, out);
+        }
         match insn.mnemonic() {
             Mnemonic::Add
             | Mnemonic::Sub
@@ -137,7 +151,32 @@ impl Lifter for X86Lifter {
             | Mnemonic::Cqo
             | Mnemonic::Xchg
             | Mnemonic::Xadd
-            | Mnemonic::Bswap => self.lift_data(insn, out),
+            | Mnemonic::Bswap
+            | Mnemonic::Cld
+            | Mnemonic::Std => self.lift_data(insn, out),
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                self.lift_bit_test(insn, out)
+            }
+            // Без `Movsd` и `Cmpsd`: их строковые кодировки отобраны выше, а
+            // векторные — не отсюда.
+            Mnemonic::Stosb
+            | Mnemonic::Stosw
+            | Mnemonic::Stosd
+            | Mnemonic::Stosq
+            | Mnemonic::Movsb
+            | Mnemonic::Movsw
+            | Mnemonic::Movsq
+            | Mnemonic::Lodsb
+            | Mnemonic::Lodsw
+            | Mnemonic::Lodsd
+            | Mnemonic::Lodsq
+            | Mnemonic::Scasb
+            | Mnemonic::Scasw
+            | Mnemonic::Scasd
+            | Mnemonic::Scasq
+            | Mnemonic::Cmpsb
+            | Mnemonic::Cmpsw
+            | Mnemonic::Cmpsq => self.lift_string(insn, out),
             Mnemonic::Jmp | Mnemonic::Call | Mnemonic::Ret => self.lift_control(insn, out),
             // `setcc` и `cmovcc` — поимённо, шестнадцать и шестнадцать, хотя
             // и у них есть `condition_code()`. Свойством было бы «код условия
@@ -199,9 +238,8 @@ impl Lifter for X86Lifter {
             // корректный подъём для неё пуст.
             Mnemonic::Nop => Ok(()),
             // SSE — только то, что выражается пересылкой и побитовой
-            // операцией. `movsd` здесь — и векторная, и строковая: у iced
-            // они под одной мнемоникой, и различает их `lift_sse` по
-            // операндам.
+            // операцией. `movsd` здесь — только векторная: строковая с той
+            // же мнемоникой ушла в `lift_string` по кодировке выше.
             Mnemonic::Movups
             | Mnemonic::Movaps
             | Mnemonic::Movupd

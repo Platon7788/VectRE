@@ -54,13 +54,10 @@ impl super::X86Lifter {
             // «Operation», три формы порознь.
             Mnemonic::Movsd | Mnemonic::Movss => {
                 // `movsd` — ещё и строковая инструкция (`movs dword`), и у
-                // iced обе под одной мнемоникой. Различает их только вид
-                // операндов: у строковой нет xmm. Она не отсюда — и не
-                // ошибка операнда, а отдельный отказ, чтобы перепись видела
-                // её своим именем.
-                if !is_xmm_operand(insn, 0) && !is_xmm_operand(insn, 1) {
-                    return Err(LiftError::Unsupported(format!("{m:?}: строковая форма")));
-                }
+                // iced обе под одной мнемоникой. Сюда она не доходит:
+                // диспетчер отбирает её по кодировке раньше имени. Если бы
+                // дошла, её неявные операнды (`MemorySegRSI`, `MemoryESRDI`)
+                // не подошли бы ни к одной паре ниже — отказ, а не подъём.
                 let lane: u16 = if m == Mnemonic::Movsd { 8 } else { 4 };
                 match (insn.op0_kind(), insn.op1_kind()) {
                     (OpKind::Register, OpKind::Register) => {

@@ -6,7 +6,7 @@ use super::operand::{
     Emitter, effective_address, read_operand, read_place, write_operand, write_place,
     write_register,
 };
-use super::regfile::{self, CF, OF};
+use super::regfile::{self, CF, DF, OF};
 use crate::LiftError;
 
 impl super::X86Lifter {
@@ -250,6 +250,16 @@ impl super::X86Lifter {
                 // 32-битный приёмник в 64-битном режиме обнуляет верх —
                 // правило регистра, не инструкции, и живёт в `write_operand`.
                 write_operand(&mut e, insn, 0, reversed, ptr, bits)
+            }
+            // Единственные, кто пишет DF: строковые его только читают, а
+            // арифметика не трогает вовсе.
+            Mnemonic::Cld => {
+                e.unary(OpCode::Copy, DF, Varnode::constant(0, 1));
+                Ok(())
+            }
+            Mnemonic::Std => {
+                e.unary(OpCode::Copy, DF, Varnode::constant(1, 1));
+                Ok(())
             }
             other => Err(LiftError::Unsupported(format!("{other:?}"))),
         }

@@ -1175,3 +1175,232 @@ fn ds_and_es_overrides_are_accepted_with_a_zero_base() {
     o.check(|a| a.mov(rax, qword_ptr(rsp + 0x10).ds())).expect("ds:[rsp+0x10]");
     o.check(|a| a.mov(qword_ptr(rsp + 0x10).es(), rax)).expect("es:[rsp+0x10]");
 }
+
+#[test]
+fn bit_tests_agree_on_cf_and_the_modified_bit() {
+    // Регистровая форма берёт бит по модулю ширины; форма с памятью и
+    // регистровым смещением — нет: смещение знаковое и адресует байты ЗА
+    // операндом. Оба правила — из SDM, и оракул проверяет оба.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.bt(rax, rcx)).expect("bt r, r — бит по модулю 64");
+    o.check(|a| a.bt(eax, 5u32)).expect("bt r32, imm");
+    o.check(|a| a.bt(ax, 20u32)).expect("bt r16, imm за шириной — по модулю 16");
+    o.check(|a| a.bts(rax, rcx)).expect("bts");
+    o.check(|a| a.btr(rax, 3u32)).expect("btr");
+    o.check(|a| a.btc(ax, cx)).expect("btc r16");
+    o.check(|a| a.btc(eax, ecx)).expect("btc r32 — обнуляет верх");
+    o.check(|a| a.bts(qword_ptr(rsp + 8), 9u32)).expect("bts m, imm — внутри операнда");
+    o.check(|a| a.bt(dword_ptr(rsp + 8), 40u32)).expect("bt m32, imm за шириной — по модулю 32");
+    o.check(|a| a.btr(word_ptr(rsp + 8), 3u32)).expect("btr m16, imm");
+    o.check(|a| {
+        // bt m, r адресует биты ЗА операндом: rcx = 100 → байт +12, бит 4.
+        a.mov(rcx, 100i64)?;
+        a.bt(qword_ptr(rsp + 8), rcx)
+    })
+    .expect("bt m, r — смещение за пределы операнда");
+    o.check(|a| {
+        a.mov(rcx, -9i64)?;
+        a.bts(qword_ptr(rsp + 0x20), rcx)
+    })
+    .expect("bts m, r — отрицательное смещение");
+    o.check(|a| {
+        a.mov(ecx, 0x1234)?;
+        a.btc(dword_ptr(rsp + 8), ecx)
+    })
+    .expect("btc m32, r32 — далеко за операндом");
+    o.check(|a| {
+        a.mov(rcx, -0x2000i64)?;
+        a.btr(qword_ptr(rsp + 0x10), rcx)
+    })
+    .expect("btr m, r — далеко назад");
+    o.check(|a| {
+        a.mov(cx, -9i32)?;
+        a.bts(word_ptr(rsp + 0x20), cx)
+    })
+    .expect("bts m16, r16 — знак из шестнадцати бит");
+}
+
+#[test]
+fn a_lock_prefix_changes_nothing_for_one_thread() {
+    // `lock` — про другие ядра, которых у оракула нет. Ни одна ветка лифтера
+    // на него не смотрит, и формы с ним обязаны подниматься как без него.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.lock().xadd(qword_ptr(rsp + 8), rcx)).expect("lock xadd");
+    o.check(|a| a.lock().or(qword_ptr(rsp + 8), rcx)).expect("lock or");
+    o.check(|a| a.lock().inc(qword_ptr(rsp + 8))).expect("lock inc");
+    o.check(|a| a.lock().bts(qword_ptr(rsp + 8), 5u32)).expect("lock bts");
+}
+
+#[test]
+fn single_string_ops_step_by_df() {
+    // Состояние #7 поднимает DF; остальные — вразнобой из генератора. `lea`
+    // перед каждой — потому что `rdi`/`rsi` из состояния случайны, а
+    // страница одна; на `DF = 1` шаг назад тоже остаётся внутри неё.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.stosd()
+    })
+    .expect("stosd");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.stosq()
+    })
+    .expect("stosq");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.stosb()
+    })
+    .expect("stosb");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.stosw()
+    })
+    .expect("stosw");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.movsd()
+    })
+    .expect("movsd (string)");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.movsb()
+    })
+    .expect("movsb");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.movsw()
+    })
+    .expect("movsw");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.movsq()
+    })
+    .expect("movsq");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lodsd()
+    })
+    .expect("lodsd — обнуляет верх rax");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lodsb()
+    })
+    .expect("lodsb");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lodsw()
+    })
+    .expect("lodsw");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lodsq()
+    })
+    .expect("lodsq");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.scasb()
+    })
+    .expect("scasb — флаги как cmp al, [rdi]");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.scasw()
+    })
+    .expect("scasw");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.scasd()
+    })
+    .expect("scasd");
+    o.check(|a| {
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.scasq()
+    })
+    .expect("scasq");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.cmpsd()
+    })
+    .expect("cmpsd");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.cmpsb()
+    })
+    .expect("cmpsb");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.cmpsw()
+    })
+    .expect("cmpsw");
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.cmpsq()
+    })
+    .expect("cmpsq");
+    // Один адрес с обеих сторон: `cmps` обязан дать ZF на любой странице.
+    o.check(|a| {
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.cmpsd()
+    })
+    .expect("cmpsd на одном адресе");
+}
+
+#[test]
+fn cld_and_std_write_df_and_the_string_ops_read_it() {
+    // DF задаётся и сравнивается оракулом; `cld`/`std` — единственные в
+    // стадии, кто его пишет. Третий и четвёртый случаи ставят флаг той же
+    // сборкой, что и строковая: шаг обязан взяться из только что
+    // записанного DF, а не из начального состояния.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cld()).expect("cld");
+    o.check(|a| a.std()).expect("std");
+    o.check(|a| {
+        a.std()?;
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.stosd()
+    })
+    .expect("std; stosd — шаг назад на каждом состоянии");
+    o.check(|a| {
+        a.cld()?;
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.movsq()
+    })
+    .expect("cld; movsq — шаг вперёд на каждом состоянии");
+}
+
+#[test]
+fn rep_string_ops_are_refused_because_a_loop_is_not_one_instruction() {
+    // Цикл в одной инструкции VIR-Low не выражается, а интринсик с
+    // невыраженным побочным эффектом в память — ложь, похожая на правду.
+    use vect_lift::LiftError;
+    let mut o = Oracle::new(64);
+    let err = o.check(|a| {
+        a.mov(rcx, 4i64)?;
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.rep().stosd()
+    });
+    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+    let err = o.check(|a| {
+        a.mov(rcx, 4i64)?;
+        a.lea(rsi, qword_ptr(rsp + 0x100))?;
+        a.lea(rdi, qword_ptr(rsp + 0x200))?;
+        a.repe().cmpsb()
+    });
+    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+    let err = o.check(|a| {
+        a.mov(rcx, 4i64)?;
+        a.lea(rdi, qword_ptr(rsp + 0x100))?;
+        a.repne().scasb()
+    });
+    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+}

@@ -1,6 +1,6 @@
 use iced_x86::Register as R;
 use vect_ir::{Space, Varnode};
-use vect_lift::x86::regfile::{self, AF, CF, OF, PF, RIP, SF, ZF};
+use vect_lift::x86::regfile::{self, AF, CF, DF, OF, PF, RIP, SF, ZF};
 
 #[test]
 fn the_five_names_of_one_register_are_five_windows() {
@@ -46,7 +46,7 @@ fn the_32_bit_names_of_the_same_file_are_the_same_offsets() {
 
 #[test]
 fn each_flag_is_its_own_one_byte_varnode() {
-    for flag in [CF, PF, AF, ZF, SF, OF] {
+    for flag in [CF, PF, AF, ZF, SF, OF, DF] {
         assert_eq!(flag.space, Space::Register);
         assert_eq!(flag.size, 1);
     }
@@ -104,7 +104,7 @@ fn every_modelled_varnode_fits_inside_the_declared_file() {
         let vn = regfile::varnode_of(reg).expect("modelled");
         assert!(vn.end() <= regfile::REG_FILE_BYTES as u64);
     }
-    for flag in [CF, PF, AF, ZF, SF, OF] {
+    for flag in [CF, PF, AF, ZF, SF, OF, DF] {
         assert!(flag.end() <= regfile::REG_FILE_BYTES as u64);
     }
     assert!(RIP.end() <= regfile::REG_FILE_BYTES as u64);
@@ -144,7 +144,15 @@ fn no_two_modelled_varnodes_share_a_byte() {
         ("r14", regfile::varnode_of(R::R14).expect("R14")),
         ("r15", regfile::varnode_of(R::R15).expect("R15")),
     ];
-    named.extend([("cf", CF), ("pf", PF), ("af", AF), ("zf", ZF), ("sf", SF), ("of", OF)]);
+    named.extend([
+        ("cf", CF),
+        ("pf", PF),
+        ("af", AF),
+        ("zf", ZF),
+        ("sf", SF),
+        ("of", OF),
+        ("df", DF),
+    ]);
     named.push(("rip", RIP));
     let mut named: Vec<(String, Varnode)> =
         named.into_iter().map(|(name, vn)| (name.to_owned(), vn)).collect();

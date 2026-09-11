@@ -128,6 +128,11 @@ fn undefined_flags(insn: &Instruction) -> Flags {
         M::Imul | M::Mul => Flags::PF | Flags::AF | Flags::ZF | Flags::SF,
         // «The CF, OF, SF, ZF, AF, and PF flags are undefined.»
         M::Div | M::Idiv => Flags::CF | Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF,
+        // «The OF, SF, ZF, AF, and PF flags are undefined.» Определён один
+        // CF — тот бит, ради которого инструкция и существует.
+        M::Bt | M::Bts | M::Btr | M::Btc => {
+            Flags::PF | Flags::AF | Flags::ZF | Flags::SF | Flags::OF
+        }
         // «The OF flag is affected only for single-bit rotates; it is
         // undefined for multi-bit rotates.» А при нулевом счётчике после
         // маски флаги не трогаются вовсе — OF в том числе, и это
@@ -413,8 +418,9 @@ impl Oracle {
         }
 
         // Интерпретатор: то же состояние, что и эмулятору. Из флагов —
-        // шесть: варноды DF у нас пока нет, и до её появления DF не пишется
-        // и не сравнивается.
+        // семь, DF в том числе: его читают строковые, пишут `cld`/`std`, а
+        // всё остальное обязано оставить его как было — и сравнение ниже
+        // это с них спросит.
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);
         for (i, (offset, _, _)) in GP.iter().enumerate() {
@@ -430,6 +436,7 @@ impl Oracle {
             (regfile::ZF, state::ZF),
             (regfile::SF, state::SF),
             (regfile::OF, state::OF),
+            (regfile::DF, state::DF),
         ] {
             machine.write(&vn, u64::from(st.flags & bit != 0)).map_err(interp)?;
         }
@@ -494,6 +501,7 @@ impl Oracle {
             (regfile::ZF, Flags::ZF, "ZF"),
             (regfile::SF, Flags::SF, "SF"),
             (regfile::OF, Flags::OF, "OF"),
+            (regfile::DF, Flags::DF, "DF"),
         ] {
             if undefined.contains(bit) {
                 continue;

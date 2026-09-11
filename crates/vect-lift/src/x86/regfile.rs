@@ -46,6 +46,14 @@ pub const SF: Varnode =
 /// Флаг переполнения.
 pub const OF: Varnode =
     Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 5, size: 1 };
+/// Флаг направления: шаг строковых инструкций — вперёд при нуле, назад при
+/// единице.
+///
+/// Единственный флаг этой стадии, который арифметика не трогает: его пишут
+/// только `cld` и `std`, а читают только строковые. Он лежит за `OF` и до
+/// `RIP`, в шести байтах, оставленных для флагов, которых A2 не моделировала.
+pub const DF: Varnode =
+    Varnode { space: vect_ir::Space::Register, offset: FLAGS_BASE + 6, size: 1 };
 
 /// Счётчик инструкций.
 pub const RIP: Varnode =
