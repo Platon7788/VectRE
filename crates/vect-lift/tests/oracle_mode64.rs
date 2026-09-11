@@ -272,3 +272,67 @@ fn a_shift_by_cl_agrees() {
     })
     .expect("shl rax, cl");
 }
+
+#[test]
+fn lea_computes_an_address_without_touching_memory() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.lea(rax, qword_ptr(rsp + 0x20))).expect("lea");
+}
+
+#[test]
+fn zero_and_sign_extending_moves_agree() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movzx(rax, cl)).expect("movzx rax, cl");
+    let mut o = Oracle::new(64);
+    o.check(|a| a.movsx(rax, cl)).expect("movsx rax, cl");
+}
+
+#[test]
+fn push_and_pop_move_the_stack_pointer_the_right_way() {
+    let mut o = Oracle::new(64);
+    o.check(|a| a.push(rax)).expect("push rax");
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.push(rax)?;
+        a.pop(rcx)
+    })
+    .expect("push/pop");
+}
+
+#[test]
+fn a_call_pushes_the_return_address() {
+    // Наблюдаемая часть — RSP и то, что легло на стек; куда ушло управление,
+    // проверяет следующий тест.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        let mut target = a.create_label();
+        a.call(target)?;
+        a.set_label(&mut target)?;
+        a.nop()
+    })
+    .expect("call");
+}
+
+#[test]
+fn a_branch_target_is_what_the_lifter_says_it_is() {
+    use vect_ir::FuncIr;
+    use vect_lift::x86::X86Lifter;
+    use vect_lift::Lifter;
+    use vect_vir_interp::Machine;
+    use iced_x86::{Decoder, DecoderOptions, Instruction};
+
+    // jmp +2 — два байта вперёд от конца инструкции.
+    let code = [0xEB, 0x02u8];
+    let mut decoder = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+    decoder.decode_out(&mut insn);
+
+    let mut ir = FuncIr::new();
+    X86Lifter::new(64).lift(&insn, &mut ir).expect("jmp поднимается");
+
+    let mut m = Machine::new(vect_lift::x86::regfile::REG_FILE_BYTES);
+    for (_, op) in ir.ops() {
+        m.step_op(op).expect("исполняется");
+    }
+    assert_eq!(m.taken_branch(), Some(0x1004));
+}

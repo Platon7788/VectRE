@@ -2,6 +2,8 @@
 //! существует.
 
 mod alu;
+mod control;
+mod data;
 mod operand;
 pub mod regfile;
 mod shift;
@@ -10,7 +12,6 @@ use iced_x86::{Instruction, Mnemonic};
 use vect_ir::FuncIr;
 
 use crate::{LiftError, Lifter};
-use operand::Emitter;
 
 use alu::alu_result_flags;
 
@@ -35,7 +36,6 @@ impl Lifter for X86Lifter {
 
     fn lift(&self, insn: &Instruction, out: &mut FuncIr) -> Result<(), LiftError> {
         match insn.mnemonic() {
-            Mnemonic::Mov => self.lift_mov(insn, out),
             Mnemonic::Add
             | Mnemonic::Sub
             | Mnemonic::Cmp
@@ -48,22 +48,28 @@ impl Lifter for X86Lifter {
             | Mnemonic::Neg
             | Mnemonic::Not => self.lift_alu(insn, out),
             Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar => self.lift_shift(insn, out),
+            Mnemonic::Mov
+            | Mnemonic::Lea
+            | Mnemonic::Movzx
+            | Mnemonic::Movsx
+            | Mnemonic::Movsxd
+            | Mnemonic::Push
+            | Mnemonic::Pop => self.lift_data(insn, out),
+            Mnemonic::Jmp | Mnemonic::Call | Mnemonic::Ret => self.lift_control(insn, out),
+            // Условные переходы не перечисляются поимённо: их шестнадцать, и
+            // `condition_code()` уже отличает их от всего остального.
+            _ if insn.condition_code() != iced_x86::ConditionCode::None => {
+                self.lift_control(insn, out)
+            }
+            // `nop` не наблюдаем ни в одном регистре и ни в одном флаге —
+            // корректный подъём для неё пуст.
+            Mnemonic::Nop => Ok(()),
             m => Err(LiftError::Unsupported(format!("{m:?}"))),
         }
     }
 
     fn pointer_size(&self) -> u16 {
         (self.bits / 8) as u16
-    }
-}
-
-impl X86Lifter {
-    /// `mov` через общее чтение/запись операндов — регистр, память или
-    /// непосредственный операнд источником, регистр или память приёмником.
-    fn lift_mov(&self, insn: &Instruction, out: &mut FuncIr) -> Result<(), LiftError> {
-        let mut e = Emitter::new(out, insn.ip());
-        let src = operand::read_operand(&mut e, insn, 1, self.pointer_size())?;
-        operand::write_operand(&mut e, insn, 0, src, self.pointer_size(), self.bits)
     }
 }
 
