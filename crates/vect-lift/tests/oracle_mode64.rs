@@ -642,6 +642,22 @@ fn the_loop_family_decrements_the_counter_and_branches_on_it() {
 }
 
 #[test]
+fn a_loop_with_a_32_bit_counter_zero_extends_rcx() {
+    // Форма с префиксом размера адреса (`67 E2 cb`) считает по `ecx`, и
+    // запись счётчика обязана обнулить верх `rcx`, как любая 32-битная
+    // запись регистра. `67 E2 00` — `loop` по `ecx` со смещением 0: цель —
+    // следующая инструкция, так что `run` доходит до выхода при любом
+    // исходе, а сравнение спросит уже с `rcx`. Собирается байтами: у
+    // `code_asm` нет 64-битного `loop` по `ecx`.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rcx, 0x1_0000_0005i64)?;
+        a.db(&[0x67, 0xE2, 0x00])
+    })
+    .expect("loop на ecx обнуляет верх rcx");
+}
+
+#[test]
 fn a_divergence_on_a_later_state_is_reported_with_its_number() {
     // Испорченный подъём ломается на состоянии #0, поэтому проверяем
     // не его, а то, что номер состояния доезжает до сообщения.

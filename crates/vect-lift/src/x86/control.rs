@@ -1,7 +1,7 @@
-use iced_x86::{ConditionCode, Instruction, Mnemonic};
+use iced_x86::{ConditionCode, Instruction, Mnemonic, Register};
 use vect_ir::{Op, OpCode, Varnode};
 
-use super::operand::Emitter;
+use super::operand::{Emitter, write_register};
 use super::regfile::{CF, OF, PF, SF, ZF};
 use crate::LiftError;
 
@@ -12,6 +12,7 @@ impl super::X86Lifter {
         out: &mut vect_ir::FuncIr,
     ) -> Result<(), LiftError> {
         let ptr = self.pointer_size_inner();
+        let bits = self.bits_inner();
         let mut e = Emitter::new(out, insn.ip());
         let sp = Varnode::reg(32, ptr);
 
@@ -93,9 +94,20 @@ impl super::X86Lifter {
                 if matches!(m, Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz) {
                     e.binary(OpCode::IntEqual, cond, cx, Varnode::constant(0, cx.size));
                 } else {
-                    e.binary(OpCode::IntSub, cx, cx, Varnode::constant(1, cx.size));
+                    // Декремент — в temp, а запись счётчика — через
+                    // `write_register`: у формы с префиксом размера адреса
+                    // счётчик — `ecx`, и запись в него обнуляет верх `rcx`,
+                    // как любая 32-битная запись. Вычесть прямо в `rcx`
+                    // значило бы оставить старшие байты нетронутыми — тот же
+                    // промах, что `lodsd` закрывает этой же помощницей.
+                    let dec = e.temp(cx.size);
+                    e.binary(OpCode::IntSub, dec, cx, Varnode::constant(1, cx.size));
+                    let counter = if cx.size == 4 { Register::ECX } else { Register::RCX };
+                    write_register(&mut e, counter, dec, bits).ok_or_else(|| {
+                        LiftError::Unsupported(format!("{counter:?} за пределами модели"))
+                    })?;
                     let nonzero = e.temp(1);
-                    e.binary(OpCode::IntNotEqual, nonzero, cx, Varnode::constant(0, cx.size));
+                    e.binary(OpCode::IntNotEqual, nonzero, dec, Varnode::constant(0, cx.size));
                     match m {
                         Mnemonic::Loope => e.binary(OpCode::BoolAnd, cond, nonzero, ZF),
                         Mnemonic::Loopne => {
