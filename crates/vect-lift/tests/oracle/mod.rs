@@ -145,13 +145,26 @@ impl Oracle {
             .map_err(|e| OracleError::Emulate(e.to_string()))?;
 
         // ── Проверяемое: наш лифтер плюс интерпретатор ───────────────────
+        //
+        // Поднимаются ВСЕ собранные инструкции, а не первая. Эмулятор
+        // исполняет всё тело до `until`, и подъём одной инструкции против
+        // исполнения нескольких — не расхождение семантики, а рассинхрон
+        // харнесса. Он обычно шумит, но при хвосте, не меняющем регистры,
+        // выдаёт ложное согласие: обе стороны «сошлись», потому что вторая
+        // сторона не доделала работу.
         let mut decoder = Decoder::with_ip(self.bits, &code, CODE, DecoderOptions::NONE);
-        let mut insn = Instruction::default();
-        decoder.decode_out(&mut insn);
-
         let lifter = X86Lifter::new(self.bits);
         let mut ir = FuncIr::new();
-        lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+        while decoder.can_decode() {
+            let mut insn = Instruction::default();
+            decoder.decode_out(&mut insn);
+            if insn.is_invalid() {
+                return Err(OracleError::Lift(LiftError::Unsupported(
+                    "undecodable bytes".into(),
+                )));
+            }
+            lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
+        }
 
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);

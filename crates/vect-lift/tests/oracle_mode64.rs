@@ -1,7 +1,7 @@
 mod oracle;
 
 use iced_x86::code_asm::*;
-use oracle::Oracle;
+use oracle::{Oracle, OracleError};
 
 #[test]
 fn the_harness_agrees_with_the_emulator_on_a_register_move() {
@@ -18,9 +18,13 @@ fn the_harness_can_actually_fail() {
     // заметить.
     let mut o = Oracle::new(64);
     let divergence = o.check_against_wrong_lift(|a| a.mov(rbx, rax));
+
+    // Не `is_err()`: под него подошла бы и неудача сборки, и отказ подъёма —
+    // то есть ровно те исходы, которые означают, что сравнение до дела не
+    // дошло. Проверять надо, что сработало именно сравнение.
     assert!(
-        divergence.is_err(),
-        "оракул принял заведомо неверный подъём — значит он ничего не проверяет"
+        matches!(&divergence, Err(OracleError::Diverged(_))),
+        "ожидалось расхождение сравнения, получено {divergence:?}"
     );
 }
 
