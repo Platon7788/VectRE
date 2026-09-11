@@ -9,6 +9,8 @@
 pub const STATES: usize = 32;
 /// Размер страницы данных — тот же, что `PAGE` в `mod.rs`.
 pub const PAGE: usize = 0x1000;
+/// Страница, которую оба исполнителя видят как записываемую память.
+pub const DATA: u64 = 0x2_0000;
 
 /// Биты RFLAGS, которые оракул задаёт и сравнивает.
 pub const CF: u64 = 1 << 0;
@@ -20,6 +22,17 @@ pub const DF: u64 = 1 << 10;
 pub const OF: u64 = 1 << 11;
 /// Бит 1 RFLAGS зарезервирован и всегда установлен.
 pub const RESERVED: u64 = 1 << 1;
+
+/// Базы сегментов `fs` и `gs` — внутри страницы данных.
+///
+/// Фиксированные, а не случайные: случайная база — не состояние, а ошибка
+/// страницы при первом же `gs:[0x30]`, и падение эмулятора на ней ничего не
+/// сказало бы о лифтере. Две разные, чтобы подъём, перепутавший `fs` с
+/// `gs`, читал не то же самое место. Сама страница в случайных состояниях
+/// не нулевая, поэтому подъём с базой ноль расходится по прочитанному
+/// значению, а не проходит молча.
+pub const FS_BASE: u64 = DATA + 0x100;
+pub const GS_BASE: u64 = DATA + 0x900;
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -38,6 +51,11 @@ pub struct State {
     /// выше 256, — расходится с эмулятором на любом тесте, а не на том,
     /// который случайно об этом спросил.
     pub xmm: [u128; 16],
+    /// Базы `fs` и `gs`. Сегодня во всех состояниях одни и те же — `FS_BASE`
+    /// и `GS_BASE`, — но лежат в состоянии, а не в харнессе: это то, что
+    /// обе стороны получают перед исполнением, как регистры и страница.
+    pub fs_base: u64,
+    pub gs_base: u64,
 }
 
 /// xorshift64* — детерминированный, без зависимостей, достаточно хороший
@@ -108,7 +126,14 @@ pub fn states() -> Vec<State> {
     let mut out = Vec::with_capacity(STATES);
     let zero_page = vec![0u8; PAGE];
     let mut boundary = |gp: [u64; 16], flags: u64, page: Vec<u8>, xmm: [u128; 16]| {
-        out.push(State { gp, flags: flags | RESERVED, page, xmm });
+        out.push(State {
+            gp,
+            flags: flags | RESERVED,
+            page,
+            xmm,
+            fs_base: FS_BASE,
+            gs_base: GS_BASE,
+        });
     };
 
     // 0: узор A2 — ровно то состояние, на котором стадия A2 проверялась.
@@ -166,7 +191,7 @@ pub fn states() -> Vec<State> {
         for r in xmm.iter_mut() {
             *r = (u128::from(rng.value()) << 64) | u128::from(rng.value());
         }
-        out.push(State { gp, flags, page, xmm });
+        out.push(State { gp, flags, page, xmm, fs_base: FS_BASE, gs_base: GS_BASE });
     }
     out
 }
@@ -181,6 +206,19 @@ fn states_are_deterministic_and_the_count_is_the_constant() {
         assert_eq!(x.flags, y.flags);
         assert_eq!(x.page, y.page);
         assert_eq!(x.xmm, y.xmm);
+        assert_eq!((x.fs_base, x.gs_base), (y.fs_base, y.gs_base));
+    }
+}
+
+#[test]
+fn segment_bases_lie_inside_the_data_page_and_apart() {
+    // За страницей — ошибка эмулятора вместо сравнения; одна и та же база у
+    // обоих — слепота к перепутанному сегменту.
+    for st in states() {
+        for base in [st.fs_base, st.gs_base] {
+            assert!(base >= DATA && base < DATA + PAGE as u64, "{base:#x} вне страницы");
+        }
+        assert_ne!(st.fs_base, st.gs_base);
     }
 }
 

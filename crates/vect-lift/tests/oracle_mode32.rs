@@ -436,3 +436,24 @@ fn vector_bitwise_ops_agree_in_32_bit_mode() {
     o.check(|a| a.orpd(xmm0, xmm1)).expect("orpd");
     o.check(|a| a.por(xmm0, xmm1)).expect("por");
 }
+
+#[test]
+fn an_fs_relative_load_reads_from_the_segment_base_in_32_bit_mode() {
+    // Под 32-битным Windows TEB висит на `fs`: `fs:[0x18]` — сам TEB,
+    // `fs:[0x30]` — PEB, `fs:[0]` — голова цепочки SEH. База в оракуле —
+    // `DATA + 0x100`, и складывать её надо в ширине указателя, четыре
+    // байта, а не восемь: сложение варнодов разной ширины интерпретатор
+    // не примет.
+    let mut o = Oracle::new(32);
+    o.check(|a| a.mov(eax, dword_ptr(0x18).fs())).expect("mov eax, fs:[0x18] — TEB");
+    o.check(|a| a.mov(ecx, dword_ptr(0x30).fs())).expect("fs:[0x30] — PEB");
+    o.check(|a| a.mov(dword_ptr(0).fs(), eax)).expect("запись в fs:[0]");
+    o.check(|a| {
+        a.mov(ecx, 8)?;
+        a.mov(eax, dword_ptr(ecx + 0x18).fs())
+    })
+    .expect("fs с базой-регистром");
+    o.check(|a| a.mov(eax, dword_ptr(0x10).gs())).expect("gs:[0x10]");
+    // `ds:` под 32-битным Windows — плоская модель, база ноль.
+    o.check(|a| a.mov(eax, dword_ptr(esp + 0x10).ds())).expect("ds:[esp+0x10]");
+}

@@ -520,13 +520,49 @@ fn a_far_transfer_is_refused_because_its_segment_is_not_modelled() {
 }
 
 #[test]
-fn a_segment_override_is_refused_not_read_as_a_linear_address() {
+fn a_gs_override_adds_the_segment_base_instead_of_being_dropped() {
+    use vect_ir::{OpCode, Space};
+    use vect_lift::x86::regfile;
+
     // 65 48 8b 04 25 30 00 00 00 — mov rax, gs:[0x30]. По этому адресу лежит
     // TEB, а по gs:[0x28] — стековый маркер; в прологах MSVC под x64 они
-    // встречаются постоянно. Подъём без учёта префикса дал бы чтение по
-    // линейному адресу 0x30 с тем же уверенным видом, что и настоящее.
-    let code = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00];
-    assert_eq!(lift_one(64, &code), Lifted::Refused);
+    // встречаются постоянно. Подъём, выбросивший префикс, читал бы линейный
+    // адрес 0x30 с тем же уверенным видом, что и настоящее. Значение базы
+    // сверяет оракул; здесь — вид подъёма: база `gs` входит в адрес ровно
+    // одним сложением, и `Load` идёт не по голой константе.
+    //
+    // Вторая форма — RIP-относительная: у неё адрес известен декодеру
+    // целиком, и ранний выход из вычисления адреса когда-то обошёл бы
+    // сложение с базой. Тест держит обе на одном пути.
+    let cases: &[(&str, &[u8])] = &[
+        ("mov rax, gs:[0x30]", &[0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00]),
+        ("mov rax, gs:[rip+0x10]", &[0x65, 0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00]),
+    ];
+    for (name, code) in cases {
+        let mut decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        decoder.decode_out(&mut insn);
+        let mut ir = FuncIr::new();
+        X86Lifter::new(64).lift(&insn, &mut ir).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let reads_base = ir
+            .ops()
+            .filter(|(_, op)| op.inputs.contains(&regfile::GS_BASE))
+            .map(|(_, op)| op.code)
+            .collect::<Vec<_>>();
+        assert_eq!(reads_base, [OpCode::IntAdd], "{name}: база gs должна войти в адрес один раз");
+        let (_, load) = ir.ops().find(|(_, op)| op.code == OpCode::Load).expect("есть Load");
+        assert_ne!(load.inputs[0].space, Space::Const, "{name}: адрес — константа, база потеряна");
+    }
+}
+
+#[test]
+fn ds_and_es_overrides_are_accepted_because_their_base_is_zero() {
+    // 3e / 26 — явные префиксы `ds:` и `es:` перед mov rax, [rsp+0x10].
+    // В плоской модели у них база ноль, и отказывать на них значило бы
+    // терять обычную инструкцию из-за байта, который ничего не меняет.
+    assert!(matches!(lift_one(64, &[0x3E, 0x48, 0x8B, 0x44, 0x24, 0x10]), Lifted::Ops(_)));
+    assert!(matches!(lift_one(64, &[0x26, 0x48, 0x8B, 0x44, 0x24, 0x10]), Lifted::Ops(_)));
 }
 
 #[test]

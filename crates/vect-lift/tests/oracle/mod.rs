@@ -13,7 +13,7 @@ use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
 use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{Engine, EngineMode, Flags, Permission, Register as RemuReg};
-use state::{PAGE, State, states};
+use state::{DATA, PAGE, State, states};
 use vect_ir::{FuncIr, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
 use vect_lift::{LiftError, Lifter};
@@ -21,13 +21,12 @@ use vect_vir_interp::Machine;
 
 /// Куда кладётся код под проверкой.
 const CODE: u64 = 0x1_0000;
-/// Страница, которую оба исполнителя видят как записываемую память.
-const DATA: u64 = 0x2_0000;
 /// Стек внутри отображённой страницы, чтобы push и pop были законны.
 ///
 /// Один и тот же во всех состояниях: случайный стек — не состояние, а
 /// ошибка страницы, и падение эмулятора на нём ничего не сказало бы о
-/// лифтере.
+/// лифтере. Базы `fs` и `gs` — там же и по той же причине, но лежат в
+/// `State`.
 const STACK: u64 = DATA + 0x800;
 
 /// Регистры, которые оракул заполняет и сравнивает, в порядке нашего
@@ -281,6 +280,8 @@ impl Oracle {
         // инструкции, следующей за переходом.
         let mut engine = self.engine(&code)?;
         engine.reg_write(RemuReg::RSP, STACK);
+        engine.set_fs_base(state::FS_BASE);
+        engine.set_gs_base(state::GS_BASE);
 
         // Три инструкции подготовки, затем переход: останавливаемся сразу
         // после него и читаем RIP.
@@ -293,6 +294,8 @@ impl Oracle {
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);
         machine.write(&Varnode::reg(32, 8), STACK).map_err(interp)?;
+        machine.write(&regfile::FS_BASE, state::FS_BASE).map_err(interp)?;
+        machine.write(&regfile::GS_BASE, state::GS_BASE).map_err(interp)?;
 
         let mut fallthrough = CODE;
         for _ in 0..4 {
@@ -367,6 +370,10 @@ impl Oracle {
         }
         engine.reg_write(RemuReg::RSP, STACK);
         engine.reg_write(RemuReg::RFLAGS, st.flags);
+        // Базы сегментов — вещь хоста, а не гостя: код их не грузит, их
+        // задают снаружи, и обе стороны получают одни и те же.
+        engine.set_fs_base(st.fs_base);
+        engine.set_gs_base(st.gs_base);
         // Все шестнадцать и в 32-битном режиме тоже: хранилище у remu64 от
         // режима не зависит, а код в этом режиме до `xmm8..15` не дотянется
         // — и потому они обязаны остаться какими были, что сравнение ниже и
@@ -414,6 +421,8 @@ impl Oracle {
             machine.write(&Varnode::reg(*offset, 8), st.gp[i]).map_err(interp)?;
         }
         machine.write(&Varnode::reg(32, 8), STACK).map_err(interp)?;
+        machine.write(&regfile::FS_BASE, st.fs_base).map_err(interp)?;
+        machine.write(&regfile::GS_BASE, st.gs_base).map_err(interp)?;
         for (vn, bit) in [
             (regfile::CF, state::CF),
             (regfile::PF, state::PF),

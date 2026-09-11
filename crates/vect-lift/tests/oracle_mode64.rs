@@ -1133,3 +1133,45 @@ fn a_misaligned_aligned_move_faults_on_the_emulator_and_is_not_a_divergence() {
     let err = o.check(|a| a.movdqa(xmmword_ptr(rsp + 0x13), xmm0));
     assert!(matches!(err, Err(OracleError::Emulate(_))), "{err:?}");
 }
+
+#[test]
+fn a_gs_relative_load_reads_from_the_segment_base() {
+    // Под x64 Windows `gs` указывает на TEB: `gs:[0x30]` — сам TEB,
+    // `gs:[0x60]` — PEB, `gs:[0x28]` — стековый маркер, и прологи MSVC
+    // ходят туда постоянно. Оракул держит базу `gs` внутри страницы данных
+    // (`DATA + 0x900`), и страница в случайных состояниях не нулевая: подъём,
+    // принявший `gs:[0x60]` за линейный адрес 0x60, прочитал бы не то и
+    // разошёлся бы по значению — гейт здесь сам оракул. Формы без базового
+    // регистра ассемблер кодирует как `moffs`, форма с `rcx` — обычный
+    // ModRM; обе должны сложить базу сегмента.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.mov(rax, qword_ptr(0x60).gs())).expect("mov rax, gs:[0x60] — PEB");
+    o.check(|a| a.mov(rcx, qword_ptr(0x30).gs())).expect("gs:[0x30] — TEB");
+    o.check(|a| a.mov(eax, dword_ptr(0x68).gs())).expect("32-битный из gs");
+    o.check(|a| a.mov(qword_ptr(0x28).gs(), rax)).expect("запись в gs:[0x28]");
+    // `rcx` из состояния случайный, и адрес ушёл бы со страницы; малое
+    // значение кладётся первым.
+    o.check(|a| {
+        a.mov(ecx, 8)?;
+        a.mov(rax, qword_ptr(rcx + 0x10).gs())
+    })
+    .expect("gs с базой-регистром");
+    o.check(|a| {
+        a.mov(ecx, 8)?;
+        a.mov(rax, qword_ptr(rcx * 2 + 0x10).gs())
+    })
+    .expect("gs с индексом");
+    // `fs` в 64-битном режиме — тоже база, просто не TEB.
+    o.check(|a| a.mov(rax, qword_ptr(0x10).fs())).expect("fs:[0x10]");
+}
+
+#[test]
+fn ds_and_es_overrides_are_accepted_with_a_zero_base() {
+    // Явный байт префикса `3e` или `26` в 64-битном режиме ничего не
+    // значит: базы `cs`, `ds`, `es`, `ss` там ноль по определению. Лифтер
+    // обязан принять такую форму, а не отказать, — и считать адрес так же,
+    // как без префикса.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.mov(rax, qword_ptr(rsp + 0x10).ds())).expect("ds:[rsp+0x10]");
+    o.check(|a| a.mov(qword_ptr(rsp + 0x10).es(), rax)).expect("es:[rsp+0x10]");
+}

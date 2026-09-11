@@ -69,31 +69,77 @@ pub fn effective_address(
     let addr = e.temp(ptr_size);
 
     // Сегментный префикс молчаливо выбрасывать нельзя. `gs:[0x30]` — это не
-    // линейный адрес 0x30, а смещение от базы сегмента, которую эта стадия не
-    // моделирует вовсе. Разница не теоретическая: по `gs:[0x30]` лежит TEB, а
-    // по `gs:[0x28]` — стековый маркер, и в прологах MSVC под x64 они
-    // встречаются постоянно. Подъём без префикса дал бы чтение по адресу 0x30
-    // с тем же уверенным видом, что и настоящее.
+    // линейный адрес 0x30, а смещение от базы сегмента. Разница не
+    // теоретическая: по `gs:[0x30]` лежит TEB, а по `gs:[0x28]` — стековый
+    // маркер, и в прологах MSVC под x64 они встречаются постоянно. Подъём
+    // без префикса дал бы чтение по адресу 0x30 с тем же уверенным видом,
+    // что и настоящее.
     //
-    // Отказ, а не догадка: базы сегментов — работа A2b, и до тех пор честнее
-    // сказать «не умею», чем посчитать не тот адрес.
-    if insn.segment_prefix() != iced_x86::Register::None {
-        return Err(LiftError::Unsupported(format!(
-            "{mnemonic} с сегментным префиксом {:?}",
-            insn.segment_prefix()
-        )));
-    }
+    // Поэтому база — ещё одно слагаемое адреса, и слагаемое это — варнод, а
+    // не число: чему равна база, лифтер не знает и знать не должен; это
+    // кладёт в регистровый файл тот, кто исполняет. `segment_prefix()`
+    // отвечает `None` без явного байта префикса, так что неявный `ss` у
+    // `[rsp]` сюда не попадает.
+    let seg_base = match insn.segment_prefix() {
+        iced_x86::Register::None => None,
+        // В плоской модели у `cs`, `ds`, `es`, `ss` база ноль: в 64-битном
+        // режиме — по определению архитектуры, в 32-битном — потому что
+        // единственная модель этой стадии — Windows, а там они плоские. Байт
+        // префикса при них ничего не меняет, и отказывать на нём значило бы
+        // терять обычную инструкцию.
+        iced_x86::Register::CS
+        | iced_x86::Register::DS
+        | iced_x86::Register::ES
+        | iced_x86::Register::SS => None,
+        iced_x86::Register::FS => Some(regfile::FS_BASE),
+        iced_x86::Register::GS => Some(regfile::GS_BASE),
+        // Других сегментных префиксов нет, но если декодер однажды назовёт
+        // что-то ещё — это отказ, а не нулевая база.
+        other => {
+            return Err(LiftError::Unsupported(format!("{mnemonic} с сегментом {other:?}")));
+        }
+    };
 
     let base = insn.memory_base();
-    let index = insn.memory_index();
     let disp = insn.memory_displacement64();
 
     // RIP-относительная адресация: iced уже сложила смещение с адресом
-    // следующей инструкции, так что здесь это просто константа.
+    // следующей инструкции, так что здесь это просто константа. Ветка, а не
+    // ранний `return`: `gs:[rip+x]` не встречается, но и не запрещён, и
+    // база сегмента должна сложиться с ним так же, как со всем остальным,
+    // — в общем хвосте ниже.
     if base == iced_x86::Register::RIP || base == iced_x86::Register::EIP {
         e.unary(OpCode::Copy, addr, Varnode::constant(disp, ptr_size));
-        return Ok(addr);
+    } else {
+        add_register_terms(e, insn, &mnemonic, addr, ptr_size)?;
     }
+
+    // База сегмента хранится восьмибайтовой, а складывается в ширине
+    // указателя: в 32-битном режиме это младшие четыре байта того же
+    // варнода — как `EAX` в `RAX`, — и смешивать ширины в одном сложении
+    // интерпретатор не даст.
+    if let Some(base) = seg_base {
+        let b = if ptr_size == base.size { base } else { Varnode::reg(base.offset, ptr_size) };
+        e.binary(OpCode::IntAdd, addr, addr, b);
+    }
+    Ok(addr)
+}
+
+/// Сложить в `addr` базу, масштабированный индекс и смещение операнда.
+///
+/// Всё, что в адресе зависит от регистров; сюда не попадают ни
+/// RIP-относительная форма, у которой всё известно декодеру, ни база
+/// сегмента, которая прибавляется к любой форме одинаково.
+fn add_register_terms(
+    e: &mut Emitter<'_>,
+    insn: &Instruction,
+    mnemonic: &str,
+    addr: Varnode,
+    ptr_size: u16,
+) -> Result<(), LiftError> {
+    let base = insn.memory_base();
+    let index = insn.memory_index();
+    let disp = insn.memory_displacement64();
 
     // Префикс переопределения размера адреса (`0x67`) заставляет декодер
     // отдавать базу и индекс 32-битными именами, а считать адрес всё равно
@@ -116,7 +162,7 @@ pub fn effective_address(
 
     if base != iced_x86::Register::None {
         let b = regfile::varnode_of(base).ok_or_else(|| LiftError::UnsupportedOperand {
-            mnemonic: mnemonic.clone(),
+            mnemonic: mnemonic.to_owned(),
             index: 0,
         })?;
         e.unary(OpCode::Copy, addr, b);
@@ -125,7 +171,7 @@ pub fn effective_address(
 
     if index != iced_x86::Register::None {
         let idx = regfile::varnode_of(index).ok_or_else(|| LiftError::UnsupportedOperand {
-            mnemonic: mnemonic.clone(),
+            mnemonic: mnemonic.to_owned(),
             index: 0,
         })?;
         let scaled = e.temp(ptr_size);
@@ -151,8 +197,7 @@ pub fn effective_address(
             e.unary(OpCode::Copy, addr, d);
         }
     }
-
-    Ok(addr)
+    Ok(())
 }
 
 /// Прочитать операнд `i` в варнод, из которого можно считать.
