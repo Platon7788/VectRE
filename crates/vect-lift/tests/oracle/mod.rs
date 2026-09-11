@@ -87,6 +87,13 @@ impl Oracle {
         Self { bits }
     }
 
+    /// Маска значащих битов регистра в текущем режиме.
+    ///
+    /// Флагов это не касается: они однобитные и определены в обоих режимах.
+    fn reg_mask(&self) -> u64 {
+        if self.bits == 64 { u64::MAX } else { 0xFFFF_FFFF }
+    }
+
     /// Собрать инструкцию, исполнить её обоими способами и сравнить.
     pub fn check(
         &mut self,
@@ -182,7 +189,8 @@ impl Oracle {
         }
         let lifted_rip = machine.taken_branch().unwrap_or(fallthrough);
 
-        if emulated_rip != lifted_rip {
+        let mask = self.reg_mask();
+        if emulated_rip & mask != lifted_rip & mask {
             return Err(OracleError::Diverged(Divergence {
                 what: "rip после условного перехода".into(),
                 emulated: emulated_rip,
@@ -268,11 +276,13 @@ impl Oracle {
         }
 
         // ── Сравнение ────────────────────────────────────────────────────
+        let mask = self.reg_mask();
         for (offset, remu, name) in GP {
-            let emulated = engine.reg_read(*remu);
+            let emulated = engine.reg_read(*remu) & mask;
             let lifted = machine
                 .read(&Varnode::reg(*offset, 8))
-                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+                .map_err(|e| OracleError::Interpret(e.to_string()))?
+                & mask;
             if emulated != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: (*name).into(),
