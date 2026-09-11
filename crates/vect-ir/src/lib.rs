@@ -7,5 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod cfg;
+mod varnode;
 
 pub use cfg::{BasicBlock, BlockId, Cfg, CfgBuilder};
+pub use varnode::{Space, Varnode};
