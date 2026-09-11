@@ -922,3 +922,87 @@ warnings` — чисто.
 интринсика — сторож на шестнадцать байт; в оракуле добавлены
 `xchg eax, ecx`, `xadd eax, ecx`, `xchg eax, eax` через `87 C0` и
 `imul rax, rcx, -3` в `imm8`-форме.
+
+---
+
+## Приложение: журнал контролёра (SDD ledger)
+
+Перенесён из git-игнорируемой рабочей директории при закрытии стадии — тот же приём, что у A2. Здесь все рулинги, принятые за пользователя, и отложенные замечания ревью по задачам. Оставлен в языке и форме, в которых писался.
+
+```
+# SDD ledger — plan: docs/superpowers/plans/2026-09-11-stage-a2b-coverage.md
+
+Spec: docs/superpowers/specs/2026-09-11-stage-a2b-coverage-design.md (read).
+Branch: stage-a2b, in place (no sibling worktree — user ruling 2026-09-11). Base: b8d829b.
+Baseline: 139 tests passing, clippy/fmt clean.
+
+## Pre-flight scan
+
+| Pair / task | Produces vs consumes | Finding |
+|---|---|---|
+| T1 ↔ T9 | `State.xmm` zeros in T1; T9 fills and compares | consistent |
+| T1 ↔ T10 | `State` gets `fs_base/gs_base` in T10 | consistent |
+| T1 ↔ T11 | oracle writes `DF` only from T11 (varnode does not exist before) | consistent, T1 text says so |
+| T2 ↔ T12 | `has_intrinsic` matches `OpCode::Intrinsic` → `Intrinsic(_)` in T12 | consistent, noted in T2 |
+| T2 self | `census.rs` imports `iced_x86` — `vect-cli/Cargo.toml` has no `iced-x86` dep | **defect** → ruling R2 |
+| T3 ↔ T5/T7/T9 | `Piece`, `IntDiv/Rem`, `u128` consumed later | consistent |
+| T3 self | `sign_extend(size >= 8)` must become `>= 16`; plan says so | consistent |
+| T4 ↔ T11 | `aux_flag` made `pub(super)` in T4; T11 `string.rs` uses it | consistent |
+| T5 ↔ T7 ↔ T11 | `undefined_flags` introduced T5, extended T7/T11 | consistent |
+| T7 ↔ T3 | `rcl` uses `IntRem` (mod w+1) | consistent |
+| T8 ↔ control.rs | `condition` → `pub(super)` | consistent |
+| T9 ↔ operand.rs | `write_operand` xmm path relies on `is_general_purpose(XMM)==false` | test mandated in T9 |
+| T11 ↔ T12 | `Movsd/Cmpsd` split by `Code` before mnemonic dispatch | consistent after plan fix |
+| T1 self | test `a_divergence_on_a_later_state_is_reported_with_its_number` checks `Debug` output for "состояние #", but that text lives in `Display` | **defect** → ruling R1 |
+| T12 self | `int3` → `Flow::Interrupt` already handled in vect-disasm (lib.rs:144); lifter unchanged | consistent |
+
+Ruling R1: T1 test must match on `Display` of `Divergence` (`d.to_string()`), not `Debug` of `OracleError` — plan text is wrong about which formatter carries the text — cost if wrong: none, the test is stricter either way.
+Ruling R2: T2 adds `iced-x86.workspace = true` to `crates/vect-cli/Cargo.toml` (workspace already pins 1.21) — census needs `Code`; plan omitted the manifest line — cost if wrong: one extra dependency edge the CLI already has transitively.
+Ruling R3: no worktree; branch `stage-a2b` in the main checkout — user read `../VectRE-a2` as a confusing duplicate — cost if wrong: a broken build on this branch is visible in the user's main directory until reverted.
+
+## Tasks
+Task 1: complete (commits b8d829b..abc06fa, review clean). 145 tests. No A2 divergence on 32 states.
+Task 1: minor (deferred): state-number test only checks the format string, not "#0"; nominal state 0 for check_branch's argument pair; states() regenerated per check (LazyLock would be free); Machine has no bulk page write (oracle_mode64 0.4s→5s).
+Task 2: complete (commits abc06fa..671b065, review clean). Census before A2b: notepad64 95.60, kernel32 95.72, wintrust64 97.2, wintrust32 97.33, notepad32 95.6 (gate test ignored, failing as expected).
+Task 2: minor (deferred): test `take()` duplicates main.rs::load() (no lib.rs — plan choice; add a pointer comment); `Tally::seen` tallied but never surfaced; each instruction decoded three times; the default suite now does a full-image lift of five samples.
+Task 3: complete (commits 671b065..5d6b3ba, review clean).
+Task 3: minor (deferred): dead `?` on checked_rem; widths > 16 silently truncate at Machine boundary (no WidthUnsupported error); `divide` at width 16 refuses only zero and MIN/-1 — the div lifter (Task 5) must know the quotient-fits check is its own; `mask` doc says "восемь копий".
+Task 4: complete (commits 5d6b3ba..3b584b5, review clean). Census kernel32 95.72→95.79, wintrust32 97.33→98.00.
+Task 4: FINDING (external): remu64 `execute_xadd` (remu64/src/engine/instructions/misc.rs:545) writes DEST then SRC — wrong for `xadd r, r` on the same register (SDM: SRC←DEST; DEST←TEMP). Lifter follows SDM; that form pinned by interpreter test with host-measured value. Fix belongs in the remu64 repo.
+Task 4: plan reference-code defects corrected: stack_delta has no Leave row (width from Code::Leavew/d/q); leave has two widths (pointer copy, slot pop); xadd write order SRC then DEST. bswap r16 refused (SDM undefined).
+Task 4: minor (deferred): no 64-bit oracle case for xchg/xadd e32,e32 and `xchg eax,eax` (87 C0); leave duplicates pop's slot sequence; xadd same-register test lives in mode64 file only; bswap r16 refusal tested only at 64-bit; write_register returns Option<()>.
+Task 5: complete (commits 3b584b5..8b71ee3, review clean). Census notepad64 95.68→96.36, notepad32 96.24→97.18.
+Task 5: plan reference-code defects corrected: brief's `div cl` with ax=0x1234 faults by construction; signed random states could hit MIN/-1 — tests reshaped (state shaping, operands still random).
+Task 5: minor (deferred): no imul r64,r/m64,imm8 (Immediate8to64) case; 32-bit fault test covers zero divisor only; `unsupported()` always index 0; commit 8b71ee3 lacks the Co-Authored-By trailer (history not rewritten).
+Task 6: review Important: commit 8083a6c lacks the Co-Authored-By trailer.
+Ruling R4: NOT a fix-loop item. Every commit since b8d829b (mine included, written with the trailer via `git commit -F -`) lacks Co-Authored-By while keeping Claude-Session; no hook or git config explains it, so the line is being dropped by the environment, not by implementers. Reviewers are told to stop flagging it; history is not rewritten — cost if wrong: attribution missing on this branch's commits.
+Task 6: complete (commits 8b71ee3..8083a6c, review clean apart from R4). Census kernel32 96.01→96.16.
+Task 6: plan reference-code defect corrected: brief's add_with_carry read CF in the AF block after CF was written; implementation snapshots CF first.
+Task 6: minor (deferred): nibble extraction duplicated from aux_flag (a low_nibbles helper would share it).
+Task 7: complete (commits 8083a6c..b20d2be, review clean). Census notepad64 96.50→97.22, notepad32 97.29→98.33.
+Task 7: plan deviations accepted (reviewer-verified): oracle undefined_flags refined — OF excluded only when masked count ∉ {0,1} (brief's rule hid OF written at count 0); 2^(w+1)−1 ring mask dropped (ring input clean above bit w because flag bytes are 0/1).
+Task 7: minor (deferred): count predicate scaffolding duplicated between lift_shift and lift_rotate; no immediate test for rcl/rcr count = w; mode32 lacks 8/16-bit OF-at-1 forms; ring proof depends on flag bytes being 0/1 — worth one comment line.
+Task 8: complete (commits b20d2be..6a6b5c1, review clean). Census wintrust64 97.55→98.10, notepad64 97.22→97.73, notepad32 98.33→98.92.
+Task 8: minor (deferred): coverage shape test asserts non-empty IR rather than a Copy/Store to the destination; CONDITIONAL_MOVES census entries are width-blind (eax,ecx in both lists) — a comment would help.
+Note: `cargo run -- census` needs `--bin vectre` (two binaries in the workspace).
+Task 9: complete (commits 6a6b5c1..c0f678f, review clean). Census kernel32 96.77→98.79, wintrust64 98.10→99.70, wintrust32 99.27, notepad 99.56/99.18. 204 tests.
+Task 9: minor (deferred): REG_FILE_BYTES==512 not pinned exactly; regfile doc overclaims ymm compatibility (stride 16 — ymm would need a new base); MMX movd error index cosmetic; vector sabotage gate only in mode64; journal coverage count wording.
+Task 10: complete (commits c0f678f..bc26d8c, review clean). Census kernel32 98.79→99.51, wintrust32 99.27→99.50; all five samples past 99%.
+Task 10: plan defect noted: brief predicted a base-0 mutation would diverge on value; it faults on unmapped memory instead — fs↔gs swap mutation is the value-level proof.
+Task 10: minor (deferred): add_register_terms hardcodes UnsupportedOperand index 0 for base and index (pre-existing).
+Task 11: complete (commits bc26d8c..f8412d0, review clean). Census wintrust64 99.71→99.88, wintrust32 99.50→99.83, kernel32 99.51→99.61.
+Task 11: plan defects corrected: memory_base() check does not apply to string operands (MemorySegRSI/MemoryESRDI) — width from operand kind; bit string byte-addressed (equivalent to word form, matches remu64).
+Task 11: minor (deferred): fs/gs refusal on string ops broader than its comment (stos/scas have no overridable source); rsi/rdi/acc as literal offsets; compare_flags duplicates alu's cmp block (plan-mandated); rep test name overclaims "not by the decoder"; unreachable arm in bits.rs.
+Task 12 dispatch note: Mnemonic::Cmpsd must NOT be routed to the string arm — Cmpsd_m32_m32 is pre-dispatched by Code; Mnemonic::Cmpsd/Cmpss go to intrinsics.
+Task 12: review Needs fixes — Important: (1) cvtsi2sd xmm,m32 / cvtsi2ss xmm,m64 refused (scalar_lane applied to the GP side); (2) rflags_undefined OR-ed into node outputs, contrary to the stage rule. Fix round 1 dispatched (resumed implementer), FIX_BASE ee6494c.
+Ruling R5: intrinsics do not write undefined flags — same rule as honest lifters (spec §5.2) — cost if wrong: an opaque node under-declares an output that hardware may in fact clobber; A3 would then treat a stale flag as live.
+Task 12: minor (deferred): self-lane input on write-lane scalar ops (lane approximation of iced ReadWrite, test comment overclaims); cmpxchg as the oracle's "refused" example is the next thing to be lifted; lane_of/unsupported_operand duplicated with sse.rs; implicit(m) called twice; flag piece order is regfile order (documented); is_hint arm placement differs from brief (equivalent).
+Task 12: fix round 1/5 (3 addressed, 0 open — cvt lanes per side + memory forms; rflags_undefined dropped; cmpxchg→enter; commits ee6494c..0939fc6)
+Task 12: complete (commits f8412d0..0939fc6, review clean after 1 fix round). Census kernel32 99.61→99.97 (INTRINSIC 0.36%), notepad64 99.66→99.94 (INTRINSIC 0.28%).
+Task 13: complete (commits 0939fc6..401f82c, review clean). Gate green: notepad64 99.94, kernel32 99.97, wintrust64 99.96, wintrust32 99.87, notepad32 99.78. 246 tests. Plan file is CRLF throughout (pre-existing).
+All 13 tasks complete. Final whole-branch review dispatched over b8d829b..401f82c.
+Final review (b8d829b..401f82c): Ready after one change. Important #1: undefined_flags excludes ZF for Bt|Bts|Btr|Btc but SDM says ZF unaffected (oracle/mod.rs:133-137). Minors: div-fault gates cannot fail (assert !Diverged); FS_BASE/GS_BASE/RIP not compared after run; mod.rs doc overclaims vs pre-existing A2 shift/alu AF/OF zeroing; no ≤16-byte temp guard; IntrinsicId not stable across iced upgrades (doc); duplications cosmetic.
+Final fix wave dispatched: #1 + tighten div-fault gates + compare FS/GS bases + temp size guard + T4/T5 one-line oracle cases + regfile ymm doc + IntrinsicId doc. FIX_BASE 401f82c.
+Ruling R6: mod.rs doc sentence about undefined flags is softened to name the two A2 families (shift OF/AF, logic AF) as pre-existing exceptions rather than re-tuning those lifters now — they are A2 code outside this stage's scope; a follow-up is recorded in the plan's «чего нет» — cost if wrong: two A2 families remain tuned to remu64 on undefined flags.
+Final fix wave: re-review — all 6 findings addressed, no new breakage (commits 401f82c..ded116d). Branch ready.
+```
