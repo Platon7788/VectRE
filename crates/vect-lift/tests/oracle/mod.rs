@@ -7,10 +7,13 @@
 
 #![allow(dead_code)]
 
-use iced_x86::code_asm::{CodeAssembler, IcedError};
+pub mod state;
+
+use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Instruction};
-use remu64::memory::MemoryTrait;
+use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{Engine, EngineMode, Permission, Register as RemuReg};
+use state::{PAGE, State, states};
 use vect_ir::{FuncIr, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
 use vect_lift::{LiftError, Lifter};
@@ -20,7 +23,12 @@ use vect_vir_interp::Machine;
 const CODE: u64 = 0x1_0000;
 /// Страница, которую оба исполнителя видят как записываемую память.
 const DATA: u64 = 0x2_0000;
-const PAGE: usize = 0x1000;
+/// Стек внутри отображённой страницы, чтобы push и pop были законны.
+///
+/// Один и тот же во всех состояниях: случайный стек — не состояние, а
+/// ошибка страницы, и падение эмулятора на нём ничего не сказало бы о
+/// лифтере.
+const STACK: u64 = DATA + 0x800;
 
 /// Регистры, которые оракул заполняет и сравнивает, в порядке нашего
 /// регистрового файла.
@@ -47,25 +55,24 @@ const GP: &[(u64, RemuReg, &str)] = &[
     (120, RemuReg::R15, "r15"),
 ];
 
-/// Начальные значения регистров.
-///
-/// Не случайные и не нули: узоры, в которых каждый байт различим, так что
-/// перепутанная ширина или смещение видны в разнице, а не прячутся в нулях.
-fn seed(i: usize) -> u64 {
-    0x0102_0304_0506_0700u64.wrapping_add((i as u64) << 4).rotate_left((i as u32) % 17)
-}
-
 /// Чем разошлись исполнители.
 #[derive(Debug)]
 pub struct Divergence {
     pub what: String,
+    /// Номер начального состояния из `state::states()`: по нему падение
+    /// воспроизводится без генератора.
+    pub state: usize,
     pub emulated: u64,
     pub lifted: u64,
 }
 
 impl std::fmt::Display for Divergence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: эмулятор {:#x}, лифтер {:#x}", self.what, self.emulated, self.lifted)
+        write!(
+            f,
+            "{} (состояние #{}): эмулятор {:#x}, лифтер {:#x}",
+            self.what, self.state, self.emulated, self.lifted
+        )
     }
 }
 
@@ -76,6 +83,14 @@ pub enum OracleError {
     Emulate(String),
     Interpret(String),
     Diverged(Divergence),
+}
+
+fn emulate(e: impl std::fmt::Display) -> OracleError {
+    OracleError::Emulate(e.to_string())
+}
+
+fn interp(e: vect_vir_interp::InterpError) -> OracleError {
+    OracleError::Interpret(e.to_string())
 }
 
 pub struct Oracle {
@@ -94,7 +109,8 @@ impl Oracle {
         if self.bits == 64 { u64::MAX } else { 0xFFFF_FFFF }
     }
 
-    /// Собрать инструкцию, исполнить её обоими способами и сравнить.
+    /// Собрать инструкцию, исполнить её обоими способами на каждом начальном
+    /// состоянии и сравнить.
     pub fn check(
         &mut self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
@@ -122,14 +138,34 @@ impl Oracle {
     /// Возвращает, был ли переход взят, — не ради самого факта, а чтобы тест
     /// мог потребовать обе развязки. Без этого лифтер, вовсе не сообщающий о
     /// переходе, прошёл бы все пары, на которых переход не берётся.
+    ///
+    /// Ответ — за пару из аргументов. Сверх неё та же проверка гоняется на
+    /// паре `(rax, rcx)` из каждого начального состояния: их исход не
+    /// возвращается, а только сверяется с эмулятором. Операнды вшиты в код
+    /// через `mov`, поэтому на каждую пару код собирается заново — отсюда
+    /// `Fn`, а не `FnOnce`.
     pub fn check_branch(
         &mut self,
         lhs: u64,
         rhs: u64,
-        build: impl FnOnce(
-            &mut CodeAssembler,
-            &mut iced_x86::code_asm::CodeLabel,
-        ) -> Result<(), IcedError>,
+        build: impl Fn(&mut CodeAssembler, &mut CodeLabel) -> Result<(), IcedError>,
+    ) -> Result<bool, OracleError> {
+        // Пара из аргументов ни к какому состоянию не относится; номер здесь
+        // условный, а воспроизводит падение сама пара, которую сообщение
+        // печатает. Кроме неё исход перехода ни от чего не зависит.
+        let taken = self.branch_once(lhs, rhs, &build, 0)?;
+        for (i, st) in states().iter().enumerate() {
+            self.branch_once(st.gp[0], st.gp[1], &build, i)?;
+        }
+        Ok(taken)
+    }
+
+    fn branch_once(
+        &mut self,
+        lhs: u64,
+        rhs: u64,
+        build: &impl Fn(&mut CodeAssembler, &mut CodeLabel) -> Result<(), IcedError>,
+        state: usize,
     ) -> Result<bool, OracleError> {
         use iced_x86::code_asm::*;
 
@@ -146,24 +182,12 @@ impl Oracle {
 
         // Эмулятор: исполнить всё и посмотреть, где оказался RIP относительно
         // инструкции, следующей за переходом.
-        let mode = if self.bits == 64 { EngineMode::Mode64 } else { EngineMode::Mode32 };
-        let mut engine = Engine::new(mode);
-        engine
-            .memory
-            .map(CODE, PAGE, Permission::ALL)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
-        engine
-            .memory
-            .map(DATA, PAGE, Permission::ALL)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
-        engine.memory.write(CODE, &code).map_err(|e| OracleError::Emulate(e.to_string()))?;
-        engine.reg_write(RemuReg::RSP, DATA + 0x800);
+        let mut engine = self.engine(&code)?;
+        engine.reg_write(RemuReg::RSP, STACK);
 
         // Три инструкции подготовки, затем переход: останавливаемся сразу
         // после него и читаем RIP.
-        engine
-            .emu_start(CODE, CODE + code.len() as u64, 0, 4)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine.emu_start(CODE, CODE + code.len() as u64, 0, 4).map_err(emulate)?;
         let emulated_rip = engine.reg_read(RemuReg::RIP);
 
         // Лифтер: поднять те же четыре инструкции и исполнить их.
@@ -171,9 +195,7 @@ impl Oracle {
         let lifter = X86Lifter::new(self.bits);
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);
-        machine
-            .write(&Varnode::reg(32, 8), DATA + 0x800)
-            .map_err(|e| OracleError::Interpret(e.to_string()))?;
+        machine.write(&Varnode::reg(32, 8), STACK).map_err(interp)?;
 
         let mut fallthrough = CODE;
         for _ in 0..4 {
@@ -183,7 +205,7 @@ impl Oracle {
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
             machine.clear_branch();
             for (_, op) in ir.ops() {
-                machine.step_op(op).map_err(|e| OracleError::Interpret(e.to_string()))?;
+                machine.step_op(op).map_err(interp)?;
             }
             fallthrough = insn.next_ip();
         }
@@ -192,7 +214,8 @@ impl Oracle {
         let mask = self.reg_mask();
         if emulated_rip & mask != lifted_rip & mask {
             return Err(OracleError::Diverged(Divergence {
-                what: "rip после условного перехода".into(),
+                what: format!("rip после условного перехода на паре {lhs:#x}, {rhs:#x}"),
+                state,
                 emulated: emulated_rip,
                 lifted: lifted_rip,
             }));
@@ -200,6 +223,21 @@ impl Oracle {
         Ok(emulated_rip != fallthrough)
     }
 
+    /// Свежий эмулятор с отображёнными страницами и загруженным кодом.
+    fn engine(&self, code: &[u8]) -> Result<Engine<OwnedMemory>, OracleError> {
+        let mode = if self.bits == 64 { EngineMode::Mode64 } else { EngineMode::Mode32 };
+        let mut engine = Engine::new(mode);
+        engine.memory.map(CODE, PAGE, Permission::ALL).map_err(emulate)?;
+        engine.memory.map(DATA, PAGE, Permission::ALL).map_err(emulate)?;
+        engine.memory.write(CODE, code).map_err(emulate)?;
+        Ok(engine)
+    }
+
+    /// Собрать код и прогнать его на каждом начальном состоянии.
+    ///
+    /// Первое расхождение останавливает прогон: одного номера состояния
+    /// достаточно, чтобы воспроизвести, а список из тридцати двух одинаковых
+    /// строк ничего бы не добавил.
     fn run(
         &mut self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
@@ -209,28 +247,32 @@ impl Oracle {
         build(&mut asm).map_err(OracleError::Assemble)?;
         let code = asm.assemble(CODE).map_err(OracleError::Assemble)?;
 
-        // ── Эталон: remu64 ───────────────────────────────────────────────
-        let mode = if self.bits == 64 { EngineMode::Mode64 } else { EngineMode::Mode32 };
-        let mut engine = Engine::new(mode);
-        engine
-            .memory
-            .map(CODE, PAGE, Permission::ALL)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
-        engine
-            .memory
-            .map(DATA, PAGE, Permission::ALL)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
-        engine.memory.write(CODE, &code).map_err(|e| OracleError::Emulate(e.to_string()))?;
-
-        for (i, (_, remu, _)) in GP.iter().enumerate() {
-            engine.reg_write(*remu, seed(i));
+        for (i, st) in states().iter().enumerate() {
+            self.run_state(&code, sabotage, i, st)?;
         }
-        // Стек внутри отображённой страницы, чтобы push и pop были законны.
-        engine.reg_write(RemuReg::RSP, DATA + 0x800);
+        Ok(())
+    }
 
-        engine
-            .emu_start(CODE, CODE + code.len() as u64, 0, 0)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+    fn run_state(
+        &mut self,
+        code: &[u8],
+        sabotage: bool,
+        index: usize,
+        st: &State,
+    ) -> Result<(), OracleError> {
+        // ── Эталон: remu64 ───────────────────────────────────────────────
+        let mut engine = self.engine(code)?;
+
+        // Регистры, флаги, память — из состояния. RSP поверх состояния:
+        // стек обязан лежать в отображённой странице.
+        for (i, (_, remu, _)) in GP.iter().enumerate() {
+            engine.reg_write(*remu, st.gp[i]);
+        }
+        engine.reg_write(RemuReg::RSP, STACK);
+        engine.reg_write(RemuReg::RFLAGS, st.flags);
+        engine.memory.write(DATA, &st.page).map_err(emulate)?;
+
+        engine.emu_start(CODE, CODE + code.len() as u64, 0, 0).map_err(emulate)?;
 
         // ── Проверяемое: наш лифтер плюс интерпретатор ───────────────────
         //
@@ -240,7 +282,7 @@ impl Oracle {
         // харнесса. Он обычно шумит, но при хвосте, не меняющем регистры,
         // выдаёт ложное согласие: обе стороны «сошлись», потому что вторая
         // сторона не доделала работу.
-        let mut decoder = Decoder::with_ip(self.bits, &code, CODE, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(self.bits, code, CODE, DecoderOptions::NONE);
         let lifter = X86Lifter::new(self.bits);
         let mut ir = FuncIr::new();
         while decoder.can_decode() {
@@ -252,40 +294,48 @@ impl Oracle {
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
         }
 
+        // Интерпретатор: то же состояние, что и эмулятору. Из флагов —
+        // шесть: варноды DF у нас пока нет, и до её появления DF не пишется
+        // и не сравнивается.
         let mut machine = Machine::new(regfile::REG_FILE_BYTES);
         machine.map(DATA, PAGE);
         for (i, (offset, _, _)) in GP.iter().enumerate() {
-            machine
-                .write(&Varnode::reg(*offset, 8), seed(i))
-                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            machine.write(&Varnode::reg(*offset, 8), st.gp[i]).map_err(interp)?;
         }
-        machine
-            .write(&Varnode::reg(32, 8), DATA + 0x800)
-            .map_err(|e| OracleError::Interpret(e.to_string()))?;
+        machine.write(&Varnode::reg(32, 8), STACK).map_err(interp)?;
+        for (vn, bit) in [
+            (regfile::CF, state::CF),
+            (regfile::PF, state::PF),
+            (regfile::AF, state::AF),
+            (regfile::ZF, state::ZF),
+            (regfile::SF, state::SF),
+            (regfile::OF, state::OF),
+        ] {
+            machine.write(&vn, u64::from(st.flags & bit != 0)).map_err(interp)?;
+        }
+        for (i, byte) in st.page.iter().enumerate() {
+            machine.write(&Varnode::ram(DATA + i as u64, 1), u64::from(*byte)).map_err(interp)?;
+        }
 
         if sabotage {
             // Подменить один регистр после подъёма: сравнение обязано это
             // заметить, иначе оно ничего не сравнивает.
-            machine
-                .write(&Varnode::reg(0, 8), 0xDEAD_BEEF_DEAD_BEEF)
-                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            machine.write(&Varnode::reg(0, 8), 0xDEAD_BEEF_DEAD_BEEF).map_err(interp)?;
         }
 
         for (_, op) in ir.ops() {
-            machine.step_op(op).map_err(|e| OracleError::Interpret(e.to_string()))?;
+            machine.step_op(op).map_err(interp)?;
         }
 
         // ── Сравнение ────────────────────────────────────────────────────
         let mask = self.reg_mask();
         for (offset, remu, name) in GP {
             let emulated = engine.reg_read(*remu) & mask;
-            let lifted = machine
-                .read(&Varnode::reg(*offset, 8))
-                .map_err(|e| OracleError::Interpret(e.to_string()))?
-                & mask;
+            let lifted = machine.read(&Varnode::reg(*offset, 8)).map_err(interp)? & mask;
             if emulated != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: (*name).into(),
+                    state: index,
                     emulated,
                     lifted,
                 }));
@@ -303,10 +353,11 @@ impl Oracle {
             (regfile::OF, Flags::OF, "OF"),
         ] {
             let emulated = u64::from(emulated_flags.contains(bit));
-            let lifted = machine.read(&vn).map_err(|e| OracleError::Interpret(e.to_string()))?;
+            let lifted = machine.read(&vn).map_err(interp)?;
             if emulated != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: name.into(),
+                    state: index,
                     emulated,
                     lifted,
                 }));
@@ -328,18 +379,14 @@ impl Oracle {
         // заранее, куда инструкции позволено писать, значило бы проверять
         // список вместо памяти.
         let mut emulated_page = vec![0u8; PAGE];
-        engine
-            .memory
-            .read(DATA, &mut emulated_page)
-            .map_err(|e| OracleError::Emulate(e.to_string()))?;
+        engine.memory.read(DATA, &mut emulated_page).map_err(emulate)?;
         for (i, expected) in emulated_page.iter().enumerate() {
             let at = DATA + i as u64;
-            let lifted = machine
-                .read(&Varnode::ram(at, 1))
-                .map_err(|e| OracleError::Interpret(e.to_string()))?;
+            let lifted = machine.read(&Varnode::ram(at, 1)).map_err(interp)?;
             if u64::from(*expected) != lifted {
                 return Err(OracleError::Diverged(Divergence {
                     what: format!("память по {at:#x}"),
+                    state: index,
                     emulated: u64::from(*expected),
                     lifted,
                 }));

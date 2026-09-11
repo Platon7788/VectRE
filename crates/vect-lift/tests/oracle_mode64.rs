@@ -558,3 +558,29 @@ fn signed_and_unsigned_conditions_agree_where_they_differ() {
         );
     }
 }
+
+#[test]
+fn a_divergence_on_a_later_state_is_reported_with_its_number() {
+    // Испорченный подъём ломается на состоянии #0, поэтому проверяем
+    // не его, а то, что номер состояния доезжает до сообщения.
+    //
+    // Смотрим на `Display` расхождения, а не на `Debug` ошибки: русский
+    // текст с номером живёт только там, а `Debug` печатает имена полей.
+    let mut o = Oracle::new(64);
+    let d = match o.check_against_wrong_lift(|a| a.mov(rbx, rax)) {
+        Err(OracleError::Diverged(d)) => d,
+        other => panic!("ожидалось расхождение сравнения, получено {other:?}"),
+    };
+    let text = d.to_string();
+    assert!(text.contains("состояние #"), "{text}");
+}
+
+#[test]
+fn initial_flags_reach_both_sides() {
+    // `nop` ничего не меняет, и сравнение флагов после него проверяет
+    // ровно одно: обе стороны получили из состояния одни и те же начальные
+    // флаги. Состояние #7 поднимает все семь — если оракул записал их в
+    // эмулятор и забыл в интерпретатор, здесь разойдётся всё сразу.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.nop()).expect("nop на всех состояниях");
+}
