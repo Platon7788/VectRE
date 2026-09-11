@@ -983,6 +983,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-vir-interp"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+ "thiserror",
+ "vect-ir",
+]
+
+[[package]]
 name = "wasip2"
 version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
