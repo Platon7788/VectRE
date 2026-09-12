@@ -299,6 +299,62 @@ fn replace_uses_rewrites_op_inputs_phi_args_and_live_out_candidates() {
 }
 
 #[test]
+fn compact_renumbers_the_survivors_and_drops_orphaned_live_out_entries() {
+    let (mut f, b0, b1) = loop_func();
+    let v_entry = f.block(b0).live_out_candidates[0].1;
+    let v_phi = f.block(b1).phis[0].output;
+    let v_next = f.block(b1).ops[0].output.expect("IntAdd даёт значение");
+    // Значение, которое никто не определяет и не читает, — такое оставляет
+    // DCE, удалив операцию; в `live_out_candidates` оно ещё названо.
+    let v_dead = f.new_value(Location::Scratch, 8, Origin::Op);
+    f.block_mut(b0).live_out_candidates.push((Varnode::reg(0, 8), v_dead));
+    assert!(f.validate().is_err(), "осиротевшее определение обязано ломать validate");
+
+    let mut removed = vec![false; f.values.len()];
+    removed[v_dead.index()] = true;
+    f.compact(&removed);
+
+    assert_eq!(f.validate(), Ok(()));
+    assert_eq!(f.values.len(), 3);
+    // Порядок уцелевших сохранён: вход, φ, результат сложения.
+    assert_eq!(f.values[0].origin, Origin::Entry);
+    assert_eq!(f.values[1].origin, Origin::Phi);
+    assert_eq!(f.values[2].origin, Origin::Op);
+    let (n_entry, n_phi, n_next) = (
+        f.block(b0).live_out_candidates[0].1,
+        f.block(b1).phis[0].output,
+        f.block(b1).ops[0].output.unwrap(),
+    );
+    assert_eq!((n_entry, n_phi, n_next), (v_entry, v_phi, v_next), "удалённое было последним");
+    assert_eq!(f.block(b1).phis[0].args, vec![(b0, n_entry), (b1, n_next)]);
+    assert_eq!(f.block(b1).ops[0].inputs[0], Operand::Value(n_phi));
+    // Запись про удалённое значение выброшена, а не оставлена висеть.
+    assert_eq!(f.block(b0).live_out_candidates, vec![(Varnode::reg(0, 8), n_entry)]);
+}
+
+#[test]
+fn compact_shifts_ids_when_a_removed_value_sits_in_the_middle() {
+    let (mut f, b0, b1) = loop_func();
+    // Удаляется φ-значение #1 — и вместе с ней сама φ (иначе она читала бы
+    // удалённое): остаются вход #0 и результат #2 → #1.
+    let v_phi = f.block(b1).phis[0].output;
+    let v_next = f.block(b1).ops[0].output.unwrap();
+    f.block_mut(b1).phis.clear();
+    f.block_mut(b1).ops[0].inputs[0] = Operand::Const { value: 0, size: 8 };
+    let mut removed = vec![false; f.values.len()];
+    removed[v_phi.index()] = true;
+    f.compact(&removed);
+
+    assert_eq!(f.validate(), Ok(()));
+    assert_eq!(f.values.len(), 2);
+    let n_next = f.block(b1).ops[0].output.unwrap();
+    assert_eq!(n_next.index(), 1);
+    assert_ne!(n_next, v_next, "номер сдвинулся на место удалённого");
+    assert_eq!(f.block(b1).live_out_candidates[0].1, n_next);
+    assert_eq!(f.block(b0).live_out_candidates[0].1.index(), 0);
+}
+
+#[test]
 fn uses_of_counts_op_inputs_and_phi_args() {
     let (f, _b0, b1) = loop_func();
     let v_phi = f.block(b1).phis[0].output;

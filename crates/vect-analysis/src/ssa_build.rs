@@ -17,7 +17,8 @@
 //!   `current_def` проходит через неё.
 //! - Удалённая φ оставляет в `values` определение без определяющей φ, и
 //!   `validate()` справедливо считает это нарушением. Поэтому `finish`
-//!   перенумеровывает значения, выбрасывая удалённые.
+//!   перенумеровывает значения через `SsaFunc::compact`, выбрасывая
+//!   удалённые.
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -529,10 +530,9 @@ impl<'a> Builder<'a> {
                 slots.iter().map(|&s| (s, self.read_variable(block, s))).collect();
             self.ssa.block_mut(block).live_out_candidates = out;
         }
-        if !self.removed.iter().any(|&r| r) {
-            return self.ssa;
-        }
-        compact(self.ssa, &self.removed)
+        let mut ssa = self.ssa;
+        ssa.compact(&self.removed);
+        ssa
     }
 }
 
@@ -553,56 +553,4 @@ fn piece(out: ValueId, hi: ValueId, lo: ValueId, addr: u64) -> SsaOp {
         inputs: smallvec![Operand::Value(hi), Operand::Value(lo)],
         addr,
     }
-}
-
-/// Перенумеровать значения, выбросив те, что помечены в `removed`. Порядок
-/// остальных сохраняется — номера версий в печати не перескакивают.
-fn compact(old: SsaFunc, removed: &[bool]) -> SsaFunc {
-    let mut new = SsaFunc::new(old.layout.clone(), old.entry, old.entry_addr, old.end);
-    let mut remap: Vec<Option<ValueId>> = Vec::with_capacity(old.values.len());
-    for (i, def) in old.values.iter().enumerate() {
-        if removed.get(i).copied().unwrap_or(false) {
-            remap.push(None);
-        } else {
-            remap.push(Some(new.new_value(def.location, def.size, def.origin)));
-        }
-    }
-    let map = |v: ValueId| remap[v.index()].expect("использование удалённой φ уже заменено");
-    let map_operand = |o: &Operand| match *o {
-        Operand::Value(v) => Operand::Value(map(v)),
-        c @ Operand::Const { .. } => c,
-    };
-    for block in old.blocks {
-        new.add_block(SsaBlock {
-            id: block.id,
-            start: block.start,
-            end: block.end,
-            phis: block
-                .phis
-                .iter()
-                .map(|p| Phi {
-                    output: map(p.output),
-                    args: p.args.iter().map(|&(b, v)| (b, map(v))).collect(),
-                })
-                .collect(),
-            ops: block
-                .ops
-                .iter()
-                .map(|op| SsaOp {
-                    code: op.code,
-                    output: op.output.map(map),
-                    inputs: op.inputs.iter().map(map_operand).collect(),
-                    addr: op.addr,
-                })
-                .collect(),
-            succs: block.succs,
-            preds: block.preds,
-            live_out_candidates: block
-                .live_out_candidates
-                .iter()
-                .map(|&(s, v)| (s, map(v)))
-                .collect(),
-        });
-    }
-    new
 }

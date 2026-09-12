@@ -212,6 +212,67 @@ impl SsaFunc {
         }
     }
 
+    /// Перенумеровать значения, выбросив те, что помечены в `removed`
+    /// (индекс — `ValueId`; хвост короче `values` считается «не удалено»).
+    /// Порядок остальных сохраняется — номера версий в печати не
+    /// перескакивают.
+    ///
+    /// Кому это нужно: построителю после удаления тривиальных φ и DCE после
+    /// удаления операций — в обоих случаях в `values` остаются определения,
+    /// которых больше ничто не определяет, и `validate()` справедливо
+    /// считает это нарушением.
+    ///
+    /// Записи `live_out_candidates`, называющие удалённое значение,
+    /// выбрасываются: после DCE это флаги в точках выхода и любые слоты в
+    /// блоках, которые точками выхода не были, — их значения мертвы, и
+    /// список после прохода **неполон**. Никто, кроме DCE, его не читает.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если удалённое значение всё ещё читает операция или φ:
+    /// это ошибка вызывающего — использования обязаны быть заменены или
+    /// удалены раньше, чем определение.
+    pub fn compact(&mut self, removed: &[bool]) {
+        let mut remap: Vec<Option<ValueId>> = Vec::with_capacity(self.values.len());
+        let mut kept: Vec<Def> = Vec::with_capacity(self.values.len());
+        for (i, def) in self.values.iter().enumerate() {
+            if removed.get(i).copied().unwrap_or(false) {
+                remap.push(None);
+            } else {
+                remap.push(Some(ValueId(kept.len() as u32)));
+                kept.push(*def);
+            }
+        }
+        if kept.len() == self.values.len() {
+            return;
+        }
+        self.values = kept;
+        let map = |v: ValueId| {
+            remap[v.index()]
+                .unwrap_or_else(|| panic!("значение #{} удалено, но читается", v.index()))
+        };
+        for block in &mut self.blocks {
+            for phi in &mut block.phis {
+                phi.output = map(phi.output);
+                for (_, arg) in &mut phi.args {
+                    *arg = map(*arg);
+                }
+            }
+            for op in &mut block.ops {
+                op.output = op.output.map(map);
+                for input in &mut op.inputs {
+                    if let Operand::Value(v) = input {
+                        *v = map(*v);
+                    }
+                }
+            }
+            block.live_out_candidates.retain(|(_, v)| remap[v.index()].is_some());
+            for (_, v) in &mut block.live_out_candidates {
+                *v = map(*v);
+            }
+        }
+    }
+
     /// Проверяет инварианты SSA (спек §5.3). Возвращает первое найденное
     /// нарушение с сообщением, что именно сломано.
     pub fn validate(&self) -> Result<(), String> {

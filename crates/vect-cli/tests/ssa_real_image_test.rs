@@ -8,7 +8,9 @@
 
 use std::path::Path;
 
-use vect_analysis::{SsaBuildError, build_ssa, lift_function, recover_cfg};
+use vect_analysis::{
+    FlagMetrics, SsaBuildError, build_ssa, flag_metrics, lift_function, recover_cfg, run_passes,
+};
 use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
@@ -92,4 +94,62 @@ fn every_complete_function_of_a_real_image_builds_and_validates() {
         bounds.len(),
         "A2c обещала ноль отказов подъёма — SSA либо строится, либо отказывает по R4"
     );
+}
+
+#[test]
+fn every_complete_function_survives_the_passes_and_validates() {
+    if !Path::new(PATH).exists() {
+        eprintln!("skipping {PATH}: not present on this host");
+        return;
+    }
+    let file = std::fs::read(PATH).expect("readable");
+    let image = Image::open(&file).expect("valid PE");
+    let dis = Disassembler::new(image.bits()).expect("32 or 64");
+    let lifter = X86Lifter::new(image.bits());
+    let layout = lifter.layout();
+    let bounds: Vec<(u64, u64)> =
+        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+
+    let mut passed = 0;
+    let mut total = FlagMetrics { low_flag_ops: 0, ssa_flag_ops: 0, ssa_flag_reads: 0 };
+    let mut failures = Vec::new();
+    for &(start, end) in &bounds {
+        let cfg = recover_cfg(&image, &dis, start, Some(end));
+        let lifted = lift_function(&image, &dis, &cfg, &lifter);
+        if !lifted.is_complete() {
+            continue;
+        }
+        let mut ssa = match build_ssa(&lifted, &cfg, &layout) {
+            Ok(ssa) => ssa,
+            Err(SsaBuildError::EntryHasPredecessors) => continue,
+            Err(err) => {
+                failures.push(format!("{start:#x}: {err}"));
+                continue;
+            }
+        };
+        run_passes(&mut ssa);
+        if let Err(why) = ssa.validate() {
+            failures.push(format!("{start:#x}: после проходов {why}"));
+        }
+        let m = flag_metrics(&lifted.ir, &ssa);
+        total.low_flag_ops += m.low_flag_ops;
+        total.ssa_flag_ops += m.ssa_flag_ops;
+        total.ssa_flag_reads += m.ssa_flag_reads;
+        passed += 1;
+    }
+    let removed = total.low_flag_ops.saturating_sub(total.ssa_flag_ops);
+    eprintln!(
+        "passes ran on {passed} functions: {} flag ops in Low, {} left in SSA ({removed} removed, {:.1}%), {} flag reads left",
+        total.low_flag_ops,
+        total.ssa_flag_ops,
+        100.0 * removed as f64 / total.low_flag_ops.max(1) as f64,
+        total.ssa_flag_reads
+    );
+    assert!(
+        failures.is_empty(),
+        "{} функций не прошли validate после проходов:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(total.ssa_flag_ops < total.low_flag_ops, "проходы обязаны убирать мёртвые флаги");
 }
