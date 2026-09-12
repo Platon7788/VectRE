@@ -67,7 +67,17 @@ pub enum ReadError {
     /// текст паники — для диагностики.
     #[error("the query panicked: {0}")]
     Panicked(String),
+    /// Патчи отменяли снимок `N` попыток подряд. Предел нужен, потому что
+    /// `rmcp` не роняет будущее обработчика при отмене, а рабочее
+    /// пространство общее для всех клиентов: без предела один читатель
+    /// под непрерывным потоком чужих патчей крутился бы вечно.
+    #[error("запрос отменялся патчами {0} раз подряд")]
+    Starved(usize),
 }
+
+/// Сколько раз [`ImageSlot::with_db`] повторяет `f` после отмены патчем,
+/// прежде чем сдаться с [`ReadError::Starved`].
+pub const MAX_ATTEMPTS: usize = 8;
 
 /// Что сделал `patch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +98,10 @@ pub struct Reexecuted {
 ///
 /// `reexecuted_since` — **с момента патча до момента вопроса**, а не в момент
 /// патча: сразу после `patch` ни один запрос не исполняется (salsa ленива),
-/// и число растёт по мере того, как читатели спрашивают базу снова. Ворота 3
-/// читают его после `ssa` всех функций.
+/// и число растёт по мере того, как читатели спрашивают базу снова. Это то,
+/// что исполнил *любой* читатель после патча, включая первые счёты никогда
+/// не считавшихся запросов, — «пересчётом» оно становится только после
+/// прогрева. Ворота 3 читают его после `ssa` всех функций.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedPatch {
     pub addr: u64,
@@ -98,13 +110,34 @@ pub struct AppliedPatch {
     pub reexecuted_since: Reexecuted,
 }
 
-/// Патч в журнале: байты и позиция в `executed`, с которой считать
+/// Патч в журнале: байты и позиция в `Ledger::executed`, с которой считать
 /// пересчёты.
 struct PatchRecord {
     addr: u64,
     old: Vec<u8>,
     new: Vec<u8>,
     executed_at: usize,
+}
+
+/// Журнал слота — под **одним** мьютексом. Патчи и исполнившиеся запросы
+/// читаются и пишутся всегда вместе; два замка дали бы порядок захвата,
+/// который надо помнить, а перепутанный порядок — взаимную блокировку между
+/// читателем, заканчивающим `with_db`, и патчем, держащим `db`.
+#[derive(Default)]
+struct Ledger {
+    patches: Vec<PatchRecord>,
+    /// Имена исполнившихся запросов (`Database::take_executed`) после
+    /// каждого `with_db` — пока есть хоть один патч, которому это считать.
+    executed: Vec<String>,
+}
+
+impl Ledger {
+    fn record(&mut self, names: Vec<String>) {
+        // Считать не от чего: без патчей журнал не рос бы никому на пользу.
+        if !self.patches.is_empty() {
+            self.executed.extend(names);
+        }
+    }
 }
 
 /// Открытый образ: база, разобранный образ, журнал патчей.
@@ -119,10 +152,7 @@ pub struct ImageSlot {
     /// `Arc` — чтобы блокирующее замыкание [`Self::with_db`] взяло снимок
     /// само, не заставляя исполнитель tokio ждать мьютекса во время патча.
     db: Arc<Mutex<(Database, ImageInput)>>,
-    patches: Mutex<Vec<PatchRecord>>,
-    /// Имена исполнившихся запросов (`Database::take_executed`) после
-    /// каждого `with_db` — пока есть хоть один патч, которому это считать.
-    executed: Mutex<Vec<String>>,
+    ledger: Mutex<Ledger>,
 }
 
 impl fmt::Debug for ImageSlot {
@@ -148,8 +178,7 @@ impl ImageSlot {
             key,
             image,
             db: Arc::new(Mutex::new((db, img))),
-            patches: Mutex::new(Vec::new()),
-            executed: Mutex::new(Vec::new()),
+            ledger: Mutex::new(Ledger::default()),
         })
     }
 
@@ -171,7 +200,8 @@ impl ImageSlot {
     }
 
     /// Выполнить `f` на снимке в `spawn_blocking`. Если патч отменил снимок
-    /// посреди запроса, `f` повторяется на новом снимке; `ct` — токен
+    /// посреди запроса, `f` повторяется на новом снимке — не больше
+    /// [`MAX_ATTEMPTS`] раз, дальше [`ReadError::Starved`]; `ct` — токен
     /// запроса MCP: проверяется перед каждой попыткой (замыкание, которому
     /// нужны проверки *внутри* долгого цикла, клонирует `ct` себе само).
     ///
@@ -186,7 +216,7 @@ impl ImageSlot {
         T: Send + 'static,
     {
         let f = Arc::new(f);
-        loop {
+        for _ in 0..MAX_ATTEMPTS {
             if ct.is_cancelled() {
                 return Err(ReadError::Cancelled);
             }
@@ -206,24 +236,19 @@ impl ImageSlot {
             })
             .await
             .map_err(|e| ReadError::Panicked(panic_text(e)))?;
-            self.record_executed(executed);
+            if !executed.is_empty() {
+                self.ledger().record(executed);
+            }
             if let Some(v) = out {
                 return Ok(v);
             }
             // Патч отменил снимок — повторяем на новой ревизии.
         }
+        Err(ReadError::Starved(MAX_ATTEMPTS))
     }
 
-    fn record_executed(&self, names: Vec<String>) {
-        if names.is_empty() {
-            return;
-        }
-        let patches = self.patches.lock().unwrap_or_else(|e| e.into_inner());
-        if patches.is_empty() {
-            // Считать не от чего: без патчей журнал не рос бы никому на пользу.
-            return;
-        }
-        self.executed.lock().unwrap_or_else(|e| e.into_inner()).extend(names);
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Записать `bytes` по адресу `addr` под мьютексом базы. Блокируется,
@@ -236,16 +261,14 @@ impl ImageSlot {
         // `take_executed` под тем же замком: всё, что исполнилось до патча,
         // патчу не принадлежит.
         let before = g.0.take_executed();
-        let mut executed = self.executed.lock().unwrap_or_else(|e| e.into_inner());
-        let mut patches = self.patches.lock().unwrap_or_else(|e| e.into_inner());
-        if !patches.is_empty() {
-            executed.extend(before);
-        }
-        patches.push(PatchRecord {
+        let mut ledger = self.ledger();
+        ledger.record(before);
+        let executed_at = ledger.executed.len();
+        ledger.patches.push(PatchRecord {
             addr,
             old: old.unwrap_or_default(),
             new: bytes.to_vec(),
-            executed_at: executed.len(),
+            executed_at,
         });
         Ok(PatchOutcome { applied: bytes.len() })
     }
@@ -253,13 +276,13 @@ impl ImageSlot {
     /// Журнал патчей в порядке применения, с числом пересчётов после каждого
     /// (см. [`AppliedPatch`]).
     pub fn patches(&self) -> Vec<AppliedPatch> {
-        let executed = self.executed.lock().unwrap_or_else(|e| e.into_inner());
-        let patches = self.patches.lock().unwrap_or_else(|e| e.into_inner());
-        patches
+        let ledger = self.ledger();
+        ledger
+            .patches
             .iter()
             .map(|p| {
                 let mut since = Reexecuted::default();
-                for name in executed.get(p.executed_at..).unwrap_or_default() {
+                for name in ledger.executed.get(p.executed_at..).unwrap_or_default() {
                     match name.split('(').next().unwrap_or("") {
                         "cfg" => since.cfg += 1,
                         "vir_ssa" => since.vir_ssa += 1,
@@ -277,7 +300,7 @@ impl ImageSlot {
     }
 
     pub fn patch_count(&self) -> usize {
-        self.patches.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.ledger().patches.len()
     }
 }
 

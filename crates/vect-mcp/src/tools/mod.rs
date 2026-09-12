@@ -67,7 +67,16 @@ impl VectServer {
         &self,
         Parameters(OpenArgs { path }): Parameters<OpenArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let (id, slot) = self.ws.open(Path::new(&path)).map_err(invalid)?;
+        // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
+        // ждёт диска.
+        let (id, slot) = {
+            let ws = self.ws.clone();
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || ws.open(Path::new(&path)))
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(invalid)?
+        };
         let image = slot.image();
         let out = Opened {
             image: id.0.clone(),

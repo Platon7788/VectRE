@@ -26,7 +26,8 @@ use rmcp::{ServerHandler, tool_handler};
 pub use http::{HttpConfig, router};
 pub use tools::both;
 pub use workspace::{
-    AppliedPatch, ImageId, ImageSlot, OpenFailure, PatchOutcome, ReadError, Reexecuted, Workspace,
+    AppliedPatch, ImageId, ImageSlot, MAX_ATTEMPTS, OpenFailure, PatchOutcome, ReadError,
+    Reexecuted, Workspace,
 };
 
 /// Обработчик MCP. `Clone` — фабрика транспорта создаёт обработчик на каждый

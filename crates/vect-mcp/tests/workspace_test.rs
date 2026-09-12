@@ -175,3 +175,106 @@ async fn a_patch_outside_code_is_refused_with_the_kernel_text() {
         .unwrap();
     assert!(n > 0);
 }
+
+/// Молот: восемь читателей крутят `functions`/`vir_ssa` две секунды, пока
+/// другой поток патчит байт точки входа туда и обратно. Ни один замок не
+/// ждёт другого: всё завершается, ни паники, ни отмены; читатель, которого
+/// патчи отменяли восемь раз подряд, получает `Starved` — это законно.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let entry = slot
+        .with_db(CancellationToken::new(), |db, img| vect_db::queries::functions(db, img)[0])
+        .await
+        .unwrap();
+    let byte = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry).expect("entry lies in code");
+            let off = usize::try_from(entry - page.start(db)).unwrap();
+            page.bytes(db)[off]
+        })
+        .await
+        .unwrap();
+
+    let stop = CancellationToken::new();
+    let readers: Vec<_> = (0..8usize)
+        .map(|i| {
+            let slot = slot.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let (mut ok, mut starved) = (0usize, 0usize);
+                while !stop.is_cancelled() {
+                    let r = if i.is_multiple_of(2) {
+                        slot.with_db(CancellationToken::new(), |db, img| {
+                            vect_db::queries::functions(db, img).len()
+                        })
+                        .await
+                    } else {
+                        slot.with_db(CancellationToken::new(), move |db, img| {
+                            let f = vect_db::queries::Function::new(db, entry);
+                            vect_db::queries::vir_ssa(db, img, f).is_ok() as usize
+                        })
+                        .await
+                    };
+                    match r {
+                        Ok(_) => ok += 1,
+                        Err(ReadError::Starved(_)) => starved += 1,
+                        Err(e) => panic!("reader {i}: {e}"),
+                    }
+                }
+                (ok, starved)
+            })
+        })
+        .collect();
+    let patcher = {
+        let slot = slot.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while !stop.is_cancelled() {
+                let slot = slot.clone();
+                let next = if n.is_multiple_of(2) { byte ^ 0x01 } else { byte };
+                tokio::task::spawn_blocking(move || slot.patch(entry, &[next]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                n += 1;
+            }
+            n
+        })
+    };
+
+    let run = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        stop.cancel();
+        let mut totals = (0usize, 0usize);
+        for r in readers {
+            let (ok, starved) = r.await.unwrap();
+            totals.0 += ok;
+            totals.1 += starved;
+        }
+        (totals, patcher.await.unwrap())
+    };
+    let ((ok, starved), patches) = tokio::time::timeout(std::time::Duration::from_secs(60), run)
+        .await
+        .expect("the hammer finishes: no lock waits on another");
+    eprintln!("hammer: {ok} reads ok, {starved} starved, {patches} patches");
+    assert!(ok > 0 && patches > 0);
+    assert_eq!(slot.patch_count(), patches);
+    // Каждый патч в журнале — и последний оставил байт таким, каким он его
+    // записал.
+    let last = slot.patches().last().unwrap().new[0];
+    let now = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry).unwrap();
+            let off = usize::try_from(entry - page.start(db)).unwrap();
+            page.bytes(db)[off]
+        })
+        .await
+        .unwrap();
+    assert_eq!(now, last);
+}
