@@ -959,6 +959,7 @@ dependencies = [
  "vect-image",
  "vect-ir",
  "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]
