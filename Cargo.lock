@@ -939,6 +939,8 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "rustc-hash",
+ "smallvec",
+ "thiserror",
  "vect-disasm",
  "vect-ir",
  "vect-lift",
