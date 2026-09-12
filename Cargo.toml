@@ -50,3 +50,13 @@ proptest   = { version = "1.11", default-features = false, features = ["std", "b
 
 [profile.release]
 debug = true
+
+# Интерпретатор VIR, эмулятор-оракул и декодер — горячие циклы тестов; в чистом debug
+# `cargo test --workspace` шёл ≈15 минут (журнал A4, задача 5). Оптимизируем только эти три
+# пакета: их код — не то, что отлаживают шагами, а всё остальное остаётся debug.
+[profile.dev.package.vect-vir-interp]
+opt-level = 2
+[profile.dev.package.remu64]
+opt-level = 2
+[profile.dev.package.iced-x86]
+opt-level = 2
