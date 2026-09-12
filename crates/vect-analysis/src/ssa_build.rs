@@ -49,6 +49,12 @@ pub enum SsaBuildError {
     /// блок — а это решение про `SsaFunc` и исполнитель, не про построитель.
     #[error("на входной блок ведёт ребро: точка входа внутри цикла")]
     EntryHasPredecessors,
+    /// Временная величина прочитана раньше, чем записана в той же
+    /// инструкции. Лифтер нумерует временные с нуля в каждой инструкции, и
+    /// чтение через предшественников или из предыдущей инструкции молча
+    /// подсунуло бы чужое значение — а `validate()` этого не видит.
+    #[error("временная {0} прочитана раньше записи в своей инструкции")]
+    TempReadBeforeWrite(Varnode),
 }
 
 /// Построить SSA по поднятой функции.
@@ -57,12 +63,17 @@ pub enum SsaBuildError {
 /// заполненным после перевода всех его операций и запечатывается, когда
 /// заполнены все его предшественники, — тогда φ в нём можно завершить.
 ///
+/// Инварианты результата (`SsaFunc::validate`) проверяются только под
+/// `debug_assert!`: в release построение им не платит, и тот, кому нужна
+/// гарантия там, зовёт `validate()` сам.
+///
 /// # Errors
 ///
 /// `Incomplete`, если хоть одна инструкция отказана лифтером; `NoEntry`,
 /// если у CFG нет входного блока; `EntryHasPredecessors`, если на него
 /// ведёт ребро; `NoSlot`, если операция читает или пишет варнод вне слотов
-/// раскладки.
+/// раскладки; `TempReadBeforeWrite`, если временная читается раньше записи
+/// в своей инструкции.
 pub fn build_ssa(
     func: &LiftedFunc,
     cfg: &Cfg,
@@ -122,6 +133,10 @@ struct Builder<'a> {
     /// Адрес инструкции, чья операция переводится сейчас: его получают
     /// синтетические `SubPiece`/`Piece` кусков.
     addr: u64,
+    /// Инструкция, чьи операции переводятся сейчас: на её границе из
+    /// `current_def` выбрасываются временные — они живут внутри одной
+    /// инструкции, и версия из предыдущей не должна быть видна следующей.
+    insn: Option<(BlockId, u64)>,
 }
 
 impl<'a> Builder<'a> {
@@ -162,6 +177,7 @@ impl<'a> Builder<'a> {
             phi_uses: FxHashMap::default(),
             op_uses: FxHashMap::default(),
             addr: 0,
+            insn: None,
         }
     }
 
@@ -403,6 +419,10 @@ impl<'a> Builder<'a> {
 
     fn lower_op(&mut self, block: BlockId, op: &Op, addr: u64) -> Result<(), SsaBuildError> {
         self.addr = addr;
+        if self.insn != Some((block, addr)) {
+            self.insn = Some((block, addr));
+            self.current_def[block.index()].retain(|vn, _| vn.space != Space::Temp);
+        }
         // Все входы читаются до записи выхода — так же, как в Low.
         let inputs: SmallVec<[Operand; 2]> =
             op.inputs.iter().map(|vn| self.read_operand(block, *vn)).collect::<Result<_, _>>()?;
@@ -419,7 +439,14 @@ impl<'a> Builder<'a> {
     fn read_operand(&mut self, block: BlockId, vn: Varnode) -> Result<Operand, SsaBuildError> {
         match vn.space {
             Space::Const => Ok(Operand::Const { value: vn.offset, size: vn.size }),
-            Space::Register | Space::Temp => {
+            // Временная — сама себе слот и живёт внутри инструкции: читается
+            // только то, что эта же инструкция уже записала, и никогда —
+            // через предшественников.
+            Space::Temp => match self.current_def[block.index()].get(&vn) {
+                Some(&v) => Ok(Operand::Value(v)),
+                None => Err(SsaBuildError::TempReadBeforeWrite(vn)),
+            },
+            Space::Register => {
                 let slot = self.ssa.layout.slot_of(vn).ok_or(SsaBuildError::NoSlot(vn))?;
                 let cur = self.read_variable(block, slot);
                 if slot == vn {

@@ -6,7 +6,8 @@ use iced_x86::code_asm::*;
 use vect_analysis::{CodeSource, LiftedFunc, SsaBuildError, build_ssa, lift_function, recover_cfg};
 use vect_disasm::Disassembler;
 use vect_ir::{
-    Cfg, Def, Location, OpCode, Operand, Origin, RegisterLayout, Space, SsaFunc, Varnode,
+    Cfg, CfgBuilder, Def, FuncIr, Location, Op, OpCode, Operand, Origin, RegisterLayout, Space,
+    SsaFunc, SsaOp, ValueId, Varnode,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -149,6 +150,27 @@ fn a_partial_write_becomes_a_piece_and_a_partial_read_a_subpiece() {
             && op.output.is_some_and(|o| ssa.values[o.index()].size == 1)
     });
     assert!(subpiece_of_rax, "нет SubPiece младшего байта rax:\n{ssa}");
+    // Порядок в блоке: SubPiece-чтение куска раньше самой операции, а
+    // Piece-сборка новой версии — после неё. `mov cl, al` — единственный
+    // Copy, читающий выход SubPiece.
+    let ops = &ssa.blocks[0].ops;
+    let value_of = |op: &SsaOp| op.output.map(Operand::Value).unwrap();
+    let copy_cl = ops
+        .iter()
+        .position(|op| {
+            op.code == OpCode::Copy
+                && ops.iter().any(|o| o.code == OpCode::SubPiece && value_of(o) == op.inputs[0])
+        })
+        .expect("Copy, читающий SubPiece");
+    let read = ops
+        .iter()
+        .position(|op| op.output.is_some() && value_of(op) == ops[copy_cl].inputs[0])
+        .unwrap();
+    let piece = ops
+        .iter()
+        .position(|op| op.code == OpCode::Piece && op.inputs[1] == value_of(&ops[copy_cl]))
+        .expect("Piece над выходом Copy");
+    assert!(read < copy_cl && copy_cl < piece, "порядок {read} < {copy_cl} < {piece}:\n{ssa}");
     // Ни одна версия слота не имеет ширины, отличной от ширины слота.
     for d in &ssa.values {
         if let Location::Slot(s) = d.location {
@@ -293,5 +315,67 @@ fn an_entry_block_with_a_predecessor_is_refused() {
     assert_eq!(
         build_ssa(&lifted, &cfg, &layout()).err(),
         Some(SsaBuildError::EntryHasPredecessors)
+    );
+}
+
+#[test]
+fn a_write_in_the_middle_of_a_slot_keeps_both_edges() {
+    // `mov ah, 1` — байт со смещением 1 в восьмибайтовом слоте: остаются
+    // младший байт (SubPiece 0, ширина 1) и старшие шесть (SubPiece 2,
+    // ширина 6); Piece(x, lo) шириной 2, затем Piece(hi, ·) шириной 8.
+    // Старшая часть — всегда первый вход Piece.
+    let (ssa, _) = build(|a| {
+        a.mov(ah, 1i32)?;
+        a.ret()
+    });
+    let ops = &ssa.blocks[0].ops;
+    let size = |v: ValueId| ssa.values[v.index()].size;
+    let width = |op: &SsaOp| size(op.output.unwrap());
+    let value_of = |op: &SsaOp| op.output.map(Operand::Value).unwrap();
+    let subpieces: Vec<&SsaOp> = ops.iter().filter(|op| op.code == OpCode::SubPiece).collect();
+    let offsets: Vec<(u64, u16)> = subpieces
+        .iter()
+        .map(|op| match op.inputs[1] {
+            Operand::Const { value, size: 1 } => (value, width(op)),
+            other => panic!("смещение SubPiece — байтовая константа, а не {other:?}"),
+        })
+        .collect();
+    assert_eq!(offsets, vec![(0, 1), (2, 6)], "{ssa}");
+    let pieces: Vec<&SsaOp> = ops.iter().filter(|op| op.code == OpCode::Piece).collect();
+    assert_eq!(pieces.iter().map(|op| width(op)).collect::<Vec<_>>(), vec![2, 8], "{ssa}");
+    // Piece шириной 2: старшая часть — записанный байт (выход Copy),
+    // младшая — SubPiece 0.
+    let copy = ops.iter().find(|op| op.code == OpCode::Copy).unwrap();
+    assert_eq!(pieces[0].inputs[0], value_of(copy));
+    assert_eq!(pieces[0].inputs[1], value_of(subpieces[0]));
+    // Piece шириной 8: старшая часть — SubPiece 2 (шесть байт), младшая —
+    // Piece шириной 2; результат — новая версия rax.
+    assert_eq!(pieces[1].inputs[0], value_of(subpieces[1]));
+    assert_eq!(pieces[1].inputs[1], value_of(pieces[0]));
+    assert_eq!(ssa.values[pieces[1].output.unwrap().index()].location, Location::Slot(RAX));
+    // Порядок: сама операция раньше всех кусков сборки.
+    let copy_at = ops.iter().position(|op| op.code == OpCode::Copy).unwrap();
+    assert!(ops.iter().position(|op| op.code == OpCode::SubPiece).unwrap() > copy_at);
+}
+
+#[test]
+fn a_temp_read_before_its_write_is_an_error_not_the_previous_instructions_value() {
+    // Вручную: две «инструкции» в одном блоке. Первая пишет t0, вторая
+    // читает t0 раньше записи — лифтер так не делает, но если бы сделал,
+    // построитель обязан отказать, а не подсунуть t0 первой инструкции.
+    let t0 = Varnode::temp(0, 8);
+    let mut ir = FuncIr::new();
+    ir.push(ORIGIN, Op::with_output(OpCode::Copy, t0, &[Varnode::constant(1, 8)]));
+    ir.push(ORIGIN, Op::with_output(OpCode::Copy, RAX, &[t0]));
+    ir.push(ORIGIN + 1, Op::with_output(OpCode::Copy, RCX, &[t0]));
+    ir.push(ORIGIN + 1, Op::new(OpCode::Return, &[Varnode::constant(0, 8)]));
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let block = cfg.add_block(ORIGIN, ORIGIN + 2);
+    let cfg = cfg.build();
+    ir.add_block(block, 0..4);
+    let lifted = LiftedFunc { ir, refused: Vec::new(), entry: ORIGIN, end: ORIGIN + 2 };
+    assert_eq!(
+        build_ssa(&lifted, &cfg, &layout()).err(),
+        Some(SsaBuildError::TempReadBeforeWrite(t0))
     );
 }

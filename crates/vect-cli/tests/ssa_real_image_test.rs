@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use vect_analysis::{build_ssa, lift_function, recover_cfg};
+use vect_analysis::{SsaBuildError, build_ssa, lift_function, recover_cfg};
 use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
@@ -53,6 +53,10 @@ fn every_complete_function_of_a_real_image_builds_and_validates() {
         image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
 
     let mut built = 0;
+    // Принятый отказ по рулингу R4 — точка входа внутри цикла; его считает
+    // ssa-census, а не этот тест. На этом хосте таких функций в notepad64
+    // ноль, но тест обязан быть верным и там, где они есть.
+    let mut refused = 0;
     let mut phis = 0;
     let mut failures = Vec::new();
     for &(start, end) in &bounds {
@@ -69,15 +73,23 @@ fn every_complete_function_of_a_real_image_builds_and_validates() {
                 built += 1;
                 phis += ssa.blocks.iter().map(|b| b.phis.len()).sum::<usize>();
             }
+            Err(SsaBuildError::EntryHasPredecessors) => refused += 1,
             Err(err) => failures.push(format!("{start:#x}: {err}")),
         }
     }
-    eprintln!("SSA built for {built} of {} functions, {phis} phis", bounds.len());
+    eprintln!(
+        "SSA built for {built} of {} functions ({refused} refused: entry inside a loop), {phis} phis",
+        bounds.len()
+    );
     assert!(
         failures.is_empty(),
         "{} функций не построились или не прошли validate:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    assert_eq!(built, bounds.len(), "A2c обещала ноль отказов — SSA обязана строиться для всех");
+    assert_eq!(
+        built + refused,
+        bounds.len(),
+        "A2c обещала ноль отказов подъёма — SSA либо строится, либо отказывает по R4"
+    );
 }
