@@ -460,3 +460,194 @@ warnings` чисто; `cargo test -p vect-mcp` — 7 unit + 3 concurrency + 2 do
 (8.9 с в журнале задачи 5), а под чужой `cargo mutants` — нет; те же
 бинари на том же коде через минуту прошли трижды. Тест стоит на краю,
 код не трогался, отмечено как забота.
+
+### Задача 7
+
+Живой прогон спека §2.5 против настоящих клиентов, правки таблицы спека по
+решению F1, раздел итогов в плане. Кода задача не трогала: бинарь — release
+с HEAD `2093892`.
+
+Сервер: `target\release\vectre-mcp.exe --listen 127.0.0.1:7391 --token
+livetest`, отдельным процессом (pid 20436, stderr в файл). stderr при старте:
+
+```
+vectre-mcp: listening on http://127.0.0.1:7391/mcp
+vectre-mcp: token livetest
+```
+
+**MCP Inspector 2.6.0, режим CLI** (`npx -y @modelcontextprotocol/inspector
+--cli`, Node 24.18): флаги `--server-url http://127.0.0.1:7391/mcp
+--transport http --header "Authorization: Bearer livetest" --method
+tools/call --tool-name … --tool-args-json '{…}' --format json`. Заголовок и
+аргументы CLI принимает — `examples/live.rs` не понадобился. Шаги, первая
+строка текста ответа и время по стене (в него входит запуск `npx` — см.
+ниже):
+
+| шаг | первая строка | стена |
+|---|---|---|
+| `tools/list` | 22 инструмента, `bytes … vir`, у каждого `outputSchema` | 2.3 с |
+| `open path=C:\Windows\System32\notepad.exe` | `img1: C:\Windows\System32\notepad.exe: 64-bit, base 0x140000000, entry 0x1400019b0, 8 sections` | 1.9 с |
+| `functions image=img1 limit=5` | `C:\Windows\System32\notepad.exe: 64-bit, base 0x140000000, 5 functions`; структура `total 451`, `next_cursor "NTow"` | 7.5 с |
+| `disasm image=img1 addr=5368715696` | `0x1400019b0: 22 blocks`; 119 строк текста | 6.7 с |
+| `patch image=img1 addr=5368715699 hex=29` | `patched 1 bytes at 0x1400019b3`; `{addr, applied: 1}` | 2.6 с |
+| `disasm` снова | `0x1400019b0: 22 blocks`; одна строка другая: `4883ec28  sub rsp,28h` → `4883ec29  sub rsp,29h`, остальные 118 равны | 1.9 с |
+| `patches image=img1` | `C:\Windows\System32\notepad.exe: 1 patches` / `  0x00000001400019b3  28 -> 29  reexecuted cfg 1, vir_ssa 0` | 2.0 с |
+
+Цель патча — по правилу `patch_test`: последний байт инструкции `Flow::Next`
+длиной ≥ 2 не в конце блока ≥ 4 байт; взят входной блок
+`0x1400019b0..0x1400019c2`, `sub rsp,28h` (`48 83 ec 28`), байт
+`0x1400019b3`: `0x28 ^ 1 = 0x29`. `reexecuted cfg 1, vir_ssa 0` — после
+патча спрашивали только `disasm` (`cfg` + `listing`), SSA никто не просил;
+salsa ленива, счётчик это и показывает.
+
+Время по стене — почти целиком `npx`: `npx -y … --cli --help` без сервера
+занимает от 1.7 до 10 с от запуска к запуску (проверка реестра), и 7.5 с у
+`functions` против 1.9 с у `open` — тот же шум (тёплый `functions` следом
+дал 7.7 с, холодный `disasm` — 1.8 с). Поэтому тот же сценарий прогнан
+`curl`-ом без сессий (протокол `2026-07-28`: заголовки `Mcp-Method`,
+`Mcp-Name` и `_meta` с `protocolVersion`/`clientInfo`/`clientCapabilities`
+обязательны — без них SDK отвечает `-32020` / `invalid_params`), время
+`curl -w %{time_total}` — это сервер: `close` 0.11 с, `open` 0.09 с,
+`functions` холодный 0.50 с (`vectre functions` из процесса — 0.81 с),
+`disasm` холодный 89 мс, тёплый 74 мс, `patch` 70 мс, `disasm` после патча
+2.7 мс, `patches` 34 мс. Повторный `open` после `close` даёт новый
+идентификатор (`img2`): тот же — только пока образ открыт.
+
+stderr сервера за прогон (138 строк; характерные):
+
+```
+INFO rmcp::transport::streamable_http_server::session::local: create new session session_id="b0ba69af-…"
+INFO serve_inner: rmcp::service: Service initialized as server peer_info=Some(InitializeRequestParams { … protocol_version: ProtocolVersion("2025-11-25"), capabilities: ClientCapabilities { … extensions: Some({"io.modelcontextprotocol/tasks": {}, "io.modelcontextprotocol/ui": {…}}) … client_info: Implementation { name: "inspector-cli", version: "2.6.0" … } })
+INFO serve_inner: rmcp::handler::server: client initialized
+INFO salsa::function::execute: functions(Id(0)): executing query
+INFO salsa::function::execute: function_bounds(Id(0)): executing query
+INFO salsa::function::execute: listing(Id(180)): executing query
+INFO salsa::function::execute: cfg(Id(200)): executing query
+INFO salsa::runtime: new_revision: R1 -> R2
+INFO salsa::function::execute: cfg(Id(200)): executing query
+INFO salsa::function::execute: listing(Id(180)): executing query
+WARN serve_inner: rmcp::service: response error id=1 error=ErrorData { code: ErrorCode(-32602), message: "no such image: img1", data: None }
+INFO serve_inner: rmcp::service: input stream terminated
+INFO serve_inner: rmcp::service: serve finished quit_reason=Closed
+```
+
+Две вещи, которых тесты не показывали. (1) Inspector CLI 2.6.0 говорит
+протоколом `2025-11-25` — SDK заводит ему сессию (`legacy_session_mode`,
+риск §9 спека подтверждён живьём): по сессии на каждый вызов CLI, `DELETE`
+он не шлёт, 14 сессий за прогон. Сессии не вечны: `SessionConfig::keep_alive`
+SDK — 5 минут простоя, первая (23:10:05) умерла ровно в 23:15:05 (`input
+stream terminated`). Состояние — образы, патчи — при этом серверное и
+общее, как обещал спек. (2) Inspector печатает в stderr `unknown format
+"uint64" ignored in schema at path "#/properties/addr"` на каждый
+`outputSchema` с `u64`/`u32` — `schemars` пишет `format: uint64`, валидатор
+Inspector такого формата не знает и пропускает; на ответы не влияет.
+Inspector объявляет `io.modelcontextprotocol/tasks`: `ssa_census` ему ушёл бы
+задачей — в сценарий не входило.
+
+**Claude Code.** Временная вторая регистрация, HTTP, дословно:
+
+```
+> claude mcp add --scope user --transport http vectre-live http://127.0.0.1:7391/mcp --header "Authorization: Bearer livetest"
+Added HTTP MCP server vectre-live with URL: http://127.0.0.1:7391/mcp to user config
+Headers: {
+  "Authorization": "[REDACTED]"
+}
+File modified: C:\Users\Platon\.claude.json
+> claude mcp list
+Checking MCP server health…
+…
+vectre: D:\GitHub\Rust_Projects\VectRE\target\release\vectre-mcp.exe --stdio - ✓ Connected
+vectre-live: http://127.0.0.1:7391/mcp (HTTP) - ✓ Connected
+…
+> claude mcp remove --scope user vectre-live
+Removed MCP server vectre-live from user config
+File modified: C:\Users\Platon\.claude.json
+```
+
+`claude mcp list` — 2.8 с на всё; в stderr сервера проверка здоровья видна
+как два запроса без сессии по `2026-07-28` (`Service initialized … serve
+finished quit_reason=Closed`). Постоянная stdio-регистрация пользователя
+`vectre` (`vectre-mcp.exe --stdio`) существует и подключена — в этой же
+таблице `✓ Connected`; контролёр проверил её из своей сессии Claude Code:
+`open` notepad64 → `img1`, `disasm` входа → 22 блока. Интерактивная сессия и
+`claude -p` не запускались; регистрация `vectre` не трогалась. По окончании
+мой сервер остановлен (`Stop-Process 20436`), из `vectre-mcp` остался
+только пользовательский stdio-процесс; stdout сервера за прогон пуст —
+журнал идёт в stderr, как обещано.
+
+**Правки спека** (`§4`, `§5`, `§7`) по решению F1 и отклонениям задач 4–5:
+`exports` без `ordinal`; `ssa` — `{values, blocks}`, отказ через `isError`,
+поля `error` нет; `callers`/`callees` — `{addr, items}`; текст `functions` —
+страница; `patch` → `{addr, applied}`, `reexecuted_since` — у `patches`;
+`census.by_code` — вся таблица; §5 — ход в `statusMessage`, `notify_progress`
+только клиенту с сессией, `ct` запроса в задачу не передаётся, отменяет
+`tasks/cancel`; §7 — невозможный аргумент → `invalid_params`, правильный, на
+который образ не отвечает, → `isError` с сообщением CLI. В план добавлен
+раздел «Что даёт F и чего в нём нет».
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-D warnings`, `cargo test -p vect-mcp --test docs_test --test tools_test` —
+зелёные (документы, код не менялся).
+
+## Итог
+
+Стадия F доказала то, что обещал спек §1: агент — любой, не одного вендора —
+получает постоянно живущий сервер, чьи инструменты и есть запросы `vect-db`.
+
+Числа. Зеркало: шесть команд `vectre` (`functions`, `cfg`, `vir`, `ssa` и
+`--raw`, `census` и `--top 5 --intrinsics`, `ssa_census --states 2`) на
+пяти образах — байт в байт через живой сервер, потому что печатает их один
+крейт `vect-print`. Один кэш: восемь параллельных `ssa` kernel32 — 0.35×
+(функции после входа) и 0.41× (восемь самых больших) от времени подряд при
+пороге 0.75. Инкрементальность сквозь MCP: байт в теле функции notepad64
+после SSA всех 451 — `cfg` 34, `vir_ssa` 1, те же порядки, что A4. Отмена:
+`ssa_census` kernel32 задачей — `cancelled` через 5.3 мс после `tasks/cancel`,
+следующий патч ложится за 3.5 мс, снимок отпущен; уроненная по TTL задача
+останавливает обход. Патч под восемью читателями ложится (243 мс), читатели
+доотвечают на новой ревизии. Живьём: Inspector CLI и Claude Code (HTTP с
+`Bearer` и stdio) подключились; `open → functions → disasm → patch → disasm
+→ patches` на notepad64 — одна изменённая строка листинга, `reexecuted cfg
+1, vir_ssa 0`; на стороне сервера `functions` 0.5 с, `disasm` 89 мс, патч
+70 мс. Память — ориентир A4: около 400 МиБ на прогретую базу kernel32,
+248 на notepad64, `close` освобождает.
+
+Решения контролёра по ходу стадии (ledger `progress.md`). **F1** (обзор
+задачи 4): «deviations 1,2,3,5 from the spec §4 table are justified — spec
+table to be amended in Task 7 (exports without ordinal; ssa errors via
+isError; callers/callees as {addr, items}; functions text = page).
+Deviation 4 (census.by_code filtered): drop the filter — the full tally is
+what "Census as JSON" means and it is small»; «Spec §7 wording ("core error
+→ invalid_params") to be amended: impossible argument → protocol error;
+answerable-but-refused → isError result». Две по безопасности. Задача 3,
+`open(path)` читает любой файл, доступный пользователю сервера: «by design
+(RE tool opens what the agent names); the boundary is loopback + bearer
+token + Origin/Host validation (spec §8). Task 6 must state this in
+docs/mcp.md; optional `--allowed-dir` allowlist recorded as a follow-up —
+cost if wrong: a leaked token exposes readable files on the user's own
+machine». Задача 5, `get_task`/`cancel_task` не привязаны к создателю: «by
+design — one trust domain (one token = one user), workspace/images/patches
+are shared by all clients likewise, protocol 2026-07-28 has no sessions to
+bind to, task ids are SDK-random. Multi-principal isolation is out of F's
+scope; recorded as a follow-up alongside `--allowed-dir` — cost if wrong: a
+second client with the token could cancel another's census».
+
+Отклонения от спека, все в нём теперь записаны: `exports` без ординала
+(`ExportedSymbol` его не хранит); `ssa` без поля `error` — отказ через
+`isError`; `callers`/`callees` — объект `{addr, items}`; текст `functions` —
+страница; `patch` → `{addr, applied}`, `reexecuted_since` — у `patches`
+(salsa ленива, в момент патча считать нечего); `census.by_code` — вся
+таблица; `notify_progress` мёртв для клиента без сессии — ход в
+`statusMessage`; `ct` запроса в задачу не передаётся (транспорт без сессий
+гасит его сразу после ответа) — отменяет только `tasks/cancel`; `is_error`
+успешного ответа — `Some(false)`; `CARGO_BIN_EXE_vectre` в тестах `vect-mcp`
+нет — каркас собирает `vectre` сам.
+
+Что остаётся дальше. Аннотации и переименования — D (те же инструменты над
+теми же запросами); `emulate` — H; подписки на ресурсы — E; `--allowed-dir`
+и изоляция по клиенту — если появится второй домен доверия; общий обходчик
+инструкций `for_each_instruction` — обходчиков теперь три
+(`direct_call_targets`, `vect_print::vir_counted`, `listing`); тест TTL
+задачи 5 на краю (обход 9–11 с против TTL 10 с, флакует под нагрузкой —
+финальная волна поднимет запас); остатки SDK — окно записи `status_message`
+после смерти будущего задачи и проверка `Host` без порта; сессии
+legacy-клиентов живут до `keep_alive` SDK (5 минут).

@@ -92,25 +92,29 @@
 | `images()` | — | `[{image, path, bits, patches}]` |
 | `sections(image)` | `ImageInput::parsed` | `[{name, start, end, executable}]` |
 | `entry(image)` | `parsed.entry_point` | `{addr}` или `null` |
-| `exports(image)` | `parsed.exports` | `[{name, ordinal, addr}]` |
+| `exports(image)` | `parsed.exports` | `[{name, addr}]` (ординала у `ExportedSymbol` нет) |
 | `imports(image)` | **новый** `imports` | `[{dll, name или ordinal, iat_addr}]` |
 | `bytes(image, addr, len ≤ 4096)` | `PageSource` / `parsed.bytes_at` | `{addr, hex}` |
 | `find_bytes(image, pattern, cursor?)` | **новая функция** `find_bytes` | `{hits[], next_cursor}`; `pattern` вида `"48 8b ?? 05"` |
 | `strings(image, min_len=5, cursor?)` | **новый** `strings` | `{items[{addr, kind: ascii/utf16, text}], next_cursor}` |
-| `functions(image, cursor?, limit=500)` | `functions`, `function_bounds`, `exports` | `{items[{addr, size?, name?}], total, next_cursor}` |
+| `functions(image, cursor?, limit=500)` | `functions`, `function_bounds`, `exports` | `{items[{addr, size?, name?}], total, next_cursor}`; текст — `vectre functions` для страницы (весь stdout, когда список умещается в одну) |
 | `function(image, addr)` | `cfg`, `function_bounds`, `exports`, `call_graph` | `{addr, name?, bounds?, blocks, callers, callees}` |
 | `disasm(image, addr)` | **новый** `listing` | `{blocks[{start, end, insns[{addr, bytes, text}], succs}]}` + текст |
-| `callers(image, addr)` / `callees(image, addr)` | **новый** `call_graph` | `[addr]` |
+| `callers(image, addr)` / `callees(image, addr)` | **новый** `call_graph` | `{addr, items[addr]}` (структура MCP — объект, не массив) |
 | `cfg(image, addr)` | `cfg` | `{blocks[{start, end, succs, preds}]}` + текст `vectre cfg` |
 | `vir(image, addr)` | `cfg` + лифт по инструкции (как CLI) | текст `vectre vir` + `{ops, refused}` |
-| `ssa(image, addr, raw=false)` | `vir_ssa` / `vir_ssa_raw` | текст `vectre ssa` + `{values, blocks, error?}` |
-| `census(image)` | `census` | `Census` как JSON + текст `vectre census` |
+| `ssa(image, addr, raw=false)` | `vir_ssa` / `vir_ssa_raw` | текст `vectre ssa` + `{values, blocks}`; отказ — ответ с `isError` и текстом отказа, поля `error` нет |
+| `census(image)` | `census` | `Census` как JSON (`by_code` — вся таблица, не только отказы) + текст `vectre census` |
 | `ssa_census(image, states=4)` | `ssa_census` | `SsaCensus` как JSON + текст; **задача** |
-| `patch(image, addr, hex)` | `vect_db::patch` | `{applied, reexecuted: {cfg, vir_ssa}}` |
-| `patches(image)` | журнал сервера | `[{addr, old_hex, new_hex}]` |
+| `patch(image, addr, hex)` | `vect_db::patch` | `{addr, applied}` — в момент патча пересчитывать нечего, salsa ленива |
+| `patches(image)` | журнал сервера | `[{addr, old_hex, new_hex, reexecuted_since: {cfg, vir_ssa}}]` — что исполнилось заново с момента патча до момента вопроса |
 
-Ошибки — `McpError::invalid_params` с текстом ошибки ядра (`PatchError`, `OpenError`,
-«функция не найдена по адресу»), без паник наружу.
+Ошибки — двух родов, как у `vectre` два потока. Невозможный аргумент (чужой
+образ, кривой шаблон, устаревший курсор, `len` вне предела, `PatchError`,
+`OpenError`) — ошибка протокола `invalid_params` с текстом ядра. Правильный
+аргумент, на который образ не отвечает (адрес вне кода, функция без SSA), —
+ответ с `isError` и текстом, слово в слово равным тому, что `vectre` печатает
+в stderr после `Error: `. Паник наружу нет.
 
 **Ресурсы.** Шаблоны `vectre://{image}/function/{addr}` (то, что `function`),
 `vectre://{image}/disasm/{addr}`, `vectre://{image}/ssa/{addr}` — те же данные, чтобы
@@ -148,14 +152,19 @@ salsa ждёт, пока чужие снимки отпустят, отменя�
 читатель ловит `Cancelled::catch`, отпускает снимок и **повторяет** чтение на новой
 версии — клиент видит только ответ. Правило A4 (клон через `patch` на одном потоке
 — дедлок) соблюдается конструкцией: снимки живут только внутри `spawn_blocking` и
-никогда не ждут мьютекса `db`. После патча сервер забирает `take_executed()` в
-`ImageSlot::executed` — это счётчик для ответа `patch` и для ворот 3.
+никогда не ждут мьютекса `db`. После каждого чтения, пока есть хоть один патч,
+сервер забирает `take_executed()` в журнал слота — это счётчик `reexecuted_since`
+в ответе `patches` и для ворот 3.
 
 **Задачи.** Если клиент объявил `tasks`, `ssa_census` (и `census` на образах больше
 1000 функций) возвращают `CallToolResponse::Task`; тело задачи — `spawn_blocking` со
-снимком, прогресс — `notify_progress` раз в 100 функций (сделано / всего), отмена —
-`ctx.cancelled()` → `TaskExit::Cancelled`, снимок отпущен. Клиент без `tasks`
-получает обычный ответ (то же вычисление, без прогресса).
+снимком, прогресс раз в 100 функций (сделано / всего) — в `statusMessage` задачи
+(`tasks/get`), а `notify_progress` — только клиенту с сессией (у транспорта без
+сессий канал уведомлений закрыт сразу после ответа `CreateTaskResult`). Токен
+запроса `RequestContext::ct` в задачу **не** передаётся: транспорт без сессий гасит
+его сразу после ответа, и привязанная к нему задача умерла бы, не начав; задачу
+отменяет только `tasks/cancel` → `TaskExit::Cancelled`, снимок отпущен. Клиент без
+`tasks` получает обычный ответ (то же вычисление, без прогресса).
 
 ## 6. Новые запросы в `vect-db`
 
@@ -187,14 +196,17 @@ notepad64 (`"Notepad"` в UTF-16).
 
 ## 7. Отмена, прогресс, ошибки
 
-- Отмена запроса (`notifications/cancelled`) → `ct` → замыкание выходит на ближайшей
-  проверке; снимок падает вместе с задачей `spawn_blocking`; ответа нет (по спеку MCP).
-- Прогресс — только у задач; обычные инструменты отвечают целиком (все < 1 с на
-  корпусе, кроме переписей).
-- Ошибка ядра — `invalid_params` с текстом; ошибка сервера (мьютекс отравлен, поток
-  упал) — `internal_error`; паника в `spawn_blocking` ловится `JoinError` и
-  превращается в `internal_error`, сервер продолжает жить. Тест: `patch` по адресу
-  вне кода → `invalid_params`, следующий запрос отвечает.
+- Отмена обычного запроса (`notifications/cancelled`) → `ct` → замыкание выходит на
+  ближайшей проверке; снимок падает вместе с задачей `spawn_blocking`; ответа нет
+  (по спеку MCP). Задачу `ct` запроса не касается (§5): её отменяет `tasks/cancel`.
+- Прогресс — только у задач, через `statusMessage`; обычные инструменты отвечают
+  целиком (все < 1 с на корпусе, кроме переписей).
+- Невозможный аргумент → ошибка протокола (`invalid_params`) с текстом ядра;
+  правильный аргумент, на который образ не отвечает, → ответ с `isError` и
+  сообщением CLI (§4). Ошибка сервера (мьютекс отравлен, поток упал) —
+  `internal_error`; паника в `spawn_blocking` ловится `JoinError` и превращается в
+  `internal_error`, сервер продолжает жить. Тест: `patch` по адресу вне кода →
+  `invalid_params`, следующий запрос отвечает.
 
 ## 8. Безопасность и транспорт
 
