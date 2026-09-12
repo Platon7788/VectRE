@@ -944,6 +944,7 @@ dependencies = [
  "vect-disasm",
  "vect-ir",
  "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]

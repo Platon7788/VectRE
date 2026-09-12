@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod eval;
+mod ssa_run;
 
 use rustc_hash::FxHashMap;
 use vect_ir::{FuncIr, Op, OpCode, Space, Varnode};
@@ -39,6 +40,13 @@ pub enum InterpError {
     /// страховка от того, что он забыл.
     #[error("ran out of fuel after {fuel} ops")]
     OutOfFuel { fuel: usize },
+    /// Операция или φ в SSA читает значение, которого исполнение ещё не
+    /// произвело. Это не свойство кода, а нарушение инвариантов SSA —
+    /// `validate()` такую функцию отверг бы, — но исполнитель получает
+    /// `SsaFunc` откуда угодно, и отвечать на неё обязан ошибкой, а не
+    /// паникой или нулём.
+    #[error("SSA value #{0} is read before it is defined")]
+    UndefinedValue(u32),
 }
 
 /// Чем закончилось исполнение [`Machine::run`].

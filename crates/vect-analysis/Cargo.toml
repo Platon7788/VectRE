@@ -16,4 +16,5 @@ smallvec.workspace    = true
 thiserror.workspace   = true
 
 [dev-dependencies]
-iced-x86 = { workspace = true, features = ["code_asm"] }
+iced-x86        = { workspace = true, features = ["code_asm"] }
+vect-vir-interp.workspace = true

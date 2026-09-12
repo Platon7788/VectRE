@@ -1,0 +1,183 @@
+//! Исполнение SSA — второй исполнитель на той же машине.
+//!
+//! Арифметика здесь не переписывается: каждая `SsaOp` переводится в `Op`
+//! над временными варнодами и отдаётся `step_op`. Так у оракула 2 две
+//! стороны отличаются только тем, что проверяется, — построением SSA и
+//! проходами, — а не второй редакцией семантики операций.
+
+use rustc_hash::FxHashMap;
+use vect_ir::{BlockId, Location, Op, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
+
+use crate::{InterpError, Machine, Stop};
+
+/// Смещение временных, через которые SSA-значения проходят в `step_op`.
+/// Заведомо выше временных лифтера: те нумеруются с нуля внутри инструкции.
+const SCRATCH: u64 = 1 << 40;
+
+/// Временная под значение `v` шириной `size`.
+///
+/// Шаг в шестнадцать байт — ширина самого широкого значения; временные в
+/// машине ключуются смещением, а не байтами, так что перекрытие не
+/// случилось бы и без шага, но с ним смещения читаются как адреса.
+fn scratch(v: ValueId, size: u16) -> Varnode {
+    Varnode::temp(SCRATCH + v.index() as u64 * 16, size)
+}
+
+/// Куда ведёт адрес: в блок, на выход или наружу функции.
+enum Target {
+    Block(BlockId),
+    Stop(Stop),
+}
+
+impl Machine {
+    /// Исполнить SSA `f` с `entry` до `exit`.
+    ///
+    /// Значения лежат в таблице по `ValueId`. `Entry`-значения снимаются с
+    /// регистрового файла до первой операции: это значение слота **на
+    /// входе**, и читать его позже — после того, как какое-то определение
+    /// того же слота уже записано сквозь, — значило бы прочитать не то.
+    /// Каждое определение со слотом пишется и в регистровый файл — так после
+    /// исполнения регистры машины сравнимы с исполнением Low тем же кодом.
+    /// φ разрешаются параллельно: сначала все аргументы читаются, потом все
+    /// выходы пишутся.
+    ///
+    /// Переходы — по адресу, как в [`Machine::run`]: `exit` — выход, начало
+    /// блока — этот блок, всё остальное — `Left`. Блок, чья последняя
+    /// операция перехода не взяла, проваливается в блок, начинающийся на его
+    /// `end`; нет такого блока — `end` разбирается как цель перехода.
+    ///
+    /// # Errors
+    ///
+    /// Те же, что у `run`: `Unmapped`, `DivideByZero`, `Unsupported` на
+    /// интринсике, `OutOfFuel`. Сверх них — `UndefinedValue`: операция или
+    /// φ читает значение, которого исполнение ещё не произвело, — это
+    /// нарушение инвариантов SSA, а не свойство кода.
+    pub fn run_ssa(
+        &mut self,
+        f: &SsaFunc,
+        entry: u64,
+        exit: u64,
+        fuel: usize,
+    ) -> Result<Stop, InterpError> {
+        let mut vals: Vec<Option<u128>> = vec![None; f.values.len()];
+        for (i, def) in f.values.iter().enumerate() {
+            if let (Origin::Entry, Location::Slot(slot)) = (def.origin, def.location) {
+                vals[i] = Some(self.read_wide(&slot)?);
+            }
+        }
+
+        let by_start: FxHashMap<u64, BlockId> = f.blocks.iter().map(|b| (b.start, b.id)).collect();
+        let resolve = |t: u64| -> Target {
+            if t == exit {
+                return Target::Stop(Stop::Exit);
+            }
+            match by_start.get(&t) {
+                Some(&b) => Target::Block(b),
+                None => Target::Stop(Stop::Left(t)),
+            }
+        };
+
+        let mut cur = match resolve(entry) {
+            Target::Block(b) => b,
+            Target::Stop(s) => return Ok(s),
+        };
+        let mut prev: Option<BlockId> = None;
+        let mut spent = 0usize;
+        loop {
+            let block = f.block(cur);
+
+            // φ — параллельно: все аргументы читаются до первой записи.
+            let mut chosen: Vec<(ValueId, u128)> = Vec::with_capacity(block.phis.len());
+            for phi in &block.phis {
+                let arg = prev
+                    .and_then(|p| phi.args.iter().find(|(b, _)| *b == p))
+                    .map(|(_, v)| *v)
+                    .ok_or(InterpError::UndefinedValue(phi.output.index() as u32))?;
+                chosen.push((phi.output, value(&vals, arg)?));
+            }
+            for (out, v) in chosen {
+                self.define(f, &mut vals, out, v)?;
+            }
+
+            let mut taken: Option<u64> = None;
+            for op in &block.ops {
+                if spent == fuel {
+                    return Err(InterpError::OutOfFuel { fuel });
+                }
+                spent += 1;
+                self.next = None;
+                let low = self.materialize(f, &vals, op)?;
+                self.step_op(&low)?;
+                if let Some(out) = op.output {
+                    let v = self.read_wide(&scratch(out, f.values[out.index()].size))?;
+                    self.define(f, &mut vals, out, v)?;
+                }
+                if let Some(t) = self.next.take() {
+                    taken = Some(t);
+                    break;
+                }
+            }
+
+            prev = Some(cur);
+            let target = match taken {
+                Some(t) => resolve(t),
+                // Проваливание: следующая инструкция — блок, начинающийся на
+                // `end`. Именно по адресу, а не «единственный преемник»: у
+                // невзятого `CBranch` преемников два.
+                None => resolve(block.end),
+            };
+            cur = match target {
+                Target::Block(b) => b,
+                Target::Stop(s) => return Ok(s),
+            };
+        }
+    }
+
+    /// `SsaOp` → `Op` над временными: входы-значения записываются в свои
+    /// временные, константы идут как есть, выход — временная по размеру
+    /// значения.
+    fn materialize(
+        &mut self,
+        f: &SsaFunc,
+        vals: &[Option<u128>],
+        op: &SsaOp,
+    ) -> Result<Op, InterpError> {
+        let mut inputs: Vec<Varnode> = Vec::with_capacity(op.inputs.len());
+        for input in &op.inputs {
+            inputs.push(match *input {
+                Operand::Const { value, size } => Varnode::constant(value, size),
+                Operand::Value(v) => {
+                    let vn = scratch(v, f.values[v.index()].size);
+                    self.write_wide(&vn, value(vals, v)?)?;
+                    vn
+                }
+            });
+        }
+        Ok(match op.output {
+            Some(out) => {
+                Op::with_output(op.code, scratch(out, f.values[out.index()].size), &inputs)
+            }
+            None => Op::new(op.code, &inputs),
+        })
+    }
+
+    /// Записать определение: в таблицу — и сквозь, в слот, если он есть.
+    fn define(
+        &mut self,
+        f: &SsaFunc,
+        vals: &mut [Option<u128>],
+        out: ValueId,
+        v: u128,
+    ) -> Result<(), InterpError> {
+        vals[out.index()] = Some(v);
+        if let Location::Slot(slot) = f.values[out.index()].location {
+            self.write_wide(&slot, v)?;
+        }
+        Ok(())
+    }
+}
+
+/// Значение, которое исполнение уже произвело.
+fn value(vals: &[Option<u128>], v: ValueId) -> Result<u128, InterpError> {
+    vals.get(v.index()).copied().flatten().ok_or(InterpError::UndefinedValue(v.index() as u32))
+}

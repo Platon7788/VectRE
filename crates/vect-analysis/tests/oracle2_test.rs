@@ -1,0 +1,183 @@
+//! Оракул 2 без проходов: SSA, построенная `build_ssa`, исполняется так же,
+//! как Low, на каждом из 32 состояний. Расхождение здесь — ошибка построения
+//! или исполнителя, не проходов.
+
+mod oracle2;
+
+use iced_x86::code_asm::*;
+use oracle2::{Agreement, Divergence2, Oracle2};
+use vect_ir::{Operand, SsaFunc};
+use vect_vir_interp::Stop;
+
+const STATES: usize = oracle2::state::STATES;
+
+/// Проходов нет: проверяется само построение.
+fn none(_: &mut SsaFunc) {}
+
+/// Все состояния согласны — и не по отказу.
+fn all_same(result: Result<Vec<Agreement>, Divergence2>) -> Vec<Stop> {
+    let agreements = result.unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    agreements
+        .into_iter()
+        .map(|a| match a {
+            Agreement::Same(stop) => stop,
+            Agreement::SameError(e) => panic!("согласие по отказу там, где ждали исполнения: {e}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_straight_line_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.mov(rax, 1i64)?;
+            a.add(rax, 2i32)?;
+            a.xor(rcx, rax)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_compare_with_two_exits_agrees_on_both_sides_of_the_branch() {
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut less = a.create_label();
+            a.cmp(rax, rcx)?;
+            a.jl(less)?;
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut less)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        none,
+    ));
+    // `ret` уходит по адресу со стека — наружу, на обеих сторонах одинаково.
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn a_loop_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            let mut head = a.create_label();
+            a.and(rcx, 63i32)?;
+            a.inc(rcx)?;
+            a.set_label(&mut head)?;
+            a.add(rax, rcx)?;
+            a.loop_(head)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_rep_stosq_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            a.rep().stosq()?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_partial_write_then_a_full_read_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.mov(al, 1u32)?;
+            a.mov(rcx, rax)?;
+            a.mov(ah, cl)?;
+            a.mov(rdx, rax)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn an_adc_after_an_add_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.add(rax, rcx)?;
+            a.adc(rdx, rbx)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_call_outside_leaves_on_both_sides() {
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rax, 0x9000i64)?;
+            a.call(rax)?;
+            a.ret()
+        },
+        none,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+}
+
+#[test]
+fn an_unmapped_read_is_the_same_error_on_both_sides() {
+    let o = Oracle2::new(64);
+    let agreements = o
+        .check(
+            |a| {
+                a.mov(rax, qword_ptr(0x10))?;
+                a.ret()
+            },
+            none,
+        )
+        .unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    for a in agreements {
+        match a {
+            Agreement::SameError(e) => assert!(e.contains("unmapped"), "{e}"),
+            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_sabotaged_ssa_diverges() {
+    // Ворота: оракул, неспособный упасть, — не оракул. Одна константа в
+    // SSA подменяется — и сравнение обязано это увидеть.
+    let o = Oracle2::new(64);
+    let result = o.check(
+        |a| {
+            a.mov(rax, 1i64)?;
+            a.add(rax, 2i32)?;
+            a.ret()
+        },
+        |ssa| {
+            // Первая константа функции — единица из `mov rax, 1`.
+            let slot = ssa
+                .blocks
+                .iter_mut()
+                .flat_map(|b| b.ops.iter_mut())
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|input| matches!(input, Operand::Const { .. }))
+                .expect("в функции есть константа");
+            *slot = Operand::Const { value: 0x41, size: 8 };
+        },
+    );
+    let d = result.expect_err("испорченная SSA обязана разойтись");
+    assert!(d.what.contains("rax"), "{d}");
+}
