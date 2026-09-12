@@ -607,7 +607,8 @@ incremental_gate`.
 а `Display` идёт только в текст расхождения; если структуры различны при
 равной печати, расхождение так и говорит — «структуры различаются, печать
 совпадает», — а не проходит молча. Множества функций — `BTreeSet`, обход
-объединения по возрастанию адреса: порядок расхождений прежний, цена
+объединения по возрастанию адреса: расхождения теперь идут одним списком по
+адресу (раньше — тремя группами: нет в кэше, лишние в кэше, SSA), цена
 линейная. `step` возвращает `Result<IncrementalReport, PatchError>`: план —
 значение, его можно составить руками, и патч не в коде — ошибка вызывающему,
 а не паника внутри; ворота и `vectre incremental` разворачивают её у себя.
@@ -652,3 +653,60 @@ incremental_gate`.
 *заменяет* `rustflags` файла целиком, а не дополняет, — и сборка тихо теряет
 `target-cpu`; файл действует на каждого, кто клонирует репозиторий, а не
 только на эту машину, — оба предостережения добавлены в комментарий файла.
+
+## Ledger контролёра (SDD)
+
+Перенесён из `.superpowers/sdd/2026-09-12-stage-a4-query-engine/progress.md` при закрытии стадии; рабочее пространство удалено.
+
+```
+# SDD ledger — plan: docs/superpowers/plans/2026-09-12-stage-a4-query-engine.md
+
+Spec: docs/superpowers/specs/2026-09-12-stage-a4-query-engine-design.md (read).
+Branch: stage-a4, in place. Base: 367a34b (plan commit); merge-base with master: 763ca6a.
+Baseline: 410 tests, clippy/fmt clean. salsa 0.28.2 API verified from the registry sources.
+
+## Pre-flight scan
+
+| Pair / task | Produces vs consumes | Finding |
+|---|---|---|
+| T1 ↔ T2 | `PageSource::new(db, img)`, `ImageInput::parsed`, `Db::pages()` consumed by queries | consistent |
+| T1 self | `Image::bytes_at` refuses ranges crossing a section end; PageSource must clip at `page.end` = section end and refuse len > HALO+1 — equivalence test pins it | consistent |
+| T1 self | durability: salsa 0.28.2 has `MyInput::builder(..).field_durability(HIGH).new(db)` (tests/input_field_durability.rs) — brief mentions both forms | consistent |
+| T1 self | event key name: `DatabaseKeyIndex: Debug` resolves the ingredient name via the attached database (key.rs:94) — during execution the db is attached, so `format!("{database_key:?}")` should carry the fn name; fallback `ingredient_debug_name` named in brief | consistent |
+| T2 ↔ T3 | `take_executed()` names must contain `vir_ssa`/`cfg`/`functions` — T3 tests rely on it | consistent |
+| T2 self | `PartialEq` on `Cfg` — `Cfg` holds `FxHashMap<u64, BlockId>` (`by_start`): `HashMap: PartialEq` ✓; `SsaFunc` holds `RegisterLayout` (needs derive) | consistent |
+| T3 self | setter durability: salsa's `set_x` — brief says verify whether it preserves or lowers durability (tests/input_setter_preserves_durability.rs exists → likely PRESERVES) → then explicit `.with_durability(LOW)` is required | flagged in brief |
+| T4 ↔ T5 | oracle compares census/ssa_census only after T5 moves them — brief says so | consistent |
+| T5 ↔ CLI tests | `#[path]` includes in vect-cli tests replaced by `vect_db::…` | consistent |
+
+Ruling R1: Co-Authored-By trailers are stripped by the environment; not a finding.
+
+## Tasks
+Task 1: implementer DONE (commit c857fa5). Equivalence test: 2.6M (addr,len) pairs on notepad64 in ~1.5 s debug. Salsa forms: builder `_durability(HIGH)`, `Storage::new(Some(cb))`, `format!("{database_key:?}")` = `name(Id(n))`.
+Ruling R2: the brief's "Page.end = section end, refuse crossing" premise was false — `Image::bytes_at` reads across section ends within the mapped image; pages own `[start, min(start+PAGE, section.end))`, the halo extends past the section end as far as the image goes, and `bytes_at` matches `Image::bytes_at` exactly (test-pinned). Consequence for T3: `patch` must update every page whose stored bytes cover `addr` (at most two, possibly across adjacent executable sections) — cost if wrong: none, the equivalence test is the judge.
+Task 1: complete (commits 367a34b..c857fa5, review clean). Minor (deferred): `PageMap::build` assumes sections sorted/non-overlapping (add an assert); image-backed tests skip silently off-Windows; `Page.start/end` salsa fields never read through salsa (map is authoritative); `PageMap::build` pub; image-end short-halo path untested synthetically. Note: `take_executed()` drains a buffer SHARED across clones (events live in the shared storage handle).
+Task 2: complete (commits c857fa5..eaca89e, review clean). Salsa forms: `Function<'db>` interned, `#[returns(copy)] entry`, tracked fns with `'db`. Note for T3–T5: interned handles created INSIDE a LOW-durability query may be reclaimed after 3 unused revisions — always intern `Function` outside queries (as a parameter), never inside.
+Task 3: implementer DONE (commit 88d6f5d). Counts (notepad64, 451 fns, 34 read the patched page): first patch cfg/vir_low/vir_ssa 34/34/34; second patch 34/34/1; 0 for the other 417. FINDING: salsa setters preserve durability (explicit `.with_durability(LOW)` needed) AND salsa refuses to backdate a memo whose durability dropped — so the FIRST patch of a HIGH page re-executes the whole chain for every reader.
+Ruling R3: code pages are created at `Durability::LOW` from `open` — they are the stage's mutable input by definition (spec §4.1 said HIGH-then-lowered; corrected); `ImageInput.parsed` stays HIGH. Then backdating works from the first patch (34/34/1) and no durability drop ever happens; cost: every patch validates (not re-executes) LOW-dependent memos — cheap. Spec §4.1 wording to be corrected in Task 6 — cost if wrong: validation work per patch on large images; measured by `vectre incremental`.
+Task 3: complete (commits eaca89e..7d111a2, review clean after 1 fix round). First patch: cfg/vir_low/vir_ssa 34/34/1. Minor (deferred): identical/empty patch still bumps the page revision (add equality short-circuit); test 4 name overclaims (LOW proven by test 1); post-patch vir_ssa may be Err and still "differ"; test 2 depends on notepad having adjacent executable sections; unchecked `addr + len`; report top half stale.
+Task 4: implementer DONE (commit 4928474). Gate: 0 divergences on five images, K=8; avg re-executed ssa per step ≈1 function (max share 0.77%); 39.5 s release / 282 s debug. Fresh db = `open(original)` + same `patch` calls (Image has no VA→file-offset map) — a memo-less database is "from scratch" in salsa's sense; ruling R4: accepted, recorded in oracle.rs and journal. Peak memory not measured (PowerShell returned 0 after exit) — Task 6.
+Task 4: complete (commits 7d111a2..4928474, review clean). Minor (deferred): `ssa_text` duplicated in oracle_test (make it pub); `step` panics on PatchError (return Result); `step` could be decomposed (patch+count / fresh / compare — gives T5 one place for census); O(n²) set comparison via Vec::contains.
+
+Task 5: report DONE_WITH_CONCERNS (uncommitted at report time; implementer parked on a background debug-gate run). Concern 1 (release gate 39.5 s → 183 s because both censuses are whole-image queries and are recomputed on both databases at every step) is load-bearing.
+Ruling R5: (a) the censuses are sums of per-function queries — `function_census(db, img, f) -> Tally-shaped per-function record` and `ssa_verdict(db, img, f, states) -> per-function verdict` (`#[salsa::tracked(returns(ref))]`), `census`/`ssa_census` fold them; the unit of invalidation is the function (architecture §5), so after a patch the incremental census re-executes only the verdicts of functions whose pages changed; (b) the oracle compares `census`/`ssa_census(4)` with the fresh database only on the last step of each run (per-function SSA `Display` still every step) — the fresh side has to run every verdict from scratch and 8× that per image is the cost, not the memo. — why: a whole-image tracked fn re-runs its whole loop on any input change, which is the opposite of what A4 proves; spec §7 asks the numbers to agree, not to be recomputed K times — cost if wrong: one fix round; a weaker per-step signal on census numbers (still checked after all K patches).
+Fix round 1 (resume implementer aada6085f31d35225, opus): apply R5, run every gate in the foreground, commit.
+Task 5 review 1 (opus): Needs fixes. Important #1: `warm` never evaluates the censuses, so the last-step comparison compares scratch-vs-scratch, not memo-vs-scratch — R5(b) in form, not substance. Minors 1–3, 5–8 accepted; Minor 4 (vir_ssa_raw memory / lru) deferred to Task 6 measurement.
+Fix round 2 (resume implementer aada6085f31d35225, opus): Important #1 + Minors 1,2,3,5,6,7,8.
+Task 5 re-review (sonnet): all findings addressed, fix diff clean.
+Task 5: complete — commits eede92f, a69b3c2. Gate 57.1 s release (Task 4 baseline 39.5 s: the censuses now warm and compare on the last step). Deferred: vir_ssa_raw memo memory (measure in Task 6; `lru` on vir_ssa_raw is the lever); debug `cargo test --workspace` ≈17 min (interpreter in debug — `[profile.dev.package.vect-vir-interp] opt-level` is a policy option, not taken).
+Task 6: BASE a69b3c2; implementer opus (docs + measurement + judgment).
+User decision (2026-09-12): after Task 6 commits, add a build-config commit on stage-a4 — `.cargo/config.toml` with `-C target-cpu=x86-64-v3` (local default while the binary is ours only; comment says remove before distribution) and `[profile.dev.package.{vect-vir-interp,remu64,iced-x86}] opt-level = 2`; measure release gate before/after and debug `cargo test --workspace` after; record in the journal. Not part of the plan's tasks; goes before the final whole-branch review.
+Task 6: report DONE_WITH_CONCERNS, commit 2e42cdf. Peak memory kernel32 815 MiB / notepad64 248 MiB (release, incremental --patches 8). Timings in that run were distorted by three stale `find /` scans from an earlier subagent of this session (killed now) and another session's `cargo test --workspace`. Concern 2 (spec §7 "fresh bytes → open" vs R4) — ruling: fix the wording in the final fix wave. Review dispatched (opus).
+Task 6 review (opus): Approved. Minors parked for the final wave: spec §4.1 snippet lacks `end`; spec:87 salsa test cited without origin; journal:545 "opt-level есть" → "не добавлен"; "≈17 мин" unsourced → "≈15 мин (задача 5)"; spec §7:431 "свежие байты → open" → R4 wording.
+Task 6: complete — commit 2e42cdf.
+Build-config commit 2f4d591: x86-64-v3 (release gate 62.6 → 58.5 s, same machine back to back), dev opt-level=2 for vect-vir-interp/remu64/iced-x86 (debug `cargo test --workspace` 6 min 14 s, 58 suites green; incremental_gate debug 272.6 s vs 557 s). `salsa` opt-level tried, measurement spoiled by another session's load — not included.
+Final whole-branch review dispatched (opus), base 763ca6a, head 2f4d591.
+Final review (opus): Ready to merge, 0 Critical, 0 Important, 7 Minor + recommendations. Fix wave (one dispatch, opus): minors 1 (OpenError transparent), 2 (spec §5/§7 query list), 3 (Database doc: clones block zalsa_mut), 4 (sort sections in PageMap::build instead of an assert), 5 (oracle compares SsaFunc by PartialEq, Display only for the message), 6 (Db::pages doc: per-database until D), 7 (incremental bails on empty plan); parked doc minors (spec §4.1 snippet `end`, spec:87 salsa test origin, spec §7 R4 wording); parked code minors (identical patch short-circuit, `step` returns Result on PatchError, set diff without O(n²)); recommendation: test-only overlay CodeSource for the exhaustive equivalence after patches. Not taken: `for_each_instruction` helper in vect-analysis (core edit; F re-touches the CLI) and `vir_ssa_passed` merge — recorded as follow-ups.
+Final fix wave: commit b6b22fd. Re-review (opus): all 11 findings addressed, fix diff clean; two non-behavioral notes (journal sentence about divergence order — fixed in the closing commit; `1usize << 32` in a test on a 64-bit host — left).
+Closing: full workspace gate run by the controller, ledger appended to the journal, workspace deleted, then merge decision asked.
+```
