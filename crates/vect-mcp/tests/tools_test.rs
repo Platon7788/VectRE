@@ -64,7 +64,11 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
         assert!(t.description.as_deref().is_some_and(|d| !d.is_empty()), "{}", t.name);
     }
     let info = live.client.peer_info().expect("server info");
-    assert!(info.instructions.as_deref().is_some_and(|i| i.starts_with("VectRE")));
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.starts_with("VectRE"));
+    // Одно предложение за другим: переносы строк литерала не должны
+    // просачиваться в текст пробелами.
+    assert!(!instructions.contains("  "), "{instructions:?}");
     assert!(info.capabilities.resources.is_some(), "resources capability");
 }
 
@@ -191,6 +195,16 @@ async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
         try_call(&live, "functions", serde_json::json!({ "image": image, "cursor": "??" })).await;
     let msg = invalid_params(e.unwrap_err());
     assert!(msg.starts_with("bad cursor"), "{msg}");
+    // `limit: 0` — пустая страница с курсором на то же место, петля для
+    // клиента: отвергается у всех трёх.
+    for (tool, extra) in [("functions", ""), ("strings", ""), ("find_bytes", "48 8b")] {
+        let mut args = serde_json::json!({ "image": image, "limit": 0 });
+        if !extra.is_empty() {
+            args["pattern"] = serde_json::Value::String(extra.to_owned());
+        }
+        let e = try_call(&live, tool, args).await;
+        assert_eq!(invalid_params(e.unwrap_err()), "limit must be at least 1, got 0", "{tool}");
+    }
     // Тот же курсор годится и `strings`, и `find_bytes`.
     let foreign = vect_mcp::tools::cursor::encode(0, 7);
     let e =
@@ -315,6 +329,16 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     .await;
     let hex = got.structured_content.unwrap()["hex"].as_str().unwrap().to_owned();
     assert_eq!(hex, vect_mcp::tools::hex(img.bytes_at(text_end - 8, 32).unwrap()));
+    // Последние байты образа: хвост за концом отрезается, что есть —
+    // отдаётся.
+    let end = img.end();
+    let got =
+        call(&live, "bytes", serde_json::json!({ "image": image, "addr": end - 4, "len": 16 }))
+            .await;
+    assert_eq!(
+        got.structured_content.unwrap()["hex"],
+        vect_mcp::tools::hex(img.bytes_at(end - 4, 4).unwrap())
+    );
     // Вне образа — отказ; `len` вне 1..=4096 — `invalid_params`.
     let got =
         call(&live, "bytes", serde_json::json!({ "image": image, "addr": 0x10, "len": 4 })).await;

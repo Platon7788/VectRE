@@ -403,7 +403,7 @@ pub struct CensusOut {
     pub lifted: usize,
     pub intrinsic: usize,
     pub refused: usize,
-    /// По кодировке — только те, где есть отказ или интринсик.
+    /// По кодировке — все встреченные: полная таблица `Census::by_code`.
     pub by_code: Vec<CodeTally>,
 }
 

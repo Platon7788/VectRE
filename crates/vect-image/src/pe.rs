@@ -99,6 +99,12 @@ impl Image {
         &self.sections
     }
 
+    /// Первый адрес за отображённым образом: `bytes_at(addr, len)` отвечает
+    /// ровно тогда, когда `addr + len <= end()`.
+    pub fn end(&self) -> u64 {
+        self.base() + self.pe.image().len() as u64
+    }
+
     /// `len` байт по адресу `addr`, или `None`, если диапазон не помещается
     /// целиком в образ.
     ///

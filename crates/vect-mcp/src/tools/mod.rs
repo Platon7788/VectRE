@@ -101,6 +101,17 @@ fn finish<T: Serialize>(answer: Answer<T>) -> Result<CallToolResult, McpError> {
     }
 }
 
+/// `limit` страницы: без аргумента — [`DEFAULT_LIMIT`]; ноль — ошибка
+/// аргумента: пустая страница с курсором на то же место — петля для
+/// клиента, идущего по `next_cursor` ([`cursor::CursorError::ZeroLimit`]).
+fn page_limit(limit: Option<usize>) -> Result<usize, McpError> {
+    match limit {
+        None => Ok(DEFAULT_LIMIT),
+        Some(0) => Err(invalid(cursor::CursorError::ZeroLimit)),
+        Some(n) => Ok(n),
+    }
+}
+
 /// Текст `vectre` для адреса вне кода.
 fn not_code(addr: u64, path: &str) -> String {
     format!("{addr:#x} is not executable code in {path}")
@@ -137,6 +148,10 @@ fn bytes_at(db: &Database, img: ImageInput, addr: u64, len: usize) -> Vec<u8> {
                 while n < want && db.pages().page_at(at + n as u64).is_none() {
                     n += 1;
                 }
+                // `Image::bytes_at` — всё или ничего: хвост за концом образа
+                // отрезается заранее, чтобы отдать то, что есть.
+                let n =
+                    usize::try_from(image.end().saturating_sub(at)).map_or(n, |left| n.min(left));
                 match image.bytes_at(at, n) {
                     Some(b) if !b.is_empty() => out.extend_from_slice(b),
                     _ => break,
@@ -627,12 +642,13 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let parsed: Pattern = pattern.parse().map_err(invalid)?;
+        let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let version = slot.patch_count() as u64;
         let (hits, total, next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
                 let hits = vect_db::find_bytes(db, img, &parsed);
-                cursor::page(&hits, cursor.as_deref(), limit.unwrap_or(DEFAULT_LIMIT), version)
+                cursor::page(&hits, cursor.as_deref(), limit, version)
                     .map(|(page, next)| (page, hits.len(), next))
             })
             .await
@@ -654,6 +670,7 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
+        let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let version = slot.patch_count() as u64;
         let min_len = min_len.unwrap_or(DEFAULT_MIN_LEN);
@@ -672,7 +689,7 @@ impl VectServer {
                         text: s.text.clone(),
                     })
                     .collect();
-                cursor::page(&all, cursor.as_deref(), limit.unwrap_or(DEFAULT_LIMIT), version)
+                cursor::page(&all, cursor.as_deref(), limit, version)
                     .map(|(page, next)| (page, all.len(), next))
             })
             .await
@@ -696,17 +713,13 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
+        let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let version = slot.patch_count() as u64;
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
                 let found = functions(db, img);
-                let (page, next_cursor) = cursor::page(
-                    found,
-                    cursor.as_deref(),
-                    limit.unwrap_or(DEFAULT_LIMIT),
-                    version,
-                )?;
+                let (page, next_cursor) = cursor::page(found, cursor.as_deref(), limit, version)?;
                 let image = img.parsed(db);
                 let sizes: BTreeMap<u64, u64> =
                     function_bounds(db, img).iter().map(|&(s, e)| (s, e - s)).collect();
@@ -849,7 +862,8 @@ impl VectServer {
                 };
                 let block = graph.block(entry);
                 let bits = img.parsed(db).bits();
-                let text = vect_print::vir(
+                // Счёт операций и отказов — из того же обхода, что и текст.
+                let vect_print::VirText { text, ops, refused } = vect_print::vir_counted(
                     &path,
                     bits,
                     block,
@@ -857,18 +871,6 @@ impl VectServer {
                     &disassembler(bits),
                     &X86Lifter::new(bits),
                 );
-                let lifted = vir_low(db, img, f);
-                let ops = lifted
-                    .ir
-                    .blocks()
-                    .iter()
-                    .find(|b| b.start == block.start)
-                    .map_or(0, |b| b.ops.len());
-                let refused = lifted
-                    .refused
-                    .iter()
-                    .filter(|r| r.addr >= block.start && r.addr < block.end)
-                    .count();
                 Ok((text, VirOut { addr, start: block.start, end: block.end, ops, refused }))
             })
             .await
@@ -916,7 +918,6 @@ impl VectServer {
                     by_code: c
                         .by_code
                         .iter()
-                        .filter(|(_, t)| t.refused > 0 || t.intrinsic > 0)
                         .map(|(code, t)| CodeTally {
                             code: format!("{code:?}"),
                             seen: t.seen,

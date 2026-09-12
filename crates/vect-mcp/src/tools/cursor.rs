@@ -17,6 +17,8 @@ pub enum CursorError {
     Stale,
     #[error("bad cursor: offset {0} is past the end of the list")]
     PastEnd(usize),
+    #[error("limit must be at least 1, got 0")]
+    ZeroLimit,
 }
 
 /// Курсор для страницы, начинающейся со смещения `offset`, при версии
@@ -36,13 +38,18 @@ pub fn decode(cursor: &str) -> Result<(usize, u64), CursorError> {
 
 /// Страница списка `items`: элементы `[offset, offset + limit)` и курсор
 /// следующей страницы, если она есть. Без курсора — с начала; курсор
-/// другой версии — [`CursorError::Stale`].
+/// другой версии — [`CursorError::Stale`]; `limit == 0` —
+/// [`CursorError::ZeroLimit`]: пустая страница с курсором на то же место
+/// — петля для клиента, идущего по `next_cursor`.
 pub fn page<T: Clone>(
     items: &[T],
     cursor: Option<&str>,
     limit: usize,
     version: u64,
 ) -> Result<(Vec<T>, Option<String>), CursorError> {
+    if limit == 0 {
+        return Err(CursorError::ZeroLimit);
+    }
     let offset = match cursor {
         None => 0,
         Some(c) => {
@@ -93,5 +100,13 @@ mod tests {
         assert_eq!(page(&items, Some(&encode(8, 1)), 3, 1), Err(CursorError::PastEnd(8)));
         // Смещение ровно в конец — пустая последняя страница, не ошибка.
         assert_eq!(page(&items, Some(&encode(7, 1)), 3, 1), Ok((vec![], None)));
+    }
+
+    #[test]
+    fn a_zero_limit_is_refused_instead_of_looping() {
+        let items: Vec<u32> = (0..7).collect();
+        assert_eq!(page(&items, None, 0, 1), Err(CursorError::ZeroLimit));
+        assert_eq!(page(&items, Some(&encode(3, 1)), 0, 1), Err(CursorError::ZeroLimit));
+        assert_eq!(CursorError::ZeroLimit.to_string(), "limit must be at least 1, got 0");
     }
 }

@@ -61,7 +61,14 @@ impl ServerHandler for VectServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::new("vect-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` —                  он даёт идентификатор образа (`img1`, …) для остальных инструментов;                  `images` перечисляет открытые, `close` освобождает. Каждый ответ —                  структура (structuredContent) и текст, совпадающий с выводом `vectre`.                  Адреса в аргументах — числа; ответ с isError — отказ образа с текстом                  `vectre`, ошибка протокола — неверный аргумент. Ресурсы                  `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что                  инструменты `function`, `disasm`, `ssa`.",
+                "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
+                 он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
+                 `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
+                 структура (structuredContent) и текст, совпадающий с выводом `vectre`. \
+                 Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \
+                 `vectre`, ошибка протокола — неверный аргумент. Ресурсы \
+                 `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что \
+                 инструменты `function`, `disasm`, `ssa`.",
             )
     }
 

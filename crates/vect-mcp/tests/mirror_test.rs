@@ -68,6 +68,21 @@ async fn cfg_vir_and_ssa_of_the_entry_mirror_the_cli() {
         let got = call(&live, "vir", args.clone()).await;
         assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
         assert_mirrors(&got, &["vir", path, &hex(addr)]);
+        // Счёт в структуре — то, что напечатано: строки операций (с шестью
+        // пробелами, кроме `(без операций)` и `ОТКАЗ:`) и строки отказов.
+        let t = text(&got);
+        let refused_lines = t.lines().filter(|l| l.contains("ОТКАЗ:")).count();
+        let op_lines = t
+            .lines()
+            .filter(|l| {
+                l.starts_with("      ") && !l.contains("ОТКАЗ:") && !l.contains("(без операций)")
+            })
+            .count();
+        let v = got.structured_content.unwrap();
+        assert_eq!(v["ops"].as_u64().unwrap() as usize, op_lines, "{path}: {t}");
+        assert_eq!(v["refused"].as_u64().unwrap() as usize, refused_lines, "{path}: {t}");
+        assert!(op_lines > 0, "{path}: an entry block lifts to something");
+        assert_eq!(v["start"], addr, "{path}");
 
         // SSA точки входа может и отказать (функция поднята не целиком,
         // R4) — тогда зеркалом служит отказ.
@@ -97,6 +112,12 @@ async fn census_mirrors_the_cli() {
         let s = got.structured_content.unwrap();
         assert!(s["functions"].as_u64().unwrap() > 0, "{path}");
         assert!(s["insns"].as_u64().unwrap() > s["functions"].as_u64().unwrap(), "{path}");
+        // Рулинг F1: `by_code` — полная таблица, включая кодировки без
+        // единого отказа и интринсика; сумма `seen` — все инструкции.
+        let by_code = s["by_code"].as_array().unwrap();
+        assert!(by_code.iter().any(|t| t["refused"] == 0 && t["intrinsic"] == 0), "{path}");
+        let seen: u64 = by_code.iter().map(|t| t["seen"].as_u64().unwrap()).sum();
+        assert_eq!(seen, s["insns"].as_u64().unwrap(), "{path}");
     }
 }
 
@@ -172,7 +193,7 @@ async fn ssa_refusals_mirror_the_cli_stderr() {
     let live = start().await;
     let mut seen_incomplete = false;
     let mut seen_unbuilt = false;
-    // 32-битные образы — первыми: у них нет `.pdata`, и отказы ближе.
+    'images:     // 32-битные образы — первыми: у них нет `.pdata`, и отказы ближе.
     for path in present_samples().into_iter().rev() {
         let image = open(&live, path).await;
         let all =
@@ -195,10 +216,16 @@ async fn ssa_refusals_mirror_the_cli_stderr() {
             assert_mirrors(&got, &["ssa", path, &hex(addr)]);
             seen_incomplete |= incomplete;
             seen_unbuilt |= unbuilt;
-            if seen_incomplete && seen_unbuilt {
-                return;
+            // Отказов лифтера в корпусе нет (A2c); увидев отказ
+            // построителя, дальше не идём — тест короткий.
+            if seen_unbuilt {
+                break 'images;
             }
         }
     }
     eprintln!("refusals seen: incomplete {seen_incomplete}, unbuilt {seen_unbuilt}");
+    assert!(
+        seen_unbuilt,
+        "wintrust64 0x1800022f5 is a known builder refusal (entry inside a loop)"
+    );
 }

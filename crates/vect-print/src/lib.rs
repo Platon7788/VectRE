@@ -51,6 +51,18 @@ pub fn cfg(addr: u64, cfg: &Cfg) -> String {
     out
 }
 
+/// Текст подкоманды `vir` и счёт того, что в нём напечатано: сколько
+/// операций и сколько отказов. Счёт идёт из того же обхода, что и текст,
+/// — у сервера структура и текст не могут разойтись.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirText {
+    pub text: String,
+    /// Строк операций (`INTRINSIC` — тоже операция).
+    pub ops: usize,
+    /// Строк `ОТКАЗ:`.
+    pub refused: usize,
+}
+
 /// Текст подкоманды `vir`: один базовый блок, инструкция за инструкцией,
 /// парами «машинный текст — операции, которые он породил».
 ///
@@ -65,7 +77,20 @@ pub fn vir(
     dis: &Disassembler,
     lifter: &X86Lifter,
 ) -> String {
+    vir_counted(path, bits, block, src, dis, lifter).text
+}
+
+/// То же, что [`vir`], вместе со счётом напечатанного ([`VirText`]).
+pub fn vir_counted(
+    path: &str,
+    bits: u32,
+    block: &BasicBlock,
+    src: &dyn CodeSource,
+    dis: &Disassembler,
+    lifter: &X86Lifter,
+) -> VirText {
     let mut out = format!("{path}: {bits}-bit, блок {:#x}..{:#x}\n", block.start, block.end);
+    let (mut ops, mut refused) = (0, 0);
 
     let mut at = block.start;
     while at < block.end {
@@ -84,6 +109,7 @@ pub fn vir(
             }
             Ok(_) => {
                 for (_, op) in ir.ops() {
+                    ops += 1;
                     // Номер интринсика человеку ничего не говорит, а его имя
                     // знает только лифтер: `vect-ir` печатает `INTRINSIC#n`,
                     // расшифровку добавляет тот, кто знает таблицу.
@@ -103,6 +129,7 @@ pub fn vir(
             // инструкций полезно увидеть все девятнадцать поднятых и ровно
             // ту одну, что стадии пока не по зубам.
             Err(e) => {
+                refused += 1;
                 let _ = writeln!(out, "      ОТКАЗ: {e}");
             }
         }
@@ -112,7 +139,7 @@ pub fn vir(
             break;
         }
     }
-    out
+    VirText { text: out, ops, refused }
 }
 
 /// Заголовок подкоманды `ssa` — строка перед телом ([`ssa_body`]).
