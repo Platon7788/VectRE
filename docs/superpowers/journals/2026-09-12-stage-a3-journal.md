@@ -17,3 +17,16 @@
 `varnode_of`, лежит целиком в одном слоте. Тестов после задачи: 12 в
 `regfile_test.rs` (было 11), 5 в новом `layout_test.rs`, 1 в новом
 `func_ir_blocks_test.rs`; весь набор — зелёный.
+
+### Задача 2 — `lift_function`
+
+`vect-analysis::lift_function` поднимает функцию по CFG блок за блоком, по
+возрастанию `start`; отказ записывается в `Refusal`, а не останавливает
+обход. По ruling R1 сквозной тест на `notepad.exe` уехал в
+`crates/vect-cli/tests/ssa_real_image_test.rs`, в `vect-analysis/tests`
+остались два синтетических.
+
+Частичный подъём — не гипотеза: `add_register_terms` (`vect-lift/src/x86/operand.rs`)
+пишет `Copy` для базы адреса и только потом может отказать на индексном
+регистре вне модели. Добавлен `FuncIr::truncate(len)`; `lift_function`
+откатывает арену к длине до вызова `lift_bytes` при любом отказе.

@@ -941,6 +941,7 @@ dependencies = [
  "rustc-hash",
  "vect-disasm",
  "vect-ir",
+ "vect-lift",
 ]
 
 [[package]]
