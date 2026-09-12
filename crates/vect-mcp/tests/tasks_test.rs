@@ -87,6 +87,73 @@ async fn a_cancelled_task_frees_the_server() {
     );
 }
 
+/// `TaskManager` роняет будущее задачи по TTL (или на `shutdown`): обход
+/// обязан остановиться и отпустить снимок, а ход — перестать писаться в
+/// задачу, уже `failed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
+    let Some(path) = sample(KERNEL32) else { return };
+    // TTL с запасом: тест сначала дожидается первого шага хода (сто
+    // вердиктов — треть секунды без нагрузки, секунды под чужой сборкой),
+    // и только потом даёт TTL истечь — иначе нечем доказать, что ход
+    // перестал писаться.
+    let ttl = Duration::from_secs(10);
+    let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
+    let server = vect_mcp::VectServer::new(ws).with_task_ttl_ms(ttl.as_millis() as u64);
+    let live = common::start_server(
+        server,
+        vect_mcp::HttpConfig { token: None, port: 0 },
+        ClientCapabilities::builder().enable_tasks().build(),
+    )
+    .await;
+    let image = open(&live, path).await;
+    // Прогрев `functions`: обход шагает с первой миллисекунды.
+    call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
+
+    // `states: 1` — секунд восемь и больше: TTL истечёт посреди обхода.
+    let created = Instant::now();
+    let id = task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 1 })).await);
+    loop {
+        let info = get_task(&live, &id).await.task;
+        assert_eq!(info.status(), TaskStatus::Working, "{info:?}");
+        if info.task.status_message.as_deref().is_some_and(|m| m.contains('/')) {
+            break;
+        }
+        assert!(created.elapsed() < ttl / 2, "no progress in {:?}", created.elapsed());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(ttl.saturating_sub(created.elapsed()) + Duration::from_millis(100)).await;
+    // Первый же запрос к менеджеру после TTL — уборка: задача `failed`,
+    // будущее уронено.
+    let failed = get_task(&live, &id).await.task;
+    assert_eq!(failed.status(), TaskStatus::Failed);
+    let TaskPayload::Failed { error } = &failed.payload else { panic!("{failed:?}") };
+    assert!(error["message"].as_str().unwrap_or_default().contains("TTL"), "{error:?}");
+    let message = failed.task.status_message.clone();
+    eprintln!("dropped by TTL at {message:?} after {:?}", created.elapsed());
+
+    // Ход больше не пишется: сообщение то же, что в момент падения (обход,
+    // не заметивший смерти будущего, шёл бы ещё секунды и писал бы каждые
+    // сто функций). Проверяется до патча: патч сам отменил бы снимок через
+    // salsa и скрыл бы обход, который никто не остановил.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let later = get_task(&live, &id).await.task;
+    assert_eq!(later.status(), TaskStatus::Failed);
+    assert_eq!(later.task.status_message, message, "progress written onto a failed task");
+
+    // И снимок отпущен: патч, который ждёт живые снимки, ложится сразу.
+    let e = common::entry(&live, &image).await;
+    let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
+    let byte =
+        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
+    let asked = Instant::now();
+    call(&live, "patch", json!({ "image": image, "addr": e, "hex": format!("{:02x}", byte ^ 1) }))
+        .await;
+    let patch_wait = asked.elapsed();
+    eprintln!("patch after the drop landed in {patch_wait:?}");
+    assert!(patch_wait < Duration::from_secs(1), "the dropped walk held the base {patch_wait:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_task_carries_the_plain_answer_and_the_last_progress() {
     let Some(path) = sample(KERNEL32) else { return };

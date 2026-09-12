@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use rmcp::model::*;
 use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 
 pub const SAMPLES: &[&str] = &[
@@ -68,9 +69,18 @@ pub async fn start_with(cfg: vect_mcp::HttpConfig) -> Live {
 }
 
 /// Сервер с настройками HTTP и клиент с возможностями `caps`.
-pub async fn start_full(mut cfg: vect_mcp::HttpConfig, caps: ClientCapabilities) -> Live {
+pub async fn start_full(cfg: vect_mcp::HttpConfig, caps: ClientCapabilities) -> Live {
     let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
-    let server = vect_mcp::VectServer::new(ws);
+    start_server(vect_mcp::VectServer::new(ws), cfg, caps).await
+}
+
+/// Готовый обработчик (например, с коротким TTL задач), настройки HTTP и
+/// клиент с возможностями `caps`.
+pub async fn start_server(
+    server: vect_mcp::VectServer,
+    mut cfg: vect_mcp::HttpConfig,
+    caps: ClientCapabilities,
+) -> Live {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     cfg.port = port;
@@ -94,9 +104,19 @@ pub async fn connect(
     url: &str,
     caps: ClientCapabilities,
 ) -> RunningService<RoleClient, ClientInfo> {
+    // Свой `reqwest::Client` с пулом: клиент SDK по умолчанию открывает
+    // TCP на каждый запрос, а тестам их тысячи.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a reqwest client");
+    let transport = StreamableHttpClientTransport::with_client(
+        http,
+        StreamableHttpClientTransportConfig::with_uri(url.to_owned()),
+    );
     ClientInfo::new(caps, Implementation::new("vect-mcp-test", "0"))
         .serve_with_lifecycle(
-            StreamableHttpClientTransport::from_uri(url.to_owned()),
+            transport,
             ClientLifecycleMode::Auto {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
                 legacy_version: None,

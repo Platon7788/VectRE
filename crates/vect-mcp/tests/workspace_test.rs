@@ -278,3 +278,64 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
         .unwrap();
     assert_eq!(now, last);
 }
+
+/// Будущее `with_db`, уроненное до ответа (клиент отвалился, задача
+/// уронена по TTL), всё равно отдаёт журналу то, что исполнил его снимок:
+/// запись идёт в блокирующем потоке, не после `await`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_read_still_records_what_it_reexecuted() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let entry = slot
+        .with_db(CancellationToken::new(), |db, img| {
+            for &f in vect_db::queries::functions(db, img) {
+                vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, f));
+            }
+            img.parsed(db).entry_point().expect("notepad has an entry point")
+        })
+        .await
+        .unwrap();
+    let byte = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry)?;
+            let off = usize::try_from(entry - page.start(db)).ok()?;
+            page.bytes(db).get(off).copied()
+        })
+        .await
+        .unwrap()
+        .expect("entry lies in code");
+    {
+        let slot = slot.clone();
+        tokio::task::spawn_blocking(move || slot.patch(entry, &[byte ^ 0x01]))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(slot.patches()[0].reexecuted_since.vir_ssa, 0, "nothing asked yet");
+
+    // Ровно один опрос — блокирующий поток запущен, ответа ещё нет; дальше
+    // будущее роняется, не дождавшись.
+    let mut read = Box::pin(slot.with_db(CancellationToken::new(), move |db, img| {
+        vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, entry));
+    }));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+    assert!(first_poll.is_pending(), "the read answered before it could be dropped");
+    drop(read);
+
+    let started = std::time::Instant::now();
+    loop {
+        let since = slot.patches()[0].reexecuted_since;
+        if since.vir_ssa >= 1 {
+            eprintln!("dropped read recorded {since:?} after {:?}", started.elapsed());
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the dropped read's recomputation never reached the ledger: {since:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}

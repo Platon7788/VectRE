@@ -34,7 +34,7 @@ use rmcp::task_manager::TaskManager;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool_handler};
 
 pub use http::{HttpConfig, router};
-pub use tasks::{PROGRESS_EVERY, TASK_THRESHOLD};
+pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
 pub use tools::{both, parse_hex};
 pub use workspace::{
     AppliedPatch, ImageId, ImageSlot, MAX_ATTEMPTS, OpenFailure, PatchOutcome, ReadError,
@@ -50,11 +50,25 @@ pub struct VectServer {
     ws: Arc<Workspace>,
     tool_router: ToolRouter<Self>,
     tasks: TaskManager,
+    /// TTL задач (`tasks::DEFAULT_TTL_MS`, если не менять): истёк — задача
+    /// `failed`, её будущее уронено, обход остановлен.
+    task_ttl_ms: Option<u64>,
 }
 
 impl VectServer {
     pub fn new(ws: Arc<Workspace>) -> Self {
-        Self { ws, tool_router: Self::tool_router(), tasks: TaskManager::new() }
+        Self {
+            ws,
+            tool_router: Self::tool_router(),
+            tasks: TaskManager::new(),
+            task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
+        }
+    }
+
+    /// Задать TTL задач; `None` — хранить без предела.
+    pub fn with_task_ttl_ms(mut self, ttl_ms: impl Into<Option<u64>>) -> Self {
+        self.task_ttl_ms = ttl_ms.into();
+        self
     }
 
     pub fn workspace(&self) -> &Arc<Workspace> {

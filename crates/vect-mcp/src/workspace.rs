@@ -152,7 +152,11 @@ pub struct ImageSlot {
     /// `Arc` — чтобы блокирующее замыкание [`Self::with_db`] взяло снимок
     /// само, не заставляя исполнитель tokio ждать мьютекса во время патча.
     db: Arc<Mutex<(Database, ImageInput)>>,
-    ledger: Mutex<Ledger>,
+    /// `Arc` — чтобы блокирующее замыкание [`Self::with_db`] записало
+    /// исполнившиеся запросы само, до возврата: будущее, уроненное отменой,
+    /// уже не вернётся, а имена, снятые `take_executed` с общего буфера,
+    /// иначе пропали бы вместе с ним — и `reexecuted_since` недосчитал бы.
+    ledger: Arc<Mutex<Ledger>>,
 }
 
 impl fmt::Debug for ImageSlot {
@@ -178,7 +182,7 @@ impl ImageSlot {
             key,
             image,
             db: Arc::new(Mutex::new((db, img))),
-            ledger: Mutex::new(Ledger::default()),
+            ledger: Arc::new(Mutex::new(Ledger::default())),
         })
     }
 
@@ -205,8 +209,10 @@ impl ImageSlot {
     /// запроса MCP: проверяется перед каждой попыткой (замыкание, которому
     /// нужны проверки *внутри* долгого цикла, клонирует `ct` себе само).
     ///
-    /// После `f` снимок отдаёт `take_executed()` в журнал слота — так
-    /// [`Self::patches`] знает, что пересчиталось после каждого патча.
+    /// После `f` снимок отдаёт `take_executed()` в журнал слота — в том же
+    /// блокирующем потоке, уже отпустив снимок, — так [`Self::patches`]
+    /// знает, что пересчиталось после каждого патча, даже если будущее
+    /// `with_db` уронено, не дождавшись ответа.
     pub async fn with_db<T>(
         &self,
         ct: CancellationToken,
@@ -222,7 +228,8 @@ impl ImageSlot {
             }
             let f = f.clone();
             let db = self.db.clone();
-            let (out, executed) = tokio::task::spawn_blocking(move || {
+            let ledger = self.ledger.clone();
+            let out = tokio::task::spawn_blocking(move || {
                 let (db, img) = {
                     let g = db.lock().unwrap_or_else(|e| e.into_inner());
                     (g.0.clone(), g.1)
@@ -232,13 +239,16 @@ impl ImageSlot {
                 // исполнили соседние снимки, — счётчик пересчётов от этого
                 // только честнее.
                 let executed = db.take_executed();
-                (out, executed)
+                // Снимок — прочь до замка журнала: патч, держащий `db` и
+                // ждущий снимки, не должен видеть нас с журналом в руках.
+                drop(db);
+                if !executed.is_empty() {
+                    ledger.lock().unwrap_or_else(|e| e.into_inner()).record(executed);
+                }
+                out
             })
             .await
             .map_err(|e| ReadError::Panicked(panic_text(e)))?;
-            if !executed.is_empty() {
-                self.ledger().record(executed);
-            }
             if let Some(v) = out {
                 return Ok(v);
             }

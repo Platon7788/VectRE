@@ -22,8 +22,17 @@
 //!
 //! Токен запроса (`RequestContext::ct`) в задачу **не** передаётся: у
 //! транспорта без сессий он гасится сразу после ответа `CreateTaskResult`, и
-//! привязанная к нему задача умирала бы, не начав. Задачу отменяет только
-//! `tasks/cancel`.
+//! привязанная к нему задача умирала бы, не начав. Задачу отменяет
+//! `tasks/cancel` — или `TaskManager`, роняя её будущее (TTL истёк,
+//! `shutdown`): на токене вычисления висит `DropGuard`, так что любая
+//! смерть будущего гасит токен, и обход останавливается на ближайшей
+//! функции, а мост и репортёр уходят вместе с ним.
+//!
+//! Патч посреди обхода отменяет снимок salsa; `with_db` повторяет
+//! замыкание на новой ревизии, и счётчик хода начинается с нуля (вердикты
+//! уже в мемо — второй проход быстрый). Повторов не больше
+//! [`crate::MAX_ATTEMPTS`], дальше `ReadError::Starved` → `TaskExit::Error`
+//! (задача `failed`).
 
 use std::sync::Arc;
 
@@ -31,7 +40,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ProgressNotificationParam, ProgressToken, Task,
 };
 use rmcp::service::{Peer, RequestContext};
-use rmcp::task_manager::{TaskContext, TaskExit, TaskOptions};
+use rmcp::task_manager::{DEFAULT_TASK_TTL_MS, TaskContext, TaskExit, TaskOptions};
 use rmcp::{ErrorData as McpError, RoleServer};
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -44,7 +53,11 @@ use crate::tools::{
     DEFAULT_STATES, DEFAULT_TOP, both, census_out, census_walk, read_failed, ssa_census_out,
     ssa_census_walk,
 };
-use crate::workspace::ImageSlot;
+use crate::workspace::{ImageSlot, ReadError};
+
+/// Сколько задача живёт без ответа, прежде чем `TaskManager` уронит её как
+/// `failed`, и сколько её итог хранится после: 5 минут SDK.
+pub const DEFAULT_TTL_MS: u64 = DEFAULT_TASK_TTL_MS;
 
 /// `census` становится задачей на образах, где функций больше этого.
 pub const TASK_THRESHOLD: usize = 1000;
@@ -133,23 +146,30 @@ impl VectServer {
         progress_token: Option<ProgressToken>,
         peer: Peer<RoleServer>,
     ) -> Task {
-        let options = TaskOptions::default().with_status_message("0 функций");
+        let options =
+            TaskOptions::default().with_ttl_ms(self.task_ttl_ms).with_status_message("0 функций");
         self.tasks.spawn(options, move |tctx| {
             Box::pin(async move {
-                // Токен вычисления: гасится по `tasks/cancel` — мостом из
-                // `TaskContext::cancelled`, — и его видит замыкание между
-                // функциями.
+                // Токен вычисления: его видит замыкание между функциями.
+                // Гасится по `tasks/cancel` — мостом из
+                // `TaskContext::cancelled` — и при любой смерти этого
+                // будущего (`TaskManager` роняет его по TTL или на
+                // `shutdown`): без стража обход дожил бы до конца со снимком
+                // в руках, а репортёр писал бы ход в задачу, уже `failed`.
                 let ct = CancellationToken::new();
+                let _stop = ct.clone().drop_guard();
                 let bridge = tokio::spawn({
                     let tctx = tctx.clone();
                     let ct = ct.clone();
                     async move {
-                        tctx.cancelled().await;
-                        ct.cancel();
+                        tokio::select! {
+                            _ = tctx.cancelled() => ct.cancel(),
+                            _ = ct.cancelled() => {}
+                        }
                     }
                 });
                 let (tx, rx) = mpsc::unbounded_channel();
-                let reporter = tokio::spawn(report(rx, tctx, progress_token, peer));
+                let reporter = tokio::spawn(report(rx, tctx, progress_token, peer, ct.clone()));
 
                 let path = slot.path.clone();
                 let progress = Progress(Some(tx));
@@ -171,24 +191,27 @@ impl VectServer {
                         }
                     })
                 };
+                // `biased`: отмена, пришедшая в тот же опрос, что и ответ
+                // `with_db`, — отмена, а не итог; и `Cancelled` от самого
+                // `with_db` (токен погас между попытками) — тоже.
                 let out: Result<CallToolResult, TaskExit> = tokio::select! {
+                    biased;
                     _ = ct.cancelled() => Err(TaskExit::Cancelled),
                     r = work => match r {
                         Ok(Some(answer)) => answer.map_err(TaskExit::Error),
-                        Ok(None) => Err(TaskExit::Cancelled),
+                        Ok(None) | Err(ReadError::Cancelled) => Err(TaskExit::Cancelled),
                         Err(e) => Err(TaskExit::Error(read_failed(e))),
                     },
                 };
-                bridge.abort();
-                if out.is_err() {
-                    // Отменено или упало: последний отчёт уже никому не нужен,
-                    // а ждать его — ждать блокирующий поток.
-                    reporter.abort();
-                } else {
+                if out.is_ok() {
                     // Замыкание вернулось, отправитель закрыт: последний
                     // отчёт («всего/всего») ляжет в задачу до её завершения.
                     let _ = reporter.await;
                 }
+                // Отмена или ошибка: страж гасит токен на выходе, и мост с
+                // репортёром уходят сами — ждать их значило бы ждать
+                // блокирующий поток.
+                drop(bridge);
                 out
             })
         })
@@ -198,13 +221,24 @@ impl VectServer {
 /// Доносить ход до клиента: `statusMessage` задачи всегда, уведомление
 /// `notifications/progress` — если запрос нёс `progressToken` и транспорт
 /// ещё открыт (без сессий он закрыт с момента ответа; ошибка — не событие).
+/// Кончается с отправителем — или с токеном: погашенный токен значит, что
+/// задача уже в конечном состоянии, и ход ей больше не пишется.
 async fn report(
     mut rx: mpsc::UnboundedReceiver<(usize, usize)>,
     tctx: TaskContext,
     token: Option<ProgressToken>,
     peer: Peer<RoleServer>,
+    ct: CancellationToken,
 ) {
-    while let Some((done, total)) = rx.recv().await {
+    loop {
+        let (done, total) = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return,
+            next = rx.recv() => match next {
+                Some(step) => step,
+                None => return,
+            },
+        };
         let message = format!("{done}/{total} функций");
         tctx.set_status_message(&message);
         if let Some(token) = &token {

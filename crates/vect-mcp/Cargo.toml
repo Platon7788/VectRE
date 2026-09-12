@@ -38,6 +38,12 @@ rand.workspace               = true
 [dev-dependencies]
 # Клиент — тем же SDK: тесты говорят с сервером по HTTP, как агент.
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process"] }
+# Клиент SDK по умолчанию не держит соединений (`pool_max_idle_per_host(0)`,
+# по одному TCP на запрос): тысяча запросов теста — тысяча сокетов в
+# TIME_WAIT, и повторные прогоны исчерпывали эфемерные порты Windows.
+# Тесты дают транспорту свой `reqwest::Client` с пулом — та же версия, что
+# у `rmcp`.
+reqwest = { version = "0.13", default-features = false }
 # Бинарь `vectre` для зеркальных ворот тесты собирают сами через `CARGO`:
 # `CARGO_BIN_EXE_*` cargo даёт только для бинарей своего пакета, а
 # зависимость от пакета без библиотеки он молча отбрасывает.
