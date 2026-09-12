@@ -1,0 +1,40 @@
+[package]
+name = "vect-mcp"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+[[bin]]
+name = "vectre-mcp"
+path = "src/main.rs"
+
+# Сервер — зеркало запросов `vect-db` и принтеров `vect-print`; ядра ему не
+# нужны: анализа здесь нет, только база, печать и транспорт.
+[dependencies]
+vect-db.workspace    = true
+vect-print.workspace = true
+vect-image.workspace = true
+rmcp = { workspace = true, features = ["server", "macros", "schemars", "transport-streamable-http-server", "transport-io"] }
+tokio.workspace              = true
+tokio-util.workspace         = true
+axum.workspace               = true
+schemars.workspace           = true
+serde.workspace              = true
+serde_json.workspace         = true
+base64.workspace             = true
+clap.workspace               = true
+anyhow.workspace             = true
+thiserror.workspace          = true
+tracing.workspace            = true
+tracing-subscriber.workspace = true
+rand.workspace               = true
+
+[dev-dependencies]
+# Клиент — тем же SDK: тесты говорят с сервером по HTTP, как агент.
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process"] }
+# Бинарь `vectre` для зеркальных ворот тесты собирают сами через `CARGO`:
+# `CARGO_BIN_EXE_*` cargo даёт только для бинарей своего пакета, а
+# зависимость от пакета без библиотеки он молча отбрасывает.

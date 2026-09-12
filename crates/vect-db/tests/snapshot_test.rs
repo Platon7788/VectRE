@@ -5,8 +5,8 @@
 //! хосте. `ImageInput` — `Copy` и `Send`; `Function<'db>` живёт заёмом базы,
 //! поэтому в поток уезжает адрес входа, а ручка создаётся уже там.
 
-use vect_db::open;
 use vect_db::queries::{Function, cfg, functions};
+use vect_db::{Db as _, open};
 
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
@@ -56,4 +56,41 @@ fn a_snapshot_computes_what_the_original_has_not_and_the_original_sees_it() {
     let here = cfg(&db, img, Function::new(&db, entry)).len();
     assert_eq!(here, there);
     assert!(db.take_executed().is_empty());
+}
+
+/// Снимок, переживший `patch` в другом клоне: salsa отменяет его запрос,
+/// `catch_cancelled` отдаёт `None` (или `Some`, если снимок успел раньше —
+/// оба исхода законны). Главное — `patch` завершился, а не завис в
+/// ожидании снимка, и следующий запрос на новой ревизии отвечает.
+#[test]
+fn a_patch_cancels_a_snapshot_mid_query_and_catch_cancelled_says_so() {
+    if !std::path::Path::new(NOTEPAD).exists() {
+        eprintln!("skipping {NOTEPAD}: not present on this host");
+        return;
+    }
+    let (mut db, img) = open(&std::fs::read(NOTEPAD).unwrap()).unwrap();
+    let entry = functions(&db, img)[0];
+    let byte = {
+        let page = db.pages().page_at(entry).expect("entry lies in code");
+        let off = usize::try_from(entry - page.start(&db)).unwrap();
+        page.bytes(&db)[off]
+    };
+
+    let snap = db.clone();
+    let reader = std::thread::spawn(move || {
+        vect_db::catch_cancelled(|| vect_db::ssa_census(&snap, img, 2).functions)
+    });
+    // Дать снимку войти в запрос, чтобы патч застал его посреди работы.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    vect_db::patch(&mut db, entry, &[byte ^ 0x01]).unwrap();
+
+    match reader.join().expect("cancellation is not a panic") {
+        None => eprintln!("the snapshot was cancelled by the patch"),
+        Some(n) => {
+            eprintln!("the snapshot finished before the patch: {n} functions");
+            assert_eq!(n, functions(&db, img).len());
+        }
+    }
+    // База жива и отвечает на новой ревизии.
+    assert!(!functions(&db, img).is_empty());
 }

@@ -1,0 +1,375 @@
+//! Открытые образы сервера: по одной базе на образ, снимки для чтения,
+//! мьютекс для патча.
+//!
+//! Правило, на котором держится конкурентность (спек F §5, §9): **снимок
+//! живёт только внутри одного `spawn_blocking` и никогда не ждёт мьютекса
+//! `db`**. `patch` берёт `&mut Database`, а под ним — `zalsa_mut` salsa,
+//! который блокируется, пока жив хоть один другой клон базы, отменяя его
+//! запросы. Читатель ловит отмену ([`vect_db::catch_cancelled`]), отпускает
+//! снимок и повторяет чтение на новой ревизии — клиент видит только ответ.
+//! Снимок берётся *в блокирующем потоке*: если в этот момент идёт патч,
+//! ждёт мьютекса блокирующий поток, а не исполнитель tokio.
+//!
+//! Протокол 2026-07-28 сессий не имеет, и SDK обслуживает его без
+//! состояния, — поэтому открытые образы живут в сервере ([`Workspace`]) и
+//! общие для всех клиентов.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use tokio_util::sync::CancellationToken;
+use vect_db::{Database, ImageInput, OpenError, PatchError};
+use vect_image::Image;
+
+/// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
+/// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageId(pub String);
+
+impl ImageId {
+    fn from_number(n: u32) -> Self {
+        ImageId(format!("img{n}"))
+    }
+
+    fn number(&self) -> Option<u32> {
+        self.0.strip_prefix("img")?.parse().ok()
+    }
+}
+
+impl fmt::Display for ImageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Ошибка `open`. Тексты — те же, что печатает `vectre` через `anyhow`
+/// (`reading {path}: …` / `parsing {path}: …`): у сервера и командной строки
+/// один голос.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenFailure {
+    #[error("reading {path}: {source}")]
+    Read { path: String, source: std::io::Error },
+    #[error("parsing {path}: {source}")]
+    Parse { path: String, source: OpenError },
+}
+
+/// Ошибка чтения на снимке — то, что не ошибка ядра.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    /// Клиент отменил запрос (`notifications/cancelled`) до того, как снимок
+    /// ответил; ответа по спеку MCP не будет.
+    #[error("request cancelled")]
+    Cancelled,
+    /// Замыкание запаниковало в блокирующем потоке. Сервер продолжает жить;
+    /// текст паники — для диагностики.
+    #[error("the query panicked: {0}")]
+    Panicked(String),
+}
+
+/// Что сделал `patch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatchOutcome {
+    /// Сколько байт записано (длина патча; патч без изменений тоже считается
+    /// применённым — адрес проверен, байты те же).
+    pub applied: usize,
+}
+
+/// Сколько запросов исполнилось заново — по именам `cfg` и `vir_ssa`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reexecuted {
+    pub cfg: usize,
+    pub vir_ssa: usize,
+}
+
+/// Запись журнала патчей образа.
+///
+/// `reexecuted_since` — **с момента патча до момента вопроса**, а не в момент
+/// патча: сразу после `patch` ни один запрос не исполняется (salsa ленива),
+/// и число растёт по мере того, как читатели спрашивают базу снова. Ворота 3
+/// читают его после `ssa` всех функций.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPatch {
+    pub addr: u64,
+    pub old: Vec<u8>,
+    pub new: Vec<u8>,
+    pub reexecuted_since: Reexecuted,
+}
+
+/// Патч в журнале: байты и позиция в `executed`, с которой считать
+/// пересчёты.
+struct PatchRecord {
+    addr: u64,
+    old: Vec<u8>,
+    new: Vec<u8>,
+    executed_at: usize,
+}
+
+/// Открытый образ: база, разобранный образ, журнал патчей.
+pub struct ImageSlot {
+    /// Путь, как его дал клиент, — ровно то, что `vectre` печатает в
+    /// заголовках. Идентичность файла — по [`Self::key`].
+    pub path: String,
+    key: PathBuf,
+    /// Разобранный образ — тот же `Arc`, что в `ImageInput.parsed`; читается
+    /// без базы и без замка.
+    image: Arc<Image>,
+    /// `Arc` — чтобы блокирующее замыкание [`Self::with_db`] взяло снимок
+    /// само, не заставляя исполнитель tokio ждать мьютекса во время патча.
+    db: Arc<Mutex<(Database, ImageInput)>>,
+    patches: Mutex<Vec<PatchRecord>>,
+    /// Имена исполнившихся запросов (`Database::take_executed`) после
+    /// каждого `with_db` — пока есть хоть один патч, которому это считать.
+    executed: Mutex<Vec<String>>,
+}
+
+impl fmt::Debug for ImageSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageSlot")
+            .field("path", &self.path)
+            .field("bits", &self.bits())
+            .field("patches", &self.patch_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImageSlot {
+    fn open(path: &Path, key: PathBuf) -> Result<Self, OpenFailure> {
+        let shown = path.to_string_lossy().into_owned();
+        let file = std::fs::read(path)
+            .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
+        let (db, img) = vect_db::open(&file)
+            .map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
+        let image = img.parsed(&db).clone();
+        Ok(ImageSlot {
+            path: shown,
+            key,
+            image,
+            db: Arc::new(Mutex::new((db, img))),
+            patches: Mutex::new(Vec::new()),
+            executed: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Разобранный образ: разрядность, база, точка входа, секции — без
+    /// базы и без замка.
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    pub fn bits(&self) -> u32 {
+        self.image.bits()
+    }
+
+    /// Снимок базы: короткий мьютекс + `clone`. Снимок обязан умереть в том
+    /// же потоке, что его взял, и до любого ожидания мьютекса `db`.
+    pub fn snapshot(&self) -> (Database, ImageInput) {
+        let g = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        (g.0.clone(), g.1)
+    }
+
+    /// Выполнить `f` на снимке в `spawn_blocking`. Если патч отменил снимок
+    /// посреди запроса, `f` повторяется на новом снимке; `ct` — токен
+    /// запроса MCP: проверяется перед каждой попыткой (замыкание, которому
+    /// нужны проверки *внутри* долгого цикла, клонирует `ct` себе само).
+    ///
+    /// После `f` снимок отдаёт `take_executed()` в журнал слота — так
+    /// [`Self::patches`] знает, что пересчиталось после каждого патча.
+    pub async fn with_db<T>(
+        &self,
+        ct: CancellationToken,
+        f: impl Fn(&Database, ImageInput) -> T + Send + Sync + 'static,
+    ) -> Result<T, ReadError>
+    where
+        T: Send + 'static,
+    {
+        let f = Arc::new(f);
+        loop {
+            if ct.is_cancelled() {
+                return Err(ReadError::Cancelled);
+            }
+            let f = f.clone();
+            let db = self.db.clone();
+            let (out, executed) = tokio::task::spawn_blocking(move || {
+                let (db, img) = {
+                    let g = db.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.0.clone(), g.1)
+                };
+                let out = vect_db::catch_cancelled(|| f(&db, img));
+                // Буфер общий для всех клонов: сюда попадает и то, что
+                // исполнили соседние снимки, — счётчик пересчётов от этого
+                // только честнее.
+                let executed = db.take_executed();
+                (out, executed)
+            })
+            .await
+            .map_err(|e| ReadError::Panicked(panic_text(e)))?;
+            self.record_executed(executed);
+            if let Some(v) = out {
+                return Ok(v);
+            }
+            // Патч отменил снимок — повторяем на новой ревизии.
+        }
+    }
+
+    fn record_executed(&self, names: Vec<String>) {
+        if names.is_empty() {
+            return;
+        }
+        let patches = self.patches.lock().unwrap_or_else(|e| e.into_inner());
+        if patches.is_empty() {
+            // Считать не от чего: без патчей журнал не рос бы никому на пользу.
+            return;
+        }
+        self.executed.lock().unwrap_or_else(|e| e.into_inner()).extend(names);
+    }
+
+    /// Записать `bytes` по адресу `addr` под мьютексом базы. Блокируется,
+    /// пока живые снимки не отпустят базу (salsa отменяет их запросы), —
+    /// звать из `spawn_blocking`, не с исполнителя tokio.
+    pub fn patch(&self, addr: u64, bytes: &[u8]) -> Result<PatchOutcome, PatchError> {
+        let mut g = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let old = old_bytes(&g.0, addr, bytes.len());
+        vect_db::patch(&mut g.0, addr, bytes)?;
+        // `take_executed` под тем же замком: всё, что исполнилось до патча,
+        // патчу не принадлежит.
+        let before = g.0.take_executed();
+        let mut executed = self.executed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut patches = self.patches.lock().unwrap_or_else(|e| e.into_inner());
+        if !patches.is_empty() {
+            executed.extend(before);
+        }
+        patches.push(PatchRecord {
+            addr,
+            old: old.unwrap_or_default(),
+            new: bytes.to_vec(),
+            executed_at: executed.len(),
+        });
+        Ok(PatchOutcome { applied: bytes.len() })
+    }
+
+    /// Журнал патчей в порядке применения, с числом пересчётов после каждого
+    /// (см. [`AppliedPatch`]).
+    pub fn patches(&self) -> Vec<AppliedPatch> {
+        let executed = self.executed.lock().unwrap_or_else(|e| e.into_inner());
+        let patches = self.patches.lock().unwrap_or_else(|e| e.into_inner());
+        patches
+            .iter()
+            .map(|p| {
+                let mut since = Reexecuted::default();
+                for name in executed.get(p.executed_at..).unwrap_or_default() {
+                    match name.split('(').next().unwrap_or("") {
+                        "cfg" => since.cfg += 1,
+                        "vir_ssa" => since.vir_ssa += 1,
+                        _ => {}
+                    }
+                }
+                AppliedPatch {
+                    addr: p.addr,
+                    old: p.old.clone(),
+                    new: p.new.clone(),
+                    reexecuted_since: since,
+                }
+            })
+            .collect()
+    }
+
+    pub fn patch_count(&self) -> usize {
+        self.patches.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Байты, которые сейчас лежат по `addr` (со страницы-владельца; `None`,
+/// если адрес не в коде или патч не помещается в страницу — тогда и сам
+/// `patch` откажет).
+fn old_bytes(db: &Database, addr: u64, len: usize) -> Option<Vec<u8>> {
+    use vect_db::Db as _;
+    let page = db.pages().page_at(addr)?;
+    let off = usize::try_from(addr - page.start(db)).ok()?;
+    page.bytes(db).get(off..off.checked_add(len)?).map(<[u8]>::to_vec)
+}
+
+fn panic_text(e: tokio::task::JoinError) -> String {
+    if !e.is_panic() {
+        return e.to_string();
+    }
+    let payload = e.into_panic();
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Открытые образы сервера.
+#[derive(Default)]
+pub struct Workspace {
+    images: RwLock<BTreeMap<u32, Arc<ImageSlot>>>,
+    next_id: AtomicU32,
+}
+
+impl Workspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Открыть образ: прочитать файл, разобрать, завести базу. Тот же файл
+    /// (по каноническому пути) — тот же идентификатор и та же база, с её
+    /// патчами; `path` слота остаётся тем, каким его дали в первый раз.
+    pub fn open(&self, path: &Path) -> Result<(ImageId, Arc<ImageSlot>), OpenFailure> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(found) = self.find(&key) {
+            return Ok(found);
+        }
+        // Чтение и разбор — вне замка: kernel32 разбирается не мгновенно.
+        let slot = Arc::new(ImageSlot::open(path, key.clone())?);
+        let mut images = self.images.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = images
+            .iter()
+            .find(|(_, s)| s.key == key)
+            .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
+        {
+            // Кто-то открыл тот же файл, пока мы читали: его база старше,
+            // наша — лишняя.
+            return Ok(found);
+        }
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        images.insert(n, slot.clone());
+        Ok((ImageId::from_number(n), slot))
+    }
+
+    fn find(&self, key: &Path) -> Option<(ImageId, Arc<ImageSlot>)> {
+        self.images
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, s)| s.key == key)
+            .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
+    }
+
+    /// Закрыть образ; `false`, если такого нет. Идущие на нём чтения
+    /// доживают на своих снимках — база освобождается с последним из них.
+    pub fn close(&self, id: &ImageId) -> bool {
+        let Some(n) = id.number() else { return false };
+        self.images.write().unwrap_or_else(|e| e.into_inner()).remove(&n).is_some()
+    }
+
+    pub fn get(&self, id: &ImageId) -> Option<Arc<ImageSlot>> {
+        let n = id.number()?;
+        self.images.read().unwrap_or_else(|e| e.into_inner()).get(&n).cloned()
+    }
+
+    /// Открытые образы по возрастанию идентификатора.
+    pub fn list(&self) -> Vec<(ImageId, Arc<ImageSlot>)> {
+        self.images
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
+            .collect()
+    }
+}

@@ -1,0 +1,72 @@
+//! `vectre-mcp` — MCP-сервер VectRE по Streamable HTTP на loopback.
+//!
+//! `--listen 127.0.0.1:7391` (по умолчанию); не-loopback адрес отвергается
+//! при старте. Токен: `--token <str>` или сгенерированный (печатается в
+//! stderr); `--no-token` отключает проверку явно. Журнал — `tracing` в
+//! stderr, фильтр из `RUST_LOG` (по умолчанию `info`); stdout свободен —
+//! он понадобится stdio-транспорту.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context as _, bail};
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+use vect_mcp::{HttpConfig, VectServer, Workspace, router};
+
+#[derive(Parser)]
+#[command(name = "vectre-mcp", about = "MCP-сервер VectRE: инструменты — запросы vect-db")]
+struct Cli {
+    /// Адрес прослушивания; только loopback.
+    #[arg(long, default_value = "127.0.0.1:7391")]
+    listen: SocketAddr,
+    /// Токен `Authorization: Bearer`; без флага генерируется и печатается.
+    #[arg(long, conflicts_with = "no_token")]
+    token: Option<String>,
+    /// Без токена: любой клиент на loopback допущен.
+    #[arg(long)]
+    no_token: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    if !cli.listen.ip().is_loopback() {
+        bail!("{} is not a loopback address; the server listens only on 127.0.0.1", cli.listen);
+    }
+    let token = match (cli.no_token, cli.token) {
+        (true, _) => None,
+        (false, Some(t)) => Some(t),
+        (false, None) => Some(fresh_token()),
+    };
+
+    let listener = tokio::net::TcpListener::bind(cli.listen)
+        .await
+        .with_context(|| format!("binding {}", cli.listen))?;
+    let addr = listener.local_addr()?;
+    let server = VectServer::new(Arc::new(Workspace::new()));
+    let app = router(server, HttpConfig { token: token.clone(), port: addr.port() });
+
+    eprintln!("vectre-mcp: listening on http://{addr}/mcp");
+    match &token {
+        Some(t) => eprintln!("vectre-mcp: token {t}"),
+        None => eprintln!("vectre-mcp: no token (--no-token)"),
+    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down");
+        })
+        .await
+        .context("serving")?;
+    Ok(())
+}
+
+/// 128 бит из системного генератора, в hex.
+fn fresh_token() -> String {
+    rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
+}

@@ -1,0 +1,141 @@
+//! Тест-каркас: живой сервер на свободном порту loopback, клиент тем же
+//! SDK по Streamable HTTP, и `vectre` — тот бинарь, с чьим stdout
+//! сверяются тексты инструментов.
+//!
+//! Пять образов — те же, что у ворот `vect-db/tests/incremental_gate.rs`.
+//! Тест, которому нужен образ, пропускает отсутствующий на хосте — как и
+//! там.
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use rmcp::model::*;
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
+
+pub const SAMPLES: &[&str] = &[
+    r"C:\Windows\System32\notepad.exe",
+    r"C:\Windows\System32\kernel32.dll",
+    r"C:\Windows\System32\wintrust.dll",
+    r"C:\Windows\SysWOW64\wintrust.dll",
+    r"C:\Windows\SysWOW64\notepad.exe",
+];
+
+/// Образцы, которые есть на этом хосте.
+pub fn present_samples() -> Vec<&'static str> {
+    SAMPLES
+        .iter()
+        .copied()
+        .filter(|p| {
+            let here = std::path::Path::new(p).exists();
+            if !here {
+                eprintln!("skipping {p}: not present on this host");
+            }
+            here
+        })
+        .collect()
+}
+
+/// Живой сервер и подключённый клиент. Сервер гасится с падением `Live`.
+pub struct Live {
+    pub url: String,
+    pub client: RunningService<RoleClient, ClientInfo>,
+    _shutdown: tokio_util::sync::DropGuard,
+}
+
+/// Поднять сервер без токена на свободном порту и подключить клиента по
+/// протоколу 2026-07-28 (без сессий).
+pub async fn start() -> Live {
+    start_with(vect_mcp::HttpConfig { token: None, port: 0 }).await
+}
+
+/// То же, с настройками HTTP; `port` в `cfg` заменяется на выданный.
+pub async fn start_with(mut cfg: vect_mcp::HttpConfig) -> Live {
+    let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
+    let server = vect_mcp::VectServer::new(ws);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    cfg.port = port;
+    let ct = tokio_util::sync::CancellationToken::new();
+    let app = vect_mcp::router(server, cfg);
+    let ct2 = ct.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { ct2.cancelled().await })
+            .await
+            .unwrap();
+    });
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let client =
+        ClientInfo::new(ClientCapabilities::default(), Implementation::new("vect-mcp-test", "0"))
+            .serve_with_lifecycle(
+                StreamableHttpClientTransport::from_uri(url.clone()),
+                ClientLifecycleMode::Auto {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    legacy_version: None,
+                },
+            )
+            .await
+            .unwrap();
+    Live { url, client, _shutdown: ct.drop_guard() }
+}
+
+/// Позвать инструмент; ошибка протокола — паника (ошибку инструмента
+/// проверяют через [`try_call`]).
+pub async fn call(live: &Live, name: &'static str, args: serde_json::Value) -> CallToolResult {
+    try_call(live, name, args).await.unwrap()
+}
+
+pub async fn try_call(
+    live: &Live,
+    name: &'static str,
+    args: serde_json::Value,
+) -> Result<CallToolResult, rmcp::ServiceError> {
+    live.client
+        .call_tool(
+            CallToolRequestParams::new(name)
+                .with_arguments(args.as_object().cloned().unwrap_or_default()),
+        )
+        .await
+}
+
+/// Первый текстовый блок ответа.
+pub fn text(r: &CallToolResult) -> String {
+    r.content.iter().find_map(|c| c.as_text().map(|t| t.text.clone())).expect("a text block")
+}
+
+/// Открыть образ и вернуть его идентификатор.
+pub async fn open(live: &Live, path: &str) -> String {
+    let opened = call(live, "open", serde_json::json!({ "path": path })).await;
+    opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned()
+}
+
+/// stdout подкоманды `vectre`. Бинарь собирается один раз на процесс тем же
+/// `cargo` и тем же профилем, что этот тест, и берётся рядом с
+/// `vectre-mcp` в каталоге сборки.
+pub fn vectre(args: &[&str]) -> String {
+    let out = std::process::Command::new(vectre_bin()).args(args).output().expect("vectre runs");
+    assert!(out.status.success(), "vectre {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("vectre prints UTF-8")
+}
+
+fn vectre_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let ours = PathBuf::from(env!("CARGO_BIN_EXE_vectre-mcp"));
+        let dir = ours.parent().expect("a binary lives in a directory");
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.args(["build", "-p", "vect-cli", "--bin", "vectre", "--quiet"]);
+        if dir.file_name().is_some_and(|d| d == "release") {
+            build.arg("--release");
+        }
+        let status = build.status().expect("cargo runs");
+        assert!(status.success(), "building vectre");
+        let bin = dir.join(format!("vectre{}", std::env::consts::EXE_SUFFIX));
+        assert!(bin.exists(), "{} was not built", bin.display());
+        bin
+    })
+}

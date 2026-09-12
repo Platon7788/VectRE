@@ -102,3 +102,80 @@ API-набора `api-ms-win-core-libraryloader-l1-2-0.dll`; тесты прин
 
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -D warnings`, `cargo test --workspace` — зелёные.
+
+### Задача 3
+
+Есть сервер. `vect-mcp` — крейт с библиотекой и бинарём `vectre-mcp`: MCP
+по Streamable HTTP (`rmcp 3.3.0`, `axum 0.8`) на `127.0.0.1`, инструменты —
+зеркало запросов `vect-db`, текст — из `vect-print`. Первые четыре
+инструмента: `open(path)` → `{image, path, bits, base, entry, sections[]}`,
+`close(image)` → `{}`, `images()` → `{images: [{image, path, bits,
+patches}]}`, `functions(image)` → `{items: [{addr}], total}` плюс текст,
+равный stdout `vectre functions`. Каждый ответ — два блока: `structured_content`
+(схема из `schemars` через `schema_for_type::<T>()`) и один текстовый блок;
+`both(text, &value)` собирает это из `CallToolResult::structured` с заменой
+`content`. Ошибка ядра или аргумента — `invalid_params` с её текстом
+(`reading {path}: …`, `parsing {path}: not a usable PE image: …`, `no such
+image: img1`, `0x10 is not code`); упавший поток или отменённый запрос —
+`internal_error`, сервер живёт дальше.
+
+Правило снимка. Протокол 2026-07-28 сессий не имеет, SDK обслуживает его
+без состояния — открытые образы живут в сервере (`Workspace`) и общие для
+всех клиентов; на образ одна `Database` в `Arc<Mutex<(Database,
+ImageInput)>>`. Чтение — `ImageSlot::with_db(ct, f)`: `spawn_blocking`, в
+блокирующем потоке короткий замок → `db.clone()` → отпустить → `f` на снимке
+под `vect_db::catch_cancelled`. Снимок живёт только внутри этого замыкания
+и никогда не ждёт мьютекса `db`, держа себя, — а мьютекса, если идёт патч,
+ждёт блокирующий поток, не исполнитель tokio. Запись — `ImageSlot::patch`
+под тем же мьютексом: `zalsa_mut` salsa ждёт, пока чужие снимки отпустят
+базу, отменяя их запросы; читатель получает `None` из `catch_cancelled`,
+отпускает снимок и повторяет на новой ревизии. `catch_cancelled` — в
+`vect-db` (единственное место, знающее `salsa::Cancelled`): тест
+`snapshot_test` подтверждает, что патч из главного потока действительно
+отменяет `ssa_census` в снимке (в прогоне сработала ветка «отменён»), и
+`patch` завершается, не зависнув. Сервер повторяет это в
+`workspace_test`: четыре параллельных `ssa_census` плюс патч — патч
+завершился, все четверо ответили тем же числом функций.
+
+Счётчик пересчётов — лениво, как решено в брифе: `PatchOutcome { applied }`,
+а `patches()` отдаёт `AppliedPatch { addr, old, new, reexecuted_since: {cfg,
+vir_ssa} }` — что исполнилось заново *с момента патча до момента вопроса*.
+После каждого `with_db` снимок отдаёт `take_executed()` в журнал слота
+(буфер общий для всех клонов — `Arc<Mutex<Vec<String>>>` в `Database`, так
+что туда попадает и то, что посчитали соседние снимки); в журнал пишется,
+только пока есть хоть один патч. На notepad64 после прогрева SSA всех 451
+функций, одного патча первого байта точки входа и повторного SSA всех:
+`cfg` 34, `vir_ssa` 1 — те же порядки, что в воротах A4.
+
+Что доказали первые ворота. `mirror_test`: на пяти образах текст
+`functions` через живой сервер и клиент того же SDK равен `vectre functions
+<path>` байт в байт (тот же путь в `open` и в `vectre`; заголовок печатает
+его как дан). `tools_test`: четыре инструмента с `outputSchema`, `open` того
+же файла — тот же `img1`, `images`, `close`, ошибки — `invalid_params` с
+текстом ядра. Токен `Authorization: Bearer` (`axum::middleware::from_fn_with_state`,
+сравнение без ранних выходов) и `allowed_origins` проверены руками через
+`curl`: без токена и с чужим — 401, чужой `Origin` — 403 от SDK; тесты —
+задача 6. `vectre-mcp --listen 0.0.0.0:7391` отвергается при старте.
+
+Отклонения. (1) `CARGO_BIN_EXE_vectre` в тестах `vect-mcp` не существует:
+cargo даёт `CARGO_BIN_EXE_*` только для бинарей своего пакета, а
+dev-зависимость от `vect-cli` (пакет без библиотеки) молча отбрасывает
+(«ignoring invalid dependency … missing a lib target»). Каркас собирает
+`vectre` сам — `env!("CARGO") build -p vect-cli --bin vectre` один раз на
+процесс, тем же профилем — и берёт его рядом с `vectre-mcp` в каталоге
+сборки; вложенный `cargo build` внутри `cargo test --workspace` работает,
+замок каталога сборки на время прогона тестов не держится. (2) `both`
+возвращает `Result<CallToolResult, McpError>`, не голый `CallToolResult`:
+`serde_json::to_value` формально может отказать, и `?` в инструментах
+дешевле, чем `expect`. (3) `StreamableHttpServerConfig` — `#[non_exhaustive]`,
+строится через `with_json_response`/`with_allowed_origins`, не литералом.
+(4) Идентичность образа — по каноническому пути (`fs::canonicalize`), не
+по строке: `notepad.exe` и `NOTEPAD.EXE` — одна база и один журнал патчей;
+`path` слота остаётся тем, каким его дали первым. (5) Версии из
+`cargo add`: `base64 0.23`, `rand 0.10` (те же линии, что у `rmcp`), не
+0.22/0.9 из брифа; `rmcp` приколочен `=3.3.0`. (6) `ImageSlot::patch`
+синхронен и блокирует до отпускания снимков — задача 5 обязана звать его из
+`spawn_blocking`, как делает `workspace_test`.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-D warnings`, `cargo test --workspace` — зелёные.
