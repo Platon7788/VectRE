@@ -10,6 +10,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use vect_analysis::{build_ssa, discover_functions, lift_function, recover_cfg, run_passes};
+use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
 use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
@@ -74,6 +75,14 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         states: usize,
     },
+    /// Оракул кэша: K патчей по одному байту, после каждого — сравнение
+    /// базы с базой без мемо на тех же патчах. Код выхода 1 при расхождении.
+    Incremental {
+        path: String,
+        /// Сколько патчей наложить.
+        #[arg(long, default_value_t = 8)]
+        patches: usize,
+    },
 }
 
 fn parse_addr(s: &str) -> Result<u64, String> {
@@ -89,6 +98,7 @@ fn main() -> Result<()> {
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
+        Command::Incremental { path, patches } => incremental(&path, patches),
     }
 }
 
@@ -344,5 +354,62 @@ fn ssa_census(path: &str, states: usize) -> Result<()> {
         }
     }
     println!("  время {:.1} с", elapsed.as_secs_f64());
+    Ok(())
+}
+
+/// Оракул кэша (спек A4 §2, §7): число, которым стадия отвечает за
+/// инкрементальность. Каждая строка — один патч: сколько `cfg` и `vir_ssa`
+/// исполнились заново из всех функций и сошёлся ли кэш со свежей базой.
+fn incremental(path: &str, patches: usize) -> Result<()> {
+    let file = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+    let (mut db, img) = vect_db::open(&file).with_context(|| format!("parsing {path}"))?;
+    let started = std::time::Instant::now();
+    let total = warm(&mut db, img);
+    let plan = plan_patches(&db, img, patches, SEED);
+    println!(
+        "{path}: {}-bit, {total} функций, прогрев {:.1} с, патчей {} (зерно {SEED:#x})",
+        img.parsed(&db).bits(),
+        started.elapsed().as_secs_f64(),
+        plan.len()
+    );
+    if plan.len() < patches {
+        println!("  в образе нашлось меньше мест для патча, чем запрошено");
+    }
+    println!(
+        "  {:>3}  {:>18}  {:>18}  {:>4}  {:>12}  {:>12}  {:>11}",
+        "шаг", "функция", "адрес", "байт", "cfg заново", "ssa заново", "расхождений"
+    );
+
+    let mut applied: Vec<PatchPlan> = Vec::new();
+    let (mut ssa_sum, mut cfg_sum, mut diverged) = (0usize, 0usize, 0usize);
+    for (i, next) in plan.into_iter().enumerate() {
+        let (function, addr, byte) = (next.function, next.addr, next.byte);
+        let r = step(&mut db, img, &file, &mut applied, next);
+        println!(
+            "  {i:>3}  {function:#18x}  {addr:#18x}  {byte:#04x}  {:>5} / {:<5}  {:>5} / {:<5}  {:>11}",
+            r.reexecuted_cfg,
+            r.functions,
+            r.reexecuted_ssa,
+            r.functions,
+            r.divergences.len()
+        );
+        for d in r.divergences.iter().take(10) {
+            println!("       {:#018x}  {}", d.function, d.what);
+        }
+        ssa_sum += r.reexecuted_ssa;
+        cfg_sum += r.reexecuted_cfg;
+        diverged += r.divergences.len();
+    }
+    let steps = applied.len().max(1) as f64;
+    println!(
+        "  итог: за патч в среднем cfg {:.1}, ssa {:.1} из {total} ({:.2}%); расхождений {diverged}; время {:.1} с",
+        cfg_sum as f64 / steps,
+        ssa_sum as f64 / steps,
+        100.0 * ssa_sum as f64 / steps / total.max(1) as f64,
+        started.elapsed().as_secs_f64()
+    );
+    if diverged > 0 {
+        bail!("кэш разошёлся со свежей базой: {diverged}");
+    }
     Ok(())
 }

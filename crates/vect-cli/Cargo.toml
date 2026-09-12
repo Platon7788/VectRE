@@ -18,6 +18,7 @@ vect-analysis.workspace = true
 vect-lift.workspace     = true
 vect-ir.workspace       = true
 vect-vir-interp.workspace = true
+vect-db.workspace         = true
 anyhow.workspace        = true
 clap.workspace          = true
 iced-x86.workspace      = true

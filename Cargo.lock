@@ -1158,6 +1158,7 @@ dependencies = [
  "clap",
  "iced-x86",
  "vect-analysis",
+ "vect-db",
  "vect-disasm",
  "vect-image",
  "vect-ir",
