@@ -676,3 +676,76 @@ A3 закрыта: функция поднимается целиком, стр�
   достигающие вызова в блоке слияния, пережили DCE
   (`call_merge_liveness_holds`); `compact`/`eliminate_dead`/`run_passes`
   возвращают карту перенумерации.
+
+## Ledger контроллера (SDD)
+
+Перенесён из git-игнорируемой рабочей директории при закрытии стадии — тот же приём, что у A2–A2c. Здесь все рулинги, принятые за пользователя, и отложенные замечания ревью по задачам. Оставлен в языке и форме, в которых писался.
+
+```
+# SDD ledger — plan: docs/superpowers/plans/2026-09-12-stage-a3-ssa.md
+
+Spec: docs/superpowers/specs/2026-09-12-stage-a3-ssa-design.md (read).
+Branch: stage-a3, in place (no sibling worktree). Base: 3becb81 (plan commit); merge-base with master: 2ebc4fe.
+Baseline: 283 tests passing, clippy/fmt clean. Census: 0 refusals on five images.
+
+## Pre-flight scan
+
+| Pair / task | Produces vs consumes | Finding |
+|---|---|---|
+| T1 ↔ T3/T4 | `RegisterLayout::{slot_of,is_flag}` consumed by builder and DCE | consistent |
+| T1 ↔ T2 | `FuncIr::add_block(BlockId, Range)`; `BlockId` only from `CfgBuilder` | consistent (test fixed to use CfgBuilder) |
+| T2 self | real-image test in vect-analysis uses `vect_image::Image` — `impl CodeSource for Image` lives in vect-image which depends on vect-analysis: a dev-dep cycle yields two copies of the trait → type mismatch | **defect** → ruling R1 |
+| T3 ↔ T4/T6 | `SsaBlock::live_out_candidates` required by DCE (T6) — T3 must add it | ruling R2 |
+| T4 ↔ T5 | `run_ssa` relies on `SsaFunc::{blocks, entry, values, layout}`; fallthrough rule by `block.end` | consistent |
+| T5 self | oracle2 harness `#[path]` to vect-lift/tests/oracle/state.rs; T9 moves state.rs to vect-vir-interp::states | T5 uses `#[path]`, T9 migrates — consistent, one migration |
+| T6 ↔ T7 | `run_passes` calls `fold_conditions` (no-op until T7) | consistent |
+| T7 self | `folded_from` table mentioned for `folded_sless` — internal to the pass | consistent |
+| T8 ↔ T9 | both need `lift_function → build_ssa → run_passes` chain in vect-cli | consistent |
+| T9 self | `STATES = 4` first states; `state.rs` migration | consistent |
+
+Ruling R1: real-image tests of T2 and T4 (`every_function_of_a_real_image_lifts…`, `…builds_and_validates`) live in `crates/vect-cli/tests/` (which sees both vect-image and vect-analysis, like census_test), not in vect-analysis — a dev-dependency cycle would give two copies of `CodeSource` — cost if wrong: none, same assertions.
+Ruling R2: T3 adds `SsaBlock::live_out_candidates: Vec<(Varnode, ValueId)>` (register slots only) from the start; `replace_uses` updates it; `validate` ignores it — cost if wrong: an unused field until T6.
+Ruling R3: Co-Authored-By trailers are stripped by the environment (A2b R4); not a finding; history not rewritten.
+
+## Tasks
+Task 1: complete (commits 3becb81..ea8aa79, review clean). Minor (deferred): `add_block` lacks `start <= end` guard; gaps between block ranges are permitted (documented) — consumers must not assume tiling.
+Task 2: complete (commits ea8aa79..9b9ed90, review clean). Findings: partial emission on refusal is real (`add_register_terms`) → `FuncIr::truncate`; brief test bugs fixed (byte clipping near buffer end, hardcoded `+7`). Minor (deferred): `lift_bytes` length discarded, advance re-derived from `decode_at`; truncate tested only synthetically, not via the real partial-emission path.
+Task 3: implementer DONE (commit a37346e). Review Needs fixes — Important: (1) invariant 3 uses `def_idx > idx`, letting an op read its own output; untested; (2) `replace_uses` op-input path has no real assertion (fixture never has the replaced value as an op input). Minor (deferred): two invariant tests use bare `is_err()`; digit-matching on error text; `slot_name` string-slices Varnode Display; Intrinsic printing duplicated instead of delegating to OpCode Display.
+Task 3: fix round 1/5 (4 addressed, 0 open; commits a37346e..8e67880). Re-review clean.
+Task 3: complete (commits 9b9ed90..8e67880, review clean after 1 fix round).
+Task 4: implementer DONE (commit 9c6a78a). notepad64: 385/385 build+validate, 11 286 φ. Deviations recorded: φ compaction + forwarding map; reference bug in try_remove_trivial_phi cascade fixed; use-lists for φ-values (186 s → 4 s); live_out_candidates names every register slot; entry sealed before filling.
+Ruling R4: an entry block that has predecessors (function entry is a loop header) is refused with `SsaBuildError::EntryHasPredecessors` and counted in ssa-census under "не построена" with its reason; a synthetic pre-entry block is deferred until the corpus shows the share (revisit if > 0.5% of functions on any image) — cost if wrong: those functions are unverified by oracle 2, visibly, not silently.
+Task 4: review Needs fixes — Important: (1) real-image test asserts built == all, contradicting R4 (EntryHasPredecessors must be counted, not failed); (2) temp read-before-write in a later instruction of the same block silently serves a stale value (validate cannot see it) → new `SsaBuildError::TempReadBeforeWrite`, temps never resolved recursively, temp keys dropped at instruction boundaries. Minor: two-sided partial write (`mov ah`) untested and emission order unpinned (fix now, cheap); `finish` creates/removes a φ per untouched slot per merge block (contract: full list — keep, ledger); phi_ref linear scans; debug-only validate.
+Ruling R5: `live_out_candidates` keeps the full-slot-list contract (every register slot named) — DCE in Task 6 relies on it; cost: construction work per merge block × slots, no output bloat.
+Task 4: fix round 1/5 (4 addressed, 0 open; commits 9c6a78a..cb42dc4). Re-review clean.
+Task 4: complete (commits 8e67880..cb42dc4, review clean after 1 fix round). notepad64: 385 built, 0 refused, 11 286 φ.
+Task 4: minor (deferred): phi_ref/phi_mut linear scans; temp identity keyed on exact Varnode (assumes no partial temp reads — true for the lifter).
+Task 5: complete (commits cb42dc4..ed73703, review clean). 16 run_ssa tests, 9 oracle-2 tests, sabotage gate diverges on rax. Minor (deferred): inconsistent `.get()` vs indexing on ValueId; `UndefinedValue(u32)` could carry ValueId; harness error-vs-error/error-vs-ok paths untested; no unit Load/Store test in ssa_run_test; blanket `allow(dead_code)` + duplicated state.rs tests via #[path] (Task 9 migration resolves).
+Task 6: implementer DONE (commits 28a6116, 2d672a5). notepad64: 385 functions survive passes; low_flag_ops 48 246 → ssa_flag_ops 3 918 (91.9% removed), ssa_flag_reads 3 711. Two deviations forced by oracle 2:
+Ruling R6: `propagate_copies` does NOT rewrite `live_out_candidates` — under the write-through executor a register's reaching value must stay a slot-located def (the `Copy reg, temp`), otherwise DCE drops the register write and run_ssa never writes the register — cost: a surviving `Copy reg, temp` per exit-live register in printed SSA (cosmetic; a later "materialize at exits" refinement is possible).
+Ruling R7: a `Call`/`CallInd` is an exit point AT the call (register values reaching the call are live), not at its block's end — the brief's "block with a call = exit point by its live_out" was not conservative (`mov rcx,5; call; mov rcx,7` diverged) — cost: none, oracle-proven.
+Review dispatched.
+Task 6: review Needs fixes — Important: `is_exit_point` misses a CBranch whose fall-through leaves the function (no not-taken edge in CFG → block-end register state unrooted). Minor (fix now): cmp;jl structural test doesn't assert the exact surviving set; notepad gate only asserts `<`; is_exit_point O(B²) scan. Minor (deferred): fifth `Slice` copy in tests (shared tests/common overdue); loose mutation-gate assertion.
+Task 6: fix round 1/5 (4 addressed, 0 open; commits 2d672a5..d4c5288). Re-review clean.
+Task 6: complete (commits ed73703..d4c5288, review clean after 1 fix round). notepad64: 91.9% flag ops removed before condition folding; 3 711 flag reads remain.
+Task 7: implementer DONE (commit 48d7645). notepad64: flag ops 48 246 → 2 181 (95.5% removed), flag reads 3 711 → 2 116; zero remaining reads of cmp/sub/dec flags; rest is test/and-ZF/SF, adc/neg CF, φ-merged. Deviations: CF/OF operands compared modulo the builder's per-read SubPiece (else `cmp eax, imm; jb` never folded); mutation gate uses `rol` (add writes SF too — brief premise false); `test; jz` keeps 1 flag read (no metric gaming); pushf test rewritten. Review dispatched.
+Task 7: complete (commits d4c5288..48d7645, review clean). Minor (deferred): sub/dec and memory-operand folds only oracle-checked (add a structural assertion); mutation gate is a re-implementation not a copy; `Folded` duplicates `Cmp`; stale test name `pushfq_keeps_every_flag_of_the_compare`; literal newlines in format strings; is_flag filter comment overstates.
+Tasks 8+9 batched into one dispatch (same shape: CLI commands over the same chain).
+Tasks 8+9: implementer DONE (commits 7360724, f188810, 64ece75, 18c016e). Gate: 0 divergence on five images (4 states; probed 32); flag ops removed 94.3–96.1%; gate 18.6 s release / 182 s debug. Corpus found two EXECUTOR defects (both raw-SSA too): a `call` into a gap between CFG chunks (Low's nop→next-op rule ran a foreign block) and a `call` into a block later tail-jumped into (SSA read unproduced versions).
+Ruling R8: `Call`/`CallInd` always stop with `Left(target)` in both executors (a call never continues inside the function's IR), and `Machine::run` resolves targets by block ranges (`BlockIr` carries start..end) rather than "first op ≥ target" across the whole arena — cost: oracle 1 flat slices unchanged (no BlockIr → old rule); recursion is now `Left`, which is what the corpus needs.
+Ruling R9: `ssa_census::take` takes `seeds` and uses `discover_functions` (bounds-only gave 0 functions on 32-bit images, which have no .pdata) — mirrors census.rs.
+Review dispatched over 48d7645..18c016e.
+Tasks 8+9: complete (commits 48d7645..18c016e, review clean). Gate: 0 divergence on five images. Minor (deferred): `run` (blocks) accepts mid-block targets while `run_ssa` accepts only block starts — doc overstates parity, a mid-block indirect jump would read as "divergence" (make `run` symmetric: block start → first op, else Left); `error_reason` string-surgery on InterpError Display (use the typed variant); `render_ssa` lives in ssa_census.rs; ~60-line seed/compare duplication with oracle2/mod.rs → move to vect-vir-interp next to `states`.
+Task 10: complete (commits 18c016e..4be80c4). 406 tests. Doc asymmetry run/run_ssa stated truthfully.
+All 10 tasks complete. Final whole-branch review dispatched over 2ebc4fe..4be80c4.
+Final review (2ebc4fe..4be80c4): NOT READY. Critical C1: `reaching_at_calls` seeds from `preds.first()` only — a register set differently on two branches then overwritten after a call in the merge block is deleted on the second branch (reproduced; corpus has 60/293/207 such blocks on the 64-bit images, none reached by the 4-state gate through the second pred). Important I1: mid-block exits (rep's CBranch as first op of its block, bound right after) unrooted — root per op that can leave, seeded with the UNION of all preds' live_out. I2: move seed/compare into vect-vir-interp next to `states` so tests and gate share one comparison. Minors: M1 run doc contradiction; M2 twin insertion after the IntSub; M3 stale ssa.rs doc lines; M4 R4 threshold crossed on wintrust64 (0.76%); fix-before-merge: rename pushfq test, tighten DCE mutation-gate assertion.
+Ruling R10: DCE liveness becomes one per-block walk: `cur` seeded as the union over ALL preds of `live_out_candidates` (slot → set of values), overridden by φ outputs and in-block defs; every value in `cur` for non-flag slots is rooted at every op that can leave (Call/CallInd/Return/BranchInd/Branch or CBranch with a non-start const target) and at block end when it falls through to a non-start — `is_exit_point` and `reaching_at_calls` collapse into it. Over-approximates in favour of keeping the pred defs, which write-through requires — cost: a few more surviving defs; oracle-proven.
+Ruling R11: the gate gains a structural check independent of executed paths: for every merge block containing a call, every pred's reaching def of every non-flag register must survive DCE.
+Blind-spot recommendation (not implemented): map image sections read-only into both Machines; checkpoint mode continuing past calls with a synthetic return — recorded for A3b/A4.
+Final fix wave dispatched. FIX_BASE 4be80c4.
+Final fix A (R10+R11): `reaching_roots` replaces `is_exit_point`+`reaching_at_calls` — union of all preds' live_out, roots before every op that can leave and at a fall-through-out block end. C1/I1 reproduced RED in-repo (2 structural + 2 oracle-2 tests), GREEN after. `compact`/`eliminate_dead`/`run_passes` return the renumbering map; `call_merge_liveness_holds` in ssa_census (φ slots and slots written before the first call excluded — the φ output is written through); old DCE: 23/91/82/0/0 violations, new: 0/0/0/0/0; diverged 0; flag share unchanged. 410 tests.
+Final fix B (I2, M1–M4, minors): comparison de-duplicated into `vect_analysis::oracle2` (not vect-vir-interp — it would need vect-lift's regfile; vect-analysis now depends on vect-vir-interp, no cycle); `run` doc states the mid-block asymmetry; twins inserted after the chain's IntSub; ssa.rs stale docs fixed; R4 threshold crossed on wintrust64 (0.76%) — pre-entry block scheduled first for A3b; pushfq test renamed; DCE mutation gate asserts the exact outcome (исход, state #0, Low Left, SSA UndefinedValue).
+Final fix wave: re-review — all findings addressed (commits 18ea5ef, 530fe5b), no new breakage. 410 tests. Gate: 0 diverged / 0 liveness violations on five images; flag-ops share unchanged (94.3–96.1%).
+Parked (cosmetic): φ overlay in reaching_roots does not filter Space::Register (over-approximation only); ssa.rs doc "Никто, кроме DCE, его не читает" stale by one sentence (ssa_census snapshots live_out for R11).
+Branch ready.
+```
