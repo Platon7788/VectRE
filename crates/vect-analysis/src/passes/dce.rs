@@ -1,7 +1,7 @@
 //! Удаление мёртвого кода (спек §6.3).
 
 use rustc_hash::FxHashMap;
-use vect_ir::{Location, OpCode, Operand, Origin, SsaBlock, SsaFunc, ValueId, Varnode};
+use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc, ValueId, Varnode};
 
 /// Живы: `Store`, передачи управления, `Load` (может дать ошибку страницы),
 /// `Intrinsic` (побочные эффекты неизвестны) — и значения нефлаговых слотов,
@@ -159,8 +159,11 @@ fn reaching_at_calls(f: &SsaFunc, b: &SsaBlock) -> Vec<Vec<(Varnode, ValueId)>> 
         if matches!(op.code, OpCode::Call | OpCode::CallInd) {
             out.push(cur.iter().map(|(&s, &v)| (s, v)).collect());
         }
+        // Временная — сама себе слот (`Location::Slot` над `Space::Temp`), но
+        // регистром не является: вызываемый её не видит.
         if let Some(o) = op.output
             && let Location::Slot(slot) = f.values[o.index()].location
+            && slot.space == Space::Register
         {
             cur.insert(slot, o);
         }

@@ -302,7 +302,7 @@ fn temporaries_without_readers_are_removed_but_the_register_they_feed_is_kept() 
 #[test]
 fn a_call_inside_a_block_keeps_the_registers_reaching_it_not_only_the_blocks_end() {
     let (_, mut ssa) = build(|a| {
-        a.mov(rcx, 5i64)?;
+        a.xor(rcx, rcx)?;
         a.mov(rax, 0x9000i64)?;
         a.call(rax)?;
         a.mov(rcx, 7i64)?;
@@ -310,13 +310,15 @@ fn a_call_inside_a_block_keeps_the_registers_reaching_it_not_only_the_blocks_end
     });
     run_passes(&mut ssa);
     ssa.validate().expect("valid after passes");
-    // rcx#1 = 5 видит вызываемый, rcx#2 = 7 — вызывающий: живы оба.
+    // rcx#1 = 0 видит вызываемый, rcx#2 = 7 — вызывающий: живы оба.
     // Корень «в конце блока» один этого не даёт: там только rcx#2.
     let rcx_defs = defs_of(&ssa, RCX);
     assert_eq!(rcx_defs.len(), 2, "{ssa}");
     assert_eq!(count(&ssa, OpCode::CallInd), 1, "{ssa}");
-    // Флаги вызываемому по ABI не нужны: у `mov` их нет, а у `call` тоже.
-    assert_eq!(flag_defs(&ssa), 0);
+    // Флаги `xor` вызываемому по ABI не нужны — и временные его цепочки
+    // чётности тоже: временная сама себе слот, но не регистр.
+    assert_eq!(flag_defs(&ssa), 0, "{ssa}");
+    assert_eq!(count(&ssa, OpCode::IntRight), 0, "{ssa}");
 }
 
 #[test]

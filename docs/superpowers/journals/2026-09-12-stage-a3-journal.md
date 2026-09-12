@@ -178,8 +178,8 @@ cl; mov rdx, rax`; `adc` после `add`; `call rax` наружу — обе `L
 
 Числа по notepad64 (`every_complete_function_survives_the_passes_and_validates`
 в `vect-cli/tests/ssa_real_image_test.rs`): 385 функций прошли проходы и
-`validate()`; флаговых операций в Low 48 246, в SSA после проходов 4 109
-(удалено 44 137 — 91,5 %), чтений флагов осталось 4 009 — это и `adc`/`setcc`/
+`validate()`; флаговых операций в Low 48 246, в SSA после проходов 3 918
+(удалено 44 328 — 91,9 %), чтений флагов осталось 3 711 — это и `adc`/`setcc`/
 `pushf` по праву, и условия переходов, которые уберёт свёртка задачи 7.
 Оракул 2 по образам — задача 9 (`ssa-census`); здесь его не гоняли:
 генератор состояний живёт в тестах `vect-lift`, и тащить его в `vect-cli`
@@ -214,5 +214,8 @@ cl; mov rdx, rax`; `adc` после `add`; `call rax` наружу — обе `L
   перед каждым `Call`/`CallInd` берёт текущие значения слотов: записанные в
   блоке — последнюю запись, остальные — с входа блока (φ, иначе `live_out`
   любого предшественника; у блока без предшественников на входе только
-  `Entry`, которых DCE не удаляет). Тест
-  `passes_a_call_outside_sees_the_registers_at_the_call`.
+  `Entry`, которых DCE не удаляет). Временные в этот список не входят: они
+  тоже `Location::Slot` (сами себе слот), но не регистры — первая редакция
+  укореняла перед вызовом и их, и через них флаги (4 109 флаговых операций
+  вместо 3 918). Тесты `passes_a_call_outside_sees_the_registers_at_the_call`
+  и `a_call_inside_a_block_keeps_the_registers_reaching_it_not_only_the_blocks_end`.
