@@ -29,7 +29,7 @@ use vect_ir::{
 
 use crate::LiftedFunc;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum SsaBuildError {
     /// Функция поднялась не целиком: SSA по функции с дырами лгала бы о
     /// том, какая версия куда доходит.

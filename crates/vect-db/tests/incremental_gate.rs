@@ -3,8 +3,10 @@
 //! Пять образов A2b, восемь патчей на каждом, зерно фиксировано. После каждого
 //! патча инкрементальная база обязана отвечать так же, как база, открытая
 //! заново на тех же патчах, — по списку функций и по `Display` SSA каждой; и
-//! `vir_ssa` заново исполняется меньше чем у десятой доли функций. Не под
-//! `#[ignore]`: это то, ради чего стадия существует.
+//! `vir_ssa` заново исполняется меньше чем у десятой доли функций. После
+//! последнего патча — и по переписям `census`/`ssa_census(4)` (рулинг R5: их
+//! свежая база считает с нуля, и один раз на образ). Не под `#[ignore]`: это
+//! то, ради чего стадия существует.
 
 use std::path::Path;
 
@@ -44,7 +46,8 @@ fn the_stage_gate_is_zero_cache_divergence_on_every_sample() {
         let mut applied: Vec<PatchPlan> = Vec::new();
         for (i, next) in plan.into_iter().enumerate() {
             let (function, addr, byte) = (next.function, next.addr, next.byte);
-            let r = step(&mut db, img, &file, &mut applied, next);
+            let last = i + 1 == PATCHES;
+            let r = step(&mut db, img, &file, &mut applied, next, last);
             let share = r.reexecuted_ssa as f64 / r.functions as f64;
             eprintln!(
                 "{path}: шаг {i}: {function:#x} @ {addr:#x} <- {byte:#04x}: cfg {} / ssa {} из {}, расхождений {}",
@@ -57,7 +60,11 @@ fn the_stage_gate_is_zero_cache_divergence_on_every_sample() {
                 eprintln!("    {:#x}: {}", d.function, d.what);
             }
             assert!(r.divergences.is_empty(), "{path}: шаг {i}: кэш разошёлся со свежей базой");
-            assert!(r.census_equal, "{path}: шаг {i}: перепись разошлась");
+            if last {
+                assert_eq!(r.census_equal, Some(true), "{path}: шаг {i}: перепись разошлась");
+            } else {
+                assert_eq!(r.census_equal, None, "{path}: шаг {i}: перепись сверялась не в конце");
+            }
             assert!(
                 share < SHARE,
                 "{path}: шаг {i}: пересчитано {share:.3} функций — не меньше {SHARE}"

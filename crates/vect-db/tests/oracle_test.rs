@@ -6,9 +6,9 @@
 //! хосте.
 
 use vect_analysis::CodeSource;
-use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
+use vect_db::oracle::{CENSUS_STATES, PatchPlan, SEED, plan_patches, step, warm};
 use vect_db::queries::{Function, cfg, vir_ssa};
-use vect_db::{Database, ImageInput, PageSource, open, patch};
+use vect_db::{Database, ImageInput, PageSource, function_census, open, patch, ssa_verdict};
 
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
@@ -47,10 +47,12 @@ fn a_step_counts_reexecutions_and_finds_no_divergence_on_an_honest_database() {
     let total = warm(&mut db, img);
     let plan = plan_patches(&db, img, 2, SEED);
     let mut applied: Vec<PatchPlan> = Vec::new();
-    for next in plan {
-        let r = step(&mut db, img, &file, &mut applied, next);
+    for (i, next) in plan.into_iter().enumerate() {
+        let last = i == 1;
+        let r = step(&mut db, img, &file, &mut applied, next, last);
         assert!(r.divergences.is_empty(), "{:?}", r.divergences);
-        assert!(r.census_equal);
+        // Переписи сверяются только на последнем шаге (R5) — и там равны.
+        assert_eq!(r.census_equal, if last { Some(true) } else { None });
         assert!(r.reexecuted_cfg >= 1 && r.reexecuted_cfg < total, "{}", r.reexecuted_cfg);
         assert!(r.reexecuted_ssa <= r.reexecuted_cfg);
         assert!(r.functions > 0);
@@ -93,7 +95,7 @@ fn a_patch_the_fresh_database_does_not_know_about_is_a_divergence() {
         .expect("a patch that changes some SSA");
 
     let mut applied: Vec<PatchPlan> = Vec::new();
-    let r = step(&mut db, img, &file, &mut applied, next);
+    let r = step(&mut db, img, &file, &mut applied, next, true);
     assert!(!r.divergences.is_empty(), "the oracle cannot fail");
     assert!(
         r.divergences.iter().any(|d| d.function == hidden.function),
@@ -104,4 +106,54 @@ fn a_patch_the_fresh_database_does_not_know_about_is_a_divergence() {
     let d = r.divergences.iter().find(|d| d.function == hidden.function).unwrap();
     assert!(d.what.starts_with("строка "), "{}", d.what);
     assert_eq!(applied, [next]);
+}
+
+/// Переписи тоже умеют расходиться: тайный патч, меняющий перепись своей
+/// функции (таблицу `Code` или вердикт SSA), свежая база не видит — и
+/// сверка переписей на этом шаге обязана назвать перепись и строку.
+#[test]
+fn a_hidden_patch_that_changes_a_verdict_is_a_census_divergence() {
+    let Some(file) = notepad() else { return };
+    let (mut db, img) = open(&file).unwrap();
+    warm(&mut db, img);
+    let plan = plan_patches(&db, img, 32, SEED);
+    let next = plan[0];
+    let changes_census = |db: &Database, f: u64| {
+        let f = Function::new(db, f);
+        (function_census(db, img, f).clone(), ssa_verdict(db, img, f, CENSUS_STATES).clone())
+    };
+    let hidden = plan[1..]
+        .iter()
+        .copied()
+        .find(|p| {
+            let before = changes_census(&db, p.function);
+            patch(&mut db, p.addr, &[p.byte]).unwrap();
+            if changes_census(&db, p.function) != before {
+                return true;
+            }
+            patch(&mut db, p.addr, &[p.byte ^ 0x01]).unwrap();
+            false
+        })
+        .expect("a patch that changes some census record");
+
+    let mut applied: Vec<PatchPlan> = Vec::new();
+    let r = step(&mut db, img, &file, &mut applied, next, true);
+    assert_eq!(r.census_equal, Some(false), "{:?}", r.divergences);
+    let named: Vec<&str> = r
+        .divergences
+        .iter()
+        .filter(|d| d.function == 0)
+        .map(|d| d.what.split(':').next().unwrap())
+        .collect();
+    assert!(
+        named.contains(&"census") || named.contains(&"ssa_census"),
+        "{:#x}: {:x?}",
+        hidden.function,
+        r.divergences
+    );
+    assert!(
+        r.divergences.iter().filter(|d| d.function == 0).all(|d| d.what.contains(": строка ")),
+        "{:x?}",
+        r.divergences
+    );
 }

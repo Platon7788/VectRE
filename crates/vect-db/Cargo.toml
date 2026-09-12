@@ -14,4 +14,6 @@ vect-analysis.workspace = true
 vect-disasm.workspace   = true
 vect-ir.workspace       = true
 vect-lift.workspace     = true
+vect-vir-interp.workspace = true
+iced-x86.workspace      = true
 thiserror.workspace     = true

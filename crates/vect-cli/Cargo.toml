@@ -11,14 +11,18 @@ publish.workspace      = true
 name = "vectre"
 path = "src/main.rs"
 
+# Бинарь говорит с базой: ядра ему нужны только для печати (`vect-lift` —
+# имена интринсиков, `vect-ir` — текст операций, `vect-analysis` —
+# `CodeSource`). `vect-image` и `vect-disasm` — тестам: они зовут ядра
+# напрямую, чтобы сверить с тем, что отдаёт база.
 [dependencies]
-vect-image.workspace    = true
-vect-disasm.workspace   = true
 vect-analysis.workspace = true
 vect-lift.workspace     = true
 vect-ir.workspace       = true
-vect-vir-interp.workspace = true
-vect-db.workspace         = true
+vect-db.workspace       = true
 anyhow.workspace        = true
 clap.workspace          = true
-iced-x86.workspace      = true
+
+[dev-dependencies]
+vect-image.workspace    = true
+vect-disasm.workspace   = true

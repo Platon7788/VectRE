@@ -10,15 +10,27 @@
 //! всякий запрос, читающий байты, тем самым записывает зависимость ровно от
 //! той страницы, откуда читал; [`patch`] меняет байты одной страницы, и
 //! пересчитывается только то, что её читало. Сами запросы — в [`queries`];
-//! что кэш после патчей равен пересчёту с нуля, проверяет [`oracle`].
+//! переписи по образу ([`census`], [`ssa_census`]) — тоже запросы, поверх
+//! них; что кэш после патчей равен пересчёту с нуля, проверяет [`oracle`].
 
 #![forbid(unsafe_code)]
 
+// Модули переписей названы не по файлам: `#[salsa::tracked]` заводит под
+// именем запроса и тип, и модуль с тем же именем рядом с ним не уживается.
+#[path = "census.rs"]
+mod census_query;
 pub mod oracle;
 mod pages;
 pub mod queries;
+#[path = "ssa_census.rs"]
+mod ssa_census_query;
 
+pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
 pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
+pub use ssa_census_query::{
+    Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,
+    ssa_verdict,
+};
 
 use std::sync::{Arc, Mutex};
 

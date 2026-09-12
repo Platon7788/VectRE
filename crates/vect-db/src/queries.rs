@@ -78,17 +78,32 @@ pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Lifte
     lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits))
 }
 
-/// SSA функции `f` после проходов (§6). `Err` — законный результат запроса:
-/// функция, поднятая не целиком, не имеет SSA, и это факт о ней, а не сбой.
-/// Карта переименования из `run_passes` здесь никому не нужна.
+/// SSA функции `f` как её построил построитель — до проходов. `Err` —
+/// законный результат запроса: функция, поднятая не целиком, не имеет SSA,
+/// и это факт о ней, а не сбой.
+///
+/// Отдельный запрос, а не шаг внутри [`vir_ssa`]: переписи SSA нужны версии
+/// на выходах блоков до проходов (рулинг R11), а `vectre ssa --raw`
+/// печатает именно это.
+#[salsa::tracked(returns(ref))]
+pub fn vir_ssa_raw<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Result<SsaFunc, SsaBuildError> {
+    let layout = X86Lifter::new(img.parsed(db).bits()).layout();
+    build_ssa(vir_low(db, img, f), cfg(db, img, f), &layout)
+}
+
+/// SSA функции `f` после проходов (§6): копия [`vir_ssa_raw`] с прогнанными
+/// проходами. Карта переименования из `run_passes` здесь никому не нужна.
 #[salsa::tracked(returns(ref))]
 pub fn vir_ssa<'db>(
     db: &'db dyn Db,
     img: ImageInput,
     f: Function<'db>,
 ) -> Result<SsaFunc, SsaBuildError> {
-    let layout = X86Lifter::new(img.parsed(db).bits()).layout();
-    let mut ssa = build_ssa(vir_low(db, img, f), cfg(db, img, f), &layout)?;
+    let mut ssa = vir_ssa_raw(db, img, f).clone()?;
     run_passes(&mut ssa);
     Ok(ssa)
 }

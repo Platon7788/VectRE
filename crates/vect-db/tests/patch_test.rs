@@ -96,6 +96,7 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
             match name(&e) {
                 "cfg" => reran.cfg.push(entry),
                 "vir_low" => reran.vir_low.push(entry),
+                "vir_ssa_raw" => reran.vir_ssa_raw.push(entry),
                 "vir_ssa" => reran.vir_ssa.push(entry),
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
@@ -108,26 +109,37 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
 struct Reran {
     cfg: Vec<u64>,
     vir_low: Vec<u64>,
+    vir_ssa_raw: Vec<u64>,
     vir_ssa: Vec<u64>,
 }
 
 impl Reran {
     /// Ни одна функция вне `affected` не пересчитана, `entry` — пересчитана
     /// целиком, и каждый пересчёт тянет за собой нижние: `vir_ssa` заново
-    /// только там, где заново `vir_low`, тот — только там, где заново `cfg`.
+    /// только там, где заново `vir_ssa_raw`, тот — где заново `vir_low`, тот
+    /// — только там, где заново `cfg`.
     fn assert_within(&self, affected: &[u64], entry: u64) {
-        for (what, set) in
-            [("cfg", &self.cfg), ("vir_low", &self.vir_low), ("vir_ssa", &self.vir_ssa)]
-        {
+        for (what, set) in [
+            ("cfg", &self.cfg),
+            ("vir_low", &self.vir_low),
+            ("vir_ssa_raw", &self.vir_ssa_raw),
+            ("vir_ssa", &self.vir_ssa),
+        ] {
             let strangers: Vec<u64> =
                 set.iter().copied().filter(|e| !affected.contains(e)).collect();
             assert!(strangers.is_empty(), "{what} re-executed off the page: {strangers:x?}");
             assert!(set.contains(&entry), "{what} not re-executed for {entry:#x}");
         }
         assert!(
-            self.vir_ssa.iter().all(|e| self.vir_low.contains(e)),
+            self.vir_ssa.iter().all(|e| self.vir_ssa_raw.contains(e)),
             "{:x?} ⊄ {:x?}",
             self.vir_ssa,
+            self.vir_ssa_raw
+        );
+        assert!(
+            self.vir_ssa_raw.iter().all(|e| self.vir_low.contains(e)),
+            "{:x?} ⊄ {:x?}",
+            self.vir_ssa_raw,
             self.vir_low
         );
         assert!(

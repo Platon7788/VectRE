@@ -163,12 +163,9 @@ fn every_complete_function_survives_the_passes_and_validates() {
     );
 }
 
-// Печать SSA — общий код подкоманды `ssa` и переписи, как `census_test`
-// включает `census.rs`: у `main.rs` нет библиотеки, и вызвать функцию
-// подкоманды иначе нельзя.
-#[path = "../src/ssa_census.rs"]
-#[allow(dead_code)]
-mod ssa_census;
+// Печать SSA — общий код подкоманды `ssa` и переписи; с A4 живёт в
+// `vect-db` (`render_ssa`), и это ровно то, что печатает подкоманда.
+use vect_db::render_ssa;
 
 #[test]
 fn the_entry_function_of_a_real_image_renders_as_ssa() {
@@ -189,7 +186,7 @@ fn the_entry_function_of_a_real_image_renders_as_ssa() {
     let mut ssa = build_ssa(&lifted, &cfg, &lifter.layout()).expect("SSA строится");
     run_passes(&mut ssa);
 
-    let text = ssa_census::render_ssa(&lifted, &ssa);
+    let text = render_ssa(&lifted, &ssa);
     assert!(text.contains("block 0 @ "), "нет ни одного заголовка блока:\n{text}");
     assert!(text.contains(" = "), "нет ни одной операции с выходом:\n{text}");
     assert!(
@@ -232,7 +229,7 @@ fn a_function_with_an_intrinsic_renders_its_name_not_only_the_number() {
         if ids.is_empty() {
             continue;
         }
-        let text = ssa_census::render_ssa(&lifted, &ssa);
+        let text = render_ssa(&lifted, &ssa);
         for id in ids {
             let name = X86Lifter::intrinsic_name(id).expect("интринсик от этого лифтера");
             let legend = format!("INTRINSIC#{} = {name}", id.0);

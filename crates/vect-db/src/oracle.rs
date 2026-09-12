@@ -9,6 +9,13 @@
 //! файла с наложенными патчами здесь не строятся: образ не отдаёт отображения
 //! адреса в смещение файла, а `patch` по адресу говорит то же самое.
 //!
+//! Переписи (`census`, `ssa_census`) сверяются со свежей базой только на
+//! последнем шаге прогона (рулинг R5): свежая база считает каждый вердикт с
+//! нуля — `compare_one` на четырёх состояниях по всем функциям, — и делать
+//! это K раз на образ было бы ценой ворот, а не проверкой. На живой базе
+//! переписи — суммы мемо по функциям, и последний шаг видит их после всех
+//! K патчей; текст SSA каждой функции сверяется на каждом шаге.
+//!
 //! Расхождение — дефект учёта зависимостей (страница прочитана мимо salsa,
 //! `PartialEq` результата неполон, нахлёст не обновлён) и чинится в
 //! `pages`/`queries`, а не здесь.
@@ -16,7 +23,7 @@
 use vect_analysis::CodeSource;
 
 use crate::queries::{Function, cfg, functions, vir_ssa};
-use crate::{Database, Db, ImageInput, PageSource, open, patch};
+use crate::{Database, Db, ImageInput, PageSource, census, open, patch, ssa_census};
 
 /// Один запланированный патч: байт `addr` в теле функции `function` получает
 /// значение `byte`.
@@ -45,12 +52,16 @@ pub struct IncrementalReport {
     /// не изменился и откатился по дате).
     pub reexecuted_cfg: usize,
     pub divergences: Vec<CacheDivergence>,
-    /// Переписи `census`/`ssa_census` равны. Пока переписи не запросы, здесь
-    /// всегда `true`: сравнивать нечего. TODO(Task 5): когда переписи
-    /// переедут в `vect-db` запросами, сравнивать их числа здесь же и
-    /// класть расхождение в `divergences`.
-    pub census_equal: bool,
+    /// Переписи `census` и `ssa_census(CENSUS_STATES)` инкрементальной базы
+    /// равны переписям свежей — по `PartialEq`, поле за полем. `None` — на
+    /// этом шаге не сверялись (шаг не последний). Неравенство лежит и в
+    /// `divergences` под функцией `0`: у переписи нет функции.
+    pub census_equal: Option<bool>,
 }
+
+/// Сколько состояний у `ssa_census` в сравнении: те же четыре, что у ворот
+/// A3 (спек §7).
+pub const CENSUS_STATES: usize = 4;
 
 /// Xorshift64 — детерминированный выбор без зависимостей: одно зерно даёт
 /// один план на любой машине.
@@ -152,6 +163,14 @@ fn first_difference<'a>(a: &'a str, b: &'a str) -> (usize, &'a str, &'a str) {
     }
 }
 
+/// Строка расхождения двух переписей: первая отличающаяся строка их
+/// `{:#?}` — поле за полем, как их печатает `Debug`.
+fn census_difference<T: std::fmt::Debug>(what: &str, cached: &T, recomputed: &T) -> String {
+    let (cached, recomputed) = (format!("{cached:#?}"), format!("{recomputed:#?}"));
+    let (line, l, r) = first_difference(&cached, &recomputed);
+    format!("{what}: строка {line}: кэш `{l}`, свежая `{r}`")
+}
+
 /// Один шаг оракула: наложить `next` на живую базу, пересчитать, сверить со
 /// свежей базой, на которой лежат `applied` и `next`.
 ///
@@ -161,12 +180,16 @@ fn first_difference<'a>(a: &'a str, b: &'a str) -> (usize, &'a str, &'a str) {
 /// отобрать идентификатор. `next` добавляется в `applied` в конце — план,
 /// который не удалось наложить, паникой называет себя: `plan_patches` выбирает
 /// только адреса в коде.
+///
+/// `compare_census` — сверять ли переписи: вызывающий ставит `true` на
+/// последнем шаге прогона (см. шапку модуля).
 pub fn step(
     db: &mut Database,
     img: ImageInput,
     file: &[u8],
     applied: &mut Vec<PatchPlan>,
     next: PatchPlan,
+    compare_census: bool,
 ) -> IncrementalReport {
     patch(db, next.addr, &[next.byte]).expect("plan_patches names only code addresses");
     db.take_executed();
@@ -215,12 +238,34 @@ pub fn step(
         }
     }
 
+    let census_equal = compare_census.then(|| {
+        let mut equal = true;
+        let (cached, recomputed) = (census(db, img), census(&fresh, fimg));
+        if cached != recomputed {
+            equal = false;
+            divergences.push(CacheDivergence {
+                function: 0,
+                what: census_difference("census", cached, recomputed),
+            });
+        }
+        let (cached, recomputed) =
+            (ssa_census(db, img, CENSUS_STATES), ssa_census(&fresh, fimg, CENSUS_STATES));
+        if cached != recomputed {
+            equal = false;
+            divergences.push(CacheDivergence {
+                function: 0,
+                what: census_difference("ssa_census", cached, recomputed),
+            });
+        }
+        equal
+    });
+
     applied.push(next);
     IncrementalReport {
         functions: entries.len(),
         reexecuted_ssa,
         reexecuted_cfg,
         divergences,
-        census_equal: true,
+        census_equal,
     }
 }

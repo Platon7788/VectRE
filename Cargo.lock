@@ -1156,20 +1156,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "iced-x86",
  "vect-analysis",
  "vect-db",
  "vect-disasm",
  "vect-image",
  "vect-ir",
  "vect-lift",
- "vect-vir-interp",
 ]
 
 [[package]]
 name = "vect-db"
 version = "0.1.0"
 dependencies = [
+ "iced-x86",
  "salsa",
  "thiserror",
  "vect-analysis",
@@ -1177,6 +1176,7 @@ dependencies = [
  "vect-image",
  "vect-ir",
  "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]

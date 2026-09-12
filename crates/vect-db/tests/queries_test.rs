@@ -7,7 +7,7 @@
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
 use vect_analysis::{build_ssa, discover_functions, lift_function, recover_cfg, run_passes};
-use vect_db::queries::{Function, cfg, function_bounds, functions, vir_low, vir_ssa};
+use vect_db::queries::{Function, cfg, function_bounds, functions, vir_low, vir_ssa, vir_ssa_raw};
 use vect_db::{Database, ImageInput, open};
 use vect_disasm::Disassembler;
 use vect_image::Image;
@@ -78,11 +78,16 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
             assert_eq!(cfg(&db, img, f), &expected_cfg, "{path}: cfg of {entry:#x}");
             let expected_low = lift_function(image, &direct.dis, &expected_cfg, &lifter);
             assert_eq!(vir_low(&db, img, f), &expected_low, "{path}: vir_low of {entry:#x}");
-            let expected_ssa =
-                build_ssa(&expected_low, &expected_cfg, &lifter.layout()).map(|mut ssa| {
-                    run_passes(&mut ssa);
-                    ssa
-                });
+            let expected_raw = build_ssa(&expected_low, &expected_cfg, &lifter.layout());
+            assert_eq!(
+                vir_ssa_raw(&db, img, f),
+                &expected_raw,
+                "{path}: vir_ssa_raw of {entry:#x}"
+            );
+            let expected_ssa = expected_raw.map(|mut ssa| {
+                run_passes(&mut ssa);
+                ssa
+            });
             assert_eq!(vir_ssa(&db, img, f), &expected_ssa, "{path}: vir_ssa of {entry:#x}");
             ssa_ok += usize::from(expected_ssa.is_ok());
         }
