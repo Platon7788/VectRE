@@ -8,14 +8,15 @@
 //! ([`Page`]) — по одной на каждые [`PAGE`] байт каждой исполняемой секции.
 //! [`PageSource`] реализует [`vect_analysis::CodeSource`] над страницами, и
 //! всякий запрос, читающий байты, тем самым записывает зависимость ровно от
-//! той страницы, откуда читал. Сами запросы — в [`queries`].
+//! той страницы, откуда читал; [`patch`] меняет байты одной страницы, и
+//! пересчитывается только то, что её читало. Сами запросы — в [`queries`].
 
 #![forbid(unsafe_code)]
 
 mod pages;
 pub mod queries;
 
-pub use pages::{HALO, PAGE, Page, PageMap, PageSource};
+pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
 
 use std::sync::{Arc, Mutex};
 
@@ -77,7 +78,7 @@ pub enum OpenError {
 
 /// Открыть образ: разобрать PE, завести базу, нарезать исполняемые секции на
 /// страницы. Оба входа получают длительность `HIGH` сразу при создании —
-/// патч страницы (`set_bytes`) сам понизит её до `LOW`, и только её.
+/// [`patch`] понизит тронутую страницу до `LOW`, и только её.
 pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
     let image = Arc::new(Image::open(file).map_err(|e| OpenError::NotAPe(e.to_string()))?);
     let executed: Arc<Mutex<Vec<String>>> = Default::default();

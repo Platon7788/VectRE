@@ -6,10 +6,11 @@
 //! `bytes_at(addr, len ≤ HALO + 1)` обслуживается одной страницей, инструкция
 //! на границе не рвётся, а запрос из ядра зависит ровно от одной страницы.
 
+use salsa::Setter;
 use vect_analysis::CodeSource;
 use vect_image::Image;
 
-use crate::{Db, ImageInput};
+use crate::{Database, Db, ImageInput};
 
 /// Размер страницы в байтах.
 pub const PAGE: u64 = 4096;
@@ -28,7 +29,9 @@ pub const HALO: usize = 15;
 /// то же, что и образ, по каждому исполняемому адресу.
 #[salsa::input]
 pub struct Page {
+    #[returns(copy)]
     pub start: u64,
+    #[returns(copy)]
     pub end: u64,
     #[returns(ref)]
     pub bytes: Vec<u8>,
@@ -40,6 +43,9 @@ pub struct Page {
 pub struct PageMap {
     starts: Vec<u64>,
     ends: Vec<u64>,
+    /// `start + bytes.len()`: докуда страница *хранит* байты, с нахлёстом.
+    /// Патч длины байтов не меняет, так что это тоже не вход.
+    stored_ends: Vec<u64>,
     pages: Vec<Page>,
 }
 
@@ -67,6 +73,7 @@ impl PageMap {
                     .new(db);
                 map.starts.push(start);
                 map.ends.push(end);
+                map.stored_ends.push(start + bytes.len() as u64);
                 map.pages.push(page);
                 start = end;
             }
@@ -82,11 +89,29 @@ impl PageMap {
 
     /// Страница, владеющая `addr`, и смещение `addr` в ней.
     fn locate(&self, addr: u64) -> Option<(Page, usize)> {
+        let idx = self.index_of(addr)?;
+        let off = usize::try_from(addr - self.starts[idx]).expect("offset within a page");
+        Some((self.pages[idx], off))
+    }
+
+    /// Индекс страницы, владеющей `addr`.
+    fn index_of(&self, addr: u64) -> Option<usize> {
         let idx = self.starts.partition_point(|&s| s <= addr).checked_sub(1)?;
-        (addr < self.ends[idx]).then(|| {
-            let off = usize::try_from(addr - self.starts[idx]).expect("offset within a page");
-            (self.pages[idx], off)
-        })
+        (addr < self.ends[idx]).then_some(idx)
+    }
+
+    /// Все страницы, *хранящие* байт `addr`: владелец и, если `addr` попал в
+    /// нахлёст, предыдущие — те, чей `stored_end` дальше `addr`. Обычно их не
+    /// больше двух; больше — только если страница короче нахлёста, и тогда
+    /// назад смотрим, пока `addr` вообще может лежать в чьём-то нахлёсте.
+    /// Пусто, если `addr` не в коде.
+    pub fn pages_covering(&self, addr: u64) -> impl Iterator<Item = Page> + '_ {
+        self.index_of(addr)
+            .into_iter()
+            .flat_map(move |owner| (0..=owner).rev())
+            .take_while(move |&i| addr - self.starts[i] <= PAGE + HALO as u64)
+            .filter(move |&i| addr < self.stored_ends[i])
+            .map(|i| self.pages[i])
     }
 
     pub fn len(&self) -> usize {
@@ -96,6 +121,48 @@ impl PageMap {
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PatchError {
+    #[error("{0:#x} is not code")]
+    NotCode(u64),
+    #[error("{0:#x}+{1} crosses a page boundary")]
+    CrossesPage(u64, usize),
+}
+
+/// Записать `bytes` по адресу `addr` (спек §6).
+///
+/// Меняется страница, владеющая `addr`, и — если `addr` лежит в нахлёсте
+/// предыдущих — они тоже: нахлёст хранит ту же копию байтов, и читатель по
+/// соседнему адресу обязан видеть патч. Патч не в коде — ошибка, не тишина;
+/// патч через границу страницы — тоже: один байт — обычный случай, а много
+/// байт делит вызывающий.
+///
+/// Длительность тронутой страницы понижается до `LOW` явно: сеттер salsa
+/// сохраняет длительность поля (`set_field`: `durability.unwrap_or(старая)`),
+/// и без `with_durability` каждый патч оставался бы записью в `HIGH`, роняя
+/// быструю проверку всех запросов, которые страниц не читали. Цена — один
+/// раз на страницу: значение, ставшее менее долговечным, salsa по дате не
+/// откатывает (`can_backdate`), и при первом патче страницы все её читатели
+/// пересчитывают всё, что от неё зависит; со второго патча откат работает.
+pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchError> {
+    let map = db.pages();
+    let idx = map.index_of(addr).ok_or(PatchError::NotCode(addr))?;
+    if addr + bytes.len() as u64 > map.ends[idx] {
+        return Err(PatchError::CrossesPage(addr, bytes.len()));
+    }
+    let covering: Vec<Page> = map.pages_covering(addr).collect();
+    for page in covering {
+        let off = usize::try_from(addr - page.start(db)).expect("offset within a page");
+        let mut new = page.bytes(db).clone();
+        // Нахлёст может кончиться раньше патча — тогда в эту страницу
+        // попадает только его начало.
+        let n = bytes.len().min(new.len() - off);
+        new[off..off + n].copy_from_slice(&bytes[..n]);
+        page.set_bytes(db).with_durability(salsa::Durability::LOW).to(new);
+    }
+    Ok(())
 }
 
 /// Образ как источник кода для запросов: байты — из страниц (и salsa
