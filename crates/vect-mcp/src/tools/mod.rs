@@ -12,6 +12,12 @@
 //! — ответ с `is_error`, чей текст слово в слово то, что `vectre` печатает
 //! в stderr после `Error: `. Ошибка сервера (поток упал, запрос отменён) —
 //! `internal_error`.
+//!
+//! Переписи (`census`, `ssa_census`) идут по функциям и между функциями
+//! смотрят на токен запроса — тем же ходом ([`census_walk`],
+//! [`ssa_census_walk`]) их считают задачи из [`crate::tasks`]. `patch` —
+//! единственная запись: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
+//! ядра — `invalid_params`.
 
 pub mod args;
 pub mod cursor;
@@ -29,18 +35,19 @@ use rmcp::{ErrorData as McpError, RoleServer, tool, tool_router};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
-use vect_db::{Database, Db as _, ImageInput, PageSource, Pattern, StringKind};
+use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
 use vect_lift::x86::X86Lifter;
 
 use crate::VectServer;
+use crate::tasks::Progress;
 use crate::workspace::{ImageId, ImageSlot, ReadError};
 use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallsOut, CensusArgs, CensusOut, CfgBlock, CfgOut,
     Closed, CodeTally, DisasmBlock, DisasmOut, EntryOut, ExportOut, ExportsOut, FindBytesArgs,
     FindBytesOut, Finding, FlagsOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut,
-    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, SectionOut,
-    SectionsOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs,
-    StringsOut, VirOut,
+    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, PatchArgs,
+    PatchItem, PatchOut, PatchesOut, ReexecutedOut, SectionOut, SectionsOut, SsaArgs, SsaBlockOut,
+    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -88,6 +95,30 @@ pub fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+/// Байты из hex — `"90 90"` или `"9090"`, пробелы не в счёт; хотя бы один
+/// байт. Текст ошибки — для `invalid_params`.
+pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.is_empty() {
+        return Err("empty hex".to_owned());
+    }
+    if !digits.len().is_multiple_of(2) {
+        return Err(format!("hex has an odd number of digits ({})", digits.len()));
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let digit = |c: char| c.to_digit(16).ok_or_else(|| format!("bad hex digit {c:?}"));
+            Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+        })
+        .collect()
+}
+
+/// Ошибка `spawn_blocking` (паника внутри) — не вина клиента.
+fn join_failed(e: tokio::task::JoinError) -> McpError {
+    McpError::internal_error(e.to_string(), None)
 }
 
 /// Что вернуло замыкание снимка: текст и структура — или отказ образа.
@@ -399,7 +430,7 @@ impl VectServer {
             let path = path.clone();
             tokio::task::spawn_blocking(move || ws.open(Path::new(&path)))
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(join_failed)?
                 .map_err(invalid)?
         };
         let image = slot.image();
@@ -904,32 +935,15 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
         let top = top.unwrap_or(DEFAULT_TOP);
-        let (text, out) = slot
+        let ct = ctx.ct.clone();
+        let answer = slot
             .with_db(ctx.ct, move |db, img| {
-                let c = vect_db::census(db, img);
-                let text = vect_print::census(&path, img.parsed(db).bits(), c, top, intrinsics);
-                let out = CensusOut {
-                    functions: c.functions,
-                    blocks: c.blocks,
-                    insns: c.insns,
-                    lifted: c.lifted,
-                    intrinsic: c.intrinsic,
-                    refused: c.refused,
-                    by_code: c
-                        .by_code
-                        .iter()
-                        .map(|(code, t)| CodeTally {
-                            code: format!("{code:?}"),
-                            seen: t.seen,
-                            refused: t.refused,
-                            intrinsic: t.intrinsic,
-                        })
-                        .collect(),
-                };
-                (text, out)
+                let c = census_walk(db, img, &ct, &Progress::none())?;
+                Some(census_out(&path, img.parsed(db).bits(), c, top, intrinsics))
             })
             .await
             .map_err(read_failed)?;
+        let (text, out) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
         both(text, &out)
     }
 
@@ -946,34 +960,170 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
         let states = states.unwrap_or(DEFAULT_STATES);
-        let (text, out) = slot
+        let ct = ctx.ct.clone();
+        let answer = slot
             .with_db(ctx.ct, move |db, img| {
-                let c = vect_db::ssa_census(db, img, states);
-                let text = vect_print::ssa_census(&path, img.parsed(db).bits(), c, None);
-                let finding =
-                    |(addr, what): &(u64, String)| Finding { addr: *addr, what: what.clone() };
-                let out = SsaCensusOut {
-                    functions: c.functions,
-                    complete: c.complete,
-                    same: c.same,
-                    same_error: c.same_error,
-                    diverged: c.diverged.iter().map(finding).collect(),
-                    liveness_violations: c.liveness_violations.iter().map(finding).collect(),
-                    flags: FlagsOut {
-                        low_flag_ops: c.flags.low_flag_ops,
-                        ssa_flag_ops: c.flags.ssa_flag_ops,
-                        ssa_flag_reads: c.flags.ssa_flag_reads,
-                    },
-                    states: c.states,
-                    error_reasons: c.error_reasons.clone(),
-                    incomplete_reasons: c.incomplete_reasons.clone(),
-                };
-                (text, out)
+                let c = ssa_census_walk(db, img, states, &ct, &Progress::none())?;
+                Some(ssa_census_out(&path, img.parsed(db).bits(), c))
             })
             .await
             .map_err(read_failed)?;
+        let (text, out) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
         both(text, &out)
     }
+
+    #[tool(
+        name = "patch",
+        description = "Записать байты по адресу в коде образа (`hex`: `\"90 90\"` или `\"9090\"`, в пределах одной страницы); меняется база сервера, не файл; читатели видят новую версию, курсоры прежней отвергаются",
+        output_schema = schema_for_type::<PatchOut>()
+    )]
+    async fn patch(
+        &self,
+        Parameters(PatchArgs { image, addr, hex }): Parameters<PatchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let bytes = parse_hex(&hex).map_err(invalid)?;
+        // Патч ждёт, пока живые снимки отпустят базу, — ждать должен
+        // блокирующий поток, не исполнитель.
+        let outcome = tokio::task::spawn_blocking(move || slot.patch(addr, &bytes))
+            .await
+            .map_err(join_failed)?
+            .map_err(invalid)?;
+        both(
+            format!("patched {} bytes at {addr:#x}\n", outcome.applied),
+            &PatchOut { addr, applied: outcome.applied },
+        )
+    }
+
+    #[tool(
+        name = "patches",
+        description = "Журнал патчей образа в порядке применения: адрес, байты до и после, сколько `cfg` и `vir_ssa` исполнилось заново после каждого",
+        output_schema = schema_for_type::<PatchesOut>()
+    )]
+    async fn patches(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let patches: Vec<PatchItem> = slot
+            .patches()
+            .into_iter()
+            .map(|p| PatchItem {
+                addr: p.addr,
+                old_hex: hex(&p.old),
+                new_hex: hex(&p.new),
+                reexecuted_since: ReexecutedOut {
+                    cfg: p.reexecuted_since.cfg,
+                    vir_ssa: p.reexecuted_since.vir_ssa,
+                },
+            })
+            .collect();
+        let mut text = format!("{}: {} patches\n", slot.path, patches.len());
+        for p in &patches {
+            let _ = writeln!(
+                text,
+                "  {:#018x}  {} -> {}  reexecuted cfg {}, vir_ssa {}",
+                p.addr, p.old_hex, p.new_hex, p.reexecuted_since.cfg, p.reexecuted_since.vir_ssa
+            );
+        }
+        both(text, &PatchesOut { patches })
+    }
+}
+
+/// Перепись лифтера по функциям: `function_census` каждой, с проверкой `ct`
+/// между функциями и отчётом о ходе; в конце — `census`, чья свёртка по
+/// готовым мемо мгновенна. `None` — отменено.
+pub(crate) fn census_walk<'db>(
+    db: &'db Database,
+    img: ImageInput,
+    ct: &CancellationToken,
+    progress: &Progress,
+) -> Option<&'db Census> {
+    let found = functions(db, img);
+    let total = found.len();
+    for (i, &f) in found.iter().enumerate() {
+        if ct.is_cancelled() {
+            return None;
+        }
+        vect_db::function_census(db, img, Function::new(db, f));
+        progress.step(i + 1, total);
+    }
+    Some(vect_db::census(db, img))
+}
+
+/// Текст и структура `census` из готовой переписи.
+pub(crate) fn census_out(
+    path: &str,
+    bits: u32,
+    c: &Census,
+    top: usize,
+    intrinsics: bool,
+) -> (String, CensusOut) {
+    let text = vect_print::census(path, bits, c, top, intrinsics);
+    let out = CensusOut {
+        functions: c.functions,
+        blocks: c.blocks,
+        insns: c.insns,
+        lifted: c.lifted,
+        intrinsic: c.intrinsic,
+        refused: c.refused,
+        by_code: c
+            .by_code
+            .iter()
+            .map(|(code, t)| CodeTally {
+                code: format!("{code:?}"),
+                seen: t.seen,
+                refused: t.refused,
+                intrinsic: t.intrinsic,
+            })
+            .collect(),
+    };
+    (text, out)
+}
+
+/// Перепись SSA по функциям: `ssa_verdict` каждой, с проверкой `ct` между
+/// функциями и отчётом о ходе; в конце — `ssa_census` по мемо. `None` —
+/// отменено.
+pub(crate) fn ssa_census_walk<'db>(
+    db: &'db Database,
+    img: ImageInput,
+    states: usize,
+    ct: &CancellationToken,
+    progress: &Progress,
+) -> Option<&'db SsaCensus> {
+    let found = functions(db, img);
+    let total = found.len();
+    for (i, &f) in found.iter().enumerate() {
+        if ct.is_cancelled() {
+            return None;
+        }
+        vect_db::ssa_verdict(db, img, Function::new(db, f), states);
+        progress.step(i + 1, total);
+    }
+    Some(vect_db::ssa_census(db, img, states))
+}
+
+/// Текст и структура `ssa_census` из готовой переписи.
+pub(crate) fn ssa_census_out(path: &str, bits: u32, c: &SsaCensus) -> (String, SsaCensusOut) {
+    let text = vect_print::ssa_census(path, bits, c, None);
+    let finding = |(addr, what): &(u64, String)| Finding { addr: *addr, what: what.clone() };
+    let out = SsaCensusOut {
+        functions: c.functions,
+        complete: c.complete,
+        same: c.same,
+        same_error: c.same_error,
+        diverged: c.diverged.iter().map(finding).collect(),
+        liveness_violations: c.liveness_violations.iter().map(finding).collect(),
+        flags: FlagsOut {
+            low_flag_ops: c.flags.low_flag_ops,
+            ssa_flag_ops: c.flags.ssa_flag_ops,
+            ssa_flag_reads: c.flags.ssa_flag_reads,
+        },
+        states: c.states,
+        error_reasons: c.error_reasons.clone(),
+        incomplete_reasons: c.incomplete_reasons.clone(),
+    };
+    (text, out)
 }
 
 /// Секции образа как структура ответа.
@@ -988,4 +1138,19 @@ fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
             executable: s.executable,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex;
+
+    #[test]
+    fn hex_with_or_without_spaces_and_the_three_refusals() {
+        assert_eq!(parse_hex("90 90"), Ok(vec![0x90, 0x90]));
+        assert_eq!(parse_hex("9090"), Ok(vec![0x90, 0x90]));
+        assert_eq!(parse_hex(" 48 8B c4\n"), Ok(vec![0x48, 0x8b, 0xc4]));
+        assert_eq!(parse_hex("  "), Err("empty hex".to_owned()));
+        assert_eq!(parse_hex("909"), Err("hex has an odd number of digits (3)".to_owned()));
+        assert_eq!(parse_hex("zz"), Err("bad hex digit 'z'".to_owned()));
+    }
 }

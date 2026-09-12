@@ -52,8 +52,23 @@ pub async fn start() -> Live {
     start_with(vect_mcp::HttpConfig { token: None, port: 0 }).await
 }
 
+/// То же, но клиент объявляет расширение `tasks` (SEP-2663): переписи
+/// приходят задачами.
+pub async fn start_tasks() -> Live {
+    start_full(
+        vect_mcp::HttpConfig { token: None, port: 0 },
+        ClientCapabilities::builder().enable_tasks().build(),
+    )
+    .await
+}
+
 /// То же, с настройками HTTP; `port` в `cfg` заменяется на выданный.
-pub async fn start_with(mut cfg: vect_mcp::HttpConfig) -> Live {
+pub async fn start_with(cfg: vect_mcp::HttpConfig) -> Live {
+    start_full(cfg, ClientCapabilities::default()).await
+}
+
+/// Сервер с настройками HTTP и клиент с возможностями `caps`.
+pub async fn start_full(mut cfg: vect_mcp::HttpConfig, caps: ClientCapabilities) -> Live {
     let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
     let server = vect_mcp::VectServer::new(ws);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -69,18 +84,26 @@ pub async fn start_with(mut cfg: vect_mcp::HttpConfig) -> Live {
             .unwrap();
     });
     let url = format!("http://127.0.0.1:{port}/mcp");
-    let client =
-        ClientInfo::new(ClientCapabilities::default(), Implementation::new("vect-mcp-test", "0"))
-            .serve_with_lifecycle(
-                StreamableHttpClientTransport::from_uri(url.clone()),
-                ClientLifecycleMode::Auto {
-                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                    legacy_version: None,
-                },
-            )
-            .await
-            .unwrap();
+    let client = connect(&url, caps).await;
     Live { url, client, _shutdown: ct.drop_guard() }
+}
+
+/// Ещё один клиент к уже поднятому серверу — с другими возможностями
+/// (например, без `tasks`, чтобы сравнить задачу с обычным ответом).
+pub async fn connect(
+    url: &str,
+    caps: ClientCapabilities,
+) -> RunningService<RoleClient, ClientInfo> {
+    ClientInfo::new(caps, Implementation::new("vect-mcp-test", "0"))
+        .serve_with_lifecycle(
+            StreamableHttpClientTransport::from_uri(url.to_owned()),
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: None,
+            },
+        )
+        .await
+        .unwrap()
 }
 
 /// Позвать инструмент; ошибка протокола — паника (ошибку инструмента

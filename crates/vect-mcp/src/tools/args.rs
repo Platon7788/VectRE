@@ -128,6 +128,52 @@ pub struct SsaCensusArgs {
     pub states: Option<usize>,
 }
 
+/// `patch(image, addr, hex)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PatchArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес первого байта — в коде и внутри одной страницы.
+    pub addr: u64,
+    /// Байты как hex: `"90 90"` или `"9090"`; хотя бы один байт.
+    pub hex: String,
+}
+
+/// Ответ `patch`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PatchOut {
+    pub addr: u64,
+    /// Сколько байт записано (длина патча).
+    pub applied: usize,
+}
+
+/// Сколько запросов исполнилось заново после патча — по именам.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReexecutedOut {
+    pub cfg: usize,
+    pub vir_ssa: usize,
+}
+
+/// Запись журнала патчей.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PatchItem {
+    pub addr: u64,
+    /// Байты до патча, hex без пробелов.
+    pub old_hex: String,
+    /// Байты после, hex без пробелов.
+    pub new_hex: String,
+    /// Что исполнилось заново с момента патча до этого ответа (любым
+    /// читателем, включая первые счёты).
+    pub reexecuted_since: ReexecutedOut,
+}
+
+/// Ответ `patches`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PatchesOut {
+    /// Патчи в порядке применения.
+    pub patches: Vec<PatchItem>,
+}
+
 /// Секция образа.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SectionOut {

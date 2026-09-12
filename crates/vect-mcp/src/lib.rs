@@ -15,22 +15,27 @@
 
 pub mod http;
 pub mod resources;
+pub mod tasks;
 pub mod tools;
 pub mod workspace;
 
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
-    ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams,
+    GetTaskResult, Implementation, ListResourceTemplatesResult, ListResourcesResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    ResourceContents, ServerCapabilities, ServerInfo, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
+use rmcp::task_manager::TaskManager;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool_handler};
 
 pub use http::{HttpConfig, router};
-pub use tools::both;
+pub use tasks::{PROGRESS_EVERY, TASK_THRESHOLD};
+pub use tools::{both, parse_hex};
 pub use workspace::{
     AppliedPatch, ImageId, ImageSlot, MAX_ATTEMPTS, OpenFailure, PatchOutcome, ReadError,
     Reexecuted, Workspace,
@@ -38,16 +43,18 @@ pub use workspace::{
 
 /// Обработчик MCP. `Clone` — фабрика транспорта создаёт обработчик на каждый
 /// запрос без сессии; всё состояние за `Arc`, и клоны делят один
-/// [`Workspace`].
+/// [`Workspace`] и один [`TaskManager`] (задачи переживают запрос, который
+/// их создал, — иначе `tasks/get` следующего запроса их бы не нашёл).
 #[derive(Clone)]
 pub struct VectServer {
     ws: Arc<Workspace>,
     tool_router: ToolRouter<Self>,
+    tasks: TaskManager,
 }
 
 impl VectServer {
     pub fn new(ws: Arc<Workspace>) -> Self {
-        Self { ws, tool_router: Self::tool_router() }
+        Self { ws, tool_router: Self::tool_router(), tasks: TaskManager::new() }
     }
 
     pub fn workspace(&self) -> &Arc<Workspace> {
@@ -58,18 +65,66 @@ impl VectServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for VectServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-            .with_server_info(Implementation::new("vect-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
-                 он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
-                 `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
-                 структура (structuredContent) и текст, совпадающий с выводом `vectre`. \
-                 Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \
-                 `vectre`, ошибка протокола — неверный аргумент. Ресурсы \
-                 `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что \
-                 инструменты `function`, `disasm`, `ssa`.",
-            )
+        ServerInfo::new(
+            ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build(),
+        )
+        .with_server_info(Implementation::new("vect-mcp", env!("CARGO_PKG_VERSION")))
+        .with_instructions(
+            "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
+             он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
+             `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
+             структура (structuredContent) и текст, совпадающий с выводом `vectre`. \
+             Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \
+             `vectre`, ошибка протокола — неверный аргумент. Ресурсы \
+             `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что \
+             инструменты `function`, `disasm`, `ssa`. `patch` пишет байты в базу \
+             сервера (файл не меняется), `patches` показывает журнал. Клиенту с \
+             расширением tasks переписи `ssa_census` и `census` (на больших образах) \
+             отвечают задачей: ход — в statusMessage `tasks/get`, отмена — \
+             `tasks/cancel`.",
+        )
+    }
+
+    /// Перепись для клиента с `tasks` — задача ([`tasks`]); всё остальное —
+    /// маршрутизатор, как сгенерировал бы `tool_handler`.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        // SEP-2663: задачу можно вернуть только клиенту, объявившему
+        // расширение.
+        if context.client_capabilities().is_some_and(|c| c.supports_tasks())
+            && let Some(task) = self.task_for(&request, &context).await?
+        {
+            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        }
+        let tcc = ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.cancel_task(&request.task_id)
     }
 
     async fn list_resources(

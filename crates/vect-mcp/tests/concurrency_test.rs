@@ -1,0 +1,329 @@
+//! Ворота 2–4 спека F сквозь MCP: восемь читателей делят один кэш, патч
+//! пересчитывает одну функцию, патч под читателями ложится и все отвечают.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{Live, call, entry, open, start, text, try_call};
+use rmcp::model::{CallToolResult, ErrorCode};
+use serde_json::json;
+use vect_db::queries::{Function, cfg, functions, vir_low, vir_ssa};
+
+const KERNEL32: &str = r"C:\Windows\System32\kernel32.dll";
+const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+
+fn sample(path: &'static str) -> Option<&'static str> {
+    std::path::Path::new(path).exists().then_some(path).or_else(|| {
+        eprintln!("skipping {path}: not present on this host");
+        None
+    })
+}
+
+/// Все функции образа одним ответом: адрес и размер по `.pdata`.
+async fn all_functions_sized(live: &Live, image: &str) -> Vec<(u64, u64)> {
+    let r = call(live, "functions", json!({ "image": image, "limit": 100000 })).await;
+    r.structured_content.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["addr"].as_u64().unwrap(), i["size"].as_u64().unwrap_or(0)))
+        .collect()
+}
+
+async fn all_functions(live: &Live, image: &str) -> Vec<u64> {
+    all_functions_sized(live, image).await.into_iter().map(|(a, _)| a).collect()
+}
+
+/// Две восьмёрки функций: восемь после точки входа в порядке `functions`
+/// (как велит спек) и восемь самых больших по `.pdata` — на первых `ssa`
+/// занимает миллисекунды и мерится HTTP, на вторых — лифт и SSA.
+async fn two_eights(live: &Live, image: &str) -> (Vec<u64>, Vec<u64>) {
+    let all = all_functions_sized(live, image).await;
+    let e = entry(live, image).await;
+    let at = all.iter().position(|&(a, _)| a == e).expect("the entry is a function");
+    let after_entry = all[at + 1..at + 9].iter().map(|&(a, _)| a).collect();
+    let mut by_size = all.clone();
+    by_size.sort_by_key(|&(a, size)| (std::cmp::Reverse(size), a));
+    let largest = by_size[..8].iter().map(|&(a, _)| a).collect();
+    (after_entry, largest)
+}
+
+async fn ssa(live: &Live, image: &str, addr: u64) -> CallToolResult {
+    call(live, "ssa", json!({ "image": image, "addr": addr })).await
+}
+
+/// `ssa` восьми функций параллельно — по задаче на вызов.
+async fn ssa_parallel(live: &Arc<Live>, image: &str, addrs: &[u64]) -> Vec<CallToolResult> {
+    let handles: Vec<_> = addrs
+        .iter()
+        .map(|&a| {
+            let live = live.clone();
+            let image = image.to_owned();
+            tokio::spawn(async move { ssa(&live, &image, a).await })
+        })
+        .collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        out.push(h.await.unwrap());
+    }
+    out
+}
+
+/// Ворота 2: восемь клиентов, восемь разных функций kernel32, время по стене
+/// ≤ 0.75× тех же восьми подряд, ответы равны. Последовательный и
+/// параллельный прогон — на двух серверах с холодным SSA: на одном втором
+/// прогону достался бы готовый кэш, и измерялся бы он, а не параллельность.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn eight_readers_share_one_cache() {
+    let Some(path) = sample(KERNEL32) else { return };
+
+    let seq = start().await;
+    let image = open(&seq, path).await;
+    let (after_entry, largest) = two_eights(&seq, &image).await;
+    let mut sequential = Vec::new();
+    let mut t_seq = Vec::new();
+    for eight in [&after_entry, &largest] {
+        let started = Instant::now();
+        let mut answers = Vec::new();
+        for &a in eight {
+            answers.push(ssa(&seq, &image, a).await);
+        }
+        t_seq.push(started.elapsed());
+        sequential.push(answers);
+    }
+    drop(seq);
+
+    let par = Arc::new(start().await);
+    let image = open(&par, path).await;
+    assert_eq!(two_eights(&par, &image).await, (after_entry.clone(), largest.clone()));
+    let mut parallel = Vec::new();
+    let mut t_par = Vec::new();
+    for eight in [&after_entry, &largest] {
+        let started = Instant::now();
+        parallel.push(ssa_parallel(&par, &image, eight).await);
+        t_par.push(started.elapsed());
+    }
+
+    for (i, (eight, what)) in
+        [(&after_entry, "after the entry"), (&largest, "largest")].into_iter().enumerate()
+    {
+        for ((a, s), p) in eight.iter().zip(&sequential[i]).zip(&parallel[i]) {
+            assert_eq!(text(s), text(p), "{a:#x}: parallel answer differs");
+            assert_eq!(s.structured_content, p.structured_content, "{a:#x}");
+            assert_eq!(s.is_error, p.is_error, "{a:#x}");
+        }
+        let ok = sequential[i].iter().filter(|r| r.is_error != Some(true)).count();
+        eprintln!(
+            "eight ssa on kernel32 ({what}): sequential {:?}, parallel {:?} ({:.2}×), {ok}/8 without is_error",
+            t_seq[i],
+            t_par[i],
+            t_par[i].as_secs_f64() / t_seq[i].as_secs_f64()
+        );
+        assert!(
+            t_par[i] <= t_seq[i].mul_f64(0.75),
+            "{what}: parallel {:?} vs sequential {:?}",
+            t_par[i],
+            t_seq[i]
+        );
+    }
+}
+
+/// Патч, который измеряется: вход функции, адрес внутри её тела, старый и
+/// новый байт — как `vect-db/tests/patch_test.rs`: последний байт не
+/// последней инструкции блока длиной ≥ 4, такой, что на отдельной базе граф
+/// функции и список функций не меняются, а SSA меняется.
+fn choose_target(file: &[u8]) -> (u64, u64, u8, u8) {
+    let (mut db, img) = vect_db::open(file).unwrap();
+    let all: Vec<u64> = functions(&db, img).clone();
+    for &entry in &all {
+        let f = Function::new(&db, entry);
+        let graph = cfg(&db, img, f).clone();
+        let ssa_before = vir_ssa(&db, img, f).as_ref().ok().cloned();
+        if ssa_before.is_none() {
+            continue;
+        }
+        let listing = vect_db::listing(&db, img, f).clone();
+        for block in listing.blocks.iter().filter(|b| b.end - b.start >= 4) {
+            let Some((_, body)) = block.insns.split_last() else { continue };
+            for insn in body.iter().filter(|i| i.bytes.len() >= 2) {
+                let addr = insn.addr + insn.bytes.len() as u64 - 1;
+                let old = *insn.bytes.last().unwrap();
+                let new = old ^ 0x01;
+                vect_db::patch(&mut db, addr, &[new]).unwrap();
+                let f = Function::new(&db, entry);
+                let fits = cfg(&db, img, f) == &graph
+                    && functions(&db, img) == &all
+                    && vir_ssa(&db, img, f).as_ref().ok() != ssa_before.as_ref();
+                if fits {
+                    return (entry, addr, old, new);
+                }
+                vect_db::patch(&mut db, addr, &[old]).unwrap();
+            }
+        }
+    }
+    panic!("no instruction whose last byte can be patched without touching the graph");
+}
+
+/// Текст `vectre ssa` функции `addr` на базе из файла с тем же патчем.
+fn reference_ssa(path: &str, file: &[u8], addr: u64, patched: (u64, u8)) -> String {
+    let (mut db, img) = vect_db::open(file).unwrap();
+    vect_db::patch(&mut db, patched.0, &[patched.1]).unwrap();
+    let f = Function::new(&db, addr);
+    let lifted = vir_low(&db, img, f);
+    assert!(lifted.is_complete());
+    let ssa = vir_ssa(&db, img, f).as_ref().unwrap();
+    vect_print::ssa_header(path, img.parsed(&db).bits(), addr, lifted.end, ssa.blocks.len(), false)
+        + &vect_print::ssa_body(lifted, ssa)
+}
+
+/// Ворота 3: `ssa` всех функций notepad64, патч одного байта в теле функции,
+/// `ssa` всех снова — `vir_ssa` исполнилась заново не больше чем у двух
+/// функций; `ssa` патченной функции равен `vectre ssa` на базе из файла с
+/// тем же патчем.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_patch_through_mcp_recomputes_one_function() {
+    let Some(path) = sample(NOTEPAD) else { return };
+    let file = std::fs::read(path).unwrap();
+    let live = Arc::new(start().await);
+    let image = open(&live, path).await;
+    let all = all_functions(&live, &image).await;
+
+    // Прогрев: SSA всех функций (ошибки построения допустимы), восемью
+    // потоками — иначе «пересчёт» после патча был бы первым счётом.
+    let warm = async |live: &Arc<Live>| {
+        let mut errors = 0;
+        for chunk in all.chunks(8) {
+            for r in ssa_parallel(live, &image, chunk).await {
+                errors += usize::from(r.is_error == Some(true));
+            }
+        }
+        errors
+    };
+    let errors_before = warm(&live).await;
+
+    let (entry, addr, old, new) = choose_target(&file);
+    eprintln!("target: {addr:#x} in {entry:#x}, {old:#04x} -> {new:#04x}");
+    let r =
+        call(&live, "patch", json!({ "image": image, "addr": addr, "hex": format!("{new:02x}") }))
+            .await;
+    assert_eq!(r.structured_content.unwrap(), json!({ "addr": addr, "applied": 1 }));
+
+    let errors_after = warm(&live).await;
+    assert_eq!(errors_before, errors_after, "the patch changed how many functions refuse");
+
+    let p = call(&live, "patches", json!({ "image": image })).await;
+    let patches = p.structured_content.as_ref().unwrap()["patches"].clone();
+    assert_eq!(patches.as_array().unwrap().len(), 1);
+    assert_eq!(patches[0]["addr"], json!(addr));
+    assert_eq!(patches[0]["old_hex"], json!(format!("{old:02x}")));
+    assert_eq!(patches[0]["new_hex"], json!(format!("{new:02x}")));
+    let reexecuted = &patches[0]["reexecuted_since"];
+    let vir_ssa_reran = reexecuted["vir_ssa"].as_u64().unwrap();
+    eprintln!(
+        "after one patch and ssa of {} functions: reexecuted cfg {}, vir_ssa {vir_ssa_reran}",
+        all.len(),
+        reexecuted["cfg"]
+    );
+    assert!(vir_ssa_reran <= 2, "vir_ssa re-executed for {vir_ssa_reran} functions");
+    assert!(
+        text(&p)
+            .contains(&format!("reexecuted cfg {}, vir_ssa {vir_ssa_reran}", reexecuted["cfg"]))
+    );
+
+    let after = ssa(&live, &image, entry).await;
+    assert_ne!(after.is_error, Some(true), "{}", text(&after));
+    assert_eq!(text(&after), reference_ssa(path, &file, entry, (addr, new)));
+
+    // Патч вне кода — ошибка ядра как `invalid_params`, и сервер отвечает дальше.
+    let e = try_call(&live, "patch", json!({ "image": image, "addr": 0x10, "hex": "90" }))
+        .await
+        .unwrap_err();
+    match e {
+        rmcp::ServiceError::McpError(e) => {
+            assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
+            assert_eq!(e.message, "0x10 is not code");
+        }
+        other => panic!("{other:?}"),
+    }
+    for (hex, message) in [
+        ("", "empty hex"),
+        ("9", "hex has an odd number of digits (1)"),
+        ("zz", "bad hex digit 'z'"),
+    ] {
+        let e = try_call(&live, "patch", json!({ "image": image, "addr": addr, "hex": hex }))
+            .await
+            .unwrap_err();
+        match e {
+            rmcp::ServiceError::McpError(e) => {
+                assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
+                assert_eq!(e.message, message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(all_functions(&live, &image).await, all);
+}
+
+/// Ворота 4 (часть «писатель под читателями»): восемь `ssa` kernel32 и патч
+/// одновременно — всё завершается быстрее минуты, патч ложится, пока
+/// чтения идут, ответы равны ответам без патча (эталон — с отдельного
+/// сервера, где те же восемь считались подряд), патч в журнале.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_patch_during_reads_lands_and_the_readers_answer() {
+    let Some(path) = sample(KERNEL32) else { return };
+    // Эталон без патча: самые большие функции — чтобы патч лёг посреди
+    // чтений, а не после них.
+    let quiet = start().await;
+    let image = open(&quiet, path).await;
+    let (_, eight) = two_eights(&quiet, &image).await;
+    let mut baseline = Vec::new();
+    for &a in &eight {
+        baseline.push(ssa(&quiet, &image, a).await);
+    }
+    drop(quiet);
+
+    let live = Arc::new(start().await);
+    let image = open(&live, path).await;
+    assert_eq!(two_eights(&live, &image).await.1, eight);
+    let e = entry(&live, &image).await;
+    let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
+    let byte =
+        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
+
+    let started = Instant::now();
+    let readers = {
+        let live = live.clone();
+        let image = image.clone();
+        let eight = eight.clone();
+        tokio::spawn(async move { ssa_parallel(&live, &image, &eight).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let patched = call(
+        &live,
+        "patch",
+        json!({ "image": image, "addr": e, "hex": format!("{:02x}", byte ^ 0x01) }),
+    )
+    .await;
+    let landed = started.elapsed();
+    assert_eq!(patched.structured_content.unwrap()["applied"], json!(1));
+    let answers = tokio::time::timeout(Duration::from_secs(60), readers).await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("eight ssa under a patch: patch landed at {landed:?}, readers done at {elapsed:?}");
+    assert!(
+        landed < elapsed,
+        "the patch landed after the readers had finished — nothing was tested"
+    );
+    for ((a, r), b) in eight.iter().zip(&answers).zip(&baseline) {
+        assert_eq!(r.is_error, b.is_error, "{a:#x}");
+        assert_eq!(text(r), text(b), "{a:#x}: the answer under a patch differs");
+        assert_eq!(r.structured_content, b.structured_content, "{a:#x}");
+    }
+    let p = call(&live, "patches", json!({ "image": image })).await;
+    let patches = p.structured_content.unwrap()["patches"].clone();
+    assert_eq!(patches.as_array().unwrap().len(), 1);
+    assert_eq!(patches[0]["old_hex"], json!(format!("{byte:02x}")));
+    let images = call(&live, "images", json!({})).await;
+    assert!(text(&images).contains("1 patches"));
+}

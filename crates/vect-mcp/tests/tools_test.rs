@@ -52,6 +52,8 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "images",
             "imports",
             "open",
+            "patch",
+            "patches",
             "sections",
             "ssa",
             "ssa_census",
@@ -70,6 +72,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
     // просачиваться в текст пробелами.
     assert!(!instructions.contains("  "), "{instructions:?}");
     assert!(info.capabilities.resources.is_some(), "resources capability");
+    assert!(info.capabilities.supports_tasks(), "tasks extension");
 }
 
 #[tokio::test(flavor = "multi_thread")]

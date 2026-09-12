@@ -253,3 +253,105 @@ API-set на этом хосте), `find_bytes` по первым 4 байтам
 что печатают таблицы), не все сотни кодировок. (5) `is_error` у успешного
 ответа — `Some(false)` (так ставит `CallToolResult::structured`), тесты
 проверяют `!= Some(true)`.
+
+### Задача 5
+
+Задачи, ход, отмена; `patch`/`patches`; ворота 2–4. Сервер объявляет
+расширение `tasks` (`ServerCapabilities::builder().enable_tasks()`), держит
+`TaskManager` в `VectServer` (клон на запрос делит его, как `Workspace`) и
+переопределяет `call_tool` (макрос `tool_handler` генерирует его только
+если метода нет): для клиента, чьи возможности содержат
+`io.modelcontextprotocol/tasks` (`context.client_capabilities()
+.is_some_and(|c| c.supports_tasks())` — у протокола 2026-07-28 без сессий
+возможности клиента приходят в `_meta` каждого запроса), `ssa_census`
+всегда, а `census` на образах больше `TASK_THRESHOLD = 1000` функций
+возвращают `CallToolResponse::Task(CreateTaskResult::new(task))`; остальное
+идёт через `ToolCallContext` в маршрутизатор, как прежде. `get_task`,
+`update_task`, `cancel_task` — делегаты `TaskManager`.
+
+Тело задачи (`tasks.rs`) — то же `slot.with_db`, что у инструментов, но
+перепись идёт **по функциям**: `ssa_verdict` (или `function_census`)
+каждой из `functions`, между функциями `if ct.is_cancelled()`, в конце
+`ssa_census`/`census` — свёртка по готовым мемо, мгновенная. Тем же ходом
+(`census_walk`/`ssa_census_walk` в `tools`) считают и обычные инструменты
+— у них токен запроса теперь тоже проверяется между функциями, как велит
+§5. Отмена: `tokio::select!` между `ct.cancelled()` и `with_db`, где `ct`
+— свой токен задачи, который гасит мост из `TaskContext::cancelled()`;
+задача становится `cancelled` сразу (`TaskExit::Cancelled`), а
+блокирующий поток отпускает снимок на ближайшей функции. Ход: замыкание
+шлёт `(сделано, всего)` в `mpsc::unbounded_channel` раз в `PROGRESS_EVERY
+= 100` функций и в конце; async-сторона пишет `TaskContext::set_status_message
+("1200/2602 функций")` и, если запрос нёс `progressToken`
+(`ctx.meta.get_progress_token()`), шлёт `peer.notify_progress(
+ProgressNotificationParam::new(token, done).with_total(total).with_message(…))`,
+ошибку глотая. По завершении задача ждёт репортёра, чтобы «всего/всего»
+легло до статуса `completed`; при отмене репортёр обрывается.
+
+Две вещи, которых брифинг не знал. (1) `notify_progress` для клиента без
+сессий мёртв: транспорт после JSON-ответа `CreateTaskResult` закрывает
+канал, `send` возвращает `TransportClosed`. Ход такому клиенту виден в
+`statusMessage` через `tasks/get`; уведомления получит сессионный клиент
+(SSE). (2) Токен запроса `RequestContext::ct` в задачу **не** передаётся,
+вопреки брифингу: у транспорта без сессий `request_ct.cancel()` зовётся
+сразу после терминального JSON-ответа (`tower.rs`, «anything the handler
+emits afterwards is undeliverable»), и `ctx.ct` — его потомок; замер
+показал отмену через 59 мкс после создания задачи. Задача, привязанная к
+нему, умирала бы, не начав. Задачу отменяет только `tasks/cancel`.
+
+`patch(image, addr, hex)`: `parse_hex` принимает `"90 90"` и `"9090"`
+(пробелы не в счёт; пустой, нечётный, не-hex — `invalid_params` с текстом
+`empty hex` / `hex has an odd number of digits (N)` / `bad hex digit 'z'`);
+`slot.patch` — в `spawn_blocking` (он ждёт живые снимки); `PatchError` —
+`invalid_params` с текстом ядра (`0x10 is not code`). Ответ `{addr,
+applied}`, текст `patched N bytes at 0x…`. Курсоры инвалидируются сами:
+их версия — `patch_count()`. `patches(image)` — журнал `{addr, old_hex,
+new_hex, reexecuted_since: {cfg, vir_ssa}}` из `ImageSlot::patches()`, с
+текстом `  addr  old -> new  reexecuted cfg N, vir_ssa M`.
+
+Ворота (отдельный прогон `--test-threads=1`, debug, 16 ядер):
+
+- **Ворота 2**, `eight_readers_share_one_cache`: два сервера с холодным
+  SSA (на одном второму прогону достался бы кэш первого). Восемь функций
+  после точки входа kernel32, как велит спек: подряд 55.5 мс, параллельно
+  19.7 мс (0.35×) — но это функции по нескольку инструкций, мерится HTTP.
+  Поэтому та же проверка и на восьми самых больших по `.pdata`: подряд
+  1.079 с, параллельно 0.446 с (0.41×), ответы равны попарно (одна из
+  восьми — отказ построителя, тот же на обоих серверах). Оба ≤ 0.75.
+- **Ворота 3**, `a_patch_through_mcp_recomputes_one_function`: notepad64,
+  `ssa` всех 451 функций восьмёрками, цель — как в `patch_test`
+  (последний байт не последней инструкции блока ≥ 4 байт, на отдельной
+  базе граф и список функций те же, SSA другая): `0x14000100a` в
+  `0x140001008`, `0xdc → 0xdd`. После патча и `ssa` всех снова —
+  `reexecuted_since: cfg 34, vir_ssa 1`; число отказов до и после равно;
+  `ssa` патченной функции через MCP равен `ssa_header + ssa_body` на базе
+  из файла с `vect_db::patch`. Там же: патч по `0x10` → `invalid_params`
+  `0x10 is not code`, сервер отвечает дальше.
+- **Ворота 4**, `a_cancelled_task_frees_the_server`: `ssa_census` kernel32
+  задачей, через 200 мс `tasks/cancel` — статус `cancelled` через 5.3 мс
+  (опрос каждые 10 мс); `functions` отвечает; патч сразу после ложится за
+  3.5 мс — значит, снимок отменённой задачи уже отпущен.
+- Писатель под читателями, `a_patch_during_reads_lands_and_the_readers_answer`:
+  восемь `ssa` самых больших функций kernel32 и патч первого байта точки
+  входа через 30 мс: патч лёг на 243 мс, читатели закончили на 729 мс
+  (повторили чтение на новой ревизии), все восемь ответов равны эталону с
+  тихого сервера, в журнале один патч, `images` показывает `1 patches`.
+- Задача до конца, `a_finished_task_carries_the_plain_answer_and_the_last_progress`:
+  `ssa_census` kernel32 `states: 1` — 8.9 с, `statusMessage` прошёл
+  `0 функций`, `100/2602 функций`, … `2500/2602`, `2602/2602 функций`,
+  результат задачи (`TaskPayload::Completed { result }` →
+  `CallToolResult`) равен ответу второго клиента без `tasks` по тексту и
+  структуре. `census` notepad64 (451 функция) клиенту с `tasks` отвечает на
+  месте, kernel32 — задачей; чужой образ — `invalid_params` до создания
+  задачи; неизвестный `taskId` — ошибка.
+
+`cargo test -p vect-mcp`: 7 unit + 3 concurrency + 6 mirror + 3 tasks +
+7 tools + 7 workspace = 33/33. `cargo fmt --check`, `clippy -D warnings`
+чисто; `cargo test --workspace --exclude vect-db` и `cargo test -p vect-db
+--release` — все `0 failed`.
+
+Отклонения. (1) Токен запроса не связан с задачей (выше). (2) Ход — прежде
+всего `statusMessage`, `notify_progress` — по возможности. (3) Ворота 2
+измерены на двух серверах и на двух восьмёрках функций. (4) Тест «патч
+под читателями» сверяет ответы с эталоном без патча, а не требует
+отсутствия `isError`: одна из восьми самых больших функций — отказ
+построителя и без патча.
