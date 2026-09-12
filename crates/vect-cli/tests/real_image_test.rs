@@ -10,11 +10,6 @@ use vect_db::queries::{Function, cfg};
 use vect_disasm::Disassembler;
 use vect_image::Image;
 
-// Печать CFG — код подкоманды `cfg`: у `main.rs` нет библиотеки, и вызвать
-// функцию подкоманды иначе нельзя.
-#[path = "../src/render.rs"]
-mod render;
-
 /// Небольшие системные DLL, присутствующие на любой современной Windows.
 const SAMPLES_64: &[&str] =
     &[r"C:\Windows\System32\wintrust.dll", r"C:\Windows\System32\netapi32.dll"];
@@ -89,11 +84,28 @@ fn cfg_through_the_database_prints_what_the_direct_path_printed() {
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let entry = image.entry_point().expect("у exe есть точка входа");
     let limit = image.function_bounds().iter().find(|b| b.start == entry).map(|b| b.end);
-    let direct = render::render_cfg(entry, &recover_cfg(&image, &dis, entry, limit));
+    let direct = vect_print::cfg(entry, &recover_cfg(&image, &dis, entry, limit));
 
     let (db, img) = vect_db::open(&file).expect("valid PE");
-    let through_db = render::render_cfg(entry, cfg(&db, img, Function::new(&db, entry)));
+    let through_db = vect_print::cfg(entry, cfg(&db, img, Function::new(&db, entry)));
 
     assert!(direct.lines().count() > 2, "у входной функции больше одного блока:\n{direct}");
     assert_eq!(through_db, direct);
+}
+
+/// Строка времени в переписи SSA печатается только когда время передано:
+/// у MCP-сервера времени нет, и `None` обязан ту строку опустить, а `Some`
+/// — напечатать. Task 4 отфильтровывает именно её при зеркальном сравнении.
+#[test]
+fn ssa_census_omits_the_time_line_without_an_elapsed() {
+    use std::time::Duration;
+
+    use vect_db::SsaCensus;
+
+    let c = SsaCensus::default();
+    let without = vect_print::ssa_census("образ", 64, &c, None);
+    assert!(!without.contains("время"), "без времени строки времени быть не должно:\n{without}");
+
+    let with = vect_print::ssa_census("образ", 64, &c, Some(Duration::from_secs_f64(1.5)));
+    assert!(with.contains("  время 1.5 с"), "со временем строка времени обязана быть:\n{with}");
 }

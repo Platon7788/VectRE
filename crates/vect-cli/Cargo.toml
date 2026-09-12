@@ -20,6 +20,7 @@ vect-analysis.workspace = true
 vect-lift.workspace     = true
 vect-ir.workspace       = true
 vect-db.workspace       = true
+vect-print.workspace    = true
 anyhow.workspace        = true
 clap.workspace          = true
 

@@ -1162,6 +1162,7 @@ dependencies = [
  "vect-image",
  "vect-ir",
  "vect-lift",
+ "vect-print",
 ]
 
 [[package]]
@@ -1216,6 +1217,17 @@ dependencies = [
  "thiserror",
  "vect-ir",
  "vect-vir-interp",
+]
+
+[[package]]
+name = "vect-print"
+version = "0.1.0"
+dependencies = [
+ "vect-analysis",
+ "vect-db",
+ "vect-disasm",
+ "vect-ir",
+ "vect-lift",
 ]
 
 [[package]]

@@ -1,0 +1,12 @@
+[package]
+name = "vect-print"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+
+[dependencies]
+vect-ir = { path = "../vect-ir" }
+vect-db = { path = "../vect-db" }
+vect-disasm = { path = "../vect-disasm" }
+vect-lift = { path = "../vect-lift" }
+vect-analysis = { path = "../vect-analysis" }
