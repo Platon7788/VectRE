@@ -1,0 +1,111 @@
+//! stdio-транспорт: `vectre-mcp --stdio` дочерним процессом, клиент —
+//! `TokioChildProcess` того же SDK; `open` + `functions` notepad64 слово в
+//! слово как у `vectre`. stdout ребёнка — протокол, и если бы туда попала
+//! хоть одна строка журнала, клиент не разобрал бы ответ.
+
+mod common;
+
+use common::{text, vectre};
+use rmcp::ServiceExt as _;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::{ConfigureCommandExt as _, TokioChildProcess};
+use tokio::process::Command;
+
+const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_stdio_functions_prints_what_the_cli_prints() {
+    if !std::path::Path::new(NOTEPAD).exists() {
+        eprintln!("skipping {NOTEPAD}: not present on this host");
+        return;
+    }
+    let transport =
+        TokioChildProcess::new(Command::new(env!("CARGO_BIN_EXE_vectre-mcp")).configure(|cmd| {
+            cmd.args(["--stdio", "--no-token"]);
+        }))
+        .expect("vectre-mcp spawns");
+    let client = ().serve(transport).await.expect("initialize over stdio");
+    let info = client.peer_info().expect("server info");
+    assert_eq!(info.server_info.as_ref().map(|s| s.name.as_str()), Some("vect-mcp"));
+    assert!(info.capabilities.supports_tasks());
+
+    let tools = client.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), 22);
+
+    let opened =
+        client
+            .call_tool(CallToolRequestParams::new("open").with_arguments(
+                serde_json::json!({ "path": NOTEPAD }).as_object().cloned().unwrap(),
+            ))
+            .await
+            .unwrap();
+    let image = opened.structured_content.unwrap()["image"].as_str().unwrap().to_owned();
+    let got = client
+        .call_tool(CallToolRequestParams::new("functions").with_arguments(
+            serde_json::json!({ "image": image, "limit": 100_000 }).as_object().cloned().unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text(&got), vectre(&["functions", NOTEPAD]));
+
+    client.cancel().await.unwrap();
+}
+
+/// Голые трубы: каждая строка stdout — JSON-RPC (журнал `debug` уходит
+/// в stderr), а закрытие stdin завершает процесс с кодом 0 — клиенту не
+/// нужно его убивать.
+#[test]
+fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vectre-mcp"))
+        .args(["--stdio"])
+        .env("RUST_LOG", "debug")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("vectre-mcp spawns");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let stderr = child.stderr.take().unwrap();
+    let drain = std::thread::spawn(move || {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut s).unwrap();
+        s
+    });
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"raw","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    ];
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let mut ids = Vec::new();
+    while ids.len() < 2 {
+        let line = stdout.next().expect("a reply line").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| {
+            panic!("stdout must be JSON-RPC only, got {line:?}: {e}");
+        });
+        assert_eq!(v["jsonrpc"], "2.0", "{line}");
+        ids.push(v["id"].as_u64().unwrap());
+        if ids.len() == 2 {
+            assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(22), "{line}");
+        }
+    }
+    assert_eq!(ids, [1, 2]);
+    drop(stdin);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "the server did not exit on EOF");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    assert!(stdout.next().is_none(), "nothing after EOF");
+    let logged = drain.join().unwrap();
+    assert!(!logged.is_empty(), "with RUST_LOG=debug the server logs to stderr");
+}

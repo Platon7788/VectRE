@@ -78,8 +78,19 @@ pub async fn start_full(cfg: vect_mcp::HttpConfig, caps: ClientCapabilities) -> 
 /// клиент с возможностями `caps`.
 pub async fn start_server(
     server: vect_mcp::VectServer,
+    cfg: vect_mcp::HttpConfig,
+    caps: ClientCapabilities,
+) -> Live {
+    start_server_with_http(server, cfg, caps, pooled()).await
+}
+
+/// То же, но клиент говорит своим `reqwest::Client` — например, с
+/// `Authorization` в заголовках по умолчанию.
+pub async fn start_server_with_http(
+    server: vect_mcp::VectServer,
     mut cfg: vect_mcp::HttpConfig,
     caps: ClientCapabilities,
+    http: reqwest::Client,
 ) -> Live {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -94,8 +105,17 @@ pub async fn start_server(
             .unwrap();
     });
     let url = format!("http://127.0.0.1:{port}/mcp");
-    let client = connect(&url, caps).await;
+    let client = connect_with(&url, caps, http).await;
     Live { url, client, _shutdown: ct.drop_guard() }
+}
+
+/// Свой `reqwest::Client` с пулом: клиент SDK по умолчанию открывает TCP
+/// на каждый запрос, а тестам их тысячи.
+pub fn pooled() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("a reqwest client")
 }
 
 /// Ещё один клиент к уже поднятому серверу — с другими возможностями
@@ -104,12 +124,15 @@ pub async fn connect(
     url: &str,
     caps: ClientCapabilities,
 ) -> RunningService<RoleClient, ClientInfo> {
-    // Свой `reqwest::Client` с пулом: клиент SDK по умолчанию открывает
-    // TCP на каждый запрос, а тестам их тысячи.
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("a reqwest client");
+    connect_with(url, caps, pooled()).await
+}
+
+/// Клиент через данный `reqwest::Client`.
+pub async fn connect_with(
+    url: &str,
+    caps: ClientCapabilities,
+    http: reqwest::Client,
+) -> RunningService<RoleClient, ClientInfo> {
     let transport = StreamableHttpClientTransport::with_client(
         http,
         StreamableHttpClientTransportConfig::with_uri(url.to_owned()),

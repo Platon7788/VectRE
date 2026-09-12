@@ -395,3 +395,68 @@ TTL настраивается: `VectServer::with_task_ttl_ms`, по умолч�
 ворот 2 теперь только на восьми самых больших функциях; восемь после
 входа (десятки миллисекунд, 0.3–0.76 от прогона к прогону под чужой
 сборкой) печатаются, но не судятся.
+
+### Задача 6
+
+Дверь, stdio, `docs/mcp.md`. Дверь была готова с задачи 3 — слой `Bearer`
+перед `StreamableHttpService` (схема без учёта регистра, сравнение по всей
+длине), `allowed_origins` под порт сервера, `allowed_hosts` SDK по
+умолчанию, `--listen` только loopback, токен `--token` или 32 hex-символа
+из `rand`, печать в stderr, `--no-token`; задача добавила ей тесты и
+зафиксировала коды. `security_test`: без заголовка — `401` с
+`WWW-Authenticate: Bearer` (и на `GET`, до `405` транспорта); чужой токен,
+`Basic` — `401`; `bearer t` — `200`; клиент SDK со своим `reqwest::Client`
+и `Authorization` в `default_headers` — инструменты отвечают; клиент SDK
+без заголовка получает от транспорта `AuthRequired { www_authenticate:
+"Bearer" }`, не обрыв. `Origin: http://evil.example` и `http://127.0.0.1:1`
+(тот же хост, чужой порт) — `403` от SDK; `null`, `http://127.0.0.1:<порт>`,
+`http://localhost:<порт>` — `200`. `Host: evil.example` — `403`,
+`localhost:7391` — `200` (SDK не смотрит на порт в `Host`). С токеном дверь
+раньше SDK: чужой `Origin` без токена — `401`, с токеном — `403`.
+`vectre-mcp --listen 0.0.0.0:7391` — выход ≠ 0, stderr «only loopback»,
+stdout пуст; `--listen 127.0.0.1:0` печатает адрес и токен ровно из 32
+hex-символов. Каркас тестов получил `start_server_with_http` и
+`connect_with` — тот же путь, но с чужим `reqwest::Client`.
+
+stdio: `--stdio` (несовместим с `--listen` и `--token`, `--no-token`
+терпится — так его зовёт Claude Code) — `server.serve(stdio()).await?
+.waiting().await?`; журнал и так шёл в stderr, добавилось только
+`with_ansi(stderr().is_terminal())`, чтобы в трубу не текли escape-коды.
+`stdio_test`: клиент `TokioChildProcess` на `CARGO_BIN_EXE_vectre-mcp
+--stdio --no-token` — `initialize`, 22 инструмента, `open` + `functions`
+notepad64 слово в слово как `vectre functions`; и голые трубы с
+`RUST_LOG=debug`: каждая строка stdout разбирается как JSON-RPC, `tools/list`
+отдаёт 22, закрытие stdin завершает процесс с кодом 0 сам (SDK-клиент
+убивает ребёнка при `drop`, поэтому чистый выход по EOF проверяется без
+него), stderr непуст.
+
+`docs/mcp.md` (по-русски): что это, запуск и флаги, подключение — Claude
+Code (`claude mcp add --transport http … --header "Authorization: Bearer
+<token>"` и stdio-вариант), MCP Inspector, Cursor `mcp.json` (оба
+транспорта); таблица инструментов; ошибки двух родов; ресурсы; памятка
+агенту (open → functions → disasm/cfg → ssa; страницы и курсоры, которые
+патч делает `stale`; переписи — задачи для клиента с `tasks`, ход в
+`statusMessage`, TTL 5 минут; `patch` — только код, файл не меняется;
+числа: восемь `ssa` 0.45 с против 1.08 с, `ssa_census` kernel32 7.7 с
+при `states: 2`, память из A4 — 815 МиБ пик при двух полных базах kernel32,
+около 400 на базу, notepad64 248); безопасность — что дверь делает и чего
+нет: сервер открывает любой файл, доступный его пользователю
+(`--allowed-dir` — возможное продолжение, не в этой задаче), все клиенты
+делят одно рабочее пространство, изоляции по клиенту нет (протокол без
+сессий), токен виден тому, кто видит stderr, в stdio-режиме дверь —
+родитель. `docs_test`: раздел `## Инструменты` документа до следующего
+`## ` обязан содержать строку `| \`имя\` | первая строка описания |` для
+каждого из `list_tools` и ни одной строки `| \`x\` |` про инструмент,
+которого нет; при расхождении тест печатает таблицу целиком — её и
+вставлять. Второй тест: каждый `uriTemplate` из
+`resources/templates/list` и команды подключения упомянуты в документе.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
+warnings` чисто; `cargo test -p vect-mcp` — 7 unit + 3 concurrency + 2 docs
++ 6 mirror + 6 security + 2 stdio + 4 tasks + 7 tools + 8 workspace =
+45/45. Попутно: `a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot`
+из задачи 5 трижды упал в этом прогоне с `Completed` вместо `Failed` —
+`ssa_census` kernel32 `states: 1` на тихом хосте укладывается в 10 с TTL
+(8.9 с в журнале задачи 5), а под чужой `cargo mutants` — нет; те же
+бинари на том же коде через минуту прошли трижды. Тест стоит на краю,
+код не трогался, отмечено как забота.

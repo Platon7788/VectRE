@@ -1,16 +1,22 @@
-//! `vectre-mcp` — MCP-сервер VectRE по Streamable HTTP на loopback.
+//! `vectre-mcp` — MCP-сервер VectRE по Streamable HTTP на loopback или по
+//! stdio.
 //!
 //! `--listen 127.0.0.1:7391` (по умолчанию); не-loopback адрес отвергается
 //! при старте. Токен: `--token <str>` или сгенерированный (печатается в
-//! stderr); `--no-token` отключает проверку явно. Журнал — `tracing` в
-//! stderr, фильтр из `RUST_LOG` (по умолчанию `info`); stdout свободен —
-//! он понадобится stdio-транспорту.
+//! stderr); `--no-token` отключает проверку явно. `--stdio` — тот же
+//! сервер через stdin/stdout для клиента, который сам запускает процесс;
+//! токена там нет (дверь — сам клиент, запустивший процесс). Журнал —
+//! `tracing` в stderr, фильтр из `RUST_LOG` (по умолчанию `info`); stdout
+//! в stdio-режиме — протокол, и ничего больше туда не пишется.
 
+use std::io::IsTerminal as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
+use rmcp::ServiceExt as _;
+use rmcp::transport::stdio;
 use tracing_subscriber::EnvFilter;
 use vect_mcp::{HttpConfig, VectServer, Workspace, router};
 
@@ -26,6 +32,9 @@ struct Cli {
     /// Без токена: любой клиент на loopback допущен.
     #[arg(long)]
     no_token: bool,
+    /// Транспорт stdio вместо HTTP: клиент запускает процесс сам.
+    #[arg(long, conflicts_with_all = ["listen", "token"])]
+    stdio: bool,
 }
 
 #[tokio::main]
@@ -33,10 +42,17 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
     let cli = Cli::parse();
+    let server = VectServer::new(Arc::new(Workspace::new()));
+    if cli.stdio {
+        tracing::info!("serving over stdio");
+        server.serve(stdio()).await.context("initializing over stdio")?.waiting().await?;
+        return Ok(());
+    }
     if !cli.listen.ip().is_loopback() {
-        bail!("{} is not a loopback address; the server listens only on 127.0.0.1", cli.listen);
+        bail!("{} is not a loopback address: only loopback (127.0.0.1) is served", cli.listen);
     }
     let token = match (cli.no_token, cli.token) {
         (true, _) => None,
@@ -48,7 +64,6 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", cli.listen))?;
     let addr = listener.local_addr()?;
-    let server = VectServer::new(Arc::new(Workspace::new()));
     let app = router(server, HttpConfig { token: token.clone(), port: addr.port() });
 
     eprintln!("vectre-mcp: listening on http://{addr}/mcp");
