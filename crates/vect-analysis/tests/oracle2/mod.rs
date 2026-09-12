@@ -13,7 +13,8 @@
 #[path = "../../../vect-lift/tests/oracle/state.rs"]
 pub mod state;
 
-use iced_x86::code_asm::{CodeAssembler, IcedError};
+use iced_x86::BlockEncoderOptions;
+use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use state::{DATA, PAGE, State, states};
 use vect_analysis::{CodeSource, build_ssa, lift_function, recover_cfg};
 use vect_disasm::Disassembler;
@@ -101,10 +102,37 @@ impl Oracle2 {
         let mut asm = CodeAssembler::new(self.bits).expect("assembler");
         build(&mut asm).expect("assembles");
         let code = Slice { base: CODE, bytes: asm.assemble(CODE).expect("encodes") };
+        self.check_code(code, None, passes)
+    }
 
+    /// То же, но функция кончается на метке, которую вернул `build`, — как
+    /// `recover_cfg` с границей из `.pdata`: байты за меткой есть, но
+    /// функции не принадлежат, и проваливание на них уводит наружу без
+    /// дуги в CFG.
+    pub fn check_bounded(
+        &self,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<CodeLabel, IcedError>,
+        passes: fn(&mut SsaFunc),
+    ) -> Result<Vec<Agreement>, Divergence2> {
+        let mut asm = CodeAssembler::new(self.bits).expect("assembler");
+        let end = build(&mut asm).expect("assembles");
+        let result = asm
+            .assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+            .expect("encodes");
+        let limit = result.label_ip(&end).expect("метка конца поставлена");
+        let code = Slice { base: CODE, bytes: result.inner.code_buffer };
+        self.check_code(code, Some(limit), passes)
+    }
+
+    fn check_code(
+        &self,
+        code: Slice,
+        limit: Option<u64>,
+        passes: fn(&mut SsaFunc),
+    ) -> Result<Vec<Agreement>, Divergence2> {
         let dis = Disassembler::new(self.bits).expect("valid bitness");
         let lifter = X86Lifter::new(self.bits);
-        let cfg = recover_cfg(&code, &dis, CODE, None);
+        let cfg = recover_cfg(&code, &dis, CODE, limit);
         let lifted = lift_function(&code, &dis, &cfg, &lifter);
         if let Some(r) = lifted.refused.first() {
             panic!("лифтер отказал на {:#x}: {}", r.addr, r.error);

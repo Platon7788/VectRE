@@ -151,5 +151,8 @@ fn every_complete_function_survives_the_passes_and_validates() {
         failures.len(),
         failures.join("\n")
     );
-    assert!(total.ssa_flag_ops < total.low_flag_ops, "проходы обязаны убирать мёртвые флаги");
+    // Ворота на долю удалённых флаговых операций: сегодня 91,9 %; свёртка
+    // условий (задача 7) поднимет и число, и планку.
+    let removed_share = removed as f64 / total.low_flag_ops.max(1) as f64;
+    assert!(removed_share >= 0.85, "удалено лишь {:.1}% флаговых операций", 100.0 * removed_share);
 }

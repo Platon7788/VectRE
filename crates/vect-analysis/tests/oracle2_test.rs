@@ -334,6 +334,35 @@ fn passes_a_call_outside_sees_the_registers_at_the_call() {
     assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
 }
 
+#[test]
+fn passes_a_function_ending_in_a_conditional_jump_keeps_what_the_fall_through_sees() {
+    // Функция кончается `jl` назад: взятая дорога — в блок, невзятая —
+    // наружу, за границу функции, где в CFG нет ни блока, ни дуги. `rcx`,
+    // записанный в блоке с `jl`, обязан дойти до выхода — граница функции
+    // и есть `exit` исполнителя.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check_bounded(
+        |a| {
+            let mut head = a.create_label();
+            let mut end = a.create_label();
+            a.and(rax, 63i32)?;
+            a.and(rbx, 63i32)?;
+            a.set_label(&mut head)?;
+            a.inc(rax)?;
+            a.mov(rcx, 5i64)?;
+            a.cmp(rax, rbx)?;
+            a.jl(head)?;
+            a.set_label(&mut end)?;
+            // За границей функции: байты есть, но они не её.
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            Ok(end)
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Exit), "{stops:?}");
+}
+
 /// DCE, считающий флаги мёртвыми везде — и там, где их читают: настоящие
 /// проходы, а после них выбрасывается всякая операция с выходом во
 /// флаг-слот. Одна строка отличия от честного правила — «флаг жив, если его

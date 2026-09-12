@@ -1,6 +1,6 @@
 //! Удаление мёртвого кода (спек §6.3).
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc, ValueId, Varnode};
 
 /// Живы: `Store`, передачи управления, `Load` (может дать ошибку страницы),
@@ -37,6 +37,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) {
     };
 
     // 1. Корни.
+    let starts: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
     for b in &f.blocks {
         for op in &b.ops {
             if !has_effect(op.code) {
@@ -51,7 +52,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) {
                 mark(o, &mut live, &mut work);
             }
         }
-        if is_exit_point(f, b) {
+        if is_exit_point(b, &starts) {
             for &(slot, v) in &b.live_out_candidates {
                 if !f.layout.is_flag(slot) {
                     mark(v, &mut live, &mut work);
@@ -117,17 +118,25 @@ fn has_effect(c: OpCode) -> bool {
 
 /// Блок, в конце которого регистры видит кто-то снаружи функции. Вызовы
 /// сюда не входят — у них своя точка, см. [`reaching_at_calls`].
-fn is_exit_point(f: &SsaFunc, b: &SsaBlock) -> bool {
+///
+/// `starts` — начала всех блоков: переход на адрес не из них уводит наружу.
+/// У `CBranch` наружу могут вести обе дороги: взятая — целью, невзятая —
+/// проваливанием на `b.end`, когда там нет блока (функция кончается
+/// условным переходом — `recover_cfg` с границей сразу за ним не заводит
+/// лидера для следующей инструкции, и `succs` содержит только взятую цель).
+fn is_exit_point(b: &SsaBlock, starts: &FxHashSet<u64>) -> bool {
     if b.succs.is_empty() {
         return true;
     }
     let Some(last) = b.ops.last() else { return false };
+    let leaves = |target: &Operand| match target {
+        Operand::Const { value, .. } => !starts.contains(value),
+        Operand::Value(_) => true,
+    };
     match last.code {
         OpCode::Return | OpCode::BranchInd => true,
-        OpCode::Branch | OpCode::CBranch => match last.inputs.first() {
-            Some(Operand::Const { value, .. }) => !f.blocks.iter().any(|blk| blk.start == *value),
-            _ => true,
-        },
+        OpCode::Branch => last.inputs.first().is_none_or(leaves),
+        OpCode::CBranch => last.inputs.first().is_none_or(leaves) || !starts.contains(&b.end),
         _ => false,
     }
 }

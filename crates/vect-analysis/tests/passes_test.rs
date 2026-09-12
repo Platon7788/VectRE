@@ -2,6 +2,7 @@
 //! остаётся в функции после прохода. Согласие с Low проверяет оракул 2
 //! (`oracle2_test.rs`); здесь — структура.
 
+use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::*;
 use vect_analysis::{
     CodeSource, LiftedFunc, build_ssa, eliminate_dead, flag_metrics, lift_function,
@@ -40,9 +41,27 @@ impl CodeSource for Slice {
 fn build(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> (LiftedFunc, SsaFunc) {
     let mut a = CodeAssembler::new(64).expect("assembler");
     f(&mut a).expect("assembles");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    build_code(a.assemble(ORIGIN).expect("encodes"), None)
+}
+
+/// То же, но функция кончается на метке, которую вернул `f`: байты за ней
+/// есть, но функции не принадлежат — как граница из `.pdata`.
+fn build_bounded(
+    f: impl FnOnce(&mut CodeAssembler) -> Result<CodeLabel, IcedError>,
+) -> (LiftedFunc, SsaFunc) {
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let end = f(&mut a).expect("assembles");
+    let result = a
+        .assemble_options(ORIGIN, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+        .expect("encodes");
+    let limit = result.label_ip(&end).expect("метка конца поставлена");
+    build_code(result.inner.code_buffer, Some(limit))
+}
+
+fn build_code(bytes: Vec<u8>, limit: Option<u64>) -> (LiftedFunc, SsaFunc) {
+    let code = Slice { base: ORIGIN, bytes };
     let dis = Disassembler::new(64).expect("valid bitness");
-    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    let cfg = recover_cfg(&code, &dis, ORIGIN, limit);
     let lifter = X86Lifter::new(64);
     let lifted = lift_function(&code, &dis, &cfg, &lifter);
     let ssa = build_ssa(&lifted, &cfg, &lifter.layout()).expect("builds");
@@ -169,9 +188,13 @@ fn a_compare_before_ret_loses_all_six_flags_and_the_subtraction() {
     ssa.validate().expect("valid after DCE");
     assert_eq!(flag_defs(&ssa), 0, "{ssa}");
     assert_eq!(count(&ssa, OpCode::IntSub), 0, "{ssa}");
-    // Ни одного значения-сироты: всё, что осталось, либо с эффектом, либо
-    // читается, либо живёт на выходе.
-    for op in ops(&ssa) {
+    assert_no_orphans(&ssa);
+}
+
+/// Ни одного значения-сироты: всё, что осталось, либо с эффектом, либо
+/// читается, либо живёт на выходе.
+fn assert_no_orphans(ssa: &SsaFunc) {
+    for op in ops(ssa) {
         let Some(out) = op.output else { continue };
         let live_at_exit =
             ssa.blocks.iter().any(|b| b.live_out_candidates.iter().any(|(_, v)| *v == out));
@@ -180,6 +203,34 @@ fn a_compare_before_ret_loses_all_six_flags_and_the_subtraction() {
             "лишняя операция {op:?}:\n{ssa}"
         );
     }
+}
+
+/// Значения, от которых `v` зависит транзитивно — через входы определяющей
+/// операции и аргументы φ, — вместе с самим `v`.
+fn depends_on(ssa: &SsaFunc, v: vect_ir::ValueId) -> Vec<vect_ir::ValueId> {
+    let mut seen = vec![v];
+    let mut work = vec![v];
+    while let Some(cur) = work.pop() {
+        let mut inputs: Vec<vect_ir::ValueId> = Vec::new();
+        for b in &ssa.blocks {
+            for p in b.phis.iter().filter(|p| p.output == cur) {
+                inputs.extend(p.args.iter().map(|&(_, a)| a));
+            }
+            for op in b.ops.iter().filter(|op| op.output == Some(cur)) {
+                inputs.extend(op.inputs.iter().filter_map(|i| match i {
+                    Operand::Value(x) => Some(*x),
+                    Operand::Const { .. } => None,
+                }));
+            }
+        }
+        for i in inputs {
+            if !seen.contains(&i) {
+                seen.push(i);
+                work.push(i);
+            }
+        }
+    }
+    seen
 }
 
 #[test]
@@ -203,6 +254,24 @@ fn a_compare_before_jl_keeps_sf_of_and_the_subtraction_only() {
     }
     assert_eq!(count(&ssa, OpCode::IntSub), 1, "{ssa}");
     assert_eq!(count(&ssa, OpCode::CBranch), 1);
+    // Ровно то, что нужно `jl`: ни `IntLess` (CF), ни `IntEqual` (ZF, PF),
+    // ни цепочки чётности — и ничего осиротевшего.
+    for gone in [OpCode::IntLess, OpCode::IntEqual, OpCode::IntRight, OpCode::IntXor] {
+        assert_eq!(count(&ssa, gone), 0, "{gone:?} лишний:\n{ssa}");
+    }
+    assert_no_orphans(&ssa);
+    // Предикат перехода транзитивно читает SF и OF.
+    let cbranch = ops(&ssa).find(|op| op.code == OpCode::CBranch).unwrap();
+    let Operand::Value(pred) = cbranch.inputs[1] else {
+        panic!("предикат — константа")
+    };
+    let deps = depends_on(&ssa, pred);
+    for flag in [regfile::SF, regfile::OF] {
+        assert!(
+            deps.iter().any(|v| ssa.values[v.index()].location == Location::Slot(flag)),
+            "предикат не читает {flag}:\n{ssa}"
+        );
+    }
 }
 
 #[test]
@@ -319,6 +388,38 @@ fn a_call_inside_a_block_keeps_the_registers_reaching_it_not_only_the_blocks_end
     // чётности тоже: временная сама себе слот, но не регистр.
     assert_eq!(flag_defs(&ssa), 0, "{ssa}");
     assert_eq!(count(&ssa, OpCode::IntRight), 0, "{ssa}");
+}
+
+#[test]
+fn a_function_ending_in_a_conditional_jump_is_an_exit_on_its_fall_through() {
+    // Граница функции — сразу за `jl`: невзятая дорога уходит наружу, и в
+    // CFG у блока один преемник — взятая цель. `rcx = 5` видит тот, кто
+    // получит управление за границей, — определение обязано выжить.
+    let (_, mut ssa) = build_bounded(|a| {
+        let mut head = a.create_label();
+        let mut end = a.create_label();
+        a.and(rax, 63i32)?;
+        a.and(rbx, 63i32)?;
+        a.set_label(&mut head)?;
+        a.inc(rax)?;
+        a.mov(rcx, 5i64)?;
+        a.cmp(rax, rbx)?;
+        a.jl(head)?;
+        a.set_label(&mut end)?;
+        a.mov(rdx, 1i64)?;
+        a.ret()?;
+        Ok(end)
+    });
+    let jl_block = ssa.blocks.iter().find(|b| b.ops.iter().any(|op| op.code == OpCode::CBranch));
+    let jl_block = jl_block.expect("блок с jl");
+    assert_eq!(jl_block.succs.len(), 1, "проваливание наружу дуги не даёт:\n{ssa}");
+    assert!(ssa.blocks.iter().all(|b| b.start != jl_block.end), "за jl блока нет:\n{ssa}");
+
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    let rcx_defs = defs_of(&ssa, RCX);
+    assert_eq!(rcx_defs.len(), 1, "{ssa}");
+    assert_eq!(rcx_defs[0].inputs[0], Operand::Const { value: 5, size: 8 }, "{ssa}");
 }
 
 #[test]
