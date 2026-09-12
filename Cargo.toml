@@ -34,6 +34,7 @@ vect-ir       = { path = "crates/vect-ir" }
 vect-analysis = { path = "crates/vect-analysis" }
 vect-vir-interp = { path = "crates/vect-vir-interp" }
 vect-lift     = { path = "crates/vect-lift" }
+vect-db       = { path = "crates/vect-db" }
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.
@@ -42,6 +43,8 @@ thiserror  = "2.0"
 anyhow     = "1.0"
 rustc-hash = "2.1"
 smallvec   = "1.16"
+# Единственный крейт, которому salsa виден, — `vect-db` (спек A4 §5.3).
+salsa      = "0.28.2"
 clap       = { version = "4.6", features = ["derive"] }
 proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
 
