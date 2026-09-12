@@ -1,0 +1,456 @@
+//! SSA-форма: значения вместо слотов, φ на входе блока.
+//!
+//! Спек §5.1 кладёт операции в общую арену `SsaFunc::ops: Vec<SsaOp>` с
+//! диапазонами по блокам — как `FuncIr`. Здесь сознательное отступление:
+//! операции лежат **в блоках** (`SsaBlock::ops: Vec<SsaOp>`). Проходы (копии,
+//! условия, DCE) вставляют и удаляют операции внутри блока, и диапазоны в
+//! общей арене ломались бы на каждой вставке — сдвигать половину функции ради
+//! одной вставленной операции того не стоит. По той же причине `Origin::Op` и
+//! `Origin::Phi` не несут индекса определяющей операции: индекс истёк бы при
+//! первой же вставке перед ним, а `validate()` находит определение обходом,
+//! а не поиском по индексу.
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::{BlockId, OpCode, RegisterLayout, Space, Varnode};
+
+/// Идентификатор SSA-значения: индекс в `SsaFunc::values`.
+///
+/// Как и `BlockId`/`OpId`, снаружи не конструируется — единственный источник
+/// — [`SsaFunc::new_value`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValueId(u32);
+
+impl ValueId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Вход операции: либо версия значения, либо константа со своим размером.
+///
+/// Константа не заводит `ValueId` — ей нечего версионировать, и заводить ради
+/// неё запись в `values` значило бы платить индирекцией за число.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Value(ValueId),
+    Const { value: u64, size: u16 },
+}
+
+/// Операция SSA: тот же `OpCode`, что и в `Op`, но входы и выход — версии
+/// значений, а не варноды.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsaOp {
+    pub code: OpCode,
+    pub output: Option<ValueId>,
+    pub inputs: SmallVec<[Operand; 2]>,
+    /// Адрес инструкции, породившей операцию — как `FuncIr::addr_of`, но
+    /// хранится рядом, потому что операции уже не лежат в общей арене.
+    pub addr: u64,
+}
+
+/// φ-функция: одно значение на выходе, по одному аргументу на предшественника
+/// блока.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phi {
+    pub output: ValueId,
+    pub args: Vec<(BlockId, ValueId)>,
+}
+
+/// Блок SSA-функции.
+#[derive(Debug, Clone)]
+pub struct SsaBlock {
+    pub id: BlockId,
+    pub start: u64,
+    pub end: u64,
+    pub phis: Vec<Phi>,
+    pub ops: Vec<SsaOp>,
+    pub succs: Vec<BlockId>,
+    pub preds: Vec<BlockId>,
+    /// Значение, текущее для каждого слота **регистра** (временные не
+    /// в счёт) на выходе блока — то, что DCE считает живым на выходе блока:
+    /// корень для обратного обхода использований, когда блок кончается
+    /// `Return`, `Call`/`CallInd` или уходом наружу функции (§6.3). Заполняет
+    /// построитель (задача 4); до тех пор пуст, и `validate()` его не
+    /// проверяет — пустой список тоже законен (блок без исходящих живых
+    /// регистров, например до первого прохода).
+    pub live_out_candidates: Vec<(Varnode, ValueId)>,
+}
+
+/// Где живёт значение, помимо самой SSA-версии.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    /// Полный слот регистрового файла (или память — задел под кадр в A3).
+    Slot(Varnode),
+    /// Значение, которому в машине нет имени: результат прохода вроде
+    /// свёртки условий, живущий только в SSA.
+    Scratch,
+}
+
+/// Чем определено значение — без индекса на саму операцию/φ (см. модульный
+/// комментарий: индексы истекали бы при вставке).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Op,
+    Phi,
+    Entry,
+}
+
+/// Определение одного SSA-значения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Def {
+    pub location: Location,
+    pub size: u16,
+    pub origin: Origin,
+}
+
+/// SSA-функция целиком.
+#[derive(Debug, Clone)]
+pub struct SsaFunc {
+    pub values: Vec<Def>,
+    pub blocks: Vec<SsaBlock>,
+    pub entry: BlockId,
+    pub layout: RegisterLayout,
+    pub entry_addr: u64,
+    pub end: u64,
+}
+
+impl SsaFunc {
+    pub fn new(layout: RegisterLayout, entry: BlockId, entry_addr: u64, end: u64) -> Self {
+        Self { values: Vec::new(), blocks: Vec::new(), entry, layout, entry_addr, end }
+    }
+
+    /// Завести новое значение и вернуть его id.
+    pub fn new_value(&mut self, location: Location, size: u16, origin: Origin) -> ValueId {
+        let id = ValueId(self.values.len() as u32);
+        self.values.push(Def { location, size, origin });
+        id
+    }
+
+    /// # Panics
+    ///
+    /// Паникует, если `id` получен от другой функции. `BlockId` снаружи не
+    /// сконструировать — единственный источник — `CfgBuilder::add_block`.
+    pub fn block(&self, id: BlockId) -> &SsaBlock {
+        &self.blocks[id.index()]
+    }
+
+    pub fn block_mut(&mut self, id: BlockId) -> &mut SsaBlock {
+        &mut self.blocks[id.index()]
+    }
+
+    /// Добавить блок.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если `block.id.index()` не равен текущему числу блоков:
+    /// блоки кладутся по возрастанию `id`, без пропусков и перестановок — как
+    /// `FuncIr::add_block` — так что `block(id)` всегда индексирует напрямую.
+    pub fn add_block(&mut self, block: SsaBlock) {
+        assert_eq!(
+            block.id.index(),
+            self.blocks.len(),
+            "блок с id {} добавлен не по порядку — сейчас блоков {}",
+            block.id.index(),
+            self.blocks.len()
+        );
+        self.blocks.push(block);
+    }
+
+    /// Сколько раз `v` встречается как вход операции или аргумент φ.
+    ///
+    /// Не считает `live_out_candidates`: это не чтение внутри SSA, а список
+    /// корней для DCE, и передачи владения счётчику использований отсюда не
+    /// требуется ни одним потребителем.
+    pub fn uses_of(&self, v: ValueId) -> usize {
+        let mut count = 0;
+        for block in &self.blocks {
+            for phi in &block.phis {
+                count += phi.args.iter().filter(|(_, arg)| *arg == v).count();
+            }
+            for op in &block.ops {
+                count += op
+                    .inputs
+                    .iter()
+                    .filter(|input| matches!(input, Operand::Value(id) if *id == v))
+                    .count();
+            }
+        }
+        count
+    }
+
+    /// Заменить все использования `from` на `to` — во входах операций, в
+    /// аргументах φ и в `live_out_candidates` (рулинг R2: DCE читает его как
+    /// использование, и после протяжки копий оно обязано указывать на
+    /// актуальную версию, а не на ту, что скоро удалит DCE).
+    ///
+    /// Не трогает `output`/`phi.output`: это определения, а не использования.
+    pub fn replace_uses(&mut self, from: ValueId, to: ValueId) {
+        for block in &mut self.blocks {
+            for phi in &mut block.phis {
+                for (_, arg) in &mut phi.args {
+                    if *arg == from {
+                        *arg = to;
+                    }
+                }
+            }
+            for op in &mut block.ops {
+                for input in &mut op.inputs {
+                    if let Operand::Value(id) = input
+                        && *id == from
+                    {
+                        *id = to;
+                    }
+                }
+            }
+            for (_, id) in &mut block.live_out_candidates {
+                if *id == from {
+                    *id = to;
+                }
+            }
+        }
+    }
+
+    /// Проверяет инварианты SSA (спек §5.3). Возвращает первое найденное
+    /// нарушение с сообщением, что именно сломано.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_single_definitions()?;
+        self.validate_phi_args()?;
+        self.validate_no_forward_reads()?;
+        self.validate_entry_locations()?;
+        self.validate_symmetric_edges()?;
+        Ok(())
+    }
+
+    /// (1) Каждое значение определено ровно один раз: одной операцией, одним
+    /// φ, либо самим `Origin::Entry` (значение слота на входе функции — уже
+    /// определение, отдельной операции ему не требуется). `Entry`-значение,
+    /// у которого при этом есть ещё и определяющая операция или φ, — тоже
+    /// двойное определение.
+    fn validate_single_definitions(&self) -> Result<(), String> {
+        let mut def_count = vec![0u32; self.values.len()];
+        for (i, def) in self.values.iter().enumerate() {
+            if def.origin == Origin::Entry {
+                def_count[i] += 1;
+            }
+        }
+        for block in &self.blocks {
+            for phi in &block.phis {
+                let i = phi.output.index();
+                let Some(slot) = def_count.get_mut(i) else {
+                    return Err(format!(
+                        "блок {}: φ определяет несуществующее значение #{i}",
+                        block.id.index()
+                    ));
+                };
+                *slot += 1;
+            }
+            for op in &block.ops {
+                if let Some(out) = op.output {
+                    let i = out.index();
+                    let Some(slot) = def_count.get_mut(i) else {
+                        return Err(format!(
+                            "блок {}: операция определяет несуществующее значение #{i}",
+                            block.id.index()
+                        ));
+                    };
+                    *slot += 1;
+                }
+            }
+        }
+        for (i, &count) in def_count.iter().enumerate() {
+            if count != 1 {
+                return Err(format!(
+                    "значение #{i} определено {count} раз(а), а должно ровно один"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// (2) У каждого φ ровно по аргументу на каждого предшественника блока;
+    /// порядок значения не имеет, но блок каждого аргумента обязан быть
+    /// среди `preds`.
+    fn validate_phi_args(&self) -> Result<(), String> {
+        for block in &self.blocks {
+            for phi in &block.phis {
+                if phi.args.len() != block.preds.len() {
+                    return Err(format!(
+                        "блок {}: φ значения #{} имеет {} аргумент(ов) при {} предшественник(ах)",
+                        block.id.index(),
+                        phi.output.index(),
+                        phi.args.len(),
+                        block.preds.len()
+                    ));
+                }
+                let mut remaining = block.preds.clone();
+                for (pred, _) in &phi.args {
+                    match remaining.iter().position(|p| p == pred) {
+                        Some(pos) => {
+                            remaining.remove(pos);
+                        }
+                        None => {
+                            return Err(format!(
+                                "блок {}: аргумент φ значения #{} от блока {}, который не входит в preds",
+                                block.id.index(),
+                                phi.output.index(),
+                                pred.index()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// (3) Внутри блока операция не читает значение, определённое позже в
+    /// том же блоке. φ считаются определёнными раньше всех операций блока —
+    /// поэтому в проверке участвуют только выходы операций.
+    fn validate_no_forward_reads(&self) -> Result<(), String> {
+        for block in &self.blocks {
+            let mut defined_at: FxHashMap<ValueId, usize> = FxHashMap::default();
+            for (idx, op) in block.ops.iter().enumerate() {
+                if let Some(out) = op.output {
+                    defined_at.insert(out, idx);
+                }
+            }
+            for (idx, op) in block.ops.iter().enumerate() {
+                for input in &op.inputs {
+                    if let Operand::Value(v) = input
+                        && let Some(&def_idx) = defined_at.get(v)
+                        && def_idx > idx
+                    {
+                        return Err(format!(
+                            "блок {}: операция #{idx} читает значение #{}, определённое позже — операцией #{def_idx}",
+                            block.id.index(),
+                            v.index()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// (4) `Entry`-значения — только полный слот регистра.
+    fn validate_entry_locations(&self) -> Result<(), String> {
+        for (i, def) in self.values.iter().enumerate() {
+            if def.origin != Origin::Entry {
+                continue;
+            }
+            match def.location {
+                Location::Slot(vn) if vn.space == Space::Register => {}
+                _ => {
+                    return Err(format!(
+                        "значение #{i}: Origin::Entry требует Location::Slot над регистром"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// (5) `succs`/`preds` симметричны по всем блокам.
+    fn validate_symmetric_edges(&self) -> Result<(), String> {
+        for block in &self.blocks {
+            for succ in &block.succs {
+                if !self.block(*succ).preds.contains(&block.id) {
+                    return Err(format!(
+                        "блок {} числит {} преемником, но {} не числит {} предшественником",
+                        block.id.index(),
+                        succ.index(),
+                        succ.index(),
+                        block.id.index()
+                    ));
+                }
+            }
+            for pred in &block.preds {
+                if !self.block(*pred).succs.contains(&block.id) {
+                    return Err(format!(
+                        "блок {} числит {} предшественником, но {} не числит {} преемником",
+                        block.id.index(),
+                        pred.index(),
+                        pred.index(),
+                        block.id.index()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Имя слота без размера: `reg[0]`, `ram[0x1000]` — та же раскладка, что у
+/// `Varnode::fmt`, но без `:size`, потому что размер печатается отдельно,
+/// рядом с номером версии.
+fn slot_name(vn: Varnode) -> String {
+    let full = vn.to_string();
+    match full.rfind(':') {
+        Some(pos) => full[..pos].to_string(),
+        None => full,
+    }
+}
+
+/// Печать SSA-функции: блок за блоком, в каждом — φ, затем операции.
+///
+/// Значение на месте **определения** (слева от `=`, выход φ) печатается с
+/// размером: `reg[0]#1:8`. То же значение на месте **чтения** (вход операции,
+/// аргумент φ) печатается без размера — он уже известен из определения:
+/// `reg[0]#1`. Константы печатаются с размером всегда — им, в отличие от
+/// значений, негде показать его один раз в определении: `0x8:8`.
+impl std::fmt::Display for SsaFunc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Номер версии — по порядку появления значений одного слота в
+        // `values`; `Scratch` версий не имеет, для него `id` — номер значения.
+        let mut slot_versions: FxHashMap<Varnode, u32> = FxHashMap::default();
+        let mut use_label: Vec<String> = Vec::with_capacity(self.values.len());
+        for (i, def) in self.values.iter().enumerate() {
+            let label = match def.location {
+                Location::Slot(vn) => {
+                    let n = slot_versions.entry(vn).or_insert(0);
+                    let s = format!("{}#{n}", slot_name(vn));
+                    *n += 1;
+                    s
+                }
+                Location::Scratch => format!("s{i}"),
+            };
+            use_label.push(label);
+        }
+        let def_label =
+            |v: ValueId| format!("{}:{}", use_label[v.index()], self.values[v.index()].size);
+        let operand_label = |op: &Operand| match op {
+            Operand::Value(v) => use_label[v.index()].clone(),
+            Operand::Const { value, size } => format!("{value:#x}:{size}"),
+        };
+
+        for block in &self.blocks {
+            writeln!(f, "block {} @ {:#x}:", block.id.index(), block.start)?;
+            for phi in &block.phis {
+                write!(f, "{} = PHI [", def_label(phi.output))?;
+                for (i, (pred, v)) in phi.args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", pred.index(), use_label[v.index()])?;
+                }
+                writeln!(f, "]")?;
+            }
+            for op in &block.ops {
+                if let Some(out) = op.output {
+                    write!(f, "{} = ", def_label(out))?;
+                }
+                match op.code {
+                    OpCode::Intrinsic(id) => write!(f, "INTRINSIC#{}", id.0)?,
+                    code => write!(f, "{code:?}")?,
+                }
+                for (i, input) in op.inputs.iter().enumerate() {
+                    write!(f, "{} {}", if i == 0 { "" } else { "," }, operand_label(input))?;
+                }
+                writeln!(f)?;
+            }
+        }
+        Ok(())
+    }
+}
