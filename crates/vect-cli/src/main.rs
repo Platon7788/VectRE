@@ -9,12 +9,13 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use vect_analysis::{discover_functions, recover_cfg};
+use vect_analysis::{build_ssa, discover_functions, lift_function, recover_cfg, run_passes};
 use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
 
 mod census;
+mod ssa_census;
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -45,6 +46,16 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Напечатать SSA одной функции после проходов.
+    Ssa {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+        /// Печатать SSA до проходов — как её построил построитель.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -67,6 +78,7 @@ fn main() -> Result<()> {
         Command::Functions { path } => functions(&path),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Vir { path, addr } => vir(&path, addr),
+        Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
     }
 }
@@ -171,6 +183,44 @@ fn vir(path: &str, addr: u64) -> Result<()> {
             break;
         }
     }
+    Ok(())
+}
+
+/// SSA одной функции: то, что стадия A3 строит поверх подъёма, — блоки с
+/// адресами, φ, операции над версиями слотов.
+///
+/// Функция с отказом лифтера не печатается вовсе: SSA по функции с дырами
+/// лгала бы о том, какая версия куда доходит (`SsaBuildError::Incomplete`),
+/// и вместо неё печатаются сами отказы — адрес и причина.
+fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
+    let (image, dis, _, bounds) = load(path)?;
+    let limit = bounds.iter().find(|(b, _)| *b == addr).map(|(_, e)| *e);
+    let cfg = recover_cfg(&image, &dis, addr, limit);
+    if cfg.is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let lifter = X86Lifter::new(image.bits());
+    let lifted = lift_function(&image, &dis, &cfg, &lifter);
+    if !lifted.is_complete() {
+        for r in &lifted.refused {
+            println!("{:#018x}  ОТКАЗ: {}", r.addr, r.error);
+        }
+        bail!("{addr:#x}: функция поднята не целиком, отказов {}", lifted.refused.len());
+    }
+    let mut ssa = build_ssa(&lifted, &cfg, &lifter.layout())
+        .with_context(|| format!("{addr:#x}: SSA не построена"))?;
+    if !raw {
+        run_passes(&mut ssa);
+    }
+
+    println!(
+        "{path}: {}-bit, функция {addr:#x}..{:#x}, {} блоков{}",
+        image.bits(),
+        lifted.end,
+        ssa.blocks.len(),
+        if raw { ", до проходов" } else { "" }
+    );
+    print!("{}", ssa_census::render_ssa(&lifted, &ssa));
     Ok(())
 }
 

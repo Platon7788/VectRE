@@ -162,3 +162,86 @@ fn every_complete_function_survives_the_passes_and_validates() {
         total.ssa_flag_reads
     );
 }
+
+// Печать SSA — общий код подкоманды `ssa` и переписи, как `census_test`
+// включает `census.rs`: у `main.rs` нет библиотеки, и вызвать функцию
+// подкоманды иначе нельзя.
+#[path = "../src/ssa_census.rs"]
+#[allow(dead_code)]
+mod ssa_census;
+
+#[test]
+fn the_entry_function_of_a_real_image_renders_as_ssa() {
+    if !Path::new(PATH).exists() {
+        eprintln!("skipping {PATH}: not present on this host");
+        return;
+    }
+    let file = std::fs::read(PATH).expect("readable");
+    let image = Image::open(&file).expect("valid PE");
+    let dis = Disassembler::new(image.bits()).expect("32 or 64");
+    let lifter = X86Lifter::new(image.bits());
+    let entry = image.entry_point().expect("у exe есть точка входа");
+    let limit = image.function_bounds().iter().find(|b| b.start == entry).map(|b| b.end);
+
+    let cfg = recover_cfg(&image, &dis, entry, limit);
+    let lifted = lift_function(&image, &dis, &cfg, &lifter);
+    assert!(lifted.is_complete(), "входная функция поднимается целиком");
+    let mut ssa = build_ssa(&lifted, &cfg, &lifter.layout()).expect("SSA строится");
+    run_passes(&mut ssa);
+
+    let text = ssa_census::render_ssa(&lifted, &ssa);
+    assert!(text.contains("block 0 @ "), "нет ни одного заголовка блока:\n{text}");
+    assert!(text.contains(" = "), "нет ни одной операции с выходом:\n{text}");
+    assert!(
+        text.lines().last().is_some_and(|l| l.contains("флаговых операций")),
+        "последняя строка — метрики флагов:\n{text}"
+    );
+}
+
+#[test]
+fn a_function_with_an_intrinsic_renders_its_name_not_only_the_number() {
+    if !Path::new(PATH).exists() {
+        eprintln!("skipping {PATH}: not present on this host");
+        return;
+    }
+    let file = std::fs::read(PATH).expect("readable");
+    let image = Image::open(&file).expect("valid PE");
+    let dis = Disassembler::new(image.bits()).expect("32 or 64");
+    let lifter = X86Lifter::new(image.bits());
+    let bounds: Vec<(u64, u64)> =
+        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+
+    // Первая функция образа, в чьей SSA после проходов остался интринсик:
+    // номер без имени человеку ничего не говорит, и подкоманда обязана
+    // печатать расшифровку — ровно как `vir`.
+    let mut checked = 0;
+    for &(start, end) in &bounds {
+        let cfg = recover_cfg(&image, &dis, start, Some(end));
+        let lifted = lift_function(&image, &dis, &cfg, &lifter);
+        let Ok(mut ssa) = build_ssa(&lifted, &cfg, &lifter.layout()) else { continue };
+        run_passes(&mut ssa);
+        let ids: Vec<_> = ssa
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter_map(|op| match op.code {
+                vect_ir::OpCode::Intrinsic(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let text = ssa_census::render_ssa(&lifted, &ssa);
+        for id in ids {
+            let name = X86Lifter::intrinsic_name(id).expect("интринсик от этого лифтера");
+            let legend = format!("INTRINSIC#{} = {name}", id.0);
+            assert!(text.contains(&legend), "{start:#x}: нет строки «{legend}»:\n{text}");
+        }
+        checked += 1;
+        if checked == 3 {
+            break;
+        }
+    }
+    assert!(checked > 0, "в notepad64 не нашлось функции с интринсиком — тест пуст");
+}
