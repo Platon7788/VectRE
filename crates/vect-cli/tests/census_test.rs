@@ -1,13 +1,11 @@
 //! Ворота стадии A2b: число, а не впечатление.
+//!
+//! С A4 перепись — запрос `vect_db::census`; тест держит её числа через
+//! переезд: ожидания те же, что были у `census::take` из `vect-cli`.
 
 use std::path::Path;
 
-use vect_disasm::Disassembler;
-use vect_image::Image;
-use vect_lift::x86::X86Lifter;
-
-#[path = "../src/census.rs"]
-mod census;
+use vect_db::Census;
 
 const SAMPLES: &[&str] = &[
     r"C:\Windows\System32\notepad.exe",
@@ -20,20 +18,14 @@ const SAMPLES: &[&str] = &[
 /// Порог стадии. Число, а не слово.
 const GATE: f64 = 0.99;
 
-fn take(path: &str) -> Option<census::Census> {
+fn take(path: &str) -> Option<Census> {
     if !Path::new(path).exists() {
         eprintln!("skipping {path}: not present on this host");
         return None;
     }
     let file = std::fs::read(path).expect("readable");
-    let image = Image::open(&file).expect("valid PE");
-    let dis = Disassembler::new(image.bits()).expect("32 or 64");
-    let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
-    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
-    seeds.extend(image.entry_point());
-    let lifter = X86Lifter::new(image.bits());
-    Some(census::take(&image, &dis, &lifter, &seeds, &bounds))
+    let (db, img) = vect_db::open(&file).expect("valid PE");
+    Some(vect_db::census(&db, img).clone())
 }
 
 #[test]

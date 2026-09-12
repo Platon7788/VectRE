@@ -82,7 +82,7 @@ pub struct Phi {
 }
 
 /// Блок SSA-функции.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsaBlock {
     pub id: BlockId,
     pub start: u64,
@@ -130,7 +130,7 @@ pub struct Def {
 }
 
 /// SSA-функция целиком.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsaFunc {
     pub values: Vec<Def>,
     pub blocks: Vec<SsaBlock>,

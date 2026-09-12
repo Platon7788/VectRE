@@ -6,8 +6,14 @@
 use std::path::Path;
 
 use vect_analysis::{discover_functions, recover_cfg};
+use vect_db::queries::{Function, cfg};
 use vect_disasm::Disassembler;
 use vect_image::Image;
+
+// Печать CFG — код подкоманды `cfg`: у `main.rs` нет библиотеки, и вызвать
+// функцию подкоманды иначе нельзя.
+#[path = "../src/render.rs"]
+mod render;
 
 /// Небольшие системные DLL, присутствующие на любой современной Windows.
 const SAMPLES_64: &[&str] =
@@ -66,4 +72,28 @@ fn x86_system_dlls_yield_plausible_function_sets() {
         checked > 0,
         "none of the x86 samples were present — the oracle proved nothing: {SAMPLES_32:?}"
     );
+}
+
+/// С A4 подкоманда `cfg` берёт граф из базы. Печатать она обязана то же,
+/// что печатала по ядру напрямую: обе строки — из той же функции печати,
+/// на входной функции notepad64, и сравниваются целиком.
+#[test]
+fn cfg_through_the_database_prints_what_the_direct_path_printed() {
+    let path = r"C:\Windows\System32\notepad.exe";
+    if !Path::new(path).exists() {
+        eprintln!("skipping {path}: not present on this host");
+        return;
+    }
+    let file = std::fs::read(path).expect("readable");
+    let image = Image::open(&file).expect("valid PE");
+    let dis = Disassembler::new(image.bits()).expect("32 or 64");
+    let entry = image.entry_point().expect("у exe есть точка входа");
+    let limit = image.function_bounds().iter().find(|b| b.start == entry).map(|b| b.end);
+    let direct = render::render_cfg(entry, &recover_cfg(&image, &dis, entry, limit));
+
+    let (db, img) = vect_db::open(&file).expect("valid PE");
+    let through_db = render::render_cfg(entry, cfg(&db, img, Function::new(&db, entry)));
+
+    assert!(direct.lines().count() > 2, "у входной функции больше одного блока:\n{direct}");
+    assert_eq!(through_db, direct);
 }

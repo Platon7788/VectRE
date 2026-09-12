@@ -18,7 +18,7 @@ impl BlockId {
 ///
 /// `SmallVec<[BlockId; 2]>`, потому что у подавляющего большинства блоков
 /// ноль, один или два преемника; куча выделяется только под таблицу переходов.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BasicBlock {
     pub start: u64,
     pub end: u64,
@@ -33,7 +33,7 @@ pub struct BasicBlock {
 }
 
 /// Граф потока управления одной функции.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cfg {
     blocks: Vec<BasicBlock>,
     entry: Option<BlockId>,

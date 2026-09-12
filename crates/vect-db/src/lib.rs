@@ -1,0 +1,195 @@
+//! Фасад над salsa — единственное место в VectRE, где salsa виден.
+//!
+//! Ядра (`vect-analysis`, `vect-lift`) — чистые функции от явных входов; здесь
+//! каждая становится запросом одной строкой: вытянуть вход, позвать ядро.
+//! Апгрейд salsa стоит правки этого крейта и ничего больше (спек §5.3).
+//!
+//! Что где лежит.
+//!
+//! *Входы* — два. Разобранный образ ([`ImageInput`], `HIGH`: не меняется
+//! никогда) и страницы кода ([`Page`], модуль `pages`) — по одной на каждые
+//! [`PAGE`] байт каждой исполняемой секции, с нахлёстом в [`HALO`] байт,
+//! чтобы ни одна инструкция не рвалась между страницами. Байты страницы —
+//! `LOW` с рождения: это единственный вход, который меняется, и меняет его
+//! [`patch`]. Сеттер salsa длительность поля сохраняет, а значение, ставшее
+//! менее долговечным, по дате не откатывается, — поэтому длительность
+//! выставляется один раз в [`open`], и нигде больше.
+//!
+//! *Ключ* — [`queries::Function`], интернированный адрес входа: два
+//! `Function::new` по одному адресу — одна ручка и один кэш.
+//!
+//! *Запросы* — [`queries`]: `function_bounds`, `functions`, `cfg`,
+//! `vir_low`, `vir_ssa_raw`, `vir_ssa` — по строчке на ядро. Байты они
+//! читают через [`PageSource`] — `CodeSource` над страницами, — и всякий
+//! `bytes_at` записывает зависимость ровно от одной страницы. Переписи —
+//! тоже запросы, но по функции: [`function_census`] и [`ssa_verdict`]
+//! несут всё дорогое, а [`census`] и [`ssa_census`] лишь складывают их по
+//! `functions`. Поэтому после патча пересчитываются только запросы функций
+//! с тронутой страницы, и единица инвалидации де-факто — страница ∩
+//! функция: мельче, чем «функция» из архитектурного спека §5.2, но это
+//! ровно то, что источник байтов умеет записать честно.
+//!
+//! *Оракул* — [`oracle`]: патчит байт, считает пересчёты по событиям
+//! `WillExecute` ([`Database::take_executed`]) и сверяет живую базу с базой
+//! без единого мемо. `vectre incremental` печатает это числом; ворота
+//! `tests/incremental_gate.rs` требуют нуля расхождений на пяти образах.
+//!
+//! Правило, на котором всё держится: **ядра базу не видят**. Ядра
+//! (`vect-analysis`, `vect-lift`) получают `&dyn CodeSource` и структуры,
+//! никогда `&dyn Db`, — и потому `rayon` допустим только внутри листового
+//! ядра, которое не зовёт обратно ни один запрос; `rayon` *вокруг* запросов
+//! (или запрос изнутри `rayon`) — это взаимная блокировка на замках базы,
+//! которая найдётся через полгода на чужой машине (архитектурный спек §5.5).
+//! Ни одно ядро сейчас `rayon` не использует; правило записано на будущее.
+
+#![forbid(unsafe_code)]
+
+// Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
+// и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
+mod census_query;
+pub mod oracle;
+mod pages;
+pub mod queries;
+mod ssa_census_query;
+
+pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
+pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
+pub use ssa_census_query::{
+    Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,
+    ssa_verdict,
+};
+
+use std::sync::{Arc, Mutex};
+
+use vect_image::Image;
+
+/// Разобранный образ — вход, а не запрос: он не меняется, и хранить его
+/// как `Arc` в поле входа дешевле, чем как результат запроса (спек §4.2).
+/// Длительность `HIGH` — выставляется в [`open`].
+#[salsa::input]
+pub struct ImageInput {
+    #[returns(ref)]
+    pub parsed: Arc<Image>,
+}
+
+/// База, какой её видят запросы: salsa плюс карта страниц.
+#[salsa::db]
+pub trait Db: salsa::Database {
+    /// Карта `start → Page`. Поле базы, а не запрос: страницы не меняют
+    /// адресов, меняются только их байты.
+    ///
+    /// Карта — на базу, то есть на один образ; ключом по [`ImageInput`] она
+    /// станет в стадии D. Сегодня [`PageSource`] берёт `img` только ради
+    /// `is_executable`, а байты — отсюда, какой бы `img` ни был передан.
+    fn pages(&self) -> &PageMap;
+}
+
+/// Единственная реализация [`Db`]. `Clone` — снимок для другого потока:
+/// salsa делит хранилище между клонами.
+///
+/// Правило, которого тип не выражает: [`patch`] требует `&mut Database`, а
+/// под ним — `zalsa_mut` salsa, который **блокируется, пока жив хоть один
+/// другой клон**, отменяя его запросы; клон, удержанный в том же потоке через
+/// `patch`, — взаимная блокировка, и компилируется она без единого замечания.
+/// Снимок живёт в своём потоке и отпускается до патча.
+#[salsa::db]
+#[derive(Clone)]
+pub struct Database {
+    storage: salsa::Storage<Self>,
+    pages: Arc<PageMap>,
+    /// Имена запросов, которые исполнялись (событие `WillExecute`), — счётчик
+    /// пересчётов для оракула кэша. Собираются всегда: дёшево, и это то, что
+    /// делает инкрементальность числом, а не впечатлением.
+    executed: Arc<Mutex<Vec<String>>>,
+}
+
+#[salsa::db]
+impl salsa::Database for Database {}
+
+#[salsa::db]
+impl Db for Database {
+    fn pages(&self) -> &PageMap {
+        &self.pages
+    }
+}
+
+impl Database {
+    /// Отдать и очистить имена исполнявшихся запросов — в порядке исполнения,
+    /// в виде `имя(Id(n))`, как их печатает `salsa::DatabaseKeyIndex`.
+    pub fn take_executed(&self) -> Vec<String> {
+        std::mem::take(&mut *self.executed.lock().unwrap())
+    }
+}
+
+/// Ошибка открытия. `transparent`: текст — ровно текст `vect_image::ImageError`
+/// («not a usable PE image: …»), как печатал `vectre` до базы; своего
+/// префикса у этого слоя нет — он бы удвоил чужой.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    NotAPe(#[from] vect_image::ImageError),
+}
+
+/// Открыть образ: разобрать PE, завести базу, нарезать исполняемые секции на
+/// страницы.
+///
+/// Длительности — при создании и навсегда, потому что сеттер salsa
+/// длительность поля сохраняет: `ImageInput.parsed` — `HIGH` (образ не
+/// меняется; `function_bounds` зависит только от него и после патча даже не
+/// проверяется по зависимостям); `Page::start`/`end` — `HIGH` (адреса
+/// страниц не меняются); `Page::bytes` — `LOW`: это единственный вход, который
+/// меняется ([`patch`]), и начни он как `HIGH`, первый патч страницы понизил
+/// бы его, а значение, ставшее менее долговечным, salsa по дате не
+/// откатывает — все читатели страницы пересчитали бы всё один раз.
+pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
+    let image = Arc::new(Image::open(file)?);
+    let executed: Arc<Mutex<Vec<String>>> = Default::default();
+    let storage = salsa::Storage::new(Some(Box::new({
+        let executed = executed.clone();
+        move |event: salsa::Event| {
+            if let salsa::EventKind::WillExecute { database_key } = event.kind {
+                // `Debug` ключа печатает `имя(Id(n))`: salsa подключает базу
+                // к потоку на время исполнения запроса, и имя ингредиента
+                // доступно. Без подключённой базы печатались бы голые индексы.
+                executed.lock().unwrap().push(format!("{database_key:?}"));
+            }
+        }
+    })));
+    let mut db = Database { storage, pages: Arc::new(PageMap::default()), executed };
+    let img =
+        ImageInput::builder(image.clone()).parsed_durability(salsa::Durability::HIGH).new(&db);
+    db.pages = Arc::new(PageMap::build(&db, &image));
+    Ok((db, img))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Запрос-заглушка: единственное, что здесь проверяется, — имя, под
+    /// которым он попадает в `executed`.
+    #[salsa::tracked(returns(copy))]
+    fn parsed_bits(db: &dyn Db, img: ImageInput) -> u32 {
+        img.parsed(db).bits()
+    }
+
+    fn any_pe() -> Option<Vec<u8>> {
+        let p = r"C:\Windows\System32\notepad.exe";
+        std::path::Path::new(p).exists().then(|| std::fs::read(p).unwrap())
+    }
+
+    #[test]
+    fn executed_queries_are_recorded_by_name_and_taken_once() {
+        let Some(file) = any_pe() else { return };
+        let (db, img) = open(&file).unwrap();
+        assert!(db.take_executed().is_empty());
+        let bits = parsed_bits(&db, img);
+        assert!(bits == 32 || bits == 64);
+        let names = db.take_executed();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with("parsed_bits("), "{names:?}");
+        // Второй вызов — из кэша: событий нет, и буфер уже пуст.
+        parsed_bits(&db, img);
+        assert!(db.take_executed().is_empty());
+    }
+}

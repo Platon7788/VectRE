@@ -1,22 +1,31 @@
-//! SSA одной функции — как её видит человек, и перепись SSA по образу.
+//! SSA одной функции — как её видит человек, и перепись SSA по образу —
+//! запросом.
 //!
-//! Живёт отдельно от `main.rs` по той же причине, что и `census.rs`: у
-//! бинаря нет библиотеки, а тесты обязаны звать ровно тот код, который
-//! печатает подкоманда, — они включают этот файл через `#[path]`.
+//! Перепись — сумма (рулинг R5): [`ssa_verdict`] — запрос по функции, всё
+//! дорогое (проходы, сравнение на состояниях) лежит в нём и после патча
+//! исполняется заново только у функций, чьи страницы тронуты; [`ssa_census`]
+//! лишь складывает вердикты по `functions` — дешёвый обход мемо. Единица
+//! инвалидации — функция, как у всех запросов по образу (спек §5).
+//!
+//! Вердикт идёт по запросам `vir_low` и `vir_ssa_raw`, а проходы гоняет
+//! сам: рулингу R11 нужны версии на выходах блоков *до* проходов и карта
+//! перенумерации от `run_passes`, а `vir_ssa` отдаёт только SSA после
+//! проходов — карту он выбрасывает, и хранить её ради одной переписи в
+//! каждом мемо всех потребителей не по размеру. Цена — проходы по функции
+//! исполняются дважды, когда нужны и `vir_ssa`, и вердикт (оракул кэша);
+//! числа от этого не меняются.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use vect_analysis::oracle2::{Outcome, compare_one};
-use vect_analysis::{
-    FlagMetrics, LiftedFunc, build_ssa, discover_functions, flag_metrics, lift_function,
-    recover_cfg, run_passes,
-};
-use vect_disasm::Disassembler;
-use vect_image::Image;
+use vect_analysis::{FlagMetrics, LiftedFunc, flag_metrics, run_passes};
 use vect_ir::{Location, OpCode, Space, SsaFunc, ValueId, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::states;
+
+use crate::queries::{Function, functions, vir_low, vir_ssa_raw};
+use crate::{Db, ImageInput};
 
 /// Текст подкоманды `ssa`: функция через `Display`, затем расшифровка
 /// интринсиков и строка метрик флагов.
@@ -59,8 +68,8 @@ pub fn render_ssa(lifted: &LiftedFunc, ssa: &SsaFunc) -> String {
     out
 }
 
-/// Перепись SSA по образу: спек §2.
-#[derive(Debug, Default)]
+/// Перепись SSA по образу: спек A3 §2.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SsaCensus {
     pub functions: usize,
     /// Поднятых целиком — без отказов лифтера.
@@ -92,80 +101,126 @@ pub struct SsaCensus {
     pub incomplete_reasons: BTreeMap<String, usize>,
 }
 
-/// Снять перепись: по каждой найденной функции — подъём, SSA, проходы и
-/// сравнение ([`compare_one`] оракула 2) на первых `states` состояниях
-/// генератора.
-///
-/// Функции — от `discover_functions`, как у `census::take`, а не только из
-/// `bounds`: у 32-битных образов нет `.pdata`, и перепись по одним границам
-/// была бы на них пустой — ворота, которым нечего проверять.
-pub fn take(
-    image: &Image,
-    dis: &Disassembler,
-    lifter: &X86Lifter,
-    seeds: &[u64],
-    bounds: &[(u64, u64)],
+/// Вердикт переписи по одной функции: в какую корзину она попала и что
+/// прибавила к метрикам флагов.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsaVerdict {
+    /// Поднята не целиком: первый отказ лифтера. До сравнения не дошла.
+    Refused(String),
+    /// Поднята целиком, но SSA не построена: отказ построителя (`ssa: …`,
+    /// в том числе R4). До сравнения не дошла.
+    Unbuilt(String),
+    /// Поднята целиком, SSA построена, сравнение проведено.
+    Compared {
+        /// Нарушение рулинга R11, если есть.
+        liveness_violation: Option<String>,
+        flags: FlagMetrics,
+        outcome: Comparison,
+    },
+}
+
+/// Итог сравнения функции на состояниях — оракул 2 на уровне функции.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Comparison {
+    /// Согласна на всех состояниях.
+    Same,
+    /// Согласна по отказу хотя бы на одном состоянии, ни на одном не
+    /// разошлась: причина без частностей ([`error_reason`]).
+    SameError(String),
+    /// Разошлась: что именно и на каком состоянии.
+    Diverged(String),
+}
+
+/// Вердикт по функции `f`: `vir_low`, `vir_ssa_raw`, проходы и сравнение
+/// ([`compare_one`] оракула 2) на первых `states` состояниях генератора.
+#[salsa::tracked(returns(ref))]
+pub fn ssa_verdict<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
     states: usize,
-) -> SsaCensus {
-    let layout = lifter.layout();
-    let bits = image.bits();
+) -> SsaVerdict {
+    let bits = img.parsed(db).bits();
     let all = states::states();
     let states_used = &all[..states.min(all.len())];
-    let found = discover_functions(image, dis, seeds, bounds);
+
+    let lifted = vir_low(db, img, f);
+    if let Some(r) = lifted.refused.first() {
+        return SsaVerdict::Refused(r.error.to_string());
+    }
+    let mut ssa = match vir_ssa_raw(db, img, f) {
+        Ok(ssa) => ssa.clone(),
+        Err(e) => return SsaVerdict::Unbuilt(format!("ssa: {e}")),
+    };
+    // Версии на выходах блоков — до проходов: DCE их перенумерует, а
+    // выброшенные `compact` из списка уберёт, и проверять было бы нечего.
+    let live_out_before: Vec<Vec<(Varnode, ValueId)>> =
+        ssa.blocks.iter().map(|b| b.live_out_candidates.clone()).collect();
+    let remap = run_passes(&mut ssa);
+    let liveness_violation = call_merge_liveness_holds(&ssa, &live_out_before, &remap).err();
+    let flags = flag_metrics(&lifted.ir, &ssa);
+
+    let mut errored: Option<String> = None;
+    let mut outcome = None;
+    for (i, st) in states_used.iter().enumerate() {
+        match compare_one(lifted, &ssa, bits, st) {
+            Outcome::Same(_) => {}
+            Outcome::SameError(e) => {
+                errored.get_or_insert_with(|| error_reason(&e));
+            }
+            Outcome::Diverged { what, low, ssa } => {
+                outcome = Some(Comparison::Diverged(format!(
+                    "{what}: Low {low}, SSA {ssa} (состояние #{i})"
+                )));
+                break;
+            }
+        }
+    }
+    let outcome = outcome.unwrap_or(match errored {
+        Some(reason) => Comparison::SameError(reason),
+        None => Comparison::Same,
+    });
+    SsaVerdict::Compared { liveness_violation, flags, outcome }
+}
+
+/// Снять перепись: сложить [`ssa_verdict`] каждой функции из `functions`.
+///
+/// Функции — от `functions`, как у `census`, а не только из границ: у
+/// 32-битных образов нет `.pdata`, и перепись по одним границам была бы на
+/// них пустой — ворота, которым нечего проверять.
+#[salsa::tracked(returns(ref))]
+pub fn ssa_census(db: &dyn Db, img: ImageInput, states: usize) -> SsaCensus {
+    let all = states::states();
+    let found = functions(db, img);
     let mut c =
-        SsaCensus { functions: found.len(), states: states_used.len(), ..SsaCensus::default() };
+        SsaCensus { functions: found.len(), states: states.min(all.len()), ..SsaCensus::default() };
 
-    for &start in &found {
-        let limit = bounds.iter().find(|(b, _)| *b == start).map(|(_, e)| *e);
-        let cfg = recover_cfg(image, dis, start, limit);
-        let lifted = lift_function(image, dis, &cfg, lifter);
-        if let Some(r) = lifted.refused.first() {
-            *c.incomplete_reasons.entry(r.error.to_string()).or_default() += 1;
-            continue;
-        }
-        c.complete += 1;
-        let mut ssa = match build_ssa(&lifted, &cfg, &layout) {
-            Ok(ssa) => ssa,
-            Err(e) => {
-                *c.incomplete_reasons.entry(format!("ssa: {e}")).or_default() += 1;
-                continue;
+    for &start in found {
+        match ssa_verdict(db, img, Function::new(db, start), states) {
+            SsaVerdict::Refused(reason) => {
+                *c.incomplete_reasons.entry(reason.clone()).or_default() += 1;
             }
-        };
-        // Версии на выходах блоков — до проходов: DCE их перенумерует, а
-        // выброшенные `compact` из списка уберёт, и проверять было бы
-        // нечего.
-        let live_out_before: Vec<Vec<(Varnode, ValueId)>> =
-            ssa.blocks.iter().map(|b| b.live_out_candidates.clone()).collect();
-        let remap = run_passes(&mut ssa);
-        if let Err(what) = call_merge_liveness_holds(&ssa, &live_out_before, &remap) {
-            c.liveness_violations.push((start, what));
-        }
-        let m = flag_metrics(&lifted.ir, &ssa);
-        c.flags.low_flag_ops += m.low_flag_ops;
-        c.flags.ssa_flag_ops += m.ssa_flag_ops;
-        c.flags.ssa_flag_reads += m.ssa_flag_reads;
-
-        let mut errored: Option<String> = None;
-        let mut diverged = None;
-        for (i, st) in states_used.iter().enumerate() {
-            match compare_one(&lifted, &ssa, bits, st) {
-                Outcome::Same(_) => {}
-                Outcome::SameError(e) => {
-                    errored.get_or_insert_with(|| error_reason(&e));
+            SsaVerdict::Unbuilt(reason) => {
+                c.complete += 1;
+                *c.incomplete_reasons.entry(reason.clone()).or_default() += 1;
+            }
+            SsaVerdict::Compared { liveness_violation, flags, outcome } => {
+                c.complete += 1;
+                if let Some(what) = liveness_violation {
+                    c.liveness_violations.push((start, what.clone()));
                 }
-                Outcome::Diverged { what, low, ssa } => {
-                    diverged = Some(format!("{what}: Low {low}, SSA {ssa} (состояние #{i})"));
-                    break;
+                c.flags.low_flag_ops += flags.low_flag_ops;
+                c.flags.ssa_flag_ops += flags.ssa_flag_ops;
+                c.flags.ssa_flag_reads += flags.ssa_flag_reads;
+                match outcome {
+                    Comparison::Diverged(what) => c.diverged.push((start, what.clone())),
+                    Comparison::SameError(reason) => {
+                        c.same_error += 1;
+                        *c.error_reasons.entry(reason.clone()).or_default() += 1;
+                    }
+                    Comparison::Same => c.same += 1,
                 }
             }
-        }
-        match (diverged, errored) {
-            (Some(what), _) => c.diverged.push((start, what)),
-            (None, Some(reason)) => {
-                c.same_error += 1;
-                *c.error_reasons.entry(reason).or_default() += 1;
-            }
-            (None, None) => c.same += 1,
         }
     }
     c

@@ -6,16 +6,13 @@
 //! в отладочной сборке в разы дольше (времена — в журнале, задача 9). Под
 //! `#[ignore]` он не ставится: ворота, которые не запускаются, ничего не
 //! сторожат.
+//!
+//! С A4 перепись — запрос `vect_db::ssa_census`; ожидания те же, что были у
+//! `ssa_census::take` из `vect-cli`.
 
 use std::path::Path;
 
-use vect_disasm::Disassembler;
-use vect_image::Image;
-use vect_lift::x86::X86Lifter;
-
-#[path = "../src/ssa_census.rs"]
-#[allow(dead_code)]
-mod ssa_census;
+use vect_db::SsaCensus;
 
 const SAMPLES: &[&str] = &[
     r"C:\Windows\System32\notepad.exe",
@@ -30,20 +27,14 @@ const SAMPLES: &[&str] = &[
 /// дело синтетики оракула 2.
 const STATES: usize = 4;
 
-fn take(path: &str, states: usize) -> Option<ssa_census::SsaCensus> {
+fn take(path: &str, states: usize) -> Option<SsaCensus> {
     if !Path::new(path).exists() {
         eprintln!("skipping {path}: not present on this host");
         return None;
     }
     let file = std::fs::read(path).expect("readable");
-    let image = Image::open(&file).expect("valid PE");
-    let dis = Disassembler::new(image.bits()).expect("32 or 64");
-    let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
-    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
-    seeds.extend(image.entry_point());
-    let lifter = X86Lifter::new(image.bits());
-    Some(ssa_census::take(&image, &dis, &lifter, &seeds, &bounds, states))
+    let (db, img) = vect_db::open(&file).expect("valid PE");
+    Some(vect_db::ssa_census(&db, img, states).clone())
 }
 
 #[test]

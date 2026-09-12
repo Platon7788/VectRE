@@ -1,0 +1,59 @@
+//! Снимок базы (спек §2, §7): `db.clone()` отвечает на запрос из другого
+//! потока — тем же результатом и из того же кэша.
+//!
+//! Реальный образ — как в `pages_test`: тест пропускается, если файла нет на
+//! хосте. `ImageInput` — `Copy` и `Send`; `Function<'db>` живёт заёмом базы,
+//! поэтому в поток уезжает адрес входа, а ручка создаётся уже там.
+
+use vect_db::open;
+use vect_db::queries::{Function, cfg, functions};
+
+const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+
+#[test]
+fn a_snapshot_answers_a_query_from_another_thread_with_the_same_result() {
+    if !std::path::Path::new(NOTEPAD).exists() {
+        eprintln!("skipping {NOTEPAD}: not present on this host");
+        return;
+    }
+    let (db, img) = open(&std::fs::read(NOTEPAD).unwrap()).unwrap();
+    let entry = functions(&db, img)[0];
+    let here = cfg(&db, img, Function::new(&db, entry)).len();
+    assert!(here > 0);
+    db.take_executed();
+
+    let snap = db.clone();
+    let there = std::thread::spawn(move || cfg(&snap, img, Function::new(&snap, entry)).len())
+        .join()
+        .unwrap();
+    assert_eq!(there, here);
+
+    // Снимок делит хранилище с оригиналом: запрос, уже сосчитанный здесь,
+    // там не исполнялся заново — буфер `executed` общий, и он пуст.
+    let executed = db.take_executed();
+    assert!(executed.is_empty(), "{executed:?}");
+}
+
+#[test]
+fn a_snapshot_computes_what_the_original_has_not_and_the_original_sees_it() {
+    if !std::path::Path::new(NOTEPAD).exists() {
+        eprintln!("skipping {NOTEPAD}: not present on this host");
+        return;
+    }
+    let (db, img) = open(&std::fs::read(NOTEPAD).unwrap()).unwrap();
+    let entry = *functions(&db, img).last().unwrap();
+    db.take_executed();
+
+    let snap = db.clone();
+    let there = std::thread::spawn(move || cfg(&snap, img, Function::new(&snap, entry)).len())
+        .join()
+        .unwrap();
+    let names: Vec<String> =
+        db.take_executed().into_iter().map(|e| e.split('(').next().unwrap().to_owned()).collect();
+    assert!(names.contains(&"cfg".to_owned()), "{names:?}");
+
+    // Оригинал берёт результат снимка из кэша — ничего не исполняется.
+    let here = cfg(&db, img, Function::new(&db, entry)).len();
+    assert_eq!(here, there);
+    assert!(db.take_executed().is_empty());
+}
