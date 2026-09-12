@@ -179,3 +179,73 @@ dev-зависимость от `vect-cli` (пакет без библиотек
 
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -D warnings`, `cargo test --workspace` — зелёные.
+
+### Задача 4
+
+Все инструменты чтения, текст + структура, пагинация, ресурсы; ворота 1
+целиком. К `open`/`close`/`images`/`functions` добавились `sections`,
+`entry`, `exports`, `imports`, `bytes`, `find_bytes`, `strings`,
+`function`, `disasm`, `callers`, `callees`, `cfg`, `vir`, `ssa`, `census`,
+`ssa_census` — двадцать инструментов, у каждого `outputSchema` из
+`schemars` и описание. Устройство одно на всех: аргумент → `slot.with_db`
+→ запрос `vect-db` → принтер `vect-print` → `both(text, json)`; замыкание
+снимка возвращает `Result<(String, T), String>`, где `Err` — отказ образа.
+`vir` берёт входной блок `cfg` и зовёт `vect_print::vir` с `PageSource`,
+`disassembler(bits)` и `X86Lifter::new(bits)` внутри замыкания — ради
+этого у `vect-mcp` появилась зависимость `vect-lift`, как у `vect-cli`.
+`ssa_census` и `census` — пока обычные инструменты (задача в задаче 5).
+
+Ошибки — двух родов, как у `vectre` два потока. Неверный аргумент (чужой
+образ, кривой шаблон, чужой курсор, `len` вне 1..=4096) — ошибка
+протокола `invalid_params`. Правильный аргумент, на который образ не
+отвечает, — ответ с `isError` и текстом, слово в слово равным тому, что
+`vectre` печатает в stderr после `Error: `: `cfg`/`ssa`/`function`/`disasm`
+на адресе вне кода — `{addr:#x} is not executable code in {path}`; `vir`
+— `не код` (как `context("не код")` в CLI); `ssa` на функции с отказами
+лифтера — строки `ssa_refusals` (stdout у CLI) плюс сообщение `bail`;
+ошибка построителя — цепочка `anyhow` в формате `{:?}`
+(`{addr:#x}: SSA не построена\n\nCaused by:\n    …`), собранная тем же
+`anyhow`, чтобы не гадать о формате. Тест `ssa_refusals_mirror_the_cli_stderr`
+обходит функции образов, пока не встретит отказ каждого рода, и сверяет с
+`stdout + stderr` подкоманды: на этом хосте найден только отказ
+построителя (wintrust64 `0x1800022f5`, точка входа внутри цикла);
+отказов лифтера в корпусе нет — как обещала A2c.
+
+Курсор: `base64url("{offset}:{version}")`, версия — `patch_count()` слота;
+`functions`, `strings`, `find_bytes` листают по 500 без `limit`, курсор с
+чужой версией — `invalid_params` «stale cursor». Текст страницы
+`functions` — принтер над адресами страницы, поэтому зеркальный тест
+просит `limit: 100000`, а не полагается на 500: у kernel32 функций 2602.
+
+Ресурсы: `resources/list` — открытые образы `vectre://{image}`, три шаблона
+`vectre://{image}/{function|disasm|ssa}/{addr}` (адрес hex, как у
+`vectre`); `read_resource` зовёт те же `read_function`/`read_disasm`/
+`read_ssa`, что и инструменты, и отдаёт тот же текст; отказ образа для
+ресурса — `invalid_params` с тем же текстом. SDK по протоколу 2026-07-28
+отдаёт `resource_not_found` как `invalid_params` (SEP-2164) — тест
+проверяет сообщение, не код.
+
+Ворота 1: `cargo test -p vect-mcp` — 25/25 за 55 с. `mirror_test`: пять
+образов, `functions`/`cfg`/`vir`/`ssa`(и `--raw`)/`census`(и
+`--top 5 --intrinsics`) байт в байт; `ssa_census --states 2` без строки
+`время`: notepad64 1.9 с, kernel32 7.7 с, wintrust64 5.0 с, wintrust32
+3.8 с, notepad32 1.3 с через MCP (CLI на 0.1 с дольше — запуск процесса);
+весь тест 40 с, `states: 1` не понадобился. `tools_test`: 20 инструментов
+со схемами, пагинация по 100 собирает ровно `total` без повторов,
+`disasm` = `cfg` по блокам, `callers`/`callees` симметричны на 20 функциях,
+`bytes` = `Image::bytes_at` (в коде, в заголовке DOS и через конец
+`.text`), `strings` содержит `Notepad`, `imports` — `GetProcAddress` (из
+API-set на этом хосте), `find_bytes` по первым 4 байтам входа находит
+вход, `sections`/`entry`/`exports` = `vect_image::Image`, ресурсы = текст
+инструментов. `cargo fmt --check`, `clippy -D warnings` чисто;
+`cargo test --workspace --exclude vect-db` 2 м 25 с, `cargo test -p vect-db
+--release` 1 м 36 с (оракул 38 с) — по обновлённой политике ворот.
+
+Отклонения. (1) `exports` без `ordinal`: `vect_image::ExportedSymbol` его
+не хранит, `{name, addr}`. (2) У `ssa` в структуре нет `error?`: отказ
+идёт ответом с `isError` без структуры. (3) `callers`/`callees` — объект
+`{addr, items}`, не голый массив: структура MCP обязана быть объектом.
+(4) `Census` в JSON — `by_code` только с отказами или интринсиками (то,
+что печатают таблицы), не все сотни кодировок. (5) `is_error` у успешного
+ответа — `Some(false)` (так ставит `CallToolResult::structured`), тесты
+проверяют `!= Some(true)`.

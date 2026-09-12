@@ -117,9 +117,31 @@ pub async fn open(live: &Live, path: &str) -> String {
 /// `cargo` и тем же профилем, что этот тест, и берётся рядом с
 /// `vectre-mcp` в каталоге сборки.
 pub fn vectre(args: &[&str]) -> String {
+    let (ok, stdout, stderr) = vectre_run(args);
+    assert!(ok, "vectre {args:?}: {stderr}");
+    stdout
+}
+
+/// Успех, stdout и stderr подкоманды `vectre` — для отказов, чей текст
+/// сверяется с `is_error` инструмента.
+pub fn vectre_run(args: &[&str]) -> (bool, String, String) {
     let out = std::process::Command::new(vectre_bin()).args(args).output().expect("vectre runs");
-    assert!(out.status.success(), "vectre {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).expect("vectre prints UTF-8")
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).expect("vectre prints UTF-8"),
+        String::from_utf8(out.stderr).expect("vectre prints UTF-8"),
+    )
+}
+
+/// Адрес как аргумент `vectre`.
+pub fn hex(addr: u64) -> String {
+    format!("{addr:#x}")
+}
+
+/// Точка входа открытого образа.
+pub async fn entry(live: &Live, image: &str) -> u64 {
+    let r = call(live, "entry", serde_json::json!({ "image": image })).await;
+    r.structured_content.unwrap()["addr"].as_u64().expect("the samples have an entry point")
 }
 
 fn vectre_bin() -> &'static PathBuf {

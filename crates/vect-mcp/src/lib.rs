@@ -14,14 +14,20 @@
 #![forbid(unsafe_code)]
 
 pub mod http;
+pub mod resources;
 pub mod tools;
 pub mod workspace;
 
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::model::{Implementation, ServerCapabilities, ServerInfo};
-use rmcp::{ServerHandler, tool_handler};
+use rmcp::model::{
+    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
+    ServerCapabilities, ServerInfo,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool_handler};
 
 pub use http::{HttpConfig, router};
 pub use tools::both;
@@ -52,13 +58,44 @@ impl VectServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for VectServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::new("vect-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
-                 он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
-                 `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
-                 структура (structuredContent) и текст, совпадающий с выводом `vectre`.",
+                "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` —                  он даёт идентификатор образа (`img1`, …) для остальных инструментов;                  `images` перечисляет открытые, `close` освобождает. Каждый ответ —                  структура (structuredContent) и текст, совпадающий с выводом `vectre`.                  Адреса в аргументах — числа; ответ с isError — отказ образа с текстом                  `vectre`, ошибка протокола — неверный аргумент. Ресурсы                  `vectre://{image}/function|disasm|ssa/{addr}` дают тот же текст, что                  инструменты `function`, `disasm`, `ssa`.",
             )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult { resources: resources::list(&self.ws), ..Default::default() })
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult {
+            resource_templates: resources::templates(),
+            ..Default::default()
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let Some(parsed) = resources::parse(&request.uri) else {
+            return Err(McpError::resource_not_found(
+                format!("not a VectRE resource: {}", request.uri),
+                None,
+            ));
+        };
+        let text = self.read_resource_text(&parsed, ctx.ct).await?;
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into())
     }
 }

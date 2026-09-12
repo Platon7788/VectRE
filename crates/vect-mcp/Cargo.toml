@@ -12,11 +12,14 @@ name = "vectre-mcp"
 path = "src/main.rs"
 
 # Сервер — зеркало запросов `vect-db` и принтеров `vect-print`; ядра ему не
-# нужны: анализа здесь нет, только база, печать и транспорт.
+# нужны: анализа здесь нет, только база, печать и транспорт. `vect-lift` —
+# как у `vect-cli`: `vectre vir` печатает через `X86Lifter`, и инструмент
+# `vir` зовёт тот же принтер с тем же лифтером.
 [dependencies]
 vect-db.workspace    = true
 vect-print.workspace = true
 vect-image.workspace = true
+vect-lift.workspace  = true
 rmcp = { workspace = true, features = ["server", "macros", "schemars", "transport-streamable-http-server", "transport-io"] }
 tokio.workspace              = true
 tokio-util.workspace         = true

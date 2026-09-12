@@ -2336,6 +2336,7 @@ dependencies = [
  "tracing-subscriber",
  "vect-db",
  "vect-image",
+ "vect-lift",
  "vect-print",
 ]
 

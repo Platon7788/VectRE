@@ -1,10 +1,13 @@
-//! Инструменты каркаса через живой сервер: `open`/`close`/`images`, список
-//! инструментов, ошибки как `invalid_params`.
+//! Инструменты через живой сервер: список с `outputSchema`,
+//! `open`/`close`/`images`, ошибки как `invalid_params`, пагинация,
+//! нетекстовые инструменты против `vect_image::Image` и друг друга,
+//! ресурсы — тот же текст, что у инструментов.
 
 mod common;
 
+use common::{call, entry, open, start, text, try_call};
 use rmcp::ServiceError;
-use rmcp::model::ErrorCode;
+use rmcp::model::{ErrorCode, ReadResourceRequestParams, ResourceContents};
 
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
@@ -26,30 +29,55 @@ fn invalid_params(e: ServiceError) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_server_lists_its_four_tools_each_with_an_output_schema() {
-    let live = common::start().await;
+async fn the_server_lists_its_tools_each_with_an_output_schema() {
+    let live = start().await;
     let tools = live.client.list_all_tools().await.unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["close", "functions", "images", "open"]);
+    assert_eq!(
+        names,
+        [
+            "bytes",
+            "callees",
+            "callers",
+            "census",
+            "cfg",
+            "close",
+            "disasm",
+            "entry",
+            "exports",
+            "find_bytes",
+            "function",
+            "functions",
+            "images",
+            "imports",
+            "open",
+            "sections",
+            "ssa",
+            "ssa_census",
+            "strings",
+            "vir",
+        ]
+    );
     for t in &tools {
         assert!(t.output_schema.is_some(), "{} has no output schema", t.name);
         assert!(t.description.as_deref().is_some_and(|d| !d.is_empty()), "{}", t.name);
     }
     let info = live.client.peer_info().expect("server info");
     assert!(info.instructions.as_deref().is_some_and(|i| i.starts_with("VectRE")));
+    assert!(info.capabilities.resources.is_some(), "resources capability");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn open_images_close_round_trip() {
     let Some(path) = notepad() else { return };
-    let live = common::start().await;
+    let live = start().await;
 
-    let empty = common::call(&live, "images", serde_json::json!({})).await;
-    assert_eq!(common::text(&empty), "no images open\n");
+    let empty = call(&live, "images", serde_json::json!({})).await;
+    assert_eq!(text(&empty), "no images open\n");
     assert_eq!(empty.structured_content.unwrap()["images"].as_array().unwrap().len(), 0);
 
-    let opened = common::call(&live, "open", serde_json::json!({ "path": path })).await;
+    let opened = call(&live, "open", serde_json::json!({ "path": path })).await;
     let o = opened.structured_content.clone().unwrap();
     assert_eq!(o["image"], "img1");
     assert_eq!(o["path"], path);
@@ -58,49 +86,398 @@ async fn open_images_close_round_trip() {
     assert!(o["entry"].as_u64().unwrap() > o["base"].as_u64().unwrap());
     let sections = o["sections"].as_array().unwrap();
     assert!(sections.iter().any(|s| s["name"] == ".text" && s["executable"] == true));
-    let text = common::text(&opened);
+    let text = text(&opened);
     assert!(text.starts_with(&format!("img1: {path}: 64-bit, base ")), "{text}");
     assert!(text.ends_with(&format!("{} sections", sections.len())), "{text}");
 
     // Тот же путь — тот же идентификатор.
-    assert_eq!(common::open(&live, path).await, "img1");
+    assert_eq!(open(&live, path).await, "img1");
 
-    let listed = common::call(&live, "images", serde_json::json!({})).await;
+    let listed = call(&live, "images", serde_json::json!({})).await;
     assert_eq!(common::text(&listed), format!("img1: {path}: 64-bit, 0 patches\n"));
     let l = listed.structured_content.unwrap();
     assert_eq!(l["images"][0]["image"], "img1");
     assert_eq!(l["images"][0]["patches"], 0);
 
-    let closed = common::call(&live, "close", serde_json::json!({ "image": "img1" })).await;
+    let closed = call(&live, "close", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(common::text(&closed), "closed img1");
     assert_eq!(closed.structured_content.unwrap(), serde_json::json!({}));
 
-    let again = common::try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;
+    let again = try_call(&live, "close", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(again.unwrap_err()), "no such image: img1");
-    let gone = common::try_call(&live, "functions", serde_json::json!({ "image": "img1" })).await;
+    let gone = try_call(&live, "functions", serde_json::json!({ "image": "img1" })).await;
     assert_eq!(invalid_params(gone.unwrap_err()), "no such image: img1");
 
     // Заново открытый — под новым номером, сервер жив.
-    assert_eq!(common::open(&live, path).await, "img2");
+    assert_eq!(open(&live, path).await, "img2");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn opening_what_is_not_a_pe_is_invalid_params_with_the_kernel_text() {
-    let live = common::start().await;
+    let live = start().await;
     let missing = r"C:\definitely\not\here.exe";
-    let e = common::try_call(&live, "open", serde_json::json!({ "path": missing })).await;
+    let e = try_call(&live, "open", serde_json::json!({ "path": missing })).await;
     let msg = invalid_params(e.unwrap_err());
     assert!(msg.starts_with(&format!("reading {missing}: ")), "{msg}");
 
     let file = std::env::temp_dir().join("vect-mcp-tools-not-a-pe.bin");
     std::fs::write(&file, b"MZ but nothing else").unwrap();
     let shown = file.to_string_lossy().into_owned();
-    let e = common::try_call(&live, "open", serde_json::json!({ "path": shown })).await;
+    let e = try_call(&live, "open", serde_json::json!({ "path": shown })).await;
     let msg = invalid_params(e.unwrap_err());
     assert!(msg.starts_with(&format!("parsing {shown}: not a usable PE image")), "{msg}");
     let _ = std::fs::remove_file(&file);
 
     // Сервер отвечает дальше.
-    let empty = common::call(&live, "images", serde_json::json!({})).await;
-    assert_eq!(common::text(&empty), "no images open\n");
+    let empty = call(&live, "images", serde_json::json!({})).await;
+    assert_eq!(text(&empty), "no images open\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+
+    let first = call(&live, "functions", serde_json::json!({ "image": image, "limit": 100 })).await;
+    let s = first.structured_content.clone().unwrap();
+    let total = s["total"].as_u64().unwrap() as usize;
+    assert!(total > 100, "notepad64 has {total} functions");
+    assert_eq!(s["items"].as_array().unwrap().len(), 100);
+    assert!(s["next_cursor"].is_string(), "{s}");
+    // Текст страницы — принтер `functions` над её адресами.
+    assert!(text(&first).contains(", 100 functions\n"), "{}", text(&first));
+    // Размер и имя есть только там, где есть `.pdata` и экспорт.
+    assert!(s["items"].as_array().unwrap().iter().any(|i| i["size"].is_u64()));
+
+    let mut seen: Vec<u64> = Vec::new();
+    let mut cursor = None::<String>;
+    let mut pages = 0;
+    loop {
+        let mut args = serde_json::json!({ "image": image, "limit": 100 });
+        if let Some(c) = &cursor {
+            args["cursor"] = serde_json::Value::String(c.clone());
+        }
+        let page = call(&live, "functions", args).await;
+        let s = page.structured_content.unwrap();
+        assert_eq!(s["total"].as_u64().unwrap() as usize, total);
+        seen.extend(s["items"].as_array().unwrap().iter().map(|i| i["addr"].as_u64().unwrap()));
+        pages += 1;
+        match s["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, total.div_ceil(100));
+    assert_eq!(seen.len(), total);
+    let mut dedup = seen.clone();
+    dedup.sort_unstable();
+    dedup.dedup();
+    assert_eq!(dedup.len(), total, "no address twice");
+
+    // Без `limit` — 500 за раз: notepad64 умещается целиком.
+    let all = call(&live, "functions", serde_json::json!({ "image": image })).await;
+    let s = all.structured_content.unwrap();
+    assert_eq!(s["items"].as_array().unwrap().len(), total.min(500));
+
+    // Курсор от другой версии списка (патч — задача 5; здесь он собран
+    // руками) — `invalid_params`; мусор — тоже.
+    let foreign = vect_mcp::tools::cursor::encode(100, 7);
+    let e = try_call(&live, "functions", serde_json::json!({ "image": image, "cursor": foreign }))
+        .await;
+    let msg = invalid_params(e.unwrap_err());
+    assert!(msg.starts_with("stale cursor"), "{msg}");
+    let e =
+        try_call(&live, "functions", serde_json::json!({ "image": image, "cursor": "??" })).await;
+    let msg = invalid_params(e.unwrap_err());
+    assert!(msg.starts_with("bad cursor"), "{msg}");
+    // Тот же курсор годится и `strings`, и `find_bytes`.
+    let foreign = vect_mcp::tools::cursor::encode(0, 7);
+    let e =
+        try_call(&live, "strings", serde_json::json!({ "image": image, "cursor": foreign })).await;
+    assert!(invalid_params(e.unwrap_err()).starts_with("stale cursor"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disasm_cfg_function_callers_and_callees_agree() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+    let addr = entry(&live, &image).await;
+    let args = serde_json::json!({ "image": image, "addr": addr });
+
+    let cfg = call(&live, "cfg", args.clone()).await;
+    let cfg = cfg.structured_content.unwrap();
+    let disasm = call(&live, "disasm", args.clone()).await;
+    let d = disasm.structured_content.clone().unwrap();
+    let blocks = d["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), cfg["blocks"].as_array().unwrap().len());
+    assert_eq!(cfg["entry"].as_u64().unwrap(), addr);
+    // Листинг — по возрастанию адреса; входной блок помечен `*`.
+    let starts: Vec<u64> = blocks.iter().map(|b| b["start"].as_u64().unwrap()).collect();
+    assert!(starts.windows(2).all(|w| w[0] < w[1]));
+    assert!(text(&disasm).contains(&format!("* {addr:#x}..")), "{}", text(&disasm));
+    for b in blocks {
+        let insns = b["insns"].as_array().unwrap();
+        assert!(!insns.is_empty());
+        for i in insns {
+            assert!(i["bytes"].as_str().unwrap().len() % 2 == 0);
+            assert!(!i["text"].as_str().unwrap().is_empty());
+        }
+    }
+    // Преемники и предшественники CFG — обратны друг другу.
+    for b in cfg["blocks"].as_array().unwrap() {
+        let start = b["start"].as_u64().unwrap();
+        for s in b["succs"].as_array().unwrap() {
+            let target = cfg["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["start"] == *s)
+                .unwrap_or_else(|| panic!("successor {s} is a block"));
+            assert!(target["preds"].as_array().unwrap().contains(&serde_json::json!(start)));
+        }
+    }
+
+    let function = call(&live, "function", args.clone()).await;
+    let f = function.structured_content.unwrap();
+    assert_eq!(f["blocks"].as_u64().unwrap() as usize, blocks.len());
+    assert!(f["bounds"]["start"] == addr, "{f}");
+    let callees = call(&live, "callees", args.clone()).await;
+    assert_eq!(callees.structured_content.clone().unwrap()["items"], f["callees"]);
+    assert!(text(&callees).starts_with(&format!("{addr:#x}: ")), "{}", text(&callees));
+
+    // Симметрия на первых 20 функциях.
+    let all = call(&live, "functions", serde_json::json!({ "image": image, "limit": 20 })).await;
+    let items = all.structured_content.unwrap()["items"].clone();
+    let mut edges = 0;
+    for item in items.as_array().unwrap() {
+        let f = item["addr"].as_u64().unwrap();
+        let out = call(&live, "callees", serde_json::json!({ "image": image, "addr": f })).await;
+        for c in out.structured_content.unwrap()["items"].as_array().unwrap() {
+            let back =
+                call(&live, "callers", serde_json::json!({ "image": image, "addr": c })).await;
+            assert!(
+                back.structured_content.unwrap()["items"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(f)),
+                "{c} does not list {f:#x} as a caller"
+            );
+            edges += 1;
+        }
+        let inn = call(&live, "callers", serde_json::json!({ "image": image, "addr": f })).await;
+        for c in inn.structured_content.unwrap()["items"].as_array().unwrap() {
+            let fwd =
+                call(&live, "callees", serde_json::json!({ "image": image, "addr": c })).await;
+            assert!(
+                fwd.structured_content.unwrap()["items"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(f)),
+                "{c} does not list {f:#x} as a callee"
+            );
+        }
+    }
+    assert!(edges > 0, "the first 20 functions call somebody");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+    let addr = entry(&live, &image).await;
+    let file = std::fs::read(path).unwrap();
+    let img = vect_image::Image::open(&file).unwrap();
+
+    // `bytes` точки входа — те же, что видит `PageSource` (здесь — образ:
+    // патчей нет).
+    let got =
+        call(&live, "bytes", serde_json::json!({ "image": image, "addr": addr, "len": 16 })).await;
+    let b = got.structured_content.clone().unwrap();
+    let expect = vect_mcp::tools::hex(img.bytes_at(addr, 16).unwrap());
+    assert_eq!(b["hex"], expect);
+    assert_eq!(b["addr"], addr);
+    assert!(text(&got).starts_with(&format!("{addr:#018x}  {} ", &expect[..2])), "{}", text(&got));
+    // Заголовок DOS — не код, читается из образа.
+    let got =
+        call(&live, "bytes", serde_json::json!({ "image": image, "addr": img.base(), "len": 2 }))
+            .await;
+    assert_eq!(got.structured_content.unwrap()["hex"], "4d5a");
+    // Через границу секции `.text` — сколько есть, без паники.
+    let text_end = img.sections().iter().find(|s| s.name == ".text").unwrap().end;
+    let got = call(
+        &live,
+        "bytes",
+        serde_json::json!({ "image": image, "addr": text_end - 8, "len": 32 }),
+    )
+    .await;
+    let hex = got.structured_content.unwrap()["hex"].as_str().unwrap().to_owned();
+    assert_eq!(hex, vect_mcp::tools::hex(img.bytes_at(text_end - 8, 32).unwrap()));
+    // Вне образа — отказ; `len` вне 1..=4096 — `invalid_params`.
+    let got =
+        call(&live, "bytes", serde_json::json!({ "image": image, "addr": 0x10, "len": 4 })).await;
+    assert_eq!(got.is_error, Some(true));
+    for len in [0, 4097] {
+        let e = try_call(
+            &live,
+            "bytes",
+            serde_json::json!({ "image": image, "addr": addr, "len": len }),
+        )
+        .await;
+        assert!(invalid_params(e.unwrap_err()).starts_with("len must be 1..=4096"));
+    }
+
+    // `strings` содержит `Notepad`.
+    let got = call(&live, "strings", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let s = got.structured_content.unwrap();
+    let items = s["items"].as_array().unwrap();
+    assert_eq!(items.len(), s["total"].as_u64().unwrap() as usize);
+    assert!(items.iter().any(|i| i["text"].as_str().unwrap().contains("Notepad")), "no Notepad");
+    assert!(items.iter().all(|i| i["text"].as_str().unwrap().len() >= 5));
+    assert!(
+        items.iter().any(|i| i["kind"] == "utf16") && items.iter().any(|i| i["kind"] == "ascii")
+    );
+    let longer = call(
+        &live,
+        "strings",
+        serde_json::json!({ "image": image, "min_len": 20, "limit": 100_000 }),
+    )
+    .await;
+    let l = longer.structured_content.clone().unwrap();
+    assert!(l["total"].as_u64().unwrap() < s["total"].as_u64().unwrap());
+    assert!(text(&longer).contains("strings of 20+ characters"), "{}", text(&longer));
+
+    // `imports` содержит `GetProcAddress` — из KERNEL32 или из API-set.
+    let got = call(&live, "imports", serde_json::json!({ "image": image })).await;
+    let imports = got.structured_content.clone().unwrap()["imports"].clone();
+    let gpa = imports
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "GetProcAddress")
+        .expect("GetProcAddress is imported");
+    let dll = gpa["dll"].as_str().unwrap();
+    assert!(
+        dll.eq_ignore_ascii_case("KERNEL32.dll")
+            || dll.starts_with("api-ms-win-core-libraryloader"),
+        "{dll}"
+    );
+    assert!(text(&got).contains("!GetProcAddress\n"));
+    assert_eq!(imports.as_array().unwrap().len(), img.imports().len());
+
+    // `find_bytes` по первым четырём байтам точки входа находит её.
+    let pattern = img
+        .bytes_at(addr, 4)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let got = call(
+        &live,
+        "find_bytes",
+        serde_json::json!({ "image": image, "pattern": pattern, "limit": 100_000 }),
+    )
+    .await;
+    let f = got.structured_content.unwrap();
+    assert!(f["hits"].as_array().unwrap().contains(&serde_json::json!(addr)), "{f}");
+    assert_eq!(f["hits"].as_array().unwrap().len(), f["total"].as_u64().unwrap() as usize);
+    let e =
+        try_call(&live, "find_bytes", serde_json::json!({ "image": image, "pattern": "zz" })).await;
+    assert!(invalid_params(e.unwrap_err()).starts_with("bad token"));
+    // Пагинация — как у `functions`.
+    let one = call(
+        &live,
+        "find_bytes",
+        serde_json::json!({ "image": image, "pattern": "48 8b", "limit": 1 }),
+    )
+    .await;
+    let o = one.structured_content.unwrap();
+    assert_eq!(o["hits"].as_array().unwrap().len(), 1);
+    assert!(o["next_cursor"].is_string());
+
+    // `sections`/`entry`/`exports` — как у `vect_image::Image`.
+    let got = call(&live, "sections", serde_json::json!({ "image": image })).await;
+    let sections = got.structured_content.unwrap()["sections"].clone();
+    let expect: Vec<serde_json::Value> = img
+        .sections()
+        .iter()
+        .map(|s| serde_json::json!({ "name": s.name, "start": s.start, "end": s.end, "executable": s.executable }))
+        .collect();
+    assert_eq!(sections, serde_json::Value::Array(expect));
+    let got = call(&live, "entry", serde_json::json!({ "image": image })).await;
+    assert_eq!(got.structured_content.clone().unwrap()["addr"], img.entry_point().unwrap());
+    assert_eq!(text(&got), format!("entry {:#x}\n", img.entry_point().unwrap()));
+    let got = call(&live, "exports", serde_json::json!({ "image": image })).await;
+    let exports = got.structured_content.unwrap()["exports"].clone();
+    let expect: Vec<serde_json::Value> = img
+        .exports()
+        .iter()
+        .map(|e| serde_json::json!({ "name": e.name, "addr": e.addr }))
+        .collect();
+    assert_eq!(exports, serde_json::Value::Array(expect));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resources_list_the_images_and_read_what_the_tools_print() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+
+    let templates = live.client.list_all_resource_templates().await.unwrap();
+    let mut uris: Vec<&str> = templates.iter().map(|t| t.uri_template.as_str()).collect();
+    uris.sort_unstable();
+    assert_eq!(
+        uris,
+        [
+            "vectre://{image}/disasm/{addr}",
+            "vectre://{image}/function/{addr}",
+            "vectre://{image}/ssa/{addr}"
+        ]
+    );
+    assert!(live.client.list_all_resources().await.unwrap().is_empty());
+
+    let image = open(&live, path).await;
+    let resources = live.client.list_all_resources().await.unwrap();
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].uri, format!("vectre://{image}"));
+    assert_eq!(resources[0].name, path);
+
+    let addr = entry(&live, &image).await;
+    let args = serde_json::json!({ "image": image, "addr": addr });
+    for (kind, tool) in [("function", "function"), ("disasm", "disasm"), ("ssa", "ssa")] {
+        let expect = text(&call(&live, tool, args.clone()).await);
+        let uri = format!("vectre://{image}/{kind}/{addr:#x}");
+        let read =
+            live.client.read_resource(ReadResourceRequestParams::new(uri.clone())).await.unwrap();
+        assert_eq!(read.contents.len(), 1, "{kind}");
+        match &read.contents[0] {
+            ResourceContents::TextResourceContents { uri: u, text: t, .. } => {
+                assert_eq!(u, &uri);
+                assert_eq!(t, &expect, "{kind}");
+            }
+            other => panic!("{kind}: not text: {other:?}"),
+        }
+    }
+
+    // Не наш URI — `resource_not_found`, который SDK по протоколу
+    // 2026-07-28 отдаёт как `invalid_params` (SEP-2164); адрес вне кода —
+    // `invalid_params` с текстом отказа.
+    let e =
+        live.client.read_resource(ReadResourceRequestParams::new("vectre://img1/cfg/0x10")).await;
+    assert_eq!(invalid_params(e.unwrap_err()), "not a VectRE resource: vectre://img1/cfg/0x10");
+    let base =
+        call(&live, "open", serde_json::json!({ "path": path })).await.structured_content.unwrap()
+            ["base"]
+            .as_u64()
+            .unwrap();
+    let e = live
+        .client
+        .read_resource(ReadResourceRequestParams::new(format!(
+            "vectre://{image}/function/{base:#x}"
+        )))
+        .await;
+    let msg = invalid_params(e.unwrap_err());
+    assert_eq!(msg, format!("{base:#x} is not executable code in {path}"));
 }
