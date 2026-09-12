@@ -1,5 +1,6 @@
 use iced_x86::Register as R;
 use vect_ir::{Space, Varnode};
+use vect_lift::x86::X86Lifter;
 use vect_lift::x86::regfile::{self, AF, CF, DF, OF, PF, RIP, SF, ZF};
 
 #[test]
@@ -169,4 +170,20 @@ fn no_two_modelled_varnodes_share_a_byte() {
             assert!(!a.overlaps(b), "{a_name} и {b_name} делят байт");
         }
     }
+}
+
+#[test]
+fn every_modelled_register_lies_inside_exactly_one_slot() {
+    let layout = X86Lifter::new(64).layout();
+    for reg in iced_x86::Register::values() {
+        if let Some(vn) = regfile::varnode_of(reg) {
+            assert!(layout.slot_of(vn).is_some(), "{reg:?} → {vn} вне слотов");
+        }
+    }
+    for f in
+        [regfile::CF, regfile::PF, regfile::AF, regfile::ZF, regfile::SF, regfile::OF, regfile::DF]
+    {
+        assert!(layout.is_flag(f));
+    }
+    assert!(!layout.is_flag(Varnode::reg(0, 8)));
 }

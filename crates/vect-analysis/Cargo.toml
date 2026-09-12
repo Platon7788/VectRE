@@ -8,9 +8,13 @@ license.workspace      = true
 publish.workspace      = true
 
 [dependencies]
-vect-disasm.workspace = true
-vect-ir.workspace     = true
-rustc-hash.workspace  = true
+vect-disasm.workspace     = true
+vect-ir.workspace         = true
+vect-lift.workspace       = true
+vect-vir-interp.workspace = true
+rustc-hash.workspace      = true
+smallvec.workspace        = true
+thiserror.workspace       = true
 
 [dev-dependencies]
 iced-x86 = { workspace = true, features = ["code_asm"] }

@@ -7,7 +7,9 @@
 
 #![allow(dead_code)]
 
-pub mod state;
+// Состояния — общие для всех оракулов, живут в интерпретаторе (см.
+// `vect_vir_interp::states`); здесь — под прежним именем.
+pub use vect_vir_interp::states as state;
 
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};

@@ -1,0 +1,556 @@
+//! Построение SSA по Braun et al. «Simple and Efficient Construction of
+//! Static Single Assignment Form» (CC 2013): локальная нумерация, чтение
+//! переменной через предшественников, незавершённые φ для блоков, у
+//! которых ещё не все предшественники заполнены, удаление тривиальных φ.
+//! Доминаторы не нужны.
+//!
+//! Переменные — слоты `RegisterLayout` (и временные, каждый сам себе слот).
+//! Частичные доступы — явными кусками (спек §5.2).
+//!
+//! Два места, где это построение отходит от бумаги, потому что значения
+//! здесь — индексы в `SsaFunc::values`, а не узлы графа с переписываемыми
+//! ссылками:
+//!
+//! - Удалённая тривиальная φ остаётся в `current_def` тех блоков, которые
+//!   успели её прочитать. В бумаге узел φ превращается в прокси на замену;
+//!   здесь замена записывается в `forwarded`, и всякое чтение из
+//!   `current_def` проходит через неё.
+//! - Удалённая φ оставляет в `values` определение без определяющей φ, и
+//!   `validate()` справедливо считает это нарушением. Поэтому `finish`
+//!   перенумеровывает значения через `SsaFunc::compact`, выбрасывая
+//!   удалённые.
+
+use rustc_hash::FxHashMap;
+use smallvec::{SmallVec, smallvec};
+use vect_ir::{
+    BlockId, BlockIr, Cfg, Location, Op, OpCode, Operand, Origin, Phi, RegisterLayout, Space,
+    SsaBlock, SsaFunc, SsaOp, ValueId, Varnode,
+};
+
+use crate::LiftedFunc;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SsaBuildError {
+    /// Функция поднялась не целиком: SSA по функции с дырами лгала бы о
+    /// том, какая версия куда доходит.
+    #[error("функция поднята не целиком")]
+    Incomplete,
+    /// Варнод не лежит целиком ни в одном слоте раскладки — или он вообще не
+    /// регистр и не временная величина.
+    #[error("варнод {0} не лежит ни в одном слоте раскладки")]
+    NoSlot(Varnode),
+    /// У CFG нет входного блока.
+    #[error("у функции нет входного блока")]
+    NoEntry,
+    /// На входной блок ведёт ребро — точка входа внутри цикла. У φ в таком
+    /// блоке нет аргумента для значения слота на входе в функцию: аргументы
+    /// φ — по одному на предшественника, а у входа в функцию блока нет.
+    /// Алгоритм без этой проверки читал бы значение через единственного
+    /// предшественника и молча терял бы входное. Нужен синтетический входной
+    /// блок — а это решение про `SsaFunc` и исполнитель, не про построитель.
+    #[error("на входной блок ведёт ребро: точка входа внутри цикла")]
+    EntryHasPredecessors,
+    /// Временная величина прочитана раньше, чем записана в той же
+    /// инструкции. Лифтер нумерует временные с нуля в каждой инструкции, и
+    /// чтение через предшественников или из предыдущей инструкции молча
+    /// подсунуло бы чужое значение — а `validate()` этого не видит.
+    #[error("временная {0} прочитана раньше записи в своей инструкции")]
+    TempReadBeforeWrite(Varnode),
+}
+
+/// Построить SSA по поднятой функции.
+///
+/// Блоки заполняются в порядке арены `func.ir` — по адресам. Блок считается
+/// заполненным после перевода всех его операций и запечатывается, когда
+/// заполнены все его предшественники, — тогда φ в нём можно завершить.
+///
+/// Инварианты результата (`SsaFunc::validate`) проверяются только под
+/// `debug_assert!`: в release построение им не платит, и тот, кому нужна
+/// гарантия там, зовёт `validate()` сам.
+///
+/// # Errors
+///
+/// `Incomplete`, если хоть одна инструкция отказана лифтером; `NoEntry`,
+/// если у CFG нет входного блока; `EntryHasPredecessors`, если на него
+/// ведёт ребро; `NoSlot`, если операция читает или пишет варнод вне слотов
+/// раскладки; `TempReadBeforeWrite`, если временная читается раньше записи
+/// в своей инструкции.
+pub fn build_ssa(
+    func: &LiftedFunc,
+    cfg: &Cfg,
+    layout: &RegisterLayout,
+) -> Result<SsaFunc, SsaBuildError> {
+    if !func.is_complete() {
+        return Err(SsaBuildError::Incomplete);
+    }
+    let entry = cfg.entry().ok_or(SsaBuildError::NoEntry)?;
+    if cfg.blocks().any(|(_, bb)| bb.succs.contains(&entry)) {
+        return Err(SsaBuildError::EntryHasPredecessors);
+    }
+    let mut b = Builder::new(func, cfg, layout.clone(), entry);
+    for bi in func.ir.blocks() {
+        // Блок без предшественников — вход или недостижимый — запечатан
+        // до заполнения: тогда чтения в нём сразу дают Entry-значения,
+        // а не φ, которую тут же пришлось бы удалять как тривиальную.
+        b.seal_if_ready(bi.id);
+        b.fill_block(bi)?;
+        b.mark_filled_and_seal_ready(bi.id);
+    }
+    b.seal_all_remaining();
+    let ssa = b.finish();
+    debug_assert_eq!(ssa.validate(), Ok(()));
+    Ok(ssa)
+}
+
+struct Builder<'a> {
+    /// Операции Low с адресами, по индексу арены: `BlockIr::ops` — диапазон
+    /// в ней.
+    ops: Vec<(u64, &'a Op)>,
+    ssa: SsaFunc,
+    /// Идентификаторы блоков по индексу: `BlockId` снаружи не конструируется.
+    ids: Vec<BlockId>,
+    /// Текущее значение каждого слота — по блокам.
+    current_def: Vec<FxHashMap<Varnode, ValueId>>,
+    sealed: Vec<bool>,
+    filled: Vec<bool>,
+    /// φ, заведённые до запечатывания блока: аргументы им добавит `seal_block`.
+    incomplete: Vec<Vec<(Varnode, ValueId)>>,
+    /// `Origin::Entry` по слоту — одно значение на слот.
+    entry_values: FxHashMap<Varnode, ValueId>,
+    /// Чем заменена удалённая тривиальная φ (см. модульный комментарий).
+    forwarded: FxHashMap<ValueId, ValueId>,
+    /// Удалённые φ — выбрасываются из `values` в `finish`.
+    removed: Vec<bool>,
+    /// Где читается каждое φ-значение: φ (блок, её выход), у которых оно
+    /// среди аргументов, и операции (блок, индекс), у которых оно на входе.
+    /// Заменять при удалении тривиальной φ приходится только φ-значения, и
+    /// список использований делает замену пропорциональной им, а не всей
+    /// функции: обход функции на каждое удаление — это шестнадцать тысяч
+    /// удалений на сто тысяч операций у самой большой функции notepad.
+    /// Списки только растут; запись, уже заменённая, при следующей замене
+    /// просто не совпадёт.
+    phi_uses: FxHashMap<ValueId, Vec<(BlockId, ValueId)>>,
+    op_uses: FxHashMap<ValueId, Vec<(BlockId, usize)>>,
+    /// Адрес инструкции, чья операция переводится сейчас: его получают
+    /// синтетические `SubPiece`/`Piece` кусков.
+    addr: u64,
+    /// Инструкция, чьи операции переводятся сейчас: на её границе из
+    /// `current_def` выбрасываются временные — они живут внутри одной
+    /// инструкции, и версия из предыдущей не должна быть видна следующей.
+    insn: Option<(BlockId, u64)>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(func: &'a LiftedFunc, cfg: &Cfg, layout: RegisterLayout, entry: BlockId) -> Self {
+        let mut ssa = SsaFunc::new(layout, entry, func.entry, func.end);
+        let mut ids = Vec::with_capacity(cfg.len());
+        for (id, bb) in cfg.blocks() {
+            ids.push(id);
+            ssa.add_block(SsaBlock {
+                id,
+                start: bb.start,
+                end: bb.end,
+                phis: Vec::new(),
+                ops: Vec::new(),
+                succs: bb.succs.to_vec(),
+                preds: Vec::new(),
+                live_out_candidates: Vec::new(),
+            });
+        }
+        // `preds` — из `succs`, по возрастанию id предшественника.
+        for &id in &ids {
+            for succ in ssa.block(id).succs.clone() {
+                ssa.block_mut(succ).preds.push(id);
+            }
+        }
+        let n = ids.len();
+        Self {
+            ops: func.ir.ops().map(|(id, op)| (func.ir.addr_of(id), op)).collect(),
+            ssa,
+            ids,
+            current_def: vec![FxHashMap::default(); n],
+            sealed: vec![false; n],
+            filled: vec![false; n],
+            incomplete: vec![Vec::new(); n],
+            entry_values: FxHashMap::default(),
+            forwarded: FxHashMap::default(),
+            removed: Vec::new(),
+            phi_uses: FxHashMap::default(),
+            op_uses: FxHashMap::default(),
+            addr: 0,
+            insn: None,
+        }
+    }
+
+    // ── Переменные (Braun et al., §2) ────────────────────────────────────
+
+    fn write_variable(&mut self, block: BlockId, slot: Varnode, v: ValueId) {
+        self.current_def[block.index()].insert(slot, v);
+    }
+
+    fn read_variable(&mut self, block: BlockId, slot: Varnode) -> ValueId {
+        if let Some(&v) = self.current_def[block.index()].get(&slot) {
+            let v = self.resolve(v);
+            self.write_variable(block, slot, v);
+            return v;
+        }
+        self.read_variable_recursive(block, slot)
+    }
+
+    fn read_variable_recursive(&mut self, block: BlockId, slot: Varnode) -> ValueId {
+        let preds = self.ssa.block(block).preds.clone();
+        let v = if !self.sealed[block.index()] {
+            let phi = self.new_phi(block, slot);
+            self.incomplete[block.index()].push((slot, phi));
+            phi
+        } else if preds.is_empty() {
+            // Вход функции — или недостижимый блок.
+            self.entry_value(slot)
+        } else if preds.len() == 1 {
+            self.read_variable(preds[0], slot)
+        } else {
+            let phi = self.new_phi(block, slot);
+            // Записать до обхода предшественников: цикл вернётся сюда и
+            // прочитает эту же φ, а не заведёт вторую.
+            self.write_variable(block, slot, phi);
+            self.add_phi_operands(block, slot, phi)
+        };
+        self.write_variable(block, slot, v);
+        v
+    }
+
+    fn add_phi_operands(&mut self, block: BlockId, slot: Varnode, phi: ValueId) -> ValueId {
+        let preds = self.ssa.block(block).preds.clone();
+        for p in preds {
+            let arg = self.read_variable(p, slot);
+            self.phi_mut(block, phi).expect("φ ещё в блоке").args.push((p, arg));
+            self.note_phi_use(arg, block, phi);
+        }
+        self.try_remove_trivial_phi(block, phi)
+    }
+
+    /// φ, все аргументы которой — она сама или одно и то же значение,
+    /// заменяется этим значением. Если после замены тривиальной стала
+    /// другая φ, читавшая эту, — и она тоже.
+    fn try_remove_trivial_phi(&mut self, block: BlockId, phi: ValueId) -> ValueId {
+        let Some(p) = self.phi_ref(block, phi) else {
+            // Уже удалена вложенным вызовом — как пользователь другой
+            // тривиальной φ.
+            return self.resolve(phi);
+        };
+        let mut same: Option<ValueId> = None;
+        for &(_, arg) in &p.args {
+            if Some(arg) == same || arg == phi {
+                continue;
+            }
+            if same.is_some() {
+                return phi;
+            }
+            same = Some(arg);
+        }
+        let same = match same {
+            Some(s) => s,
+            // Ни одного настоящего аргумента: φ читает только себя — значение
+            // не определено ни на одном пути, и это значение слота на входе.
+            None => self.entry_value(self.slot_of_value(phi)),
+        };
+        let users = self.replace_uses(phi, same);
+        self.remove_phi(block, phi, same);
+        for (ub, u) in users {
+            if u != phi {
+                self.try_remove_trivial_phi(ub, u);
+            }
+        }
+        // `same` может быть одной из этих же φ — и уже удалённой каскадом:
+        // φ₁ = φ(φ₂, φ₂) заменяется на φ₂, а φ₂ = φ(φ₁, x) после замены
+        // становится φ(φ₂, x) и уходит вслед за ней. Вернуть φ₂ значило бы
+        // отдать вызывающему значение, которого больше нет.
+        self.resolve(same)
+    }
+
+    // ── Запечатывание ────────────────────────────────────────────────────
+
+    fn seal_block(&mut self, block: BlockId) {
+        for (slot, phi) in std::mem::take(&mut self.incomplete[block.index()]) {
+            self.add_phi_operands(block, slot, phi);
+        }
+        self.sealed[block.index()] = true;
+    }
+
+    fn seal_if_ready(&mut self, block: BlockId) {
+        if !self.sealed[block.index()]
+            && self.ssa.block(block).preds.iter().all(|p| self.filled[p.index()])
+        {
+            self.seal_block(block);
+        }
+    }
+
+    fn mark_filled_and_seal_ready(&mut self, block: BlockId) {
+        self.filled[block.index()] = true;
+        // Запечатать всех преемников, у которых все предшественники
+        // заполнены, — и себя, если цикл замкнут на себя.
+        for cand in std::iter::once(block).chain(self.ssa.block(block).succs.clone()) {
+            self.seal_if_ready(cand);
+        }
+    }
+
+    /// Хвосты: блоки, чей предшественник так и не заполнился, — быть их не
+    /// должно, потому что заполняются все блоки, но незапечатанный блок
+    /// оставил бы φ без аргументов.
+    fn seal_all_remaining(&mut self) {
+        for i in 0..self.ids.len() {
+            if !self.sealed[i] {
+                self.seal_block(self.ids[i]);
+            }
+        }
+    }
+
+    // ── Значения и φ ─────────────────────────────────────────────────────
+
+    fn new_phi(&mut self, block: BlockId, slot: Varnode) -> ValueId {
+        let output = self.ssa.new_value(Location::Slot(slot), slot.size, Origin::Phi);
+        self.ssa.block_mut(block).phis.push(Phi { output, args: Vec::new() });
+        output
+    }
+
+    fn entry_value(&mut self, slot: Varnode) -> ValueId {
+        if let Some(&v) = self.entry_values.get(&slot) {
+            return v;
+        }
+        let v = self.ssa.new_value(Location::Slot(slot), slot.size, Origin::Entry);
+        self.entry_values.insert(slot, v);
+        v
+    }
+
+    fn slot_of_value(&self, v: ValueId) -> Varnode {
+        match self.ssa.values[v.index()].location {
+            Location::Slot(s) => s,
+            Location::Scratch => unreachable!("у φ всегда есть слот"),
+        }
+    }
+
+    /// Куда в конце концов ведёт замена: φ могла быть заменена φ, которую
+    /// потом заменили тоже.
+    fn resolve(&self, mut v: ValueId) -> ValueId {
+        while let Some(&to) = self.forwarded.get(&v) {
+            v = to;
+        }
+        v
+    }
+
+    fn phi_ref(&self, block: BlockId, phi: ValueId) -> Option<&Phi> {
+        self.ssa.block(block).phis.iter().find(|p| p.output == phi)
+    }
+
+    fn phi_mut(&mut self, block: BlockId, phi: ValueId) -> Option<&mut Phi> {
+        self.ssa.block_mut(block).phis.iter_mut().find(|p| p.output == phi)
+    }
+
+    fn is_phi(&self, v: ValueId) -> bool {
+        self.ssa.values[v.index()].origin == Origin::Phi
+    }
+
+    fn note_phi_use(&mut self, v: ValueId, block: BlockId, user: ValueId) {
+        if self.is_phi(v) {
+            self.phi_uses.entry(v).or_default().push((block, user));
+        }
+    }
+
+    fn note_op_use(&mut self, v: ValueId, block: BlockId, index: usize) {
+        if self.is_phi(v) {
+            self.op_uses.entry(v).or_default().push((block, index));
+        }
+    }
+
+    /// Заменить все чтения `phi` на `to` — по спискам использований, а не
+    /// обходом функции, — и вернуть φ, которые её читали: им предстоит
+    /// проверка на тривиальность. `live_out_candidates` здесь не трогается:
+    /// он заполняется в `finish`, когда удалять уже нечего.
+    fn replace_uses(&mut self, phi: ValueId, to: ValueId) -> Vec<(BlockId, ValueId)> {
+        let users = self.phi_uses.remove(&phi).unwrap_or_default();
+        for &(ub, u) in &users {
+            if let Some(p) = self.phi_mut(ub, u) {
+                for (_, arg) in &mut p.args {
+                    if *arg == phi {
+                        *arg = to;
+                    }
+                }
+                self.note_phi_use(to, ub, u);
+            }
+        }
+        for (ob, index) in self.op_uses.remove(&phi).unwrap_or_default() {
+            for input in &mut self.ssa.block_mut(ob).ops[index].inputs {
+                if *input == Operand::Value(phi) {
+                    *input = Operand::Value(to);
+                }
+            }
+            self.note_op_use(to, ob, index);
+        }
+        users
+    }
+
+    fn remove_phi(&mut self, block: BlockId, phi: ValueId, replacement: ValueId) {
+        self.ssa.block_mut(block).phis.retain(|p| p.output != phi);
+        self.forwarded.insert(phi, replacement);
+        if self.removed.len() <= phi.index() {
+            self.removed.resize(phi.index() + 1, false);
+        }
+        self.removed[phi.index()] = true;
+    }
+
+    fn emit(&mut self, block: BlockId, op: SsaOp) {
+        let index = self.ssa.block(block).ops.len();
+        for input in &op.inputs {
+            if let Operand::Value(v) = *input {
+                self.note_op_use(v, block, index);
+            }
+        }
+        self.ssa.block_mut(block).ops.push(op);
+    }
+
+    // ── Перевод операций ─────────────────────────────────────────────────
+
+    fn fill_block(&mut self, bi: &BlockIr) -> Result<(), SsaBuildError> {
+        for i in bi.ops.clone() {
+            let (addr, op) = self.ops[i];
+            self.lower_op(bi.id, op, addr)?;
+        }
+        Ok(())
+    }
+
+    fn lower_op(&mut self, block: BlockId, op: &Op, addr: u64) -> Result<(), SsaBuildError> {
+        self.addr = addr;
+        if self.insn != Some((block, addr)) {
+            self.insn = Some((block, addr));
+            self.current_def[block.index()].retain(|vn, _| vn.space != Space::Temp);
+        }
+        // Все входы читаются до записи выхода — так же, как в Low.
+        let inputs: SmallVec<[Operand; 2]> =
+            op.inputs.iter().map(|vn| self.read_operand(block, *vn)).collect::<Result<_, _>>()?;
+        // Место уточнит `write_operand`: полная запись слота — версия слота,
+        // частичная — кусок, из которого версию соберёт `Piece`.
+        let output = op.output.map(|vn| self.ssa.new_value(Location::Scratch, vn.size, Origin::Op));
+        self.emit(block, SsaOp { code: op.code, output, inputs, addr });
+        if let (Some(vn), Some(out)) = (op.output, output) {
+            self.write_operand(block, vn, out)?;
+        }
+        Ok(())
+    }
+
+    fn read_operand(&mut self, block: BlockId, vn: Varnode) -> Result<Operand, SsaBuildError> {
+        match vn.space {
+            Space::Const => Ok(Operand::Const { value: vn.offset, size: vn.size }),
+            // Временная — сама себе слот и живёт внутри инструкции: читается
+            // только то, что эта же инструкция уже записала, и никогда —
+            // через предшественников.
+            Space::Temp => match self.current_def[block.index()].get(&vn) {
+                Some(&v) => Ok(Operand::Value(v)),
+                None => Err(SsaBuildError::TempReadBeforeWrite(vn)),
+            },
+            Space::Register => {
+                let slot = self.ssa.layout.slot_of(vn).ok_or(SsaBuildError::NoSlot(vn))?;
+                let cur = self.read_variable(block, slot);
+                if slot == vn {
+                    return Ok(Operand::Value(cur));
+                }
+                // Кусок слота — явным SubPiece; его результат — не слот, а
+                // синтетическое значение (Scratch): в регистровый файл его
+                // писать некуда.
+                let out = self.ssa.new_value(Location::Scratch, vn.size, Origin::Op);
+                self.emit(block, subpiece(out, cur, vn.offset - slot.offset, self.addr));
+                Ok(Operand::Value(out))
+            }
+            // Память в Low всегда через Load/Store с варнодом-адресом; прямых
+            // Ram-варнодов лифтер не порождает, а Stack в A2 не заведён.
+            Space::Ram | Space::Stack => Err(SsaBuildError::NoSlot(vn)),
+        }
+    }
+
+    /// Записать значение `x` (шириной `vn.size`) в `vn`: полная запись
+    /// делает `x` версией слота, частичная собирает новую версию из
+    /// нетронутых краёв текущей и `x` (спек §5.2).
+    fn write_operand(
+        &mut self,
+        block: BlockId,
+        vn: Varnode,
+        x: ValueId,
+    ) -> Result<(), SsaBuildError> {
+        let slot = self.ssa.layout.slot_of(vn).ok_or(SsaBuildError::NoSlot(vn))?;
+        if slot == vn {
+            self.ssa.values[x.index()].location = Location::Slot(slot);
+            self.write_variable(block, slot, x);
+            return Ok(());
+        }
+        let cur = self.read_variable(block, slot);
+        let addr = self.addr;
+        let lo_w = (vn.offset - slot.offset) as u16;
+        let hi_w = (slot.end() - vn.end()) as u16;
+        let mut acc = x;
+        if lo_w > 0 {
+            let lo = self.ssa.new_value(Location::Scratch, lo_w, Origin::Op);
+            self.emit(block, subpiece(lo, cur, 0, addr));
+            let joined = self.ssa.new_value(Location::Scratch, lo_w + vn.size, Origin::Op);
+            self.emit(block, piece(joined, acc, lo, addr));
+            acc = joined;
+        }
+        if hi_w > 0 {
+            let hi = self.ssa.new_value(Location::Scratch, hi_w, Origin::Op);
+            self.emit(block, subpiece(hi, cur, vn.end() - slot.offset, addr));
+            let joined = self.ssa.new_value(Location::Scratch, slot.size, Origin::Op);
+            self.emit(block, piece(joined, hi, acc, addr));
+            acc = joined;
+        }
+        self.ssa.values[acc.index()].location = Location::Slot(slot);
+        self.write_variable(block, slot, acc);
+        Ok(())
+    }
+
+    // ── Завершение ───────────────────────────────────────────────────────
+
+    /// Заполнить `live_out_candidates` и выбросить удалённые φ из `values`.
+    fn finish(mut self) -> SsaFunc {
+        // Текущее значение каждого регистрового слота на выходе каждого
+        // блока — включая слоты, которых блок не касался: их версия
+        // доходит от предшественников, и DCE, укореняясь в этом списке,
+        // обязан её увидеть. Все блоки запечатаны, так что чтение здесь
+        // заводит только те φ, что действительно сливают разные версии.
+        //
+        // Сначала все чтения, потом снимок: удаление тривиальной φ при
+        // чтении в одном блоке не должно застать уже записанный список
+        // другого.
+        let slots = self.ssa.layout.slots().to_vec();
+        let ids = self.ids.clone();
+        for &block in &ids {
+            for &s in &slots {
+                self.read_variable(block, s);
+            }
+        }
+        for &block in &ids {
+            let out: Vec<(Varnode, ValueId)> =
+                slots.iter().map(|&s| (s, self.read_variable(block, s))).collect();
+            self.ssa.block_mut(block).live_out_candidates = out;
+        }
+        let mut ssa = self.ssa;
+        ssa.compact(&self.removed);
+        ssa
+    }
+}
+
+fn subpiece(out: ValueId, from: ValueId, byte_offset: u64, addr: u64) -> SsaOp {
+    SsaOp {
+        code: OpCode::SubPiece,
+        output: Some(out),
+        inputs: smallvec![Operand::Value(from), Operand::Const { value: byte_offset, size: 1 }],
+        addr,
+    }
+}
+
+/// `out = hi:lo` — старшая часть первым входом, как у `mul`.
+fn piece(out: ValueId, hi: ValueId, lo: ValueId, addr: u64) -> SsaOp {
+    SsaOp {
+        code: OpCode::Piece,
+        output: Some(out),
+        inputs: smallvec![Operand::Value(hi), Operand::Value(lo)],
+        addr,
+    }
+}

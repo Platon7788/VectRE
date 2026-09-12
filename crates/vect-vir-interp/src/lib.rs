@@ -8,9 +8,11 @@
 #![forbid(unsafe_code)]
 
 mod eval;
+mod ssa_run;
+pub mod states;
 
 use rustc_hash::FxHashMap;
-use vect_ir::{FuncIr, Op, OpCode, Space, Varnode};
+use vect_ir::{BlockIr, FuncIr, Op, OpCode, Space, Varnode};
 
 use eval::{divide, eval, mask};
 
@@ -39,6 +41,13 @@ pub enum InterpError {
     /// страховка от того, что он забыл.
     #[error("ran out of fuel after {fuel} ops")]
     OutOfFuel { fuel: usize },
+    /// Операция или φ в SSA читает значение, которого исполнение ещё не
+    /// произвело. Это не свойство кода, а нарушение инвариантов SSA —
+    /// `validate()` такую функцию отверг бы, — но исполнитель получает
+    /// `SsaFunc` откуда угодно, и отвечать на неё обязан ошибкой, а не
+    /// паникой или нулём.
+    #[error("SSA value #{0} is read before it is defined")]
+    UndefinedValue(u32),
 }
 
 /// Чем закончилось исполнение [`Machine::run`].
@@ -331,6 +340,27 @@ impl Machine {
     /// начинается с первой операции; а если настоящей операции до `exit` за
     /// входом нет вовсе, это вход мимо кода — `Left(entry)`, а не выход. `fuel`
     /// — верхняя граница числа операций; пустой `ir` — сразу выход.
+    ///
+    /// Если у `ir` есть блоки ([`FuncIr::blocks`]), функция — это её блоки,
+    /// а не всё между первым и последним адресом: у функции из нескольких
+    /// кусков (хвостовые переходы в другие функции, `.pdata` с границей)
+    /// между блоками лежат разрывы, и переход в разрыв — уход наружу, а не
+    /// «`nop`, продолжаем со следующей операции»; иначе `call` на адрес в
+    /// разрыве исполнял бы чужой блок. Правила: цель внутри блока — этот
+    /// блок (с первой операции по адресу `>= t`, а если её нет — с конца
+    /// блока, как с цели перехода); проваливание за последнюю операцию
+    /// блока — на его `end`, разбираемый как цель; всё, что ни в одном
+    /// блоке, — `Left`. С [`Machine::run_ssa`] это совпадает не целиком:
+    /// тот знает только **начала** блоков, и цель в середине блока для него
+    /// `Left`, а здесь — этот блок с ближайшей операции. У оракула 2
+    /// разница не проявляется (цели переходов в Low — константы на начала
+    /// блоков; см. `run_ssa`). И вызов — `Call`/`CallInd` — при
+    /// блоках всегда уход на цель, даже если цель — блок этой же функции:
+    /// вызов не ребро CFG (`recover_cfg` его не проводит), и функция,
+    /// зовущая то, куда потом уходит хвостовым переходом, держит блоки
+    /// вызываемого как свои, — исполнять их по вызову значило бы исполнять
+    /// чужую функцию. Без блоков (срез инструкций оракула 1) вызов внутрь
+    /// среза — переход, как у эмулятора.
     pub fn run(
         &mut self,
         ir: &FuncIr,
@@ -366,7 +396,25 @@ impl Machine {
             return Ok(Stop::Exit);
         }
 
-        let resolve = |t: u64, kind: Kind| -> Step {
+        let blocks = ir.blocks();
+        // Блок, содержащий адрес: блоки лежат по возрастанию `start` и не
+        // перекрываются (`add_block` это проверяет), так что это двоичный
+        // поиск по `start` и одна проверка `end`.
+        let block_of = |t: u64| -> Option<&BlockIr> {
+            let i = blocks.partition_point(|b| b.start <= t).checked_sub(1)?;
+            (t < blocks[i].end).then(|| &blocks[i])
+        };
+        // Куда проваливается операция, если переход не взят: `None` — на
+        // следующую операцию арены, `Some(end)` — она последняя в блоке, и
+        // дальше конец блока разбирается как цель.
+        let mut fall: Vec<Option<u64>> = vec![None; ops.len()];
+        for b in blocks {
+            if !b.ops.is_empty() {
+                fall[b.ops.end - 1] = Some(b.end);
+            }
+        }
+
+        let resolve_flat = |t: u64, kind: Kind| -> Step {
             if t == exit {
                 return Step::Exit;
             }
@@ -394,6 +442,29 @@ impl Machine {
                 }
             }
         };
+        let resolve_blocks = |mut t: u64| -> Step {
+            loop {
+                if t == exit {
+                    return Step::Exit;
+                }
+                let Some(b) = block_of(t) else { return Step::Left(t) };
+                if let Some(&at) = first.get(&t) {
+                    return Step::At(at);
+                }
+                // Внутри блока, но не на операции: `nop`. Первая операция
+                // блока по адресу `>= t`, а если блок ими и кончается — его
+                // конец, как цель перехода. `end > t`, так что цикл идёт
+                // вперёд по адресам и кончается.
+                let idx = b.ops.start + addrs[b.ops.clone()].partition_point(|&a| a < t);
+                if idx < b.ops.end {
+                    return Step::At(idx);
+                }
+                t = b.end;
+            }
+        };
+        let resolve = |t: u64, kind: Kind| -> Step {
+            if blocks.is_empty() { resolve_flat(t, kind) } else { resolve_blocks(t) }
+        };
 
         let mut pc = match resolve(entry, Kind::Entry) {
             Step::At(at) => at,
@@ -408,21 +479,34 @@ impl Machine {
             spent += 1;
             self.next = None;
             self.step_op(ops[pc])?;
-            match self.next.take() {
-                None => {
-                    pc += 1;
-                    if pc == ops.len() {
-                        return Ok(Stop::Exit);
-                    }
+            let target = match self.next.take() {
+                Some(target) if !blocks.is_empty() && is_call(ops[pc]) => {
+                    return Ok(Stop::Left(target));
                 }
-                Some(target) => match resolve(target, Kind::Target) {
-                    Step::At(at) => pc = at,
-                    Step::Exit => return Ok(Stop::Exit),
-                    Step::Left(t) => return Ok(Stop::Left(t)),
+                Some(target) => target,
+                None => match fall[pc] {
+                    Some(end) => end,
+                    None => {
+                        pc += 1;
+                        if pc == ops.len() {
+                            return Ok(Stop::Exit);
+                        }
+                        continue;
+                    }
                 },
+            };
+            match resolve(target, Kind::Target) {
+                Step::At(at) => pc = at,
+                Step::Exit => return Ok(Stop::Exit),
+                Step::Left(t) => return Ok(Stop::Left(t)),
             }
         }
     }
+}
+
+/// Вызов — на уровне функции уход, а не переход (см. [`Machine::run`]).
+pub(crate) fn is_call(op: &Op) -> bool {
+    matches!(op.code, OpCode::Call | OpCode::CallInd)
 }
 
 fn le_bytes_to_u128(bytes: &[u8]) -> u128 {

@@ -9,12 +9,13 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use vect_analysis::{discover_functions, recover_cfg};
+use vect_analysis::{build_ssa, discover_functions, lift_function, recover_cfg, run_passes};
 use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
 
 mod census;
+mod ssa_census;
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -45,6 +46,16 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Напечатать SSA одной функции после проходов.
+    Ssa {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+        /// Печатать SSA до проходов — как её построил построитель.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -54,6 +65,14 @@ enum Command {
         /// Печатать и таблицу интринсиков.
         #[arg(long)]
         intrinsics: bool,
+    },
+    /// Перепись SSA по всему образу: Low против SSA после проходов на
+    /// каждой функции.
+    SsaCensus {
+        path: String,
+        /// Сколько начальных состояний прогонять на функцию (до 32).
+        #[arg(long, default_value_t = 4)]
+        states: usize,
     },
 }
 
@@ -67,7 +86,9 @@ fn main() -> Result<()> {
         Command::Functions { path } => functions(&path),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Vir { path, addr } => vir(&path, addr),
+        Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
+        Command::SsaCensus { path, states } => ssa_census(&path, states),
     }
 }
 
@@ -174,6 +195,44 @@ fn vir(path: &str, addr: u64) -> Result<()> {
     Ok(())
 }
 
+/// SSA одной функции: то, что стадия A3 строит поверх подъёма, — блоки с
+/// адресами, φ, операции над версиями слотов.
+///
+/// Функция с отказом лифтера не печатается вовсе: SSA по функции с дырами
+/// лгала бы о том, какая версия куда доходит (`SsaBuildError::Incomplete`),
+/// и вместо неё печатаются сами отказы — адрес и причина.
+fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
+    let (image, dis, _, bounds) = load(path)?;
+    let limit = bounds.iter().find(|(b, _)| *b == addr).map(|(_, e)| *e);
+    let cfg = recover_cfg(&image, &dis, addr, limit);
+    if cfg.is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let lifter = X86Lifter::new(image.bits());
+    let lifted = lift_function(&image, &dis, &cfg, &lifter);
+    if !lifted.is_complete() {
+        for r in &lifted.refused {
+            println!("{:#018x}  ОТКАЗ: {}", r.addr, r.error);
+        }
+        bail!("{addr:#x}: функция поднята не целиком, отказов {}", lifted.refused.len());
+    }
+    let mut ssa = build_ssa(&lifted, &cfg, &lifter.layout())
+        .with_context(|| format!("{addr:#x}: SSA не построена"))?;
+    if !raw {
+        run_passes(&mut ssa);
+    }
+
+    println!(
+        "{path}: {}-bit, функция {addr:#x}..{:#x}, {} блоков{}",
+        image.bits(),
+        lifted.end,
+        ssa.blocks.len(),
+        if raw { ", до проходов" } else { "" }
+    );
+    print!("{}", ssa_census::render_ssa(&lifted, &ssa));
+    Ok(())
+}
+
 /// Перепись покрытия лифтера: не впечатление от пары примеров, а число по
 /// всем блокам всех найденных функций образа.
 fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
@@ -218,5 +277,72 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
             println!("    {:<40} {:>7}", format!("{code:?}"), t.intrinsic);
         }
     }
+    Ok(())
+}
+
+/// Перепись SSA (спек §2): сколько функций поднято целиком, сколько
+/// согласны с Low на всех состояниях, сколько — по отказу, сколько
+/// разошлись (обязано быть ноль), и что стало с флагами.
+fn ssa_census(path: &str, states: usize) -> Result<()> {
+    let (image, dis, seeds, bounds) = load(path)?;
+    let lifter = X86Lifter::new(image.bits());
+    let started = std::time::Instant::now();
+    let c = ssa_census::take(&image, &dis, &lifter, &seeds, &bounds, states);
+    let elapsed = started.elapsed();
+
+    println!(
+        "{path}: {}-bit, {} функций, состояний на функцию {}",
+        image.bits(),
+        c.functions,
+        c.states
+    );
+    println!(
+        "  поднято целиком {}, согласны {}, по отказу {}, расходятся {}",
+        c.complete,
+        c.same,
+        c.same_error,
+        c.diverged.len()
+    );
+    let removed = c.flags.low_flag_ops.saturating_sub(c.flags.ssa_flag_ops);
+    println!(
+        "  флаговых операций: в Low {}, в SSA {} (удалено {removed}, {:.1}%), чтений флагов осталось {}",
+        c.flags.low_flag_ops,
+        c.flags.ssa_flag_ops,
+        100.0 * removed as f64 / c.flags.low_flag_ops.max(1) as f64,
+        c.flags.ssa_flag_reads
+    );
+    // Пустой заголовок без строк читается как оборванный вывод: «нет» —
+    // и это лучшая из строк переписи.
+    if c.diverged.is_empty() {
+        println!("  расходятся: нет");
+    } else {
+        println!("  расходятся:");
+        for (addr, what) in c.diverged.iter().take(10) {
+            println!("    {addr:#018x}  {what}");
+        }
+    }
+    if c.liveness_violations.is_empty() {
+        println!("  нарушений живости у вызовов в слияниях: нет");
+    } else {
+        println!("  нарушений живости у вызовов в слияниях: {}", c.liveness_violations.len());
+        for (addr, what) in c.liveness_violations.iter().take(10) {
+            println!("    {addr:#018x}  {what}");
+        }
+    }
+    for (title, table) in
+        [("по отказу", &c.error_reasons), ("не дошли до сравнения", &c.incomplete_reasons)]
+    {
+        if table.is_empty() {
+            println!("  {title}: нет");
+            continue;
+        }
+        println!("  {title}:");
+        let mut reasons: Vec<_> = table.iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for (why, n) in reasons.into_iter().take(10) {
+            println!("    {n:>6}  {why}");
+        }
+    }
+    println!("  время {:.1} с", elapsed.as_secs_f64());
     Ok(())
 }

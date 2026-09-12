@@ -939,8 +939,12 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "rustc-hash",
+ "smallvec",
+ "thiserror",
  "vect-disasm",
  "vect-ir",
+ "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]
@@ -955,6 +959,7 @@ dependencies = [
  "vect-image",
  "vect-ir",
  "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]

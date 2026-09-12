@@ -290,3 +290,34 @@ fn addr_of_gives_back_the_address_an_operation_was_pushed_with() {
     assert_eq!(ir.addr_of(a), 0x1000);
     assert_eq!(ir.addr_of(b), 0x2000);
 }
+
+#[test]
+fn truncate_discards_operations_pushed_after_a_partial_lift() {
+    // Сценарий `add_register_terms`: адрес операнда наполовину посчитан, а
+    // потом инструкция отказывает на индексном регистре, которого модель не
+    // знает. Откат обязан вернуть арену туда, где она была до отказавшей
+    // инструкции, а не куда-то ещё.
+    let mut ir = FuncIr::new();
+    ir.push(0x1000, Op::new(OpCode::Return, &[]));
+    let before = ir.len();
+    ir.push(0x1004, Op::with_output(OpCode::Copy, Varnode::temp(0, 8), &[Varnode::reg(0, 8)]));
+    ir.push(0x1004, Op::with_output(OpCode::Copy, Varnode::temp(16, 8), &[Varnode::reg(8, 8)]));
+
+    ir.truncate(before);
+
+    assert_eq!(ir.len(), before);
+    assert_eq!(ir.ops_at(0x1004).count(), 0, "операции отказавшей инструкции не должны остаться");
+    assert_eq!(ir.op(ir.ops().next().unwrap().0).code, OpCode::Return, "предыдущая операция цела");
+}
+
+#[test]
+#[should_panic(expected = "truncate")]
+fn truncate_refuses_to_cut_into_an_already_closed_block() {
+    let mut ir = FuncIr::new();
+    ir.push(0x1000, Op::new(OpCode::Return, &[]));
+    let mut cb = vect_ir::CfgBuilder::new(0x1000);
+    let b0 = cb.add_block(0x1000, 0x1001);
+    ir.add_block(b0, 0x1000, 0x1001, 0..1);
+
+    ir.truncate(0);
+}

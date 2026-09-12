@@ -1,5 +1,5 @@
 use iced_x86::Register as R;
-use vect_ir::Varnode;
+use vect_ir::{RegisterLayout, Varnode};
 
 /// Размер регистрового файла в байтах.
 ///
@@ -168,4 +168,18 @@ fn is_high_byte(reg: R) -> bool {
 /// нему не относится.
 pub fn is_general_purpose(reg: R) -> bool {
     gp_index(reg).is_some()
+}
+
+/// Разбиение регистрового файла на слоты для SSA: шестнадцать общих по 8,
+/// семь флагов по 1 (каждый — свой слот и помечен флагом), `RIP`, базы
+/// сегментов по 8, шестнадцать xmm по 16. Всё, что `varnode_of` умеет
+/// назвать, лежит целиком в одном из них — тест `regfile_test.rs` это
+/// проверяет по всем регистрам iced.
+pub fn layout() -> RegisterLayout {
+    let mut slots: Vec<Varnode> = (0..16).map(|n| Varnode::reg(n * 8, 8)).collect();
+    let flags = [CF, PF, AF, ZF, SF, OF, DF];
+    slots.extend(flags);
+    slots.extend([RIP, FS_BASE, GS_BASE]);
+    slots.extend((0..16).map(xmm));
+    RegisterLayout::new(slots, flags.to_vec())
 }

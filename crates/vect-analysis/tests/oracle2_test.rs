@@ -1,0 +1,798 @@
+//! Оракул 2: SSA, построенная `build_ssa`, исполняется так же, как Low, на
+//! каждом из 32 состояний. Первая половина — без проходов (расхождение —
+//! ошибка построения или исполнителя); вторая — после `run_passes`
+//! (расхождение — ошибка прохода).
+
+mod oracle2;
+
+use iced_x86::code_asm::*;
+use oracle2::{Agreement, Divergence2, Oracle2};
+use vect_analysis::{eliminate_dead, propagate_copies, run_passes};
+use vect_ir::{Location, OpCode, Operand, SsaFunc, SsaOp};
+use vect_vir_interp::Stop;
+
+const STATES: usize = oracle2::state::STATES;
+
+/// Проходов нет: проверяется само построение.
+fn none(_: &mut SsaFunc) {}
+
+/// Все состояния согласны — и не по отказу.
+fn all_same(result: Result<Vec<Agreement>, Divergence2>) -> Vec<Stop> {
+    let agreements = result.unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    agreements
+        .into_iter()
+        .map(|a| match a {
+            Agreement::Same(stop) => stop,
+            Agreement::SameError(e) => panic!("согласие по отказу там, где ждали исполнения: {e}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_straight_line_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.mov(rax, 1i64)?;
+            a.add(rax, 2i32)?;
+            a.xor(rcx, rax)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_compare_with_two_exits_agrees_on_both_sides_of_the_branch() {
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut less = a.create_label();
+            a.cmp(rax, rcx)?;
+            a.jl(less)?;
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut less)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        none,
+    ));
+    // `ret` уходит по адресу со стека — наружу, на обеих сторонах одинаково.
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn a_loop_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            let mut head = a.create_label();
+            a.and(rcx, 63i32)?;
+            a.inc(rcx)?;
+            a.set_label(&mut head)?;
+            a.add(rax, rcx)?;
+            a.loop_(head)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_rep_stosq_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            a.rep().stosq()?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_partial_write_then_a_full_read_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.mov(al, 1u32)?;
+            a.mov(rcx, rax)?;
+            a.mov(ah, cl)?;
+            a.mov(rdx, rax)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn an_adc_after_an_add_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.add(rax, rcx)?;
+            a.adc(rdx, rbx)?;
+            a.ret()
+        },
+        none,
+    ));
+}
+
+#[test]
+fn a_call_outside_leaves_on_both_sides() {
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rax, 0x9000i64)?;
+            a.call(rax)?;
+            a.ret()
+        },
+        none,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+}
+
+#[test]
+fn a_jump_into_a_gap_between_blocks_leaves_on_both_sides() {
+    // Форма из notepad64 (`0x140008c70`): функция из нескольких кусков, и
+    // переход на адрес между её блоками — внутри адресного размаха, но ни в
+    // одном блоке. Здесь `gap` недостижим по CFG (`jmp rax` ребра не даёт,
+    // а сам `jmp` блок закрывает), и SSA его не знает: цель — снаружи. Low,
+    // разбиравший цель как «nop, продолжаем со следующей операции»,
+    // исполнял чужой блок.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut gap = a.create_label();
+            let mut tail = a.create_label();
+            a.test(ecx, ecx)?;
+            a.jne(tail)?;
+            a.lea(rax, qword_ptr(gap))?;
+            a.jmp(rax)?;
+            a.set_label(&mut gap)?;
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut tail)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        none,
+    ));
+    // Состояние #1 — нули: `ecx == 0`, переход в разрыв — уход на адрес
+    // внутри размаха функции, а не `Left(0)` со стека, куда вёл бы
+    // исполненный `ret` чужого блока.
+    assert!(
+        matches!(stops[1], Stop::Left(a) if a > oracle2::CODE && a < oracle2::CODE + 0x20),
+        "{stops:?}"
+    );
+}
+
+#[test]
+fn a_call_into_a_block_of_the_function_leaves_on_both_sides() {
+    // Форма из wintrust64 (`0x180032b50`): функция зовёт `helper` и потом
+    // уходит в него хвостовым `jmp` — CFG держит его блок как свой. Low мог
+    // бы исполнить `helper` по вызову как переход и вернуться по `ret`; SSA
+    // не может — у `helper` один предшественник, конец входного блока, и
+    // его версии там ещё не произведены. Вызов — не ребро, обе стороны на
+    // нём уходят.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut helper = a.create_label();
+            a.mov(rbx, rcx)?;
+            a.call(helper)?;
+            a.lea(rcx, qword_ptr(rbx + 0x40))?;
+            a.jmp(helper)?;
+            a.set_label(&mut helper)?;
+            a.mov(rax, rcx)?;
+            a.ret()
+        },
+        none,
+    ));
+    assert!(
+        stops
+            .iter()
+            .all(|s| matches!(s, Stop::Left(a) if *a > oracle2::CODE && *a < oracle2::CODE + 0x20)),
+        "{stops:?}"
+    );
+}
+
+#[test]
+fn an_unmapped_read_is_the_same_error_on_both_sides() {
+    let o = Oracle2::new(64);
+    let agreements = o
+        .check(
+            |a| {
+                a.mov(rax, qword_ptr(0x10))?;
+                a.ret()
+            },
+            none,
+        )
+        .unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    for a in agreements {
+        match a {
+            Agreement::SameError(e) => assert!(e.contains("unmapped"), "{e}"),
+            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_sabotaged_ssa_diverges() {
+    // Ворота: оракул, неспособный упасть, — не оракул. Одна константа в
+    // SSA подменяется — и сравнение обязано это увидеть.
+    let o = Oracle2::new(64);
+    let result = o.check(
+        |a| {
+            a.mov(rax, 1i64)?;
+            a.add(rax, 2i32)?;
+            a.ret()
+        },
+        |ssa| {
+            // Первая константа функции — единица из `mov rax, 1`.
+            let slot = ssa
+                .blocks
+                .iter_mut()
+                .flat_map(|b| b.ops.iter_mut())
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|input| matches!(input, Operand::Const { .. }))
+                .expect("в функции есть константа");
+            *slot = Operand::Const { value: 0x41, size: 8 };
+        },
+    );
+    let d = result.expect_err("испорченная SSA обязана разойтись");
+    assert!(d.what.contains("rax"), "{d}");
+}
+
+// ── С проходами: копии → условия → DCE ───────────────────────────────────
+//
+// Расхождение здесь — ошибка прохода: оракул — судья, ожидание не правится.
+
+#[test]
+fn passes_a_compare_before_ret_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.cmp(rax, rcx)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_compare_with_two_exits_agrees() {
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut less = a.create_label();
+            a.cmp(rax, rcx)?;
+            a.jl(less)?;
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut less)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn passes_an_adc_after_an_add_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.add(rax, rcx)?;
+            a.adc(rdx, rbx)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_cmov_from_memory_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.test(rax, rax)?;
+            a.cmovz(rax, qword_ptr(rsp + 8))?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_pushfq_after_a_compare_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.cmp(rax, rcx)?;
+            a.pushfq()?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_partial_write_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.mov(al, 1u32)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_loop_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            let mut head = a.create_label();
+            a.and(rcx, 63i32)?;
+            a.inc(rcx)?;
+            a.set_label(&mut head)?;
+            a.add(rax, rcx)?;
+            a.loop_(head)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_rep_stosq_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            a.rep().stosq()?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_move_between_registers_agrees() {
+    // Первый же `mov r, r`: после протяжки копий читателей у `rax#1` нет,
+    // но регистр на выходе обязан быть записан.
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.mov(rax, rcx)?;
+            a.add(rdx, rax)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_call_outside_sees_the_registers_at_the_call() {
+    // `rcx` перезаписан после вызова в том же блоке: в конце блока живёт 7,
+    // а вызываемый видит 5 — и обе стороны останавливаются на вызове.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rcx, 5i64)?;
+            a.mov(rax, 0x9000i64)?;
+            a.call(rax)?;
+            a.mov(rcx, 7i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+}
+
+#[test]
+fn passes_a_function_ending_in_a_conditional_jump_keeps_what_the_fall_through_sees() {
+    // Функция кончается `jl` назад: взятая дорога — в блок, невзятая —
+    // наружу, за границу функции, где в CFG нет ни блока, ни дуги. `rcx`,
+    // записанный в блоке с `jl`, обязан дойти до выхода — граница функции
+    // и есть `exit` исполнителя.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check_bounded(
+        |a| {
+            let mut head = a.create_label();
+            let mut end = a.create_label();
+            a.and(rax, 63i32)?;
+            a.and(rbx, 63i32)?;
+            a.set_label(&mut head)?;
+            a.inc(rax)?;
+            a.mov(rcx, 5i64)?;
+            a.cmp(rax, rbx)?;
+            a.jl(head)?;
+            a.set_label(&mut end)?;
+            // За границей функции: байты есть, но они не её.
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            Ok(end)
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Exit), "{stops:?}");
+}
+
+#[test]
+fn passes_a_call_in_a_merge_block_sees_the_register_of_the_taken_branch() {
+    // rdx = 1 по невзятой дороге, rdx = 2 по взятой (её блок стоит по
+    // адресу позже и в `preds` — вторым); в блоке слияния rdx впервые
+    // пишется *после* вызова, φ для него нет, и вызов видит версию
+    // предшественника. На 32 состояниях `jl` берётся и не берётся — обе
+    // дороги исполняются, и на каждой вызываемый обязан видеть свою.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut less = a.create_label();
+            let mut merge = a.create_label();
+            a.cmp(rax, rcx)?;
+            a.jl(less)?;
+            a.mov(rdx, 1i64)?;
+            a.jmp(merge)?;
+            a.set_label(&mut less)?;
+            a.mov(rdx, 2i64)?;
+            a.set_label(&mut merge)?;
+            a.mov(rbx, 0x9000i64)?;
+            a.call(rbx)?;
+            a.mov(rdx, 3i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+}
+
+#[test]
+fn passes_a_rep_at_the_function_bound_leaves_with_the_register_it_sees() {
+    // Виток `rep stosb` начинается `CBranch` на следующую инструкцию —
+    // первой операцией блока; граница функции сразу за `rep`, и за ней ни
+    // блока, ни дуги: уход наружу — из середины блока. `rdx = 7` обязан
+    // дойти до выхода.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check_bounded(
+        |a| {
+            let mut end = a.create_label();
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, ptr(rsp - 0x100))?;
+            a.mov(rdx, 7i64)?;
+            a.rep().stosb()?;
+            a.set_label(&mut end)?;
+            a.ret()?;
+            Ok(end)
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Exit), "{stops:?}");
+}
+
+/// DCE, считающий флаги мёртвыми везде — и там, где их читают: настоящие
+/// проходы, а после них выбрасывается всякая операция с выходом во
+/// флаг-слот. Одна строка отличия от честного правила — «флаг жив, если его
+/// читают».
+fn eliminate_dead_wrongly_treating_flags_as_dead_everywhere(ssa: &mut SsaFunc) {
+    run_passes(ssa);
+    let flag_output = |ssa: &SsaFunc, op: &SsaOp| {
+        op.output.is_some_and(|o| match ssa.values[o.index()].location {
+            Location::Slot(slot) => ssa.layout.is_flag(slot),
+            Location::Scratch => false,
+        })
+    };
+    for i in 0..ssa.blocks.len() {
+        let mut ops = std::mem::take(&mut ssa.blocks[i].ops);
+        ops.retain(|op| !flag_output(ssa, op));
+        ssa.blocks[i].ops = ops;
+    }
+}
+
+#[test]
+fn a_dce_that_kills_read_flags_diverges_on_adc() {
+    // Мутационные ворота: оракул обязан заметить пропавший CF между `add`
+    // и `adc` — SSA спотыкается о непроизведённое значение (`adc` читает
+    // CF, которого никто не записал), Low доходит до `ret`. Расхождение —
+    // по исходу, на первом же состоянии.
+    let o = Oracle2::new(64);
+    let result = o.check(
+        |a| {
+            a.add(rax, rcx)?;
+            a.adc(rdx, rbx)?;
+            a.ret()
+        },
+        eliminate_dead_wrongly_treating_flags_as_dead_everywhere,
+    );
+    let d = result.expect_err("DCE без правила о живых флагах обязан разойтись");
+    assert_eq!(d.what, "исход", "{d}");
+    assert_eq!(d.state, 0, "{d}");
+    assert!(d.low.starts_with("Left("), "Low доходит до `ret`: {d}");
+    assert!(d.ssa.contains("is read before it is defined"), "SSA читает непроизведённый CF: {d}");
+}
+
+// ── Свёртка условий ──────────────────────────────────────────────────────
+
+type Jcc = fn(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>;
+
+const JUMPS: [(&str, Jcc); 16] = [
+    ("jl", |a, l| a.jl(l)),
+    ("jge", |a, l| a.jge(l)),
+    ("jle", |a, l| a.jle(l)),
+    ("jg", |a, l| a.jg(l)),
+    ("jb", |a, l| a.jb(l)),
+    ("jae", |a, l| a.jae(l)),
+    ("jbe", |a, l| a.jbe(l)),
+    ("ja", |a, l| a.ja(l)),
+    ("je", |a, l| a.je(l)),
+    ("jne", |a, l| a.jne(l)),
+    ("js", |a, l| a.js(l)),
+    ("jns", |a, l| a.jns(l)),
+    ("jo", |a, l| a.jo(l)),
+    ("jno", |a, l| a.jno(l)),
+    ("jp", |a, l| a.jp(l)),
+    ("jnp", |a, l| a.jnp(l)),
+];
+
+#[test]
+fn passes_every_jcc_after_a_compare_agrees() {
+    let o = Oracle2::new(64);
+    for (name, jcc) in JUMPS {
+        let result = o.check(
+            |a| {
+                let mut taken = a.create_label();
+                a.cmp(rax, rcx)?;
+                jcc(a, taken)?;
+                a.mov(rdx, 1i64)?;
+                a.ret()?;
+                a.set_label(&mut taken)?;
+                a.mov(rdx, 2i64)?;
+                a.ret()
+            },
+            run_passes,
+        );
+        all_same(result.map_err(|d| panic!("{name}: {d}")));
+    }
+}
+
+#[test]
+fn passes_every_jcc_after_a_compare_with_memory_and_a_narrow_register_agrees() {
+    // Операнды `cmp` — не версии регистров целиком: `eax` — кусок `rax`,
+    // второй — `Load`. Свёртка ставит их на место флагов как есть.
+    let o = Oracle2::new(64);
+    for (name, jcc) in JUMPS {
+        let result = o.check(
+            |a| {
+                let mut taken = a.create_label();
+                a.cmp(eax, dword_ptr(rsp + 8))?;
+                jcc(a, taken)?;
+                a.mov(rdx, 1i64)?;
+                a.ret()?;
+                a.set_label(&mut taken)?;
+                a.mov(rdx, 2i64)?;
+                a.ret()
+            },
+            run_passes,
+        );
+        all_same(result.map_err(|d| panic!("{name}: {d}")));
+    }
+}
+
+#[test]
+fn passes_every_jcc_after_a_compare_of_narrow_registers_agrees() {
+    // `ax`, `cl`, `ah` — куски регистров: операнды `cmp` читаются через
+    // `SubPiece`, по одному на чтение.
+    let o = Oracle2::new(64);
+    for (name, jcc) in JUMPS {
+        let result = o.check(
+            |a| {
+                let mut taken = a.create_label();
+                a.cmp(ax, cx)?;
+                jcc(a, taken)?;
+                a.cmp(ah, cl)?;
+                jcc(a, taken)?;
+                a.cmp(ebx, 200i32)?;
+                jcc(a, taken)?;
+                a.mov(rdx, 1i64)?;
+                a.ret()?;
+                a.set_label(&mut taken)?;
+                a.mov(rdx, 2i64)?;
+                a.ret()
+            },
+            run_passes,
+        );
+        all_same(result.map_err(|d| panic!("{name}: {d}")));
+    }
+}
+
+#[test]
+fn passes_a_jz_after_test_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            let mut zero = a.create_label();
+            a.test(rax, rax)?;
+            a.jz(zero)?;
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut zero)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_setcc_and_cmovcc_after_a_compare_agree() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.cmp(rax, rcx)?;
+            a.setl(dl)?;
+            a.setbe(bl)?;
+            a.sete(al)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    all_same(o.check(
+        |a| {
+            a.cmp(rax, rcx)?;
+            a.cmovl(rdx, rbx)?;
+            a.cmova(rbx, rax)?;
+            a.cmovne(rcx, rdx)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_sub_and_a_dec_before_jcc_agree() {
+    // `sub`/`dec` — та же `IntSub`-цепочка, что у `cmp`; результат при
+    // этом ещё и записывается.
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            let mut taken = a.create_label();
+            a.sub(rax, rcx)?;
+            a.jbe(taken)?;
+            a.dec(rdx)?;
+            a.jle(taken)?;
+            a.mov(rbx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut taken)?;
+            a.mov(rbx, 2i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_compare_whose_carry_feeds_adc_agrees() {
+    // `adc` читает CF от `cmp`: свёртка подставляет `a < b` — тот же бит.
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.cmp(rax, rcx)?;
+            a.adc(rdx, rbx)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+#[test]
+fn passes_a_je_beside_a_pushf_agrees() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            let mut eq = a.create_label();
+            a.cmp(rax, rcx)?;
+            a.je(eq)?;
+            a.pushfq()?;
+            a.pop(rdx)?;
+            a.ret()?;
+            a.set_label(&mut eq)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+/// `cmp rax, rcx; rol rdx, 1; jl`: SF — от `cmp`, OF — от `rol` (поворот
+/// пишет только CF и OF). Два флага от двух инструкций.
+fn cmp_rol_jl(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    let mut less = a.create_label();
+    a.cmp(rax, rcx)?;
+    a.rol(rdx, 1u32)?;
+    a.jl(less)?;
+    a.mov(rdx, 1i64)?;
+    a.ret()?;
+    a.set_label(&mut less)?;
+    a.mov(rdx, 2i64)?;
+    a.ret()
+}
+
+/// `cmp rax, rcx; add rdx, 1; jl`: SF и OF — оба от `add`.
+fn cmp_add_jl(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    let mut less = a.create_label();
+    a.cmp(rax, rcx)?;
+    a.add(rdx, 1i32)?;
+    a.jl(less)?;
+    a.mov(rdx, 1i64)?;
+    a.ret()?;
+    a.set_label(&mut less)?;
+    a.mov(rdx, 2i64)?;
+    a.ret()
+}
+
+#[test]
+fn passes_flags_from_two_instructions_agree_and_stay_flags() {
+    let o = Oracle2::new(64);
+    all_same(o.check(cmp_rol_jl, run_passes));
+    all_same(o.check(cmp_add_jl, run_passes));
+}
+
+/// Свёртка без правила «один и тот же `t`»: `IntNotEqual(SF, OF)`, где SF
+/// — от `IntSub(a, b)` какого-то `cmp`, становится `IntSLess(a, b)` — а от
+/// чего OF, не проверяется. Настоящие проходы вокруг: копии до, DCE после.
+fn fold_conditions_ignoring_where_of_comes_from(ssa: &mut SsaFunc) {
+    propagate_copies(ssa);
+    let is_flag = |ssa: &SsaFunc, v: vect_ir::ValueId| match ssa.values[v.index()].location {
+        Location::Slot(slot) => ssa.layout.is_flag(slot),
+        Location::Scratch => false,
+    };
+    let def = |ssa: &SsaFunc, v: vect_ir::ValueId| -> Option<SsaOp> {
+        ssa.blocks.iter().flat_map(|b| b.ops.iter()).find(|op| op.output == Some(v)).cloned()
+    };
+    // SF = IntSLess(t, 0), t = IntSub(a, b) — операнды `a`, `b`.
+    let cmp_operands = |ssa: &SsaFunc, sf: vect_ir::ValueId| -> Option<(Operand, Operand)> {
+        let sf_op = def(ssa, sf)?;
+        let Operand::Value(t) = sf_op.inputs[0] else { return None };
+        let sub = def(ssa, t)?;
+        (sf_op.code == OpCode::IntSLess && sub.code == OpCode::IntSub)
+            .then(|| (sub.inputs[0], sub.inputs[1]))
+    };
+    for bi in 0..ssa.blocks.len() {
+        for i in 0..ssa.blocks[bi].ops.len() {
+            let op = ssa.blocks[bi].ops[i].clone();
+            if op.code != OpCode::IntNotEqual {
+                continue;
+            }
+            let [Operand::Value(x), Operand::Value(y)] = op.inputs.as_slice() else { continue };
+            if !is_flag(ssa, *x) || !is_flag(ssa, *y) {
+                continue;
+            }
+            if let Some((a, b)) = cmp_operands(ssa, *x) {
+                let folded = &mut ssa.blocks[bi].ops[i];
+                folded.code = OpCode::IntSLess;
+                folded.inputs = [a, b].into_iter().collect();
+            }
+        }
+    }
+    eliminate_dead(ssa);
+}
+
+#[test]
+fn a_fold_that_does_not_check_the_same_t_diverges_on_cmp_rol_jl() {
+    // Мутационные ворота: `rax < rcx` — не то, что решает `jl` после
+    // `rol`, и оракул обязан это увидеть хотя бы на одном состоянии.
+    let o = Oracle2::new(64);
+    let result = o.check(cmp_rol_jl, fold_conditions_ignoring_where_of_comes_from);
+    let d = result.expect_err("свёртка без «одного t» обязана разойтись");
+    assert!(d.what.contains("rdx"), "{d}");
+}

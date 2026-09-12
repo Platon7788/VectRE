@@ -1,0 +1,394 @@
+use smallvec::smallvec;
+use vect_ir::{
+    CfgBuilder, Def, Location, Op, OpCode, Operand, Origin, Phi, RegisterLayout, SsaBlock, SsaFunc,
+    SsaOp, Varnode,
+};
+
+fn layout() -> RegisterLayout {
+    RegisterLayout::new(vec![Varnode::reg(0, 8)], vec![])
+}
+
+// Два блока, φ на слиянии: `b0` — вход, `b1` — заголовок цикла с обратным
+// ребром на себя же, так что у его φ ровно два предшественника: `b0` (первый
+// заход) и сам `b1` (следующая итерация).
+fn loop_func() -> (SsaFunc, vect_ir::BlockId, vect_ir::BlockId) {
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let b1 = cb.add_block(0x110, 0x120);
+
+    let mut f = SsaFunc::new(layout(), b0, 0x100, 0x120);
+    let reg0 = Varnode::reg(0, 8);
+    let v_entry = f.new_value(Location::Slot(reg0), 8, Origin::Entry);
+    let v_phi = f.new_value(Location::Slot(reg0), 8, Origin::Phi);
+    let v_next = f.new_value(Location::Slot(reg0), 8, Origin::Op);
+
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x100,
+        end: 0x110,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![b1],
+        preds: vec![],
+        live_out_candidates: vec![(reg0, v_entry)],
+    });
+    f.add_block(SsaBlock {
+        id: b1,
+        start: 0x110,
+        end: 0x120,
+        phis: vec![Phi { output: v_phi, args: vec![(b0, v_entry), (b1, v_next)] }],
+        ops: vec![SsaOp {
+            code: OpCode::IntAdd,
+            output: Some(v_next),
+            inputs: smallvec![Operand::Value(v_phi), Operand::Const { value: 1, size: 8 }],
+            addr: 0x110,
+        }],
+        succs: vec![b1],
+        preds: vec![b0, b1],
+        live_out_candidates: vec![(reg0, v_next)],
+    });
+    (f, b0, b1)
+}
+
+#[test]
+fn two_blocks_with_a_loop_phi_validate_clean() {
+    let (f, _b0, _b1) = loop_func();
+    assert_eq!(f.validate(), Ok(()));
+}
+
+#[test]
+fn a_phi_missing_an_argument_for_a_pred_fails_validation() {
+    let (mut f, _b0, b1) = loop_func();
+    // Обрываем аргумент от обратного ребра: остаётся один аргумент при двух
+    // предшественниках.
+    f.block_mut(b1).phis[0].args.truncate(1);
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("phi") || err.contains("φ"), "сообщение: {err}");
+}
+
+#[test]
+fn reading_a_value_defined_later_in_the_same_block_fails_validation() {
+    let mut cb = CfgBuilder::new(0x200);
+    let b0 = cb.add_block(0x200, 0x210);
+    let mut f = SsaFunc::new(layout(), b0, 0x200, 0x210);
+    let va = f.new_value(Location::Scratch, 8, Origin::Op);
+    let vb = f.new_value(Location::Scratch, 8, Origin::Op);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x200,
+        end: 0x210,
+        phis: vec![],
+        ops: vec![
+            // op0 читает `vb`, который определён позже, op1.
+            SsaOp {
+                code: OpCode::Copy,
+                output: Some(va),
+                inputs: smallvec![Operand::Value(vb)],
+                addr: 0x200,
+            },
+            SsaOp {
+                code: OpCode::Copy,
+                output: Some(vb),
+                inputs: smallvec![Operand::Const { value: 0, size: 8 }],
+                addr: 0x204,
+            },
+        ],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("later") || err.contains("позже"), "сообщение: {err}");
+}
+
+#[test]
+fn defining_the_same_value_twice_fails_validation() {
+    let mut cb = CfgBuilder::new(0x300);
+    let b0 = cb.add_block(0x300, 0x310);
+    let mut f = SsaFunc::new(layout(), b0, 0x300, 0x310);
+    let v = f.new_value(Location::Scratch, 8, Origin::Op);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x300,
+        end: 0x310,
+        phis: vec![],
+        ops: vec![
+            SsaOp {
+                code: OpCode::Copy,
+                output: Some(v),
+                inputs: smallvec![Operand::Const { value: 1, size: 8 }],
+                addr: 0x300,
+            },
+            SsaOp {
+                code: OpCode::Copy,
+                output: Some(v),
+                inputs: smallvec![Operand::Const { value: 2, size: 8 }],
+                addr: 0x304,
+            },
+        ],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("определено 2 раз"), "сообщение: {err}");
+}
+
+#[test]
+fn an_op_reading_its_own_output_fails_validation() {
+    // Значение `v` ещё не произведено в момент, когда его же операция
+    // читает его как вход — это чтение «позже в том же блоке» в предельном
+    // случае «в той же самой операции».
+    let mut cb = CfgBuilder::new(0x350);
+    let b0 = cb.add_block(0x350, 0x360);
+    let mut f = SsaFunc::new(layout(), b0, 0x350, 0x360);
+    let v = f.new_value(Location::Scratch, 8, Origin::Op);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x350,
+        end: 0x360,
+        phis: vec![],
+        ops: vec![SsaOp {
+            code: OpCode::Copy,
+            output: Some(v),
+            inputs: smallvec![Operand::Value(v)],
+            addr: 0x350,
+        }],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("later") || err.contains("позже"), "сообщение: {err}");
+}
+
+#[test]
+fn entry_value_must_be_a_register_slot() {
+    let mut cb = CfgBuilder::new(0x400);
+    let b0 = cb.add_block(0x400, 0x410);
+    let mut f = SsaFunc::new(layout(), b0, 0x400, 0x410);
+    // Entry на Scratch — нарушение инварианта (4).
+    let _v = f.new_value(Location::Scratch, 8, Origin::Entry);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x400,
+        end: 0x410,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("Origin::Entry") && err.contains("Location::Slot"), "сообщение: {err}");
+}
+
+#[test]
+fn asymmetric_succs_preds_fail_validation() {
+    let mut cb = CfgBuilder::new(0x500);
+    let b0 = cb.add_block(0x500, 0x510);
+    let b1 = cb.add_block(0x510, 0x520);
+    let mut f = SsaFunc::new(layout(), b0, 0x500, 0x520);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x500,
+        end: 0x510,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![b1],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    // b1 "забыл" перечислить b0 среди preds.
+    f.add_block(SsaBlock {
+        id: b1,
+        start: 0x510,
+        end: 0x520,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("преемником") && err.contains("предшественником"), "сообщение: {err}");
+}
+
+#[test]
+fn display_prints_one_op_per_line_with_slot_versions() {
+    let mut cb = CfgBuilder::new(0x600);
+    let b0 = cb.add_block(0x600, 0x608);
+    let mut f = SsaFunc::new(layout(), b0, 0x600, 0x608);
+    let reg0 = Varnode::reg(0, 8);
+    let v0 = f.new_value(Location::Slot(reg0), 8, Origin::Entry);
+    let v1 = f.new_value(Location::Slot(reg0), 8, Origin::Op);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x600,
+        end: 0x608,
+        phis: vec![],
+        ops: vec![SsaOp {
+            code: OpCode::IntAdd,
+            output: Some(v1),
+            inputs: smallvec![Operand::Value(v0), Operand::Const { value: 1, size: 8 }],
+            addr: 0x600,
+        }],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let text = f.to_string();
+    assert!(text.contains("block 0 @ 0x600:"), "{text}");
+    assert!(text.contains("reg[0]#1:8 = IntAdd reg[0]#0, 0x1:8"), "{text}");
+}
+
+#[test]
+fn display_prints_phis_before_ops_and_op_without_output_has_no_equals() {
+    let (f, _b0, b1) = loop_func();
+    let text = f.to_string();
+    assert!(text.contains("block 1 @ 0x110:"), "{text}");
+    // φ печатается по слоту reg[0], с версиями предшественника и обратного ребра.
+    assert!(text.contains("PHI ["), "{text}");
+    assert!(text.contains("0: reg[0]#0") && text.contains("1: reg[0]#2"), "{text}");
+
+    let mut cb = CfgBuilder::new(0x700);
+    let mut f2 = SsaFunc::new(layout(), b1, 0x700, 0x708);
+    let b0 = cb.add_block(0x700, 0x708);
+    f2.add_block(SsaBlock {
+        id: b0,
+        start: 0x700,
+        end: 0x708,
+        phis: vec![],
+        ops: vec![SsaOp { code: OpCode::Return, output: None, inputs: smallvec![], addr: 0x700 }],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let text2 = f2.to_string();
+    assert!(text2.contains("Return") && !text2.contains("= Return"), "{text2}");
+}
+
+#[test]
+fn replace_uses_rewrites_op_inputs_phi_args_and_live_out_candidates() {
+    let (mut f, b0, b1) = loop_func();
+    let v_entry = f.block(b0).live_out_candidates[0].1;
+    let v_next = f.block(b1).live_out_candidates[0].1;
+    let v_phi = f.block(b1).phis[0].output;
+    let v_new = f.new_value(Location::Scratch, 8, Origin::Op);
+
+    // `v_entry` — аргумент φ от `b0` и живой-на-выходе `b0`.
+    f.replace_uses(v_entry, v_new);
+    assert_eq!(f.block(b1).phis[0].args[0].1, v_new);
+    assert_eq!(f.block(b0).live_out_candidates[0].1, v_new);
+
+    // `v_next` — аргумент φ от обратного ребра (`b1` на себя) и
+    // живой-на-выходе самого `b1`.
+    f.replace_uses(v_next, v_new);
+    assert_eq!(f.block(b1).phis[0].args[1].1, v_new);
+    assert_eq!(f.block(b1).live_out_candidates[0].1, v_new);
+
+    // `v_phi` — единственный вход операции `IntAdd`: только эта замена
+    // проверяет ветку `replace_uses` над `op.inputs`, которую предыдущие две
+    // не задевали (в этой фикстуре `v_entry`/`v_next` — только аргументы φ и
+    // live_out, а не вход ни одной операции).
+    f.replace_uses(v_phi, v_new);
+    match f.block(b1).ops[0].inputs[0] {
+        Operand::Value(v) => assert_eq!(v, v_new),
+        _ => panic!("вход IntAdd — не значение"),
+    }
+}
+
+#[test]
+fn compact_renumbers_the_survivors_and_drops_orphaned_live_out_entries() {
+    let (mut f, b0, b1) = loop_func();
+    let v_entry = f.block(b0).live_out_candidates[0].1;
+    let v_phi = f.block(b1).phis[0].output;
+    let v_next = f.block(b1).ops[0].output.expect("IntAdd даёт значение");
+    // Значение, которое никто не определяет и не читает, — такое оставляет
+    // DCE, удалив операцию; в `live_out_candidates` оно ещё названо.
+    let v_dead = f.new_value(Location::Scratch, 8, Origin::Op);
+    f.block_mut(b0).live_out_candidates.push((Varnode::reg(0, 8), v_dead));
+    assert!(f.validate().is_err(), "осиротевшее определение обязано ломать validate");
+
+    let mut removed = vec![false; f.values.len()];
+    removed[v_dead.index()] = true;
+    f.compact(&removed);
+
+    assert_eq!(f.validate(), Ok(()));
+    assert_eq!(f.values.len(), 3);
+    // Порядок уцелевших сохранён: вход, φ, результат сложения.
+    assert_eq!(f.values[0].origin, Origin::Entry);
+    assert_eq!(f.values[1].origin, Origin::Phi);
+    assert_eq!(f.values[2].origin, Origin::Op);
+    let (n_entry, n_phi, n_next) = (
+        f.block(b0).live_out_candidates[0].1,
+        f.block(b1).phis[0].output,
+        f.block(b1).ops[0].output.unwrap(),
+    );
+    assert_eq!((n_entry, n_phi, n_next), (v_entry, v_phi, v_next), "удалённое было последним");
+    assert_eq!(f.block(b1).phis[0].args, vec![(b0, n_entry), (b1, n_next)]);
+    assert_eq!(f.block(b1).ops[0].inputs[0], Operand::Value(n_phi));
+    // Запись про удалённое значение выброшена, а не оставлена висеть.
+    assert_eq!(f.block(b0).live_out_candidates, vec![(Varnode::reg(0, 8), n_entry)]);
+}
+
+#[test]
+fn compact_shifts_ids_when_a_removed_value_sits_in_the_middle() {
+    let (mut f, b0, b1) = loop_func();
+    // Удаляется φ-значение #1 — и вместе с ней сама φ (иначе она читала бы
+    // удалённое): остаются вход #0 и результат #2 → #1.
+    let v_phi = f.block(b1).phis[0].output;
+    let v_next = f.block(b1).ops[0].output.unwrap();
+    f.block_mut(b1).phis.clear();
+    f.block_mut(b1).ops[0].inputs[0] = Operand::Const { value: 0, size: 8 };
+    let mut removed = vec![false; f.values.len()];
+    removed[v_phi.index()] = true;
+    f.compact(&removed);
+
+    assert_eq!(f.validate(), Ok(()));
+    assert_eq!(f.values.len(), 2);
+    let n_next = f.block(b1).ops[0].output.unwrap();
+    assert_eq!(n_next.index(), 1);
+    assert_ne!(n_next, v_next, "номер сдвинулся на место удалённого");
+    assert_eq!(f.block(b1).live_out_candidates[0].1, n_next);
+    assert_eq!(f.block(b0).live_out_candidates[0].1.index(), 0);
+}
+
+#[test]
+fn uses_of_counts_op_inputs_and_phi_args() {
+    let (f, _b0, b1) = loop_func();
+    let v_phi = f.block(b1).phis[0].output;
+    // `v_phi` читается один раз — как первый вход IntAdd.
+    assert_eq!(f.uses_of(v_phi), 1);
+    let v_entry = f.block(_b0).live_out_candidates[0].1;
+    // `v_entry` читается один раз — как аргумент φ от `b0`.
+    assert_eq!(f.uses_of(v_entry), 1);
+}
+
+#[test]
+#[should_panic]
+fn add_block_panics_if_the_index_does_not_match_block_count() {
+    let mut cb = CfgBuilder::new(0x800);
+    let b0 = cb.add_block(0x800, 0x808);
+    let b1 = cb.add_block(0x808, 0x810);
+    let mut f = SsaFunc::new(layout(), b0, 0x800, 0x810);
+    // Пропускаем индекс 0 — блок с id b1 (индекс 1) добавляется первым.
+    f.add_block(SsaBlock {
+        id: b1,
+        start: 0x808,
+        end: 0x810,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+}
+
+// `Op`/`OpCode` не завязаны на SSA напрямую, но использованы, чтобы
+// подтвердить, что модуль не сломал реэкспорт из `op.rs`.
+#[test]
+fn ssa_module_does_not_shadow_the_low_level_op_type() {
+    let _ = Op::new(OpCode::Copy, &[Varnode::reg(0, 8)]);
+    let _: Option<Def> = None;
+}
