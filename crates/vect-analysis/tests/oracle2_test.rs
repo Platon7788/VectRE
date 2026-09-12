@@ -502,8 +502,9 @@ fn eliminate_dead_wrongly_treating_flags_as_dead_everywhere(ssa: &mut SsaFunc) {
 #[test]
 fn a_dce_that_kills_read_flags_diverges_on_adc() {
     // Мутационные ворота: оракул обязан заметить пропавший CF между `add`
-    // и `adc` — SSA спотыкается о непроизведённое значение, Low доходит до
-    // `ret`.
+    // и `adc` — SSA спотыкается о непроизведённое значение (`adc` читает
+    // CF, которого никто не записал), Low доходит до `ret`. Расхождение —
+    // по исходу, на первом же состоянии.
     let o = Oracle2::new(64);
     let result = o.check(
         |a| {
@@ -514,7 +515,10 @@ fn a_dce_that_kills_read_flags_diverges_on_adc() {
         eliminate_dead_wrongly_treating_flags_as_dead_everywhere,
     );
     let d = result.expect_err("DCE без правила о живых флагах обязан разойтись");
-    assert!(d.what.contains("rdx") || d.what.contains("исход"), "{d}");
+    assert_eq!(d.what, "исход", "{d}");
+    assert_eq!(d.state, 0, "{d}");
+    assert!(d.low.starts_with("Left("), "Low доходит до `ret`: {d}");
+    assert!(d.ssa.contains("is read before it is defined"), "SSA читает непроизведённый CF: {d}");
 }
 
 // ── Свёртка условий ──────────────────────────────────────────────────────

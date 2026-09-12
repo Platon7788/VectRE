@@ -240,10 +240,27 @@ fn flag_sources(f: &SsaFunc) -> FxHashMap<ValueId, (Flag, Cmp)> {
     source
 }
 
+/// Двойник, который предстоит вставить: за какой `IntSub` (блок, место),
+/// какому флагу, с каким кодом и операндами.
+struct Twin {
+    at: (usize, usize),
+    flag: ValueId,
+    code: OpCode,
+    cmp: Cmp,
+    addr: u64,
+}
+
 /// Каждому `ZF`/`CF` с известной формулой, который всё ещё кто-то читает
 /// (после свёртки шаблонов — прямые читатели: переход, `setcc`, выбор
-/// `cmov`, `adc`, φ), — двойник с формулой через операнды сразу после
-/// определения, и читатели переводятся на него.
+/// `cmov`, `adc`, φ), — двойник с формулой через операнды, и читатели
+/// переводятся на него.
+///
+/// Двойник встаёт сразу после `IntSub` цепочки (`c.sub`), а не после
+/// определения флага: его входы — операнды `IntSub`, и после неё они
+/// определены заведомо, а в каком порядке лифтер пишет флаги одной
+/// инструкции относительно `IntSub` — дело лифтера, не прохода. Флаг
+/// читается позже своей `IntSub` в любом случае, так что читатели
+/// двойника стоят после него.
 ///
 /// `live_out_candidates` не трогается — там версия слота, а двойник слотом
 /// не является; DCE выбросит запись, если определение флага умрёт.
@@ -264,12 +281,21 @@ fn twin_direct_reads(f: &mut SsaFunc, source: &FxHashMap<ValueId, (Flag, Cmp)>) 
         }
     }
 
-    let mut twin_of: FxHashMap<ValueId, ValueId> = FxHashMap::default();
-    for bi in 0..f.blocks.len() {
-        let mut i = 0;
-        while i < f.blocks[bi].ops.len() {
-            let op = &f.blocks[bi].ops[i];
-            i += 1;
+    // Где стоит каждая `IntSub`: блок и место в нём.
+    let mut sub_at: FxHashMap<ValueId, (usize, usize)> = FxHashMap::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (i, op) in b.ops.iter().enumerate() {
+            if let (OpCode::IntSub, Some(out)) = (op.code, op.output) {
+                sub_at.insert(out, (bi, i));
+            }
+        }
+    }
+
+    // Сначала все двойники, потом вставка — по убыванию места, чтобы
+    // вставленное не сдвигало места ещё не вставленных.
+    let mut planned: Vec<Twin> = Vec::new();
+    for b in &f.blocks {
+        for op in &b.ops {
             let Some(out) = op.output else { continue };
             if uses[out.index()] == 0 {
                 continue;
@@ -279,17 +305,21 @@ fn twin_direct_reads(f: &mut SsaFunc, source: &FxHashMap<ValueId, (Flag, Cmp)>) 
                 Some((Flag::Cf, c)) => (OpCode::IntLess, *c),
                 _ => continue,
             };
-            let inputs = smallvec![c.a, c.b];
-            let addr = op.addr;
-            let size = f.values[out.index()].size;
-            let twin = f.new_value(Location::Scratch, size, Origin::Op);
-            f.blocks[bi].ops.insert(i, SsaOp { code, output: Some(twin), inputs, addr });
-            i += 1;
-            twin_of.insert(out, twin);
+            let at = *sub_at.get(&c.sub).expect("IntSub цепочки на месте: свёртка её не трогает");
+            planned.push(Twin { at, flag: out, code, cmp: c, addr: op.addr });
         }
     }
-    if twin_of.is_empty() {
+    if planned.is_empty() {
         return;
+    }
+    planned.sort_by_key(|t| t.at);
+    let mut twin_of: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for Twin { at: (bi, i), flag, code, cmp, addr } in planned.into_iter().rev() {
+        let size = f.values[flag.index()].size;
+        let twin = f.new_value(Location::Scratch, size, Origin::Op);
+        let inputs = smallvec![cmp.a, cmp.b];
+        f.blocks[bi].ops.insert(i + 1, SsaOp { code, output: Some(twin), inputs, addr });
+        twin_of.insert(flag, twin);
     }
     for b in &mut f.blocks {
         for phi in &mut b.phis {

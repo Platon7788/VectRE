@@ -313,7 +313,7 @@ fn the_load_of_a_cmov_stays_even_though_the_condition_may_be_false() {
 }
 
 #[test]
-fn pushfq_keeps_every_flag_of_the_compare() {
+fn pushfq_after_a_compare_keeps_four_flags_and_reads_the_two_twins() {
     let (_, mut ssa) = build(|a| {
         a.cmp(rax, rcx)?;
         a.pushfq()?;
