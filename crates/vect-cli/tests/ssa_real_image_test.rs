@@ -151,8 +151,14 @@ fn every_complete_function_survives_the_passes_and_validates() {
         failures.len(),
         failures.join("\n")
     );
-    // Ворота на долю удалённых флаговых операций: сегодня 91,9 %; свёртка
-    // условий (задача 7) поднимет и число, и планку.
+    // Ворота на долю удалённых флаговых операций: после DCE было 91,9 %,
+    // со свёрткой условий — 95,5 %; остаток — флаги от `test`/`and`, `adc`
+    // и слитые φ (журнал, задача 7).
     let removed_share = removed as f64 / total.low_flag_ops.max(1) as f64;
-    assert!(removed_share >= 0.85, "удалено лишь {:.1}% флаговых операций", 100.0 * removed_share);
+    assert!(removed_share >= 0.93, "удалено лишь {:.1}% флаговых операций", 100.0 * removed_share);
+    assert!(
+        total.ssa_flag_reads <= 2300,
+        "чтений флагов осталось {} — свёртка условий что-то перестала узнавать",
+        total.ssa_flag_reads
+    );
 }

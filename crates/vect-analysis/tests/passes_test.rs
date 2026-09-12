@@ -1,12 +1,12 @@
-//! Проходы над SSA — протяжка копий, DCE — и метрики флагов: что именно
-//! остаётся в функции после прохода. Согласие с Low проверяет оракул 2
+//! Проходы над SSA — протяжка копий, свёртка условий, DCE — и метрики
+//! флагов: что именно остаётся в функции после прохода. Согласие с Low проверяет оракул 2
 //! (`oracle2_test.rs`); здесь — структура.
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::*;
 use vect_analysis::{
-    CodeSource, LiftedFunc, build_ssa, eliminate_dead, flag_metrics, lift_function,
-    propagate_copies, recover_cfg, run_passes,
+    CodeSource, LiftedFunc, build_ssa, eliminate_dead, flag_metrics, fold_conditions,
+    lift_function, propagate_copies, recover_cfg, run_passes,
 };
 use vect_disasm::Disassembler;
 use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, Varnode};
@@ -321,10 +321,25 @@ fn pushfq_keeps_every_flag_of_the_compare() {
     });
     run_passes(&mut ssa);
     ssa.validate().expect("valid after passes");
-    for flag in [regfile::CF, regfile::PF, regfile::AF, regfile::ZF, regfile::SF, regfile::OF] {
+    // Четыре флага — как определения; ZF и CF слово флагов читает в виде
+    // `a == b` и `a < b` (свёртка условий), и сами определения мертвы.
+    for flag in [regfile::PF, regfile::AF, regfile::SF, regfile::OF] {
         assert_eq!(defs_of(&ssa, flag).len(), 1, "{flag} обязан выжить:\n{ssa}");
     }
+    for flag in [regfile::ZF, regfile::CF] {
+        assert!(defs_of(&ssa, flag).is_empty(), "{flag} читается как формула:\n{ssa}");
+    }
     assert_eq!(count(&ssa, OpCode::Store), 1);
+    let store = ops(&ssa).find(|op| op.code == OpCode::Store).unwrap();
+    let Operand::Value(word) = store.inputs[1] else { panic!("{ssa}") };
+    let deps = depends_on(&ssa, word);
+    for code in [OpCode::IntEqual, OpCode::IntLess] {
+        assert!(
+            deps.iter().any(|v| ssa.values[v.index()].location == Location::Scratch
+                && def_of(&ssa, *v).code == code),
+            "слово флагов не читает {code:?} по операндам:\n{ssa}"
+        );
+    }
 }
 
 #[test]
@@ -458,10 +473,223 @@ fn flag_metrics_of_a_compare_before_ret_are_six_zero_zero() {
 }
 
 #[test]
-fn flag_metrics_of_a_compare_before_jl_count_the_flag_reads() {
+fn flag_metrics_of_a_compare_before_js_count_the_flag_read() {
+    // `js` — чтение SF по праву (свёртка его не трогает): после проходов
+    // остаётся одна флаговая операция и одно чтение.
+    let (lifted, mut ssa) = build(|a| {
+        let mut neg = a.create_label();
+        a.cmp(rax, rcx)?;
+        a.js(neg)?;
+        a.mov(rdx, 1i64)?;
+        a.ret()?;
+        a.set_label(&mut neg)?;
+        a.mov(rdx, 2i64)?;
+        a.ret()
+    });
+    run_passes(&mut ssa);
+    let m = flag_metrics(&lifted.ir, &ssa);
+    assert_eq!(m.low_flag_ops, 6);
+    assert_eq!(m.ssa_flag_ops, 1, "только SF:\n{ssa}");
+    assert_eq!(m.ssa_flag_reads, 1, "{ssa}");
+}
+
+// ── Свёртка условий ──────────────────────────────────────────────────────
+
+/// Операция, определяющая `v`.
+fn def_of(ssa: &SsaFunc, v: vect_ir::ValueId) -> &SsaOp {
+    ops(ssa)
+        .find(|op| op.output == Some(v))
+        .unwrap_or_else(|| panic!("#{} без операции", v.index()))
+}
+
+/// Номер `Entry`-значения слота.
+fn entry_index(ssa: &SsaFunc, slot: Varnode) -> usize {
+    ssa.values
+        .iter()
+        .position(|d| d.location == Location::Slot(slot) && d.origin == Origin::Entry)
+        .unwrap_or_else(|| panic!("{slot} на входе"))
+}
+
+/// Предикат единственного `CBranch` функции.
+fn branch_predicate(ssa: &SsaFunc) -> vect_ir::ValueId {
+    let cbranch = ops(ssa).find(|op| op.code == OpCode::CBranch).expect("есть CBranch");
+    match cbranch.inputs[1] {
+        Operand::Value(v) => v,
+        Operand::Const { .. } => panic!("предикат — константа:\n{ssa}"),
+    }
+}
+
+type Jcc = fn(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>;
+type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+/// `cmp rax, rcx; jcc less; mov rdx, 1; ret; less: mov rdx, 2; ret`.
+fn cmp_then(jcc: Jcc) -> (LiftedFunc, SsaFunc) {
+    build(|a| {
+        let mut less = a.create_label();
+        a.cmp(rax, rcx)?;
+        jcc(a, less)?;
+        a.mov(rdx, 1i64)?;
+        a.ret()?;
+        a.set_label(&mut less)?;
+        a.mov(rdx, 2i64)?;
+        a.ret()
+    })
+}
+
+/// Что должно стоять на месте предиката после `cmp a, b`: сравнение
+/// операндов — в порядке `(a, b)` или `(b, a)` — либо `BoolNot` над ним.
+#[derive(Clone, Copy)]
+enum Shape {
+    Cmp(OpCode, bool),
+    NotCmp(OpCode, bool),
+}
+
+fn assert_shape(ssa: &SsaFunc, v: vect_ir::ValueId, shape: Shape, what: &str) {
+    let (code, swapped, op) = match shape {
+        Shape::Cmp(code, swapped) => (code, swapped, def_of(ssa, v)),
+        Shape::NotCmp(code, swapped) => {
+            let not = def_of(ssa, v);
+            assert_eq!(not.code, OpCode::BoolNot, "{what}:\n{ssa}");
+            let Operand::Value(inner) = not.inputs[0] else {
+                panic!("{what}: BoolNot константы")
+            };
+            (code, swapped, def_of(ssa, inner))
+        }
+    };
+    assert_eq!(op.code, code, "{what}:\n{ssa}");
+    let (a, b) = (entry_index(ssa, RAX), entry_index(ssa, RCX));
+    let (x, y) = if swapped { (b, a) } else { (a, b) };
+    let ids: Vec<usize> = op
+        .inputs
+        .iter()
+        .map(|i| match i {
+            Operand::Value(v) => v.index(),
+            Operand::Const { .. } => panic!("{what}: константа на месте операнда:\n{ssa}"),
+        })
+        .collect();
+    assert_eq!(ids, [x, y], "{what}: операнды не те или не в том порядке:\n{ssa}");
+}
+
+#[test]
+fn every_arithmetic_jcc_after_cmp_becomes_one_comparison_of_the_operands() {
+    use Shape::*;
+    let table: [(&str, Jcc, Shape); 10] = [
+        ("jl", |a, l| a.jl(l), Cmp(OpCode::IntSLess, false)),
+        ("jge", |a, l| a.jge(l), Cmp(OpCode::IntSLessEqual, true)),
+        ("jle", |a, l| a.jle(l), Cmp(OpCode::IntSLessEqual, false)),
+        ("jg", |a, l| a.jg(l), Cmp(OpCode::IntSLess, true)),
+        ("jb", |a, l| a.jb(l), Cmp(OpCode::IntLess, false)),
+        ("jae", |a, l| a.jae(l), NotCmp(OpCode::IntLess, false)),
+        ("jbe", |a, l| a.jbe(l), Cmp(OpCode::IntLessEqual, false)),
+        ("ja", |a, l| a.ja(l), Cmp(OpCode::IntLess, true)),
+        ("je", |a, l| a.je(l), Cmp(OpCode::IntEqual, false)),
+        ("jne", |a, l| a.jne(l), Cmp(OpCode::IntNotEqual, false)),
+    ];
+    for (name, jcc, shape) in table {
+        let (lifted, mut ssa) = cmp_then(jcc);
+        run_passes(&mut ssa);
+        ssa.validate().expect("valid after passes");
+        assert_shape(&ssa, branch_predicate(&ssa), shape, name);
+        let m = flag_metrics(&lifted.ir, &ssa);
+        assert_eq!(m.ssa_flag_reads, 0, "{name}: флаги всё ещё читаются:\n{ssa}");
+        assert_eq!(m.ssa_flag_ops, 0, "{name}: флаги всё ещё пишутся:\n{ssa}");
+        assert_no_orphans(&ssa);
+    }
+}
+
+#[test]
+fn sign_overflow_and_parity_jumps_keep_reading_their_flag() {
+    // Граница стадии, а не дефект: `js`/`jo`/`jp` читают один флаг, у
+    // которого нет более короткой записи через операнды `cmp`.
+    let table: [(&str, Jcc, Varnode); 6] = [
+        ("js", |a, l| a.js(l), regfile::SF),
+        ("jns", |a, l| a.jns(l), regfile::SF),
+        ("jo", |a, l| a.jo(l), regfile::OF),
+        ("jno", |a, l| a.jno(l), regfile::OF),
+        ("jp", |a, l| a.jp(l), regfile::PF),
+        ("jnp", |a, l| a.jnp(l), regfile::PF),
+    ];
+    for (name, jcc, flag) in table {
+        let (lifted, mut ssa) = cmp_then(jcc);
+        run_passes(&mut ssa);
+        ssa.validate().expect("valid after passes");
+        let m = flag_metrics(&lifted.ir, &ssa);
+        assert_eq!(m.ssa_flag_reads, 1, "{name}:\n{ssa}");
+        assert_eq!(defs_of(&ssa, flag).len(), 1, "{name}: {flag} обязан остаться:\n{ssa}");
+        let deps = depends_on(&ssa, branch_predicate(&ssa));
+        assert!(
+            deps.iter().any(|v| ssa.values[v.index()].location == Location::Slot(flag)),
+            "{name}: предикат не читает {flag}:\n{ssa}"
+        );
+    }
+}
+
+#[test]
+fn jz_after_test_reads_the_zero_flag_which_is_already_the_and_against_zero() {
+    // `ZF = IntEqual(IntAnd(a, b), 0)` короче не пишется, и свёртка его не
+    // трогает: предикат — сам ZF, и это одно чтение флага по праву — как у
+    // `js`. Двойник-копия той же формулы лишь подправил бы метрику.
+    let (lifted, mut ssa) = build(|a| {
+        let mut zero = a.create_label();
+        a.test(rax, rax)?;
+        a.jz(zero)?;
+        a.mov(rdx, 1i64)?;
+        a.ret()?;
+        a.set_label(&mut zero)?;
+        a.mov(rdx, 2i64)?;
+        a.ret()
+    });
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    let zf = branch_predicate(&ssa);
+    assert_eq!(ssa.values[zf.index()].location, Location::Slot(regfile::ZF), "{ssa}");
+    let pred = def_of(&ssa, zf);
+    assert_eq!(pred.code, OpCode::IntEqual, "{ssa}");
+    let Operand::Value(t) = pred.inputs[0] else { panic!("{ssa}") };
+    assert_eq!(def_of(&ssa, t).code, OpCode::IntAnd, "{ssa}");
+    assert_eq!(pred.inputs[1], Operand::Const { value: 0, size: 8 }, "{ssa}");
+    let m = flag_metrics(&lifted.ir, &ssa);
+    assert_eq!(m.ssa_flag_reads, 1, "{ssa}");
+    assert_eq!(m.ssa_flag_ops, 1, "{ssa}");
+    assert_no_orphans(&ssa);
+}
+
+#[test]
+fn setl_and_cmovl_after_cmp_fold_like_jl() {
+    let builds: [(&str, Body); 2] = [
+        ("setl", |a| {
+            a.cmp(rax, rcx)?;
+            a.setl(dl)?;
+            a.ret()
+        }),
+        ("cmovl", |a| {
+            a.cmp(rax, rcx)?;
+            a.cmovl(rdx, rbx)?;
+            a.ret()
+        }),
+    ];
+    for (name, code) in builds {
+        let (lifted, mut ssa) = build(code);
+        run_passes(&mut ssa);
+        ssa.validate().expect("valid after passes");
+        let less: Vec<&SsaOp> = ops(&ssa).filter(|op| op.code == OpCode::IntSLess).collect();
+        assert_eq!(less.len(), 1, "{name}:\n{ssa}");
+        assert_shape(&ssa, less[0].output.unwrap(), Shape::Cmp(OpCode::IntSLess, false), name);
+        assert_eq!(count(&ssa, OpCode::IntNotEqual), 0, "{name}: SF != OF остался:\n{ssa}");
+        let m = flag_metrics(&lifted.ir, &ssa);
+        assert_eq!(m.ssa_flag_reads, 0, "{name}:\n{ssa}");
+        assert_eq!(m.ssa_flag_ops, 0, "{name}:\n{ssa}");
+    }
+}
+
+#[test]
+fn sf_of_a_cmp_and_of_of_a_rol_are_not_one_comparison() {
+    // `rol` пишет OF (и CF), но не SF: у `jl` SF — от `cmp`, OF — от
+    // `rol`. Это не «rax < rcx», и свёртка обязана пройти мимо.
     let (lifted, mut ssa) = build(|a| {
         let mut less = a.create_label();
         a.cmp(rax, rcx)?;
+        a.rol(rdx, 1u32)?;
         a.jl(less)?;
         a.mov(rdx, 1i64)?;
         a.ret()?;
@@ -470,8 +698,193 @@ fn flag_metrics_of_a_compare_before_jl_count_the_flag_reads() {
         a.ret()
     });
     run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    assert_eq!(count(&ssa, OpCode::IntSLess), 1, "только SF = t < 0:\n{ssa}");
+    assert_eq!(def_of(&ssa, branch_predicate(&ssa)).code, OpCode::IntNotEqual, "{ssa}");
+    assert_eq!(defs_of(&ssa, regfile::SF).len(), 1, "{ssa}");
+    assert!(!defs_of(&ssa, regfile::OF).is_empty(), "{ssa}");
+    assert!(flag_metrics(&lifted.ir, &ssa).ssa_flag_reads >= 1, "{ssa}");
+}
+
+#[test]
+fn a_cmp_followed_by_add_and_jl_folds_nothing() {
+    // SF и OF у `jl` — оба от `add` (t = IntAdd): не `cmp`-цепочка.
+    let (lifted, mut ssa) = build(|a| {
+        let mut less = a.create_label();
+        a.cmp(rax, rcx)?;
+        a.add(rdx, 1i32)?;
+        a.jl(less)?;
+        a.mov(rdx, 1i64)?;
+        a.ret()?;
+        a.set_label(&mut less)?;
+        a.mov(rdx, 2i64)?;
+        a.ret()
+    });
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    assert_eq!(def_of(&ssa, branch_predicate(&ssa)).code, OpCode::IntNotEqual, "{ssa}");
+    assert_eq!(count(&ssa, OpCode::IntSub), 0, "`cmp` целиком мёртв:\n{ssa}");
+    assert_eq!(defs_of(&ssa, regfile::SF).len(), 1, "{ssa}");
+    assert_eq!(defs_of(&ssa, regfile::OF).len(), 1, "{ssa}");
+    assert!(flag_metrics(&lifted.ir, &ssa).ssa_flag_reads >= 1, "{ssa}");
+}
+
+/// `cmp rax, rcx` и все шестнадцать `jcc` подряд, каждый — в свой выход.
+fn cmp_then_sixteen_jumps() -> (LiftedFunc, SsaFunc) {
+    build(|a| {
+        let jumps: [Jcc; 16] = [
+            |a, l| a.jl(l),
+            |a, l| a.jge(l),
+            |a, l| a.jle(l),
+            |a, l| a.jg(l),
+            |a, l| a.jb(l),
+            |a, l| a.jae(l),
+            |a, l| a.jbe(l),
+            |a, l| a.ja(l),
+            |a, l| a.je(l),
+            |a, l| a.jne(l),
+            |a, l| a.js(l),
+            |a, l| a.jns(l),
+            |a, l| a.jo(l),
+            |a, l| a.jno(l),
+            |a, l| a.jp(l),
+            |a, l| a.jnp(l),
+        ];
+        let mut labels: Vec<CodeLabel> = (0..16).map(|_| a.create_label()).collect();
+        a.cmp(rax, rcx)?;
+        for (jcc, l) in jumps.iter().zip(&labels) {
+            jcc(a, *l)?;
+        }
+        a.ret()?;
+        for (i, l) in labels.iter_mut().enumerate() {
+            a.set_label(l)?;
+            a.mov(rdx, i as i64 + 1)?;
+            a.ret()?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn fold_conditions_is_at_its_fixed_point_after_one_call() {
+    let (lifted, mut ssa) = cmp_then_sixteen_jumps();
+    propagate_copies(&mut ssa);
+    fold_conditions(&mut ssa);
+    ssa.validate().expect("valid after fold");
+    let once = ssa.to_string();
+    fold_conditions(&mut ssa);
+    assert_eq!(ssa.to_string(), once, "второй вызов что-то изменил");
+
+    eliminate_dead(&mut ssa);
+    ssa.validate().expect("valid after DCE");
+    // jl, jg — IntSLess (третий — сам SF ради js); jge, jle —
+    // IntSLessEqual; jbe — IntLessEqual; jb и ja — IntLess; je — IntEqual;
+    // jne — IntNotEqual. Шесть флаговых переходов — шесть чтений: SF, OF, PF.
+    assert_eq!(count(&ssa, OpCode::IntSLess), 3, "{ssa}");
+    assert_eq!(count(&ssa, OpCode::IntSLessEqual), 2, "{ssa}");
+    assert_eq!(count(&ssa, OpCode::IntLessEqual), 1, "{ssa}");
+    assert_eq!(count(&ssa, OpCode::IntLess), 2, "{ssa}");
+    assert_eq!(count(&ssa, OpCode::IntNotEqual), 1, "{ssa}");
     let m = flag_metrics(&lifted.ir, &ssa);
-    assert_eq!(m.low_flag_ops, 6);
-    assert_eq!(m.ssa_flag_ops, 2, "SF и OF:\n{ssa}");
-    assert!(m.ssa_flag_reads >= 1, "{ssa}");
+    assert_eq!(m.ssa_flag_reads, 6, "{ssa}");
+    assert_eq!(m.ssa_flag_ops, 3, "SF, OF, PF:\n{ssa}");
+    for dead in [regfile::CF, regfile::ZF, regfile::AF] {
+        assert!(defs_of(&ssa, dead).is_empty(), "{dead} должен быть удалён:\n{ssa}");
+    }
+    assert_no_orphans(&ssa);
+}
+
+#[test]
+fn je_and_pushf_read_the_same_equality_and_the_zero_flag_itself_dies() {
+    // Один двойник `a == b` на всех читателей ZF — и переход, и слово
+    // флагов; само определение ZF остаётся без читателей и уходит.
+    let (lifted, mut ssa) = build(|a| {
+        let mut eq = a.create_label();
+        a.cmp(rax, rcx)?;
+        a.je(eq)?;
+        a.pushfq()?;
+        a.ret()?;
+        a.set_label(&mut eq)?;
+        a.mov(rdx, 2i64)?;
+        a.ret()
+    });
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    let eq = branch_predicate(&ssa);
+    assert_shape(&ssa, eq, Shape::Cmp(OpCode::IntEqual, false), "je");
+    assert_eq!(count(&ssa, OpCode::IntEqual), 2, "`a == b` и PF:\n{ssa}");
+    let store = ops(&ssa).find(|op| op.code == OpCode::Store).unwrap();
+    let Operand::Value(word) = store.inputs[1] else { panic!("{ssa}") };
+    assert!(depends_on(&ssa, word).contains(&eq), "слово флагов читает не тот `a == b`:\n{ssa}");
+    assert!(defs_of(&ssa, regfile::ZF).is_empty(), "{ssa}");
+    let m = flag_metrics(&lifted.ir, &ssa);
+    assert_eq!(m.ssa_flag_ops, 4, "PF, AF, SF, OF ради pushfq:\n{ssa}");
+}
+
+#[test]
+fn a_compare_of_a_narrow_register_folds_across_its_separate_subpiece_reads() {
+    // `eax` — кусок `rax`, и построитель заводит по `SubPiece(rax, 0)` на
+    // каждое чтение: у `IntSub` и у `IntLess` одного `cmp` операнды —
+    // разные значения с одной формулой. Свёртка обязана их узнать.
+    let table: [(&str, Body, OpCode); 3] = [
+        (
+            "cmp eax, 8; jb",
+            |a| {
+                let mut l = a.create_label();
+                a.cmp(eax, 8i32)?;
+                a.jb(l)?;
+                a.ret()?;
+                a.set_label(&mut l)?;
+                a.ret()
+            },
+            OpCode::IntLess,
+        ),
+        (
+            "cmp ax, cx; jbe",
+            |a| {
+                let mut l = a.create_label();
+                a.cmp(ax, cx)?;
+                a.jbe(l)?;
+                a.ret()?;
+                a.set_label(&mut l)?;
+                a.ret()
+            },
+            OpCode::IntLessEqual,
+        ),
+        (
+            "cmp al, 3; ja",
+            |a| {
+                let mut l = a.create_label();
+                a.cmp(al, 3i32)?;
+                a.ja(l)?;
+                a.ret()?;
+                a.set_label(&mut l)?;
+                a.ret()
+            },
+            OpCode::IntLess,
+        ),
+    ];
+    for (name, body, code) in table {
+        let (lifted, mut ssa) = build(body);
+        run_passes(&mut ssa);
+        ssa.validate().expect("valid after passes");
+        let pred = def_of(&ssa, branch_predicate(&ssa));
+        assert_eq!(
+            pred.code, code,
+            "{name}:
+{ssa}"
+        );
+        let m = flag_metrics(&lifted.ir, &ssa);
+        assert_eq!(
+            m.ssa_flag_reads, 0,
+            "{name}:
+{ssa}"
+        );
+        assert_eq!(
+            m.ssa_flag_ops, 0,
+            "{name}:
+{ssa}"
+        );
+        assert_no_orphans(&ssa);
+    }
 }
