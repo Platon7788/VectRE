@@ -137,6 +137,71 @@ fn a_call_outside_leaves_on_both_sides() {
 }
 
 #[test]
+fn a_jump_into_a_gap_between_blocks_leaves_on_both_sides() {
+    // Форма из notepad64 (`0x140008c70`): функция из нескольких кусков, и
+    // переход на адрес между её блоками — внутри адресного размаха, но ни в
+    // одном блоке. Здесь `gap` недостижим по CFG (`jmp rax` ребра не даёт,
+    // а сам `jmp` блок закрывает), и SSA его не знает: цель — снаружи. Low,
+    // разбиравший цель как «nop, продолжаем со следующей операции»,
+    // исполнял чужой блок.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut gap = a.create_label();
+            let mut tail = a.create_label();
+            a.test(ecx, ecx)?;
+            a.jne(tail)?;
+            a.lea(rax, qword_ptr(gap))?;
+            a.jmp(rax)?;
+            a.set_label(&mut gap)?;
+            a.mov(rdx, 1i64)?;
+            a.ret()?;
+            a.set_label(&mut tail)?;
+            a.mov(rdx, 2i64)?;
+            a.ret()
+        },
+        none,
+    ));
+    // Состояние #1 — нули: `ecx == 0`, переход в разрыв — уход на адрес
+    // внутри размаха функции, а не `Left(0)` со стека, куда вёл бы
+    // исполненный `ret` чужого блока.
+    assert!(
+        matches!(stops[1], Stop::Left(a) if a > oracle2::CODE && a < oracle2::CODE + 0x20),
+        "{stops:?}"
+    );
+}
+
+#[test]
+fn a_call_into_a_block_of_the_function_leaves_on_both_sides() {
+    // Форма из wintrust64 (`0x180032b50`): функция зовёт `helper` и потом
+    // уходит в него хвостовым `jmp` — CFG держит его блок как свой. Low мог
+    // бы исполнить `helper` по вызову как переход и вернуться по `ret`; SSA
+    // не может — у `helper` один предшественник, конец входного блока, и
+    // его версии там ещё не произведены. Вызов — не ребро, обе стороны на
+    // нём уходят.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut helper = a.create_label();
+            a.mov(rbx, rcx)?;
+            a.call(helper)?;
+            a.lea(rcx, qword_ptr(rbx + 0x40))?;
+            a.jmp(helper)?;
+            a.set_label(&mut helper)?;
+            a.mov(rax, rcx)?;
+            a.ret()
+        },
+        none,
+    ));
+    assert!(
+        stops
+            .iter()
+            .all(|s| matches!(s, Stop::Left(a) if *a > oracle2::CODE && *a < oracle2::CODE + 0x20)),
+        "{stops:?}"
+    );
+}
+
+#[test]
 fn an_unmapped_read_is_the_same_error_on_both_sides() {
     let o = Oracle2::new(64);
     let agreements = o

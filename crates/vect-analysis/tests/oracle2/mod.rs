@@ -22,7 +22,7 @@ use vect_lift::x86::{X86Lifter, regfile};
 use vect_vir_interp::{InterpError, Machine, Stop};
 
 /// Куда кладётся код под проверкой — как у оракула 1.
-const CODE: u64 = 0x1_0000;
+pub const CODE: u64 = 0x1_0000;
 /// Стек внутри отображённой страницы: `push`, `call` и `ret` законны.
 const STACK: u64 = DATA + 0x800;
 /// Топливо на одно исполнение. Циклы тестов — до 64 витков по десяткам

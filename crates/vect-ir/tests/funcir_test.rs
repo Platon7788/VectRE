@@ -317,7 +317,7 @@ fn truncate_refuses_to_cut_into_an_already_closed_block() {
     ir.push(0x1000, Op::new(OpCode::Return, &[]));
     let mut cb = vect_ir::CfgBuilder::new(0x1000);
     let b0 = cb.add_block(0x1000, 0x1001);
-    ir.add_block(b0, 0..1);
+    ir.add_block(b0, 0x1000, 0x1001, 0..1);
 
     ir.truncate(0);
 }

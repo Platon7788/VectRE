@@ -108,7 +108,7 @@ pub fn lift_function(
                 break;
             }
         }
-        ir.add_block(id, first..ir.len());
+        ir.add_block(id, block.start, block.end, first..ir.len());
     }
 
     LiftedFunc { ir, refused, entry, end }

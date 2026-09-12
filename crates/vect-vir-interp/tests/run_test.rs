@@ -4,7 +4,7 @@
 //! не прыгал. `rep` требует витков, и витки должен крутить исполнитель, а
 //! не тест.
 
-use vect_ir::{FuncIr, Op, OpCode, Varnode};
+use vect_ir::{CfgBuilder, FuncIr, Op, OpCode, Varnode};
 use vect_vir_interp::{InterpError, Machine, Stop};
 
 const REGS: usize = 64;
@@ -163,5 +163,130 @@ fn a_not_taken_cbranch_falls_through_to_the_next_op() {
     ir.push(0x100, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
     let mut m = Machine::new(REGS);
     assert_eq!(m.run(&ir, 0x100, 0x110, 10).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 1);
+}
+
+/// Функция из двух блоков с разрывом между ними: `0x100..0x103` и
+/// `0x110..0x113`, операции — по одной на блок.
+fn two_blocks_with_a_gap() -> FuncIr {
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Branch, &[c(0x108, 8)]));
+    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x103);
+    let b1 = cb.add_block(0x110, 0x113);
+    ir.add_block(b0, 0x100, 0x103, 0..1);
+    ir.add_block(b1, 0x110, 0x113, 1..2);
+    ir
+}
+
+#[test]
+fn a_branch_into_a_gap_between_blocks_leaves() {
+    // Цель 0x108 лежит между блоками — ни в одном. Без блоков это «nop,
+    // продолжаем со следующей операции», и исполнение уходило бы в чужой
+    // блок 0x110; с блоками это уход наружу: функция — это её блоки, а не
+    // всё между первым и последним адресом.
+    let ir = two_blocks_with_a_gap();
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Left(0x108));
+    assert_eq!(m.read(&R0).unwrap(), 0, "операция за разрывом не исполняется");
+}
+
+#[test]
+fn a_branch_onto_a_leading_nop_of_a_block_continues_in_that_block() {
+    // Блок 0x108..0x113, первая операция — на 0x110 (0x108..0x110 — `nop`).
+    // Переход на начало блока — внутрь функции, продолжается с 0x110.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Branch, &[c(0x108, 8)]));
+    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x103);
+    let b1 = cb.add_block(0x108, 0x113);
+    ir.add_block(b0, 0x100, 0x103, 0..1);
+    ir.add_block(b1, 0x108, 0x113, 1..2);
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 1);
+}
+
+#[test]
+fn a_branch_onto_a_trailing_nop_of_a_block_falls_to_the_block_end() {
+    // Блок 0x100..0x108: операция на 0x100, дальше `nop` до 0x108; переход на
+    // 0x104 — внутрь блока за последней операцией — проваливается на его
+    // конец, а конец — начало следующего блока.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::CBranch, &[c(0x104, 8), c(1, 1)]));
+    ir.push(0x108, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x108);
+    let b1 = cb.add_block(0x108, 0x10B);
+    ir.add_block(b0, 0x100, 0x108, 0..1);
+    ir.add_block(b1, 0x108, 0x10B, 1..2);
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x10B, 100).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 1);
+}
+
+#[test]
+fn falling_off_a_block_whose_end_is_a_gap_leaves() {
+    // Невзятый CBranch в конце блока 0x100..0x103: проваливание — на 0x103,
+    // а там разрыв. Это уход, а не следующая операция арены.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::CBranch, &[c(0x110, 8), c(0, 1)]));
+    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x103);
+    let b1 = cb.add_block(0x110, 0x113);
+    ir.add_block(b0, 0x100, 0x103, 0..1);
+    ir.add_block(b1, 0x110, 0x113, 1..2);
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Left(0x103));
+    assert_eq!(m.read(&R0).unwrap(), 0);
+}
+
+#[test]
+fn falling_off_the_last_block_at_exit_is_an_exit() {
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x103);
+    ir.add_block(b0, 0x100, 0x103, 0..1);
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x103, 100).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 1);
+}
+
+#[test]
+fn a_call_into_a_block_of_the_same_function_leaves() {
+    // Функция из двух блоков; в первом — `Call` на начало второго. Форма из
+    // wintrust64 (`0x180032b50`): функция дважды зовёт то, куда потом
+    // уходит хвостовым `jmp`, и CFG держит блоки вызываемого как свои. Но
+    // вызов — не ребро CFG, и на уровне функции это уход: исполнить второй
+    // блок «как вызванного» — значит исполнить чужую функцию.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Call, &[c(0x110, 8)]));
+    ir.push(0x105, Op::with_output(OpCode::Copy, R1, &[c(2, 8)]));
+    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let b1 = cb.add_block(0x110, 0x113);
+    ir.add_block(b0, 0x100, 0x110, 0..2);
+    ir.add_block(b1, 0x110, 0x113, 2..3);
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Left(0x110));
+    assert_eq!(m.read(&R0).unwrap(), 0, "блок за вызовом не исполняется");
+    assert_eq!(m.read(&R1).unwrap(), 0, "и операция после вызова тоже");
+}
+
+#[test]
+fn without_blocks_a_call_inside_the_slice_is_a_jump() {
+    // Без блоков `ir` — срез инструкций, как у оракула 1, и `call` на метку
+    // внутри среза продолжается с неё: так исполняет эмулятор, с которым
+    // этот срез сверяется.
+    let mut ir = FuncIr::new();
+    ir.push(0x100, Op::new(OpCode::Call, &[c(0x110, 8)]));
+    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Exit);
     assert_eq!(m.read(&R0).unwrap(), 1);
 }

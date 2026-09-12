@@ -422,3 +422,30 @@ fn a_phi_in_the_entry_block_on_first_entry_is_an_error_not_a_panic() {
         Err(InterpError::UndefinedValue(looped.index() as u32))
     );
 }
+
+#[test]
+fn a_call_into_a_block_of_the_same_function_leaves() {
+    // Вызов — не ребро CFG: у второго блока нет предшественника «середина
+    // первого», и его версии считают, что первый блок исполнился до конца.
+    // Исполнять его по вызову значило бы читать ещё не произведённые
+    // значения; на уровне функции вызов — уход, куда бы он ни вёл.
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let b1 = cb.add_block(0x110, 0x120);
+    let mut f = SsaFunc::new(layout(), b0, 0x100, 0x120);
+    let after = slot(&mut f, R1, Origin::Op);
+    let inside = slot(&mut f, R0, Origin::Op);
+    let mut head = block(b0, 0x100, 0x110, &[b1], &[]);
+    head.ops.push(op(OpCode::Call, None, &[c(0x110, 8)], 0x100));
+    head.ops.push(op(OpCode::Copy, Some(after), &[c(2, 8)], 0x105));
+    f.add_block(head);
+    let mut callee = block(b1, 0x110, 0x120, &[], &[b0]);
+    callee.ops.push(op(OpCode::Copy, Some(inside), &[c(1, 8)], 0x110));
+    f.add_block(callee);
+    assert_eq!(f.validate(), Ok(()));
+
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run_ssa(&f, 0x100, 0x120, 100).unwrap(), Stop::Left(0x110));
+    assert_eq!(m.read(&R0).unwrap(), 0, "блок за вызовом не исполняется");
+    assert_eq!(m.read(&R1).unwrap(), 0, "и операция после вызова тоже");
+}
