@@ -196,8 +196,15 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
         100.0 * c.intrinsic_share(),
         c.refused
     );
-    println!("  отказы по кодировке:");
-    for (code, t) in c.refusals().into_iter().take(top) {
+    let refusals = c.refusals();
+    if refusals.is_empty() {
+        // Пустой заголовок без строк читается как оборванный вывод, а не
+        // как хорошая новость: печатаем «нет», а не молчим.
+        println!("  отказы по кодировке: нет");
+    } else {
+        println!("  отказы по кодировке:");
+    }
+    for (code, t) in refusals.into_iter().take(top) {
         println!(
             "    {:<40} {:>7}  {:>5.2}%",
             format!("{code:?}"),

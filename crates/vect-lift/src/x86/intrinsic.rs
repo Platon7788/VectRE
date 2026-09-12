@@ -57,6 +57,9 @@ pub(super) fn is_intrinsic(m: Mnemonic) -> bool {
             | M::Pmovmskb | M::Movmskps | M::Movmskpd
             | M::Paddb | M::Paddw | M::Paddd | M::Paddq | M::Psubb | M::Psubw | M::Psubd | M::Psubq
             | M::Cvtdq2pd | M::Cvtdq2ps | M::Cvtps2pd | M::Cvtpd2ps
+            | M::Unpckhpd | M::Unpcklpd | M::Unpckhps | M::Unpcklps
+            | M::Pextrb | M::Pextrw | M::Pextrd | M::Pextrq
+            | M::Pinsrb | M::Pinsrw | M::Pinsrd | M::Pinsrq
     )
 }
 
@@ -246,6 +249,17 @@ impl super::X86Lifter {
             if !matches!(kind, OpKind::Register | OpKind::Memory) {
                 let width = immediate_width(kind).ok_or_else(|| unsupported_operand(insn, i))?;
                 inputs.push(Varnode::constant(insn.immediate(i), width));
+                continue;
+            }
+            // Сегментный регистр: варнода нет, и это не отказ — узел честно
+            // не называет вход, которого в модели нет. Только как источник:
+            // `mov sreg, r/m16` сюда не попадает — это честная ветка `Mov`
+            // диспетчера, и отказывает она позже, в `write_operand`, где для
+            // сегментного регистра-приёмника варнода тоже нет.
+            if kind == OpKind::Register && insn.op_register(i).is_segment_register() {
+                if writes(info.op_access(i)) {
+                    return Err(unsupported_operand(insn, i));
+                }
                 continue;
             }
             // Память у скалярной инструкции декодер называет шириной дорожки

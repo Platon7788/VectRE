@@ -326,6 +326,33 @@ fn a_mask_move_writes_a_general_register_from_a_whole_xmm() {
 }
 
 #[test]
+fn mov_from_a_segment_register_is_an_intrinsic_with_no_inputs_and_the_destination_as_output() {
+    // `mov eax, ds` (Mov_r32m16_Sreg). Селектор приходит извне модели:
+    // входов нет, выход — приёмник, память не тронута.
+    let ir = lift(64, |a| a.mov(eax, ds));
+    let op = the_intrinsic(&ir);
+    assert!(op.inputs.is_empty(), "селектор не читает ничего из модели");
+    let result = op.output.expect("пишет");
+    // В регистр — расширенный селектор, как у процессора: `eax` в 64-битном
+    // режиме обнуляет верхнюю половину `rax`.
+    assert_eq!(result.size, 4);
+    assert_eq!(piece_lands_in(&ir, result, 0), Some((OpCode::IntZExt, Varnode::reg(0, 8))));
+}
+
+#[test]
+fn mov_a_segment_register_to_memory_is_narrower_and_touches_no_register() {
+    // `mov word ptr [rax], fs` (Mov_rm16_Sreg) — приёмник шириной два байта, в
+    // память; регистровый файл узел не трогает вовсе.
+    let ir = lift(64, |a| a.mov(word_ptr(rax), fs));
+    let op = the_intrinsic(&ir);
+    assert!(op.inputs.is_empty());
+    let result = op.output.expect("пишет");
+    assert_eq!(result.size, 2);
+    assert!(ir.ops().any(|(_, o)| o.code == OpCode::Store));
+    assert!(!ir.ops().any(|(_, o)| o.output.is_some_and(|v| v.space == Space::Register)));
+}
+
+#[test]
 fn the_sse_cmpsd_is_an_intrinsic_and_the_string_one_is_not() {
     let ir = lift(64, |a| a.cmpsd_3(xmm0, xmm1, 2));
     let op = the_intrinsic(&ir);

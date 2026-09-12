@@ -10,7 +10,7 @@
 mod eval;
 
 use rustc_hash::FxHashMap;
-use vect_ir::{Op, OpCode, Space, Varnode};
+use vect_ir::{FuncIr, Op, OpCode, Space, Varnode};
 
 use eval::{divide, eval, mask};
 
@@ -33,6 +33,22 @@ pub enum InterpError {
     /// что результата нет.
     #[error("division by zero or signed overflow")]
     DivideByZero,
+    /// Исполнение не дошло до выхода за `fuel` операций. Ошибка, а не
+    /// зависание: у `rep` со случайным счётчиком витков было бы до 2⁶⁴, и
+    /// тест, формирующий счётчик, обязан это делать сам — топливо лишь
+    /// страховка от того, что он забыл.
+    #[error("ran out of fuel after {fuel} ops")]
+    OutOfFuel { fuel: usize },
+}
+
+/// Чем закончилось исполнение [`Machine::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Достигнут адрес выхода — переходом или концом операций.
+    Exit,
+    /// Взят переход на адрес, для которого в IR нет операций. Это и есть
+    /// «ушёл наружу»: оракул сверяет этот адрес с RIP эмулятора.
+    Left(u64),
 }
 
 /// Состояние, на котором исполняется VIR.
@@ -290,6 +306,121 @@ impl Machine {
             Ok(())
         } else {
             Err(InterpError::Arity { code: op.code, expected, got: op.inputs.len() })
+        }
+    }
+}
+
+impl Machine {
+    /// Исполнить `ir` с `entry` до `exit`, прыгая по взятым переходам.
+    ///
+    /// Операции в `ir` лежат в порядке адресов — так их кладёт лифтер, разбирая
+    /// инструкции подряд, — и разбор адреса на этом порядке и держится.
+    ///
+    /// Инструкция без операций (тот же `nop`) собственного адреса не заводит: в
+    /// карте «адрес → первая операция» её нет. Адрес перехода `t` разбирается
+    /// так:
+    /// * `t == exit` — выход;
+    /// * `t` есть в карте — прыжок на эту операцию;
+    /// * `t > exit`, либо `t` ниже первой операции — уход наружу, `Left(t)`;
+    /// * иначе первая операция с адресом `>= t` и `< exit` — исполнение с неё
+    ///   (переход попал на `nop`, продолжаем со следующей настоящей операции);
+    /// * такой операции нет — это хвостовой `nop`, то есть выход.
+    ///
+    /// `entry` разбирается тем же путём, но симметрии здесь нет — два отличия:
+    /// вход ниже первой операции — это ведущий `nop`, а не уход, и исполнение
+    /// начинается с первой операции; а если настоящей операции до `exit` за
+    /// входом нет вовсе, это вход мимо кода — `Left(entry)`, а не выход. `fuel`
+    /// — верхняя граница числа операций; пустой `ir` — сразу выход.
+    pub fn run(
+        &mut self,
+        ir: &FuncIr,
+        entry: u64,
+        exit: u64,
+        fuel: usize,
+    ) -> Result<Stop, InterpError> {
+        // Разбирается один адрес — вход или цель перехода. Разница между ними
+        // ровно в двух местах ниже, и обе помечены `Kind`, чтобы вход и цель не
+        // разъехались двумя редакциями одного правила.
+        enum Kind {
+            Entry,
+            Target,
+        }
+        enum Step {
+            At(usize),
+            Exit,
+            Left(u64),
+        }
+
+        let mut first: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut ops: Vec<&Op> = Vec::new();
+        let mut addrs: Vec<u64> = Vec::new();
+        for (id, op) in ir.ops() {
+            let addr = ir.addr_of(id);
+            first.entry(addr).or_insert(id.index());
+            ops.push(op);
+            addrs.push(addr);
+        }
+        // Пустую сборку исполнять нечего. Единственный `nop` не даёт операций,
+        // карта пуста, и «пройти сборку до конца» — это сразу выход.
+        if ops.is_empty() {
+            return Ok(Stop::Exit);
+        }
+
+        let resolve = |t: u64, kind: Kind| -> Step {
+            if t == exit {
+                return Step::Exit;
+            }
+            if let Some(&at) = first.get(&t) {
+                return Step::At(at);
+            }
+            // Цель за выходом — уход наружу. Цель ниже первой операции — тоже
+            // уход, но вход ниже первой операции — это ведущий `nop`, и он
+            // продолжается с первой операции, а не уходит.
+            if t > exit || (matches!(kind, Kind::Target) && t < addrs[0]) {
+                return Step::Left(t);
+            }
+            // Первая операция с адресом `>= t`. Порядок адресов делает это
+            // двоичным поиском; равные адреса (несколько операций одной
+            // инструкции) ему не мешают.
+            let idx = addrs.partition_point(|&a| a < t);
+            if idx < ops.len() && addrs[idx] < exit {
+                Step::At(idx)
+            } else {
+                // Настоящей операции до выхода нет: для перехода это хвостовой
+                // `nop` (выход), для входа — вход мимо кода (`Left`).
+                match kind {
+                    Kind::Target => Step::Exit,
+                    Kind::Entry => Step::Left(t),
+                }
+            }
+        };
+
+        let mut pc = match resolve(entry, Kind::Entry) {
+            Step::At(at) => at,
+            Step::Exit => return Ok(Stop::Exit),
+            Step::Left(t) => return Ok(Stop::Left(t)),
+        };
+        let mut spent = 0usize;
+        loop {
+            if spent == fuel {
+                return Err(InterpError::OutOfFuel { fuel });
+            }
+            spent += 1;
+            self.next = None;
+            self.step_op(ops[pc])?;
+            match self.next.take() {
+                None => {
+                    pc += 1;
+                    if pc == ops.len() {
+                        return Ok(Stop::Exit);
+                    }
+                }
+                Some(target) => match resolve(target, Kind::Target) {
+                    Step::At(at) => pc = at,
+                    Step::Exit => return Ok(Stop::Exit),
+                    Step::Left(t) => return Ok(Stop::Left(t)),
+                },
+            }
         }
     }
 }

@@ -53,6 +53,15 @@ fn shifts_agree_in_32_bit_mode() {
 }
 
 #[test]
+fn double_shifts_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.shrd(eax, ecx, 1u32)).expect("shrd eax, ecx, 1");
+    o.check(|a| a.shld(eax, ecx, 7u32)).expect("shld eax, ecx, 7");
+    o.check(|a| a.shrd(eax, ecx, cl)).expect("shrd eax, ecx, cl");
+    o.check(|a| a.shrd(dword_ptr(esp + 8), ecx, 3u32)).expect("shrd m32, r32, imm");
+}
+
+#[test]
 fn there_is_no_upper_half_to_zero_in_32_bit_mode() {
     use vect_ir::{FuncIr, Varnode};
     use vect_lift::x86::{X86Lifter, regfile};
@@ -602,13 +611,96 @@ fn cld_and_std_agree_in_32_bit_mode() {
 }
 
 #[test]
-fn rep_string_ops_are_refused_in_32_bit_mode() {
-    use vect_lift::LiftError;
+fn rep_string_ops_agree_in_32_bit_mode() {
     let mut o = Oracle::new(32);
-    let err = o.check(|a| {
-        a.mov(ecx, 4)?;
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
         a.lea(edi, dword_ptr(esp + 0x100))?;
         a.rep().stosd()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+    })
+    .expect("rep stosd");
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
+        a.lea(esi, dword_ptr(esp - 0x300))?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.rep().movsd()
+    })
+    .expect("rep movsd");
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
+        a.lea(esi, dword_ptr(esp - 0x300))?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.repe().cmpsb()
+    })
+    .expect("repe cmpsb");
+    o.check(|a| {
+        a.and(ecx, 63i32)?;
+        a.lea(edi, dword_ptr(esp + 0x100))?;
+        a.repne().scasb()
+    })
+    .expect("repne scasb");
+}
+
+#[test]
+fn cmpxchg_agrees_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.cmpxchg(ecx, edx)).expect("cmpxchg r32, r32");
+    o.check(|a| a.cmpxchg(dword_ptr(esp + 8), edx)).expect("cmpxchg m32, r32");
+    o.check(|a| {
+        a.mov(dword_ptr(esp + 8), eax)?;
+        a.cmpxchg(dword_ptr(esp + 8), edx)
+    })
+    .expect("cmpxchg m32 on success");
+    // Приёмник — сам аккумулятор: как и в 64-битном режиме, сравнение
+    // вырождается в тождество, ZF всегда единица.
+    o.check(|a| a.cmpxchg(eax, ecx)).expect("cmpxchg eax, ecx (приёмник — аккумулятор)");
+    o.check(|a| a.cmpxchg8b(qword_ptr(esp + 8))).expect("cmpxchg8b");
+    o.check(|a| {
+        a.mov(dword_ptr(esp + 8), eax)?;
+        a.mov(dword_ptr(esp + 12), edx)?;
+        a.cmpxchg8b(qword_ptr(esp + 8))
+    })
+    .expect("cmpxchg8b on success");
+}
+
+#[test]
+fn pushfd_and_popfd_agree_in_32_bit_mode() {
+    let mut o = Oracle::new(32);
+    o.check(|a| a.pushfd()).expect("pushfd");
+    o.check(|a| {
+        a.pushfd()?;
+        a.pop(eax)
+    })
+    .expect("pushfd; pop eax");
+    o.check(|a| {
+        a.push(ecx)?;
+        a.popfd()
+    })
+    .expect("push ecx; popfd");
+}
+
+#[test]
+fn loop_and_jecxz_agree_in_32_bit_mode() {
+    // check_branch в 32-битном оракуле нет — исход виден по eax.
+    let mut o = Oracle::new(32);
+    for n in [0i32, 1, 2] {
+        o.check(|a| {
+            let mut skip = a.create_label();
+            a.mov(ecx, n)?;
+            a.loop_(skip)?;
+            a.mov(eax, 1i32)?;
+            a.set_label(&mut skip)?;
+            a.nop()
+        })
+        .unwrap_or_else(|e| panic!("loop, ecx = {n}: {e:?}"));
+        o.check(|a| {
+            let mut skip = a.create_label();
+            a.mov(ecx, n)?;
+            a.jecxz(skip)?;
+            a.mov(eax, 1i32)?;
+            a.set_label(&mut skip)?;
+            a.nop()
+        })
+        .unwrap_or_else(|e| panic!("jecxz, ecx = {n}: {e:?}"));
+    }
 }

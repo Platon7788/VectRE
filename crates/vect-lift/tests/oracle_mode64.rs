@@ -296,6 +296,30 @@ fn a_shift_by_cl_agrees() {
 }
 
 #[test]
+fn double_shifts_agree_on_result_cf_and_of_at_one() {
+    // Счётчики: 1 (OF определён), 3, 31, 63, 64 (маска даёт ноль — флаги не
+    // тронуты) и `cl` из состояния. Для 16-битных форм — только 1..=16:
+    // счётчик больше ширины SDM оставляет неопределённым.
+    let mut o = Oracle::new(64);
+    for n in [1u32, 3, 31, 63, 64] {
+        o.check(|a| a.shrd(rax, rcx, n)).unwrap_or_else(|e| panic!("shrd r64 by {n}: {e:?}"));
+        o.check(|a| a.shld(rax, rcx, n)).unwrap_or_else(|e| panic!("shld r64 by {n}: {e:?}"));
+    }
+    for n in [1u32, 3, 31, 32] {
+        o.check(|a| a.shrd(eax, ecx, n)).unwrap_or_else(|e| panic!("shrd r32 by {n}: {e:?}"));
+        o.check(|a| a.shld(eax, ecx, n)).unwrap_or_else(|e| panic!("shld r32 by {n}: {e:?}"));
+    }
+    for n in [1u32, 7, 16] {
+        o.check(|a| a.shrd(ax, cx, n)).unwrap_or_else(|e| panic!("shrd r16 by {n}: {e:?}"));
+        o.check(|a| a.shld(ax, cx, n)).unwrap_or_else(|e| panic!("shld r16 by {n}: {e:?}"));
+    }
+    o.check(|a| a.shrd(rax, rdx, cl)).expect("shrd r64, r64, cl");
+    o.check(|a| a.shld(rax, rdx, cl)).expect("shld r64, r64, cl");
+    o.check(|a| a.shrd(qword_ptr(rsp + 8), rcx, 5u32)).expect("shrd m64, r64, imm");
+    o.check(|a| a.shld(dword_ptr(rsp + 8), ecx, cl)).expect("shld m32, r32, cl");
+}
+
+#[test]
 fn lea_computes_an_address_without_touching_memory() {
     let mut o = Oracle::new(64);
     o.check(|a| a.lea(rax, qword_ptr(rsp + 0x20))).expect("lea");
@@ -582,6 +606,58 @@ fn signed_and_unsigned_conditions_agree_where_they_differ() {
 }
 
 #[test]
+fn the_loop_family_decrements_the_counter_and_branches_on_it() {
+    let mut o = Oracle::new(64);
+    // loop: rcx − 1 ≠ 0. rcx = 1 → не взят; 2 → взят; 0 → взят (оборот).
+    assert!(!o.check_branch(5, 1, |a, l| a.loop_(*l)).expect("loop, rcx = 1"));
+    assert!(o.check_branch(5, 2, |a, l| a.loop_(*l)).expect("loop, rcx = 2"));
+    assert!(o.check_branch(5, 0, |a, l| a.loop_(*l)).expect("loop, rcx = 0"));
+    // loope: и ZF. cmp rax, rcx перед переходом — ZF от пары.
+    assert!(o.check_branch(5, 5, |a, l| a.loope(*l)).expect("loope, equal"));
+    assert!(!o.check_branch(3, 5, |a, l| a.loope(*l)).expect("loope, not equal"));
+    assert!(!o.check_branch(1, 1, |a, l| a.loope(*l)).expect("loope, rcx→0"));
+    assert!(o.check_branch(3, 5, |a, l| a.loopne(*l)).expect("loopne, not equal"));
+    assert!(!o.check_branch(5, 5, |a, l| a.loopne(*l)).expect("loopne, equal"));
+    // jrcxz: без декремента.
+    assert!(o.check_branch(5, 0, |a, l| a.jrcxz(*l)).expect("jrcxz, 0"));
+    assert!(!o.check_branch(5, 1, |a, l| a.jrcxz(*l)).expect("jrcxz, 1"));
+    // jecxz в 64-битном режиме смотрит на ecx. Собирается байтами, а не
+    // `a.jecxz(*l)`: `code_asm` жёстко кодирует `jecxz` как `Jecxz_rel8_32`,
+    // которого в 64-битном режиме нет, а до `Jecxz_rel8_64` (`67 E3 cb`)
+    // через метку не добраться — `CodeLabel::id()` виден только внутри iced.
+    // Префикс `67` форсирует 32-битный счётчик; смещение `+1` перепрыгивает
+    // единственный `nop`, который `branch_once` ставит перед меткой `taken`.
+    assert!(
+        o.check_branch(5, 0x1_0000_0000, |a, _l| a.db(&[0x67, 0xE3, 0x01]))
+            .expect("jecxz, ecx = 0")
+    );
+    // Счётчик после loop — через check: rcx сравнивается регистром.
+    o.check(|a| {
+        let mut end = a.create_label();
+        a.loop_(end)?;
+        a.set_label(&mut end)?;
+        a.nop()
+    })
+    .expect("loop decrements rcx");
+}
+
+#[test]
+fn a_loop_with_a_32_bit_counter_zero_extends_rcx() {
+    // Форма с префиксом размера адреса (`67 E2 cb`) считает по `ecx`, и
+    // запись счётчика обязана обнулить верх `rcx`, как любая 32-битная
+    // запись регистра. `67 E2 00` — `loop` по `ecx` со смещением 0: цель —
+    // следующая инструкция, так что `run` доходит до выхода при любом
+    // исходе, а сравнение спросит уже с `rcx`. Собирается байтами: у
+    // `code_asm` нет 64-битного `loop` по `ecx`.
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.mov(rcx, 0x1_0000_0005i64)?;
+        a.db(&[0x67, 0xE2, 0x00])
+    })
+    .expect("loop на ecx обнуляет верх rcx");
+}
+
+#[test]
 fn a_divergence_on_a_later_state_is_reported_with_its_number() {
     // Испорченный подъём ломается на состоянии #0, поэтому проверяем
     // не его, а то, что номер состояния доезжает до сообщения.
@@ -714,6 +790,81 @@ fn xadd_on_one_register_doubles_it_as_the_processor_does() {
         let mask = if bits == 64 { u64::MAX } else { 0xFFFF_FFFF };
         assert_eq!(got & mask, expected, "{bits} бит: xadd на одном регистре обязан удваивать");
     }
+}
+
+#[test]
+fn xadd_on_one_register_agrees_with_the_corrected_emulator() {
+    // remu64 исправлен в A2c (порядок SRC → DEST); до этого форма
+    // проверялась только интерпретаторным тестом с измеренным на хосте
+    // значением.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.xadd(rax, rax)).expect("xadd rax, rax");
+    o.check(|a| a.xadd(ecx, ecx)).expect("xadd ecx, ecx");
+}
+
+#[test]
+fn cmpxchg_writes_the_destination_always_and_the_accumulator_only_on_mismatch() {
+    // Состояния с равными rax и [m] — не случайность: `mov [rsp+8], rax`
+    // перед половиной форм делает сравнение успешным, вторая половина
+    // сравнивает со случайной страницей. Измерено на хосте: при успехе
+    // rax не тронут (верх 32-битной формы сохраняется), при неудаче — eax
+    // пишется с обнулением верха.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmpxchg(rcx, rdx)).expect("cmpxchg r64, r64");
+    o.check(|a| a.cmpxchg(ecx, edx)).expect("cmpxchg r32, r32");
+    o.check(|a| a.cmpxchg(cx, dx)).expect("cmpxchg r16, r16");
+    o.check(|a| a.cmpxchg(cl, dl)).expect("cmpxchg r8, r8");
+    o.check(|a| a.cmpxchg(qword_ptr(rsp + 8), rdx)).expect("cmpxchg m64, r64");
+    o.check(|a| a.cmpxchg(dword_ptr(rsp + 8), edx)).expect("cmpxchg m32, r32");
+    o.check(|a| {
+        a.mov(qword_ptr(rsp + 8), rax)?;
+        a.cmpxchg(qword_ptr(rsp + 8), rdx)
+    })
+    .expect("cmpxchg m64 on success");
+    o.check(|a| {
+        a.mov(dword_ptr(rsp + 8), eax)?;
+        a.cmpxchg(dword_ptr(rsp + 8), edx)
+    })
+    .expect("cmpxchg m32 on success keeps the upper half of rax");
+    o.check(|a| {
+        a.mov(rcx, rax)?;
+        a.lock().cmpxchg(qword_ptr(rsp + 8), rcx)
+    })
+    .expect("lock cmpxchg");
+    // Приёмник — сам аккумулятор: сравнение вырождается в тождество, и
+    // ZF обязан быть единицей на каждом из тридцати двух состояний.
+    o.check(|a| a.cmpxchg(rax, rax)).expect("cmpxchg rax, rax");
+    o.check(|a| a.cmpxchg(eax, ecx)).expect("cmpxchg eax, ecx (приёмник — аккумулятор)");
+}
+
+#[test]
+fn cmpxchg8b_and_16b_compare_the_pair_and_write_only_zf() {
+    // `cmpxchg16b` требует 16-байтного выравнивания: `STACK = DATA + 0x800`
+    // выровнен, и `rsp + 16` остаётся выровненным вместе с ним.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.cmpxchg8b(qword_ptr(rsp + 8))).expect("cmpxchg8b");
+    o.check(|a| {
+        a.mov(dword_ptr(rsp + 8), eax)?;
+        a.mov(dword_ptr(rsp + 12), edx)?;
+        a.cmpxchg8b(qword_ptr(rsp + 8))
+    })
+    .expect("cmpxchg8b on success");
+    o.check(|a| a.cmpxchg16b(xmmword_ptr(rsp + 16))).expect("cmpxchg16b");
+    o.check(|a| {
+        a.mov(qword_ptr(rsp + 16), rax)?;
+        a.mov(qword_ptr(rsp + 24), rdx)?;
+        a.cmpxchg16b(xmmword_ptr(rsp + 16))
+    })
+    .expect("cmpxchg16b on success");
+}
+
+#[test]
+fn the_cmpxchg_gate_can_fail() {
+    let mut o = Oracle::new(64);
+    assert!(matches!(
+        o.check_against_wrong_lift(|a| a.cmpxchg(rcx, rdx)),
+        Err(OracleError::Diverged(_))
+    ));
 }
 
 #[test]
@@ -1412,28 +1563,151 @@ fn cld_and_std_write_df_and_the_string_ops_read_it() {
 }
 
 #[test]
-fn rep_string_ops_are_refused_because_a_loop_is_not_one_instruction() {
-    // Цикл в одной инструкции VIR-Low не выражается, а интринсик с
-    // невыраженным побочным эффектом в память — ложь, похожая на правду.
-    use vect_lift::LiftError;
+fn rep_stos_and_movs_run_rcx_times_and_leave_rcx_at_zero() {
+    // `and rcx, 63` — формирование счётчика внутри сборки, как делитель у
+    // `div`: случайный rcx — до 2⁶⁴ витков. Ноль тоже случается (состояние
+    // #1) — тело не должно выполниться ни разу. Адреса — внутри страницы с
+    // запасом 64·8 в обе стороны: состояние #7 поднимает DF.
     let mut o = Oracle::new(64);
-    let err = o.check(|a| {
-        a.mov(rcx, 4i64)?;
+    for (name, build) in [
+        (
+            "rep stosb",
+            (|a: &mut CodeAssembler| a.rep().stosb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("rep stosw", |a| a.rep().stosw()),
+        ("rep stosd", |a| a.rep().stosd()),
+        ("rep stosq", |a| a.rep().stosq()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+    for (name, build) in [
+        (
+            "rep movsb",
+            (|a: &mut CodeAssembler| a.rep().movsb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("rep movsw", |a| a.rep().movsw()),
+        ("rep movsd", |a| a.rep().movsd()),
+        ("rep movsq", |a| a.rep().movsq()),
+        ("rep lodsb", |a| a.rep().lodsb()),
+        ("rep lodsq", |a| a.rep().lodsq()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rsi, qword_ptr(rsp - 0x300))?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+}
+
+#[test]
+fn repe_and_repne_scas_cmps_stop_on_the_flag_or_the_counter() {
+    // Страница в состояниях #1/#2 однородна — `repe cmpsb` бежит до конца
+    // счётчика; в случайных — останавливается на первом различии. Оба исхода
+    // нужны, и оба есть. Флаги — последнего витка; при rcx = 0 — не тронуты.
+    let mut o = Oracle::new(64);
+    for (name, build) in [
+        (
+            "repe scasb",
+            (|a: &mut CodeAssembler| a.repe().scasb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("repne scasb", |a| a.repne().scasb()),
+        ("repe scasd", |a| a.repe().scasd()),
+        ("repne scasq", |a| a.repne().scasq()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+    for (name, build) in [
+        (
+            "repe cmpsb",
+            (|a: &mut CodeAssembler| a.repe().cmpsb())
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("repne cmpsb", |a| a.repne().cmpsb()),
+        ("repe cmpsq", |a| a.repe().cmpsq()),
+        ("repne cmpsw", |a| a.repne().cmpsw()),
+    ] {
+        o.check(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rsi, qword_ptr(rsp - 0x300))?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            build(a)
+        })
+        .expect(name);
+    }
+}
+
+#[test]
+fn a_rep_with_a_zero_counter_touches_nothing() {
+    let mut o = Oracle::new(64);
+    o.check(|a| {
+        a.xor(rcx, rcx)?;
         a.lea(rdi, qword_ptr(rsp + 0x100))?;
-        a.rep().stosd()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
-    let err = o.check(|a| {
-        a.mov(rcx, 4i64)?;
-        a.lea(rsi, qword_ptr(rsp + 0x100))?;
-        a.lea(rdi, qword_ptr(rsp + 0x200))?;
-        a.repe().cmpsb()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
-    let err = o.check(|a| {
-        a.mov(rcx, 4i64)?;
-        a.lea(rdi, qword_ptr(rsp + 0x100))?;
-        a.repne().scasb()
-    });
-    assert!(matches!(err, Err(OracleError::Lift(LiftError::Unsupported(_)))), "{err:?}");
+        a.rep().stosq()
+    })
+    .expect("rep stosq, rcx = 0");
+}
+
+#[test]
+fn the_rep_gate_can_fail() {
+    // Ворота, которые не могут упасть, — не ворота: испорченный подъём
+    // обязан разойтись по памяти или регистрам.
+    let mut o = Oracle::new(64);
+    assert!(matches!(
+        o.check_against_wrong_lift(|a| {
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, qword_ptr(rsp + 0x100))?;
+            a.rep().stosq()
+        }),
+        Err(OracleError::Diverged(_))
+    ));
+}
+
+#[test]
+fn pushfq_writes_the_modelled_flags_over_the_fixed_word_and_popfq_reads_them_back() {
+    // Слово на стеке сравнивается страницей целиком: биты вне модели у
+    // обеих сторон одинаковы — `0x202` (бит 1 и IF), потому что эмулятор
+    // получает IF в начальном состоянии, а лифтер пишет его константой.
+    //
+    // 16-битная форма в `code_asm` — `pushf`/`popf`, а не `pushfw`/`popfw`
+    // (тех имён нет); её мнемоника — `Pushf`/`Popf`, и в файле она законна в
+    // обоих режимах.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.pushfq()).expect("pushfq");
+    o.check(|a| {
+        a.pushfq()?;
+        a.pop(rax)
+    })
+    .expect("pushfq; pop rax");
+    // popfq из случайного слова: изменить обязан ровно семь флагов.
+    o.check(|a| {
+        a.push(rcx)?;
+        a.popfq()
+    })
+    .expect("push rcx; popfq");
+    o.check(|a| {
+        a.pushfq()?;
+        a.popfq()
+    })
+    .expect("pushfq; popfq round-trip");
+    o.check(|a| a.pushf()).expect("pushf (16)");
+    o.check(|a| {
+        a.push(cx)?;
+        a.popf()
+    })
+    .expect("push cx; popf (16)");
 }

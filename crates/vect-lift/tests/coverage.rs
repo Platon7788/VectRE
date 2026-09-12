@@ -55,6 +55,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("movsx", &|a| a.movsx(rax, cl));
         add("push", &|a| a.push(rax));
         add("pop", &|a| a.pop(rax));
+        add("pushfq", &|a| a.pushfq());
+        add("popfq", &|a| a.popfq());
         add("ret", &|a| a.ret());
         add("leave", &|a| a.leave());
         add("cbw", &|a| a.cbw());
@@ -64,6 +66,12 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("xchg", &|a| a.xchg(rax, rcx));
         add("xadd", &|a| a.xadd(rax, rcx));
         add("bswap", &|a| a.bswap(rax));
+        add("cmpxchg", &|a| a.cmpxchg(rax, rcx));
+        add("cmpxchg m, r", &|a| a.cmpxchg(qword_ptr(rsp + 8), rcx));
+        add("cmpxchg8b", &|a| a.cmpxchg8b(qword_ptr(rsp + 8)));
+        // `cmpxchg16b` требует `REX.W`: как `cdqe`/`cqo`, в 32-битном режиме
+        // этой кодировки не существует.
+        add("cmpxchg16b", &|a| a.cmpxchg16b(xmmword_ptr(rsp + 16)));
         // `imul` — три формы с разной арностью, и одной строкой перепись
         // засвидетельствовала бы только одну из них.
         add("imul", &|a| a.imul(rcx));
@@ -118,6 +126,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lodsq", &|a| a.lodsq());
         add("scasq", &|a| a.scasq());
         add("cmpsq", &|a| a.cmpsq());
+        add("rep stosq", &|a| a.rep().stosq());
+        add("rep movsq", &|a| a.rep().movsq());
         // `lock` — префикс, а не мнемоника; перепись держит его здесь, чтобы
         // форма с ним оставалась поднятой, а не выпала с новым отказом на
         // префикс в какой-нибудь ветке.
@@ -125,6 +135,31 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lock or", &|a| a.lock().or(qword_ptr(rsp + 8), rcx));
         add("lock inc", &|a| a.lock().inc(qword_ptr(rsp + 8)));
         add("lock bts", &|a| a.lock().bts(qword_ptr(rsp + 8), 3u32));
+        // Семейство `loop`: условие в счётчике, каждой нужна своя метка.
+        add("loop", &|a| {
+            let mut l = a.create_label();
+            a.loop_(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loope", &|a| {
+            let mut l = a.create_label();
+            a.loope(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loopne", &|a| {
+            let mut l = a.create_label();
+            a.loopne(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("jrcxz", &|a| {
+            let mut l = a.create_label();
+            a.jrcxz(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
     } else {
         add("mov", &|a| a.mov(ebx, eax));
         add("add", &|a| a.add(eax, ecx));
@@ -152,6 +187,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("movsx", &|a| a.movsx(eax, cl));
         add("push", &|a| a.push(eax));
         add("pop", &|a| a.pop(eax));
+        add("pushfd", &|a| a.pushfd());
+        add("popfd", &|a| a.popfd());
         add("ret", &|a| a.ret());
         add("leave", &|a| a.leave());
         add("cbw", &|a| a.cbw());
@@ -161,6 +198,9 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("xchg", &|a| a.xchg(eax, ecx));
         add("xadd", &|a| a.xadd(eax, ecx));
         add("bswap", &|a| a.bswap(eax));
+        add("cmpxchg", &|a| a.cmpxchg(eax, ecx));
+        add("cmpxchg m, r", &|a| a.cmpxchg(dword_ptr(esp + 8), ecx));
+        add("cmpxchg8b", &|a| a.cmpxchg8b(qword_ptr(esp + 8)));
         add("imul", &|a| a.imul(ecx));
         add("imul r, r/m", &|a| a.imul_2(eax, ecx));
         add("imul r, r/m, imm", &|a| a.imul_3(eax, ecx, 0x1234i32));
@@ -198,6 +238,35 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("lock or", &|a| a.lock().or(dword_ptr(esp + 8), ecx));
         add("lock inc", &|a| a.lock().inc(dword_ptr(esp + 8)));
         add("lock bts", &|a| a.lock().bts(dword_ptr(esp + 8), 3u32));
+        // Семейство `loop`: в 32-битном режиме счётчик — `ecx`. `loope`/
+        // `loopne` кодируются в 32-битном режиме точно так же, как в
+        // 64-битном, и раньше здесь не были названы — пробел самой
+        // переписи, а не диспетчера: обе формы уже поднимались, просто
+        // никто их здесь не считал.
+        add("loop", &|a| {
+            let mut l = a.create_label();
+            a.loop_(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loope", &|a| {
+            let mut l = a.create_label();
+            a.loope(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("loopne", &|a| {
+            let mut l = a.create_label();
+            a.loopne(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
+        add("jecxz", &|a| {
+            let mut l = a.create_label();
+            a.jecxz(l)?;
+            a.set_label(&mut l)?;
+            a.nop()
+        });
     }
 
     // SSE между регистрами — одним списком на оба режима: `xmm0..7` и
@@ -245,6 +314,8 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("bts", |a| a.bts(eax, ecx)),
         ("btr", |a| a.btr(eax, 3u32)),
         ("btc", |a| a.btc(ax, cx)),
+        ("shrd", |a| a.shrd(eax, ecx, 3u32)),
+        ("shld", |a| a.shld(eax, ecx, cl)),
         ("stosb", |a| a.stosb()),
         ("stosw", |a| a.stosw()),
         ("stosd", |a| a.stosd()),
@@ -262,6 +333,20 @@ fn covered(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         ("cmpsd (string)", |a| a.cmpsd()),
         ("cld", |a| a.cld()),
         ("std", |a| a.std()),
+        // 16-битные `pushf`/`popf` — одним списком: `66 9C`/`66 9D`
+        // кодируются одинаково в обоих режимах. В `code_asm` они зовутся
+        // `pushf`/`popf` (не `pushfw`/`popfw` — тех имён нет), мнемоника
+        // `Pushf`/`Popf`.
+        ("pushf", |a| a.pushf()),
+        ("popf", |a| a.popf()),
+        ("rep stosb", |a| a.rep().stosb()),
+        ("rep stosd", |a| a.rep().stosd()),
+        ("rep movsb", |a| a.rep().movsb()),
+        ("rep movsd", |a| a.rep().movsd()),
+        ("rep lodsb", |a| a.rep().lodsb()),
+        ("repe cmpsb", |a| a.repe().cmpsb()),
+        ("repne scasb", |a| a.repne().scasb()),
+        ("repe scasd", |a| a.repe().scasd()),
     ];
     for &(name, build) in SCALAR_FORMS {
         add(name, &build);
@@ -474,6 +559,26 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
     add("cvtdq2ps", &|a| a.cvtdq2ps(xmm0, xmm1));
     add("cvtps2pd", &|a| a.cvtps2pd(xmm0, xmm1));
     add("cvtpd2ps", &|a| a.cvtpd2ps(xmm0, xmm1));
+    add("unpckhpd", &|a| a.unpckhpd(xmm0, xmm1));
+    add("unpcklpd", &|a| a.unpcklpd(xmm0, xmm1));
+    add("unpckhps", &|a| a.unpckhps(xmm0, xmm1));
+    add("unpcklps", &|a| a.unpcklps(xmm0, xmm1));
+    add("pextrb", &|a| a.pextrb(eax, xmm0, 1u32));
+    add("pextrw", &|a| a.pextrw(eax, xmm0, 1u32));
+    add("pextrd", &|a| a.pextrd(eax, xmm0, 1u32));
+    add("pinsrb", &|a| a.pinsrb(xmm0, eax, 1u32));
+    add("pinsrw", &|a| a.pinsrw(xmm0, eax, 1u32));
+    add("pinsrd", &|a| a.pinsrd(xmm0, eax, 1u32));
+
+    // `mov r/m, sreg` — три кода одной честной мнемоники `Mov`, отобранные
+    // диспетчером по `Code` раньше неё; здесь все три ширины приёмника.
+    add("mov r16, sreg", &|a| a.mov(ax, ds));
+    if bits == 64 {
+        add("mov m16, sreg", &|a| a.mov(word_ptr(rsp + 8), fs));
+    } else {
+        add("mov m16, sreg", &|a| a.mov(word_ptr(esp + 8), fs));
+    }
+    add("mov r32, sreg", &|a| a.mov(eax, gs));
     if bits == 64 {
         add("paddq m128", &|a| a.paddq(xmm0, xmmword_ptr(rax)));
         add("cvtdq2pd m64", &|a| a.cvtdq2pd(xmm0, qword_ptr(rax)));
@@ -491,6 +596,9 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("cvtsd2si r64", &|a| a.cvtsd2si(rax, xmm0));
         add("cvttss2si r64", &|a| a.cvttss2si(rax, xmm0));
         add("cvtss2si r64", &|a| a.cvtss2si(rax, xmm0));
+        add("mov r64, sreg", &|a| a.mov(rax, fs));
+        add("pextrq", &|a| a.pextrq(rax, xmm0, 1u32));
+        add("pinsrq", &|a| a.pinsrq(xmm0, rax, 1u32));
     }
 
     out
@@ -733,23 +841,23 @@ fn cmovcc_reads_its_memory_source_whether_or_not_it_will_use_it() {
 }
 
 #[test]
-fn the_loop_family_is_refused_because_its_condition_lives_in_a_register() {
-    // `loop` уменьшает RCX и переходит, пока тот не ноль; `loope` добавляет к
-    // этому ещё и ZF. Флаговый предикат поднял бы их в безупречный с виду
-    // переход, потерявший и уменьшение счётчика, и половину условия.
-    //
-    // Коварнее всех `loope` и `loopne`: код условия у них настоящий, так что
-    // они прошли бы через сборщик предикатов без единой жалобы. Отказ у них
-    // не следствие общего правила, а отдельное решение.
-    let cases: &[(&str, &[u8])] = &[
-        ("loop", &[0xE2, 0x00]),
+fn the_loop_family_is_lifted_with_the_counter_as_its_condition() {
+    use vect_ir::OpCode;
+    for (name, code) in [
+        ("loop", &[0xE2u8, 0x00][..]),
         ("loope", &[0xE1, 0x00]),
         ("loopne", &[0xE0, 0x00]),
         ("jrcxz", &[0xE3, 0x00]),
-    ];
-
-    for (name, code) in cases {
-        assert_eq!(lift_one(64, code), Lifted::Refused, "{name} обязан быть отказом");
+    ] {
+        let ir = ir_of(code);
+        assert!(ir.ops().any(|(_, op)| op.code == OpCode::CBranch), "{name}: нет CBranch");
+        assert!(
+            ir.ops().any(|(_, op)| op
+                .inputs
+                .iter()
+                .any(|v| v.space == vect_ir::Space::Register && v.offset == 8)),
+            "{name}: не читает rcx"
+        );
     }
 }
 
@@ -804,21 +912,28 @@ fn ir_of(code: &[u8]) -> FuncIr {
 }
 
 #[test]
-fn rep_string_forms_are_refused_by_the_lifter_not_by_the_decoder() {
-    // `f3 ab` — `rep stosd`, `f3 a6` — `repe cmpsb`, `f2 ae` — `repne
-    // scasb`. Все три декодируются, и отказ обязан прийти из подъёма:
-    // цикл в одной инструкции VIR-Low не выражается. Здесь — в обоих
-    // режимах и без оракула, которому для `rep` нужен ещё и счётчик.
-    let cases: &[(&str, &[u8])] = &[
-        ("rep stosd", &[0xF3, 0xAB]),
-        ("repe cmpsb", &[0xF3, 0xA6]),
-        ("repne scasb", &[0xF2, 0xAE]),
-    ];
-    for bits in [64u32, 32] {
-        for (name, code) in cases {
-            assert_eq!(lift_one(bits, code), Lifted::Refused, "{name} ({bits}-bit)");
-        }
-    }
+fn a_rep_lift_has_the_loop_shape_the_processor_has() {
+    // f3 48 ab — rep stosq. Форма: первая операция управления — CBranch на
+    // next; последняя — Branch на сам адрес; между ними ровно один
+    // декремент rcx. Мутация без декремента исчерпала бы топливо, без
+    // проверки счётчика — не тронула бы память при rcx = 0; обе формы
+    // здесь запрещены структурно, а семантика — оракулом.
+    use vect_ir::{OpCode, Space};
+    let ir = ir_of(&[0xF3, 0x48, 0xAB]);
+    let ops: Vec<_> = ir.ops().map(|(_, op)| op.clone()).collect();
+    let first_ctl = ops.iter().find(|op| op.code == OpCode::CBranch).expect("CBranch next");
+    assert_eq!(first_ctl.inputs[0].offset, 0x1000 + 3, "цель — следующая инструкция");
+    let last = ops.last().unwrap();
+    assert_eq!(last.code, OpCode::Branch);
+    assert_eq!(last.inputs[0].offset, 0x1000, "цель — сама инструкция");
+    let decrements = ops
+        .iter()
+        .filter(|op| {
+            op.code == OpCode::IntSub
+                && op.output.map(|o| o.space == Space::Register && o.offset == 8).unwrap_or(false)
+        })
+        .count();
+    assert_eq!(decrements, 1, "ровно один декремент rcx");
 }
 
 #[test]
@@ -925,4 +1040,16 @@ fn a_nop_is_accepted_and_produces_nothing_which_is_not_the_same_as_refused() {
     a.nop().expect("nop");
     let code = a.assemble(0x1000).expect("encodes");
     assert_eq!(lift_one(64, &code), Lifted::Empty);
+}
+
+#[test]
+fn a_loop_with_a_16_bit_counter_is_refused() {
+    // Префикс размера адреса `67` в 32-битном режиме даёт `loop`/`jcxz` с
+    // 16-битным счётчиком (`cx`, не `ecx`) — `counter_of` знает только
+    // 32- и 64-битный счётчик и отказывает, как задокументировано в
+    // `x86/mod.rs`. `67 E2 00` — именно эта форма (`Loop_rel8_16_CX` в
+    // терминах iced, если разобрать), не «обычный» `loop` с посторонним
+    // байтом впереди.
+    assert_eq!(lift_one(32, &[0x67, 0xE2, 0x00]), Lifted::Refused, "67 E2 00 (loop, cx)");
+    assert_eq!(lift_one(32, &[0x67, 0xE3, 0x00]), Lifted::Refused, "67 E3 00 (jcxz)");
 }

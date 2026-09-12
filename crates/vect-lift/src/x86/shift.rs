@@ -2,7 +2,7 @@ use iced_x86::{Instruction, Mnemonic};
 use vect_ir::{OpCode, Varnode};
 
 use super::operand::{Emitter, read_operand, write_operand};
-use super::regfile::{AF, CF, OF, PF, SF, ZF};
+use super::regfile::{CF, OF, PF, SF, ZF};
 use crate::LiftError;
 
 /// Смешать два кандидата в `flag` по предикатам, которые в сумме дают
@@ -142,9 +142,13 @@ impl super::X86Lifter {
         // один проходил по совпадению — у его операнда оба старших бита
         // нулевые.
         //
-        // При счётчике больше единицы архитектура OF не задаёт, и эта машина
-        // его обнуляет; при нулевом флаг обязан остаться прежним, как и все
-        // остальные. Отсюда выбор из трёх, а не из двух.
+        // При счётчике больше единицы архитектура OF не задаёт — и он не
+        // пишется вовсе: прежнее значение проходит через `mux_flag`, точно
+        // как у поворотов ниже. При нулевом счётчике он остаётся прежним по
+        // той же общей причине, что и все прочие флаги, — отдельного
+        // случая для нуля здесь нет: и «не единица», и «ноль» ведут к одному
+        // и тому же исходу «не писать», так что выбор — из двух, а не из
+        // трёх.
         let is_one = e.temp(1);
         e.binary(OpCode::IntEqual, is_one, count, Varnode::constant(1, a.size));
         let not_one = e.temp(1);
@@ -168,12 +172,13 @@ impl super::X86Lifter {
             _ => e.unary(OpCode::Copy, of_at_one, Varnode::constant(0, 1)),
         }
 
-        let of_when_shifted = e.temp(1);
-        mux_flag(&mut e, of_when_shifted, of_at_one, is_one, Varnode::constant(0, 1), not_one);
-        mux_flag(&mut e, OF, of_when_shifted, nonzero, OF, not_nonzero);
+        // OF определён только при счётчике-единице; при большем SDM его не
+        // задаёт — и он не пишется: прежнее значение остаётся, как у
+        // поворотов. Первая редакция обнуляла его, потому что так делал
+        // remu64, — тюнинг под эмулятор, а не под архитектуру.
+        mux_flag(&mut e, OF, of_at_one, is_one, OF, not_one);
 
-        // AF после сдвига не определён вовсе; эта машина его обнуляет.
-        mux_flag(&mut e, AF, Varnode::constant(0, 1), nonzero, AF, not_nonzero);
+        // AF после сдвига не определён — и не пишется вовсе.
 
         // ZF/SF/PF считает общий `alu_result_flags`, который пишет прямо в
         // регистры флагов, — поэтому старые значения снимаются заранее, а
@@ -341,10 +346,11 @@ impl super::X86Lifter {
         mux_flag(&mut e, CF, cf_value, nonzero, old_cf, not_nonzero);
 
         // OF определён только при счётчике-единице; при любом другом — не
-        // определён, и эта машина оставляет его прежним, а не обнуляет, как
-        // у сдвигов: «не определён» и «не тронут» здесь сливаются в один
-        // исход, и выбор из трёх сворачивается в выбор из двух. Единица
-        // после маски — ненулевой счётчик, так что отдельного предиката
+        // определён, и эта машина оставляет его прежним, а не обнуляет: с
+        // A2c у сдвигов то же самое, так что противопоставлять здесь больше
+        // нечему — «не определён» и «не тронут» сливаются в один исход что
+        // тут, что там, и выбор — из двух, а не из трёх. Единица после
+        // маски — ненулевой счётчик, так что отдельного предиката
         // «ненулевой» этому флагу не нужно.
         let is_one = e.temp(1);
         e.binary(OpCode::IntEqual, is_one, count, Varnode::constant(1, a.size));
@@ -353,5 +359,118 @@ impl super::X86Lifter {
         mux_flag(&mut e, OF, of_at_one, is_one, OF, not_one);
 
         write_operand(&mut e, insn, 0, result, ptr, bits)
+    }
+
+    /// `shrd dst, src, count` / `shld dst, src, count`: сдвиг `dst` с
+    /// затягиванием битов из `src`. Счётчик — по маске ширины, как у сдвигов;
+    /// ноль после маски — ничего не пишется. `CF` — последний вытолкнутый
+    /// бит `dst`; `OF` — только при единице (иначе не пишется); `AF` — не
+    /// пишется никогда; `ZF`/`SF`/`PF` — по результату.
+    ///
+    /// Для 16-битных форм счётчик больше ширины SDM оставляет неопределённым
+    /// — результат здесь вычисляется как для маскированного, оракул таких
+    /// счётчиков не генерирует.
+    ///
+    /// Инвариант чтения-до-записи: `dst`, `src` и `raw_count` читаются
+    /// раньше любой записи, старшие биты `dst` снимаются в `msb_dst` до того,
+    /// как `write_operand` тронет приёмник, а старые `ZF`/`SF`/`PF` — до
+    /// того, как `alu_result_flags` их перепишет.
+    pub(super) fn lift_double_shift(
+        &self,
+        insn: &Instruction,
+        out: &mut vect_ir::FuncIr,
+    ) -> Result<(), LiftError> {
+        let ptr = self.pointer_size_inner();
+        let bits = self.bits_inner();
+        let mut e = Emitter::new(out, insn.ip());
+        let m = insn.mnemonic();
+
+        let dst = read_operand(&mut e, insn, 0, ptr)?;
+        let src = read_operand(&mut e, insn, 1, ptr)?;
+        if src.size != dst.size {
+            return Err(LiftError::Unsupported(format!(
+                "{m:?}: ширины операндов {} и {} разошлись",
+                dst.size, src.size
+            )));
+        }
+        let raw_count = read_operand(&mut e, insn, 2, ptr)?;
+        let count = masked_count(&mut e, raw_count, dst.size);
+        let w = u64::from(dst.size) * 8;
+        let width = Varnode::constant(w, dst.size);
+
+        // Встречный сдвиг на `w − count`; при `count = 0` это сдвиг на всю
+        // ширину — ноль по семантике `IntLeft`/`IntRight`, и результат
+        // равен `dst` (он всё равно не пишется: см. `nonzero` ниже).
+        let back = e.temp(dst.size);
+        e.binary(OpCode::IntSub, back, width, count);
+        let own = e.temp(dst.size);
+        let borrowed = e.temp(dst.size);
+        let cf_bit = e.temp(dst.size);
+        match m {
+            Mnemonic::Shrd => {
+                e.binary(OpCode::IntRight, own, dst, count);
+                e.binary(OpCode::IntLeft, borrowed, src, back);
+                // Последний вытолкнутый — бит `count − 1` исходного dst.
+                let from = e.temp(dst.size);
+                e.binary(OpCode::IntSub, from, count, Varnode::constant(1, dst.size));
+                e.binary(OpCode::IntRight, cf_bit, dst, from);
+            }
+            Mnemonic::Shld => {
+                e.binary(OpCode::IntLeft, own, dst, count);
+                e.binary(OpCode::IntRight, borrowed, src, back);
+                // Последний вытолкнутый — бит `w − count` исходного dst.
+                e.binary(OpCode::IntRight, cf_bit, dst, back);
+            }
+            other => return Err(LiftError::Unsupported(format!("{other:?}"))),
+        }
+        let result = e.temp(dst.size);
+        e.binary(OpCode::IntOr, result, own, borrowed);
+        let cf_value = bit_of(&mut e, cf_bit, 0);
+
+        let nonzero = e.temp(1);
+        e.binary(OpCode::IntNotEqual, nonzero, count, Varnode::constant(0, dst.size));
+        let not_nonzero = e.temp(1);
+        e.unary(OpCode::BoolNot, not_nonzero, nonzero);
+        let is_one = e.temp(1);
+        e.binary(OpCode::IntEqual, is_one, count, Varnode::constant(1, dst.size));
+        let not_one = e.temp(1);
+        e.unary(OpCode::BoolNot, not_one, is_one);
+
+        mux_flag(&mut e, CF, cf_value, nonzero, CF, not_nonzero);
+
+        // OF при единице — «знак изменился»: старший бит результата против
+        // старшего бита исходного dst, одной формулой для обоих направлений,
+        // ровно как в SDM. Это и есть смена знака приёмника, а у `shrd`
+        // старший бит результата — младший бит src, затянутый наверх. Одно
+        // время эта машина считала `shrd` иначе (различие старших битов dst и
+        // src), подгоняясь под remu64, — но железо, измеренное на хосте
+        // (ruling R5), даёт именно смену знака, а ошибался remu64: его
+        // `execute_shrd` сравнивал старший бит src вместо старшего бита
+        // результата. remu64 исправлен в A2c, формула здесь вернулась к SDM.
+        let msb_res = msb_of(&mut e, result);
+        let msb_dst = msb_of(&mut e, dst);
+        let of_at_one = e.temp(1);
+        e.binary(OpCode::IntXor, of_at_one, msb_res, msb_dst);
+        mux_flag(&mut e, OF, of_at_one, is_one, OF, not_one);
+
+        // AF после двойного сдвига не определён — и не пишется вовсе.
+
+        // ZF/SF/PF — по результату при ненулевом счётчике, иначе прежние;
+        // старые снимаются до `alu_result_flags`, как у обычного сдвига.
+        let old_zf = e.temp(1);
+        let old_sf = e.temp(1);
+        let old_pf = e.temp(1);
+        e.unary(OpCode::Copy, old_zf, ZF);
+        e.unary(OpCode::Copy, old_sf, SF);
+        e.unary(OpCode::Copy, old_pf, PF);
+        super::alu_result_flags(&mut e, result);
+        mux_flag(&mut e, ZF, ZF, nonzero, old_zf, not_nonzero);
+        mux_flag(&mut e, SF, SF, nonzero, old_sf, not_nonzero);
+        mux_flag(&mut e, PF, PF, nonzero, old_pf, not_nonzero);
+
+        // Приёмник при нулевом счётчике получает себя же — наблюдаемо то же,
+        // что «не тронут», и даёт `write_operand` применить правило верха.
+        let chosen = super::data::select(&mut e, nonzero, result, dst);
+        write_operand(&mut e, insn, 0, chosen, ptr, bits)
     }
 }

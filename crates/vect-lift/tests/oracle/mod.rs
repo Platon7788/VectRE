@@ -17,7 +17,7 @@ use state::{DATA, PAGE, State, states};
 use vect_ir::{FuncIr, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
 use vect_lift::{LiftError, Lifter};
-use vect_vir_interp::Machine;
+use vect_vir_interp::{Machine, Stop};
 
 /// Куда кладётся код под проверкой.
 const CODE: u64 = 0x1_0000;
@@ -28,6 +28,9 @@ const CODE: u64 = 0x1_0000;
 /// лифтере. Базы `fs` и `gs` — там же и по той же причине, но лежат в
 /// `State`.
 const STACK: u64 = DATA + 0x800;
+/// Топливо интерпретатора на одно состояние. `rep` со счётчиком до 64 и
+/// телом в ~30 операций — около двух тысяч; запас десятикратный.
+const FUEL: usize = 20_000;
 
 /// Регистры, которые оракул заполняет и сравнивает, в порядке нашего
 /// регистрового файла.
@@ -161,6 +164,47 @@ fn undefined_flags(insn: &Instruction) -> Flags {
             match insn.immediate8() & mask {
                 0 | 1 => Flags::empty(),
                 _ => Flags::OF,
+            }
+        }
+        // «The AF flag is undefined.» — для and/or/xor/test.
+        M::And | M::Or | M::Xor | M::Test => Flags::AF,
+        // «The OF flag is affected only for 1-bit shifts; otherwise, it is
+        // undefined. … The AF flag is undefined.» — при ненулевом счётчике;
+        // при нуле после маски флаги не тронуты, и это определено. Та же
+        // форма, что у поворотов: счётчик из кодировки маскируется шириной;
+        // у формы с `cl` счётчик в состоянии — OF и AF не сравниваются.
+        M::Shl | M::Shr | M::Sar => {
+            if insn.op1_kind() != OpKind::Immediate8 {
+                return Flags::OF | Flags::AF;
+            }
+            let width = match insn.op0_kind() {
+                OpKind::Register => insn.op0_register().size(),
+                _ => insn.memory_size().size(),
+            };
+            let mask = if width == 8 { 0x3F } else { 0x1F };
+            match insn.immediate8() & mask {
+                0 => Flags::empty(),
+                1 => Flags::AF,
+                _ => Flags::OF | Flags::AF,
+            }
+        }
+        // «If the count is 1, OF is set if a sign change occurred; otherwise
+        // it is undefined. … AF is undefined» (при ненулевом счётчике).
+        // Счётчик — операнд 2, маскируется шириной; у формы с `cl` он в
+        // состоянии, и OF с AF не сравниваются никогда.
+        M::Shrd | M::Shld => {
+            if insn.op2_kind() != OpKind::Immediate8 {
+                return Flags::OF | Flags::AF;
+            }
+            let width = match insn.op0_kind() {
+                OpKind::Register => insn.op0_register().size(),
+                _ => insn.memory_size().size(),
+            };
+            let mask = if width == 8 { 0x3F } else { 0x1F };
+            match insn.immediate8() & mask {
+                0 => Flags::empty(),
+                1 => Flags::AF,
+                _ => Flags::OF | Flags::AF,
             }
         }
         _ => Flags::empty(),
@@ -305,19 +349,18 @@ impl Oracle {
         machine.write(&regfile::FS_BASE, state::FS_BASE).map_err(interp)?;
         machine.write(&regfile::GS_BASE, state::GS_BASE).map_err(interp)?;
 
+        let mut ir = FuncIr::new();
         let mut fallthrough = CODE;
         for _ in 0..4 {
             let mut insn = Instruction::default();
             decoder.decode_out(&mut insn);
-            let mut ir = FuncIr::new();
             lifter.lift(&insn, &mut ir).map_err(OracleError::Lift)?;
-            machine.clear_branch();
-            for (_, op) in ir.ops() {
-                machine.step_op(op).map_err(interp)?;
-            }
             fallthrough = insn.next_ip();
         }
-        let lifted_rip = machine.taken_branch().unwrap_or(fallthrough);
+        let lifted_rip = match machine.run(&ir, CODE, fallthrough, FUEL).map_err(interp)? {
+            Stop::Exit => fallthrough,
+            Stop::Left(addr) => addr,
+        };
 
         let mask = self.reg_mask();
         if emulated_rip & mask != lifted_rip & mask {
@@ -377,7 +420,11 @@ impl Oracle {
             engine.reg_write(*remu, st.gp[i]);
         }
         engine.reg_write(RemuReg::RSP, STACK);
-        engine.reg_write(RemuReg::RFLAGS, st.flags);
+        // `IF` — в начальном RFLAGS эмулятора: `pushf` кладёт его константой
+        // (`EFLAGS_FIXED`), и без него слово эмулятора разошлось бы со словом
+        // лифтера в бите 9. Модель этот бит не хранит; ни одна инструкция
+        // стадии его не читает, так что на остальные проверки он не влияет.
+        engine.reg_write(RemuReg::RFLAGS, st.flags | state::IF);
         // Базы сегментов — вещь хоста, а не гостя: код их не грузит, их
         // задают снаружи, и обе стороны получают одни и те же.
         engine.set_fs_base(st.fs_base);
@@ -462,8 +509,17 @@ impl Oracle {
             }
         }
 
-        for (_, op) in ir.ops() {
-            machine.step_op(op).map_err(interp)?;
+        // Через `run`, а не степпером: `rep` — цикл по адресу самой
+        // инструкции, и крутить его обязан исполнитель. Одна дорожка на все
+        // тесты, а не две. Уход наружу здесь — расхождение харнесса: сборки
+        // `check` кончаются на `exit`, и переход мимо него — не семантика,
+        // а ошибка сборки.
+        let end = CODE + code.len() as u64;
+        match machine.run(&ir, CODE, end, FUEL).map_err(interp)? {
+            Stop::Exit => {}
+            Stop::Left(addr) => {
+                return Err(OracleError::Interpret(format!("переход наружу на {addr:#x}")));
+            }
         }
 
         // ── Сравнение ────────────────────────────────────────────────────

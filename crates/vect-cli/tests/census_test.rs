@@ -81,3 +81,23 @@ fn the_stage_gate_is_99_percent_on_every_sample() {
     }
     assert!(any, "ни одного образа на хосте");
 }
+
+/// Ворота стадии A2c: ни одного отказа. Ворота 99% остаются — они
+/// перекрываются, а не отменяются.
+#[test]
+fn the_stage_gate_is_zero_refusals_on_every_sample() {
+    let mut any = false;
+    for path in SAMPLES {
+        let Some(c) = take(path) else { continue };
+        any = true;
+        assert_eq!(
+            c.refused,
+            0,
+            "{path}: {} отказов; первые: {:?}",
+            c.refused,
+            c.refusals().into_iter().take(10).collect::<Vec<_>>()
+        );
+        eprintln!("{path}: отказов 0, INTRINSIC {:.2}%", 100.0 * c.intrinsic_share());
+    }
+    assert!(any, "ни одного образа на хосте");
+}
