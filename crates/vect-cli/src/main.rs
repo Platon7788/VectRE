@@ -321,6 +321,14 @@ fn ssa_census(path: &str, states: usize) -> Result<()> {
             println!("    {addr:#018x}  {what}");
         }
     }
+    if c.liveness_violations.is_empty() {
+        println!("  нарушений живости у вызовов в слияниях: нет");
+    } else {
+        println!("  нарушений живости у вызовов в слияниях: {}", c.liveness_violations.len());
+        for (addr, what) in c.liveness_violations.iter().take(10) {
+            println!("    {addr:#018x}  {what}");
+        }
+    }
     for (title, table) in
         [("по отказу", &c.error_reasons), ("не дошли до сравнения", &c.incomplete_reasons)]
     {

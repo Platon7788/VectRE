@@ -438,6 +438,88 @@ fn a_function_ending_in_a_conditional_jump_is_an_exit_on_its_fall_through() {
 }
 
 #[test]
+fn a_call_in_a_merge_block_keeps_the_register_of_every_predecessor() {
+    // rdx = 1 на одной дороге, rdx = 2 на другой; в блоке слияния первое
+    // обращение к rdx — запись *после* вызова, так что φ для rdx нет
+    // (Braun заводит её только на чтение), и вызов видит версию того
+    // предшественника, откуда пришли. Живы обе — и запись после вызова.
+    let (_, mut ssa) = build(|a| {
+        let mut less = a.create_label();
+        let mut merge = a.create_label();
+        a.cmp(rax, rcx)?;
+        a.jl(less)?;
+        a.mov(rdx, 1i64)?;
+        a.jmp(merge)?;
+        a.set_label(&mut less)?;
+        a.mov(rdx, 2i64)?;
+        a.set_label(&mut merge)?;
+        a.mov(rbx, 0x9000i64)?;
+        a.call(rbx)?;
+        a.mov(rdx, 3i64)?;
+        a.ret()
+    });
+    let merge = ssa.blocks.iter().find(|b| b.preds.len() == 2).expect("блок слияния");
+    assert!(
+        merge.phis.iter().all(|p| ssa.values[p.output.index()].location != Location::Slot(RDX)),
+        "φ для rdx нет — посылка теста:
+{ssa}"
+    );
+
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    let mut consts: Vec<u64> = defs_of(&ssa, RDX)
+        .iter()
+        .filter_map(|op| match op.inputs[0] {
+            Operand::Const { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    consts.sort_unstable();
+    assert_eq!(consts, [1, 2, 3], "{ssa}");
+}
+
+#[test]
+fn a_rep_at_the_function_bound_keeps_the_register_its_exit_sees() {
+    // Виток `rep` начинается с проверки счётчика и `CBranch` на следующую
+    // инструкцию — в голове блока, а не в конце. Граница функции стоит
+    // сразу за `rep`, лидера для следующей инструкции нет, единственный
+    // преемник блока — он сам, и уход наружу виден только по самой
+    // операции.
+    let (_, mut ssa) = build_bounded(|a| {
+        let mut end = a.create_label();
+        a.and(rcx, 63i32)?;
+        a.lea(rdi, ptr(rsp - 0x100))?;
+        a.mov(rdx, 7i64)?;
+        a.rep().stosb()?;
+        a.set_label(&mut end)?;
+        a.ret()?;
+        Ok(end)
+    });
+    let rep = ssa
+        .blocks
+        .iter()
+        .find(|b| {
+            b.ops
+                .iter()
+                .position(|op| op.code == OpCode::CBranch)
+                .is_some_and(|i| i + 1 < b.ops.len())
+        })
+        .expect("блок витка: CBranch не последней операцией");
+    assert_eq!(
+        rep.succs,
+        [rep.id],
+        "виток — сам себе единственный преемник:
+{ssa}"
+    );
+
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid after passes");
+    let rdx_defs = defs_of(&ssa, RDX);
+    assert_eq!(rdx_defs.len(), 1, "{ssa}");
+    assert_eq!(rdx_defs[0].inputs[0], Operand::Const { value: 7, size: 8 }, "{ssa}");
+}
+
+#[test]
 fn a_loop_keeps_its_phi_and_counter_but_loses_the_flags_of_the_body() {
     let (_, mut ssa) = build(|a| {
         let mut head = a.create_label();

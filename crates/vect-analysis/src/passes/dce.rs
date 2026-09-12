@@ -1,21 +1,32 @@
 //! Удаление мёртвого кода (спек §6.3).
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc, ValueId, Varnode};
 
 /// Живы: `Store`, передачи управления, `Load` (может дать ошибку страницы),
 /// `Intrinsic` (побочные эффекты неизвестны) — и значения нефлаговых слотов,
-/// текущие в точках выхода: в конце блока с `Return`, `BranchInd`, переходом
-/// на адрес вне функции или без преемников — и **перед каждым**
-/// `Call`/`CallInd`, где бы в блоке он ни стоял. Флаги в этих точках мертвы
-/// по ABI. Всё недостижимое от живых по входам — удаляется: операции без
-/// эффекта с мёртвым выходом и φ, которых никто не читает.
+/// достигающие каждой **точки выхода**: операции, которая может отдать
+/// управление наружу функции (`Call`/`CallInd`, `Return`, `BranchInd`,
+/// `Branch`/`CBranch` на адрес не из начал блоков), где бы в блоке она ни
+/// стояла, — и конца блока, который может провалиться наружу. Флаги в этих
+/// точках мертвы по ABI. Всё недостижимое от живых по входам — удаляется:
+/// операции без эффекта с мёртвым выходом и φ, которых никто не читает.
 ///
-/// Точка выхода у вызова — сам вызов, а не конец его блока: `call`
-/// завершает инструкцию, не блок, и регистр, перезаписанный после вызова,
-/// в конце блока несёт уже другую версию — а вызываемый видел прежнюю.
-/// Оракул 2 останавливается на вызове наружу и сравнивает регистры именно
-/// там.
+/// Точка выхода — операция, а не блок: `call` завершает инструкцию, не
+/// блок, и регистр, перезаписанный после вызова, в конце блока несёт уже
+/// другую версию — а вызываемый видел прежнюю; а `CBranch`, уводящий наружу,
+/// у `rep` стоит *первой* операцией блока витка. Оракул 2 останавливается
+/// на уходе наружу и сравнивает регистры именно там.
+///
+/// Какие версии достигают точки — считает [`reaching_roots`]: по блоку, от
+/// **объединения** `live_out_candidates` всех предшественников. φ здесь
+/// заводится только на чтение (Braun), и без φ версии предшественников
+/// *не* обязаны совпадать: если первое обращение блока к слоту — запись
+/// после вызова, φ нет, а вызов видит версию того предшественника, откуда
+/// пришли. Объединение держит их все — больше, чем нужно на каждом
+/// отдельном пути, но ровно столько, сколько требует сквозная запись
+/// исполнителя: версия слота — определение, которое пишет регистр.
 ///
 /// Операция с эффектом остаётся, даже если её выход мёртв: `Load` в
 /// значение, которое никто не читает, всё равно может отказать по странице,
@@ -23,9 +34,12 @@ use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc, Value
 ///
 /// После прохода `values` перенумерованы (`SsaFunc::compact`), и
 /// `live_out_candidates` **неполон**: записи про удалённые значения
-/// выброшены — флаги в точках выхода и слоты блоков, не бывших точками
-/// выхода.
-pub fn eliminate_dead(f: &mut SsaFunc) {
+/// выброшены — флаги и версии, не дошедшие ни до одной точки выхода.
+///
+/// Возвращает карту перенумерации `compact`: старый `ValueId` → новый, `None`
+/// у удалённых. Читают её ворота переписи (`ssa-census`): они проверяют по
+/// версиям *до* прохода, что достигающие вызова определения выжили.
+pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
     let n = f.values.len();
     let mut live = vec![false; n];
     let mut work: Vec<ValueId> = Vec::new();
@@ -52,19 +66,8 @@ pub fn eliminate_dead(f: &mut SsaFunc) {
                 mark(o, &mut live, &mut work);
             }
         }
-        if is_exit_point(b, &starts) {
-            for &(slot, v) in &b.live_out_candidates {
-                if !f.layout.is_flag(slot) {
-                    mark(v, &mut live, &mut work);
-                }
-            }
-        }
-        for reaching in reaching_at_calls(f, b) {
-            for (slot, v) in reaching {
-                if !f.layout.is_flag(slot) {
-                    mark(v, &mut live, &mut work);
-                }
-            }
+        for v in reaching_roots(f, b, &starts) {
+            mark(v, &mut live, &mut work);
         }
     }
 
@@ -97,7 +100,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) {
         .enumerate()
         .map(|(i, d)| d.origin != Origin::Entry && !defined[i])
         .collect();
-    f.compact(&removed);
+    f.compact(&removed)
 }
 
 /// Операция, которую нельзя удалить независимо от того, читают ли её выход.
@@ -116,68 +119,75 @@ fn has_effect(c: OpCode) -> bool {
     )
 }
 
-/// Блок, в конце которого регистры видит кто-то снаружи функции. Вызовы
-/// сюда не входят — у них своя точка, см. [`reaching_at_calls`].
+/// Версии нефлаговых регистровых слотов, достигающие точек выхода блока
+/// `b` — корни живости; повторы возможны, `mark` их снимает.
 ///
-/// `starts` — начала всех блоков: переход на адрес не из них уводит наружу.
-/// У `CBranch` наружу могут вести обе дороги: взятая — целью, невзятая —
-/// проваливанием на `b.end`, когда там нет блока (функция кончается
-/// условным переходом — `recover_cfg` с границей сразу за ним не заводит
-/// лидера для следующей инструкции, и `succs` содержит только взятую цель).
-fn is_exit_point(b: &SsaBlock, starts: &FxHashSet<u64>) -> bool {
-    if b.succs.is_empty() {
-        return true;
+/// Один обход блока. На входе — `cur`: слот → все версии, которые может
+/// нести слот, — объединение `live_out_candidates` **всех**
+/// предшественников (см. [`eliminate_dead`]: без φ они не обязаны
+/// совпадать). У блока без предшественников на входе только
+/// `Entry`-значения: их DCE не удаляет и входов у них нет, так что
+/// укоренять их нечего — `cur` начинается пустым. φ блока перекрывает слот
+/// одной версией — своим выходом; запись регистра в блоке — своим.
+/// Временная — сама себе слот (`Location::Slot` над `Space::Temp`), но
+/// регистром не является: снаружи её не видят.
+///
+/// Перед каждой операцией, которая может отдать управление наружу, всё
+/// текущее в `cur` — корень: `Call`/`CallInd`, `Return`, `BranchInd`,
+/// `Branch`/`CBranch` на адрес не из `starts` (начал блоков). И в конце
+/// блока, если он может провалиться наружу: `b.end` не начало блока — за
+/// ним нет лидера, `recover_cfg` с границей сразу за инструкцией не заводит
+/// его, и дуги нет, — или преемников нет вовсе. Провалиться за `jmp` нельзя,
+/// но корень там лишний, а не ложный: лишняя живая версия — это лишнее
+/// определение в печати, а не расхождение.
+fn reaching_roots(f: &SsaFunc, b: &SsaBlock, starts: &FxHashSet<u64>) -> Vec<ValueId> {
+    let mut cur: FxHashMap<Varnode, SmallVec<[ValueId; 2]>> = FxHashMap::default();
+    for &pred in &b.preds {
+        for &(slot, v) in &f.block(pred).live_out_candidates {
+            let versions = cur.entry(slot).or_default();
+            if !versions.contains(&v) {
+                versions.push(v);
+            }
+        }
     }
-    let Some(last) = b.ops.last() else { return false };
+    for phi in &b.phis {
+        if let Location::Slot(slot) = f.values[phi.output.index()].location {
+            cur.insert(slot, SmallVec::from_slice(&[phi.output]));
+        }
+    }
+
+    let mut roots = Vec::new();
+    let mut root_all = |cur: &FxHashMap<Varnode, SmallVec<[ValueId; 2]>>| {
+        for (slot, versions) in cur {
+            if !f.layout.is_flag(*slot) {
+                roots.extend(versions.iter().copied());
+            }
+        }
+    };
     let leaves = |target: &Operand| match target {
         Operand::Const { value, .. } => !starts.contains(value),
         Operand::Value(_) => true,
     };
-    match last.code {
-        OpCode::Return | OpCode::BranchInd => true,
-        OpCode::Branch => last.inputs.first().is_none_or(leaves),
-        OpCode::CBranch => last.inputs.first().is_none_or(leaves) || !starts.contains(&b.end),
-        _ => false,
-    }
-}
-
-/// Текущее значение каждого регистрового слота перед каждым `Call`/`CallInd`
-/// блока — по одному списку на вызов; пусто, если вызовов нет.
-///
-/// Слот, записанный в блоке до вызова, несёт последнюю такую запись; иначе —
-/// значение на входе блока: φ этого блока, а без неё — `live_out_candidates`
-/// любого предшественника (без φ они у всех предшественников одинаковы —
-/// иначе построитель завёл бы φ). У блока без предшественников на входе
-/// только `Entry`-значения, а их DCE не удаляет — регистр в машине и так
-/// нетронут, — так что начинать можно с пустого.
-fn reaching_at_calls(f: &SsaFunc, b: &SsaBlock) -> Vec<Vec<(Varnode, ValueId)>> {
-    if !b.ops.iter().any(|op| matches!(op.code, OpCode::Call | OpCode::CallInd)) {
-        return Vec::new();
-    }
-    let mut cur: FxHashMap<Varnode, ValueId> = FxHashMap::default();
-    if let Some(&pred) = b.preds.first() {
-        cur.extend(f.block(pred).live_out_candidates.iter().copied());
-    }
-    for phi in &b.phis {
-        if let Location::Slot(slot) = f.values[phi.output.index()].location {
-            cur.insert(slot, phi.output);
-        }
-    }
-    let mut out = Vec::new();
     for op in &b.ops {
-        if matches!(op.code, OpCode::Call | OpCode::CallInd) {
-            out.push(cur.iter().map(|(&s, &v)| (s, v)).collect());
+        let can_leave = match op.code {
+            OpCode::Call | OpCode::CallInd | OpCode::Return | OpCode::BranchInd => true,
+            OpCode::Branch | OpCode::CBranch => op.inputs.first().is_none_or(leaves),
+            _ => false,
+        };
+        if can_leave {
+            root_all(&cur);
         }
-        // Временная — сама себе слот (`Location::Slot` над `Space::Temp`), но
-        // регистром не является: вызываемый её не видит.
         if let Some(o) = op.output
             && let Location::Slot(slot) = f.values[o.index()].location
             && slot.space == Space::Register
         {
-            cur.insert(slot, o);
+            cur.insert(slot, SmallVec::from_slice(&[o]));
         }
     }
-    out
+    if b.succs.is_empty() || !starts.contains(&b.end) {
+        root_all(&cur);
+    }
+    roots
 }
 
 /// `ValueId` → значения, которые читает его определение: входы операции

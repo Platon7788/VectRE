@@ -13,7 +13,7 @@ use vect_analysis::{
 };
 use vect_disasm::Disassembler;
 use vect_image::Image;
-use vect_ir::{OpCode, SsaFunc, Varnode};
+use vect_ir::{Location, OpCode, Space, SsaFunc, ValueId, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
 use vect_vir_interp::states::{self, DATA, PAGE, State};
 use vect_vir_interp::{InterpError, Machine, Stop};
@@ -92,6 +92,12 @@ pub struct SsaCensus {
     pub same_error: usize,
     /// Разошедшиеся: адрес функции и первое расхождение. Обязан быть пуст.
     pub diverged: Vec<(u64, String)>,
+    /// Функции, где DCE удалил версию регистра, достигавшую вызова в блоке
+    /// слияния от одного из предшественников (рулинг R11,
+    /// [`call_merge_liveness_holds`]): адрес и первое нарушение. Обязан
+    /// быть пуст — и, в отличие от `diverged`, не зависит от того, какие
+    /// дороги исполнили состояния.
+    pub liveness_violations: Vec<(u64, String)>,
     /// Метрики флагов, сложенные по всем функциям, у которых SSA построена.
     pub flags: FlagMetrics,
     /// Сколько состояний прогнано на функцию.
@@ -144,7 +150,15 @@ pub fn take(
                 continue;
             }
         };
-        run_passes(&mut ssa);
+        // Версии на выходах блоков — до проходов: DCE их перенумерует, а
+        // выброшенные `compact` из списка уберёт, и проверять было бы
+        // нечего.
+        let live_out_before: Vec<Vec<(Varnode, ValueId)>> =
+            ssa.blocks.iter().map(|b| b.live_out_candidates.clone()).collect();
+        let remap = run_passes(&mut ssa);
+        if let Err(what) = call_merge_liveness_holds(&ssa, &live_out_before, &remap) {
+            c.liveness_violations.push((start, what));
+        }
         let m = flag_metrics(&lifted.ir, &ssa);
         c.flags.low_flag_ops += m.low_flag_ops;
         c.flags.ssa_flag_ops += m.ssa_flag_ops;
@@ -174,6 +188,68 @@ pub fn take(
         }
     }
     c
+}
+
+/// Рулинг R11 — структурные ворота, не зависящие от исполненных дорог: в
+/// каждом блоке с двумя и более предшественниками, где есть `Call`/`CallInd`,
+/// версия каждого нефлагового регистрового слота на выходе каждого
+/// предшественника обязана пережить DCE — вызываемый видит регистр того
+/// предшественника, откуда пришли, а φ на такой слот построитель заводит
+/// только на чтение. Не в счёт слоты, у которых версия к вызову своя: с
+/// φ этого блока (исполнитель пишет её выход сквозь, и версии
+/// предшественников мертвы по праву — после протяжки копий φ может читать
+/// уже не их) и записанные в блоке до первого вызова.
+///
+/// `live_out_before` — `live_out_candidates` каждого блока до проходов,
+/// `remap` — карта перенумерации от `run_passes`: удалённое значение в ней
+/// `None`. Ошибка называет блок, слот, предшественника и номер версии до
+/// перенумерации.
+///
+/// # Errors
+///
+/// Первое найденное нарушение.
+pub fn call_merge_liveness_holds(
+    ssa: &SsaFunc,
+    live_out_before: &[Vec<(Varnode, ValueId)>],
+    remap: &[Option<ValueId>],
+) -> Result<(), String> {
+    for b in &ssa.blocks {
+        if b.preds.len() < 2 {
+            continue;
+        }
+        let Some(call_at) =
+            b.ops.iter().position(|op| matches!(op.code, OpCode::Call | OpCode::CallInd))
+        else {
+            continue;
+        };
+        let slot_of = |v: ValueId| match ssa.values[v.index()].location {
+            Location::Slot(s) if s.space == Space::Register => Some(s),
+            _ => None,
+        };
+        let own: Vec<Varnode> = b
+            .phis
+            .iter()
+            .map(|p| p.output)
+            .chain(b.ops[..call_at].iter().filter_map(|op| op.output))
+            .filter_map(slot_of)
+            .collect();
+        for &pred in &b.preds {
+            for &(slot, v) in &live_out_before[pred.index()] {
+                if ssa.layout.is_flag(slot) || own.contains(&slot) {
+                    continue;
+                }
+                if remap.get(v.index()).copied().flatten().is_none() {
+                    return Err(format!(
+                        "блок {:#x}: версия #{} слота {slot} от предшественника {:#x} удалена, а её видит вызов",
+                        b.start,
+                        v.index(),
+                        ssa.block(pred).start
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Причина отказа без частностей: адрес неотображённой памяти и номер

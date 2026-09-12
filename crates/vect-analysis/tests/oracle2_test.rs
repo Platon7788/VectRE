@@ -428,6 +428,58 @@ fn passes_a_function_ending_in_a_conditional_jump_keeps_what_the_fall_through_se
     assert!(stops.iter().all(|s| *s == Stop::Exit), "{stops:?}");
 }
 
+#[test]
+fn passes_a_call_in_a_merge_block_sees_the_register_of_the_taken_branch() {
+    // rdx = 1 по невзятой дороге, rdx = 2 по взятой (её блок стоит по
+    // адресу позже и в `preds` — вторым); в блоке слияния rdx впервые
+    // пишется *после* вызова, φ для него нет, и вызов видит версию
+    // предшественника. На 32 состояниях `jl` берётся и не берётся — обе
+    // дороги исполняются, и на каждой вызываемый обязан видеть свою.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check(
+        |a| {
+            let mut less = a.create_label();
+            let mut merge = a.create_label();
+            a.cmp(rax, rcx)?;
+            a.jl(less)?;
+            a.mov(rdx, 1i64)?;
+            a.jmp(merge)?;
+            a.set_label(&mut less)?;
+            a.mov(rdx, 2i64)?;
+            a.set_label(&mut merge)?;
+            a.mov(rbx, 0x9000i64)?;
+            a.call(rbx)?;
+            a.mov(rdx, 3i64)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+}
+
+#[test]
+fn passes_a_rep_at_the_function_bound_leaves_with_the_register_it_sees() {
+    // Виток `rep stosb` начинается `CBranch` на следующую инструкцию —
+    // первой операцией блока; граница функции сразу за `rep`, и за ней ни
+    // блока, ни дуги: уход наружу — из середины блока. `rdx = 7` обязан
+    // дойти до выхода.
+    let o = Oracle2::new(64);
+    let stops = all_same(o.check_bounded(
+        |a| {
+            let mut end = a.create_label();
+            a.and(rcx, 63i32)?;
+            a.lea(rdi, ptr(rsp - 0x100))?;
+            a.mov(rdx, 7i64)?;
+            a.rep().stosb()?;
+            a.set_label(&mut end)?;
+            a.ret()?;
+            Ok(end)
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| *s == Stop::Exit), "{stops:?}");
+}
+
 /// DCE, считающий флаги мёртвыми везде — и там, где их читают: настоящие
 /// проходы, а после них выбрасывается всякая операция с выходом во
 /// флаг-слот. Одна строка отличия от честного правила — «флаг жив, если его

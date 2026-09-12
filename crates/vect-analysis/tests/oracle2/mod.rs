@@ -91,12 +91,15 @@ impl Oracle2 {
     /// Собрать функцию, поднять, построить SSA, применить `passes`, и на
     /// каждом состоянии исполнить обеими дорожками и сравнить.
     ///
+    /// Что `passes` возвращает, харнесс не читает: `run_passes` отдаёт карту
+    /// перенумерации DCE, а `none` — ничего, и годятся оба.
+    ///
     /// Ошибки сборки харнесса — ассемблер, отказ лифтера, отказ построителя —
     /// это паника: они не «расхождение», а сломанный тест.
-    pub fn check(
+    pub fn check<R>(
         &self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-        passes: fn(&mut SsaFunc),
+        passes: impl FnOnce(&mut SsaFunc) -> R,
     ) -> Result<Vec<Agreement>, Divergence2> {
         let mut asm = CodeAssembler::new(self.bits).expect("assembler");
         build(&mut asm).expect("assembles");
@@ -108,10 +111,10 @@ impl Oracle2 {
     /// `recover_cfg` с границей из `.pdata`: байты за меткой есть, но
     /// функции не принадлежат, и проваливание на них уводит наружу без
     /// дуги в CFG.
-    pub fn check_bounded(
+    pub fn check_bounded<R>(
         &self,
         build: impl FnOnce(&mut CodeAssembler) -> Result<CodeLabel, IcedError>,
-        passes: fn(&mut SsaFunc),
+        passes: impl FnOnce(&mut SsaFunc) -> R,
     ) -> Result<Vec<Agreement>, Divergence2> {
         let mut asm = CodeAssembler::new(self.bits).expect("assembler");
         let end = build(&mut asm).expect("assembles");
@@ -123,11 +126,11 @@ impl Oracle2 {
         self.check_code(code, Some(limit), passes)
     }
 
-    fn check_code(
+    fn check_code<R>(
         &self,
         code: Slice,
         limit: Option<u64>,
-        passes: fn(&mut SsaFunc),
+        passes: impl FnOnce(&mut SsaFunc) -> R,
     ) -> Result<Vec<Agreement>, Divergence2> {
         let dis = Disassembler::new(self.bits).expect("valid bitness");
         let lifter = X86Lifter::new(self.bits);

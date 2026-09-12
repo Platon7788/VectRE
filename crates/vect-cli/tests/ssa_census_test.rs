@@ -58,6 +58,14 @@ fn the_stage_gate_is_zero_divergence_on_every_sample() {
             "{path}: расходятся {:?}",
             c.diverged.iter().take(10).collect::<Vec<_>>()
         );
+        // Рулинг R11: версии предшественников, достигающие вызова в блоке
+        // слияния, пережили DCE — независимо от того, какие дороги
+        // исполнили четыре состояния.
+        assert!(
+            c.liveness_violations.is_empty(),
+            "{path}: DCE удалил достигающие вызова версии {:?}",
+            c.liveness_violations.iter().take(10).collect::<Vec<_>>()
+        );
         // Каждая функция — ровно в одной корзине: перепись, у которой числа
         // не сходятся, не перепись.
         let binned =
@@ -71,12 +79,16 @@ fn the_stage_gate_is_zero_divergence_on_every_sample() {
             "{path}: у каждого согласного по отказу есть причина"
         );
         eprintln!(
-            "{path}: функций {}, целиком {}, согласны {}, по отказу {}, флаговых операций удалено {:.1}%, чтений флагов осталось {}, {:.1} с",
+            "{path}: функций {}, целиком {}, согласны {}, по отказу {}, расходятся {}, нарушений живости {}, флаговых операций удалено {:.1}% ({} → {}), чтений флагов осталось {}, {:.1} с",
             c.functions,
             c.complete,
             c.same,
             c.same_error,
+            c.diverged.len(),
+            c.liveness_violations.len(),
             100.0 * (1.0 - c.flags.ssa_flag_ops as f64 / c.flags.low_flag_ops.max(1) as f64),
+            c.flags.low_flag_ops,
+            c.flags.ssa_flag_ops,
             c.flags.ssa_flag_reads,
             started.elapsed().as_secs_f64()
         );
