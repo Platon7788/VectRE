@@ -10,8 +10,7 @@
 
 // Те же 32 состояния, что у оракула 1: расхождение воспроизводится по
 // номеру состояния тем же генератором.
-#[path = "../../../vect-lift/tests/oracle/state.rs"]
-pub mod state;
+pub use vect_vir_interp::states as state;
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};

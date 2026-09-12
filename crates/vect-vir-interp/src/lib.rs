@@ -9,6 +9,7 @@
 
 mod eval;
 mod ssa_run;
+pub mod states;
 
 use rustc_hash::FxHashMap;
 use vect_ir::{FuncIr, Op, OpCode, Space, Varnode};

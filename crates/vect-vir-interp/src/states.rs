@@ -1,4 +1,11 @@
-//! Начальные состояния оракула.
+//! Начальные состояния оракулов.
+//!
+//! Одни и те же для оракула 1 (`vect-lift/tests/oracle`, подъём против
+//! remu64), оракула 2 (`vect-analysis/tests/oracle2`, SSA против Low) и
+//! переписи `vectre ssa-census`: расхождение воспроизводится по номеру
+//! состояния тем же генератором, где бы оно ни нашлось. Лежат в этом крейте,
+//! а не в тестах лифтера, потому что бинарю `vect-cli` тестовый файл через
+//! `#[path]` недоступен, а интерпретатор — общая зависимость всех трёх.
 //!
 //! Одно состояние ловит неверную семантику; верную на этом состоянии и
 //! неверную на другом оно не ловит — `sbb` при CF = 1, `ror` на ноль,
@@ -7,7 +14,7 @@
 
 /// Сколько состояний прогоняет каждая проверка.
 pub const STATES: usize = 32;
-/// Размер страницы данных — тот же, что `PAGE` в `mod.rs`.
+/// Размер страницы данных.
 pub const PAGE: usize = 0x1000;
 /// Страница, которую оба исполнителя видят как записываемую память.
 pub const DATA: u64 = 0x2_0000;
@@ -203,48 +210,53 @@ pub fn states() -> Vec<State> {
     out
 }
 
-#[test]
-fn states_are_deterministic_and_the_count_is_the_constant() {
-    let a = states();
-    let b = states();
-    assert_eq!(a.len(), STATES);
-    for (x, y) in a.iter().zip(&b) {
-        assert_eq!(x.gp, y.gp);
-        assert_eq!(x.flags, y.flags);
-        assert_eq!(x.page, y.page);
-        assert_eq!(x.xmm, y.xmm);
-        assert_eq!((x.fs_base, x.gs_base), (y.fs_base, y.gs_base));
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn segment_bases_lie_inside_the_data_page_and_apart() {
-    // За страницей — ошибка эмулятора вместо сравнения; одна и та же база у
-    // обоих — слепота к перепутанному сегменту.
-    for st in states() {
-        for base in [st.fs_base, st.gs_base] {
-            assert!(base >= DATA && base < DATA + PAGE as u64, "{base:#x} вне страницы");
+    #[test]
+    fn states_are_deterministic_and_the_count_is_the_constant() {
+        let a = states();
+        let b = states();
+        assert_eq!(a.len(), STATES);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.gp, y.gp);
+            assert_eq!(x.flags, y.flags);
+            assert_eq!(x.page, y.page);
+            assert_eq!(x.xmm, y.xmm);
+            assert_eq!((x.fs_base, x.gs_base), (y.fs_base, y.gs_base));
         }
-        assert_ne!(st.fs_base, st.gs_base);
     }
-}
 
-#[test]
-fn vector_registers_are_filled_not_left_at_zero() {
-    // Состояние с нулевыми xmm пропускает всё, что забывает обнулить верх;
-    // с одними случайными — всё, что обнуляет лишнее там, где верх и так
-    // ноль. Нужны оба края и узор, и они есть.
-    let s = states();
-    assert!(s.iter().any(|x| x.xmm.iter().all(|&r| r == 0)));
-    assert!(s.iter().any(|x| x.xmm.iter().all(|&r| r == u128::MAX)));
-    assert!(s[0].xmm.iter().all(|&r| (r >> 64) != 0 && (r as u64) != 0));
-    assert!(s.iter().skip(8).any(|x| x.xmm.iter().any(|&r| (r >> 64) != 0)));
-}
+    #[test]
+    fn segment_bases_lie_inside_the_data_page_and_apart() {
+        // За страницей — ошибка эмулятора вместо сравнения; одна и та же база у
+        // обоих — слепота к перепутанному сегменту.
+        for st in states() {
+            for base in [st.fs_base, st.gs_base] {
+                assert!(base >= DATA && base < DATA + PAGE as u64, "{base:#x} вне страницы");
+            }
+            assert_ne!(st.fs_base, st.gs_base);
+        }
+    }
 
-#[test]
-fn boundary_states_cover_zero_all_ones_and_carry_set() {
-    let s = states();
-    assert!(s.iter().any(|x| x.gp.iter().all(|&r| r == 0) && x.flags & CF == 0));
-    assert!(s.iter().any(|x| x.gp.iter().all(|&r| r == u64::MAX)));
-    assert!(s.iter().any(|x| x.gp.iter().all(|&r| r == 0) && x.flags & CF != 0));
+    #[test]
+    fn vector_registers_are_filled_not_left_at_zero() {
+        // Состояние с нулевыми xmm пропускает всё, что забывает обнулить верх;
+        // с одними случайными — всё, что обнуляет лишнее там, где верх и так
+        // ноль. Нужны оба края и узор, и они есть.
+        let s = states();
+        assert!(s.iter().any(|x| x.xmm.iter().all(|&r| r == 0)));
+        assert!(s.iter().any(|x| x.xmm.iter().all(|&r| r == u128::MAX)));
+        assert!(s[0].xmm.iter().all(|&r| (r >> 64) != 0 && (r as u64) != 0));
+        assert!(s.iter().skip(8).any(|x| x.xmm.iter().any(|&r| (r >> 64) != 0)));
+    }
+
+    #[test]
+    fn boundary_states_cover_zero_all_ones_and_carry_set() {
+        let s = states();
+        assert!(s.iter().any(|x| x.gp.iter().all(|&r| r == 0) && x.flags & CF == 0));
+        assert!(s.iter().any(|x| x.gp.iter().all(|&r| r == u64::MAX)));
+        assert!(s.iter().any(|x| x.gp.iter().all(|&r| r == 0) && x.flags & CF != 0));
+    }
 }
