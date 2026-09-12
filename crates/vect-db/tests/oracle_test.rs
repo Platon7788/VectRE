@@ -98,12 +98,12 @@ fn a_patch_the_fresh_database_does_not_know_about_is_a_divergence() {
     let r = step(&mut db, img, &file, &mut applied, next, true);
     assert!(!r.divergences.is_empty(), "the oracle cannot fail");
     assert!(
-        r.divergences.iter().any(|d| d.function == hidden.function),
+        r.divergences.iter().any(|d| d.function == Some(hidden.function)),
         "{:#x} not among {:x?}",
         hidden.function,
         r.divergences
     );
-    let d = r.divergences.iter().find(|d| d.function == hidden.function).unwrap();
+    let d = r.divergences.iter().find(|d| d.function == Some(hidden.function)).unwrap();
     assert!(d.what.starts_with("строка "), "{}", d.what);
     assert_eq!(applied, [next]);
 }
@@ -142,7 +142,7 @@ fn a_hidden_patch_that_changes_a_verdict_is_a_census_divergence() {
     let named: Vec<&str> = r
         .divergences
         .iter()
-        .filter(|d| d.function == 0)
+        .filter(|d| d.function.is_none())
         .map(|d| d.what.split(':').next().unwrap())
         .collect();
     assert!(
@@ -152,7 +152,7 @@ fn a_hidden_patch_that_changes_a_verdict_is_a_census_divergence() {
         r.divergences
     );
     assert!(
-        r.divergences.iter().filter(|d| d.function == 0).all(|d| d.what.contains(": строка ")),
+        r.divergences.iter().filter(|d| d.function.is_none()).all(|d| d.what.contains(": строка ")),
         "{:x?}",
         r.divergences
     );

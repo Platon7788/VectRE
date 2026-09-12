@@ -69,7 +69,7 @@ pub fn render_ssa(lifted: &LiftedFunc, ssa: &SsaFunc) -> String {
 }
 
 /// Перепись SSA по образу: спек A3 §2.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SsaCensus {
     pub functions: usize,
     /// Поднятых целиком — без отказов лифтера.
@@ -191,11 +191,11 @@ pub fn ssa_verdict<'db>(
 #[salsa::tracked(returns(ref))]
 pub fn ssa_census(db: &dyn Db, img: ImageInput, states: usize) -> SsaCensus {
     let all = states::states();
-    let found = functions(db, img).clone();
+    let found = functions(db, img);
     let mut c =
         SsaCensus { functions: found.len(), states: states.min(all.len()), ..SsaCensus::default() };
 
-    for &start in &found {
+    for &start in found {
         match ssa_verdict(db, img, Function::new(db, start), states) {
             SsaVerdict::Refused(reason) => {
                 *c.incomplete_reasons.entry(reason.clone()).or_default() += 1;

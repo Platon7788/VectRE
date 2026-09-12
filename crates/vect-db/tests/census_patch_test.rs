@@ -42,9 +42,8 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
                 "cfg" => reran.cfg.push(entry),
                 "function_census" => reran.function_census.push(entry),
                 "ssa_verdict" => reran.ssa_verdict.push(entry),
-                // `vir_low`/`vir_ssa_raw` — по дороге к вердикту; `functions`
-                // — на первом обращении к списку.
-                "vir_low" | "vir_ssa_raw" | "functions" => {}
+                // `vir_low`/`vir_ssa_raw` — по дороге к вердикту.
+                "vir_low" | "vir_ssa_raw" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }
@@ -108,11 +107,9 @@ fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_c
     db.take_executed();
     census(&db, img);
     ssa_census(&db, img, STATES);
-    let names: Vec<String> = db.take_executed().iter().map(|e| name(e).to_owned()).collect();
-    assert!(
-        names.iter().all(|n| n == "census" || n == "ssa_census"),
-        "the fold re-executed more than itself: {names:?}"
-    );
+    let mut names: Vec<String> = db.take_executed().iter().map(|e| name(e).to_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["census", "ssa_census"], "the folds re-executed more than themselves");
     assert_eq!(ssa_census(&db, img, STATES).functions, after.len());
 
     eprintln!(

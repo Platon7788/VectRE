@@ -57,7 +57,7 @@ fn the_stage_gate_is_zero_cache_divergence_on_every_sample() {
                 r.divergences.len()
             );
             for d in &r.divergences {
-                eprintln!("    {:#x}: {}", d.function, d.what);
+                eprintln!("    {:x?}: {}", d.function, d.what);
             }
             assert!(r.divergences.is_empty(), "{path}: шаг {i}: кэш разошёлся со свежей базой");
             if last {

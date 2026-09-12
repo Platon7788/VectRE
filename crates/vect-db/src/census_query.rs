@@ -33,7 +33,7 @@ pub struct Tally {
     pub intrinsic: usize,
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Census {
     pub functions: usize,
     pub blocks: usize,
@@ -149,11 +149,11 @@ pub fn function_census<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) 
 /// живут они ровно эту ревизию, и через ревизии их никто не держит.
 #[salsa::tracked(returns(ref))]
 pub fn census(db: &dyn Db, img: ImageInput) -> Census {
-    let found = functions(db, img).clone();
+    let found = functions(db, img);
     let mut census = Census { functions: found.len(), ..Census::default() };
     let mut seen_blocks = HashSet::new();
 
-    for &f in &found {
+    for &f in found {
         for (start, b) in &function_census(db, img, Function::new(db, f)).blocks {
             // Блок, общий для двух функций, считается один раз: перепись
             // считает инструкции образа, а не пути к ним.

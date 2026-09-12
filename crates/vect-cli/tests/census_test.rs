@@ -18,8 +18,6 @@ const SAMPLES: &[&str] = &[
 /// Порог стадии. Число, а не слово.
 const GATE: f64 = 0.99;
 
-/// Перепись — владельцем: результат запроса живёт заёмом базы, а тесту
-/// нужен он сам, не база.
 fn take(path: &str) -> Option<Census> {
     if !Path::new(path).exists() {
         eprintln!("skipping {path}: not present on this host");
@@ -27,8 +25,7 @@ fn take(path: &str) -> Option<Census> {
     }
     let file = std::fs::read(path).expect("readable");
     let (db, img) = vect_db::open(&file).expect("valid PE");
-    let c = vect_db::census(&db, img);
-    Some(Census { by_code: c.by_code.clone(), ..*c })
+    Some(vect_db::census(&db, img).clone())
 }
 
 #[test]

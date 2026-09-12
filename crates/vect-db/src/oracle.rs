@@ -12,9 +12,12 @@
 //! Переписи (`census`, `ssa_census`) сверяются со свежей базой только на
 //! последнем шаге прогона (рулинг R5): свежая база считает каждый вердикт с
 //! нуля — `compare_one` на четырёх состояниях по всем функциям, — и делать
-//! это K раз на образ было бы ценой ворот, а не проверкой. На живой базе
-//! переписи — суммы мемо по функциям, и последний шаг видит их после всех
-//! K патчей; текст SSA каждой функции сверяется на каждом шаге.
+//! это K раз на образ было бы ценой ворот, а не проверкой. Мемо переписей
+//! на живой базе заводит [`warm`] — до первого патча, как и `vir_ssa`: так
+//! последний шаг сверяет со свежей базой не перепись, посчитанную только
+//! что с нуля, а мемо, K раз перепроверенное по зависимостям, — и дефект
+//! учёта зависимостей в запросах по функции ему виден. Текст SSA каждой
+//! функции сверяется на каждом шаге.
 //!
 //! Расхождение — дефект учёта зависимостей (страница прочитана мимо salsa,
 //! `PartialEq` результата неполон, нахлёст не обновлён) и чинится в
@@ -35,9 +38,10 @@ pub struct PatchPlan {
 }
 
 /// Где кэш разошёлся со свежей базой: функция и первая отличающаяся строка.
+/// `function: None` — расхождение переписи по всему образу, не функции.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheDivergence {
-    pub function: u64,
+    pub function: Option<u64>,
     pub what: String,
 }
 
@@ -55,7 +59,7 @@ pub struct IncrementalReport {
     /// Переписи `census` и `ssa_census(CENSUS_STATES)` инкрементальной базы
     /// равны переписям свежей — по `PartialEq`, поле за полем. `None` — на
     /// этом шаге не сверялись (шаг не последний). Неравенство лежит и в
-    /// `divergences` под функцией `0`: у переписи нет функции.
+    /// `divergences` — с `function: None`: у переписи нет функции.
     pub census_equal: Option<bool>,
 }
 
@@ -129,14 +133,18 @@ fn name(entry: &str) -> &str {
     entry.split('(').next().unwrap_or(entry)
 }
 
-/// Прогреть базу: `vir_ssa` всех функций, буфер пересчётов — очищен.
-/// Возвращает число функций. Без прогрева первый [`step`] считал бы
-/// пересчётом всё, что просто ещё не считалось.
+/// Прогреть базу: `vir_ssa` всех функций и обе переписи (`census`,
+/// `ssa_census(CENSUS_STATES)`), буфер пересчётов — очищен. Возвращает
+/// число функций. Без прогрева первый [`step`] считал бы пересчётом всё, что
+/// просто ещё не считалось, а последний сверял бы со свежей базой перепись,
+/// посчитанную с нуля только что (см. шапку модуля).
 pub fn warm(db: &mut Database, img: ImageInput) -> usize {
-    let entries = functions(db, img).clone();
-    for &entry in &entries {
+    let entries = functions(db, img);
+    for &entry in entries {
         vir_ssa(db, img, Function::new(db, entry));
     }
+    census(db, img);
+    ssa_census(db, img, CENSUS_STATES);
     db.take_executed();
     entries.len()
 }
@@ -216,13 +224,13 @@ pub fn step(
     let fresh_entries: Vec<u64> = functions(&fresh, fimg).clone();
     for &missing in fresh_entries.iter().filter(|e| !entries.contains(e)) {
         divergences.push(CacheDivergence {
-            function: missing,
+            function: Some(missing),
             what: "есть в свежей базе, нет в кэше".to_owned(),
         });
     }
     for &extra in entries.iter().filter(|e| !fresh_entries.contains(e)) {
         divergences.push(CacheDivergence {
-            function: extra,
+            function: Some(extra),
             what: "есть в кэше, нет в свежей базе".to_owned(),
         });
     }
@@ -232,7 +240,7 @@ pub fn step(
         if cached != recomputed {
             let (line, l, r) = first_difference(&cached, &recomputed);
             divergences.push(CacheDivergence {
-                function: entry,
+                function: Some(entry),
                 what: format!("строка {line}: кэш `{l}`, свежая `{r}`"),
             });
         }
@@ -244,7 +252,7 @@ pub fn step(
         if cached != recomputed {
             equal = false;
             divergences.push(CacheDivergence {
-                function: 0,
+                function: None,
                 what: census_difference("census", cached, recomputed),
             });
         }
@@ -253,7 +261,7 @@ pub fn step(
         if cached != recomputed {
             equal = false;
             divergences.push(CacheDivergence {
-                function: 0,
+                function: None,
                 what: census_difference("ssa_census", cached, recomputed),
             });
         }

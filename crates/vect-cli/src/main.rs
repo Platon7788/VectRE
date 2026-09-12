@@ -1,9 +1,11 @@
 //! Командная строка VectRE — зеркало запросов (спек A4 §8).
 //!
-//! Каждая команда открывает базу (`vect_db::open`) и зовёт запросы; ядра
-//! напрямую здесь не зовутся. `functions`, `cfg`, `ssa`, `census`,
-//! `ssa-census` — запросы с теми же именами; `vir` — `cfg` плюс лифтер
-//! инструкция за инструкцией; `incremental` — оракул кэша.
+//! Каждая команда открывает базу (`vect_db::open`) и зовёт запросы:
+//! `functions`, `cfg`, `ssa`, `census`, `ssa-census` — запросы с теми же
+//! именами, `incremental` — оракул кэша. Одно исключение — `vir`: блок он
+//! берёт из `cfg`, а каждую инструкцию декодирует и поднимает сам по байтам
+//! из `PageSource` — печать «инструкция → операции» пословно та же, что была
+//! до базы, а запроса с таким разрезом нет.
 
 #![forbid(unsafe_code)]
 
@@ -389,7 +391,10 @@ fn incremental(path: &str, patches: usize) -> Result<()> {
             r.divergences.len()
         );
         for d in r.divergences.iter().take(10) {
-            println!("       {:#018x}  {}", d.function, d.what);
+            match d.function {
+                Some(f) => println!("       {f:#018x}  {}", d.what),
+                None => println!("       {:>18}  {}", "перепись", d.what),
+            }
         }
         ssa_sum += r.reexecuted_ssa;
         cfg_sum += r.reexecuted_cfg;

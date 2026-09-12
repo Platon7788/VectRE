@@ -15,14 +15,12 @@
 
 #![forbid(unsafe_code)]
 
-// Модули переписей названы не по файлам: `#[salsa::tracked]` заводит под
-// именем запроса и тип, и модуль с тем же именем рядом с ним не уживается.
-#[path = "census.rs"]
+// Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
+// и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
 mod census_query;
 pub mod oracle;
 mod pages;
 pub mod queries;
-#[path = "ssa_census.rs"]
 mod ssa_census_query;
 
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
