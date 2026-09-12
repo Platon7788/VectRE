@@ -170,23 +170,23 @@ fn patching_one_byte_reexecutes_ssa_only_for_the_functions_that_read_that_page()
     assert!(affected.contains(&target.entry));
     assert!(affected.len() > 1, "a page with a single function measures nothing");
 
-    // Первый патч страницы: она из `HIGH` становится `LOW`, и salsa не
-    // откатывает по дате значение, ставшее менее долговечным (`can_backdate`),
-    // — все читатели страницы пересчитывают все три запроса. Один раз.
+    // Первый патч: `cfg` и `vir_low` читателей страницы пересчитаны и
+    // откачены по дате — `vir_ssa` заново только у `f`, чей `vir_low`
+    // изменился. Уже при первом патче: байты страницы `LOW` с рождения, и
+    // отказ salsa откатывать значение, ставшее менее долговечным, не срабатывает.
     let first = reexecuted_after(&mut db, img, &all, (target.addr, target.byte));
     first.assert_within(&affected, target.entry);
-    assert_eq!(first.cfg, first.vir_ssa, "the first patch of a page backdates nothing");
+    assert_eq!(first.vir_ssa, [target.entry], "vir_ssa re-executed beyond the patched function");
     assert_ne!(
         vir_ssa(&db, img, Function::new(&db, target.entry)).as_ref().ok(),
         ssa_before.as_ref()
     );
 
-    // Второй патч той же страницы (обратно): страница уже `LOW`, `cfg` и
-    // `vir_low` читателей пересчитаны и откачены — `vir_ssa` заново только у
-    // тех, чей `vir_low` изменился.
+    // Второй патч той же страницы (обратно) — та же картина.
     let second = reexecuted_after(&mut db, img, &all, (target.addr, target.byte ^ 0x01));
     second.assert_within(&affected, target.entry);
-    assert!(second.vir_ssa.len() < second.cfg.len(), "the second patch backdated nothing");
+    assert_eq!(second.vir_ssa, [target.entry], "vir_ssa re-executed beyond the patched function");
+    assert_eq!(second.cfg, first.cfg);
 
     eprintln!(
         "patch at {:#x} in {:#x}: {} functions, {} on the page(s); re-executed cfg / vir_low / vir_ssa: first {} / {} / {}, second {} / {} / {}",

@@ -50,9 +50,14 @@ pub struct PageMap {
 }
 
 impl PageMap {
-    /// Нарезать исполняемые секции образа на страницы и завести их в базе
-    /// с длительностью `HIGH` — все поля, чтобы запрос, читавший только
-    /// страницы, не зависел ни от одного `LOW`-входа.
+    /// Нарезать исполняемые секции образа на страницы и завести их в базе.
+    ///
+    /// `bytes` — `LOW`: это единственный вход стадии, который меняется
+    /// ([`patch`]), а salsa не откатывает по дате значение, ставшее менее
+    /// долговечным, — страница, начавшая как `HIGH`, при первом патче
+    /// заставила бы всех своих читателей пересчитать всё. `start`/`end` —
+    /// `HIGH`: адреса страниц не меняются никогда, и запрос, прочитавший
+    /// только их, не обязан зависеть от патчей.
     pub fn build(db: &dyn Db, image: &Image) -> Self {
         let mut map = Self::default();
         for section in image.sections().iter().filter(|s| s.executable) {
@@ -69,7 +74,7 @@ impl PageMap {
                 let page = Page::builder(start, end, bytes.to_vec())
                     .start_durability(salsa::Durability::HIGH)
                     .end_durability(salsa::Durability::HIGH)
-                    .bytes_durability(salsa::Durability::HIGH)
+                    .bytes_durability(salsa::Durability::LOW)
                     .new(db);
                 map.starts.push(start);
                 map.ends.push(end);
@@ -139,13 +144,11 @@ pub enum PatchError {
 /// патч через границу страницы — тоже: один байт — обычный случай, а много
 /// байт делит вызывающий.
 ///
-/// Длительность тронутой страницы понижается до `LOW` явно: сеттер salsa
-/// сохраняет длительность поля (`set_field`: `durability.unwrap_or(старая)`),
-/// и без `with_durability` каждый патч оставался бы записью в `HIGH`, роняя
-/// быструю проверку всех запросов, которые страниц не читали. Цена — один
-/// раз на страницу: значение, ставшее менее долговечным, salsa по дате не
-/// откатывает (`can_backdate`), и при первом патче страницы все её читатели
-/// пересчитывают всё, что от неё зависит; со второго патча откат работает.
+/// Длительность здесь не трогается: сеттер salsa сохраняет длительность
+/// поля (`set_field`: `durability.unwrap_or(старая)`), а `bytes` — `LOW` с
+/// рождения ([`PageMap::build`]). Так патч — запись в `LOW`, запросы, не
+/// читавшие страниц, проходят по быстрой проверке, а читатели с равным
+/// результатом откатываются по дате уже при первом патче.
 pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchError> {
     let map = db.pages();
     let idx = map.index_of(addr).ok_or(PatchError::NotCode(addr))?;
@@ -160,7 +163,7 @@ pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchErro
         // попадает только его начало.
         let n = bytes.len().min(new.len() - off);
         new[off..off + n].copy_from_slice(&bytes[..n]);
-        page.set_bytes(db).with_durability(salsa::Durability::LOW).to(new);
+        page.set_bytes(db).to(new);
     }
     Ok(())
 }
