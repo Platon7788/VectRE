@@ -4,7 +4,8 @@
 //! сосчитали заново. Обещание проверяется числом — [`step`] патчит байт,
 //! считает SSA всех функций на живой базе, считает пересчёты, потом открывает
 //! *свежую* базу, накладывает на неё те же патчи до первого запроса и
-//! сравнивает построчно. У свежей базы нет ни одного мемо — для salsa это и
+//! сравнивает — по `PartialEq` результата `vir_ssa`, а печать идёт только в
+//! текст расхождения. У свежей базы нет ни одного мемо — для salsa это и
 //! есть «с нуля»: каждый запрос исполняется по патченным страницам. Байты
 //! файла с наложенными патчами здесь не строятся: образ не отдаёт отображения
 //! адреса в смещение файла, а `patch` по адресу говорит то же самое.
@@ -16,17 +17,20 @@
 //! на живой базе заводит [`warm`] — до первого патча, как и `vir_ssa`: так
 //! последний шаг сверяет со свежей базой не перепись, посчитанную только
 //! что с нуля, а мемо, K раз перепроверенное по зависимостям, — и дефект
-//! учёта зависимостей в запросах по функции ему виден. Текст SSA каждой
-//! функции сверяется на каждом шаге.
+//! учёта зависимостей в запросах по функции ему виден. SSA каждой функции
+//! сверяется на каждом шаге.
 //!
 //! Расхождение — дефект учёта зависимостей (страница прочитана мимо salsa,
 //! `PartialEq` результата неполон, нахлёст не обновлён) и чинится в
 //! `pages`/`queries`, а не здесь.
 
-use vect_analysis::CodeSource;
+use std::collections::BTreeSet;
+
+use vect_analysis::{CodeSource, SsaBuildError};
+use vect_ir::SsaFunc;
 
 use crate::queries::{Function, cfg, functions, vir_ssa};
-use crate::{Database, Db, ImageInput, PageSource, census, open, patch, ssa_census};
+use crate::{Database, Db, ImageInput, PageSource, PatchError, census, open, patch, ssa_census};
 
 /// Один запланированный патч: байт `addr` в теле функции `function` получает
 /// значение `byte`.
@@ -149,13 +153,33 @@ pub fn warm(db: &mut Database, img: ImageInput) -> usize {
     entries.len()
 }
 
-/// Текст, по которому сравниваются SSA: сама SSA или текст ошибки —
-/// `Err` такой же законный результат запроса, как и `Ok`.
-fn ssa_text(db: &Database, img: ImageInput, entry: u64) -> String {
-    match vir_ssa(db, img, Function::new(db, entry)) {
+/// Результат `vir_ssa` функции: `Err` такой же законный результат запроса,
+/// как и `Ok`, и сравниваются они по `PartialEq` — структурой, не печатью.
+fn ssa_of(db: &Database, img: ImageInput, entry: u64) -> &Result<SsaFunc, SsaBuildError> {
+    vir_ssa(db, img, Function::new(db, entry))
+}
+
+/// Текст SSA или ошибки — только чтобы назвать строку расхождения.
+fn ssa_text(ssa: &Result<SsaFunc, SsaBuildError>) -> String {
+    match ssa {
         Ok(ssa) => ssa.to_string(),
         Err(e) => format!("{e}"),
     }
+}
+
+/// Строка расхождения двух SSA, уже неравных по `PartialEq`: первая
+/// отличающаяся строка печати. Если печать совпала, — сказать это, а не
+/// молчать: структуры различаются тем, чего `Display` не показывает.
+fn ssa_difference(
+    cached: &Result<SsaFunc, SsaBuildError>,
+    recomputed: &Result<SsaFunc, SsaBuildError>,
+) -> String {
+    let (cached, recomputed) = (ssa_text(cached), ssa_text(recomputed));
+    if cached == recomputed {
+        return "структуры различаются, печать совпадает".to_owned();
+    }
+    let (line, l, r) = first_difference(&cached, &recomputed);
+    format!("строка {line}: кэш `{l}`, свежая `{r}`")
 }
 
 /// Первая строка, которой тексты различаются: `(номер, слева, справа)`.
@@ -185,9 +209,9 @@ fn census_difference<T: std::fmt::Debug>(what: &str, cached: &T, recomputed: &T)
 /// Пересчёты считаются по одной функции: `vir_ssa(f)`, затем `take_executed`
 /// — и записи относятся к `f`. Ручки функций создаются вне запросов: у
 /// интернированного значения, созданного внутри `LOW`-запроса, salsa вправе
-/// отобрать идентификатор. `next` добавляется в `applied` в конце — план,
-/// который не удалось наложить, паникой называет себя: `plan_patches` выбирает
-/// только адреса в коде.
+/// отобрать идентификатор. `next` добавляется в `applied` в конце; патч, который
+/// не лёг (`plan_patches` выбирает только адреса в коде, но план — значение, и
+/// его можно составить руками), — `Err`, и в `applied` не попадает.
 ///
 /// `compare_census` — сверять ли переписи: вызывающий ставит `true` на
 /// последнем шаге прогона (см. шапку модуля).
@@ -198,8 +222,8 @@ pub fn step(
     applied: &mut Vec<PatchPlan>,
     next: PatchPlan,
     compare_census: bool,
-) -> IncrementalReport {
-    patch(db, next.addr, &[next.byte]).expect("plan_patches names only code addresses");
+) -> Result<IncrementalReport, PatchError> {
+    patch(db, next.addr, &[next.byte])?;
     db.take_executed();
 
     let entries: Vec<u64> = functions(db, img).clone();
@@ -217,33 +241,28 @@ pub fn step(
 
     let (mut fresh, fimg) = open(file).expect("the file opened once already");
     for p in applied.iter().chain(std::iter::once(&next)) {
-        patch(&mut fresh, p.addr, &[p.byte]).expect("the same patch applied once already");
+        patch(&mut fresh, p.addr, &[p.byte])?;
     }
 
+    // Множества функций — по возрастанию адреса, и расхождения в том же
+    // порядке: по адресу, у общих функций — сверка SSA.
     let mut divergences = Vec::new();
-    let fresh_entries: Vec<u64> = functions(&fresh, fimg).clone();
-    for &missing in fresh_entries.iter().filter(|e| !entries.contains(e)) {
-        divergences.push(CacheDivergence {
-            function: Some(missing),
-            what: "есть в свежей базе, нет в кэше".to_owned(),
-        });
-    }
-    for &extra in entries.iter().filter(|e| !fresh_entries.contains(e)) {
-        divergences.push(CacheDivergence {
-            function: Some(extra),
-            what: "есть в кэше, нет в свежей базе".to_owned(),
-        });
-    }
-    for &entry in entries.iter().filter(|e| fresh_entries.contains(e)) {
-        let cached = ssa_text(db, img, entry);
-        let recomputed = ssa_text(&fresh, fimg, entry);
-        if cached != recomputed {
-            let (line, l, r) = first_difference(&cached, &recomputed);
-            divergences.push(CacheDivergence {
-                function: Some(entry),
-                what: format!("строка {line}: кэш `{l}`, свежая `{r}`"),
-            });
-        }
+    let cached_set: BTreeSet<u64> = entries.iter().copied().collect();
+    let fresh_set: BTreeSet<u64> = functions(&fresh, fimg).iter().copied().collect();
+    for &entry in cached_set.union(&fresh_set) {
+        let what = match (cached_set.contains(&entry), fresh_set.contains(&entry)) {
+            (true, true) => {
+                let (cached, recomputed) = (ssa_of(db, img, entry), ssa_of(&fresh, fimg, entry));
+                if cached == recomputed {
+                    continue;
+                }
+                ssa_difference(cached, recomputed)
+            }
+            (false, true) => "есть в свежей базе, нет в кэше".to_owned(),
+            (true, false) => "есть в кэше, нет в свежей базе".to_owned(),
+            (false, false) => unreachable!("an element of a union lies in a side"),
+        };
+        divergences.push(CacheDivergence { function: Some(entry), what });
     }
 
     let census_equal = compare_census.then(|| {
@@ -269,11 +288,11 @@ pub fn step(
     });
 
     applied.push(next);
-    IncrementalReport {
+    Ok(IncrementalReport {
         functions: entries.len(),
         reexecuted_ssa,
         reexecuted_cfg,
         divergences,
         census_equal,
-    }
+    })
 }

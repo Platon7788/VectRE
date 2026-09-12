@@ -363,6 +363,9 @@ fn incremental(path: &str, patches: usize) -> Result<()> {
         started.elapsed().as_secs_f64(),
         plan.len()
     );
+    if plan.is_empty() {
+        bail!("нет функций с блоком ≥ 4 байт — нечего патчить");
+    }
     if plan.len() < patches {
         println!("  в образе нашлось меньше мест для патча, чем запрошено");
     }
@@ -376,7 +379,8 @@ fn incremental(path: &str, patches: usize) -> Result<()> {
     let steps = plan.len();
     for (i, next) in plan.into_iter().enumerate() {
         let (function, addr, byte) = (next.function, next.addr, next.byte);
-        let r = step(&mut db, img, &file, &mut applied, next, i + 1 == steps);
+        let r = step(&mut db, img, &file, &mut applied, next, i + 1 == steps)
+            .with_context(|| format!("шаг {i}: патч {addr:#x} не лёг"))?;
         let census = match r.census_equal {
             Some(true) => "равна",
             Some(false) => "РАЗОШЛАСЬ",

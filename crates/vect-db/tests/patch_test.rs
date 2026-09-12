@@ -294,3 +294,41 @@ fn after_a_patch_the_page_is_low_durability_and_the_rest_stay_high() {
     let names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
     assert_eq!(names, ["functions"], "{executed:?}");
 }
+
+/// Патч, который ничего не меняет — те же байты или пустой, — сеттер не
+/// зовёт: ревизия не растёт, и после него ни один запрос не исполняется
+/// заново — даже `functions`, который иначе пересчитывается после любого
+/// патча.
+#[test]
+fn a_patch_that_changes_nothing_reexecutes_nothing() {
+    let Some(file) = notepad() else { return };
+    let (mut db, img) = open(&file).unwrap();
+    let all = functions(&db, img).clone();
+    for &entry in &all {
+        vir_ssa(&db, img, Function::new(&db, entry));
+    }
+    db.take_executed();
+
+    let addr = all[0] + 1;
+    let same = byte_at(&db, img, addr);
+    assert_eq!(patch(&mut db, addr, &[same]), Ok(()));
+    assert_eq!(patch(&mut db, addr, &[]), Ok(()));
+    functions(&db, img);
+    for &entry in &all {
+        vir_ssa(&db, img, Function::new(&db, entry));
+    }
+    assert_eq!(db.take_executed(), Vec::<String>::new());
+
+    // Тот же патч, что и в образе, но по адресу не в коде, — всё равно ошибка.
+    let data = img.parsed(&db).sections().iter().find(|s| !s.executable).unwrap().start;
+    assert_eq!(patch(&mut db, data, &[]), Err(PatchError::NotCode(data)));
+
+    // А настоящий патч по тому же адресу — меняет: короткое замыкание не
+    // спутало «те же байты» с «любые байты».
+    assert_eq!(patch(&mut db, addr, &[!same]), Ok(()));
+    assert_eq!(byte_at(&db, img, addr), !same);
+    functions(&db, img);
+    let executed = db.take_executed();
+    let names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
+    assert_eq!(names, ["functions"], "{executed:?}");
+}

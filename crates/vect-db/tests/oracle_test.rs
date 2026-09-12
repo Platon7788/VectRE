@@ -49,7 +49,7 @@ fn a_step_counts_reexecutions_and_finds_no_divergence_on_an_honest_database() {
     let mut applied: Vec<PatchPlan> = Vec::new();
     for (i, next) in plan.into_iter().enumerate() {
         let last = i == 1;
-        let r = step(&mut db, img, &file, &mut applied, next, last);
+        let r = step(&mut db, img, &file, &mut applied, next, last).unwrap();
         assert!(r.divergences.is_empty(), "{:?}", r.divergences);
         // Переписи сверяются только на последнем шаге (R5) — и там равны.
         assert_eq!(r.census_equal, if last { Some(true) } else { None });
@@ -95,7 +95,7 @@ fn a_patch_the_fresh_database_does_not_know_about_is_a_divergence() {
         .expect("a patch that changes some SSA");
 
     let mut applied: Vec<PatchPlan> = Vec::new();
-    let r = step(&mut db, img, &file, &mut applied, next, true);
+    let r = step(&mut db, img, &file, &mut applied, next, true).unwrap();
     assert!(!r.divergences.is_empty(), "the oracle cannot fail");
     assert!(
         r.divergences.iter().any(|d| d.function == Some(hidden.function)),
@@ -137,7 +137,7 @@ fn a_hidden_patch_that_changes_a_verdict_is_a_census_divergence() {
         .expect("a patch that changes some census record");
 
     let mut applied: Vec<PatchPlan> = Vec::new();
-    let r = step(&mut db, img, &file, &mut applied, next, true);
+    let r = step(&mut db, img, &file, &mut applied, next, true).unwrap();
     assert_eq!(r.census_equal, Some(false), "{:?}", r.divergences);
     let named: Vec<&str> = r
         .divergences

@@ -47,7 +47,8 @@ fn the_stage_gate_is_zero_cache_divergence_on_every_sample() {
         for (i, next) in plan.into_iter().enumerate() {
             let (function, addr, byte) = (next.function, next.addr, next.byte);
             let last = i + 1 == PATCHES;
-            let r = step(&mut db, img, &file, &mut applied, next, last);
+            let r = step(&mut db, img, &file, &mut applied, next, last)
+                .expect("a planned patch lies in code");
             let share = r.reexecuted_ssa as f64 / r.functions as f64;
             eprintln!(
                 "{path}: шаг {i}: {function:#x} @ {addr:#x} <- {byte:#04x}: cfg {} / ssa {} из {}, расхождений {}",

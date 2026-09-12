@@ -58,8 +58,14 @@ impl PageMap {
     /// заставила бы всех своих читателей пересчитать всё. `start`/`end` —
     /// `HIGH`: адреса страниц не меняются никогда, и запрос, прочитавший
     /// только их, не обязан зависеть от патчей.
+    ///
+    /// `Image` порядка секций не обещает: они идут как в таблице PE, а
+    /// таблица вправе перечислять их не по адресу. Карта же ищет страницу
+    /// двоичным поиском по `starts`, поэтому страницы сортируются здесь, а
+    /// что секции не перекрываются — `debug_assert`: перекрытие секций
+    /// отверг бы `Image::open`, и здесь это проверка того, что он отверг.
     pub fn build(db: &dyn Db, image: &Image) -> Self {
-        let mut map = Self::default();
+        let mut pages: Vec<(u64, u64, u64, Page)> = Vec::new();
         for section in image.sections().iter().filter(|s| s.executable) {
             let mut start = section.start;
             while start < section.end {
@@ -76,12 +82,21 @@ impl PageMap {
                     .end_durability(salsa::Durability::HIGH)
                     .bytes_durability(salsa::Durability::LOW)
                     .new(db);
-                map.starts.push(start);
-                map.ends.push(end);
-                map.stored_ends.push(start + bytes.len() as u64);
-                map.pages.push(page);
+                pages.push((start, end, start + bytes.len() as u64, page));
                 start = end;
             }
+        }
+        pages.sort_by_key(|&(start, ..)| start);
+        let mut map = Self::default();
+        for (start, end, stored_end, page) in pages {
+            debug_assert!(
+                map.ends.last().is_none_or(|&prev_end| start >= prev_end),
+                "executable sections overlap at {start:#x}"
+            );
+            map.starts.push(start);
+            map.ends.push(end);
+            map.stored_ends.push(stored_end);
+            map.pages.push(page);
         }
         map
     }
@@ -132,6 +147,8 @@ impl PageMap {
 pub enum PatchError {
     #[error("{0:#x} is not code")]
     NotCode(u64),
+    /// И патч, у которого `addr + len` не помещается в адрес: за границей
+    /// адресного пространства страниц нет.
     #[error("{0:#x}+{1} crosses a page boundary")]
     CrossesPage(u64, usize),
 }
@@ -149,19 +166,35 @@ pub enum PatchError {
 /// рождения ([`PageMap::build`]). Так патч — запись в `LOW`, запросы, не
 /// читавшие страниц, проходят по быстрой проверке, а читатели с равным
 /// результатом откатываются по дате уже при первом патче.
+///
+/// Патч, который ничего не меняет — пустой или с теми же байтами, что уже
+/// лежат, — сеттер не зовёт: ревизия не растёт, и ни один запрос не
+/// перепроверяется. Адрес проверяется всё равно: «ничего не менять не в
+/// коде» — тоже ошибка.
 pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchError> {
     let map = db.pages();
     let idx = map.index_of(addr).ok_or(PatchError::NotCode(addr))?;
-    if addr + bytes.len() as u64 > map.ends[idx] {
+    let end = u64::try_from(bytes.len())
+        .ok()
+        .and_then(|len| addr.checked_add(len))
+        .ok_or(PatchError::CrossesPage(addr, bytes.len()))?;
+    if end > map.ends[idx] {
         return Err(PatchError::CrossesPage(addr, bytes.len()));
+    }
+    if bytes.is_empty() {
+        return Ok(());
     }
     let covering: Vec<Page> = map.pages_covering(addr).collect();
     for page in covering {
         let off = usize::try_from(addr - page.start(db)).expect("offset within a page");
-        let mut new = page.bytes(db).clone();
+        let stored = page.bytes(db);
         // Нахлёст может кончиться раньше патча — тогда в эту страницу
         // попадает только его начало.
-        let n = bytes.len().min(new.len() - off);
+        let n = bytes.len().min(stored.len() - off);
+        if stored[off..off + n] == bytes[..n] {
+            continue;
+        }
+        let mut new = stored.clone();
         new[off..off + n].copy_from_slice(&bytes[..n]);
         page.set_bytes(db).to(new);
     }

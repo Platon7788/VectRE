@@ -77,11 +77,21 @@ pub struct ImageInput {
 pub trait Db: salsa::Database {
     /// Карта `start → Page`. Поле базы, а не запрос: страницы не меняют
     /// адресов, меняются только их байты.
+    ///
+    /// Карта — на базу, то есть на один образ; ключом по [`ImageInput`] она
+    /// станет в стадии D. Сегодня [`PageSource`] берёт `img` только ради
+    /// `is_executable`, а байты — отсюда, какой бы `img` ни был передан.
     fn pages(&self) -> &PageMap;
 }
 
 /// Единственная реализация [`Db`]. `Clone` — снимок для другого потока:
 /// salsa делит хранилище между клонами.
+///
+/// Правило, которого тип не выражает: [`patch`] требует `&mut Database`, а
+/// под ним — `zalsa_mut` salsa, который **блокируется, пока жив хоть один
+/// другой клон**, отменяя его запросы; клон, удержанный в том же потоке через
+/// `patch`, — взаимная блокировка, и компилируется она без единого замечания.
+/// Снимок живёт в своём потоке и отпускается до патча.
 #[salsa::db]
 #[derive(Clone)]
 pub struct Database {
@@ -111,10 +121,13 @@ impl Database {
     }
 }
 
+/// Ошибка открытия. `transparent`: текст — ровно текст `vect_image::ImageError`
+/// («not a usable PE image: …»), как печатал `vectre` до базы; своего
+/// префикса у этого слоя нет — он бы удвоил чужой.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    #[error("not a PE image: {0}")]
-    NotAPe(String),
+    #[error(transparent)]
+    NotAPe(#[from] vect_image::ImageError),
 }
 
 /// Открыть образ: разобрать PE, завести базу, нарезать исполняемые секции на
@@ -129,7 +142,7 @@ pub enum OpenError {
 /// бы его, а значение, ставшее менее долговечным, salsa по дате не
 /// откатывает — все читатели страницы пересчитали бы всё один раз.
 pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
-    let image = Arc::new(Image::open(file).map_err(|e| OpenError::NotAPe(e.to_string()))?);
+    let image = Arc::new(Image::open(file)?);
     let executed: Arc<Mutex<Vec<String>>> = Default::default();
     let storage = salsa::Storage::new(Some(Box::new({
         let executed = executed.clone();

@@ -69,7 +69,7 @@
 
 ```rust
 #[salsa::input]
-pub struct Page { pub start: u64, #[returns(ref)] pub bytes: Vec<u8> }   // PAGE + HALO байт
+pub struct Page { pub start: u64, pub end: u64, #[returns(ref)] pub bytes: Vec<u8> }   // start..end владеет, bytes — до HALO байт дальше
 ```
 
 `PAGE = 4096`, `HALO = 15` (`Disassembler::max_insn_len()`): страница хранит и первые
@@ -84,7 +84,7 @@ pub struct Page { pub start: u64, #[returns(ref)] pub bytes: Vec<u8> }   // PAGE
 — `LOW`, `start`/`end` — `HIGH`. Так, а не «`HIGH`, пока не тронут», потому что salsa
 0.28.2 ведёт себя иначе, чем предполагала первая редакция этого абзаца (рулинг R3):
 сеттер (`set_bytes`) длительность поля *сохраняет*, а не понижает
-(`tests/input_setter_preserves_durability.rs`), и откат по дате не переживает
+(собственный тест salsa `tests/input_setter_preserves_durability.rs`), и откат по дате не переживает
 понижения длительности (`can_backdate` требует, чтобы значение не стало менее
 долговечным). Страница, заведённая `HIGH` и понижённая до `LOW` при первом патче,
 заставила бы всех своих читателей пересчитать всю цепочку один раз (34/34/34 на
@@ -138,10 +138,18 @@ function_bounds(db, img) -> Vec<(u64, u64)>        // .pdata — HIGH
 functions(db, img)       -> Vec<u64>               // discover_functions над PageSource
 cfg(db, img, f)          -> Cfg                    // recover_cfg(PageSource, dis, f.entry, limit из bounds)
 vir_low(db, img, f)      -> LiftedFunc             // lift_function(PageSource, dis, cfg, lifter)
-vir_ssa(db, img, f)      -> Result<SsaFunc, SsaBuildError>   // build_ssa + run_passes
-census(db, img)          -> Census                 // как census::take, но через cfg/vir_low
-ssa_census(db, img, states) -> SsaCensus           // как ssa_census::take, но через vir_low/vir_ssa
+vir_ssa_raw(db, img, f)  -> Result<SsaFunc, SsaBuildError>   // build_ssa — до проходов (R11, `ssa --raw`)
+vir_ssa(db, img, f)      -> Result<SsaFunc, SsaBuildError>   // клон vir_ssa_raw + run_passes
+function_census(db, img, f) -> FunctionCensus      // блоки из cfg; каждую инструкцию декодирует и поднимает сам через PageSource
+census(db, img)          -> Census                 // сумма function_census по functions, общий блок — один раз
+ssa_verdict(db, img, f, states) -> SsaVerdict      // vir_low + vir_ssa_raw + свой run_passes (карта перенумерации для R11) + сравнение
+ssa_census(db, img, states) -> SsaCensus           // сумма ssa_verdict по functions
 ```
+
+Перепись не идёт через `vir_low`: ей нужен исход подъёма *каждой инструкции*, а
+`LiftedFunc` носит отказы по блокам. Вердикт гоняет проходы сам, потому что
+`vir_ssa` не отдаёт карту перенумерации, — так `run_passes` исполняется дважды там,
+где нужны и `vir_ssa`, и вердикт (оракул); слить их в один запрос — вместе со стадией D.
 
 `Disassembler` и `X86Lifter` — по `bits` образа, создаются в запросе (дёшево) или
 кэшируются в базе по `bits`; они не входы.
@@ -174,9 +182,12 @@ CFG читал патченную страницу; для остальных �
 
 ## 7. Оракул кэша
 
-`vect_db::oracle::compare_with_fresh(db, img, file: &[u8], patches) -> Vec<Divergence>`:
-свежие байты файла с наложенными патчами → новая база `open` → для каждой функции
-из `functions` обеих баз: `Display` SSA (или текст ошибки построения) обязаны совпасть
+`vect_db::oracle`: `plan_patches(db, img, k, seed) -> Vec<PatchPlan>` выбирает патчи,
+`warm(db, img)` заводит мемо `vir_ssa` всех функций и обеих переписей до первого патча,
+`step(db, img, file, applied, next, compare_census) -> Result<IncrementalReport, PatchError>`
+накладывает один патч и сверяет: `open` исходного файла и повтор тех же `patch` до
+первого запроса (R4) → для каждой функции из `functions` обеих баз: результаты
+`vir_ssa` обязаны быть равны по `PartialEq` (печать — только в текст расхождения)
 — на каждом шаге; числа `census` и `ssa_census(4)` сверяются на последнем шаге прогона
 (рулинг R5(b): свежая база считает каждый вердикт с нуля, и делать это K раз на образ
 — цена ворот, а не проверка; на живой базе переписи прогреты до первого патча, так
@@ -210,8 +221,10 @@ CFG читал патченную страницу; для остальных �
   Измерить пиковую память `vectre incremental` в `--release` и записать; `lru` — знак,
   что делать, если число неприемлемо.
 - **Заём из базы.** `returns(ref)` привязывает результат к заёму базы; печать и оракул
-  живут внутри одного заёма. Патч требует `&mut` — все заёмы отпущены. Компилятор это
-  проверяет, а не соглашение.
+  живут внутри одного заёма. Патч требует `&mut` — все заёмы отпущены. Заёмы компилятор
+  проверяет; клоны — нет: `Database: Clone` делит хранилище, и `&mut` (`zalsa_mut`)
+  ждёт, пока не отпущен каждый клон, — клон, удержанный в том же потоке через `patch`,
+  компилируется и виснет. Это соглашение, записанное в доке `Database`.
 - **Два ключа на запрос** (`img`, `f`) интернируются в кортеж — накладные расходы
   малы; проверить, что `functions` и `cfg` не создают тысячи интернированных значений
   повторно (интернирование стабильно по значению).
