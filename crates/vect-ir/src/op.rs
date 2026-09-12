@@ -206,6 +206,16 @@ impl std::fmt::Display for Op {
     }
 }
 
+/// Блок функции — диапазон в плоской арене операций.
+///
+/// `id` — из `Cfg`, построенного отдельно; сам `FuncIr` про рёбра и адреса
+/// блоков ничего не знает, только про то, какие операции в него легли.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockIr {
+    pub id: crate::BlockId,
+    pub ops: std::ops::Range<usize>,
+}
+
 /// Индекс операции в арене.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(u32);
@@ -229,6 +239,10 @@ pub struct FuncIr {
     /// печати, но не вычислению, и держать его рядом значило бы таскать через
     /// кэш при каждом обходе.
     addrs: Vec<u64>,
+    /// Блоки — диапазоны в `ops`, по порядку и без пропусков в вызовах
+    /// `add_block`. Пусто, пока их не завели явно: подъём без разбиения на
+    /// блоки — законный промежуточный результат, а не ошибка.
+    blocks: Vec<BlockIr>,
 }
 
 impl FuncIr {
@@ -272,5 +286,33 @@ impl FuncIr {
     /// Операции, порождённые инструкцией по адресу `addr`.
     pub fn ops_at(&self, addr: u64) -> impl Iterator<Item = (OpId, &Op)> {
         self.ops().filter(move |(id, _)| self.addrs[id.index()] == addr)
+    }
+
+    /// Завести блок как диапазон `ops`.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если диапазон выходит за арену или начинается раньше конца
+    /// предыдущего блока: блоки кладутся по порядку прохода, и разрыв или
+    /// перехлёст — это ошибка того, кто строит `FuncIr`, а не то, что стоит
+    /// молча терпеть.
+    pub fn add_block(&mut self, id: crate::BlockId, ops: std::ops::Range<usize>) {
+        assert!(
+            ops.end <= self.ops.len(),
+            "блок {ops:?} выходит за арену из {} операций",
+            self.ops.len()
+        );
+        if let Some(last) = self.blocks.last() {
+            assert!(
+                last.ops.end <= ops.start,
+                "блок {ops:?} идёт раньше предыдущего {:?}",
+                last.ops
+            );
+        }
+        self.blocks.push(BlockIr { id, ops });
+    }
+
+    pub fn blocks(&self) -> &[BlockIr] {
+        &self.blocks
     }
 }

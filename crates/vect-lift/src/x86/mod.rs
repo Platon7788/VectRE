@@ -149,6 +149,14 @@ impl X86Lifter {
         self.lift(&insn, out)?;
         Ok(insn.len() as u8)
     }
+
+    /// Разбиение регистрового файла этого лифтера на слоты SSA.
+    ///
+    /// Одно и то же для 32- и 64-битного режима: регистровый файл общий,
+    /// `layout` от `bits` не зависит.
+    pub fn layout(&self) -> vect_ir::RegisterLayout {
+        regfile::layout()
+    }
 }
 
 impl Lifter for X86Lifter {

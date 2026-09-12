@@ -1,0 +1,19 @@
+# Журнал стадии A3 — SSA поверх регистровых слотов
+
+Спек: `docs/superpowers/specs/2026-09-12-stage-a3-ssa-design.md`.
+План: `docs/superpowers/plans/2026-09-12-stage-a3-ssa.md`.
+Ветка: `stage-a3`, в основном чекауте. База: 3becb81.
+
+## Задачи
+
+### Задача 1 — `RegisterLayout`, блоки в `FuncIr`, `X86Lifter::layout()`
+
+`vect-ir` получил `RegisterLayout` (слоты, `slot_of`/`is_flag`/`slots`, паника на
+перекрытии слотов или флаге вне слотов) и блоки `FuncIr`: `BlockIr { id, ops }`,
+`FuncIr::add_block`/`blocks()` с паникой на выходе за арену или разрыве порядка.
+`X86Lifter::layout()` собирает раскладку из `regfile.rs`: шестнадцать общих
+слотов по 8, семь флагов, `RIP`, две базы сегментов, шестнадцать xmm — тест по
+всем регистрам `iced_x86::Register::values()` подтверждает, что всё, что знает
+`varnode_of`, лежит целиком в одном слоте. Тестов после задачи: 12 в
+`regfile_test.rs` (было 11), 5 в новом `layout_test.rs`, 1 в новом
+`func_ir_blocks_test.rs`; весь набор — зелёный.
