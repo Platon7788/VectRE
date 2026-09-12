@@ -29,6 +29,13 @@
 //! функция: мельче, чем «функция» из архитектурного спека §5.2, но это
 //! ровно то, что источник байтов умеет записать честно.
 //!
+//! Стадия F добавила то, о чём спрашивает MCP-сервер: [`listing`] и
+//! [`direct_calls`] — по функции, той же формы; [`call_graph`] — свёртка
+//! `direct_calls` по `functions`, как `census`; [`imports`] и [`strings`] —
+//! по образу, читают только `ImageInput.parsed` и патчей не замечают.
+//! [`find_bytes`] — не запрос (его вход — шаблон), но байты берёт из
+//! страниц, и патч ему виден.
+//!
 //! *Оракул* — [`oracle`]: патчит байт, считает пересчёты по событиям
 //! `WillExecute` ([`Database::take_executed`]) и сверяет живую базу с базой
 //! без единого мемо. `vectre incremental` печатает это числом; ворота
@@ -46,13 +53,21 @@
 
 // Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
+mod calls_query;
 mod census_query;
+mod find;
+mod image_query;
+mod listing_query;
 pub mod oracle;
 mod pages;
 pub mod queries;
 mod ssa_census_query;
 
+pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
+pub use find::{Pattern, PatternError, find_bytes};
+pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
+pub use listing_query::{Insn, Listing, ListingBlock, listing};
 pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
 pub use ssa_census_query::{
     Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,

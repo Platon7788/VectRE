@@ -6,9 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod exports;
+mod imports;
 mod pdata;
 mod pe;
 
 pub use exports::ExportedSymbol;
+pub use imports::Import;
 pub use pdata::FunctionBounds;
 pub use pe::{Image, ImageError, Section};

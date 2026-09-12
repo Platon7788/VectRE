@@ -51,3 +51,54 @@ warnings`, `cargo test --workspace` — зелёные, без правок ож
 CFG теперь зовёт `vect_print::cfg` вместо `render::render_cfg`, и добавлен
 тест, что `ssa_census(..., None)` не содержит строки времени, а
 `Some(_)` — содержит.
+
+### Задача 2
+
+База умеет отвечать на то, о чём спрашивает сервер, и чего у неё не было:
+листинг, кто кого зовёт, импорты, строки и поиск байт.
+
+Что добавлено. В `vect-image` — `Import { dll, name: Option<String>,
+ordinal: Option<u16>, iat_addr }` и `Image::imports()` над
+`rdex::pe_imports::read_pe_imports` (`iat_addr = base + iat_rva`, по
+возрастанию; образ без директории импорта или с нечитаемой — пустой список,
+не ошибка). В `vect-analysis` `direct_call_targets` стал `pub` с
+доккомментарием, логика не тронута. В `vect-db` четыре модуля:
+`listing_query` (`Insn`, `ListingBlock`, `Listing`, запрос `listing` по
+функции — обход блока тот же, что у `vect_print::vir`, блоки по возрастанию
+`start`), `calls_query` (`direct_calls` по функции — отсортировано, без
+дублей; `CallGraph { callees, callers }` и `call_graph` — свёртка по
+`functions`, как `census`), `image_query` (`imports`, `strings`,
+`FoundString`, `StringKind`, `MIN_LEN = 4` — оба запроса по образу, читают
+только `ImageInput.parsed` и патчей не замечают; строки — по всем секциям,
+ASCII и UTF-16LE одним проходом на секцию) и `find` (`Pattern: FromStr`,
+`PatternError::{Empty, BadToken, TooLong}`, `find_bytes` — не запрос, идёт
+страницами базы через `page.bytes(db)`, совпадение засчитывается странице,
+владеющей его первым байтом, хвост — из нахлёста; шаблон не длиннее
+`HALO + 1 = 16`).
+
+Числа. Рёбер графа прямых вызовов: kernel32 — 3442 (2602 функций, 1196 с
+вызовами); notepad64 — 1000, wintrust64 — 2789, wintrust32 — 1954,
+notepad32 — 532. Строк notepad64 — 3595 (ASCII 3445, UTF-16 150);
+kernel32 — 13716. Отфильтрованных целей вызовов — целей `direct_calls`,
+которых нет в `functions`, — **0 на всех пяти образах**: у
+`discover_functions` те же цели и та же проверка `is_executable`, а
+неисполняемой цели прямого `call` в этих образах не встречается. Фильтр
+остаётся правилом на случай, когда встретится. Инкрементальность: после
+патча (первый из плана оракула, notepad64) `direct_calls` исполнился заново
+у 73 функций из 451 — ровно у тех, у кого пересчитался `cfg`, — и
+`call_graph` один раз.
+
+Отклонения от брифа. (1) На этом хосте (Windows 11) notepad — и 64-, и
+32-битный — импортирует `GetProcAddress` не из `KERNEL32.dll`, а из
+API-набора `api-ms-win-core-libraryloader-l1-2-0.dll`; тесты принимают и
+тот, и другой DLL (без учёта регистра), смысл проверки — сам импорт.
+(2) Тест листинга в брифе сравнивает `l.blocks[0]` с входным блоком CFG, но
+блоки листинга по адресу, а у точки входа notepad64 есть блок ниже её
+самой (0x140002fb0 при входе 0x140003130); тест сравнивает блок листинга
+со `start == entry`. (3) `Pattern` получил `MAX_LEN`, `len`, `is_empty`,
+`as_slice` — тестам нужно смотреть внутрь, а поле приватное; в
+`PatternError` кроме `TooLong` — `Empty` и `BadToken(String)`.
+`vect-print` как dev-зависимость `vect-db` собралась без цикла.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-D warnings`, `cargo test --workspace` — зелёные.

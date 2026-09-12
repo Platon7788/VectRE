@@ -1177,6 +1177,7 @@ dependencies = [
  "vect-image",
  "vect-ir",
  "vect-lift",
+ "vect-print",
  "vect-vir-interp",
 ]
 
