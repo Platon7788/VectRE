@@ -7,7 +7,7 @@
 
 use crate::{Space, Varnode};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterLayout {
     /// Отсортированы по `offset`; не перекрываются.
     slots: Vec<Varnode>,

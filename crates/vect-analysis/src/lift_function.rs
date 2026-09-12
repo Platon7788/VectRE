@@ -15,6 +15,7 @@ use crate::CodeSource;
 /// Отдельная структура, а не голый `LiftError`: без адреса и блока отказ
 /// нечем показать пользователю, а `census` уже доказал, что «сколько
 /// отказов» без «где именно» никого не убеждает.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub block: BlockId,
     pub addr: u64,
@@ -25,6 +26,7 @@ pub struct Refusal {
 ///
 /// `entry` и `end` — не производные `ir`, а копия границ CFG: `Machine::run`
 /// решает, вышло ли управление за функцию, по числу, а не по обходу арены.
+#[derive(Debug, PartialEq, Eq)]
 pub struct LiftedFunc {
     pub ir: FuncIr,
     pub refused: Vec<Refusal>,

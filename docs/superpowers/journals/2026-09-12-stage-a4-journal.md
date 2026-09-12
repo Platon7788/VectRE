@@ -69,3 +69,54 @@
 `vect-image`, `vect-analysis`, `thiserror`. Остальное из списка брифа
 (`vect-disasm`, `vect-lift`, `vect-ir`, `vect-vir-interp`, `rustc-hash`)
 добавит задача 2, когда появятся запросы, которым это нужно.
+
+### Задача 2 — запросы
+
+`crates/vect-db/src/queries.rs`: интернированная `Function { entry: u64 }` и
+пять запросов — `function_bounds`, `functions`, `cfg`, `vir_low`, `vir_ssa`,
+все `#[salsa::tracked(returns(ref))]`, по строчке на ядро над `PageSource`.
+`disassembler(bits)` — обычная функция с `expect`: `bits` берётся у разобранного
+образа, а `Image::bits` отдаёт только 32 и 64. Семена `functions` — адреса
+экспортов плюс точка входа, как в `vect-cli`; предел `cfg` — конец функции по
+`.pdata`, если она там есть (у 32-битного образа `.pdata` нет, список пуст).
+
+Правки ядер — только `derive`: `PartialEq, Eq` у `Cfg`, `BasicBlock`, `FuncIr`,
+`SsaBlock`, `SsaFunc`, `RegisterLayout`; `Debug, PartialEq, Eq` у `Refusal` и
+`LiftedFunc` (`Debug` — чтобы `assert_eq!` мог их напечатать). `Eq` вывелся
+везде: `FxHashMap<u64, BlockId>` в `Cfg` — `Eq`, `LiftError` и `SsaBuildError`
+уже были `PartialEq, Eq`, `BlockIr`, `Op`, `Def`, `Phi`, `SsaOp` — тоже.
+
+Формы salsa 0.28.2, которые сработали:
+
+- интернированная структура по умолчанию несёт `'db`: `Function<'db>`, и
+  запросы по ней пишутся `fn cfg<'db>(db: &'db dyn Db, img: ImageInput,
+  f: Function<'db>) -> Cfg` (форма из `tests/tracked_fn_on_interned.rs`).
+  Ручка живёт, пока жив заём базы; в новой ревизии её создают заново;
+- поле интернированной структуры по умолчанию отдаётся по ссылке — `f.entry(db)`
+  давал `&u64`; `#[returns(copy)]` на поле, как в `tests/tracked_fn_interned_lifetime.rs`;
+- `#[salsa::interned(debug)]` — иначе у ручки нет `Debug`, и `assert_eq!` по
+  двум ручкам не компилируется;
+- `returns(ref)` на `Result<SsaFunc, SsaBuildError>` работает как на любом
+  типе: запрос отдаёт `&Result<…>`, `Err` — законный результат, а не сбой.
+  `?` внутри тела tracked-функции — обычный `?`;
+- многоаргументные запросы (`cfg`, `vir_low`, `vir_ssa`: `img` + `f`) salsa
+  интернирует по кортежу аргументов — ничего дополнительного писать не нужно;
+- значение, интернированное вне запроса, получает `Durability::MAX` и никогда
+  не освобождается (`src/interned.rs`: `unwrap_or((Durability::MAX, …))`);
+  внутри запроса — наследует его длительность и при `LOW` может быть
+  освобождено через `revisions = 3` неиспользования. Для задач 3–5 это
+  значит: `Function::new` из тестов и CLI — навсегда; `Function::new` внутри
+  `census` после патча страницы — с оглядкой.
+
+Тесты: `crates/vect-db/tests/queries_test.rs` — 4, на обоих notepad
+(System32 — 64 бита, SysWOW64 — 32): `function_bounds`/`functions` равны
+ядрам напрямую; для первых 50 функций `cfg`, `vir_low`, `vir_ssa` равны
+`recover_cfg`/`lift_function`/`build_ssa + run_passes` по `PartialEq` (все 50
+на обоих образах дали `Ok` SSA); второй `vir_ssa` не исполняется
+(`take_executed()` пуст); `Function::new` дважды — одна ручка, `entry + 1` —
+другая. Мутация «без `run_passes` в `vir_ssa`» роняет тест равенства.
+Время: 50 функций × 3 анализа × 2 стороны — 0.55 с (64) и 0.48 с (32) в
+debug. Весь набор: 420 зелёных.
+
+В `Cargo.toml` добавлены `vect-disasm`, `vect-ir`, `vect-lift`;
+`vect-vir-interp` и `rustc-hash` из списка брифа не понадобились.

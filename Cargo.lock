@@ -1172,7 +1172,10 @@ dependencies = [
  "salsa",
  "thiserror",
  "vect-analysis",
+ "vect-disasm",
  "vect-image",
+ "vect-ir",
+ "vect-lift",
 ]
 
 [[package]]

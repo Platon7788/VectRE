@@ -237,7 +237,7 @@ impl OpId {
 ///
 /// Индексы `u32`, никаких `Box` и `Rc`: обход идёт линейно по кэшу, а
 /// клонирование для «а что если» — это `memcpy`, а не обход графа.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FuncIr {
     ops: Vec<Op>,
     /// Адрес инструкции, породившей операцию с тем же индексом.

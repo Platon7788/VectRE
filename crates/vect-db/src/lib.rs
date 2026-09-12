@@ -8,11 +8,12 @@
 //! ([`Page`]) — по одной на каждые [`PAGE`] байт каждой исполняемой секции.
 //! [`PageSource`] реализует [`vect_analysis::CodeSource`] над страницами, и
 //! всякий запрос, читающий байты, тем самым записывает зависимость ровно от
-//! той страницы, откуда читал.
+//! той страницы, откуда читал. Сами запросы — в [`queries`].
 
 #![forbid(unsafe_code)]
 
 mod pages;
+pub mod queries;
 
 pub use pages::{HALO, PAGE, Page, PageMap, PageSource};
 
