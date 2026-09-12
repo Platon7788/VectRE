@@ -131,7 +131,35 @@ fn defining_the_same_value_twice_fails_validation() {
         live_out_candidates: vec![],
     });
     let err = f.validate().expect_err("должно быть красным");
-    assert!(err.contains('2') || err.to_lowercase().contains("defin"), "сообщение: {err}");
+    assert!(err.contains("определено 2 раз"), "сообщение: {err}");
+}
+
+#[test]
+fn an_op_reading_its_own_output_fails_validation() {
+    // Значение `v` ещё не произведено в момент, когда его же операция
+    // читает его как вход — это чтение «позже в том же блоке» в предельном
+    // случае «в той же самой операции».
+    let mut cb = CfgBuilder::new(0x350);
+    let b0 = cb.add_block(0x350, 0x360);
+    let mut f = SsaFunc::new(layout(), b0, 0x350, 0x360);
+    let v = f.new_value(Location::Scratch, 8, Origin::Op);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x350,
+        end: 0x360,
+        phis: vec![],
+        ops: vec![SsaOp {
+            code: OpCode::Copy,
+            output: Some(v),
+            inputs: smallvec![Operand::Value(v)],
+            addr: 0x350,
+        }],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("later") || err.contains("позже"), "сообщение: {err}");
 }
 
 #[test]
@@ -151,7 +179,8 @@ fn entry_value_must_be_a_register_slot() {
         preds: vec![],
         live_out_candidates: vec![],
     });
-    assert!(f.validate().is_err());
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("Origin::Entry") && err.contains("Location::Slot"), "сообщение: {err}");
 }
 
 #[test]
@@ -181,7 +210,8 @@ fn asymmetric_succs_preds_fail_validation() {
         preds: vec![],
         live_out_candidates: vec![],
     });
-    assert!(f.validate().is_err());
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("преемником") && err.contains("предшественником"), "сообщение: {err}");
 }
 
 #[test]
@@ -243,20 +273,28 @@ fn replace_uses_rewrites_op_inputs_phi_args_and_live_out_candidates() {
     let (mut f, b0, b1) = loop_func();
     let v_entry = f.block(b0).live_out_candidates[0].1;
     let v_next = f.block(b1).live_out_candidates[0].1;
+    let v_phi = f.block(b1).phis[0].output;
     let v_new = f.new_value(Location::Scratch, 8, Origin::Op);
 
+    // `v_entry` — аргумент φ от `b0` и живой-на-выходе `b0`.
     f.replace_uses(v_entry, v_new);
-    // Аргумент φ, ссылавшийся на `v_entry`, теперь ссылается на `v_new`.
     assert_eq!(f.block(b1).phis[0].args[0].1, v_new);
-    // live_out_candidates у входного блока тоже обновился.
     assert_eq!(f.block(b0).live_out_candidates[0].1, v_new);
 
+    // `v_next` — аргумент φ от обратного ребра (`b1` на себя) и
+    // живой-на-выходе самого `b1`.
     f.replace_uses(v_next, v_new);
-    // Обратное ребро φ и вход операции IntAdd теперь тоже смотрят на `v_new`.
     assert_eq!(f.block(b1).phis[0].args[1].1, v_new);
+    assert_eq!(f.block(b1).live_out_candidates[0].1, v_new);
+
+    // `v_phi` — единственный вход операции `IntAdd`: только эта замена
+    // проверяет ветку `replace_uses` над `op.inputs`, которую предыдущие две
+    // не задевали (в этой фикстуре `v_entry`/`v_next` — только аргументы φ и
+    // live_out, а не вход ни одной операции).
+    f.replace_uses(v_phi, v_new);
     match f.block(b1).ops[0].inputs[0] {
-        Operand::Value(v) => assert_eq!(v, f.block(b1).phis[0].output),
-        _ => panic!("вход IntAdd — не значение φ"),
+        Operand::Value(v) => assert_eq!(v, v_new),
+        _ => panic!("вход IntAdd — не значение"),
     }
 }
 
