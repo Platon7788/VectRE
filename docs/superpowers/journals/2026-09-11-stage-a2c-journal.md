@@ -676,3 +676,83 @@ Census на пяти образах, `vectre census <path>` (доля округ
 Стадия A2c закрыта: ворота «отказов 0» зелёные на всех пяти образах без
 `#[ignore]`, `cargo fmt --check`/`cargo clippy --workspace --all-targets --
 -D warnings`/`cargo test --workspace` чисты.
+
+## Ledger контроллера (SDD)
+
+Перенесён из git-игнорируемой рабочей директории при закрытии стадии — тот же приём, что у A2 и A2b. Здесь все рулинги, принятые за пользователя, и отложенные замечания ревью по задачам. Оставлен в языке и форме, в которых писался.
+
+```
+# SDD ledger — plan: docs/superpowers/plans/2026-09-11-stage-a2c-zero-refusals.md
+
+Spec: docs/superpowers/specs/2026-09-11-stage-a2c-zero-refusals-design.md (read).
+Branch: stage-a2c, in place (no sibling worktree — user ruling 2026-09-11). Base: 32e3e8a (plan commit); merge-base with master: 52a770b.
+Baseline: 246 tests passing, clippy/fmt clean. Census: 233 refusals on five images.
+
+## Pre-flight scan
+
+| Pair / task | Produces vs consumes | Finding |
+|---|---|---|
+| T1 ↔ T3 | `Machine::run`, `Stop`, `FUEL` in oracle; T3 rep tests need loops executed | consistent |
+| T1 self | `OpId::index()` is pub; `FuncIr::ops()` yields `(OpId, &Op)`, `addr_of(id)` — verified | consistent |
+| T2 ↔ T3 | disasm `CondJump` self-target vs lifter `Branch self` — independent, both address-based | consistent |
+| T2 self | cfg test in plan uses `cfg.blocks().find(\|b\| b.start…)` but `blocks()` yields `(BlockId, &BasicBlock)`; `block_at(addr)` exists | **defect** → ruling R1 |
+| T4 ↔ T6 | `data::select` made `pub(super)` in T4, used in T6 | consistent (T4 before T6) |
+| T4 self | `Piece(hi, lo)` order — mul.rs:128 `Piece dividend, hi_v, lo_v` — plan uses `Piece(dx, ax)` | consistent |
+| T5 ↔ T6 | `undefined_flags` extended twice, disjoint mnemonics | consistent |
+| T5 self | `shl r, 1` (D1 /4): op1_kind Immediate8, immediate8()==1 assumed; brief says verify | consistent |
+| T7 self | `FLAG_BITS` const of `(Varnode, u32)` — Varnode consts exist; `stack_pointer_increment` for pushf assumed nonzero, brief has fallback | consistent |
+| T7 ↔ T1 | `IF` added to emulator initial RFLAGS in `run_state`; `branch_once` sets no RFLAGS today | consistent |
+| T8 self | `check_branch` closure form `\|a, t\| a.jz(*t)` — verified in oracle_mode64.rs:543 | consistent |
+| T8 ↔ T2 | loop family already `CondJump` in disasm | consistent |
+| T9 ↔ intrinsic_test | helpers `lift`, `the_intrinsic`, `piece_lands_in` exist; signatures to adapt | consistent |
+| T10 | commit in `../remu64` on its `main`, local only | ruling R2 |
+| T11 ↔ T2 | real_image_test / census_test pin no block counts | consistent |
+
+Ruling R1: T2 cfg test must use `cfg.block_at(rep_start)` + `cfg.block(id)`; `succs` are `BlockId`s compared via `cfg.block(s).start` — plan text names a non-existent iterator shape — cost if wrong: none, test intent unchanged.
+Ruling R2: T10 commits to `../remu64` on its current branch `main`, local only, no push; remu64's own CLAUDE.md governs that commit — user approved the stage autonomously and the spec §5.8 names this task; a push is not part of it — cost if wrong: one local commit in a sibling repo the user can reset.
+Ruling R3: Co-Authored-By trailers are stripped by the environment (A2b ruling R4); reviewers are told not to flag it; history is not rewritten.
+
+## Tasks
+Task 1: implementer DONE_WITH_CONCERNS (commit f155ff5). Brief gap: `nop` lifts to zero ops, so a branch to a nop address has no map entry; implementer's rule "no-op target before exit → Exit" would skip ops that follow the nop.
+Ruling R4: `run` resolves a branch target without ops as "continue at the first op whose address is ≥ target and < exit" (ops are pushed in address order); no such op → Exit; target == exit → Exit; target > exit or < first op → Left. Empty IR → Exit stands. Tests: `jmp` over a nop onto an instruction with ops continues there; a branch onto a trailing nop exits — cost if wrong: an IR whose ops are not in address order would be misrun; the oracle never builds one.
+Task 1: fix round 1/5 (1 addressed — R4 applied; commits f155ff5..e27cfdd). Task review: Needs fixes — Important: (1) entry resolution lacks the `addrs[at] < exit` guard the target path has, doc claims symmetry; (2) no test for entry-on-a-leading-nop; (3) journal describes pre-R4 rule and 8 tests. Minor (deferred): parallel `ops`/`addrs` vectors; report top section quotes stale test counts.
+Task 1: fix round 2/5 (3 addressed, 0 open; commits e27cfdd..a6df8c0). Re-review clean.
+Task 1: minor (deferred): `entry == exit` with an op at that address untested (Exit by resolver order).
+Task 1: complete (commits 32e3e8a..a6df8c0, review clean after 2 fix rounds). 37 tests in vect-vir-interp.
+Task 2: complete (commits a6df8c0..b75dfea, review clean). No Flow variant added; cfg self-loop falls out of existing algorithm.
+Task 3: complete (commits b75dfea..7aeaff4, review clean). Census 233 → 137 refusals (−96, all rep stos/movs gone).
+Task 3: minor (deferred): structural rep test pins CBranch target but not its position before the Store (zero-counter oracle test covers that mutation); commit body may lack census numbers (journal has them); `mod.rs` "кроме трёх только 64-битных" wording predates and now sits beside a 12-form gap.
+Task 4: implementer DONE (commit 437ec96). Census 137 → 39. FINDING (plan reference-code defect, host-measured): `cmpxchg r32, r32` in 64-bit mode on mismatch leaves the destination REGISTER untouched (upper half not zeroed) — "dst always written" holds only for the memory form; implementer gated a full-width select on `bits==64 && w==4 && register`. Also applied the brief-sanctioned full-width correction to cmpxchg8b's success case. Review dispatched.
+Task 4: complete (commits 7aeaff4..437ec96, review clean). Census 137 → 39.
+Task 4: minor (deferred): "zext + full-register select + copy" pattern repeated four times in cmpxchg.rs (helper would DRY it); `iced_x86::OpKind::Register` fully qualified instead of imported.
+Task 5: complete (commits 437ec96..7c640cc, review clean). Divergence recorded before extending the oracle: `a_lock_prefix_changes_nothing_for_one_thread`, AF, state 7 (+8 tests).
+Task 5: minor (deferred): mod.rs:74 two adjacent sentences both start "Это правило каждого семейства…" (brief-dictated wording).
+Task 6: implementer DONE (commit 2d13194), census 39 → 37 — but tuned shrd's OF-at-1 to remu64's `msb(dst) XOR msb(src)` after an oracle divergence. Controller measured on the host (scratchpad shrd.rs): hardware OF at count 1 = msb(dst) XOR msb(result) for both shrd and shld (SDM "sign change"); remu64's `execute_shrd` (misc.rs, 16/32/64-bit arms) is wrong.
+Ruling R5: the lifter follows SDM+host (`msb(dst) XOR msb(result)` for shrd too); remu64's `execute_shrd` OF is fixed NOW in `../remu64` (local commit, R2) as part of Task 6's fix round so the task ends green; Task 10 keeps xadd and records both findings — cost if wrong: none measurable; the host run is the tie-breaker the stage rules name.
+Task 6: fix round 1/5 (R5 applied: SDM formula restored, remu64 `execute_shrd` fixed in ../remu64 commit ae06a7e with host-pinned test; VectRE commit 98b1deb). Full task review dispatched over 7c640cc..98b1deb + remu64 ae06a7e.
+Task 6: complete (commits 7c640cc..98b1deb + remu64 ae06a7e, review clean after 1 fix round). Census 39 → 37. FINDING (external, fixed): remu64 `execute_shrd` OF compared msb(dst) with msb(src); host says msb(dst) XOR msb(result).
+Task 6: minor (deferred): `lift_double_shift` repeats `lift_shift`'s predicate + ZF/SF/PF snapshot/remux scaffolding (third instance incl. rotate) — a shared helper would remove drift risk; remu64 16/64-bit shrd arms rely on symmetry, only the 32-bit case host-pinned.
+Task 7: complete (commits 98b1deb..a6c22a0, review clean; two reviewer dispatches on sonnet died to an API safeguard false positive, third on opus succeeded). Census 37 → 32. Findings: code_asm 16-bit forms are `pushf`/`popf`; `stack_pointer_increment` nonzero for all six codes.
+Task 7: minor (deferred): duplicated width derivation in eflags.rs (helper); mod.rs form-count prose stale (190/177 → +4 each); unreachable `u16::try_from` error branch.
+
+Task 8: implementer DONE (commit fd466f9). Journal entry was written into this ledger instead of docs/superpowers/journals/…-a2c-journal.md — to be moved in the fix round. Deviation: 64-bit `jecxz` oracle line assembled as raw bytes `67 E3 01` (code_asm::jecxz hardcodes the 32-bit code).
+Task 8: review Needs fixes — Important: (1) journal entry missing from docs journal; (2) plan reference-code defect: `67`-prefixed loop* in 64-bit decrements `Varnode::reg(8,4)` without zero-extending rcx (bypasses `write_register`). Minor (deferred): `_ =>` catch-all for Loop; `counter_of` message wording.
+Ruling R6: the decrement goes through `write_register` (ECX/RCX by counter width) so the 32-bit counter zero-extends in 64-bit mode; a `check`-based oracle case with raw bytes `67 E2 00` pins register state — cost if wrong: none, the oracle compares rcx.
+Task 8: fix round 1/5 (2 addressed, 0 open; commits fd466f9..fbbbbc7). Re-review clean.
+Task 8: minor (deferred): unreachable `write_register(...).ok_or_else` arm after the IntSub is emitted; 16-bit-counter refusal untested.
+Task 8: complete (commits a6c22a0..fbbbbc7, review clean after 1 fix round). Census unchanged (32).
+Task 9: complete (commits fbbbbc7..f79bbac, review clean). Census 32 → 0 on all five images.
+Task 9: minor (deferred): intrinsic.rs comment says `mov sreg, r/m16` refuses "по имени в диспетчере" but it refuses in `write_operand` (stale brief wording); "распаковки" + explicit unpck list redundant in mod.rs doc.
+Task 10: complete (commits f79bbac..4f387b9 + remu64 b26880b, review clean). Deviation accepted: remu64 keeps DEST-first for memory destinations (write_operand re-resolves the EA from live registers; `xadd [rax], rax` would otherwise store at the wrong address).
+Task 10: minor (deferred): remu64 commit subject overstates (register-only); EA-once refactor would make ordering uniform; Russian comments in a remu64 test file.
+Task 11: complete (commits 4f387b9..df60533, review clean). Gate green: 0 refusals on five images, 282 tests. Form counts recounted: 200 (64) / 185 (32), 9 REX.W-only mnemonics.
+Task 11: minor (deferred): `loope`/`loopne` absent from the 32-bit `covered()` list (pre-existing gap vs the "both modes" promise); long mov-sreg bullet; plan duplicates per-image counts.
+All 11 tasks complete. Final whole-branch review dispatched over 52a770b..df60533 (+ remu64 ae06a7e, b26880b).
+Final review (52a770b..df60533): Ready after fixes. Important: (1) stale shift.rs comments say OF is zeroed at count>1 / rotates contrast with shifts; (2) loope/loopne missing from covered(32), mod.rs "кроме девяти" sentence false; (3) cmpxchg8b success-path upper halves unmeasured; (4) master would depend on unpushed remu64 commits. Fix-before-merge minors: mod.rs:40 duplicate sentence; intrinsic.rs:256 stale comment; 16-bit loop counter refusal untested.
+Controller measured (3) on the host (scratchpad c8b.rs): cmpxchg8b success → rax/rdx upper halves PRESERVED (0xdeadbeef…/0xcafebabe…); failure → both zero-extended. Code as written is correct; only the journal table row is missing.
+Ruling R7: no push to remu64 from this session (outward side effect; user decides). Instead the dependency is recorded where it is read: the workspace Cargo.toml comment next to the `remu64` path dep, the journal "Итог", and the plan's "Что даёт" section — cost if wrong: a fresh clone of remu64 main without those two commits fails three oracle tests, and the note says which.
+Final fix wave dispatched (one subagent). FIX_BASE df60533.
+Final fix wave: re-review — all 7 findings addressed, no new breakage (commit cfd12e6). 283 tests.
+Parked (cosmetic, no ruling needed): coverage.rs:1048 comment names `Loop_rel8_16_CX` where iced decodes `a16 o32` as `Loop_rel8_32_CX` (assertion unaffected); mod.rs:105–112 count prose does not itself name the three renamed pairs (jrcxz/jecxz, pushfq/pushfd, popfq/popfd) that explain 200 − 187 ≠ 9 — the journal's Task 11 entry does; plan line 432 over-long.
+Branch ready.
+```
