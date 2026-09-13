@@ -17,7 +17,10 @@
 
 use std::io::Cursor;
 
-use pdb2::{FallibleIterator, PDB, SymbolData};
+use pdb2::{
+    FallibleIterator, Indirection, MachineType, PDB, PrimitiveKind, SymbolData, TypeData,
+    TypeFinder, TypeIndex,
+};
 
 /// Функция, как её описывает PDB.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +31,65 @@ pub struct PdbFunction {
     pub len: u32,
     /// Имя, как в PDB (у C-функций — без декорации).
     pub name: String,
+}
+
+/// Соглашение вызова, как его кодирует `CV_call_e` в младшем байте
+/// `FunctionAttributes`. Именуем те четыре, что порождает MSVC для нашего
+/// корпуса; всё прочее — `Other` с сырым кодом, чтобы Задача 7 видела правду,
+/// а не подставленное значение.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdbConvention {
+    /// `__cdecl` — `NEAR_C` (0x00).
+    NearC,
+    /// `__fastcall` — `NEAR_FAST` (0x02).
+    NearFast,
+    /// `__stdcall` — `NEAR_STD` (0x07).
+    NearStd,
+    /// `__thiscall` — `THISCALL` (0x0b).
+    ThisCall,
+    /// Прочий код `CV_call_e` — как есть.
+    Other(u8),
+}
+
+/// Грубый класс аргумента или возврата: в какой регистровый файл его кладёт
+/// ABI. Больше стадии B1 не нужно — сверяется именно это.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgClass {
+    /// Целое или указатель — общерегистровый.
+    Int,
+    /// С плавающей точкой — SSE/x87.
+    Float,
+    /// Агрегат (struct/union) — передаётся по значению или ссылке.
+    Struct,
+}
+
+/// Аргумент или возврат: класс и размер в байтах (для агрегата — размер типа,
+/// 0 у forward-reference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdbArg {
+    /// Регистровый класс.
+    pub class: ArgClass,
+    /// Размер в байтах.
+    pub size: u32,
+}
+
+/// Прототип функции, как его записал компилятор в TPI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdbSignature {
+    /// Виртуальный адрес начала: `image_base + RVA`.
+    pub addr: u64,
+    /// Имя, как в PDB.
+    pub name: String,
+    /// Соглашение вызова.
+    pub convention: PdbConvention,
+    /// Аргументы по порядку; у `MemberFunction` первым идёт `this` (Int ptr).
+    pub args: Vec<PdbArg>,
+    /// Последний аргумент списка — `T_NOTYPE` (`...`).
+    pub variadic: bool,
+    /// Возврат; `None` — `void`.
+    pub ret: Option<PdbArg>,
+    /// `ProcedureFlags::never` — функция не возвращает управление.
+    pub noreturn: bool,
 }
 
 /// Модуль PDB (обычно один `.obj`) и его процедуры.
@@ -144,4 +206,228 @@ pub fn pdb_public_functions(
     }
     dedup_sorted(&mut out);
     Ok(out)
+}
+
+/// Прототипы функций — правда компилятора из TPI, для сверки против того, что
+/// стадия B1 вывела из машинного кода.
+///
+/// Берём каждую процедуру (`S_GPROC32`/`S_LPROC32`) всех модулей и глобального
+/// потока, у которой `type_index` указывает на `Procedure` (обычная C-функция)
+/// или `MemberFunction` (у неё `this` становится первым аргументом Int-ptr).
+/// Процедуры без такого типа (`T_NOTYPE`, ассемблерные вставки CRT) пропускаем
+/// — прототипа компилятор для них не записал.
+///
+/// Ширину указателя берём из самого PDB — `machine_type()` образа, — а не из
+/// флага вызывающего: правда о размерах не должна зависеть от того, как её
+/// решили спросить, и один и тот же PDB обязан давать один и тот же ответ.
+pub fn pdb_signatures(
+    pdb_bytes: &[u8],
+    image_base: u64,
+) -> Result<Vec<PdbSignature>, SymbolsError> {
+    let mut pdb = PDB::open(Cursor::new(pdb_bytes))?;
+    let map = pdb.address_map()?;
+    let ptr_width: u32 = match pdb.debug_information()?.machine_type()? {
+        MachineType::Amd64 => 8,
+        _ => 4,
+    };
+
+    // Один проход по TPI строит `finder`; дальше `finder.find(idx)?.parse()?`
+    // разрешает любой тип, включая примитивы (они живут вне потока).
+    let type_info = pdb.type_information()?;
+    let mut finder = type_info.finder();
+    let mut types = type_info.iter();
+    while types.next()?.is_some() {
+        finder.update(&types);
+    }
+
+    let mut out: Vec<PdbSignature> = Vec::new();
+    // Область — чтобы заём `dbi`/`modules` кончился до `global_symbols`.
+    {
+        let dbi = pdb.debug_information()?;
+        let mut modules = dbi.modules()?;
+        while let Some(module) = modules.next()? {
+            if let Some(info) = pdb.module_info(&module)? {
+                collect_signatures(
+                    info.symbols()?,
+                    &map,
+                    &finder,
+                    ptr_width,
+                    image_base,
+                    &mut out,
+                )?;
+            }
+        }
+    }
+    let globals = pdb.global_symbols()?;
+    collect_signatures(globals.iter(), &map, &finder, ptr_width, image_base, &mut out)?;
+
+    out.sort_by(|a, b| a.addr.cmp(&b.addr).then_with(|| a.name.cmp(&b.name)));
+    out.dedup_by(|a, b| a.addr == b.addr);
+    Ok(out)
+}
+
+fn collect_signatures(
+    mut symbols: pdb2::SymbolIter<'_>,
+    map: &pdb2::AddressMap<'_>,
+    finder: &TypeFinder<'_>,
+    ptr_width: u32,
+    image_base: u64,
+    out: &mut Vec<PdbSignature>,
+) -> Result<(), SymbolsError> {
+    while let Some(symbol) = symbols.next()? {
+        // Незнакомый вид символа — не повод бросать модуль (см. `collect_procedures`).
+        let Ok(SymbolData::Procedure(p)) = symbol.parse() else { continue };
+        let Some(rva) = p.offset.to_rva(map) else { continue };
+        // Прототип есть только у процедур с типом `Procedure`/`MemberFunction`.
+        let Some((convention, args, variadic, ret)) =
+            resolve_signature(p.type_index, finder, ptr_width)
+        else {
+            continue;
+        };
+        out.push(PdbSignature {
+            addr: image_base + u64::from(rva.0),
+            name: p.name.to_string().into_owned(),
+            convention,
+            args,
+            variadic,
+            ret,
+            noreturn: p.flags.never,
+        });
+    }
+    Ok(())
+}
+
+/// Разбирает тип процедуры в `(соглашение, аргументы, вариадичность, возврат)`.
+/// `None` — тип не `Procedure`/`MemberFunction`: прототипа нет.
+#[allow(clippy::type_complexity)]
+fn resolve_signature(
+    type_index: TypeIndex,
+    finder: &TypeFinder<'_>,
+    ptr_width: u32,
+) -> Option<(PdbConvention, Vec<PdbArg>, bool, Option<PdbArg>)> {
+    let data = finder.find(type_index).ok()?.parse().ok()?;
+    let (attributes, return_type, argument_list, this_arg) = match data {
+        TypeData::Procedure(proc) => (proc.attributes, proc.return_type, proc.argument_list, false),
+        // `this` у метода — первый аргумент, целочисленный указатель.
+        TypeData::MemberFunction(m) => (m.attributes, Some(m.return_type), m.argument_list, true),
+        _ => return None,
+    };
+
+    let convention = match attributes.calling_convention() {
+        0x00 => PdbConvention::NearC,
+        0x02 => PdbConvention::NearFast,
+        0x07 => PdbConvention::NearStd,
+        0x0b => PdbConvention::ThisCall,
+        other => PdbConvention::Other(other),
+    };
+
+    let ret = return_type.and_then(|t| classify(t, finder, ptr_width, 0));
+
+    let mut args = Vec::new();
+    let mut variadic = false;
+    if this_arg {
+        args.push(PdbArg { class: ArgClass::Int, size: ptr_width });
+    }
+    if let Ok(TypeData::ArgumentList(list)) = finder.find(argument_list).and_then(|i| i.parse()) {
+        for &arg in &list.arguments {
+            // `T_NOTYPE` в списке — многоточие, а не настоящий аргумент.
+            if is_ellipsis(arg, finder) {
+                variadic = true;
+                continue;
+            }
+            if let Some(a) = classify(arg, finder, ptr_width, 0) {
+                args.push(a);
+            }
+        }
+    }
+    Some((convention, args, variadic, ret))
+}
+
+/// `true`, если тип — примитив `T_NOTYPE` (маркер многоточия в списке аргументов).
+fn is_ellipsis(idx: TypeIndex, finder: &TypeFinder<'_>) -> bool {
+    matches!(
+        finder.find(idx).and_then(|i| i.parse()),
+        Ok(TypeData::Primitive(pt)) if pt.indirection.is_none() && pt.kind == PrimitiveKind::NoType
+    )
+}
+
+/// Класс и размер типа. `None` — `void` (возврат без значения). Всё, чего
+/// классификация не описывает (незнакомый примитив, тип, который не удалось
+/// разобрать), честно становится `Struct 0`, а не правдоподобной догадкой:
+/// Задача 7 сверяет вывод B1 именно с этим.
+fn classify(idx: TypeIndex, finder: &TypeFinder<'_>, ptr_width: u32, depth: u8) -> Option<PdbArg> {
+    // Рекурсия идёт только через `Modifier`/`Enumeration`; предел — страховка
+    // от порченого PDB, не рабочий путь.
+    if depth > 16 {
+        return Some(PdbArg { class: ArgClass::Struct, size: 0 });
+    }
+    let Ok(data) = finder.find(idx).and_then(|i| i.parse()) else {
+        return Some(PdbArg { class: ArgClass::Struct, size: 0 });
+    };
+    let int = |size: u32| Some(PdbArg { class: ArgClass::Int, size });
+    let float = |size: u32| Some(PdbArg { class: ArgClass::Float, size });
+    let agg = |size: u32| Some(PdbArg { class: ArgClass::Struct, size });
+    match data {
+        TypeData::Primitive(pt) => {
+            if let Some(ind) = pt.indirection {
+                return int(indirection_width(ind, ptr_width));
+            }
+            match pt.kind {
+                PrimitiveKind::Char
+                | PrimitiveKind::UChar
+                | PrimitiveKind::RChar
+                | PrimitiveKind::I8
+                | PrimitiveKind::U8
+                | PrimitiveKind::Bool8
+                | PrimitiveKind::Char8 => int(1),
+                PrimitiveKind::WChar
+                | PrimitiveKind::RChar16
+                | PrimitiveKind::Short
+                | PrimitiveKind::UShort
+                | PrimitiveKind::I16
+                | PrimitiveKind::U16
+                | PrimitiveKind::Bool16 => int(2),
+                PrimitiveKind::Long
+                | PrimitiveKind::ULong
+                | PrimitiveKind::I32
+                | PrimitiveKind::U32
+                | PrimitiveKind::Bool32
+                | PrimitiveKind::HRESULT
+                | PrimitiveKind::RChar32 => int(4),
+                PrimitiveKind::Quad
+                | PrimitiveKind::UQuad
+                | PrimitiveKind::I64
+                | PrimitiveKind::U64
+                | PrimitiveKind::Bool64 => int(8),
+                PrimitiveKind::F32 => float(4),
+                PrimitiveKind::F64 => float(8),
+                PrimitiveKind::F80 => float(10),
+                PrimitiveKind::Void => None,
+                _ => agg(0),
+            }
+        }
+        TypeData::Pointer(pt) => {
+            let size = u32::from(pt.attributes.size());
+            int(if size == 0 { ptr_width } else { size })
+        }
+        TypeData::Modifier(m) => classify(m.underlying_type, finder, ptr_width, depth + 1),
+        TypeData::Enumeration(e) => classify(e.underlying_type, finder, ptr_width, depth + 1),
+        // Агрегат по значению; у forward-reference полного размера нет — 0.
+        TypeData::Class(c) => agg(if c.properties.forward_reference() { 0 } else { c.size as u32 }),
+        TypeData::Union(u) => agg(if u.properties.forward_reference() { 0 } else { u.size as u32 }),
+        // Массив-параметр в C распадается в указатель.
+        TypeData::Array(_) => int(ptr_width),
+        _ => agg(0),
+    }
+}
+
+/// Ширина указателя-примитива по его `Indirection`; неизвестное — ширина образа.
+fn indirection_width(ind: Indirection, ptr_width: u32) -> u32 {
+    match ind {
+        Indirection::Near16 => 2,
+        Indirection::Near32 | Indirection::Far32 => 4,
+        Indirection::Near64 => 8,
+        Indirection::Near128 => 16,
+        _ => ptr_width,
+    }
 }
