@@ -204,3 +204,36 @@ fn x86_pointers_are_four_bytes() {
     let main = sigs.iter().find(|s| s.name == "main").expect("main");
     assert_eq!(main.args[1], PdbArg { class: ArgClass::Int, size: 4 });
 }
+
+#[test]
+fn a_by_value_struct_is_a_forward_reference_of_size_zero() {
+    // structs.c: scale(struct point p, int k) -> struct point. MSVC записывает
+    // тип параметра и возврата как forward-reference на `struct point`
+    // (fields: None, size 0); полное определение живёт под другим индексом, и
+    // по брифу мы его по имени не догоняем — честная правда — Struct 0.
+    // Задаче 7 это и есть основа для сверки класса Struct.
+    for (name, base) in [("structs-x64-Od.pdb", BASE), ("structs-x86-Od.pdb", BASE32)] {
+        let sigs = pdb_signatures(&corpus_pdb(name), base).unwrap();
+        let scale = sigs.iter().find(|s| s.name == "scale").unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(scale.args[0], PdbArg { class: ArgClass::Struct, size: 0 }, "{name} arg0");
+        assert_eq!(scale.args[1], PdbArg { class: ArgClass::Int, size: 4 }, "{name} arg1");
+        assert_eq!(scale.ret, Some(PdbArg { class: ArgClass::Struct, size: 0 }), "{name} ret");
+    }
+}
+
+#[test]
+fn a_bare_char_pointer_takes_the_pointer_width_of_the_image() {
+    // strings.c: to_upper(char *s) -> void. Голый указатель на базовый тип MSVC
+    // кодирует примитивом с indirection (RChar + Near64/Near32), не LF_POINTER —
+    // это единственный в корпусе путь, различающий разрядность указателя-
+    // примитива: Near64 → 8, Near32 → 4. Перестановка разрядов в
+    // `indirection_width` уронит именно эту проверку.
+    let x64 = pdb_signatures(&corpus_pdb("strings-x64-Od.pdb"), BASE).unwrap();
+    let x86 = pdb_signatures(&corpus_pdb("strings-x86-Od.pdb"), BASE32).unwrap();
+    let up64 = x64.iter().find(|s| s.name == "to_upper").expect("to_upper x64");
+    let up86 = x86.iter().find(|s| s.name == "to_upper").expect("to_upper x86");
+    assert_eq!(up64.args, vec![PdbArg { class: ArgClass::Int, size: 8 }]);
+    assert_eq!(up86.args, vec![PdbArg { class: ArgClass::Int, size: 4 }]);
+    assert_eq!(up64.ret, None); // void
+    assert_eq!(up86.ret, None);
+}
