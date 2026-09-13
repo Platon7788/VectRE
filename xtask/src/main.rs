@@ -8,6 +8,7 @@
 mod corpus;
 mod msf;
 mod msvc;
+mod traps;
 
 use std::process::Command;
 
@@ -16,9 +17,10 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("fuzz") => fuzz(),
         Some("corpus") => corpus::corpus(&args[1..]),
+        Some("traps") => traps::traps(&args[1..]),
         other => {
             eprintln!(
-                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>]>\n  (got: {other:?})"
+                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>] | traps [--rebuild]>\n  (got: {other:?})"
             );
             std::process::exit(2);
         }

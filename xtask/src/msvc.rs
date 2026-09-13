@@ -53,7 +53,18 @@ impl Msvc {
     /// `Command` на `cl.exe` с чистой средой из `vcvarsall`: ни одной
     /// переменной родителя, чтобы `Path` и `PATH` не оказались двумя ключами.
     pub fn cl_command(&self) -> Command {
-        let mut cmd = Command::new(&self.cl);
+        self.tool_command(&self.cl)
+    }
+
+    /// `Command` на другой инструмент из каталога `cl.exe` — `ml64.exe`
+    /// (x64) или `ml.exe` (x86) лежат рядом с ним, в той же среде.
+    pub fn sibling(&self, exe: &str) -> PathBuf {
+        self.cl.parent().map(|d| d.join(exe)).unwrap_or_else(|| PathBuf::from(exe))
+    }
+
+    /// `Command` на `tool` с чистой средой из `vcvarsall` (см. `cl_command`).
+    pub fn tool_command(&self, tool: &Path) -> Command {
+        let mut cmd = Command::new(tool);
         cmd.env_clear().envs(&self.env);
         cmd
     }

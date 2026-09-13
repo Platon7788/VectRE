@@ -2358,6 +2358,7 @@ dependencies = [
  "salsa",
  "thiserror",
  "vect-analysis",
+ "vect-decomp",
  "vect-disasm",
  "vect-image",
  "vect-ir",

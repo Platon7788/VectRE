@@ -410,3 +410,98 @@ fn a_jump_table_entry_named_as_a_value_stays_a_block_of_its_function() {
     let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
     assert_eq!(found, vec![X86_CODE], "{found:x?}");
 }
+
+// ---------------------------------------------------------------------------
+// Ловушки (корпус B0, задача 6): адреса, которые выглядят как функции, но
+// ими не являются.
+
+#[test]
+fn a_call_to_its_own_next_instruction_is_not_a_function() {
+    // `call $+5; pop rax; add rax, 8; jmp rax` — get-PC: «вызванное» — это
+    // следующая инструкция той же функции, и в списке функций её нет.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut here = a.create_label();
+    let mut real = a.create_label();
+    a.call(here).expect("call $+5");
+    a.set_label(&mut here).expect("label");
+    a.pop(rax).expect("pop");
+    a.add(rax, 8).expect("add");
+    a.jmp(rax).expect("jmp rax");
+    a.int3().expect("junk");
+    a.lea(eax, dword_ptr(rcx + 3)).expect("body");
+    a.ret().expect("ret");
+    a.call(real).expect("a real call, for contrast");
+    a.ret().expect("ret");
+    a.set_label(&mut real).expect("label");
+    a.ret().expect("ret");
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+    let real_addr = ORIGIN + bytes.len() as u64 - 1;
+    let code = Slice { base: ORIGIN, bytes };
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[ORIGIN, ORIGIN + 17], &[]);
+    assert!(
+        !found.contains(&(ORIGIN + 5)),
+        "the pop after `call $+5` is not a function: {found:x?}"
+    );
+    assert!(found.contains(&real_addr), "a call five bytes further on is: {found:x?}");
+}
+
+#[test]
+fn an_address_pushed_and_returned_to_is_a_jump_not_a_function_x64() {
+    // `lea rax,[tail]; push rax; ret` — это `jmp tail`; `tail` — продолжение
+    // той же функции. Рядом для контраста — `lea rcx,[f]` без `push/ret`,
+    // взятый как значение по-настоящему: `f` функцией остаётся.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut tail = a.create_label();
+    let mut f = a.create_label();
+    a.lea(rcx, qword_ptr(f)).expect("lea rcx,[f]");
+    a.lea(rax, qword_ptr(tail)).expect("lea rax,[tail]");
+    a.push(rax).expect("push rax");
+    a.ret().expect("ret");
+    a.set_label(&mut tail).expect("label");
+    a.lea(eax, dword_ptr(rcx + 2)).expect("tail body");
+    a.ret().expect("ret");
+    a.set_label(&mut f).expect("label");
+    a.mov(eax, 7).expect("f body");
+    a.ret().expect("ret");
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+    let f_addr = ORIGIN + bytes.len() as u64 - 6;
+    let tail_addr = f_addr - 4;
+    let code = Slice { base: ORIGIN, bytes };
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
+    assert!(!found.contains(&tail_addr), "push/ret target promoted: {found:x?}");
+    assert!(found.contains(&f_addr), "a plain lea of code is still a function: {found:x?}");
+}
+
+#[test]
+fn an_address_pushed_and_returned_to_is_a_jump_not_a_function_x86() {
+    // `push offset tail; ret` — то же на x86, где `push imm32` несёт адрес сам.
+    // За хвостом — выравнивание и ещё одна функция, как в настоящем exe:
+    // без них окно `plausible_code` у конца образа слишком коротко, чтобы
+    // хвост вообще был похож на функцию.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.mov(eax, dword_ptr(esp + 4)).expect("arg");
+    a.push(0x1234_5678i32).expect("placeholder: imm32");
+    a.ret().expect("ret");
+    a.add(eax, 2).expect("tail body");
+    a.ret().expect("ret");
+    a.int3().expect("padding");
+    a.int3().expect("padding");
+    a.push(ebp).expect("another function");
+    a.mov(ebp, esp).expect("frame");
+    a.mov(eax, 7).expect("body");
+    a.pop(ebp).expect("frame");
+    a.ret().expect("ret");
+    let mut bytes = a.assemble(X86_CODE).expect("encodes");
+    let tail_addr = X86_CODE + 10;
+    // `push imm32` — 68 xx xx xx xx после четырёхбайтового `mov`.
+    bytes[5..9].copy_from_slice(&le32(tail_addr));
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, vec![]) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
+    assert_eq!(found, vec![X86_CODE], "push/ret target promoted: {found:x?}");
+}

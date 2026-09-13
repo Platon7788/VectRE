@@ -42,7 +42,7 @@ impl Target {
 }
 
 /// Корень репозитория — `xtask/..`.
-fn repo_root() -> PathBuf {
+pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask sits in the workspace")
@@ -208,14 +208,40 @@ fn license_from_readme(html: &str) -> String {
     out
 }
 
-/// Собрать одну ячейку: `cl … /link …`. Объектные файлы уходят в
-/// `target/corpus-obj/<stem>/`, чтобы в `corpus/build` лежали только exe и pdb.
+/// Что линкер оставляет в exe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// `/Gy /OPT:REF /OPT:ICF` — только живой код, как в поставляемых
+    /// сборках; одинаковые функции складываются.
+    Referenced,
+    /// `/OPT:NOREF /OPT:NOICF` — всё, что есть в объектах: для ловушек,
+    /// где каждая функция нужна на месте и в своих байтах.
+    Everything,
+}
+
+/// Собрать одну ячейку: `cl … /link …` над `t.sources` в `<stem>.exe`.
 fn build(root: &Path, msvc: &Msvc, t: &Target) -> anyhow::Result<()> {
     let stem = t.stem();
-    let build_dir = root.join("corpus").join("build");
     let obj_dir = root.join("target").join("corpus-obj").join(&stem);
+    cl_link(root, msvc, &obj_dir, &stem, t.opt, &t.sources, Keep::Referenced)
+}
+
+/// `cl /Zi /MD /<opt> <inputs> /link /DEBUG:FULL …` в `corpus/build/<stem>.exe`
+/// с плотным PDB рядом. `inputs` — `.c` и готовые `.obj` вперемешку: `cl`
+/// компилирует первые и отдаёт линкеру всё. Объектные файлы `.c` уходят в
+/// `obj_dir`, чтобы в `corpus/build` лежали только exe и pdb.
+pub fn cl_link(
+    root: &Path,
+    msvc: &Msvc,
+    obj_dir: &Path,
+    stem: &str,
+    opt: &str,
+    inputs: &[PathBuf],
+    keep: Keep,
+) -> anyhow::Result<()> {
+    let build_dir = root.join("corpus").join("build");
     fs::create_dir_all(&build_dir)?;
-    fs::create_dir_all(&obj_dir)?;
+    fs::create_dir_all(obj_dir)?;
     let exe = build_dir.join(format!("{stem}.exe"));
     let pdb = build_dir.join(format!("{stem}.pdb"));
     // Старый PDB линкер не перезаписывает, а дописывает (возраст растёт,
@@ -229,13 +255,15 @@ fn build(root: &Path, msvc: &Msvc, t: &Target) -> anyhow::Result<()> {
     let mut obj_prefix = obj_dir.as_os_str().to_owned();
     obj_prefix.push("\\");
     let mut cmd = msvc.cl_command();
-    cmd.current_dir(&obj_dir)
+    cmd.current_dir(obj_dir).args(["/nologo", "/utf-8", "/W3", "/Zi", "/MD"]);
+    if keep == Keep::Referenced {
         // `/Gy` — функция как отдельный COMDAT и при `/Od`, чтобы `/OPT:REF`
         // мог выбросить то, на что никто не ссылается: правда о функциях —
         // это живой код, как в поставляемых сборках (`/DEBUG` сам по себе
         // выключает `/OPT:REF,ICF`).
-        .args(["/nologo", "/utf-8", "/W3", "/Zi", "/MD", "/Gy"])
-        .arg(format!("/{}", t.opt))
+        cmd.arg("/Gy");
+    }
+    cmd.arg(format!("/{opt}"))
         .arg("/D_CRT_SECURE_NO_WARNINGS")
         .arg({
             let mut a = std::ffi::OsString::from("/Fo:");
@@ -252,21 +280,19 @@ fn build(root: &Path, msvc: &Msvc, t: &Target) -> anyhow::Result<()> {
             a.push(&exe);
             a
         })
-        .args(&t.sources)
-        .args([
-            "/link",
-            "/DEBUG:FULL",
-            "/INCREMENTAL:NO",
-            "/OPT:REF",
-            "/OPT:ICF",
-            "/PDBALTPATH:%_PDB%",
-        ])
+        .args(inputs)
+        .args(["/link", "/DEBUG:FULL", "/INCREMENTAL:NO"])
+        .args(match keep {
+            Keep::Referenced => ["/OPT:REF", "/OPT:ICF"],
+            Keep::Everything => ["/OPT:NOREF", "/OPT:NOICF"],
+        })
+        .arg("/PDBALTPATH:%_PDB%")
         .arg({
             let mut a = std::ffi::OsString::from("/PDB:");
             a.push(&pdb);
             a
         });
-    println!("cl {stem}: {} source(s), /{} {}", t.sources.len(), t.opt, t.arch.name());
+    println!("cl {stem}: {} input(s), /{opt}", inputs.len());
     let out = cmd.output().with_context(|| format!("spawning {}", msvc.cl.display()))?;
     if !out.status.success() {
         println!("{}", String::from_utf8_lossy(&out.stdout));
@@ -274,9 +300,13 @@ fn build(root: &Path, msvc: &Msvc, t: &Target) -> anyhow::Result<()> {
         bail!("cl failed on {stem}");
     }
     ensure!(exe.is_file() && pdb.is_file(), "{stem}: cl succeeded but exe/pdb missing");
-    // Линкер оставляет в PDB мегабайты пустых страниц; в репозиторий идёт
-    // плотная копия с теми же потоками (см. `msf`).
-    let raw = fs::read(&pdb)?;
+    pack_pdb(stem, &pdb)
+}
+
+/// Переписать PDB плотно. Линкер оставляет в нём мегабайты пустых страниц;
+/// в репозиторий идёт копия с теми же потоками (см. `msf`).
+fn pack_pdb(stem: &str, pdb: &Path) -> anyhow::Result<()> {
+    let raw = fs::read(pdb)?;
     let packed = crate::msf::compact(&raw).with_context(|| format!("{stem}: compacting pdb"))?;
     // Равенство поток в поток — гарантия сборки, а не тестов: то, что
     // ляжет в репозиторий, содержит ровно то, что выдал линкер.
@@ -284,7 +314,7 @@ fn build(root: &Path, msvc: &Msvc, t: &Target) -> anyhow::Result<()> {
         crate::msf::read(&packed)? == crate::msf::read(&raw)?,
         "{stem}: packed pdb differs from the linker's stream by stream"
     );
-    fs::write(&pdb, &packed)?;
+    fs::write(pdb, &packed)?;
     println!("    pdb {} -> {} bytes", raw.len(), packed.len());
     Ok(())
 }

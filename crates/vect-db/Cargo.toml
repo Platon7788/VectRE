@@ -25,3 +25,5 @@ thiserror.workspace     = true
 vect-print.workspace = true
 # Ворота корпуса (`tests/corpus_gate.rs`): правда о функциях — из PDB.
 vect-symbols.workspace = true
+# Ворота тотальности на ловушках: предел времени — бюджет декомпилятора.
+vect-decomp.workspace = true

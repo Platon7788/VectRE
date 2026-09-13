@@ -13,11 +13,16 @@ use crate::{CodeSource, recover_cfg};
 ///
 /// Четыре источника новых функций, все — из уже найденных:
 ///
-/// 1. **Прямые `call`** ([`direct_call_targets`]).
+/// 1. **Прямые `call`** ([`direct_call_targets`]) — кроме `call` в
+///    собственную следующую инструкцию: это `call $+5; pop`, способ узнать
+///    свой адрес, а не вызов.
 /// 2. **Адрес кода как значение** (`Decoded::value_ref`): `push offset f`,
 ///    `lea rcx,[rip+f]`, `mov [g], offset f` — так функция уходит в
 ///    `lua_pcallk`, в `qsort`, в поле структуры. На корпусе B0 ни одно такое
-///    значение не указало мимо функции.
+///    значение не указало мимо функции. Исключение — адрес, положенный на
+///    стек прямо перед `ret` ([`push_ret_targets`]): `push imm; ret` и
+///    `lea r,[t]; push r; ret` — это `jmp t`, продолжение той же функции,
+///    а не указатель на другую.
 /// 3. **Таблицы указателей** ([`pointer_table`]): операнд, указывающий в
 ///    данные (`value_ref` или `mem_ref`: `push offset base_funcs`,
 ///    `call [ops+eax*4]`), — якорь; от него читаются слоты ширины адреса,
@@ -117,7 +122,11 @@ pub fn discover_functions(
         }
         let refs = operand_references(code, dis, &cfg);
         let image_base = refs.values.iter().copied().find(|&v| is_image_base(code, v));
+        let jumped_to = push_ret_targets(code, dis, &cfg);
         for value in refs.values {
+            if jumped_to.contains(&value) {
+                continue;
+            }
             if code.is_executable(value) {
                 if looks_like_code(code, dis, value) {
                     pointed.push(value);
@@ -402,26 +411,35 @@ fn for_each_insn(
     mut visit: impl FnMut(&vect_disasm::Decoded),
 ) {
     for (_, block) in cfg.blocks() {
-        let mut addr = block.start;
-        while addr < block.end {
-            // Окно сужается и границей блока, и концом доступной памяти. Верхняя
-            // граница — та же, что у `recover_cfg`: без неё этот проход мог бы
-            // прочитать инструкцию, начавшуюся внутри блока, но уходящую хвостом
-            // за `block.end` в следующий, и разойтись с тем, как блок был нарезан.
-            let want = dis
-                .max_insn_len()
-                .min(usize::try_from(block.end - addr).unwrap_or(dis.max_insn_len()));
-            let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
-                break;
-            };
-            let d = dis.decode_at(bytes, addr);
-            visit(&d);
-            // Нет ветки на `d.len == 0`: `decode_at` гарантирует ненулевую длину
-            // на каждом пути (нерасшифруемые байты — это `Invalid` длины 1), так
-            // что `next_addr()` всегда двигает курсор вперёд. Ветка была бы
-            // мёртвой; не возвращать её.
-            addr = d.next_addr();
-        }
+        for_each_block_insn(code, dis, block, &mut visit);
+    }
+}
+
+/// Каждая инструкция одного блока, по порядку.
+fn for_each_block_insn(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    block: &vect_ir::BasicBlock,
+    mut visit: impl FnMut(&vect_disasm::Decoded),
+) {
+    let mut addr = block.start;
+    while addr < block.end {
+        // Окно сужается и границей блока, и концом доступной памяти. Верхняя
+        // граница — та же, что у `recover_cfg`: без неё этот проход мог бы
+        // прочитать инструкцию, начавшуюся внутри блока, но уходящую хвостом
+        // за `block.end` в следующий, и разойтись с тем, как блок был нарезан.
+        let want =
+            dis.max_insn_len().min(usize::try_from(block.end - addr).unwrap_or(dis.max_insn_len()));
+        let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
+            break;
+        };
+        let d = dis.decode_at(bytes, addr);
+        visit(&d);
+        // Нет ветки на `d.len == 0`: `decode_at` гарантирует ненулевую длину
+        // на каждом пути (нерасшифруемые байты — это `Invalid` длины 1), так
+        // что `next_addr()` всегда двигает курсор вперёд. Ветка была бы
+        // мёртвой; не возвращать её.
+        addr = d.next_addr();
     }
 }
 
@@ -433,15 +451,61 @@ fn for_each_insn(
 /// `direct_calls` в `vect-db`, который сортирует и снимает дубли сам.
 ///
 /// Только прямые `call` с известной целью: косвенные (`call [rip+…]`,
-/// `call rax`) цели не имеют, и здесь их нет.
+/// `call rax`) цели не имеют, и здесь их нет. `call` в собственную
+/// следующую инструкцию (`E8 00000000`) — тоже нет: это не вызов, а способ
+/// положить свой адрес на стек (`call $+5; pop rax`), и «вызванное» —
+/// продолжение той же функции.
 pub fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> Vec<u64> {
     let mut out = Vec::new();
     for_each_insn(code, dis, cfg, |d| {
         if d.flow == Flow::Call
             && let Some(target) = d.target
+            && target != d.next_addr()
         {
             out.push(target);
         }
     });
     out
+}
+
+/// Адреса, на которые функция уходит через `push …; ret`: `push imm; ret`
+/// (x86) и `lea r,[imm]; push r; ret` / `mov r,imm; push r; ret` (x64) —
+/// `ret` снимает со стека только что положенное и «возвращается» в него,
+/// то есть это `jmp imm`. Такой адрес — продолжение функции, а не
+/// указатель на другую, и источником функций быть не должен.
+///
+/// Приём ищется по тексту инструкций (`Decoded::text`, синтаксис NASM):
+/// регистр, который `push` кладёт, должен быть тем, куда предыдущая
+/// инструкция положила адрес. Другой формы у этого приёма нет, а
+/// `Decoded` операндов не разбирает — здесь нужен только первый.
+pub(crate) fn push_ret_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (_, block) in cfg.blocks() {
+        let mut recent: [Option<vect_disasm::Decoded>; 2] = [None, None];
+        for_each_block_insn(code, dis, block, |d| {
+            if d.flow == Flow::Return
+                && let [Some(before), Some(last)] = &recent
+                && let Some((mnemonic, dest)) = mnemonic_and_dest(&last.text)
+                && mnemonic == "push"
+            {
+                if let Some(value) = last.value_ref {
+                    out.push(value);
+                } else if let Some(value) = before.value_ref
+                    && mnemonic_and_dest(&before.text).is_some_and(|(_, d)| d == dest)
+                {
+                    out.push(value);
+                }
+            }
+            recent = [recent[1].take(), Some(d.clone())];
+        });
+    }
+    out
+}
+
+/// Мнемоника и первый операнд текста инструкции: `lea rax,[rel 1000h]` →
+/// `("lea", "rax")`. `None` у инструкции без операндов.
+fn mnemonic_and_dest(text: &str) -> Option<(&str, &str)> {
+    let (mnemonic, rest) = text.split_once(' ')?;
+    let dest = rest.split(',').next()?.trim();
+    (!dest.is_empty()).then_some((mnemonic, dest))
 }
