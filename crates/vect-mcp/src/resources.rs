@@ -4,7 +4,9 @@
 //! Ресурс — та же дорога, что у инструмента с тем же именем
 //! ([`VectServer::read_function`] и соседи): текст ресурса слово в слово
 //! равен текстовому блоку инструмента, чтобы агент мог сослаться на объект
-//! ссылкой, а не переспрашивать. Отказ образа (`is_error` у инструмента)
+//! ссылкой, а не переспрашивать. Образ `vectre://{image}` — то, что
+//! `resources/list` перечисляет, — читается тоже: его строка из `images` и
+//! текст `sections`. Отказ образа (`is_error` у инструмента)
 //! для ресурса — ошибка `invalid_params` с тем же текстом: у чтения ресурса
 //! нет «ответа с ошибкой», только ответ или ошибка.
 
@@ -13,6 +15,8 @@ use rmcp::model::{CallToolResult, Resource, ResourceTemplate};
 use tokio_util::sync::CancellationToken;
 
 use crate::VectServer;
+use crate::tools::args::ImageInfo;
+use crate::tools::{image_line, sections_of, sections_text};
 use crate::workspace::Workspace;
 
 /// Схема URI ресурсов.
@@ -36,12 +40,13 @@ impl Kind {
     }
 }
 
-/// Разобранный URI ресурса: образ, что просят, адрес.
+/// Разобранный URI ресурса.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResourceUri {
-    pub image: String,
-    pub kind: Kind,
-    pub addr: u64,
+pub enum ResourceUri {
+    /// `vectre://{image}` — сам образ, как в `resources/list`.
+    Image(String),
+    /// `vectre://{image}/{function|disasm|ssa}/{addr}`.
+    At { image: String, kind: Kind, addr: u64 },
 }
 
 /// Адрес из URI — hex, с `0x` или без, как у `vectre`.
@@ -50,13 +55,16 @@ pub fn parse_addr(s: &str) -> Option<u64> {
     u64::from_str_radix(t, 16).ok()
 }
 
-/// `vectre://{image}/{function|disasm|ssa}/{addr}` — или `None`, если это
-/// не такой URI.
+/// `vectre://{image}` или `vectre://{image}/{function|disasm|ssa}/{addr}` —
+/// или `None`, если это не такой URI.
 pub fn parse(uri: &str) -> Option<ResourceUri> {
     let rest = uri.strip_prefix(SCHEME)?;
     let mut parts = rest.split('/');
     let image = parts.next().filter(|s| !s.is_empty())?.to_owned();
-    let kind = match parts.next()? {
+    let Some(segment) = parts.next() else {
+        return Some(ResourceUri::Image(image));
+    };
+    let kind = match segment {
         "function" => Kind::Function,
         "disasm" => Kind::Disasm,
         "ssa" => Kind::Ssa,
@@ -66,7 +74,7 @@ pub fn parse(uri: &str) -> Option<ResourceUri> {
     if parts.next().is_some() {
         return None;
     }
-    Some(ResourceUri { image, kind, addr })
+    Some(ResourceUri::At { image, kind, addr })
 }
 
 /// URI ресурса для образа, вида и адреса.
@@ -79,11 +87,13 @@ pub fn list(ws: &Workspace) -> Vec<Resource> {
     ws.list()
         .into_iter()
         .map(|(id, slot)| {
-            Resource::new(format!("{SCHEME}{id}"), slot.path.clone()).with_description(format!(
-                "{}-bit PE image, {} patches",
-                slot.bits(),
-                slot.patch_count()
-            ))
+            Resource::new(format!("{SCHEME}{id}"), slot.path.clone())
+                .with_description(format!(
+                    "{}-bit PE image, {} patches; текст — строка `images` и секции",
+                    slot.bits(),
+                    slot.patch_count()
+                ))
+                .with_mime_type("text/plain")
         })
         .collect()
 }
@@ -116,12 +126,33 @@ impl VectServer {
         uri: &ResourceUri,
         ct: CancellationToken,
     ) -> Result<String, McpError> {
-        let result = match uri.kind {
-            Kind::Function => self.read_function(&uri.image, uri.addr, ct).await?,
-            Kind::Disasm => self.read_disasm(&uri.image, uri.addr, ct).await?,
-            Kind::Ssa => self.read_ssa(&uri.image, uri.addr, false, ct).await?,
+        let result = match uri {
+            ResourceUri::Image(image) => return self.read_image(image),
+            ResourceUri::At { image, kind: Kind::Function, addr } => {
+                self.read_function(image, *addr, ct).await?
+            }
+            ResourceUri::At { image, kind: Kind::Disasm, addr } => {
+                self.read_disasm(image, *addr, ct).await?
+            }
+            ResourceUri::At { image, kind: Kind::Ssa, addr } => {
+                self.read_ssa(image, *addr, false, ct).await?
+            }
         };
         text_of(result)
+    }
+
+    /// `vectre://{image}`: строка `images` об образе и текст `sections` —
+    /// из разобранного образа, без снимка и без замка.
+    fn read_image(&self, image: &str) -> Result<String, McpError> {
+        let slot = self.slot(image)?;
+        let info = ImageInfo {
+            image: image.to_owned(),
+            path: slot.path.clone(),
+            bits: slot.bits(),
+            patches: slot.patch_count(),
+        };
+        let sections = sections_of(slot.image());
+        Ok(image_line(&info) + &sections_text(&slot.path, &sections))
     }
 }
 
@@ -144,13 +175,21 @@ mod tests {
         let u = parse("vectre://img1/function/0x140003130").unwrap();
         assert_eq!(
             u,
-            ResourceUri { image: "img1".into(), kind: Kind::Function, addr: 0x140003130 }
+            ResourceUri::At { image: "img1".into(), kind: Kind::Function, addr: 0x140003130 }
         );
         assert_eq!(uri("img1", Kind::Function, 0x140003130), "vectre://img1/function/0x140003130");
-        assert_eq!(parse("vectre://img2/ssa/140003130").unwrap().kind, Kind::Ssa);
-        assert_eq!(parse("vectre://img2/disasm/0x10").unwrap().addr, 0x10);
+        assert_eq!(
+            parse("vectre://img2/ssa/140003130"),
+            Some(ResourceUri::At { image: "img2".into(), kind: Kind::Ssa, addr: 0x140003130 })
+        );
+        assert_eq!(
+            parse("vectre://img2/disasm/0x10"),
+            Some(ResourceUri::At { image: "img2".into(), kind: Kind::Disasm, addr: 0x10 })
+        );
+        assert_eq!(parse("vectre://img1"), Some(ResourceUri::Image("img1".into())));
         for bad in [
-            "vectre://img1",
+            "vectre://",
+            "vectre://img1/",
             "vectre://img1/function",
             "vectre://img1/function/zz",
             "vectre://img1/cfg/0x10",

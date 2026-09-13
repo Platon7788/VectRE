@@ -2,10 +2,14 @@
 //!
 //! Сервер слушает только `127.0.0.1` (это проверяет `main`, а не этот
 //! модуль). `allowed_hosts` — значение SDK по умолчанию (loopback);
-//! `allowed_origins` — `null` и два loopback-origin с портом сервера: защита
-//! от DNS rebinding из браузера, по спеку MCP. `json_response = true`:
-//! простые ответы — `application/json`, SDK сам переходит на SSE, если
-//! инструмент шлёт уведомления.
+//! `allowed_origins` — два loopback-origin с портом сервера: защита от DNS
+//! rebinding из браузера, по спеку MCP. `Origin: null` (страница с `file://`
+//! или из песочницы) не в списке: ни один клиент этой стадии его не шлёт, а
+//! пускать по нему значило бы пускать любую локальную страницу. Запрос без
+//! `Origin` (не браузер) SDK пропускает. `json_response = true`: простые
+//! ответы — `application/json`, SDK сам переходит на SSE, если инструмент
+//! шлёт уведомления. Токен остановки транспорта — дочерний от токена
+//! сервера ([`VectServer::shutdown_token`]): Ctrl-C в `main` гасит оба.
 
 use std::sync::Arc;
 
@@ -32,14 +36,17 @@ pub struct HttpConfig {
 /// `server`, и, если задан токен, слой проверки `Bearer` поверх всего.
 pub fn router(server: VectServer, cfg: HttpConfig) -> Router {
     let port = cfg.port;
+    let shutdown = server.shutdown_token().child_token();
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default().with_json_response(true).with_allowed_origins(vec![
-            "null".to_owned(),
-            format!("http://127.0.0.1:{port}"),
-            format!("http://localhost:{port}"),
-        ]),
+        StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .with_cancellation_token(shutdown)
+            .with_allowed_origins(vec![
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+            ]),
     );
     let app = Router::new().nest_service("/mcp", service);
     match cfg.token {

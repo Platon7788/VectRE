@@ -89,11 +89,11 @@
 |---|---|---|
 | `open(path)` | `vect_db::open` | `{image, path, bits, base, entry, sections[]}` |
 | `close(image)` | — | `{}` |
-| `images()` | — | `[{image, path, bits, patches}]` |
-| `sections(image)` | `ImageInput::parsed` | `[{name, start, end, executable}]` |
-| `entry(image)` | `parsed.entry_point` | `{addr}` или `null` |
-| `exports(image)` | `parsed.exports` | `[{name, addr}]` (ординала у `ExportedSymbol` нет) |
-| `imports(image)` | **новый** `imports` | `[{dll, name или ordinal, iat_addr}]` |
+| `images()` | — | `{images: [{image, path, bits, patches}]}` (структура MCP — объект) |
+| `sections(image)` | `ImageInput::parsed` | `{sections: [{name, start, end, executable}]}` |
+| `entry(image)` | `parsed.entry_point` | `{addr}` (`addr` — `null`, если точки входа нет) |
+| `exports(image)` | `parsed.exports` | `{exports: [{name, addr}]}` (ординала у `ExportedSymbol` нет) |
+| `imports(image)` | **новый** `imports` | `{imports: [{dll, name?, ordinal?, iat_addr}]}` |
 | `bytes(image, addr, len ≤ 4096)` | `PageSource` / `parsed.bytes_at` | `{addr, hex}` |
 | `find_bytes(image, pattern, cursor?)` | **новая функция** `find_bytes` | `{hits[], next_cursor}`; `pattern` вида `"48 8b ?? 05"` |
 | `strings(image, min_len=5, cursor?)` | **новый** `strings` | `{items[{addr, kind: ascii/utf16, text}], next_cursor}` |
@@ -130,10 +130,12 @@
 pub struct VectServer { ws: Arc<Workspace>, tools: ToolRouter<Self>, tasks: TaskManager }
 pub struct Workspace { images: RwLock<BTreeMap<ImageId, Arc<ImageSlot>>>, next_id: AtomicU32 }
 pub struct ImageSlot {
-    path: PathBuf,
+    path: String,
     db: Mutex<(Database, ImageInput)>,
-    patches: Mutex<Vec<AppliedPatch>>,
-    executed: Mutex<Vec<String>>,
+    // Патчи и исполнившиеся запросы — под одним замком: их читают и пишут
+    // всегда вместе, а два замка дали бы порядок захвата и риск взаимной
+    // блокировки между читателем, кончающим `with_db`, и патчем.
+    ledger: Mutex<Ledger>, // { patches: Vec<PatchRecord>, executed: Vec<String> }
 }
 ```
 
@@ -212,9 +214,11 @@ notepad64 (`"Notepad"` в UTF-16).
 
 - `--listen 127.0.0.1:PORT` (по умолчанию `127.0.0.1:7391`); не-loopback адрес
   отвергается флагом, а не советом.
-- `allowed_hosts` — значение SDK по умолчанию (loopback); `allowed_origins = ["null",
-  "http://127.0.0.1:PORT", "http://localhost:PORT"]` — защита от DNS rebinding из
-  браузера, по спеку MCP.
+- `allowed_hosts` — значение SDK по умолчанию (loopback); `allowed_origins =
+  ["http://127.0.0.1:PORT", "http://localhost:PORT"]` — защита от DNS rebinding из
+  браузера, по спеку MCP. `Origin: null` (страница с `file://`, песочница) не в
+  списке: ни один клиент стадии его не шлёт, а пускать по нему значило бы пускать
+  любую локальную страницу.
 - Токен: `--token <str>` или сгенерированный (печатается при старте); проверка
   `Authorization: Bearer` — слой axum перед `StreamableHttpService`; `--no-token`
   отключает явно.

@@ -95,14 +95,16 @@ async fn a_foreign_origin_or_host_is_forbidden_and_a_loopback_one_is_not() {
         initialize_status(&live.url, &[("Origin", "http://evil.example")]).await,
         reqwest::StatusCode::FORBIDDEN
     );
-    // Тот же хост, другой порт — другой origin.
-    assert_eq!(
-        initialize_status(&live.url, &[("Origin", "http://127.0.0.1:1")]).await,
-        reqwest::StatusCode::FORBIDDEN
-    );
-    for ok in
-        [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"), "null".to_owned()]
-    {
+    // Тот же хост, другой порт — другой origin; `null` (страница с
+    // `file://`, песочница) — тоже чужой: ни один клиент его не шлёт.
+    for bad in ["http://127.0.0.1:1", "null"] {
+        assert_eq!(
+            initialize_status(&live.url, &[("Origin", bad)]).await,
+            reqwest::StatusCode::FORBIDDEN,
+            "{bad}"
+        );
+    }
+    for ok in [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")] {
         assert_eq!(
             initialize_status(&live.url, &[("Origin", &ok)]).await,
             reqwest::StatusCode::OK,

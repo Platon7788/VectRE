@@ -93,11 +93,14 @@ async fn a_cancelled_task_frees_the_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     let Some(path) = sample(KERNEL32) else { return };
-    // TTL с запасом: тест сначала дожидается первого шага хода (сто
-    // вердиктов — треть секунды без нагрузки, секунды под чужой сборкой),
-    // и только потом даёт TTL истечь — иначе нечем доказать, что ход
-    // перестал писаться.
-    let ttl = Duration::from_secs(10);
+    // TTL короче обхода с запасом в обе стороны. Обход `ssa_census`
+    // kernel32 `states: 1` — 8.9 с на тихой машине (в прежние 10 с он
+    // укладывался, и тест видел `completed`) и 20 с под чужой нагрузкой;
+    // первый шаг хода (сто вердиктов, первые сотни функций kernel32 —
+    // тяжёлые) — около секунды на тихой и 2.0–2.5 с под нагрузкой. 5 с: до
+    // первого шага в запасе ещё столько же, до конца обхода — ещё раз
+    // столько же.
+    let ttl = Duration::from_secs(5);
     let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
     let server = vect_mcp::VectServer::new(ws).with_task_ttl_ms(ttl.as_millis() as u64);
     let live = common::start_server(
@@ -110,23 +113,30 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     // Прогрев `functions`: обход шагает с первой миллисекунды.
     call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
 
-    // `states: 1` — секунд восемь и больше: TTL истечёт посреди обхода.
     let created = Instant::now();
     let id = task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 1 })).await);
-    loop {
+    // До истечения TTL задача только `working`; первый шаг хода должен
+    // прийти за полсекунды до него — иначе нечем доказать, что ход
+    // перестал писаться.
+    let first_progress = loop {
         let info = get_task(&live, &id).await.task;
         assert_eq!(info.status(), TaskStatus::Working, "{info:?}");
         if info.task.status_message.as_deref().is_some_and(|m| m.contains('/')) {
-            break;
+            break created.elapsed();
         }
-        assert!(created.elapsed() < ttl / 2, "no progress in {:?}", created.elapsed());
+        assert!(
+            created.elapsed() < ttl - Duration::from_millis(500),
+            "no progress in {:?}",
+            created.elapsed()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
+    eprintln!("first progress after {first_progress:?}");
     tokio::time::sleep(ttl.saturating_sub(created.elapsed()) + Duration::from_millis(100)).await;
     // Первый же запрос к менеджеру после TTL — уборка: задача `failed`,
     // будущее уронено.
     let failed = get_task(&live, &id).await.task;
-    assert_eq!(failed.status(), TaskStatus::Failed);
+    assert_eq!(failed.status(), TaskStatus::Failed, "{failed:?}");
     let TaskPayload::Failed { error } = &failed.payload else { panic!("{failed:?}") };
     assert!(error["message"].as_str().unwrap_or_default().contains("TTL"), "{error:?}");
     let message = failed.task.status_message.clone();
@@ -152,6 +162,67 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     let patch_wait = asked.elapsed();
     eprintln!("patch after the drop landed in {patch_wait:?}");
     assert!(patch_wait < Duration::from_secs(1), "the dropped walk held the base {patch_wait:?}");
+}
+
+/// Ctrl-C в `main` гасит токен остановки сервера; перепись обычного
+/// инструмента (клиент без `tasks`) смотрит на него между функциями и
+/// останавливается, хотя токен её запроса без сессии к серверному не
+/// привязан: вызов возвращается — ошибкой транспорта или отменой — а не
+/// доживает обход до конца.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_the_shutdown_token_stops_a_plain_census_walk() {
+    let Some(path) = sample(KERNEL32) else { return };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
+    let server = vect_mcp::VectServer::new(ws.clone()).with_shutdown_token(stop.child_token());
+    let live = std::sync::Arc::new(
+        common::start_server(
+            server,
+            vect_mcp::HttpConfig { token: None, port: 0 },
+            ClientCapabilities::default(),
+        )
+        .await,
+    );
+    let image = open(&live, path).await;
+    call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
+    let e = common::entry(&live, &image).await;
+    let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
+    let byte =
+        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
+
+    let started = Instant::now();
+    let walk = {
+        let live = live.clone();
+        let image = image.clone();
+        tokio::spawn(async move {
+            try_call(&live, "ssa_census", json!({ "image": image, "states": 1 })).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), walk)
+        .await
+        .expect("the walk did not stop within 2 s of the shutdown token")
+        .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("plain ssa_census under shutdown returned after {elapsed:?}: {outcome:?}");
+    assert!(outcome.is_err(), "a census cut by shutdown must not look like an answer");
+
+    // Вернулся ответ транспорта — но остановился ли обход? Снимок отпущен,
+    // если патч (он ждёт живые снимки) ложится сразу; обход, не заметивший
+    // остановки, держал бы базу до конца — секунды.
+    let slot = ws.get(&vect_mcp::ImageId(image.clone())).unwrap();
+    let asked = Instant::now();
+    let patched = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || slot.patch(e, &[byte ^ 1])),
+    )
+    .await
+    .expect("the walk kept its snapshot after the shutdown token")
+    .unwrap()
+    .unwrap();
+    eprintln!("patch after shutdown landed in {:?}", asked.elapsed());
+    assert_eq!(patched.applied, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,14 +309,20 @@ async fn census_is_a_task_only_past_the_threshold_and_a_bad_image_is_refused_at_
         let id = task_id(call_once(&live, "census", json!({ "image": image })).await);
         live.client.cancel_task(CancelTaskParams::new(id)).await.unwrap();
     }
-    // Чужой образ — ошибка протокола сразу, а не задача, которая упадёт.
-    let e = try_call(&live, "ssa_census", json!({ "image": "img99" })).await.unwrap_err();
-    match e {
-        rmcp::ServiceError::McpError(e) => {
-            assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
-            assert_eq!(e.message, "no such image: img99");
+    // Чужой образ — ошибка протокола сразу, а не задача, которая упадёт;
+    // `states: 0` — тоже, и тем же путём (`task_for`, не маршрутизатор).
+    for (args, message) in [
+        (json!({ "image": "img99" }), "no such image: img99"),
+        (json!({ "image": "img1", "states": 0 }), "states must be at least 1, got 0"),
+    ] {
+        let e = try_call(&live, "ssa_census", args).await.unwrap_err();
+        match e {
+            rmcp::ServiceError::McpError(e) => {
+                assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
+                assert_eq!(e.message, message);
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     }
     // Неизвестная задача — тоже ошибка, не тишина.
     assert!(live.client.get_task(GetTaskParams::new("nonsense")).await.is_err());

@@ -32,6 +32,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::task_manager::TaskManager;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool_handler};
+use tokio_util::sync::CancellationToken;
 
 pub use http::{HttpConfig, router};
 pub use tasks::{DEFAULT_TTL_MS, PROGRESS_EVERY, TASK_THRESHOLD};
@@ -53,6 +54,11 @@ pub struct VectServer {
     /// TTL задач (`tasks::DEFAULT_TTL_MS`, если не менять): истёк — задача
     /// `failed`, её будущее уронено, обход остановлен.
     task_ttl_ms: Option<u64>,
+    /// Остановка сервера (Ctrl-C в `main`): переписи обычных инструментов
+    /// смотрят на него между функциями — токен запроса без сессии к нему
+    /// не привязан, и без этого обход дожил бы до конца после того, как
+    /// транспорт закрылся. По умолчанию — токен, который никто не гасит.
+    shutdown: CancellationToken,
 }
 
 impl VectServer {
@@ -62,7 +68,27 @@ impl VectServer {
             tool_router: Self::tool_router(),
             tasks: TaskManager::new(),
             task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    /// Токен остановки сервера: погашен — идущие переписи обычных
+    /// инструментов останавливаются на ближайшей функции. HTTP-слой
+    /// ([`router`]) берёт от него дочерний токен для транспорта SDK.
+    pub fn with_shutdown_token(mut self, token: CancellationToken) -> Self {
+        self.shutdown = token;
+        self
+    }
+
+    /// Токен остановки — тот, что дал [`Self::with_shutdown_token`].
+    pub fn shutdown_token(&self) -> &CancellationToken {
+        &self.shutdown
+    }
+
+    /// Уронить все задачи (`TaskManager::shutdown`): их обходы
+    /// останавливаются через стража на токене вычисления.
+    pub fn shutdown_tasks(&self) {
+        self.tasks.shutdown();
     }
 
     /// Задать TTL задач; `None` — хранить без предела.

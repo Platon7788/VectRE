@@ -17,6 +17,7 @@ use anyhow::{Context as _, bail};
 use clap::Parser;
 use rmcp::ServiceExt as _;
 use rmcp::transport::stdio;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use vect_mcp::{HttpConfig, VectServer, Workspace, router};
 
@@ -45,7 +46,12 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(std::io::stderr().is_terminal())
         .init();
     let cli = Cli::parse();
-    let server = VectServer::new(Arc::new(Workspace::new()));
+    // Один токен на остановку: транспорт SDK (дочерний, в `router`),
+    // переписи обычных инструментов (смотрят между функциями) и задачи
+    // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.
+    let stop = CancellationToken::new();
+    let server =
+        VectServer::new(Arc::new(Workspace::new())).with_shutdown_token(stop.child_token());
     if cli.stdio {
         tracing::info!("serving over stdio");
         server.serve(stdio()).await.context("initializing over stdio")?.waiting().await?;
@@ -64,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", cli.listen))?;
     let addr = listener.local_addr()?;
-    let app = router(server, HttpConfig { token: token.clone(), port: addr.port() });
+    let app = router(server.clone(), HttpConfig { token: token.clone(), port: addr.port() });
 
     eprintln!("vectre-mcp: listening on http://{addr}/mcp");
     match &token {
@@ -72,9 +78,11 @@ async fn main() -> anyhow::Result<()> {
         None => eprintln!("vectre-mcp: no token (--no-token)"),
     }
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("shutting down");
+            stop.cancel();
+            server.shutdown_tasks();
         })
         .await
         .context("serving")?;

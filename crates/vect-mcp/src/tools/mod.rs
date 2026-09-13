@@ -143,6 +143,17 @@ fn page_limit(limit: Option<usize>) -> Result<usize, McpError> {
     }
 }
 
+/// `states` у `ssa_census`: без аргумента — [`DEFAULT_STATES`]; ноль —
+/// ошибка аргумента, как `limit == 0`: перепись «на нуле состояний» не
+/// сравнивает ничего и отвечала бы минутами счёта ни о чём.
+pub(crate) fn states_arg(states: Option<usize>) -> Result<usize, McpError> {
+    match states {
+        None => Ok(DEFAULT_STATES),
+        Some(0) => Err(invalid("states must be at least 1, got 0")),
+        Some(n) => Ok(n),
+    }
+}
+
 /// Текст `vectre` для адреса вне кода.
 fn not_code(addr: u64, path: &str) -> String {
     format!("{addr:#x} is not executable code in {path}")
@@ -216,6 +227,12 @@ impl VectServer {
         self.ws
             .get(&ImageId(image.to_owned()))
             .ok_or_else(|| invalid(format!("no such image: {image}")))
+    }
+
+    /// Что останавливает обход обычного инструмента: токен запроса `ct` или
+    /// остановка сервера.
+    fn stop_with(&self, ct: &CancellationToken) -> Stop {
+        Stop::any_of([ct.clone(), self.shutdown.clone()])
     }
 
     /// `function(image, addr)` — общий путь инструмента и ресурса
@@ -416,7 +433,7 @@ fn join_hex(addrs: &[u64]) -> String {
 impl VectServer {
     #[tool(
         name = "open",
-        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов",
+        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов. Число открытых образов ничем не ограничено, а каждый — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
         output_schema = schema_for_type::<Opened>()
     )]
     async fn open(
@@ -493,12 +510,7 @@ impl VectServer {
         let text = if images.is_empty() {
             "no images open\n".to_owned()
         } else {
-            images
-                .iter()
-                .map(|i| {
-                    format!("{}: {}: {}-bit, {} patches\n", i.image, i.path, i.bits, i.patches)
-                })
-                .collect()
+            images.iter().map(image_line).collect()
         };
         both(text, &ImagesOut { images })
     }
@@ -518,18 +530,7 @@ impl VectServer {
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
                 let sections = sections_of(img.parsed(db));
-                let mut text = format!("{path}: {} sections\n", sections.len());
-                for s in &sections {
-                    let _ = writeln!(
-                        text,
-                        "  {:<8} {:#x}..{:#x}{}",
-                        s.name,
-                        s.start,
-                        s.end,
-                        if s.executable { "  x" } else { "" }
-                    );
-                }
-                (text, SectionsOut { sections })
+                (sections_text(&path, &sections), SectionsOut { sections })
             })
             .await
             .map_err(read_failed)?;
@@ -675,9 +676,10 @@ impl VectServer {
         let parsed: Pattern = pattern.parse().map_err(invalid)?;
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
-        let version = slot.patch_count() as u64;
+        let versioned = slot.clone();
         let (hits, total, next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
+                let version = versioned.version();
                 let hits = vect_db::find_bytes(db, img, &parsed);
                 cursor::page(&hits, cursor.as_deref(), limit, version)
                     .map(|(page, next)| (page, hits.len(), next))
@@ -703,10 +705,11 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
-        let version = slot.patch_count() as u64;
+        let versioned = slot.clone();
         let min_len = min_len.unwrap_or(DEFAULT_MIN_LEN);
         let (items, total, next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
+                let version = versioned.version();
                 let all: Vec<StringOut> = vect_db::strings(db, img)
                     .iter()
                     .filter(|s| s.text.len() >= min_len)
@@ -735,7 +738,7 @@ impl VectServer {
 
     #[tool(
         name = "functions",
-        description = "Найденные функции образа: адреса входов (с размером по `.pdata` и именем экспорта, где есть), страницами по 500; текст — как `vectre functions` для страницы",
+        description = "Найденные функции образа: адреса входов (с размером по `.pdata` и именем экспорта, где есть), страницами по 500; текст — как `vectre functions` для страницы: в его заголовке число функций страницы, всего — `total` в структуре",
         output_schema = schema_for_type::<FunctionsOut>()
     )]
     async fn functions(
@@ -746,9 +749,10 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
-        let version = slot.patch_count() as u64;
+        let versioned = slot.clone();
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
+                let version = versioned.version();
                 let found = functions(db, img);
                 let (page, next_cursor) = cursor::page(found, cursor.as_deref(), limit, version)?;
                 let image = img.parsed(db);
@@ -778,7 +782,7 @@ impl VectServer {
 
     #[tool(
         name = "function",
-        description = "Одна функция: имя экспорта, границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она",
+        description = "Одна функция: имя экспорта, границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она; первый вызов на большом образе строит граф вызовов (секунды на kernel32), дальше он в мемо",
         output_schema = schema_for_type::<FunctionOut>()
     )]
     async fn function(
@@ -804,7 +808,7 @@ impl VectServer {
 
     #[tool(
         name = "callers",
-        description = "Функции, зовущие данную прямым `call` (по графу прямых вызовов между найденными функциями)",
+        description = "Функции, зовущие данную прямым `call` (по графу прямых вызовов между найденными функциями); первый вызов на большом образе строит граф (секунды на kernel32), дальше он в мемо",
         output_schema = schema_for_type::<CallsOut>()
     )]
     async fn callers(
@@ -817,7 +821,7 @@ impl VectServer {
 
     #[tool(
         name = "callees",
-        description = "Функции, которые данная зовёт прямым `call` (по графу прямых вызовов между найденными функциями)",
+        description = "Функции, которые данная зовёт прямым `call` (по графу прямых вызовов между найденными функциями); первый вызов на большом образе строит граф (секунды на kernel32), дальше он в мемо",
         output_schema = schema_for_type::<CallsOut>()
     )]
     async fn callees(
@@ -935,10 +939,10 @@ impl VectServer {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
         let top = top.unwrap_or(DEFAULT_TOP);
-        let ct = ctx.ct.clone();
+        let stop = self.stop_with(&ctx.ct);
         let answer = slot
             .with_db(ctx.ct, move |db, img| {
-                let c = census_walk(db, img, &ct, &Progress::none())?;
+                let c = census_walk(db, img, &stop, &Progress::none())?;
                 Some(census_out(&path, img.parsed(db).bits(), c, top, intrinsics))
             })
             .await
@@ -959,11 +963,11 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
-        let states = states.unwrap_or(DEFAULT_STATES);
-        let ct = ctx.ct.clone();
+        let states = states_arg(states)?;
+        let stop = self.stop_with(&ctx.ct);
         let answer = slot
             .with_db(ctx.ct, move |db, img| {
-                let c = ssa_census_walk(db, img, states, &ct, &Progress::none())?;
+                let c = ssa_census_walk(db, img, states, &stop, &Progress::none())?;
                 Some(ssa_census_out(&path, img.parsed(db).bits(), c))
             })
             .await
@@ -1030,19 +1034,37 @@ impl VectServer {
     }
 }
 
-/// Перепись лифтера по функциям: `function_census` каждой, с проверкой `ct`
-/// между функциями и отчётом о ходе; в конце — `census`, чья свёртка по
-/// готовым мемо мгновенна. `None` — отменено.
+/// Что останавливает перепись между функциями: токен запроса и токен
+/// остановки сервера (Ctrl-C) — любой из них. У запроса без сессии токен
+/// свой, к серверному не привязанный, поэтому обходчик смотрит на оба;
+/// задача несёт один токен вычисления — её будущее `TaskManager::shutdown`
+/// роняет сам, и страж на токене гасит его.
+#[derive(Clone)]
+pub(crate) struct Stop(Vec<CancellationToken>);
+
+impl Stop {
+    pub(crate) fn any_of(tokens: impl IntoIterator<Item = CancellationToken>) -> Self {
+        Stop(tokens.into_iter().collect())
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.iter().any(CancellationToken::is_cancelled)
+    }
+}
+
+/// Перепись лифтера по функциям: `function_census` каждой, с проверкой
+/// `stop` между функциями и отчётом о ходе; в конце — `census`, чья свёртка
+/// по готовым мемо мгновенна. `None` — отменено.
 pub(crate) fn census_walk<'db>(
     db: &'db Database,
     img: ImageInput,
-    ct: &CancellationToken,
+    stop: &Stop,
     progress: &Progress,
 ) -> Option<&'db Census> {
     let found = functions(db, img);
     let total = found.len();
     for (i, &f) in found.iter().enumerate() {
-        if ct.is_cancelled() {
+        if stop.is_cancelled() {
             return None;
         }
         vect_db::function_census(db, img, Function::new(db, f));
@@ -1081,20 +1103,20 @@ pub(crate) fn census_out(
     (text, out)
 }
 
-/// Перепись SSA по функциям: `ssa_verdict` каждой, с проверкой `ct` между
-/// функциями и отчётом о ходе; в конце — `ssa_census` по мемо. `None` —
-/// отменено.
+/// Перепись SSA по функциям: `ssa_verdict` каждой, с проверкой `stop`
+/// между функциями и отчётом о ходе; в конце — `ssa_census` по мемо.
+/// `None` — отменено.
 pub(crate) fn ssa_census_walk<'db>(
     db: &'db Database,
     img: ImageInput,
     states: usize,
-    ct: &CancellationToken,
+    stop: &Stop,
     progress: &Progress,
 ) -> Option<&'db SsaCensus> {
     let found = functions(db, img);
     let total = found.len();
     for (i, &f) in found.iter().enumerate() {
-        if ct.is_cancelled() {
+        if stop.is_cancelled() {
             return None;
         }
         vect_db::ssa_verdict(db, img, Function::new(db, f), states);
@@ -1126,8 +1148,29 @@ pub(crate) fn ssa_census_out(path: &str, bits: u32, c: &SsaCensus) -> (String, S
     (text, out)
 }
 
+/// Строка `images` об одном образе — та же у ресурса `vectre://{image}`.
+pub(crate) fn image_line(i: &ImageInfo) -> String {
+    format!("{}: {}: {}-bit, {} patches\n", i.image, i.path, i.bits, i.patches)
+}
+
+/// Текст `sections` — тот же у ресурса `vectre://{image}`.
+pub(crate) fn sections_text(path: &str, sections: &[SectionOut]) -> String {
+    let mut text = format!("{path}: {} sections\n", sections.len());
+    for s in sections {
+        let _ = writeln!(
+            text,
+            "  {:<8} {:#x}..{:#x}{}",
+            s.name,
+            s.start,
+            s.end,
+            if s.executable { "  x" } else { "" }
+        );
+    }
+    text
+}
+
 /// Секции образа как структура ответа.
-fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
+pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
     image
         .sections()
         .iter()
@@ -1142,7 +1185,31 @@ fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hex;
+    use super::{Progress, Stop, parse_hex, ssa_census_walk};
+    use tokio_util::sync::CancellationToken;
+
+    /// Обход обычного инструмента останавливает любой из двух токенов —
+    /// запроса или сервера: транспорт без сессий гасит первый сам, но
+    /// Ctrl-C гасит только второй.
+    #[test]
+    fn a_walk_stops_on_either_token() {
+        let path = r"C:\Windows\System32\notepad.exe";
+        let Ok(file) = std::fs::read(path) else {
+            eprintln!("skipping {path}: not present on this host");
+            return;
+        };
+        let (db, img) = vect_db::open(&file).unwrap();
+        let (request, shutdown) = (CancellationToken::new(), CancellationToken::new());
+        let stop = Stop::any_of([request.clone(), shutdown.clone()]);
+        let none = Progress::none();
+        shutdown.cancel();
+        assert!(ssa_census_walk(&db, img, 1, &stop, &none).is_none(), "shutdown ignored");
+        let stop = Stop::any_of([request.clone(), CancellationToken::new()]);
+        request.cancel();
+        assert!(ssa_census_walk(&db, img, 1, &stop, &none).is_none(), "request ignored");
+        let stop = Stop::any_of([CancellationToken::new(), CancellationToken::new()]);
+        assert!(ssa_census_walk(&db, img, 1, &stop, &none).is_some());
+    }
 
     #[test]
     fn hex_with_or_without_spaces_and_the_three_refusals() {

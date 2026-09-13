@@ -39,6 +39,47 @@ fn the_same_file_opens_once_and_ids_count_from_one() {
     assert_eq!(c, ImageId("img2".to_owned()));
 }
 
+/// `open` открывает только обычный файл на локальном диске. Сетевой путь
+/// отвергается по тексту пути, до `canonicalize` (тот сам открыл бы файл —
+/// для чужого хоста это SMB с NTLM-ответом); устройство — до `read`
+/// (чтение с `CON` держало бы поток вечно); каталог — не файл.
+#[test]
+fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
+    let ws = Workspace::new();
+    // UNC-путь к локальному файлу: тот же notepad, но через `\\localhost`
+    // — проверка обязана сработать по префиксу, а не после чтения.
+    let unc = r"\\localhost\c$\Windows\System32\notepad.exe";
+    let started = std::time::Instant::now();
+    let e = ws.open(Path::new(unc)).unwrap_err().to_string();
+    assert_eq!(
+        e,
+        format!(
+            "{unc}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+        )
+    );
+    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    for bad in [r"\\.\pipe\vectre-nope", r"\\?\UNC\localhost\c$\x.exe", "//localhost/c$/x.exe"] {
+        let e = ws.open(Path::new(bad)).unwrap_err().to_string();
+        assert!(e.contains("сетевые пути и устройства не открываются"), "{bad}: {e}");
+    }
+
+    // Устройство: ошибка за секунду, а не поток, читающий консоль.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ws = Workspace::new();
+        let _ = tx.send(ws.open(Path::new("CON")).map(|(id, _)| id).map_err(|e| e.to_string()));
+    });
+    let con = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("open(CON) hangs");
+    let e = con.expect_err("CON opened as an image");
+    assert!(e.contains("сетевые пути и устройства не открываются"), "{e}");
+
+    // Каталог.
+    let e = ws.open(Path::new(r"C:\Windows\System32")).unwrap_err().to_string();
+    assert!(e.starts_with(r"C:\Windows\System32: "), "{e}");
+    assert!(e.contains("каталоги тоже"), "{e}");
+    assert!(ws.list().is_empty(), "a refused open must not leave a slot");
+}
+
 #[test]
 fn opening_a_non_pe_or_a_missing_file_says_which() {
     let ws = Workspace::new();

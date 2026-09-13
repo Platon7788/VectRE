@@ -208,6 +208,9 @@ async fn functions_paginate_by_cursor_and_a_foreign_cursor_is_refused() {
         let e = try_call(&live, tool, args).await;
         assert_eq!(invalid_params(e.unwrap_err()), "limit must be at least 1, got 0", "{tool}");
     }
+    // `states: 0` у `ssa_census` — того же рода: перепись ни о чём.
+    let e = try_call(&live, "ssa_census", serde_json::json!({ "image": image, "states": 0 })).await;
+    assert_eq!(invalid_params(e.unwrap_err()), "states must be at least 1, got 0");
     // Тот же курсор годится и `strings`, и `find_bytes`.
     let foreign = vect_mcp::tools::cursor::encode(0, 7);
     let e =
@@ -470,6 +473,22 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
     assert_eq!(resources.len(), 1);
     assert_eq!(resources[0].uri, format!("vectre://{image}"));
     assert_eq!(resources[0].name, path);
+    // Всё, что перечислено, читается: образ — его строка из `images` и
+    // текст `sections`.
+    for r in &resources {
+        let read = live.client.read_resource(ReadResourceRequestParams::new(r.uri.clone())).await;
+        let read = read.unwrap_or_else(|e| panic!("{} is listed but not readable: {e:?}", r.uri));
+        let ResourceContents::TextResourceContents { uri: u, text: t, .. } = &read.contents[0]
+        else {
+            panic!("{}: not text", r.uri)
+        };
+        assert_eq!(u, &r.uri);
+        let images = text(&call(&live, "images", serde_json::json!({})).await);
+        let sections = text(&call(&live, "sections", serde_json::json!({ "image": image })).await);
+        assert_eq!(t, &(images + &sections), "{}", r.uri);
+    }
+    let e = live.client.read_resource(ReadResourceRequestParams::new("vectre://img99")).await;
+    assert_eq!(invalid_params(e.unwrap_err()), "no such image: img99");
 
     let addr = entry(&live, &image).await;
     let args = serde_json::json!({ "image": image, "addr": addr });

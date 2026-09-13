@@ -232,16 +232,17 @@ async fn a_patch_through_mcp_recomputes_one_function() {
     assert_eq!(patches[0]["new_hex"], json!(format!("{new:02x}")));
     let reexecuted = &patches[0]["reexecuted_since"];
     let vir_ssa_reran = reexecuted["vir_ssa"].as_u64().unwrap();
+    let cfg_reran = reexecuted["cfg"].as_u64().unwrap();
     eprintln!(
-        "after one patch and ssa of {} functions: reexecuted cfg {}, vir_ssa {vir_ssa_reran}",
-        all.len(),
-        reexecuted["cfg"]
+        "after one patch and ssa of {} functions: reexecuted cfg {cfg_reran}, vir_ssa {vir_ssa_reran}",
+        all.len()
     );
-    assert!(vir_ssa_reran <= 2, "vir_ssa re-executed for {vir_ssa_reran} functions");
-    assert!(
-        text(&p)
-            .contains(&format!("reexecuted cfg {}, vir_ssa {vir_ssa_reran}", reexecuted["cfg"]))
-    );
+    // Не больше двух — и не ноль: пустой журнал прошёл бы верхнюю границу,
+    // ничего не доказав. Патченная функция пересчитывается точно (cfg —
+    // её и всё, что зависит от страницы).
+    assert!((1..=2).contains(&vir_ssa_reran), "vir_ssa re-executed for {vir_ssa_reran} functions");
+    assert!(cfg_reran >= 1, "cfg re-executed for {cfg_reran} functions");
+    assert!(text(&p).contains(&format!("reexecuted cfg {cfg_reran}, vir_ssa {vir_ssa_reran}")));
 
     let after = ssa(&live, &image, entry).await;
     assert_ne!(after.is_error, Some(true), "{}", text(&after));

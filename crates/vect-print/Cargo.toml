@@ -1,12 +1,17 @@
 [package]
 name = "vect-print"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.98"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
 
+# Принтеры общие для `vectre` и `vectre-mcp`: текст инструмента — stdout
+# подкоманды слово в слово, потому что печатает его один крейт.
 [dependencies]
-vect-ir = { path = "../vect-ir" }
-vect-db = { path = "../vect-db" }
-vect-disasm = { path = "../vect-disasm" }
-vect-lift = { path = "../vect-lift" }
-vect-analysis = { path = "../vect-analysis" }
+vect-ir.workspace       = true
+vect-db.workspace       = true
+vect-disasm.workspace   = true
+vect-lift.workspace     = true
+vect-analysis.workspace = true

@@ -250,7 +250,10 @@ API-set на этом хосте), `find_bytes` по первым 4 байтам
 идёт ответом с `isError` без структуры. (3) `callers`/`callees` — объект
 `{addr, items}`, не голый массив: структура MCP обязана быть объектом.
 (4) `Census` в JSON — `by_code` только с отказами или интринсиками (то,
-что печатают таблицы), не все сотни кодировок. (5) `is_error` у успешного
+что печатают таблицы), не все сотни кодировок. **Правка 1** (решение F1,
+фикс-раунд задачи 7): фильтр снят — `by_code` теперь полная таблица, как и
+значит «`Census` как JSON»; лишних строк — сотни, ответ всё равно мал.
+(5) `is_error` у успешного
 ответа — `Some(false)` (так ставит `CallToolResult::structured`), тесты
 проверяют `!= Some(true)`.
 
@@ -382,7 +385,8 @@ TTL настраивается: `VectServer::with_task_ttl_ms`, по умолч�
 снимок отпущен до замка), а не после `await`, — уроненное будущее теряло
 имена, снятые с общего буфера, и `reexecuted_since` недосчитывал. Тест
 `a_dropped_read_still_records_what_it_reexecuted`: патч входа notepad64,
-`with_db` с `vir_ssa` входа роняется через 1 нс (`timeout`), журнал через
+`with_db` с `vir_ssa` входа опрашивается ровно один раз через `poll_fn`
+(блокирующий поток запущен, ответа ещё нет) и роняется, журнал через
 15 мс показывает `cfg 1, vir_ssa 1`; на прежнем коде — `0, 0` навсегда.
 Попутно два шума тестов. Клиент SDK по умолчанию собирает `reqwest` с
 `pool_max_idle_per_host(0)` — по TCP-соединению на запрос; девятьсот
@@ -616,8 +620,9 @@ finished quit_reason=Closed`). Постоянная stdio-регистрация
 table to be amended in Task 7 (exports without ordinal; ssa errors via
 isError; callers/callees as {addr, items}; functions text = page).
 Deviation 4 (census.by_code filtered): drop the filter — the full tally is
-what "Census as JSON" means and it is small»; «Spec §7 wording ("core error
-→ invalid_params") to be amended: impossible argument → protocol error;
+what "Census as JSON" means and it is small — cost if wrong: a few hundred
+extra rows per census answer»; «Spec §7 wording ("core error →
+invalid_params") to be amended: impossible argument → protocol error;
 answerable-but-refused → isError result». Две по безопасности. Задача 3,
 `open(path)` читает любой файл, доступный пользователю сервера: «by design
 (RE tool opens what the agent names); the boundary is loopback + bearer

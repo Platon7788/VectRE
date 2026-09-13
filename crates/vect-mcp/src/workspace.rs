@@ -54,6 +54,12 @@ pub enum OpenFailure {
     Read { path: String, source: std::io::Error },
     #[error("parsing {path}: {source}")]
     Parse { path: String, source: OpenError },
+    /// Сетевой путь (`\\host\share\…`), устройство (`CON`, `\\.\pipe\…`)
+    /// или каталог: см. [`Workspace::open`].
+    #[error(
+        "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+    )]
+    NotAFile { path: String },
 }
 
 /// Ошибка чтения на снимке — то, что не ошибка ядра.
@@ -102,6 +108,16 @@ pub struct Reexecuted {
 /// что исполнил *любой* читатель после патча, включая первые счёты никогда
 /// не считавшихся запросов, — «пересчётом» оно становится только после
 /// прогрева. Ворота 3 читают его после `ssa` всех функций.
+///
+/// Счёт приблизительный с двух сторон, и обе — в большую сторону. Читатель,
+/// чей запрос закончился *до* патча, отдаёт имена в журнал уже после того,
+/// как патч, отпустив базу, записал себя: `take_executed` под замком `db`
+/// сужает это окно (всё, что было в буфере на момент патча, патчу не
+/// принадлежит), но не закрывает — имена, снятые читателем с буфера до
+/// патча и донесённые до журнала после, ложатся на счёт патча. И снимок,
+/// который патч отменил посреди запроса, уже сообщил `WillExecute` того
+/// запроса, в котором его застали: повтор на новой ревизии исполняет его
+/// снова, и журнал считает его дважды.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedPatch {
     pub addr: u64,
@@ -194,13 +210,6 @@ impl ImageSlot {
 
     pub fn bits(&self) -> u32 {
         self.image.bits()
-    }
-
-    /// Снимок базы: короткий мьютекс + `clone`. Снимок обязан умереть в том
-    /// же потоке, что его взял, и до любого ожидания мьютекса `db`.
-    pub fn snapshot(&self) -> (Database, ImageInput) {
-        let g = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        (g.0.clone(), g.1)
     }
 
     /// Выполнить `f` на снимке в `spawn_blocking`. Если патч отменил снимок
@@ -312,6 +321,20 @@ impl ImageSlot {
     pub fn patch_count(&self) -> usize {
         self.ledger().patches.len()
     }
+
+    /// Версия списка для курсора страницы — число патчей, **звать из
+    /// замыкания [`Self::with_db`]**, пока снимок жив. Там она точна:
+    /// [`Self::patch`] пишет запись в журнал под замком `db`, поэтому всё,
+    /// что легло до клона снимка, уже в журнале; а новый патч, пока снимок
+    /// жив, не ложится — `zalsa_mut` ждёт, когда отпустят все клоны, и
+    /// запись появится только после конца замыкания. Прочитанная до снимка
+    /// (на исполнителе) версия могла отстать от данных на патч, легший в
+    /// промежутке, — страница новых данных со старым штампом, который
+    /// следующий запрос отверг бы как `stale`. Ждёт только замок журнала,
+    /// короткий; замка `db` здесь нет — порядок `db` → `ledger` не нарушен.
+    pub fn version(&self) -> u64 {
+        self.patch_count() as u64
+    }
 }
 
 /// Байты, которые сейчас лежат по `addr` (со страницы-владельца; `None`,
@@ -338,6 +361,31 @@ fn panic_text(e: tokio::task::JoinError) -> String {
     }
 }
 
+/// Сетевой путь или устройство — по одному только тексту пути, без
+/// ввода-вывода: префикс не диск (`\\host\share`, `//host/share`,
+/// `\\?\UNC\…`, `\\.\pipe\…`, `\\?\GLOBALROOT\…`) или имя DOS-устройства
+/// (`CON`, `NUL`, `COM1`…`COM9`, `LPT1`…`LPT9`, с расширением или без —
+/// `con.txt` тоже консоль).
+fn is_share_or_device(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(p)) = path.components().next()
+        && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        s => {
+            s.len() == 4
+                && (s.starts_with("COM") || s.starts_with("LPT"))
+                && s.as_bytes()[3].is_ascii_digit()
+                && s.as_bytes()[3] != b'0'
+        }
+    }
+}
+
 /// Открытые образы сервера.
 #[derive(Default)]
 pub struct Workspace {
@@ -353,8 +401,30 @@ impl Workspace {
     /// Открыть образ: прочитать файл, разобрать, завести базу. Тот же файл
     /// (по каноническому пути) — тот же идентификатор и та же база, с её
     /// патчами; `path` слота остаётся тем, каким его дали в первый раз.
+    ///
+    /// Открывается только обычный файл на локальном диске. Сетевой путь
+    /// (`\\host\share\…`) отвергается **до** `canonicalize`: тот сам
+    /// открывает файл, и для чужого хоста это SMB-сессия с NTLM-ответом
+    /// пользователя сервера — утечка хеша по одному аргументу `open`.
+    /// Устройство (`CON`, `\\.\pipe\…`) отвергается до `read`: чтение
+    /// с него держало бы блокирующий поток вечно. Каталог — просто не файл.
     pub fn open(&self, path: &Path) -> Result<(ImageId, Arc<ImageSlot>), OpenFailure> {
+        let shown = path.to_string_lossy().into_owned();
+        let not_a_file = || OpenFailure::NotAFile { path: shown.clone() };
+        if is_share_or_device(path) {
+            return Err(not_a_file());
+        }
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Сетевой диск (`Z:` → `\\?\UNC\…`) и ссылка на устройство видны
+        // только в канонической форме.
+        if is_share_or_device(&key) {
+            return Err(not_a_file());
+        }
+        let meta = std::fs::metadata(&key)
+            .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
+        if !meta.is_file() {
+            return Err(not_a_file());
+        }
         if let Some(found) = self.find(&key) {
             return Ok(found);
         }
@@ -404,5 +474,41 @@ impl Workspace {
             .iter()
             .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_share_or_device;
+
+    #[test]
+    fn shares_and_devices_are_told_apart_from_files_by_the_path_alone() {
+        for bad in [
+            r"\\attacker\share\x.exe",
+            r"//attacker/share/x.exe",
+            r"\\?\UNC\attacker\share\x.exe",
+            r"\\.\pipe\x",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.exe",
+            "CON",
+            "con.txt",
+            r"C:\x\NUL",
+            "COM1",
+            "lpt9.exe",
+        ] {
+            assert!(is_share_or_device(Path::new(bad)), "{bad}");
+        }
+        for ok in [
+            r"C:\Windows\System32\notepad.exe",
+            r"\\?\C:\Windows\System32\notepad.exe",
+            "notepad.exe",
+            "console.exe",
+            "COM10",
+            "COM0",
+            "lpt",
+        ] {
+            assert!(!is_share_or_device(Path::new(ok)), "{ok}");
+        }
     }
 }
