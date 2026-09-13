@@ -602,3 +602,100 @@ fn a_rep_movs_into_a_local_buffer_is_an_indexed_slot_not_a_loss() {
     assert_eq!(buf.kind, SlotKind::Local);
     assert!(f.rel.iter().all(|r| *r != Rel::Lost), "{:?}", f.rel);
 }
+
+// ── Задача 5b, R13: исходящий аргумент, а не всё, что попало в окно ───────
+
+/// Локальная, записанная **после** вызова, его аргументом не является.
+///
+/// `sub rsp, 56; call rbx; mov [rsp+32], 7; add rsp, 56; ret` — смещение
+/// записи (`-24`) лежит в окне исходящих единственной точки вызова
+/// (`[-24, 40)`), но в порядке исполнения запись сделана уже после вызова, и
+/// принадлежать ему не может. До R13 окна хватало, и `stack_args` объявлял
+/// эту локальную пятым аргументом.
+#[test]
+fn a_local_written_after_the_call_is_not_its_outgoing_argument() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 56)?;
+        a.call(rbx)?;
+        a.mov(dword_ptr(rsp + 32), 7)?;
+        a.add(rsp, 56)?;
+        a.ret()
+    });
+    let f = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0].sp, Some(-56));
+    // Слот в окне есть, а аргументом он не стал.
+    assert!(f.slots.iter().any(|s| s.offset == -24), "{:?}", slot_kinds(&f));
+    assert_eq!(f.calls[0].stack_args, vec![]);
+}
+
+/// Локальная, которую функция читает обратно после вызова, тоже не аргумент.
+///
+/// `sub rsp, 56; mov [rsp+32], 7; call rbx; mov eax, [rsp+32]; add rsp, 56;
+/// ret` — запись перед вызовом и в его окне, но функция читает слот обратно:
+/// исходящий аргумент вызывающему больше не нужен, а этот нужен.
+#[test]
+fn a_local_the_function_reads_back_is_not_an_outgoing_argument() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 56)?;
+        a.mov(dword_ptr(rsp + 32), 7)?;
+        a.call(rbx)?;
+        a.mov(eax, dword_ptr(rsp + 32))?;
+        a.add(rsp, 56)?;
+        a.ret()
+    });
+    let f = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+    let slot = f.slots.iter().find(|s| s.offset == -24).unwrap_or_else(|| panic!("{:?}", f.slots));
+    assert_eq!((slot.reads, slot.writes), (1, 1));
+    assert_eq!(f.calls[0].stack_args, vec![]);
+}
+
+/// Запись между двумя вызовами относится ко **второму**, а не к обоим.
+///
+/// `sub rsp, 56; mov [rsp+32], 1; call rbx; mov [rsp+40], 2; call rbx;
+/// add rsp, 56; ret` — у обеих точек вызова одно и то же окно `[-24, 40)`, и
+/// до R13 каждая объявляла своими аргументами обе записи.
+#[test]
+fn a_write_between_two_calls_belongs_to_the_second_one() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 56)?;
+        a.mov(dword_ptr(rsp + 32), 1)?;
+        a.call(rbx)?;
+        a.mov(dword_ptr(rsp + 40), 2)?;
+        a.call(rbx)?;
+        a.add(rsp, 56)?;
+        a.ret()
+    });
+    let f = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+    assert_eq!(f.calls.len(), 2, "{:?}", f.calls);
+    assert_eq!(f.calls[0].sp, Some(-56));
+    assert_eq!(f.calls[1].sp, Some(-56));
+    assert_eq!(f.calls[0].stack_args, vec![StackArg { index: 4, size: 4 }]);
+    assert_eq!(f.calls[1].stack_args, vec![StackArg { index: 5, size: 4 }]);
+}
+
+/// Домашний слот **своего** параметра исходящим аргументом не бывает.
+///
+/// `mov [rsp+16], rdx; sub rsp, 72; call rbx; add rsp, 72; ret` — пролог
+/// -Od кладёт входной `rdx` в домашний слот (`+16`), больше его не читает, и
+/// запись стоит перед вызовом. Фиксированное окно в восемь позиций от
+/// `sp + shadow` (`[-40, 24)`) достаёт до него — и до R13 `main` из
+/// `calls-x64-Od` объявлял домашний слот своего `argv` одиннадцатым
+/// аргументом первого же вызова. Всё, что лежит по неотрицательному
+/// смещению, — кадр вызывающего: адрес возврата и его аргументы; исходящий
+/// аргумент всегда ниже нуля.
+#[test]
+fn a_home_slot_of_our_own_parameter_is_not_an_outgoing_argument() {
+    let ssa = build(64, |a| {
+        a.mov(qword_ptr(rsp + 16), rdx)?;
+        a.sub(rsp, 72)?;
+        a.call(rbx)?;
+        a.add(rsp, 72)?;
+        a.ret()
+    });
+    let f = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+    assert_eq!(f.calls[0].sp, Some(-72));
+    let home = f.slots.iter().find(|s| s.offset == 16).unwrap_or_else(|| panic!("{:?}", f.slots));
+    assert_eq!((home.kind, home.reads, home.writes), (SlotKind::Home { index: 1 }, 0, 1));
+    assert_eq!(f.calls[0].stack_args, vec![]);
+}

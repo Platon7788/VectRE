@@ -77,7 +77,11 @@
 //!    слот, куда он попал, получает `indexed = true`. Адрес `Top` — «не
 //!    кадр», доступ не записывается; адрес `Lost` — доступ к кадру с
 //!    потерянным смещением: `FrameUnbalanced` по адресу операции, по одной
-//!    на операцию, и доступ тоже не записывается.
+//!    на операцию, и доступ тоже не записывается. Каждой **записи** тот же
+//!    проход приписывает точку вызова, которой она принадлежит: первый
+//!    `Call`/`CallInd` после неё в том же блоке (то есть запись сделана до
+//!    этого вызова и после предыдущего, если он был). Записи, за которой
+//!    вызова в блоке нет, не принадлежит ни одна.
 //! 4. **`Return`.** SP *до* `ret` — `rel` адреса того `Load`, что определяет
 //!    операнд `Return` (после протяжки копий это либо сама версия SP, либо
 //!    её `SubPiece`); SP *после* — `rel` последней операции блока перед
@@ -138,16 +142,25 @@
 //!    — `IntXor(a, b)`, где один операнд — `Load` по константному адресу
 //!    (глобал, в том числе через `Copy Const`), другой — `Known` → `Cookie`;
 //!    `reads == 0` и слот лежит в области исходящих какой-то точки вызова —
-//!    `[x + shadow, x + shadow + 8·ptr)` (не больше восьми) → `Outgoing`;
-//!    иначе `Local`. `stack_args` точки вызова — слоты любого рода, кроме
-//!    `ReturnAddress`, с `writes > 0` в той же области: `index = (offset − x
-//!    − shadow) / ptr` (+4 на Win64), `size` слота.
+//!    `[x + shadow, x + shadow + 8·ptr)` (не больше восьми позиций и не выше
+//!    нуля: по неотрицательному смещению лежит кадр вызывающего) →
+//!    `Outgoing`;
+//!    иначе `Local`.
+//!
+//!    **`stack_args` точки вызова** (R13, задача 5b) — слоты любого рода,
+//!    кроме `ReturnAddress`, у которых сошлись все три: слот в области
+//!    исходящих **этой** точки; хотя бы одна запись в него **принадлежит**
+//!    ей (шаг 3); и функция слот не читает (`reads == 0`). `index = (offset
+//!    − x − shadow) / ptr` (+4 на Win64), `size` слота. Одного окна мало:
+//!    у -Od окна соседних вызовов совпадают, локальные вызывающего лежат в
+//!    них наравне с аргументами, и `Signature::count()` у каждой функции
+//!    `calls-x64-Od` выходил 12 при настоящей арности 0–6.
 //! 7. `Partial::complete`, если `balanced` и диагностик нет; иначе `done =
 //!    false` с накопленными диагностиками. Исчерпанный бюджет в шаге 2 —
 //!    ответ с посчитанным к тому моменту `rel` и пустым остальным: слоты по
 //!    несошедшемуся `rel` были бы не частичны, а неверны.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vect_ir::{Location, OpCode, Operand, Origin, SsaBlock, SsaFunc, SsaOp, ValueId, Varnode};
 
 use crate::abi::{Abi, Convention};
@@ -351,9 +364,9 @@ pub fn analyze_frame(ssa: &SsaFunc, abi: &Abi, budget: Budget) -> Partial<Frame>
     let defs = definitions(ssa);
     let mut calls = call_sites(ssa, abi, &rel, &defs);
     let Exits { returns, tails, purge, balanced } = exits(ssa, abi, &rel, &defs, &mut diagnostics);
-    let slots = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
-    for c in &mut calls {
-        c.stack_args = stack_args(&slots, c, abi);
+    let Slots { slots, owners } = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
+    for (i, c) in calls.iter_mut().enumerate() {
+        c.stack_args = stack_args(&slots, &owners, i, c, abi);
     }
     let frame = Frame { rel, slots, calls, returns, tails, purge, balanced };
     if balanced && diagnostics.is_empty() {
@@ -851,11 +864,43 @@ struct Access {
     stored: Option<ValueId>,
     /// Адрес был `Indexed`: база `offset`, протяжённость неизвестна.
     indexed: bool,
+    /// Индекс в `Frame::calls` той точки вызова, которой **принадлежит**
+    /// эта запись: первый `Call`/`CallInd` того же блока после неё. `None`
+    /// — чтение или запись, за которой в блоке вызова нет.
+    owner: Option<usize>,
 }
 
-fn accesses(ssa: &SsaFunc, rel: &[Rel], diagnostics: &mut Vec<Diagnostic>) -> Vec<Access> {
+/// Точка вызова, которой принадлежит каждая операция блока: первый
+/// `Call`/`CallInd` после неё в том же блоке (R13, задача 5b).
+///
+/// Так и формулируется «запись сделана для этого вызова»: она стоит перед
+/// ним в порядке исполнения и после предыдущей точки вызова того же блока
+/// (или от начала блока, если предыдущей нет) — первый вызов **после**
+/// записи и есть тот единственный, между которым и записью другого вызова
+/// нет. Обход назад по блоку, по операции на операцию.
+fn call_owners(b: &SsaBlock, index_of: &FxHashMap<u64, usize>) -> Vec<Option<usize>> {
+    let mut owners = vec![None; b.ops.len()];
+    let mut next: Option<usize> = None;
+    for (i, op) in b.ops.iter().enumerate().rev() {
+        if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+            next = index_of.get(&op.addr).copied();
+        }
+        owners[i] = next;
+    }
+    owners
+}
+
+fn accesses(
+    ssa: &SsaFunc,
+    rel: &[Rel],
+    calls: &[CallSite],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Access> {
+    let index_of: FxHashMap<u64, usize> =
+        calls.iter().enumerate().map(|(i, c)| (c.at, i)).collect();
     let mut out = Vec::new();
     for b in &ssa.blocks {
+        let owners = call_owners(b, &index_of);
         for (i, op) in b.ops.iter().enumerate() {
             let write = match op.code {
                 OpCode::Load => false,
@@ -894,16 +939,38 @@ fn accesses(ssa: &SsaFunc, rel: &[Rel], diagnostics: &mut Vec<Diagnostic>) -> Ve
                 (op.output.and_then(|o| size_of(ssa, o)), None)
             };
             let Some(size) = size else { continue };
-            out.push(Access { offset, size: u32::from(size), write, stored, indexed });
+            let owner = if write { owners[i] } else { None };
+            out.push(Access { offset, size: u32::from(size), write, stored, indexed, owner });
         }
     }
     out
 }
 
-/// Слот в сборке: интервал, счётчики и что в него писали (по записи).
+/// Слот в сборке: интервал, счётчики, что в него писали (по записи) и каким
+/// точкам вызова эти записи принадлежат.
 struct Building {
     slot: Slot,
     stored: Vec<Option<ValueId>>,
+    owners: Vec<usize>,
+}
+
+impl Building {
+    fn own(&mut self, owner: Option<usize>) {
+        if let Some(o) = owner
+            && !self.owners.contains(&o)
+        {
+            self.owners.push(o);
+        }
+    }
+}
+
+/// Слоты кадра и, по тому же индексу, точки вызова, которым принадлежат
+/// записи в каждый слот (R13). Отдельной парой, а не полем [`Slot`]: это
+/// внутренняя связь доступа с вызовом, а не свойство слота, о котором
+/// рассказывают наружу.
+struct Slots {
+    slots: Vec<Slot>,
+    owners: Vec<Vec<usize>>,
 }
 
 fn slots(
@@ -913,8 +980,8 @@ fn slots(
     defs: &[Option<(usize, usize)>],
     calls: &[CallSite],
     diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<Slot> {
-    let mut accesses = accesses(ssa, rel, diagnostics);
+) -> Slots {
+    let mut accesses = accesses(ssa, rel, calls, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
@@ -928,30 +995,38 @@ fn slots(
                 if a.write {
                     last.slot.writes += 1;
                     last.stored.push(a.stored);
+                    last.own(a.owner);
                 } else {
                     last.slot.reads += 1;
                 }
             }
-            _ => building.push(Building {
-                slot: Slot {
-                    offset: a.offset,
-                    size: a.size,
-                    kind: SlotKind::Local,
-                    reads: u32::from(!a.write),
-                    writes: u32::from(a.write),
-                    indexed: a.indexed,
-                },
-                stored: if a.write { vec![a.stored] } else { Vec::new() },
-            }),
+            _ => {
+                let mut b = Building {
+                    slot: Slot {
+                        offset: a.offset,
+                        size: a.size,
+                        kind: SlotKind::Local,
+                        reads: u32::from(!a.write),
+                        writes: u32::from(a.write),
+                        indexed: a.indexed,
+                    },
+                    stored: if a.write { vec![a.stored] } else { Vec::new() },
+                    owners: Vec::new(),
+                };
+                if a.write {
+                    b.own(a.owner);
+                }
+                building.push(b);
+            }
         }
     }
-    building
-        .into_iter()
-        .map(|mut b| {
-            b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
-            b.slot
-        })
-        .collect()
+    let mut out = Slots { slots: Vec::with_capacity(building.len()), owners: Vec::new() };
+    for mut b in building {
+        b.slot.kind = classify(ssa, abi, rel, defs, calls, &b.slot, &b.stored);
+        out.slots.push(b.slot);
+        out.owners.push(b.owners);
+    }
+    out
 }
 
 fn classify(
@@ -1048,22 +1123,54 @@ fn is_global_load(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) ->
 }
 
 /// Область исходящих аргументов точки вызова: `[x + shadow, x + shadow +
-/// 8·ptr)`; пустая, если SP в точке вызова неизвестен.
+/// 8·ptr)`, но не выше нуля; пустая, если SP в точке вызова неизвестен.
+///
+/// Восемь позиций — потолок на глаз, и у мелкого кадра он достаёт до чужого:
+/// всё, что лежит по неотрицательному смещению, принадлежит **вызывающему**
+/// — адрес возврата и аргументы, которые он нам передал (на Win64 ещё и их
+/// домашние слоты). Исходящий аргумент всегда ниже нуля, потому что лежит в
+/// собственном кадре функции. Без этой обрезки `main` из `calls-x64-Od`
+/// объявлял домашний слот своего `argv` одиннадцатым аргументом первого же
+/// вызова (R13, задача 5b).
 fn outgoing_area(c: &CallSite, abi: &Abi) -> std::ops::Range<i64> {
     match c.sp {
-        Some(x) => (x + abi.shadow)..(x + abi.shadow + 8 * i64::from(abi.ptr)),
+        Some(x) => (x + abi.shadow)..(x + abi.shadow + 8 * i64::from(abi.ptr)).min(0),
         None => 0..0,
     }
 }
 
-fn stack_args(slots: &[Slot], c: &CallSite, abi: &Abi) -> Vec<StackArg> {
+/// Исходящие аргументы точки вызова `call` (индекс в `Frame::calls`) — по
+/// трём условиям сразу (R13, задача 5b).
+///
+/// 1. Слот лежит в окне исходящих **этой** точки вызова.
+/// 2. Запись в него принадлежит этой точке: сделана до неё и после
+///    предыдущей точки вызова того же блока ([`call_owners`]). Одного окна
+///    мало: у -Od окна соседних вызовов совпадают, а локальные вызывающего
+///    попадают в них наравне с аргументами, и `count()` сигнатуры у всех
+///    функций `calls-x64-Od` выходил 12 при настоящей арности 0–6.
+/// 3. Функция слот не читает (`reads == 0`): исходящий аргумент вызывающему
+///    больше не нужен, а локальная, которую он читает обратно, — нужна.
+fn stack_args(
+    slots: &[Slot],
+    owners: &[Vec<usize>],
+    call: usize,
+    c: &CallSite,
+    abi: &Abi,
+) -> Vec<StackArg> {
     let area = outgoing_area(c, abi);
     let ptr = i64::from(abi.ptr);
     let base = if abi.bits == 64 { 4 } else { 0 };
     slots
         .iter()
-        .filter(|s| s.kind != SlotKind::ReturnAddress && s.writes > 0 && area.contains(&s.offset))
-        .map(|s| StackArg {
+        .zip(owners)
+        .filter(|(s, o)| {
+            s.kind != SlotKind::ReturnAddress
+                && s.writes > 0
+                && s.reads == 0
+                && area.contains(&s.offset)
+                && o.contains(&call)
+        })
+        .map(|(s, _)| StackArg {
             index: ((s.offset - area.start) / ptr) as usize + base,
             size: u16::try_from(s.size).unwrap_or(u16::MAX),
         })
