@@ -35,6 +35,7 @@ vect-analysis = { path = "crates/vect-analysis" }
 vect-vir-interp = { path = "crates/vect-vir-interp" }
 vect-lift     = { path = "crates/vect-lift" }
 vect-db       = { path = "crates/vect-db" }
+vect-print    = { path = "crates/vect-print" }
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.
@@ -47,6 +48,25 @@ smallvec   = "1.16"
 salsa      = "0.28.2"
 clap       = { version = "4.6", features = ["derive"] }
 proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
+
+# MCP-сервер (стадия F). `rmcp` приколочен к одной версии: сервер держится на
+# его макросах и транспорте, и минорный апгрейт SDK — отдельное решение, а не
+# побочный эффект `cargo update`. `axum` — той же линии, что внутри `rmcp`
+# (0.8), иначе `nest_service` не сойдётся по типам; `base64` и `rand` — тех
+# же линий, что у `rmcp` (0.23 / 0.10). Второй `base64` (0.22) и `rand`
+# (0.9) в графе всё равно есть — их тянут другие транзитивные зависимости,
+# не эти строки.
+rmcp               = "=3.3.0"
+tokio              = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+tokio-util         = "0.7"
+axum               = "0.8"
+schemars           = "1.2"
+serde              = { version = "1.0", features = ["derive"] }
+serde_json         = "1.0"
+base64             = "0.23"
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand               = "0.10"
 
 [profile.release]
 debug = true

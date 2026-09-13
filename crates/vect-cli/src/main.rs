@@ -11,15 +11,12 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use vect_analysis::CodeSource;
 use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
 use vect_db::queries::{
     Function, cfg as cfg_of, disassembler, functions as functions_of, vir_low, vir_ssa, vir_ssa_raw,
 };
-use vect_db::{Database, ImageInput, PageSource, render_ssa};
+use vect_db::{Database, ImageInput, PageSource};
 use vect_lift::x86::X86Lifter;
-
-mod render;
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -118,10 +115,7 @@ fn functions(path: &str) -> Result<()> {
     let image = img.parsed(&db);
     let found = functions_of(&db, img);
 
-    println!("{path}: {}-bit, base {:#x}, {} functions", image.bits(), image.base(), found.len());
-    for addr in found {
-        println!("  {addr:#018x}");
-    }
+    print!("{}", vect_print::functions(path, image.bits(), image.base(), &found[..]));
     Ok(())
 }
 
@@ -133,7 +127,7 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
         bail!("{addr:#x} is not executable code in {path}");
     }
 
-    print!("{}", render::render_cfg(addr, cfg));
+    print!("{}", vect_print::cfg(addr, cfg));
     Ok(())
 }
 
@@ -153,47 +147,9 @@ fn vir(path: &str, addr: u64) -> Result<()> {
     let lifter = X86Lifter::new(bits);
     let src = PageSource::new(&db, img);
 
-    println!("{path}: {bits}-bit, блок {:#x}..{:#x}", block.start, block.end);
-
-    let mut at = block.start;
-    while at < block.end {
-        // Инструкция у границы секции может не поместиться целиком — тогда
-        // байт для разбора просто нет, и это конец обхода, а не ошибка.
-        // Байты — из страниц: те же, что читают запросы.
-        let Some(bytes) = src.bytes_at(at, dis.max_insn_len()) else { break };
-        let decoded = dis.decode_at(bytes, at);
-
-        println!("{at:#018x}  {}", decoded.text);
-
-        let mut ir = vect_ir::FuncIr::new();
-        match lifter.lift_bytes(bytes, at, &mut ir) {
-            Ok(_) if ir.is_empty() => println!("      (без операций)"),
-            Ok(_) => {
-                for (_, op) in ir.ops() {
-                    // Номер интринсика человеку ничего не говорит, а его имя
-                    // знает только лифтер: `vect-ir` печатает `INTRINSIC#n`,
-                    // расшифровку добавляет тот, кто знает таблицу.
-                    match op.code {
-                        vect_ir::OpCode::Intrinsic(id) => {
-                            let name =
-                                X86Lifter::intrinsic_name(id).unwrap_or_else(|| "?".to_owned());
-                            println!("      {op}  ; {name}");
-                        }
-                        _ => println!("      {op}"),
-                    }
-                }
-            }
-            // Отказ печатается, а не прерывает обход: в блоке из двадцати
-            // инструкций полезно увидеть все девятнадцать поднятых и ровно
-            // ту одну, что стадии пока не по зубам.
-            Err(e) => println!("      ОТКАЗ: {e}"),
-        }
-
-        at = decoded.next_addr();
-        if at <= decoded.addr {
-            break;
-        }
-    }
+    // Обход блока — декод, лифт и печать пары «инструкция → операции» — живёт
+    // в `vect-print`: он один и тот же у CLI и у сервера.
+    print!("{}", vect_print::vir(path, bits, block, &src, &dis, &lifter));
     Ok(())
 }
 
@@ -211,9 +167,7 @@ fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
     }
     let lifted = vir_low(&db, img, f);
     if !lifted.is_complete() {
-        for r in &lifted.refused {
-            println!("{:#018x}  ОТКАЗ: {}", r.addr, r.error);
-        }
+        print!("{}", vect_print::ssa_refusals(&lifted.refused));
         bail!("{addr:#x}: функция поднята не целиком, отказов {}", lifted.refused.len());
     }
     // Ошибка построителя — результат запроса, а не значение: в цепочку
@@ -224,14 +178,18 @@ fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
         .map_err(|e| anyhow::Error::msg(e.to_string()))
         .with_context(|| format!("{addr:#x}: SSA не построена"))?;
 
-    println!(
-        "{path}: {}-bit, функция {addr:#x}..{:#x}, {} блоков{}",
-        img.parsed(&db).bits(),
-        lifted.end,
-        ssa.blocks.len(),
-        if raw { ", до проходов" } else { "" }
+    print!(
+        "{}",
+        vect_print::ssa_header(
+            path,
+            img.parsed(&db).bits(),
+            addr,
+            lifted.end,
+            ssa.blocks.len(),
+            raw
+        )
     );
-    print!("{}", render_ssa(lifted, ssa));
+    print!("{}", vect_print::ssa_body(lifted, ssa));
     Ok(())
 }
 
@@ -241,43 +199,7 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
     let (_, db, img) = open(path)?;
     let c = vect_db::census(&db, img);
 
-    println!(
-        "{path}: {}-bit, {} функций, {} блоков, {} инструкций",
-        img.parsed(&db).bits(),
-        c.functions,
-        c.blocks,
-        c.insns
-    );
-    println!(
-        "  поднято {:.2}% (честно {}, INTRINSIC {} = {:.2}%), отказов {}",
-        100.0 * c.lifted_share(),
-        c.lifted,
-        c.intrinsic,
-        100.0 * c.intrinsic_share(),
-        c.refused
-    );
-    let refusals = c.refusals();
-    if refusals.is_empty() {
-        // Пустой заголовок без строк читается как оборванный вывод, а не
-        // как хорошая новость: печатаем «нет», а не молчим.
-        println!("  отказы по кодировке: нет");
-    } else {
-        println!("  отказы по кодировке:");
-    }
-    for (code, t) in refusals.into_iter().take(top) {
-        println!(
-            "    {:<40} {:>7}  {:>5.2}%",
-            format!("{code:?}"),
-            t.refused,
-            100.0 * t.refused as f64 / c.insns as f64
-        );
-    }
-    if intrinsics {
-        println!("  интринсики по кодировке:");
-        for (code, t) in c.intrinsics().into_iter().take(top) {
-            println!("    {:<40} {:>7}", format!("{code:?}"), t.intrinsic);
-        }
-    }
+    print!("{}", vect_print::census(path, img.parsed(&db).bits(), c, top, intrinsics));
     Ok(())
 }
 
@@ -290,60 +212,7 @@ fn ssa_census(path: &str, states: usize) -> Result<()> {
     let c = vect_db::ssa_census(&db, img, states);
     let elapsed = started.elapsed();
 
-    println!(
-        "{path}: {}-bit, {} функций, состояний на функцию {}",
-        img.parsed(&db).bits(),
-        c.functions,
-        c.states
-    );
-    println!(
-        "  поднято целиком {}, согласны {}, по отказу {}, расходятся {}",
-        c.complete,
-        c.same,
-        c.same_error,
-        c.diverged.len()
-    );
-    let removed = c.flags.low_flag_ops.saturating_sub(c.flags.ssa_flag_ops);
-    println!(
-        "  флаговых операций: в Low {}, в SSA {} (удалено {removed}, {:.1}%), чтений флагов осталось {}",
-        c.flags.low_flag_ops,
-        c.flags.ssa_flag_ops,
-        100.0 * removed as f64 / c.flags.low_flag_ops.max(1) as f64,
-        c.flags.ssa_flag_reads
-    );
-    // Пустой заголовок без строк читается как оборванный вывод: «нет» —
-    // и это лучшая из строк переписи.
-    if c.diverged.is_empty() {
-        println!("  расходятся: нет");
-    } else {
-        println!("  расходятся:");
-        for (addr, what) in c.diverged.iter().take(10) {
-            println!("    {addr:#018x}  {what}");
-        }
-    }
-    if c.liveness_violations.is_empty() {
-        println!("  нарушений живости у вызовов в слияниях: нет");
-    } else {
-        println!("  нарушений живости у вызовов в слияниях: {}", c.liveness_violations.len());
-        for (addr, what) in c.liveness_violations.iter().take(10) {
-            println!("    {addr:#018x}  {what}");
-        }
-    }
-    for (title, table) in
-        [("по отказу", &c.error_reasons), ("не дошли до сравнения", &c.incomplete_reasons)]
-    {
-        if table.is_empty() {
-            println!("  {title}: нет");
-            continue;
-        }
-        println!("  {title}:");
-        let mut reasons: Vec<_> = table.iter().collect();
-        reasons.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        for (why, n) in reasons.into_iter().take(10) {
-            println!("    {n:>6}  {why}");
-        }
-    }
-    println!("  время {:.1} с", elapsed.as_secs_f64());
+    print!("{}", vect_print::ssa_census(path, img.parsed(&db).bits(), c, Some(elapsed)));
     Ok(())
 }
 

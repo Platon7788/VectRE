@@ -1,0 +1,484 @@
+//! Аргументы и структурные ответы инструментов: `serde` + `schemars`, из
+//! них SDK строит `inputSchema` и `outputSchema`.
+//!
+//! Адреса — числа (`u64`): JSON-число точно хранит всё до 2^53, а адреса
+//! образов Windows ниже; текстовый блок печатает их в hex, как `vectre`.
+//! Байты — строки hex без пробелов (`"4883ec28"`).
+//!
+//! Ответ — всегда объект (структура MCP обязана быть объектом), поэтому
+//! списки завёрнуты: `{ items: [...] }`, а не голый массив.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// `open(path)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenArgs {
+    /// Путь к PE-файлу (`.exe`, `.dll`); печатается в заголовках как дан.
+    pub path: String,
+}
+
+/// Аргумент инструментов, которым нужен только образ.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ImageArgs {
+    /// Идентификатор образа из `open` (`img1`, …).
+    pub image: String,
+}
+
+/// Аргумент инструментов по одной функции или блоку.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddrArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес — число (например, `5368713520` для `0x140003130`).
+    pub addr: u64,
+}
+
+/// `functions(image, cursor?, limit?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FunctionsArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Курсор из предыдущего ответа (`next_cursor`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Сколько функций вернуть за раз (по умолчанию 500).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `bytes(image, addr, len)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BytesArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес первого байта.
+    pub addr: u64,
+    /// Сколько байт (не больше 4096).
+    pub len: usize,
+}
+
+/// `find_bytes(image, pattern, cursor?, limit?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindBytesArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Шаблон байт: пары hex через пробел, `??` — любой байт
+    /// (`"48 8b ?? 05"`); не длиннее 16 байт.
+    pub pattern: String,
+    /// Курсор из предыдущего ответа (`next_cursor`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Сколько находок вернуть за раз (по умолчанию 500).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `strings(image, min_len?, cursor?, limit?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StringsArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Минимальная длина строки (по умолчанию 5; меньше 4 не бывает).
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    /// Курсор из предыдущего ответа (`next_cursor`).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Сколько строк вернуть за раз (по умолчанию 500).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `ssa(image, addr, raw?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SsaArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес начала функции.
+    pub addr: u64,
+    /// SSA до проходов — как её построил построитель.
+    #[serde(default)]
+    pub raw: bool,
+}
+
+/// `census(image, top?, intrinsics?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CensusArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Сколько строк таблиц печатать (по умолчанию 40).
+    #[serde(default)]
+    pub top: Option<usize>,
+    /// Печатать и таблицу интринсиков.
+    #[serde(default)]
+    pub intrinsics: bool,
+}
+
+/// `ssa_census(image, states?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SsaCensusArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Сколько начальных состояний прогонять на функцию (по умолчанию 4,
+    /// не больше 32).
+    #[serde(default)]
+    pub states: Option<usize>,
+}
+
+/// `patch(image, addr, hex)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PatchArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес первого байта — в коде и внутри одной страницы.
+    pub addr: u64,
+    /// Байты как hex: `"90 90"` или `"9090"`; хотя бы один байт.
+    pub hex: String,
+}
+
+/// Ответ `patch`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PatchOut {
+    pub addr: u64,
+    /// Сколько байт записано (длина патча).
+    pub applied: usize,
+}
+
+/// Сколько запросов исполнилось заново после патча — по именам.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReexecutedOut {
+    pub cfg: usize,
+    pub vir_ssa: usize,
+}
+
+/// Запись журнала патчей.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PatchItem {
+    pub addr: u64,
+    /// Байты до патча, hex без пробелов.
+    pub old_hex: String,
+    /// Байты после, hex без пробелов.
+    pub new_hex: String,
+    /// Что исполнилось заново с момента патча до этого ответа (любым
+    /// читателем, включая первые счёты).
+    pub reexecuted_since: ReexecutedOut,
+}
+
+/// Ответ `patches`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct PatchesOut {
+    /// Патчи в порядке применения.
+    pub patches: Vec<PatchItem>,
+}
+
+/// Секция образа.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SectionOut {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+    pub executable: bool,
+}
+
+/// Ответ `open`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Opened {
+    pub image: String,
+    pub path: String,
+    pub bits: u32,
+    pub base: u64,
+    /// Точка входа; `null`, если у образа её нет.
+    pub entry: Option<u64>,
+    pub sections: Vec<SectionOut>,
+}
+
+/// Ответ `close`: пустой объект.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
+pub struct Closed {}
+
+/// Строка ответа `images`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ImageInfo {
+    pub image: String,
+    pub path: String,
+    pub bits: u32,
+    /// Сколько патчей применено к образу.
+    pub patches: usize,
+}
+
+/// Ответ `images`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ImagesOut {
+    pub images: Vec<ImageInfo>,
+}
+
+/// Ответ `sections`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SectionsOut {
+    pub sections: Vec<SectionOut>,
+}
+
+/// Ответ `entry`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EntryOut {
+    /// Точка входа; `null`, если у образа её нет.
+    pub addr: Option<u64>,
+}
+
+/// Экспорт образа.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ExportOut {
+    pub name: String,
+    pub addr: u64,
+}
+
+/// Ответ `exports`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ExportsOut {
+    pub exports: Vec<ExportOut>,
+}
+
+/// Импорт образа: ровно одно из `name`/`ordinal`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ImportOut {
+    pub dll: String,
+    pub name: Option<String>,
+    pub ordinal: Option<u16>,
+    /// Адрес ячейки IAT.
+    pub iat_addr: u64,
+}
+
+/// Ответ `imports`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ImportsOut {
+    pub imports: Vec<ImportOut>,
+}
+
+/// Ответ `bytes`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BytesOut {
+    pub addr: u64,
+    /// Байты hex без пробелов; короче запрошенного, если образ кончился.
+    pub hex: String,
+}
+
+/// Ответ `find_bytes`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FindBytesOut {
+    /// Адреса находок этой страницы (по возрастанию).
+    pub hits: Vec<u64>,
+    /// Сколько находок всего.
+    pub total: usize,
+    /// Курсор следующей страницы; `null` — это последняя.
+    pub next_cursor: Option<String>,
+}
+
+/// Строка образа.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct StringOut {
+    pub addr: u64,
+    /// `ascii` или `utf16`.
+    pub kind: String,
+    pub text: String,
+}
+
+/// Ответ `strings`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StringsOut {
+    pub items: Vec<StringOut>,
+    /// Сколько строк всего (не короче `min_len`).
+    pub total: usize,
+    pub next_cursor: Option<String>,
+}
+
+/// Строка ответа `functions`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FunctionItem {
+    pub addr: u64,
+    /// Размер по `.pdata`, если границы там есть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Имя экспорта, если функция экспортирована.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Ответ `functions`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionsOut {
+    pub items: Vec<FunctionItem>,
+    /// Сколько функций всего.
+    pub total: usize,
+    /// Курсор следующей страницы; `null` — это последняя.
+    pub next_cursor: Option<String>,
+}
+
+/// Границы функции по `.pdata`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct BoundsOut {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Ответ `function`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionOut {
+    pub addr: u64,
+    /// Имя экспорта, если есть.
+    pub name: Option<String>,
+    /// Границы по `.pdata`, если есть.
+    pub bounds: Option<BoundsOut>,
+    /// Число блоков CFG.
+    pub blocks: usize,
+    /// Функции, зовущие эту (прямые вызовы).
+    pub callers: Vec<u64>,
+    /// Функции, которые зовёт эта (прямые вызовы).
+    pub callees: Vec<u64>,
+}
+
+/// Инструкция листинга.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct InsnOut {
+    pub addr: u64,
+    /// Байты hex без пробелов.
+    pub bytes: String,
+    pub text: String,
+}
+
+/// Блок листинга.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DisasmBlock {
+    pub start: u64,
+    pub end: u64,
+    pub insns: Vec<InsnOut>,
+    /// Адреса начал блоков-преемников: взятая ветвь, затем проваливание.
+    pub succs: Vec<u64>,
+}
+
+/// Ответ `disasm`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DisasmOut {
+    pub addr: u64,
+    /// Блоки по возрастанию адреса.
+    pub blocks: Vec<DisasmBlock>,
+}
+
+/// Ответ `callers`/`callees`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CallsOut {
+    pub addr: u64,
+    /// Адреса функций по возрастанию, без повторов.
+    pub items: Vec<u64>,
+}
+
+/// Блок CFG.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CfgBlock {
+    pub start: u64,
+    pub end: u64,
+    /// Начала преемников: взятая ветвь, затем проваливание.
+    pub succs: Vec<u64>,
+    /// Начала предшественников по возрастанию.
+    pub preds: Vec<u64>,
+}
+
+/// Ответ `cfg`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CfgOut {
+    pub addr: u64,
+    /// Начало входного блока.
+    pub entry: u64,
+    /// Блоки в порядке графа — как их печатает `vectre cfg`.
+    pub blocks: Vec<CfgBlock>,
+}
+
+/// Ответ `vir`: входной блок функции.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct VirOut {
+    pub addr: u64,
+    pub start: u64,
+    pub end: u64,
+    /// Сколько операций VIR-Low породил блок.
+    pub ops: usize,
+    /// Сколько инструкций блока лифтер отказался поднять.
+    pub refused: usize,
+}
+
+/// Блок SSA.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SsaBlockOut {
+    pub start: u64,
+    pub end: u64,
+    pub phis: usize,
+    pub ops: usize,
+    pub succs: Vec<u64>,
+    pub preds: Vec<u64>,
+}
+
+/// Ответ `ssa`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SsaOut {
+    pub addr: u64,
+    pub end: u64,
+    /// До проходов ли.
+    pub raw: bool,
+    /// Сколько SSA-значений.
+    pub values: usize,
+    pub blocks: Vec<SsaBlockOut>,
+}
+
+/// Строка таблицы переписи: кодировка инструкции и её счёт.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct CodeTally {
+    /// Кодировка `iced_x86::Code` как `Debug`.
+    pub code: String,
+    pub seen: usize,
+    pub refused: usize,
+    pub intrinsic: usize,
+}
+
+/// Ответ `census`: `vect_db::Census` как JSON.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CensusOut {
+    pub functions: usize,
+    pub blocks: usize,
+    pub insns: usize,
+    pub lifted: usize,
+    pub intrinsic: usize,
+    pub refused: usize,
+    /// По кодировке — все встреченные: полная таблица `Census::by_code`.
+    pub by_code: Vec<CodeTally>,
+}
+
+/// Адрес функции и что с ней не так.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Finding {
+    pub addr: u64,
+    pub what: String,
+}
+
+/// Метрики флагов переписи SSA.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FlagsOut {
+    pub low_flag_ops: usize,
+    pub ssa_flag_ops: usize,
+    pub ssa_flag_reads: usize,
+}
+
+/// Ответ `ssa_census`: `vect_db::SsaCensus` как JSON.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SsaCensusOut {
+    pub functions: usize,
+    pub complete: usize,
+    pub same: usize,
+    pub same_error: usize,
+    pub diverged: Vec<Finding>,
+    pub liveness_violations: Vec<Finding>,
+    pub flags: FlagsOut,
+    pub states: usize,
+    pub error_reasons: BTreeMap<String, usize>,
+    pub incomplete_reasons: BTreeMap<String, usize>,
+}

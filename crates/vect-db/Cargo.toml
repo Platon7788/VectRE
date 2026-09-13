@@ -17,3 +17,9 @@ vect-lift.workspace     = true
 vect-vir-interp.workspace = true
 iced-x86.workspace      = true
 thiserror.workspace     = true
+
+[dev-dependencies]
+# Тест листинга сверяет его с текстом `vect_print::vir`: `vect-print` зависит
+# от `vect-db` обычной зависимостью, а `vect-db` от него — только здесь; для
+# cargo это не цикл.
+vect-print.workspace = true

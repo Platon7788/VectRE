@@ -1,0 +1,95 @@
+//! `vectre-mcp` — MCP-сервер VectRE по Streamable HTTP на loopback или по
+//! stdio.
+//!
+//! `--listen 127.0.0.1:7391` (по умолчанию); не-loopback адрес отвергается
+//! при старте. Токен: `--token <str>` или сгенерированный (печатается в
+//! stderr); `--no-token` отключает проверку явно. `--stdio` — тот же
+//! сервер через stdin/stdout для клиента, который сам запускает процесс;
+//! токена там нет (дверь — сам клиент, запустивший процесс). Журнал —
+//! `tracing` в stderr, фильтр из `RUST_LOG` (по умолчанию `info`); stdout
+//! в stdio-режиме — протокол, и ничего больше туда не пишется.
+
+use std::io::IsTerminal as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context as _, bail};
+use clap::Parser;
+use rmcp::ServiceExt as _;
+use rmcp::transport::stdio;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+use vect_mcp::{HttpConfig, VectServer, Workspace, router};
+
+#[derive(Parser)]
+#[command(name = "vectre-mcp", about = "MCP-сервер VectRE: инструменты — запросы vect-db")]
+struct Cli {
+    /// Адрес прослушивания; только loopback.
+    #[arg(long, default_value = "127.0.0.1:7391")]
+    listen: SocketAddr,
+    /// Токен `Authorization: Bearer`; без флага генерируется и печатается.
+    #[arg(long, conflicts_with = "no_token")]
+    token: Option<String>,
+    /// Без токена: любой клиент на loopback допущен.
+    #[arg(long)]
+    no_token: bool,
+    /// Транспорт stdio вместо HTTP: клиент запускает процесс сам.
+    #[arg(long, conflicts_with_all = ["listen", "token"])]
+    stdio: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+    let cli = Cli::parse();
+    // Один токен на остановку: транспорт SDK (дочерний, в `router`),
+    // переписи обычных инструментов (смотрят между функциями) и задачи
+    // (`shutdown_tasks` роняет их будущие) — всё гаснет от Ctrl-C.
+    let stop = CancellationToken::new();
+    let server =
+        VectServer::new(Arc::new(Workspace::new())).with_shutdown_token(stop.child_token());
+    if cli.stdio {
+        tracing::info!("serving over stdio");
+        server.serve(stdio()).await.context("initializing over stdio")?.waiting().await?;
+        return Ok(());
+    }
+    if !cli.listen.ip().is_loopback() {
+        bail!("{} is not a loopback address: only loopback (127.0.0.1) is served", cli.listen);
+    }
+    let token = match (cli.no_token, cli.token) {
+        (true, _) => None,
+        (false, Some(t)) => Some(t),
+        (false, None) => Some(fresh_token()),
+    };
+
+    let listener = tokio::net::TcpListener::bind(cli.listen)
+        .await
+        .with_context(|| format!("binding {}", cli.listen))?;
+    let addr = listener.local_addr()?;
+    let app = router(server.clone(), HttpConfig { token: token.clone(), port: addr.port() });
+
+    eprintln!("vectre-mcp: listening on http://{addr}/mcp");
+    match &token {
+        Some(t) => eprintln!("vectre-mcp: token {t}"),
+        None => eprintln!("vectre-mcp: no token (--no-token)"),
+    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("shutting down");
+            stop.cancel();
+            server.shutdown_tasks();
+        })
+        .await
+        .context("serving")?;
+    Ok(())
+}
+
+/// 128 бит из системного генератора, в hex.
+fn fresh_token() -> String {
+    rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
+}

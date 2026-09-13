@@ -50,8 +50,16 @@ pub fn discover_functions(
     out
 }
 
-/// Цели прямых `call` внутри уже построенного CFG.
-fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> Vec<u64> {
+/// Цели прямых `call` внутри уже построенного CFG — в порядке обхода блоков
+/// и инструкций, как встретились: с повторами, если одна цель зовётся
+/// дважды, и без проверки, что цель исполняема. Это ядро
+/// [`discover_functions`] (там повторы гасит множество найденных, а
+/// неисполняемые цели отбрасывает `is_executable`) и запроса
+/// `direct_calls` в `vect-db`, который сортирует и снимает дубли сам.
+///
+/// Только прямые `call` с известной целью: косвенные (`call [rip+…]`,
+/// `call rax`) цели не имеют, и здесь их нет.
+pub fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> Vec<u64> {
     let mut out = Vec::new();
 
     for (_, block) in cfg.blocks() {

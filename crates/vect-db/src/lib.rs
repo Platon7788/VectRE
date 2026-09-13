@@ -29,6 +29,13 @@
 //! функция: мельче, чем «функция» из архитектурного спека §5.2, но это
 //! ровно то, что источник байтов умеет записать честно.
 //!
+//! Стадия F добавила то, о чём спрашивает MCP-сервер: [`listing`] и
+//! [`direct_calls`] — по функции, той же формы; [`call_graph`] — свёртка
+//! `direct_calls` по `functions`, как `census`; [`imports`] и [`strings`] —
+//! по образу, читают только `ImageInput.parsed` и патчей не замечают.
+//! [`find_bytes`] — не запрос (его вход — шаблон), но байты берёт из
+//! страниц, и патч ему виден.
+//!
 //! *Оракул* — [`oracle`]: патчит байт, считает пересчёты по событиям
 //! `WillExecute` ([`Database::take_executed`]) и сверяет живую базу с базой
 //! без единого мемо. `vectre incremental` печатает это числом; ворота
@@ -46,13 +53,21 @@
 
 // Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
+mod calls_query;
 mod census_query;
+mod find;
+mod image_query;
+mod listing_query;
 pub mod oracle;
 mod pages;
 pub mod queries;
 mod ssa_census_query;
 
+pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
+pub use find::{Pattern, PatternError, find_bytes};
+pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
+pub use listing_query::{Insn, Listing, ListingBlock, listing};
 pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
 pub use ssa_census_query::{
     Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,
@@ -119,6 +134,19 @@ impl Database {
     pub fn take_executed(&self) -> Vec<String> {
         std::mem::take(&mut *self.executed.lock().unwrap())
     }
+}
+
+/// Выполнить `f`; если salsa отменила запрос (снимок пережил [`patch`] в
+/// другом клоне базы), вернуть `None` — вызывающий берёт новый снимок и
+/// повторяет. Настоящая паника проходит насквозь.
+///
+/// Единственное место, знающее, что отмена salsa — это `resume_unwind` с
+/// `salsa::Cancelled` в грузе: `Cancelled::catch` ловит ровно её и
+/// перебрасывает всё остальное. `AssertUnwindSafe` честен: после отмены
+/// ничего из захваченного не читается, а после настоящей паники `catch`
+/// разматывает стек дальше.
+pub fn catch_cancelled<T>(f: impl FnOnce() -> T) -> Option<T> {
+    salsa::Cancelled::catch(std::panic::AssertUnwindSafe(f)).ok()
 }
 
 /// Ошибка открытия. `transparent`: текст — ровно текст `vect_image::ImageError`

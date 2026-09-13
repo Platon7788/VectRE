@@ -1,0 +1,382 @@
+//! `Workspace` и `ImageSlot` без транспорта: идентичность образа, снимки под
+//! патчем, журнал патчей.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+use vect_mcp::{ImageId, ReadError, Workspace};
+
+const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
+
+fn notepad() -> Option<&'static str> {
+    Path::new(NOTEPAD).exists().then_some(NOTEPAD).or_else(|| {
+        eprintln!("skipping {NOTEPAD}: not present on this host");
+        None
+    })
+}
+
+#[test]
+fn the_same_file_opens_once_and_ids_count_from_one() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (a, slot_a) = ws.open(Path::new(path)).unwrap();
+    assert_eq!(a, ImageId("img1".to_owned()));
+    // Тот же файл другой записью пути — тот же слот.
+    let (b, slot_b) = ws.open(Path::new(&path.to_lowercase())).unwrap();
+    assert_eq!(a, b);
+    assert!(Arc::ptr_eq(&slot_a, &slot_b));
+    assert_eq!(slot_a.path, path, "the path stays as first given");
+    assert_eq!(ws.list().len(), 1);
+
+    assert!(ws.close(&a));
+    assert!(!ws.close(&a), "closing twice is a no");
+    assert!(ws.get(&a).is_none());
+    assert!(!ws.close(&ImageId("nonsense".to_owned())));
+
+    // Заново открытый образ получает новый номер: старый не переиспользуется.
+    let (c, _) = ws.open(Path::new(path)).unwrap();
+    assert_eq!(c, ImageId("img2".to_owned()));
+}
+
+/// `open` открывает только обычный файл на локальном диске. Сетевой путь
+/// отвергается по тексту пути, до `canonicalize` (тот сам открыл бы файл —
+/// для чужого хоста это SMB с NTLM-ответом); устройство — до `read`
+/// (чтение с `CON` держало бы поток вечно); каталог — не файл.
+#[test]
+fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
+    let ws = Workspace::new();
+    // UNC-путь к локальному файлу: тот же notepad, но через `\\localhost`
+    // — проверка обязана сработать по префиксу, а не после чтения.
+    let unc = r"\\localhost\c$\Windows\System32\notepad.exe";
+    let started = std::time::Instant::now();
+    let e = ws.open(Path::new(unc)).unwrap_err().to_string();
+    assert_eq!(
+        e,
+        format!(
+            "{unc}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+        )
+    );
+    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    for bad in [r"\\.\pipe\vectre-nope", r"\\?\UNC\localhost\c$\x.exe", "//localhost/c$/x.exe"] {
+        let e = ws.open(Path::new(bad)).unwrap_err().to_string();
+        assert!(e.contains("сетевые пути и устройства не открываются"), "{bad}: {e}");
+    }
+
+    // Устройство: ошибка за секунду, а не поток, читающий консоль.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ws = Workspace::new();
+        let _ = tx.send(ws.open(Path::new("CON")).map(|(id, _)| id).map_err(|e| e.to_string()));
+    });
+    let con = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("open(CON) hangs");
+    let e = con.expect_err("CON opened as an image");
+    assert!(e.contains("сетевые пути и устройства не открываются"), "{e}");
+
+    // Каталог.
+    let e = ws.open(Path::new(r"C:\Windows\System32")).unwrap_err().to_string();
+    assert!(e.starts_with(r"C:\Windows\System32: "), "{e}");
+    assert!(e.contains("каталоги тоже"), "{e}");
+    assert!(ws.list().is_empty(), "a refused open must not leave a slot");
+}
+
+#[test]
+fn opening_a_non_pe_or_a_missing_file_says_which() {
+    let ws = Workspace::new();
+    let missing = ws.open(Path::new(r"C:\definitely\not\here.exe")).unwrap_err().to_string();
+    assert!(missing.starts_with(r"reading C:\definitely\not\here.exe: "), "{missing}");
+
+    let dir = std::env::temp_dir().join("vect-mcp-not-a-pe.bin");
+    std::fs::write(&dir, b"MZ but nothing else").unwrap();
+    let bad = ws.open(&dir).unwrap_err().to_string();
+    assert!(bad.starts_with(&format!("parsing {}: ", dir.display())), "{bad}");
+    assert!(bad.contains("not a usable PE image"), "{bad}");
+    let _ = std::fs::remove_file(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_token_is_refused_before_any_work() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let ct = CancellationToken::new();
+    ct.cancel();
+    let r = slot.with_db(ct, |db, img| vect_db::queries::functions(db, img).len()).await;
+    assert_eq!(r, Err(ReadError::Cancelled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_the_closure_is_an_error_and_the_slot_still_answers() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let r = slot.with_db(CancellationToken::new(), |_, _| -> usize { panic!("on purpose") }).await;
+    assert_eq!(r, Err(ReadError::Panicked("on purpose".to_owned())));
+    let n = slot
+        .with_db(CancellationToken::new(), |db, img| vect_db::queries::functions(db, img).len())
+        .await
+        .unwrap();
+    assert!(n > 0);
+}
+
+/// Спек F §9: патч во время параллельных чтений завершается, читатели
+/// повторяют на новой ревизии и отвечают; журнал патчей — один патч, и после
+/// повторного `ssa` всех функций число пересчётов `cfg`/`vir_ssa` ненулевое.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_under_parallel_readers_completes_and_readers_answer() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    // Прогрев: SSA всех функций до патча, иначе «пересчёт» после него — это
+    // первый счёт.
+    let entry = slot
+        .with_db(CancellationToken::new(), |db, img| {
+            for &f in vect_db::queries::functions(db, img) {
+                vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, f));
+            }
+            vect_db::queries::functions(db, img)[0]
+        })
+        .await
+        .unwrap();
+
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let slot = slot.clone();
+            tokio::spawn(async move {
+                slot.with_db(CancellationToken::new(), |db, img| {
+                    vect_db::ssa_census(db, img, 2).functions
+                })
+                .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let byte = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry)?;
+            let off = usize::try_from(entry - page.start(db)).ok()?;
+            page.bytes(db).get(off).copied()
+        })
+        .await
+        .unwrap()
+        .expect("entry lies in code");
+    let patcher = {
+        let slot = slot.clone();
+        tokio::task::spawn_blocking(move || slot.patch(entry, &[byte ^ 0x01]))
+    };
+    let outcome = patcher.await.unwrap().unwrap();
+    assert_eq!(outcome.applied, 1);
+
+    let total = slot
+        .with_db(CancellationToken::new(), |db, img| vect_db::queries::functions(db, img).len())
+        .await
+        .unwrap();
+    for r in readers {
+        assert_eq!(r.await.unwrap().unwrap(), total);
+    }
+
+    let patches = slot.patches();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        (patches[0].addr, &patches[0].old[..], &patches[0].new[..]),
+        (entry, &[byte][..], &[byte ^ 0x01][..])
+    );
+    assert_eq!(slot.patch_count(), 1);
+
+    // После патча SSA всех функций считается заново там, где нужно: число
+    // пересчётов — с момента патча до этого вопроса.
+    slot.with_db(CancellationToken::new(), |db, img| {
+        for &f in vect_db::queries::functions(db, img) {
+            vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, f));
+        }
+    })
+    .await
+    .unwrap();
+    let since = slot.patches()[0].reexecuted_since;
+    eprintln!("after one patch and ssa of all {total} functions: {since:?}");
+    assert!(since.cfg >= 1, "{since:?}");
+    assert!(since.vir_ssa >= 1, "{since:?}");
+    assert!(since.vir_ssa < total, "a patch must not recompute the whole image: {since:?}");
+}
+
+/// Патч не в коде — ошибка ядра с её текстом, и слот жив.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_outside_code_is_refused_with_the_kernel_text() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let e = slot.patch(0x10, &[0x90]).unwrap_err();
+    assert_eq!(e.to_string(), "0x10 is not code");
+    assert!(slot.patches().is_empty());
+    let n = slot
+        .with_db(CancellationToken::new(), |db, img| vect_db::queries::functions(db, img).len())
+        .await
+        .unwrap();
+    assert!(n > 0);
+}
+
+/// Молот: восемь читателей крутят `functions`/`vir_ssa` две секунды, пока
+/// другой поток патчит байт точки входа туда и обратно. Ни один замок не
+/// ждёт другого: всё завершается, ни паники, ни отмены; читатель, которого
+/// патчи отменяли восемь раз подряд, получает `Starved` — это законно.
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let entry = slot
+        .with_db(CancellationToken::new(), |db, img| vect_db::queries::functions(db, img)[0])
+        .await
+        .unwrap();
+    let byte = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry).expect("entry lies in code");
+            let off = usize::try_from(entry - page.start(db)).unwrap();
+            page.bytes(db)[off]
+        })
+        .await
+        .unwrap();
+
+    let stop = CancellationToken::new();
+    let readers: Vec<_> = (0..8usize)
+        .map(|i| {
+            let slot = slot.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let (mut ok, mut starved) = (0usize, 0usize);
+                while !stop.is_cancelled() {
+                    let r = if i.is_multiple_of(2) {
+                        slot.with_db(CancellationToken::new(), |db, img| {
+                            vect_db::queries::functions(db, img).len()
+                        })
+                        .await
+                    } else {
+                        slot.with_db(CancellationToken::new(), move |db, img| {
+                            let f = vect_db::queries::Function::new(db, entry);
+                            vect_db::queries::vir_ssa(db, img, f).is_ok() as usize
+                        })
+                        .await
+                    };
+                    match r {
+                        Ok(_) => ok += 1,
+                        Err(ReadError::Starved(_)) => starved += 1,
+                        Err(e) => panic!("reader {i}: {e}"),
+                    }
+                }
+                (ok, starved)
+            })
+        })
+        .collect();
+    let patcher = {
+        let slot = slot.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while !stop.is_cancelled() {
+                let slot = slot.clone();
+                let next = if n.is_multiple_of(2) { byte ^ 0x01 } else { byte };
+                tokio::task::spawn_blocking(move || slot.patch(entry, &[next]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                n += 1;
+            }
+            n
+        })
+    };
+
+    let run = async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        stop.cancel();
+        let mut totals = (0usize, 0usize);
+        for r in readers {
+            let (ok, starved) = r.await.unwrap();
+            totals.0 += ok;
+            totals.1 += starved;
+        }
+        (totals, patcher.await.unwrap())
+    };
+    let ((ok, starved), patches) = tokio::time::timeout(std::time::Duration::from_secs(60), run)
+        .await
+        .expect("the hammer finishes: no lock waits on another");
+    eprintln!("hammer: {ok} reads ok, {starved} starved, {patches} patches");
+    assert!(ok > 0 && patches > 0);
+    assert_eq!(slot.patch_count(), patches);
+    // Каждый патч в журнале — и последний оставил байт таким, каким он его
+    // записал.
+    let last = slot.patches().last().unwrap().new[0];
+    let now = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry).unwrap();
+            let off = usize::try_from(entry - page.start(db)).unwrap();
+            page.bytes(db)[off]
+        })
+        .await
+        .unwrap();
+    assert_eq!(now, last);
+}
+
+/// Будущее `with_db`, уроненное до ответа (клиент отвалился, задача
+/// уронена по TTL), всё равно отдаёт журналу то, что исполнил его снимок:
+/// запись идёт в блокирующем потоке, не после `await`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_read_still_records_what_it_reexecuted() {
+    let Some(path) = notepad() else { return };
+    let ws = Workspace::new();
+    let (_, slot) = ws.open(Path::new(path)).unwrap();
+    let entry = slot
+        .with_db(CancellationToken::new(), |db, img| {
+            for &f in vect_db::queries::functions(db, img) {
+                vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, f));
+            }
+            img.parsed(db).entry_point().expect("notepad has an entry point")
+        })
+        .await
+        .unwrap();
+    let byte = slot
+        .with_db(CancellationToken::new(), move |db, _| {
+            use vect_db::Db as _;
+            let page = db.pages().page_at(entry)?;
+            let off = usize::try_from(entry - page.start(db)).ok()?;
+            page.bytes(db).get(off).copied()
+        })
+        .await
+        .unwrap()
+        .expect("entry lies in code");
+    {
+        let slot = slot.clone();
+        tokio::task::spawn_blocking(move || slot.patch(entry, &[byte ^ 0x01]))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(slot.patches()[0].reexecuted_since.vir_ssa, 0, "nothing asked yet");
+
+    // Ровно один опрос — блокирующий поток запущен, ответа ещё нет; дальше
+    // будущее роняется, не дождавшись.
+    let mut read = Box::pin(slot.with_db(CancellationToken::new(), move |db, img| {
+        vect_db::queries::vir_ssa(db, img, vect_db::queries::Function::new(db, entry));
+    }));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+    assert!(first_poll.is_pending(), "the read answered before it could be dropped");
+    drop(read);
+
+    let started = std::time::Instant::now();
+    loop {
+        let since = slot.patches()[0].reexecuted_since;
+        if since.vir_ssa >= 1 {
+            eprintln!("dropped read recorded {since:?} after {:?}", started.elapsed());
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the dropped read's recomputation never reached the ledger: {since:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}

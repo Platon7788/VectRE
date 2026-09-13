@@ -1,0 +1,1224 @@
+//! Инструменты — зеркало запросов `vect-db`. Каждый отвечает двумя блоками:
+//! структурой (`structured_content`, схема из `schemars`) и текстом; у
+//! инструментов с подкомандой `vectre` текст — её stdout дословно, из
+//! `vect-print`.
+//!
+//! Анализа здесь нет: инструмент достаёт слот, берёт снимок через
+//! [`ImageSlot::with_db`], зовёт запрос и принтер. Ошибки — двух родов, как
+//! у `vectre` два потока. Аргумент, которого не может быть (чужой образ,
+//! кривой шаблон, курсор от другой версии, `len` больше 4096), — ошибка
+//! протокола `invalid_params`. Аргумент правильный, но образ на него не
+//! отвечает (адрес вне кода, функция поднята не целиком, SSA не построена)
+//! — ответ с `is_error`, чей текст слово в слово то, что `vectre` печатает
+//! в stderr после `Error: `. Ошибка сервера (поток упал, запрос отменён) —
+//! `internal_error`.
+//!
+//! Переписи (`census`, `ssa_census`) идут по функциям и между функциями
+//! смотрят на токен запроса — тем же ходом ([`census_walk`],
+//! [`ssa_census_walk`]) их считают задачи из [`crate::tasks`]. `patch` —
+//! единственная запись: [`ImageSlot::patch`] в `spawn_blocking`, ошибка
+//! ядра — `invalid_params`.
+
+pub mod args;
+pub mod cursor;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use rmcp::handler::server::common::schema_for_type;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, tool, tool_router};
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
+use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
+use vect_lift::x86::X86Lifter;
+
+use crate::VectServer;
+use crate::tasks::Progress;
+use crate::workspace::{ImageId, ImageSlot, ReadError};
+use args::{
+    AddrArgs, BoundsOut, BytesArgs, BytesOut, CallsOut, CensusArgs, CensusOut, CfgBlock, CfgOut,
+    Closed, CodeTally, DisasmBlock, DisasmOut, EntryOut, ExportOut, ExportsOut, FindBytesArgs,
+    FindBytesOut, Finding, FlagsOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut,
+    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, PatchArgs,
+    PatchItem, PatchOut, PatchesOut, ReexecutedOut, SectionOut, SectionsOut, SsaArgs, SsaBlockOut,
+    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, VirOut,
+};
+
+/// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
+/// без `limit`.
+pub const DEFAULT_LIMIT: usize = 500;
+/// Больше байт за раз `bytes` не читает.
+pub const MAX_BYTES: usize = 4096;
+/// `min_len` у `strings` без аргумента.
+pub const DEFAULT_MIN_LEN: usize = 5;
+/// `top` у `census` без аргумента — как у `vectre census`.
+pub const DEFAULT_TOP: usize = 40;
+/// `states` у `ssa_census` без аргумента — как у `vectre ssa-census`.
+pub const DEFAULT_STATES: usize = 4;
+
+/// Ответ инструмента из текста и структуры: `structured_content` — `value`,
+/// `content` — один текстовый блок `text` (а не JSON-строка, которую кладёт
+/// `CallToolResult::structured`).
+pub fn both<T: Serialize>(text: impl Into<String>, value: &T) -> Result<CallToolResult, McpError> {
+    let value = serde_json::to_value(value)
+        .map_err(|e| McpError::internal_error(format!("serialising the result: {e}"), None))?;
+    let mut result = CallToolResult::structured(value);
+    result.content = vec![ContentBlock::text(text)];
+    Ok(result)
+}
+
+/// Ответ-отказ инструмента: `is_error`, текст — тот, что `vectre` печатает
+/// в stderr после `Error: `.
+pub fn refused(text: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(text)])
+}
+
+/// Ошибка ядра или аргумента — `invalid_params` с её текстом.
+pub fn invalid(e: impl std::fmt::Display) -> McpError {
+    McpError::invalid_params(e.to_string(), None)
+}
+
+/// Ошибка чтения снимка — не вина клиента.
+pub fn read_failed(e: ReadError) -> McpError {
+    McpError::internal_error(e.to_string(), None)
+}
+
+/// Байты как hex без пробелов, строчными.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Байты из hex — `"90 90"` или `"9090"`, пробелы не в счёт; хотя бы один
+/// байт. Текст ошибки — для `invalid_params`.
+pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.is_empty() {
+        return Err("empty hex".to_owned());
+    }
+    if !digits.len().is_multiple_of(2) {
+        return Err(format!("hex has an odd number of digits ({})", digits.len()));
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let digit = |c: char| c.to_digit(16).ok_or_else(|| format!("bad hex digit {c:?}"));
+            Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+        })
+        .collect()
+}
+
+/// Ошибка `spawn_blocking` (паника внутри) — не вина клиента.
+fn join_failed(e: tokio::task::JoinError) -> McpError {
+    McpError::internal_error(e.to_string(), None)
+}
+
+/// Что вернуло замыкание снимка: текст и структура — или отказ образа.
+type Answer<T> = Result<(String, T), String>;
+
+/// Ответ из результата замыкания.
+fn finish<T: Serialize>(answer: Answer<T>) -> Result<CallToolResult, McpError> {
+    match answer {
+        Ok((text, value)) => both(text, &value),
+        Err(text) => Ok(refused(text)),
+    }
+}
+
+/// `limit` страницы: без аргумента — [`DEFAULT_LIMIT`]; ноль — ошибка
+/// аргумента: пустая страница с курсором на то же место — петля для
+/// клиента, идущего по `next_cursor` ([`cursor::CursorError::ZeroLimit`]).
+fn page_limit(limit: Option<usize>) -> Result<usize, McpError> {
+    match limit {
+        None => Ok(DEFAULT_LIMIT),
+        Some(0) => Err(invalid(cursor::CursorError::ZeroLimit)),
+        Some(n) => Ok(n),
+    }
+}
+
+/// `states` у `ssa_census`: без аргумента — [`DEFAULT_STATES`]; ноль —
+/// ошибка аргумента, как `limit == 0`: перепись «на нуле состояний» не
+/// сравнивает ничего и отвечала бы минутами счёта ни о чём.
+pub(crate) fn states_arg(states: Option<usize>) -> Result<usize, McpError> {
+    match states {
+        None => Ok(DEFAULT_STATES),
+        Some(0) => Err(invalid("states must be at least 1, got 0")),
+        Some(n) => Ok(n),
+    }
+}
+
+/// Текст `vectre` для адреса вне кода.
+fn not_code(addr: u64, path: &str) -> String {
+    format!("{addr:#x} is not executable code in {path}")
+}
+
+/// Строка списка адресов: `"  {addr:#018x}\n"` на адрес.
+fn addr_lines(out: &mut String, addrs: &[u64]) {
+    for a in addrs {
+        let _ = writeln!(out, "  {a:#018x}");
+    }
+}
+
+/// Байты `[addr, addr + len)`: из страниц (с патчами), где они есть, из
+/// образа — где нет; короче `len`, если образ кончился.
+fn bytes_at(db: &Database, img: ImageInput, addr: u64, len: usize) -> Vec<u8> {
+    let image = img.parsed(db);
+    let mut out = Vec::with_capacity(len);
+    let mut at = addr;
+    while out.len() < len {
+        let want = len - out.len();
+        match db.pages().page_at(at) {
+            Some(page) => {
+                let start = page.start(db);
+                let end = page.end(db);
+                let off = usize::try_from(at - start).expect("offset within a page");
+                let take = usize::try_from(end - at).map_or(want, |left| left.min(want));
+                out.extend_from_slice(&page.bytes(db)[off..off + take]);
+                at += take as u64;
+            }
+            None => {
+                // Не код: страниц нет, читаем образ до первого адреса, у
+                // которого страница есть, — или до конца образа.
+                let mut n = 0;
+                while n < want && db.pages().page_at(at + n as u64).is_none() {
+                    n += 1;
+                }
+                // `Image::bytes_at` — всё или ничего: хвост за концом образа
+                // отрезается заранее, чтобы отдать то, что есть.
+                let n =
+                    usize::try_from(image.end().saturating_sub(at)).map_or(n, |left| n.min(left));
+                match image.bytes_at(at, n) {
+                    Some(b) if !b.is_empty() => out.extend_from_slice(b),
+                    _ => break,
+                }
+                at += n as u64;
+            }
+        }
+    }
+    out
+}
+
+/// Предшественники по преемникам: начало блока → начала тех, кто ведёт в
+/// него, по возрастанию.
+fn preds_of(blocks: &[(u64, Vec<u64>)]) -> BTreeMap<u64, Vec<u64>> {
+    let mut preds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (start, succs) in blocks {
+        for s in succs {
+            preds.entry(*s).or_default().push(*start);
+        }
+    }
+    for p in preds.values_mut() {
+        p.sort_unstable();
+        p.dedup();
+    }
+    preds
+}
+
+impl VectServer {
+    /// Слот по идентификатору из аргументов; нет такого — `invalid_params`.
+    pub fn slot(&self, image: &str) -> Result<Arc<ImageSlot>, McpError> {
+        self.ws
+            .get(&ImageId(image.to_owned()))
+            .ok_or_else(|| invalid(format!("no such image: {image}")))
+    }
+
+    /// Что останавливает обход обычного инструмента: токен запроса `ct` или
+    /// остановка сервера.
+    fn stop_with(&self, ct: &CancellationToken) -> Stop {
+        Stop::any_of([ct.clone(), self.shutdown.clone()])
+    }
+
+    /// `function(image, addr)` — общий путь инструмента и ресурса
+    /// `vectre://{image}/function/{addr}`.
+    pub async fn read_function(
+        &self,
+        image: &str,
+        addr: u64,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ct, move |db, img| -> Answer<FunctionOut> {
+                let f = Function::new(db, addr);
+                let graph = cfg(db, img, f);
+                if graph.is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bounds = function_bounds(db, img)
+                    .iter()
+                    .find(|(s, _)| *s == addr)
+                    .map(|&(start, end)| BoundsOut { start, end });
+                let name =
+                    img.parsed(db).exports().into_iter().find(|e| e.addr == addr).map(|e| e.name);
+                let calls = vect_db::call_graph(db, img);
+                let callers = calls.callers.get(&addr).cloned().unwrap_or_default();
+                let callees = calls.callees.get(&addr).cloned().unwrap_or_default();
+                let out = FunctionOut { addr, name, bounds, blocks: graph.len(), callers, callees };
+
+                let mut text = format!("{addr:#x}: {} blocks", out.blocks);
+                if let Some(n) = &out.name {
+                    let _ = write!(text, ", {n}");
+                }
+                match &out.bounds {
+                    Some(b) => {
+                        let _ = write!(text, ", bounds {:#x}..{:#x}", b.start, b.end);
+                    }
+                    None => text.push_str(", no bounds in .pdata"),
+                }
+                text.push('\n');
+                let _ = writeln!(text, "  callers: {}", join_hex(&out.callers));
+                let _ = writeln!(text, "  callees: {}", join_hex(&out.callees));
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    /// `disasm(image, addr)` — общий путь инструмента и ресурса
+    /// `vectre://{image}/disasm/{addr}`.
+    pub async fn read_disasm(
+        &self,
+        image: &str,
+        addr: u64,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ct, move |db, img| -> Answer<DisasmOut> {
+                let listing = vect_db::listing(db, img, Function::new(db, addr));
+                if listing.blocks.is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let mut text = format!("{addr:#x}: {} blocks\n", listing.blocks.len());
+                let blocks = listing
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        let marker = if b.start == addr { "*" } else { " " };
+                        let _ = writeln!(
+                            text,
+                            "{marker} {:#x}..{:#x} -> [{}]",
+                            b.start,
+                            b.end,
+                            join_hex(&b.succs)
+                        );
+                        let insns = b
+                            .insns
+                            .iter()
+                            .map(|i| {
+                                let bytes = hex(&i.bytes);
+                                let _ = writeln!(text, "{:#018x}  {bytes:<30}  {}", i.addr, i.text);
+                                InsnOut { addr: i.addr, bytes, text: i.text.clone() }
+                            })
+                            .collect();
+                        DisasmBlock { start: b.start, end: b.end, insns, succs: b.succs.clone() }
+                    })
+                    .collect();
+                Ok((text, DisasmOut { addr, blocks }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    /// `ssa(image, addr, raw)` — общий путь инструмента и ресурса
+    /// `vectre://{image}/ssa/{addr}`. Три исхода — как у `vectre ssa`:
+    /// отказы лифтера печатаются и за ними идёт текст `bail`; ошибка
+    /// построителя — цепочка `anyhow` (`{:?}`); успех — заголовок и тело.
+    pub async fn read_ssa(
+        &self,
+        image: &str,
+        addr: u64,
+        raw: bool,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ct, move |db, img| -> Answer<SsaOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let lifted = vir_low(db, img, f);
+                if !lifted.is_complete() {
+                    return Err(format!(
+                        "{}{addr:#x}: функция поднята не целиком, отказов {}",
+                        vect_print::ssa_refusals(&lifted.refused),
+                        lifted.refused.len()
+                    ));
+                }
+                let built = if raw {
+                    vect_db::queries::vir_ssa_raw(db, img, f)
+                } else {
+                    vect_db::queries::vir_ssa(db, img, f)
+                };
+                let ssa = match built {
+                    Ok(ssa) => ssa,
+                    Err(e) => {
+                        let chain = anyhow::Error::msg(e.to_string())
+                            .context(format!("{addr:#x}: SSA не построена"));
+                        return Err(format!("{chain:?}"));
+                    }
+                };
+                let bits = img.parsed(db).bits();
+                let text =
+                    vect_print::ssa_header(&path, bits, addr, lifted.end, ssa.blocks.len(), raw)
+                        + &vect_print::ssa_body(lifted, ssa);
+                let blocks = ssa
+                    .blocks
+                    .iter()
+                    .map(|b| SsaBlockOut {
+                        start: b.start,
+                        end: b.end,
+                        phis: b.phis.len(),
+                        ops: b.ops.len(),
+                        succs: b.succs.iter().map(|s| ssa.block(*s).start).collect(),
+                        preds: b.preds.iter().map(|p| ssa.block(*p).start).collect(),
+                    })
+                    .collect();
+                Ok((text, SsaOut { addr, end: ssa.end, raw, values: ssa.values.len(), blocks }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    /// `callers`/`callees`: список соседей по графу прямых вызовов.
+    async fn calls(
+        &self,
+        image: &str,
+        addr: u64,
+        callers: bool,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ct, move |db, img| -> Answer<CallsOut> {
+                if !functions(db, img).contains(&addr) {
+                    return Err(format!("{addr:#x} is not a function in {path}"));
+                }
+                let graph = vect_db::call_graph(db, img);
+                let side = if callers { &graph.callers } else { &graph.callees };
+                let items = side.get(&addr).cloned().unwrap_or_default();
+                let what = if callers { "callers" } else { "callees" };
+                let mut text = format!("{addr:#x}: {} {what}\n", items.len());
+                addr_lines(&mut text, &items);
+                Ok((text, CallsOut { addr, items }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+}
+
+/// `[0x1, 0x2]` — как печатает `vectre cfg`.
+fn join_hex(addrs: &[u64]) -> String {
+    let inner: Vec<String> = addrs.iter().map(|a| format!("{a:#x}")).collect();
+    format!("[{}]", inner.join(", "))
+}
+
+#[tool_router(vis = "pub(crate)")]
+impl VectServer {
+    #[tool(
+        name = "open",
+        description = "Открыть PE-образ; возвращает идентификатор образа для остальных инструментов. Число открытых образов ничем не ограничено, а каждый — база в памяти сервера (около 400 МиБ на прогретый образ размера kernel32): `close` освобождает",
+        output_schema = schema_for_type::<Opened>()
+    )]
+    async fn open(
+        &self,
+        Parameters(OpenArgs { path }): Parameters<OpenArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
+        // ждёт диска.
+        let (id, slot) = {
+            let ws = self.ws.clone();
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || ws.open(Path::new(&path)))
+                .await
+                .map_err(join_failed)?
+                .map_err(invalid)?
+        };
+        let image = slot.image();
+        let out = Opened {
+            image: id.0.clone(),
+            path,
+            bits: image.bits(),
+            base: image.base(),
+            entry: image.entry_point(),
+            sections: sections_of(image),
+        };
+        let entry = match out.entry {
+            Some(e) => format!("entry {e:#x}"),
+            None => "no entry point".to_owned(),
+        };
+        both(
+            format!(
+                "{id}: {}: {}-bit, base {:#x}, {entry}, {} sections",
+                out.path,
+                out.bits,
+                out.base,
+                out.sections.len()
+            ),
+            &out,
+        )
+    }
+
+    #[tool(
+        name = "close",
+        description = "Закрыть образ; его идентификатор больше не действует",
+        output_schema = schema_for_type::<Closed>()
+    )]
+    async fn close(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if !self.ws.close(&ImageId(image.clone())) {
+            return Err(invalid(format!("no such image: {image}")));
+        }
+        both(format!("closed {image}"), &Closed::default())
+    }
+
+    #[tool(
+        name = "images",
+        description = "Открытые образы: идентификатор, путь, разрядность, число патчей",
+        output_schema = schema_for_type::<ImagesOut>()
+    )]
+    async fn images(&self) -> Result<CallToolResult, McpError> {
+        let images: Vec<ImageInfo> = self
+            .ws
+            .list()
+            .into_iter()
+            .map(|(id, slot)| ImageInfo {
+                image: id.0,
+                path: slot.path.clone(),
+                bits: slot.bits(),
+                patches: slot.patch_count(),
+            })
+            .collect();
+        let text = if images.is_empty() {
+            "no images open\n".to_owned()
+        } else {
+            images.iter().map(image_line).collect()
+        };
+        both(text, &ImagesOut { images })
+    }
+
+    #[tool(
+        name = "sections",
+        description = "Секции образа: имя, адреса, исполняемость",
+        output_schema = schema_for_type::<SectionsOut>()
+    )]
+    async fn sections(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let (text, out) = slot
+            .with_db(ctx.ct, move |db, img| {
+                let sections = sections_of(img.parsed(db));
+                (sections_text(&path, &sections), SectionsOut { sections })
+            })
+            .await
+            .map_err(read_failed)?;
+        both(text, &out)
+    }
+
+    #[tool(
+        name = "entry",
+        description = "Точка входа образа (`null`, если её нет)",
+        output_schema = schema_for_type::<EntryOut>()
+    )]
+    async fn entry(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let addr = slot
+            .with_db(ctx.ct, move |db, img| img.parsed(db).entry_point())
+            .await
+            .map_err(read_failed)?;
+        let text = match addr {
+            Some(a) => format!("entry {a:#x}\n"),
+            None => "no entry point\n".to_owned(),
+        };
+        both(text, &EntryOut { addr })
+    }
+
+    #[tool(
+        name = "exports",
+        description = "Экспорты образа: имя и адрес",
+        output_schema = schema_for_type::<ExportsOut>()
+    )]
+    async fn exports(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let (text, out) = slot
+            .with_db(ctx.ct, move |db, img| {
+                let exports: Vec<ExportOut> = img
+                    .parsed(db)
+                    .exports()
+                    .into_iter()
+                    .map(|e| ExportOut { name: e.name, addr: e.addr })
+                    .collect();
+                let mut text = format!("{path}: {} exports\n", exports.len());
+                for e in &exports {
+                    let _ = writeln!(text, "  {:#018x}  {}", e.addr, e.name);
+                }
+                (text, ExportsOut { exports })
+            })
+            .await
+            .map_err(read_failed)?;
+        both(text, &out)
+    }
+
+    #[tool(
+        name = "imports",
+        description = "Импорты образа: DLL, имя или ординал, адрес ячейки IAT",
+        output_schema = schema_for_type::<ImportsOut>()
+    )]
+    async fn imports(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let (text, out) = slot
+            .with_db(ctx.ct, move |db, img| {
+                let imports: Vec<ImportOut> = vect_db::imports(db, img)
+                    .iter()
+                    .map(|i| ImportOut {
+                        dll: i.dll.clone(),
+                        name: i.name.clone(),
+                        ordinal: i.ordinal,
+                        iat_addr: i.iat_addr,
+                    })
+                    .collect();
+                let mut text = format!("{path}: {} imports\n", imports.len());
+                for i in &imports {
+                    let what = match (&i.name, i.ordinal) {
+                        (Some(n), _) => n.clone(),
+                        (None, Some(o)) => format!("#{o}"),
+                        (None, None) => "?".to_owned(),
+                    };
+                    let _ = writeln!(text, "  {:#018x}  {}!{what}", i.iat_addr, i.dll);
+                }
+                (text, ImportsOut { imports })
+            })
+            .await
+            .map_err(read_failed)?;
+        both(text, &out)
+    }
+
+    #[tool(
+        name = "bytes",
+        description = "Байты образа по адресу (не больше 4096): из страниц с патчами, где адрес в коде, иначе из образа",
+        output_schema = schema_for_type::<BytesOut>()
+    )]
+    async fn bytes(
+        &self,
+        Parameters(BytesArgs { image, addr, len }): Parameters<BytesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        if len == 0 || len > MAX_BYTES {
+            return Err(invalid(format!("len must be 1..={MAX_BYTES}, got {len}")));
+        }
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<BytesOut> {
+                let bytes = bytes_at(db, img, addr, len);
+                if bytes.is_empty() {
+                    return Err(format!("{addr:#x} is not in {path}"));
+                }
+                let mut text = String::new();
+                for (i, line) in bytes.chunks(16).enumerate() {
+                    let row: Vec<String> = line.iter().map(|b| format!("{b:02x}")).collect();
+                    let _ = writeln!(text, "{:#018x}  {}", addr + (i * 16) as u64, row.join(" "));
+                }
+                Ok((text, BytesOut { addr, hex: hex(&bytes) }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "find_bytes",
+        description = "Поиск шаблона байт (`\"48 8b ?? 05\"`, до 16 байт) по исполняемым секциям; находки по возрастанию, страницами",
+        output_schema = schema_for_type::<FindBytesOut>()
+    )]
+    async fn find_bytes(
+        &self,
+        Parameters(FindBytesArgs { image, pattern, cursor, limit }): Parameters<FindBytesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let parsed: Pattern = pattern.parse().map_err(invalid)?;
+        let limit = page_limit(limit)?;
+        let path = slot.path.clone();
+        let versioned = slot.clone();
+        let (hits, total, next_cursor) = slot
+            .with_db(ctx.ct, move |db, img| {
+                let version = versioned.version();
+                let hits = vect_db::find_bytes(db, img, &parsed);
+                cursor::page(&hits, cursor.as_deref(), limit, version)
+                    .map(|(page, next)| (page, hits.len(), next))
+            })
+            .await
+            .map_err(read_failed)?
+            .map_err(invalid)?;
+        let mut text = format!("{path}: {total} hits for {pattern}\n");
+        addr_lines(&mut text, &hits);
+        both(text, &FindBytesOut { hits, total, next_cursor })
+    }
+
+    #[tool(
+        name = "strings",
+        description = "Строки образа (ASCII и UTF-16, все секции) не короче `min_len` (по умолчанию 5), по адресу, страницами",
+        output_schema = schema_for_type::<StringsOut>()
+    )]
+    async fn strings(
+        &self,
+        Parameters(StringsArgs { image, min_len, cursor, limit }): Parameters<StringsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let limit = page_limit(limit)?;
+        let path = slot.path.clone();
+        let versioned = slot.clone();
+        let min_len = min_len.unwrap_or(DEFAULT_MIN_LEN);
+        let (items, total, next_cursor) = slot
+            .with_db(ctx.ct, move |db, img| {
+                let version = versioned.version();
+                let all: Vec<StringOut> = vect_db::strings(db, img)
+                    .iter()
+                    .filter(|s| s.text.len() >= min_len)
+                    .map(|s| StringOut {
+                        addr: s.addr,
+                        kind: match s.kind {
+                            StringKind::Ascii => "ascii",
+                            StringKind::Utf16 => "utf16",
+                        }
+                        .to_owned(),
+                        text: s.text.clone(),
+                    })
+                    .collect();
+                cursor::page(&all, cursor.as_deref(), limit, version)
+                    .map(|(page, next)| (page, all.len(), next))
+            })
+            .await
+            .map_err(read_failed)?
+            .map_err(invalid)?;
+        let mut text = format!("{path}: {total} strings of {min_len}+ characters\n");
+        for s in &items {
+            let _ = writeln!(text, "  {:#018x}  {:<5}  {}", s.addr, s.kind, s.text);
+        }
+        both(text, &StringsOut { items, total, next_cursor })
+    }
+
+    #[tool(
+        name = "functions",
+        description = "Найденные функции образа: адреса входов (с размером по `.pdata` и именем экспорта, где есть), страницами по 500; текст — как `vectre functions` для страницы: в его заголовке число функций страницы, всего — `total` в структуре",
+        output_schema = schema_for_type::<FunctionsOut>()
+    )]
+    async fn functions(
+        &self,
+        Parameters(FunctionsArgs { image, cursor, limit }): Parameters<FunctionsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let limit = page_limit(limit)?;
+        let path = slot.path.clone();
+        let versioned = slot.clone();
+        let (text, out) = slot
+            .with_db(ctx.ct, move |db, img| {
+                let version = versioned.version();
+                let found = functions(db, img);
+                let (page, next_cursor) = cursor::page(found, cursor.as_deref(), limit, version)?;
+                let image = img.parsed(db);
+                let sizes: BTreeMap<u64, u64> =
+                    function_bounds(db, img).iter().map(|&(s, e)| (s, e - s)).collect();
+                let names: BTreeMap<u64, String> =
+                    image.exports().into_iter().map(|e| (e.addr, e.name)).collect();
+                let text = vect_print::functions(&path, image.bits(), image.base(), &page);
+                let items = page
+                    .into_iter()
+                    .map(|addr| FunctionItem {
+                        addr,
+                        size: sizes.get(&addr).copied(),
+                        name: names.get(&addr).cloned(),
+                    })
+                    .collect();
+                Ok::<_, cursor::CursorError>((
+                    text,
+                    FunctionsOut { items, total: found.len(), next_cursor },
+                ))
+            })
+            .await
+            .map_err(read_failed)?
+            .map_err(invalid)?;
+        both(text, &out)
+    }
+
+    #[tool(
+        name = "function",
+        description = "Одна функция: имя экспорта, границы по `.pdata`, число блоков, кто её зовёт и кого зовёт она; первый вызов на большом образе строит граф вызовов (секунды на kernel32), дальше он в мемо",
+        output_schema = schema_for_type::<FunctionOut>()
+    )]
+    async fn function(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_function(&image, addr, ctx.ct).await
+    }
+
+    #[tool(
+        name = "disasm",
+        description = "Листинг функции по блокам CFG: адрес, байты и текст каждой инструкции, преемники блоков",
+        output_schema = schema_for_type::<DisasmOut>()
+    )]
+    async fn disasm(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_disasm(&image, addr, ctx.ct).await
+    }
+
+    #[tool(
+        name = "callers",
+        description = "Функции, зовущие данную прямым `call` (по графу прямых вызовов между найденными функциями); первый вызов на большом образе строит граф (секунды на kernel32), дальше он в мемо",
+        output_schema = schema_for_type::<CallsOut>()
+    )]
+    async fn callers(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.calls(&image, addr, true, ctx.ct).await
+    }
+
+    #[tool(
+        name = "callees",
+        description = "Функции, которые данная зовёт прямым `call` (по графу прямых вызовов между найденными функциями); первый вызов на большом образе строит граф (секунды на kernel32), дальше он в мемо",
+        output_schema = schema_for_type::<CallsOut>()
+    )]
+    async fn callees(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.calls(&image, addr, false, ctx.ct).await
+    }
+
+    #[tool(
+        name = "cfg",
+        description = "CFG функции: блоки с преемниками и предшественниками; текст — как `vectre cfg`",
+        output_schema = schema_for_type::<CfgOut>()
+    )]
+    async fn cfg(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<CfgOut> {
+                let graph = cfg(db, img, Function::new(db, addr));
+                let Some(entry) = graph.entry() else {
+                    return Err(not_code(addr, &path));
+                };
+                let text = vect_print::cfg(addr, graph);
+                let edges: Vec<(u64, Vec<u64>)> = graph
+                    .blocks()
+                    .map(|(_, b)| {
+                        (b.start, b.succs.iter().map(|s| graph.block(*s).start).collect())
+                    })
+                    .collect();
+                let preds = preds_of(&edges);
+                let blocks = graph
+                    .blocks()
+                    .zip(edges)
+                    .map(|((_, b), (start, succs))| CfgBlock {
+                        start,
+                        end: b.end,
+                        succs,
+                        preds: preds.get(&start).cloned().unwrap_or_default(),
+                    })
+                    .collect();
+                Ok((text, CfgOut { addr, entry: graph.block(entry).start, blocks }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "vir",
+        description = "VIR-Low входного блока функции, инструкция за инструкцией; текст — как `vectre vir`",
+        output_schema = schema_for_type::<VirOut>()
+    )]
+    async fn vir(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<VirOut> {
+                let f = Function::new(db, addr);
+                let graph = cfg(db, img, f);
+                // Текст `vectre vir` на адресе вне кода: `context("не код")`.
+                let Some(entry) = graph.entry() else {
+                    return Err("не код".to_owned());
+                };
+                let block = graph.block(entry);
+                let bits = img.parsed(db).bits();
+                // Счёт операций и отказов — из того же обхода, что и текст.
+                let vect_print::VirText { text, ops, refused } = vect_print::vir_counted(
+                    &path,
+                    bits,
+                    block,
+                    &PageSource::new(db, img),
+                    &disassembler(bits),
+                    &X86Lifter::new(bits),
+                );
+                Ok((text, VirOut { addr, start: block.start, end: block.end, ops, refused }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "ssa",
+        description = "SSA функции после проходов (`raw` — до них); текст — как `vectre ssa`; функция с отказами лифтера или без SSA — ответ с is_error и текстом отказа",
+        output_schema = schema_for_type::<SsaOut>()
+    )]
+    async fn ssa(
+        &self,
+        Parameters(SsaArgs { image, addr, raw }): Parameters<SsaArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_ssa(&image, addr, raw, ctx.ct).await
+    }
+
+    #[tool(
+        name = "census",
+        description = "Перепись покрытия лифтера по всему образу; текст — как `vectre census`",
+        output_schema = schema_for_type::<CensusOut>()
+    )]
+    async fn census(
+        &self,
+        Parameters(CensusArgs { image, top, intrinsics }): Parameters<CensusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let top = top.unwrap_or(DEFAULT_TOP);
+        let stop = self.stop_with(&ctx.ct);
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| {
+                let c = census_walk(db, img, &stop, &Progress::none())?;
+                Some(census_out(&path, img.parsed(db).bits(), c, top, intrinsics))
+            })
+            .await
+            .map_err(read_failed)?;
+        let (text, out) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
+        both(text, &out)
+    }
+
+    #[tool(
+        name = "ssa_census",
+        description = "Перепись SSA по всему образу: Low против SSA после проходов на `states` состояниях (по умолчанию 4); минуты на большом образе; текст — как `vectre ssa-census` без строки времени",
+        output_schema = schema_for_type::<SsaCensusOut>()
+    )]
+    async fn ssa_census(
+        &self,
+        Parameters(SsaCensusArgs { image, states }): Parameters<SsaCensusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let states = states_arg(states)?;
+        let stop = self.stop_with(&ctx.ct);
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| {
+                let c = ssa_census_walk(db, img, states, &stop, &Progress::none())?;
+                Some(ssa_census_out(&path, img.parsed(db).bits(), c))
+            })
+            .await
+            .map_err(read_failed)?;
+        let (text, out) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
+        both(text, &out)
+    }
+
+    #[tool(
+        name = "patch",
+        description = "Записать байты по адресу в коде образа (`hex`: `\"90 90\"` или `\"9090\"`, в пределах одной страницы); меняется база сервера, не файл; читатели видят новую версию, курсоры прежней отвергаются",
+        output_schema = schema_for_type::<PatchOut>()
+    )]
+    async fn patch(
+        &self,
+        Parameters(PatchArgs { image, addr, hex }): Parameters<PatchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let bytes = parse_hex(&hex).map_err(invalid)?;
+        // Патч ждёт, пока живые снимки отпустят базу, — ждать должен
+        // блокирующий поток, не исполнитель.
+        let outcome = tokio::task::spawn_blocking(move || slot.patch(addr, &bytes))
+            .await
+            .map_err(join_failed)?
+            .map_err(invalid)?;
+        both(
+            format!("patched {} bytes at {addr:#x}\n", outcome.applied),
+            &PatchOut { addr, applied: outcome.applied },
+        )
+    }
+
+    #[tool(
+        name = "patches",
+        description = "Журнал патчей образа в порядке применения: адрес, байты до и после, сколько `cfg` и `vir_ssa` исполнилось заново после каждого",
+        output_schema = schema_for_type::<PatchesOut>()
+    )]
+    async fn patches(
+        &self,
+        Parameters(ImageArgs { image }): Parameters<ImageArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let patches: Vec<PatchItem> = slot
+            .patches()
+            .into_iter()
+            .map(|p| PatchItem {
+                addr: p.addr,
+                old_hex: hex(&p.old),
+                new_hex: hex(&p.new),
+                reexecuted_since: ReexecutedOut {
+                    cfg: p.reexecuted_since.cfg,
+                    vir_ssa: p.reexecuted_since.vir_ssa,
+                },
+            })
+            .collect();
+        let mut text = format!("{}: {} patches\n", slot.path, patches.len());
+        for p in &patches {
+            let _ = writeln!(
+                text,
+                "  {:#018x}  {} -> {}  reexecuted cfg {}, vir_ssa {}",
+                p.addr, p.old_hex, p.new_hex, p.reexecuted_since.cfg, p.reexecuted_since.vir_ssa
+            );
+        }
+        both(text, &PatchesOut { patches })
+    }
+}
+
+/// Что останавливает перепись между функциями: токен запроса и токен
+/// остановки сервера (Ctrl-C) — любой из них. В rmcp 3.3 остановка сервера
+/// гасит и токен запроса, но обходчик смотрит на оба, чтобы не зависеть от
+/// этого свойства SDK;
+/// задача несёт один токен вычисления — её будущее `TaskManager::shutdown`
+/// роняет сам, и страж на токене гасит его.
+#[derive(Clone)]
+pub(crate) struct Stop(Vec<CancellationToken>);
+
+impl Stop {
+    pub(crate) fn any_of(tokens: impl IntoIterator<Item = CancellationToken>) -> Self {
+        Stop(tokens.into_iter().collect())
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.iter().any(CancellationToken::is_cancelled)
+    }
+}
+
+/// Перепись лифтера по функциям: `function_census` каждой, с проверкой
+/// `stop` между функциями и отчётом о ходе; в конце — `census`, чья свёртка
+/// по готовым мемо мгновенна. `None` — отменено.
+pub(crate) fn census_walk<'db>(
+    db: &'db Database,
+    img: ImageInput,
+    stop: &Stop,
+    progress: &Progress,
+) -> Option<&'db Census> {
+    let found = functions(db, img);
+    let total = found.len();
+    for (i, &f) in found.iter().enumerate() {
+        if stop.is_cancelled() {
+            return None;
+        }
+        vect_db::function_census(db, img, Function::new(db, f));
+        progress.step(i + 1, total);
+    }
+    Some(vect_db::census(db, img))
+}
+
+/// Текст и структура `census` из готовой переписи.
+pub(crate) fn census_out(
+    path: &str,
+    bits: u32,
+    c: &Census,
+    top: usize,
+    intrinsics: bool,
+) -> (String, CensusOut) {
+    let text = vect_print::census(path, bits, c, top, intrinsics);
+    let out = CensusOut {
+        functions: c.functions,
+        blocks: c.blocks,
+        insns: c.insns,
+        lifted: c.lifted,
+        intrinsic: c.intrinsic,
+        refused: c.refused,
+        by_code: c
+            .by_code
+            .iter()
+            .map(|(code, t)| CodeTally {
+                code: format!("{code:?}"),
+                seen: t.seen,
+                refused: t.refused,
+                intrinsic: t.intrinsic,
+            })
+            .collect(),
+    };
+    (text, out)
+}
+
+/// Перепись SSA по функциям: `ssa_verdict` каждой, с проверкой `stop`
+/// между функциями и отчётом о ходе; в конце — `ssa_census` по мемо.
+/// `None` — отменено.
+pub(crate) fn ssa_census_walk<'db>(
+    db: &'db Database,
+    img: ImageInput,
+    states: usize,
+    stop: &Stop,
+    progress: &Progress,
+) -> Option<&'db SsaCensus> {
+    let found = functions(db, img);
+    let total = found.len();
+    for (i, &f) in found.iter().enumerate() {
+        if stop.is_cancelled() {
+            return None;
+        }
+        vect_db::ssa_verdict(db, img, Function::new(db, f), states);
+        progress.step(i + 1, total);
+    }
+    Some(vect_db::ssa_census(db, img, states))
+}
+
+/// Текст и структура `ssa_census` из готовой переписи.
+pub(crate) fn ssa_census_out(path: &str, bits: u32, c: &SsaCensus) -> (String, SsaCensusOut) {
+    let text = vect_print::ssa_census(path, bits, c, None);
+    let finding = |(addr, what): &(u64, String)| Finding { addr: *addr, what: what.clone() };
+    let out = SsaCensusOut {
+        functions: c.functions,
+        complete: c.complete,
+        same: c.same,
+        same_error: c.same_error,
+        diverged: c.diverged.iter().map(finding).collect(),
+        liveness_violations: c.liveness_violations.iter().map(finding).collect(),
+        flags: FlagsOut {
+            low_flag_ops: c.flags.low_flag_ops,
+            ssa_flag_ops: c.flags.ssa_flag_ops,
+            ssa_flag_reads: c.flags.ssa_flag_reads,
+        },
+        states: c.states,
+        error_reasons: c.error_reasons.clone(),
+        incomplete_reasons: c.incomplete_reasons.clone(),
+    };
+    (text, out)
+}
+
+/// Строка `images` об одном образе — та же у ресурса `vectre://{image}`.
+pub(crate) fn image_line(i: &ImageInfo) -> String {
+    format!("{}: {}: {}-bit, {} patches\n", i.image, i.path, i.bits, i.patches)
+}
+
+/// Текст `sections` — тот же у ресурса `vectre://{image}`.
+pub(crate) fn sections_text(path: &str, sections: &[SectionOut]) -> String {
+    let mut text = format!("{path}: {} sections\n", sections.len());
+    for s in sections {
+        let _ = writeln!(
+            text,
+            "  {:<8} {:#x}..{:#x}{}",
+            s.name,
+            s.start,
+            s.end,
+            if s.executable { "  x" } else { "" }
+        );
+    }
+    text
+}
+
+/// Секции образа как структура ответа.
+pub(crate) fn sections_of(image: &vect_image::Image) -> Vec<SectionOut> {
+    image
+        .sections()
+        .iter()
+        .map(|s| SectionOut {
+            name: s.name.clone(),
+            start: s.start,
+            end: s.end,
+            executable: s.executable,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Progress, Stop, parse_hex, ssa_census_walk};
+    use tokio_util::sync::CancellationToken;
+
+    /// Обход обычного инструмента останавливает любой из двух токенов —
+    /// запроса или сервера: транспорт без сессий гасит первый сам, но
+    /// Ctrl-C гасит только второй.
+    #[test]
+    fn a_walk_stops_on_either_token() {
+        let path = r"C:\Windows\System32\notepad.exe";
+        let Ok(file) = std::fs::read(path) else {
+            eprintln!("skipping {path}: not present on this host");
+            return;
+        };
+        let (db, img) = vect_db::open(&file).unwrap();
+        let (request, shutdown) = (CancellationToken::new(), CancellationToken::new());
+        let stop = Stop::any_of([request.clone(), shutdown.clone()]);
+        let none = Progress::none();
+        shutdown.cancel();
+        assert!(ssa_census_walk(&db, img, 1, &stop, &none).is_none(), "shutdown ignored");
+        let stop = Stop::any_of([request.clone(), CancellationToken::new()]);
+        request.cancel();
+        assert!(ssa_census_walk(&db, img, 1, &stop, &none).is_none(), "request ignored");
+        let stop = Stop::any_of([CancellationToken::new(), CancellationToken::new()]);
+        assert!(ssa_census_walk(&db, img, 1, &stop, &none).is_some());
+    }
+
+    #[test]
+    fn hex_with_or_without_spaces_and_the_three_refusals() {
+        assert_eq!(parse_hex("90 90"), Ok(vec![0x90, 0x90]));
+        assert_eq!(parse_hex("9090"), Ok(vec![0x90, 0x90]));
+        assert_eq!(parse_hex(" 48 8B c4\n"), Ok(vec![0x48, 0x8b, 0xc4]));
+        assert_eq!(parse_hex("  "), Err("empty hex".to_owned()));
+        assert_eq!(parse_hex("909"), Err("hex has an odd number of digits (3)".to_owned()));
+        assert_eq!(parse_hex("zz"), Err("bad hex digit 'z'".to_owned()));
+    }
+}
