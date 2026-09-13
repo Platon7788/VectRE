@@ -40,14 +40,15 @@ fn win64_two_used_registers_are_two_confirmed_params() {
         s.params.iter().all(|p| p.confidence == Confidence::Confirmed && p.kind == ValueKind::Int)
     );
     assert_eq!(s.params[1].loc, ParamLoc::Reg(RDX));
-    // Ширина 8, а не 4: `lea eax, [rcx+rdx]` лифтер складывает в
-    // восьмибайтовой временной и пишет её в слот `IntZExt`-ом 8→8, не
-    // усекая до четырёх (отдельная неточность лифтера, см. отчёт), — узкой
-    // записи ядро тут не видит и отвечает шириной указателя. Четвёрку на
-    // настоящей узкой записи проверяет `a_tail_call_returns_what_reaches_the_jump`.
+    // Ширина 4, а не 8: `lea eax, [rcx+rdx]` считает адрес в ширине
+    // указателя, но пишет в `eax` уже усечённым до четырёх байт и
+    // зеро-расширенным в `rax` (задача 4b) — ядро видит настоящую
+    // четырёхбайтовую запись слота и отвечает шириной операнда, а не
+    // указателя. То же самое даёт `a_tail_call_returns_what_reaches_the_jump`
+    // на `mov eax, ecx`.
     assert_eq!(
         s.ret,
-        Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Hypothesis })
+        Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Hypothesis })
     );
     assert!(!s.noreturn);
     assert_eq!(s.purge, 0);
