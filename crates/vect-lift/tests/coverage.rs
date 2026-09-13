@@ -512,6 +512,15 @@ fn intrinsics(bits: u32) -> Vec<(&'static str, Vec<u8>)> {
         add("cvtsd2ss m64", &|a| a.cvtsd2ss(xmm0, qword_ptr(eax)));
     }
 
+    // Слово управления SSE: адрес через регистр стека, потому по режимам.
+    if bits == 64 {
+        add("stmxcsr", &|a| a.stmxcsr(dword_ptr(rsp + 8)));
+        add("ldmxcsr", &|a| a.ldmxcsr(dword_ptr(rsp + 8)));
+    } else {
+        add("stmxcsr", &|a| a.stmxcsr(dword_ptr(esp + 8)));
+        add("ldmxcsr", &|a| a.ldmxcsr(dword_ptr(esp + 8)));
+    }
+
     add("addpd", &|a| a.addpd(xmm0, xmm1));
     add("mulpd", &|a| a.mulpd(xmm0, xmm1));
     add("subpd", &|a| a.subpd(xmm0, xmm1));

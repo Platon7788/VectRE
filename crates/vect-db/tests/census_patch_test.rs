@@ -6,8 +6,8 @@
 //! хосте. Патч — первый из плана оракула (середина первого блока длиной ≥ 4,
 //! не вход функции).
 
-use vect_db::oracle::{SEED, plan_patches};
-use vect_db::queries::{Function, functions, vir_low};
+use vect_db::oracle::{PatchPlan, SEED, plan_patches};
+use vect_db::queries::{Function, functions};
 use vect_db::{
     Database, ImageInput, census, function_census, open, patch, ssa_census, ssa_verdict,
 };
@@ -51,6 +51,35 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
     reran
 }
 
+/// Первый патч плана, который меняет и перепись, и вердикт SSA своей
+/// функции — на отдельной базе, чтобы живая осталась нетронутой.
+///
+/// Байт, выбранный по `SEED` из середины блока, может лечь в префикс REX
+/// (`0x14001f875` — REX.W у `call qword [rip+…]`): текст листинга
+/// меняется, а VIR — нет, и salsa откатывает `vir_low` по дате, не доходя
+/// до вердикта. Такой патч ничего не пересчитывает и ничего не проверяет;
+/// тест целится в байт, который меняет подъём, а не ослабляет утверждения.
+fn aimed_target(file: &[u8], plan: &[PatchPlan]) -> PatchPlan {
+    for &t in plan {
+        let (mut scratch, img) = open(file).unwrap();
+        let f = Function::new(&scratch, t.function);
+        let before = (
+            function_census(&scratch, img, f).clone(),
+            ssa_verdict(&scratch, img, f, STATES).clone(),
+        );
+        patch(&mut scratch, t.addr, &[t.byte]).unwrap();
+        let f = Function::new(&scratch, t.function);
+        let after = (
+            function_census(&scratch, img, f).clone(),
+            ssa_verdict(&scratch, img, f, STATES).clone(),
+        );
+        if before.0 != after.0 && before.1 != after.1 {
+            return t;
+        }
+    }
+    panic!("no patch in the plan changes both the census and the verdict of its function");
+}
+
 #[test]
 fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_census_only_folds() {
     if !std::path::Path::new(NOTEPAD).exists() {
@@ -62,33 +91,21 @@ fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_c
     let all: Vec<u64> = functions(&db, img).clone();
     let before = (census(&db, img).insns, ssa_census(&db, img, STATES).functions);
     assert!(before.0 > 1000 && before.1 == all.len());
-    let plan = plan_patches(&db, img, 1, SEED);
-    let target = plan[0];
-    let low_before = format!("{:?}", vir_low(&db, img, Function::new(&db, target.function)).ir);
+    let target = aimed_target(&file, &plan_patches(&db, img, 32, SEED));
     db.take_executed();
 
     let reran = reexecuted_after(&mut db, img, &all, target.addr, target.byte);
-    let low_after = format!("{:?}", vir_low(&db, img, Function::new(&db, target.function)).ir);
     for (what, set) in
         [("function_census", &reran.function_census), ("ssa_verdict", &reran.ssa_verdict)]
     {
         let strangers: Vec<u64> = set.iter().copied().filter(|e| !reran.cfg.contains(e)).collect();
         assert!(strangers.is_empty(), "{what} re-executed where cfg was not: {strangers:x?}");
+        assert!(
+            set.contains(&target.function),
+            "{what} not re-executed for {:#x}",
+            target.function
+        );
     }
-    assert!(
-        reran.function_census.contains(&target.function),
-        "function_census not re-executed for {:#x}",
-        target.function
-    );
-    // Вердикт SSA пересчитывается там, где изменился подъём. Байт, выбранный
-    // по `SEED`, может лечь в бит REX, безразличный инструкции (`lea` по
-    // RIP не смотрит на REX.B): текст листинга и перепись меняются, VIR —
-    // нет, и salsa откатывает `vir_low` по дате, не доходя до вердикта.
-    assert!(
-        reran.ssa_verdict.contains(&target.function) || low_before == low_after,
-        "ssa_verdict not re-executed for {:#x} though its lift changed",
-        target.function
-    );
     // Перепись лифтера читает те же страницы, что `cfg`, — и пересчитывается
     // у тех же функций; вердикт SSA — только там, где изменился подъём.
     assert!(
@@ -120,13 +137,7 @@ fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_c
     ssa_census(&db, img, STATES);
     let mut names: Vec<String> = db.take_executed().iter().map(|e| name(e).to_owned()).collect();
     names.sort();
-    names.dedup();
-    // Свёртки пересчитываются сами и только сами — или не пересчитываются
-    // вовсе, если ни один вердикт не изменил значения (см. выше про REX).
-    assert!(
-        names.iter().all(|n| n == "census" || n == "ssa_census"),
-        "the folds re-executed more than themselves: {names:?}"
-    );
+    assert_eq!(names, ["census", "ssa_census"], "the folds re-executed more than themselves");
     assert_eq!(ssa_census(&db, img, STATES).functions, after.len());
 
     eprintln!(

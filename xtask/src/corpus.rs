@@ -278,6 +278,12 @@ fn build(root: &Path, msvc: &Msvc, t: &Target) -> anyhow::Result<()> {
     // плотная копия с теми же потоками (см. `msf`).
     let raw = fs::read(&pdb)?;
     let packed = crate::msf::compact(&raw).with_context(|| format!("{stem}: compacting pdb"))?;
+    // Равенство поток в поток — гарантия сборки, а не тестов: то, что
+    // ляжет в репозиторий, содержит ровно то, что выдал линкер.
+    ensure!(
+        crate::msf::read(&packed)? == crate::msf::read(&raw)?,
+        "{stem}: packed pdb differs from the linker's stream by stream"
+    );
     fs::write(&pdb, &packed)?;
     println!("    pdb {} -> {} bytes", raw.len(), packed.len());
     Ok(())

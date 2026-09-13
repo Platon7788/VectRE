@@ -221,19 +221,20 @@ impl<'db> PageSource<'db> {
 }
 
 impl CodeSource for PageSource<'_> {
-    /// `None`, если просят больше `HALO + 1` байт (ядра столько не просят,
-    /// а больше значило бы зависимость от двух страниц), если `addr` не в
-    /// коде или если байты кончаются раньше — как у `Image::bytes_at` у
-    /// конца образа.
+    /// Код — из страниц, данные — из образа. `None`, если просят больше
+    /// `HALO + 1` байт (ядра столько не просят, а больше значило бы
+    /// зависимость от двух страниц), если просят ноль байт, если диапазон
+    /// кода не помещается в страницу или если байты кончаются раньше — как
+    /// у `Image::bytes_at` у конца образа. Диапазон целиком вне
+    /// исполняемых секций отдаётся из `ImageInput.parsed` как есть; оба
+    /// конца проверяются, чтобы чтение, начавшееся в данных и залезшее в
+    /// код, не обошло страницы (и патчи) стороной.
     fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
-        if len > HALO + 1 {
+        if len == 0 || len > HALO + 1 {
             return None;
         }
-        let end = addr.checked_add(len as u64)?;
-        // Диапазон целиком вне кода — из образа, как есть. Оба конца
-        // проверяются, чтобы чтение, начавшееся в данных и залезшее в код,
-        // не обошло страницы (и патчи) стороной.
-        if !self.image.is_executable(addr) && !self.image.is_executable(end - 1) {
+        let last = addr.checked_add(len as u64 - 1)?;
+        if !self.image.is_executable(addr) && !self.image.is_executable(last) {
             return self.image.bytes_at(addr, len);
         }
         let (page, off) = self.db.pages().locate(addr)?;

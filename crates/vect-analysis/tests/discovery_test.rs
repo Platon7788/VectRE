@@ -373,3 +373,40 @@ fn a_function_without_pdata_is_bounded_by_the_next_range_for_tail_calls() {
     let found = discover_functions(&code, &dis, &[ORIGIN], &[(h_addr, h_addr + 1)]);
     assert_eq!(found, vec![ORIGIN, h_addr, g_addr], "{found:x?}");
 }
+
+#[test]
+fn a_jump_table_entry_named_as_a_value_stays_a_block_of_its_function() {
+    // Тот же `switch`, но `case 1` кладёт адрес `case 0` в регистр
+    // (`mov eax, offset case0`) — так после `call` в noreturn-функцию
+    // `recover_cfg` читает элементы таблицы как непосредственные операнды.
+    // Блок `case` — не функция.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut case0 = a.create_label();
+    let mut case1 = a.create_label();
+    let mut table = a.create_label();
+    a.jmp(dword_ptr(eax * 4 + 0x1234_5678u32)).expect("jmp through the table");
+    a.set_label(&mut case0).expect("label");
+    a.mov(eax, 0).expect("case 0");
+    a.ret().expect("ret");
+    a.set_label(&mut case1).expect("label");
+    a.mov(eax, 0x1234_5678u32).expect("case 1: mov eax, offset case0");
+    a.ret().expect("ret");
+    a.set_label(&mut table).expect("label");
+    a.db(&[0; 12]).expect("table placeholder");
+    let mut bytes = a.assemble(X86_CODE).expect("encodes");
+    let case0_addr = X86_CODE + 7;
+    let case1_addr = case0_addr + 6;
+    let table_addr = case1_addr + 6;
+    bytes[3..7].copy_from_slice(&le32(table_addr));
+    let m = (case1_addr - X86_CODE) as usize;
+    bytes[m + 1..m + 5].copy_from_slice(&le32(case0_addr));
+    let t = (table_addr - X86_CODE) as usize;
+    bytes[t..t + 4].copy_from_slice(&le32(case0_addr));
+    bytes[t + 4..t + 8].copy_from_slice(&le32(case1_addr));
+    bytes[t + 8..t + 12].copy_from_slice(&[0xCC; 4]);
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, vec![]) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
+    assert_eq!(found, vec![X86_CODE], "{found:x?}");
+}

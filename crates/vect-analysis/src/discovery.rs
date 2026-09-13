@@ -147,9 +147,14 @@ pub fn discover_functions(
                 queue.push((target, function));
             }
         }
-        candidates.extend(
-            pointed.into_iter().filter(|&t| !found.contains(&t) && sane_function(code, dis, t)),
-        );
+        // Цель таблицы переходов — блок своей функции, не функция, откуда бы
+        // ни пришёл указатель на неё: после `call` в функцию, которая не
+        // возвращается, `recover_cfg` проваливается в таблицу за ней, и её
+        // элементы читаются как непосредственные операнды (lua x86 /O2,
+        // `luaV_execute`: `imul eax,[edx],426A74h` — это два слота таблицы).
+        candidates.extend(pointed.into_iter().filter(|&t| {
+            !found.contains(&t) && !scanned.contains(&t) && sane_function(code, dis, t)
+        }));
 
         for target in candidates {
             if code.is_executable(target) && found.insert(target) {
@@ -167,7 +172,7 @@ pub fn discover_functions(
 /// Цели безусловных прямых `jmp` из CFG в адреса вне `own` — диапазона,
 /// который считается своим кодом функции, — и вне всех диапазонов `bounds`:
 /// хвостовые вызовы листовых функций.
-pub fn tail_jumps(
+pub(crate) fn tail_jumps(
     code: &dyn CodeSource,
     dis: &Disassembler,
     cfg: &Cfg,
@@ -196,7 +201,7 @@ fn next_bound_after(bounds: &[(u64, u64)], function: u64) -> Option<u64> {
 /// диапазоны `.pdata` образа — блок `case` может лежать во фрагменте функции
 /// с собственной записью.
 #[derive(Clone, Copy, Debug)]
-pub struct Owner<'a> {
+pub(crate) struct Owner<'a> {
     pub function: u64,
     pub limit: Option<u64>,
     pub bounds: &'a [(u64, u64)],
@@ -216,7 +221,7 @@ impl Owner<'_> {
 /// Адреса, названные операндами инструкций CFG: значения и обращения к
 /// памяти, в порядке обхода, с повторами.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct OperandReferences {
+pub(crate) struct OperandReferences {
     pub values: Vec<u64>,
     pub memory: Vec<u64>,
     /// Смещения `[base+index*4+disp]` — см. `Decoded::indexed_disp`.
@@ -225,7 +230,7 @@ pub struct OperandReferences {
 
 /// `Decoded::value_ref`, `Decoded::mem_ref` и `Decoded::indexed_disp` каждой
 /// инструкции CFG.
-pub fn operand_references(
+pub(crate) fn operand_references(
     code: &dyn CodeSource,
     dis: &Disassembler,
     cfg: &Cfg,
@@ -253,7 +258,7 @@ const MAX_TABLE_SLOTS: usize = 4096;
 /// пока слот — ноль или указатель внутрь образа; исполняемые указатели,
 /// похожие на код, — в `out`. Слот, уже пройденный из другого якоря
 /// (`walked`), кончает проход: дальше всё уже прочитано.
-pub fn pointer_table(
+pub(crate) fn pointer_table(
     code: &dyn CodeSource,
     dis: &Disassembler,
     ptr: usize,
@@ -286,7 +291,7 @@ pub fn pointer_table(
 /// ([`Owner::owns_block`]). Первый слот, что не таков, — конец таблицы: за
 /// ней идёт байтовая таблица индексов или следующая функция, и ни то ни
 /// другое такого числа не образует.
-pub fn jump_table(
+pub(crate) fn jump_table(
     code: &dyn CodeSource,
     dis: &Disassembler,
     ptr: usize,
@@ -297,7 +302,7 @@ pub fn jump_table(
 }
 
 /// То же для таблицы RVA на x64: элемент — 32 бита, адрес — `base + RVA`.
-pub fn rva_table(
+pub(crate) fn rva_table(
     code: &dyn CodeSource,
     dis: &Disassembler,
     base: u64,
@@ -338,7 +343,7 @@ fn read_pointer(code: &dyn CodeSource, slot: u64, ptr: usize) -> Option<u64> {
 /// внутри образа. Так отсеиваются данные в исполняемой секции, первые
 /// байты которых `Disassembler::plausible_code` пропустил: GUID, у которого
 /// `push`/`pop` в начале, а `aaa` и `retf` — дальше.
-pub fn sane_function(code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
+pub(crate) fn sane_function(code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
     let cfg = recover_cfg(code, dis, addr, None);
     let mut ranges: Vec<(u64, u64)> = cfg.blocks().map(|(_, b)| (b.start, b.end)).collect();
     if ranges.is_empty() {
