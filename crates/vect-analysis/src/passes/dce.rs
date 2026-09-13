@@ -32,6 +32,13 @@ use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaBlock, SsaFunc, Value
 /// значение, которое никто не читает, всё равно может отказать по странице,
 /// и оракул сравнивает отказы.
 ///
+/// Вызов остаётся всегда, а его значения (`Origin::Call`) — как обычные:
+/// версия волатильного слота после вызова живёт, если её кто-то читает или
+/// она доходит до точки выхода, и удаляется иначе — флаги после вызова
+/// мертвы, как флаги везде. После вызова текущая версия каждого
+/// волатильного слота — его `Call`-значение, и именно оно, а не версия до
+/// вызова, укореняется на следующей точке выхода.
+///
 /// После прохода `values` перенумерованы (`SsaFunc::compact`), и
 /// `live_out_candidates` **неполон**: записи про удалённые значения
 /// выброшены — флаги и версии, не дошедшие ни до одной точки выхода.
@@ -52,6 +59,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
 
     // 1. Корни.
     let starts: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
+    let call_results = f.call_results();
     for b in &f.blocks {
         for op in &b.ops {
             if !has_effect(op.code) {
@@ -66,7 +74,7 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
                 mark(o, &mut live, &mut work);
             }
         }
-        for v in reaching_roots(f, b, &starts) {
+        for v in reaching_roots(f, b, &starts, &call_results) {
             mark(v, &mut live, &mut work);
         }
     }
@@ -98,7 +106,13 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
         .values
         .iter()
         .enumerate()
-        .map(|(i, d)| d.origin != Origin::Entry && !defined[i])
+        .map(|(i, d)| match d.origin {
+            Origin::Entry => false,
+            // Вызов остаётся (`has_effect`), так что живое значение вызова
+            // определено; мёртвое — выбрасывается, как мёртвый выход.
+            Origin::Call { .. } => !live[i],
+            Origin::Op | Origin::Phi => !defined[i],
+        })
         .collect();
     f.compact(&removed)
 }
@@ -133,14 +147,21 @@ fn has_effect(c: OpCode) -> bool {
 /// регистром не является: снаружи её не видят.
 ///
 /// Перед каждой операцией, которая может отдать управление наружу, всё
-/// текущее в `cur` — корень: `Call`/`CallInd`, `Return`, `BranchInd`,
-/// `Branch`/`CBranch` на адрес не из `starts` (начал блоков). И в конце
+/// текущее в `cur` — корень: `Call`/`CallInd` (вызываемый видит регистры —
+/// аргументы лежат в волатильных), `Return`, `BranchInd`,
+/// `Branch`/`CBranch` на адрес не из `starts` (начал блоков). После вызова
+/// его `Call`-значения перекрывают свои слоты в `cur`. И в конце
 /// блока, если он может провалиться наружу: `b.end` не начало блока — за
 /// ним нет лидера, `recover_cfg` с границей сразу за инструкцией не заводит
 /// его, и дуги нет, — или преемников нет вовсе. Провалиться за `jmp` нельзя,
 /// но корень там лишний, а не ложный: лишняя живая версия — это лишнее
 /// определение в печати, а не расхождение.
-fn reaching_roots(f: &SsaFunc, b: &SsaBlock, starts: &FxHashSet<u64>) -> Vec<ValueId> {
+fn reaching_roots(
+    f: &SsaFunc,
+    b: &SsaBlock,
+    starts: &FxHashSet<u64>,
+    call_results: &FxHashMap<u64, Vec<ValueId>>,
+) -> Vec<ValueId> {
     let mut cur: FxHashMap<Varnode, SmallVec<[ValueId; 2]>> = FxHashMap::default();
     for &pred in &b.preds {
         for &(slot, v) in &f.block(pred).live_out_candidates {
@@ -182,6 +203,13 @@ fn reaching_roots(f: &SsaFunc, b: &SsaBlock, starts: &FxHashSet<u64>) -> Vec<Val
             && slot.space == Space::Register
         {
             cur.insert(slot, SmallVec::from_slice(&[o]));
+        }
+        if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+            for &v in call_results.get(&op.addr).into_iter().flatten() {
+                if let Location::Slot(slot) = f.values[v.index()].location {
+                    cur.insert(slot, SmallVec::from_slice(&[v]));
+                }
+            }
         }
     }
     if b.succs.is_empty() || !starts.contains(&b.end) {

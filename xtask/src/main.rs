@@ -5,13 +5,25 @@
 
 #![forbid(unsafe_code)]
 
+mod corpus;
+mod ghidra;
+mod msf;
+mod msvc;
+mod traps;
+
 use std::process::Command;
 
 fn main() -> anyhow::Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("fuzz") => fuzz(),
+        Some("corpus") => corpus::corpus(&args[1..]),
+        Some("traps") => traps::traps(&args[1..]),
+        Some("compare-ghidra") => ghidra::compare_ghidra(&args[1..]),
         other => {
-            eprintln!("usage: cargo xtask fuzz\n  (got: {other:?})");
+            eprintln!(
+                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all]>\n  (got: {other:?})"
+            );
             std::process::exit(2);
         }
     }

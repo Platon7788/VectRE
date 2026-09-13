@@ -4,8 +4,8 @@
 
 use vect_disasm::Disassembler;
 use vect_ir::{BlockId, Cfg, FuncIr};
-use vect_lift::LiftError;
 use vect_lift::x86::X86Lifter;
+use vect_lift::{LiftError, Lifter as _};
 
 use crate::CodeSource;
 
@@ -35,6 +35,9 @@ pub struct LiftedFunc {
     /// `Machine::run`/`run_ssa`: переход на этот адрес — обычный выход из
     /// функции, а переход выше него — уход за её пределы.
     pub end: u64,
+    /// Режим лифтера — 64 или 32. Его спрашивает построитель SSA: что вызов
+    /// портит и на сколько вызываемый двигает стек, у режимов разное.
+    pub bits: u32,
 }
 
 impl LiftedFunc {
@@ -54,6 +57,11 @@ impl LiftedFunc {
 /// Отказ лифтера на инструкции не останавливает подъём: он записывается в
 /// [`Refusal`], а обход блока продолжается со следующей инструкции — так же,
 /// как `vir` в `vect-cli` печатает отказ и идёт дальше.
+///
+/// Блок, начинающийся внутри инструкции предыдущего (переход в середину
+/// инструкции: патч байта, обфускация, данные под видом кода), — тоже
+/// отказ, а не паника арены: такой блок в `FuncIr` не кладётся, а функция
+/// честно поднята не целиком.
 pub fn lift_function(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -69,7 +77,20 @@ pub fn lift_function(
     let entry = cfg.entry().map_or(0, |e| cfg.block(e).start);
     let end = order.iter().map(|(_, b)| b.end).max().unwrap_or(entry);
 
+    let mut prev_end = 0u64;
     for (id, block) in order {
+        if block.start < prev_end {
+            refused.push(Refusal {
+                block: id,
+                addr: block.start,
+                error: LiftError::Unsupported(format!(
+                    "блок {:#x}..{:#x} начинается внутри инструкции предыдущего",
+                    block.start, block.end
+                )),
+            });
+            continue;
+        }
+        prev_end = block.end;
         let first = ir.len();
         let mut at = block.start;
         while at < block.end {
@@ -113,5 +134,5 @@ pub fn lift_function(
         ir.add_block(id, block.start, block.end, first..ir.len());
     }
 
-    LiftedFunc { ir, refused, entry, end }
+    LiftedFunc { ir, refused, entry, end, bits: u32::from(lifter.pointer_size()) * 8 }
 }

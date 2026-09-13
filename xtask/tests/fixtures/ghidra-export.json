@@ -1,0 +1,87 @@
+{
+ "program": "sample.exe",
+ "base": 5368709120,
+ "language": "x86:LE:64:default",
+ "functions": [
+  {
+   "addr": 5368713216,
+   "len": 16,
+   "name": "FUN_140001000",
+   "thunk": false,
+   "signature": "int FUN_140001000(void)",
+   "ranges": [
+    [
+     5368713216,
+     5368713232
+    ]
+   ]
+  },
+  {
+   "addr": 5368713232,
+   "len": 6,
+   "name": "thunk_FUN_140001010",
+   "thunk": true,
+   "signature": "void thunk_FUN_140001010(void)",
+   "ranges": [
+    [
+     5368713232,
+     5368713238
+    ]
+   ]
+  },
+  {
+   "addr": 5368713248,
+   "len": 32,
+   "name": "FUN_140001020",
+   "thunk": false,
+   "signature": "undefined FUN_140001020(void)",
+   "ranges": [
+    [
+     5368713248,
+     5368713280
+    ]
+   ]
+  },
+  {
+   "addr": 5368713472,
+   "len": 48,
+   "name": "FUN_140001100",
+   "thunk": false,
+   "signature": "undefined8 FUN_140001100(long param_1)",
+   "ranges": [
+    [
+     5368713472,
+     5368713504
+    ],
+    [
+     5368713520,
+     5368713536
+    ]
+   ]
+  }
+ ],
+ "decompile_limit": 500,
+ "decompiled": [
+  {
+   "addr": 5368713216,
+   "ok": true,
+   "goto_count": 0,
+   "lines": 50,
+   "c": "int f(void)\n{\n  return 1;\n}\n"
+  },
+  {
+   "addr": 5368713248,
+   "ok": true,
+   "goto_count": 3,
+   "lines": 100
+  },
+  {
+   "addr": 5368713472,
+   "ok": false,
+   "goto_count": 0,
+   "lines": 0,
+   "error": "timeout"
+  }
+ ],
+ "decompile_ms": 1234
+}

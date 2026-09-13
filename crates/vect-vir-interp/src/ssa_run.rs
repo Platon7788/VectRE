@@ -4,9 +4,10 @@
 //! и `run` гоняет Low: φ разрешаются по предшественнику (из какого блока
 //! пришли), каждое определение со слотом пишется **сквозь** в регистровый
 //! файл — так регистры после исполнения сравнимы с исполнением Low тем же
-//! кодом, — а `Call`/`CallInd` всегда останавливается на `Left(цель)`.
-//! Разбор адресов — по началам блоков; чем это отличается от `run`, сказано
-//! у самого метода.
+//! кодом, — а `Call`/`CallInd` возвращается: волатильные слоты получают
+//! синтетику по адресу вызова ([`crate::clobber`]), значения `Origin::Call`
+//! этого вызова — те же числа, исполнение идёт дальше. Разбор адресов — по
+//! началам блоков; чем это отличается от `run`, сказано у самого метода.
 //!
 //! Арифметика здесь не переписывается: каждая `SsaOp` переводится в `Op`
 //! над временными варнодами и отдаётся `step_op`. Так у оракула 2 две
@@ -16,7 +17,7 @@
 use rustc_hash::FxHashMap;
 use vect_ir::{BlockId, Location, Op, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
 
-use crate::{InterpError, Machine, Stop};
+use crate::{InterpError, Machine, Stop, clobber};
 
 /// Смещение временных, через которые SSA-значения проходят в `step_op`.
 /// Заведомо выше временных лифтера: те нумеруются с нуля внутри инструкции.
@@ -52,10 +53,36 @@ impl Machine {
     /// Переходы — по адресу: `exit` — выход, **начало блока** — этот блок,
     /// всё остальное — `Left`. Блок, чья последняя операция перехода не
     /// взяла, проваливается в блок, начинающийся на его `end`; нет такого
-    /// блока — `end` разбирается как цель перехода. Вызов — всегда `Left` на
-    /// цель, даже когда цель — блок этой же функции: у такого блока нет
+    /// блока — `end` разбирается как цель перехода. Косвенный переход и
+    /// возврат (`BranchInd`, `Return`) — уход `Left(цель)`, куда бы ни
+    /// вели, даже на начало блока этой же функции: `recover_cfg` не
+    /// проводит от них дуг, и у φ блока-цели нет аргумента для такого
+    /// предшественника — таблица переходов `jmp rcx` в kernel32
+    /// (`0x180004391`, B0, задача 4) уводила Low в блок, где SSA читала
+    /// значение без определения. Обе стороны останавливаются там, где
+    /// кончается известный CFG ([`Machine::run`] — тем же правилом).
+    /// Правило здесь — по опкоду (`is_indirect`), а обосновано отсутствием
+    /// дуги; это одно и то же, пока `recover_cfg` не проводит дуг от
+    /// `BranchInd`/`Return`. Когда B3 их проведёт, преемники должны
+    /// попасть в `BlockIr`, а правило — стать «нет дуги на цель → `Left`»
+    /// в обоих исполнителях одним коммитом.
+    /// Вызов — возврат, а не
+    /// переход, даже когда цель — блок этой же функции: у такого блока нет
     /// предшественника «середина вызывающего», и его версии там ещё не
-    /// произведены (см. [`Machine::run`]).
+    /// произведены (см. [`Machine::run`]). На вызове машина портит
+    /// волатильные слоты ([`Machine::clobber`] по `op.addr`) — независимо от
+    /// того, какие из значений `Origin::Call` этого вызова пережили DCE:
+    /// регистровый файл обязан совпасть с `run`, а мёртвое определение
+    /// никто не читает; выжившим присваиваются те же числа. Возврат стека —
+    /// явная операция построителя вслед за вызовом, машина его здесь не
+    /// двигает.
+    ///
+    /// Синтетический вход ([`SsaFunc::synthetic_entry`]) начинается там же,
+    /// где настоящий, и по адресу не находится: `entry`, равный его началу,
+    /// — это он сам, а всякий переход на тот же адрес — настоящий вход, φ
+    /// которого ждут предшественника-по-ребру, а не синтетику. Операций у
+    /// него нет, так что он проваливается в настоящий вход, не тратя
+    /// топлива: в Low такого перехода нет, и счёт обеих сторон совпадает.
     ///
     /// **Отличие от [`Machine::run`].** `run` при блоках разбирает цель
     /// *внутри* блока (адрес не на начале — `nop`, первая операция по адресу
@@ -85,8 +112,11 @@ impl Machine {
                 vals[i] = Some(self.read_wide(&slot)?);
             }
         }
+        let call_results = f.call_results();
 
-        let by_start: FxHashMap<u64, BlockId> = f.blocks.iter().map(|b| (b.start, b.id)).collect();
+        let synthetic = f.synthetic_entry.then_some(f.entry);
+        let by_start: FxHashMap<u64, BlockId> =
+            f.blocks.iter().filter(|b| Some(b.id) != synthetic).map(|b| (b.start, b.id)).collect();
         let resolve = |t: u64| -> Target {
             if t == exit {
                 return Target::Stop(Stop::Exit);
@@ -97,9 +127,12 @@ impl Machine {
             }
         };
 
-        let mut cur = match resolve(entry) {
-            Target::Block(b) => b,
-            Target::Stop(s) => return Ok(s),
+        let mut cur = match synthetic {
+            Some(s) if f.block(s).start == entry && entry != exit => s,
+            _ => match resolve(entry) {
+                Target::Block(b) => b,
+                Target::Stop(s) => return Ok(s),
+            },
         };
         let mut prev: Option<BlockId> = None;
         let mut spent = 0usize;
@@ -121,12 +154,14 @@ impl Machine {
 
             let mut taken: Option<u64> = None;
             for op in &block.ops {
-                if spent == fuel {
-                    return Err(InterpError::OutOfFuel { fuel });
-                }
-                spent += 1;
                 self.next = None;
                 let low = self.materialize(f, &vals, op)?;
+                if crate::is_control(&low) {
+                    if spent == fuel {
+                        return Err(InterpError::OutOfFuel { fuel });
+                    }
+                    spent += 1;
+                }
                 self.step_op(&low)?;
                 if let Some(out) = op.output {
                     let v = self.read_wide(&scratch(out, f.values[out.index()].size))?;
@@ -134,6 +169,15 @@ impl Machine {
                 }
                 if let Some(t) = self.next.take() {
                     if crate::is_call(&low) {
+                        self.clobber(op.addr)?;
+                        for &v in call_results.get(&op.addr).into_iter().flatten() {
+                            if let Location::Slot(slot) = f.values[v.index()].location {
+                                self.define(f, &mut vals, v, clobber::synthetic(op.addr, &slot))?;
+                            }
+                        }
+                        continue;
+                    }
+                    if crate::is_indirect(&low) {
                         return Ok(Stop::Left(t));
                     }
                     taken = Some(t);

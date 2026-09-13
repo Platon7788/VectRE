@@ -36,6 +36,8 @@ vect-vir-interp = { path = "crates/vect-vir-interp" }
 vect-lift     = { path = "crates/vect-lift" }
 vect-db       = { path = "crates/vect-db" }
 vect-print    = { path = "crates/vect-print" }
+vect-decomp   = { path = "crates/vect-decomp" }
+vect-symbols  = { path = "crates/vect-symbols" }
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.
@@ -48,6 +50,10 @@ smallvec   = "1.16"
 salsa      = "0.28.2"
 clap       = { version = "4.6", features = ["derive"] }
 proptest   = { version = "1.11", default-features = false, features = ["std", "bit-set"] }
+# Правда о функциях корпуса (стадия B0, задача 5): `pdb2` читает PDB, `sha2`
+# сверяет контрольную сумму тарбола lua в `xtask corpus`.
+pdb2       = "0.10.2"
+sha2       = "0.10"
 
 # MCP-сервер (стадия F). `rmcp` приколочен к одной версии: сервер держится на
 # его макросах и транспорте, и минорный апгрейт SDK — отдельное решение, а не

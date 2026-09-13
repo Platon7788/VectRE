@@ -187,3 +187,41 @@ fn every_modelled_register_lies_inside_exactly_one_slot() {
     }
     assert!(!layout.is_flag(Varnode::reg(0, 8)));
 }
+
+#[test]
+fn the_call_model_names_the_same_slots_as_this_register_file() {
+    // `vect-vir-interp::clobber` не зависит от `vect-lift` и называет
+    // волатильные слоты смещениями. Что это смещения *этого* файла — общие
+    // по `n * 8`, флаги по `FLAGS_BASE`, xmm по `XMM_BASE`, — проверяется
+    // здесь, по именам iced, а не по числам.
+    use vect_vir_interp::clobber::{stack_pointer, volatile_slots};
+
+    let win64 = volatile_slots(64);
+    let expect_gp = [R::RAX, R::RCX, R::RDX, R::R8, R::R9, R::R10, R::R11];
+    for (slot, reg) in win64.iter().filter(|s| s.size == 8).zip(expect_gp) {
+        assert_eq!(*slot, regfile::varnode_of(reg).unwrap(), "{reg:?}");
+    }
+    let xmm: Vec<Varnode> = win64.iter().filter(|s| s.size == 16).copied().collect();
+    assert_eq!(xmm, (0..6).map(regfile::xmm).collect::<Vec<_>>());
+    let flags: Vec<Varnode> = win64.iter().filter(|s| s.size == 1).copied().collect();
+    assert_eq!(flags, [CF, PF, AF, ZF, SF, OF]);
+    assert!(!flags.contains(&DF), "DF по ABI через вызов не меняется");
+    assert_eq!(win64.len(), 7 + 6 + 6);
+
+    let x86 = volatile_slots(32);
+    let expect_gp = [R::RAX, R::RCX, R::RDX];
+    for (slot, reg) in x86.iter().filter(|s| s.size == 8).zip(expect_gp) {
+        assert_eq!(*slot, regfile::varnode_of(reg).unwrap(), "{reg:?}");
+    }
+    let xmm: Vec<Varnode> = x86.iter().filter(|s| s.size == 16).copied().collect();
+    assert_eq!(xmm, (0..8).map(regfile::xmm).collect::<Vec<_>>());
+    assert_eq!(x86.len(), 3 + 8 + 6);
+
+    assert_eq!(stack_pointer(64), regfile::varnode_of(R::RSP).unwrap());
+    assert_eq!(stack_pointer(32), regfile::varnode_of(R::ESP).unwrap());
+    // Каждый волатильный слот — целый слот раскладки.
+    let layout = regfile::layout();
+    for s in win64.iter().chain(&x86) {
+        assert_eq!(layout.slot_of(*s), Some(*s), "{s}");
+    }
+}

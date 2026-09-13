@@ -15,3 +15,7 @@
 # инструкцией.
 [build]
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# `cargo xtask <cmd>` — инструменты сборки из `xtask/` (fuzz, corpus).
+[alias]
+xtask = "run -p xtask --"

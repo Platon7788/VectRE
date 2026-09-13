@@ -403,9 +403,9 @@ fn reading_a_value_nobody_defined_is_an_error_not_a_panic() {
 
 #[test]
 fn a_phi_in_the_entry_block_on_first_entry_is_an_error_not_a_panic() {
-    // Вход с предшественником построитель отказывает (R4), но исполнитель
-    // получает `SsaFunc` откуда угодно — и на φ без предшественника обязан
-    // ответить ошибкой.
+    // Входу с предшественником построитель ставит синтетический блок (B0,
+    // задача 4), но исполнитель получает `SsaFunc` откуда угодно — и на φ
+    // без предшественника обязан ответить ошибкой.
     let mut cb = CfgBuilder::new(0x100);
     let b0 = cb.add_block(0x100, 0x110);
     let mut f = SsaFunc::new(layout(), b0, 0x100, 0x110);
@@ -424,20 +424,25 @@ fn a_phi_in_the_entry_block_on_first_entry_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn a_call_into_a_block_of_the_same_function_leaves() {
+fn a_call_into_a_block_of_the_same_function_returns_without_executing_it() {
     // Вызов — не ребро CFG: у второго блока нет предшественника «середина
     // первого», и его версии считают, что первый блок исполнился до конца.
     // Исполнять его по вызову значило бы читать ещё не произведённые
-    // значения; на уровне функции вызов — уход, куда бы он ни вёл.
+    // значения; на уровне функции вызов возвращается, куда бы он ни вёл
+    // (B0, задача 3): блок вызываемого по вызову не исполняется, операция
+    // после — да; первый блок уходит на выход переходом, чтобы не
+    // провалиться во второй. `R3` здесь — `rbx`, неволатильный: вызов его
+    // не портит.
     let mut cb = CfgBuilder::new(0x100);
     let b0 = cb.add_block(0x100, 0x110);
     let b1 = cb.add_block(0x110, 0x120);
     let mut f = SsaFunc::new(layout(), b0, 0x100, 0x120);
     let after = slot(&mut f, R1, Origin::Op);
-    let inside = slot(&mut f, R0, Origin::Op);
+    let inside = slot(&mut f, R3, Origin::Op);
     let mut head = block(b0, 0x100, 0x110, &[b1], &[]);
     head.ops.push(op(OpCode::Call, None, &[c(0x110, 8)], 0x100));
     head.ops.push(op(OpCode::Copy, Some(after), &[c(2, 8)], 0x105));
+    head.ops.push(op(OpCode::Branch, None, &[c(0x120, 8)], 0x108));
     f.add_block(head);
     let mut callee = block(b1, 0x110, 0x120, &[], &[b0]);
     callee.ops.push(op(OpCode::Copy, Some(inside), &[c(1, 8)], 0x110));
@@ -445,7 +450,81 @@ fn a_call_into_a_block_of_the_same_function_leaves() {
     assert_eq!(f.validate(), Ok(()));
 
     let mut m = Machine::new(REGS);
+    assert_eq!(m.run_ssa(&f, 0x100, 0x120, 100).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&R3).unwrap(), 0, "блок за вызовом не исполняется");
+    assert_eq!(m.read(&R1).unwrap(), 2, "операция после вызова исполняется");
+}
+
+/// Вход внутри цикла с синтетическим входным блоком — как строит
+/// `build_ssa` (B0, задача 4): `b0 @ 0x100: r0 = φ(front: r0₀, b0: r0');
+/// r0' = r0 - 1; CBranch 0x100, (r0' != 0)`; выход — 0x110.
+fn synthetic_entry_func() -> SsaFunc {
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let mut f = SsaFunc::new(layout(), b0, 0x100, 0x110);
+    let r0_in = slot(&mut f, R0, Origin::Entry);
+    let cnt = slot(&mut f, R0, Origin::Phi);
+    let cnt_next = slot(&mut f, R0, Origin::Op);
+    let again = scratch(&mut f, 1);
+    let mut b = block(b0, 0x100, 0x110, &[b0], &[b0]);
+    b.phis.push(Phi { output: cnt, args: vec![(b0, cnt_next)] });
+    b.ops.push(op(OpCode::IntSub, Some(cnt_next), &[v(cnt), c(1, 8)], 0x100));
+    b.ops.push(op(OpCode::IntNotEqual, Some(again), &[v(cnt_next), c(0, 8)], 0x104));
+    b.ops.push(op(OpCode::CBranch, None, &[c(0x100, 8), v(again)], 0x104));
+    f.add_block(b);
+    let front = f.add_synthetic_entry();
+    f.block_mut(b0).phis[0].args.insert(0, (front, r0_in));
+    assert_eq!(f.validate(), Ok(()));
+    f
+}
+
+#[test]
+fn a_synthetic_entry_starts_the_run_and_the_back_edge_lands_on_the_real_one() {
+    // Старт по адресу входа — с синтетического блока: φ настоящего входа
+    // берёт `Entry`-значение через него. Обратное ребро на тот же адрес —
+    // на настоящий вход: φ берёт версию из блока, а не `Entry` снова.
+    let f = synthetic_entry_func();
+    let mut m = Machine::new(REGS);
+    m.write(&R0, 3).unwrap();
+    assert_eq!(m.run_ssa(&f, 0x100, 0x110, 1000).expect("runs"), Stop::Exit);
+    assert_eq!(m.read(&R0).unwrap(), 0, "три витка — до нуля, а не заново от Entry");
+}
+
+#[test]
+fn falling_through_the_synthetic_entry_costs_no_fuel() {
+    // Три витка — три `CBranch`: топлива ровно на три хватает, на два —
+    // нет. Проваливание из синтетического блока переходом не считается: в
+    // Low его нет, и счёт обеих сторон обязан совпадать.
+    let f = synthetic_entry_func();
+    let mut m = Machine::new(REGS);
+    m.write(&R0, 3).unwrap();
+    assert_eq!(m.run_ssa(&f, 0x100, 0x110, 3).expect("runs"), Stop::Exit);
+    let mut m = Machine::new(REGS);
+    m.write(&R0, 3).unwrap();
+    assert_eq!(m.run_ssa(&f, 0x100, 0x110, 2), Err(InterpError::OutOfFuel { fuel: 2 }));
+}
+
+#[test]
+fn an_indirect_jump_onto_a_block_of_the_same_function_leaves_rather_than_enters_it() {
+    // Как в `run_test`: `BranchInd` на начало второго блока — уход
+    // `Left(цель)`, а не исполнение блока с φ, у которой нет аргумента для
+    // такого предшественника (B0, задача 4; kernel32 `0x180004391`).
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let b1 = cb.add_block(0x110, 0x120);
+    let mut f = SsaFunc::new(layout(), b0, 0x100, 0x120);
+    let target = slot(&mut f, R0, Origin::Op);
+    let inside = slot(&mut f, R3, Origin::Op);
+    let mut head = block(b0, 0x100, 0x110, &[], &[]);
+    head.ops.push(op(OpCode::Copy, Some(target), &[c(0x110, 8)], 0x100));
+    head.ops.push(op(OpCode::BranchInd, None, &[v(target)], 0x103));
+    f.add_block(head);
+    let mut other = block(b1, 0x110, 0x120, &[], &[]);
+    other.ops.push(op(OpCode::Copy, Some(inside), &[c(1, 8)], 0x110));
+    f.add_block(other);
+    assert_eq!(f.validate(), Ok(()));
+
+    let mut m = Machine::new(REGS);
     assert_eq!(m.run_ssa(&f, 0x100, 0x120, 100).unwrap(), Stop::Left(0x110));
-    assert_eq!(m.read(&R0).unwrap(), 0, "блок за вызовом не исполняется");
-    assert_eq!(m.read(&R1).unwrap(), 0, "и операция после вызова тоже");
+    assert_eq!(m.read(&R3).unwrap(), 0, "блок за косвенным переходом не исполняется");
 }

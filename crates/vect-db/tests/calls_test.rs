@@ -3,7 +3,7 @@
 //! `direct_calls` только тех функций, чей `cfg` пересчитался, а сама свёртка
 //! — ровно один раз.
 
-use vect_db::oracle::{SEED, plan_patches};
+use vect_db::oracle::{PatchPlan, SEED, plan_patches};
 use vect_db::queries::{Function, functions};
 use vect_db::{call_graph, direct_calls, open, patch};
 
@@ -62,6 +62,24 @@ fn direct_calls_are_sorted_and_unique() {
     }
 }
 
+/// Первый патч плана, который меняет `direct_calls` своей функции — на
+/// отдельной базе. Байт по `SEED` может лечь в префикс REX или в
+/// операнд, не трогающий ни одного вызова: тогда `direct_calls`
+/// откатывается по дате, свёртка не пересчитывается, и утверждение о
+/// свёртке проверяло бы пустоту. Тест целится, а не ослабляет.
+fn aimed_target(file: &[u8], plan: &[PatchPlan]) -> PatchPlan {
+    for &t in plan {
+        let (mut scratch, img) = open(file).unwrap();
+        let before = direct_calls(&scratch, img, Function::new(&scratch, t.function)).clone();
+        patch(&mut scratch, t.addr, &[t.byte]).unwrap();
+        let after = direct_calls(&scratch, img, Function::new(&scratch, t.function)).clone();
+        if before != after {
+            return t;
+        }
+    }
+    panic!("no patch in the plan changes the direct calls of its function");
+}
+
 #[test]
 fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once() {
     if !std::path::Path::new(NOTEPAD).exists() {
@@ -73,8 +91,7 @@ fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once
     let all: Vec<u64> = functions(&db, img).clone();
     let edges_before: usize = call_graph(&db, img).callees.values().map(Vec::len).sum();
     assert!(edges_before > 100);
-    let plan = plan_patches(&db, img, 1, SEED);
-    let target = plan[0];
+    let target = aimed_target(&file, &plan_patches(&db, img, 32, SEED));
     db.take_executed();
 
     patch(&mut db, target.addr, &[target.byte]).unwrap();

@@ -19,6 +19,27 @@
 //!   `validate()` справедливо считает это нарушением. Поэтому `finish`
 //!   перенумеровывает значения через `SsaFunc::compact`, выбрасывая
 //!   удалённые.
+//!
+//! Точка входа внутри цикла — на входной блок ведёт ребро — получает
+//! синтетический входной блок ([`SsaFunc::add_synthetic_entry`]): без
+//! операций, `start = end = entry_addr`, запечатан и заполнен до всего,
+//! единственный преемник — настоящий вход, у которого он первый
+//! предшественник. Без него алгоритм читал бы слот во входном блоке через
+//! единственного предшественника — по обратному ребру — и молча терял бы
+//! значение на входе в функцию: у φ по аргументу на предшественника, а у
+//! входа в функцию блока нет. Через синтетический блок φ настоящего входа
+//! получает `Entry`-значение, как через любого предшественника без
+//! определений. `live_out_candidates` у него пуст: на его выходе только
+//! `Entry`-значения, которые DCE не удаляет и рулинг R11 не проверяет.
+//!
+//! Вызов (`Call`/`CallInd`) — не уход из функции, а возврат с порчей: вслед
+//! за самой операцией каждый волатильный слот режима
+//! ([`clobber::volatile_slots`]) получает новую версию `Origin::Call { at }`
+//! — как `Entry`, без определяющей операции, но с владельцем-вызовом, — а
+//! `rsp` — явную операцию `rsp = rsp + ширина указателя`: вызываемый снял
+//! адрес возврата, который лифтер положил перед `Call`. Чтение `rax` после
+//! вызова читает версию вызова, а не ту, что была до него; исполнитель
+//! присваивает версиям вызова синтетику по адресу.
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -26,6 +47,8 @@ use vect_ir::{
     BlockId, BlockIr, Cfg, Location, Op, OpCode, Operand, Origin, Phi, RegisterLayout, Space,
     SsaBlock, SsaFunc, SsaOp, ValueId, Varnode,
 };
+
+use vect_vir_interp::clobber;
 
 use crate::LiftedFunc;
 
@@ -42,14 +65,6 @@ pub enum SsaBuildError {
     /// У CFG нет входного блока.
     #[error("у функции нет входного блока")]
     NoEntry,
-    /// На входной блок ведёт ребро — точка входа внутри цикла. У φ в таком
-    /// блоке нет аргумента для значения слота на входе в функцию: аргументы
-    /// φ — по одному на предшественника, а у входа в функцию блока нет.
-    /// Алгоритм без этой проверки читал бы значение через единственного
-    /// предшественника и молча терял бы входное. Нужен синтетический входной
-    /// блок — а это решение про `SsaFunc` и исполнитель, не про построитель.
-    #[error("на входной блок ведёт ребро: точка входа внутри цикла")]
-    EntryHasPredecessors,
     /// Временная величина прочитана раньше, чем записана в той же
     /// инструкции. Лифтер нумерует временные с нуля в каждой инструкции, и
     /// чтение через предшественников или из предыдущей инструкции молча
@@ -63,6 +78,8 @@ pub enum SsaBuildError {
 /// Блоки заполняются в порядке арены `func.ir` — по адресам. Блок считается
 /// заполненным после перевода всех его операций и запечатывается, когда
 /// заполнены все его предшественники, — тогда φ в нём можно завершить.
+/// Точка входа, на которую ведёт ребро, получает синтетический входной блок
+/// (см. модульный комментарий); [`SsaFunc::entry`] тогда — он.
 ///
 /// Инварианты результата (`SsaFunc::validate`) проверяются только под
 /// `debug_assert!`: в release построение им не платит, и тот, кому нужна
@@ -71,10 +88,9 @@ pub enum SsaBuildError {
 /// # Errors
 ///
 /// `Incomplete`, если хоть одна инструкция отказана лифтером; `NoEntry`,
-/// если у CFG нет входного блока; `EntryHasPredecessors`, если на него
-/// ведёт ребро; `NoSlot`, если операция читает или пишет варнод вне слотов
-/// раскладки; `TempReadBeforeWrite`, если временная читается раньше записи
-/// в своей инструкции.
+/// если у CFG нет входного блока; `NoSlot`, если операция читает или пишет
+/// варнод вне слотов раскладки; `TempReadBeforeWrite`, если временная
+/// читается раньше записи в своей инструкции.
 pub fn build_ssa(
     func: &LiftedFunc,
     cfg: &Cfg,
@@ -84,9 +100,6 @@ pub fn build_ssa(
         return Err(SsaBuildError::Incomplete);
     }
     let entry = cfg.entry().ok_or(SsaBuildError::NoEntry)?;
-    if cfg.blocks().any(|(_, bb)| bb.succs.contains(&entry)) {
-        return Err(SsaBuildError::EntryHasPredecessors);
-    }
     let mut b = Builder::new(func, cfg, layout.clone(), entry);
     for bi in func.ir.blocks() {
         // Блок без предшественников — вход или недостижимый — запечатан
@@ -138,10 +151,20 @@ struct Builder<'a> {
     /// `current_def` выбрасываются временные — они живут внутри одной
     /// инструкции, и версия из предыдущей не должна быть видна следующей.
     insn: Option<(BlockId, u64)>,
+    /// Что вызов портит — по режиму функции; только слоты раскладки.
+    volatile: Vec<Varnode>,
+    /// Режим функции: ширина указателя для возврата стека после вызова.
+    bits: u32,
 }
 
 impl<'a> Builder<'a> {
     fn new(func: &'a LiftedFunc, cfg: &Cfg, layout: RegisterLayout, entry: BlockId) -> Self {
+        // Волатильный слот, которого в раскладке нет, не версионируется
+        // вовсе — как и любой регистр вне раскладки.
+        let volatile: Vec<Varnode> = clobber::volatile_slots(func.bits)
+            .into_iter()
+            .filter(|&s| layout.slot_of(s) == Some(s))
+            .collect();
         let mut ssa = SsaFunc::new(layout, entry, func.entry, func.end);
         let mut ids = Vec::with_capacity(cfg.len());
         for (id, bb) in cfg.blocks() {
@@ -163,14 +186,25 @@ impl<'a> Builder<'a> {
                 ssa.block_mut(succ).preds.push(id);
             }
         }
+        // Вход внутри цикла: синтетический блок перед ним — последним
+        // идентификатором, без операций, а потому заполнен и запечатан с
+        // самого начала; чтение в нём даёт `Entry`-значение.
+        let synthetic = (!ssa.block(entry).preds.is_empty()).then(|| ssa.add_synthetic_entry());
+        ids.extend(synthetic);
         let n = ids.len();
+        let mut sealed = vec![false; n];
+        let mut filled = vec![false; n];
+        if let Some(s) = synthetic {
+            sealed[s.index()] = true;
+            filled[s.index()] = true;
+        }
         Self {
             ops: func.ir.ops().map(|(id, op)| (func.ir.addr_of(id), op)).collect(),
             ssa,
             ids,
             current_def: vec![FxHashMap::default(); n],
-            sealed: vec![false; n],
-            filled: vec![false; n],
+            sealed,
+            filled,
             incomplete: vec![Vec::new(); n],
             entry_values: FxHashMap::default(),
             forwarded: FxHashMap::default(),
@@ -179,6 +213,8 @@ impl<'a> Builder<'a> {
             op_uses: FxHashMap::default(),
             addr: 0,
             insn: None,
+            volatile,
+            bits: func.bits,
         }
     }
 
@@ -434,7 +470,26 @@ impl<'a> Builder<'a> {
         if let (Some(vn), Some(out)) = (op.output, output) {
             self.write_operand(block, vn, out)?;
         }
+        if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+            self.call_returns(block, addr)?;
+        }
         Ok(())
+    }
+
+    /// Вызов по адресу `addr` вернулся: каждый волатильный слот — новая
+    /// версия `Origin::Call { at: addr }` (см. модульный комментарий), затем
+    /// `rsp = rsp + ширина указателя` — той же дорогой, что и `add rsp, 8`
+    /// лифтера, так что под 32-битным режимом это частичная запись слота с
+    /// `SubPiece`/`Piece`, как у самого лифтера.
+    fn call_returns(&mut self, block: BlockId, addr: u64) -> Result<(), SsaBuildError> {
+        for slot in self.volatile.clone() {
+            let v = self.ssa.new_value(Location::Slot(slot), slot.size, Origin::Call { at: addr });
+            self.write_variable(block, slot, v);
+        }
+        let sp = clobber::stack_pointer(self.bits);
+        let step = Varnode::constant(u64::from(clobber::pointer_size(self.bits)), sp.size);
+        let pop = Op::with_output(OpCode::IntAdd, sp, &[sp, step]);
+        self.lower_op(block, &pop, addr)
     }
 
     fn read_operand(&mut self, block: BlockId, vn: Varnode) -> Result<Operand, SsaBuildError> {
@@ -514,12 +569,17 @@ impl<'a> Builder<'a> {
         // доходит от предшественников, и DCE, укореняясь в этом списке,
         // обязан её увидеть. Все блоки запечатаны, так что чтение здесь
         // заводит только те φ, что действительно сливают разные версии.
+        // Синтетический вход не в счёт: на его выходе одни `Entry`-значения,
+        // которые DCE не удаляет, — его список остаётся пустым, и чтение
+        // в нём заводило бы `Entry`-значения, которых никто не читает.
         //
         // Сначала все чтения, потом снимок: удаление тривиальной φ при
         // чтении в одном блоке не должно застать уже записанный список
         // другого.
         let slots = self.ssa.layout.slots().to_vec();
-        let ids = self.ids.clone();
+        let synthetic = self.ssa.synthetic_entry.then_some(self.ssa.entry);
+        let ids: Vec<BlockId> =
+            self.ids.iter().copied().filter(|&b| Some(b) != synthetic).collect();
         for &block in &ids {
             for &s in &slots {
                 self.read_variable(block, s);

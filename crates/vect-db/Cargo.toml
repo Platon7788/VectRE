@@ -23,3 +23,7 @@ thiserror.workspace     = true
 # от `vect-db` обычной зависимостью, а `vect-db` от него — только здесь; для
 # cargo это не цикл.
 vect-print.workspace = true
+# Ворота корпуса (`tests/corpus_gate.rs`): правда о функциях — из PDB.
+vect-symbols.workspace = true
+# Ворота тотальности на ловушках: предел времени — бюджет декомпилятора.
+vect-decomp.workspace = true

@@ -5,16 +5,36 @@
 
 mod oracle2;
 
+use std::sync::Arc;
+
 use iced_x86::code_asm::*;
 use oracle2::{Agreement, Divergence2, Oracle2};
+use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{eliminate_dead, propagate_copies, run_passes};
 use vect_ir::{Location, OpCode, Operand, SsaFunc, SsaOp};
-use vect_vir_interp::Stop;
+use vect_vir_interp::{Segment, Stop};
 
 const STATES: usize = oracle2::state::STATES;
 
 /// Проходов нет: проверяется само построение.
 fn none(_: &mut SsaFunc) {}
+
+/// Куда уходит `ret` функции, чей вызов вернулся: вызываемый снял адрес
+/// возврата, положенный `call`, и `ret` читает слово по `STACK` — то, что
+/// лежало в странице состояния с самого начала.
+fn return_slot(state: usize) -> Stop {
+    let st = &oracle2::state::states()[state];
+    let at = (vect_analysis::oracle2::STACK - oracle2::state::DATA) as usize;
+    Stop::Left(u64::from_le_bytes(st.page[at..at + 8].try_into().expect("8 байт")))
+}
+
+/// Все состояния ушли по `ret` со стека, не тронутого вызовом: ни одна не
+/// остановилась на самом вызове (`Left(цель)`), как было до B0.
+fn all_return_from_the_page(stops: &[Stop]) {
+    for (i, stop) in stops.iter().enumerate() {
+        assert_eq!(*stop, return_slot(i), "состояние #{i}: {stops:?}");
+    }
+}
 
 /// Все состояния согласны — и не по отказу.
 fn all_same(result: Result<Vec<Agreement>, Divergence2>) -> Vec<Stop> {
@@ -81,6 +101,48 @@ fn a_loop_agrees() {
 }
 
 #[test]
+fn an_entry_inside_a_loop_agrees_through_its_synthetic_front_door() {
+    // B0, задача 4: точка входа с предшественником строится через
+    // синтетический входной блок, и исполнитель SSA начинает с него, не
+    // тратя топлива на проваливание, — иначе стороны разошлись бы на
+    // счётчике переходов. Цикл ограничен младшими битами: все 32 состояния
+    // исполняются до конца, и без проходов, и после них.
+    let bounded = |a: &mut CodeAssembler| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        a.add(rax, 1i32)?;
+        a.test(al, 0xFi32)?;
+        a.jnz(head)?;
+        a.ret()
+    };
+    let o = Oracle2::new(64);
+    all_same(o.check(bounded, none));
+    all_same(o.check(bounded, run_passes));
+
+    // Форма из брифа: `jl` по знаковому сравнению — от отрицательного rax
+    // цикл не кончается за топливо, и это согласие по отказу, не
+    // расхождение.
+    let signed = |a: &mut CodeAssembler| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        a.add(rax, 1i32)?;
+        a.cmp(rax, 10i32)?;
+        a.jl(head)?;
+        a.ret()
+    };
+    for passes in [none as fn(&mut SsaFunc), |ssa: &mut SsaFunc| {
+        run_passes(ssa);
+    }] {
+        let agreements = o.check(signed, passes).unwrap_or_else(|d| panic!("{d}"));
+        assert_eq!(agreements.len(), STATES);
+        assert!(
+            agreements.iter().any(|a| matches!(a, Agreement::Same(_))),
+            "ни одно состояние не дошло до `ret`: {agreements:?}"
+        );
+    }
+}
+
+#[test]
 fn a_rep_stosq_agrees() {
     let o = Oracle2::new(64);
     all_same(o.check(
@@ -123,7 +185,9 @@ fn an_adc_after_an_add_agrees() {
 }
 
 #[test]
-fn a_call_outside_leaves_on_both_sides() {
+fn a_call_outside_returns_on_both_sides() {
+    // До B0 обе стороны останавливались на вызове (`Left(0x9000)`); теперь
+    // вызов возвращается, и функция доходит до своего `ret`.
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {
@@ -133,7 +197,7 @@ fn a_call_outside_leaves_on_both_sides() {
         },
         none,
     ));
-    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+    all_return_from_the_page(&stops);
 }
 
 #[test]
@@ -172,13 +236,14 @@ fn a_jump_into_a_gap_between_blocks_leaves_on_both_sides() {
 }
 
 #[test]
-fn a_call_into_a_block_of_the_function_leaves_on_both_sides() {
+fn a_call_into_a_block_of_the_function_returns_on_both_sides() {
     // Форма из wintrust64 (`0x180032b50`): функция зовёт `helper` и потом
     // уходит в него хвостовым `jmp` — CFG держит его блок как свой. Low мог
     // бы исполнить `helper` по вызову как переход и вернуться по `ret`; SSA
     // не может — у `helper` один предшественник, конец входного блока, и
-    // его версии там ещё не произведены. Вызов — не ребро, обе стороны на
-    // нём уходят.
+    // его версии там ещё не произведены. Вызов — не ребро: обе стороны на
+    // нём возвращаются, идут в `helper` хвостовым `jmp` и уходят по его
+    // `ret` — со стека, не тронутого вызовом.
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {
@@ -193,33 +258,55 @@ fn a_call_into_a_block_of_the_function_leaves_on_both_sides() {
         },
         none,
     ));
-    assert!(
-        stops
-            .iter()
-            .all(|s| matches!(s, Stop::Left(a) if *a > oracle2::CODE && *a < oracle2::CODE + 0x20)),
-        "{stops:?}"
-    );
+    all_return_from_the_page(&stops);
 }
 
 #[test]
-fn an_unmapped_read_is_the_same_error_on_both_sides() {
+fn a_read_through_an_unknown_pointer_is_invented_the_same_way_on_both_sides() {
+    // Рулинг B0-R3: память, которой нет ни у образа, ни у состояния,
+    // ленивая — обе стороны выдумывают по адресу одни и те же байты, и
+    // функция, прежде отказывавшая `unmapped memory` на первом же
+    // указателе, доходит до `ret`. Результат чтения кладётся на страницу
+    // `DATA` — там его сравнивают.
     let o = Oracle2::new(64);
-    let agreements = o
-        .check(
-            |a| {
-                a.mov(rax, qword_ptr(0x10))?;
-                a.ret()
-            },
-            none,
-        )
-        .unwrap_or_else(|d| panic!("{d}"));
-    assert_eq!(agreements.len(), STATES);
-    for a in agreements {
-        match a {
-            Agreement::SameError(e) => assert!(e.contains("unmapped"), "{e}"),
-            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
-        }
-    }
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rax, qword_ptr(rcx + 0x10))?;
+            a.mov(qword_ptr(oracle2::state::DATA + 0x20), rax)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn a_sabotaged_read_through_an_unknown_pointer_still_diverges() {
+    // Ворота ленивой памяти: выдумка детерминирована по адресу, так что
+    // SSA, читающая на восемь байт дальше, приносит другие байты — и
+    // запись их на страницу расходится по памяти. `rax` затёрт после
+    // записи: регистры равны, разницу видит только страница.
+    let o = Oracle2::new(64);
+    let result = o.check(
+        |a| {
+            a.mov(rax, qword_ptr(rcx + 0x10))?;
+            a.mov(qword_ptr(oracle2::state::DATA + 0x20), rax)?;
+            a.xor(rax, rax)?;
+            a.ret()
+        },
+        |ssa| {
+            let slot = ssa
+                .blocks
+                .iter_mut()
+                .flat_map(|b| b.ops.iter_mut())
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|input| matches!(input, Operand::Const { value: 0x10, .. }))
+                .expect("смещение 0x10 в функции есть");
+            *slot = Operand::Const { value: 0x18, size: 8 };
+        },
+    );
+    let d = result.expect_err("испорченная SSA обязана разойтись");
+    assert!(d.what.starts_with("память"), "{d}");
 }
 
 #[test]
@@ -247,6 +334,134 @@ fn a_sabotaged_ssa_diverges() {
     );
     let d = result.expect_err("испорченная SSA обязана разойтись");
     assert!(d.what.contains("rax"), "{d}");
+}
+
+// ── Память образа ────────────────────────────────────────────────────────
+
+/// Два сегмента, как у образа: `.rdata` (read-only) и `.data`.
+const RDATA: u64 = 0x3_0000;
+const DATA_SEG: u64 = 0x4_0000;
+
+fn image() -> ImageMap {
+    ImageMap::from_segments(vec![
+        Segment { base: RDATA, bytes: Arc::from(&[0x11u8; 0x100][..]), writable: false },
+        Segment { base: DATA_SEG, bytes: Arc::from(&[0u8; 0x100][..]), writable: true },
+    ])
+}
+
+#[test]
+fn a_global_is_read_from_the_image_instead_of_stopping_unmapped() {
+    // Без образа тот же код читал бы выдумку ленивой памяти (B0-R3); с
+    // образом он исполняется до `ret`, и `.rdata` читается по-настоящему —
+    // что именно, проверяет `a_sabotaged_store_into_data_diverges_in_the_overlay`.
+    let o = Oracle2::new(64).with_image(image());
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rax, qword_ptr(RDATA + 8))?;
+            a.mov(rcx, 0x4_0000i64)?;
+            a.mov(qword_ptr(rcx + 0x10), rax)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn a_write_into_read_only_memory_is_the_same_error_on_both_sides() {
+    let o = Oracle2::new(64).with_image(image());
+    let agreements = o
+        .check(
+            |a| {
+                a.mov(rcx, 0x3_0000i64)?;
+                a.mov(qword_ptr(rcx), rax)?;
+                a.ret()
+            },
+            none,
+        )
+        .unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    for a in agreements {
+        match a {
+            Agreement::SameError(e) => assert!(e.contains("read-only memory"), "{e}"),
+            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_sabotaged_store_into_data_diverges_in_the_overlay() {
+    // Мутационные ворота памяти образа: регистры на выходе равны (`rax`
+    // затёрт после записи), страница `DATA` не тронута, и разницу видит
+    // только оверлей — записанный в `.data` байт.
+    let o = Oracle2::new(64).with_image(image());
+    let result = o.check(
+        |a| {
+            a.mov(rcx, 0x4_0000i64)?;
+            a.mov(rax, 5i64)?;
+            a.mov(qword_ptr(rcx), rax)?;
+            a.xor(rax, rax)?;
+            a.ret()
+        },
+        |ssa| {
+            let slot = ssa
+                .blocks
+                .iter_mut()
+                .flat_map(|b| b.ops.iter_mut())
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|input| matches!(input, Operand::Const { value: 5, .. }))
+                .expect("в функции есть константа 5");
+            *slot = Operand::Const { value: 0x41, size: 8 };
+        },
+    );
+    let d = result.expect_err("испорченная запись в .data обязана разойтись");
+    assert_eq!(d.what, "память [0x40000]", "{d}");
+    assert_eq!(d.low, "0x5", "{d}");
+    assert_eq!(d.ssa, "0x41", "{d}");
+}
+
+#[test]
+fn a_sabotaged_store_before_a_shared_refusal_diverges_rather_than_agrees_on_the_error() {
+    // Мутационные ворота согласия по отказу (финальная рецензия B0):
+    // функция пишет через ленивый указатель и уходит в цикл до конца
+    // топлива — обе стороны отказывают одним текстом. Пока `SameError`
+    // сравнивал только текст, запись до отказа могла быть любой; теперь
+    // сравниваются оверлеи, и подменённая константа в SSA — расхождение.
+    let o = Oracle2::new(64);
+    let build = |a: &mut CodeAssembler| {
+        let mut spin = a.create_label();
+        a.mov(rcx, 0x5_0000i64)?;
+        a.mov(rax, 5i64)?;
+        a.mov(qword_ptr(rcx), rax)?;
+        a.set_label(&mut spin)?;
+        a.inc(rdx)?;
+        a.jmp(spin)
+    };
+    // Без порчи — согласие по отказу на каждом состоянии.
+    let agreements = o.check(build, run_passes).unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    for a in &agreements {
+        match a {
+            Agreement::SameError(e) => assert!(e.contains("ran out of fuel"), "{e}"),
+            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
+        }
+    }
+    // С порчей (сырой SSA, как в `a_sabotaged_store_into_data_diverges_in_the_overlay`)
+    // — расхождение по памяти, а не `SameError`.
+    let result = o.check(build, |ssa| {
+        let slot = ssa
+            .blocks
+            .iter_mut()
+            .flat_map(|b| b.ops.iter_mut())
+            .flat_map(|op| op.inputs.iter_mut())
+            .find(|input| matches!(input, Operand::Const { value: 5, .. }))
+            .expect("в функции есть константа 5");
+        *slot = Operand::Const { value: 0x41, size: 8 };
+    });
+    let d = result.expect_err("испорченная запись до общего отказа обязана разойтись");
+    assert_eq!(d.what, "память [0x50000]", "{d}");
+    assert_eq!(d.low, "0x5", "{d}");
+    assert_eq!(d.ssa, "0x41", "{d}");
 }
 
 // ── С проходами: копии → условия → DCE ───────────────────────────────────
@@ -382,9 +597,13 @@ fn passes_a_move_between_registers_agrees() {
 }
 
 #[test]
-fn passes_a_call_outside_sees_the_registers_at_the_call() {
-    // `rcx` перезаписан после вызова в том же блоке: в конце блока живёт 7,
-    // а вызываемый видит 5 — и обе стороны останавливаются на вызове.
+fn passes_a_write_after_a_call_outside_wins_on_both_sides() {
+    // `rcx = 5` до вызова, `rcx = 7` после, в том же блоке: обе стороны
+    // возвращаются из вызова и доходят до `ret`, и на выходе `rcx = 7`
+    // поверх синтетики вызова. Что версия `5` (аргумент) переживает DCE,
+    // этот тест **не** видит: вызываемый не исполняется, а слот затирается
+    // синтетикой — это закрепляет `passes_test`
+    // (`a_call_inside_a_block_keeps_the_registers_reaching_it_not_only_the_blocks_end`).
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {
@@ -396,7 +615,7 @@ fn passes_a_call_outside_sees_the_registers_at_the_call() {
         },
         run_passes,
     ));
-    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+    all_return_from_the_page(&stops);
 }
 
 #[test]
@@ -454,7 +673,7 @@ fn passes_a_call_in_a_merge_block_sees_the_register_of_the_taken_branch() {
         },
         run_passes,
     ));
-    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+    all_return_from_the_page(&stops);
 }
 
 #[test]

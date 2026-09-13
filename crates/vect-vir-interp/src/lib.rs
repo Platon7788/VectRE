@@ -7,9 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clobber;
 mod eval;
 mod ssa_run;
 pub mod states;
+
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use vect_ir::{BlockIr, FuncIr, Op, OpCode, Space, Varnode};
@@ -24,6 +27,12 @@ pub enum InterpError {
     RegisterOutOfRange { offset: u64, size: u16 },
     #[error("unmapped memory at {addr:#x}")]
     Unmapped { addr: u64 },
+    /// Запись в байт read-only сегмента ([`Machine::map_segment`]), не
+    /// накрытый страницей `map`. Код (`.text`) и константы (`.rdata`)
+    /// образа не пишутся — процессор поднял бы на этом #PF, и обе стороны
+    /// оракула отказывают одним и тем же текстом.
+    #[error("read-only memory at {addr:#x}")]
+    ReadOnly { addr: u64 },
     #[error("{code:?} expects {expected} inputs, got {got}")]
     Arity { code: OpCode, expected: usize, got: usize },
     #[error("{0:?} has no output varnode")]
@@ -35,11 +44,20 @@ pub enum InterpError {
     /// что результата нет.
     #[error("division by zero or signed overflow")]
     DivideByZero,
-    /// Исполнение не дошло до выхода за `fuel` операций. Ошибка, а не
-    /// зависание: у `rep` со случайным счётчиком витков было бы до 2⁶⁴, и
-    /// тест, формирующий счётчик, обязан это делать сам — топливо лишь
-    /// страховка от того, что он забыл.
-    #[error("ran out of fuel after {fuel} ops")]
+    /// Исполнение не дошло до выхода за `fuel` **передач управления**
+    /// (`Branch`, `CBranch`, `BranchInd`, `Call`, `CallInd`, `Return`).
+    /// Ошибка, а не зависание: у `rep` со случайным счётчиком витков было бы
+    /// до 2⁶⁴, и тест, формирующий счётчик, обязан это делать сам — топливо
+    /// лишь страховка от того, что он забыл.
+    ///
+    /// Считаются передачи управления, а не все операции, и это ради оракула
+    /// 2: у Low и у SSA после DCE операций разное число (флаги, свёрнутые
+    /// условия), а передач управления — одно и то же, ровно по одной на
+    /// инструкцию перехода (и по одной на виток `rep`). Так обе стороны
+    /// кончают топливо на одном и том же переходе, и длинный цикл по
+    /// выдуманной памяти — согласие по отказу, а не «Low не дошёл, SSA
+    /// дошла». Прямая без переходов конечна и топлива не тратит.
+    #[error("ran out of fuel after {fuel} control transfers")]
     OutOfFuel { fuel: usize },
     /// Операция или φ в SSA читает значение, которого исполнение ещё не
     /// произвело. Это не свойство кода, а нарушение инвариантов SSA —
@@ -53,11 +71,40 @@ pub enum InterpError {
 /// Чем закончилось исполнение [`Machine::run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// Достигнут адрес выхода — переходом или концом операций.
+    /// Достигнут адрес выхода — переходом или концом операций. Не
+    /// косвенным переходом и не возвратом: при блоках `BranchInd`/`Return`
+    /// на `exit` — это `Left(exit)`, как любая их цель (см. [`Machine::run`]).
     Exit,
     /// Взят переход на адрес, для которого в IR нет операций. Это и есть
     /// «ушёл наружу»: оракул сверяет этот адрес с RIP эмулятора.
     Left(u64),
+}
+
+/// Кусок памяти с байтами, которые машина не меняет: секция образа.
+///
+/// Байты — `Arc<[u8]>`, потому что один образ обслуживает тысячи машин
+/// (две на каждое состояние каждой функции переписи), и копировать
+/// мегабайты `.rdata` в каждую значило бы платить за память, которую
+/// никто не пишет. Запись в сегмент идёт в оверлей машины
+/// ([`Machine::overlay`]), а не в `bytes`; в read-only сегмент — отказ
+/// [`InterpError::ReadOnly`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub base: u64,
+    pub bytes: Arc<[u8]>,
+    pub writable: bool,
+}
+
+impl Segment {
+    /// Первый адрес за сегментом. Насыщенно: сегмент у потолка адресного
+    /// пространства просто кончается на `u64::MAX`.
+    fn end(&self) -> u64 {
+        self.base.saturating_add(self.bytes.len() as u64)
+    }
+
+    fn contains(&self, addr: u64) -> bool {
+        addr >= self.base && addr - self.base < self.bytes.len() as u64
+    }
 }
 
 /// Состояние, на котором исполняется VIR.
@@ -65,16 +112,35 @@ pub enum Stop {
 /// Регистровый файл — плоский массив байтов, и это то, что делает субрегистры
 /// бесплатными: запись в AH это запись одного байта по смещению 1, а не
 /// особый случай.
+///
+/// Память — два слоя. Нижний — сегменты ([`Machine::map_segment`]): байты
+/// образа, общие и неизменяемые. Верхний — оверлей `ram`: всё, что машина
+/// записала, и страницы [`Machine::map`] (нули с рождения). Чтение байта
+/// идёт оверлей → сегмент → [`InterpError::Unmapped`]; запись — в оверлей,
+/// если байт уже в нём (страница или прежняя запись), или если сегмент под
+/// ним записываемый; в read-only сегмент — [`InterpError::ReadOnly`]; мимо
+/// всего — `Unmapped`. Так страница `map` поверх сегмента побеждает его —
+/// оракул кладёт свою страницу данных, не спрашивая образ.
 pub struct Machine {
     regs: Vec<u8>,
-    /// Байты памяти. Разреженно: оракул подаёт единицы страниц, а не
-    /// адресное пространство.
+    /// Оверлей: записанные байты и страницы `map`. Разреженно: оракул
+    /// подаёт единицы страниц, а не адресное пространство.
     ram: FxHashMap<u64, u8>,
+    /// Сегменты по возрастанию `base`, без пересечений: байт ищется
+    /// двоичным поиском.
+    segments: Vec<Segment>,
     /// Временные — до шестнадцати байт, как и всё остальное: `mul` пишет
     /// `rdx:rax` одним значением, и где-то оно должно поместиться целиком.
     temps: FxHashMap<u64, u128>,
     /// Куда идти дальше, если операция управления это задала.
     next: Option<u64>,
+    /// Режим — 64 или 32: от него зависит, что вызов портит
+    /// ([`clobber::volatile_slots`]) и на сколько вызываемый двигает стек.
+    bits: u32,
+    /// Ленивая память (рулинг B0-R3): адрес, которого нет ни в оверлее, ни
+    /// в сегменте, читается как [`clobber::synthetic_mem`] и пишется в
+    /// оверлей — вместо отказа `Unmapped`. См. [`Machine::set_lazy_memory`].
+    lazy_memory: bool,
 }
 
 impl Machine {
@@ -83,8 +149,151 @@ impl Machine {
         Self {
             regs: vec![0; reg_bytes],
             ram: FxHashMap::default(),
+            segments: Vec::new(),
             temps: FxHashMap::default(),
             next: None,
+            bits: 64,
+            lazy_memory: false,
+        }
+    }
+
+    /// Ленивая память: байт, которого машина не видела, не отказ, а
+    /// выдумка — детерминированная по адресу ([`clobber::synthetic_mem`]),
+    /// одна и та же у двух машин. Чтение **не** кладёт байт в оверлей —
+    /// иначе чтение выглядело бы записью при сравнении оверлеев; запись по
+    /// такому адресу идёт в оверлей, и дальше читается она. Read-only
+    /// сегменты по-прежнему отказывают записи (`ReadOnly`).
+    ///
+    /// Для оракула 2 (Low ≡ SSA): обе стороны выдумывают одни и те же
+    /// байты, равенство остаётся содержательным, а функция проверяется
+    /// целиком, не до первого неизвестного указателя. Оракулу 1 (лифтер ≡
+    /// процессор) это не подходит — процессор чужой памяти не выдумывает, —
+    /// и по умолчанию флаг выключен: поведение ровно прежнее.
+    pub fn set_lazy_memory(&mut self, lazy: bool) {
+        self.lazy_memory = lazy;
+    }
+
+    pub fn lazy_memory(&self) -> bool {
+        self.lazy_memory
+    }
+
+    /// Режим исполнения — 64 (по умолчанию) или 32. Нужен модели вызова:
+    /// список волатильных слотов и шаг стека у режимов разные.
+    pub fn set_bits(&mut self, bits: u32) {
+        self.bits = bits;
+    }
+
+    pub fn bits(&self) -> u32 {
+        self.bits
+    }
+
+    /// Вызов по адресу `call_addr` вернулся: волатильные слоты режима
+    /// получают [`clobber::synthetic`], остальное не тронуто. Слот, не
+    /// помещающийся в регистровый файл, пропускается: у машины с коротким
+    /// файлом (тесты) такого регистра просто нет.
+    ///
+    /// Стек здесь не трогается — это [`Machine::callee_pops`]: `run` зовёт
+    /// оба, `run_ssa` — только этот, потому что в SSA возврат стека —
+    /// явная операция построителя.
+    pub fn clobber(&mut self, call_addr: u64) -> Result<(), InterpError> {
+        for slot in clobber::volatile_slots(self.bits) {
+            if self.fits(&slot) {
+                self.write_wide(&slot, clobber::synthetic(call_addr, &slot))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Вызываемый снял адрес возврата: `rsp += ширина указателя`. Лифтер
+    /// кладёт адрес возврата явными операциями перед `Call`, и без этого
+    /// шага стек после каждого вызова уходил бы на слово вниз, а `ret`
+    /// вызывающего читал бы не свой адрес возврата, а адрес за вызовом.
+    /// Аргументы, которые под 32-битным stdcall снимает вызываемый, не
+    /// моделируются: их число знает только его прототип.
+    pub fn callee_pops(&mut self) -> Result<(), InterpError> {
+        let sp = clobber::stack_pointer(self.bits);
+        if !self.fits(&sp) {
+            return Ok(());
+        }
+        let step = u64::from(clobber::pointer_size(self.bits));
+        let value = self.read(&sp)?.wrapping_add(step);
+        self.write(&sp, value)
+    }
+
+    /// Помещается ли регистровый варнод в файл.
+    fn fits(&self, vn: &Varnode) -> bool {
+        usize::try_from(vn.offset.saturating_add(u64::from(vn.size)))
+            .is_ok_and(|end| end <= self.regs.len())
+    }
+
+    /// Подложить сегмент под оверлей. Пустой сегмент не отображает ничего
+    /// и не хранится.
+    ///
+    /// # Panics
+    ///
+    /// Сегменты не пересекаются, и это `assert!`, а не `debug_assert!`:
+    /// вызов один на секцию, цена нулевая, а инвариант обязан держаться и
+    /// в release — иначе враждебный образ с наложенными секциями заставил
+    /// бы чтение молча попадать не в тот сегмент.
+    pub fn map_segment(&mut self, seg: Segment) {
+        if seg.bytes.is_empty() {
+            return;
+        }
+        let at = self.segments.partition_point(|s| s.base < seg.base);
+        assert!(
+            at == 0 || self.segments[at - 1].end() <= seg.base,
+            "segment at {:#x} overlaps the one at {:#x}",
+            seg.base,
+            self.segments[at - 1].base
+        );
+        assert!(
+            at == self.segments.len() || seg.end() <= self.segments[at].base,
+            "segment at {:#x} overlaps the one at {:#x}",
+            seg.base,
+            self.segments[at].base
+        );
+        self.segments.insert(at, seg);
+    }
+
+    /// Записанные байты и страницы `map` — то, чем две машины одного
+    /// образа могут отличаться после исполнения.
+    pub fn overlay(&self) -> &FxHashMap<u64, u8> {
+        &self.ram
+    }
+
+    /// Сегмент, содержащий `addr`: последний по `base <= addr`, если адрес
+    /// не за его концом.
+    fn segment_at(&self, addr: u64) -> Option<&Segment> {
+        let i = self.segments.partition_point(|s| s.base <= addr).checked_sub(1)?;
+        self.segments[i].contains(addr).then(|| &self.segments[i])
+    }
+
+    /// Байт по адресу: оверлей, затем сегмент, затем — с ленивой памятью —
+    /// выдумка по адресу (в оверлей не кладётся), иначе `Unmapped`.
+    fn read_byte(&self, addr: u64) -> Result<u8, InterpError> {
+        if let Some(&byte) = self.ram.get(&addr) {
+            return Ok(byte);
+        }
+        match self.segment_at(addr) {
+            Some(seg) => Ok(seg.bytes[(addr - seg.base) as usize]),
+            None if self.lazy_memory => Ok(clobber::synthetic_mem(addr)),
+            None => Err(InterpError::Unmapped { addr }),
+        }
+    }
+
+    /// Можно ли записать байт по адресу: он уже в оверлее (страница или
+    /// прежняя запись), либо под ним записываемый сегмент, либо — с ленивой
+    /// памятью — под ним ничего нет (запись заведёт байт в оверлее).
+    /// Read-only сегмент отказывает и с ленивой памятью.
+    fn check_writable(&self, addr: u64) -> Result<(), InterpError> {
+        if self.ram.contains_key(&addr) {
+            return Ok(());
+        }
+        match self.segment_at(addr) {
+            Some(seg) if seg.writable => Ok(()),
+            Some(_) => Err(InterpError::ReadOnly { addr }),
+            None if self.lazy_memory => Ok(()),
+            None => Err(InterpError::Unmapped { addr }),
         }
     }
 
@@ -134,7 +343,7 @@ impl Machine {
                         .offset
                         .checked_add(i)
                         .ok_or(InterpError::Unmapped { addr: vn.offset })?;
-                    let byte = *self.ram.get(&at).ok_or(InterpError::Unmapped { addr: at })?;
+                    let byte = self.read_byte(at)?;
                     // Байты за шестнадцатым проверяются на отображение, как
                     // все, но в значение не попадают: шире оно не бывает, а
                     // сдвиг на 128 и больше в Rust — паника.
@@ -180,7 +389,8 @@ impl Machine {
                 Ok(())
             }
             Space::Ram => {
-                // Запись в неотображённую память — ошибка, ровно как чтение.
+                // Запись в неотображённую память — ошибка, ровно как чтение;
+                // в read-only сегмент — тоже.
                 //
                 // Асимметрия тут была бы хуже, чем кажется: оракул сравнивает
                 // нас с эмулятором, который запись мимо отображения отвергает.
@@ -199,9 +409,7 @@ impl Machine {
                         .offset
                         .checked_add(i)
                         .ok_or(InterpError::Unmapped { addr: vn.offset })?;
-                    if !self.ram.contains_key(&at) {
-                        return Err(InterpError::Unmapped { addr: at });
-                    }
+                    self.check_writable(at)?;
                 }
                 for i in 0..u64::from(vn.size) {
                     // Повторный `checked_add` вместо запомненного списка
@@ -339,7 +547,8 @@ impl Machine {
     /// вход ниже первой операции — это ведущий `nop`, а не уход, и исполнение
     /// начинается с первой операции; а если настоящей операции до `exit` за
     /// входом нет вовсе, это вход мимо кода — `Left(entry)`, а не выход. `fuel`
-    /// — верхняя граница числа операций; пустой `ir` — сразу выход.
+    /// — верхняя граница числа передач управления ([`InterpError::OutOfFuel`]);
+    /// пустой `ir` — сразу выход.
     ///
     /// Если у `ir` есть блоки ([`FuncIr::blocks`]), функция — это её блоки,
     /// а не всё между первым и последним адресом: у функции из нескольких
@@ -350,17 +559,29 @@ impl Machine {
     /// блок (с первой операции по адресу `>= t`, а если её нет — с конца
     /// блока, как с цели перехода); проваливание за последнюю операцию
     /// блока — на его `end`, разбираемый как цель; всё, что ни в одном
-    /// блоке, — `Left`. С [`Machine::run_ssa`] это совпадает не целиком:
+    /// блоке, — `Left`; косвенный переход и возврат (`BranchInd`,
+    /// `Return`) — `Left(цель)` всегда, даже на начало блока этой же
+    /// функции и даже на `exit`: `recover_cfg` не проводит от них дуг, и
+    /// SSA за такой дугой не определена (B0, задача 4; см.
+    /// [`Machine::run_ssa`]). Правило записано по **опкоду** (`is_indirect`),
+    /// а обосновано **отсутствием дуги**; равны они ровно до тех пор, пока
+    /// `recover_cfg` не проводит от `BranchInd`/`Return` ни одной дуги.
+    /// Когда B3 разрешит таблицы переходов, `BlockIr` обязан получить
+    /// преемников, правило — стать «нет дуги на цель → `Left`», и оба
+    /// исполнителя (`run` и `run_ssa`) переключиться в одном коммите. С
+    /// [`Machine::run_ssa`] это совпадает не целиком:
     /// тот знает только **начала** блоков, и цель в середине блока для него
     /// `Left`, а здесь — этот блок с ближайшей операции. У оракула 2
     /// разница не проявляется (цели переходов в Low — константы на начала
-    /// блоков; см. `run_ssa`). И вызов — `Call`/`CallInd` — при
-    /// блоках всегда уход на цель, даже если цель — блок этой же функции:
-    /// вызов не ребро CFG (`recover_cfg` его не проводит), и функция,
-    /// зовущая то, куда потом уходит хвостовым переходом, держит блоки
-    /// вызываемого как свои, — исполнять их по вызову значило бы исполнять
-    /// чужую функцию. Без блоков (срез инструкций оракула 1) вызов внутрь
-    /// среза — переход, как у эмулятора.
+    /// блоков; см. `run_ssa`). И вызов — `Call`/`CallInd` — при блоках
+    /// **возвращается**, куда бы он ни вёл ([`Machine::clobber`] по адресу
+    /// инструкции вызова, затем [`Machine::callee_pops`], затем следующая
+    /// операция), даже если цель — блок этой же функции: вызов не ребро CFG
+    /// (`recover_cfg` его не проводит), и функция, зовущая то, куда потом
+    /// уходит хвостовым переходом, держит блоки вызываемого как свои, —
+    /// исполнять их по вызову значило бы исполнять чужую функцию. Без
+    /// блоков (срез инструкций оракула 1) вызов внутрь среза — переход, как
+    /// у эмулятора, и ничего не портит.
     pub fn run(
         &mut self,
         ir: &FuncIr,
@@ -473,16 +694,33 @@ impl Machine {
         };
         let mut spent = 0usize;
         loop {
-            if spent == fuel {
-                return Err(InterpError::OutOfFuel { fuel });
+            if is_control(ops[pc]) {
+                if spent == fuel {
+                    return Err(InterpError::OutOfFuel { fuel });
+                }
+                spent += 1;
             }
-            spent += 1;
             self.next = None;
             self.step_op(ops[pc])?;
-            let target = match self.next.take() {
-                Some(target) if !blocks.is_empty() && is_call(ops[pc]) => {
-                    return Ok(Stop::Left(target));
-                }
+            let mut taken = self.next.take();
+            if taken.is_some() && !blocks.is_empty() && is_call(ops[pc]) {
+                // Вызов на уровне функции возвращается, куда бы он ни вёл:
+                // волатильные слоты — синтетика по адресу вызова, стек —
+                // без адреса возврата, дальше — следующая операция.
+                self.clobber(addrs[pc])?;
+                self.callee_pops()?;
+                taken = None;
+            }
+            if let Some(t) = taken
+                && !blocks.is_empty()
+                && is_indirect(ops[pc])
+            {
+                // Косвенный переход и возврат на уровне функции — уход: у
+                // CFG нет дуги от них, и SSA за такой дугой не определена
+                // (см. `run_ssa`).
+                return Ok(Stop::Left(t));
+            }
+            let target = match taken {
                 Some(target) => target,
                 None => match fall[pc] {
                     Some(end) => end,
@@ -504,9 +742,36 @@ impl Machine {
     }
 }
 
-/// Вызов — на уровне функции уход, а не переход (см. [`Machine::run`]).
+/// Вызов — на уровне функции возврат с порчей волатильных, а не переход
+/// (см. [`Machine::run`]).
 pub(crate) fn is_call(op: &Op) -> bool {
     matches!(op.code, OpCode::Call | OpCode::CallInd)
+}
+
+/// Косвенная передача управления — переход по регистру или памяти и
+/// возврат: `recover_cfg` не проводит от них дуг, и на уровне функции (с
+/// блоками) оба исполнителя считают их уходом наружу, куда бы ни вели.
+///
+/// Правило по опкоду равно правилу по дугам («нет дуги на цель → уход»)
+/// только пока `recover_cfg` от этих операций дуг не проводит. Как только
+/// проведёт (B3, таблицы переходов), `BlockIr` должен нести преемников, а
+/// это место и `run_ssa` — перейти на проверку дуги в одном коммите:
+/// исполнители расходиться не вправе.
+pub(crate) fn is_indirect(op: &Op) -> bool {
+    matches!(op.code, OpCode::BranchInd | OpCode::Return)
+}
+
+/// Передача управления — то, что тратит топливо ([`InterpError::OutOfFuel`]).
+pub(crate) fn is_control(op: &Op) -> bool {
+    matches!(
+        op.code,
+        OpCode::Branch
+            | OpCode::CBranch
+            | OpCode::BranchInd
+            | OpCode::Call
+            | OpCode::CallInd
+            | OpCode::Return
+    )
 }
 
 fn le_bytes_to_u128(bytes: &[u8]) -> u128 {

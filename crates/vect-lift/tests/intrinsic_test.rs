@@ -374,3 +374,31 @@ fn the_sse_cmpsd_is_an_intrinsic_and_the_string_one_is_not() {
     assert!(!ir.ops().any(|(_, o)| matches!(o.code, OpCode::Intrinsic(_))));
     assert!(!ir.is_empty());
 }
+
+#[test]
+fn the_mxcsr_word_is_stored_and_loaded_as_an_opaque_node() {
+    // `stmxcsr [rsp+8]`: входов нет, выход — четыре байта в память.
+    let ir = lift(64, |a| a.stmxcsr(dword_ptr(rsp + 8)));
+    let op = the_intrinsic(&ir);
+    assert!(op.inputs.is_empty(), "{:?}", op.inputs);
+    let result = op.output.expect("stmxcsr пишет слово");
+    assert_eq!(result.size, 4);
+    // Кусок со смещения 0 уходит в `Store` (у него два входа: адрес и
+    // значение, — `piece_lands_in` ждёт одного и здесь не годится).
+    let piece = ir
+        .ops()
+        .map(|(_, op)| op)
+        .find(|op| op.code == OpCode::SubPiece && op.inputs[0] == result)
+        .and_then(|op| op.output)
+        .expect("кусок вырезан");
+    assert!(
+        ir.ops().any(|(_, op)| op.code == OpCode::Store && op.inputs.contains(&piece)),
+        "кусок уходит в память"
+    );
+    // `ldmxcsr [rsp+8]`: один вход из памяти, выхода нет.
+    let ir = lift(64, |a| a.ldmxcsr(dword_ptr(rsp + 8)));
+    let op = the_intrinsic(&ir);
+    assert_eq!(op.inputs.len(), 1);
+    assert_eq!(op.inputs[0].size, 4);
+    assert!(op.output.is_none());
+}

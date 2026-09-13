@@ -13,41 +13,112 @@
 //! правкой. Лежит здесь, а не в `vect-vir-interp`, потому что состояние
 //! кладётся в машину по раскладке регистрового файла x86 (`vect-lift`),
 //! а исполнитель о ней не знает — и знать не должен.
+//!
+//! Память, которой нет ни у образа, ни у состояния, — **ленивая** (рулинг
+//! B0-R3, [`Machine::set_lazy_memory`]): байт по неизвестному адресу обе
+//! машины выдумывают одинаково (`clobber::synthetic_mem`), запись туда идёт
+//! в оверлей. Оракул 2 проверяет Low ≡ SSA, а не Low ≡ процессор: раз обе
+//! стороны видят одни и те же байты, равенство остаётся содержательным, и
+//! функция проверяется целиком, а не до первого указателя, которого никто
+//! не знает. Верность процессору — дело оракула 1, и там ленивой памяти
+//! нет. Ставит флаг только [`seed_machine`].
+//!
+//! Память образа — [`ImageMap`]: секции как сегменты машины
+//! ([`vect_vir_interp::Segment`]). С ней функция настоящего образа читает
+//! свои глобалы и константы, а не отказывает `unmapped memory` на первом
+//! же из них; без неё (`None`) машина видит только страницу `DATA`, как у
+//! синтетики. Этот крейт не знает форматов образов — `ImageMap` из
+//! `vect_image::Image` строит сам `vect-image` (`impl From<&Image>`), а
+//! здесь есть только [`ImageMap::from_segments`].
 
 use vect_ir::{SsaFunc, Varnode};
 use vect_lift::x86::regfile;
 use vect_vir_interp::states::{self, DATA, PAGE, State};
-use vect_vir_interp::{InterpError, Machine, Stop};
+use vect_vir_interp::{InterpError, Machine, Segment, Stop};
 
 use crate::LiftedFunc;
 
 /// Стек внутри отображённой страницы: `push`, `call` и `ret` законны.
 pub const STACK: u64 = DATA + 0x800;
-/// Топливо на одно исполнение. Циклы тестов — до 64 витков по десяткам
-/// операций; запас многократный, а `rep` со случайным счётчиком тест
-/// обязан ограничить сам. Функция настоящего образа с циклом по случайному
-/// счётчику его исчерпает — на обеих сторонах, и это согласие по отказу, а
-/// не расхождение.
-pub const FUEL: usize = 200_000;
+/// Топливо на одно исполнение — передач управления
+/// ([`InterpError::OutOfFuel`]). Циклы тестов — до 64 витков; запас
+/// многократный, а `rep` со случайным счётчиком тест обязан ограничить сам.
+/// Функция настоящего образа с циклом по случайному счётчику — или по
+/// выдуманной памяти (`wcslen` по ленивой странице ищет нулевое слово
+/// десятки тысяч шагов) — исчерпает его на обеих сторонах на одном и том же
+/// переходе, и это согласие по отказу, а не расхождение.
+///
+/// Пять тысяч переходов, а не прежние 200 000 операций: цена каждого
+/// исчерпания — восемь прогонов на функцию в переписи, и функций, которым
+/// ленивая память дала бесконечный цикл, на образ больше сотни. С 200 000
+/// переходов kernel32 считался шесть минут вместо пяти секунд, с 20 000
+/// wintrust64 — 77 с; с 5 000 — 13 с, и `same` от этого не меняется:
+/// цикл, не кончившийся за пять тысяч переходов, не кончится и за
+/// двадцать. Циклам тестов (до 64 витков) запас всё равно многократный.
+pub const FUEL: usize = 5_000;
 
 /// Как согласились стороны на одном состоянии.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Обе исполнились до одной и той же остановки, состояние совпало.
     Same(Stop),
-    /// Обе отказали одной и той же ошибкой — согласие по отказу: функция
-    /// проверена только до места отказа.
+    /// Обе отказали одной и той же ошибкой (текст в текст), и всё
+    /// записанное в память до отказа — оверлеи обеих машин: страница
+    /// `DATA`, ленивая память, секции образа — совпало побайтно. Регистры
+    /// и xmm при отказе не сравниваются: в Low у инструкции больше
+    /// операций, чем в SSA после DCE, и на момент отказа их слоты законно
+    /// разные. Записи в память DCE не снимает, и отказывают обе стороны на
+    /// одной и той же операции — так что до места отказа функция проверена
+    /// по памяти целиком, а после него не проверена ничем.
     SameError(String),
     /// Разошлись: что именно (`исход`, имя регистра, `xmmN`, `память
     /// [адрес]`) и значения обеих сторон — уже напечатанные.
     Diverged { what: String, low: String, ssa: String },
 }
 
+/// Память образа: его секции как сегменты машины, по возрастанию адреса и
+/// без пересечений.
+///
+/// Строится один раз на образ (в `vect-db` — запросом `image_map`) и
+/// раздаётся каждой машине переписи: байты секций — `Arc<[u8]>`, машина
+/// получает только ссылки. `PartialEq` — побайтовый: карта одна на образ,
+/// и сравнивать её salsa будет один раз.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageMap {
+    pub segments: Vec<Segment>,
+}
+
+impl ImageMap {
+    /// Карта из сегментов в любом порядке. Пересекающиеся сегменты —
+    /// ошибка вызывающего: машина такую карту не примет (`assert!` в
+    /// `Machine::map_segment`, и в release тоже).
+    pub fn from_segments(mut segments: Vec<Segment>) -> Self {
+        segments.retain(|s| !s.bytes.is_empty());
+        segments.sort_by_key(|s| s.base);
+        Self { segments }
+    }
+
+    /// Подложить все сегменты под оверлей машины.
+    pub fn map_into(&self, m: &mut Machine) {
+        for seg in &self.segments {
+            m.map_segment(seg.clone());
+        }
+    }
+}
+
 /// Машина в начальном состоянии `st` — как у оракула 1, без эмулятора:
-/// общие регистры, `rsp` на [`STACK`], базы сегментов, флаги, xmm, страница.
-pub fn seed_machine(st: &State) -> Machine {
+/// общие регистры, `rsp` на [`STACK`], базы сегментов, флаги, xmm, страница;
+/// с `image` — ещё и секции образа под ней; всё остальное — ленивая память
+/// (см. модульный комментарий). `bits` — режим машины: от него зависит
+/// модель вызова ([`Machine::set_bits`]).
+pub fn seed_machine(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine {
     let mut m = Machine::new(regfile::REG_FILE_BYTES);
+    m.set_bits(bits);
+    m.set_lazy_memory(true);
     m.map(DATA, PAGE);
+    if let Some(image) = image {
+        image.map_into(&mut m);
+    }
     for (i, value) in st.gp.iter().enumerate() {
         m.write(&Varnode::reg(i as u64 * 8, 8), *value).expect("gp");
     }
@@ -76,17 +147,28 @@ pub fn seed_machine(st: &State) -> Machine {
 
 /// Одно состояние в две машины: `run` по Low, `run_ssa` по SSA, обе от
 /// `lifted.entry` до `lifted.end` с топливом [`FUEL`]; затем `Stop`, 16
-/// общих регистров по маске режима (`bits`), 16 xmm и страница.
-pub fn compare_one(lifted: &LiftedFunc, ssa: &SsaFunc, bits: u32, st: &State) -> Outcome {
-    let mut m_low = seed_machine(st);
-    let mut m_ssa = seed_machine(st);
+/// общих регистров по маске режима (`bits`), 16 xmm, страница и оверлеи
+/// обеих машин целиком — всё, что записано в память образа (`image`),
+/// обязано совпасть побайтно. При одинаковом отказе сравниваются только
+/// оверлеи ([`Outcome::SameError`]): расхождение в них — `Diverged`, а не
+/// согласие по отказу.
+pub fn compare_one(
+    lifted: &LiftedFunc,
+    ssa: &SsaFunc,
+    bits: u32,
+    st: &State,
+    image: Option<&ImageMap>,
+) -> Outcome {
+    let mut m_low = seed_machine(st, bits, image);
+    let mut m_ssa = seed_machine(st, bits, image);
     let low = m_low.run(&lifted.ir, lifted.entry, lifted.end, FUEL);
     let ssa_stop = m_ssa.run_ssa(ssa, lifted.entry, lifted.end, FUEL);
 
     let stop = match (&low, &ssa_stop) {
         (Ok(a), Ok(b)) if a == b => *a,
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {
-            return Outcome::SameError(a.to_string());
+            return overlay_divergence(&m_low, &m_ssa)
+                .unwrap_or_else(|| Outcome::SameError(a.to_string()));
         }
         _ => {
             return Outcome::Diverged {
@@ -126,7 +208,36 @@ pub fn compare_one(lifted: &LiftedFunc, ssa: &SsaFunc, bits: u32, st: &State) ->
             return diverge(format!("память [{at:#x}]"), u128::from(a), u128::from(b));
         }
     }
+    if let Some(diverged) = overlay_divergence(&m_low, &m_ssa) {
+        return diverged;
+    }
     Outcome::Same(stop)
+}
+
+/// Оверлеи — всё записанное, в том числе в секции образа и ленивую
+/// память. Первый отличающийся адрес по возрастанию: так расхождение
+/// воспроизводимо называет одно и то же место, а не то, что первым отдала
+/// хеш-карта. `None` — оверлеи равны.
+fn overlay_divergence(m_low: &Machine, m_ssa: &Machine) -> Option<Outcome> {
+    if m_low.overlay() == m_ssa.overlay() {
+        return None;
+    }
+    let mut addrs: Vec<u64> =
+        m_low.overlay().keys().chain(m_ssa.overlay().keys()).copied().collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    let show = |byte: Option<&u8>| match byte {
+        Some(b) => format!("{b:#x}"),
+        None => "не записано".to_owned(),
+    };
+    addrs.into_iter().find_map(|at| {
+        let (a, b) = (m_low.overlay().get(&at), m_ssa.overlay().get(&at));
+        (a != b).then(|| Outcome::Diverged {
+            what: format!("память [{at:#x}]"),
+            low: show(a),
+            ssa: show(b),
+        })
+    })
 }
 
 /// Общие регистры в порядке регистрового файла (`n * 8`).

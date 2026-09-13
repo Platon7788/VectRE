@@ -301,21 +301,67 @@ fn a_phi_replaced_by_a_phi_that_the_cascade_then_removes_yields_the_survivor() {
 }
 
 #[test]
-fn an_entry_block_with_a_predecessor_is_refused() {
-    // Цикл на точку входа: у входного блока появляется предшественник, и
-    // φ в нём не могла бы назвать значение слота на входе — ему нет блока.
+fn an_entry_block_with_a_predecessor_gets_a_synthetic_front_door() {
+    // Цикл на точку входа: у входного блока есть предшественник, и φ в нём
+    // не могла бы назвать значение слота на входе — ему нет блока. B0,
+    // задача 4: перед входом встаёт синтетический блок без операций, и
+    // через него φ получает `Entry`-значение.
     let (lifted, cfg) = lift(|a| {
         let mut head = a.create_label();
         a.set_label(&mut head)?;
-        a.dec(rcx)?;
-        a.jnz(head)?;
+        a.add(rax, 1i32)?;
+        a.cmp(rax, 10i32)?;
+        a.jl(head)?;
         a.ret()
     });
     assert!(lifted.is_complete());
+    let ssa = build_ssa(&lifted, &cfg, &layout()).expect("строится");
+    ssa.validate().expect("valid SSA");
+
+    assert!(ssa.synthetic_entry);
+    let real = cfg.entry().unwrap();
+    let front = ssa.block(ssa.entry);
+    assert_ne!(ssa.entry, real, "вход — синтетический, а не блок CFG");
+    assert_eq!(ssa.entry.index(), cfg.len(), "идентификатор — за последним блоком CFG");
+    assert!(front.ops.is_empty() && front.phis.is_empty());
+    assert_eq!((front.start, front.end), (ORIGIN, ORIGIN));
+    assert_eq!(front.succs, vec![real]);
+    assert!(front.preds.is_empty());
+    assert!(front.live_out_candidates.is_empty(), "на его выходе только Entry-значения");
+    // Настоящий вход: синтетический блок первым, обратное ребро — от себя.
+    assert_eq!(ssa.block(real).preds, vec![ssa.entry, real]);
+
+    // φ для rax в настоящем входе: Entry через синтетический блок, версия
+    // от `add` — по обратному ребру.
+    let phi = ssa
+        .block(real)
+        .phis
+        .iter()
+        .find(|p| ssa.values[p.output.index()].location == Location::Slot(RAX))
+        .unwrap_or_else(|| panic!("нет φ для rax во входном блоке:\n{ssa}"));
+    assert_eq!(phi.args.len(), 2);
+    let arg = |b| phi.args.iter().find(|(x, _)| *x == b).map(|(_, v)| *v).unwrap();
+    assert_eq!(ssa.values[arg(ssa.entry).index()].origin, Origin::Entry);
+    let looped = arg(real);
+    assert_eq!(ssa.values[looped.index()].origin, Origin::Op);
+    assert!(ssa.block(real).ops.iter().any(|op| op.output == Some(looped)), "версия из блока");
+    let add = ssa.block(real).ops.iter().find(|op| op.code == OpCode::IntAdd).expect("add");
+    assert!(add.inputs.contains(&Operand::Value(phi.output)), "add читает φ:\n{ssa}");
+
+    // Печать: синтетический вход — одной строкой перед блоками, сами блоки
+    // нумеруются как в CFG.
+    let text = ssa.to_string();
+    let first = text.lines().next().unwrap();
     assert_eq!(
-        build_ssa(&lifted, &cfg, &layout()).err(),
-        Some(SsaBuildError::EntryHasPredecessors)
+        first,
+        format!(
+            "; block {}: synthetic entry -> block {} @ {ORIGIN:#x}",
+            ssa.entry.index(),
+            real.index()
+        )
     );
+    assert!(text.lines().nth(1).unwrap().starts_with(&format!("block {} @ ", real.index())));
+    assert!(!text.contains(&format!("block {} @", ssa.entry.index())), "{text}");
 }
 
 #[test]
@@ -373,7 +419,7 @@ fn a_temp_read_before_its_write_is_an_error_not_the_previous_instructions_value(
     let block = cfg.add_block(ORIGIN, ORIGIN + 2);
     let cfg = cfg.build();
     ir.add_block(block, ORIGIN, ORIGIN + 2, 0..4);
-    let lifted = LiftedFunc { ir, refused: Vec::new(), entry: ORIGIN, end: ORIGIN + 2 };
+    let lifted = LiftedFunc { ir, refused: Vec::new(), entry: ORIGIN, end: ORIGIN + 2, bits: 64 };
     assert_eq!(
         build_ssa(&lifted, &cfg, &layout()).err(),
         Some(SsaBuildError::TempReadBeforeWrite(t0))

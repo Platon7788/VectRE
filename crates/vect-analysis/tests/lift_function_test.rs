@@ -89,3 +89,30 @@ fn a_refused_instruction_marks_its_block_but_the_rest_still_lifts() {
     assert_eq!(lifted.ir.ops_at(hlt_addr).count(), 0, "отказавшая инструкция не оставила операций");
     assert!(lifted.ir.ops().any(|(_, op)| op.code == OpCode::Return), "ret после отказа поднят");
 }
+
+#[test]
+fn a_jump_into_the_middle_of_an_instruction_is_a_refusal_not_a_panic() {
+    // `mov eax, 90909090h; jmp $-3` — переход внутрь непосредственного
+    // операнда: там `nop; nop; jmp` — второй блок, перекрывающий первый.
+    // Так выглядит патч байта у оракула кэша и данные под видом кода.
+    let code = func(|a| {
+        let mut inside = a.create_label();
+        a.mov(eax, 0x9090_9090u32)?;
+        a.set_label(&mut inside)?;
+        a.jmp(inside)
+    });
+    // Метка `inside` стоит после `mov`, а нужен адрес внутри него: ставим
+    // цель руками — `jmp rel8` на ORIGIN+2.
+    let mut bytes = code.bytes.clone();
+    let jmp_at = bytes.len() - 2;
+    bytes[jmp_at] = 0xEB;
+    bytes[jmp_at + 1] = (2i64 - (jmp_at as i64 + 2)) as u8;
+    let code = Slice { base: ORIGIN, bytes };
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    assert!(cfg.blocks().count() >= 2, "the mid-instruction target is its own block");
+    let lifted = lift_function(&code, &dis, &cfg, &X86Lifter::new(64));
+    assert!(!lifted.is_complete());
+    assert!(lifted.refused.iter().any(|r| r.error.to_string().contains("внутри инструкции")));
+}

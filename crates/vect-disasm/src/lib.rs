@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, Instruction, NasmFormatter};
+use iced_x86::{
+    Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, Instruction, Mnemonic,
+    NasmFormatter, OpKind, Register,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DisasmError {
@@ -60,6 +63,30 @@ pub struct Decoded {
     pub flow: Flow,
     /// Статически известная цель перехода или вызова.
     pub target: Option<u64>,
+    /// Адрес, который инструкция берёт *как значение*: непосредственный
+    /// операнд ширины адреса (`push offset f`, `mov rcx, imm64`) или
+    /// эффективный адрес `lea`. Что это за адрес — код, таблица, строка, —
+    /// решает тот, у кого есть образ; здесь только число.
+    pub value_ref: Option<u64>,
+    /// Адрес, по которому инструкция *обращается к памяти* без базового
+    /// регистра: абсолютное смещение (`call [table+eax*4]`) или
+    /// RIP-относительное (`mov rax, [rip+g]`). Индексный регистр допустим —
+    /// так адресуют таблицы, и смещение тогда указывает на их начало.
+    /// `[ebp-8]` сюда не попадает: смещение от регистра адресом не является;
+    /// `fs:[0]` и `gs:[60h]` — тоже нет: это смещение от базы сегмента.
+    pub mem_ref: Option<u64>,
+    /// Смещение операнда вида `[base + index*4 + disp]`: доступ к таблице
+    /// 32-битных элементов по двум регистрам. Когда в `base` лежит база
+    /// образа (`lea rdx,[rip+__ImageBase]`), это таблица RVA переходов
+    /// `switch` на x64, и `disp` — её RVA. Само по себе число адресом не
+    /// является; кто знает базу — тот и решает.
+    pub indexed_disp: Option<u64>,
+    /// Инструкция, которой компилятор не выпускает: привилегированная,
+    /// наследие 16-битных времён (`aaa`, `enter`, `les`, `push ds`…),
+    /// недокументированный опкод `82`, два нулевых байта. Данные, попавшие
+    /// под декодер, выдают себя такими инструкциями; см.
+    /// `Disassembler::plausible_code`.
+    pub odd: bool,
     /// Текст в синтаксисе NASM — для листинга и сообщений.
     pub text: String,
 }
@@ -112,6 +139,10 @@ impl Disassembler {
                 len: 1,
                 flow: Flow::Invalid,
                 target: None,
+                value_ref: None,
+                mem_ref: None,
+                indexed_disp: None,
+                odd: false,
                 text: "(no bytes)".into(),
             };
         }
@@ -126,6 +157,10 @@ impl Disassembler {
                 len: 1,
                 flow: Flow::Invalid,
                 target: None,
+                value_ref: None,
+                mem_ref: None,
+                indexed_disp: None,
+                odd: false,
                 text: "(bad)".into(),
             };
         }
@@ -168,6 +203,238 @@ impl Disassembler {
         let mut text = String::new();
         NasmFormatter::new().format(&insn, &mut text);
 
-        Decoded { addr, len: insn.len() as u8, flow, target, text }
+        let (value_ref, mem_ref, indexed_disp) = operand_refs(&insn);
+        Decoded {
+            addr,
+            len: insn.len() as u8,
+            flow,
+            target,
+            value_ref,
+            mem_ref,
+            indexed_disp,
+            odd: odd_instruction(&insn, bytes),
+            text,
+        }
     }
+
+    /// Разрядность режима: 16, 32 или 64. Ширина указателя в байтах — `bits / 8`.
+    pub fn bits(&self) -> u32 {
+        self.bits
+    }
+
+    /// Похожи ли байты на начало кода, который мог написать компилятор.
+    ///
+    /// Указатель в исполняемую секцию — не обязательно указатель на код:
+    /// MSVC кладёт в `.text` таблицы переходов, таблицы областей SEH и
+    /// `FuncInfo` C++-исключений, а системные DLL со слитым `.rdata` — ещё
+    /// и GUID, строки, таблицы виртуальных функций; ссылается на них код
+    /// так же, как на функции. Здесь декодируются до четырёх инструкций
+    /// подряд (меньше, если раньше встретился уход потока), и каждая обязана
+    /// быть такой, какую компилятор мог выпустить:
+    ///
+    /// - настоящей инструкцией и не странной (`Decoded::odd`: не
+    ///   привилегированной, не из наследия 16-битных времён, не опкодом `82`,
+    ///   не двумя нулевыми байтами) и не `int3` — это набивка между
+    ///   функциями, а не их начало;
+    /// - с адресами, ведущими в образ: абсолютный операнд памяти (кроме
+    ///   `fs:`/`gs:`) и смещение от регистра длиннее 24 бит — это адреса
+    ///   глобальных, и у кода они внутри образа, а у GUID и текста — где
+    ///   угодно. Что внутри образа, решает `in_image`.
+    ///
+    /// Окно может кончиться посреди инструкции (`PageSource` отдаёт не
+    /// больше `HALO + 1` байт): обрезанная инструкция — не улика, на ней
+    /// проверка просто останавливается. Пустое окно — не код.
+    pub fn plausible_code(&self, bytes: &[u8], addr: u64, in_image: impl Fn(u64) -> bool) -> bool {
+        let mut decoder = Decoder::with_ip(self.bits, bytes, addr, DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        let mut seen = 0;
+        while seen < 4 && decoder.can_decode() {
+            let at = decoder.position();
+            decoder.decode_out(&mut insn);
+            if insn.is_invalid() {
+                return decoder.last_error() == DecoderError::NoMoreBytes && seen > 0;
+            }
+            if odd_instruction(&insn, &bytes[at..])
+                || matches!(insn.mnemonic(), Mnemonic::Int3 | Mnemonic::Int1)
+                || !addresses_in_image(&insn, self.bits, &in_image)
+            {
+                return false;
+            }
+            seen += 1;
+            if insn.flow_control() != FlowControl::Next {
+                break;
+            }
+        }
+        seen > 0
+    }
+}
+
+/// `Decoded::odd`: инструкция, которой в откомпилированном коде не бывает,
+/// по её байтам (`bytes` начинаются с неё). `int3` сюда не входит: после
+/// вызова функции, которая не возвращается, компилятор ставит именно его.
+fn odd_instruction(insn: &Instruction, bytes: &[u8]) -> bool {
+    insn.is_privileged()
+        || bytes.starts_with(&[0, 0])
+        || bytes.first() == Some(&0x82)
+        || never_compiled(insn)
+}
+
+/// Инструкция из наследия 16-битных времён, сегментная или иная, какой
+/// компилятор не выпускает: BCD (`aaa`, `daa`…), `enter`/`retf`/`into`/
+/// `bound`/`arpl`, `les`/`lds`, `pusha`/`popa`, `xlat`, `loop*`,
+/// обращения к сегментным регистрам (`mov ss,ax`, `push ds`), строковые
+/// `scas`/`lods`/`cmps` без `rep`. `lahf`/`sahf` и `clc`/`stc`/`cmc` не
+/// здесь: MSVC ставит `sahf` после `fnstsw ax`, а `lahf` — в
+/// `math_modf`/`math_log` lua x86.
+fn never_compiled(insn: &Instruction) -> bool {
+    use Mnemonic::*;
+    if matches!(
+        insn.mnemonic(),
+        Aaa | Aad
+            | Aam
+            | Aas
+            | Daa
+            | Das
+            | Enter
+            | Retf
+            | Into
+            | Bound
+            | Arpl
+            | Les
+            | Lds
+            | Lss
+            | Lfs
+            | Lgs
+            | Pusha
+            | Pushad
+            | Popa
+            | Popad
+            | Xlatb
+            | Salc
+            | Loop
+            | Loope
+            | Loopne
+            | Jcxz
+            | Jecxz
+            | Jrcxz
+            | Iret
+            | Iretd
+            | Iretq
+    ) {
+        return true;
+    }
+    let bare_string = matches!(
+        insn.mnemonic(),
+        Scasb
+            | Scasw
+            | Scasd
+            | Scasq
+            | Lodsb
+            | Lodsw
+            | Lodsd
+            | Lodsq
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Cmpsq
+    ) && !insn.has_rep_prefix()
+        && !insn.has_repne_prefix();
+    if bare_string {
+        return true;
+    }
+    (0..insn.op_count())
+        .any(|i| insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_segment_register())
+}
+
+/// Адреса операндов памяти ведут в образ: абсолютные (без базового
+/// регистра, кроме `fs:`/`gs:`) — всегда, смещения от регистра — если они
+/// длиннее 24 бит. В 32-битном режиме смещение — 32-битное со знаком
+/// (`[ebp-0Ch]` — это `0xFFFFFFF4`, а не четыре гигабайта). `lea` не
+/// обращается к памяти и не проверяется: `lea eax,[eax*4+10h]` — арифметика.
+fn addresses_in_image(insn: &Instruction, bits: u32, in_image: &impl Fn(u64) -> bool) -> bool {
+    if insn.mnemonic() == Mnemonic::Lea {
+        return true;
+    }
+    for i in 0..insn.op_count() {
+        if insn.op_kind(i) != OpKind::Memory {
+            continue;
+        }
+        let disp = insn.memory_displacement64();
+        match insn.memory_base() {
+            Register::None if insn.memory_index() == Register::None => {
+                if insn.segment_prefix() == Register::None && !in_image(disp) {
+                    return false;
+                }
+            }
+            Register::None => {
+                if !in_image(disp) {
+                    return false;
+                }
+            }
+            Register::RIP | Register::EIP => {
+                if !in_image(insn.ip_rel_memory_address()) {
+                    return false;
+                }
+            }
+            _ => {
+                let signed = if bits == 64 { disp as i64 } else { i64::from(disp as u32 as i32) };
+                if signed.unsigned_abs() >= 1 << 24 && !in_image(disp) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Адреса, которые инструкция называет операндами: см. `Decoded::value_ref`,
+/// `Decoded::mem_ref` и `Decoded::indexed_disp`. Ветвления и вызовы сюда не
+/// входят — у них `target`.
+///
+/// Операнд с префиксом `fs:`/`gs:` адреса образа не называет: смещение
+/// там — от базы сегмента (TEB/TIB: `mov eax,fs:[0]` — цепочка SEH,
+/// `mov rax,gs:[60h]` — PEB), и в образ оно не ведёт. Такому операнду не
+/// даётся ни `mem_ref`, ни `indexed_disp` — родственное исключение тому,
+/// что у `plausible_code` (`addresses_in_image`): там снят любой сегментный
+/// префикс, но только у операнда без базы и индекса, здесь — `fs`/`gs` у
+/// любой памяти; на коде компиляторов формы совпадают. Иначе `mem_ref = Some(0)` у
+/// пролога SEH отсеивал бы функцию, известную только по указателю.
+fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let mut value_ref = None;
+    let mut mem_ref = None;
+    let mut indexed_disp = None;
+    let segmented = matches!(insn.segment_prefix(), Register::FS | Register::GS);
+    for i in 0..insn.op_count() {
+        match insn.op_kind(i) {
+            OpKind::Immediate32 => value_ref = value_ref.or(Some(u64::from(insn.immediate32()))),
+            // `mov r/m64, imm32` расширяет знаком; в виде `u64` это тот же
+            // адрес, что увидит процессор.
+            OpKind::Immediate32to64 => {
+                value_ref = value_ref.or(Some(insn.immediate32to64() as u64));
+            }
+            OpKind::Immediate64 => value_ref = value_ref.or(Some(insn.immediate64())),
+            OpKind::Memory if segmented => {}
+            OpKind::Memory => {
+                let absolute = match insn.memory_base() {
+                    Register::None => Some(insn.memory_displacement64()),
+                    Register::RIP | Register::EIP => Some(insn.ip_rel_memory_address()),
+                    _ => None,
+                };
+                if let Some(addr) = absolute {
+                    if insn.mnemonic() == Mnemonic::Lea {
+                        value_ref = value_ref.or(Some(addr));
+                    } else {
+                        mem_ref = mem_ref.or(Some(addr));
+                    }
+                } else if insn.memory_index() != Register::None
+                    && insn.memory_index_scale() == 4
+                    && insn.mnemonic() != Mnemonic::Lea
+                {
+                    indexed_disp = indexed_disp.or(Some(insn.memory_displacement64()));
+                }
+            }
+            _ => {}
+        }
+    }
+    (value_ref, mem_ref, indexed_disp)
 }

@@ -11,6 +11,7 @@
 //! Запросы по функции берут `img` явно, а не из базы: у базы может быть
 //! несколько образов (стадия D), и ключ запроса обязан уметь это уже сейчас.
 
+use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
     LiftedFunc, SsaBuildError, build_ssa, discover_functions, lift_function, recover_cfg,
     run_passes,
@@ -48,6 +49,16 @@ pub fn disassembler(bits: u32) -> Disassembler {
 #[salsa::tracked(returns(ref))]
 pub fn function_bounds(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
     img.parsed(db).function_bounds().iter().map(|b| (b.start, b.end)).collect()
+}
+
+/// Память образа для оракула 2: секции как сегменты машины, один раз на
+/// образ. Читает только `ImageInput.parsed` — байты как в файле, патчей
+/// не замечает: патч меняет код, который исполнитель получает через
+/// `vir_low`, а не читает из памяти; функция, читающая собственные байты,
+/// увидела бы непатченные — и на живой, и на свежей базе одинаково.
+#[salsa::tracked(returns(ref))]
+pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
+    ImageMap::from(&**img.parsed(db))
 }
 
 /// Найденные функции: `discover_functions` над страницами, с теми же

@@ -392,3 +392,201 @@ fn ssa_module_does_not_shadow_the_low_level_op_type() {
     let _ = Op::new(OpCode::Copy, &[Varnode::reg(0, 8)]);
     let _: Option<Def> = None;
 }
+
+// ── Значения вызова (B0, задача 3) ───────────────────────────────────────
+
+/// `reg0 = Copy 1; Call 0x9000; reg0 = IntAdd <результат вызова>, 2` — с
+/// результатом вызова для `reg0` или без него.
+fn call_func(with_result: bool) -> SsaFunc {
+    let mut cb = CfgBuilder::new(0x700);
+    let b0 = cb.add_block(0x700, 0x710);
+    let mut f = SsaFunc::new(layout(), b0, 0x700, 0x710);
+    let reg0 = Varnode::reg(0, 8);
+    let one = f.new_value(Location::Slot(reg0), 8, Origin::Op);
+    let returned = f.new_value(Location::Slot(reg0), 8, Origin::Call { at: 0x703 });
+    let sum = f.new_value(Location::Slot(reg0), 8, Origin::Op);
+    let mut ops = vec![
+        SsaOp {
+            code: OpCode::Copy,
+            output: Some(one),
+            inputs: smallvec![Operand::Const { value: 1, size: 8 }],
+            addr: 0x700,
+        },
+        SsaOp {
+            code: OpCode::Call,
+            output: None,
+            inputs: smallvec![Operand::Const { value: 0x9000, size: 8 }],
+            addr: 0x703,
+        },
+        SsaOp {
+            code: OpCode::IntAdd,
+            output: Some(sum),
+            inputs: smallvec![Operand::Value(returned), Operand::Const { value: 2, size: 8 }],
+            addr: 0x708,
+        },
+    ];
+    if !with_result {
+        // Вызов на другом адресе: результат остаётся без владельца.
+        ops[1].addr = 0x704;
+    }
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x700,
+        end: 0x710,
+        phis: vec![],
+        ops,
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    f
+}
+
+#[test]
+fn a_call_result_is_defined_by_its_call_and_prints_right_after_it() {
+    let f = call_func(true);
+    assert_eq!(f.validate(), Ok(()));
+    let text = f.to_string();
+    let expected = "reg[0]#0:8 = Copy 0x1:8\nCall 0x9000:8\nreg[0]#1:8 = CALL_RESULT reg[0]\nreg[0]#2:8 = IntAdd reg[0]#1, 0x2:8\n";
+    assert!(text.ends_with(expected), "{text}");
+    let results = f.call_results();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[&0x703].len(), 1);
+    assert_eq!(f.values[results[&0x703][0].index()].origin, Origin::Call { at: 0x703 });
+}
+
+#[test]
+fn a_call_result_without_its_call_fails_validation() {
+    let f = call_func(false);
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("Origin::Call") && err.contains("0x703"), "сообщение: {err}");
+}
+
+#[test]
+fn a_call_result_must_be_a_register_slot() {
+    let mut cb = CfgBuilder::new(0x800);
+    let b0 = cb.add_block(0x800, 0x810);
+    let mut f = SsaFunc::new(layout(), b0, 0x800, 0x810);
+    let _v = f.new_value(Location::Scratch, 8, Origin::Call { at: 0x800 });
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x800,
+        end: 0x810,
+        phis: vec![],
+        ops: vec![SsaOp {
+            code: OpCode::Call,
+            output: None,
+            inputs: smallvec![Operand::Const { value: 0x9000, size: 8 }],
+            addr: 0x800,
+        }],
+        succs: vec![],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    let err = f.validate().expect_err("должно быть красным");
+    assert!(err.contains("Origin::Call") && err.contains("Location::Slot"), "сообщение: {err}");
+}
+
+#[test]
+fn compact_drops_a_call_result_like_any_other_value() {
+    // Мёртвый результат вызова выбрасывается `compact`, как любое значение:
+    // после него `call_results` пуст, а функция остаётся корректной.
+    let mut f = call_func(true);
+    let returned = f.call_results()[&0x703][0];
+    let one = f.blocks[0].ops[0].output.expect("выход Copy");
+    f.replace_uses(returned, one);
+    let mut removed = vec![false; f.values.len()];
+    removed[returned.index()] = true;
+    f.compact(&removed);
+    assert!(f.call_results().is_empty());
+    assert_eq!(f.validate(), Ok(()));
+}
+
+/// Вход внутри цикла — один блок, ребро на себя: `reg0 = φ(·, reg0 + 1)`.
+/// Без синтетического входа у φ нет аргумента для `Entry`-значения.
+fn self_loop_func() -> SsaFunc {
+    let mut cb = CfgBuilder::new(0x900);
+    let b0 = cb.add_block(0x900, 0x910);
+    let mut f = SsaFunc::new(layout(), b0, 0x900, 0x910);
+    let reg0 = Varnode::reg(0, 8);
+    let v_entry = f.new_value(Location::Slot(reg0), 8, Origin::Entry);
+    let v_phi = f.new_value(Location::Slot(reg0), 8, Origin::Phi);
+    let v_next = f.new_value(Location::Slot(reg0), 8, Origin::Op);
+    f.add_block(SsaBlock {
+        id: b0,
+        start: 0x900,
+        end: 0x910,
+        phis: vec![Phi { output: v_phi, args: vec![(b0, v_next)] }],
+        ops: vec![SsaOp {
+            code: OpCode::IntAdd,
+            output: Some(v_next),
+            inputs: smallvec![Operand::Value(v_phi), Operand::Const { value: 1, size: 8 }],
+            addr: 0x900,
+        }],
+        succs: vec![b0],
+        preds: vec![b0],
+        live_out_candidates: vec![(reg0, v_next)],
+    });
+    let front = f.add_synthetic_entry();
+    f.block_mut(b0).phis[0].args.insert(0, (front, v_entry));
+    f
+}
+
+#[test]
+fn a_synthetic_entry_is_wired_before_the_real_one_and_prints_as_one_line() {
+    let f = self_loop_func();
+    assert!(f.synthetic_entry);
+    let front = f.block(f.entry);
+    let real = f.blocks[0].id;
+    assert_eq!(front.id.index(), 1, "идентификатор — за последним блоком");
+    assert_eq!((front.start, front.end), (0x900, 0x900));
+    assert_eq!(front.succs, vec![real]);
+    assert!(front.preds.is_empty() && front.ops.is_empty() && front.phis.is_empty());
+    assert_eq!(f.block(real).preds, vec![front.id, real], "синтетический — первым");
+    assert_eq!(f.validate(), Ok(()));
+
+    let text = f.to_string();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("; block 1: synthetic entry -> block 0 @ 0x900"));
+    assert_eq!(lines.next(), Some("block 0 @ 0x900:"));
+    assert_eq!(lines.next(), Some("reg[0]#1:8 = PHI [1: reg[0]#0, 0: reg[0]#2]"));
+    assert!(!text.contains("block 1 @"), "синтетический блок не печатается заголовком:\n{text}");
+}
+
+#[test]
+#[should_panic(expected = "синтетический вход уже есть")]
+fn a_second_synthetic_entry_is_a_panic() {
+    let mut f = self_loop_func();
+    f.add_synthetic_entry();
+}
+
+#[test]
+fn a_synthetic_entry_with_operations_or_edges_fails_validation() {
+    let mut f = self_loop_func();
+    let front = f.entry;
+    f.block_mut(front).ops.push(SsaOp {
+        code: OpCode::Copy,
+        output: None,
+        inputs: smallvec![Operand::Const { value: 0, size: 8 }],
+        addr: 0x900,
+    });
+    let err = f.validate().expect_err("операции в синтетическом входе");
+    assert!(err.contains("синтетический вход"), "{err}");
+
+    let mut f = self_loop_func();
+    let front = f.entry;
+    f.block_mut(front).end = 0x901;
+    let err = f.validate().expect_err("синтетический вход шириной в байт");
+    assert!(err.contains("синтетический вход"), "{err}");
+
+    // Флаг без самого блока: `entry` — обычный блок с операциями.
+    let (mut f, _, _) = loop_func();
+    f.synthetic_entry = true;
+    f.block_mut(f.entry).ops.push(SsaOp {
+        code: OpCode::Copy,
+        output: None,
+        inputs: smallvec![Operand::Const { value: 0, size: 8 }],
+        addr: 0x100,
+    });
+    assert!(f.validate().is_err());
+}
