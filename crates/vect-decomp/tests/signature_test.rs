@@ -496,3 +496,88 @@ fn a_parameter_position_past_the_ceiling_is_dropped_with_a_diagnostic() {
     assert_eq!(p.value.count(), 64);
     assert!(p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced));
 }
+
+// ── Задача 5b, R15: чтение байт слота выше ширины регистра — не чтение ────
+
+/// x86: `mov ecx, 1; mov eax, ecx; ret` — `ecx` **записан**, а не прочитан на
+/// входе: соглашение остаётся `Cdecl`, регистровых параметров нет.
+///
+/// Общий регистр лежит в слоте шириной восемь байт и в 32-битном режиме, а
+/// `ecx` — четыре, поэтому `Builder::write_operand`, записывая `ecx`,
+/// достраивает слот целиком: `SubPiece(reg[8]#0, 0x4)` для старшей половины
+/// и `Piece`. Это единственное «чтение» входного `ecx` — и назвать байты
+/// 4..8 в 32-битном режиме не может ни одна инструкция (восьмибайтовое имя
+/// есть только у `R`-регистров). До R15 ядро считало его использованием, и
+/// `three`/`four`/`five`/`six` из `calls-x86-Od` выходили `Fastcall`.
+#[test]
+fn writing_ecx_is_not_reading_it_on_entry() {
+    let abi = Abi::for_bits(32);
+    let ssa = build(32, |a| {
+        a.mov(ecx, 1)?;
+        a.mov(eax, ecx)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(s.convention, Convention::Cdecl, "{:?}", s.params);
+    assert_eq!(s.count(), 0, "{:?}", s.params);
+}
+
+/// Различающая пара к предыдущему: `mov eax, ecx; ret` читает **младшую**
+/// половину входного `ecx` — это настоящее чтение регистра, и параметр
+/// остаётся на месте.
+#[test]
+fn reading_the_low_half_of_ecx_is_still_a_parameter() {
+    let abi = Abi::for_bits(32);
+    let ssa = build(32, |a| {
+        a.mov(eax, ecx)?;
+        a.ret()
+    });
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(s.convention, Convention::Fastcall);
+    assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
+    assert_eq!(s.params[0].confidence, Confidence::Confirmed);
+    // Два, а не один: у `Fastcall` список достраивается до двух регистровых
+    // позиций (правило «`purge / 4` плюс регистровые»), и вторая — гипотеза.
+    assert_eq!(s.count(), 2, "{:?}", s.params);
+    assert_eq!(s.params[1].confidence, Confidence::Hypothesis);
+}
+
+/// R15 не трогает x64 — и это пинуется, а не рассуждается.
+///
+/// В восьмибайтовом слоте байтового смещения `>= 8` не бывает, поэтому на
+/// 64 битах правило молчать обязано. `mov ecx, 1` (запись четырёх байт в
+/// восьмибайтовый слот) на x64 не порождает даже достройки: запись
+/// 32-битного имени обнуляет старшую половину, — а `movzx ecx, cl`
+/// (запись одного байта) достройку порождает, и её `SubPiece` берёт байт 1,
+/// то есть **ниже** `ptr`, так что использованием остаётся. Обе формы здесь
+/// и проверены: параметр `rcx` подтверждён в каждой.
+#[test]
+fn on_x64_a_narrow_write_still_leaves_rcx_a_parameter() {
+    let abi = Abi::for_bits(64);
+    for (name, ssa) in [
+        (
+            "movzx",
+            build(64, |a| {
+                a.movzx(ecx, cl)?;
+                a.mov(eax, ecx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "lea",
+            build(64, |a| {
+                a.lea(eax, dword_ptr(rcx + rdx))?;
+                a.ret()
+            }),
+        ),
+    ] {
+        let fr = analyze_frame(&ssa, &abi, budget()).value;
+        let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+        assert_eq!(s.convention, Convention::Win64, "{name}");
+        assert!(s.count() >= 1, "{name}: {:?}", s.params);
+        assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX), "{name}");
+        assert_eq!(s.params[0].confidence, Confidence::Confirmed, "{name}");
+    }
+}

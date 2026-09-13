@@ -232,41 +232,58 @@ fn signatures_of_calls_x64_od_match_the_source() {
     assert_eq!(c.sig("five").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 4)));
 }
 
-/// `calls-x86-Od.exe`: соглашения x86. Функции, не трогающие `ecx`/`edx`, —
-/// `cdecl`, и `main`, снимающий их аргументы сам, делает это `Confirmed`.
+/// `calls-x86-Od.exe`: соглашения x86 — **все девять функций `cdecl`**, как
+/// в исходнике (`__fastcall` в `corpus/src/*.c` нет ни одной).
 ///
-/// `three`/`four`/`five`/`six` при этом выходят `Fastcall/Hypothesis`: их
-/// собственная SSA читает входные `ecx`/`edx` (последовательность
-/// 64-битного умножения MSVC -Od), а правило ядра — «`purge == 0` и `ecx`/
-/// `edx` использован → `Fastcall`, гипотеза». Это решение ядра по самой
-/// функции, а не по соседям: `infer_signature` с пустыми `callees` и
-/// `callers` даёт то же самое (замер задачи 5). Запись здесь — мера для
-/// задачи 7.
+/// Прежде `three`/`four`/`five`/`six` выходили `Fastcall/Hypothesis`, и
+/// объяснялось это тем, что их SSA читает входные `ecx`/`edx`. Замер задачи
+/// 5b показал, что чтения нет: единственное использование входного значения
+/// у каждой из них — `SubPiece(reg[8]#0, 0x4)`, то есть старшая половина
+/// восьмибайтового слота, которую достраивает `write_operand`, записывая
+/// четырёхбайтовый `ecx`. Назвать эти байты в 32-битном режиме не может ни
+/// одна инструкция. Рулинг R15 их и не считает использованием — отсюда
+/// `cdecl`.
+///
+/// Уверенность соглашения — от вызывающего: `main` снимает аргументы сам,
+/// поэтому у всех, кого он зовёт, `Cdecl/Confirmed`; `zero` и сам `main`
+/// остаются гипотезой (`zero` никто не зовёт с очисткой — его аргументов
+/// нет вовсе, снимать нечего).
 #[test]
-fn x86_calls_are_cdecl_where_ecx_and_edx_are_free_and_fastcall_where_they_are_not() {
+fn x86_calls_are_all_cdecl_once_a_slot_wide_write_is_not_a_read() {
     let c = open_corpus("calls-x86-Od.exe");
-    for (name, arity) in [("zero", 0), ("one", 1), ("two", 2), ("busy", 2)] {
+    for (name, arity, confidence) in [
+        ("zero", 0, Confidence::Hypothesis),
+        ("one", 1, Confidence::Confirmed),
+        ("two", 2, Confidence::Confirmed),
+        ("three", 3, Confidence::Confirmed),
+        ("four", 4, Confidence::Confirmed),
+        ("five", 5, Confidence::Confirmed),
+        ("six", 6, Confidence::Confirmed),
+        ("busy", 2, Confidence::Confirmed),
+    ] {
         let s = c.sig(name);
         assert!(s.done, "{name}: {:?}", s.diagnostics);
-        assert_eq!(s.value.convention, Convention::Cdecl, "{name}");
+        assert_eq!(s.value.convention, Convention::Cdecl, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.convention_confidence, confidence, "{name}");
         assert_eq!(s.value.purge, 0, "{name}");
         assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
     }
-    // `main` чистит стек за `two` сам — соглашение подтверждено вызывающим, а
-    // не предположено; `zero` никто не зовёт с очисткой, и он остаётся
-    // гипотезой.
-    assert_eq!(c.sig("two").value.convention_confidence, Confidence::Confirmed);
-    assert_eq!(c.sig("zero").value.convention_confidence, Confidence::Hypothesis);
+    assert_eq!(c.sig("main").value.convention_confidence, Confidence::Hypothesis);
 
     let two = c.sig("two");
     assert_eq!(two.value.params[0].loc, ParamLoc::Stack { offset: 4 });
     assert_eq!(two.value.params[1].loc, ParamLoc::Stack { offset: 8 });
     assert_eq!(two.value.params[0].size, 4);
 
+    // Все позиции стековые: регистровых параметров у `cdecl` не бывает, и
+    // это то самое, что до R15 было неверно.
     for name in ["three", "four", "five", "six"] {
         let s = c.sig(name);
-        assert_eq!(s.value.convention, Convention::Fastcall, "{name}: см. доку теста");
-        assert_eq!(s.value.convention_confidence, Confidence::Hypothesis, "{name}");
+        assert!(
+            s.value.params.iter().all(|p| matches!(p.loc, ParamLoc::Stack { .. })),
+            "{name}: {:?}",
+            s.value.params
+        );
     }
 }
 
