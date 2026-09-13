@@ -24,6 +24,7 @@
 pub mod abi;
 mod budget;
 mod diagnostic;
+pub mod frame;
 
 pub use budget::{Budget, Exhausted, Meter, Profile};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
