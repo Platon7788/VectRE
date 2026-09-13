@@ -21,7 +21,23 @@
 //! блока, и блок аргумента — среди `preds`; (3) операция не читает значение,
 //! определённое позже в том же блоке (её собственный выход — тоже «позже»);
 //! (4) `Entry`-значения — только слоты регистров; (5) `succs`/`preds`
-//! симметричны.
+//! симметричны; (6) синтетический входной блок, если он есть, пуст и ведёт
+//! ровно в настоящий вход.
+//!
+//! **Синтетический входной блок** (стадия B0, задача 4). Функция, на чью
+//! точку входа ведёт ребро — вход внутри цикла, — не имеет блока, через
+//! который φ во входном блоке назвала бы значение слота *на входе в
+//! функцию*: аргументы φ — по одному на предшественника, а у входа в
+//! функцию предшественника нет. Построитель ставит перед настоящим входом
+//! блок без операций — `start = end = entry_addr`, единственный преемник —
+//! настоящий вход, предшественников нет, — и делает его [`SsaFunc::entry`];
+//! [`SsaFunc::synthetic_entry`] говорит, что вход такой. Через него φ
+//! настоящего входа получает `Entry`-значение, как через любого другого
+//! предшественника. Исполнитель начинает с него и проваливается в преемник,
+//! не тратя топлива — в Low этого перехода нет; печать называет его одной
+//! строкой перед блоками. Идентификатор у него **последний**: настоящие
+//! блоки нумеруются как в CFG, и печать функции без синтетического входа
+//! не меняется ни на байт.
 //!
 //! Спек §5.1 кладёт операции в общую арену `SsaFunc::ops: Vec<SsaOp>` с
 //! диапазонами по блокам — как `FuncIr`. Здесь сознательное отступление:
@@ -145,7 +161,11 @@ pub struct Def {
 pub struct SsaFunc {
     pub values: Vec<Def>,
     pub blocks: Vec<SsaBlock>,
+    /// Входной блок — синтетический, если [`Self::synthetic_entry`].
     pub entry: BlockId,
+    /// `entry` — синтетический блок без операций перед настоящим входом
+    /// (см. модульный комментарий): заводится [`Self::add_synthetic_entry`].
+    pub synthetic_entry: bool,
     pub layout: RegisterLayout,
     pub entry_addr: u64,
     pub end: u64,
@@ -153,7 +173,15 @@ pub struct SsaFunc {
 
 impl SsaFunc {
     pub fn new(layout: RegisterLayout, entry: BlockId, entry_addr: u64, end: u64) -> Self {
-        Self { values: Vec::new(), blocks: Vec::new(), entry, layout, entry_addr, end }
+        Self {
+            values: Vec::new(),
+            blocks: Vec::new(),
+            entry,
+            synthetic_entry: false,
+            layout,
+            entry_addr,
+            end,
+        }
     }
 
     /// Завести новое значение и вернуть его id.
@@ -191,6 +219,37 @@ impl SsaFunc {
             self.blocks.len()
         );
         self.blocks.push(block);
+    }
+
+    /// Поставить перед входным блоком синтетический (см. модульный
+    /// комментарий): блок без операций и φ, `start = end` — начало
+    /// нынешнего входа, единственный преемник — нынешний вход, у которого он
+    /// становится **первым** предшественником. Идентификатор — следующий за
+    /// последним блоком; после этого `entry` — он, и `synthetic_entry`
+    /// выставлен.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если синтетический вход уже есть: второго не бывает.
+    pub fn add_synthetic_entry(&mut self) -> BlockId {
+        assert!(!self.synthetic_entry, "синтетический вход уже есть");
+        let real = self.entry;
+        let start = self.block(real).start;
+        let id = BlockId::from_index(self.blocks.len());
+        self.blocks.push(SsaBlock {
+            id,
+            start,
+            end: start,
+            phis: Vec::new(),
+            ops: Vec::new(),
+            succs: vec![real],
+            preds: Vec::new(),
+            live_out_candidates: Vec::new(),
+        });
+        self.block_mut(real).preds.insert(0, id);
+        self.entry = id;
+        self.synthetic_entry = true;
+        id
     }
 
     /// Значения `Origin::Call` по адресу вызова — в порядке `values`, то
@@ -336,6 +395,7 @@ impl SsaFunc {
         self.validate_no_forward_reads()?;
         self.validate_entry_locations()?;
         self.validate_symmetric_edges()?;
+        self.validate_synthetic_entry()?;
         Ok(())
     }
 
@@ -524,6 +584,37 @@ impl SsaFunc {
     }
 }
 
+impl SsaFunc {
+    /// (6) Синтетический вход, если он есть, — блок без φ и операций, без
+    /// предшественников, с единственным преемником, начинающимся на его
+    /// `start = end`: всё, на что опираются исполнитель (проваливание без
+    /// топлива) и печать (одна строка вместо блока).
+    fn validate_synthetic_entry(&self) -> Result<(), String> {
+        if !self.synthetic_entry {
+            return Ok(());
+        }
+        let b = self.block(self.entry);
+        let i = b.id.index();
+        if !b.phis.is_empty() || !b.ops.is_empty() {
+            return Err(format!("синтетический вход {i}: есть φ или операции"));
+        }
+        if !b.preds.is_empty() {
+            return Err(format!("синтетический вход {i}: есть предшественники"));
+        }
+        let [succ] = b.succs[..] else {
+            return Err(format!("синтетический вход {i}: преемников {}, а не один", b.succs.len()));
+        };
+        let real = self.block(succ);
+        if b.start != b.end || real.start != b.start {
+            return Err(format!(
+                "синтетический вход {i}: {:#x}..{:#x}, а настоящий вход начинается на {:#x}",
+                b.start, b.end, real.start
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Имя слота без размера: `reg[0]`, `ram[0x1000]` — та же раскладка, что у
 /// `Varnode::fmt`, но без `:size`, потому что размер печатается отдельно,
 /// рядом с номером версии.
@@ -547,9 +638,27 @@ fn slot_name(vn: Varnode) -> String {
 /// одной на слот: `reg[0]#2:8 = CALL_RESULT reg[0]`. Это единственная
 /// печать SSA — `vectre ssa` и MCP печатают ею же, — и функция без вызовов
 /// печатается ровно как раньше.
+///
+/// Синтетический вход — одной строкой **перед** блоками, а не заголовком
+/// блока без тела на своём (последнем) месте:
+/// `; block 3: synthetic entry -> block 0 @ 0x1800022f5`. Номер нужен:
+/// φ настоящего входа называет его как предшественника. Функция без
+/// синтетического входа печатается ровно как раньше.
 impl std::fmt::Display for SsaFunc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let call_results = self.call_results();
+        let synthetic = self.synthetic_entry.then_some(self.entry);
+        if let Some(id) = synthetic {
+            let b = self.block(id);
+            let real = b.succs.first().copied().unwrap_or(id);
+            writeln!(
+                f,
+                "; block {}: synthetic entry -> block {} @ {:#x}",
+                id.index(),
+                real.index(),
+                b.start
+            )?;
+        }
         // Номер версии — по порядку появления значений одного слота в
         // `values`; `Scratch` версий не имеет, для него `id` — номер значения.
         let mut slot_versions: FxHashMap<Varnode, u32> = FxHashMap::default();
@@ -574,6 +683,9 @@ impl std::fmt::Display for SsaFunc {
         };
 
         for block in &self.blocks {
+            if Some(block.id) == synthetic {
+                continue;
+            }
             writeln!(f, "block {} @ {:#x}:", block.id.index(), block.start)?;
             for phi in &block.phis {
                 write!(f, "{} = PHI [", def_label(phi.output))?;

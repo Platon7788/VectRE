@@ -84,8 +84,8 @@ async fn cfg_vir_and_ssa_of_the_entry_mirror_the_cli() {
         assert!(op_lines > 0, "{path}: an entry block lifts to something");
         assert_eq!(v["start"], addr, "{path}");
 
-        // SSA точки входа может и отказать (функция поднята не целиком,
-        // R4) — тогда зеркалом служит отказ.
+        // SSA точки входа может и отказать (функция поднята не целиком) —
+        // тогда зеркалом служит отказ.
         let got = call(&live, "ssa", args.clone()).await;
         assert_mirrors(&got, &["ssa", path, &hex(addr)]);
         let got =
@@ -185,47 +185,54 @@ async fn a_non_code_address_is_an_error_with_the_cli_text() {
     }
 }
 
-/// Отказы `ssa` внутри образа — те же тексты, что у `vectre ssa`: первые
-/// найденные отказы каждого рода (поднята не целиком; SSA не построена)
-/// на 32-битном notepad, где `.pdata` нет и отказы лифтера есть.
+/// Прежний единственный отказ построителя в корпусе — wintrust64
+/// `0x1800022f5`, точка входа внутри цикла (R4 стадии A3), — с B0 (задача 4)
+/// строится через синтетический входной блок, и `ssa` отвечает тем же
+/// текстом, что `vectre ssa`: одна строка про синтетический вход перед
+/// блоками. В структуре синтетический блок — блок без операций, `start =
+/// end` — адрес функции, единственный преемник — настоящий вход.
 #[tokio::test(flavor = "multi_thread")]
-async fn ssa_refusals_mirror_the_cli_stderr() {
-    let live = start().await;
-    let mut seen_incomplete = false;
-    let mut seen_unbuilt = false;
-    'images:     // 32-битные образы — первыми: у них нет `.pdata`, и отказы ближе.
-    for path in present_samples().into_iter().rev() {
-        let image = open(&live, path).await;
-        let all =
-            call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
-        let items = all.structured_content.unwrap()["items"].clone();
-        for item in items.as_array().unwrap() {
-            let addr = item["addr"].as_u64().unwrap();
-            let got = call(&live, "ssa", serde_json::json!({ "image": image, "addr": addr })).await;
-            if got.is_error != Some(true) {
-                continue;
-            }
-            let t = text(&got);
-            let incomplete = t.contains("функция поднята не целиком");
-            let unbuilt = t.contains("SSA не построена");
-            assert!(incomplete || unbuilt, "{path} {addr:#x}: {t}");
-            if (incomplete && seen_incomplete) || (unbuilt && seen_unbuilt) {
-                continue;
-            }
-            eprintln!("{path} {addr:#x}:\n{t}");
-            assert_mirrors(&got, &["ssa", path, &hex(addr)]);
-            seen_incomplete |= incomplete;
-            seen_unbuilt |= unbuilt;
-            // Отказов лифтера в корпусе нет (A2c); увидев отказ
-            // построителя, дальше не идём — тест короткий.
-            if seen_unbuilt {
-                break 'images;
-            }
-        }
+async fn a_former_builder_refusal_now_mirrors_the_cli_as_ssa() {
+    let path = r"C:\Windows\System32\wintrust.dll";
+    if !std::path::Path::new(path).exists() {
+        eprintln!("skipping {path}: not present on this host");
+        return;
     }
-    eprintln!("refusals seen: incomplete {seen_incomplete}, unbuilt {seen_unbuilt}");
-    assert!(
-        seen_unbuilt,
-        "wintrust64 0x1800022f5 is a known builder refusal (entry inside a loop)"
-    );
+    let addr = 0x1800022f5u64;
+    let live = start().await;
+    let image = open(&live, path).await;
+    for raw in [false, true] {
+        let got =
+            call(&live, "ssa", serde_json::json!({ "image": image, "addr": addr, "raw": raw }))
+                .await;
+        assert_ne!(got.is_error, Some(true), "{path} {addr:#x}: {}", text(&got));
+        let mut args = vec!["ssa", path, "0x1800022f5"];
+        if raw {
+            args.push("--raw");
+        }
+        assert_mirrors(&got, &args);
+        let t = text(&got);
+        let line = t.lines().find(|l| l.starts_with("; block ")).unwrap_or_else(|| {
+            panic!(
+                "{path} {addr:#x}: нет строки про синтетический вход:
+{t}"
+            )
+        });
+        // Настоящий вход — не нулевой блок: у функции есть блоки ниже точки
+        // входа, и нумерация идёт по адресам.
+        assert!(
+            line.contains("synthetic entry -> block ") && line.ends_with("@ 0x1800022f5"),
+            "{line}"
+        );
+        let s = got.structured_content.unwrap();
+        let blocks = s["blocks"].as_array().unwrap();
+        let front = blocks
+            .iter()
+            .find(|b| b["start"] == addr && b["end"] == addr)
+            .unwrap_or_else(|| panic!("нет синтетического блока: {blocks:?}"));
+        assert_eq!(front["ops"], 0);
+        assert_eq!(front["phis"], 0);
+        assert_eq!(front["preds"].as_array().unwrap().len(), 0);
+        assert_eq!(front["succs"], serde_json::json!([addr]));
+    }
 }

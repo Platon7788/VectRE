@@ -12,6 +12,13 @@ impl BlockId {
     pub fn index(self) -> usize {
         self.0 as usize
     }
+
+    /// Идентификатор по индексу — только для арен этого крейта
+    /// (`CfgBuilder::add_block`, `SsaFunc::add_synthetic_entry`): снаружи
+    /// `BlockId` по-прежнему не сконструировать.
+    pub(crate) fn from_index(i: usize) -> Self {
+        Self(u32::try_from(i).expect("блоков меньше 2^32"))
+    }
 }
 
 /// Базовый блок: полуинтервал адресов `[start, end)` и его преемники.

@@ -101,6 +101,48 @@ fn a_loop_agrees() {
 }
 
 #[test]
+fn an_entry_inside_a_loop_agrees_through_its_synthetic_front_door() {
+    // B0, задача 4: точка входа с предшественником строится через
+    // синтетический входной блок, и исполнитель SSA начинает с него, не
+    // тратя топлива на проваливание, — иначе стороны разошлись бы на
+    // счётчике переходов. Цикл ограничен младшими битами: все 32 состояния
+    // исполняются до конца, и без проходов, и после них.
+    let bounded = |a: &mut CodeAssembler| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        a.add(rax, 1i32)?;
+        a.test(al, 0xFi32)?;
+        a.jnz(head)?;
+        a.ret()
+    };
+    let o = Oracle2::new(64);
+    all_same(o.check(bounded, none));
+    all_same(o.check(bounded, run_passes));
+
+    // Форма из брифа: `jl` по знаковому сравнению — от отрицательного rax
+    // цикл не кончается за топливо, и это согласие по отказу, не
+    // расхождение.
+    let signed = |a: &mut CodeAssembler| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        a.add(rax, 1i32)?;
+        a.cmp(rax, 10i32)?;
+        a.jl(head)?;
+        a.ret()
+    };
+    for passes in [none as fn(&mut SsaFunc), |ssa: &mut SsaFunc| {
+        run_passes(ssa);
+    }] {
+        let agreements = o.check(signed, passes).unwrap_or_else(|d| panic!("{d}"));
+        assert_eq!(agreements.len(), STATES);
+        assert!(
+            agreements.iter().any(|a| matches!(a, Agreement::Same(_))),
+            "ни одно состояние не дошло до `ret`: {agreements:?}"
+        );
+    }
+}
+
+#[test]
 fn a_rep_stosq_agrees() {
     let o = Oracle2::new(64);
     all_same(o.check(
