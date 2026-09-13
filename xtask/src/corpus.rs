@@ -417,7 +417,7 @@ mod tests {
         let lua_t = all.iter().find(|t| t.name == "lua").unwrap();
         assert!(lua_t.sources.iter().any(|p| p.ends_with("lua.c")));
         assert!(!lua_t.sources.iter().any(|p| p.ends_with("luac.c")));
-        assert_eq!(all.iter().filter(|t| t.name != "lua").count(), 12 * 6);
+        assert_eq!(all.iter().filter(|t| t.name != "lua").count(), 13 * 6);
     }
 
     #[test]
