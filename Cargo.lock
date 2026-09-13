@@ -2372,9 +2372,17 @@ dependencies = [
 name = "vect-decomp"
 version = "0.1.0"
 dependencies = [
+ "iced-x86",
+ "rustc-hash",
  "schemars",
  "serde",
+ "smallvec",
  "thiserror",
+ "vect-analysis",
+ "vect-disasm",
+ "vect-ir",
+ "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]
