@@ -4,41 +4,51 @@
 //! Ядро чистое: на входе SSA после проходов (`run_passes`), `Abi` и бюджет;
 //! базу не видит. Всё, что оно знает о стеке, — это [`Rel`]: каждое значение
 //! либо ещё не посчитано (`Bottom`), либо равно «SP на входе + k»
-//! (`Known(k)`), либо получено из такого, но смещение потеряно (`Lost`),
-//! либо к SP не относится вовсе (`Top`). Слоты, аргументы вызовов и баланс
-//! выхода — следствия этого отношения.
+//! (`Known(k)`), либо «SP + k + неизвестный индекс» (`Indexed(k)` —
+//! `[rsp + rcx*4 + 8]`), либо получено из такого, но смещение потеряно
+//! (`Lost`), либо к SP не относится вовсе (`Top`). Слоты, аргументы вызовов
+//! и баланс выхода — следствия этого отношения.
 //!
 //! # Алгоритм `analyze_frame`
 //!
 //! 1. **Начало.** `rel[v] = Bottom` для всех значений; `Origin::Entry` со
 //!    `Location::Slot(abi.sp)` — `Known(0)`; остальные `Entry` и все
 //!    `Origin::Call` — `Top` (что вызываемый оставил в регистре, к SP не
-//!    относится). Порядок решётки: `Bottom < Known(k), Top < Lost` — `Lost`
-//!    сверху, потому что «было SP, стало неизвестно что» — самое сильное из
-//!    того, что можно сказать.
+//!    относится). Порядок решётки: `Bottom < Known(k), Indexed(k), Top <
+//!    Lost` — `Lost` сверху, потому что «было SP, стало неизвестно что» —
+//!    самое сильное из того, что можно сказать; средние три друг с другом
+//!    не сравнимы, значение проходит их не больше одного раза.
 //! 2. **Неподвижная точка.** Итерации по блокам в порядке `ssa.blocks` — RPO
 //!    не нужен, итерации идут до неподвижной точки; `meter.tick()` на
 //!    итерацию, `meter.spend_ops(1)` на операцию, исчерпание — остановка с
 //!    `BudgetExhausted`. φ — `join` по аргументам: `Bottom` нейтрален,
-//!    `Known(a) ⊔ Known(a)` — `Known`, `Top ⊔ Top` — `Top`, всё остальное —
-//!    `Lost` (расходящиеся смещения, SP на одном пути и не-SP на другом).
-//!    Операция — аффинные правила по коду, сдвигающие `Known` и пропускающие
-//!    `Lost`/`Top` как есть: `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/
+//!    `Known(a) ⊔ Known(a)` — `Known`, `Indexed(a) ⊔ Indexed(a)` — `Indexed`,
+//!    `Top ⊔ Top` — `Top`, всё остальное — `Lost` (расходящиеся смещения, SP
+//!    на одном пути и не-SP на другом). Операция — аффинные правила по коду,
+//!    сдвигающие `Known` и `Indexed` и пропускающие `Lost`/`Top` как есть:
+//!    `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/
 //!    `IntAdd(Const c, v)` → `Known(k + sext(c))`, `IntSub(v, Const c)` →
 //!    `Known(k − sext(c))`, где `sext` — по `size` константы
 //!    (`0xFFFF_FFF8:4` — это −8); `SubPiece(v, Const 0)` при `out.size ==
 //!    ptr` → `rel(v)` (x86 читает `esp` как младшие четыре байта
 //!    восьмибайтового слота); `Piece(hi, lo)` при `lo.size == ptr` →
 //!    `rel(lo)` (x86 пишет `esp` обратно в слот); `IntZExt`/`IntSExt` при
-//!    `in.size == ptr` → `rel(v)`. `Load` → `Top`: что лежит в памяти, к SP
-//!    не относится, даже если адрес — слот. Всё остальное с выходом
-//!    (неаффинное: `and`, `xor`, сложение двух значений, умножение,
-//!    сравнение…) — `Lost`, если хоть один вход `Known` или `Lost`, иначе
-//!    `Top`. Константа — не кадр: у неё нет `ValueId`.
+//!    `in.size == ptr` → `rel(v)`. `IntAdd(Known(k), Top)` и
+//!    `IntAdd(Top, Known(k))` → `Indexed(k)`: так лифтер раскладывает
+//!    `[rsp + rcx*4 + 8]` — `IntMult(rcx, 4)` даёт `Top`, сложение с ним —
+//!    базу с неизвестным индексом, следующее `IntAdd(_, 8)` сдвигает базу.
+//!    `Load` → `Top`: что лежит в памяти, к SP не относится, даже если адрес
+//!    — слот. Всё остальное с выходом (неаффинное: `and`, `xor`, `sub rsp,
+//!    rax`, `IntAdd(Indexed, Top)`, сложение двух `Known`, умножение,
+//!    сравнение…) — `Lost`, если хоть один вход `Known`/`Indexed`/`Lost`,
+//!    иначе `Top`; а если какой-то вход ещё `Bottom` — `Bottom`: решить
+//!    рано, и решение «`Lost`» назад не отыграть — оно сверху решётки.
+//!    Константа — не кадр: у неё нет `ValueId`.
 //!
 //!    **Потеря SP** сама по себе не диагностируется — только там, где она
-//!    мешает: `Load`/`Store` по адресу `Lost` (шаг 3), SP на выходе `Lost`
-//!    или `Top` (шаг 4), SP в точке вызова `Lost` (шаг 5 — `sp = None`).
+//!    мешает: `Load`/`Store` по адресу `Lost` (шаг 3), SP на выходе `Lost`,
+//!    `Indexed` или `Top` (шаг 4), SP в точке вызова не `Known` (шаг 5 —
+//!    `sp = None`). Индексированный доступ — обычный код, не потеря.
 //!    Так `xor rax, rsp` (канарейка) и `and rax, 0xF` над копией SP,
 //!    записанные как *значения*, ничего не ломают, а `and rsp, −16` с
 //!    последующим `mov [rsp], rcx` ломает ровно тот доступ, чей адрес
@@ -53,9 +63,12 @@
 //!    и `rel[a] == Known(k)` — доступ `(k, size, чтение|запись, что
 //!    записано)`. Исключение — `Store` с тем же `addr`, что у идущего следом
 //!    `Call`/`CallInd`: адрес возврата кладёт сам вызов, это не слот
-//!    функции. Адрес `Top` — «не кадр», доступ не записывается; адрес `Lost`
-//!    — доступ к кадру с потерянным смещением: `FrameUnbalanced` по адресу
-//!    операции, по одной на операцию, и доступ тоже не записывается.
+//!    функции. Адрес `Indexed(k)` — доступ к кадру с базой `k` и неизвестной
+//!    протяжённостью: записывается как доступ ширины операции по `k`, и
+//!    слот, куда он попал, получает `indexed = true`. Адрес `Top` — «не
+//!    кадр», доступ не записывается; адрес `Lost` — доступ к кадру с
+//!    потерянным смещением: `FrameUnbalanced` по адресу операции, по одной
+//!    на операцию, и доступ тоже не записывается.
 //! 4. **`Return`.** SP *до* `ret` — `rel` адреса того `Load`, что определяет
 //!    операнд `Return` (после протяжки копий это либо сама версия SP, либо
 //!    её `SubPiece`); SP *после* — `rel` последней операции блока перед
@@ -63,7 +76,7 @@
 //!    эта версия живёт, потому что SP жив на выходе). `step = after −
 //!    before`, `purge = step − ptr`; `purge` — от первого `Return` с
 //!    известным шагом, `None`, если такого нет. Разные `purge` —
-//!    `FrameUnbalanced` («разные `ret imm`»); `Lost`/`Top`/`Bottom` на
+//!    `FrameUnbalanced` («разные `ret imm`»); всё, кроме `Known`, на
 //!    выходе — `FrameUnbalanced` по адресу `Return`; SP до `ret`, известный,
 //!    но не равный SP входа (`sub rsp, 8; ret`, `push rbx; ret`), — тоже:
 //!    `balanced` ниже станет `false`, и причина должна быть названа.
@@ -73,8 +86,9 @@
 //!    диагностикой: `done = false` без причины нарушил бы контракт крейта.
 //! 5. **`Call`/`CallInd`.** `Store` с `addr == op.addr` перед вызовом —
 //!    адрес возврата: `rel(адрес) = Known(x)` → `sp = Some(x + ptr)` (SP до
-//!    сдвига на адрес возврата; `Lost`/`Top` → `None`). `cleanup` — только x86: `pop` — первая после
-//!    вызова операция с выходом в слот SP и `addr == op.addr` (построитель:
+//!    сдвига на адрес возврата; не `Known` → `None`). `cleanup` — только
+//!    x86: `pop` — первая после вызова операция с выходом в слот SP и
+//!    `addr == op.addr` (построитель:
 //!    `esp += 4`), `next` — первая после неё операция того же блока с выходом
 //!    в слот SP и `addr != op.addr`; `cleanup = rel(next) − rel(pop)`, если
 //!    оба `Known`, разность `> 0`, `next` считает своё значение из `pop`
@@ -84,7 +98,7 @@
 //!    аргументов часть кадра, и первая запись SP после вызова там — снятие
 //!    кадра; `cleanup = 0` без поиска.
 //! 6. **Слоты.** Пересекающиеся интервалы доступов, отсортированные по
-//!    началу, объединяются в `Slot { offset, size, reads, writes }`;
+//!    началу, объединяются в `Slot { offset, size, reads, writes, indexed }`;
 //!    соседние (без общих байт) — разные слоты. `kind` — первое подошедшее
 //!    правило: `offset == 0 && size == ptr` → `ReturnAddress`; `offset ≥
 //!    ptr` → `Abi::stack_arg_index` (Win64 при 64 битах, `Cdecl` при 32): на
@@ -117,8 +131,11 @@ pub enum Rel {
     Bottom,
     /// `SP на входе + k`.
     Known(i64),
-    /// Получено из `Known`, но смещение потеряно: маска, сложение двух
-    /// значений, расходящаяся φ. Доступ по такому адресу — доступ к кадру,
+    /// `SP на входе + k + неизвестный индекс`: `[rsp + rcx*4 + k]`. База
+    /// известна, протяжённость — нет.
+    Indexed(i64),
+    /// Получено из `Known`/`Indexed`, но смещение потеряно: маска, `sub rsp,
+    /// rax`, расходящаяся φ. Доступ по такому адресу — доступ к кадру,
     /// который ядро не может назвать.
     Lost,
     /// К SP не относится: регистр на входе, результат вызова, значение из
@@ -127,26 +144,27 @@ pub enum Rel {
 }
 
 impl Rel {
-    /// Точная верхняя грань: `Bottom` нейтрален, `Known(a) ⊔ Known(a)` —
-    /// `Known`, `Top ⊔ Top` — `Top`, всё остальное — `Lost`.
+    /// Точная верхняя грань: `Bottom` нейтрален, равные `Known`/`Indexed` и
+    /// `Top ⊔ Top` — сами себя, всё остальное — `Lost`.
     pub fn join(self, other: Rel) -> Rel {
         match (self, other) {
             (Rel::Bottom, r) | (r, Rel::Bottom) => r,
-            (Rel::Known(a), Rel::Known(b)) if a == b => Rel::Known(a),
-            (Rel::Top, Rel::Top) => Rel::Top,
+            (a, b) if a == b => a,
             _ => Rel::Lost,
         }
     }
 
-    /// Ведёт ли значение род от SP — `Known` или `Lost`.
+    /// Ведёт ли значение род от SP — `Known`, `Indexed` или `Lost`.
     fn descends_from_sp(self) -> bool {
-        matches!(self, Rel::Known(_) | Rel::Lost)
+        matches!(self, Rel::Known(_) | Rel::Indexed(_) | Rel::Lost)
     }
 
-    /// Сдвиг на константу: `Known(k)` → `Known(k + d)`, остальное как было.
+    /// Сдвиг на константу: `Known(k)` → `Known(k + d)`, `Indexed(k)` →
+    /// `Indexed(k + d)`, остальное как было.
     fn shift(self, d: i64) -> Rel {
         match self {
             Rel::Known(k) => Rel::Known(k.wrapping_add(d)),
+            Rel::Indexed(k) => Rel::Indexed(k.wrapping_add(d)),
             r => r,
         }
     }
@@ -205,6 +223,10 @@ pub struct Slot {
     pub kind: SlotKind,
     pub reads: u32,
     pub writes: u32,
+    /// Хотя бы один доступ с неизвестным индексом начинается здесь
+    /// (`[rsp + rcx*4 + offset]`): `size` — ширина одного элемента, не
+    /// массива.
+    pub indexed: bool,
 }
 
 /// Род слота — по первому подошедшему правилу шага 6.
@@ -396,6 +418,11 @@ fn transfer(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], op: &SsaOp, out: ValueId) -> 
                 (Some(v), Some(c), _, _) | (_, _, Some(c), Some(v)) => {
                     Some(rel_of(rel, v).shift(c))
                 }
+                // База плюс индекс: `[rsp + rcx*4]` после `IntMult(rcx, 4)`.
+                (Some(v), None, None, Some(w)) => match (rel_of(rel, v), rel_of(rel, w)) {
+                    (Rel::Known(k), Rel::Top) | (Rel::Top, Rel::Known(k)) => Some(Rel::Indexed(k)),
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -422,13 +449,21 @@ fn transfer(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], op: &SsaOp, out: ValueId) -> 
     affine.unwrap_or_else(|| derived(rel, op))
 }
 
-/// Неаффинная операция: `Lost`, если хоть один вход ведёт род от SP,
-/// иначе `Top`.
+/// Неаффинная операция: `Bottom`, пока хоть один вход не посчитан (`Lost`
+/// назад не отыграть); `Lost`, если хоть один вход ведёт род от SP; иначе
+/// `Top`.
 fn derived(rel: &[Rel], op: &SsaOp) -> Rel {
-    let from_sp = op.inputs.iter().any(|i| match i {
-        Operand::Value(v) => rel_of(rel, *v).descends_from_sp(),
-        Operand::Const { .. } => false,
+    let inputs = op.inputs.iter().filter_map(|i| match i {
+        Operand::Value(v) => Some(rel_of(rel, *v)),
+        Operand::Const { .. } => None,
     });
+    let mut from_sp = false;
+    for r in inputs {
+        if r == Rel::Bottom {
+            return Rel::Bottom;
+        }
+        from_sp |= r.descends_from_sp();
+    }
     if from_sp { Rel::Lost } else { Rel::Top }
 }
 
@@ -658,6 +693,8 @@ struct Access {
     size: u32,
     write: bool,
     stored: Option<ValueId>,
+    /// Адрес был `Indexed`: база `offset`, протяжённость неизвестна.
+    indexed: bool,
 }
 
 fn accesses(ssa: &SsaFunc, rel: &[Rel], diagnostics: &mut Vec<Diagnostic>) -> Vec<Access> {
@@ -677,8 +714,9 @@ fn accesses(ssa: &SsaFunc, rel: &[Rel], diagnostics: &mut Vec<Diagnostic>) -> Ve
             {
                 continue;
             }
-            let offset = match value_in(op, 0).map(|a| rel_of(rel, a)) {
-                Some(Rel::Known(k)) => k,
+            let (offset, indexed) = match value_in(op, 0).map(|a| rel_of(rel, a)) {
+                Some(Rel::Known(k)) => (k, false),
+                Some(Rel::Indexed(k)) => (k, true),
                 // Кадр, который ядро не может назвать, — это и есть потеря SP.
                 Some(Rel::Lost) => {
                     diagnostics.push(Diagnostic {
@@ -700,7 +738,7 @@ fn accesses(ssa: &SsaFunc, rel: &[Rel], diagnostics: &mut Vec<Diagnostic>) -> Ve
                 (op.output.and_then(|o| size_of(ssa, o)), None)
             };
             let Some(size) = size else { continue };
-            out.push(Access { offset, size: u32::from(size), write, stored });
+            out.push(Access { offset, size: u32::from(size), write, stored, indexed });
         }
     }
     out
@@ -730,6 +768,7 @@ fn slots(
             Some(last) if a.offset < last.slot.offset + i64::from(last.slot.size) => {
                 let last_end = last.slot.offset + i64::from(last.slot.size);
                 last.slot.size = (end.max(last_end) - last.slot.offset) as u32;
+                last.slot.indexed |= a.indexed;
                 if a.write {
                     last.slot.writes += 1;
                     last.stored.push(a.stored);
@@ -744,6 +783,7 @@ fn slots(
                     kind: SlotKind::Local,
                     reads: u32::from(!a.write),
                     writes: u32::from(a.write),
+                    indexed: a.indexed,
                 },
                 stored: if a.write { vec![a.stored] } else { Vec::new() },
             }),

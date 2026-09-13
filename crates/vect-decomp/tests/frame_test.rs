@@ -195,6 +195,70 @@ fn a_masked_copy_of_sp_used_as_a_value_is_not_a_loss() {
     assert!(p.value.balanced);
 }
 
+/// `sub rsp, 40; mov eax, [rsp+rcx*4+8]; add rsp, 40; ret` — индексированный
+/// доступ к кадру: обычный код, слот по базе с `indexed`, диагностик нет.
+#[test]
+fn an_indexed_frame_access_is_a_slot_not_a_loss() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 40)?;
+        a.mov(eax, dword_ptr(rsp + rcx * 4 + 8))?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(p.diagnostics.is_empty());
+    let f = p.value;
+    assert!(f.balanced);
+    let indexed: Vec<_> = f.slots.iter().filter(|s| s.indexed).collect();
+    assert_eq!(indexed.len(), 1, "{:?}", slot_kinds(&f));
+    let s = indexed[0];
+    assert_eq!((s.offset, s.size, s.kind, s.reads, s.writes), (-32, 4, SlotKind::Local, 1, 0));
+    assert!(f.slots.iter().all(|s| s.indexed || s.kind == SlotKind::ReturnAddress));
+}
+
+/// `sub rsp, rax` (alloca) и запись через новый SP: смещение потеряно —
+/// FrameUnbalanced у записи; выход через rbp известен, кадр сбалансирован.
+#[test]
+fn an_alloca_shaped_frame_loses_the_offset_at_the_store() {
+    let ssa = build(64, |a| {
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.sub(rsp, rax)?;
+        a.mov(qword_ptr(rsp), rcx)?;
+        a.mov(rsp, rbp)?;
+        a.pop(rbp)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.value.balanced);
+    assert!(!p.done);
+    let sub_addr = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find(|o| {
+            o.code == OpCode::IntSub
+                && o.inputs.iter().all(|i| matches!(i, vect_ir::Operand::Value(_)))
+        })
+        .unwrap()
+        .addr;
+    let store_addr = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find(|o| o.code == OpCode::Store && o.addr > sub_addr)
+        .unwrap()
+        .addr;
+    let unbalanced: Vec<u64> = p
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == DiagnosticKind::FrameUnbalanced)
+        .map(|d| d.addr)
+        .collect();
+    assert_eq!(unbalanced, vec![store_addr], "{:?}", p.diagnostics);
+}
+
 /// `sub rsp, 8; ret` — выход известен, но не сходится: `balanced == false`
 /// обязан назвать причину.
 #[test]
