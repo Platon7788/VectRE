@@ -107,9 +107,20 @@
 //! же, как считался бы на `Return`, а уверенность сигнатуры целиком
 //! ограничена сверху `Hypothesis`: выхода мы не видели.
 //!
-//! **Бюджет и диагностики.** Обходы тратят по операции за операцию;
-//! исчерпание — [`Signature::bottom`] с `BudgetExhausted`: наполовину
-//! обойдённая функция даёт не частичные параметры, а неверные. Кадр не
+//! **Потолок числа параметров.** Позиция за [`MAX_PARAMS`] — не параметр:
+//! `frame` называет `Arg { index }` любой прочитанный слот выше адреса
+//! возврата, и одно `[esp + 0x4000_0000]` дало бы список на сотни
+//! миллионов позиций. Такие свидетельства отбрасываются, а причина
+//! называется диагностикой `FrameUnbalanced`.
+//!
+//! **Бюджет и диагностики.** Обходы тратят по операции за операцию.
+//! Исчерпание отнимает **только список параметров** (`params` пуст,
+//! `confidence` — `Unknown`): наполовину слитая позиция — это не «знаем
+//! меньше», а «знаем неправильно», тогда как соглашение, `purge`,
+//! `preserved`, возврат и `noreturn`, если их успели посчитать целиком,
+//! остаются в ответе вместе с `BudgetExhausted`. Задача 5 читает
+//! `count`/`confirmed_count`, и честный «не знаю» там безопасен, а
+//! выбрасывать уже выведенное соглашение — терять факт ни за чем. Кадр не
 //! сбалансирован — `done = false` и `FrameUnbalanced`: смещения стековых
 //! слотов ненадёжны, а собственных диагностик кадра ядро не видит (ему
 //! передают `Frame`, а не `Partial<Frame>`).
@@ -317,7 +328,16 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
 /// `Entry`-значение слота. Пусто и тогда, когда входного значения у слота
 /// нет вовсе: построитель заводит их только по чтению, и слот, который
 /// функция не трогает, а после вызова перекрывает `CALL_RESULT`, остаётся
-/// без версии. Читать это следует одинаково: «регистр не тронут».
+/// без версии.
+///
+/// **Предусловие для чтения пустого ответа как «регистр не тронут».**
+/// Так его можно понимать только в точках, где DCE укореняет живые версии,
+/// — перед `Call`/`CallInd`/`Return`/`BranchInd` и перед
+/// `Branch`/`CBranch` наружу функции (`dce.rs`, `reaching_roots`); ядро
+/// спрашивает только их. В произвольной точке блока пустой ответ значит
+/// лишь «версия сюда не дошла или её удалил DCE»: после прохода
+/// `live_out_candidates` неполон (`ssa.rs`, `SsaFunc::compact`), и
+/// отсутствие версии там — не утверждение о регистре.
 ///
 /// # Panics
 ///
@@ -442,44 +462,60 @@ pub fn infer_signature(
     budget: Budget,
 ) -> Partial<Signature> {
     let mut meter = Meter::new(budget);
-    match infer(ssa, frame, abi, callees, callers, &mut meter) {
-        Ok(signature) => {
-            if frame.balanced {
-                Partial::complete(signature)
-            } else {
-                // Собственных диагностик кадра ядро не видит: ему передают
-                // `Frame`, а не `Partial<Frame>`. Названа причина, по
-                // которой сигнатуре нельзя верить целиком, — смещения
-                // стековых слотов считались по несошедшемуся выходу.
-                Partial::partial(
-                    signature,
-                    Diagnostic {
-                        kind: DiagnosticKind::FrameUnbalanced,
-                        addr: ssa.entry_addr,
-                        message: "кадр не сбалансирован: стековые параметры ненадёжны".into(),
-                    },
-                )
-            }
-        }
-        Err(e) => Partial::partial(
-            Signature::bottom(abi),
-            Diagnostic {
-                kind: DiagnosticKind::BudgetExhausted,
-                addr: ssa.entry_addr,
-                message: e.to_string(),
-            },
-        ),
+    let mut diagnostics = Vec::new();
+    if !frame.balanced {
+        // Собственных диагностик кадра ядро не видит: ему передают `Frame`,
+        // а не `Partial<Frame>`. Названа причина, по которой сигнатуре
+        // нельзя верить целиком, — смещения стековых слотов считались по
+        // несошедшемуся выходу.
+        diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::FrameUnbalanced,
+            addr: ssa.entry_addr,
+            message: "кадр не сбалансирован: стековые параметры ненадёжны".into(),
+        });
+    }
+    // Черновик заполняется по частям: что успели посчитать целиком, то и
+    // остаётся в ответе, если бюджет кончится на следующем шаге.
+    let mut signature = Signature::bottom(abi);
+    if let Err(e) =
+        fill(ssa, frame, abi, callees, callers, &mut meter, &mut signature, &mut diagnostics)
+    {
+        // Список параметров — единственное, что нельзя отдать наполовину:
+        // позиция без части свидетельств — это не «знаем меньше», а «знаем
+        // неправильно». Остальное посчитано целиком и остаётся: задача 5
+        // читает `count`/`confirmed_count`, и честный «не знаю» там
+        // безопасен, а выбрасывать уже выведенное соглашение — терять факт
+        // ни за чем. `confidence` черновика так и осталась `Unknown`: её
+        // ставит последний шаг `fill`, до которого не дошли.
+        signature.params.clear();
+        diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::BudgetExhausted,
+            addr: ssa.entry_addr,
+            message: e.to_string(),
+        });
+    }
+    if diagnostics.is_empty() {
+        Partial::complete(signature)
+    } else {
+        Partial { value: signature, done: false, diagnostics }
     }
 }
 
-fn infer(
+/// Заполнить черновик сигнатуры по шагам. Каждый шаг кладёт в `signature`
+/// уже готовую часть, так что исчерпание бюджета отнимает только то, до чего
+/// не дошли. `confidence` ставится последним шагом — у неполного ответа её
+/// нет.
+#[allow(clippy::too_many_arguments)]
+fn fill(
     ssa: &SsaFunc,
     frame: &Frame,
     abi: &Abi,
     callees: &[(u64, &Signature)],
     callers: &[CallerSite],
     meter: &mut Meter,
-) -> Result<Signature, Exhausted> {
+    signature: &mut Signature,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), Exhausted> {
     let defs = definitions(ssa, meter)?;
     let calls = ssa.call_results();
     let entries = entry_values(ssa);
@@ -487,11 +523,15 @@ fn infer(
     let used = entry_uses(ssa, frame, &entry_slot, meter)?;
     let call_ops = call_ops(ssa);
 
+    // 1. Соглашение и снятие — от них зависят номера стековых позиций.
     let (convention, convention_confidence) = convention(abi, frame, &used, callers);
     let purge = if abi.bits == 64 { 0 } else { frame.purge.unwrap_or(0) };
+    signature.convention = convention;
+    signature.convention_confidence = convention_confidence;
+    signature.purge = purge;
 
-    // 1. Свидетельства о параметрах: свои, от вызываемых, от вызывающих.
-    let mut evidence: FxHashMap<usize, (ValueKind, Confidence)> = FxHashMap::default();
+    // 2. Свидетельства о параметрах: свои, от вызываемых, от вызывающих.
+    let mut evidence = Evidence::default();
     own_registers(abi, convention, &used, &mut evidence);
     own_stack_slots(abi, convention, frame, &mut evidence);
     for &(at, sig) in callees {
@@ -507,7 +547,7 @@ fn infer(
                 // перекрывает `CALL_RESULT`, и читать его входное значение
                 // некому.
                 if let Some(j) = arg_index(abi, convention, r) {
-                    add(&mut evidence, j, p.kind, p.confidence);
+                    evidence.add(j, p.kind, p.confidence);
                 }
                 continue;
             }
@@ -516,29 +556,41 @@ fn infer(
                 // до вызова, — не обязательно тот же, что у параметра цели.
                 let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
                 if let Some(j) = arg_index(abi, convention, *slot) {
-                    add(&mut evidence, j, p.kind, p.confidence);
+                    evidence.add(j, p.kind, p.confidence);
                 }
             }
         }
     }
     for c in callers {
         for &(index, kind) in &c.placed {
-            add(&mut evidence, index, kind, Confidence::Hypothesis);
+            evidence.add(index, kind, Confidence::Hypothesis);
         }
     }
 
-    // 2. Число параметров: до наибольшей позиции со свидетельством, а на
-    // x86 со снятием — до точного числа, которое снял вызываемый.
-    let mut count = evidence.keys().map(|i| i + 1).max().unwrap_or(0);
+    // 3. Число параметров: до наибольшей позиции со свидетельством, а на
+    // x86 со снятием — до точного числа, которое снял вызываемый. И то и
+    // другое приходит из кадра и потому обрезается потолком.
+    let mut count = evidence.count();
     if abi.bits == 32 && matches!(convention, Convention::Stdcall | Convention::Fastcall) {
         let on_stack = purge as usize / usize::from(abi.ptr);
         let regs = if convention == Convention::Fastcall { abi.fastcall_args.len() } else { 0 };
-        count = count.max(on_stack + regs);
+        let total = evidence.cap(on_stack + regs);
+        count = count.max(total);
     }
-    let params = (0..count)
+    if let Some(index) = evidence.dropped {
+        let offset = abi.stack_arg_offset(convention, index);
+        diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::FrameUnbalanced,
+            addr: ssa.entry_addr,
+            message: format!(
+                "позиция параметра {index} (слот кадра {offset:?}) за потолком {MAX_PARAMS}: \
+                 столько параметров не бывает — кадр прочитан неверно"
+            ),
+        });
+    }
+    signature.params = (0..count)
         .map(|index| {
-            let (kind, confidence) =
-                evidence.get(&index).copied().unwrap_or((ValueKind::Int, Confidence::Hypothesis));
+            let (kind, confidence) = evidence.at(index);
             let loc = param_loc(abi, convention, index, kind);
             let size = match loc {
                 ParamLoc::Stack { offset } => slot_at(frame, offset)
@@ -548,56 +600,86 @@ fn infer(
             };
             Param { index, loc, kind, size, confidence }
         })
-        .collect::<Vec<_>>();
+        .collect();
 
-    // 3. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
+    // 4. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
     let exits = exits(ssa, frame, meter)?;
-    let ret = infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers);
-    let preserved = if exits.assumed {
+    signature.ret = infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers);
+    signature.preserved = if exits.assumed {
         Vec::new()
     } else {
         preserved(ssa, frame, abi, &defs, &calls, &entries, &exits.points, meter)?
     };
-    let noreturn = noreturn(ssa, frame, meter)?;
+    signature.noreturn = noreturn(ssa, frame, meter)?;
 
-    // 4. Уверенность целиком — минимум по частям; у отказавшегося кадра
+    // 5. Уверенность целиком — минимум по частям; у отказавшегося кадра
     // (пустой `rel`) её нет вовсе.
-    let confidence = if frame.rel.is_empty() {
+    signature.confidence = if frame.rel.is_empty() {
         Confidence::Unknown
     } else {
         let params_confidence =
-            params.iter().map(|p| p.confidence).min().unwrap_or(Confidence::Confirmed);
-        let ret_confidence = ret.map_or(Confidence::Confirmed, |r| r.confidence);
+            signature.params.iter().map(|p| p.confidence).min().unwrap_or(Confidence::Confirmed);
+        let ret_confidence = signature.ret.map_or(Confidence::Confirmed, |r| r.confidence);
         let whole = convention_confidence.min(params_confidence).min(ret_confidence);
         if exits.assumed { whole.min(Confidence::Hypothesis) } else { whole }
     };
-
-    Ok(Signature {
-        convention,
-        convention_confidence,
-        params,
-        ret,
-        purge,
-        preserved,
-        noreturn,
-        confidence,
-    })
+    Ok(())
 }
 
-/// Слить свидетельство в позицию: уверенность — максимум, род — от более
-/// уверенного (при равенстве остаётся уже записанный, то есть первый).
-fn add(
-    evidence: &mut FxHashMap<usize, (ValueKind, Confidence)>,
-    index: usize,
-    kind: ValueKind,
-    confidence: Confidence,
-) {
-    match evidence.get_mut(&index) {
-        Some(old) if confidence > old.1 => *old = (kind, confidence),
-        Some(_) => {}
-        None => {
-            evidence.insert(index, (kind, confidence));
+/// Потолок числа параметров.
+///
+/// Настоящий прототип — ни Win64, ни x86 — до шестидесяти четырёх позиций не
+/// доходит; всё, что выше, приходит из неверно прочитанного кадра: `frame`
+/// называет `Arg { index }` любой прочитанный слот выше адреса возврата, и
+/// одно `[esp + 0x4000_0000]` в обфусцированном или неверно разобранном коде
+/// даёт позицию под триста миллионов — а с ней `Vec` на гигабайты. Обрыв по
+/// памяти хуже паники, которую запрещает тотальность, поэтому позиции за
+/// потолком отбрасываются, а причина называется диагностикой.
+const MAX_PARAMS: usize = 64;
+
+/// Свидетельства по позициям — с потолком.
+#[derive(Default)]
+struct Evidence {
+    by_index: FxHashMap<usize, (ValueKind, Confidence)>,
+    /// Наибольшая отброшенная позиция, если такие были.
+    dropped: Option<usize>,
+}
+
+impl Evidence {
+    /// Слить свидетельство в позицию: уверенность — максимум, род — от более
+    /// уверенного (при равенстве остаётся уже записанный, то есть первый).
+    /// Позиция за потолком — не параметр, а признак неверного кадра.
+    fn add(&mut self, index: usize, kind: ValueKind, confidence: Confidence) {
+        if index >= MAX_PARAMS {
+            self.dropped = Some(self.dropped.map_or(index, |d| d.max(index)));
+            return;
         }
+        match self.by_index.get_mut(&index) {
+            Some(old) if confidence > old.1 => *old = (kind, confidence),
+            Some(_) => {}
+            None => {
+                self.by_index.insert(index, (kind, confidence));
+            }
+        }
+    }
+
+    /// Обрезать число позиций потолком, запомнив, что обрезали.
+    fn cap(&mut self, count: usize) -> usize {
+        if count > MAX_PARAMS {
+            self.dropped = Some(self.dropped.map_or(count - 1, |d| d.max(count - 1)));
+            return MAX_PARAMS;
+        }
+        count
+    }
+
+    /// Сколько позиций набралось.
+    fn count(&self) -> usize {
+        self.by_index.keys().map(|i| i + 1).max().unwrap_or(0)
+    }
+
+    /// Свидетельство о позиции; пропуск — гипотеза о целом параметре.
+    fn at(&self, index: usize) -> (ValueKind, Confidence) {
+        self.by_index.get(&index).copied().unwrap_or((ValueKind::Int, Confidence::Hypothesis))
     }
 }
 
@@ -607,7 +689,7 @@ fn own_registers(
     abi: &Abi,
     convention: Convention,
     used: &FxHashSet<Varnode>,
-    evidence: &mut FxHashMap<usize, (ValueKind, Confidence)>,
+    evidence: &mut Evidence,
 ) {
     let int = if abi.bits == 64 {
         abi.int_args
@@ -618,30 +700,25 @@ fn own_registers(
     };
     for (i, r) in int.iter().enumerate() {
         if used.contains(r) {
-            add(evidence, i, ValueKind::Int, Confidence::Confirmed);
+            evidence.add(i, ValueKind::Int, Confidence::Confirmed);
         }
     }
     for (i, r) in abi.float_args.iter().enumerate() {
         if used.contains(r) {
-            add(evidence, i, ValueKind::Float, Confidence::Confirmed);
+            evidence.add(i, ValueKind::Float, Confidence::Confirmed);
         }
     }
 }
 
 /// Собственные свидетельства из кадра: прочитанный слот аргумента (на Win64
 /// — и домашний слот) — параметр той позиции, которую даёт соглашение.
-fn own_stack_slots(
-    abi: &Abi,
-    convention: Convention,
-    frame: &Frame,
-    evidence: &mut FxHashMap<usize, (ValueKind, Confidence)>,
-) {
+fn own_stack_slots(abi: &Abi, convention: Convention, frame: &Frame, evidence: &mut Evidence) {
     for slot in &frame.slots {
         if slot.reads == 0 || !matches!(slot.kind, SlotKind::Arg { .. } | SlotKind::Home { .. }) {
             continue;
         }
         if let Some(index) = abi.stack_arg_index(convention, slot.offset) {
-            add(evidence, index, ValueKind::Int, Confidence::Confirmed);
+            evidence.add(index, ValueKind::Int, Confidence::Confirmed);
         }
     }
 }
@@ -787,10 +864,13 @@ fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<Exits, Exhau
             }
         }
     }
-    Ok(if returns.is_empty() {
-        Exits { points: tail_points, assumed: true }
-    } else {
-        Exits { points: returns, assumed: false }
+    // «Выход предположен» — только там, где выход правда есть, но не
+    // `Return`: у функции без единого выхода (`noreturn`) предполагать
+    // нечего, и ограничивать её уверенность не за что.
+    Ok(match (returns.is_empty(), tail_points.is_empty()) {
+        (true, false) => Exits { points: tail_points, assumed: true },
+        (true, true) => Exits { points: Vec::new(), assumed: false },
+        _ => Exits { points: returns, assumed: false },
     })
 }
 

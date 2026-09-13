@@ -7,8 +7,8 @@ use iced_x86::code_asm::*;
 use vect_decomp::abi::{Abi, Convention, RBX, RCX, RDX, RSI, xmm};
 use vect_decomp::frame::analyze_frame;
 use vect_decomp::{
-    Budget, Confidence, DiagnosticKind, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
-    infer_signature,
+    Budget, Confidence, DiagnosticKind, Frame, Param, ParamLoc, Rel, Return, Signature, Slot,
+    SlotKind, ValueKind, caller_site, infer_signature,
 };
 use vect_ir::OpCode;
 
@@ -68,6 +68,12 @@ fn a_gap_before_a_used_register_is_filled_with_hypotheses() {
     assert_eq!(s.params[0].confidence, Confidence::Hypothesis);
     assert_eq!(s.params[2].confidence, Confidence::Confirmed);
     assert_eq!(s.confidence, Confidence::Hypothesis);
+    // `mov rax, r8` — запись слота целиком: ширина возврата неизвестна, то
+    // есть `ptr`.
+    assert_eq!(
+        s.ret,
+        Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Hypothesis })
+    );
 }
 
 /// Win64: xmm1 используется — параметр 1 вещественный; возврат через xmm0 — Float.
@@ -257,6 +263,9 @@ fn a_function_that_never_returns_is_noreturn() {
     let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
     assert!(s.noreturn);
     assert!(s.ret.is_none());
+    // Выход не «предположен» — его нет вовсе, и ограничивать уверенность
+    // не за что: соглашение подтверждено, спорных параметров нет.
+    assert_eq!(s.confidence, Confidence::Confirmed);
     let ssa = build(64, |a| {
         a.mov(eax, 1)?;
         a.ret()
@@ -344,4 +353,145 @@ fn bottom_is_unknown_and_empty() {
     let s = Signature::bottom(&Abi::for_bits(64));
     assert_eq!((s.convention, s.convention_confidence), (Convention::Win64, Confidence::Confirmed));
     assert_eq!(s.confidence, Confidence::Unknown);
+}
+
+/// Входное значение — значение **того же** слота: `mov rbx, rcx; ret`
+/// затирает `rbx` входным `rcx`, и `rbx` не сохранён, хотя до `ret` и
+/// доходит значение с `Origin::Entry`.
+#[test]
+fn a_nonvolatile_clobbered_by_another_entry_value_is_not_preserved() {
+    let ssa = build(64, |a| {
+        a.mov(rbx, rcx)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert!(!s.preserved.contains(&RBX), "{:?}", s.preserved);
+    assert!(s.preserved.contains(&RSI), "нетронутый регистр сохранён");
+    assert_eq!(s.count(), 1, "rcx прочитан — это параметр");
+}
+
+/// Возврат через `al`: слот собирается `Piece`-ом из прежней старшей части и
+/// нового байта — ширина возврата 1.
+#[test]
+fn a_byte_return_is_one_byte_wide() {
+    let ssa = build(64, |a| {
+        a.mov(al, 1)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(
+        s.ret,
+        Some(Return { kind: ValueKind::Int, size: 1, confidence: Confidence::Hypothesis })
+    );
+}
+
+/// x86 `edx:eax`: написана и старшая половина — возврат восьми байт.
+#[test]
+fn an_x86_long_long_return_is_eight_bytes() {
+    let ssa = build(32, |a| {
+        a.mov(eax, 1)?;
+        a.mov(edx, 2)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(
+        s.ret,
+        Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Hypothesis })
+    );
+}
+
+/// Позиция одна на оба регистровых файла: `rcx` и `xmm0` вместе — параметр 0
+/// целый (свидетельства равной уверенности, побеждает первое).
+#[test]
+fn an_int_and_a_float_on_the_same_position_are_int() {
+    let ssa = build(64, |a| {
+        a.xorps(xmm0, xmm0)?;
+        a.mov(rax, rcx)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(s.count(), 1);
+    assert_eq!(s.params[0].kind, ValueKind::Int);
+    assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
+}
+
+/// Исчерпание бюджета отнимает только список параметров: соглашение,
+/// снятие и возврат, посчитанные до того, остаются.
+#[test]
+fn an_exhausted_budget_keeps_what_was_already_computed() {
+    let abi = Abi::for_bits(64);
+    let ssa = build(64, |a| {
+        a.lea(eax, dword_ptr(rcx + rdx))?;
+        a.ret()
+    });
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    // Хватит на три обхода операций (определения, использования входных
+    // значений, выходы) и на пару неволатильных регистров в `preserved`.
+    let ops: u64 = ssa.blocks.iter().map(|b| b.ops.len() as u64).sum();
+    let tight = Budget { ops: 3 * ops + 2, ..budget() };
+    let p = infer_signature(&ssa, &fr, &abi, &[], &[], tight);
+    assert!(!p.done);
+    assert!(p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted));
+    let s = p.value;
+    assert_eq!((s.convention, s.convention_confidence), (Convention::Win64, Confidence::Confirmed));
+    assert_eq!(s.purge, 0);
+    assert_eq!(s.ret.map(|r| r.kind), Some(ValueKind::Int), "возврат посчитан до обрыва");
+    assert!(s.params.is_empty(), "полусобранные позиции — неверные, а не частичные");
+    assert_eq!(s.confidence, Confidence::Unknown);
+    assert!(s.preserved.is_empty() && !s.noreturn, "до чего не дошли — как у bottom");
+    // С полным бюджетом та же функция даёт два подтверждённых параметра.
+    let full = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(full.count(), 2);
+}
+
+/// Позиция за потолком — не параметр, а неверно прочитанный кадр: список
+/// не растёт до гигабайта, причина названа диагностикой.
+#[test]
+fn a_parameter_position_past_the_ceiling_is_dropped_with_a_diagnostic() {
+    let abi = Abi::for_bits(32);
+    let ssa = build(32, |a| a.ret());
+    let at = ssa.entry_addr;
+    // Кадр собран руками: так `frame` называет слот `[esp + 4_000_004]` —
+    // один прочитанный слот в обфусцированном коде.
+    let far = Frame {
+        rel: vec![Rel::Known(0)],
+        slots: vec![Slot {
+            offset: 4_000_004,
+            size: 4,
+            kind: SlotKind::Arg { index: 1_000_000 },
+            reads: 1,
+            writes: 0,
+            indexed: false,
+        }],
+        calls: Vec::new(),
+        returns: vec![(at, Rel::Known(4))],
+        tails: Vec::new(),
+        purge: Some(0),
+        balanced: true,
+    };
+    let p = infer_signature(&ssa, &far, &abi, &[], &[], budget());
+    assert!(p.value.count() <= 64, "потолок: {}", p.value.count());
+    assert!(p.value.params.is_empty(), "единственное свидетельство отброшено");
+    assert!(!p.done);
+    assert!(
+        p.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::FrameUnbalanced && d.message.contains("1000000")),
+        "{:?}",
+        p.diagnostics
+    );
+    // То же и для «числа параметров по `ret imm`»: `ret 4_000_000` не
+    // делает миллион позиций.
+    let huge = Frame { purge: Some(4_000_000), ..far };
+    let p = infer_signature(&ssa, &huge, &abi, &[], &[], budget());
+    assert_eq!(p.value.count(), 64);
+    assert!(p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced));
 }
