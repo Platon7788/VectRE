@@ -10,8 +10,11 @@
 //! тела процедуры PDB — см. [`is_explained`]), иначе это выдуманная
 //! функция, и ворота падают с адресом и первой инструкцией.
 
+mod common;
+use common::corpus::*;
+
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use vect_db::call_graph;
 use vect_db::queries::functions;
@@ -21,53 +24,6 @@ use vect_symbols::{PdbFunction, pdb_functions, pdb_modules};
 
 /// Порог recall по модулям корпуса — на каждом бинаре.
 const GATE: f64 = 0.99;
-
-fn corpus_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("corpus")
-}
-
-/// Все `corpus/build/*.exe` с соседним `.pdb`, по имени.
-fn corpus_pairs() -> Vec<(PathBuf, PathBuf)> {
-    let build = corpus_dir().join("build");
-    let Ok(entries) = std::fs::read_dir(&build) else { return Vec::new() };
-    let mut out: Vec<(PathBuf, PathBuf)> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("exe"))
-        .filter_map(|exe| {
-            let pdb = exe.with_extension("pdb");
-            pdb.is_file().then_some((exe, pdb))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// Имена `.obj` корпуса для бинаря `<name>-<arch>-<opt>.exe`: `<name>.obj`,
-/// для lua — по одному на каждый `corpus/src/lua-5.4.7/src/*.c`, для
-/// ловушек — по одному на каждый `corpus/traps/*.c` (на x64 четыре из них
-/// приходят из `.asm`, но объект зовётся так же).
-fn corpus_objects(exe: &Path) -> BTreeSet<String> {
-    let stem = exe.file_stem().unwrap().to_str().unwrap();
-    let name = stem.split('-').next().unwrap();
-    let objects_of = |dir: PathBuf| -> BTreeSet<String> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("c"))
-            .map(|p| format!("{}.obj", p.file_stem().unwrap().to_str().unwrap()).to_lowercase())
-            .collect()
-    };
-    match name {
-        "lua" => objects_of(corpus_dir().join("src").join("lua-5.4.7").join("src")),
-        "traps" => objects_of(corpus_dir().join("traps")),
-        _ => BTreeSet::from([format!("{name}.obj")]),
-    }
-}
-
-/// Имя файла модуля PDB в нижнем регистре: `D:\…\cond.obj` → `cond.obj`.
-fn module_file(name: &str) -> String {
-    name.rsplit(['\\', '/']).next().unwrap_or(name).to_lowercase()
-}
 
 /// Найденное сверх PDB, которое там и не должно значиться процедурой:
 ///
@@ -200,115 +156,7 @@ fn functions_match_the_pdb_on_every_corpus_binary() {
 // и говорит, что стадия B3 его изменит; пустых утверждений нет.
 
 use vect_db::queries::{Function, cfg, vir_low, vir_ssa};
-use vect_db::{Database, ImageInput};
 use vect_ir::OpCode;
-
-/// Открытый бинарь ловушек: база, образ и адреса функций по имени PDB.
-struct Traps {
-    arch: &'static str,
-    db: Database,
-    img: ImageInput,
-    by_name: std::collections::BTreeMap<String, u64>,
-}
-
-impl Traps {
-    fn open(arch: &'static str) -> Self {
-        let exe = corpus_dir().join("build").join(format!("traps-{arch}-Od.exe"));
-        let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
-        let (db, img) = vect_db::open(&file).unwrap();
-        let base = img.parsed(&db).base();
-        let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
-        let by_name = pdb_functions(&pdb, base)
-            .unwrap()
-            .into_iter()
-            // x86: `_trap_overlap`, x64: `trap_overlap` — имя без декорации.
-            .map(|f| (f.name.trim_start_matches('_').to_string(), f.addr))
-            .collect();
-        Self { arch, db, img, by_name }
-    }
-
-    /// Обе архитектуры, по очереди.
-    fn each(mut f: impl FnMut(&Traps)) {
-        for arch in ["x64", "x86"] {
-            f(&Traps::open(arch));
-        }
-    }
-
-    fn addr(&self, name: &str) -> u64 {
-        *self.by_name.get(name).unwrap_or_else(|| panic!("{}: no {name} in the PDB", self.arch))
-    }
-
-    fn function(&self, name: &str) -> Function<'_> {
-        Function::new(&self.db, self.addr(name))
-    }
-
-    fn cfg(&self, name: &str) -> &vect_ir::Cfg {
-        cfg(&self.db, self.img, self.function(name))
-    }
-
-    fn image(&self) -> &Image {
-        self.img.parsed(&self.db)
-    }
-
-    fn decode(&self, addr: u64) -> Decoded {
-        let dis = vect_db::queries::disassembler(self.image().bits());
-        dis.decode_at(self.image().bytes_at(addr, 16).unwrap_or(&[]), addr)
-    }
-
-    /// Последняя инструкция блока `[start, end)`.
-    fn last_insn(&self, start: u64, end: u64) -> Decoded {
-        let mut addr = start;
-        loop {
-            let d = self.decode(addr);
-            if d.next_addr() >= end {
-                return d;
-            }
-            addr = d.next_addr();
-        }
-    }
-
-    /// Начала блоков CFG по возрастанию.
-    fn block_starts(&self, name: &str) -> Vec<u64> {
-        let mut v: Vec<u64> = self.cfg(name).blocks().map(|(_, b)| b.start).collect();
-        v.sort_unstable();
-        v
-    }
-
-    /// Входной блок функции — `(start, end)`.
-    fn entry_block(&self, name: &str) -> (u64, u64) {
-        let cfg = self.cfg(name);
-        let b = cfg.block(cfg.entry().expect("entry is code"));
-        (b.start, b.end)
-    }
-
-    fn covered(&self, name: &str, addr: u64) -> bool {
-        self.cfg(name).blocks().any(|(_, b)| (b.start..b.end).contains(&addr))
-    }
-
-    /// Код последней операции VIR-Low блока, начинающегося в `start`.
-    fn last_op(&self, name: &str, start: u64) -> OpCode {
-        let low = vir_low(&self.db, self.img, self.function(name));
-        let block = low.ir.blocks().iter().find(|b| b.start == start).expect("block is lifted");
-        low.ir.ops().nth(block.ops.end - 1).expect("block has ops").1.code
-    }
-
-    fn ssa_ok(&self, name: &str) -> bool {
-        vir_ssa(&self.db, self.img, self.function(name)).is_ok()
-    }
-
-    fn found(&self) -> &[u64] {
-        functions(&self.db, self.img)
-    }
-
-    /// Длина процедуры по PDB.
-    fn pdb_len(&self, name: &str) -> u64 {
-        let exe = corpus_dir().join("build").join(format!("traps-{}-Od.exe", self.arch));
-        let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
-        let addr = self.addr(name);
-        let all = pdb_functions(&pdb, self.image().base()).unwrap();
-        u64::from(all.iter().find(|f| f.addr == addr).unwrap().len)
-    }
-}
 
 #[test]
 fn every_trap_function_yields_cfg_low_and_ssa_without_panicking_inside_budget() {
