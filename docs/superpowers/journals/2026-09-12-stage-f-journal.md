@@ -374,7 +374,7 @@ new_hex, reexecuted_since: {cfg, vir_ssa}}` из `ImageSlot::patches()`, с
 TTL настраивается: `VectServer::with_task_ttl_ms`, по умолчанию
 `DEFAULT_TTL_MS` (5 мин SDK). Тест
 `a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot`:
-сервер с TTL 10 с, `ssa_census` kernel32 `states: 1`; тест ждёт первого
+сервер с TTL 10 с (финальная волна: 5 с, см. «Правка 2» ниже и итог), `ssa_census` kernel32 `states: 1`; тест ждёт первого
 шага хода, даёт TTL истечь, `tasks/get` — `failed` («TTL elapsed») на
 `1600/2602 функций`; через 1.5 с сообщение то же (без стража тест ловил
 `800` против `600` и шёл 28 с вместо 15 — обход дожил до конца); патч
@@ -399,6 +399,16 @@ TTL настраивается: `VectServer::with_task_ttl_ms`, по умолч�
 ворот 2 теперь только на восьми самых больших функциях; восемь после
 входа (десятки миллисекунд, 0.3–0.76 от прогона к прогону под чужой
 сборкой) печатаются, но не судятся.
+
+Правка 2 (финальная рецензия ветки). Тест TTL на тихой машине падал
+детерминированно: обход `ssa_census` kernel32 `states: 1` укладывался в
+10 с, и задача завершалась раньше, чем истекал TTL. TTL опущен до 5 с;
+до истечения тест на каждом опросе требует `Working` и первого прогресса
+раньше `ttl − 500 мс`; 3 с не хватило — под чужой нагрузкой первые сто
+вердиктов занимают 2.0–2.5 с. Пять прогонов подряд (`--test-threads=1`):
+первый прогресс 1.0–2.34 с, обрыв на `300/2602` (раз — `400/2602`),
+патч после — 2.0–3.3 мс. Верхняя граница по-прежнему неявная: машина в
+1.8 раза быстрее уложит обход в 5 с — тогда TTL придётся пересмотреть.
 
 ### Задача 6
 
@@ -652,7 +662,76 @@ second client with the token could cancel another's census».
 и изоляция по клиенту — если появится второй домен доверия; общий обходчик
 инструкций `for_each_instruction` — обходчиков теперь три
 (`direct_call_targets`, `vect_print::vir_counted`, `listing`); тест TTL
-задачи 5 на краю (обход 9–11 с против TTL 10 с, флакует под нагрузкой —
-финальная волна поднимет запас); остатки SDK — окно записи `status_message`
+задачи 5 стоял на краю (обход 9–11 с против TTL 10 с, флакует под нагрузкой) —
+финальная волна опустила TTL до 5 с со стражем `Working` до истечения, 5/5 прогонов; остатки SDK — окно записи `status_message`
 после смерти будущего задачи и проверка `Host` без порта; сессии
 legacy-клиентов живут до `keep_alive` SDK (5 минут).
+
+## Ledger контролёра (SDD)
+
+Перенесён из `.superpowers/sdd/2026-09-12-stage-f-mcp/progress.md` при закрытии стадии; рабочее пространство удалено.
+
+```
+# SDD ledger — plan: docs/superpowers/plans/2026-09-12-stage-f-mcp.md
+Spec: docs/superpowers/specs/2026-09-12-stage-f-mcp-design.md. Branch stage-f (in place), base 0459b2b (plan commit; master merge-base 2e59ec2).
+
+## Preflight scan
+| Pair / task | Produces vs consumes | Found |
+|---|---|---|
+| T1 → T2 | `vect_print::vir(path, bits, block, src, dis, lifter)` used in listing_test | signature consistent |
+| T1 → T3/T4 | `vect_print::{functions, cfg, ssa_header, ssa_refusals, ssa_body, census, ssa_census(…, Option<Duration>)}` | consistent; `ssa_census` time line filtering: T4 filters lines containing the marker from vect_print — T1 must name the marker in its report |
+| T2 → T4 | `listing/direct_calls/call_graph/imports/strings/find_bytes`, `Pattern` | consistent |
+| T3 → T4/T5 | `ImageSlot::with_db(ct, f)`, `patch`, `patches`, `patch_count`, `both(text, json)` | T3 step 4 revises `PatchOutcome` to lazy `reexecuted_since` — T5 text still says `patch -> {applied}`, `patches -> reexecuted_since`: consistent after the revision |
+| T3 internal | tests need `CARGO_BIN_EXE_vectre` → vect-cli as dev-dep of vect-mcp | ok (bin name `vectre`) |
+| T3 internal | `HttpConfig.token` handled in T3 (middleware) though tests in T6 | ok |
+| T5 internal | tasks compute per-function `ssa_verdict` then `ssa_census` fold for cancellation points | consistent with R5 shape in vect-db |
+| T4 spec §2.1 | `ssa_census` gate with `states: 2` (plan) vs spec "ssa_census" — spec does not fix states for the mirror gate | ok |
+| Global | "salsa visible only in vect-db" vs `catch_cancelled` wrapping `salsa::Cancelled` in vect-db | ok |
+Ruling P1: none needed — scan clean.
+Task 1: BASE 0459b2b; implementer sonnet (a8fbfe0ed6f253aed) dispatched.
+Task 1: DONE fc5716b (40/40 cmp files identical; time marker 'время'); review dispatched (sonnet).
+Task 1 review (sonnet): Approved. Minor (deferred): vect_print::vir carries the decode→lift→print walk (by design, one place for CLI and server; note for final review — with Task 2's `listing` this is the second walker besides direct_call_targets; A4 follow-up `for_each_instruction` stands).
+Task 1: complete (commits 0459b2b..fc5716b, review clean)
+Task 2: BASE fc5716b; implementer opus (multi-crate: vect-image imports over rdex, four salsa queries, find_bytes over pages).
+Task 2: DONE_WITH_CONCERNS f4afa83 (concerns are observations: notepad imports GetProcAddress from api-ms-win-core-libraryloader — Task 4 must not hard-code KERNEL32; listing blocks address-sorted). Review dispatched (opus).
+Task 2 review (opus): Approved. Minors (deferred): find_bytes sort guarantee only for ordered section tables (add sort); strings silently skips a section past the image (clamp or comment); calls_test `names == ["call_graph"]` fragility comment; test names `..._from_kernel32` → `..._get_proc_address`; ASCII-then-UTF16 adjacency artefact (spec-compliant).
+Task 2: complete (commits fc5716b..f4afa83, review clean)
+Task 3: BASE f4afa83; implementer opus (rmcp integration, concurrency design).
+Security note (automated review on Task 3 WIP): `open(path)` reads any file the server user can read. Ruling: by design (RE tool opens what the agent names); the boundary is loopback + bearer token + Origin/Host validation (spec §8). Task 6 must state this in docs/mcp.md; optional `--allowed-dir` allowlist recorded as a follow-up — cost if wrong: a leaked token exposes readable files on the user's own machine.
+Task 3: DONE_WITH_CONCERNS c3407a9 (harness builds vectre via cargo; ImageSlot::patch sync — Task 5 must spawn_blocking; reexecuted_since counts all readers — gate 3 warms first). Review dispatched (opus).
+Task 3 review (opus): Needs fixes. Critical: ABBA lock order between record_executed (patches→executed) and patch/patches (executed→patches) — latent deadlock. Minors to fold into the same round: unbounded retry loop in with_db (cap + error); AppliedPatch doc sentence; open() parse on tokio worker → spawn_blocking; Bearer case; base64 comment. Deferred minor: harness profile/target-dir heuristic.
+Fix round 1 (resume implementer ac87b9b265174d451, opus).
+Task 3: fix round 1/5 (6 addressed, 0 open; commits c3407a9..0b4a008). Deferred minors: MAX_ATTEMPTS=8 not individually justified; hammer test does not assert a starvation rate; harness profile/target-dir heuristic.
+Task 3: complete (commits f4afa83..0b4a008, review clean after round 1)
+Task 4: BASE 0b4a008; implementer opus (18 tools, resources, pagination; mirror gate).
+Policy (2026-09-12, after Task 3 took 46 min): implementers run `cargo test --workspace --exclude vect-db` (debug) + `cargo test -p vect-db --release`; the full debug workspace suite runs once, by the controller, before the merge.
+Task 4: DONE_WITH_CONCERNS 5f4a292 (spec-table deviations: exports no ordinal, ssa no error field, callers/callees wrapped in object, functions mirror uses limit 100000). Review dispatched (opus).
+Task 4 review (opus): Needs fixes. Important: limit:0 cursor loop; vir JSON counts untested vs text (second lift path); instructions literal corrupted (17-space runs). Minors: ssa_refusals mirror vacuous if none found; bytes tail crossing image end; census.by_code filter (record); functions page header note.
+Ruling F1: deviations 1,2,3,5 from the spec §4 table are justified — spec table to be amended in Task 7 (exports without ordinal; ssa errors via isError; callers/callees as {addr, items}; functions text = page). Deviation 4 (census.by_code filtered): drop the filter — the full tally is what "Census as JSON" means and it is small — cost if wrong: a few hundred extra rows per census answer. Spec §7 wording ("core error → invalid_params") to be amended: impossible argument → protocol error; answerable-but-refused → isError result.
+Fix round 1 (resume implementer a5e1dcc5db4bc7c32, opus): Important 1–3 + Minors 1–3 (by_code filter dropped).
+Task 4: fix round 1/5 (6 addressed, 0 open; commits 5f4a292..2c14e81). Deferred minor: functions page header count vs total (spec note, Task 7).
+Task 4: complete (commits 0b4a008..2c14e81, review clean after round 1)
+Task 5: BASE 2c14e81; implementer opus (tasks/cancellation/concurrency gates).
+Security note (automated review on Task 5 WIP): get_task/cancel_task not scoped to the creator. Ruling: by design — one trust domain (one token = one user), workspace/images/patches are shared by all clients likewise, protocol 2026-07-28 has no sessions to bind to, task ids are SDK-random. Multi-principal isolation is out of F's scope; recorded as a follow-up alongside `--allowed-dir` — cost if wrong: a second client with the token could cancel another's census.
+Task 5: DONE_WITH_CONCERNS 64d895c (gate 2: 0.35×/0.41×; gate 3: cfg 34 / vir_ssa 1; gate 4: cancelled in 5.3 ms; request ct not chained into tasks — stateless transport cancels it right after the CreateTaskResult; progress via statusMessage). Review dispatched (opus).
+Task 5 review (opus): Approved, but one Important — aborted task future (TTL/shutdown) leaves the walk running with no cancel signal (missing DropGuard on the task token). Minors: unbiased select can settle a cancel as failed; ledger loses executed names on cancel; progress-restart doc; patch result shape (spec {applied, reexecuted} vs brief {applied}) not in journal; status format. Deviations 1–5 verified in SDK sources and accepted.
+Fix round 1 (resume implementer a35b92c5d83cb493a, opus): Important 1 + Minors 2, 3, 4, 6.
+Task 5: fix round 1/5 (5 addressed, 0 open; commits 64d895c..6e23e1e). Deferred minors: SDK residual status_message write window (unfixable here); TTL test headroom guard (task still Working before the post-TTL get); journal line about the dropped-read test ("через 1 нс") stale; pre-patch names can be attributed to a patch (narrowed).
+Task 5: complete (commits 2c14e81..6e23e1e, review clean after round 1)
+Task 6: BASE 6e23e1e; implementer opus (security tests, stdio adapter, docs/mcp.md + docs_test).
+Task 6: DONE_WITH_CONCERNS 2093892 (401/403 statuses pinned; stdio test; docs_test regenerates the table). Concern: Task 5's TTL test is timing-fragile (walk ≈9–11 s vs 10 s TTL) — flaked 3× under cargo-mutants load; carry into the final wave (raise TTL headroom / guard). Review dispatched (sonnet).
+Task 6 review (sonnet): Approved. Minors (deferred): loopback test infers "nothing bound" from code order (could TcpStream::connect); doc could mention shell history for --token.
+Task 6: complete (commits 6e23e1e..2093892, review clean)
+Task 7: BASE 2093892; implementer opus (closing: live run, plan section, journal, spec table amendments per F1).
+Task 7: first dispatch died with the previous Claude session (nothing persisted); re-dispatched opus (ac7a28bcae91f06a3). Controller verified the user's permanent stdio registration 'vectre' live: open notepad64 → img1, disasm(entry) → 22 blocks.
+Task 7: DONE b1b84af (live run via Inspector CLI 2.6.0: open→functions→disasm→patch→disasm→patches, one line changed; claude mcp add/list ✓ Connected/remove). Review dispatched (sonnet).
+Task 7 review (sonnet): Needs fixes — two doc-truth items: journal `## Итог` quotes ruling F1 with the "cost if wrong" clause elided inside guillemets; plan section states "16 МиБ рабочего набора" for a live notepad64 server with no measurement in the journal. Ruling: fold both into the final fix wave (docs-only; no dependent work) rather than a separate round — cost if wrong: none.
+Task 7: complete pending final wave (commits 2093892..b1b84af).
+Final whole-branch review dispatched (opus), base 2e59ec2 (master), head b1b84af.
+Final review (opus): With fixes. Important: (1) TTL test red on an idle host (walk finishes inside 10 s) — fix via 3 s TTL + Working guard; (2) gate 3 lower bound vacuous at zero; (3) unused public ImageSlot::snapshot footgun; (4) open() accepts UNC/device paths (SMB hash leak / blocked blocking thread) — reject `\?\UNC\`, `\.\`, require is_file. Minors 5–15 as listed in the review; deferred-minor triage accepted.
+Ruling F2: the fix wave takes Important 1–4, Minors 5, 6, 7, 8, 9, 10, 11, 12, 13, 15 and Task 2's find_bytes sort; NOT taken now (follow-ups recorded in the plan): tools/mod.rs split by family, for_each_instruction walker, harness profile heuristic (Minor 14), strings clamp, calls_test fragility, test renames — cost if wrong: a larger single file lives one more stage.
+Fix wave dispatched (one implementer, opus).
+Final fix wave: commit 30c8f88 (TTL 5 s not 3 — first progress takes 2–2.5 s under load; version read inside with_db closure; memory numbers from a debug server). Re-review dispatched (opus).
+Re-review of the fix wave (opus): 15/16 fixed; item 1's doc half missing (plan TTL row, journal Task 5/Итог lines still said 10 s) — done by the controller in the closing commit (docs + two doc comments only). Ruling F3: residual minors parked — `CON:`-style trailing-colon device spellings (metadata fails fast, no hang); a local junction to a share is followed by canonicalize before the second check (doc clause); `open` description says ≈400 MiB (A4 release) while the plan's debug measurement says 281 MiB — both labeled by source; the `Stop` comments claimed the request token is decoupled from shutdown — reworded to "second belt". Cost if wrong: none of these changes a result.
+Controller gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (debug): 77 suites, 502 tests, 0 failed (22 min under another session's load).
+```
