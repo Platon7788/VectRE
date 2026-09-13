@@ -220,24 +220,51 @@ fn a_call_into_a_block_of_the_function_returns_on_both_sides() {
 }
 
 #[test]
-fn an_unmapped_read_is_the_same_error_on_both_sides() {
+fn a_read_through_an_unknown_pointer_is_invented_the_same_way_on_both_sides() {
+    // Рулинг B0-R3: память, которой нет ни у образа, ни у состояния,
+    // ленивая — обе стороны выдумывают по адресу одни и те же байты, и
+    // функция, прежде отказывавшая `unmapped memory` на первом же
+    // указателе, доходит до `ret`. Результат чтения кладётся на страницу
+    // `DATA` — там его сравнивают.
     let o = Oracle2::new(64);
-    let agreements = o
-        .check(
-            |a| {
-                a.mov(rax, qword_ptr(0x10))?;
-                a.ret()
-            },
-            none,
-        )
-        .unwrap_or_else(|d| panic!("{d}"));
-    assert_eq!(agreements.len(), STATES);
-    for a in agreements {
-        match a {
-            Agreement::SameError(e) => assert!(e.contains("unmapped"), "{e}"),
-            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
-        }
-    }
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rax, qword_ptr(rcx + 0x10))?;
+            a.mov(qword_ptr(oracle2::state::DATA + 0x20), rax)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn a_sabotaged_read_through_an_unknown_pointer_still_diverges() {
+    // Ворота ленивой памяти: выдумка детерминирована по адресу, так что
+    // SSA, читающая на восемь байт дальше, приносит другие байты — и
+    // запись их на страницу расходится по памяти. `rax` затёрт после
+    // записи: регистры равны, разницу видит только страница.
+    let o = Oracle2::new(64);
+    let result = o.check(
+        |a| {
+            a.mov(rax, qword_ptr(rcx + 0x10))?;
+            a.mov(qword_ptr(oracle2::state::DATA + 0x20), rax)?;
+            a.xor(rax, rax)?;
+            a.ret()
+        },
+        |ssa| {
+            let slot = ssa
+                .blocks
+                .iter_mut()
+                .flat_map(|b| b.ops.iter_mut())
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|input| matches!(input, Operand::Const { value: 0x10, .. }))
+                .expect("смещение 0x10 в функции есть");
+            *slot = Operand::Const { value: 0x18, size: 8 };
+        },
+    );
+    let d = result.expect_err("испорченная SSA обязана разойтись");
+    assert!(d.what.starts_with("память"), "{d}");
 }
 
 #[test]
@@ -282,9 +309,9 @@ fn image() -> ImageMap {
 
 #[test]
 fn a_global_is_read_from_the_image_instead_of_stopping_unmapped() {
-    // Без образа тот же код — согласие по отказу на первом глобале (см.
-    // `an_unmapped_read_is_the_same_error_on_both_sides`); с образом он
-    // исполняется до `ret`, и `.rdata` читается.
+    // Без образа тот же код читал бы выдумку ленивой памяти (B0-R3); с
+    // образом он исполняется до `ret`, и `.rdata` читается по-настоящему —
+    // что именно, проверяет `a_sabotaged_store_into_data_diverges_in_the_overlay`.
     let o = Oracle2::new(64).with_image(image());
     let stops = all_same(o.check(
         |a| {

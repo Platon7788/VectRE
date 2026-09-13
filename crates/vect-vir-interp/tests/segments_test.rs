@@ -95,3 +95,57 @@ fn an_overlapping_segment_is_refused_loudly() {
     m.map_segment(Segment { base: 0x1000, bytes: Arc::from(&[0u8; 0x10][..]), writable: true });
     m.map_segment(Segment { base: 0x1008, bytes: Arc::from(&[0u8; 0x10][..]), writable: true });
 }
+
+// ── Ленивая память (рулинг B0-R3) ────────────────────────────────────────
+
+#[test]
+fn without_the_flag_an_unknown_address_is_unmapped_as_before() {
+    let mut m = Machine::new(512);
+    assert!(!m.lazy_memory());
+    assert_eq!(m.read(&Varnode::ram(0x5000, 1)), Err(InterpError::Unmapped { addr: 0x5000 }));
+    assert_eq!(m.write(&Varnode::ram(0x5000, 1), 1), Err(InterpError::Unmapped { addr: 0x5000 }));
+}
+
+#[test]
+fn a_lazy_read_is_deterministic_and_differs_across_addresses() {
+    let mut a = Machine::new(512);
+    a.set_lazy_memory(true);
+    let mut b = Machine::new(512);
+    b.set_lazy_memory(true);
+    let word = Varnode::ram(0x5000, 8);
+    assert_eq!(a.read(&word).unwrap(), b.read(&word).unwrap(), "две машины — одна выдумка");
+    assert_eq!(a.read(&word).unwrap(), a.read(&word).unwrap(), "повторное чтение — то же слово");
+    assert_ne!(a.read(&word).unwrap(), a.read(&Varnode::ram(0x5008, 8)).unwrap());
+    // Слово — те же байты, что и побайтно: выдумка по адресу байта.
+    let lo = a.read(&Varnode::ram(0x5000, 1)).unwrap();
+    assert_eq!(a.read(&word).unwrap() & 0xFF, lo);
+    assert_eq!(
+        lo,
+        u64::from(vect_vir_interp::clobber::synthetic_mem(0x5000)),
+        "та же функция, что и снаружи"
+    );
+    assert!(a.overlay().is_empty(), "чтение выдумки не кладёт байт в оверлей");
+}
+
+#[test]
+fn a_lazy_write_lands_in_the_overlay_and_is_read_back() {
+    let mut m = Machine::new(512);
+    m.set_lazy_memory(true);
+    m.write(&Varnode::ram(0x6000, 4), 0xDEAD_BEEF).unwrap();
+    assert_eq!(m.read(&Varnode::ram(0x6000, 4)).unwrap(), 0xDEAD_BEEF);
+    assert_eq!(m.overlay().len(), 4, "ровно записанные байты");
+    // Соседний байт — по-прежнему выдумка, не ноль.
+    assert_eq!(
+        m.read(&Varnode::ram(0x6004, 1)).unwrap(),
+        u64::from(vect_vir_interp::clobber::synthetic_mem(0x6004))
+    );
+}
+
+#[test]
+fn a_read_only_segment_refuses_writes_even_with_lazy_memory() {
+    let mut m = Machine::new(512);
+    m.set_lazy_memory(true);
+    m.map_segment(Segment { base: 0x2000, bytes: Arc::from(&[0xAAu8; 16][..]), writable: false });
+    assert_eq!(m.read(&Varnode::ram(0x2000, 1)).unwrap(), 0xAA, "сегмент, а не выдумка");
+    assert_eq!(m.write(&Varnode::ram(0x2000, 1), 1), Err(InterpError::ReadOnly { addr: 0x2000 }));
+}

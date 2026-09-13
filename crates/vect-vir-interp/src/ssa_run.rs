@@ -129,12 +129,14 @@ impl Machine {
 
             let mut taken: Option<u64> = None;
             for op in &block.ops {
-                if spent == fuel {
-                    return Err(InterpError::OutOfFuel { fuel });
-                }
-                spent += 1;
                 self.next = None;
                 let low = self.materialize(f, &vals, op)?;
+                if crate::is_control(&low) {
+                    if spent == fuel {
+                        return Err(InterpError::OutOfFuel { fuel });
+                    }
+                    spent += 1;
+                }
                 self.step_op(&low)?;
                 if let Some(out) = op.output {
                     let v = self.read_wide(&scratch(out, f.values[out.index()].size))?;

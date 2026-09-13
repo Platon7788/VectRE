@@ -166,11 +166,13 @@ fn every_complete_function_survives_the_passes_and_validates() {
 }
 
 #[test]
-fn a_function_that_stopped_at_its_first_global_runs_to_the_end_with_the_image_mapped() {
-    // Память образа (B0, задача 2): без неё функция notepad64, читающая
-    // глобал, — согласие по отказу `unmapped memory`; с `ImageMap` из
-    // образа обе стороны читают байты секции и доходят до конца — и ни
-    // одна из таких функций не расходится.
+fn the_image_is_what_a_real_function_reads_not_invented_bytes() {
+    // Память образа (B0, задача 2) и ленивая память (B0-R3): без карты
+    // образа глобал читается как выдумка по адресу, с картой — как байты
+    // секции. Что карта действительно читается, видно по остановке: у
+    // переходника импорта `jmp [rip+IAT]` цель — слово из `.idata`, и с
+    // картой обе стороны уходят на настоящий адрес, без неё — на выдумку.
+    // Ни с картой, ни без неё ни одна функция не расходится.
     if !Path::new(PATH).exists() {
         eprintln!("skipping {PATH}: not present on this host");
         return;
@@ -190,40 +192,35 @@ fn a_function_that_stopped_at_its_first_global_runs_to_the_end_with_the_image_ma
     let all = states::states();
     let used = &all[..4];
 
-    let mut unblocked = 0;
+    let mut differs = 0;
     let mut first: Option<u64> = None;
     for &(start, end) in &bounds {
         let cfg = recover_cfg(&image, &dis, start, Some(end));
         let lifted = lift_function(&image, &dis, &cfg, &lifter);
         let Ok(mut ssa) = build_ssa(&lifted, &cfg, &layout) else { continue };
         run_passes(&mut ssa);
-        let was_unmapped = used.iter().any(|st| {
-            matches!(compare_one(&lifted, &ssa, image.bits(), st, None),
-                Outcome::SameError(e) if e.starts_with("unmapped memory"))
-        });
-        if !was_unmapped {
-            continue;
-        }
-        let mut same = true;
         for (i, st) in used.iter().enumerate() {
-            match compare_one(&lifted, &ssa, image.bits(), st, Some(&map)) {
-                Outcome::Same(_) => {}
-                Outcome::SameError(_) => same = false,
-                Outcome::Diverged { what, low, ssa } => {
-                    panic!("{start:#x}, состояние #{i}: {what}: Low {low}, SSA {ssa}")
+            let without = compare_one(&lifted, &ssa, image.bits(), st, None);
+            let with = compare_one(&lifted, &ssa, image.bits(), st, Some(&map));
+            for (name, outcome) in [("без карты", &without), ("с картой", &with)] {
+                if let Outcome::Diverged { what, low, ssa } = outcome {
+                    panic!("{start:#x}, состояние #{i}, {name}: {what}: Low {low}, SSA {ssa}");
                 }
             }
-        }
-        if same {
-            unblocked += 1;
-            first.get_or_insert(start);
+            if let (Outcome::Same(a), Outcome::Same(b)) = (&without, &with)
+                && a != b
+            {
+                differs += 1;
+                first.get_or_insert(start);
+                break;
+            }
         }
     }
     eprintln!(
-        "{unblocked} functions that stopped at a global now run to the end; first {:#x}",
+        "{differs} functions stop elsewhere with the image mapped; first {:#x}",
         first.unwrap_or(0)
     );
-    assert!(unblocked > 0, "ни одна функция notepad64 не прошла дальше первого глобала");
+    assert!(differs > 0, "карта образа ни на одной функции notepad64 ничего не изменила");
 }
 
 // Печать SSA — общий код подкоманды `ssa` и переписи; с A4 живёт в

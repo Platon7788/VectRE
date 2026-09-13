@@ -44,11 +44,20 @@ pub enum InterpError {
     /// что результата нет.
     #[error("division by zero or signed overflow")]
     DivideByZero,
-    /// Исполнение не дошло до выхода за `fuel` операций. Ошибка, а не
-    /// зависание: у `rep` со случайным счётчиком витков было бы до 2⁶⁴, и
-    /// тест, формирующий счётчик, обязан это делать сам — топливо лишь
-    /// страховка от того, что он забыл.
-    #[error("ran out of fuel after {fuel} ops")]
+    /// Исполнение не дошло до выхода за `fuel` **передач управления**
+    /// (`Branch`, `CBranch`, `BranchInd`, `Call`, `CallInd`, `Return`).
+    /// Ошибка, а не зависание: у `rep` со случайным счётчиком витков было бы
+    /// до 2⁶⁴, и тест, формирующий счётчик, обязан это делать сам — топливо
+    /// лишь страховка от того, что он забыл.
+    ///
+    /// Считаются передачи управления, а не все операции, и это ради оракула
+    /// 2: у Low и у SSA после DCE операций разное число (флаги, свёрнутые
+    /// условия), а передач управления — одно и то же, ровно по одной на
+    /// инструкцию перехода (и по одной на виток `rep`). Так обе стороны
+    /// кончают топливо на одном и том же переходе, и длинный цикл по
+    /// выдуманной памяти — согласие по отказу, а не «Low не дошёл, SSA
+    /// дошла». Прямая без переходов конечна и топлива не тратит.
+    #[error("ran out of fuel after {fuel} control transfers")]
     OutOfFuel { fuel: usize },
     /// Операция или φ в SSA читает значение, которого исполнение ещё не
     /// произвело. Это не свойство кода, а нарушение инвариантов SSA —
@@ -126,6 +135,10 @@ pub struct Machine {
     /// Режим — 64 или 32: от него зависит, что вызов портит
     /// ([`clobber::volatile_slots`]) и на сколько вызываемый двигает стек.
     bits: u32,
+    /// Ленивая память (рулинг B0-R3): адрес, которого нет ни в оверлее, ни
+    /// в сегменте, читается как [`clobber::synthetic_mem`] и пишется в
+    /// оверлей — вместо отказа `Unmapped`. См. [`Machine::set_lazy_memory`].
+    lazy_memory: bool,
 }
 
 impl Machine {
@@ -138,7 +151,28 @@ impl Machine {
             temps: FxHashMap::default(),
             next: None,
             bits: 64,
+            lazy_memory: false,
         }
+    }
+
+    /// Ленивая память: байт, которого машина не видела, не отказ, а
+    /// выдумка — детерминированная по адресу ([`clobber::synthetic_mem`]),
+    /// одна и та же у двух машин. Чтение **не** кладёт байт в оверлей —
+    /// иначе чтение выглядело бы записью при сравнении оверлеев; запись по
+    /// такому адресу идёт в оверлей, и дальше читается она. Read-only
+    /// сегменты по-прежнему отказывают записи (`ReadOnly`).
+    ///
+    /// Для оракула 2 (Low ≡ SSA): обе стороны выдумывают одни и те же
+    /// байты, равенство остаётся содержательным, а функция проверяется
+    /// целиком, не до первого неизвестного указателя. Оракулу 1 (лифтер ≡
+    /// процессор) это не подходит — процессор чужой памяти не выдумывает, —
+    /// и по умолчанию флаг выключен: поведение ровно прежнее.
+    pub fn set_lazy_memory(&mut self, lazy: bool) {
+        self.lazy_memory = lazy;
+    }
+
+    pub fn lazy_memory(&self) -> bool {
+        self.lazy_memory
     }
 
     /// Режим исполнения — 64 (по умолчанию) или 32. Нужен модели вызова:
@@ -232,19 +266,23 @@ impl Machine {
         self.segments[i].contains(addr).then(|| &self.segments[i])
     }
 
-    /// Байт по адресу: оверлей, затем сегмент.
+    /// Байт по адресу: оверлей, затем сегмент, затем — с ленивой памятью —
+    /// выдумка по адресу (в оверлей не кладётся), иначе `Unmapped`.
     fn read_byte(&self, addr: u64) -> Result<u8, InterpError> {
         if let Some(&byte) = self.ram.get(&addr) {
             return Ok(byte);
         }
         match self.segment_at(addr) {
             Some(seg) => Ok(seg.bytes[(addr - seg.base) as usize]),
+            None if self.lazy_memory => Ok(clobber::synthetic_mem(addr)),
             None => Err(InterpError::Unmapped { addr }),
         }
     }
 
     /// Можно ли записать байт по адресу: он уже в оверлее (страница или
-    /// прежняя запись), либо под ним записываемый сегмент.
+    /// прежняя запись), либо под ним записываемый сегмент, либо — с ленивой
+    /// памятью — под ним ничего нет (запись заведёт байт в оверлее).
+    /// Read-only сегмент отказывает и с ленивой памятью.
     fn check_writable(&self, addr: u64) -> Result<(), InterpError> {
         if self.ram.contains_key(&addr) {
             return Ok(());
@@ -252,6 +290,7 @@ impl Machine {
         match self.segment_at(addr) {
             Some(seg) if seg.writable => Ok(()),
             Some(_) => Err(InterpError::ReadOnly { addr }),
+            None if self.lazy_memory => Ok(()),
             None => Err(InterpError::Unmapped { addr }),
         }
     }
@@ -506,7 +545,8 @@ impl Machine {
     /// вход ниже первой операции — это ведущий `nop`, а не уход, и исполнение
     /// начинается с первой операции; а если настоящей операции до `exit` за
     /// входом нет вовсе, это вход мимо кода — `Left(entry)`, а не выход. `fuel`
-    /// — верхняя граница числа операций; пустой `ir` — сразу выход.
+    /// — верхняя граница числа передач управления ([`InterpError::OutOfFuel`]);
+    /// пустой `ir` — сразу выход.
     ///
     /// Если у `ir` есть блоки ([`FuncIr::blocks`]), функция — это её блоки,
     /// а не всё между первым и последним адресом: у функции из нескольких
@@ -642,10 +682,12 @@ impl Machine {
         };
         let mut spent = 0usize;
         loop {
-            if spent == fuel {
-                return Err(InterpError::OutOfFuel { fuel });
+            if is_control(ops[pc]) {
+                if spent == fuel {
+                    return Err(InterpError::OutOfFuel { fuel });
+                }
+                spent += 1;
             }
-            spent += 1;
             self.next = None;
             self.step_op(ops[pc])?;
             let mut taken = self.next.take();
@@ -683,6 +725,19 @@ impl Machine {
 /// (см. [`Machine::run`]).
 pub(crate) fn is_call(op: &Op) -> bool {
     matches!(op.code, OpCode::Call | OpCode::CallInd)
+}
+
+/// Передача управления — то, что тратит топливо ([`InterpError::OutOfFuel`]).
+pub(crate) fn is_control(op: &Op) -> bool {
+    matches!(
+        op.code,
+        OpCode::Branch
+            | OpCode::CBranch
+            | OpCode::BranchInd
+            | OpCode::Call
+            | OpCode::CallInd
+            | OpCode::Return
+    )
 }
 
 fn le_bytes_to_u128(bytes: &[u8]) -> u128 {
