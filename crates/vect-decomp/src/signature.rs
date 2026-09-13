@@ -1,0 +1,1041 @@
+//! Сигнатура функции: параметры, возврат, соглашение, сохранённые регистры
+//! и «не возвращает» — из SSA и кадра (B1, задача 4).
+//!
+//! Ядро чистое, как и `frame`: на входе SSA после проходов, кадр, `Abi`,
+//! сигнатуры уже посчитанных вызываемых, точки вызова от вызывающих и
+//! бюджет. Базы не видит; цикл по графу вызовов заводит задача 5, здесь
+//! только один шаг: «что известно про эту функцию при таких соседях».
+//!
+//! Каждое утверждение сигнатуры несёт [`Confidence`]: `Confirmed` — то, что
+//! видно в самой функции или подтверждено соседом («этот регистр читают до
+//! записи»); `Hypothesis` — то, что достроено правилом («соседи кладут сюда
+//! значение», «пропуск между подтверждёнными позициями»); `Unknown` —
+//! отказ. Уверенность сигнатуры целиком — минимум по её частям: одна
+//! гипотеза делает гипотезой всю.
+//!
+//! # Правила вывода
+//!
+//! **Использование на входе.** `entry_used(r)` — `Entry`-значение слота `r`
+//! читает хотя бы одна операция или φ, **кроме** `Store` этого значения в
+//! слот кадра рода `Saved { reg: r }`: сохранение callee-saved регистра в
+//! прологе — не использование параметра. Считается обходом `ops`/`phis`, а
+//! не `SsaFunc::uses_of`: тот не отличает `Store` в `Saved` от чтения.
+//!
+//! **Собственные свидетельства (`Confirmed`).** Win64: `int_args[i]`
+//! использован → `(i, Int)`; `float_args[i]` → `(i, Float)`; оба на одном
+//! `i` → `Int` (позиция на Win64 одна на оба файла, и `rcx` встречается
+//! чаще; неоднозначность измерима — задача 7). Стековые слоты кадра рода
+//! `Arg { index }` и `Home { index }` с `reads > 0` → `(index, Int)`:
+//! чтение домашнего слота — такое же использование параметра, как чтение
+//! регистра. Индекс пересчитывается по **выбранному** соглашению
+//! ([`Abi::stack_arg_index`]), потому что кадр соглашения не знает и
+//! нумерует по `Cdecl`/`Win64`. x86: `fastcall_args[i]` использован →
+//! `(i, Int)`.
+//!
+//! **От вызываемых (через цикл задачи 5).** Для каждой пары «адрес вызова —
+//! сигнатура цели» и каждого её регистрового параметра `p`: если версия
+//! этого регистра, достигающая вызова, — `Entry`-значение, то функция
+//! передала аргумент насквозь, и позиция берётся по слоту **того самого
+//! `Entry`-значения** (а не по регистру параметра цели): после протяжки
+//! копий `mov rcx, rdx; call g` доводит до вызова входное `rdx`, и это
+//! свидетельство о параметре 1, а не 0. Если версий у регистра нет вовсе —
+//! это тоже «входное значение»: построитель заводит `Entry` только по
+//! чтению, а регистр, который функция лишь передаёт дальше, никто не
+//! читает (после вызова его слот перекрывает `CALL_RESULT`), и «версий
+//! нет» значит «не тронут». Уверенность — уверенность `p`.
+//!
+//! **От вызывающих (`Hypothesis`).** Каждое `placed` каждой [`CallerSite`]
+//! — свидетельство о позиции с уверенностью гипотезы: вызывающий мог
+//! класть в регистр мусор.
+//!
+//! **Слияние.** По позиции: уверенность — максимум, род — от свидетельства
+//! с большей уверенностью (при равенстве — от первого; порядок: свои,
+//! вызываемые, вызывающие). Пропуски до максимальной позиции заполняются
+//! `(Int, Hypothesis)`: параметров без номеров не бывает. На x86
+//! `Stdcall`/`Fastcall` число стековых параметров известно точно —
+//! `purge / 4` (плюс два регистровых у `Fastcall`), — и список
+//! достраивается до него. Место параметра — [`Abi::stack_arg_offset`] по
+//! соглашению, иначе регистр по роду; ширина — ширина слота кадра для
+//! стековых, `ptr` для регистровых (настоящая ширина регистрового
+//! параметра — вопрос стадии C, не B1).
+//!
+//! **Соглашение.** На 64 битах — `Win64`, `Confirmed`: другого в корпусе
+//! нет. На x86 решают `ret imm` и `ecx`/`edx`: `purge > 0` → `Fastcall`
+//! при использованном `ecx`/`edx`, иначе `Stdcall`, и то и другое
+//! `Confirmed` (вызываемый снял аргументы сам — значит их число зафиксировано
+//! соглашением); `purge == 0` и `ecx`/`edx` использован → `Fastcall`,
+//! `Hypothesis` (регистр мог быть и просто временным); `purge == 0` и хоть
+//! один вызывающий чистит стек сам → `Cdecl`, `Confirmed`; иначе `Cdecl`,
+//! `Hypothesis`.
+//!
+//! **Возврат.** Точки выхода — `Return`; если их нет, а кадр сбалансирован
+//! хвостами, то сами хвосты («выход предположен», см. ниже). В каждой:
+//! версия `ret_int`, достигающая операции. Входное значение **того же**
+//! слота — свидетельства нет (регистр не тронут); иначе `Int` шириной:
+//! `IntZExt` с более узким входом → его ширина; `Piece` — ширина той половины,
+//! что не является `SubPiece` прежней версии слота (так лифтер пишет `al`,
+//! `ax` и — на x86 — `eax`); иначе `ptr`. На x86 не-входной `ret_hi`
+//! (`edx`) — `edx:eax`, ширина 8. `ret_float` (`xmm0`) не-входной → `Float`
+//! шириной 8 (или 4, если версию собрал `Piece`/`IntZExt` из
+//! четырёхбайтового куска). Вызывающие сильнее: `ret_used` хоть у одного —
+//! `Confirmed`. Свои свидетельства — `Hypothesis`; `Int` и `Float` вместе —
+//! `Int` (позиция одна, а `xmm0` часто просто не тронут); ничего — `None`,
+//! то есть «похоже на void».
+//!
+//! **`preserved`.** Неволатильный `r` попадает сюда, если на **каждом**
+//! `Return` каждая достигающая версия слота `r` — либо входное значение
+//! этого же слота, либо `Load` (возможно, через `Copy`: после протяжки `pop
+//! rbx` остаётся `Copy` от `Load`) по адресу `Known(k)`, где `k` — слот
+//! рода `Saved { reg: r }`. Функция без `Return` — пустой список: хвостовой
+//! вызов сам решает, что сохранять, и его цель здесь не видна.
+//!
+//! **`noreturn`.** В SSA нет `Return` и нет `BranchInd`, кадр не нашёл
+//! хвостовых выходов (`Frame::tails` — та же «константная цель не из начал
+//! блоков»), и каждый блок без преемников кончается вызовом или интринсиком
+//! — то есть последняя **инструкция** такого блока — `Call`/`CallInd`/
+//! `Intrinsic` (у вызова за операцией `Call` идёт ещё сдвиг SP того же
+//! адреса, поэтому смотрим на адрес, а не на последнюю операцию). Функция
+//! из одних циклов (блоков без преемников нет) — `noreturn`. Сигнатуры
+//! вызываемых здесь **не** используются, и это рулинг: набивка `int3` после
+//! `call die` проваливается в CFG следующей функции (`Flow::Next`), и пока
+//! `recover_cfg` не режет CFG на вызове noreturn-цели (списки B0 и B3),
+//! свидетельство «цель не возвращает» ничего не добавляет к форме выхода.
+//!
+//! **Выход предположен.** Кадр вправе сказать `balanced` при пустых
+//! `returns` и непустых `tails` — функция-переходник или фрагмент `.pdata`,
+//! чей `ret` не виден. Тогда `purge = 0`, возврат считается на хвосте так
+//! же, как считался бы на `Return`, а уверенность сигнатуры целиком
+//! ограничена сверху `Hypothesis`: выхода мы не видели.
+//!
+//! **Бюджет и диагностики.** Обходы тратят по операции за операцию;
+//! исчерпание — [`Signature::bottom`] с `BudgetExhausted`: наполовину
+//! обойдённая функция даёт не частичные параметры, а неверные. Кадр не
+//! сбалансирован — `done = false` и `FrameUnbalanced`: смещения стековых
+//! слотов ненадёжны, а собственных диагностик кадра ядро не видит (ему
+//! передают `Frame`, а не `Partial<Frame>`).
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+use vect_ir::{BlockId, Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
+
+use crate::abi::{Abi, Convention};
+use crate::frame::{Frame, Rel, Slot, SlotKind};
+use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
+
+/// Насколько ядро ручается за утверждение сигнатуры.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Confidence {
+    /// Отказ: ядро не знает ничего.
+    Unknown,
+    /// Достроено правилом — может не подтвердиться.
+    Hypothesis,
+    /// Видно в самой функции или подтверждено соседом.
+    Confirmed,
+}
+
+/// Род значения: в каком регистровом файле его передают.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    Int,
+    Float,
+}
+
+/// Где лежит параметр.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamLoc {
+    Reg(Varnode),
+    /// Слот кадра относительно SP на входе (положительное смещение — выше
+    /// адреса возврата).
+    Stack {
+        offset: i64,
+    },
+}
+
+/// Один позиционный параметр.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Param {
+    pub index: usize,
+    pub loc: ParamLoc,
+    pub kind: ValueKind,
+    /// Ширина в байтах: у стековых — ширина слота кадра, у регистровых —
+    /// `ptr` (настоящая ширина — вопрос стадии C).
+    pub size: u16,
+    pub confidence: Confidence,
+}
+
+/// Возвращаемое значение.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Return {
+    pub kind: ValueKind,
+    pub size: u16,
+    pub confidence: Confidence,
+}
+
+/// Сигнатура функции: всё, что B1 может сказать о её интерфейсе.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    pub convention: Convention,
+    pub convention_confidence: Confidence,
+    /// По `index`, без пропусков: `0..count`.
+    pub params: Vec<Param>,
+    /// `None` — похоже на void (гипотеза, не доказательство).
+    pub ret: Option<Return>,
+    /// Сколько байт аргументов снимает сама функция (`ret imm`).
+    pub purge: u32,
+    /// Неволатильные регистры, чьё значение на каждом `Return` — входное:
+    /// напрямую или восстановленное из слота `Saved`.
+    pub preserved: Vec<Varnode>,
+    pub noreturn: bool,
+    /// Минимум по соглашению, параметрам и возврату; `Unknown` у
+    /// [`Signature::bottom`].
+    pub confidence: Confidence,
+}
+
+impl Signature {
+    /// Сигнатура, о которой ничего не известно. Соглашение — `Unknown`;
+    /// на 64 битах оно известно и без анализа (`Win64` — единственное), но
+    /// уверенность сигнатуры целиком всё равно `Unknown`: параметров нет.
+    pub fn bottom(abi: &Abi) -> Signature {
+        let (convention, convention_confidence) = if abi.bits == 64 {
+            (Convention::Win64, Confidence::Confirmed)
+        } else {
+            (Convention::Unknown, Confidence::Unknown)
+        };
+        Signature {
+            convention,
+            convention_confidence,
+            params: Vec::new(),
+            ret: None,
+            purge: 0,
+            preserved: Vec::new(),
+            noreturn: false,
+            confidence: Confidence::Unknown,
+        }
+    }
+
+    /// Сколько параметров в сигнатуре — считая достроенные гипотезами.
+    pub fn count(&self) -> usize {
+        self.params.len()
+    }
+
+    /// Сколько параметров подтверждено: единица плюс наибольшая
+    /// подтверждённая позиция (гипотезы между ними считаются: позиция 2
+    /// подтверждена — значит параметров не меньше трёх).
+    pub fn confirmed_count(&self) -> usize {
+        self.params
+            .iter()
+            .filter(|p| p.confidence == Confidence::Confirmed)
+            .map(|p| p.index + 1)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Что вызывающий кладёт в одной точке вызова и что читает после неё.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerSite {
+    /// Адрес входа вызывающей функции.
+    pub caller: u64,
+    /// Адрес самого вызова.
+    pub at: u64,
+    /// Позиционные индексы, значение для которых вызывающий **определил**
+    /// (не своё входное): регистровые и стековые вперемешку, по возрастанию.
+    pub placed: Vec<(usize, ValueKind)>,
+    /// Сколько байт вызывающий снял со стека сам (`add esp, N`).
+    pub cleanup: u32,
+    /// Результат вызова, который кто-то читает.
+    pub ret_used: Option<ValueKind>,
+}
+
+// ── Точка вызова глазами вызывающего ─────────────────────────────────────
+
+/// Что кладёт и что читает вызывающий в точке `at`; `None`, если по этому
+/// адресу вызова нет.
+pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<CallerSite> {
+    let (block, index) = call_ops(ssa).get(&at).copied()?;
+    let calls = ssa.call_results();
+    let entries = entry_values(ssa);
+
+    let mut placed: Vec<(usize, ValueKind)> = Vec::new();
+    let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
+    for i in 0..positions {
+        let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
+        let defined = |r: Option<&Varnode>| {
+            r.is_some_and(|&r| {
+                reaching(ssa, &calls, &entries, block, index, r)
+                    .iter()
+                    .any(|&v| !matches!(ssa.values[v.index()].origin, Origin::Entry))
+            })
+        };
+        if defined(int_reg) {
+            placed.push((i, ValueKind::Int));
+        } else if defined(abi.float_args.get(i)) {
+            placed.push((i, ValueKind::Float));
+        }
+    }
+    let site = frame.calls.iter().find(|c| c.at == at);
+    for arg in site.iter().flat_map(|c| &c.stack_args) {
+        placed.push((arg.index, ValueKind::Int));
+    }
+    placed.sort_by_key(|&(i, _)| i);
+    placed.dedup_by_key(|&mut (i, _)| i);
+
+    let used = |slot: Option<Varnode>| {
+        slot.is_some_and(|slot| {
+            calls.get(&at).into_iter().flatten().any(|&v| {
+                ssa.values[v.index()].location == Location::Slot(slot) && ssa.uses_of(v) > 0
+            })
+        })
+    };
+    let ret_used = if used(Some(abi.ret_int)) {
+        Some(ValueKind::Int)
+    } else if used(abi.ret_float) {
+        Some(ValueKind::Float)
+    } else {
+        None
+    };
+
+    Some(CallerSite {
+        caller: ssa.entry_addr,
+        at,
+        placed,
+        cleanup: site.map_or(0, |c| c.cleanup),
+        ret_used,
+    })
+}
+
+// ── Достигающие версии ───────────────────────────────────────────────────
+
+/// Версии слота `slot`, достигающие операции `op_index` блока `block` (сама
+/// операция не в счёт).
+///
+/// Тот же обход, что `reaching_roots` в DCE, но по одному слоту и до одной
+/// операции: объединение `live_out_candidates` предшественников, поверх —
+/// φ блока, поверх — записи блока до операции, и `Call`-значения вызова,
+/// если вызов был раньше. Пусто на входе функции (у входного блока нет
+/// предшественников, у синтетического их и подавно) — тогда ответ —
+/// `Entry`-значение слота. Пусто и тогда, когда входного значения у слота
+/// нет вовсе: построитель заводит их только по чтению, и слот, который
+/// функция не трогает, а после вызова перекрывает `CALL_RESULT`, остаётся
+/// без версии. Читать это следует одинаково: «регистр не тронут».
+///
+/// # Panics
+///
+/// Паникует, если `block` получен от другой функции — как
+/// [`SsaFunc::block`].
+pub fn reaching_versions(
+    ssa: &SsaFunc,
+    block: BlockId,
+    op_index: usize,
+    slot: Varnode,
+) -> SmallVec<[ValueId; 2]> {
+    reaching(ssa, &ssa.call_results(), &entry_values(ssa), block.index(), op_index, slot)
+}
+
+/// Рабочая форма [`reaching_versions`]: карты вызовов и входных значений
+/// считаются один раз на всю сигнатуру, а не на каждый слот.
+fn reaching(
+    ssa: &SsaFunc,
+    calls: &FxHashMap<u64, Vec<ValueId>>,
+    entries: &FxHashMap<Varnode, ValueId>,
+    block: usize,
+    op_index: usize,
+    slot: Varnode,
+) -> SmallVec<[ValueId; 2]> {
+    let b = &ssa.blocks[block];
+    let mut cur: SmallVec<[ValueId; 2]> = SmallVec::new();
+    for &pred in &b.preds {
+        for &(s, v) in &ssa.block(pred).live_out_candidates {
+            if s == slot && !cur.contains(&v) {
+                cur.push(v);
+            }
+        }
+    }
+    let here = |v: ValueId| ssa.values[v.index()].location == Location::Slot(slot);
+    if let Some(phi) = b.phis.iter().find(|p| here(p.output)) {
+        cur = SmallVec::from_slice(&[phi.output]);
+    }
+    for op in b.ops.iter().take(op_index) {
+        if let Some(o) = op.output
+            && here(o)
+        {
+            cur = SmallVec::from_slice(&[o]);
+        }
+        if matches!(op.code, OpCode::Call | OpCode::CallInd)
+            && let Some(&v) = calls.get(&op.addr).into_iter().flatten().find(|&&v| here(v))
+        {
+            cur = SmallVec::from_slice(&[v]);
+        }
+    }
+    if cur.is_empty()
+        && let Some(&v) = entries.get(&slot)
+    {
+        cur.push(v);
+    }
+    cur
+}
+
+/// `Entry`-значение каждого слота — по одному на слот.
+///
+/// Собирается обходом, а не индексом по `values`: `ValueId` снаружи
+/// `vect-ir` не сконструировать, и единственный способ получить его —
+/// встретить. Встречается каждое существующее входное значение: построитель
+/// заводит их только по чтению, а всякое чтение — либо вход операции, либо
+/// аргумент φ, либо снимок `live_out_candidates`, который он делает по всем
+/// слотам всех настоящих блоков.
+fn entry_values(ssa: &SsaFunc) -> FxHashMap<Varnode, ValueId> {
+    let mut out: FxHashMap<Varnode, ValueId> = FxHashMap::default();
+    let note = |v: ValueId, out: &mut FxHashMap<Varnode, ValueId>| {
+        let def = ssa.values[v.index()];
+        if let (Origin::Entry, Location::Slot(slot)) = (def.origin, def.location) {
+            out.entry(slot).or_insert(v);
+        }
+    };
+    for b in &ssa.blocks {
+        for &(_, v) in &b.live_out_candidates {
+            note(v, &mut out);
+        }
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                note(v, &mut out);
+            }
+        }
+        for op in &b.ops {
+            for input in &op.inputs {
+                if let Operand::Value(v) = *input {
+                    note(v, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Адрес вызова → (индекс блока, индекс операции) первого `Call`/`CallInd`
+/// по этому адресу.
+fn call_ops(ssa: &SsaFunc) -> FxHashMap<u64, (usize, usize)> {
+    let mut out = FxHashMap::default();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+                out.entry(op.addr).or_insert((bi, oi));
+            }
+        }
+    }
+    out
+}
+
+// ── Вывод сигнатуры ──────────────────────────────────────────────────────
+
+/// Сигнатура функции по её SSA, кадру и тому, что известно про соседей.
+///
+/// `callees` — пары «адрес прямого вызова в этой функции — сигнатура цели»;
+/// `callers` — точки вызова этой функции у вызывающих ([`caller_site`]).
+/// Цикл до неподвижной точки по графу вызовов строит задача 5; здесь — один
+/// шаг.
+pub fn infer_signature(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    callees: &[(u64, &Signature)],
+    callers: &[CallerSite],
+    budget: Budget,
+) -> Partial<Signature> {
+    let mut meter = Meter::new(budget);
+    match infer(ssa, frame, abi, callees, callers, &mut meter) {
+        Ok(signature) => {
+            if frame.balanced {
+                Partial::complete(signature)
+            } else {
+                // Собственных диагностик кадра ядро не видит: ему передают
+                // `Frame`, а не `Partial<Frame>`. Названа причина, по
+                // которой сигнатуре нельзя верить целиком, — смещения
+                // стековых слотов считались по несошедшемуся выходу.
+                Partial::partial(
+                    signature,
+                    Diagnostic {
+                        kind: DiagnosticKind::FrameUnbalanced,
+                        addr: ssa.entry_addr,
+                        message: "кадр не сбалансирован: стековые параметры ненадёжны".into(),
+                    },
+                )
+            }
+        }
+        Err(e) => Partial::partial(
+            Signature::bottom(abi),
+            Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr: ssa.entry_addr,
+                message: e.to_string(),
+            },
+        ),
+    }
+}
+
+fn infer(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    callees: &[(u64, &Signature)],
+    callers: &[CallerSite],
+    meter: &mut Meter,
+) -> Result<Signature, Exhausted> {
+    let defs = definitions(ssa, meter)?;
+    let calls = ssa.call_results();
+    let entries = entry_values(ssa);
+    let entry_slot = entry_slots(ssa);
+    let used = entry_uses(ssa, frame, &entry_slot, meter)?;
+    let call_ops = call_ops(ssa);
+
+    let (convention, convention_confidence) = convention(abi, frame, &used, callers);
+    let purge = if abi.bits == 64 { 0 } else { frame.purge.unwrap_or(0) };
+
+    // 1. Свидетельства о параметрах: свои, от вызываемых, от вызывающих.
+    let mut evidence: FxHashMap<usize, (ValueKind, Confidence)> = FxHashMap::default();
+    own_registers(abi, convention, &used, &mut evidence);
+    own_stack_slots(abi, convention, frame, &mut evidence);
+    for &(at, sig) in callees {
+        meter.spend_ops(1)?;
+        let Some(&(block, index)) = call_ops.get(&at) else { continue };
+        for p in &sig.params {
+            let ParamLoc::Reg(r) = p.loc else { continue };
+            let versions = reaching(ssa, &calls, &entries, block, index, r);
+            if versions.is_empty() {
+                // Версий нет — значит регистр не тронут, и до вызова доходит
+                // входное значение, которого в SSA просто нет: построитель
+                // заводит `Entry` только по чтению, а после вызова слот
+                // перекрывает `CALL_RESULT`, и читать его входное значение
+                // некому.
+                if let Some(j) = arg_index(abi, convention, r) {
+                    add(&mut evidence, j, p.kind, p.confidence);
+                }
+                continue;
+            }
+            for v in versions {
+                // Насквозь передан тот регистр, чьё входное значение дошло
+                // до вызова, — не обязательно тот же, что у параметра цели.
+                let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
+                if let Some(j) = arg_index(abi, convention, *slot) {
+                    add(&mut evidence, j, p.kind, p.confidence);
+                }
+            }
+        }
+    }
+    for c in callers {
+        for &(index, kind) in &c.placed {
+            add(&mut evidence, index, kind, Confidence::Hypothesis);
+        }
+    }
+
+    // 2. Число параметров: до наибольшей позиции со свидетельством, а на
+    // x86 со снятием — до точного числа, которое снял вызываемый.
+    let mut count = evidence.keys().map(|i| i + 1).max().unwrap_or(0);
+    if abi.bits == 32 && matches!(convention, Convention::Stdcall | Convention::Fastcall) {
+        let on_stack = purge as usize / usize::from(abi.ptr);
+        let regs = if convention == Convention::Fastcall { abi.fastcall_args.len() } else { 0 };
+        count = count.max(on_stack + regs);
+    }
+    let params = (0..count)
+        .map(|index| {
+            let (kind, confidence) =
+                evidence.get(&index).copied().unwrap_or((ValueKind::Int, Confidence::Hypothesis));
+            let loc = param_loc(abi, convention, index, kind);
+            let size = match loc {
+                ParamLoc::Stack { offset } => slot_at(frame, offset)
+                    .and_then(|s| u16::try_from(s.size).ok())
+                    .unwrap_or(abi.ptr),
+                ParamLoc::Reg(_) => abi.ptr,
+            };
+            Param { index, loc, kind, size, confidence }
+        })
+        .collect::<Vec<_>>();
+
+    // 3. Выход: `Return`, а при их отсутствии — хвосты (выход предположен).
+    let exits = exits(ssa, frame, meter)?;
+    let ret = infer_return(ssa, abi, &defs, &calls, &entries, &exits.points, callers);
+    let preserved = if exits.assumed {
+        Vec::new()
+    } else {
+        preserved(ssa, frame, abi, &defs, &calls, &entries, &exits.points, meter)?
+    };
+    let noreturn = noreturn(ssa, frame, meter)?;
+
+    // 4. Уверенность целиком — минимум по частям; у отказавшегося кадра
+    // (пустой `rel`) её нет вовсе.
+    let confidence = if frame.rel.is_empty() {
+        Confidence::Unknown
+    } else {
+        let params_confidence =
+            params.iter().map(|p| p.confidence).min().unwrap_or(Confidence::Confirmed);
+        let ret_confidence = ret.map_or(Confidence::Confirmed, |r| r.confidence);
+        let whole = convention_confidence.min(params_confidence).min(ret_confidence);
+        if exits.assumed { whole.min(Confidence::Hypothesis) } else { whole }
+    };
+
+    Ok(Signature {
+        convention,
+        convention_confidence,
+        params,
+        ret,
+        purge,
+        preserved,
+        noreturn,
+        confidence,
+    })
+}
+
+/// Слить свидетельство в позицию: уверенность — максимум, род — от более
+/// уверенного (при равенстве остаётся уже записанный, то есть первый).
+fn add(
+    evidence: &mut FxHashMap<usize, (ValueKind, Confidence)>,
+    index: usize,
+    kind: ValueKind,
+    confidence: Confidence,
+) {
+    match evidence.get_mut(&index) {
+        Some(old) if confidence > old.1 => *old = (kind, confidence),
+        Some(_) => {}
+        None => {
+            evidence.insert(index, (kind, confidence));
+        }
+    }
+}
+
+/// Собственные свидетельства из регистров: аргументный регистр, прочитанный
+/// до записи, — параметр.
+fn own_registers(
+    abi: &Abi,
+    convention: Convention,
+    used: &FxHashSet<Varnode>,
+    evidence: &mut FxHashMap<usize, (ValueKind, Confidence)>,
+) {
+    let int = if abi.bits == 64 {
+        abi.int_args
+    } else if convention == Convention::Fastcall {
+        abi.fastcall_args
+    } else {
+        &[]
+    };
+    for (i, r) in int.iter().enumerate() {
+        if used.contains(r) {
+            add(evidence, i, ValueKind::Int, Confidence::Confirmed);
+        }
+    }
+    for (i, r) in abi.float_args.iter().enumerate() {
+        if used.contains(r) {
+            add(evidence, i, ValueKind::Float, Confidence::Confirmed);
+        }
+    }
+}
+
+/// Собственные свидетельства из кадра: прочитанный слот аргумента (на Win64
+/// — и домашний слот) — параметр той позиции, которую даёт соглашение.
+fn own_stack_slots(
+    abi: &Abi,
+    convention: Convention,
+    frame: &Frame,
+    evidence: &mut FxHashMap<usize, (ValueKind, Confidence)>,
+) {
+    for slot in &frame.slots {
+        if slot.reads == 0 || !matches!(slot.kind, SlotKind::Arg { .. } | SlotKind::Home { .. }) {
+            continue;
+        }
+        if let Some(index) = abi.stack_arg_index(convention, slot.offset) {
+            add(evidence, index, ValueKind::Int, Confidence::Confirmed);
+        }
+    }
+}
+
+/// Позиция регистра среди аргументных этой функции — по обоим файлам:
+/// на Win64 позиция общая, четвёртый параметр занимает либо `r9`, либо
+/// `xmm3`.
+fn arg_index(abi: &Abi, convention: Convention, slot: Varnode) -> Option<usize> {
+    let int = if abi.bits == 64 {
+        abi.int_args
+    } else if convention == Convention::Fastcall {
+        abi.fastcall_args
+    } else {
+        &[]
+    };
+    int.iter().position(|&r| r == slot).or_else(|| abi.float_args.iter().position(|&r| r == slot))
+}
+
+/// Место параметра позиции `index`: стековый слот по соглашению, иначе
+/// регистр по роду. Если регистрового файла для этого рода на этой
+/// разрядности нет (вещественный аргумент на x86), место берётся из
+/// целочисленного: позиция важнее файла.
+fn param_loc(abi: &Abi, convention: Convention, index: usize, kind: ValueKind) -> ParamLoc {
+    if let Some(offset) = abi.stack_arg_offset(convention, index) {
+        return ParamLoc::Stack { offset };
+    }
+    let int = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
+    let regs = match kind {
+        ValueKind::Int => int,
+        ValueKind::Float => abi.float_args,
+    };
+    regs.get(index)
+        .or_else(|| int.get(index))
+        .map(|&r| ParamLoc::Reg(r))
+        .unwrap_or(ParamLoc::Stack { offset: i64::from(abi.ptr) * (index as i64 + 1) })
+}
+
+/// Соглашение о вызове и уверенность в нём.
+fn convention(
+    abi: &Abi,
+    frame: &Frame,
+    used: &FxHashSet<Varnode>,
+    callers: &[CallerSite],
+) -> (Convention, Confidence) {
+    if abi.bits == 64 {
+        return (Convention::Win64, Confidence::Confirmed);
+    }
+    let fast = abi.fastcall_args.iter().any(|r| used.contains(r));
+    let cleans = callers.iter().any(|c| c.cleanup > 0);
+    match (frame.purge.unwrap_or(0), fast, cleans) {
+        (p, true, _) if p > 0 => (Convention::Fastcall, Confidence::Confirmed),
+        (p, false, _) if p > 0 => (Convention::Stdcall, Confidence::Confirmed),
+        (_, true, _) => (Convention::Fastcall, Confidence::Hypothesis),
+        (_, false, true) => (Convention::Cdecl, Confidence::Confirmed),
+        (_, false, false) => (Convention::Cdecl, Confidence::Hypothesis),
+    }
+}
+
+// ── Использование входных значений ───────────────────────────────────────
+
+/// По индексу значения: слот, чьё это входное значение.
+fn entry_slots(ssa: &SsaFunc) -> Vec<Option<Varnode>> {
+    ssa.values
+        .iter()
+        .map(|d| match (d.origin, d.location) {
+            (Origin::Entry, Location::Slot(slot)) => Some(slot),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Слоты, чьё входное значение читают: `entry_used` для всех сразу.
+fn entry_uses(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    entry_slot: &[Option<Varnode>],
+    meter: &mut Meter,
+) -> Result<FxHashSet<Varnode>, Exhausted> {
+    let mut used = FxHashSet::default();
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            meter.spend_ops(1)?;
+            for &(_, v) in &phi.args {
+                if let Some(Some(slot)) = entry_slot.get(v.index()) {
+                    used.insert(*slot);
+                }
+            }
+        }
+        for op in &b.ops {
+            meter.spend_ops(1)?;
+            for (i, input) in op.inputs.iter().enumerate() {
+                let Operand::Value(v) = *input else { continue };
+                let Some(Some(slot)) = entry_slot.get(v.index()) else { continue };
+                // Пролог, сохраняющий callee-saved регистр, параметра не
+                // читает: `Store` входного значения в свой слот `Saved`.
+                if op.code == OpCode::Store && i == 1 && saves(frame, op, *slot) {
+                    continue;
+                }
+                used.insert(*slot);
+            }
+        }
+    }
+    Ok(used)
+}
+
+/// Кладёт ли `op` входное значение `reg` в слот кадра рода `Saved { reg }`.
+fn saves(frame: &Frame, op: &SsaOp, reg: Varnode) -> bool {
+    let Some(Operand::Value(addr)) = op.inputs.first().copied() else { return false };
+    let Some(Rel::Known(k)) = frame.rel.get(addr.index()).copied() else { return false };
+    slot_at(frame, k).is_some_and(|s| s.kind == SlotKind::Saved { reg })
+}
+
+/// Слот кадра, в который попадает смещение `k`.
+fn slot_at(frame: &Frame, k: i64) -> Option<&Slot> {
+    frame.slots.iter().find(|s| s.offset <= k && k < s.offset + i64::from(s.size))
+}
+
+// ── Выходы, возврат, сохранённые регистры, noreturn ──────────────────────
+
+/// Точки выхода функции и то, предположены они или видны.
+struct Exits {
+    /// (индекс блока, индекс операции) каждого выхода; пусто у функции, из
+    /// которой выхода не видно вовсе.
+    points: Vec<(usize, usize)>,
+    /// Выхода-`Return` не видно: считаем по хвостовым переходам, а
+    /// уверенность сигнатуры ограничиваем гипотезой.
+    assumed: bool,
+}
+
+fn exits(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<Exits, Exhausted> {
+    let tails: FxHashSet<u64> = frame.tails.iter().map(|&(at, _)| at).collect();
+    let mut returns = Vec::new();
+    let mut tail_points = Vec::new();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            meter.spend_ops(1)?;
+            match op.code {
+                OpCode::Return => returns.push((bi, oi)),
+                OpCode::Branch | OpCode::CBranch if tails.contains(&op.addr) => {
+                    tail_points.push((bi, oi));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(if returns.is_empty() {
+        Exits { points: tail_points, assumed: true }
+    } else {
+        Exits { points: returns, assumed: false }
+    })
+}
+
+fn infer_return(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    defs: &[Option<(usize, usize)>],
+    calls: &FxHashMap<u64, Vec<ValueId>>,
+    entries: &FxHashMap<Varnode, ValueId>,
+    points: &[(usize, usize)],
+    callers: &[CallerSite],
+) -> Option<Return> {
+    let mut int: Option<u16> = None;
+    let mut float: Option<u16> = None;
+    for &(block, index) in points {
+        // Целое: версия `rax`/`eax`, доходящая до выхода.
+        for v in reaching(ssa, calls, entries, block, index, abi.ret_int) {
+            if is_entry_of(ssa, v, abi.ret_int) {
+                continue;
+            }
+            let mut width = width_of(ssa, defs, v, abi.ptr);
+            // `edx:eax`: старшая половина тоже написана — возврат восьми байт.
+            if let Some(hi) = abi.ret_hi
+                && reaching(ssa, calls, entries, block, index, hi)
+                    .iter()
+                    .any(|&h| !is_entry_of(ssa, h, hi))
+            {
+                width = 8;
+            }
+            int = Some(int.map_or(width, |w| w.max(width)));
+        }
+        // Вещественное: `xmm0`, если он есть у этой разрядности.
+        let Some(ret_float) = abi.ret_float else { continue };
+        for v in reaching(ssa, calls, entries, block, index, ret_float) {
+            if is_entry_of(ssa, v, ret_float) {
+                continue;
+            }
+            let width = width_of(ssa, defs, v, 8);
+            float = Some(float.map_or(width, |w| w.max(width)));
+        }
+    }
+
+    // Вызывающий, который читает результат, сильнее собственных признаков:
+    // он видел, что значение кому-то нужно.
+    let from_callers = if callers.iter().any(|c| c.ret_used == Some(ValueKind::Int)) {
+        Some(ValueKind::Int)
+    } else if callers.iter().any(|c| c.ret_used == Some(ValueKind::Float)) {
+        Some(ValueKind::Float)
+    } else {
+        None
+    };
+    let width = |kind: ValueKind| match kind {
+        ValueKind::Int => int.unwrap_or(abi.ptr),
+        ValueKind::Float => float.unwrap_or(8),
+    };
+    match (from_callers, int, float) {
+        (Some(kind), _, _) => {
+            Some(Return { kind, size: width(kind), confidence: Confidence::Confirmed })
+        }
+        (None, Some(size), _) => {
+            Some(Return { kind: ValueKind::Int, size, confidence: Confidence::Hypothesis })
+        }
+        (None, None, Some(size)) => {
+            Some(Return { kind: ValueKind::Float, size, confidence: Confidence::Hypothesis })
+        }
+        (None, None, None) => None,
+    }
+}
+
+/// Входное ли это значение того же слота — то есть «регистр не тронут».
+fn is_entry_of(ssa: &SsaFunc, v: ValueId, slot: Varnode) -> bool {
+    let def = ssa.values[v.index()];
+    def.origin == Origin::Entry && def.location == Location::Slot(slot)
+}
+
+/// Ширина значения, попавшего в слот возврата: лифтер пишет узкий регистр
+/// либо расширением (`IntZExt` на x64), либо сборкой слота из половин
+/// (`Piece` — на x86 и для `al`/`ax`). Всё остальное — `default`.
+fn width_of(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId, default: u16) -> u16 {
+    let Some(op) = def_op(ssa, defs, v) else { return default };
+    match op.code {
+        OpCode::IntZExt => match operand_width(ssa, op.inputs.first()) {
+            Some(w) if w < default => w,
+            _ => default,
+        },
+        OpCode::Piece => {
+            // Старая половина слота приходит `SubPiece` прежней версии —
+            // ширину даёт другая, новая.
+            let old_first = op.inputs.first().and_then(as_value).is_some_and(|x| {
+                is_sub_piece_of_slot(ssa, defs, x, ssa.values[v.index()].location)
+            });
+            let new = if old_first { op.inputs.get(1) } else { op.inputs.first() };
+            match operand_width(ssa, new) {
+                Some(w) if w < default => w,
+                _ => default,
+            }
+        }
+        _ => default,
+    }
+}
+
+/// Кусок прежней версии того же слота: так лифтер сохраняет нетронутую
+/// половину при записи узкого регистра.
+fn is_sub_piece_of_slot(
+    ssa: &SsaFunc,
+    defs: &[Option<(usize, usize)>],
+    v: ValueId,
+    slot: Location,
+) -> bool {
+    let Some(op) = def_op(ssa, defs, v) else { return false };
+    op.code == OpCode::SubPiece
+        && op
+            .inputs
+            .first()
+            .and_then(as_value)
+            .is_some_and(|x| ssa.values[x.index()].location == slot)
+}
+
+fn as_value(operand: &Operand) -> Option<ValueId> {
+    match *operand {
+        Operand::Value(v) => Some(v),
+        Operand::Const { .. } => None,
+    }
+}
+
+fn operand_width(ssa: &SsaFunc, operand: Option<&Operand>) -> Option<u16> {
+    match operand? {
+        Operand::Value(v) => Some(ssa.values[v.index()].size),
+        Operand::Const { size, .. } => Some(*size),
+    }
+}
+
+/// Неволатильные регистры, доходящие до каждого `Return` входным значением
+/// — прямо или восстановленные из своего слота `Saved`.
+#[allow(clippy::too_many_arguments)]
+fn preserved(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    defs: &[Option<(usize, usize)>],
+    calls: &FxHashMap<u64, Vec<ValueId>>,
+    entries: &FxHashMap<Varnode, ValueId>,
+    points: &[(usize, usize)],
+    meter: &mut Meter,
+) -> Result<Vec<Varnode>, Exhausted> {
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for &r in abi.nonvolatile {
+        meter.spend_ops(1)?;
+        let kept = points.iter().all(|&(block, index)| {
+            reaching(ssa, calls, entries, block, index, r)
+                .iter()
+                .all(|&v| is_entry_of(ssa, v, r) || restores(ssa, frame, defs, v, r))
+        });
+        if kept {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// Восстановлено ли значение `v` из слота `Saved { reg }`: `Load` по адресу
+/// `Known(k)` — возможно, через `Copy`, который оставляет после себя
+/// протяжка копий на `pop reg`.
+fn restores(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    defs: &[Option<(usize, usize)>],
+    v: ValueId,
+    reg: Varnode,
+) -> bool {
+    let mut cur = v;
+    for _ in 0..ssa.values.len() {
+        let Some(op) = def_op(ssa, defs, cur) else { return false };
+        match op.code {
+            OpCode::Copy => match op.inputs.first().and_then(as_value) {
+                Some(next) => cur = next,
+                None => return false,
+            },
+            OpCode::Load => {
+                let Some(addr) = op.inputs.first().and_then(as_value) else { return false };
+                let Some(Rel::Known(k)) = frame.rel.get(addr.index()).copied() else {
+                    return false;
+                };
+                return slot_at(frame, k).is_some_and(|s| s.kind == SlotKind::Saved { reg });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Не возвращает ли функция управление — по форме её выходов.
+fn noreturn(ssa: &SsaFunc, frame: &Frame, meter: &mut Meter) -> Result<bool, Exhausted> {
+    if !frame.tails.is_empty() {
+        return Ok(false);
+    }
+    for b in &ssa.blocks {
+        for op in &b.ops {
+            meter.spend_ops(1)?;
+            if matches!(op.code, OpCode::Return | OpCode::BranchInd) {
+                return Ok(false);
+            }
+        }
+    }
+    for b in &ssa.blocks {
+        if !b.succs.is_empty() {
+            continue;
+        }
+        // Последняя инструкция блока, а не последняя операция: за `Call`
+        // построитель кладёт ещё сдвиг SP с тем же адресом.
+        let Some(last) = b.ops.last().map(|op| op.addr) else { return Ok(false) };
+        let ends_in_call = b
+            .ops
+            .iter()
+            .rev()
+            .take_while(|op| op.addr == last)
+            .any(|op| matches!(op.code, OpCode::Call | OpCode::CallInd | OpCode::Intrinsic(_)));
+        if !ends_in_call {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// ── Определения значений ─────────────────────────────────────────────────
+
+/// По индексу значения — операция, которая его определяет (блок и место в
+/// блоке); `None` у φ, входных значений и значений вызова.
+fn definitions(ssa: &SsaFunc, meter: &mut Meter) -> Result<Vec<Option<(usize, usize)>>, Exhausted> {
+    let mut out = vec![None; ssa.values.len()];
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            meter.spend_ops(1)?;
+            if let Some(o) = op.output {
+                out[o.index()] = Some((bi, oi));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn def_op<'a>(ssa: &'a SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) -> Option<&'a SsaOp> {
+    let (bi, oi) = (*defs.get(v.index())?)?;
+    ssa.blocks.get(bi)?.ops.get(oi)
+}
