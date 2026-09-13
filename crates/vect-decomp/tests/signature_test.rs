@@ -434,10 +434,12 @@ fn an_exhausted_budget_keeps_what_was_already_computed() {
         a.ret()
     });
     let fr = analyze_frame(&ssa, &abi, budget()).value;
-    // Хватит на три обхода операций (определения, использования входных
-    // значений, выходы) и на пару неволатильных регистров в `preserved`.
+    // Хватит на четыре обхода операций (определения; значения, доходящие
+    // до операций, — R16; использования входных значений; выходы)
+    // и на пару неволатильных регистров в `preserved`. Функция в один блок, фи
+    // в ней нет, так что других трат ни у одного обхода нет.
     let ops: u64 = ssa.blocks.iter().map(|b| b.ops.len() as u64).sum();
-    let tight = Budget { ops: 3 * ops + 2, ..budget() };
+    let tight = Budget { ops: 4 * ops + 2, ..budget() };
     let p = infer_signature(&ssa, &fr, &abi, &[], &[], tight);
     assert!(!p.done);
     assert!(p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted));
@@ -580,4 +582,56 @@ fn on_x64_a_narrow_write_still_leaves_rcx_a_parameter() {
         assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX), "{name}");
         assert_eq!(s.params[0].confidence, Confidence::Confirmed, "{name}");
     }
+}
+
+// ── Задача 5b, R16: φ учитывается, лишь если её выход читает операция ─────
+
+/// Сборка пары «φ есть, читателя нет» / «φ есть, и её выход читают».
+///
+/// `mov eax, [esp+4]; test eax, eax; jz L; mov ecx, 1; L: …; ret` — у блока
+/// `L` два предшественника с разными версиями `ecx`, и построитель заводит
+/// по нему φ. Живой её делает `live_out_candidates`, куда попадает **каждый**
+/// слот каждого блока, так что DCE её не снимает и без единого читателя.
+fn x86_phi_over_ecx(read_back: bool) -> vect_ir::SsaFunc {
+    build(32, move |a| {
+        let mut l = a.create_label();
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.mov(ecx, 1)?;
+        a.set_label(&mut l)?;
+        if read_back {
+            a.mov(eax, ecx)?;
+        }
+        a.ret()
+    })
+}
+
+/// φ, чей выход никакая операция не читает, использованием входного `ecx`
+/// не является: соглашение остаётся `cdecl`.
+#[test]
+fn a_phi_no_operation_consumes_is_not_a_use_of_the_entry_register() {
+    let abi = Abi::for_bits(32);
+    let ssa = x86_phi_over_ecx(false);
+    assert!(
+        ssa.blocks.iter().any(|b| !b.phis.is_empty()),
+        "проверять нечего: φ в функции нет\n{ssa}"
+    );
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(s.convention, Convention::Cdecl, "{:?}\n{ssa}", s.params);
+    assert!(s.params.iter().all(|p| matches!(p.loc, ParamLoc::Stack { .. })), "{:?}", s.params);
+}
+
+/// Та же φ, но её выход читает `mov eax, ecx`: значение входного `ecx`
+/// доходит до настоящей операции, и это параметр.
+#[test]
+fn a_phi_whose_output_an_operation_reads_is_a_use_of_the_entry_register() {
+    let abi = Abi::for_bits(32);
+    let ssa = x86_phi_over_ecx(true);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(s.convention, Convention::Fastcall, "{:?}\n{ssa}", s.params);
+    assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
+    assert_eq!(s.params[0].confidence, Confidence::Confirmed);
 }

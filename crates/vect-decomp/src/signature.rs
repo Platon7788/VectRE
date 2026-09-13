@@ -16,8 +16,8 @@
 //! # Правила вывода
 //!
 //! **Использование на входе.** `entry_used(r)` — `Entry`-значение слота `r`
-//! читает хотя бы одна операция или φ, **кроме** двух чтений, которые
-//! регистра не читают. Считается обходом `ops`/`phis`, а не
+//! читает хотя бы одна операция или **учтённая** φ, кроме двух чтений,
+//! которые регистра не читают. Считается обходом `ops`/`phis`, а не
 //! `SsaFunc::uses_of`: тот не отличает ни одного из них от настоящего.
 //!
 //! 1. `Store` этого значения в слот кадра рода `Saved { reg: r }`:
@@ -33,6 +33,14 @@
 //!    в восьмибайтовом слоте не бывает), слоты шире восьми (xmm) не
 //!    трогает. До R15 это была единственная причина, по которой
 //!    `three`/`four`/`five`/`six` из `calls-x86-Od` выходили `Fastcall`.
+//!
+//! **Учтённая** φ — та, чей выход **транзитивно по φ** доходит до настоящей
+//! операции (R16, задача 5b). Построитель снимает `live_out_candidates` по
+//! каждому слоту каждого блока, поэтому на слиянии путей φ появляется и там,
+//! где регистр никому не нужен; считать её аргумент использованием
+//! параметра значит верить бухгалтерии построителя, а не коду. Считается
+//! обходом назад от операций ([`values_reaching_an_op`]), а не правилом по
+//! форме φ.
 //!
 //! **Собственные свидетельства (`Confirmed`).** Win64: `int_args[i]`
 //! использован → `(i, Int)`; `float_args[i]` → `(i, Float)`; оба на одном
@@ -828,6 +836,60 @@ fn reads_above_the_register(abi: &Abi, slot: Varnode, op: &SsaOp, input: usize) 
     matches!(op.inputs.get(1), Some(Operand::Const { value, .. }) if *value >= u64::from(abi.ptr))
 }
 
+/// Значения, чьё содержимое доходит до настоящей операции (R16, задача 5b).
+///
+/// Обход **назад от операций по φ**, а не эвристика: сначала помечается
+/// всё, что читает хоть одна не-φ операция, затем метка переносится с
+/// выхода φ на её аргументы — значение, втекающее в φ, доходит до операции
+/// ровно тогда, когда до неё доходит выход этой φ. Списком работ, а не
+/// итерациями: каждое значение метится один раз.
+///
+/// Нужно потому, что φ в этой SSA заводится не по чтению: построитель
+/// снимает `live_out_candidates` по **каждому** слоту каждого блока, и на
+/// слиянии путей φ появляется даже там, где регистр никому не нужен. Считать
+/// её аргумент использованием параметра значит верить бухгалтерии
+/// построителя, а не коду.
+fn values_reaching_an_op(ssa: &SsaFunc, meter: &mut Meter) -> Result<Vec<bool>, Exhausted> {
+    let mut reaches = vec![false; ssa.values.len()];
+    let mut work: Vec<ValueId> = Vec::new();
+    let mark = |v: ValueId, reaches: &mut Vec<bool>, work: &mut Vec<ValueId>| {
+        if let Some(seen) = reaches.get_mut(v.index())
+            && !*seen
+        {
+            *seen = true;
+            work.push(v);
+        }
+    };
+    for b in &ssa.blocks {
+        for op in &b.ops {
+            meter.spend_ops(1)?;
+            for input in &op.inputs {
+                if let Operand::Value(v) = *input {
+                    mark(v, &mut reaches, &mut work);
+                }
+            }
+        }
+    }
+    let mut args_of: FxHashMap<ValueId, &[(BlockId, ValueId)]> = FxHashMap::default();
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            meter.spend_ops(1)?;
+            args_of.insert(phi.output, &phi.args);
+        }
+    }
+    // Перенос метки: своей платы не берёт, и это не поблажка. Значение
+    // метится ровно один раз, поэтому списком работ пройдёт не больше
+    // `values.len()` шагов, а их появление уже оплачено обходами выше —
+    // операциями, которые их определили, и φ, которые их слили.
+    while let Some(v) = work.pop() {
+        let Some(args) = args_of.get(&v).copied() else { continue };
+        for &(_, a) in args {
+            mark(a, &mut reaches, &mut work);
+        }
+    }
+    Ok(reaches)
+}
+
 /// Слоты, чьё входное значение читают: `entry_used` для всех сразу.
 fn entry_uses(
     ssa: &SsaFunc,
@@ -836,10 +898,16 @@ fn entry_uses(
     entry_slot: &[Option<Varnode>],
     meter: &mut Meter,
 ) -> Result<FxHashSet<Varnode>, Exhausted> {
+    let reaches = values_reaching_an_op(ssa, meter)?;
     let mut used = FxHashSet::default();
     for b in &ssa.blocks {
         for phi in &b.phis {
             meter.spend_ops(1)?;
+            // φ, чей выход не доходит ни до одной операции, — бухгалтерия
+            // построителя, а не чтение регистра (R16).
+            if !reaches.get(phi.output.index()).copied().unwrap_or(false) {
+                continue;
+            }
             for &(_, v) in &phi.args {
                 if let Some(Some(slot)) = entry_slot.get(v.index()) {
                     used.insert(*slot);
