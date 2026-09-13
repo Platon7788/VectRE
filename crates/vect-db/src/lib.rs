@@ -55,6 +55,22 @@
 //! `g` пересчитывается `stack_purge(g)`, и при равном ответе salsa
 //! откатывает дату — `vir_ssa` вызывающих не трогается.
 //!
+//! Задача 5 добавила [`signature`] — **первый цикличный запрос VectRE**.
+//! Сигнатура функции зависит от сигнатур её прямых вызываемых, а рекурсия в
+//! графе вызовов замыкает эту зависимость в цикл, поэтому запрос объявлен с
+//! неподвижной точкой (`cycle_fn`/`cycle_initial` salsa): голова цикла
+//! стартует с `Signature::bottom` и итерируется, пока значение не перестанет
+//! меняться. Потолок — `Budget::for_profile(Default).iterations` (32) в
+//! [`cap_cycle`]: он обязан сработать раньше собственного предела salsa
+//! (`MAX_ITERATIONS = 200`), потому что тот не оговорка, а паника. От
+//! сигнатур **вызывающих** запрос не зависит намеренно: иначе циклом стало
+//! бы каждое ребро графа, а одним fixpoint'ом — вся компонента связности;
+//! свидетельство вызывающих берётся из их SSA и кадров (`caller_site`),
+//! которые от сигнатур не зависят вовсе. Сам потолок — не на глаз:
+//! [`Database::take_iterations`] считает события `WillIterateCycle` (тот же
+//! счётчик, что `Cycle::iteration()`), и по всему корпусу плюс `notepad.exe`
+//! и `kernel32.dll` наибольшая итерация — 2 при потолке 32.
+//!
 //! *Оракул* — [`oracle`]: патчит байт, считает пересчёты по событиям
 //! `WillExecute` ([`Database::take_executed`]) и сверяет живую базу с базой
 //! без единого мемо. `vectre incremental` печатает это числом; ворота
@@ -85,7 +101,7 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use decomp_query::{abi_of, frame};
+pub use decomp_query::{abi_of, cap_cycle, frame, signature};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
@@ -137,6 +153,13 @@ pub struct Database {
     /// пересчётов для оракула кэша. Собираются всегда: дёшево, и это то, что
     /// делает инкрементальность числом, а не впечатлением.
     executed: Arc<Mutex<Vec<String>>>,
+    /// Итерации неподвижной точки (событие `WillIterateCycle`): `(имя головы
+    /// цикла, номер итерации)`. Тот же счётчик, что salsa отдаёт
+    /// `Cycle::iteration()` в `cycle_fn`, — то есть ровно то число, с которым
+    /// [`cap_cycle`] сравнивает потолок. Собираются всегда, как и
+    /// [`Database::take_executed`]: потолок, о котором нельзя сказать, близко
+    /// ли к нему подходил корпус, — это не мера, а суеверие.
+    iterations: Arc<Mutex<Vec<(String, u32)>>>,
 }
 
 #[salsa::db]
@@ -154,6 +177,13 @@ impl Database {
     /// в виде `имя(Id(n))`, как их печатает `salsa::DatabaseKeyIndex`.
     pub fn take_executed(&self) -> Vec<String> {
         std::mem::take(&mut *self.executed.lock().unwrap())
+    }
+
+    /// Отдать и очистить итерации неподвижной точки — `(имя головы цикла,
+    /// номер итерации)` в порядке событий. Пусто, если ни один цикличный
+    /// запрос не крутился: у образа без рекурсии в графе вызовов циклов нет.
+    pub fn take_iterations(&self) -> Vec<(String, u32)> {
+        std::mem::take(&mut *self.iterations.lock().unwrap())
     }
 }
 
@@ -193,18 +223,27 @@ pub enum OpenError {
 pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
     let image = Arc::new(Image::open(file)?);
     let executed: Arc<Mutex<Vec<String>>> = Default::default();
+    let iterations: Arc<Mutex<Vec<(String, u32)>>> = Default::default();
     let storage = salsa::Storage::new(Some(Box::new({
         let executed = executed.clone();
-        move |event: salsa::Event| {
-            if let salsa::EventKind::WillExecute { database_key } = event.kind {
-                // `Debug` ключа печатает `имя(Id(n))`: salsa подключает базу
-                // к потоку на время исполнения запроса, и имя ингредиента
-                // доступно. Без подключённой базы печатались бы голые индексы.
+        let iterations = iterations.clone();
+        move |event: salsa::Event| match event.kind {
+            // `Debug` ключа печатает `имя(Id(n))`: salsa подключает базу
+            // к потоку на время исполнения запроса, и имя ингредиента
+            // доступно. Без подключённой базы печатались бы голые индексы.
+            salsa::EventKind::WillExecute { database_key } => {
                 executed.lock().unwrap().push(format!("{database_key:?}"));
             }
+            salsa::EventKind::WillIterateCycle { database_key, iteration } => {
+                iterations
+                    .lock()
+                    .unwrap()
+                    .push((format!("{database_key:?}"), u32::from(iteration)));
+            }
+            _ => {}
         }
     })));
-    let mut db = Database { storage, pages: Arc::new(PageMap::default()), executed };
+    let mut db = Database { storage, pages: Arc::new(PageMap::default()), executed, iterations };
     let img =
         ImageInput::builder(image.clone()).parsed_durability(salsa::Durability::HIGH).new(&db);
     db.pages = Arc::new(PageMap::build(&db, &image));

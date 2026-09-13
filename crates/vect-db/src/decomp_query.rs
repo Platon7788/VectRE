@@ -1,20 +1,31 @@
 //! Запросы декомпилятора (B1) — по строчке на ядро.
 //!
 //! `abi_of` — не запрос: `Abi::for_bits(bits)` дешевле, чем искать его в
-//! кэше, как `queries::disassembler`. `frame` — единственный запрос этого
-//! модуля пока: `vir_ssa(f)` даёт SSA после проходов, `analyze_frame` из
-//! `vect-decomp` считает кадр. Отказ лифтера (`vir_low(f).refused` не пуст)
-//! и отказ построителя SSA — оба честно названы в `Diagnostic { kind:
-//! Refusal, .. }` с `Frame::empty()`, а не паника и не пустой ответ: кадр
-//! наследует тотальность decomp (спек §5.1). Лифтер проверяется первым — его
-//! отказ называет инструкцию по адресу, тогда как `vir_ssa` на той же
-//! причине вернул бы только общее «функция поднята не целиком».
+//! кэше, как `queries::disassembler`. `frame` — простой запрос по функции:
+//! `vir_ssa(f)` даёт SSA после проходов, `analyze_frame` из `vect-decomp`
+//! считает кадр. Отказ лифтера (`vir_low(f).refused` не пуст) и отказ
+//! построителя SSA — оба честно названы в `Diagnostic { kind: Refusal, .. }`
+//! с `Frame::empty()`, а не паника и не пустой ответ: кадр наследует
+//! тотальность decomp (спек §5.1). Лифтер проверяется первым — его отказ
+//! называет инструкцию по адресу, тогда как `vir_ssa` на той же причине
+//! вернул бы только общее «функция поднята не целиком».
+//!
+//! [`signature`] — первый **цикличный** запрос проекта: он спрашивает
+//! `signature` своих прямых вызываемых, а рекурсия в графе вызовов делает
+//! это настоящим циклом. Отсюда `cycle_fn`/`cycle_initial`: голова цикла
+//! стартует с `Signature::bottom`, итерации идут до неподвижной точки, а
+//! [`cap_cycle`] обрывает их на `Budget::for_profile(Default).iterations`.
+//! Почему зависимости от вызывающих нет и как считается `FrameUnbalanced` —
+//! в доке самого запроса.
 
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame};
+use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
 use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
+use vect_ir::{OpCode, Operand, SsaFunc};
 
-use crate::queries::{Function, vir_low, vir_ssa};
+use crate::calls_query::call_graph;
+use crate::queries::{Function, functions, vir_low, vir_ssa};
 use crate::{Db, ImageInput};
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
@@ -44,4 +55,203 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
         }
     };
     analyze_frame(ssa, &abi_of(db, img), Budget::for_profile(Profile::Default))
+}
+
+/// Сигнатура функции `f` (B1, задача 5) — **первый цикличный запрос
+/// проекта**.
+///
+/// Зависит от `signature` своих прямых вызываемых, а граф вызовов содержит
+/// циклы (рекурсия), поэтому запрос объявлен с неподвижной точкой:
+/// [`signature_initial`] даёт голову цикла `Signature::bottom` («ничего не
+/// известно»), а [`signature_cycle`] решает на каждой итерации, продолжать
+/// или обрывать. Потолок — `Budget::for_profile(Profile::Default).iterations`
+/// (32): он обязан сработать раньше собственного предела salsa
+/// (`MAX_ITERATIONS = 200`), который не оговорка, а паника.
+///
+/// **Почему именно 32 — по замеру, а не на глаз.** Число итераций не
+/// зависит от размера образа: salsa крутит одну компоненту сильной
+/// связности графа вызовов, за итерацию знание переходит через одно ребро,
+/// и граница — это высота решётки, помноженная на диаметр компоненты.
+/// Замер задачи 5 (`Database::take_iterations` — события
+/// `WillIterateCycle`, тот же счётчик, что `Cycle::iteration()`) по всем 80
+/// бинарям корпуса, `notepad.exe` и `kernel32.dll`: наибольшая итерация —
+/// **2** (`lua-x86-O2`, 72 функции на циклах, 9 голов), у всех остальных 0
+/// или 1; ни одной сигнатуры с `BudgetExhausted`. Запас до потолка —
+/// шестнадцатикратный, и он пинуется тестом
+/// `the_fixpoint_stays_far_below_the_iteration_cap`.
+///
+/// **Потолок стережёт немонотонность, а не размер графа.** Неподвижная
+/// точка над решёткой конечной высоты сходится сама, если шаг монотонен;
+/// шаг здесь — `infer_signature` как функция от сигнатур вызываемых
+/// (всё остальное в ревизии неизменно). Слияние свидетельств
+/// (`Evidence::add`: уверенность — максимум, род — от первого свидетельства
+/// с максимальной уверенностью) монотонно, **пока уверенности вызываемых не
+/// падают**, а упасть они могут ровно одним способом: исчерпание бюджета в
+/// `infer_signature` очищает `params` целиком. В `Budget` есть лимит по
+/// стенным часам, поэтому исчерпание недетерминировано — на одной итерации
+/// успели, на другой нет, — и тогда значение может колебаться сколь угодно
+/// долго. На корпусе этого не случается (0 исчерпаний), но это и есть та
+/// причина, по которой потолок существует. Подробности и предложение —
+/// в отчёте задачи 5.
+///
+/// **Зависимости от вызывающих нет — и это рулинг.** Свидетельство от
+/// вызывающих (что они кладут в аргументные регистры и читают ли результат)
+/// добывается [`caller_site`] по их **SSA и кадру**, а не по их сигнатуре:
+/// возьми запрос зависимость от `signature` вызывающих — и каждое ребро
+/// графа стало бы циклом, а вся компонента связности — одним fixpoint'ом.
+/// Сквозная передача параметра («функция только передаёт `rdx` дальше»)
+/// покрывается свидетельством от вызываемых, у которых зависимость есть.
+///
+/// **Диагностики: `FrameUnbalanced` — по одной записи на причину, не по
+/// две.** Ядро `infer_signature` кадра-как-`Partial` не видит и, найдя
+/// `!frame.balanced`, называет причину само — одной записью по адресу входа.
+/// `analyze_frame` при этом уже назвал свою: по адресу виновной операции и
+/// словами о том, что именно не сошлось. Запрос переносит в ответ
+/// диагностики кадра (они точнее) и снимает слепой дубль ядра — но только
+/// если кадр действительно сказал `FrameUnbalanced`: если он почему-либо
+/// промолчал (например, оборвался по бюджету на фиксированной точке), запись
+/// ядра остаётся, и факт не теряется. Потребителю считать `FrameUnbalanced`
+/// можно по строкам: их столько, сколько причин нашёл кадр.
+///
+/// Всякая диагностика кадра снимает `done`: сигнатура посчитана по кадру, за
+/// который стадия кадра не поручилась целиком.
+#[salsa::tracked(returns(ref), cycle_fn = signature_cycle, cycle_initial = signature_initial)]
+pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Signature> {
+    let entry = f.entry(db);
+    let abi = abi_of(db, img);
+    // Отказ построителя SSA — честный `Refusal` с `Signature::bottom`, как у
+    // `frame`: сигнатура наследует тотальность decomp (спек §5.1).
+    let ssa = match vir_ssa(db, img, f) {
+        Ok(ssa) => ssa,
+        Err(e) => {
+            return Partial::partial(
+                Signature::bottom(&abi),
+                Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+            );
+        }
+    };
+    let fr = frame(db, img, f);
+
+    // Вызываемые: прямой `call` на найденную функцию. Цель вне `functions`
+    // пропускается — у неё нет CFG, и спрашивать её сигнатуру значило бы
+    // поднимать что попало (то же правило, что у `call_purges`). Здесь и
+    // заводится цикл: `signature(f)` спрашивает `signature(цель)`.
+    let found = functions(db, img);
+    let mut callees: Vec<(u64, &Signature)> = Vec::new();
+    for (at, target) in direct_calls_of(ssa) {
+        if found.binary_search(&target).is_err() {
+            continue;
+        }
+        callees.push((at, &signature(db, img, Function::new(db, target)).value));
+    }
+
+    // Вызывающие: их SSA и кадр, не их сигнатура (см. рулинг в доке).
+    // Вызывающий, чья SSA не построилась, просто не даёт свидетельства.
+    let mut callers: Vec<CallerSite> = Vec::new();
+    for &caller in call_graph(db, img).callers.get(&entry).map_or(&[][..], Vec::as_slice) {
+        let c = Function::new(db, caller);
+        let Ok(caller_ssa) = vir_ssa(db, img, c) else { continue };
+        let caller_frame = frame(db, img, c);
+        for (at, target) in direct_calls_of(caller_ssa) {
+            if target == entry {
+                callers.extend(caller_site(caller_ssa, &caller_frame.value, &abi, at));
+            }
+        }
+    }
+
+    let mut p = infer_signature(
+        ssa,
+        &fr.value,
+        &abi,
+        &callees,
+        &callers,
+        Budget::for_profile(Profile::Default),
+    );
+    if fr.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced) {
+        p.diagnostics.retain(|d| d.kind != DiagnosticKind::FrameUnbalanced);
+    }
+    if !fr.diagnostics.is_empty() {
+        p.done = false;
+        let mut all = fr.diagnostics.clone();
+        all.append(&mut p.diagnostics);
+        p.diagnostics = all;
+    }
+    p
+}
+
+/// Голова цикла: `Signature::bottom` — «про эту функцию не известно ничего».
+///
+/// `complete`, а не `partial`: незнание здесь — не диагностика, а точка
+/// старта итерации, и первый же настоящий проход её перезапишет. Подпись
+/// (`db`, `salsa::Id`, входы) — как у `min_initial` в `salsa/tests/cycle.rs`.
+fn signature_initial<'db>(
+    db: &'db dyn Db,
+    _id: salsa::Id,
+    img: ImageInput,
+    _f: Function<'db>,
+) -> Partial<Signature> {
+    Partial::complete(Signature::bottom(&abi_of(db, img)))
+}
+
+/// Шаг неподвижной точки: [`cap_cycle`] с потолком из профиля по умолчанию.
+/// Подпись (`db`, `cycle`, прошлое значение, новое, входы) — как у
+/// `cycle_recover` в `salsa/tests/cycle.rs`.
+fn signature_cycle<'db>(
+    db: &'db dyn Db,
+    cycle: &salsa::Cycle,
+    last: &Partial<Signature>,
+    value: Partial<Signature>,
+    _img: ImageInput,
+    f: Function<'db>,
+) -> Partial<Signature> {
+    let cap = Budget::for_profile(Profile::Default).iterations;
+    cap_cycle(last, value, cycle.iteration(), cap, f.entry(db))
+}
+
+/// Потолок итераций fixpoint'а: до `cap` — значение итерации, на `cap` и
+/// выше — прошлое значение с `BudgetExhausted` по адресу `addr`.
+///
+/// Отдельная `pub fn`, а не тело `signature_cycle`: потолок можно проверить
+/// тестом, не подбирая корпусу настоящий цикл длиной в тридцать две
+/// итерации.
+///
+/// **Идемпотентна, и это обязательное свойство, а не удобство.** salsa видит
+/// сходимость только тогда, когда `cycle_fn` вернёт значение, равное
+/// прошлому; вернув «прошлое + ещё одна диагностика» дважды подряд, запрос
+/// крутился бы до собственного предела salsa (`MAX_ITERATIONS = 200`), а тот
+/// не оговорка, а паника. Поэтому вторая запись `BudgetExhausted` не
+/// добавляется: обрыв на итерации `cap` даёт значение `X`, обрыв на `cap+1`
+/// — то же `X`, и цикл закрывается.
+pub fn cap_cycle(
+    last: &Partial<Signature>,
+    value: Partial<Signature>,
+    iteration: u32,
+    cap: u32,
+    addr: u64,
+) -> Partial<Signature> {
+    if iteration < cap {
+        return value;
+    }
+    let mut v = last.clone();
+    if !v.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
+        v.done = false;
+        v.push(Diagnostic {
+            kind: DiagnosticKind::BudgetExhausted,
+            addr,
+            message: format!("fixpoint по графу вызовов не сошёлся за {cap} итераций"),
+        });
+    }
+    v
+}
+
+/// Прямые вызовы SSA: `(адрес вызова, цель)` для каждого `Call` с
+/// константной целью, в порядке блоков. `CallInd` цели не имеет и сюда не
+/// попадает.
+fn direct_calls_of(ssa: &SsaFunc) -> impl Iterator<Item = (u64, u64)> + '_ {
+    ssa.blocks.iter().flat_map(|b| &b.ops).filter(|op| op.code == OpCode::Call).filter_map(|op| {
+        match op.inputs.first() {
+            Some(Operand::Const { value, .. }) => Some((op.addr, *value)),
+            _ => None,
+        }
+    })
 }
