@@ -74,6 +74,33 @@ fn a_straight_line_writes_the_register_through_and_exits() {
     assert_eq!(m.read(&R0).unwrap(), 7, "последняя версия r0 записана в регистровый файл");
 }
 
+/// `mov rax, 5; ret`, как SSA: `r0 = Copy 5`, `r1` остаётся `Entry` (B1,
+/// задача 3, шаг 1). `run_ssa_values` обязана вернуть то же `Stop`, что
+/// `run_ssa`, значение выхода `Copy` и значение входа `Entry`.
+#[test]
+fn run_ssa_values_reports_the_value_of_every_ssa_value_at_the_stop() {
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let mut f = SsaFunc::new(layout(), b0, 0x100, 0x110);
+    let r1_in = slot(&mut f, R1, Origin::Entry);
+    let rax = slot(&mut f, R0, Origin::Op);
+    let mut b = block(b0, 0x100, 0x110, &[], &[]);
+    b.ops.push(op(OpCode::Copy, Some(rax), &[c(5, 8)], 0x100));
+    f.add_block(b);
+    assert_eq!(f.validate(), Ok(()));
+
+    let mut reference = Machine::new(REGS);
+    reference.write(&R1, 77).unwrap();
+    let expected = reference.run_ssa(&f, 0x100, 0x110, 100);
+
+    let mut m = Machine::new(REGS);
+    m.write(&R1, 77).unwrap();
+    let (stop, values) = m.run_ssa_values(&f, 0x100, 0x110, 100);
+    assert_eq!(stop, expected);
+    assert_eq!(values[rax.index()], Some(5));
+    assert_eq!(values[r1_in.index()], Some(77));
+}
+
 #[test]
 fn an_entry_value_is_read_from_the_register_file() {
     let mut cb = CfgBuilder::new(0x100);

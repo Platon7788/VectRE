@@ -39,6 +39,14 @@
 //! `ImageInput.parsed`: `ssa_verdict` кладёт её в обе машины, и функция
 //! читает глобалы вместо отказа на первом же.
 //!
+//! Стадия B1 (задача 3) добавила [`frame`] — кадр функции из `vect-decomp`,
+//! запросом по функции: читает только `vir_low`/`vir_ssa` и `bits` образа
+//! (через [`abi_of`], не запрос — дешевле, чем кэш); отказ лифтера или
+//! построителя SSA — честный `Diagnostic { kind: Refusal, .. }` с
+//! `Frame::empty()`, не паника. Оракул кадра (`ворота
+//! crates/vect-db/tests/frame_gate.rs`) сверяет его с исполнением SSA на
+//! состояниях генератора ([`vect_analysis::oracle2`]) по всему корпусу.
+//!
 //! *Оракул* — [`oracle`]: патчит байт, считает пересчёты по событиям
 //! `WillExecute` ([`Database::take_executed`]) и сверяет живую базу с базой
 //! без единого мемо. `vectre incremental` печатает это числом; ворота
@@ -58,6 +66,7 @@
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
 mod calls_query;
 mod census_query;
+mod decomp_query;
 mod find;
 mod image_query;
 mod listing_query;
@@ -68,6 +77,7 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
+pub use decomp_query::{abi_of, frame};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};

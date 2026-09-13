@@ -4,10 +4,12 @@
 mod common;
 use common::{budget, build};
 use iced_x86::code_asm::*;
+use vect_analysis::oracle2::{STACK, seed_machine};
 use vect_decomp::DiagnosticKind;
 use vect_decomp::abi::{Abi, RBX};
-use vect_decomp::frame::{Rel, SlotKind, StackArg, analyze_frame};
+use vect_decomp::frame::{Rel, SlotKind, StackArg, analyze_frame, check_frame};
 use vect_ir::OpCode;
+use vect_vir_interp::states::states;
 
 fn slot_kinds(f: &vect_decomp::frame::Frame) -> Vec<(i64, u32, SlotKind)> {
     f.slots.iter().map(|s| (s.offset, s.size, s.kind)).collect()
@@ -46,6 +48,43 @@ fn win64_home_saved_local_and_a_balanced_exit() {
     );
     let home0 = f.slots.iter().find(|s| s.offset == 8).unwrap();
     assert_eq!((home0.reads, home0.writes), (1, 1));
+}
+
+/// Оракул кадра (B1, задача 3, шаг 2): на том же прологе `rel` из `analyze_frame`
+/// сверяется с исполнением SSA — каждое `Known(k)` обязано быть `STACK + k`.
+/// Мутация первого `Known` на `+8` обязана дать ровно одно несовпадение с
+/// `expected == STACK + k + 8`.
+#[test]
+fn check_frame_agrees_with_execution_and_catches_a_mutated_known() {
+    let ssa = build(64, |a| {
+        a.mov(qword_ptr(rsp + 8), rcx)?;
+        a.mov(qword_ptr(rsp + 16), rdx)?;
+        a.push(rbx)?;
+        a.sub(rsp, 32)?;
+        a.mov(ebx, dword_ptr(rsp + 48))?;
+        a.mov(dword_ptr(rsp + 24), ebx)?;
+        a.add(rsp, 32)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+    let mut frame = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+
+    let mut m = seed_machine(&states()[0], 64, None);
+    let (stop, values) = m.run_ssa_values(&ssa, ssa.entry_addr, ssa.end, 5000);
+    stop.expect("runs to completion");
+    assert!(check_frame(&frame, &values, STACK, 64).is_empty());
+
+    let (v, k) = frame
+        .rel
+        .iter()
+        .enumerate()
+        .find_map(|(i, r)| if let Rel::Known(k) = r { Some((i, *k)) } else { None })
+        .expect("at least one Known value");
+    frame.rel[v] = Rel::Known(k + 8);
+    let bad = check_frame(&frame, &values, STACK, 64);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert_eq!(bad[0].value, v);
+    assert_eq!(bad[0].expected, STACK.wrapping_add((k + 8) as u64));
 }
 
 /// x86 cdecl с ebp-кадром: `push ebp; mov ebp, esp; sub esp, 8; mov eax, [ebp+8]; mov [ebp-4], eax; mov esp, ebp; pop ebp; ret`
@@ -215,6 +254,29 @@ fn an_indexed_frame_access_is_a_slot_not_a_loss() {
     let s = indexed[0];
     assert_eq!((s.offset, s.size, s.kind, s.reads, s.writes), (-32, 4, SlotKind::Local, 1, 0));
     assert!(f.slots.iter().all(|s| s.indexed || s.kind == SlotKind::ReturnAddress));
+}
+
+/// Двумерный доступ к кадру (`m[i][j]`, B1, задача 3 — оракул на корпусе
+/// нашёл: `main` из `arrays-x64-O1.exe` без единого динамического элемента
+/// кадра оказался `FrameUnbalanced`): `lea rax, [rsp+rcx*4+0x20]` — строка,
+/// `Indexed`; `lea rax, [rax+rdx*8]` — столбец, второе неизвестное слагаемое
+/// к уже `Indexed` базе. Обе строки — обычный код, не потеря.
+#[test]
+fn a_second_unknown_index_added_to_an_already_indexed_base_is_not_a_loss() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 0x40)?;
+        a.lea(rax, qword_ptr(rsp + rcx * 4 + 0x20))?;
+        a.lea(rax, qword_ptr(rax + rdx * 8))?;
+        a.mov(dword_ptr(rax), ecx)?;
+        a.add(rsp, 0x40)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(p.diagnostics.is_empty());
+    assert!(p.value.balanced);
+    let indexed: Vec<_> = p.value.slots.iter().filter(|s| s.indexed).collect();
+    assert_eq!(indexed.len(), 1, "{:?}", slot_kinds(&p.value));
 }
 
 /// `sub rsp, rax` (alloca) и запись через новый SP: смещение потеряно —

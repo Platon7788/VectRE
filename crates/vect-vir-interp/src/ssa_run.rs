@@ -106,7 +106,34 @@ impl Machine {
         exit: u64,
         fuel: usize,
     ) -> Result<Stop, InterpError> {
+        self.run_ssa_values(f, entry, exit, fuel).0
+    }
+
+    /// То же, что [`Machine::run_ssa`], плюс значения всех `ValueId` на
+    /// момент остановки (`None` — не вычислялось). При `Err` — то, что
+    /// успело вычислиться до отказа: `vals` передаётся в
+    /// [`Machine::run_ssa_inner`] по мутируемой ссылке и остаётся заполненным
+    /// ровно настолько, насколько дошло исполнение.
+    pub fn run_ssa_values(
+        &mut self,
+        f: &SsaFunc,
+        entry: u64,
+        exit: u64,
+        fuel: usize,
+    ) -> (Result<Stop, InterpError>, Vec<Option<u128>>) {
         let mut vals: Vec<Option<u128>> = vec![None; f.values.len()];
+        let result = self.run_ssa_inner(f, entry, exit, fuel, &mut vals);
+        (result, vals)
+    }
+
+    fn run_ssa_inner(
+        &mut self,
+        f: &SsaFunc,
+        entry: u64,
+        exit: u64,
+        fuel: usize,
+        vals: &mut [Option<u128>],
+    ) -> Result<Stop, InterpError> {
         for (i, def) in f.values.iter().enumerate() {
             if let (Origin::Entry, Location::Slot(slot)) = (def.origin, def.location) {
                 vals[i] = Some(self.read_wide(&slot)?);
@@ -146,16 +173,16 @@ impl Machine {
                     .and_then(|p| phi.args.iter().find(|(b, _)| *b == p))
                     .map(|(_, v)| *v)
                     .ok_or(InterpError::UndefinedValue(phi.output.index() as u32))?;
-                chosen.push((phi.output, value(&vals, arg)?));
+                chosen.push((phi.output, value(vals, arg)?));
             }
             for (out, v) in chosen {
-                self.define(f, &mut vals, out, v)?;
+                self.define(f, vals, out, v)?;
             }
 
             let mut taken: Option<u64> = None;
             for op in &block.ops {
                 self.next = None;
-                let low = self.materialize(f, &vals, op)?;
+                let low = self.materialize(f, vals, op)?;
                 if crate::is_control(&low) {
                     if spent == fuel {
                         return Err(InterpError::OutOfFuel { fuel });
@@ -165,14 +192,14 @@ impl Machine {
                 self.step_op(&low)?;
                 if let Some(out) = op.output {
                     let v = self.read_wide(&scratch(out, f.values[out.index()].size))?;
-                    self.define(f, &mut vals, out, v)?;
+                    self.define(f, vals, out, v)?;
                 }
                 if let Some(t) = self.next.take() {
                     if crate::is_call(&low) {
                         self.clobber(op.addr)?;
                         for &v in call_results.get(&op.addr).into_iter().flatten() {
                             if let Location::Slot(slot) = f.values[v.index()].location {
-                                self.define(f, &mut vals, v, clobber::synthetic(op.addr, &slot))?;
+                                self.define(f, vals, v, clobber::synthetic(op.addr, &slot))?;
                             }
                         }
                         continue;
