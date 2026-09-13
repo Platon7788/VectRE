@@ -111,7 +111,14 @@ fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once
     db.take_executed();
     call_graph(&db, img);
     let names: Vec<String> = db.take_executed().iter().map(|e| name(e).to_owned()).collect();
-    assert_eq!(names, ["call_graph"], "the fold re-executed more than itself");
+    // Свёртка либо пересчиталась сама — и только сама, — либо не пересчиталась
+    // вовсе: патч, не тронувший ни одного ребра, salsa откатывает по дате, и
+    // до `call_graph` он не доходит. Какой из двух случаев выпадет, решает
+    // байт, выбранный по `SEED` из списка функций.
+    assert!(
+        names.is_empty() || names == ["call_graph"],
+        "the fold re-executed more than itself: {names:?}"
+    );
     eprintln!(
         "patch at {:#x} in {:#x}: {} functions; re-executed cfg / direct_calls: {} / {}",
         target.addr,

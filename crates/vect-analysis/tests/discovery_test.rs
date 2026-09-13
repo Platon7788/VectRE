@@ -110,3 +110,266 @@ fn no_seeds_means_no_functions_rather_than_a_linear_sweep() {
 
     assert!(discover_functions(&code, &dis, &[], &[]).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Указатели на функции: как значение, таблицей в данных, таблицей переходов
+// и хвостовым вызовом (стадия B0, задача 5: корпус с PDB показал, что без
+// них lua на x86 виден на десятую часть).
+// ---------------------------------------------------------------------------
+
+/// Образ из кода и данных: код исполняем, данные — нет, читаются оба.
+struct Memory {
+    code: (u64, Vec<u8>),
+    data: (u64, Vec<u8>),
+}
+
+impl Memory {
+    fn slice(region: &(u64, Vec<u8>), addr: u64, len: usize) -> Option<&[u8]> {
+        let off = usize::try_from(addr.checked_sub(region.0)?).ok()?;
+        let end = off.checked_add(len)?;
+        (end <= region.1.len()).then(|| &region.1[off..end])
+    }
+}
+
+impl CodeSource for Memory {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        Self::slice(&self.code, addr, len).or_else(|| Self::slice(&self.data, addr, len))
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        (self.code.0..self.code.0 + self.code.1.len() as u64).contains(&addr)
+    }
+}
+
+const X86_CODE: u64 = 0x40_1000;
+const X86_DATA: u64 = 0x40_3000;
+
+fn le32(v: u64) -> [u8; 4] {
+    (v as u32).to_le_bytes()
+}
+
+#[test]
+fn a_function_pushed_as_an_argument_is_a_function() {
+    // x86: `push offset callee; call sink; ret` — так `pmain` уходит в
+    // `lua_pcallk`. `sink` зовёт по указателю, целью прямого вызова callee
+    // не бывает.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut sink = a.create_label();
+    let mut callee = a.create_label();
+    a.push(0x1234_5678i32).expect("placeholder: imm32, not imm8");
+    a.call(sink).expect("call");
+    a.ret().expect("ret");
+    a.set_label(&mut sink).expect("label");
+    a.mov(eax, dword_ptr(esp + 4)).expect("load the pointer");
+    a.call(eax).expect("indirect call");
+    a.ret().expect("ret");
+    a.set_label(&mut callee).expect("label");
+    a.mov(eax, 7).expect("body");
+    a.ret().expect("ret");
+    let mut bytes = a.assemble(X86_CODE).expect("encodes");
+    let callee_addr = X86_CODE + bytes.len() as u64 - 6;
+    // `push imm32` — 68 xx xx xx xx: вписываем адрес callee.
+    bytes[1..5].copy_from_slice(&le32(callee_addr));
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, vec![]) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
+    assert!(found.contains(&callee_addr), "{found:x?}");
+    assert_eq!(found.len(), 3, "entry, sink, callee: {found:x?}");
+}
+
+#[test]
+fn an_immediate_that_is_not_code_does_not_invent_a_function() {
+    // Число вне образа — не адрес, хоть в `push`, хоть в `mov`.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.push(0x1234_5678i32).expect("push");
+    a.mov(eax, 0x1234_5678u32).expect("mov");
+    a.ret().expect("ret");
+    let bytes = a.assemble(X86_CODE).expect("encodes");
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, vec![]) };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    assert_eq!(discover_functions(&code, &dis, &[X86_CODE], &[]), vec![X86_CODE]);
+}
+
+#[test]
+fn a_pointer_table_in_data_reached_through_call_names_its_functions() {
+    // `call [ops + eax*4]` — таблица из трёх функций, затем терминатор, за
+    // которым лежит ещё один адрес кода: до него таблица не дочитывается.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut f1 = a.create_label();
+    let mut f2 = a.create_label();
+    let mut f3 = a.create_label();
+    let mut beyond = a.create_label();
+    a.call(dword_ptr(eax * 4 + X86_DATA as u32)).expect("call through the table");
+    a.ret().expect("ret");
+    for f in [&mut f1, &mut f2, &mut f3, &mut beyond] {
+        a.set_label(f).expect("label");
+        a.mov(eax, 1).expect("body");
+        a.ret().expect("ret");
+    }
+    let bytes = a.assemble(X86_CODE).expect("encodes");
+    let funcs: Vec<u64> = (0..4).map(|i| X86_CODE + 8 + i * 6).collect();
+    let mut data = Vec::new();
+    for f in &funcs[..3] {
+        data.extend_from_slice(&le32(*f));
+    }
+    data.extend_from_slice(&[0x0A, 0x00, 0x00, 0x00]); // 10: не указатель — конец
+    data.extend_from_slice(&le32(funcs[3]));
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, data) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
+    assert_eq!(found, vec![X86_CODE, funcs[0], funcs[1], funcs[2]], "{found:x?}");
+}
+
+#[test]
+fn an_seh_scope_table_is_not_a_pointer_table() {
+    // `push offset scopetable` из пролога с `_except_handler4`: таблица
+    // начинается с `-2`, и её указатели на середины функции не читаются.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.push(X86_DATA as i32).expect("push offset scopetable");
+    a.ret().expect("ret");
+    a.nop().expect("filter body");
+    a.ret().expect("ret");
+    let bytes = a.assemble(X86_CODE).expect("encodes");
+    let inside = X86_CODE + 6;
+    let mut data = Vec::new();
+    data.extend_from_slice(&le32(0xFFFF_FFFE));
+    data.extend_from_slice(&le32(inside));
+    data.extend_from_slice(&le32(inside + 1));
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, data) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    assert_eq!(discover_functions(&code, &dis, &[X86_CODE], &[]), vec![X86_CODE]);
+}
+
+#[test]
+fn calls_inside_switch_cases_behind_an_x86_jump_table_are_seen() {
+    // `jmp [table + eax*4]`, таблица в `.text` за функцией, в одном из
+    // `case` — `call callee`. Блоки `case` функциями не становятся, callee —
+    // становится.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut case0 = a.create_label();
+    let mut case1 = a.create_label();
+    let mut callee = a.create_label();
+    let mut table = a.create_label();
+    a.jmp(dword_ptr(eax * 4 + 0x1234_5678u32)).expect("jmp through the table");
+    a.set_label(&mut case0).expect("label");
+    a.mov(eax, 0).expect("case 0");
+    a.ret().expect("ret");
+    a.set_label(&mut case1).expect("label");
+    a.call(callee).expect("case 1 calls");
+    a.ret().expect("ret");
+    a.set_label(&mut callee).expect("label");
+    a.mov(eax, 9).expect("body");
+    a.ret().expect("ret");
+    a.set_label(&mut table).expect("label");
+    a.db(&[0; 12]).expect("table placeholder");
+    let mut bytes = a.assemble(X86_CODE).expect("encodes");
+    let case0_addr = X86_CODE + 7;
+    let case1_addr = case0_addr + 6;
+    let callee_addr = case1_addr + 6;
+    let table_addr = callee_addr + 6;
+    bytes[3..7].copy_from_slice(&le32(table_addr));
+    let t = (table_addr - X86_CODE) as usize;
+    bytes[t..t + 4].copy_from_slice(&le32(case0_addr));
+    bytes[t + 4..t + 8].copy_from_slice(&le32(case1_addr));
+    bytes[t + 8..t + 12].copy_from_slice(&[0xCC; 4]); // за таблицей — не адрес
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, vec![]) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
+    assert_eq!(found, vec![X86_CODE, callee_addr], "{found:x?}");
+}
+
+#[test]
+fn calls_inside_switch_cases_behind_an_x64_rva_table_are_seen() {
+    // x64: `lea rdx,[rip+__ImageBase]; mov ecx,[rdx+rax*4+table]; add rcx,rdx;
+    // jmp rcx`. База узнаётся по `MZ`; таблица — RVA блоков `case`.
+    const BASE: u64 = 0x1_4000_0000;
+    const CODE: u64 = BASE + 0x1000;
+    // lea rdx,[rip-0x1007]: 48 8D 15 disp32 (7 байт, следующая — CODE+7).
+    let mut bytes: Vec<u8> = vec![0x48, 0x8D, 0x15];
+    bytes.extend_from_slice(&(-(0x1007i32)).to_le_bytes());
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut case0 = a.create_label();
+    let mut callee = a.create_label();
+    a.mov(ecx, dword_ptr(rdx + rax * 4 + 0x2000)).expect("load rva");
+    a.add(rcx, rdx).expect("add");
+    a.jmp(rcx).expect("jmp");
+    a.set_label(&mut case0).expect("label");
+    a.call(callee).expect("case calls");
+    a.ret().expect("ret");
+    a.set_label(&mut callee).expect("label");
+    a.mov(eax, 9).expect("body");
+    a.ret().expect("ret");
+    bytes.extend(a.assemble(CODE + 7).expect("encodes"));
+    let case0_addr = CODE + 7 + 7 + 3 + 2;
+    let callee_addr = case0_addr + 6;
+    // Данные: заголовок с `MZ` по базе, таблица RVA по base+0x2000. Код
+    // лежит по CODE, и `Memory` отдаёт его раньше данных.
+    let mut data = vec![0u8; 0x2000 + 8];
+    data[0] = b'M';
+    data[1] = b'Z';
+    data[0x2000..0x2004].copy_from_slice(&le32(case0_addr - BASE));
+    data[0x2004..0x2008].copy_from_slice(&le32(0x0FFF_FFFF)); // за образом — конец
+    let code = Memory { code: (CODE, bytes), data: (BASE, data) };
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[CODE], &[]);
+    assert_eq!(found, vec![CODE, callee_addr], "{found:x?}");
+}
+
+#[test]
+fn a_jump_out_of_the_pdata_range_into_no_range_is_a_tail_call() {
+    // x64: `f: jmp g`, g — листовая функция без записи в `.pdata`.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut g = a.create_label();
+    a.mov(eax, 1).expect("body");
+    a.jmp(g).expect("tail call");
+    a.int3().expect("padding");
+    a.set_label(&mut g).expect("label");
+    a.mov(eax, 2).expect("body");
+    a.ret().expect("ret");
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+    let g_addr = ORIGIN + 5 + 2 + 1;
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(64).expect("valid bitness");
+
+    // С границами `.pdata` у f — хвостовой вызов.
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[(ORIGIN, ORIGIN + 7)]);
+    assert_eq!(found, vec![ORIGIN, g_addr], "{found:x?}");
+    // Цель внутри чужого диапазона `.pdata` — фрагмент функции, не вызов.
+    let found = discover_functions(
+        &code,
+        &dis,
+        &[ORIGIN],
+        &[(ORIGIN, ORIGIN + 7), (g_addr - 1, g_addr + 8)],
+    );
+    assert_eq!(found, vec![ORIGIN, g_addr - 1], "{found:x?}");
+    // Без `.pdata` вовсе (x86) правила нет.
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
+    assert_eq!(found, vec![ORIGIN], "{found:x?}");
+}
+
+#[test]
+fn a_function_without_pdata_is_bounded_by_the_next_range_for_tail_calls() {
+    // f без записи `.pdata`, за ней h с записью; `jmp g` вперёд за h — вызов.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut g = a.create_label();
+    let mut h = a.create_label();
+    a.mov(eax, 1).expect("f body");
+    a.jmp(g).expect("tail call forward");
+    a.set_label(&mut h).expect("label");
+    a.ret().expect("h");
+    a.set_label(&mut g).expect("label");
+    a.ret().expect("g");
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+    let h_addr = ORIGIN + 5 + 2;
+    let g_addr = h_addr + 1;
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(64).expect("valid bitness");
+
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[(h_addr, h_addr + 1)]);
+    assert_eq!(found, vec![ORIGIN, h_addr, g_addr], "{found:x?}");
+}

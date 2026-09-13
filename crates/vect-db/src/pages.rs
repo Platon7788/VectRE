@@ -201,8 +201,14 @@ pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchErro
     Ok(())
 }
 
-/// Образ как источник кода для запросов: байты — из страниц (и salsa
-/// записывает зависимость от прочитанной), исполняемость — из образа.
+/// Образ как источник кода для запросов: байты кода — из страниц (и salsa
+/// записывает зависимость от прочитанной), байты данных и исполняемость —
+/// из образа.
+///
+/// Данные (`.rdata`, `.data`) страницами не нарезаны: их никто не патчит,
+/// и запрос, прочитавший их, зависит только от `ImageInput.parsed` — входа,
+/// который не меняется никогда. Читает их `discover_functions`: таблицы
+/// указателей на функции лежат именно там.
 pub struct PageSource<'db> {
     db: &'db dyn Db,
     image: &'db Image,
@@ -222,6 +228,13 @@ impl CodeSource for PageSource<'_> {
     fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
         if len > HALO + 1 {
             return None;
+        }
+        let end = addr.checked_add(len as u64)?;
+        // Диапазон целиком вне кода — из образа, как есть. Оба конца
+        // проверяются, чтобы чтение, начавшееся в данных и залезшее в код,
+        // не обошло страницы (и патчи) стороной.
+        if !self.image.is_executable(addr) && !self.image.is_executable(end - 1) {
+            return self.image.bytes_at(addr, len);
         }
         let (page, off) = self.db.pages().locate(addr)?;
         page.bytes(self.db).get(off..off.checked_add(len)?)

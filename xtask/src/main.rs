@@ -5,13 +5,21 @@
 
 #![forbid(unsafe_code)]
 
+mod corpus;
+mod msf;
+mod msvc;
+
 use std::process::Command;
 
 fn main() -> anyhow::Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("fuzz") => fuzz(),
+        Some("corpus") => corpus::corpus(&args[1..]),
         other => {
-            eprintln!("usage: cargo xtask fuzz\n  (got: {other:?})");
+            eprintln!(
+                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>]>\n  (got: {other:?})"
+            );
             std::process::exit(2);
         }
     }

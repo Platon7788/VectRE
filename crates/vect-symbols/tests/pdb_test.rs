@@ -1,0 +1,102 @@
+//! `pdb_functions` и `pdb_modules` на PDB корпуса.
+//!
+//! `cond-x64-Od.pdb` закоммичен в `corpus/build`: семь функций `cond.c` плюс
+//! CRT из `MSVCRT.lib`. Образ x64 с базой `0x1_4000_0000`.
+
+use std::path::PathBuf;
+
+use vect_symbols::{pdb_functions, pdb_modules, pdb_public_functions};
+
+const BASE: u64 = 0x1_4000_0000;
+
+fn corpus_pdb(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("corpus")
+        .join("build")
+        .join(name);
+    std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} — run `cargo xtask corpus`", path.display()))
+}
+
+#[test]
+fn the_functions_of_cond_are_in_the_pdb_with_plausible_lengths() {
+    let functions = pdb_functions(&corpus_pdb("cond-x64-Od.pdb"), BASE).unwrap();
+    let main = functions.iter().find(|f| f.name == "main").expect("main is a procedure");
+    assert!(main.addr > BASE && main.addr < BASE + 0x10_0000, "{main:x?}");
+    // Шесть вызовов с аргументами из argc и сумма: не одна инструкция и не
+    // страница.
+    assert!((32..1024).contains(&main.len), "{main:x?}");
+    for name in ["sign", "classify", "in_range", "either", "both_or_neither", "nested"] {
+        let f = functions.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(f.len > 0 && f.len < 512, "{f:x?}");
+    }
+    // Отсортировано, без дублей.
+    assert!(functions.windows(2).all(|w| w[0].addr < w[1].addr));
+    // CRT тоже здесь: это `pdb_functions`, а не корпусная правда.
+    assert!(functions.iter().any(|f| f.name.starts_with("__scrt_")));
+}
+
+#[test]
+fn modules_carry_their_object_names_and_the_corpus_object_holds_exactly_its_functions() {
+    let modules = pdb_modules(&corpus_pdb("cond-x64-Od.pdb"), BASE).unwrap();
+    let cond = modules
+        .iter()
+        .find(|m| m.name.to_lowercase().ends_with("cond.obj"))
+        .expect("cond.obj is a module");
+    let mut names: Vec<&str> = cond.functions.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["both_or_neither", "classify", "either", "in_range", "main", "nested", "sign"]
+    );
+    // Объектный файл модуля из библиотеки — сама библиотека.
+    let crt = modules.iter().find(|m| m.name.ends_with("exe_main.obj")).expect("CRT module");
+    assert!(crt.object.to_lowercase().ends_with("msvcrt.lib"), "{}", crt.object);
+    // Импорты — модули без процедур.
+    assert!(modules.iter().any(|m| m.name.starts_with("Import:") && m.functions.is_empty()));
+    // Всё вместе — те же адреса и длины, что у `pdb_functions`. Имена — не
+    // обязательно: `/OPT:ICF` складывает одинаковые функции CRT в один адрес
+    // (`_matherr` и `__scrt_initialize_winrt` — три байта `xor eax,eax;
+    // ret`), и PDB перечисляет все имена; `pdb_functions` оставляет одно.
+    let mut all: Vec<(u64, u32)> =
+        modules.iter().flat_map(|m| &m.functions).map(|f| (f.addr, f.len)).collect();
+    all.sort_unstable();
+    all.dedup_by_key(|f| f.0);
+    let flat: Vec<(u64, u32)> = pdb_functions(&corpus_pdb("cond-x64-Od.pdb"), BASE)
+        .unwrap()
+        .iter()
+        .map(|f| (f.addr, f.len))
+        .collect();
+    assert_eq!(all, flat);
+}
+
+#[test]
+fn a_32_bit_pdb_resolves_against_a_32_bit_base() {
+    let functions = pdb_functions(&corpus_pdb("cond-x86-Od.pdb"), 0x40_0000).unwrap();
+    let main = functions.iter().find(|f| f.name == "main").unwrap();
+    assert!((0x40_1000..0x41_0000).contains(&main.addr), "{main:x?}");
+}
+
+#[test]
+fn garbage_and_truncated_input_are_errors_not_panics() {
+    assert!(pdb_functions(b"", BASE).is_err());
+    assert!(pdb_functions(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0", BASE).is_err());
+    assert!(pdb_functions(&[0x4d; 8192], BASE).is_err());
+    let whole = corpus_pdb("cond-x64-Od.pdb");
+    for cut in [1usize, 55, 56, 4096, 4097, whole.len() / 3, whole.len() / 2] {
+        let r = pdb_functions(&whole[..cut], BASE);
+        assert!(r.is_err(), "cut at {cut}: {:?}", r.map(|v| v.len()));
+    }
+}
+
+#[test]
+fn public_functions_carry_main_without_a_length() {
+    let publics = pdb_public_functions(&corpus_pdb("cond-x64-Od.pdb"), BASE).unwrap();
+    let full = pdb_functions(&corpus_pdb("cond-x64-Od.pdb"), BASE).unwrap();
+    let main = publics.iter().find(|f| f.name == "main").expect("main is public");
+    assert_eq!(main.len, 0);
+    assert_eq!(main.addr, full.iter().find(|f| f.name == "main").unwrap().addr);
+    assert!(publics.windows(2).all(|w| w[0].addr < w[1].addr));
+}

@@ -189,3 +189,24 @@ fn page_source_agrees_with_the_patched_image_after_patches() {
     }
     eprintln!("{} patched bytes, {checked} (addr, len) pairs", overlay.len());
 }
+
+#[test]
+fn data_reads_come_from_the_image_and_a_read_into_code_goes_through_the_pages() {
+    // Таблицы указателей на функции лежат в `.rdata`; `discover_functions`
+    // читает их через тот же `PageSource`, и байты — ровно как в образе.
+    let Some(file) = notepad() else { return };
+    let (db, img) = open(&file).unwrap();
+    let image = img.parsed(&db);
+    let src = PageSource::new(&db, img);
+    let data = image.sections().iter().find(|s| !s.executable && s.name == ".rdata").unwrap();
+    for len in [1usize, 4, 8, HALO + 1] {
+        assert_eq!(src.bytes_at(data.start, len), image.bytes_at(data.start, len));
+    }
+    assert!(!src.is_executable(data.start));
+    // Диапазон, начавшийся в данных и залезающий в код, страницы не обходит:
+    // конец в коде — ответ по страницам (а страницы им не владеют — `None`).
+    let text = image.sections().iter().find(|s| s.executable).unwrap();
+    if text.start > image.base() && !image.is_executable(text.start - 1) {
+        assert!(src.bytes_at(text.start - 1, 2).is_none());
+    }
+}

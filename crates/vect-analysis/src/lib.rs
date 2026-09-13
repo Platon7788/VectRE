@@ -59,7 +59,10 @@ mod ssa_metrics;
 
 pub use cfg_recovery::recover_cfg;
 pub use code_source::CodeSource;
-pub use discovery::{direct_call_targets, discover_functions};
+pub use discovery::{
+    OperandReferences, Owner, direct_call_targets, discover_functions, jump_table,
+    operand_references, pointer_table, rva_table, sane_function, tail_jumps,
+};
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use ssa_build::{SsaBuildError, build_ssa};

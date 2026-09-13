@@ -40,6 +40,10 @@ pub(super) fn is_intrinsic(m: Mnemonic) -> bool {
     matches!(
         m,
         M::Cpuid | M::Rdtsc | M::Rdtscp | M::Xgetbv | M::Int3 | M::Int
+            // Слово управления SSE: MXCSR в модели регистров нет, узел
+            // читает или пишет его непрозрачно (`__filter_x86_sse2_floating_point_exception`
+            // в CRT x86, `_mm_getcsr`/`_mm_setcsr`).
+            | M::Stmxcsr | M::Ldmxcsr
             // Скалярный FP.
             | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Sqrtsd | M::Minsd | M::Maxsd
             | M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss

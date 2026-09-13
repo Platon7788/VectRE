@@ -57,6 +57,11 @@ impl LiftedFunc {
 /// Отказ лифтера на инструкции не останавливает подъём: он записывается в
 /// [`Refusal`], а обход блока продолжается со следующей инструкции — так же,
 /// как `vir` в `vect-cli` печатает отказ и идёт дальше.
+///
+/// Блок, начинающийся внутри инструкции предыдущего (переход в середину
+/// инструкции: патч байта, обфускация, данные под видом кода), — тоже
+/// отказ, а не паника арены: такой блок в `FuncIr` не кладётся, а функция
+/// честно поднята не целиком.
 pub fn lift_function(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -72,7 +77,20 @@ pub fn lift_function(
     let entry = cfg.entry().map_or(0, |e| cfg.block(e).start);
     let end = order.iter().map(|(_, b)| b.end).max().unwrap_or(entry);
 
+    let mut prev_end = 0u64;
     for (id, block) in order {
+        if block.start < prev_end {
+            refused.push(Refusal {
+                block: id,
+                addr: block.start,
+                error: LiftError::Unsupported(format!(
+                    "блок {:#x}..{:#x} начинается внутри инструкции предыдущего",
+                    block.start, block.end
+                )),
+            });
+            continue;
+        }
+        prev_end = block.end;
         let first = ir.len();
         let mut at = block.start;
         while at < block.end {

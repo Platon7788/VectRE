@@ -129,3 +129,181 @@ fn a_string_instruction_without_rep_is_plain_flow_next() {
     let d = Disassembler::new(64).unwrap().decode_at(&code, ORIGIN);
     assert_eq!((d.flow, d.target), (Flow::Next, None));
 }
+
+#[test]
+fn an_address_sized_immediate_is_a_value_reference() {
+    // x86: `push offset f` — так функция уходит аргументом в `lua_pcallk`.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.push(0x0040_1230i32).expect("push imm32");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+    assert_eq!(d.value_ref, Some(0x40_1230));
+    assert_eq!(d.mem_ref, None);
+
+    // x64: `mov rcx, imm64` и `mov qword [rsp+8], imm32` (расширение знаком).
+    let code = assemble(|a| a.mov(rcx, 0x1_4000_2000u64));
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!(d.value_ref, Some(0x1_4000_2000));
+    let code = assemble(|a| a.mov(qword_ptr(rsp + 8), -1i32));
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!(d.value_ref, Some(u64::MAX), "sign-extended, as the processor sees it");
+    assert_eq!(d.mem_ref, None, "[rsp+8] is relative to a register, not an address");
+}
+
+#[test]
+fn lea_of_a_rip_relative_operand_is_a_value_not_a_memory_access() {
+    // `lea rcx,[rip+1FF9h]` по ORIGIN длиной 7 байт указывает на ORIGIN+0x2000.
+    let disp = (0x2000u32 - 7).to_le_bytes();
+    let code = [&[0x48, 0x8D, 0x0D][..], &disp].concat();
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!(d.value_ref, Some(ORIGIN + 0x2000));
+    assert_eq!(d.mem_ref, None);
+    // Тот же операнд у `mov rcx,[rip+…]` — уже обращение к памяти.
+    let code = [&[0x48, 0x8B, 0x0D][..], &disp].concat();
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!(d.value_ref, None);
+    assert_eq!(d.mem_ref, Some(ORIGIN + 0x2000));
+}
+
+#[test]
+fn an_indexed_absolute_table_access_names_the_table() {
+    // x86: `call [table+eax*4]` — вызов по таблице указателей.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.call(dword_ptr(eax * 4 + 0x40_3000)).expect("call [table+eax*4]");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+    assert_eq!(d.flow, Flow::IndirectCall);
+    assert_eq!(d.mem_ref, Some(0x40_3000));
+    assert_eq!(d.value_ref, None);
+    // `mov eax,[ebp-8]` — от регистра: не адрес.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.mov(eax, dword_ptr(ebp - 8)).expect("mov");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+    assert_eq!(d.mem_ref, None);
+    // Ни `ret`, ни прямой `call` адресов операндами не называют.
+    let code = assemble(|a| a.ret());
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!((d.value_ref, d.mem_ref), (None, None));
+}
+
+#[test]
+fn a_two_register_table_access_reports_its_displacement() {
+    // x64 `switch`: `mov ecx,[rdx+rax*4+5BF8h]`, где rdx — база образа.
+    let code = assemble(|a| a.mov(ecx, dword_ptr(rdx + rax * 4 + 0x5BF8)));
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!(d.indexed_disp, Some(0x5BF8));
+    assert_eq!((d.value_ref, d.mem_ref), (None, None));
+    // Масштаб 8 — не таблица RVA; `[rcx+rax*8]` — доступ к таблице указателей
+    // по регистру, чей адрес уже назвал `lea`.
+    let code = assemble(|a| a.call(qword_ptr(rcx + rax * 8)));
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!(d.indexed_disp, None);
+}
+
+#[test]
+fn bits_is_the_mode_the_disassembler_was_made_with() {
+    assert_eq!(Disassembler::new(32).expect("valid").bits(), 32);
+    assert_eq!(Disassembler::new(64).expect("valid").bits(), 64);
+}
+
+#[test]
+fn plausible_code_rejects_tables_and_padding_but_not_prologues() {
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let image =
+        |a: u64| (0x40_0000..0x50_0000).contains(&a) || (0x1000_0000..0x1006_0000).contains(&a);
+    // Пролог x86 и `xor eax,eax; ret` — код.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.push(ebp).expect("push");
+    a.mov(ebp, esp).expect("mov");
+    a.sub(esp, 0x40).expect("sub");
+    a.mov(eax, dword_ptr(ebp + 8)).expect("mov");
+    a.ret().expect("ret");
+    assert!(dis.plausible_code(&a.assemble(0x40_1000).expect("encodes"), 0x40_1000, image));
+    assert!(dis.plausible_code(&[0x33, 0xC0, 0xC3], 0x40_1000, image));
+    // `mov eax,[ebp+0Ch]; mov [ebp-0Ch],eax` — блок `case` из lua x86 /Od:
+    // отрицательное смещение от регистра — не адрес.
+    assert!(dis.plausible_code(
+        &[0x8B, 0x45, 0x0C, 0x89, 0x45, 0xF4, 0x8B, 0x4D, 0x08],
+        0x41_1cb1,
+        image
+    ));
+    // `movzx eax,byte [edi+6]; lea eax,[eax*4+10h]` — `lea` считает, а не
+    // адресует (блок `case` из lua x86 /O2).
+    assert!(dis.plausible_code(
+        &[0x0F, 0xB6, 0x47, 0x06, 0x8D, 0x04, 0x85, 0x10, 0x00, 0x00, 0x00, 0xC3],
+        0x40_ea04,
+        image
+    ));
+    // `mov eax,[0x40A000]` — глобальная внутри образа; `mov eax,fs:[0]` —
+    // сегментный, адрес не проверяется.
+    assert!(dis.plausible_code(&[0xA1, 0x00, 0xA0, 0x40, 0x00, 0xC3], 0x40_1000, image));
+    assert!(dis.plausible_code(&[0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0xC3], 0x40_1000, image));
+    // Таблица указателей `F4 2A 00 10 | 00 00 00 10` (wintrust x86,
+    // `0x10001000`): `hlt`, потом нули.
+    assert!(!dis.plausible_code(
+        &[0xF4, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10],
+        0x1000_1000,
+        image
+    ));
+    // Таблица RVA/малых чисел: нули через байт.
+    assert!(!dis.plausible_code(
+        &[0x10, 0x20, 0x00, 0x00, 0x30, 0x20, 0x00, 0x00],
+        0x40_1000,
+        image
+    ));
+    // Набивка `int3` между функциями — не начало функции.
+    assert!(!dis.plausible_code(&[0xCC, 0xCC, 0x55, 0x8B, 0xEC], 0x40_1000, image));
+    // GUID `{78C689AA-8E..-11D0-…}` из слитого `.rdata` wintrust x86:
+    // `mov eax,imm32; mov ss,eax` — сегментный регистр.
+    assert!(!dis.plausible_code(
+        &[0xB8, 0xAA, 0x89, 0xC6, 0x78, 0x8E, 0xD0, 0x11, 0xB6],
+        0x1000_4748,
+        image
+    ));
+    // Ещё GUID: `aas`; опкод `82`; `scasb` без `rep`; `sbb dh,[0xD08E59DE]` вне образа.
+    assert!(!dis.plausible_code(&[0x3F, 0x1D, 0xA6, 0x9B], 0x1000_4d78, image));
+    assert!(!dis.plausible_code(&[0x82, 0xED, 0x39, 0x19], 0x1000_4d98, image));
+    assert!(!dis.plausible_code(&[0xAE, 0x5F, 0x4D, 0x07], 0x1000_4da8, image));
+    assert!(!dis.plausible_code(
+        &[0x43, 0x1A, 0x35, 0xDE, 0x59, 0x8E, 0xD0, 0x11],
+        0x1000_4db8,
+        image
+    ));
+    // `shrd [ebx-51000EEEh],eax,49h` — смещение длиннее 24 бит и вне образа.
+    assert!(!dis.plausible_code(
+        &[0x0F, 0xAC, 0x83, 0x12, 0xF1, 0xFF, 0xAE, 0x49],
+        0x1000_4dc8,
+        image
+    ));
+    // Пусто — не код; обрезанная хвостовая инструкция — не улика.
+    assert!(!dis.plausible_code(&[], 0x40_1000, image));
+    assert!(
+        dis.plausible_code(&[0x55, 0x8B, 0xEC, 0x81, 0xEC], 0x40_1000, image),
+        "sub esp, imm32 cut"
+    );
+    assert!(!dis.plausible_code(&[0x81, 0xEC], 0x40_1000, image), "nothing whole decoded");
+}
+
+#[test]
+fn odd_marks_what_a_compiler_never_emits() {
+    let dis = Disassembler::new(32).expect("valid bitness");
+    for (bytes, odd) in [
+        (&[0x55u8][..], false),            // push ebp
+        (&[0x8B, 0xEC], false),            // mov ebp,esp
+        (&[0xCC], false),                  // int3 — после noreturn-вызова законен
+        (&[0x37], true),                   // aaa
+        (&[0x0E], true),                   // push cs
+        (&[0x8E, 0xD0], true),             // mov ss,eax
+        (&[0xC8, 0x12, 0x6D, 0x97], true), // enter
+        (&[0xCA, 0x77, 0x91], true),       // retf imm16
+        (&[0x82, 0xED, 0x39], true),       // opcode 82
+        (&[0x00, 0x00], true),             // add [eax],al
+        (&[0xF4], true),                   // hlt
+        (&[0xAE], true),                   // scasb без rep
+        (&[0xF2, 0xAE], false),            // repne scasb
+        (&[0xE2, 0xFE], true),             // loop
+    ] {
+        assert_eq!(dis.decode_at(bytes, 0x40_1000).odd, odd, "{bytes:02x?}");
+    }
+}
