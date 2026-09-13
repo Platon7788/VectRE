@@ -394,8 +394,10 @@ fn addresses_in_image(insn: &Instruction, bits: u32, in_image: &impl Fn(u64) -> 
 /// Операнд с префиксом `fs:`/`gs:` адреса образа не называет: смещение
 /// там — от базы сегмента (TEB/TIB: `mov eax,fs:[0]` — цепочка SEH,
 /// `mov rax,gs:[60h]` — PEB), и в образ оно не ведёт. Такому операнду не
-/// даётся ни `mem_ref`, ни `indexed_disp` — то же исключение, что у
-/// `plausible_code` (`addresses_in_image`); иначе `mem_ref = Some(0)` у
+/// даётся ни `mem_ref`, ни `indexed_disp` — родственное исключение тому,
+/// что у `plausible_code` (`addresses_in_image`): там снят любой сегментный
+/// префикс, но только у операнда без базы и индекса, здесь — `fs`/`gs` у
+/// любой памяти; на коде компиляторов формы совпадают. Иначе `mem_ref = Some(0)` у
 /// пролога SEH отсеивал бы функцию, известную только по указателю.
 fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>) {
     let mut value_ref = None;

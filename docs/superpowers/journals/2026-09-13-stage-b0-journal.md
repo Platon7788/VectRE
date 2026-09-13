@@ -1115,3 +1115,70 @@ vect-analysis -p vect-ir -p vect-vir-interp -p vect-lift -p vect-symbols`
 x64; recall CRT на x86 без `.pdata` (54 % на ловушках, 64 % на notepad32);
 соседний вызываемый `call f; f:`; `mnemonic_and_dest` по тексту;
 `trap_opaque` нижняя граница; мелочи ревью задач 1–4.
+
+## Ledger контролёра (SDD)
+
+Перенесён из `.superpowers/sdd/2026-09-13-stage-b0-foundation/progress.md` при закрытии подстадии; рабочее пространство удалено.
+
+```
+# SDD ledger — plan: docs/superpowers/plans/2026-09-13-stage-b0-foundation.md
+Spec: docs/superpowers/specs/2026-09-13-stage-b-decompiler-design.md. Branch stage-b (in place), base 9777849 (plan commit; master merge-base b97632c).
+
+## Preflight scan
+| Pair / task | Produces vs consumes | Found |
+|---|---|---|
+| T1 → T6 | `vect_decomp::{Budget, Profile}` used by the trap gate for the wall budget | consistent |
+| T2 → T3 | `Machine` segments + `seed_machine(st, image)`; T3 adds `set_bits`/clobber to the same executors | sequential, same files — no parallel dispatch (rule) |
+| T2 → T5/T6 | `ssa_verdict` passes `ImageMap`; corpus gate uses `vir_ssa` only | ok |
+| T3 → T4 | `Origin::Call` and the synthetic entry both touch `SsaFunc`/`build_ssa`/`run_ssa`/`render_ssa`; T4 must not undo T3's printing | carry T3's print format into T4's dispatch |
+| T3 internal | R11 (`call_merge_liveness_holds`) narrowed to non-volatile slots — plan says "рулинг B0-R1"; this is a change to an A3 gate | Ruling B0-R1 pre-recorded below |
+| T5 ↔ T6 | both write `xtask/src/main.rs` and `corpus_gate.rs`; sequential | ok |
+| T5 internal | recall test filters truth to corpus modules (`object_file_name` contains our .obj) — plan text agrees with itself | ok |
+| T6 internal | trap test prints, no vacuous assert (fixed in plan) | ok |
+| Global | "no expectation edits" vs T2–T4 changing SSA-census numbers/printing | exception is explicit in Global Constraints |
+Ruling B0-R1 (pre-recorded, applied in T3): with `Origin::Call` definitions for volatile slots, the A3 liveness gate R11 (`call_merge_liveness_holds`) applies only to non-volatile slots — a volatile slot's pre-call version is dead by the ABI once the call defines a fresh one. Why: the old rule existed because calls defined nothing; keeping it would flag every call. Cost if wrong: a DCE bug on a volatile slot before a call would go unnoticed by R11 (oracle 2 still catches it).
+Gate policy (from F): implementers run `cargo test --workspace --exclude vect-db` (debug) + `cargo test -p vect-db --release`; full debug suite by the controller before the merge.
+Note: the user's Claude Code runs `target\release\vectre-mcp.exe --stdio` — do not build `-p vect-mcp` in release (locked exe); `cargo test -p vect-db --release` does not touch it.
+Task 1: BASE 9777849; implementer sonnet (ab255a78261ab5c83).
+Task 1: DONE f81d64d. Review dispatched (sonnet).
+Task 1 review (sonnet): Approved. Minor (deferred): `exhausted()` lazy wrt wall time (doc note); `egraph_nodes` has no Meter method until B2.
+Task 1: complete (commits 9777849..f81d64d, review clean)
+Task 2: BASE f81d64d; implementer opus (Machine memory model change, oracle-2 signature change across 4 crates, ssa-census expectations).
+Task 2: DONE 217b063 (same: notepad64 81→297, kernel32 426→1923; diverged 0 everywhere; ImageMap::from lives in vect-image because vect-image → vect-analysis dependency direction; incremental gate now 111 s release). Review dispatched (opus).
+Task 2 review (opus): Approved. Minors (deferred): stale `debug_assert` mention in from_segments doc; DATA page loop redundant with overlay compare; vect-image depends on vect-vir-interp only for `Segment` (re-export via vect-analysis would be cleaner); test's writable sanity assertion does not pin `.rdata`; DATA page at 0x20000 could shadow a 32-bit PE based at 0x10000 (deterministic, note only).
+Task 2: complete (commits f81d64d..217b063, review clean)
+Task 3: BASE 217b063; implementer opus (calls: clobber model in executors + SSA Origin::Call + DCE + R11 narrowing).
+Task 3: DONE 8f69ded. Finding: the brief's premise "calls produced SameError" was false — both executors stopped with Same(Left(target)), so the old `same` counted functions verified only up to their first call; walking past calls now hits unmapped memory through synthetic pointers → notepad64 same 297→226, kernel32 1923→1627 (0 divergences).
+Ruling B0-R2: the callee pops the return address (`rsp += 8`/`+4` after the call, explicit op in SSA) — the lifter pushes the return address, so "rsp unchanged" in the brief was wrong; stdcall argument cleanup needs prototypes → B1. Cost if wrong: none observed (0 divergences).
+Ruling B0-R3: oracle 2 gets a LAZY memory model — a read of an unmapped address returns a deterministic `synthetic_mem(addr)` on both sides, a write to an unmapped address goes to the overlay; enabled by a Machine flag set only by `seed_machine` (oracle 1 vs remu64 keeps `Unmapped`). Why: oracle 2 checks Low ≡ SSA, not correctness vs hardware; both sides read the same address, so equality stays meaningful, and the oracle now verifies whole functions instead of stopping at the first unknown pointer. Cost if wrong: a lifter bug that reads a wrong address is invisible to oracle 2 — but it always was (oracle 1 owns that).
+Task 3 round 1 (pre-review, ruling-driven; resume implementer a738c2832e499e5f7).
+Task 3 round 1: 4d9ab4d — lazy memory: same notepad64 226→301, kernel32 1627→1995 (0 divergences); finding fixed: fuel counted ops (Low has more than SSA after DCE) → now counts control transfers, FUEL=5000; residual error_reasons: address-space wrap at 0xffff…ff (state #2), fuel, intrinsics. Review dispatched (opus) over the whole task diff.
+Task 3 review (opus): Approved. Two Important items are documentation/naming only (R11 doc claims oracle 2 pins pre-call argument liveness — it is DCE's call root + passes_test that does; test name `passes_a_call_outside_sees_the_registers_at_the_call` drifted). Ruling: folded into the final fix wave (no dependent work, no behaviour) — cost if wrong: none. Minors deferred: validate_no_forward_reads misses a Call def read before its call (runtime UndefinedValue); NonCanonical vs Unmapped variant for the wrap residual (B1); call_results() recomputed per caller.
+Task 3: complete (commits 217b063..4d9ab4d, review clean; 2 doc items to the final wave)
+Task 4: BASE 4d9ab4d; implementer opus (synthetic entry block across ssa/builder/executor/printer).
+Task 4: DONE f4a4aa2 (16 functions unblocked across images; finding: kernel32 0x180004391 jump table jmp rcx — Low followed a target with no CFG edge, SSA had no φ for it → both block-aware executors now stop with Left on BranchInd/Return; SsaFunc.synthetic_entry flag, synthetic block takes the last id). Review dispatched (opus).
+Task 4 review (opus): Approved. Important #1 (indirect-transfer rule written as "op → Left" while justified as "no CFG edge → Left"; make it edge-based now at zero behavioural cost + doc in both executors and journal) — Ruling: final fix wave (no B0 task depends on it; B3 does — cost if wrong: none now). Minors deferred: Return to exit yields Left(exit) not Exit (doc); no durable artifact for the "no bucket changed" check; `unwrap_or(id)` in Display → expect; header block count includes the synthetic block.
+Task 4: complete (commits 4d9ab4d..f4a4aa2, review clean; 1 item to the final wave)
+Task 5: BASE f4a4aa2; implementer opus (corpus: MSVC matrix, lua, pdb2, recall gate).
+Task 5: DONE b1a9960 (worst recall lua-x86-O2 99.74 %; corpus 4.5 MB in git via a custom MSF repacker xtask/src/msf.rs; substantial core changes: discover_functions value-refs/pointer tables/jump tables/x64 tail calls, Decoded fields, PageSource serves data bytes, lift_function refuses mid-instruction blocks, stmxcsr/ldmxcsr intrinsics; two vect-db tests made conditional; a mid-task git checkout accident reconstructed from patch scripts). Review dispatched (opus) with A4 invariants and test-vacuity in focus.
+Task 5 review (opus): Needs fixes. Important: (1) census_patch_test/calls_test made vacuous (patch lands on a REX prefix ignored by `call [rip+…]`) — re-aim the patch, restore strict assertions; (2) precision of pointer-derived discovery has no durable check — assert on the corpus that every found-beyond-PDB address is an import thunk or a `.pdata` start; (3) coverage.rs intrinsic table lacks stmxcsr/ldmxcsr. Minors: msf packed==raw ensure at build; PageSource doc stale + `end-1` underflow on len 0; over-exported discovery helpers; sane_function double walk; /OPT:ICF note for C; journal timing numbers.
+Fix round 1 (resume implementer a73eeb5c1c79065f3, opus): Important 1–3 + Minors 4, 5, 6, 9.
+Task 5: fix round 1/5 (7 addressed, 0 open; commits b1a9960..af959f2). Deferred minors: `scanned` guard is global across the run (a function entry coinciding with a table slot elsewhere would be excluded — not observed); aimed_target opens the file up to 32× (test-only); sane_function double walk; /OPT:ICF note recorded.
+Task 5: complete (commits f4a4aa2..af959f2, review clean after round 1)
+Task 6: BASE af959f2; implementer opus (trap corpus: ml64/ml, SEH, VM; gate without panics).
+Task 6: DONE 800c6ac (9 traps ×2 arches; totality gate ≈1 s; discovery fix: call $+5 targets and push/ret addresses no longer promoted, matched on Decoded::text for push/ret; flatten 6 states / vm 6 handlers because MSVC emits jump tables only from 6 cases on x64). Review dispatched (opus).
+Task 6 review (opus): Approved. Minors (deferred → final wave candidates): adjacent-callee (`call f; f:`) skip undocumented/untested (sound only when f is noreturn); `mnemonic_and_dest` on formatter text needs a unit test pinning today's strings; `trap_opaque` test is lower-bound only (assert the dead arm is covered); non-ASCII in `__asm` comments; all-modules recall on traps not in the journal; `Msvc::sibling` doc mentions ml.exe but `assemble` hardcodes ml64.
+Task 6: complete (commits af959f2..800c6ac, review clean)
+Task 7: BASE 800c6ac; implementer opus (compare-ghidra optional, closing docs).
+Task 7: DONE 3dbc554 (Ghidra 12.1 comparison real: lua-x64-O2 recall ours 777/777 vs Ghidra 759/777; traps-x64 Ghidra misses 4 ind_* targets, prints wrong C for pushret/seh silently, resolves flatten/vm switch; notepad64 both 512/516, Ghidra goto 10.5/1000, 1 decompile timeout at 30 s where our SSA takes 0.15 s). Review dispatched (sonnet).
+Task 7 review (sonnet): Needs fixes — docs only: the plan's follow-ups list omits ~9 ledger minors (Tasks 2, 4, 5, 6); spec §6.4/§7 not reconciled with the manual per-exe CLI shape; note that the finer ours-only split on traps is manual. Ruling: folded into the final fix wave — cost if wrong: none.
+Task 7: complete pending final wave (commits 800c6ac..3dbc554).
+Final whole-branch review dispatched (opus), base b97632c (master), head 3dbc554.
+Final review (opus): With fixes. 0 Critical. Important: (1) sane_function rejects pointer-only functions touching fs:/gs: (mem_ref set for segment-prefixed operands) — recall defect outside corpus coverage; (2) SameError compares no state — compare overlays on SameError (sound: Store never DCE'd, same failing op) and reword docs; (3) R11 doc / B0-R1 / journal claim oracle 2 pins pre-call args — false; rename test; (4) precision gate's direct-call excuse circular — narrow to "called AND strictly inside a PDB procedure range"; (5) ledger final-wave items open (indirect-rule doc in both executors + journal, follow-ups list, spec §6.4, traps split note, from_segments doc).
+Ruling B0-R4: the fix wave takes Important 1–5 plus these minors: catch_unwind in ssa_test → #[should_panic]; FUEL/Stop::Exit doc lines; `pointed` dedup + rejection memo in discovery; vect-symbols test that TPI/IPI of a packed PDB iterate fully; MCP mirror for the mid-instruction Refused text. NOT taken (plan follow-ups): looks_like_data header exclusion, `scanned` order dependence, LiftError structural variant, Immediate32 anchoring gate, vect-image→vect-vir-interp edge, discovery.rs split into tables.rs (B3) — cost if wrong: a stage-B1 implementer meets them first.
+Fix wave dispatched (one implementer, opus).
+Incident: the Task 5 re-reviewer's backgrounded shell command outlived its review, mutated discovery.rs (guard removed) and was reverted by that agent to the committed state — possibly discarding the fix-wave implementer's in-progress edits to discovery.rs. Implementer warned to re-check. Lesson: reviewers must never run mutating commands in the background; the Bash timeout auto-background is the hazard.
+Final fix wave: commit ae40b38 (12 items; kernel32 +1 function via gs:60h; diverged 0; SameError now compares overlays with a mutation test). Re-review dispatched (opus); full debug workspace run started by the controller.
+Re-review of the fix wave (opus, read-only): 12/12 fixed, diff clean. Two doc-precision notes (plan: root walk order "unchanged" is empirical, not reasoned; operand_refs vs addresses_in_image segment exemptions not identical — `ds:`/`es:` and indexed `fs:` shapes, none in compiler output). Ruling: fold the two wording fixes into the closing commit (docs only) — cost if wrong: none.
+Controller gate: fmt, clippy -D warnings, cargo test --workspace (debug): 87 suites, 615 tests, 0 failed (23 min).
+```
