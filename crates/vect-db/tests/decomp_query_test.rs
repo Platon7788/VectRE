@@ -10,8 +10,8 @@
 //! Задача 5 — `signature`, первый цикличный запрос: прототипы `calls-*` из
 //! исходника (`corpus/src/calls.c`), сходимость на рекурсии
 //! (`corpus/src/recursion.c`), потолок итераций [`cap_cycle`] без настоящего
-//! цикла, рулинг о единственном `FrameUnbalanced` на функцию и равенство
-//! патченной базы свежей.
+//! цикла, рулинг о том, что из ответа уходит ровно слепой `FrameUnbalanced`
+//! ядра, и равенство патченной базы свежей.
 
 mod common;
 use common::corpus::{Traps, corpus_dir};
@@ -199,7 +199,11 @@ fn signatures_of_calls_x64_od_match_the_source() {
         let s = c.sig(name);
         assert!(s.done, "{name}: {:?}", s.diagnostics);
         assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
-        assert_eq!(s.value.count(), 12, "{name}: окно исходящей области — см. доку теста");
+        assert_eq!(
+            s.value.count(),
+            12,
+            "{name}: окно исходящей области кадра — мера для задачи 7, см. доку теста; \n             это утверждение обязано покраснеть, когда `Frame::stack_args` починят"
+        );
     }
 
     // Пятый и шестой параметры `six` — на стеке, по смещениям Win64, и
@@ -230,7 +234,7 @@ fn signatures_of_calls_x64_od_match_the_source() {
 /// `callers` даёт то же самое (замер задачи 5). Запись здесь — мера для
 /// задачи 7.
 #[test]
-fn x86_cdecl_functions_of_calls_are_cdecl_with_the_right_count() {
+fn x86_calls_are_cdecl_where_ecx_and_edx_are_free_and_fastcall_where_they_are_not() {
     let c = open_corpus("calls-x86-Od.exe");
     for (name, arity) in [("zero", 0), ("one", 1), ("two", 2), ("busy", 2)] {
         let s = c.sig(name);
@@ -300,11 +304,17 @@ fn the_cycle_cap_returns_the_last_provisional_value_marked_exhausted() {
     assert_eq!(cap_cycle(&capped, value, 33, 32, 0x1000), capped);
 }
 
-/// Рулинг задачи 5: `FrameUnbalanced` не удваивается. В `signature`
-/// попадают диагностики самого кадра — с адресом виновной операции и
-/// причиной, — а слепой дубль ядра по адресу входа снимается.
+/// Рулинг задачи 5: из ответа уходит ровно одна запись — слепой
+/// `FrameUnbalanced` ядра по адресу входа. Все причины кадра (адрес виновной
+/// операции, что именно не сошлось) доходят целыми, и род `FrameUnbalanced`
+/// в ответе не вычищается: тем же родом ядро называет позицию параметра за
+/// `MAX_PARAMS`, а этого факта у кадра нет вовсе.
 #[test]
-fn an_unbalanced_frame_is_reported_once_with_the_frames_own_reason() {
+fn an_unbalanced_frame_keeps_the_frames_reasons_and_drops_only_the_kernels_blind_one() {
+    // Литерал ядра (`vect-decomp/src/signature.rs`, `infer_signature`)
+    // повторён здесь намеренно: тест не должен брать его у реализации,
+    // иначе он проверял бы сам себя.
+    const BLIND: &str = "кадр не сбалансирован: стековые параметры ненадёжны";
     let t = Traps::open("x64");
     let mut checked = 0usize;
     for &entry in t.found() {
@@ -317,12 +327,67 @@ fn an_unbalanced_frame_is_reported_once_with_the_frames_own_reason() {
         }
         checked += 1;
         let s = signature(&t.db, t.img, f);
-        let carried: Vec<&Diagnostic> =
-            s.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::FrameUnbalanced).collect();
-        assert_eq!(carried, own, "{entry:#x}: {:?}", s.diagnostics);
+        for d in &own {
+            assert!(s.diagnostics.contains(d), "{entry:#x}: потеряна {d:?} из {:?}", s.diagnostics);
+        }
+        assert!(
+            !s.diagnostics.iter().any(|d| d.addr == entry && d.message == BLIND),
+            "{entry:#x}: слепой дубль ядра остался: {:?}",
+            s.diagnostics
+        );
         assert!(!s.done, "{entry:#x}");
     }
     assert!(checked > 0, "в traps-x64-Od нет несбалансированных кадров — проверять нечего");
+}
+
+/// Вторая половина того же рулинга — и та, ради которой он записан по
+/// идентичности, а не по роду. Тем же родом `FrameUnbalanced` ядро называет
+/// позицию параметра за `MAX_PARAMS` («кадр прочитан неверно»), и этого
+/// факта у кадра нет вовсе: вычищай запрос род целиком — он бы пропадал.
+///
+/// Достижимо, а не умозрительно: на `lua-x64-O2.exe` таких функций 20, и у
+/// 14 из них кадр вдобавок назвал свои причины — ровно тот случай, где
+/// вычистка по роду молчит.
+#[test]
+fn the_kernels_reason_about_a_position_past_the_ceiling_survives_the_ruling() {
+    const BLIND: &str = "кадр не сбалансирован: стековые параметры ненадёжны";
+    let c = open_corpus("lua-x64-O2.exe");
+    let entries: Vec<u64> = functions(&c.db, c.img).clone();
+    let (mut with_ceiling, mut with_both) = (0usize, 0usize);
+    for entry in entries {
+        let f = Function::new(&c.db, entry);
+        let s = signature(&c.db, c.img, f);
+        if !s
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::FrameUnbalanced && d.message.contains("за потолком"))
+        {
+            continue;
+        }
+        with_ceiling += 1;
+        let fr = frame(&c.db, c.img, f);
+        let own: Vec<&Diagnostic> =
+            fr.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::FrameUnbalanced).collect();
+        if own.is_empty() {
+            continue;
+        }
+        with_both += 1;
+        for d in &own {
+            assert!(s.diagnostics.contains(d), "{entry:#x}: потеряна {d:?}");
+        }
+        assert!(
+            !s.diagnostics.iter().any(|d| d.addr == entry && d.message == BLIND),
+            "{entry:#x}: слепой дубль ядра остался: {:?}",
+            s.diagnostics
+        );
+    }
+    eprintln!(
+        "lua-x64-O2: с потолком позиций {with_ceiling}, из них с причинами кадра {with_both}"
+    );
+    assert!(
+        with_both > 0,
+        "ни одной функции с обеими записями — рулинг проверять не на чем;          если кадр перестал завышать позиции (задача 7), тест надо переносить"
+    );
 }
 
 /// Потолок итераций оправдан замером, а не вкусом.
@@ -354,7 +419,7 @@ fn the_fixpoint_stays_far_below_the_iteration_cap() {
         heads_total += heads.len();
         worst = worst.max(max);
     }
-    assert!(heads_total > 0, "ни один цикл не крутился — тест ничего не измерил");
+    assert!(heads_total > 0, "ни один цикл не потребовал второго прохода — измерять было нечего");
     assert!(
         worst <= 2 * MEASURED,
         "итерация {worst} вдвое выше замеренной {MEASURED} — перемерить потолок"
