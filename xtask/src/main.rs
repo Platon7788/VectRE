@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod corpus;
+mod ghidra;
 mod msf;
 mod msvc;
 mod traps;
@@ -18,9 +19,10 @@ fn main() -> anyhow::Result<()> {
         Some("fuzz") => fuzz(),
         Some("corpus") => corpus::corpus(&args[1..]),
         Some("traps") => traps::traps(&args[1..]),
+        Some("compare-ghidra") => ghidra::compare_ghidra(&args[1..]),
         other => {
             eprintln!(
-                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>] | traps [--rebuild]>\n  (got: {other:?})"
+                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all]>\n  (got: {other:?})"
             );
             std::process::exit(2);
         }

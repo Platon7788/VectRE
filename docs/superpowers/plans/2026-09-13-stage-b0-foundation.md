@@ -391,10 +391,215 @@ END
 - Create: `xtask/src/ghidra.rs`, `xtask/ghidra/ExportFunctions.java` (headless-скрипт: экспорт функций (адрес, длина, имя, число `goto` в декомпиляте) в JSON)
 - Modify: `xtask/src/main.rs`; `docs/superpowers/plans/2026-09-13-stage-b0-foundation.md` (раздел «Что даёт B0»); журнал; спек B §6.4/§7 — если что-то разошлось с фактом
 
-- [ ] **Step 1:** `xtask compare-ghidra <exe>`: если `GHIDRA_INSTALL_DIR` не задан или `analyzeHeadless` не найден — печатает «Ghidra не найдена, сравнение пропущено» и выходит 0; иначе запускает headless с `ExportFunctions.java`, читает JSON, считает: пересечение функций с нашими и с PDB, `goto` на 1000 строк у Ghidra (наш — с B4). Тест в `xtask` (unit): парсер JSON и расчёт долей на фикстуре.
-- [ ] **Step 2:** Прогнать на `corpus/build/lua-x64-O2.exe`, если Ghidra есть на машине (проверить `where analyzeHeadless.bat`); результат — в журнал; нет — пометка.
-- [ ] **Step 3:** Раздел `## Что даёт B0 и чего в нём нет` в этот план: три метрики с числами, рулинги (B0-R1 и что появится), размер корпуса, follow-ups (цели `push/ret`/`call/pop` — B3 §5.2; recall < 100 % — почему).
-- [ ] **Step 4:** Журнал `### Задача 7`, `## Итог`; ворота; `git commit -m "Say what B0 gives: an oracle that walks the whole function, a corpus with the truth, and traps with known answers"`.
+- [x] **Step 1:** `xtask compare-ghidra <exe>`: если `GHIDRA_INSTALL_DIR` не задан или `analyzeHeadless` не найден — печатает «Ghidra не найдена, сравнение пропущено» и выходит 0; иначе запускает headless с `ExportFunctions.java`, читает JSON, считает: пересечение функций с нашими и с PDB, `goto` на 1000 строк у Ghidra (наш — с B4). Тест в `xtask` (unit): парсер JSON и расчёт долей на фикстуре.
+- [x] **Step 2:** Прогнать на `corpus/build/lua-x64-O2.exe`, если Ghidra есть на машине (проверить `where analyzeHeadless.bat`); результат — в журнал; нет — пометка.
+- [x] **Step 3:** Раздел `## Что даёт B0 и чего в нём нет` в этот план: три метрики с числами, рулинги (B0-R1 и что появится), размер корпуса, follow-ups (цели `push/ret`/`call/pop` — B3 §5.2; recall < 100 % — почему).
+- [x] **Step 4:** Журнал `### Задача 7`, `## Итог`; ворота; `git commit -m "Say what B0 gives: an oracle that walks the whole function, a corpus with the truth, and traps with known answers"`.
+
+---
+
+## Что даёт B0 и чего в нём нет
+
+Записано по итогам задачи 7 (HEAD ветки `stage-b`); числа — из журнала и
+из прогонов на закрытии, команды названы при каждом.
+
+### Три метрики стадии
+
+**1. Оракул 2 идёт дальше первого глобала и первого вызова.**
+`vectre ssa-census <image> --states 4`, `same` / всего функций. «До» —
+база стадии (9777849): машина видела одну страницу `DATA`, вызов
+останавливал обе стороны. «После задачи 4» — модель памяти образа,
+модель вызова, ленивая память, синтетический вход, на прежнем списке
+функций. «HEAD» — тот же оракул на списке функций после задачи 5
+(обнаружение стало шире: указатели на код, таблицы, хвостовые вызовы).
+
+| образ | до B0 | после задачи 4 | HEAD | расходятся |
+|---|---|---|---|---|
+| notepad64 | 81 / 451 | 301 / 451 | **365 / 525** | 0 |
+| kernel32 (64) | 426 / 2602 | 1998 / 2602 | **2063 / 2671** | 0 |
+| wintrust64 | 350 / 1571 | 895 / 1571 | **1135 / 1822** | 0 |
+| wintrust32 | 209 / 925 | 797 / 925 | **1115 / 1255** | 0 |
+| notepad32 | 53 / 259 | 226 / 259 | **358 / 400** | 0 |
+
+Расхождений Low ≡ SSA — ноль на всех образах и на 32 состояниях
+синтетики; нарушений живости у вызовов — ноль. Остаток «по отказу» —
+три корзины, и все — согласие по отказу, а не незнание: `unmapped memory`
+(только x64, только состояние «единицы»: чтение по `0xffff…ff` за потолок
+адресного пространства — неканонический адрес, на котором процессор
+поднял бы #GP), топливо (циклы по выдуманной памяти: `wcslen`/`strlen`,
+обход списков — 5 000 передач управления на обеих сторонах поровну),
+интринсики (`cpuid`/`rdtsc`/SSE, до которых прежде не доходили).
+Время переписи выросло втрое (notepad64 0,8 → 2,2 с, kernel32 3,9 →
+8,9 с в release): функции исполняются дольше, а не медленнее.
+
+**2. `functions` против PDB на корпусе (ворота ≥ 99 %).**
+`cargo test -p vect-db --release --test corpus_gate`. 72 маленьких бинаря
+(12 программ × {x64, x86} × {Od, O1, O2}) — recall 100 % на каждом
+(7–12 функций); lua: x64 Od 1086/1086, x64 O2 736/736, x86 Od 1085/1085,
+**x86 O2 771/773 = 99,74 %** — худший бинарь. Два промаха — `luaE_warning`
+и `checkcontrol`: на x86 нет `.pdata`, и `jmp` в первой инструкции
+вызывающего неотличим от входа внутрь цикла; правило хвостовых вызовов
+на x86 не включено намеренно (цена ложных функций выше). Ловушки: 15/15
+(x64, с `trap_seh$filt$0`), 14/14 (x86). Точность судится теми же
+воротами: каждый адрес сверх PDB (по всем модулям, включая CRT) обязан
+быть thunk импорта, началом диапазона `.pdata` или целью прямого `call`
+— иначе ворота падают с адресом и первой инструкцией. Первый прогон
+задачи 5 дал худший recall **8 %** (`fptr-x86-O2`): все три причины
+(функции только по указателю, вызовы из тел `case` за таблицей, хвостовые
+`jmp`) были настоящими дырами обнаружения и закрыты в `discovery.rs`.
+
+**3. Ловушки: CFG/Low/SSA для каждой функции, без паник, в бюджет.**
+`every_trap_function_yields_cfg_low_and_ssa_without_panicking_inside_budget`:
+все функции `traps-x64-Od.exe` (119) и `traps-x86-Od.exe` (85) дают
+`cfg`, `vir_low`, `vir_ssa` за ≈1 с на оба образа при пределе
+`Budget::for_profile(Default).wall × 10` = 20 с на образ; `catch_unwind`
+нет. Что при этом честно обрезано (по тесту на каждую ловушку, адрес —
+из PDB по имени): `pushret` — на `ret`, хвост `x + 2` вне графа;
+`callpop` — на `jmp rax`, продолжение `here + 8` вне графа; `flatten` и
+`vm` — на таблице переходов (CFG из четырёх блоков, тела шести
+состояний/хендлеров снаружи; у `vm` покрыто меньше половины тела);
+`seh` — тело `__except` дыра между входом и эпилогом. Полные и верные:
+`overlap` (два блока, байт `B8` ни в одном), `junk` (`FF FF C3` вне
+блоков), `opaque` (обе ветки на месте — сворачивать предикат B0 не
+обязан), `indirect` (все четыре цели в `functions` через таблицу в
+`.rdata`). Запуском проверено, что ловушки работают: оба exe возвращают
+59 без аргументов и 71 с двумя.
+
+### Рулинги стадии (из леджера, дословно)
+
+- **B0-R1** (pre-recorded, applied in T3): with `Origin::Call` definitions
+  for volatile slots, the A3 liveness gate R11 (`call_merge_liveness_holds`)
+  applies only to non-volatile slots — a volatile slot's pre-call version
+  is dead by the ABI once the call defines a fresh one. Why: the old rule
+  existed because calls defined nothing; keeping it would flag every
+  call. Cost if wrong: a DCE bug on a volatile slot before a call would go
+  unnoticed by R11 (oracle 2 still catches it).
+- **B0-R2**: the callee pops the return address (`rsp += 8`/`+4` after
+  the call, explicit op in SSA) — the lifter pushes the return address, so
+  "rsp unchanged" in the brief was wrong; stdcall argument cleanup needs
+  prototypes → B1. Cost if wrong: none observed (0 divergences).
+- **B0-R3**: oracle 2 gets a LAZY memory model — a read of an unmapped
+  address returns a deterministic `synthetic_mem(addr)` on both sides, a
+  write to an unmapped address goes to the overlay; enabled by a Machine
+  flag set only by `seed_machine` (oracle 1 vs remu64 keeps `Unmapped`).
+  Why: oracle 2 checks Low ≡ SSA, not correctness vs hardware; both sides
+  read the same address, so equality stays meaningful, and the oracle now
+  verifies whole functions instead of stopping at the first unknown
+  pointer. Cost if wrong: a lifter bug that reads a wrong address is
+  invisible to oracle 2 — but it always was (oracle 1 owns that).
+
+Кроме рулингов — два правила, принятые по находкам и записанные в
+журнале: топливо считает передачи управления, а не операции (у Low и SSA
+после DCE операций разное число, переходов — поровну); косвенный переход
+и возврат в исполнителях с блоками — уход `Left(цель)`, куда бы ни вели
+(там, где кончается известный CFG, останавливаются обе стороны).
+
+### Корпус
+
+78 бинарей в `corpus/build` с PDB рядом: 72 маленьких (12 программ ×
+2 архитектуры × 3 уровня), 4 lua 5.4.7 (× {x64, x86} × {Od, O2}), 2
+ловушек (× {x64, x86}, `/Od`, `/OPT:NOREF /OPT:NOICF`). На диске 40 МБ;
+в git — `corpus/build` 4,5 МБ, весь `corpus/` 4,8 МБ (по
+`git cat-file --batch-check=%(objectsize:disk)`; предел плана — 60 МБ):
+`xtask/src/msf.rs` после линковки переписывает MSF плотно, `link.exe`
+принимает такой PDB как вход. Сборка — `cargo xtask corpus [--rebuild]
+[--only <name>]`, `cargo xtask traps [--rebuild]`; без MSVC — пропуск с
+пометкой, ворота идут по закоммиченным файлам. Lua — `src/*.c` из
+официального тарбола (sha256 приколочен в `corpus/README.md`), лицензия
+MIT рядом.
+
+### Ghidra как прибор (§6.4)
+
+`cargo xtask compare-ghidra <exe> [--pdb <file>]` — Ghidra 12.1
+(`D:\ghidra_12.1_PUBLIC`, Java 26), headless с
+`xtask/ghidra/ExportFunctions.java`; Ghidra получает один exe без PDB —
+сравнивается обнаружение, а не чтение символов. Правда — PDB (у notepad —
+публичные символы с сервера Microsoft: 49 процедур + 467 публичных).
+`goto`/1000 — по декомпиляту Ghidra первых 500 функций по адресу (у lua —
+500 из 756; у остальных — все); наш столбец появится в B4.
+
+| бинарь | наших | Ghidra | PDB | recall наш | recall Ghidra | ∩ | только у нас | только у Ghidra | Ghidra `goto`/1000 |
+|---|---|---|---|---|---|---|---|---|---|
+| lua-x64-O2 | 1233 | 810 | 777 | **777/777** | 759/777 = 97,7 % | 810 | 423 (405 фрагментов `.pdata` + 18 промахов Ghidra) | 0 | 9,22 (183 в 19 848 строках, 76 из 500 функций) |
+| traps-x64-Od | 119 | 113 | 122 (15 ловушек) | **15/15**; 90/122 по всем модулям | 11/15; 86/122 | 111 | 8 (4 `ind_*`, 2 `.pdata`, 2 хвоста) | 2 (`here` из `callpop`, `_guard_check_icall`) | 6,08 (10 в 1645) |
+| traps-x86-Od | 85 | 109 | 111 (14 ловушек) | **14/14**; 60/111 | 14/14; 80/111 | 77 | 8 | 32 (CRT: `__scrt_common_main_seh`, `__report_*` …) | 0,74 (1 в 1352) |
+| notepad.exe (x64) | 525 | 518 | 516 | 512/516 = 99,2 % | 512/516 = 99,2 % | 518 | 7 (6 хвостов delay-load `jmp rax`, 1 путь ошибки `xor eax,eax; add rsp,38h; ret`) | 0 | 10,50 (208 в 19 811; 1 функция — таймаут 30 с) |
+
+Что это говорит. (а) На x64 Ghidra не ищет функции по указателям в
+данных: 18 промахов на lua — ровно функции, до которых нет `call`
+(`f_call`, `dothecall`, `closepaux` через `lua_pcallk`; `arith_*`,
+`str_find`, `iter_aux*` из таблиц `luaL_Reg`; `getS`), и четыре `ind_*`
+ловушки `indirect`; на x86 у Ghidra включён поиск таблиц адресов, и там
+она их видит. (б) Наши 405 «функций» сверх PDB на lua-x64-O2 — фрагменты
+`.pdata` с `UNW_FLAG_CHAININFO`, известная неточность B0 (ниже). (в) На
+ловушках Ghidra печатает **неверный C без предупреждения**: `trap_pushret`
+на x64 — `void FUN(void) { return; }`, на x86 — `return param_1;` (ответ
+`x + 2` потерян — хвост за `ret` ни в одной функции); `trap_seh` на обеих
+— `_DAT_00000000 = 1; return param_1;` (тело `__except`, `x + 7`,
+потеряно, а запись по нулю напечатана как исполняемая); `trap_callpop` на
+x64 — пятибайтовый thunk на `here`, продолжение ни в одной функции (на
+x86 тот же приём она сворачивает верно: `return param_1 + 3`). `flatten`
+и `vm` Ghidra разрешает целиком (`switch` в `do … while(true)`, 0 `goto`),
+`overlap`, `junk`, `opaque` — верно; `indirect` — поток верен, но функция
+напечатана `void`, результат вызова по таблице потерян. (г) На notepad64 декомпилятор Ghidra
+не уложился в 30 с на `0x140013080` (1629 блоков, 45 КБ); наша SSA той
+же функции — 0,15 с (`vectre ssa`, 44 557 строк). Полные выводы — в
+журнале, задача 7.
+
+### Чего в B0 нет — и кому это делать
+
+- **Цели `push/ret` и `call $+5; pop; jmp reg`** (`trap_pushret`,
+  `trap_callpop`): CFG обрезан на `ret`/`jmp rax`; B3 §5.2 читает
+  `push imm; ret` и `lea r,[t]; push r; ret` как `jmp t`, а `rax = here + 8`
+  вычисляет статически. Тесты `corpus_gate.rs` назовут момент.
+- **Таблицы переходов в `recover_cfg`** (`trap_flatten`, `trap_vm`, тела
+  `case` в lua): сегодня таблицы читает только обнаружение (корни
+  просмотра); в CFG дуг от `jmp [table+r*4]` / `jmp rax` нет. B3 §5.2.
+- **Фрагменты `.pdata` с `UNW_FLAG_CHAININFO`** (405 из 1065 записей в
+  lua-x64-O2, 495 в wintrust64): `function_bounds` и обнаружение считают
+  каждую запись функцией; честная правка — диапазоны функции как
+  множество в `recover_cfg`. Стадия B.
+- **Дуга SEH** (`trap_seh`): тело `__except` — дыра в CFG; ребро от
+  таблицы областей — B3 §5.2.
+- **Правило косвенных переходов по рёбрам, а не по опкоду** (ревью
+  задачи 4): сегодня `BranchInd`/`Return` — всегда `Left`; когда
+  `recover_cfg` даст дуги от таблиц, правило должно стать «нет дуги →
+  `Left`». Финальная волна / B3.
+- **`NonCanonical` вместо `Unmapped`** для чтения за потолок адресного
+  пространства (99 отказов notepad64 на состоянии «единицы») — B1, кадр.
+- **`/OPT:NOICF` для стадии C**: сложенные `/OPT:ICF` функции делят один
+  адрес на несколько имён и типов (`_matherr` и `__scrt_initialize_winrt`
+  — три байта), правда о сигнатуре по адресу перестаёт быть однозначной.
+- **Десятая ловушка `EB FF C0`** — `jmp short $-1` в собственный байт
+  смещения (`FF C0` = `inc eax`): настоящее перекрытие, `recover_cfg`
+  даёт два блока с общими адресами, `lift_function` отказывает. Добавить,
+  когда B3 возьмётся за `Overlap`.
+- **Хвостовые вызовы на x86** — два промаха lua-x86-O2 (`luaE_warning`,
+  `checkcontrol`); правило «вне всех диапазонов» без `.pdata` не
+  выражается.
+- **Хвосты как функции**: на x64 правило хвостового вызова считает
+  функцией код вне всех диапазонов `.pdata` — 6 хвостов delay-load и 1
+  путь ошибки в notepad64, 10 в kernel32 (0,4 %); Ghidra их функциями не
+  считает. Не ложь (у них есть адрес возврата), но и не функция PDB.
+- **Соседний вызываемый `call f; f:`** пропускается как get-PC — верно
+  только для `noreturn` `f`; задокументировать и закрепить тестом.
+- **`mnemonic_and_dest` по тексту форматтера** (`push_ret_targets`) —
+  приколотить тестом сегодняшние строки; переписать, когда `Decoded`
+  получит операнды (стадия C).
+- **`trap_opaque` тест** — нижняя граница; утверждать, что мёртвая ветка
+  покрыта. Не-ASCII в комментариях `__asm` ловушек x86. Recall по всем
+  модулям ловушек (90/122 x64, 60/111 x86 — CRT без `.pdata`-пути) — в
+  журнале задачи 7.
+- **Мелочи ревью задач 1–3**: `exhausted()` ленив по стенным часам (док);
+  `Meter` без метода для `egraph_nodes` до B2; `debug_assert` в доке
+  `from_segments`; `vect-image` зависит от `vect-vir-interp` ради одного
+  `Segment`; `validate_no_forward_reads` не видит чтение `Call`-значения
+  до его вызова; `call_results()` пересчитывается на каждого вызывающего;
+  `unwrap_or(id)` в `Display` → `expect`; заголовок `vectre ssa` считает
+  синтетический блок.
+- **Не в B0 по плану**: §5.2 эмуляция для CFG и §5.3 диагностика ловушек
+  (типы `Diagnostic`/`Partial` готовы с задачи 1) — B3; сигнатуры против
+  PDB — B1; `goto`/1000 у нас — B4.
 
 ---
 

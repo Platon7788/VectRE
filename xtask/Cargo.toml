@@ -9,3 +9,9 @@ publish                = false
 anyhow.workspace = true
 # Сверка sha256 тарбола lua в `xtask corpus`.
 sha2.workspace   = true
+# `xtask compare-ghidra`: наши функции (`vect-db`), правда из PDB
+# (`vect-symbols`) и экспорт Ghidra в JSON (`serde_json`).
+vect-db.workspace      = true
+vect-symbols.workspace = true
+serde.workspace        = true
+serde_json.workspace   = true
