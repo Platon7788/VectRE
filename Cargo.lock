@@ -2278,6 +2278,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-decomp"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "vect-disasm"
 version = "0.1.0"
 dependencies = [
