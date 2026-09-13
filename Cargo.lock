@@ -2340,6 +2340,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rustc-hash",
  "vect-analysis",
  "vect-db",
  "vect-disasm",
@@ -2355,6 +2356,7 @@ name = "vect-db"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "rustc-hash",
  "salsa",
  "thiserror",
  "vect-analysis",

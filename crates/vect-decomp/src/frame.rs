@@ -23,8 +23,12 @@
 //!    итерацию, `meter.spend_ops(1)` на операцию, исчерпание — остановка с
 //!    `BudgetExhausted`. φ — `join` по аргументам: `Bottom` нейтрален,
 //!    `Known(a) ⊔ Known(a)` — `Known`, `Indexed(a) ⊔ Indexed(a)` — `Indexed`,
-//!    `Top ⊔ Top` — `Top`, всё остальное — `Lost` (расходящиеся смещения, SP
-//!    на одном пути и не-SP на другом). Операция — аффинные правила по коду,
+//!    `Known(a) ⊔ Indexed(a)` — `Indexed(a)` (указатель на слот, двигающийся
+//!    в цикле — `rep movs` в локальный буфер, `inc rdi` по φ: до цикла он
+//!    `Known(a)`, в теле — `Indexed(a)`, и на входе витка это по-прежнему
+//!    «база `a`, протяжённость неизвестна», не потеря), `Top ⊔ Top` — `Top`,
+//!    всё остальное — `Lost` (расходящиеся смещения, SP на одном пути и
+//!    не-SP на другом). Операция — аффинные правила по коду,
 //!    сдвигающие `Known` и `Indexed` и пропускающие `Lost`/`Top` как есть:
 //!    `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/
 //!    `IntAdd(Const c, v)` → `Known(k + sext(c))`, `IntSub(v, Const c)` →
@@ -85,16 +89,35 @@
 //!    выходе — `FrameUnbalanced` по адресу `Return`; SP до `ret`, известный,
 //!    но не равный SP входа (`sub rsp, 8; ret`, `push rbx; ret`), — тоже:
 //!    `balanced` ниже станет `false`, и причина должна быть названа.
-//!    `balanced` — все `returns` равны
-//!    `Known(ptr + purge)` (при `purge == None` — `false`). Функция без
-//!    `Return` — `purge = None`, `balanced = false`, и об этом сказано
-//!    диагностикой: `done = false` без причины нарушил бы контракт крейта.
+//!    **Хвостовой выход** — `Branch`/`CBranch` на константу, не
+//!    являющуюся началом блока: `jmp f` вместо `call f; ret`, у `CBranch` —
+//!    тоже выход (по взятой ветке). Именно «не начало блока», а не «вне
+//!    `[entry_addr, end)`»: `recover_cfg` идёт за прямым `jmp` в чужое
+//!    тело, и его блоки могут лежать *ниже* входа — переходы между ними
+//!    внутренние (то же правило, что у DCE для точек выхода). SP в точке
+//!    перехода — версия, доходящая до
+//!    операции: последняя запись слота SP в блоке до неё, иначе φ блока по
+//!    SP, иначе объединение версий SP на выходах предшественников
+//!    (`live_out_candidates` — те же корни, по которым DCE эту версию и
+//!    оставил живой) плюс `Known(0)` у входного блока. `tails` — `(адрес,
+//!    Rel)`; всё, кроме `Known(0)`, — `FrameUnbalanced` по адресу перехода.
+//!    `balanced` — все `returns` равны `Known(ptr + purge)` (при `purge ==
+//!    None` — только если `returns` пуст) **и** все `tails` — `Known(0)`,
+//!    и хоть один выход есть. Функция без `Return` и без хвостов —
+//!    `purge = None`, `balanced = false`, и об этом сказано диагностикой:
+//!    `done = false` без причины нарушил бы контракт крейта. Функция только
+//!    с хвостами — `purge = None`, но `balanced` может быть `true`.
 //! 5. **`Call`/`CallInd`.** `Store` с `addr == op.addr` перед вызовом —
 //!    адрес возврата: `rel(адрес) = Known(x)` → `sp = Some(x + ptr)` (SP до
-//!    сдвига на адрес возврата; не `Known` → `None`). `cleanup` — только
-//!    x86: `pop` — первая после вызова операция с выходом в слот SP и
-//!    `addr == op.addr` (построитель:
-//!    `esp += 4`), `next` — первая после неё операция того же блока с выходом
+//!    сдвига на адрес возврата; не `Known` → `None`). `pop` — первая после
+//!    вызова операция с выходом в слот SP и `addr == op.addr` (построитель:
+//!    `sp += ptr + purge`); `purge` точки вызова — константа этой операции
+//!    минус `ptr` (на x86 константа лежит на четырёхбайтовом `IntAdd`, из
+//!    которого `Piece` собирает слот); `pop` нет (версия SP после вызова
+//!    мертва — `mov esp, ebp` следом) — `purge = 0`. Это запись факта для
+//!    `signature`: сам кадр ничего с ним не делает, константа построителя
+//!    уже сдвинула SP. `cleanup` — только
+//!    x86: `next` — первая после `pop` операция того же блока с выходом
 //!    в слот SP и `addr != op.addr`; `cleanup = rel(next) − rel(pop)`, если
 //!    оба `Known`, разность `> 0`, `next` считает своё значение из `pop`
 //!    (через `SubPiece`/`Piece`/сложение с константой — то есть это `add
@@ -124,7 +147,8 @@
 //!    ответ с посчитанным к тому моменту `rel` и пустым остальным: слоты по
 //!    несошедшемуся `rel` были бы не частичны, а неверны.
 
-use vect_ir::{Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
+use rustc_hash::FxHashSet;
+use vect_ir::{Location, OpCode, Operand, Origin, SsaBlock, SsaFunc, SsaOp, ValueId, Varnode};
 
 use crate::abi::{Abi, Convention};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
@@ -150,11 +174,16 @@ pub enum Rel {
 
 impl Rel {
     /// Точная верхняя грань: `Bottom` нейтрален, равные `Known`/`Indexed` и
-    /// `Top ⊔ Top` — сами себя, всё остальное — `Lost`.
+    /// `Top ⊔ Top` — сами себя, `Known(k) ⊔ Indexed(k)` — `Indexed(k)`
+    /// (указатель на слот в цикле: та же база, неизвестная протяжённость),
+    /// всё остальное — `Lost`.
     pub fn join(self, other: Rel) -> Rel {
         match (self, other) {
             (Rel::Bottom, r) | (r, Rel::Bottom) => r,
             (a, b) if a == b => a,
+            (Rel::Known(k), Rel::Indexed(j)) | (Rel::Indexed(k), Rel::Known(j)) if k == j => {
+                Rel::Indexed(k)
+            }
             _ => Rel::Lost,
         }
     }
@@ -194,10 +223,14 @@ pub struct Frame {
     /// SP после каждого `Return` (адрес операции, `Rel` версии SP после
     /// снятия адреса возврата).
     pub returns: Vec<(u64, Rel)>,
+    /// Хвостовые выходы — `Branch`/`CBranch` на константу, не являющуюся
+    /// началом блока: адрес операции и SP в этой точке.
+    pub tails: Vec<(u64, Rel)>,
     /// `ret imm` — `imm`; `ret` — 0; `None` — в функции нет `Return` (или ни
-    /// у одного шаг SP не известен).
+    /// у одного шаг SP не известен). Хвосты `purge` не дают.
     pub purge: Option<u32>,
-    /// Все `returns` — `Known(ptr + purge)`. Адреса `Load`/`Store`, ставшие
+    /// Все `returns` — `Known(ptr + purge)`, все `tails` — `Known(0)`, и
+    /// хоть один выход есть. Адреса `Load`/`Store`, ставшие
     /// `Lost`, баланс не снимают: после `and rsp, -16` с возвратом через
     /// `rbp` выход известен, а доступы под выравниванием просто не слоты —
     /// об этом говорит диагностика, не этот флаг.
@@ -214,6 +247,7 @@ impl Frame {
             slots: Vec::new(),
             calls: Vec::new(),
             returns: Vec::new(),
+            tails: Vec::new(),
             purge: None,
             balanced: false,
         }
@@ -274,6 +308,11 @@ pub struct CallSite {
     /// x86: `add esp, N` — первая запись SP после вызова (не считая `esp +=
     /// 4` построителя, у него `addr == at`); иначе 0. На Win64 всегда 0.
     pub cleanup: u32,
+    /// Сколько байт аргументов снял вызываемый (`ret N`) — из константы
+    /// операции построителя за вызовом, минус ширина указателя; 0, если
+    /// таблицы снятий у построителя не было или версия SP после вызова
+    /// мертва. Факт для `signature`; кадр по нему ничего не считает.
+    pub purge: u32,
 }
 
 /// Стековый аргумент точки вызова: позиция и ширина записи.
@@ -311,12 +350,12 @@ pub fn analyze_frame(ssa: &SsaFunc, abi: &Abi, budget: Budget) -> Partial<Frame>
     }
     let defs = definitions(ssa);
     let mut calls = call_sites(ssa, abi, &rel, &defs);
-    let (returns, purge, balanced) = exits(ssa, abi, &rel, &defs, &mut diagnostics);
+    let Exits { returns, tails, purge, balanced } = exits(ssa, abi, &rel, &defs, &mut diagnostics);
     let slots = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
     for c in &mut calls {
         c.stack_args = stack_args(&slots, c, abi);
     }
-    let frame = Frame { rel, slots, calls, returns, purge, balanced };
+    let frame = Frame { rel, slots, calls, returns, tails, purge, balanced };
     if balanced && diagnostics.is_empty() {
         Partial::complete(frame)
     } else {
@@ -550,32 +589,63 @@ fn call_sites(
                 .and_then(|o| value_in(o, 0))
                 .and_then(|a| rel_of(rel, a).known())
                 .map(|x| x + ptr);
-            let cleanup =
-                if abi.bits == 32 { cleanup_after(ssa, abi, rel, defs, &b.ops, i) } else { 0 };
-            calls.push(CallSite { at: op.addr, sp, target, stack_args: Vec::new(), cleanup });
+            let pop = pop_after(ssa, abi, &b.ops, i);
+            let purge = pop
+                .and_then(|p| pop_constant(ssa, defs, &b.ops[p]))
+                .map_or(0, |c| u32::try_from(c - ptr).unwrap_or(0));
+            let cleanup = match (abi.bits, pop) {
+                (32, Some(p)) => cleanup_after(ssa, abi, rel, defs, &b.ops, p),
+                _ => 0,
+            };
+            calls.push(CallSite {
+                at: op.addr,
+                sp,
+                target,
+                stack_args: Vec::new(),
+                cleanup,
+                purge,
+            });
         }
     }
     calls
 }
 
-/// x86: `add esp, N` за вызовом `ops[call]` — см. шаг 5.
+/// Операция построителя за вызовом `ops[call]`: первая после него с выходом
+/// в слот SP и адресом вызова (`sp += ptr + purge`); `None`, если версия SP
+/// после вызова мертва и DCE её снял.
+fn pop_after(ssa: &SsaFunc, abi: &Abi, ops: &[SsaOp], call: usize) -> Option<usize> {
+    let at = ops[call].addr;
+    ops.iter()
+        .enumerate()
+        .skip(call + 1)
+        .find_map(|(i, o)| (o.addr == at && writes_sp(ssa, abi, o)).then_some(i))
+}
+
+/// Константа операции построителя за вызовом: у `IntAdd(sp, c)` — `c`; на
+/// x86 слот собирает `Piece(hi, lo)`, и константа — у `IntAdd`, что
+/// определяет `lo`.
+fn pop_constant(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], pop: &SsaOp) -> Option<i64> {
+    let add = match pop.code {
+        OpCode::IntAdd => pop,
+        OpCode::Piece => value_in(pop, 1).and_then(|lo| def_op(ssa, defs, lo))?,
+        _ => return None,
+    };
+    if add.code != OpCode::IntAdd {
+        return None;
+    }
+    const_in(add, 1)
+}
+
+/// x86: `add esp, N` за операцией построителя `ops[pop_at]` — см. шаг 5.
 fn cleanup_after(
     ssa: &SsaFunc,
     abi: &Abi,
     rel: &[Rel],
     defs: &[Option<(usize, usize)>],
     ops: &[SsaOp],
-    call: usize,
+    pop_at: usize,
 ) -> u32 {
-    let at = ops[call].addr;
-    let Some(pop_at) = ops
-        .iter()
-        .enumerate()
-        .skip(call + 1)
-        .find_map(|(i, o)| (o.addr == at && writes_sp(ssa, abi, o)).then_some(i))
-    else {
-        return 0;
-    };
+    let at = ops[pop_at].addr;
     let Some(next) = ops[pop_at + 1..].iter().find(|o| o.addr != at && writes_sp(ssa, abi, o))
     else {
         return 0;
@@ -624,23 +694,49 @@ fn derives_from(
 
 // ── Шаг 4: выходы ────────────────────────────────────────────────────────
 
+struct Exits {
+    returns: Vec<(u64, Rel)>,
+    tails: Vec<(u64, Rel)>,
+    purge: Option<u32>,
+    balanced: bool,
+}
+
 fn exits(
     ssa: &SsaFunc,
     abi: &Abi,
     rel: &[Rel],
     defs: &[Option<(usize, usize)>],
     diagnostics: &mut Vec<Diagnostic>,
-) -> (Vec<(u64, Rel)>, Option<u32>, bool) {
+) -> Exits {
     let ptr = i64::from(abi.ptr);
     let mut returns = Vec::new();
+    let mut tails = Vec::new();
     let mut purge: Option<u32> = None;
     let mut diag = |addr: u64, message: String| {
         diagnostics.push(Diagnostic { kind: DiagnosticKind::FrameUnbalanced, addr, message });
     };
+    let starts: FxHashSet<u64> = ssa.blocks.iter().map(|b| b.start).collect();
     for b in &ssa.blocks {
         for (i, op) in b.ops.iter().enumerate() {
-            if op.code != OpCode::Return {
-                continue;
+            match op.code {
+                OpCode::Return => {}
+                OpCode::Branch | OpCode::CBranch => {
+                    if !leaves(&starts, op) {
+                        continue;
+                    }
+                    let sp = sp_before(ssa, abi, rel, b, i);
+                    tails.push((op.addr, sp));
+                    match sp {
+                        Rel::Known(0) => {}
+                        Rel::Known(k) => diag(
+                            op.addr,
+                            format!("SP у хвостового перехода смещён на {k} относительно входа"),
+                        ),
+                        _ => diag(op.addr, "SP у хвостового перехода неизвестен".into()),
+                    }
+                    continue;
+                }
+                _ => continue,
             }
             // До `ret`: адрес того `Load`, что достал адрес возврата.
             let before = value_in(op, 0)
@@ -686,12 +782,62 @@ fn exits(
             }
         }
     }
-    if returns.is_empty() {
-        diag(ssa.entry_addr, "в функции нет Return: purge и баланс неизвестны".into());
+    if returns.is_empty() && tails.is_empty() {
+        diag(ssa.entry_addr, "в функции нет выхода: ни Return, ни хвостового перехода".into());
     }
-    let balanced =
-        purge.is_some_and(|p| returns.iter().all(|&(_, a)| a == Rel::Known(ptr + i64::from(p))));
-    (returns, purge, balanced)
+    // `purge == None` при непустых `returns` — ни у одного шаг не известен,
+    // и выход не сбалансирован; при пустых — балансируют одни хвосты.
+    let returns_ok = match purge {
+        Some(p) => returns.iter().all(|&(_, a)| a == Rel::Known(ptr + i64::from(p))),
+        None => returns.is_empty(),
+    };
+    let tails_ok = tails.iter().all(|&(_, sp)| sp == Rel::Known(0));
+    let balanced = (!returns.is_empty() || !tails.is_empty()) && returns_ok && tails_ok;
+    Exits { returns, tails, purge, balanced }
+}
+
+/// Уводит ли `Branch`/`CBranch` из функции: цель — константа не из начал
+/// блоков. Константа на начало блока — обычное ребро CFG; вычисленная цель
+/// — не хвост (это `BranchInd`, у него цели нет).
+fn leaves(starts: &FxHashSet<u64>, op: &SsaOp) -> bool {
+    match op.inputs.first() {
+        Some(Operand::Const { value, .. }) => !starts.contains(value),
+        _ => false,
+    }
+}
+
+/// SP, доходящий до операции `b.ops[before]`: последняя запись слота SP в
+/// блоке до неё; иначе φ блока по SP; иначе объединение версий SP на выходах
+/// предшественников (`live_out_candidates` — DCE укореняет по ним ровно ту
+/// версию, что доходит до точки выхода) — и `Known(0)` у входного блока,
+/// чей `Entry` предшественником не назван (у синтетического входа список
+/// пуст). Блок без предшественников и без записей — `Bottom`.
+fn sp_before(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], b: &SsaBlock, before: usize) -> Rel {
+    if let Some(v) =
+        b.ops[..before].iter().rev().find(|o| writes_sp(ssa, abi, o)).and_then(|o| o.output)
+    {
+        return rel_of(rel, v);
+    }
+    let is_sp = |v: ValueId| {
+        ssa.values.get(v.index()).is_some_and(|d| d.location == Location::Slot(abi.sp))
+    };
+    if let Some(phi) = b.phis.iter().find(|p| is_sp(p.output)) {
+        return rel_of(rel, phi.output);
+    }
+    let real_entry = if ssa.synthetic_entry {
+        ssa.block(ssa.entry).succs.first().copied()
+    } else {
+        Some(ssa.entry)
+    };
+    let mut sp = if Some(b.id) == real_entry { Rel::Known(0) } else { Rel::Bottom };
+    for &pred in &b.preds {
+        for &(slot, v) in &ssa.block(pred).live_out_candidates {
+            if slot == abi.sp {
+                sp = sp.join(rel_of(rel, v));
+            }
+        }
+    }
+    sp
 }
 
 // ── Шаги 3 и 6: доступы и слоты ──────────────────────────────────────────

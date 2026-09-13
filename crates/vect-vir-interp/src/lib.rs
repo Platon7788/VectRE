@@ -141,6 +141,10 @@ pub struct Machine {
     /// в сегменте, читается как [`clobber::synthetic_mem`] и пишется в
     /// оверлей — вместо отказа `Unmapped`. См. [`Machine::set_lazy_memory`].
     lazy_memory: bool,
+    /// Сколько байт аргументов снимает вызываемый — по адресу инструкции
+    /// вызова (B1, задача 3b): `ret N` у stdcall и у CRT-хелперов вроде
+    /// `_allmul`. См. [`Machine::set_purges`].
+    purges: FxHashMap<u64, u32>,
 }
 
 impl Machine {
@@ -154,7 +158,17 @@ impl Machine {
             next: None,
             bits: 64,
             lazy_memory: false,
+            purges: FxHashMap::default(),
         }
+    }
+
+    /// Таблица снятий: адрес инструкции вызова → сколько байт аргументов
+    /// вызываемый снимает сам (`ret N`), сверх адреса возврата. По
+    /// умолчанию пуста — вызов снимает только адрес возврата, как раньше.
+    /// Ключ — адрес вызова, а не цели: у `CallInd` цели нет, а снятие —
+    /// свойство точки вызова, как и константа построителя SSA на ней.
+    pub fn set_purges(&mut self, purges: FxHashMap<u64, u32>) {
+        self.purges = purges;
     }
 
     /// Ленивая память: байт, которого машина не видела, не отказ, а
@@ -208,14 +222,18 @@ impl Machine {
     /// кладёт адрес возврата явными операциями перед `Call`, и без этого
     /// шага стек после каждого вызова уходил бы на слово вниз, а `ret`
     /// вызывающего читал бы не свой адрес возврата, а адрес за вызовом.
-    /// Аргументы, которые под 32-битным stdcall снимает вызываемый, не
-    /// моделируются: их число знает только его прототип.
-    pub fn callee_pops(&mut self) -> Result<(), InterpError> {
+    /// Аргументы, которые под 32-битным stdcall снимает вызываемый (`ret
+    /// N`), — из таблицы [`Machine::set_purges`] по адресу вызова
+    /// `call_addr`: их число знает только тело вызываемого, и кладёт его
+    /// сюда тот, кто это тело видел (`vect-db`: `call_purges`). Нет в
+    /// таблице — только адрес возврата.
+    pub fn callee_pops(&mut self, call_addr: u64) -> Result<(), InterpError> {
         let sp = clobber::stack_pointer(self.bits);
         if !self.fits(&sp) {
             return Ok(());
         }
-        let step = u64::from(clobber::pointer_size(self.bits));
+        let purge = self.purges.get(&call_addr).copied().unwrap_or(0);
+        let step = u64::from(clobber::pointer_size(self.bits)) + u64::from(purge);
         let value = self.read(&sp)?.wrapping_add(step);
         self.write(&sp, value)
     }
@@ -708,7 +726,7 @@ impl Machine {
                 // волатильные слоты — синтетика по адресу вызова, стек —
                 // без адреса возврата, дальше — следующая операция.
                 self.clobber(addrs[pc])?;
-                self.callee_pops()?;
+                self.callee_pops(addrs[pc])?;
                 taken = None;
             }
             if let Some(t) = taken

@@ -10,14 +10,20 @@
 //!
 //! Запросы по функции берут `img` явно, а не из базы: у базы может быть
 //! несколько образов (стадия D), и ключ запроса обязан уметь это уже сейчас.
+//!
+//! Единственная межпроцедурная зависимость (B1, задача 3b): SSA функции
+//! зависит от Low её прямых вызываемых — через [`call_purges`] →
+//! [`stack_purge`] → `vir_low(цель)`. Цикла нет и при рекурсии: Low
+//! функции не зависит ни от кого, кроме её собственных страниц и CFG.
 
+use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
-    LiftedFunc, SsaBuildError, build_ssa, discover_functions, lift_function, recover_cfg,
-    run_passes,
+    LiftedFunc, SsaBuildError, build_ssa_with_purges, discover_functions, lift_function,
+    recover_cfg, run_passes, stack_purge as purge_of,
 };
 use vect_disasm::Disassembler;
-use vect_ir::{Cfg, SsaFunc};
+use vect_ir::{Cfg, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
 use crate::{Db, ImageInput, PageSource};
@@ -89,6 +95,41 @@ pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Lifte
     lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits))
 }
 
+/// `ret imm` функции `f` по её Low: `imm`, если все её `Return` согласны,
+/// `Some(0)` у простого `ret`, `None` — нет `Return` или они расходятся
+/// ([`vect_analysis::stack_purge`]).
+#[salsa::tracked(returns(copy))]
+pub fn stack_purge<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Option<u32> {
+    purge_of(vir_low(db, img, f))
+}
+
+/// Снятия аргументов вызываемыми по точкам вызова `f`: адрес `Call` с
+/// константной целью из `functions` → [`stack_purge`] цели. Нули не
+/// хранятся — таблица без записи и означает «только адрес возврата», и
+/// у функции, все вызываемые которой `cdecl`, она пуста, как у x64 вообще.
+/// Цель, которой нет среди `functions`, пропускается: у неё нет CFG, и
+/// спрашивать её Low значило бы поднимать что попало.
+#[salsa::tracked(returns(ref))]
+pub fn call_purges<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FxHashMap<u64, u32> {
+    let found = functions(db, img);
+    let low = vir_low(db, img, f);
+    let mut purges = FxHashMap::default();
+    for (id, op) in low.ir.ops() {
+        if op.code != OpCode::Call {
+            continue;
+        }
+        let Some(target) = op.inputs.first().filter(|t| t.space == Space::Const) else { continue };
+        if found.binary_search(&target.offset).is_err() {
+            continue;
+        }
+        let purge = stack_purge(db, img, Function::new(db, target.offset)).unwrap_or(0);
+        if purge != 0 {
+            purges.insert(low.ir.addr_of(id), purge);
+        }
+    }
+    purges
+}
+
 /// SSA функции `f` как её построил построитель — до проходов. `Err` —
 /// законный результат запроса: функция, поднятая не целиком, не имеет SSA,
 /// и это факт о ней, а не сбой.
@@ -96,6 +137,10 @@ pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Lifte
 /// Отдельный запрос, а не шаг внутри [`vir_ssa`]: переписи SSA нужны версии
 /// на выходах блоков до проходов (рулинг R11), а `vectre ssa --raw`
 /// печатает именно это.
+///
+/// Строится с таблицей [`call_purges`]: за вызовом stdcall-вызываемого SP
+/// двигается на адрес возврата и его аргументы, и всё, что функция читает
+/// из кадра после вызова, читается с верным смещением.
 #[salsa::tracked(returns(ref))]
 pub fn vir_ssa_raw<'db>(
     db: &'db dyn Db,
@@ -103,7 +148,7 @@ pub fn vir_ssa_raw<'db>(
     f: Function<'db>,
 ) -> Result<SsaFunc, SsaBuildError> {
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
-    build_ssa(vir_low(db, img, f), cfg(db, img, f), &layout)
+    build_ssa_with_purges(vir_low(db, img, f), cfg(db, img, f), &layout, call_purges(db, img, f))
 }
 
 /// SSA функции `f` после проходов (§6): копия [`vir_ssa_raw`] с прогнанными

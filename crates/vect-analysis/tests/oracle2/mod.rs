@@ -11,6 +11,7 @@ pub use vect_vir_interp::states as state;
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
+use rustc_hash::FxHashMap;
 use state::states;
 use vect_analysis::oracle2::{ImageMap, Outcome, compare_one};
 use vect_analysis::{CodeSource, build_ssa, lift_function, recover_cfg};
@@ -138,14 +139,18 @@ impl Oracle2 {
         passes(&mut ssa);
 
         let mut out = Vec::with_capacity(state::STATES);
+        // Синтетика вызываемых не имеет: таблица снятий пуста.
+        let purges = FxHashMap::default();
         for (i, st) in states().iter().enumerate() {
-            out.push(match compare_one(&lifted, &ssa, self.bits, st, self.image.as_ref()) {
-                Outcome::Same(stop) => Agreement::Same(stop),
-                Outcome::SameError(e) => Agreement::SameError(e),
-                Outcome::Diverged { what, low, ssa } => {
-                    return Err(Divergence2 { what, state: i, low, ssa });
-                }
-            });
+            out.push(
+                match compare_one(&lifted, &ssa, self.bits, st, self.image.as_ref(), &purges) {
+                    Outcome::Same(stop) => Agreement::Same(stop),
+                    Outcome::SameError(e) => Agreement::SameError(e),
+                    Outcome::Diverged { what, low, ssa } => {
+                        return Err(Divergence2 { what, state: i, low, ssa });
+                    }
+                },
+            );
         }
         Ok(out)
     }

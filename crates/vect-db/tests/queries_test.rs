@@ -6,11 +6,18 @@
 //! то, что отдало бы ядро над `Image` с теми же входами, — по `PartialEq`, а не
 //! по счётчикам; и второй вызов запроса берётся из кэша, а не считается заново.
 
-use vect_analysis::{build_ssa, discover_functions, lift_function, recover_cfg, run_passes};
-use vect_db::queries::{Function, cfg, function_bounds, functions, vir_low, vir_ssa, vir_ssa_raw};
+use rustc_hash::FxHashMap;
+use vect_analysis::{
+    LiftedFunc, build_ssa_with_purges, discover_functions, lift_function, recover_cfg, run_passes,
+    stack_purge,
+};
+use vect_db::queries::{
+    Function, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa, vir_ssa_raw,
+};
 use vect_db::{Database, ImageInput, open};
 use vect_disasm::Disassembler;
 use vect_image::Image;
+use vect_ir::{OpCode, Space};
 use vect_lift::x86::X86Lifter;
 
 const IMAGES: &[&str] = &[r"C:\Windows\System32\notepad.exe", r"C:\Windows\SysWOW64\notepad.exe"];
@@ -48,6 +55,31 @@ impl Direct {
     fn limit(&self, entry: u64) -> Option<u64> {
         self.bounds.iter().find(|(b, _)| *b == entry).map(|(_, e)| *e)
     }
+
+    /// Таблица снятий по Low, ядрами: каждая константная цель `Call` из
+    /// `found` поднимается заново, и её `stack_purge` — запись по адресу
+    /// вызова (нули не хранятся) — то, что делает запрос `call_purges`.
+    fn purges(
+        &self,
+        image: &Image,
+        lifter: &X86Lifter,
+        low: &LiftedFunc,
+        found: &[u64],
+    ) -> FxHashMap<u64, u32> {
+        let mut out = FxHashMap::default();
+        for (id, op) in low.ir.ops() {
+            let Some(t) = op.inputs.first().filter(|t| t.space == Space::Const) else { continue };
+            if op.code != OpCode::Call || found.binary_search(&t.offset).is_err() {
+                continue;
+            }
+            let cfg = recover_cfg(image, &self.dis, t.offset, self.limit(t.offset));
+            let purge = stack_purge(&lift_function(image, &self.dis, &cfg, lifter)).unwrap_or(0);
+            if purge != 0 {
+                out.insert(low.ir.addr_of(id), purge);
+            }
+        }
+        out
+    }
 }
 
 #[test]
@@ -69,16 +101,27 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
         let direct = Direct::of(image);
         let lifter = X86Lifter::new(image.bits());
         let started = std::time::Instant::now();
-        let sample: Vec<u64> = functions(&db, img).iter().copied().take(SAMPLE).collect();
+        let found = functions(&db, img);
+        let sample: Vec<u64> = found.iter().copied().take(SAMPLE).collect();
         assert_eq!(sample.len(), SAMPLE, "{path}");
         let mut ssa_ok = 0usize;
+        let mut purged = 0usize;
         for entry in sample {
             let f = Function::new(&db, entry);
             let expected_cfg = recover_cfg(image, &direct.dis, entry, direct.limit(entry));
             assert_eq!(cfg(&db, img, f), &expected_cfg, "{path}: cfg of {entry:#x}");
             let expected_low = lift_function(image, &direct.dis, &expected_cfg, &lifter);
             assert_eq!(vir_low(&db, img, f), &expected_low, "{path}: vir_low of {entry:#x}");
-            let expected_raw = build_ssa(&expected_low, &expected_cfg, &lifter.layout());
+            // Таблица снятий (B1, задача 3b) — тот же вход у запроса и у ядра.
+            let expected_purges = direct.purges(image, &lifter, &expected_low, found);
+            assert_eq!(call_purges(&db, img, f), &expected_purges, "{path}: purges of {entry:#x}");
+            purged += usize::from(!expected_purges.is_empty());
+            let expected_raw = build_ssa_with_purges(
+                &expected_low,
+                &expected_cfg,
+                &lifter.layout(),
+                &expected_purges,
+            );
             assert_eq!(
                 vir_ssa_raw(&db, img, f),
                 &expected_raw,
@@ -91,7 +134,10 @@ fn cfg_vir_low_and_vir_ssa_agree_with_the_cores_on_the_first_functions() {
             assert_eq!(vir_ssa(&db, img, f), &expected_ssa, "{path}: vir_ssa of {entry:#x}");
             ssa_ok += usize::from(expected_ssa.is_ok());
         }
-        eprintln!("{path}: {SAMPLE} functions, {ssa_ok} with SSA, in {:?}", started.elapsed());
+        eprintln!(
+            "{path}: {SAMPLE} functions, {ssa_ok} with SSA, {purged} with callee purges, in {:?}",
+            started.elapsed()
+        );
     });
 }
 

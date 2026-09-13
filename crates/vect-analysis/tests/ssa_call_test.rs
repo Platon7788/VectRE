@@ -4,8 +4,12 @@
 //! вызова. Мутация — SSA без версий вызова — расходится с Low у оракула 2.
 
 use iced_x86::code_asm::*;
+use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::{Outcome, compare_one};
-use vect_analysis::{CodeSource, LiftedFunc, build_ssa, lift_function, recover_cfg, run_passes};
+use vect_analysis::{
+    CodeSource, LiftedFunc, build_ssa, build_ssa_with_purges, lift_function, recover_cfg,
+    run_passes, stack_purge,
+};
 use vect_disasm::Disassembler;
 use vect_ir::{Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, ValueId, Varnode};
 use vect_lift::x86::{X86Lifter, regfile};
@@ -13,6 +17,9 @@ use vect_vir_interp::clobber::volatile_slots;
 use vect_vir_interp::states::{self, DATA};
 
 const ORIGIN: u64 = 0x1_4000_1000;
+/// База 32-битного кода: адреса переходов в 32-битном режиме — четыре
+/// байта, и `ORIGIN` в них не помещается.
+const ORIGIN32: u64 = 0x40_1000;
 
 const RAX: Varnode = Varnode { space: Space::Register, offset: 0, size: 8 };
 const RBX: Varnode = Varnode { space: Space::Register, offset: 24, size: 8 };
@@ -39,15 +46,30 @@ fn build(
     bits: u32,
     f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
 ) -> (LiftedFunc, SsaFunc) {
+    build_with(bits, f, &FxHashMap::default())
+}
+
+/// Как [`build`], но с таблицей снятий (B1, задача 3b): `build_ssa` — это
+/// `build_ssa_with_purges` с пустой таблицей, и здесь это видно.
+fn build_with(
+    bits: u32,
+    f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    purges: &FxHashMap<u64, u32>,
+) -> (LiftedFunc, SsaFunc) {
     let mut a = CodeAssembler::new(bits).expect("assembler");
     f(&mut a).expect("assembles");
-    let code = Slice { base: ORIGIN, bytes: a.assemble(ORIGIN).expect("encodes") };
+    let origin = if bits == 32 { ORIGIN32 } else { ORIGIN };
+    let code = Slice { base: origin, bytes: a.assemble(origin).expect("encodes") };
     let dis = Disassembler::new(bits).expect("valid bitness");
-    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    let cfg = recover_cfg(&code, &dis, origin, None);
     let lifter = X86Lifter::new(bits);
     let lifted = lift_function(&code, &dis, &cfg, &lifter);
     assert!(lifted.is_complete());
-    let ssa = build_ssa(&lifted, &cfg, &lifter.layout()).expect("builds");
+    let ssa = if purges.is_empty() {
+        build_ssa(&lifted, &cfg, &lifter.layout()).expect("builds")
+    } else {
+        build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), purges).expect("builds")
+    };
     ssa.validate().expect("valid SSA");
     (lifted, ssa)
 }
@@ -180,7 +202,8 @@ fn without_call_versions_the_oracle_diverges_on_the_stored_rax() {
         .expect("mov rax, 1");
     ssa.replace_uses(returned, before);
     let st = &states::states()[0];
-    match compare_one(&lifted, &ssa, 64, st, None) {
+    let none = FxHashMap::default();
+    match compare_one(&lifted, &ssa, 64, st, None, &none) {
         Outcome::Diverged { what, .. } => {
             assert!(what.starts_with("память"), "расхождение по памяти, а не {what}")
         }
@@ -189,5 +212,111 @@ fn without_call_versions_the_oracle_diverges_on_the_stored_rax() {
     // Та же функция без мутации — согласна.
     let (lifted, mut ssa) = build(64, store_after_call);
     run_passes(&mut ssa);
-    assert!(matches!(compare_one(&lifted, &ssa, 64, st, None), Outcome::Same(_)));
+    assert!(matches!(compare_one(&lifted, &ssa, 64, st, None, &none), Outcome::Same(_)));
+}
+
+// ── B1, задача 3b: снятие аргументов вызываемым ──────────────────────────
+
+/// `stack_purge` по Low: `ret 8` → 8, `ret` → 0, без `ret` → нет, два `ret`
+/// с разными `imm` → нет.
+#[test]
+fn stack_purge_reads_ret_imm_from_the_low_ir() {
+    let (ret8, _) = build(32, |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret_1(8)
+    });
+    assert_eq!(stack_purge(&ret8), Some(8));
+
+    let (plain, _) = build(32, |a| a.ret());
+    assert_eq!(stack_purge(&plain), Some(0));
+    let (plain64, _) = build(64, |a| a.ret());
+    assert_eq!(stack_purge(&plain64), Some(0));
+
+    let (none, _) = build(64, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top)?;
+        a.jmp(top)
+    });
+    assert_eq!(stack_purge(&none), None);
+
+    let (mixed, _) = build(32, |a| {
+        let mut other = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(other)?;
+        a.ret_1(8)?;
+        a.set_label(&mut other)?;
+        a.ret_1(16)
+    });
+    assert_eq!(stack_purge(&mixed), None, "два ret с разными imm не согласны");
+
+    let (agree, _) = build(32, |a| {
+        let mut other = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(other)?;
+        a.ret_1(12)?;
+        a.set_label(&mut other)?;
+        a.ret_1(12)
+    });
+    assert_eq!(stack_purge(&agree), Some(12), "два одинаковых ret imm согласны");
+}
+
+/// x86 `push 1; push 2; call g; ret`, где `g` — `ret 8`: с таблицей `{call:
+/// 8}` операция построителя после вызова прибавляет `4 + 8 = 12`, а не 4.
+fn call_g_ret8(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    let mut g = a.create_label();
+    a.push(1)?;
+    a.push(2)?;
+    a.call(g)?;
+    a.ret()?;
+    a.set_label(&mut g)?;
+    a.ret_1(8)
+}
+
+/// Адрес инструкции `call` в функции [`call_g_ret8`]: единственный `Call`.
+fn call_addr(ssa: &SsaFunc) -> u64 {
+    ops(ssa).find(|op| op.code == OpCode::Call).expect("вызов").addr
+}
+
+#[test]
+fn the_builder_adds_the_purge_to_the_pop_after_the_call() {
+    let (_, plain) = build(32, call_g_ret8);
+    let at = call_addr(&plain);
+    let pop = |ssa: &SsaFunc| {
+        ops(ssa)
+            .find(|op| op.code == OpCode::IntAdd && op.addr == at)
+            .expect("возврат стека")
+            .inputs[1]
+    };
+    assert_eq!(pop(&plain), Operand::Const { value: 4, size: 4 }, "без таблицы — только адрес");
+
+    let table = FxHashMap::from_iter([(at, 8u32)]);
+    let (_, purged) = build_with(32, call_g_ret8, &table);
+    assert_eq!(pop(&purged), Operand::Const { value: 12, size: 4 }, "{purged}");
+}
+
+#[test]
+fn the_oracle_agrees_when_both_sides_share_the_purge_table_and_diverges_otherwise() {
+    let (lifted, plain) = build(32, call_g_ret8);
+    let at = call_addr(&plain);
+    let table = FxHashMap::from_iter([(at, 8u32)]);
+    let (_, mut ssa) = build_with(32, call_g_ret8, &table);
+    run_passes(&mut ssa);
+    let st = &states::states()[0];
+    assert!(
+        matches!(compare_one(&lifted, &ssa, 32, st, None, &table), Outcome::Same(_)),
+        "{:?}",
+        compare_one(&lifted, &ssa, 32, st, None, &table)
+    );
+    // Мутация: таблица только у SSA — Low снимает четыре байта, SSA
+    // двенадцать, и `ret` вызывающего читает разные адреса возврата.
+    let none = FxHashMap::default();
+    assert!(
+        matches!(compare_one(&lifted, &ssa, 32, st, None, &none), Outcome::Diverged { .. }),
+        "{:?}",
+        compare_one(&lifted, &ssa, 32, st, None, &none)
+    );
+    // И наоборот: таблица только у Low.
+    let (_, mut plain) = build(32, call_g_ret8);
+    run_passes(&mut plain);
+    assert!(matches!(compare_one(&lifted, &plain, 32, st, None, &table), Outcome::Diverged { .. }));
 }

@@ -8,6 +8,8 @@
 
 use std::path::Path;
 
+use rustc_hash::FxHashMap;
+
 use vect_analysis::oracle2::{ImageMap, Outcome, compare_one};
 use vect_analysis::{FlagMetrics, build_ssa, flag_metrics, lift_function, recover_cfg, run_passes};
 use vect_disasm::Disassembler;
@@ -187,14 +189,16 @@ fn the_image_is_what_a_real_function_reads_not_invented_bytes() {
 
     let mut differs = 0;
     let mut first: Option<u64> = None;
+    // Без таблицы снятий: x64, вызываемые ничего не снимают.
+    let purges = FxHashMap::default();
     for &(start, end) in &bounds {
         let cfg = recover_cfg(&image, &dis, start, Some(end));
         let lifted = lift_function(&image, &dis, &cfg, &lifter);
         let Ok(mut ssa) = build_ssa(&lifted, &cfg, &layout) else { continue };
         run_passes(&mut ssa);
         for (i, st) in used.iter().enumerate() {
-            let without = compare_one(&lifted, &ssa, image.bits(), st, None);
-            let with = compare_one(&lifted, &ssa, image.bits(), st, Some(&map));
+            let without = compare_one(&lifted, &ssa, image.bits(), st, None, &purges);
+            let with = compare_one(&lifted, &ssa, image.bits(), st, Some(&map), &purges);
             for (name, outcome) in [("без карты", &without), ("с картой", &with)] {
                 if let Outcome::Diverged { what, low, ssa } = outcome {
                     panic!("{start:#x}, состояние #{i}, {name}: {what}: Low {low}, SSA {ssa}");
@@ -263,10 +267,11 @@ fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_do
     // расхождение — синтетический вход исполняется как в Low.
     let map = ImageMap::from(&image);
     let states = states::states();
+    let purges = FxHashMap::default();
     let check = |ssa: &vect_ir::SsaFunc| {
         for (i, st) in states[..4].iter().enumerate() {
             if let Outcome::Diverged { what, low, ssa } =
-                compare_one(&lifted, ssa, image.bits(), st, Some(&map))
+                compare_one(&lifted, ssa, image.bits(), st, Some(&map), &purges)
             {
                 panic!("состояние #{i}: {what}: Low {low}, SSA {ssa}");
             }

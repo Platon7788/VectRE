@@ -19,6 +19,8 @@ iced-x86.workspace      = true
 thiserror.workspace     = true
 # Запрос `frame` (B1, задача 3): `Frame`, `Partial`, `analyze_frame`.
 vect-decomp.workspace   = true
+# Таблица снятий `call_purges` (B1, задача 3b) — тот же тип, что у ядра.
+rustc-hash.workspace    = true
 
 [dev-dependencies]
 # Тест листинга сверяет его с текстом `vect_print::vir`: `vect-print` зависит

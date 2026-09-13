@@ -2,8 +2,9 @@
 //! настоящем SSA из ассемблера — Win64 и x86, сбалансированные и нет.
 
 mod common;
-use common::{budget, build};
+use common::{ORIGIN, budget, build, build_from, build_with_purges};
 use iced_x86::code_asm::*;
+use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::{STACK, seed_machine};
 use vect_decomp::DiagnosticKind;
 use vect_decomp::abi::{Abi, RBX};
@@ -408,4 +409,196 @@ fn an_exhausted_budget_is_a_diagnostic_not_a_panic() {
     let p = analyze_frame(&ssa, &Abi::for_bits(64), tiny);
     assert!(!p.done);
     assert!(p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted));
+}
+
+// ── B1, задача 3b: снятие вызываемым, хвостовые выходы, указатель в цикле ──
+
+/// x86 `push 1; push 2; call g; ret`, где `g` — `ret 8`: без таблицы снятий
+/// кадр «несбалансирован на −8», с таблицей `{call: 8}` — сбалансирован,
+/// `calls[0].purge == 8`, `cleanup == 0` (вызывающий ничего не чистит).
+#[test]
+fn x86_callee_popped_arguments_balance_the_frame_and_are_the_call_site_purge() {
+    let code = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        let mut g = a.create_label();
+        a.push(1)?;
+        a.push(2)?;
+        a.call(g)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret_1(8)
+    };
+    let plain = build(32, code);
+    let p = analyze_frame(&plain, &Abi::for_bits(32), budget());
+    assert!(!p.value.balanced, "без таблицы стек после вызова ниже входа на 8");
+    assert_eq!(p.value.calls[0].purge, 0);
+    assert!(p.diagnostics.iter().any(|d| d.message.contains("-8")), "{:?}", p.diagnostics);
+
+    let at = p.value.calls[0].at;
+    let purged = build_with_purges(32, code, &FxHashMap::from_iter([(at, 8u32)]));
+    let p = analyze_frame(&purged, &Abi::for_bits(32), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    let f = p.value;
+    assert!(f.balanced);
+    assert_eq!(f.purge, Some(0));
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0].purge, 8);
+    assert_eq!(f.calls[0].cleanup, 0);
+    assert_eq!(f.calls[0].sp, Some(-8));
+    assert_eq!(
+        f.calls[0].stack_args,
+        vec![StackArg { index: 0, size: 4 }, StackArg { index: 1, size: 4 }]
+    );
+}
+
+/// Win64 `call rbx; ret` — у вызова purge 0: x64 ничего не снимает.
+#[test]
+fn win64_call_site_purge_is_zero() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 40)?;
+        a.call(rbx)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    let f = analyze_frame(&ssa, &Abi::for_bits(64), budget()).value;
+    assert_eq!(f.calls[0].purge, 0);
+    assert!(f.balanced);
+}
+
+/// Хвостовой вызов: `mov eax, ecx; jmp <вне функции>` — выход без `Return`,
+/// SP в точке перехода равен SP входа: `tails == [(addr, Known(0))]`,
+/// сбалансирован, `purge == None`, `done`.
+#[test]
+fn a_tail_jump_with_the_entry_sp_is_a_balanced_exit() {
+    let ssa = build(64, |a| {
+        a.mov(eax, ecx)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    let f = p.value;
+    assert_eq!(f.tails.len(), 1);
+    assert_eq!(f.tails[0].1, Rel::Known(0));
+    assert!(f.returns.is_empty());
+    assert!(f.balanced);
+    assert_eq!(f.purge, None);
+}
+
+/// `jmp` на блок *ниже* входа, который `recover_cfg` прошёл (`g: ret` лежит
+/// перед `f: mov eax, ecx; jmp g`), — внутреннее ребро, не хвост: выход —
+/// `ret` в `g`, кадр сбалансирован, `tails` пуст.
+#[test]
+fn a_jump_to_a_block_below_the_entry_is_an_edge_not_a_tail() {
+    let ssa = build_from(
+        64,
+        1,
+        |a| {
+            let mut g = a.create_label();
+            a.set_label(&mut g)?;
+            a.ret()?;
+            a.mov(eax, ecx)?;
+            a.jmp(g)
+        },
+        &FxHashMap::default(),
+    );
+    assert_eq!(ssa.entry_addr, ORIGIN + 1);
+    assert!(ssa.blocks.iter().any(|b| b.start < ssa.entry_addr), "блок ниже входа");
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(p.value.tails.is_empty());
+    assert_eq!(p.value.returns.len(), 1);
+    assert!(p.value.balanced);
+}
+
+/// Условный хвост: `test ecx, ecx; jz <вне>; ret` — и `CBranch` наружу
+/// выход; `Return` даёт `purge`, оба выхода сходятся.
+#[test]
+fn a_conditional_jump_out_of_the_function_is_a_tail_too() {
+    let ssa = build(64, |a| {
+        a.test(ecx, ecx)?;
+        a.jz(ORIGIN + 0x1000)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert_eq!(p.value.tails, vec![(ORIGIN + 2, Rel::Known(0))]);
+    assert_eq!(p.value.returns.len(), 1);
+    assert_eq!(p.value.purge, Some(0));
+    assert!(p.value.balanced);
+}
+
+/// Несбалансированный хвост: `push rax; jmp <вне>` — SP в точке перехода
+/// смещён, диагностика по адресу перехода, `balanced == false`.
+#[test]
+fn a_tail_jump_with_a_shifted_sp_is_named_not_silent() {
+    let ssa = build(64, |a| {
+        a.push(rax)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(!p.done);
+    assert!(!p.value.balanced);
+    assert_eq!(p.value.tails, vec![(ORIGIN + 1, Rel::Known(-8))]);
+    assert!(
+        p.diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::FrameUnbalanced && d.addr == ORIGIN + 1),
+        "{:?}",
+        p.diagnostics
+    );
+}
+
+/// Хвост после `pop`: `push rbx; …; pop rbx; jmp <вне>` — SP в точке
+/// перехода снова у входа: последняя запись SP в блоке перед переходом.
+#[test]
+fn a_tail_jump_reads_the_last_sp_write_before_it() {
+    let ssa = build(64, |a| {
+        a.push(rbx)?;
+        a.mov(ebx, ecx)?;
+        a.pop(rbx)?;
+        a.jmp(ORIGIN + 0x1000)
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert_eq!(p.value.tails[0].1, Rel::Known(0));
+}
+
+/// `Known(k) ⊔ Indexed(k)` — `Indexed(k)`: указатель на слот, двигающийся в
+/// цикле, — индексированный доступ с базой `k`, а не потеря. Разные базы —
+/// по-прежнему `Lost`.
+#[test]
+fn joining_known_with_indexed_at_the_same_base_is_indexed() {
+    assert_eq!(Rel::Known(-32).join(Rel::Indexed(-32)), Rel::Indexed(-32));
+    assert_eq!(Rel::Indexed(-32).join(Rel::Known(-32)), Rel::Indexed(-32));
+    assert_eq!(Rel::Known(-32).join(Rel::Indexed(-24)), Rel::Lost);
+    assert_eq!(Rel::Known(8).join(Rel::Known(16)), Rel::Lost);
+    assert_eq!(Rel::Bottom.join(Rel::Indexed(4)), Rel::Indexed(4));
+}
+
+/// `rep movsb` в локальный буфер: указатель назначения начинает `Known(-32)`,
+/// в теле витка — `Indexed(-32)`, на φ витка сходится обратно в `Indexed`:
+/// слот по −32 `indexed`, кадр `done`.
+#[test]
+fn a_rep_movs_into_a_local_buffer_is_an_indexed_slot_not_a_loss() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 32)?;
+        a.mov(rsi, rcx)?;
+        a.mov(rdi, rsp)?;
+        a.mov(ecx, 16)?;
+        a.rep().movsb()?;
+        a.add(rsp, 32)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(
+        p.done,
+        "{:?}
+{ssa}",
+        p.diagnostics
+    );
+    let f = p.value;
+    assert!(f.balanced);
+    let buf = f.slots.iter().find(|s| s.offset == -32).unwrap_or_else(|| panic!("{:?}", f.slots));
+    assert!(buf.indexed);
+    assert_eq!(buf.kind, SlotKind::Local);
+    assert!(f.rel.iter().all(|r| *r != Rel::Lost), "{:?}", f.rel);
 }

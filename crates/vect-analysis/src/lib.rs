@@ -23,6 +23,13 @@
 //! Всё это — `fn(&…) -> …` или `fn(&mut SsaFunc) -> …`: ни один не берёт образ,
 //! диск или машину.
 //!
+//! Стадия B1 (задача 3b) добавила [`stack_purge`] — `ret imm` функции по её
+//! Low — и [`build_ssa_with_purges`]: та же SSA, но за `Call` по адресу из
+//! таблицы построитель двигает SP ещё и на снятые вызываемым аргументы.
+//! [`build_ssa`] — она же с пустой таблицей. Кто заполняет таблицу — тот,
+//! кто видит тела вызываемых (`vect-db`: `call_purges` по `vir_low` цели);
+//! ядро само по-прежнему внутрипроцедурно.
+//!
 //! Стадия A4 обернула каждое из них в запрос `salsa` в крейте `vect-db` — и
 //! ядра этого не заметили. Так и должно оставаться: **ядро базу не видит**.
 //! Байты приходят через [`CodeSource`] (в `vect-db` его реализует источник
@@ -54,6 +61,7 @@ mod discovery;
 mod lift_function;
 pub mod oracle2;
 mod passes;
+mod purge;
 mod ssa_build;
 mod ssa_metrics;
 
@@ -62,5 +70,6 @@ pub use code_source::CodeSource;
 pub use discovery::{direct_call_targets, discover_functions};
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
-pub use ssa_build::{SsaBuildError, build_ssa};
+pub use purge::stack_purge;
+pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_purges};
 pub use ssa_metrics::{FlagMetrics, flag_metrics};
