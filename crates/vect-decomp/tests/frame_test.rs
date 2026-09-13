@@ -112,6 +112,8 @@ fn win64_call_site_sees_its_sp_and_a_fifth_stack_argument() {
     assert_eq!(c.cleanup, 0);
     assert_eq!(c.stack_args, vec![StackArg { index: 4, size: 4 }]);
     assert!(f.slots.iter().any(|s| s.offset == -8 && s.kind == SlotKind::Outgoing));
+    // Адрес возврата кладёт сам `call` — слота по `[entry-48]` нет.
+    assert!(!f.slots.iter().any(|s| s.offset == -48), "{:?}", slot_kinds(&f));
 }
 
 /// x86 cdecl-вызов: `push 2; push 1; call rel; add esp, 8; ret` — два стековых аргумента и cleanup 8.
@@ -134,6 +136,8 @@ fn x86_pushes_are_outgoing_arguments_and_add_esp_is_the_cleanup() {
     assert!(c.target.is_some());
     assert_eq!(c.cleanup, 8);
     assert_eq!(c.stack_args, vec![StackArg { index: 0, size: 4 }, StackArg { index: 1, size: 4 }]);
+    // Адрес возврата кладёт сам `call` — слота по `[entry-12]` нет.
+    assert!(!f.slots.iter().any(|s| s.offset == -12), "{:?}", slot_kinds(&f));
 }
 
 /// `and rsp, -16` делает SP неизвестным: диагностика, `balanced == false`, но ответ есть.
@@ -153,17 +157,82 @@ fn aligning_the_stack_is_reported_not_refused() {
     assert!(p.value.balanced);
     assert_eq!(p.value.returns[0].1, Rel::Known(8));
     assert!(!p.value.slots.iter().any(|s| s.kind == SlotKind::Local));
-    // Запись в rsp, потерявшая смещение (`and rsp, -16`): FrameUnbalanced по адресу `and`.
+    // `and rsp, -16` само по себе не диагностика: смещение потеряно, но
+    // мешает это только доступу `mov [rsp], rcx` — FrameUnbalanced по адресу
+    // этой записи (первый `Store` после `and`), а не по адресу `and`.
     let and_addr =
         ssa.blocks.iter().flat_map(|b| &b.ops).find(|o| o.code == OpCode::IntAnd).unwrap().addr;
+    let store_addr = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find(|o| o.code == OpCode::Store && o.addr > and_addr)
+        .unwrap()
+        .addr;
+    let unbalanced: Vec<u64> = p
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == DiagnosticKind::FrameUnbalanced)
+        .map(|d| d.addr)
+        .collect();
+    assert_eq!(unbalanced, vec![store_addr], "{:?}", p.diagnostics);
+    assert!(!p.done);
+}
+
+/// `mov rax, rsp; and rax, 0xF; mov [DATA], rax; ret` — маска над копией SP,
+/// использованная как значение, а не адрес: кадр цел, диагностик нет.
+#[test]
+fn a_masked_copy_of_sp_used_as_a_value_is_not_a_loss() {
+    let ssa = build(64, |a| {
+        a.mov(rax, rsp)?;
+        a.and(rax, 0xF)?;
+        a.mov(qword_ptr(0x1_4001_0000u64), rax)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(p.diagnostics.is_empty());
+    assert!(p.value.balanced);
+}
+
+/// `sub rsp, 8; ret` — выход известен, но не сходится: `balanced == false`
+/// обязан назвать причину.
+#[test]
+fn a_shifted_sp_at_ret_is_named_not_silent() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 8)?;
+        a.ret()
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(!p.value.balanced);
+    assert!(!p.done);
+    assert_eq!(p.value.returns[0].1, Rel::Known(0));
     assert!(
         p.diagnostics
             .iter()
-            .any(|d| d.kind == DiagnosticKind::FrameUnbalanced && d.addr == and_addr),
+            .any(|d| d.kind == DiagnosticKind::FrameUnbalanced && d.addr == p.value.returns[0].0),
         "{:?}",
         p.diagnostics
     );
+}
+
+/// Функция без `Return` (`top: jmp top`) — `purge` нет, и об этом сказано.
+#[test]
+fn a_function_without_a_return_says_so() {
+    let ssa = build(64, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top)?;
+        a.jmp(top)
+    });
+    let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert_eq!(p.value.purge, None);
+    assert!(!p.value.balanced);
     assert!(!p.done);
+    assert!(
+        p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced),
+        "{:?}",
+        p.diagnostics
+    );
 }
 
 /// Цикл с push без pop на одном из путей: φ по SP расходится → Top → Unbalanced.

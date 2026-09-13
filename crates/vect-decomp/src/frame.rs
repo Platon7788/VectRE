@@ -4,54 +4,58 @@
 //! Ядро чистое: на входе SSA после проходов (`run_passes`), `Abi` и бюджет;
 //! базу не видит. Всё, что оно знает о стеке, — это [`Rel`]: каждое значение
 //! либо ещё не посчитано (`Bottom`), либо равно «SP на входе + k»
-//! (`Known(k)`), либо не выражается так (`Top`). Слоты, аргументы вызовов и
-//! баланс выхода — следствия этого отношения.
+//! (`Known(k)`), либо получено из такого, но смещение потеряно (`Lost`),
+//! либо к SP не относится вовсе (`Top`). Слоты, аргументы вызовов и баланс
+//! выхода — следствия этого отношения.
 //!
 //! # Алгоритм `analyze_frame`
 //!
 //! 1. **Начало.** `rel[v] = Bottom` для всех значений; `Origin::Entry` со
 //!    `Location::Slot(abi.sp)` — `Known(0)`; остальные `Entry` и все
 //!    `Origin::Call` — `Top` (что вызываемый оставил в регистре, к SP не
-//!    относится).
+//!    относится). Порядок решётки: `Bottom < Known(k), Top < Lost` — `Lost`
+//!    сверху, потому что «было SP, стало неизвестно что» — самое сильное из
+//!    того, что можно сказать.
 //! 2. **Неподвижная точка.** Итерации по блокам в порядке `ssa.blocks` — RPO
 //!    не нужен, итерации идут до неподвижной точки; `meter.tick()` на
 //!    итерацию, `meter.spend_ops(1)` на операцию, исчерпание — остановка с
-//!    `BudgetExhausted`. φ — `join` по аргументам. Операция — правило по коду:
-//!    `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/`IntAdd(Const c, v)` →
-//!    `Known(k + sext(c))`, `IntSub(v, Const c)` → `Known(k − sext(c))`, где
-//!    `sext` — по `size` константы (`0xFFFF_FFF8:4` — это −8);
-//!    `SubPiece(v, Const 0)` при `out.size == ptr` → `rel(v)` (x86 читает
-//!    `esp` как младшие четыре байта восьмибайтового слота); `Piece(hi, lo)`
-//!    при `lo.size == ptr` → `rel(lo)` (x86 пишет `esp` обратно в слот);
-//!    `IntZExt`/`IntSExt` при `in.size == ptr` → `rel(v)`; всё остальное с
-//!    выходом → `Top`. Константа — не кадр: у неё нет `ValueId`.
+//!    `BudgetExhausted`. φ — `join` по аргументам: `Bottom` нейтрален,
+//!    `Known(a) ⊔ Known(a)` — `Known`, `Top ⊔ Top` — `Top`, всё остальное —
+//!    `Lost` (расходящиеся смещения, SP на одном пути и не-SP на другом).
+//!    Операция — аффинные правила по коду, сдвигающие `Known` и пропускающие
+//!    `Lost`/`Top` как есть: `Copy` → `rel(in0)`; `IntAdd(v, Const c)`/
+//!    `IntAdd(Const c, v)` → `Known(k + sext(c))`, `IntSub(v, Const c)` →
+//!    `Known(k − sext(c))`, где `sext` — по `size` константы
+//!    (`0xFFFF_FFF8:4` — это −8); `SubPiece(v, Const 0)` при `out.size ==
+//!    ptr` → `rel(v)` (x86 читает `esp` как младшие четыре байта
+//!    восьмибайтового слота); `Piece(hi, lo)` при `lo.size == ptr` →
+//!    `rel(lo)` (x86 пишет `esp` обратно в слот); `IntZExt`/`IntSExt` при
+//!    `in.size == ptr` → `rel(v)`. `Load` → `Top`: что лежит в памяти, к SP
+//!    не относится, даже если адрес — слот. Всё остальное с выходом
+//!    (неаффинное: `and`, `xor`, сложение двух значений, умножение,
+//!    сравнение…) — `Lost`, если хоть один вход `Known` или `Lost`, иначе
+//!    `Top`. Константа — не кадр: у неё нет `ValueId`.
 //!
-//!    **Потеря SP.** Операция или φ с выходом в слот SP, чей `rel` стал `Top`
-//!    (`sub rsp, rax`, `mov rsp, <Top>`, расходящаяся φ), — диагностика
-//!    `FrameUnbalanced` по адресу операции (у φ — начало блока), по одной на
-//!    адрес. Записи в другие слоты, ставшие `Top`, не диагностируются —
-//!    арифметика над указателем кадра (`lea rax, [rsp+rcx*8]`, канарейка
-//!    `xor rax, rsp`) — обычное дело.
-//!
-//!    Есть и второе правило потери, которого бриф не знал. После протяжки
-//!    копий и DCE на x64 промежуточные версии `rsp` *не существуют*:
+//!    **Потеря SP** сама по себе не диагностируется — только там, где она
+//!    мешает: `Load`/`Store` по адресу `Lost` (шаг 3), SP на выходе `Lost`
+//!    или `Top` (шаг 4), SP в точке вызова `Lost` (шаг 5 — `sp = None`).
+//!    Так `xor rax, rsp` (канарейка) и `and rax, 0xF` над копией SP,
+//!    записанные как *значения*, ничего не ломают, а `and rsp, −16` с
+//!    последующим `mov [rsp], rcx` ломает ровно тот доступ, чей адрес
+//!    потерян. Почему не «запись в слот SP, ставшая `Lost`»: после
+//!    протяжки копий и DCE на x64 промежуточных версий `rsp` *нет* —
 //!    лифтер считает `sub rsp, 32` во временную (`t = rsp − 32; rsp = Copy
-//!    t`), протяжка направляет читателей на `t`, а DCE снимает мёртвую
-//!    копию. Слот SP получают только φ и последняя версия перед `Return`.
-//!    Поэтому `and rsp, −16` по слоту не виден — а это единственный
-//!    способ потерять смещение, при котором функция может остаться
-//!    сбалансированной (через `rbp`) и молча спрятать локальные под
-//!    выравниванием. Правило: `IntAnd(Known, Const)` → `Top` диагностируется
-//!    как потеря смещения там же, где сложился `and`. Маскирование
-//!    SP-производного значения — всегда переадресация (сам SP или буфер под
-//!    выравниванием), и слоты ниже этой точки ядро назвать не сможет —
-//!    диагностика честна в обоих случаях. На x86 записи `esp` — всегда
-//!    `Piece` в слот, там достаточно первого правила.
+//!    t`), протяжка направляет читателей на `t`, DCE снимает мёртвую копию,
+//!    и слот SP получают только φ и последняя версия перед `Return`.
+//!    `sub rsp, rax`, `mov rsp, rcx`, `and rsp, −16` по слоту невидимы;
+//!    `Lost` же течёт по значениям и доходит до каждого их использования.
 //! 3. **Доступы.** Один проход: `Load`/`Store` с адресом `Operand::Value(a)`
 //!    и `rel[a] == Known(k)` — доступ `(k, size, чтение|запись, что
 //!    записано)`. Исключение — `Store` с тем же `addr`, что у идущего следом
 //!    `Call`/`CallInd`: адрес возврата кладёт сам вызов, это не слот
-//!    функции. Адрес `Top` — «не кадр», доступ не записывается.
+//!    функции. Адрес `Top` — «не кадр», доступ не записывается; адрес `Lost`
+//!    — доступ к кадру с потерянным смещением: `FrameUnbalanced` по адресу
+//!    операции, по одной на операцию, и доступ тоже не записывается.
 //! 4. **`Return`.** SP *до* `ret` — `rel` адреса того `Load`, что определяет
 //!    операнд `Return` (после протяжки копий это либо сама версия SP, либо
 //!    её `SubPiece`); SP *после* — `rel` последней операции блока перед
@@ -59,14 +63,17 @@
 //!    эта версия живёт, потому что SP жив на выходе). `step = after −
 //!    before`, `purge = step − ptr`; `purge` — от первого `Return` с
 //!    известным шагом, `None`, если такого нет. Разные `purge` —
-//!    `FrameUnbalanced` («разные `ret imm`»); `Top`/`Bottom` на выходе —
-//!    `FrameUnbalanced` по адресу `Return`. `balanced` — все `returns` равны
+//!    `FrameUnbalanced` («разные `ret imm`»); `Lost`/`Top`/`Bottom` на
+//!    выходе — `FrameUnbalanced` по адресу `Return`; SP до `ret`, известный,
+//!    но не равный SP входа (`sub rsp, 8; ret`, `push rbx; ret`), — тоже:
+//!    `balanced` ниже станет `false`, и причина должна быть названа.
+//!    `balanced` — все `returns` равны
 //!    `Known(ptr + purge)` (при `purge == None` — `false`). Функция без
 //!    `Return` — `purge = None`, `balanced = false`, и об этом сказано
 //!    диагностикой: `done = false` без причины нарушил бы контракт крейта.
 //! 5. **`Call`/`CallInd`.** `Store` с `addr == op.addr` перед вызовом —
 //!    адрес возврата: `rel(адрес) = Known(x)` → `sp = Some(x + ptr)` (SP до
-//!    сдвига на адрес возврата). `cleanup` — только x86: `pop` — первая после
+//!    сдвига на адрес возврата; `Lost`/`Top` → `None`). `cleanup` — только x86: `pop` — первая после
 //!    вызова операция с выходом в слот SP и `addr == op.addr` (построитель:
 //!    `esp += 4`), `next` — первая после неё операция того же блока с выходом
 //!    в слот SP и `addr != op.addr`; `cleanup = rel(next) − rel(pop)`, если
@@ -98,30 +105,42 @@
 //!    ответ с посчитанным к тому моменту `rel` и пустым остальным: слоты по
 //!    несошедшемуся `rel` были бы не частичны, а неверны.
 
-use rustc_hash::FxHashSet;
 use vect_ir::{Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
 
 use crate::abi::{Abi, Convention};
 use crate::{Budget, Diagnostic, DiagnosticKind, Exhausted, Meter, Partial};
 
-/// Отношение значения к SP на входе: ещё не посчитано, `SP + k`, или не
-/// выражается так.
+/// Отношение значения к SP на входе.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rel {
+    /// Ещё не посчитано.
     Bottom,
+    /// `SP на входе + k`.
     Known(i64),
+    /// Получено из `Known`, но смещение потеряно: маска, сложение двух
+    /// значений, расходящаяся φ. Доступ по такому адресу — доступ к кадру,
+    /// который ядро не может назвать.
+    Lost,
+    /// К SP не относится: регистр на входе, результат вызова, значение из
+    /// памяти, арифметика над ними и константами.
     Top,
 }
 
 impl Rel {
-    /// Точная верхняя грань: `Bottom` нейтрален, `Known(a) ⊔ Known(b)` —
-    /// `Known` при `a == b`, иначе `Top`.
+    /// Точная верхняя грань: `Bottom` нейтрален, `Known(a) ⊔ Known(a)` —
+    /// `Known`, `Top ⊔ Top` — `Top`, всё остальное — `Lost`.
     pub fn join(self, other: Rel) -> Rel {
         match (self, other) {
             (Rel::Bottom, r) | (r, Rel::Bottom) => r,
             (Rel::Known(a), Rel::Known(b)) if a == b => Rel::Known(a),
-            _ => Rel::Top,
+            (Rel::Top, Rel::Top) => Rel::Top,
+            _ => Rel::Lost,
         }
+    }
+
+    /// Ведёт ли значение род от SP — `Known` или `Lost`.
+    fn descends_from_sp(self) -> bool {
+        matches!(self, Rel::Known(_) | Rel::Lost)
     }
 
     /// Сдвиг на константу: `Known(k)` → `Known(k + d)`, остальное как было.
@@ -156,7 +175,7 @@ pub struct Frame {
     /// у одного шаг SP не известен).
     pub purge: Option<u32>,
     /// Все `returns` — `Known(ptr + purge)`. Адреса `Load`/`Store`, ставшие
-    /// `Top`, баланс не снимают: после `and rsp, -16` с возвратом через
+    /// `Lost`, баланс не снимают: после `and rsp, -16` с возвратом через
     /// `rbp` выход известен, а доступы под выравниванием просто не слоты —
     /// об этом говорит диагностика, не этот флаг.
     pub balanced: bool,
@@ -255,7 +274,7 @@ pub fn analyze_frame(ssa: &SsaFunc, abi: &Abi, budget: Budget) -> Partial<Frame>
     let mut meter = Meter::new(budget);
     let mut diagnostics = Vec::new();
     let mut rel = initial(ssa, abi);
-    if let Err(e) = fixpoint(ssa, abi, &mut rel, &mut meter, &mut diagnostics) {
+    if let Err(e) = fixpoint(ssa, abi, &mut rel, &mut meter) {
         diagnostics.push(Diagnostic {
             kind: DiagnosticKind::BudgetExhausted,
             addr: ssa.entry_addr,
@@ -266,7 +285,7 @@ pub fn analyze_frame(ssa: &SsaFunc, abi: &Abi, budget: Budget) -> Partial<Frame>
     let defs = definitions(ssa);
     let mut calls = call_sites(ssa, abi, &rel, &defs);
     let (returns, purge, balanced) = exits(ssa, abi, &rel, &defs, &mut diagnostics);
-    let slots = slots(ssa, abi, &rel, &defs, &calls);
+    let slots = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
     for c in &mut calls {
         c.stack_args = stack_args(&slots, c, abi);
     }
@@ -333,11 +352,9 @@ fn update(rel: &mut [Rel], v: ValueId, new: Rel) -> bool {
 
 /// Пишет ли операция слот SP.
 fn writes_sp(ssa: &SsaFunc, abi: &Abi, op: &SsaOp) -> bool {
-    op.output.is_some_and(|o| is_sp(ssa, abi, o))
-}
-
-fn is_sp(ssa: &SsaFunc, abi: &Abi, v: ValueId) -> bool {
-    ssa.values.get(v.index()).is_some_and(|d| d.location == Location::Slot(abi.sp))
+    op.output
+        .and_then(|o| ssa.values.get(o.index()))
+        .is_some_and(|d| d.location == Location::Slot(abi.sp))
 }
 
 fn size_of(ssa: &SsaFunc, v: ValueId) -> Option<u16> {
@@ -368,66 +385,56 @@ fn sext(value: u64, size: u16) -> i64 {
     }
 }
 
-/// Правило шага 2 для операции с выходом.
+/// Правило шага 2 для операции с выходом: аффинное — если подошло, иначе
+/// [`derived`].
 fn transfer(ssa: &SsaFunc, abi: &Abi, rel: &[Rel], op: &SsaOp, out: ValueId) -> Rel {
     let ptr = abi.ptr;
-    match op.code {
-        OpCode::Copy => value_in(op, 0).map_or(Rel::Top, |v| rel_of(rel, v)),
+    let affine = match op.code {
+        OpCode::Copy => value_in(op, 0).map(|v| rel_of(rel, v)),
         OpCode::IntAdd => {
-            if let (Some(v), Some(c)) = (value_in(op, 0), const_in(op, 1)) {
-                rel_of(rel, v).shift(c)
-            } else if let (Some(c), Some(v)) = (const_in(op, 0), value_in(op, 1)) {
-                rel_of(rel, v).shift(c)
-            } else {
-                Rel::Top
+            match (value_in(op, 0), const_in(op, 1), const_in(op, 0), value_in(op, 1)) {
+                (Some(v), Some(c), _, _) | (_, _, Some(c), Some(v)) => {
+                    Some(rel_of(rel, v).shift(c))
+                }
+                _ => None,
             }
         }
         OpCode::IntSub => match (value_in(op, 0), const_in(op, 1)) {
-            (Some(v), Some(c)) => rel_of(rel, v).shift(c.wrapping_neg()),
-            _ => Rel::Top,
+            (Some(v), Some(c)) => Some(rel_of(rel, v).shift(c.wrapping_neg())),
+            _ => None,
         },
         OpCode::SubPiece => match (value_in(op, 0), const_in(op, 1)) {
-            (Some(v), Some(0)) if size_of(ssa, out) == Some(ptr) => rel_of(rel, v),
-            _ => Rel::Top,
+            (Some(v), Some(0)) if size_of(ssa, out) == Some(ptr) => Some(rel_of(rel, v)),
+            _ => None,
         },
         OpCode::Piece => match value_in(op, 1) {
-            Some(lo) if size_of(ssa, lo) == Some(ptr) => rel_of(rel, lo),
-            _ => Rel::Top,
+            Some(lo) if size_of(ssa, lo) == Some(ptr) => Some(rel_of(rel, lo)),
+            _ => None,
         },
         OpCode::IntZExt | OpCode::IntSExt => match value_in(op, 0) {
-            Some(v) if size_of(ssa, v) == Some(ptr) => rel_of(rel, v),
-            _ => Rel::Top,
+            Some(v) if size_of(ssa, v) == Some(ptr) => Some(rel_of(rel, v)),
+            _ => None,
         },
-        _ => Rel::Top,
-    }
-}
-
-/// `IntAnd(Known, Const)` — маскирование SP-производного значения (второе
-/// правило потери SP в модульном комментарии).
-fn is_alignment(rel: &[Rel], op: &SsaOp) -> bool {
-    op.code == OpCode::IntAnd
-        && ((value_in(op, 0).is_some_and(|v| rel_of(rel, v).known().is_some())
-            && const_in(op, 1).is_some())
-            || (const_in(op, 0).is_some()
-                && value_in(op, 1).is_some_and(|v| rel_of(rel, v).known().is_some())))
-}
-
-fn fixpoint(
-    ssa: &SsaFunc,
-    abi: &Abi,
-    rel: &mut [Rel],
-    meter: &mut Meter,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(), Exhausted> {
-    // Одна диагностика на адрес: и потому, что итерации повторяются, и
-    // потому, что на x86 `and esp, -16` — это `IntAnd` во временную и
-    // `Piece` в слот с одним адресом.
-    let mut reported: FxHashSet<u64> = FxHashSet::default();
-    let mut report = |addr: u64, message: String| {
-        if reported.insert(addr) {
-            diagnostics.push(Diagnostic { kind: DiagnosticKind::FrameUnbalanced, addr, message });
-        }
+        // Что лежит в памяти, к SP не относится — даже если адрес был слотом.
+        OpCode::Load => Some(Rel::Top),
+        _ => None,
     };
+    affine.unwrap_or_else(|| derived(rel, op))
+}
+
+/// Неаффинная операция: `Lost`, если хоть один вход ведёт род от SP,
+/// иначе `Top`.
+fn derived(rel: &[Rel], op: &SsaOp) -> Rel {
+    let from_sp = op.inputs.iter().any(|i| match i {
+        Operand::Value(v) => rel_of(rel, *v).descends_from_sp(),
+        Operand::Const { .. } => false,
+    });
+    if from_sp { Rel::Lost } else { Rel::Top }
+}
+
+/// Шаг 2: `rel` до неподвижной точки. Диагностик здесь нет — потеря SP
+/// названа там, где она мешает (шаги 3–5).
+fn fixpoint(ssa: &SsaFunc, abi: &Abi, rel: &mut [Rel], meter: &mut Meter) -> Result<(), Exhausted> {
     loop {
         meter.tick()?;
         let mut changed = false;
@@ -436,23 +443,11 @@ fn fixpoint(
                 let new =
                     phi.args.iter().fold(Rel::Bottom, |acc, (_, a)| acc.join(rel_of(rel, *a)));
                 changed |= update(rel, phi.output, new);
-                if new == Rel::Top && is_sp(ssa, abi, phi.output) {
-                    report(b.start, "SP неизвестен после φ: пути сходятся с разным SP".into());
-                }
             }
             for op in &b.ops {
                 meter.spend_ops(1)?;
                 let Some(out) = op.output else { continue };
-                let new = transfer(ssa, abi, rel, op, out);
-                changed |= update(rel, out, new);
-                if new != Rel::Top {
-                    continue;
-                }
-                if is_sp(ssa, abi, out) {
-                    report(op.addr, format!("SP неизвестен после {:?}", op.code));
-                } else if is_alignment(rel, op) {
-                    report(op.addr, "смещение от SP потеряно после IntAnd (выравнивание)".into());
-                }
+                changed |= update(rel, out, transfer(ssa, abi, rel, op, out));
             }
         }
         if !changed {
@@ -618,13 +613,24 @@ fn exits(
             returns.push((op.addr, after));
             match (before, after) {
                 (Rel::Known(bef), Rel::Known(aft)) => match u32::try_from(aft - bef - ptr) {
-                    Ok(p) => match purge {
-                        None => purge = Some(p),
-                        Some(q) if q != p => {
-                            diag(op.addr, format!("разные ret imm: {q} и {p}"));
+                    Ok(p) => {
+                        // `sub rsp, 8; ret` / `push rbx; ret`: шаг известен,
+                        // но выход не сойдётся — причина нужна здесь, иначе
+                        // `balanced == false` останется без диагностики.
+                        if bef != 0 {
+                            diag(
+                                op.addr,
+                                format!("SP перед ret смещён на {bef} относительно входа"),
+                            );
                         }
-                        Some(_) => {}
-                    },
+                        match purge {
+                            None => purge = Some(p),
+                            Some(q) if q != p => {
+                                diag(op.addr, format!("разные ret imm: {q} и {p}"));
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     Err(_) => diag(
                         op.addr,
                         format!("шаг SP у ret ({}) меньше ширины адреса возврата", aft - bef),
@@ -654,7 +660,7 @@ struct Access {
     stored: Option<ValueId>,
 }
 
-fn accesses(ssa: &SsaFunc, rel: &[Rel]) -> Vec<Access> {
+fn accesses(ssa: &SsaFunc, rel: &[Rel], diagnostics: &mut Vec<Diagnostic>) -> Vec<Access> {
     let mut out = Vec::new();
     for b in &ssa.blocks {
         for (i, op) in b.ops.iter().enumerate() {
@@ -671,8 +677,18 @@ fn accesses(ssa: &SsaFunc, rel: &[Rel]) -> Vec<Access> {
             {
                 continue;
             }
-            let Some(offset) = value_in(op, 0).and_then(|a| rel_of(rel, a).known()) else {
-                continue;
+            let offset = match value_in(op, 0).map(|a| rel_of(rel, a)) {
+                Some(Rel::Known(k)) => k,
+                // Кадр, который ядро не может назвать, — это и есть потеря SP.
+                Some(Rel::Lost) => {
+                    diagnostics.push(Diagnostic {
+                        kind: DiagnosticKind::FrameUnbalanced,
+                        addr: op.addr,
+                        message: "адрес получен из SP, но смещение потеряно".into(),
+                    });
+                    continue;
+                }
+                _ => continue,
             };
             let (size, stored) = if write {
                 match op.inputs.get(1) {
@@ -702,8 +718,9 @@ fn slots(
     rel: &[Rel],
     defs: &[Option<(usize, usize)>],
     calls: &[CallSite],
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Slot> {
-    let mut accesses = accesses(ssa, rel);
+    let mut accesses = accesses(ssa, rel, diagnostics);
     accesses.sort_by_key(|a| (a.offset, a.size));
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
