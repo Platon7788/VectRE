@@ -770,3 +770,42 @@ fn a_call_result_in_a_non_return_register_is_still_not_placed() {
     let placed = caller_site(&ssa, &fr, &abi, calls[1]).unwrap().placed;
     assert_eq!(placed, vec![(0, ValueKind::Int)], "{placed:?}");
 }
+
+// ── Задача 5b, R19: достройка слота не «настоящая операция» и за φ ────────
+
+/// Цикл, каждый виток которого пишет `ecx` целиком, входного `ecx` не
+/// читает — даже через φ на голове цикла.
+///
+/// `mov eax, [esp+4]; L: mov ecx, eax; dec eax; jnz L; ret`. У головы цикла
+/// два предшественника, и построитель заводит φ по `ecx`: с одной стороны
+/// входное значение, с другой — записанное в теле. Единственный потребитель
+/// выхода этой φ — `SubPiece(выход, 4)`, старшая половина слота, которую
+/// достраивает `write_operand` для `mov ecx, eax`. Младшую половину — само
+/// значение `ecx` — не читает никто.
+///
+/// До R19 фильтр R15 работал только на прямых входах операций, а
+/// `values_reaching_an_op` считал ту же достройку настоящей операцией, и
+/// бухгалтерия ширины слота пролезала в счёт через φ. Так держались семь
+/// из восемнадцати ложных `Fastcall` корпуса (`reverse_bits`, `popcount`,
+/// `popcount_kernighan`).
+#[test]
+fn a_phi_consumed_only_by_the_slot_width_splice_is_not_a_use() {
+    let abi = Abi::for_bits(32);
+    let ssa = build(32, |a| {
+        let mut l = a.create_label();
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.set_label(&mut l)?;
+        a.mov(ecx, eax)?;
+        a.dec(eax)?;
+        a.jnz(l)?;
+        a.ret()
+    });
+    assert!(
+        ssa.blocks.iter().any(|b| !b.phis.is_empty()),
+        "проверять нечего: φ в функции нет\n{ssa}"
+    );
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let s = infer_signature(&ssa, &fr, &abi, &[], &[], budget()).value;
+    assert_eq!(s.convention, Convention::Cdecl, "{:?}\n{ssa}", s.params);
+    assert!(s.params.iter().all(|p| matches!(p.loc, ParamLoc::Stack { .. })), "{:?}", s.params);
+}

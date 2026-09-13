@@ -42,6 +42,21 @@
 //! обходом назад от операций ([`values_reaching_an_op`]), а не правилом по
 //! форме φ.
 //!
+//! «Настоящая операция» в этом обходе — не всякая: правило 2 действует и
+//! здесь (R19, задача 5b). Значение, чей единственный потребитель — чтение
+//! байт слота выше ширины регистра, не доходит до операции, **как бы оно
+//! туда ни пришло** — прямо или через φ. Иначе бухгалтерия ширины слота
+//! пролезала в счёт в обход R15: семь функций x86-корпуса из восемнадцати
+//! ложных `Fastcall` держались ровно ею, и `reverse_bits` из `bits-x86-Od`
+//! — образец, у которого выход φ по слоту `ecx` имеет во всей SSA ровно
+//! одно использование, `SubPiece(выход, 4)`.
+//!
+//! Собирающий слот обратно `Piece` исключать **не** понадобилось, и это
+//! проверено, а не предположено: его входы — временные
+//! (`Location::Scratch`) половинки, которые `write_operand` только что
+//! нарезал, а не само значение слота. Единственная дорога значения слота в
+//! достройку — тот самый `SubPiece`, и фильтр обрывает её там.
+//!
 //! **Собственные свидетельства (`Confirmed`).** Win64: `int_args[i]`
 //! использован → `(i, Int)`; `float_args[i]` → `(i, Float)`; оба на одном
 //! `i` → `Int` (позиция на Win64 одна на оба файла, и `rcx` встречается
@@ -881,6 +896,14 @@ const GP_SLOT: u16 = 8;
 /// режиме нечем. На 64 битах оно молчит — в восьмибайтовом слоте смещения
 /// `>= 8` не бывает; слоты шире восьми (xmm) не трогаются вовсе: у них
 /// называема вся ширина.
+/// Слот, в котором живёт значение; `None` у временных (`Location::Scratch`).
+fn slot_of(ssa: &SsaFunc, v: ValueId) -> Option<Varnode> {
+    match ssa.values.get(v.index())?.location {
+        Location::Slot(s) => Some(s),
+        _ => None,
+    }
+}
+
 fn reads_above_the_register(abi: &Abi, slot: Varnode, op: &SsaOp, input: usize) -> bool {
     if op.code != OpCode::SubPiece || input != 0 || slot.size != GP_SLOT {
         return false;
@@ -901,7 +924,11 @@ fn reads_above_the_register(abi: &Abi, slot: Varnode, op: &SsaOp, input: usize) 
 /// слиянии путей φ появляется даже там, где регистр никому не нужен. Считать
 /// её аргумент использованием параметра значит верить бухгалтерии
 /// построителя, а не коду.
-fn values_reaching_an_op(ssa: &SsaFunc, meter: &mut Meter) -> Result<Vec<bool>, Exhausted> {
+fn values_reaching_an_op(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    meter: &mut Meter,
+) -> Result<Vec<bool>, Exhausted> {
     let mut reaches = vec![false; ssa.values.len()];
     let mut work: Vec<ValueId> = Vec::new();
     let mark = |v: ValueId, reaches: &mut Vec<bool>, work: &mut Vec<ValueId>| {
@@ -915,10 +942,18 @@ fn values_reaching_an_op(ssa: &SsaFunc, meter: &mut Meter) -> Result<Vec<bool>, 
     for b in &ssa.blocks {
         for op in &b.ops {
             meter.spend_ops(1)?;
-            for input in &op.inputs {
-                if let Operand::Value(v) = *input {
-                    mark(v, &mut reaches, &mut work);
+            for (i, input) in op.inputs.iter().enumerate() {
+                let Operand::Value(v) = *input else { continue };
+                // Достройка слота — не настоящая операция, и здесь, за φ,
+                // тоже (R19, задача 5b): то же правило R15, что и на прямых
+                // входах, только одним шагом дальше. Без него бухгалтерия
+                // ширины слота пролезала в счёт через φ, и семь функций
+                // x86-корпуса из восемнадцати ложных `Fastcall` держались
+                // ровно ею.
+                if slot_of(ssa, v).is_some_and(|s| reads_above_the_register(abi, s, op, i)) {
+                    continue;
                 }
+                mark(v, &mut reaches, &mut work);
             }
         }
     }
@@ -950,7 +985,7 @@ fn entry_uses(
     entry_slot: &[Option<Varnode>],
     meter: &mut Meter,
 ) -> Result<FxHashSet<Varnode>, Exhausted> {
-    let reaches = values_reaching_an_op(ssa, meter)?;
+    let reaches = values_reaching_an_op(ssa, abi, meter)?;
     let mut used = FxHashSet::default();
     for b in &ssa.blocks {
         for phi in &b.phis {
