@@ -10,6 +10,8 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 const REGS: usize = 64;
 const R0: Varnode = Varnode { space: vect_ir::Space::Register, offset: 0, size: 8 };
 const R1: Varnode = Varnode { space: vect_ir::Space::Register, offset: 8, size: 8 };
+/// `rbx` — неволатильный по любому ABI: вызов его не портит.
+const RBX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 24, size: 8 };
 
 fn c(v: u64, size: u16) -> Varnode {
     Varnode::constant(v, size)
@@ -257,25 +259,30 @@ fn falling_off_the_last_block_at_exit_is_an_exit() {
 }
 
 #[test]
-fn a_call_into_a_block_of_the_same_function_leaves() {
+fn a_call_into_a_block_of_the_same_function_returns_without_executing_it() {
     // Функция из двух блоков; в первом — `Call` на начало второго. Форма из
     // wintrust64 (`0x180032b50`): функция дважды зовёт то, куда потом
     // уходит хвостовым `jmp`, и CFG держит блоки вызываемого как свои. Но
-    // вызов — не ребро CFG, и на уровне функции это уход: исполнить второй
-    // блок «как вызванного» — значит исполнить чужую функцию.
+    // вызов — не ребро CFG: исполнить второй блок «как вызванного» — значит
+    // исполнить чужую функцию. Вызов возвращается (B0, задача 3): блок
+    // вызываемого не исполняется по вызову, операция после вызова —
+    // исполняется, а `rbx` (неволатильный) не тронут. Первый блок уходит
+    // на выход переходом, чтобы не провалиться во второй как в следующую
+    // инструкцию.
     let mut ir = FuncIr::new();
     ir.push(0x100, Op::new(OpCode::Call, &[c(0x110, 8)]));
     ir.push(0x105, Op::with_output(OpCode::Copy, R1, &[c(2, 8)]));
-    ir.push(0x110, Op::with_output(OpCode::Copy, R0, &[c(1, 8)]));
+    ir.push(0x108, Op::new(OpCode::Branch, &[c(0x113, 8)]));
+    ir.push(0x110, Op::with_output(OpCode::Copy, RBX, &[c(1, 8)]));
     let mut cb = CfgBuilder::new(0x100);
     let b0 = cb.add_block(0x100, 0x110);
     let b1 = cb.add_block(0x110, 0x113);
-    ir.add_block(b0, 0x100, 0x110, 0..2);
-    ir.add_block(b1, 0x110, 0x113, 2..3);
+    ir.add_block(b0, 0x100, 0x110, 0..3);
+    ir.add_block(b1, 0x110, 0x113, 3..4);
     let mut m = Machine::new(REGS);
-    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Left(0x110));
-    assert_eq!(m.read(&R0).unwrap(), 0, "блок за вызовом не исполняется");
-    assert_eq!(m.read(&R1).unwrap(), 0, "и операция после вызова тоже");
+    assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&RBX).unwrap(), 0, "блок за вызовом не исполняется");
+    assert_eq!(m.read(&R1).unwrap(), 2, "операция после вызова исполняется");
 }
 
 #[test]

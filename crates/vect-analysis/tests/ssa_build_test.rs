@@ -373,7 +373,7 @@ fn a_temp_read_before_its_write_is_an_error_not_the_previous_instructions_value(
     let block = cfg.add_block(ORIGIN, ORIGIN + 2);
     let cfg = cfg.build();
     ir.add_block(block, ORIGIN, ORIGIN + 2, 0..4);
-    let lifted = LiftedFunc { ir, refused: Vec::new(), entry: ORIGIN, end: ORIGIN + 2 };
+    let lifted = LiftedFunc { ir, refused: Vec::new(), entry: ORIGIN, end: ORIGIN + 2, bits: 64 };
     assert_eq!(
         build_ssa(&lifted, &cfg, &layout()).err(),
         Some(SsaBuildError::TempReadBeforeWrite(t0))

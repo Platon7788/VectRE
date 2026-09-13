@@ -19,6 +19,23 @@ const STATES: usize = oracle2::state::STATES;
 /// Проходов нет: проверяется само построение.
 fn none(_: &mut SsaFunc) {}
 
+/// Куда уходит `ret` функции, чей вызов вернулся: вызываемый снял адрес
+/// возврата, положенный `call`, и `ret` читает слово по `STACK` — то, что
+/// лежало в странице состояния с самого начала.
+fn return_slot(state: usize) -> Stop {
+    let st = &oracle2::state::states()[state];
+    let at = (vect_analysis::oracle2::STACK - oracle2::state::DATA) as usize;
+    Stop::Left(u64::from_le_bytes(st.page[at..at + 8].try_into().expect("8 байт")))
+}
+
+/// Все состояния ушли по `ret` со стека, не тронутого вызовом: ни одна не
+/// остановилась на самом вызове (`Left(цель)`), как было до B0.
+fn all_return_from_the_page(stops: &[Stop]) {
+    for (i, stop) in stops.iter().enumerate() {
+        assert_eq!(*stop, return_slot(i), "состояние #{i}: {stops:?}");
+    }
+}
+
 /// Все состояния согласны — и не по отказу.
 fn all_same(result: Result<Vec<Agreement>, Divergence2>) -> Vec<Stop> {
     let agreements = result.unwrap_or_else(|d| panic!("{d}"));
@@ -126,7 +143,9 @@ fn an_adc_after_an_add_agrees() {
 }
 
 #[test]
-fn a_call_outside_leaves_on_both_sides() {
+fn a_call_outside_returns_on_both_sides() {
+    // До B0 обе стороны останавливались на вызове (`Left(0x9000)`); теперь
+    // вызов возвращается, и функция доходит до своего `ret`.
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {
@@ -136,7 +155,7 @@ fn a_call_outside_leaves_on_both_sides() {
         },
         none,
     ));
-    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+    all_return_from_the_page(&stops);
 }
 
 #[test]
@@ -175,13 +194,14 @@ fn a_jump_into_a_gap_between_blocks_leaves_on_both_sides() {
 }
 
 #[test]
-fn a_call_into_a_block_of_the_function_leaves_on_both_sides() {
+fn a_call_into_a_block_of_the_function_returns_on_both_sides() {
     // Форма из wintrust64 (`0x180032b50`): функция зовёт `helper` и потом
     // уходит в него хвостовым `jmp` — CFG держит его блок как свой. Low мог
     // бы исполнить `helper` по вызову как переход и вернуться по `ret`; SSA
     // не может — у `helper` один предшественник, конец входного блока, и
-    // его версии там ещё не произведены. Вызов — не ребро, обе стороны на
-    // нём уходят.
+    // его версии там ещё не произведены. Вызов — не ребро: обе стороны на
+    // нём возвращаются, идут в `helper` хвостовым `jmp` и уходят по его
+    // `ret` — со стека, не тронутого вызовом.
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {
@@ -196,12 +216,7 @@ fn a_call_into_a_block_of_the_function_leaves_on_both_sides() {
         },
         none,
     ));
-    assert!(
-        stops
-            .iter()
-            .all(|s| matches!(s, Stop::Left(a) if *a > oracle2::CODE && *a < oracle2::CODE + 0x20)),
-        "{stops:?}"
-    );
+    all_return_from_the_page(&stops);
 }
 
 #[test]
@@ -471,7 +486,8 @@ fn passes_a_move_between_registers_agrees() {
 #[test]
 fn passes_a_call_outside_sees_the_registers_at_the_call() {
     // `rcx` перезаписан после вызова в том же блоке: в конце блока живёт 7,
-    // а вызываемый видит 5 — и обе стороны останавливаются на вызове.
+    // а вызываемый видит 5. Обе стороны возвращаются из вызова и доходят
+    // до `ret`; `rcx = 7` пишется поверх синтетики вызова.
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {
@@ -483,7 +499,7 @@ fn passes_a_call_outside_sees_the_registers_at_the_call() {
         },
         run_passes,
     ));
-    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+    all_return_from_the_page(&stops);
 }
 
 #[test]
@@ -541,7 +557,7 @@ fn passes_a_call_in_a_merge_block_sees_the_register_of_the_taken_branch() {
         },
         run_passes,
     ));
-    assert!(stops.iter().all(|s| *s == Stop::Left(0x9000)), "{stops:?}");
+    all_return_from_the_page(&stops);
 }
 
 #[test]

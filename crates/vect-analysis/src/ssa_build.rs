@@ -19,6 +19,15 @@
 //!   `validate()` справедливо считает это нарушением. Поэтому `finish`
 //!   перенумеровывает значения через `SsaFunc::compact`, выбрасывая
 //!   удалённые.
+//!
+//! Вызов (`Call`/`CallInd`) — не уход из функции, а возврат с порчей: вслед
+//! за самой операцией каждый волатильный слот режима
+//! ([`clobber::volatile_slots`]) получает новую версию `Origin::Call { at }`
+//! — как `Entry`, без определяющей операции, но с владельцем-вызовом, — а
+//! `rsp` — явную операцию `rsp = rsp + ширина указателя`: вызываемый снял
+//! адрес возврата, который лифтер положил перед `Call`. Чтение `rax` после
+//! вызова читает версию вызова, а не ту, что была до него; исполнитель
+//! присваивает версиям вызова синтетику по адресу.
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -26,6 +35,8 @@ use vect_ir::{
     BlockId, BlockIr, Cfg, Location, Op, OpCode, Operand, Origin, Phi, RegisterLayout, Space,
     SsaBlock, SsaFunc, SsaOp, ValueId, Varnode,
 };
+
+use vect_vir_interp::clobber;
 
 use crate::LiftedFunc;
 
@@ -138,10 +149,20 @@ struct Builder<'a> {
     /// `current_def` выбрасываются временные — они живут внутри одной
     /// инструкции, и версия из предыдущей не должна быть видна следующей.
     insn: Option<(BlockId, u64)>,
+    /// Что вызов портит — по режиму функции; только слоты раскладки.
+    volatile: Vec<Varnode>,
+    /// Режим функции: ширина указателя для возврата стека после вызова.
+    bits: u32,
 }
 
 impl<'a> Builder<'a> {
     fn new(func: &'a LiftedFunc, cfg: &Cfg, layout: RegisterLayout, entry: BlockId) -> Self {
+        // Волатильный слот, которого в раскладке нет, не версионируется
+        // вовсе — как и любой регистр вне раскладки.
+        let volatile: Vec<Varnode> = clobber::volatile_slots(func.bits)
+            .into_iter()
+            .filter(|&s| layout.slot_of(s) == Some(s))
+            .collect();
         let mut ssa = SsaFunc::new(layout, entry, func.entry, func.end);
         let mut ids = Vec::with_capacity(cfg.len());
         for (id, bb) in cfg.blocks() {
@@ -179,6 +200,8 @@ impl<'a> Builder<'a> {
             op_uses: FxHashMap::default(),
             addr: 0,
             insn: None,
+            volatile,
+            bits: func.bits,
         }
     }
 
@@ -434,7 +457,26 @@ impl<'a> Builder<'a> {
         if let (Some(vn), Some(out)) = (op.output, output) {
             self.write_operand(block, vn, out)?;
         }
+        if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+            self.call_returns(block, addr)?;
+        }
         Ok(())
+    }
+
+    /// Вызов по адресу `addr` вернулся: каждый волатильный слот — новая
+    /// версия `Origin::Call { at: addr }` (см. модульный комментарий), затем
+    /// `rsp = rsp + ширина указателя` — той же дорогой, что и `add rsp, 8`
+    /// лифтера, так что под 32-битным режимом это частичная запись слота с
+    /// `SubPiece`/`Piece`, как у самого лифтера.
+    fn call_returns(&mut self, block: BlockId, addr: u64) -> Result<(), SsaBuildError> {
+        for slot in self.volatile.clone() {
+            let v = self.ssa.new_value(Location::Slot(slot), slot.size, Origin::Call { at: addr });
+            self.write_variable(block, slot, v);
+        }
+        let sp = clobber::stack_pointer(self.bits);
+        let step = Varnode::constant(u64::from(clobber::pointer_size(self.bits)), sp.size);
+        let pop = Op::with_output(OpCode::IntAdd, sp, &[sp, step]);
+        self.lower_op(block, &pop, addr)
     }
 
     fn read_operand(&mut self, block: BlockId, vn: Varnode) -> Result<Operand, SsaBuildError> {

@@ -22,7 +22,7 @@ use vect_analysis::oracle2::{Outcome, compare_one};
 use vect_analysis::{FlagMetrics, LiftedFunc, flag_metrics, run_passes};
 use vect_ir::{Location, OpCode, Space, SsaFunc, ValueId, Varnode};
 use vect_lift::x86::X86Lifter;
-use vect_vir_interp::states;
+use vect_vir_interp::{clobber, states};
 
 use crate::queries::{Function, functions, image_map, vir_low, vir_ssa_raw};
 use crate::{Db, ImageInput};
@@ -159,7 +159,7 @@ pub fn ssa_verdict<'db>(
     let live_out_before: Vec<Vec<(Varnode, ValueId)>> =
         ssa.blocks.iter().map(|b| b.live_out_candidates.clone()).collect();
     let remap = run_passes(&mut ssa);
-    let liveness_violation = call_merge_liveness_holds(&ssa, &live_out_before, &remap).err();
+    let liveness_violation = call_merge_liveness_holds(&ssa, &live_out_before, &remap, bits).err();
     let flags = flag_metrics(&lifted.ir, &ssa);
 
     let image = image_map(db, img);
@@ -231,13 +231,21 @@ pub fn ssa_census(db: &dyn Db, img: ImageInput, states: usize) -> SsaCensus {
 
 /// Рулинг R11 — структурные ворота, не зависящие от исполненных дорог: в
 /// каждом блоке с двумя и более предшественниками, где есть `Call`/`CallInd`,
-/// версия каждого нефлагового регистрового слота на выходе каждого
-/// предшественника обязана пережить DCE — вызываемый видит регистр того
-/// предшественника, откуда пришли, а φ на такой слот построитель заводит
-/// только на чтение. Не в счёт слоты, у которых версия к вызову своя: с
-/// φ этого блока (исполнитель пишет её выход сквозь, и версии
-/// предшественников мертвы по праву — после протяжки копий φ может читать
-/// уже не их) и записанные в блоке до первого вызова.
+/// версия каждого **неволатильного** нефлагового регистрового слота на
+/// выходе каждого предшественника обязана пережить DCE — вызываемый видит
+/// регистр того предшественника, откуда пришли, а φ на такой слот
+/// построитель заводит только на чтение. Не в счёт слоты, у которых версия
+/// к вызову своя: с φ этого блока (исполнитель пишет её выход сквозь, и
+/// версии предшественников мертвы по праву — после протяжки копий φ может
+/// читать уже не их) и записанные в блоке до первого вызова.
+///
+/// Рулинг B0-R1 (стадия B0, задача 3): с тех пор как вызов сам определяет
+/// волатильные слоты режима `bits` (`Origin::Call`,
+/// [`vect_vir_interp::clobber::volatile_slots`]), версия волатильного
+/// слота до вызова по ABI мертва после него, и правило сужено до
+/// неволатильных слотов. Что версии волатильных, достигающие вызова
+/// (аргументы), живы, проверяет не это правило, а оракул 2: DCE укореняет
+/// их на самом вызове, и снятая запись разошлась бы регистром на выходе.
 ///
 /// `live_out_before` — `live_out_candidates` каждого блока до проходов,
 /// `remap` — карта перенумерации от `run_passes`: удалённое значение в ней
@@ -251,7 +259,9 @@ pub fn call_merge_liveness_holds(
     ssa: &SsaFunc,
     live_out_before: &[Vec<(Varnode, ValueId)>],
     remap: &[Option<ValueId>],
+    bits: u32,
 ) -> Result<(), String> {
+    let volatile = clobber::volatile_slots(bits);
     for b in &ssa.blocks {
         if b.preds.len() < 2 {
             continue;
@@ -274,7 +284,7 @@ pub fn call_merge_liveness_holds(
             .collect();
         for &pred in &b.preds {
             for &(slot, v) in &live_out_before[pred.index()] {
-                if ssa.layout.is_flag(slot) || own.contains(&slot) {
+                if ssa.layout.is_flag(slot) || volatile.contains(&slot) || own.contains(&slot) {
                     continue;
                 }
                 if remap.get(v.index()).copied().flatten().is_none() {

@@ -4,8 +4,8 @@
 
 use vect_disasm::Disassembler;
 use vect_ir::{BlockId, Cfg, FuncIr};
-use vect_lift::LiftError;
 use vect_lift::x86::X86Lifter;
+use vect_lift::{LiftError, Lifter as _};
 
 use crate::CodeSource;
 
@@ -35,6 +35,9 @@ pub struct LiftedFunc {
     /// `Machine::run`/`run_ssa`: переход на этот адрес — обычный выход из
     /// функции, а переход выше него — уход за её пределы.
     pub end: u64,
+    /// Режим лифтера — 64 или 32. Его спрашивает построитель SSA: что вызов
+    /// портит и на сколько вызываемый двигает стек, у режимов разное.
+    pub bits: u32,
 }
 
 impl LiftedFunc {
@@ -113,5 +116,5 @@ pub fn lift_function(
         ir.add_block(id, block.start, block.end, first..ir.len());
     }
 
-    LiftedFunc { ir, refused, entry, end }
+    LiftedFunc { ir, refused, entry, end, bits: u32::from(lifter.pointer_size()) * 8 }
 }

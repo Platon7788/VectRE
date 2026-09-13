@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clobber;
 mod eval;
 mod ssa_run;
 pub mod states;
@@ -122,6 +123,9 @@ pub struct Machine {
     temps: FxHashMap<u64, u128>,
     /// Куда идти дальше, если операция управления это задала.
     next: Option<u64>,
+    /// Режим — 64 или 32: от него зависит, что вызов портит
+    /// ([`clobber::volatile_slots`]) и на сколько вызываемый двигает стек.
+    bits: u32,
 }
 
 impl Machine {
@@ -133,7 +137,57 @@ impl Machine {
             segments: Vec::new(),
             temps: FxHashMap::default(),
             next: None,
+            bits: 64,
         }
+    }
+
+    /// Режим исполнения — 64 (по умолчанию) или 32. Нужен модели вызова:
+    /// список волатильных слотов и шаг стека у режимов разные.
+    pub fn set_bits(&mut self, bits: u32) {
+        self.bits = bits;
+    }
+
+    pub fn bits(&self) -> u32 {
+        self.bits
+    }
+
+    /// Вызов по адресу `call_addr` вернулся: волатильные слоты режима
+    /// получают [`clobber::synthetic`], остальное не тронуто. Слот, не
+    /// помещающийся в регистровый файл, пропускается: у машины с коротким
+    /// файлом (тесты) такого регистра просто нет.
+    ///
+    /// Стек здесь не трогается — это [`Machine::callee_pops`]: `run` зовёт
+    /// оба, `run_ssa` — только этот, потому что в SSA возврат стека —
+    /// явная операция построителя.
+    pub fn clobber(&mut self, call_addr: u64) -> Result<(), InterpError> {
+        for slot in clobber::volatile_slots(self.bits) {
+            if self.fits(&slot) {
+                self.write_wide(&slot, clobber::synthetic(call_addr, &slot))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Вызываемый снял адрес возврата: `rsp += ширина указателя`. Лифтер
+    /// кладёт адрес возврата явными операциями перед `Call`, и без этого
+    /// шага стек после каждого вызова уходил бы на слово вниз, а `ret`
+    /// вызывающего читал бы не свой адрес возврата, а адрес за вызовом.
+    /// Аргументы, которые под 32-битным stdcall снимает вызываемый, не
+    /// моделируются: их число знает только его прототип.
+    pub fn callee_pops(&mut self) -> Result<(), InterpError> {
+        let sp = clobber::stack_pointer(self.bits);
+        if !self.fits(&sp) {
+            return Ok(());
+        }
+        let step = u64::from(clobber::pointer_size(self.bits));
+        let value = self.read(&sp)?.wrapping_add(step);
+        self.write(&sp, value)
+    }
+
+    /// Помещается ли регистровый варнод в файл.
+    fn fits(&self, vn: &Varnode) -> bool {
+        usize::try_from(vn.offset.saturating_add(u64::from(vn.size)))
+            .is_ok_and(|end| end <= self.regs.len())
     }
 
     /// Подложить сегмент под оверлей. Пустой сегмент не отображает ничего
@@ -467,13 +521,15 @@ impl Machine {
     /// тот знает только **начала** блоков, и цель в середине блока для него
     /// `Left`, а здесь — этот блок с ближайшей операции. У оракула 2
     /// разница не проявляется (цели переходов в Low — константы на начала
-    /// блоков; см. `run_ssa`). И вызов — `Call`/`CallInd` — при
-    /// блоках всегда уход на цель, даже если цель — блок этой же функции:
-    /// вызов не ребро CFG (`recover_cfg` его не проводит), и функция,
-    /// зовущая то, куда потом уходит хвостовым переходом, держит блоки
-    /// вызываемого как свои, — исполнять их по вызову значило бы исполнять
-    /// чужую функцию. Без блоков (срез инструкций оракула 1) вызов внутрь
-    /// среза — переход, как у эмулятора.
+    /// блоков; см. `run_ssa`). И вызов — `Call`/`CallInd` — при блоках
+    /// **возвращается**, куда бы он ни вёл ([`Machine::clobber`] по адресу
+    /// инструкции вызова, затем [`Machine::callee_pops`], затем следующая
+    /// операция), даже если цель — блок этой же функции: вызов не ребро CFG
+    /// (`recover_cfg` его не проводит), и функция, зовущая то, куда потом
+    /// уходит хвостовым переходом, держит блоки вызываемого как свои, —
+    /// исполнять их по вызову значило бы исполнять чужую функцию. Без
+    /// блоков (срез инструкций оракула 1) вызов внутрь среза — переход, как
+    /// у эмулятора, и ничего не портит.
     pub fn run(
         &mut self,
         ir: &FuncIr,
@@ -592,10 +648,16 @@ impl Machine {
             spent += 1;
             self.next = None;
             self.step_op(ops[pc])?;
-            let target = match self.next.take() {
-                Some(target) if !blocks.is_empty() && is_call(ops[pc]) => {
-                    return Ok(Stop::Left(target));
-                }
+            let mut taken = self.next.take();
+            if taken.is_some() && !blocks.is_empty() && is_call(ops[pc]) {
+                // Вызов на уровне функции возвращается, куда бы он ни вёл:
+                // волатильные слоты — синтетика по адресу вызова, стек —
+                // без адреса возврата, дальше — следующая операция.
+                self.clobber(addrs[pc])?;
+                self.callee_pops()?;
+                taken = None;
+            }
+            let target = match taken {
                 Some(target) => target,
                 None => match fall[pc] {
                     Some(end) => end,
@@ -617,7 +679,8 @@ impl Machine {
     }
 }
 
-/// Вызов — на уровне функции уход, а не переход (см. [`Machine::run`]).
+/// Вызов — на уровне функции возврат с порчей волатильных, а не переход
+/// (см. [`Machine::run`]).
 pub(crate) fn is_call(op: &Op) -> bool {
     matches!(op.code, OpCode::Call | OpCode::CallInd)
 }

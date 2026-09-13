@@ -83,9 +83,11 @@ impl ImageMap {
 
 /// Машина в начальном состоянии `st` — как у оракула 1, без эмулятора:
 /// общие регистры, `rsp` на [`STACK`], базы сегментов, флаги, xmm, страница;
-/// с `image` — ещё и секции образа под ней.
-pub fn seed_machine(st: &State, image: Option<&ImageMap>) -> Machine {
+/// с `image` — ещё и секции образа под ней. `bits` — режим машины: от него
+/// зависит модель вызова ([`Machine::set_bits`]).
+pub fn seed_machine(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine {
     let mut m = Machine::new(regfile::REG_FILE_BYTES);
+    m.set_bits(bits);
     m.map(DATA, PAGE);
     if let Some(image) = image {
         image.map_into(&mut m);
@@ -128,8 +130,8 @@ pub fn compare_one(
     st: &State,
     image: Option<&ImageMap>,
 ) -> Outcome {
-    let mut m_low = seed_machine(st, image);
-    let mut m_ssa = seed_machine(st, image);
+    let mut m_low = seed_machine(st, bits, image);
+    let mut m_ssa = seed_machine(st, bits, image);
     let low = m_low.run(&lifted.ir, lifted.entry, lifted.end, FUEL);
     let ssa_stop = m_ssa.run_ssa(ssa, lifted.entry, lifted.end, FUEL);
 

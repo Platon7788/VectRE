@@ -33,7 +33,7 @@
 //! первой же вставке перед ним, а `validate()` находит определение обходом,
 //! а не поиском по индексу.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{BlockId, OpCode, RegisterLayout, Space, Varnode};
@@ -119,6 +119,17 @@ pub enum Origin {
     Op,
     Phi,
     Entry,
+    /// Значение слота после **возврата** из вызова по адресу `at` — то, что
+    /// вызываемый оставил в волатильном регистре ABI. Как `Entry`, оно не
+    /// определяется операцией: его владелец — `Call`/`CallInd` с тем же
+    /// `addr`, и он обязан быть в функции ([`SsaFunc::validate`]). Адрес, а
+    /// не индекс операции, по той же причине, что и у `Op`: индекс истёк бы
+    /// при первой вставке, а адрес инструкции у вызова один и навсегда.
+    /// Исполнитель (`run_ssa`) присваивает этим значениям синтетику по
+    /// адресу вызова; печать — `CALL_RESULT` строками вслед за вызовом.
+    Call {
+        at: u64,
+    },
 }
 
 /// Определение одного SSA-значения.
@@ -180,6 +191,20 @@ impl SsaFunc {
             self.blocks.len()
         );
         self.blocks.push(block);
+    }
+
+    /// Значения `Origin::Call` по адресу вызова — в порядке `values`, то
+    /// есть в порядке, в котором их завёл построитель (общие, xmm, флаги).
+    /// Одна карта на обход: её читают исполнитель, DCE и печать, и каждому
+    /// нужна она целиком.
+    pub fn call_results(&self) -> FxHashMap<u64, Vec<ValueId>> {
+        let mut by_call: FxHashMap<u64, Vec<ValueId>> = FxHashMap::default();
+        for (i, def) in self.values.iter().enumerate() {
+            if let Origin::Call { at } = def.origin {
+                by_call.entry(at).or_default().push(ValueId(i as u32));
+            }
+        }
+        by_call
     }
 
     /// Сколько раз `v` встречается как вход операции или аргумент φ.
@@ -316,14 +341,32 @@ impl SsaFunc {
 
     /// (1) Каждое значение определено ровно один раз: одной операцией, одним
     /// φ, либо самим `Origin::Entry` (значение слота на входе функции — уже
-    /// определение, отдельной операции ему не требуется). `Entry`-значение,
-    /// у которого при этом есть ещё и определяющая операция или φ, — тоже
-    /// двойное определение.
+    /// определение, отдельной операции ему не требуется), либо вызовом
+    /// (`Origin::Call { at }`) — если `Call`/`CallInd` с адресом `at` в
+    /// функции есть; нет его — значение не определено. `Entry`- или
+    /// `Call`-значение, у которого при этом есть ещё и определяющая операция
+    /// или φ, — тоже двойное определение.
     fn validate_single_definitions(&self) -> Result<(), String> {
+        let calls: FxHashSet<u64> = self
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter(|op| matches!(op.code, OpCode::Call | OpCode::CallInd))
+            .map(|op| op.addr)
+            .collect();
         let mut def_count = vec![0u32; self.values.len()];
         for (i, def) in self.values.iter().enumerate() {
-            if def.origin == Origin::Entry {
-                def_count[i] += 1;
+            match def.origin {
+                Origin::Entry => def_count[i] += 1,
+                Origin::Call { at } => {
+                    if !calls.contains(&at) {
+                        return Err(format!(
+                            "значение #{i}: Origin::Call по адресу {at:#x}, а вызова там нет"
+                        ));
+                    }
+                    def_count[i] += 1;
+                }
+                Origin::Op | Origin::Phi => {}
             }
         }
         for block in &self.blocks {
@@ -429,17 +472,21 @@ impl SsaFunc {
         Ok(())
     }
 
-    /// (4) `Entry`-значения — только полный слот регистра.
+    /// (4) `Entry`- и `Call`-значения — только полный слот регистра: и то,
+    /// и другое — «регистр после того, чего в функции нет», и писать их
+    /// сквозь больше некуда.
     fn validate_entry_locations(&self) -> Result<(), String> {
         for (i, def) in self.values.iter().enumerate() {
-            if def.origin != Origin::Entry {
-                continue;
-            }
+            let name = match def.origin {
+                Origin::Entry => "Origin::Entry",
+                Origin::Call { .. } => "Origin::Call",
+                Origin::Op | Origin::Phi => continue,
+            };
             match def.location {
                 Location::Slot(vn) if vn.space == Space::Register => {}
                 _ => {
                     return Err(format!(
-                        "значение #{i}: Origin::Entry требует Location::Slot над регистром"
+                        "значение #{i}: {name} требует Location::Slot над регистром"
                     ));
                 }
             }
@@ -495,8 +542,14 @@ fn slot_name(vn: Varnode) -> String {
 /// аргумент φ) печатается без размера — он уже известен из определения:
 /// `reg[0]#1`. Константы печатаются с размером всегда — им, в отличие от
 /// значений, негде показать его один раз в определении: `0x8:8`.
+///
+/// Значения `Origin::Call` — строками сразу за своим `Call`/`CallInd`, по
+/// одной на слот: `reg[0]#2:8 = CALL_RESULT reg[0]`. Это единственная
+/// печать SSA — `vectre ssa` и MCP печатают ею же, — и функция без вызовов
+/// печатается ровно как раньше.
 impl std::fmt::Display for SsaFunc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let call_results = self.call_results();
         // Номер версии — по порядку появления значений одного слота в
         // `values`; `Scratch` версий не имеет, для него `id` — номер значения.
         let mut slot_versions: FxHashMap<Varnode, u32> = FxHashMap::default();
@@ -544,6 +597,17 @@ impl std::fmt::Display for SsaFunc {
                     write!(f, "{} {}", if i == 0 { "" } else { "," }, operand_label(input))?;
                 }
                 writeln!(f)?;
+                if matches!(op.code, OpCode::Call | OpCode::CallInd)
+                    && let Some(results) = call_results.get(&op.addr)
+                {
+                    for &v in results {
+                        let slot = match self.values[v.index()].location {
+                            Location::Slot(vn) => slot_name(vn),
+                            Location::Scratch => "?".to_owned(),
+                        };
+                        writeln!(f, "{} = CALL_RESULT {slot}", def_label(v))?;
+                    }
+                }
             }
         }
         Ok(())
