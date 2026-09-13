@@ -24,7 +24,7 @@ use vect_ir::{Location, OpCode, Space, SsaFunc, ValueId, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::states;
 
-use crate::queries::{Function, functions, vir_low, vir_ssa_raw};
+use crate::queries::{Function, functions, image_map, vir_low, vir_ssa_raw};
 use crate::{Db, ImageInput};
 
 /// Текст подкоманды `ssa`: функция через `Display`, затем расшифровка
@@ -132,7 +132,9 @@ pub enum Comparison {
 }
 
 /// Вердикт по функции `f`: `vir_low`, `vir_ssa_raw`, проходы и сравнение
-/// ([`compare_one`] оракула 2) на первых `states` состояниях генератора.
+/// ([`compare_one`] оракула 2) на первых `states` состояниях генератора —
+/// с памятью образа ([`image_map`]): глобалы и константы читаются, а не
+/// отказывают на первом же обращении.
 #[salsa::tracked(returns(ref))]
 pub fn ssa_verdict<'db>(
     db: &'db dyn Db,
@@ -160,10 +162,11 @@ pub fn ssa_verdict<'db>(
     let liveness_violation = call_merge_liveness_holds(&ssa, &live_out_before, &remap).err();
     let flags = flag_metrics(&lifted.ir, &ssa);
 
+    let image = image_map(db, img);
     let mut errored: Option<String> = None;
     let mut outcome = None;
     for (i, st) in states_used.iter().enumerate() {
-        match compare_one(lifted, &ssa, bits, st) {
+        match compare_one(lifted, &ssa, bits, st, Some(image)) {
             Outcome::Same(_) => {}
             Outcome::SameError(e) => {
                 errored.get_or_insert_with(|| error_reason(&e));

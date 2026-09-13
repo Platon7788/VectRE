@@ -8,12 +8,14 @@
 
 use std::path::Path;
 
+use vect_analysis::oracle2::{ImageMap, Outcome, compare_one};
 use vect_analysis::{
     FlagMetrics, SsaBuildError, build_ssa, flag_metrics, lift_function, recover_cfg, run_passes,
 };
 use vect_disasm::Disassembler;
 use vect_image::Image;
 use vect_lift::x86::X86Lifter;
+use vect_vir_interp::states;
 
 const PATH: &str = r"C:\Windows\System32\notepad.exe";
 
@@ -161,6 +163,67 @@ fn every_complete_function_survives_the_passes_and_validates() {
         "чтений флагов осталось {} — свёртка условий что-то перестала узнавать",
         total.ssa_flag_reads
     );
+}
+
+#[test]
+fn a_function_that_stopped_at_its_first_global_runs_to_the_end_with_the_image_mapped() {
+    // Память образа (B0, задача 2): без неё функция notepad64, читающая
+    // глобал, — согласие по отказу `unmapped memory`; с `ImageMap` из
+    // образа обе стороны читают байты секции и доходят до конца — и ни
+    // одна из таких функций не расходится.
+    if !Path::new(PATH).exists() {
+        eprintln!("skipping {PATH}: not present on this host");
+        return;
+    }
+    let file = std::fs::read(PATH).expect("readable");
+    let image = Image::open(&file).expect("valid PE");
+    let map = ImageMap::from(&image);
+    assert!(
+        map.segments.iter().any(|s| !s.writable) && map.segments.iter().any(|s| s.writable),
+        "у notepad64 есть и read-only, и записываемые секции"
+    );
+    let dis = Disassembler::new(image.bits()).expect("32 or 64");
+    let lifter = X86Lifter::new(image.bits());
+    let layout = lifter.layout();
+    let bounds: Vec<(u64, u64)> =
+        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+    let all = states::states();
+    let used = &all[..4];
+
+    let mut unblocked = 0;
+    let mut first: Option<u64> = None;
+    for &(start, end) in &bounds {
+        let cfg = recover_cfg(&image, &dis, start, Some(end));
+        let lifted = lift_function(&image, &dis, &cfg, &lifter);
+        let Ok(mut ssa) = build_ssa(&lifted, &cfg, &layout) else { continue };
+        run_passes(&mut ssa);
+        let was_unmapped = used.iter().any(|st| {
+            matches!(compare_one(&lifted, &ssa, image.bits(), st, None),
+                Outcome::SameError(e) if e.starts_with("unmapped memory"))
+        });
+        if !was_unmapped {
+            continue;
+        }
+        let mut same = true;
+        for (i, st) in used.iter().enumerate() {
+            match compare_one(&lifted, &ssa, image.bits(), st, Some(&map)) {
+                Outcome::Same(_) => {}
+                Outcome::SameError(_) => same = false,
+                Outcome::Diverged { what, low, ssa } => {
+                    panic!("{start:#x}, состояние #{i}: {what}: Low {low}, SSA {ssa}")
+                }
+            }
+        }
+        if same {
+            unblocked += 1;
+            first.get_or_insert(start);
+        }
+    }
+    eprintln!(
+        "{unblocked} functions that stopped at a global now run to the end; first {:#x}",
+        first.unwrap_or(0)
+    );
+    assert!(unblocked > 0, "ни одна функция notepad64 не прошла дальше первого глобала");
 }
 
 // Печать SSA — общий код подкоманды `ssa` и переписи; с A4 живёт в

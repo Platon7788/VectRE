@@ -2259,6 +2259,7 @@ dependencies = [
  "vect-ir",
  "vect-lift",
  "vect-print",
+ "vect-vir-interp",
 ]
 
 [[package]]
@@ -2304,6 +2305,7 @@ dependencies = [
  "thiserror",
  "vect-analysis",
  "vect-disasm",
+ "vect-vir-interp",
 ]
 
 [[package]]

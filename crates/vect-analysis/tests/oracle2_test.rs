@@ -5,11 +5,14 @@
 
 mod oracle2;
 
+use std::sync::Arc;
+
 use iced_x86::code_asm::*;
 use oracle2::{Agreement, Divergence2, Oracle2};
+use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{eliminate_dead, propagate_copies, run_passes};
 use vect_ir::{Location, OpCode, Operand, SsaFunc, SsaOp};
-use vect_vir_interp::Stop;
+use vect_vir_interp::{Segment, Stop};
 
 const STATES: usize = oracle2::state::STATES;
 
@@ -247,6 +250,90 @@ fn a_sabotaged_ssa_diverges() {
     );
     let d = result.expect_err("испорченная SSA обязана разойтись");
     assert!(d.what.contains("rax"), "{d}");
+}
+
+// ── Память образа ────────────────────────────────────────────────────────
+
+/// Два сегмента, как у образа: `.rdata` (read-only) и `.data`.
+const RDATA: u64 = 0x3_0000;
+const DATA_SEG: u64 = 0x4_0000;
+
+fn image() -> ImageMap {
+    ImageMap::from_segments(vec![
+        Segment { base: RDATA, bytes: Arc::from(&[0x11u8; 0x100][..]), writable: false },
+        Segment { base: DATA_SEG, bytes: Arc::from(&[0u8; 0x100][..]), writable: true },
+    ])
+}
+
+#[test]
+fn a_global_is_read_from_the_image_instead_of_stopping_unmapped() {
+    // Без образа тот же код — согласие по отказу на первом глобале (см.
+    // `an_unmapped_read_is_the_same_error_on_both_sides`); с образом он
+    // исполняется до `ret`, и `.rdata` читается.
+    let o = Oracle2::new(64).with_image(image());
+    let stops = all_same(o.check(
+        |a| {
+            a.mov(rax, qword_ptr(RDATA + 8))?;
+            a.mov(rcx, 0x4_0000i64)?;
+            a.mov(qword_ptr(rcx + 0x10), rax)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+    assert!(stops.iter().all(|s| matches!(s, Stop::Left(_))), "{stops:?}");
+}
+
+#[test]
+fn a_write_into_read_only_memory_is_the_same_error_on_both_sides() {
+    let o = Oracle2::new(64).with_image(image());
+    let agreements = o
+        .check(
+            |a| {
+                a.mov(rcx, 0x3_0000i64)?;
+                a.mov(qword_ptr(rcx), rax)?;
+                a.ret()
+            },
+            none,
+        )
+        .unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    for a in agreements {
+        match a {
+            Agreement::SameError(e) => assert!(e.contains("read-only memory"), "{e}"),
+            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_sabotaged_store_into_data_diverges_in_the_overlay() {
+    // Мутационные ворота памяти образа: регистры на выходе равны (`rax`
+    // затёрт после записи), страница `DATA` не тронута, и разницу видит
+    // только оверлей — записанный в `.data` байт.
+    let o = Oracle2::new(64).with_image(image());
+    let result = o.check(
+        |a| {
+            a.mov(rcx, 0x4_0000i64)?;
+            a.mov(rax, 5i64)?;
+            a.mov(qword_ptr(rcx), rax)?;
+            a.xor(rax, rax)?;
+            a.ret()
+        },
+        |ssa| {
+            let slot = ssa
+                .blocks
+                .iter_mut()
+                .flat_map(|b| b.ops.iter_mut())
+                .flat_map(|op| op.inputs.iter_mut())
+                .find(|input| matches!(input, Operand::Const { value: 5, .. }))
+                .expect("в функции есть константа 5");
+            *slot = Operand::Const { value: 0x41, size: 8 };
+        },
+    );
+    let d = result.expect_err("испорченная запись в .data обязана разойтись");
+    assert_eq!(d.what, "память [0x40000]", "{d}");
+    assert_eq!(d.low, "0x5", "{d}");
+    assert_eq!(d.ssa, "0x41", "{d}");
 }
 
 // ── С проходами: копии → условия → DCE ───────────────────────────────────

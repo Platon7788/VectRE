@@ -11,6 +11,8 @@ publish.workspace      = true
 rdex.workspace          = true
 thiserror.workspace     = true
 vect-analysis.workspace = true
+# `Segment` карты памяти оракула 2 (`impl From<&Image> for ImageMap`).
+vect-vir-interp.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

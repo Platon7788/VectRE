@@ -11,6 +11,8 @@ mod eval;
 mod ssa_run;
 pub mod states;
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
 use vect_ir::{BlockIr, FuncIr, Op, OpCode, Space, Varnode};
 
@@ -24,6 +26,12 @@ pub enum InterpError {
     RegisterOutOfRange { offset: u64, size: u16 },
     #[error("unmapped memory at {addr:#x}")]
     Unmapped { addr: u64 },
+    /// Запись в байт read-only сегмента ([`Machine::map_segment`]), не
+    /// накрытый страницей `map`. Код (`.text`) и константы (`.rdata`)
+    /// образа не пишутся — процессор поднял бы на этом #PF, и обе стороны
+    /// оракула отказывают одним и тем же текстом.
+    #[error("read-only memory at {addr:#x}")]
+    ReadOnly { addr: u64 },
     #[error("{code:?} expects {expected} inputs, got {got}")]
     Arity { code: OpCode, expected: usize, got: usize },
     #[error("{0:?} has no output varnode")]
@@ -60,16 +68,55 @@ pub enum Stop {
     Left(u64),
 }
 
+/// Кусок памяти с байтами, которые машина не меняет: секция образа.
+///
+/// Байты — `Arc<[u8]>`, потому что один образ обслуживает тысячи машин
+/// (две на каждое состояние каждой функции переписи), и копировать
+/// мегабайты `.rdata` в каждую значило бы платить за память, которую
+/// никто не пишет. Запись в сегмент идёт в оверлей машины
+/// ([`Machine::overlay`]), а не в `bytes`; в read-only сегмент — отказ
+/// [`InterpError::ReadOnly`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub base: u64,
+    pub bytes: Arc<[u8]>,
+    pub writable: bool,
+}
+
+impl Segment {
+    /// Первый адрес за сегментом. Насыщенно: сегмент у потолка адресного
+    /// пространства просто кончается на `u64::MAX`.
+    fn end(&self) -> u64 {
+        self.base.saturating_add(self.bytes.len() as u64)
+    }
+
+    fn contains(&self, addr: u64) -> bool {
+        addr >= self.base && addr - self.base < self.bytes.len() as u64
+    }
+}
+
 /// Состояние, на котором исполняется VIR.
 ///
 /// Регистровый файл — плоский массив байтов, и это то, что делает субрегистры
 /// бесплатными: запись в AH это запись одного байта по смещению 1, а не
 /// особый случай.
+///
+/// Память — два слоя. Нижний — сегменты ([`Machine::map_segment`]): байты
+/// образа, общие и неизменяемые. Верхний — оверлей `ram`: всё, что машина
+/// записала, и страницы [`Machine::map`] (нули с рождения). Чтение байта
+/// идёт оверлей → сегмент → [`InterpError::Unmapped`]; запись — в оверлей,
+/// если байт уже в нём (страница или прежняя запись), или если сегмент под
+/// ним записываемый; в read-only сегмент — [`InterpError::ReadOnly`]; мимо
+/// всего — `Unmapped`. Так страница `map` поверх сегмента побеждает его —
+/// оракул кладёт свою страницу данных, не спрашивая образ.
 pub struct Machine {
     regs: Vec<u8>,
-    /// Байты памяти. Разреженно: оракул подаёт единицы страниц, а не
-    /// адресное пространство.
+    /// Оверлей: записанные байты и страницы `map`. Разреженно: оракул
+    /// подаёт единицы страниц, а не адресное пространство.
     ram: FxHashMap<u64, u8>,
+    /// Сегменты по возрастанию `base`, без пересечений: байт ищется
+    /// двоичным поиском.
+    segments: Vec<Segment>,
     /// Временные — до шестнадцати байт, как и всё остальное: `mul` пишет
     /// `rdx:rax` одним значением, и где-то оно должно поместиться целиком.
     temps: FxHashMap<u64, u128>,
@@ -83,8 +130,75 @@ impl Machine {
         Self {
             regs: vec![0; reg_bytes],
             ram: FxHashMap::default(),
+            segments: Vec::new(),
             temps: FxHashMap::default(),
             next: None,
+        }
+    }
+
+    /// Подложить сегмент под оверлей. Пустой сегмент не отображает ничего
+    /// и не хранится.
+    ///
+    /// # Panics
+    ///
+    /// Сегменты не пересекаются, и это `assert!`, а не `debug_assert!`:
+    /// вызов один на секцию, цена нулевая, а инвариант обязан держаться и
+    /// в release — иначе враждебный образ с наложенными секциями заставил
+    /// бы чтение молча попадать не в тот сегмент.
+    pub fn map_segment(&mut self, seg: Segment) {
+        if seg.bytes.is_empty() {
+            return;
+        }
+        let at = self.segments.partition_point(|s| s.base < seg.base);
+        assert!(
+            at == 0 || self.segments[at - 1].end() <= seg.base,
+            "segment at {:#x} overlaps the one at {:#x}",
+            seg.base,
+            self.segments[at - 1].base
+        );
+        assert!(
+            at == self.segments.len() || seg.end() <= self.segments[at].base,
+            "segment at {:#x} overlaps the one at {:#x}",
+            seg.base,
+            self.segments[at].base
+        );
+        self.segments.insert(at, seg);
+    }
+
+    /// Записанные байты и страницы `map` — то, чем две машины одного
+    /// образа могут отличаться после исполнения.
+    pub fn overlay(&self) -> &FxHashMap<u64, u8> {
+        &self.ram
+    }
+
+    /// Сегмент, содержащий `addr`: последний по `base <= addr`, если адрес
+    /// не за его концом.
+    fn segment_at(&self, addr: u64) -> Option<&Segment> {
+        let i = self.segments.partition_point(|s| s.base <= addr).checked_sub(1)?;
+        self.segments[i].contains(addr).then(|| &self.segments[i])
+    }
+
+    /// Байт по адресу: оверлей, затем сегмент.
+    fn read_byte(&self, addr: u64) -> Result<u8, InterpError> {
+        if let Some(&byte) = self.ram.get(&addr) {
+            return Ok(byte);
+        }
+        match self.segment_at(addr) {
+            Some(seg) => Ok(seg.bytes[(addr - seg.base) as usize]),
+            None => Err(InterpError::Unmapped { addr }),
+        }
+    }
+
+    /// Можно ли записать байт по адресу: он уже в оверлее (страница или
+    /// прежняя запись), либо под ним записываемый сегмент.
+    fn check_writable(&self, addr: u64) -> Result<(), InterpError> {
+        if self.ram.contains_key(&addr) {
+            return Ok(());
+        }
+        match self.segment_at(addr) {
+            Some(seg) if seg.writable => Ok(()),
+            Some(_) => Err(InterpError::ReadOnly { addr }),
+            None => Err(InterpError::Unmapped { addr }),
         }
     }
 
@@ -134,7 +248,7 @@ impl Machine {
                         .offset
                         .checked_add(i)
                         .ok_or(InterpError::Unmapped { addr: vn.offset })?;
-                    let byte = *self.ram.get(&at).ok_or(InterpError::Unmapped { addr: at })?;
+                    let byte = self.read_byte(at)?;
                     // Байты за шестнадцатым проверяются на отображение, как
                     // все, но в значение не попадают: шире оно не бывает, а
                     // сдвиг на 128 и больше в Rust — паника.
@@ -180,7 +294,8 @@ impl Machine {
                 Ok(())
             }
             Space::Ram => {
-                // Запись в неотображённую память — ошибка, ровно как чтение.
+                // Запись в неотображённую память — ошибка, ровно как чтение;
+                // в read-only сегмент — тоже.
                 //
                 // Асимметрия тут была бы хуже, чем кажется: оракул сравнивает
                 // нас с эмулятором, который запись мимо отображения отвергает.
@@ -199,9 +314,7 @@ impl Machine {
                         .offset
                         .checked_add(i)
                         .ok_or(InterpError::Unmapped { addr: vn.offset })?;
-                    if !self.ram.contains_key(&at) {
-                        return Err(InterpError::Unmapped { addr: at });
-                    }
+                    self.check_writable(at)?;
                 }
                 for i in 0..u64::from(vn.size) {
                     // Повторный `checked_add` вместо запомненного списка

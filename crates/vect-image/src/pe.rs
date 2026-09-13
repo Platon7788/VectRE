@@ -146,3 +146,42 @@ impl vect_analysis::CodeSource for Image {
         Image::is_executable(self, addr)
     }
 }
+
+/// Образ как память машины оракула 2: каждая секция — сегмент.
+///
+/// Правило записи — грубое, но честное: **исполняемые секции и `.rdata` —
+/// read-only, всё остальное (`.data`, `.bss`, `.idata`, …) — записываемо**.
+/// MSVC кладёт константы в `.rdata`, и запись туда — то, что процессор
+/// отверг бы; секций с точными флагами `IMAGE_SCN_MEM_WRITE` образ наружу
+/// не отдаёт, и до стадии, где это понадобится, имени хватает. Запись в
+/// исполняемую секцию (самомодифицирующийся код) обе стороны оракула
+/// отказывают одинаково — `read-only memory`; диагностика `SelfModifying`
+/// — дело B3.
+///
+/// Секции идут по возрастанию адреса; секция, залезающая на предыдущую
+/// или за конец образа, урезается — сегменты машины не пересекаются.
+/// Заголовки PE (до первой секции) не отображаются.
+impl From<&Image> for vect_analysis::oracle2::ImageMap {
+    fn from(image: &Image) -> Self {
+        let mut sections: Vec<&Section> = image.sections().iter().collect();
+        sections.sort_by_key(|s| s.start);
+        let mut segments = Vec::with_capacity(sections.len());
+        let mut floor = 0u64;
+        for s in sections {
+            let start = s.start.max(floor);
+            let end = s.end.min(image.end());
+            if start >= end {
+                continue;
+            }
+            let len = usize::try_from(end - start).expect("section fits in memory");
+            let bytes = image.bytes_at(start, len).expect("section lies within the image");
+            segments.push(vect_vir_interp::Segment {
+                base: start,
+                bytes: std::sync::Arc::from(bytes),
+                writable: !s.executable && s.name != ".rdata",
+            });
+            floor = end;
+        }
+        vect_analysis::oracle2::ImageMap::from_segments(segments)
+    }
+}

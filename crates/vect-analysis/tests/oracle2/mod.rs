@@ -12,7 +12,7 @@ pub use vect_vir_interp::states as state;
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::{CodeAssembler, CodeLabel, IcedError};
 use state::states;
-use vect_analysis::oracle2::{Outcome, compare_one};
+use vect_analysis::oracle2::{ImageMap, Outcome, compare_one};
 use vect_analysis::{CodeSource, build_ssa, lift_function, recover_cfg};
 use vect_disasm::Disassembler;
 use vect_ir::SsaFunc;
@@ -68,11 +68,18 @@ impl CodeSource for Slice {
 
 pub struct Oracle2 {
     bits: u32,
+    /// Память образа под страницей `DATA`: синтетике обычно не нужна.
+    image: Option<ImageMap>,
 }
 
 impl Oracle2 {
     pub fn new(bits: u32) -> Self {
-        Self { bits }
+        Self { bits, image: None }
+    }
+
+    /// Тот же оракул, но обе машины видят `image`.
+    pub fn with_image(self, image: ImageMap) -> Self {
+        Self { image: Some(image), ..self }
     }
 
     /// Собрать функцию, поднять, построить SSA, применить `passes`, и на
@@ -131,7 +138,7 @@ impl Oracle2 {
 
         let mut out = Vec::with_capacity(state::STATES);
         for (i, st) in states().iter().enumerate() {
-            out.push(match compare_one(&lifted, &ssa, self.bits, st) {
+            out.push(match compare_one(&lifted, &ssa, self.bits, st, self.image.as_ref()) {
                 Outcome::Same(stop) => Agreement::Same(stop),
                 Outcome::SameError(e) => Agreement::SameError(e),
                 Outcome::Diverged { what, low, ssa } => {
