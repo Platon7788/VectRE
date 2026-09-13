@@ -292,11 +292,17 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
     let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
     for i in 0..positions {
         let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
+        // Положил — значит **написал операцией**. Ни входное значение
+        // (регистр не тронут), ни синтезированный результат предыдущего
+        // вызова (`Origin::Call`) аргументом не являются: волатильный
+        // регистр после чужого `call` перекрыт остатком этого вызова, и
+        // спрашивать «не `Origin::Entry`» значило бы считать мусор
+        // аргументом (R17, задача 5b).
         let defined = |r: Option<&Varnode>| {
             r.is_some_and(|&r| {
                 reaching(ssa, &calls, &entries, block, index, r)
                     .iter()
-                    .any(|&v| !matches!(ssa.values[v.index()].origin, Origin::Entry))
+                    .any(|&v| matches!(ssa.values[v.index()].origin, Origin::Op | Origin::Phi))
             })
         };
         if defined(int_reg) {

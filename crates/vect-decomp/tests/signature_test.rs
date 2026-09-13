@@ -635,3 +635,46 @@ fn a_phi_whose_output_an_operation_reads_is_a_use_of_the_entry_register() {
     assert_eq!(s.params[0].loc, ParamLoc::Reg(RCX));
     assert_eq!(s.params[0].confidence, Confidence::Confirmed);
 }
+
+// ── Задача 5b, R17: остаток чужого вызова — не то, что положил вызывающий ──
+
+/// `mov ecx, 1; call g; call g; ret` — первая точка вызова кладёт позицию 0,
+/// вторая не кладёт **ничего**.
+///
+/// Волатильный регистр после вызова перекрыт синтезированным результатом
+/// (`Origin::Call`), и версия, достигающая следующего вызова, — именно он.
+/// Это остаток чужого вызова, а не аргумент: вызывающий, который правда
+/// передаёт аргумент, пишет регистр операцией (`Origin::Op`/`Phi`). До R17
+/// правило спрашивало лишь «не `Origin::Entry`», и каждая точка вызова, кроме
+/// первой, «клала» все четыре регистровые позиции Win64 — отсюда пол в
+/// четыре позиции у `count()` всех функций `calls-x64-Od`, кроме `zero`.
+#[test]
+fn a_volatile_register_left_over_by_a_previous_call_is_not_placed() {
+    let ssa = build(64, |a| {
+        let mut g = a.create_label();
+        a.sub(rsp, 40)?;
+        a.mov(ecx, 1)?;
+        a.call(g)?;
+        a.call(g)?;
+        a.add(rsp, 40)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let calls: Vec<u64> = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|o| o.addr)
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+
+    let first = caller_site(&ssa, &fr, &abi, calls[0]).unwrap();
+    assert_eq!(first.placed, vec![(0, ValueKind::Int)]);
+
+    let second = caller_site(&ssa, &fr, &abi, calls[1]).unwrap();
+    assert_eq!(second.placed, vec![], "остаток первого вызова — не аргумент");
+}
