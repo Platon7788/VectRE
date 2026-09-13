@@ -12,6 +12,16 @@ use vect_decomp::{
 };
 use vect_ir::OpCode;
 
+/// Адреса всех `Call`/`CallInd` функции в порядке блоков и операций.
+fn call_addrs(ssa: &vect_ir::SsaFunc) -> Vec<u64> {
+    ssa.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|o| o.addr)
+        .collect()
+}
+
 /// Адрес первого `Call`/`CallInd` в функции.
 fn call_addr(ssa: &vect_ir::SsaFunc) -> u64 {
     ssa.blocks
@@ -638,16 +648,22 @@ fn a_phi_whose_output_an_operation_reads_is_a_use_of_the_entry_register() {
 
 // ── Задача 5b, R17: остаток чужого вызова — не то, что положил вызывающий ──
 
-/// `mov ecx, 1; call g; call g; ret` — первая точка вызова кладёт позицию 0,
-/// вторая не кладёт **ничего**.
+/// Остаток чужого вызова в аргументном регистре — не то, что положил
+/// вызывающий.
 ///
-/// Волатильный регистр после вызова перекрыт синтезированным результатом
-/// (`Origin::Call`), и версия, достигающая следующего вызова, — именно он.
-/// Это остаток чужого вызова, а не аргумент: вызывающий, который правда
-/// передаёт аргумент, пишет регистр операцией (`Origin::Op`/`Phi`). До R17
-/// правило спрашивало лишь «не `Origin::Entry`», и каждая точка вызова, кроме
-/// первой, «клала» все четыре регистровые позиции Win64 — отсюда пол в
-/// четыре позиции у `count()` всех функций `calls-x64-Od`, кроме `zero`.
+/// `mov ecx, 1; call g; call g; ret`: у второй точки вызова все четыре
+/// регистровые позиции Win64 перекрыты синтезированным результатом первого
+/// вызова (`Origin::Call`). До R17 правило спрашивало лишь «не
+/// `Origin::Entry`», и каждая точка вызова, кроме первой, «клала» все
+/// четыре — отсюда пол в четыре позиции у `count()` всех функций
+/// `calls-x64-Od`, кроме `zero`.
+///
+/// Позиции 1..3 (`rdx`/`r8`/`r9` и `xmm1`..`xmm3`) не кладутся: ни один из
+/// них не регистр возврата. Позиция 0 — единственная, и она кладётся не
+/// вопреки R17, а по его оговорке R18: `xmm0` — регистр возврата
+/// вещественного рода, и отличить `f(g())` с `double` от «`g` вернул
+/// ничего» по одной SSA нельзя. Свидетельство вызывающего — `Hypothesis`,
+/// и эта широта ему по чину.
 #[test]
 fn a_volatile_register_left_over_by_a_previous_call_is_not_placed() {
     let ssa = build(64, |a| {
@@ -663,18 +679,94 @@ fn a_volatile_register_left_over_by_a_previous_call_is_not_placed() {
     });
     let abi = Abi::for_bits(64);
     let fr = analyze_frame(&ssa, &abi, budget()).value;
-    let calls: Vec<u64> = ssa
-        .blocks
-        .iter()
-        .flat_map(|b| &b.ops)
-        .filter(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
-        .map(|o| o.addr)
-        .collect();
+    let calls = call_addrs(&ssa);
     assert_eq!(calls.len(), 2, "{calls:?}");
 
     let first = caller_site(&ssa, &fr, &abi, calls[0]).unwrap();
     assert_eq!(first.placed, vec![(0, ValueKind::Int)]);
 
     let second = caller_site(&ssa, &fr, &abi, calls[1]).unwrap();
-    assert_eq!(second.placed, vec![], "остаток первого вызова — не аргумент");
+    assert_eq!(second.placed, vec![(0, ValueKind::Float)], "позиции 1..3 — остаток");
+}
+
+/// На x86 оговорки R18 нет вовсе, и остаток не кладёт **ничего**: `ret_float`
+/// у 32-битного ABI `None`, а `ret_int` (`eax`) не аргументный регистр —
+/// аргументные `ecx`/`edx`. Та же пара вызовов, что и выше, чистый R17.
+#[test]
+fn on_x86_a_leftover_call_result_places_nothing_at_all() {
+    let ssa = build(32, |a| {
+        let mut g = a.create_label();
+        a.mov(ecx, 1)?;
+        a.call(g)?;
+        a.call(g)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(32);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let calls = call_addrs(&ssa);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(caller_site(&ssa, &fr, &abi, calls[0]).unwrap().placed, vec![(0, ValueKind::Int)]);
+    assert_eq!(caller_site(&ssa, &fr, &abi, calls[1]).unwrap().placed, vec![]);
+}
+
+// ── Задача 5b, R18: результат предыдущего вызова, оставленный в xmm0 ──────
+
+/// `f(g())` с `double`: MSVC не трогает `xmm0` между вызовами, и результат
+/// `g` **и есть** нулевой аргумент `f`.
+///
+/// На Win64 `float_args[0]` и `ret_float` — один и тот же варнод (`xmm0`),
+/// поэтому версия, достигающая второго вызова, — синтезированный
+/// `Origin::Call` первого. R17 сам по себе отбрасывал бы его как остаток
+/// чужого вызова и терял настоящий аргумент; R18 — точная оговорка к нему.
+#[test]
+fn a_float_result_left_in_xmm0_by_the_previous_call_is_placed() {
+    let ssa = build(64, |a| {
+        let mut g = a.create_label();
+        a.sub(rsp, 40)?;
+        a.call(g)?;
+        a.call(g)?;
+        a.add(rsp, 40)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let calls = call_addrs(&ssa);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+
+    // Первый вызов: перед ним вызова нет, класть нечего.
+    assert_eq!(caller_site(&ssa, &fr, &abi, calls[0]).unwrap().placed, vec![]);
+    // Второй: `xmm0` — регистр возврата вещественного рода и позиция 0.
+    assert_eq!(caller_site(&ssa, &fr, &abi, calls[1]).unwrap().placed, vec![(0, ValueKind::Float)]);
+}
+
+/// Оговорка узкая: остаток чужого вызова в **не**-возвратном регистре
+/// аргументом не становится, и запись между вызовами разрывает связь.
+///
+/// `sub rsp,40; call g; mov ecx, 7; call g; ret` — у второго вызова позиция
+/// 0 подтверждена записью `rcx` (`Origin::Op`), значит род `Int`, а не
+/// `Float`: правило `placed` выбирает целочисленный файл первым. То, что
+/// `r8`/`r9` (позиции 2 и 3, тоже перекрытые результатом вызова, но не
+/// возвратные) не попали в список, и есть отрицательная половина.
+#[test]
+fn a_call_result_in_a_non_return_register_is_still_not_placed() {
+    let ssa = build(64, |a| {
+        let mut g = a.create_label();
+        a.sub(rsp, 40)?;
+        a.call(g)?;
+        a.mov(ecx, 7)?;
+        a.call(g)?;
+        a.add(rsp, 40)?;
+        a.ret()?;
+        a.set_label(&mut g)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let fr = analyze_frame(&ssa, &abi, budget()).value;
+    let calls = call_addrs(&ssa);
+    let placed = caller_site(&ssa, &fr, &abi, calls[1]).unwrap().placed;
+    assert_eq!(placed, vec![(0, ValueKind::Int)], "{placed:?}");
 }

@@ -67,7 +67,14 @@
 //!
 //! **От вызывающих (`Hypothesis`).** Каждое `placed` каждой [`CallerSite`]
 //! — свидетельство о позиции с уверенностью гипотезы: вызывающий мог
-//! класть в регистр мусор.
+//! класть в регистр мусор. «Положил» значит «написал операцией» (R17,
+//! задача 5b): волатильный регистр после чужого `call` перекрыт
+//! синтезированным результатом этого вызова, и это остаток, а не
+//! аргумент. Единственная оговорка — [`passed_on`] (R18): результат
+//! **непосредственно предыдущего** вызова того же блока, лежащий в
+//! регистре возврата своего рода, — настоящий аргумент: на Win64
+//! `float_args[0]` и `ret_float` — один и тот же `xmm0`, и `f(g())` с
+//! `double` компилируется без единой инструкции между вызовами.
 //!
 //! **Слияние.** По позиции: уверенность — максимум, род — от свидетельства
 //! с большей уверенностью (при равенстве — от первого; порядок: свои,
@@ -289,6 +296,15 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
     let entries = entry_values(ssa);
 
     let mut placed: Vec<(usize, ValueKind)> = Vec::new();
+    // Ближайший предшествующий вызов **того же блока** — половина условия
+    // R18; вторая половина (в слот между ним и `at` никто не писал) выходит
+    // из `reaching` даром: она отдаёт последнее определение слота, и будь
+    // между ними запись, версия была бы `Origin::Op`.
+    let prev_call = ssa.blocks[block].ops[..index]
+        .iter()
+        .rev()
+        .find(|o| matches!(o.code, OpCode::Call | OpCode::CallInd))
+        .map(|o| o.addr);
     let positions = abi.int_args.len().max(abi.fastcall_args.len()).max(abi.float_args.len());
     for i in 0..positions {
         let int_reg = if abi.bits == 64 { abi.int_args.get(i) } else { abi.fastcall_args.get(i) };
@@ -297,12 +313,17 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
         // вызова (`Origin::Call`) аргументом не являются: волатильный
         // регистр после чужого `call` перекрыт остатком этого вызова, и
         // спрашивать «не `Origin::Entry`» значило бы считать мусор
-        // аргументом (R17, задача 5b).
+        // аргументом (R17, задача 5b). Единственная оговорка — [`passed_on`]
+        // (R18).
         let defined = |r: Option<&Varnode>| {
             r.is_some_and(|&r| {
-                reaching(ssa, &calls, &entries, block, index, r)
-                    .iter()
-                    .any(|&v| matches!(ssa.values[v.index()].origin, Origin::Op | Origin::Phi))
+                reaching(ssa, &calls, &entries, block, index, r).iter().any(|&v| {
+                    match ssa.values[v.index()].origin {
+                        Origin::Op | Origin::Phi => true,
+                        Origin::Call { at } => passed_on(abi, r, at, prev_call),
+                        Origin::Entry => false,
+                    }
+                })
             })
         };
         if defined(int_reg) {
@@ -340,6 +361,31 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
         cleanup: site.map_or(0, |c| c.cleanup),
         ret_used,
     })
+}
+
+/// Единственная оговорка к «положил — значит написал операцией» (R18,
+/// задача 5b): результат вызова, переданный дальше **как есть**.
+///
+/// На Win64 `float_args[0]` и `ret_float` — один и тот же варнод (`xmm0`),
+/// поэтому `f(g())` с `double` компилируется без единой инструкции между
+/// вызовами: `g` кладёт результат в `xmm0`, `f` его оттуда и берёт. Версия,
+/// достигающая вызова `f`, — синтезированный `Origin::Call` вызова `g`, и
+/// одно правило R17 потеряло бы здесь **настоящий** аргумент.
+///
+/// Оговорка узкая — конъюнкция трёх условий, а не «любой `Origin::Call` на
+/// аргументном регистре»:
+///
+/// 1. `at` — ближайший предшествующий вызов **того же блока** (`prev`);
+/// 2. между ним и точкой вызова в слот никто не писал — иначе `reaching`
+///    отдала бы `Origin::Op`, и оговорка не понадобилась бы;
+/// 3. слот — регистр возврата своего рода: `abi.ret_float` или `abi.ret_int`
+///    там, где тот же регистр является ещё и аргументным (на Win64 и x86 не
+///    является, поэтому целочисленный путь оговорки не касается вовсе:
+///    `RAX` не аргумент, а `ECX`/`EDX` не возврат).
+///
+/// Всё прочее остаётся остатком чужого вызова.
+fn passed_on(abi: &Abi, slot: Varnode, at: u64, prev: Option<u64>) -> bool {
+    prev == Some(at) && (abi.ret_float == Some(slot) || abi.ret_int == slot)
 }
 
 // ── Достигающие версии ───────────────────────────────────────────────────
