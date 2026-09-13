@@ -14,7 +14,7 @@
 //! `signature` своих прямых вызываемых, а рекурсия в графе вызовов делает
 //! это настоящим циклом. Отсюда `cycle_fn`/`cycle_initial`: голова цикла
 //! стартует с `Signature::bottom`, итерации идут до неподвижной точки, а
-//! [`cap_cycle`] обрывает их на `Budget::for_profile(Default).iterations`.
+//! [`cap_cycle`] обрывает их на `Budget::deterministic(Default).iterations`.
 //! Почему зависимости от вызывающих нет и как считается `FrameUnbalanced` —
 //! в доке самого запроса.
 
@@ -36,6 +36,15 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 /// Кадр функции `f` (B1, задача 3): читает только `vir_low`/`vir_ssa` и
 /// `bits` образа — `abi_of` не запрос, и патчей не видит сам, только через
 /// то, что видят они.
+///
+/// **Бюджет — без стенных часов** ([`Budget::deterministic`], рулинг R12
+/// задачи 5b). Мемоизированный запрос обязан быть чистой функцией от своих
+/// входов: `Meter::check_wall` спрашивал `Instant::elapsed`, и под нагрузкой
+/// `frame(f)` на том же входе мог ответить «посчитано» или
+/// «`BudgetExhausted`» — а договор кэширования на этом держится целиком
+/// (оракул A4 сравнивает живую базу со свежей и обязан видеть равенство).
+/// Лимиты операций и итераций те же, что у профиля; стенные часы остаются
+/// интерактивным путям (CLI, MCP), где повтор совпадать не обязан.
 #[salsa::tracked(returns(ref))]
 pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
     let entry = f.entry(db);
@@ -54,7 +63,7 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
             );
         }
     };
-    analyze_frame(ssa, &abi_of(db, img), Budget::for_profile(Profile::Default))
+    analyze_frame(ssa, &abi_of(db, img), Budget::deterministic(Profile::Default))
 }
 
 /// Сигнатура функции `f` (B1, задача 5) — **первый цикличный запрос
@@ -64,7 +73,7 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 /// циклы (рекурсия), поэтому запрос объявлен с неподвижной точкой:
 /// [`signature_initial`] даёт голову цикла `Signature::bottom` («ничего не
 /// известно»), а [`signature_cycle`] решает на каждой итерации, продолжать
-/// или обрывать. Потолок — `Budget::for_profile(Profile::Default).iterations`
+/// или обрывать. Потолок — `Budget::deterministic(Profile::Default).iterations`
 /// (32): он обязан сработать раньше собственного предела salsa
 /// (`MAX_ITERATIONS = 200`), который не оговорка, а паника.
 ///
@@ -87,12 +96,15 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 /// (`Evidence::add`: уверенность — максимум, род — от первого свидетельства
 /// с максимальной уверенностью) монотонно, **пока уверенности вызываемых не
 /// падают**, а упасть они могут ровно одним способом: исчерпание бюджета в
-/// `infer_signature` очищает `params` целиком. В `Budget` есть лимит по
-/// стенным часам, поэтому исчерпание недетерминировано — на одной итерации
-/// успели, на другой нет, — и тогда значение может колебаться сколь угодно
-/// долго. На корпусе этого не случается (0 исчерпаний), но это и есть та
-/// причина, по которой потолок существует. Подробности и предложение —
-/// в отчёте задачи 5.
+/// `infer_signature` очищает `params` целиком. Пока в бюджете были стенные
+/// часы, такое исчерпание было недетерминировано — на одной итерации
+/// успели, на другой нет, — и значение могло колебаться сколь угодно долго;
+/// рулинг R12 задачи 5b часы у запроса отнял
+/// ([`Budget::deterministic`]), и теперь шаг — функция от одних входов:
+/// исчерпание по операциям на одном и том же входе случается либо всегда,
+/// либо никогда. Потолок всё равно остаётся: он дешёвая страховка от
+/// немонотонности, которую в шаг может внести будущая стадия, и обрыв
+/// `MAX_ITERATIONS = 200` у salsa — паника, а не оговорка.
 ///
 /// **Зависимости от вызывающих нет — и это рулинг.** Свидетельство от
 /// вызывающих (что они кладут в аргументные регистры и читают ли результат)
@@ -173,7 +185,7 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
         &abi,
         &callees,
         &callers,
-        Budget::for_profile(Profile::Default),
+        Budget::deterministic(Profile::Default),
     );
     // Снимается **ровно одна** запись — слепой дубль ядра, — и только если
     // кадр уже назвал причину сам. По роду снимать нельзя: `FrameUnbalanced`
@@ -219,7 +231,7 @@ fn signature_cycle<'db>(
     _img: ImageInput,
     f: Function<'db>,
 ) -> Partial<Signature> {
-    let cap = Budget::for_profile(Profile::Default).iterations;
+    let cap = Budget::deterministic(Profile::Default).iterations;
     cap_cycle(last, value, cycle.iteration(), cap, f.entry(db))
 }
 

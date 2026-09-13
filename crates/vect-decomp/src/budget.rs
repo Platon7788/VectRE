@@ -28,7 +28,14 @@ pub struct Budget {
     /// Потолок узлов e-графа (стадии переписывания, B3–B4).
     pub egraph_nodes: u32,
     /// Стенные часы: сколько времени у стадии есть с рождения [`Meter`].
-    pub wall: Duration,
+    /// `None` — часов нет вовсе, и [`Meter`] на время не смотрит.
+    ///
+    /// Часы делают ответ стадии зависимым от занятости машины, поэтому у
+    /// них есть ровно одно место: интерактивные пути (CLI, MCP), где
+    /// «успеть» важнее, чем «повторить». Мемоизированный запрос обязан быть
+    /// чистой функцией от входов и берёт [`Budget::deterministic`] (рулинг
+    /// R12 задачи 5b).
+    pub wall: Option<Duration>,
 }
 
 impl Budget {
@@ -40,21 +47,32 @@ impl Budget {
                 ops: 200_000,
                 iterations: 8,
                 egraph_nodes: 2_000,
-                wall: Duration::from_millis(200),
+                wall: Some(Duration::from_millis(200)),
             },
             Profile::Default => Budget {
                 ops: 2_000_000,
                 iterations: 32,
                 egraph_nodes: 20_000,
-                wall: Duration::from_secs(2),
+                wall: Some(Duration::from_secs(2)),
             },
             Profile::Thorough => Budget {
                 ops: 20_000_000,
                 iterations: 128,
                 egraph_nodes: 200_000,
-                wall: Duration::from_secs(20),
+                wall: Some(Duration::from_secs(20)),
             },
         }
+    }
+
+    /// Те же лимиты профиля, но без стенных часов: ответ стадии зависит
+    /// только от входов.
+    ///
+    /// Бюджет мемоизируемого запроса (`vect-db`): два прогона на одном
+    /// входе обязаны совпасть, иначе рушится сам договор кэширования —
+    /// оракул сравнивает живую базу со свежей, а цикличный `signature`
+    /// ищет неподвижную точку, которая от колеблющегося шага не сходится.
+    pub fn deterministic(p: Profile) -> Self {
+        Budget { wall: None, ..Budget::for_profile(p) }
     }
 }
 
@@ -73,7 +91,7 @@ pub enum Exhausted {
 }
 
 /// Счётчик расхода бюджета: операции и итерации; стенные часы — от
-/// [`Instant::now`] в момент [`Meter::new`].
+/// [`Instant::now`] в момент [`Meter::new`], если часы в бюджете есть.
 ///
 /// Раз исчерпанный [`Meter`] остаётся исчерпанным: первый упёршийся лимит
 /// запоминается, и каждая следующая трата возвращает ту же ошибку.
@@ -81,20 +99,28 @@ pub struct Meter {
     budget: Budget,
     ops_spent: u64,
     ticks: u32,
-    started: Instant,
+    /// `None` у бюджета без часов: время тогда не засекается и не читается.
+    started: Option<Instant>,
     exhausted: Option<Exhausted>,
 }
 
 impl Meter {
-    /// Новый счётчик поверх бюджета; стенные часы пошли отсюда.
+    /// Новый счётчик поверх бюджета; стенные часы пошли отсюда — а у
+    /// бюджета без часов ([`Budget::deterministic`]) не пошли вовсе.
     pub fn new(b: Budget) -> Self {
-        Meter { budget: b, ops_spent: 0, ticks: 0, started: Instant::now(), exhausted: None }
+        let started = b.wall.map(|_| Instant::now());
+        Meter { budget: b, ops_spent: 0, ticks: 0, started, exhausted: None }
     }
 
-    /// Проверить стенные часы: если время вышло, запомнить и вернуть причину.
+    /// Проверить стенные часы: если время вышло, запомнить и вернуть
+    /// причину. Часов в бюджете нет — на время не смотрим вовсе, и трата
+    /// зависит только от того, сколько уже потрачено.
     fn check_wall(&mut self) -> Result<(), Exhausted> {
-        if self.exhausted.is_none() && self.started.elapsed() >= self.budget.wall {
-            self.exhausted = Some(Exhausted::Wall(self.budget.wall));
+        if let (Some(wall), Some(started)) = (self.budget.wall, self.started)
+            && self.exhausted.is_none()
+            && started.elapsed() >= wall
+        {
+            self.exhausted = Some(Exhausted::Wall(wall));
         }
         match self.exhausted {
             Some(e) => Err(e),

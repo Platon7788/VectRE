@@ -179,7 +179,12 @@ fn every_trap_function_yields_cfg_low_and_ssa_without_panicking_inside_budget() 
             );
         }
         let budget = vect_decomp::Budget::for_profile(vect_decomp::Profile::Default);
-        assert!(started.elapsed() < budget.wall * 10, "{}: {:?}", t.arch, started.elapsed());
+        assert!(
+            started.elapsed() < budget.wall.unwrap() * 10,
+            "{}: {:?}",
+            t.arch,
+            started.elapsed()
+        );
     });
 }
 
