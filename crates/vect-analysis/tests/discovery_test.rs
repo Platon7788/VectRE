@@ -179,6 +179,67 @@ fn a_function_pushed_as_an_argument_is_a_function() {
 }
 
 #[test]
+fn a_pointer_only_function_with_an_seh_prologue_is_a_function_x86() {
+    // `push offset cb; call helper; ret` — cb известна только по указателю
+    // и начинается прологом SEH: `mov eax,fs:[0]`. Смещение от базы `fs` —
+    // не адрес образа, и `sane_function` не вправе отбросить cb за
+    // «обращение по адресу 0» (финальная рецензия B0).
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut helper = a.create_label();
+    let mut cb = a.create_label();
+    a.push(0x1234_5678i32).expect("placeholder: imm32");
+    a.call(helper).expect("call");
+    a.ret().expect("ret");
+    a.set_label(&mut helper).expect("label");
+    a.mov(eax, dword_ptr(esp + 4)).expect("load the pointer");
+    a.call(eax).expect("indirect call");
+    a.ret().expect("ret");
+    a.set_label(&mut cb).expect("label");
+    a.mov(eax, dword_ptr(0).fs()).expect("mov eax,fs:[0]");
+    a.push(eax).expect("push");
+    a.mov(dword_ptr(0).fs(), esp).expect("mov fs:[0],esp");
+    a.mov(eax, dword_ptr(eax)).expect("body");
+    a.ret().expect("ret");
+    let mut bytes = a.assemble(X86_CODE).expect("encodes");
+    let cb_addr = X86_CODE + 5 + 5 + 1 + 4 + 2 + 1;
+    bytes[1..5].copy_from_slice(&le32(cb_addr));
+    let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, vec![]) };
+
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
+    assert!(found.contains(&cb_addr), "the SEH callback is dropped: {found:x?}");
+    assert_eq!(found.len(), 3, "entry, helper, cb: {found:x?}");
+}
+
+#[test]
+fn a_pointer_only_function_reading_the_peb_is_a_function_x64() {
+    // То же на x64: `lea rcx,[cb]; call helper; ret`, cb начинается
+    // `mov rax,gs:[60h]` (`__readgsqword(0x60)` — PEB).
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut helper = a.create_label();
+    let mut cb = a.create_label();
+    a.lea(rcx, qword_ptr(cb)).expect("lea rcx,[cb]");
+    a.call(helper).expect("call");
+    a.ret().expect("ret");
+    a.set_label(&mut helper).expect("label");
+    a.call(rcx).expect("indirect call");
+    a.ret().expect("ret");
+    a.set_label(&mut cb).expect("label");
+    a.mov(rax, qword_ptr(0x60).gs()).expect("mov rax,gs:[60h]");
+    a.mov(eax, dword_ptr(rax + 0x30)).expect("body");
+    a.ret().expect("ret");
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+    // lea (7) + call (5) + ret (1) + call rcx (2) + ret (1).
+    let cb_addr = ORIGIN + 16;
+    let code = Slice { base: ORIGIN, bytes };
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let found = discover_functions(&code, &dis, &[ORIGIN], &[]);
+    assert!(found.contains(&cb_addr), "the PEB reader is dropped: {found:x?}");
+    assert_eq!(found.len(), 3, "entry, helper, cb: {found:x?}");
+}
+
+#[test]
 fn an_immediate_that_is_not_code_does_not_invent_a_function() {
     // Число вне образа — не адрес, хоть в `push`, хоть в `mov`.
     let mut a = CodeAssembler::new(32).expect("assembler");

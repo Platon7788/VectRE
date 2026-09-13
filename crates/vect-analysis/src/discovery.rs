@@ -97,6 +97,10 @@ pub fn discover_functions(
     let mut scanned: FxHashSet<u64> = FxHashSet::default();
     let mut queue: Vec<(u64, u64)> = Vec::new();
     let mut walked: FxHashSet<u64> = FxHashSet::default();
+    // Кандидаты из указателей, которых `sane_function` уже отверг: на
+    // одну таблицу виртуальных функций ссылаются десятки методов, и без
+    // памяти каждый корень строил бы CFG отвергнутого слота заново.
+    let mut rejected: FxHashSet<u64> = FxHashSet::default();
     let ptr = (dis.bits() / 8) as usize;
 
     for &addr in seeds.iter().chain(bounds.iter().map(|(start, _)| start)) {
@@ -161,8 +165,21 @@ pub fn discover_functions(
         // возвращается, `recover_cfg` проваливается в таблицу за ней, и её
         // элементы читаются как непосредственные операнды (lua x86 /O2,
         // `luaV_execute`: `imul eax,[edx],426A74h` — это два слота таблицы).
+        // Один кандидат — одна проверка: слот, повторённый в таблице, и
+        // адрес, названный дважды, отсеиваются до `sane_function`, а
+        // отвергнутый однажды не проверяется снова ни из этого корня, ни
+        // из следующих.
+        pointed.sort_unstable();
+        pointed.dedup();
         candidates.extend(pointed.into_iter().filter(|&t| {
-            !found.contains(&t) && !scanned.contains(&t) && sane_function(code, dis, t)
+            if found.contains(&t) || scanned.contains(&t) || rejected.contains(&t) {
+                return false;
+            }
+            let sane = sane_function(code, dis, t);
+            if !sane {
+                rejected.insert(t);
+            }
+            sane
         }));
 
         for target in candidates {
@@ -353,6 +370,8 @@ fn read_pointer(code: &dyn CodeSource, slot: u64, ptr: usize) -> Option<u64> {
 /// байты которых `Disassembler::plausible_code` пропустил: GUID, у которого
 /// `push`/`pop` в начале, а `aaa` и `retf` — дальше.
 pub(crate) fn sane_function(code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
+    #[cfg(test)]
+    SANE_FUNCTION_CALLS.with(|c| c.set(c.get() + 1));
     let cfg = recover_cfg(code, dis, addr, None);
     let mut ranges: Vec<(u64, u64)> = cfg.blocks().map(|(_, b)| (b.start, b.end)).collect();
     if ranges.is_empty() {
@@ -369,6 +388,13 @@ pub(crate) fn sane_function(code: &dyn CodeSource, dis: &Disassembler, addr: u64
             && d.mem_ref.is_none_or(|m| code.bytes_at(m, 1).is_some());
     });
     valid
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Сколько раз `sane_function` звали в этом потоке — счётчик для теста
+    /// памяти отвергнутых кандидатов.
+    static SANE_FUNCTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Байты по адресу похожи на код: не текст, не слот таблицы указателей
@@ -508,4 +534,96 @@ fn mnemonic_and_dest(text: &str) -> Option<(&str, &str)> {
     let (mnemonic, rest) = text.split_once(' ')?;
     let dest = rest.split(',').next()?.trim();
     (!dest.is_empty()).then_some((mnemonic, dest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Код исполняем, данные — нет; читаются оба.
+    struct Memory {
+        code: (u64, Vec<u8>),
+        data: (u64, Vec<u8>),
+    }
+
+    impl Memory {
+        fn slice(region: &(u64, Vec<u8>), addr: u64, len: usize) -> Option<&[u8]> {
+            let off = usize::try_from(addr.checked_sub(region.0)?).ok()?;
+            let end = off.checked_add(len)?;
+            (end <= region.1.len()).then(|| &region.1[off..end])
+        }
+    }
+
+    impl CodeSource for Memory {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            Self::slice(&self.code, addr, len).or_else(|| Self::slice(&self.data, addr, len))
+        }
+
+        fn is_executable(&self, addr: u64) -> bool {
+            (self.code.0..self.code.0 + self.code.1.len() as u64).contains(&addr)
+        }
+    }
+
+    const CODE: u64 = 0x40_1000;
+    const DATA: u64 = 0x40_3000;
+
+    fn le32(v: u64) -> [u8; 4] {
+        (v as u32).to_le_bytes()
+    }
+
+    fn sane_function_calls() -> usize {
+        SANE_FUNCTION_CALLS.with(|c| c.get())
+    }
+
+    #[test]
+    fn a_function_repeated_in_every_slot_of_a_table_is_checked_once() {
+        // `mov eax, offset vtable; ret` — таблица из восьми слотов, и в
+        // каждом одна и та же функция f. Без снятия дублей `sane_function`
+        // строила бы CFG f восемь раз.
+        // mov eax, imm32 (B8 xx xx xx xx); ret; f: mov eax,7; ret.
+        let mut code = vec![0xB8];
+        code.extend_from_slice(&le32(DATA));
+        code.push(0xC3);
+        let f = CODE + 6;
+        code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]);
+        let mut data = Vec::new();
+        for _ in 0..8 {
+            data.extend_from_slice(&le32(f));
+        }
+        data.extend_from_slice(&[0x0A, 0, 0, 0]); // не указатель — конец
+        let mem = Memory { code: (CODE, code), data: (DATA, data) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+
+        let before = sane_function_calls();
+        let found = discover_functions(&mem, &dis, &[CODE], &[]);
+        assert_eq!(found, vec![CODE, f], "{found:x?}");
+        assert_eq!(sane_function_calls() - before, 1, "one candidate, one CFG");
+    }
+
+    #[test]
+    fn a_rejected_candidate_is_not_walked_again_from_another_root() {
+        // Две функции-затравки берут адрес одних и тех же данных в `.text`:
+        // четыре правдоподобные инструкции (их видит `plausible_code`), а
+        // за ними `aaa` — `sane_function` отвергает. Второй корень обязан
+        // помнить отказ первого.
+        // a: mov eax, offset junk; ret   b: mov ecx, offset junk; ret
+        // junk: push ebp; mov ebp,esp; push esi; push edi; aaa; ret
+        let junk = CODE + 12;
+        let mut code = vec![0xB8];
+        code.extend_from_slice(&le32(junk));
+        code.push(0xC3);
+        let b = CODE + 6;
+        code.push(0xB9);
+        code.extend_from_slice(&le32(junk));
+        code.push(0xC3);
+        assert_eq!(CODE + code.len() as u64, junk);
+        code.extend_from_slice(&[0x55, 0x8B, 0xEC, 0x56, 0x57, 0x37, 0xC3]);
+        let mem = Memory { code: (CODE, code), data: (DATA, vec![]) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+
+        let before = sane_function_calls();
+        let found = discover_functions(&mem, &dis, &[CODE, b], &[]);
+        assert_eq!(found, vec![CODE, b], "junk promoted: {found:x?}");
+        assert_eq!(sane_function_calls() - before, 1, "rejected once, remembered after");
+    }
 }

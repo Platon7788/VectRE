@@ -62,8 +62,14 @@ pub const FUEL: usize = 5_000;
 pub enum Outcome {
     /// Обе исполнились до одной и той же остановки, состояние совпало.
     Same(Stop),
-    /// Обе отказали одной и той же ошибкой — согласие по отказу: функция
-    /// проверена только до места отказа.
+    /// Обе отказали одной и той же ошибкой (текст в текст), и всё
+    /// записанное в память до отказа — оверлеи обеих машин: страница
+    /// `DATA`, ленивая память, секции образа — совпало побайтно. Регистры
+    /// и xmm при отказе не сравниваются: в Low у инструкции больше
+    /// операций, чем в SSA после DCE, и на момент отказа их слоты законно
+    /// разные. Записи в память DCE не снимает, и отказывают обе стороны на
+    /// одной и той же операции — так что до места отказа функция проверена
+    /// по памяти целиком, а после него не проверена ничем.
     SameError(String),
     /// Разошлись: что именно (`исход`, имя регистра, `xmmN`, `память
     /// [адрес]`) и значения обеих сторон — уже напечатанные.
@@ -84,8 +90,8 @@ pub struct ImageMap {
 
 impl ImageMap {
     /// Карта из сегментов в любом порядке. Пересекающиеся сегменты —
-    /// ошибка вызывающего: машина такую карту не примет
-    /// (`debug_assert` в `Machine::map_segment`).
+    /// ошибка вызывающего: машина такую карту не примет (`assert!` в
+    /// `Machine::map_segment`, и в release тоже).
     pub fn from_segments(mut segments: Vec<Segment>) -> Self {
         segments.retain(|s| !s.bytes.is_empty());
         segments.sort_by_key(|s| s.base);
@@ -143,7 +149,9 @@ pub fn seed_machine(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine 
 /// `lifted.entry` до `lifted.end` с топливом [`FUEL`]; затем `Stop`, 16
 /// общих регистров по маске режима (`bits`), 16 xmm, страница и оверлеи
 /// обеих машин целиком — всё, что записано в память образа (`image`),
-/// обязано совпасть побайтно.
+/// обязано совпасть побайтно. При одинаковом отказе сравниваются только
+/// оверлеи ([`Outcome::SameError`]): расхождение в них — `Diverged`, а не
+/// согласие по отказу.
 pub fn compare_one(
     lifted: &LiftedFunc,
     ssa: &SsaFunc,
@@ -159,7 +167,8 @@ pub fn compare_one(
     let stop = match (&low, &ssa_stop) {
         (Ok(a), Ok(b)) if a == b => *a,
         (Err(a), Err(b)) if a.to_string() == b.to_string() => {
-            return Outcome::SameError(a.to_string());
+            return overlay_divergence(&m_low, &m_ssa)
+                .unwrap_or_else(|| Outcome::SameError(a.to_string()));
         }
         _ => {
             return Outcome::Diverged {
@@ -199,30 +208,36 @@ pub fn compare_one(
             return diverge(format!("память [{at:#x}]"), u128::from(a), u128::from(b));
         }
     }
-    // Оверлеи — всё записанное, в том числе в секции образа. Первый
-    // отличающийся адрес по возрастанию: так расхождение воспроизводимо
-    // называет одно и то же место, а не то, что первым отдала хеш-карта.
-    if m_low.overlay() != m_ssa.overlay() {
-        let mut addrs: Vec<u64> =
-            m_low.overlay().keys().chain(m_ssa.overlay().keys()).copied().collect();
-        addrs.sort_unstable();
-        addrs.dedup();
-        let show = |byte: Option<&u8>| match byte {
-            Some(b) => format!("{b:#x}"),
-            None => "не записано".to_owned(),
-        };
-        for at in addrs {
-            let (a, b) = (m_low.overlay().get(&at), m_ssa.overlay().get(&at));
-            if a != b {
-                return Outcome::Diverged {
-                    what: format!("память [{at:#x}]"),
-                    low: show(a),
-                    ssa: show(b),
-                };
-            }
-        }
+    if let Some(diverged) = overlay_divergence(&m_low, &m_ssa) {
+        return diverged;
     }
     Outcome::Same(stop)
+}
+
+/// Оверлеи — всё записанное, в том числе в секции образа и ленивую
+/// память. Первый отличающийся адрес по возрастанию: так расхождение
+/// воспроизводимо называет одно и то же место, а не то, что первым отдала
+/// хеш-карта. `None` — оверлеи равны.
+fn overlay_divergence(m_low: &Machine, m_ssa: &Machine) -> Option<Outcome> {
+    if m_low.overlay() == m_ssa.overlay() {
+        return None;
+    }
+    let mut addrs: Vec<u64> =
+        m_low.overlay().keys().chain(m_ssa.overlay().keys()).copied().collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    let show = |byte: Option<&u8>| match byte {
+        Some(b) => format!("{b:#x}"),
+        None => "не записано".to_owned(),
+    };
+    addrs.into_iter().find_map(|at| {
+        let (a, b) = (m_low.overlay().get(&at), m_ssa.overlay().get(&at));
+        (a != b).then(|| Outcome::Diverged {
+            what: format!("память [{at:#x}]"),
+            low: show(a),
+            ssa: show(b),
+        })
+    })
 }
 
 /// Общие регистры в порядке регистрового файла (`n * 8`).

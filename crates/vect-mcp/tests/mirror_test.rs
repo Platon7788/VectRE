@@ -185,6 +185,61 @@ async fn a_non_code_address_is_an_error_with_the_cli_text() {
     }
 }
 
+/// Бинарь корпуса по имени — абсолютным путём без `..`: заголовок ответа
+/// печатает путь как дан, и он обязан быть одинаковым у сервера и у CLI.
+fn corpus_exe(name: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crates/vect-mcp lies two levels under the workspace root");
+    let path = root.join("corpus").join("build").join(name);
+    assert!(path.is_file(), "{}: run `cargo xtask traps`", path.display());
+    path.to_str().expect("UTF-8 path").to_owned()
+}
+
+/// Отказ лифтера в `ssa` — зеркало: `is_error` с текстом, равным stdout и
+/// stderr `vectre ssa` вместе (строки `ОТКАЗ:` и сообщение «поднята не
+/// целиком»). На пяти образах отказов лифтера ноль, и живого зеркала
+/// отказа `ssa` до финальной волны B0 не было. Функцию с отказом тест
+/// ищет, а не приколачивает адресом: пересборка корпуса вправе его
+/// сдвинуть. Сегодня это единственный отказ `traps-x86-Od.exe` —
+/// `pre_c_initialization` из CRT (`0x401490`, `fnclex` по `0x4014c0`);
+/// в `traps-x64-Od.exe` и notepad64 отказов нет вовсе, а отказа «блок
+/// начинается внутри инструкции предыдущего» нет ни в одном из 78 бинарей
+/// корпуса (перепись финальной волны B0), так что его текст зеркалом пока
+/// не проверен.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lifter_refusal_in_ssa_mirrors_the_cli_on_the_trap_corpus() {
+    let path = corpus_exe("traps-x86-Od.exe");
+    let live = start().await;
+    let image = open(&live, &path).await;
+    let got =
+        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    let structured = got.structured_content.unwrap();
+    let addrs: Vec<u64> = structured["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["addr"].as_u64().unwrap())
+        .collect();
+    assert!(!addrs.is_empty(), "{path}");
+
+    let mut refused = Vec::new();
+    for addr in addrs {
+        let got = call(&live, "ssa", serde_json::json!({ "image": image, "addr": addr })).await;
+        if got.is_error == Some(true) {
+            let t = text(&got);
+            assert!(t.contains("ОТКАЗ:"), "{path} {addr:#x}: не отказ лифтера:\n{t}");
+            assert!(t.contains("поднята не целиком"), "{path} {addr:#x}:\n{t}");
+            assert!(got.structured_content.is_none(), "{path} {addr:#x}");
+            assert_mirrors(&got, &["ssa", &path, &hex(addr)]);
+            refused.push(addr);
+        }
+    }
+    eprintln!("{path}: refused functions {refused:#x?}");
+    assert!(!refused.is_empty(), "{path}: no lifter refusal left to mirror — pick another binary");
+}
+
 /// Прежний единственный отказ построителя в корпусе — wintrust64
 /// `0x1800022f5`, точка входа внутри цикла (R4 стадии A3), — с B0 (задача 4)
 /// строится через синтетический входной блок, и `ssa` отвечает тем же

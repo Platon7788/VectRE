@@ -420,6 +420,50 @@ fn a_sabotaged_store_into_data_diverges_in_the_overlay() {
     assert_eq!(d.ssa, "0x41", "{d}");
 }
 
+#[test]
+fn a_sabotaged_store_before_a_shared_refusal_diverges_rather_than_agrees_on_the_error() {
+    // Мутационные ворота согласия по отказу (финальная рецензия B0):
+    // функция пишет через ленивый указатель и уходит в цикл до конца
+    // топлива — обе стороны отказывают одним текстом. Пока `SameError`
+    // сравнивал только текст, запись до отказа могла быть любой; теперь
+    // сравниваются оверлеи, и подменённая константа в SSA — расхождение.
+    let o = Oracle2::new(64);
+    let build = |a: &mut CodeAssembler| {
+        let mut spin = a.create_label();
+        a.mov(rcx, 0x5_0000i64)?;
+        a.mov(rax, 5i64)?;
+        a.mov(qword_ptr(rcx), rax)?;
+        a.set_label(&mut spin)?;
+        a.inc(rdx)?;
+        a.jmp(spin)
+    };
+    // Без порчи — согласие по отказу на каждом состоянии.
+    let agreements = o.check(build, run_passes).unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(agreements.len(), STATES);
+    for a in &agreements {
+        match a {
+            Agreement::SameError(e) => assert!(e.contains("ran out of fuel"), "{e}"),
+            Agreement::Same(stop) => panic!("исполнилось там, где ждали отказа: {stop:?}"),
+        }
+    }
+    // С порчей (сырой SSA, как в `a_sabotaged_store_into_data_diverges_in_the_overlay`)
+    // — расхождение по памяти, а не `SameError`.
+    let result = o.check(build, |ssa| {
+        let slot = ssa
+            .blocks
+            .iter_mut()
+            .flat_map(|b| b.ops.iter_mut())
+            .flat_map(|op| op.inputs.iter_mut())
+            .find(|input| matches!(input, Operand::Const { value: 5, .. }))
+            .expect("в функции есть константа 5");
+        *slot = Operand::Const { value: 0x41, size: 8 };
+    });
+    let d = result.expect_err("испорченная запись до общего отказа обязана разойтись");
+    assert_eq!(d.what, "память [0x50000]", "{d}");
+    assert_eq!(d.low, "0x5", "{d}");
+    assert_eq!(d.ssa, "0x41", "{d}");
+}
+
 // ── С проходами: копии → условия → DCE ───────────────────────────────────
 //
 // Расхождение здесь — ошибка прохода: оракул — судья, ожидание не правится.
@@ -553,10 +597,13 @@ fn passes_a_move_between_registers_agrees() {
 }
 
 #[test]
-fn passes_a_call_outside_sees_the_registers_at_the_call() {
-    // `rcx` перезаписан после вызова в том же блоке: в конце блока живёт 7,
-    // а вызываемый видит 5. Обе стороны возвращаются из вызова и доходят
-    // до `ret`; `rcx = 7` пишется поверх синтетики вызова.
+fn passes_a_write_after_a_call_outside_wins_on_both_sides() {
+    // `rcx = 5` до вызова, `rcx = 7` после, в том же блоке: обе стороны
+    // возвращаются из вызова и доходят до `ret`, и на выходе `rcx = 7`
+    // поверх синтетики вызова. Что версия `5` (аргумент) переживает DCE,
+    // этот тест **не** видит: вызываемый не исполняется, а слот затирается
+    // синтетикой — это закрепляет `passes_test`
+    // (`a_call_inside_a_block_keeps_the_registers_reaching_it_not_only_the_blocks_end`).
     let o = Oracle2::new(64);
     let stops = all_same(o.check(
         |a| {

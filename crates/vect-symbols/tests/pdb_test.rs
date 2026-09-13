@@ -100,3 +100,50 @@ fn public_functions_carry_main_without_a_length() {
     assert_eq!(main.addr, full.iter().find(|f| f.name == "main").unwrap().addr);
     assert!(publics.windows(2).all(|w| w[0].addr < w[1].addr));
 }
+
+/// Потоки типов (TPI) и идентификаторов (IPI) упакованного PDB читаются до
+/// конца: `xtask/src/msf.rs` переписывает MSF плотно, и стадия C будет
+/// брать типы именно отсюда — это её ворота на переупаковщик. Счёт — по
+/// сырым записям, без разбора каждой: `pdb2` не знает некоторых видов
+/// записей новых MSVC, а здесь проверяется целостность потока, не словарь.
+fn tpi_and_ipi_iterate_to_the_end(name: &str) -> (usize, usize) {
+    use pdb2::FallibleIterator;
+    let bytes = corpus_pdb(name);
+    let mut pdb = pdb2::PDB::open(std::io::Cursor::new(&bytes[..])).unwrap();
+
+    let types = pdb.type_information().unwrap();
+    let mut iter = types.iter();
+    let mut seen_types = 0usize;
+    while let Some(item) =
+        iter.next().unwrap_or_else(|e| panic!("{name}: TPI at {seen_types}: {e}"))
+    {
+        assert!(!item.is_empty(), "{name}: empty TPI record #{seen_types}");
+        seen_types += 1;
+    }
+    assert_eq!(seen_types, types.len(), "{name}: TPI header promises {} records", types.len());
+
+    let ids = pdb.id_information().unwrap();
+    let mut iter = ids.iter();
+    let mut seen_ids = 0usize;
+    while let Some(item) = iter.next().unwrap_or_else(|e| panic!("{name}: IPI at {seen_ids}: {e}"))
+    {
+        assert!(!item.is_empty(), "{name}: empty IPI record #{seen_ids}");
+        seen_ids += 1;
+    }
+    assert_eq!(seen_ids, ids.len(), "{name}: IPI header promises {} records", ids.len());
+    (seen_types, seen_ids)
+}
+
+#[test]
+fn type_and_id_streams_of_a_packed_lua_pdb_iterate_to_the_end() {
+    let (types, ids) = tpi_and_ipi_iterate_to_the_end("lua-x64-O2.pdb");
+    assert!(types > 1000, "lua has thousands of types, got {types}");
+    assert!(ids > 0, "no ids");
+}
+
+#[test]
+fn type_and_id_streams_of_a_packed_cond_pdb_iterate_to_the_end() {
+    let (types, ids) = tpi_and_ipi_iterate_to_the_end("cond-x86-Od.pdb");
+    assert!(types > 0, "no types");
+    assert!(ids > 0, "no ids");
+}

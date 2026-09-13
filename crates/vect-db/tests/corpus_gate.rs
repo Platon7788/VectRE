@@ -6,8 +6,9 @@
 //! и их recall печатается для сведения, но не судится: это чужой код, и его
 //! доля в маленьком exe больше нашей. Обратное — найденное, чего нет в PDB
 //! (по всем модулям), — судится по-другому: каждый такой адрес обязан быть
-//! объясним (thunk импорта, начало диапазона `.pdata`), иначе это
-//! выдуманная функция, и ворота падают с адресом и первой инструкцией.
+//! объясним (thunk импорта, начало диапазона `.pdata`, цель `call` внутри
+//! тела процедуры PDB — см. [`is_explained`]), иначе это выдуманная
+//! функция, и ворота падают с адресом и первой инструкцией.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -76,15 +77,28 @@ fn module_file(name: &str) -> String {
 ///   (`UNW_FLAG_CHAININFO`) — `function_bounds` считает каждую запись
 ///   функцией, и это известная неточность, которую решает стадия B
 ///   (журнал, задача 5);
-/// - цель прямого `call`: у вызванного есть адрес возврата, и это функция
-///   по определению обнаружения, даже если PDB её не выделяет — так
-///   написанный руками `_dtol3` из CRT x86 зовёт `call` собственную метку
-///   `+0x48`.
-fn is_explained(image: &Image, called: &BTreeSet<u64>, d: &Decoded) -> bool {
+/// - цель прямого `call`, лежащая **строго внутри** тела процедуры PDB
+///   (`[addr, addr+len)`, не на его начале): у вызванного есть адрес
+///   возврата, и это функция по определению обнаружения, а PDB держит её
+///   меткой внутри другой — так написанный руками `_dtol3` из CRT x86
+///   зовёт `call` собственную метку `+0x48`. Одно «цель `call`» без второго
+///   условия объясняло бы по кругу всё, что обнаружение само и выдумало:
+///   `call` в данные под видом кода — тоже цель `call`.
+fn is_explained(
+    image: &Image,
+    called: &BTreeSet<u64>,
+    procedures: &[PdbFunction],
+    d: &Decoded,
+) -> bool {
     let thunk = d.flow == Flow::IndirectJump
         && d.mem_ref
             .is_some_and(|slot| !image.is_executable(slot) && image.bytes_at(slot, 1).is_some());
-    thunk || called.contains(&d.addr) || image.function_bounds().iter().any(|b| b.start == d.addr)
+    let inside_a_procedure = procedures
+        .iter()
+        .any(|f| f.addr < d.addr && d.addr < f.addr.saturating_add(u64::from(f.len)));
+    thunk
+        || (called.contains(&d.addr) && inside_a_procedure)
+        || image.function_bounds().iter().any(|b| b.start == d.addr)
 }
 
 struct Recall {
@@ -144,12 +158,12 @@ fn functions_match_the_pdb_on_every_corpus_binary() {
             .iter()
             .filter_map(|&a| {
                 let d = dis.decode_at(image.bytes_at(a, 16).unwrap_or(&[]), a);
-                (!is_explained(image, &called, &d)).then(|| format!("{a:#x} `{}`", d.text))
+                (!is_explained(image, &called, &all, &d)).then(|| format!("{a:#x} `{}`", d.text))
             })
             .collect();
         assert!(
             unexplained.is_empty(),
-            "{}: found beyond the PDB and not a thunk or a .pdata start: {unexplained:?}",
+            "{}: found beyond the PDB and not a thunk, a .pdata start or a call target inside a procedure: {unexplained:?}",
             exe.display()
         );
         eprintln!(

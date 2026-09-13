@@ -554,10 +554,10 @@ fn a_synthetic_entry_is_wired_before_the_real_one_and_prints_as_one_line() {
 }
 
 #[test]
+#[should_panic(expected = "синтетический вход уже есть")]
 fn a_second_synthetic_entry_is_a_panic() {
     let mut f = self_loop_func();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.add_synthetic_entry()));
-    assert!(result.is_err());
+    f.add_synthetic_entry();
 }
 
 #[test]

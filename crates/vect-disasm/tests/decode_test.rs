@@ -202,6 +202,36 @@ fn a_two_register_table_access_reports_its_displacement() {
 }
 
 #[test]
+fn a_segment_relative_operand_names_no_address() {
+    // `mov eax,fs:[0]` (пролог SEH x86) и `mov rax,gs:[60h]` (PEB на x64):
+    // смещение — от базы сегмента, не адрес образа. Ни `mem_ref`, ни
+    // `indexed_disp` — иначе `sane_function` отбрасывал бы такую функцию за
+    // «обращение по адресу 0».
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.mov(eax, dword_ptr(0).fs()).expect("mov eax,fs:[0]");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+    assert!(d.text.contains("fs:"), "{}", d.text);
+    assert_eq!((d.value_ref, d.mem_ref, d.indexed_disp), (None, None, None), "{}", d.text);
+
+    let code = assemble(|a| a.mov(rax, qword_ptr(0x60).gs()));
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert!(d.text.contains("gs:"), "{}", d.text);
+    assert_eq!((d.value_ref, d.mem_ref, d.indexed_disp), (None, None, None), "{}", d.text);
+
+    let code = assemble(|a| a.mov(ecx, dword_ptr(rax * 4 + 0x10).fs()));
+    let d = Disassembler::new(64).expect("valid bitness").decode_at(&code, ORIGIN);
+    assert_eq!((d.mem_ref, d.indexed_disp), (None, None), "{}", d.text);
+
+    // Без префикса тот же операнд — обращение по абсолютному адресу.
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    a.mov(eax, dword_ptr(0x40_3000)).expect("mov eax,[403000h]");
+    let code = a.assemble(0x40_1000).expect("encodes");
+    let d = Disassembler::new(32).expect("valid bitness").decode_at(&code, 0x40_1000);
+    assert_eq!(d.mem_ref, Some(0x40_3000));
+}
+
+#[test]
 fn bits_is_the_mode_the_disassembler_was_made_with() {
     assert_eq!(Disassembler::new(32).expect("valid").bits(), 32);
     assert_eq!(Disassembler::new(64).expect("valid").bits(), 64);

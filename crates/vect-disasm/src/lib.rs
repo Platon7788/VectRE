@@ -72,7 +72,8 @@ pub struct Decoded {
     /// регистра: абсолютное смещение (`call [table+eax*4]`) или
     /// RIP-относительное (`mov rax, [rip+g]`). Индексный регистр допустим —
     /// так адресуют таблицы, и смещение тогда указывает на их начало.
-    /// `[ebp-8]` сюда не попадает: смещение от регистра адресом не является.
+    /// `[ebp-8]` сюда не попадает: смещение от регистра адресом не является;
+    /// `fs:[0]` и `gs:[60h]` — тоже нет: это смещение от базы сегмента.
     pub mem_ref: Option<u64>,
     /// Смещение операнда вида `[base + index*4 + disp]`: доступ к таблице
     /// 32-битных элементов по двум регистрам. Когда в `base` лежит база
@@ -389,10 +390,18 @@ fn addresses_in_image(insn: &Instruction, bits: u32, in_image: &impl Fn(u64) -> 
 /// Адреса, которые инструкция называет операндами: см. `Decoded::value_ref`,
 /// `Decoded::mem_ref` и `Decoded::indexed_disp`. Ветвления и вызовы сюда не
 /// входят — у них `target`.
+///
+/// Операнд с префиксом `fs:`/`gs:` адреса образа не называет: смещение
+/// там — от базы сегмента (TEB/TIB: `mov eax,fs:[0]` — цепочка SEH,
+/// `mov rax,gs:[60h]` — PEB), и в образ оно не ведёт. Такому операнду не
+/// даётся ни `mem_ref`, ни `indexed_disp` — то же исключение, что у
+/// `plausible_code` (`addresses_in_image`); иначе `mem_ref = Some(0)` у
+/// пролога SEH отсеивал бы функцию, известную только по указателю.
 fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>) {
     let mut value_ref = None;
     let mut mem_ref = None;
     let mut indexed_disp = None;
+    let segmented = matches!(insn.segment_prefix(), Register::FS | Register::GS);
     for i in 0..insn.op_count() {
         match insn.op_kind(i) {
             OpKind::Immediate32 => value_ref = value_ref.or(Some(u64::from(insn.immediate32()))),
@@ -402,6 +411,7 @@ fn operand_refs(insn: &Instruction) -> (Option<u64>, Option<u64>, Option<u64>) {
                 value_ref = value_ref.or(Some(insn.immediate32to64() as u64));
             }
             OpKind::Immediate64 => value_ref = value_ref.or(Some(insn.immediate64())),
+            OpKind::Memory if segmented => {}
             OpKind::Memory => {
                 let absolute = match insn.memory_base() {
                     Register::None => Some(insn.memory_displacement64()),
