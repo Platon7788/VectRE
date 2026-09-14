@@ -6,9 +6,9 @@
 mod common;
 use common::ORIGIN;
 use vect_analysis::oracle2::seed_machine;
-use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin};
-use vect_decomp::{Region, Structured, eval_high, eval_structure};
-use vect_ir::{CfgBuilder, OpCode, Varnode};
+use vect_decomp::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin};
+use vect_decomp::{Label, Region, Structured, SwitchArm, eval_high, eval_structure};
+use vect_ir::{BlockId, CfgBuilder, OpCode, Varnode};
 use vect_vir_interp::states::states;
 use vect_vir_interp::{InterpError, Machine, Stop};
 
@@ -159,4 +159,128 @@ fn a_swapped_if_diverges_from_high() {
         }
     }
     assert!(diverged, "переставленные then/els обязаны разойтись с High по EAX");
+}
+
+fn eax_live() -> (HighFunc, VarId, ExprId) {
+    let mut high = HighFunc::empty();
+    let eax = high.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 4 },
+        VarOrigin::LiveOut { slot: 0 },
+    );
+    let e_eax = high.intern(ExprKind::Var(eax));
+    (high, eax, e_eax)
+}
+
+fn push_assign(
+    high: &mut HighFunc,
+    cfg: &mut CfgBuilder,
+    eax: VarId,
+    src: ExprId,
+    start: u64,
+    end: u64,
+) -> BlockId {
+    let id = cfg.add_block(start, end);
+    high.blocks.push(HighBlock {
+        id,
+        start,
+        end,
+        succs: Vec::new(),
+        preds: Vec::new(),
+        stmts: vec![Stmt::Assign { dst: eax, src, addr: start }],
+    });
+    id
+}
+
+fn run_eax(high: &HighFunc, tree: &Structured, eax: u64) -> u64 {
+    let mut m = seed_machine(&states()[1], 64, None);
+    m.write(&EAX, eax).expect("seed eax");
+    eval_structure(&mut m, tree, high, ENTRY, EXIT).expect("eval_structure");
+    m.read(&EAX).expect("eax")
+}
+
+/// `break` в `default` выходит из `switch`, не из объемлющего `while` (спек §5).
+#[test]
+fn switch_default_break_does_not_leave_enclosing_while() {
+    let (mut high, eax, e_eax) = eax_live();
+    let e_zero = high.intern(ExprKind::Const { value: 0, size: 4 });
+    let e_one = high.intern(ExprKind::Const { value: 1, size: 4 });
+    let e_eq = high.intern(ExprKind::Op {
+        code: OpCode::IntEqual,
+        args: [e_eax, e_zero].into_iter().collect(),
+        size: 1,
+    });
+    let mut cfg = CfgBuilder::new(ENTRY);
+    let set1 = push_assign(&mut high, &mut cfg, eax, e_one, THEN, ELSE);
+
+    let mut tree = Structured::empty();
+    let brk = tree.intern(Region::Break);
+    let set1 = tree.intern(Region::Leaf(set1));
+    let sw = tree.intern(Region::Switch {
+        val: e_eax,
+        cases: vec![(SwitchArm::Dense(99), brk)],
+        default: Some(brk),
+    });
+    let body = tree.intern(Region::Seq(vec![sw, set1]));
+    let wh = tree.intern(Region::While { cond: e_eq, body });
+    let ret = tree.intern(Region::Return { val: None });
+    tree.root = Some(tree.intern(Region::Seq(vec![wh, ret])));
+
+    assert_eq!(run_eax(&high, &tree, 0), 1, "default: break не должен выйти из while до eax=1");
+}
+
+/// Один `RegionId` на соседние руки — тело один раз, как `case 1: case 2: foo();`.
+#[test]
+fn switch_shared_region_on_consecutive_arms_runs_once() {
+    let (mut high, eax, e_eax) = eax_live();
+    let e_one = high.intern(ExprKind::Const { value: 1, size: 4 });
+    let e_add = high.intern(ExprKind::Op {
+        code: OpCode::IntAdd,
+        args: [e_eax, e_one].into_iter().collect(),
+        size: 4,
+    });
+    let mut cfg = CfgBuilder::new(ENTRY);
+    let inc = push_assign(&mut high, &mut cfg, eax, e_add, THEN, ELSE);
+
+    let mut tree = Structured::empty();
+    let body = tree.intern(Region::Leaf(inc));
+    let sw = tree.intern(Region::Switch {
+        val: e_eax,
+        cases: vec![(SwitchArm::Dense(1), body), (SwitchArm::Dense(2), body)],
+        default: None,
+    });
+    let ret = tree.intern(Region::Return { val: None });
+    tree.root = Some(tree.intern(Region::Seq(vec![sw, ret])));
+
+    assert_eq!(run_eax(&high, &tree, 1), 2, "case 1: case 2: eax++ должен дать 2, не 3");
+}
+
+/// `goto cleanup` внутрь вложенного `Seq`: после метки идёт сосед внешнего `Seq`.
+#[test]
+fn goto_into_nested_seq_runs_sibling_after() {
+    let (mut high, eax, _) = eax_live();
+    let e_one = high.intern(ExprKind::Const { value: 1, size: 4 });
+    let e_two = high.intern(ExprKind::Const { value: 2, size: 4 });
+    let e_skip = high.intern(ExprKind::Const { value: 99, size: 4 });
+    let mut cfg = CfgBuilder::new(ENTRY);
+    let skip = push_assign(&mut high, &mut cfg, eax, e_skip, THEN, ELSE);
+    let cleanup = push_assign(&mut high, &mut cfg, eax, e_one, ELSE, EXIT);
+    let sibling = push_assign(&mut high, &mut cfg, eax, e_two, EXIT, EXIT + 0x10);
+
+    let mut tree = Structured::empty();
+    let skip = tree.intern(Region::Leaf(skip));
+    let cleanup = tree.intern(Region::Leaf(cleanup));
+    let sibling = tree.intern(Region::Leaf(sibling));
+    let inner = tree.intern(Region::Seq(vec![skip, cleanup]));
+    let label = Label(0);
+    tree.labels.insert(label, cleanup);
+    let g = tree.intern(Region::Goto(label));
+    let ret = tree.intern(Region::Return { val: None });
+    tree.root = Some(tree.intern(Region::Seq(vec![g, inner, sibling, ret])));
+
+    assert_eq!(
+        run_eax(&high, &tree, 0),
+        2,
+        "после cleanup должен исполниться сосед внешнего Seq (eax=2)"
+    );
 }

@@ -36,7 +36,7 @@ pub fn eval_structure(
     let mut w = Walker { ev: &mut ev, st, high, exit };
     match w.region(root)? {
         Flow::Stop(s) => Ok(s),
-        Flow::Goto(id) => match w.region(id)? {
+        Flow::Goto(id) => match w.resume_goto(id)? {
             Flow::Stop(s) => Ok(s),
             _ => Ok(Stop::Exit),
         },
@@ -87,21 +87,122 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// Goto внутрь Seq продолжает с этого элемента (спек §5). Синтетические
-    /// тесты задачи 2 меток не содержат.
+    /// Goto внутрь Seq продолжает с этого элемента (спек §5). Метка может
+    /// указывать на вложенный регион: тогда путь от корня доигрывает соседей
+    /// каждого объемлющего Seq.
     fn seq(&mut self, ids: &[RegionId]) -> Result<Flow, InterpError> {
-        let mut i = 0;
+        self.seq_loop(ids, 0, None)
+    }
+
+    fn seq_from(&mut self, ids: &[RegionId], target: RegionId) -> Result<Flow, InterpError> {
+        let Some(j) = ids.iter().position(|&r| self.contains(r, target)) else {
+            return Ok(Flow::Goto(target));
+        };
+        self.seq_loop(ids, j, Some(target))
+    }
+
+    fn seq_loop(
+        &mut self,
+        ids: &[RegionId],
+        mut i: usize,
+        mut enter: Option<RegionId>,
+    ) -> Result<Flow, InterpError> {
         while i < ids.len() {
-            match self.region(ids[i])? {
+            let flow = match enter.take() {
+                Some(target) if ids[i] != target => self.region_from(ids[i], target)?,
+                _ => self.region(ids[i])?,
+            };
+            match flow {
                 Flow::Fall => i += 1,
-                Flow::Goto(target) => match ids.iter().position(|&r| r == target) {
-                    Some(j) => i = j,
+                Flow::Goto(target) => match self.seq_index(ids, target) {
+                    Some((j, nested)) => {
+                        i = j;
+                        enter = nested.then_some(target);
+                    }
                     None => return Ok(Flow::Goto(target)),
                 },
                 other => return Ok(other),
             }
         }
         Ok(Flow::Fall)
+    }
+
+    fn seq_index(&self, ids: &[RegionId], target: RegionId) -> Option<(usize, bool)> {
+        if let Some(j) = ids.iter().position(|&r| r == target) {
+            return Some((j, false));
+        }
+        ids.iter().position(|&r| self.contains(r, target)).map(|j| (j, true))
+    }
+
+    fn contains(&self, id: RegionId, target: RegionId) -> bool {
+        if id == target {
+            return true;
+        }
+        match self.st.region(id) {
+            Region::Seq(ids) => ids.iter().any(|&c| self.contains(c, target)),
+            Region::If { then, els, .. } => {
+                self.contains(*then, target) || els.is_some_and(|e| self.contains(e, target))
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => self.contains(*body, target),
+            Region::Switch { cases, default, .. } => {
+                cases.iter().any(|(_, b)| self.contains(*b, target))
+                    || default.is_some_and(|d| self.contains(d, target))
+            }
+            _ => false,
+        }
+    }
+
+    /// Продолжить с метки: каждый объемлющий Seq — после ребёнка, в котором она.
+    fn region_from(&mut self, id: RegionId, target: RegionId) -> Result<Flow, InterpError> {
+        if id == target {
+            return self.region(id);
+        }
+        match self.st.region(id).clone() {
+            Region::Seq(ids) => self.seq_from(&ids, target),
+            Region::If { then, els, .. } => {
+                if self.contains(then, target) {
+                    self.region_from(then, target)
+                } else if let Some(e) = els.filter(|&e| self.contains(e, target)) {
+                    self.region_from(e, target)
+                } else {
+                    Ok(Flow::Goto(target))
+                }
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => {
+                if self.contains(body, target) {
+                    self.region_from(body, target)
+                } else {
+                    Ok(Flow::Goto(target))
+                }
+            }
+            Region::Switch { cases, default, .. } => {
+                for (_, body) in &cases {
+                    if self.contains(*body, target) {
+                        return self.region_from(*body, target);
+                    }
+                }
+                if let Some(d) = default.filter(|&d| self.contains(d, target)) {
+                    return self.region_from(d, target);
+                }
+                Ok(Flow::Goto(target))
+            }
+            _ => Ok(Flow::Goto(target)),
+        }
+    }
+
+    fn resume_goto(&mut self, target: RegionId) -> Result<Flow, InterpError> {
+        let Some(root) = self.st.root else {
+            return self.region(target);
+        };
+        if self.contains(root, target) {
+            self.region_from(root, target)
+        } else {
+            self.region(target)
+        }
     }
 
     fn eval_if(
@@ -184,7 +285,12 @@ impl Walker<'_, '_> {
         let (v, size) = self.ev.eval_expr(val)?;
         let signed = expr_signed(self.high, val);
         if let Some(start) = cases.iter().position(|(arm, _)| arm_hit(arm, v, size, signed)) {
+            let mut seen = Vec::new();
             for (_, body) in cases.iter().skip(start) {
+                if seen.contains(body) {
+                    continue;
+                }
+                seen.push(*body);
                 match self.region(*body)? {
                     Flow::Fall => {}
                     Flow::Break => return Ok(Flow::Fall),
@@ -193,7 +299,10 @@ impl Walker<'_, '_> {
             }
             Ok(Flow::Fall)
         } else if let Some(d) = default {
-            self.region(d)
+            match self.region(d)? {
+                Flow::Fall | Flow::Break => Ok(Flow::Fall),
+                other => Ok(other),
+            }
         } else {
             Ok(Flow::Fall)
         }
