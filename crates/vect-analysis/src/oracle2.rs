@@ -31,6 +31,7 @@
 //! `vect_image::Image` строит сам `vect-image` (`impl From<&Image>`), а
 //! здесь есть только [`ImageMap::from_segments`].
 
+use rustc_hash::FxHashMap;
 use vect_ir::{SsaFunc, Varnode};
 use vect_lift::x86::regfile;
 use vect_vir_interp::states::{self, DATA, PAGE, State};
@@ -152,15 +153,24 @@ pub fn seed_machine(st: &State, bits: u32, image: Option<&ImageMap>) -> Machine 
 /// обязано совпасть побайтно. При одинаковом отказе сравниваются только
 /// оверлеи ([`Outcome::SameError`]): расхождение в них — `Diverged`, а не
 /// согласие по отказу.
+///
+/// `purges` — таблица снятий по адресу вызова (B1, задача 3b): та же, с
+/// которой построена `ssa` (`build_ssa_with_purges`). Обе машины её
+/// получают: Low двигает стек по ней в `callee_pops`, SSA — константой
+/// построителя, и без неё у Low-стороны `ret` вызывающего читал бы другой
+/// адрес возврата. Пустая таблица — поведение прежнее.
 pub fn compare_one(
     lifted: &LiftedFunc,
     ssa: &SsaFunc,
     bits: u32,
     st: &State,
     image: Option<&ImageMap>,
+    purges: &FxHashMap<u64, u32>,
 ) -> Outcome {
     let mut m_low = seed_machine(st, bits, image);
     let mut m_ssa = seed_machine(st, bits, image);
+    m_low.set_purges(purges.clone());
+    m_ssa.set_purges(purges.clone());
     let low = m_low.run(&lifted.ir, lifted.entry, lifted.end, FUEL);
     let ssa_stop = m_ssa.run_ssa(ssa, lifted.entry, lifted.end, FUEL);
 

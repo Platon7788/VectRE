@@ -2340,6 +2340,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rustc-hash",
  "vect-analysis",
  "vect-db",
  "vect-disasm",
@@ -2347,6 +2348,7 @@ dependencies = [
  "vect-ir",
  "vect-lift",
  "vect-print",
+ "vect-symbols",
  "vect-vir-interp",
 ]
 
@@ -2355,6 +2357,7 @@ name = "vect-db"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "rustc-hash",
  "salsa",
  "thiserror",
  "vect-analysis",
@@ -2372,9 +2375,17 @@ dependencies = [
 name = "vect-decomp"
 version = "0.1.0"
 dependencies = [
+ "iced-x86",
+ "rustc-hash",
  "schemars",
  "serde",
+ "smallvec",
  "thiserror",
+ "vect-analysis",
+ "vect-disasm",
+ "vect-ir",
+ "vect-lift",
+ "vect-vir-interp",
 ]
 
 [[package]]
@@ -2437,6 +2448,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vect-db",
+ "vect-decomp",
  "vect-image",
  "vect-lift",
  "vect-print",
@@ -2448,6 +2460,7 @@ version = "0.1.0"
 dependencies = [
  "vect-analysis",
  "vect-db",
+ "vect-decomp",
  "vect-disasm",
  "vect-ir",
  "vect-lift",

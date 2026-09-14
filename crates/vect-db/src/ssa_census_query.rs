@@ -24,7 +24,7 @@ use vect_ir::{Location, OpCode, Space, SsaFunc, ValueId, Varnode};
 use vect_lift::x86::X86Lifter;
 use vect_vir_interp::{clobber, states};
 
-use crate::queries::{Function, functions, image_map, vir_low, vir_ssa_raw};
+use crate::queries::{Function, call_purges, functions, image_map, vir_low, vir_ssa_raw};
 use crate::{Db, ImageInput};
 
 /// Текст подкоманды `ssa`: функция через `Display`, затем расшифровка
@@ -164,10 +164,13 @@ pub fn ssa_verdict<'db>(
     let flags = flag_metrics(&lifted.ir, &ssa);
 
     let image = image_map(db, img);
+    // Та же таблица, с которой построена `vir_ssa_raw(f)`: иначе Low
+    // снимал бы за вызовом одно, а SSA — другое.
+    let purges = call_purges(db, img, f);
     let mut errored: Option<String> = None;
     let mut outcome = None;
     for (i, st) in states_used.iter().enumerate() {
-        match compare_one(lifted, &ssa, bits, st, Some(image)) {
+        match compare_one(lifted, &ssa, bits, st, Some(image), purges) {
             Outcome::Same(_) => {}
             Outcome::SameError(e) => {
                 errored.get_or_insert_with(|| error_reason(&e));

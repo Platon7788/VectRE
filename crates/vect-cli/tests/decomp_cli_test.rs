@@ -1,0 +1,93 @@
+//! `vectre signature` и `vectre frame` на бинаре корпуса.
+//!
+//! Тест гоняет собранную программу (`CARGO_BIN_EXE_vectre`), а не библиотеку:
+//! проверяется разбор подкоманды, код выхода и то, что напечатано в stdout, —
+//! то есть договор командной строки целиком. Адрес берётся из PDB по имени
+//! функции, чтобы в тесте не было магической константы, которая протухнет от
+//! пересборки корпуса.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("corpus")
+        .join("build")
+        .join(name)
+}
+
+/// Адрес функции по имени из PDB рядом с образом.
+fn addr_of(exe: &Path, name: &str) -> u64 {
+    let image = vect_image::Image::open(&std::fs::read(exe).unwrap()).unwrap();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    vect_symbols::pdb_functions(&pdb, image.base())
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name.trim_start_matches('_') == name)
+        .unwrap_or_else(|| panic!("{name} is not in the pdb of {}", exe.display()))
+        .addr
+}
+
+fn run(args: &[String]) -> (String, String, bool) {
+    let out = Command::new(env!("CARGO_BIN_EXE_vectre")).args(args).output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
+#[test]
+fn signature_of_a_two_argument_function_names_both_registers() {
+    let exe = corpus("calls-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let addr = addr_of(&exe, "two");
+    let (stdout, stderr, ok) =
+        run(&["signature".into(), exe.display().to_string(), format!("{addr:#x}")]);
+    assert!(ok, "exit failure: {stderr}");
+    assert!(stdout.contains(&format!("signature of {addr:#x}")), "{stdout}");
+    assert!(stdout.contains("  convention: win64"), "{stdout}");
+    assert!(stdout.contains("  params: 2 (confirmed 2)"), "{stdout}");
+    assert!(stdout.contains("    0: rcx "), "{stdout}");
+    assert!(stdout.contains("    1: rdx "), "{stdout}");
+    assert!(stdout.contains("  noreturn: no"), "{stdout}");
+}
+
+#[test]
+fn frame_of_the_same_function_is_balanced_and_names_its_return_address_slot() {
+    let exe = corpus("calls-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let addr = addr_of(&exe, "two");
+    let (stdout, stderr, ok) =
+        run(&["frame".into(), exe.display().to_string(), format!("{addr:#x}")]);
+    assert!(ok, "exit failure: {stderr}");
+    assert!(stdout.contains(&format!("frame of {addr:#x} (balanced)")), "{stdout}");
+    assert!(stdout.contains("return address"), "{stdout}");
+    assert!(stdout.contains("  tails: 0"), "{stdout}");
+    assert!(stdout.contains("  diagnostics: none"), "{stdout}");
+}
+
+/// Адрес, который не код, — единственная ошибка этих подкоманд: отвечать
+/// там не о чем. Всё остальное, включая отказ разбора, печатается ответом с
+/// кодом выхода 0.
+#[test]
+fn an_address_that_is_not_code_is_an_error_for_both_subcommands() {
+    let exe = corpus("calls-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    for sub in ["signature", "frame"] {
+        let (stdout, stderr, ok) = run(&[sub.into(), exe.display().to_string(), "0x1".into()]);
+        assert!(!ok, "{sub}: expected failure, got {stdout}");
+        assert!(stderr.contains("is not executable code"), "{sub}: {stderr}");
+    }
+}

@@ -31,7 +31,32 @@ impl super::X86Lifter {
                 // Единственная инструкция, которой нужен адрес, а не то, что
                 // по нему лежит.
                 let addr = effective_address(&mut e, insn, ptr)?;
-                write_operand(&mut e, insn, 0, addr, ptr, bits)
+                // SDM: адрес считается в ширине указателя, но в приёмник
+                // кладётся обрезанным до ширины операнда — а не как есть.
+                // Для тридцатидвухбитного имени в 64-битном режиме это
+                // расхождение подряд: `write_register` увидел бы восемь байт
+                // с ещё не обрезанной верхней половиной адреса и «зеро-
+                // расширил» бы восемь байт в восемь — операцию без единого
+                // действия, вместо настоящего обрезания до четырёх байт с
+                // последующим расширением. Для шестнадцатибитного имени
+                // ширина в write_operand и так режет ровно нужные два байта
+                // маскированием на выходе — там обрезание уже верное; здесь
+                // оно нужно явно только потому, что следом идёт зеро-
+                // расширение, а не обычная запись.
+                let dst = regfile::varnode_of(insn.op_register(0)).ok_or(
+                    LiftError::UnsupportedOperand {
+                        mnemonic: format!("{:?}", insn.mnemonic()),
+                        index: 0,
+                    },
+                )?;
+                let value = if dst.size < ptr {
+                    let narrowed = e.temp(dst.size);
+                    e.binary(OpCode::SubPiece, narrowed, addr, Varnode::constant(0, 1));
+                    narrowed
+                } else {
+                    addr
+                };
+                write_operand(&mut e, insn, 0, value, ptr, bits)
             }
             Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
                 let src = read_operand(&mut e, insn, 1, ptr)?;

@@ -7,7 +7,7 @@
 //! не вход функции).
 
 use vect_db::oracle::{PatchPlan, SEED, plan_patches};
-use vect_db::queries::{Function, functions};
+use vect_db::queries::{Function, cfg, functions};
 use vect_db::{
     Database, ImageInput, census, function_census, open, patch, ssa_census, ssa_verdict,
 };
@@ -33,17 +33,34 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
     patch(db, addr, &[byte]).unwrap();
     db.take_executed();
     let mut reran = Reran::default();
+    // Сначала `cfg` каждой функции отдельно: с задачи 3b (B1) вердикт `f`
+    // через `call_purges(f)` → `stack_purge(g)` → `vir_low(g)` тянет и `cfg`
+    // её вызываемых, и запись о `cfg(g)` легла бы на `f`, а не на `g`. У
+    // самого `cfg` чужих зависимостей нет — его пересчёты по функциям
+    // читаются честно только так.
+    for &entry in all {
+        cfg(db, img, Function::new(db, entry));
+        for e in db.take_executed() {
+            match name(&e) {
+                "cfg" => reran.cfg.push(entry),
+                "functions" | "function_bounds" => {}
+                other => panic!("{other} re-executed for {entry:#x} on the way to cfg"),
+            }
+        }
+    }
     for &entry in all {
         let f = Function::new(db, entry);
         function_census(db, img, f);
         ssa_verdict(db, img, f, STATES);
         for e in db.take_executed() {
             match name(&e) {
-                "cfg" => reran.cfg.push(entry),
                 "function_census" => reran.function_census.push(entry),
                 "ssa_verdict" => reran.ssa_verdict.push(entry),
-                // `vir_low`/`vir_ssa_raw` — по дороге к вердикту.
-                "vir_low" | "vir_ssa_raw" => {}
+                // `vir_low`/`vir_ssa_raw` — по дороге к вердикту; с задачи 3b
+                // туда же `call_purges` → `functions`/`stack_purge`: таблица
+                // снятий пересчитывается, когда меняется список функций, и
+                // откатывается по дате, если не изменилась.
+                "vir_low" | "vir_ssa_raw" | "call_purges" | "stack_purge" | "functions" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }

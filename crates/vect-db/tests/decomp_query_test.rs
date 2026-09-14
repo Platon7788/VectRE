@@ -1,0 +1,592 @@
+//! Запросы `frame` и `signature` (B1) на настоящем корпусе, по именам из PDB.
+//!
+//! Задача 3: сбалансированный `two` из `calls-x64-Od.exe` (два домашних
+//! слота) и ловушка `trap_callpop`, у которой нет обязательства сойтись, но
+//! есть обязательство ответить без паники. Задача 3b: снятие аргументов
+//! вызываемым доходит до кадра — `three` из `calls-x86-Od.exe` зовёт CRT
+//! `_allmul` (`ret 16`) и теперь сбалансирован; SSA рекурсивной функции
+//! строится (зависимость от Low вызываемых — не цикл).
+//!
+//! Задача 5 — `signature`, первый цикличный запрос: прототипы `calls-*` из
+//! исходника (`corpus/src/calls.c`), сходимость на рекурсии
+//! (`corpus/src/recursion.c`), потолок итераций [`cap_cycle`] без настоящего
+//! цикла, рулинг о том, что из ответа уходит ровно слепой `FrameUnbalanced`
+//! ядра, и равенство патченной базы свежей.
+
+mod common;
+use common::corpus::{Traps, corpus_dir};
+
+use vect_db::oracle::{PatchPlan, plan_patches};
+use vect_db::queries::{Function, call_purges, functions, stack_purge, vir_ssa};
+use vect_db::{Database, ImageInput, cap_cycle, frame, patch, signature};
+use vect_decomp::abi::{Abi, Convention};
+use vect_decomp::frame::SlotKind;
+use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
+use vect_decomp::{Diagnostic, DiagnosticKind, Partial};
+use vect_symbols::pdb_functions;
+
+/// Адрес функции `name` по PDB — без ведущего подчёркивания декорации x86.
+fn addr_of(pdb: &[u8], base: u64, name: &str) -> u64 {
+    pdb_functions(pdb, base)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name.trim_start_matches('_') == name)
+        .unwrap_or_else(|| panic!("{name}: not in the PDB"))
+        .addr
+}
+
+#[test]
+fn frame_of_two_in_calls_x64_is_balanced_with_two_home_slots() {
+    let exe = corpus_dir().join("build").join("calls-x64-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let addr = addr_of(&pdb, base, "two");
+
+    let fr = frame(&db, img, Function::new(&db, addr));
+    assert!(fr.value.balanced, "{:?}", fr.diagnostics);
+    assert_eq!(fr.value.purge, Some(0));
+    assert!(
+        fr.value.slots.iter().any(|s| s.kind == SlotKind::Home { index: 0 }),
+        "{:?}",
+        fr.value.slots
+    );
+    assert!(
+        fr.value.slots.iter().any(|s| s.kind == SlotKind::Home { index: 1 }),
+        "{:?}",
+        fr.value.slots
+    );
+}
+
+#[test]
+fn frame_of_trap_callpop_answers_without_panicking() {
+    let exe = corpus_dir().join("build").join("traps-x64-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let addr = addr_of(&pdb, base, "trap_callpop");
+
+    let fr = frame(&db, img, Function::new(&db, addr));
+    // `call $+5; pop rax; add rax,8; jmp rax` — не обязан сойтись; здесь важно
+    // только, что ядро ответило, а не запаниковало.
+    eprintln!(
+        "trap_callpop: done={}, purge={:?}, diagnostics={:?}",
+        fr.done, fr.value.purge, fr.diagnostics
+    );
+}
+
+/// `calls-x86-Od.exe`: CRT-хелпер `_allmul` кончается `ret 16` —
+/// `stack_purge == Some(16)`; `three` зовёт его дважды, и обе точки вызова
+/// в `call_purges(three)` — по 16; кадр `three` сбалансирован (в задаче 3
+/// он был «SP перед ret смещён на −32»), `purge == 0`, у обоих
+/// `CallSite.purge == 16`.
+#[test]
+fn three_in_calls_x86_is_balanced_once_allmul_is_known_to_pop_sixteen_bytes() {
+    let exe = corpus_dir().join("build").join("calls-x86-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let allmul = addr_of(&pdb, base, "allmul");
+    let three = addr_of(&pdb, base, "three");
+
+    assert_eq!(stack_purge(&db, img, Function::new(&db, allmul)), Some(16));
+    assert_eq!(stack_purge(&db, img, Function::new(&db, three)), Some(0), "three — cdecl");
+    let purges = call_purges(&db, img, Function::new(&db, three));
+    assert_eq!(purges.len(), 2, "{purges:?}");
+    assert!(purges.values().all(|&p| p == 16), "{purges:?}");
+
+    let fr = frame(&db, img, Function::new(&db, three));
+    assert!(fr.value.balanced, "{:?}", fr.diagnostics);
+    assert!(fr.done, "{:?}", fr.diagnostics);
+    assert_eq!(fr.value.purge, Some(0));
+    let calls: Vec<(u64, u32)> = fr.value.calls.iter().map(|c| (c.at, c.purge)).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|&(at, p)| p == 16 && purges.get(&at) == Some(&16)), "{calls:?}");
+}
+
+/// `recursion-x86-Od.exe`: SSA рекурсивной функции (и взаимно рекурсивных)
+/// строится — `call_purges(f)` зависит от `vir_low` вызываемых, а тот ни
+/// от кого, так что `f → f` и `is_even → is_odd → is_even` — не цикл.
+#[test]
+fn the_ssa_of_a_recursive_function_is_built_without_a_cycle() {
+    let exe = corpus_dir().join("build").join("recursion-x86-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    for name in ["factorial", "fib", "is_even", "is_odd", "ackermann", "gcd"] {
+        let f = Function::new(&db, addr_of(&pdb, base, name));
+        assert!(vir_ssa(&db, img, f).is_ok(), "{name}");
+        assert!(call_purges(&db, img, f).is_empty(), "{name}: cdecl зовёт cdecl");
+        assert!(frame(&db, img, f).value.balanced, "{name}: {:?}", frame(&db, img, f).diagnostics);
+    }
+}
+
+// ── Задача 5: `signature` ─────────────────────────────────────────────────
+
+/// Открытый бинарь корпуса с его PDB: база, образ, байты PDB и база образа.
+struct Opened {
+    db: Database,
+    img: ImageInput,
+    pdb: Vec<u8>,
+    base: u64,
+    file: Vec<u8>,
+}
+
+fn open_corpus(name: &str) -> Opened {
+    let exe = corpus_dir().join("build").join(name);
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    Opened { db, img, pdb, base, file }
+}
+
+impl Opened {
+    fn function(&self, name: &str) -> Function<'_> {
+        Function::new(&self.db, addr_of(&self.pdb, self.base, name))
+    }
+
+    fn sig(&self, name: &str) -> &Partial<Signature> {
+        signature(&self.db, self.img, self.function(name))
+    }
+}
+
+/// Сигнатуры всех найденных функций образа — то, что сравнивают патч-ворота.
+/// Ручки функций создаются вне запросов (как в `oracle::step`).
+fn all_signatures(db: &Database, img: ImageInput) -> Vec<(u64, Partial<Signature>)> {
+    let entries: Vec<u64> = functions(db, img).clone();
+    entries.into_iter().map(|e| (e, signature(db, img, Function::new(db, e)).clone())).collect()
+}
+
+/// `calls-x64-Od.exe`: прототипы из `corpus/src/calls.c`.
+///
+/// Настоящая арность — это `confirmed_count()`: позиция подтверждена, только
+/// если её читает сама функция или ручается сосед.
+///
+/// После задачи 5b `count()` **совпал с `confirmed_count()` у всех восьми**,
+/// то есть с арностью из исходника. Двумя рулингами:
+///
+/// - R13 — исходящим аргументом точки вызова считается слот, который лежит в
+///   её окне, **и** записан для неё (до неё и после предыдущего вызова того
+///   же блока), **и** не читается функцией обратно; окно вдобавок обрезано
+///   нулём. До R13 хватало окна, и `main` на -Od «клал» в каждой своей точке
+///   вызова восемь стековых позиций из собственных локальных и домашних
+///   слотов: `count()` у **каждой** функции был 12.
+/// - R17 — «положил» значит «написал операцией». Волатильный регистр после
+///   чужого `call` перекрыт синтезированным результатом (`Origin::Call`), и
+///   правило «не `Origin::Entry`» считало этот остаток аргументом: у всех
+///   точек вызова `main`, кроме первой, `placed` содержал позиции 0..3, и
+///   `count()` у `one`/`two`/`three` держался на четырёх.
+///
+/// У `main` `count()` — 3 при `confirmed_count()` 2, и это не пол, а факт:
+/// CRT зовёт `main(argc, argv, envp)` тремя аргументами, а читает `main`
+/// два. Свидетельство вызывающего по контракту ядра — `Hypothesis`.
+#[test]
+fn signatures_of_calls_x64_od_match_the_source() {
+    let c = open_corpus("calls-x64-Od.exe");
+
+    let two = c.sig("two");
+    assert!(two.done, "{:?}", two.diagnostics);
+    assert_eq!(two.value.convention, Convention::Win64);
+    assert_eq!(two.value.convention_confidence, Confidence::Confirmed);
+    assert_eq!(two.value.purge, 0);
+
+    // Арность из исходника — позиция за позицией, и `count()` ей равен.
+    for (name, arity) in [
+        ("zero", 0),
+        ("one", 1),
+        ("two", 2),
+        ("three", 3),
+        ("four", 4),
+        ("five", 5),
+        ("six", 6),
+        ("busy", 2),
+    ] {
+        let s = c.sig(name);
+        assert!(s.done, "{name}: {:?}", s.diagnostics);
+        assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.count(), arity, "{name}: {:?}", s.value.params);
+    }
+    // `main(argc, argv, envp)` — CRT кладёт три, читает `main` два.
+    let m = c.sig("main");
+    assert_eq!((m.value.count(), m.value.confirmed_count()), (3, 2), "{:?}", m.value.params);
+
+    // Пятый и шестой параметры `six` — на стеке, по смещениям Win64, и
+    // подтверждены: `six` их читает.
+    let six = c.sig("six");
+    for (i, offset) in [(4, 40), (5, 48)] {
+        assert_eq!(six.value.params[i].loc, ParamLoc::Stack { offset });
+        assert_eq!(six.value.params[i].confidence, Confidence::Confirmed);
+        assert_eq!(six.value.params[i].size, 4, "int на стеке — четыре байта");
+    }
+
+    // `long long three(...)` — целый возврат шириной 8. `char five(...)` —
+    // шириной 4, а не 1: эпилог `five` кончается `add eax, 61h; ret`, то есть
+    // записью слота возврата целиком; `al` компилятор не выделяет, и ядро
+    // честно отвечает шириной настоящей записи.
+    assert_eq!(c.sig("three").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 8)));
+    assert_eq!(c.sig("five").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 4)));
+}
+
+/// `calls-x86-Od.exe`: соглашения x86 — **все девять функций `cdecl`**, как
+/// в исходнике (`__fastcall` в `corpus/src/*.c` нет ни одной).
+///
+/// Прежде `three`/`four`/`five`/`six` выходили `Fastcall/Hypothesis`, и
+/// объяснялось это тем, что их SSA читает входные `ecx`/`edx`. Замер задачи
+/// 5b показал, что чтения нет: единственное использование входного значения
+/// у каждой из них — `SubPiece(reg[8]#0, 0x4)`, то есть старшая половина
+/// восьмибайтового слота, которую достраивает `write_operand`, записывая
+/// четырёхбайтовый `ecx`. Назвать эти байты в 32-битном режиме не может ни
+/// одна инструкция. Рулинг R15 их и не считает использованием — отсюда
+/// `cdecl`.
+///
+/// Уверенность соглашения — от вызывающего: `main` снимает аргументы сам,
+/// поэтому у всех, кого он зовёт, `Cdecl/Confirmed`; `zero` и сам `main`
+/// остаются гипотезой (`zero` никто не зовёт с очисткой — его аргументов
+/// нет вовсе, снимать нечего).
+#[test]
+fn x86_calls_are_all_cdecl_once_a_slot_wide_write_is_not_a_read() {
+    let c = open_corpus("calls-x86-Od.exe");
+    for (name, arity, confidence) in [
+        ("zero", 0, Confidence::Hypothesis),
+        ("one", 1, Confidence::Confirmed),
+        ("two", 2, Confidence::Confirmed),
+        ("three", 3, Confidence::Confirmed),
+        ("four", 4, Confidence::Confirmed),
+        ("five", 5, Confidence::Confirmed),
+        ("six", 6, Confidence::Confirmed),
+        ("busy", 2, Confidence::Confirmed),
+    ] {
+        let s = c.sig(name);
+        assert!(s.done, "{name}: {:?}", s.diagnostics);
+        assert_eq!(s.value.convention, Convention::Cdecl, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.convention_confidence, confidence, "{name}");
+        assert_eq!(s.value.purge, 0, "{name}");
+        assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
+    }
+    assert_eq!(c.sig("main").value.convention_confidence, Confidence::Hypothesis);
+
+    let two = c.sig("two");
+    assert_eq!(two.value.params[0].loc, ParamLoc::Stack { offset: 4 });
+    assert_eq!(two.value.params[1].loc, ParamLoc::Stack { offset: 8 });
+    assert_eq!(two.value.params[0].size, 4);
+
+    // Все позиции стековые: регистровых параметров у `cdecl` не бывает, и
+    // это то самое, что до R15 было неверно.
+    for name in ["three", "four", "five", "six"] {
+        let s = c.sig(name);
+        assert!(
+            s.value.params.iter().all(|p| matches!(p.loc, ParamLoc::Stack { .. })),
+            "{name}: {:?}",
+            s.value.params
+        );
+    }
+}
+
+/// `recursion-x64-Od.exe`: и прямая рекурсия, и взаимная — fixpoint сходится
+/// без `BudgetExhausted`, и повторный вызов не исполняет ничего.
+#[test]
+fn a_recursive_function_converges_without_exhausting_the_budget() {
+    let c = open_corpus("recursion-x64-Od.exe");
+    for name in ["factorial", "fib", "is_even", "is_odd", "ackermann", "gcd"] {
+        let s = c.sig(name);
+        assert!(s.done, "{name}: {:?}", s.diagnostics);
+        assert!(s.diagnostics.is_empty(), "{name}: {:?}", s.diagnostics);
+        assert!(s.value.count() >= 1, "{name}: {:?}", s.value.params);
+    }
+    // Сошедшийся цикл — обычное мемо: второй спрос ничего не исполняет.
+    c.db.take_executed();
+    let _ = c.sig("factorial");
+    let again = c.db.take_executed();
+    assert!(again.is_empty(), "{again:?}");
+}
+
+// ── Задача 7: соглашения x86 и смешанные аргументы на `conv.c` ───────────
+
+/// `conv-x86-Od.exe`: три соглашения x86 на функциях, которые их правда
+/// объявляют (`corpus/src/conv.c`), — то, чего в корпусе не было до задачи 7.
+///
+/// `__stdcall` и `__fastcall` вывод берёт из `ret imm`: `std3` снимает
+/// двенадцать байт (три `int`), `std1` — четыре, `fast3` — четыре (два
+/// аргумента уехали в `ecx`/`edx`, третий остался на стеке). `fast1` снимать
+/// нечего, и соглашение у неё — гипотеза по использованному `ecx`; вторая
+/// позиция достраивается парой к первой, потому что регистровых у
+/// `__fastcall` ровно две. `cdecl4` не снимает ничего и стоит на стеке
+/// целиком.
+///
+/// Уверенность возврата у всех — `Hypothesis`: в `conv-x86-*` их зовёт один
+/// `main`, а его SSA не строится (x87 в `(int)mixed(...)`, `Unsupported`),
+/// так что свидетельств вызывающего в этом образе нет ни у кого. Это же
+/// объясняет, почему у `unused_second(a, b)` одна позиция вместо двух:
+/// читается только `a`, а подтвердить вторую некому. У `unused_first(a, b)`
+/// позиций две — вторую читают, а первая достроена пропуском.
+#[test]
+fn the_three_x86_conventions_of_conv_are_read_off_the_stack_purge() {
+    let c = open_corpus("conv-x86-Od.exe");
+    for (name, conv, purge, arity) in [
+        ("std3", Convention::Stdcall, 12, 3),
+        ("std1", Convention::Stdcall, 4, 1),
+        ("fast3", Convention::Fastcall, 4, 3),
+        ("cdecl4", Convention::Cdecl, 0, 4),
+        ("seven", Convention::Cdecl, 0, 7),
+    ] {
+        let s = c.sig(name);
+        assert!(s.done, "{name}: {:?}", s.diagnostics);
+        assert_eq!(s.value.convention, conv, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.purge, purge, "{name}");
+        assert_eq!(s.value.count(), arity, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
+    }
+    // `__fastcall`: два регистра, потом стек — третий аргумент по `[esp+4]`.
+    let fast3 = c.sig("fast3");
+    assert!(matches!(fast3.value.params[0].loc, ParamLoc::Reg(_)));
+    assert!(matches!(fast3.value.params[1].loc, ParamLoc::Reg(_)));
+    assert_eq!(fast3.value.params[2].loc, ParamLoc::Stack { offset: 4 });
+    // `fast1(int)`: соглашение — гипотеза (снимать нечего), позиций две.
+    let fast1 = c.sig("fast1");
+    assert_eq!(fast1.value.convention, Convention::Fastcall);
+    assert_eq!(fast1.value.convention_confidence, Confidence::Hypothesis);
+    assert_eq!((fast1.value.count(), fast1.value.confirmed_count()), (2, 1));
+    // `std3` снимает аргументы сам — соглашение подтверждено, а не гипотеза.
+    assert_eq!(c.sig("std3").value.convention_confidence, Confidence::Confirmed);
+
+    let unused_second = c.sig("unused_second");
+    assert_eq!(unused_second.value.count(), 1, "{:?}", unused_second.value.params);
+    let unused_first = c.sig("unused_first");
+    assert_eq!(unused_first.value.count(), 2, "{:?}", unused_first.value.params);
+    assert_eq!(unused_first.value.params[0].confidence, Confidence::Hypothesis);
+    assert_eq!(unused_first.value.params[1].confidence, Confidence::Confirmed);
+    // x87 в `main` лифтер не поднимает — отказ, а не сигнатура.
+    let main = c.sig("main");
+    assert!(!main.done, "{:?}", main.diagnostics);
+    assert_eq!(main.value.convention, Convention::Unknown);
+}
+
+/// `conv-x64-Od.exe`: на Win64 `__stdcall`/`__fastcall` компилятор
+/// игнорирует, и мерить там нечего, зато видны смешанные int/double и
+/// `noreturn`.
+///
+/// `mixed(int, double, int, double)` — позиции 1 и 3 вещественные (`xmm1`,
+/// `xmm3`), 0 и 2 целые: на Win64 позиция одна на оба регистровых файла, и
+/// правило «`int_args[i]` использован → Int, `float_args[i]` → Float»
+/// раскладывает их по родам без единой гипотезы. `single(float, float)`
+/// возвращает `Float` шириной 4 — ширину даёт `Piece`/`IntZExt` над
+/// четырёхбайтовым куском, а не `ptr`.
+///
+/// `die` помечена `__declspec(noreturn)`, и обе разрядности отвечают
+/// `noreturn == true`. При этом `done == false`: у функции нет ни `Return`,
+/// ни хвостового перехода (тело кончается `jmp $`), и кадр честно говорит
+/// «в функции нет выхода». Это и есть форма, по которой `noreturn` выводится
+/// сегодня, — утверждается фактическое, а не желаемое.
+#[test]
+fn mixed_int_and_double_parameters_land_in_the_right_files_on_win64() {
+    let c = open_corpus("conv-x64-Od.exe");
+    let mixed = c.sig("mixed");
+    assert!(mixed.done, "{:?}", mixed.diagnostics);
+    assert_eq!(mixed.value.count(), 4, "{:?}", mixed.value.params);
+    let kinds: Vec<ValueKind> = mixed.value.params.iter().map(|p| p.kind).collect();
+    assert_eq!(kinds, [ValueKind::Int, ValueKind::Float, ValueKind::Int, ValueKind::Float]);
+    assert!(mixed.value.params.iter().all(|p| p.confidence == Confidence::Confirmed));
+    assert_eq!(mixed.value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 8)));
+
+    let single = c.sig("single");
+    assert_eq!(
+        single.value.params.iter().map(|p| p.kind).collect::<Vec<_>>(),
+        [ValueKind::Float, ValueKind::Float]
+    );
+    assert_eq!(single.value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 4)));
+
+    // `long long wide(int)` — целый возврат шириной 8; `void nothing(...)` —
+    // возврат есть и он ложный: мёртвая запись `rax` перед `ret` неотличима
+    // от настоящей (замер задачи 7, главная причина промахов колонки `ret`).
+    assert_eq!(c.sig("wide").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 8)));
+    assert!(c.sig("nothing").value.ret.is_some(), "void, а мы отвечаем значением");
+
+    let die = c.sig("die");
+    assert!(die.value.noreturn, "die: {:?}", die.value);
+    assert!(!die.done, "die: у функции нет выхода — кадр не сбалансирован");
+    assert_eq!(die.value.ret, None);
+    // То же на x86 — `noreturn` от разрядности не зависит.
+    assert!(open_corpus("conv-x86-Od.exe").sig("die").value.noreturn);
+}
+
+/// Потолок итераций: [`cap_cycle`] ниже потолка отдаёт значение итерации, на
+/// потолке — прошлое значение с `BudgetExhausted`, и второй раз — то же
+/// самое (иначе salsa не увидит сходимости).
+#[test]
+fn the_cycle_cap_returns_the_last_provisional_value_marked_exhausted() {
+    let abi = Abi::for_bits(64);
+    let last = Partial::complete(Signature::bottom(&abi));
+    let mut other = Signature::bottom(&abi);
+    other.noreturn = true;
+    let value = Partial::complete(other);
+    assert_ne!(last, value);
+
+    assert_eq!(cap_cycle(&last, value.clone(), 31, 32, 0x1000), value);
+
+    let capped = cap_cycle(&last, value.clone(), 32, 32, 0x1000);
+    assert_eq!(capped.value, last.value);
+    assert!(!capped.done);
+    assert_eq!(capped.diagnostics.len(), 1, "{:?}", capped.diagnostics);
+    assert_eq!(capped.diagnostics[0].kind, DiagnosticKind::BudgetExhausted);
+    assert_eq!(capped.diagnostics[0].addr, 0x1000);
+
+    // Идемпотентность: следующая итерация возвращает ровно то же значение.
+    assert_eq!(cap_cycle(&capped, value, 33, 32, 0x1000), capped);
+}
+
+/// Рулинг задачи 5: из ответа уходит ровно одна запись — слепой
+/// `FrameUnbalanced` ядра по адресу входа. Все причины кадра (адрес виновной
+/// операции, что именно не сошлось) доходят целыми, и род `FrameUnbalanced`
+/// в ответе не вычищается: тем же родом ядро называет позицию параметра за
+/// `MAX_PARAMS`, а этого факта у кадра нет вовсе.
+#[test]
+fn an_unbalanced_frame_keeps_the_frames_reasons_and_drops_only_the_kernels_blind_one() {
+    // Литерал ядра (`vect-decomp/src/signature.rs`, `infer_signature`)
+    // повторён здесь намеренно: тест не должен брать его у реализации,
+    // иначе он проверял бы сам себя.
+    const BLIND: &str = "кадр не сбалансирован: стековые параметры ненадёжны";
+    let t = Traps::open("x64");
+    let mut checked = 0usize;
+    for &entry in t.found() {
+        let f = Function::new(&t.db, entry);
+        let fr = frame(&t.db, t.img, f);
+        let own: Vec<&Diagnostic> =
+            fr.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::FrameUnbalanced).collect();
+        if own.is_empty() {
+            continue;
+        }
+        checked += 1;
+        let s = signature(&t.db, t.img, f);
+        for d in &own {
+            assert!(s.diagnostics.contains(d), "{entry:#x}: потеряна {d:?} из {:?}", s.diagnostics);
+        }
+        assert!(
+            !s.diagnostics.iter().any(|d| d.addr == entry && d.message == BLIND),
+            "{entry:#x}: слепой дубль ядра остался: {:?}",
+            s.diagnostics
+        );
+        assert!(!s.done, "{entry:#x}");
+    }
+    assert!(checked > 0, "в traps-x64-Od нет несбалансированных кадров — проверять нечего");
+}
+
+/// Вторая половина того же рулинга — и та, ради которой он записан по
+/// идентичности, а не по роду. Тем же родом `FrameUnbalanced` ядро называет
+/// позицию параметра за `MAX_PARAMS` («кадр прочитан неверно»), и этого
+/// факта у кадра нет вовсе: вычищай запрос род целиком — он бы пропадал.
+///
+/// Достижимо, а не умозрительно: на `lua-x64-O2.exe` таких функций 20, и у
+/// 14 из них кадр вдобавок назвал свои причины — ровно тот случай, где
+/// вычистка по роду молчит.
+#[test]
+fn the_kernels_reason_about_a_position_past_the_ceiling_survives_the_ruling() {
+    const BLIND: &str = "кадр не сбалансирован: стековые параметры ненадёжны";
+    let c = open_corpus("lua-x64-O2.exe");
+    let entries: Vec<u64> = functions(&c.db, c.img).clone();
+    let (mut with_ceiling, mut with_both) = (0usize, 0usize);
+    for entry in entries {
+        let f = Function::new(&c.db, entry);
+        let s = signature(&c.db, c.img, f);
+        if !s
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::FrameUnbalanced && d.message.contains("за потолком"))
+        {
+            continue;
+        }
+        with_ceiling += 1;
+        let fr = frame(&c.db, c.img, f);
+        let own: Vec<&Diagnostic> =
+            fr.diagnostics.iter().filter(|d| d.kind == DiagnosticKind::FrameUnbalanced).collect();
+        if own.is_empty() {
+            continue;
+        }
+        with_both += 1;
+        for d in &own {
+            assert!(s.diagnostics.contains(d), "{entry:#x}: потеряна {d:?}");
+        }
+        assert!(
+            !s.diagnostics.iter().any(|d| d.addr == entry && d.message == BLIND),
+            "{entry:#x}: слепой дубль ядра остался: {:?}",
+            s.diagnostics
+        );
+    }
+    eprintln!(
+        "lua-x64-O2: с потолком позиций {with_ceiling}, из них с причинами кадра {with_both}"
+    );
+    assert!(
+        with_both > 0,
+        "ни одной функции с обеими записями — рулинг проверять не на чем;          если кадр перестал завышать позиции (задача 7), тест надо переносить"
+    );
+}
+
+/// Потолок итераций оправдан замером, а не вкусом.
+///
+/// `Database::take_iterations` отдаёт события `WillIterateCycle` — тот же
+/// счётчик, который salsa кладёт в `Cycle::iteration()` и с которым
+/// [`cap_cycle`] сравнивает потолок. Число итераций — это не размер образа,
+/// а высота решётки, помноженная на диаметр компоненты сильной связности
+/// графа вызовов, и компоненты в настоящем коде мелкие: замер задачи 5 по
+/// всем 80 бинарям корпуса плюс `notepad.exe` и `kernel32.dll` дал
+/// наибольшую итерацию **2** (`lua-x86-O2`; у остальных 0 или 1) при
+/// потолке 32. Здесь проверяются четыре бинаря с самыми большими
+/// компонентами; граница вдвое выше замеренного максимума. Покраснеет —
+/// потолок надо не обходить, а перемерить и поднять, объяснив чем.
+#[test]
+fn the_fixpoint_stays_far_below_the_iteration_cap() {
+    const MEASURED: u32 = 2;
+    let mut worst = 0;
+    let mut heads_total = 0usize;
+    for name in ["recursion-x64-Od.exe", "recursion-x86-Od.exe", "lua-x86-O2.exe", "lua-x64-Od.exe"]
+    {
+        let c = open_corpus(name);
+        c.db.take_iterations();
+        let _ = all_signatures(&c.db, c.img);
+        let its = c.db.take_iterations();
+        let heads: std::collections::BTreeSet<&str> = its.iter().map(|(n, _)| n.as_str()).collect();
+        let max = its.iter().map(|&(_, i)| i).max().unwrap_or(0);
+        eprintln!("{name}: голов циклов {}, max iteration {max}", heads.len());
+        heads_total += heads.len();
+        worst = worst.max(max);
+    }
+    assert!(heads_total > 0, "ни один цикл не потребовал второго прохода — измерять было нечего");
+    assert!(
+        worst <= 2 * MEASURED,
+        "итерация {worst} вдвое выше замеренной {MEASURED} — перемерить потолок"
+    );
+}
+
+/// Патч байта против свежей базы: сигнатуры всех функций `calls-x64-O2`
+/// после каждого патча равны сигнатурам базы без единого мемо.
+#[test]
+fn signatures_after_a_patch_equal_a_fresh_database() {
+    let mut c = open_corpus("calls-x64-O2.exe");
+    // Прогрев: патч должен мериться против мемо, а не против пустого кэша.
+    let _ = all_signatures(&c.db, c.img);
+    let plan = plan_patches(&c.db, c.img, 3, 7);
+    assert!(!plan.is_empty(), "план патчей пуст");
+
+    let mut applied: Vec<PatchPlan> = Vec::new();
+    for p in plan {
+        patch(&mut c.db, p.addr, &[p.byte]).unwrap();
+        applied.push(p);
+        let live = all_signatures(&c.db, c.img);
+
+        let (mut fresh, fimg) = vect_db::open(&c.file).unwrap();
+        for q in &applied {
+            patch(&mut fresh, q.addr, &[q.byte]).unwrap();
+        }
+        let recomputed = all_signatures(&fresh, fimg);
+
+        assert_eq!(live.len(), recomputed.len(), "патч {:#x}", p.addr);
+        for ((a, l), (b, r)) in live.iter().zip(recomputed.iter()) {
+            assert_eq!(a, b, "патч {:#x}: разные множества функций", p.addr);
+            assert_eq!(l, r, "патч {:#x}: сигнатура {a:#x} разошлась", p.addr);
+        }
+    }
+}

@@ -5,9 +5,13 @@
 
 use std::path::PathBuf;
 
-use vect_symbols::{pdb_functions, pdb_modules, pdb_public_functions};
+use vect_symbols::{
+    ArgClass, PdbArg, PdbConvention, PdbSignature, pdb_functions, pdb_modules,
+    pdb_public_functions, pdb_signatures,
+};
 
 const BASE: u64 = 0x1_4000_0000;
+const BASE32: u64 = 0x40_0000;
 
 fn corpus_pdb(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -146,4 +150,127 @@ fn type_and_id_streams_of_a_packed_cond_pdb_iterate_to_the_end() {
     let (types, ids) = tpi_and_ipi_iterate_to_the_end("cond-x86-Od.pdb");
     assert!(types > 0, "no types");
     assert!(ids > 0, "no ids");
+}
+
+// --- Задача 6: правда о сигнатурах из PDB (TPI) ---
+
+#[test]
+fn the_signatures_of_calls_carry_counts_classes_and_returns() {
+    let sigs = pdb_signatures(&corpus_pdb("calls-x64-Od.pdb"), BASE).unwrap();
+    let by = |n: &str| sigs.iter().find(|s| s.name == n).unwrap_or_else(|| panic!("{n}"));
+    // six(int×6) → long long: шесть Int 4, возврат Int 8.
+    assert_eq!(by("six").args.len(), 6);
+    assert!(by("six").args.iter().all(|a| *a == PdbArg { class: ArgClass::Int, size: 4 }));
+    assert_eq!(by("six").ret, Some(PdbArg { class: ArgClass::Int, size: 8 }));
+    // five(...) → char: возврат Int 1.
+    assert_eq!(by("five").ret, Some(PdbArg { class: ArgClass::Int, size: 1 }));
+    // zero(void): пустой список аргументов.
+    assert_eq!(by("zero").args.len(), 0);
+    // main(int argc, char **argv): второй аргумент — указатель шириной образа.
+    assert_eq!(by("main").args[1], PdbArg { class: ArgClass::Int, size: 8 });
+    // C-функция: __cdecl, не вариадическая, возвращает управление.
+    assert_eq!(by("six").convention, PdbConvention::NearC);
+    assert!(!by("six").variadic && !by("six").noreturn);
+}
+
+#[test]
+fn double_parameters_are_float_eight() {
+    // float.c: hypot2(double x, double y) → double; compare(double, double) → int.
+    let sigs = pdb_signatures(&corpus_pdb("float-x64-Od.pdb"), BASE).unwrap();
+    let by = |n: &str| sigs.iter().find(|s| s.name == n).unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(
+        by("hypot2").args,
+        vec![
+            PdbArg { class: ArgClass::Float, size: 8 },
+            PdbArg { class: ArgClass::Float, size: 8 },
+        ]
+    );
+    assert_eq!(by("hypot2").ret, Some(PdbArg { class: ArgClass::Float, size: 8 }));
+    // compare возвращает int — Float только у double-параметров, не у любого.
+    assert_eq!(by("compare").ret, Some(PdbArg { class: ArgClass::Int, size: 4 }));
+    assert_eq!(
+        by("compare").args,
+        vec![
+            PdbArg { class: ArgClass::Float, size: 8 },
+            PdbArg { class: ArgClass::Float, size: 8 },
+        ]
+    );
+}
+
+#[test]
+fn x86_pointers_are_four_bytes() {
+    // Та же char** в 32-битном образе — указатель в четыре байта, не восемь.
+    let sigs = pdb_signatures(&corpus_pdb("calls-x86-Od.pdb"), BASE32).unwrap();
+    let main = sigs.iter().find(|s| s.name == "main").expect("main");
+    assert_eq!(main.args[1], PdbArg { class: ArgClass::Int, size: 4 });
+}
+
+#[test]
+fn a_by_value_struct_is_a_forward_reference_of_size_zero() {
+    // structs.c: scale(struct point p, int k) -> struct point. MSVC записывает
+    // тип параметра и возврата как forward-reference на `struct point`
+    // (fields: None, size 0); полное определение живёт под другим индексом, и
+    // по брифу мы его по имени не догоняем — честная правда — Struct 0.
+    // Задаче 7 это и есть основа для сверки класса Struct.
+    for (name, base) in [("structs-x64-Od.pdb", BASE), ("structs-x86-Od.pdb", BASE32)] {
+        let sigs = pdb_signatures(&corpus_pdb(name), base).unwrap();
+        let scale = sigs.iter().find(|s| s.name == "scale").unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(scale.args[0], PdbArg { class: ArgClass::Struct, size: 0 }, "{name} arg0");
+        assert_eq!(scale.args[1], PdbArg { class: ArgClass::Int, size: 4 }, "{name} arg1");
+        assert_eq!(scale.ret, Some(PdbArg { class: ArgClass::Struct, size: 0 }), "{name} ret");
+    }
+}
+
+#[test]
+fn a_bare_char_pointer_takes_the_pointer_width_of_the_image() {
+    // strings.c: to_upper(char *s) -> void. Голый указатель на базовый тип MSVC
+    // кодирует примитивом с indirection (RChar + Near64/Near32), не LF_POINTER —
+    // это единственный в корпусе путь, различающий разрядность указателя-
+    // примитива: Near64 → 8, Near32 → 4. Перестановка разрядов в
+    // `indirection_width` уронит именно эту проверку.
+    let x64 = pdb_signatures(&corpus_pdb("strings-x64-Od.pdb"), BASE).unwrap();
+    let x86 = pdb_signatures(&corpus_pdb("strings-x86-Od.pdb"), BASE32).unwrap();
+    let up64 = x64.iter().find(|s| s.name == "to_upper").expect("to_upper x64");
+    let up86 = x86.iter().find(|s| s.name == "to_upper").expect("to_upper x86");
+    assert_eq!(up64.args, vec![PdbArg { class: ArgClass::Int, size: 8 }]);
+    assert_eq!(up86.args, vec![PdbArg { class: ArgClass::Int, size: 4 }]);
+    assert_eq!(up64.ret, None); // void
+    assert_eq!(up86.ret, None);
+}
+
+#[test]
+fn stdcall_and_fastcall_of_conv_are_the_near_std_and_near_fast_codes() {
+    // conv.c: std3/std1 — `__stdcall`, fast1/fast3 — `__fastcall`, cdecl4 и
+    // остальные — `__cdecl`. Замер задачи 7 на этом и поймал ошибку таблицы:
+    // `CV_call_e` кодирует `NEAR_FAST` числом 0x04, а 0x02 — это
+    // `NEAR_PASCAL`; `__fastcall` приходил в ворота как `Other(4)`, то есть
+    // правда объявляла соглашение неизвестным там, где оно в PDB записано.
+    // На x64 `__stdcall`/`__fastcall` компилятор игнорирует — все `NearC`.
+    let x86 = pdb_signatures(&corpus_pdb("conv-x86-Od.pdb"), BASE32).unwrap();
+    let x64 = pdb_signatures(&corpus_pdb("conv-x64-Od.pdb"), BASE).unwrap();
+    let by = |sigs: &[PdbSignature], n: &str| {
+        sigs.iter().find(|s| s.name == n).unwrap_or_else(|| panic!("{n}")).clone()
+    };
+    for n in ["std1", "std3"] {
+        assert_eq!(by(&x86, n).convention, PdbConvention::NearStd, "{n} x86");
+    }
+    for n in ["fast1", "fast3"] {
+        assert_eq!(by(&x86, n).convention, PdbConvention::NearFast, "{n} x86");
+    }
+    assert_eq!(by(&x86, "cdecl4").convention, PdbConvention::NearC);
+    for n in ["std3", "fast3", "cdecl4"] {
+        assert_eq!(by(&x64, n).convention, PdbConvention::NearC, "{n} x64");
+    }
+    // `die` помечен `__declspec(noreturn)` в обеих разрядностях.
+    assert!(by(&x86, "die").noreturn && by(&x64, "die").noreturn);
+    // `nothing(int *out, int v)` — void; `single(float, float)` — Float 4.
+    assert_eq!(by(&x64, "nothing").ret, None);
+    assert_eq!(by(&x64, "single").ret, Some(PdbArg { class: ArgClass::Float, size: 4 }));
+    assert_eq!(
+        by(&x64, "single").args,
+        vec![
+            PdbArg { class: ArgClass::Float, size: 4 },
+            PdbArg { class: ArgClass::Float, size: 4 },
+        ]
+    );
 }

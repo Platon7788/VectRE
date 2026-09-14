@@ -326,6 +326,28 @@ fn lea_computes_an_address_without_touching_memory() {
 }
 
 #[test]
+fn lea_with_a_32_bit_destination_truncates_the_address_before_zero_extending() {
+    // `rcx + rdx` в состояниях оракула регулярно превышает 4 ГиБ (граничные
+    // состояния и большая часть случайных лежат выше этой границы) — адрес
+    // считается в восьми байтах, но `eax` обязан получить только младшие
+    // четыре, зеро-расширенные в `rax`. До исправления `write_register`
+    // видел уже восьмибайтовое значение и «зеро-расширял» восемь байт в
+    // восемь — без обрезания верхней половины адреса.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.lea(eax, dword_ptr(rcx + rdx))).expect("lea eax, [rcx+rdx]");
+}
+
+#[test]
+fn lea_with_a_16_bit_destination_writes_only_the_low_word() {
+    // Тот же адрес, но приёмник — `ax`: обычное правило шестнадцатибитного
+    // имени регистра — пишутся только два байта, верхние шесть остаются
+    // нетронутыми. Адрес по-прежнему считается в восьми байтах, так что
+    // случай пин зависит от того же перекоса состояний к большим числам.
+    let mut o = Oracle::new(64);
+    o.check(|a| a.lea(ax, word_ptr(rcx + rdx))).expect("lea ax, [rcx+rdx]");
+}
+
+#[test]
 fn zero_and_sign_extending_moves_agree() {
     let mut o = Oracle::new(64);
     o.check(|a| a.movzx(rax, cl)).expect("movzx rax, cl");

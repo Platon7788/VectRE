@@ -29,3 +29,8 @@ vect-image.workspace    = true
 vect-disasm.workspace   = true
 # Состояния оракула 2 — тесту памяти образа (`ssa_real_image_test`).
 vect-vir-interp.workspace = true
+# Пустая таблица снятий для `compare_one` (B1, задача 3b).
+rustc-hash.workspace      = true
+# Адрес функции по имени из PDB — тесту подкоманд `signature`/`frame`
+# (B1, задача 8): магическая константа протухла бы от пересборки корпуса.
+vect-symbols.workspace    = true

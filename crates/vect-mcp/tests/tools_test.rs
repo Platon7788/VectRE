@@ -47,6 +47,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "entry",
             "exports",
             "find_bytes",
+            "frame",
             "function",
             "functions",
             "images",
@@ -55,6 +56,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "patch",
             "patches",
             "sections",
+            "signature",
             "ssa",
             "ssa_census",
             "strings",
@@ -526,4 +528,65 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
         .await;
     let msg = invalid_params(e.unwrap_err());
     assert_eq!(msg, format!("{base:#x} is not executable code in {path}"));
+}
+
+/// Тотальность на стороне сервера: `signature` и `frame` отвечают о любой
+/// функции, а ошибкой считают одно — адрес, который не код.
+///
+/// Разница важна для клиента-агента: `is_error` значит «спрашивать было не о
+/// чем», а `done: false` — «ответ есть, но неполон, и вот почему». Свалить
+/// второе в первое значило бы заставить агента гадать.
+#[tokio::test(flavor = "multi_thread")]
+async fn signature_and_frame_answer_about_any_function_but_refuse_an_address_that_is_not_code() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+    let addr = entry(&live, &image).await;
+
+    for tool in ["signature", "frame"] {
+        let got = call(&live, tool, serde_json::json!({ "image": image, "addr": addr })).await;
+        assert_ne!(got.is_error, Some(true), "{tool}: {}", text(&got));
+        let out = got.structured_content.unwrap();
+        assert_eq!(out["addr"].as_u64().unwrap(), addr);
+        assert!(out["done"].is_boolean(), "{tool}: done is not a boolean");
+        assert!(out["diagnostics"].is_array(), "{tool}: diagnostics is not an array");
+
+        // Адрес не в коде — отказ с тем же текстом, что печатает `vectre`.
+        let got = call(&live, tool, serde_json::json!({ "image": image, "addr": 0x10 })).await;
+        assert_eq!(got.is_error, Some(true), "{tool}");
+        assert!(text(&got).contains("is not executable code"), "{tool}: {}", text(&got));
+    }
+}
+
+/// Функция, которую стадия разобрать не смогла, — это ответ, а не ошибка:
+/// `done: false` и названная причина. Ищется она перебором найденных
+/// функций: какая именно окажется такой, зависит от образа, и прибивать
+/// адрес константой значило бы переписывать тест после каждой правки
+/// лифтера.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+    let found = call(&live, "functions", serde_json::json!({ "image": image, "limit": 400 })).await;
+    let items = found.structured_content.unwrap()["items"].as_array().unwrap().clone();
+
+    let mut seen = false;
+    for item in items {
+        let addr = item["addr"].as_u64().unwrap();
+        let got =
+            call(&live, "signature", serde_json::json!({ "image": image, "addr": addr })).await;
+        if got.is_error == Some(true) {
+            continue;
+        }
+        let out = got.structured_content.unwrap();
+        if out["done"].as_bool() == Some(false) {
+            let ds = out["diagnostics"].as_array().unwrap();
+            assert!(!ds.is_empty(), "{addr:#x}: done is false with no reason");
+            assert!(ds[0]["kind"].is_string() && ds[0]["message"].is_string(), "{addr:#x}");
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "no incomplete signature among the first 400 functions of {path}");
 }

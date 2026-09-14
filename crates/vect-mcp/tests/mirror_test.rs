@@ -51,6 +51,47 @@ async fn functions_through_mcp_prints_what_the_cli_prints() {
     }
 }
 
+/// `signature` и `frame` точки входа — байт в байт как у `vectre`.
+///
+/// Точка входа годится обеим: она есть у любого образа и это настоящая
+/// функция, а не выдумка обнаружения. Обе подкоманды отвечают и на
+/// неудачный разбор, поэтому `is_error` здесь не ожидается ни при каком
+/// исходе — только совпадение текста.
+#[tokio::test(flavor = "multi_thread")]
+async fn signature_and_frame_of_the_entry_mirror_the_cli() {
+    let live = start().await;
+    for path in present_samples() {
+        let image = open(&live, path).await;
+        let addr = entry(&live, &image).await;
+        let args = serde_json::json!({ "image": image, "addr": addr });
+
+        let got = call(&live, "signature", args.clone()).await;
+        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
+        assert_mirrors(&got, &["signature", path, &hex(addr)]);
+        let out = got.structured_content.unwrap();
+        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
+        // Подтверждённых не больше, чем всего: `confirmed` — префикс.
+        let params = out["params"].as_array().unwrap().len() as u64;
+        assert!(out["confirmed"].as_u64().unwrap() <= params, "{path}");
+
+        let got = call(&live, "frame", args).await;
+        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
+        assert_mirrors(&got, &["frame", path, &hex(addr)]);
+        let printed = text(&got);
+        let out = got.structured_content.as_ref().unwrap();
+        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
+        // Текст называет столько слотов, сколько их в структуре.
+        let slots = out["slots"].as_array().unwrap().len();
+        assert!(
+            printed.contains(&format!(
+                "  slots: {slots}
+"
+            )),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cfg_vir_and_ssa_of_the_entry_mirror_the_cli() {
     let live = start().await;

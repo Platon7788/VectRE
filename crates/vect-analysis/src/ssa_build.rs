@@ -36,10 +36,12 @@
 //! за самой операцией каждый волатильный слот режима
 //! ([`clobber::volatile_slots`]) получает новую версию `Origin::Call { at }`
 //! — как `Entry`, без определяющей операции, но с владельцем-вызовом, — а
-//! `rsp` — явную операцию `rsp = rsp + ширина указателя`: вызываемый снял
-//! адрес возврата, который лифтер положил перед `Call`. Чтение `rax` после
-//! вызова читает версию вызова, а не ту, что была до него; исполнитель
-//! присваивает версиям вызова синтетику по адресу.
+//! `rsp` — явную операцию `rsp = rsp + ширина указателя + purge`: вызываемый
+//! снял адрес возврата, который лифтер положил перед `Call`, и — если
+//! таблица снятий ([`build_ssa_with_purges`]) знает этот вызов — свои
+//! аргументы (`ret N`). Чтение `rax` после вызова читает версию вызова, а
+//! не ту, что была до него; исполнитель присваивает версиям вызова синтетику
+//! по адресу, а стек двигает этой операцией — без таблицы, она уже в SSA.
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
@@ -96,11 +98,30 @@ pub fn build_ssa(
     cfg: &Cfg,
     layout: &RegisterLayout,
 ) -> Result<SsaFunc, SsaBuildError> {
+    build_ssa_with_purges(func, cfg, layout, &FxHashMap::default())
+}
+
+/// Как [`build_ssa`], но за `Call` по адресу `at` из `purges` построитель
+/// ставит `sp = sp + ширина указателя + purges[at]`: вызываемый снял со стека
+/// не только адрес возврата, но и `purges[at]` байт аргументов (`ret N`).
+/// Вызова нет в таблице — только ширина указателя, как у [`build_ssa`].
+/// Ключ — адрес инструкции вызова, не цели: у `CallInd` цели нет, а у
+/// `Call` она есть, но снятие — свойство точки вызова.
+///
+/// # Errors
+///
+/// Те же, что у [`build_ssa`].
+pub fn build_ssa_with_purges(
+    func: &LiftedFunc,
+    cfg: &Cfg,
+    layout: &RegisterLayout,
+    purges: &FxHashMap<u64, u32>,
+) -> Result<SsaFunc, SsaBuildError> {
     if !func.is_complete() {
         return Err(SsaBuildError::Incomplete);
     }
     let entry = cfg.entry().ok_or(SsaBuildError::NoEntry)?;
-    let mut b = Builder::new(func, cfg, layout.clone(), entry);
+    let mut b = Builder::new(func, cfg, layout.clone(), entry, purges);
     for bi in func.ir.blocks() {
         // Блок без предшественников — вход или недостижимый — запечатан
         // до заполнения: тогда чтения в нём сразу дают Entry-значения,
@@ -155,10 +176,19 @@ struct Builder<'a> {
     volatile: Vec<Varnode>,
     /// Режим функции: ширина указателя для возврата стека после вызова.
     bits: u32,
+    /// Снятие аргументов вызываемым по адресу вызова — сверх ширины
+    /// указателя (см. [`build_ssa_with_purges`]).
+    purges: &'a FxHashMap<u64, u32>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(func: &'a LiftedFunc, cfg: &Cfg, layout: RegisterLayout, entry: BlockId) -> Self {
+    fn new(
+        func: &'a LiftedFunc,
+        cfg: &Cfg,
+        layout: RegisterLayout,
+        entry: BlockId,
+        purges: &'a FxHashMap<u64, u32>,
+    ) -> Self {
         // Волатильный слот, которого в раскладке нет, не версионируется
         // вовсе — как и любой регистр вне раскладки.
         let volatile: Vec<Varnode> = clobber::volatile_slots(func.bits)
@@ -215,6 +245,7 @@ impl<'a> Builder<'a> {
             insn: None,
             volatile,
             bits: func.bits,
+            purges,
         }
     }
 
@@ -478,16 +509,18 @@ impl<'a> Builder<'a> {
 
     /// Вызов по адресу `addr` вернулся: каждый волатильный слот — новая
     /// версия `Origin::Call { at: addr }` (см. модульный комментарий), затем
-    /// `rsp = rsp + ширина указателя` — той же дорогой, что и `add rsp, 8`
-    /// лифтера, так что под 32-битным режимом это частичная запись слота с
-    /// `SubPiece`/`Piece`, как у самого лифтера.
+    /// `rsp = rsp + ширина указателя + purges[addr]` — той же дорогой, что и
+    /// `add rsp, 8` лифтера, так что под 32-битным режимом это частичная
+    /// запись слота с `SubPiece`/`Piece`, как у самого лифтера.
     fn call_returns(&mut self, block: BlockId, addr: u64) -> Result<(), SsaBuildError> {
         for slot in self.volatile.clone() {
             let v = self.ssa.new_value(Location::Slot(slot), slot.size, Origin::Call { at: addr });
             self.write_variable(block, slot, v);
         }
         let sp = clobber::stack_pointer(self.bits);
-        let step = Varnode::constant(u64::from(clobber::pointer_size(self.bits)), sp.size);
+        let purge = self.purges.get(&addr).copied().unwrap_or(0);
+        let step = u64::from(clobber::pointer_size(self.bits)) + u64::from(purge);
+        let step = Varnode::constant(step, sp.size);
         let pop = Op::with_output(OpCode::IntAdd, sp, &[sp, step]);
         self.lower_op(block, &pop, addr)
     }

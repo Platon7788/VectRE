@@ -18,6 +18,9 @@ path = "src/main.rs"
 [dependencies]
 vect-db.workspace    = true
 vect-print.workspace = true
+# Типы сигнатуры и кадра для JSON-зеркала: `Confidence`, `Rel`, `Diagnostic`
+# (B1, задача 8). Анализа здесь нет — сервер только перекладывает ответ.
+vect-decomp.workspace = true
 vect-image.workspace = true
 vect-lift.workspace  = true
 rmcp = { workspace = true, features = ["server", "macros", "schemars", "transport-streamable-http-server", "transport-io"] }

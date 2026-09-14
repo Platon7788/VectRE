@@ -7,7 +7,7 @@
 //! одной другой; `functions` пересчитывается, но отдаёт прежний список.
 
 use vect_analysis::CodeSource;
-use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_ssa};
+use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low, vir_ssa};
 use vect_db::{Database, Db, ImageInput, PAGE, PageSource, PatchError, open, patch};
 use vect_disasm::Flow;
 use vect_ir::SsaFunc;
@@ -90,14 +90,32 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
     assert_eq!(names, ["functions"], "{executed:?}");
 
     let mut reran = Reran::default();
+    // Сначала `cfg`/`vir_low` каждой функции отдельно: с задачи 3b (B1)
+    // `vir_ssa_raw(f)` через `call_purges(f)` → `stack_purge(g)` → `vir_low(g)`
+    // тянет и подъём её вызываемых, и запись о `cfg(g)`/`vir_low(g)` легла
+    // бы на `f`, а не на `g`. У `cfg` и `vir_low` чужих зависимостей нет —
+    // их пересчёты по функциям читаются честно только так.
     for &entry in all {
-        vir_ssa(db, img, Function::new(db, entry));
+        vir_low(db, img, Function::new(db, entry));
         for e in db.take_executed() {
             match name(&e) {
                 "cfg" => reran.cfg.push(entry),
                 "vir_low" => reran.vir_low.push(entry),
+                other => panic!("{other} re-executed for {entry:#x} on the way to vir_low"),
+            }
+        }
+    }
+    for &entry in all {
+        vir_ssa(db, img, Function::new(db, entry));
+        for e in db.take_executed() {
+            match name(&e) {
                 "vir_ssa_raw" => reran.vir_ssa_raw.push(entry),
                 "vir_ssa" => reran.vir_ssa.push(entry),
+                // Таблица снятий (задача 3b): пересчитывается у функций,
+                // чей `vir_low` заново, и у вызывающих патченной функции —
+                // через `stack_purge` — и откатывается по дате, если снятие
+                // не изменилось.
+                "call_purges" | "stack_purge" => {}
                 other => panic!("{other} re-executed for {entry:#x}"),
             }
         }

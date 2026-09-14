@@ -15,3 +15,4 @@ vect-db.workspace       = true
 vect-disasm.workspace   = true
 vect-lift.workspace     = true
 vect-analysis.workspace = true
+vect-decomp.workspace   = true
