@@ -27,6 +27,7 @@ mod diagnostic;
 pub mod frame;
 pub mod high;
 mod high_eval;
+mod high_simplify;
 pub mod signature;
 
 pub use abi::{Abi, Convention};
@@ -38,6 +39,7 @@ pub use high::{
     VarOrigin, build_high,
 };
 pub use high_eval::eval_high;
+pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     infer_signature,

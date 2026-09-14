@@ -2,8 +2,8 @@
 //!
 //! [`Budget`] — единственное место с лимитами: сколько операций, итераций и
 //! узлов e-графа стадия вправе потратить и сколько времени у неё есть.
-//! [`Meter`] — счётчик: стадия берёт бюджет, тратит через [`Meter::spend_ops`]
-//! и [`Meter::tick`], а на исчерпании получает [`Exhausted`].
+//! [`Meter`] — счётчик: стадия берёт бюджет, тратит через [`Meter::spend_ops`],
+//! [`Meter::tick`] и [`Meter::spend_egraph`], а на исчерпании получает [`Exhausted`].
 
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,9 @@ pub enum Exhausted {
     /// Бюджет времени исчерпан; несёт длительность бюджета.
     #[error("бюджет времени {0:?} исчерпан")]
     Wall(Duration),
+    /// Бюджет узлов e-графа исчерпан; несёт лимит.
+    #[error("бюджет узлов e-графа {0} исчерпан")]
+    Egraph(u32),
 }
 
 /// Счётчик расхода бюджета: операции и итерации; стенные часы — от
@@ -145,6 +148,23 @@ impl Meter {
             return Err(Exhausted::Ops(self.budget.ops));
         }
         self.ops_spent = spent;
+        Ok(())
+    }
+
+    /// Лимиты, с которыми построен счётчик.
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+
+    /// Проверить расход узлов e-графа `n` против [`Budget::egraph_nodes`].
+    /// Ошибка, если `n` больше лимита (или при уже случившемся исчерпании).
+    pub fn spend_egraph(&mut self, n: u32) -> Result<(), Exhausted> {
+        self.check_wall()?;
+        if n > self.budget.egraph_nodes {
+            let e = Exhausted::Egraph(self.budget.egraph_nodes);
+            self.exhausted = Some(e);
+            return Err(e);
+        }
         Ok(())
     }
 

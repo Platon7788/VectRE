@@ -28,7 +28,7 @@ use crate::signature::{
 
 /// Индекс выражения в [`HighFunc::exprs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ExprId(u32);
+pub struct ExprId(pub(crate) u32);
 
 impl ExprId {
     /// Индекс в арене выражений.
@@ -39,7 +39,7 @@ impl ExprId {
 
 /// Индекс переменной в [`HighFunc::vars`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct VarId(u32);
+pub struct VarId(pub(crate) u32);
 
 impl VarId {
     /// Индекс в арене переменных.
@@ -146,6 +146,13 @@ impl HighFunc {
     /// Паникует, если `id` получен от другой функции.
     pub fn expr(&self, id: ExprId) -> &ExprKind {
         &self.exprs[id.index()]
+    }
+
+    /// Положить узел в арену и вернуть его идентификатор.
+    pub fn intern(&mut self, kind: ExprKind) -> ExprId {
+        let id = ExprId(self.exprs.len() as u32);
+        self.exprs.push(kind);
+        id
     }
 }
 

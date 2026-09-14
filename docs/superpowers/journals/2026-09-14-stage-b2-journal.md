@@ -135,3 +135,31 @@ high 7, signature 30), `cargo test --workspace --exclude vect-db`.
 
 Ворота: `cargo fmt --all --check`, `cargo clippy -p vect-decomp --all-targets
 -- -D warnings`, `cargo test -p vect-decomp` (77: +2 high_eval).
+
+### Задача 5 — egg: семь правил с исполняемым тестом каждого
+
+`pub fn simplify(high: &mut HighFunc, meter: &mut Meter) -> Result<(), Exhausted>`
+в `crates/vect-decomp/src/high_simplify.rs`. Язык — `define_language!` / `rewrite!`
+egg 0.11; в граф только `Op`/`Const`/`Var`, `Load` — непрозрачный лист. `Runner`
+с `with_node_limit(egraph_nodes)`, `with_iter_limit(iterations)`; после прогона
+лучший терм пишется обратно, затем `Meter::spend_egraph(total_size)` —
+превышение `Exhausted::Egraph` не откатывает упрощение. Ядро не читает `Profile`
+и не пропускает Fast: `egraph_nodes == 0` — единственный внутренний отказ.
+
+Правила (каждое — тест оракула 2′ на 8 состояниях `states()`):
+
+1. `x+0 → x`, `0+x → x`, `x-0 → x`
+2. `x*1 → x`, `x*0 → 0`
+3. `(x+y)-y → x`
+4. `SubPiece(ZExt(x), 0) → x`, если размер SubPiece = размер `x`
+5. `IntSLess(x-y, 0) → IntSLess(x, y)`
+6. `x * Const(1<<n) → IntLeft(x, n)` для `n` в `1..=63`, константа — точная степень 2
+7. `(x ^ y) + ((x & y) << 1) → x + y` — одно MBA-тождество
+
+Ложное правило `x+0 → Const(0)` (`a_wrong_identity_is_caught_by_eval`) расходится
+с SSA по RAX. `spend_egraph(n)` сверх лимита — `Exhausted::Egraph(limit)`.
+
+Лимиты Default (не менялись): `egraph_nodes: 20_000`, `iterations: 32`.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp` (86: +8 high_simplify, +1 budget).

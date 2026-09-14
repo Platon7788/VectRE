@@ -67,6 +67,15 @@ fn a_budget_without_a_clock_never_runs_out_of_time() {
     assert_eq!(untimed.spend_ops(10), Err(Exhausted::Ops(10)));
 }
 
+/// Узлы e-графа: `spend_egraph(n)` сверх лимита — `Exhausted::Egraph(limit)`.
+#[test]
+fn spend_egraph_errors_with_the_node_limit_when_n_exceeds_it() {
+    let mut m = Meter::new(Budget { ops: 10, iterations: 1, egraph_nodes: 7, wall: None });
+    assert!(m.spend_egraph(7).is_ok());
+    assert_eq!(m.spend_egraph(8), Err(Exhausted::Egraph(7)));
+    assert_eq!(m.exhausted(), Some(Exhausted::Egraph(7)));
+}
+
 /// Детерминированный бюджет — те же лимиты профиля, но без часов.
 #[test]
 fn the_deterministic_budget_keeps_every_limit_but_the_clock() {
