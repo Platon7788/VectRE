@@ -18,19 +18,30 @@ B2 даёт линейные блоки деревьев (`cbranch` / `goto` / `
 
 ### 2.1 Оракул 2″ = 0 (семантика, без дыр)
 
-На каждой функции, где High **полный** (`Partial.done` и SSA-вердикт `Compared { Same }`, **кроме** 23 именных leftover B2), `eval_structure` и `eval_high` совпадают по `live_out` оракула 2 (GPR + xmm + страница/оверлеи; не флаги; MXCSR нет в High — не сравнивать) на 32 состояниях `states()`.
+Вселенная та же, что у `high_gate`: каждая функция корпуса (13 конструкторов × матрица, lua Od/O2, traps), у которой High **полный** (`Partial.done` и SSA-вердикт `Compared { Same }`, **кроме** 23 именных leftover B2). `eval_structure` и `eval_high` совпадают по `live_out` оракула 2 (GPR + xmm + страница/оверлеи; не флаги; MXCSR нет в High — не сравнивать) на 32 состояниях `states()`.
 
-В том числе lua, recursion, strings, `fptr`/`apply_all`. 23 leftover B2 в счётчик 2″ **не входят** (это дырки High, не структуры); безымянный промах 2″ — красный тест.
+В том числе kernel32/notepad/wintrust, если они в Compared/Same. 23 leftover B2 в счётчик 2″ **не входят** (дырки High, не структуры); безымянный промах 2″ — красный тест.
 
 ### 2.2 `goto`/1000 = 0 на конструкторах
 
-Бинарные `cond-*` и `loops-*` и `switch-*` × `{x64,x86}` × `{/Od,/O1,/O2}`: в дереве **нет** `Region::Goto`. Появился `goto` вместо `if`/`while`/`switch` — дыра функционала, красный тест.
+Бинарные `cond-*` и `loops-*` и `switch-*` × `{x64,x86}` × `{/Od,/O1,/O2}`: в дереве **нет** `Region::Goto`. Это необходимо, но **недостаточно**: лестница `If` вместо `Switch` и `While(true)+Break` вместо `DoWhile` тоже дыры. На каждой публичной функции этих трёх файлов — золотое дерево **вида** региона (не побайтово с исходником):
 
-`goto.c` — **не** в этом нуле: исходник сам содержит `goto` (очистка, выход из двух циклов, retry). Ворота: 2″ = 0; `Region::Goto` только на рёбрах, соответствующих этим переходам (или их MSVC-эквиваленту). `if (a < 0) goto fail` не должен стать лишним `goto` вокруг уже выделенного `If`.
+| Функция | Обязательный корень (допускается обёртка `Seq`) |
+|---|---|
+| `sign`, `classify`, `nested` | `If` (цепочка else-if — вложенные `If` или `els`) |
+| `in_range`, `either`, `both_or_neither` | `If`; составной `cond` **или** вложенные `If` — оба ок, если 2″ |
+| `sum_to`, `collatz` | `While` |
+| `count_down` | `DoWhile` |
+| `product`, `first_over`, `sum_odd`, `grid` | `For` или `While` с `Break`/`Continue` внутри |
+| `dense`, `sparse`, `fall`, `ranges`, `chained` | `Switch` (не каскад `If`) |
+
+План фиксирует имена PDB (`_`-префикс на x86). Расхождение вида — красный тест даже при 0 `Goto`.
+
+`goto.c` — **не** в нуле `Goto` и **не** через DWARF. Золото по числу `Region::Goto` (MSVC может склеить ярлыки; верхняя граница, не «ровно как в исходнике»): `with_cleanup` ≤ 2, `find_pair` ≤ 1, `retry` ≤ 1; плюс 2″ = 0. Лишний `Goto` вокруг `if (a < 0)`, который уже `If`, — красный.
 
 ### 2.3 lua — покрытие, не фантазия «0 goto»
 
-Считаем `goto`/1000 на `lua-{x64,x86}-{Od,O2}` (в корпусе нет `/O1` для lua). Число — в журнал, рядом с Ghidra (B0: lua-x64-O2 у Ghidra **9,22** / 183 goto в первых 500). Остаток — **поимённо** `(bin, func, class)`:
+Считаем `goto`/1000 на `lua-{x64,x86}-{Od,O2}` (в корпусе нет `/O1` для lua). Определение метрики (не Ghidra-C): `1000 × (число Region::Goto во всех посчитанных функциях) / (число Leaf-блоков + число не-Seq регионов)`. Считать все PDB-процедуры с полным High, кроме leftover B2. Число — в журнал, рядом с Ghidra (B0: lua-x64-O2 у Ghidra **9,22** / 183 goto в первых 500). Остаток — **поимённо** `(bin, func, class)`:
 
 | class | Когда законно |
 |---|---|
@@ -85,9 +96,13 @@ SwitchArm = Dense(i64) | Range { lo, hi } | Cluster(Vec<i64>)
 ```
 
 - `If` без `els` — только `then`; fall-through — следующий элемент `Seq`.
+- `While` с константно-истинным `cond` — `for (;;)` / `while (1)` (`trap_flatten`, `trap_vm`). Не заводить отдельный `Loop`; не подменять `DoWhile`.
 - `Break`/`Continue` относятся к ближайшему объемлющему циклу/`switch`; иначе это ошибка построения (не `goto` молча).
+- `leave` / хвост из функции (`Stmt::Branch { leave: Some(addr), .. }`) — не `Goto` внутри функции и не молчаливый `Return`. Форма: `Return { val }` если это хвост с тем же соглашением, иначе `Goto` на **внешнюю** метку (адрес `leave`) либо `Opaque { ExceptionFlow|IndirectUnresolved }`. 2″ обязан дать тот же `Stop::Left`, что High.
 - `Opaque` — честный остаток: блоки исполняются как High (`eval_high` на этом подграфе), с диагностикой.
 - Пустой `HighFunc` (отказ SSA/High) → `Structured` с пустым `root: Seq([])` и той же `Refusal`.
+- **Покрытие операторов.** Каждый `Stmt` High, кроме CFG-терминатора блока (`Branch`/`Return`), входит в дерево **ровно один раз** (в каком-то `Leaf` или в `cond`/`val`/`init`/`step`). Потерянный `Store`/`Call` — дыра, даже если 2″ случайно совпал на 32 состояниях. Цикл по `high.blocks` в тесте ядра это ловит.
+- Неприводимый цикл Havlak (несколько входов) — не паника: `Goto` на заголовок **или** `Opaque`; класс leftover `Irreducible`. Не притворяться `While`.
 
 `petgraph` — только доминаторы / постдоминаторы / циклы над CFG блоков High (архитектурный §4.5). Дерево регионов — плоская арена индексов `u32`, как High.
 
@@ -104,9 +119,12 @@ SwitchArm = Dense(i64) | Range { lo, hi } | Cluster(Vec<i64>)
 1. **Jump threading.** Пустой блок / безусловный `Branch` без `leave` схлопывается; `cbranch` с константным условием (после High/`egg`) становится ребром. Мера: −рёбра.
 2. **Хвостовое слияние.** Дубликаты одинакового `Return`/`leave` не обязаны схлопываться, если схлопывание вводит неприводимость. Предпочесть два `Return` одному `goto` в общий хвост (обратное cross-jump). Мера: −`Goto`, не ценой 2″.
 3. **Короткие `&&`/`||`.** Цепочка `cbranch` с одним живым эффектом в середине — `If` с составным `cond` (`IntAnd`/`IntOr` / короткое не-исполнение правой части). Семантика короткого замыкания обязана совпасть с High: правая часть не исполняется, если левая решила. Тесты: `cond.c` `in_range` / `either` / `both_or_neither`.
-4. **Развёрнутый `switch`.** Дерево `cmp`/`jcc` MSVC и таблицы `jmp [table+idx]` / `lea r,[rip]; movsxd; add; jmp` собираются в один `Switch` **до** нарезки if-каскада, иначе получим лестницу `If` и нулевой `goto` ценой потери `switch`. Тесты: `switch.c` dense/sparse/fall/ranges; нагрузка: `luaV_execute`.
+4. **Развёрнутый `switch`.** Дерево `cmp`/`jcc` MSVC и таблицы `jmp [table+idx]` / `lea r,[rip]; movsxd; add; jmp` собираются в один `Switch` **до** нарезки if-каскада, иначе получим лестницу `If` и нулевой `goto` ценой потери `switch`. Тесты: `switch.c` dense/sparse/fall/ranges; нагрузка: `luaV_execute`. Ядро **имеет право** смотреть SSA, CFG и байты образа (таблица в `.rdata`): в High таблица часто уже `BranchInd`. Запрос передаёт `img`; salsa в ядро не тащить.
+5. **`continue`/`break` как `jmp` на защёлку.** MSVC часто не оставляет «continue» в IR — это безусловный `Branch` на инкремент/`cmp`. Схема цикла обязана узнать защёлку и выдать `Continue`/`Break`, не `Goto`. Тесты: `sum_odd`, `first_over`, `grid`.
 
 Каждый deopt — с исполняемым тестом: High до/после deopt даёт тот же 2′ на 8 состояниях (deopt не меняет смысл, только рёбра/группировку). Правило без такого теста не принимается (как egg в B2).
+
+Условно-осознанное уточнение остатка (reaching conditions DREAM) в B3 **не** делаем: SAILR как раз против «убрать goto ценой GED». Остаток после SESE — `Goto`/`Opaque`, не второй проход по формулам путей.
 
 ### 4.2 Регионы
 
@@ -151,9 +169,10 @@ Ouroboros — чертёж PTS, не код: cdecl-only, `todo!` на непри
 - `For`: `init`, затем `While`.
 - `Switch`: сравнить `val` с arms (знаковое/беззнаковое — как `TypeHint` значения); fall-through как в §4.3.
 - `Break`/`Continue`: выход / новая итерация ближайшего цикла или `switch`.
-- `Goto`: переход к метке (как `eval_high` на `Branch` без cond).
+- `Goto`: переход к метке. Метка может указывать **внутрь** `Seq` (не только на корень региона): иначе законный `goto cleanup` невыразим. 2″ продолжает с этого места.
 - `Opaque`: `eval_high` на перечисленных блоках до выхода из множества.
-- `Return`: `Stop::Left`, как High.
+- `Return` и внешний `leave`: `Stop::Left`, как High.
+- φ / LiveOut: 2″ **не** пишет слот на невзятом преемнике. Исполняется выбранная ветка дерева, затем те же write-through, что у `eval_high`. Residual B2 `emit_phi_edge_writes` в структуру не копировать.
 
 Топливо — те же 5000 передач, что `eval_high`. Арифметика — `Machine::step_op`, не второй вычислитель. Сравнение — тот же `live_out`, что `high_gate`.
 
@@ -174,7 +193,18 @@ B0 уже строит CFG без паник. B3 **не** переписывае
 
 - `structure(db, img, f) -> Partial<Structured>` в `vect-db`. **Не** цикличный. Читает `high`. `Budget::deterministic(Default)`. Ядро не читает `Profile`, только лимиты: Fast сам упрётся в `iterations: 8` / меньший `ops`. Конкретное исполнение косвенных `jmp` — только если `Budget.iterations` в диапазоне Thorough (128); Default/Fast его не запускают и SMT не зовут.
 - Отказ High → пустой `Structured` + `Refusal`. Исчерпание → то дерево, что успели, + `BudgetExhausted`.
-- Печать — `vect_print::structure`, деревья регионов (`if`/`while`/`switch` **как слова дерева**, не компилируемый C). Нет типов, нет `{` с точками с запятой как у `cl`. Это не B4.
+- Печать — `vect_print::structure`, деревья регионов (`if`/`while`/`switch` **как слова дерева**, не компилируемый C). Нет типов, нет `{` с точками с запятой как у `cl`. Это не B4. Золотой фрагмент (ручной `Structured`, не корпус):
+
+```
+<path>: 64-bit, structure of 0x140001000 (complete)
+  if v0
+    then: return v1
+    else: return v2
+  diagnostics: none
+```
+
+Юнит-тест формата, как `high_print_test`. Слова `if`/`while`/`switch` здесь — узлы дерева, не обещание, что `cl` это сожрёт.
+- Отдельный MCP `diagnostics` в B3 **не** заводим: список уже в `Partial.diagnostics` и в `StructureOut`. Инструмент-зеркало зонтика §5.3 — когда появится `decompile` (B4), либо отдельным решением. Flattening/Vm и так обязаны попасть в `diagnostics` запроса `structure`.
 - CLI `vectre structure <path> <addr>` — копия тотальности `high`/`signature`.
 - MCP инструмент `structure`, `StructureOut { addr, regions, done, diagnostics }`, `both(text, StructureOut)`. Отказ не `is_error`; адрес не код — `is_error`. Инструментов **25 → 26**. `docs/mcp.md` + `docs_test` + `stdio_test` + `mirror_test`.
 - Не `cargo build -p vect-mcp --release`.
@@ -212,8 +242,8 @@ B0 уже строит CFG без паник. B3 **не** переписывае
 
 1. Типы `Region`/`Structured`, пустое дерево, отказ → empty.
 2. `eval_structure` + синтетический 2″ (саботаж `If`).
-3. Deopt 1–3 + конструкторы `cond`/`loops` (`goto`/1000 = 0).
-4. `switch` (таблица, дерево, диапазон, fall) + `switch.c`.
+3. Deopt 1–3 + конструкторы `cond`/`loops` (0 `Goto` **и** золотой вид: `If`/`While`/`DoWhile`).
+4. `switch` (таблица из образа/SSA, дерево, диапазон, fall) + золото `Switch` на `switch.c`.
 5. Havlak + SESE + `For`/`Break`/`Continue`.
 6. Законный `goto.c`; именной leftover lua; 2″ на Compared/Same.
 7. Ловушки: flatten/vm диагностика, тотальность, Opaque на unresolved.
