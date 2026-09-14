@@ -19,6 +19,7 @@ vect-analysis.workspace   = true
 rustc-hash.workspace      = true
 smallvec.workspace        = true
 egg.workspace             = true
+petgraph.workspace        = true
 
 # Тесты гоняют лифтер и SSA-проходы на реальном коде: `Abi` сверяется со
 # слотами `X86Lifter::layout()`, а не просто верит числам в комментарии.

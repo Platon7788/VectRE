@@ -1,0 +1,187 @@
+//! Золотой вид `structure` на конструкторах `cond`/`loops` (B3, задача 4).
+//! Дым: Od и хотя бы `cond-x64-O2` / `loops-x86-Od`. Полная матрица — задача 6.
+
+mod common;
+use common::corpus::corpus_dir;
+
+use vect_db::queries::{Function, vir_ssa};
+use vect_db::{PageSource, high, open};
+use vect_decomp::{Budget, Profile, Region, RegionId, Structured, build_structure, stmt_coverage};
+use vect_symbols::pdb_functions;
+
+fn skip_seq(st: &Structured, id: RegionId) -> &Region {
+    match st.region(id) {
+        Region::Seq(xs) if xs.len() == 1 => skip_seq(st, xs[0]),
+        r => r,
+    }
+}
+
+fn addr_of(pdb: &[u8], base: u64, name: &str) -> u64 {
+    pdb_functions(pdb, base)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name.trim_start_matches('_') == name)
+        .unwrap_or_else(|| panic!("{name}: not in the PDB"))
+        .addr
+}
+
+fn walk_kinds(st: &Structured, mut pred: impl FnMut(&Region) -> bool) -> (usize, bool) {
+    let Some(root) = st.root else {
+        return (0, false);
+    };
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    let mut n = 0;
+    let mut any = false;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let r = st.region(id);
+        if pred(r) {
+            n += 1;
+            any = true;
+        }
+        match r {
+            Region::Seq(xs) => stack.extend(xs.iter().copied()),
+            Region::If { then, els, .. } => {
+                stack.push(*then);
+                if let Some(e) = els {
+                    stack.push(*e);
+                }
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => stack.push(*body),
+            Region::Switch { cases, default, .. } => {
+                stack.extend(cases.iter().map(|(_, b)| *b));
+                if let Some(d) = default {
+                    stack.push(*d);
+                }
+            }
+            _ => {}
+        }
+    }
+    (n, any)
+}
+
+fn count_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> usize {
+    walk_kinds(st, pred).0
+}
+
+fn has_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
+    walk_kinds(st, pred).1
+}
+
+struct Opened {
+    db: vect_db::Database,
+    img: vect_db::ImageInput,
+    pdb: Vec<u8>,
+    base: u64,
+}
+
+fn open_corpus(name: &str) -> Opened {
+    let exe = corpus_dir().join("build").join(name);
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    Opened { db, img, pdb, base }
+}
+
+impl Opened {
+    fn structure_of(&self, name: &str) -> Structured {
+        let f = Function::new(&self.db, addr_of(&self.pdb, self.base, name));
+        let h = high(&self.db, self.img, f);
+        assert!(h.done, "{name}: {:?}", h.diagnostics);
+        let ssa =
+            vir_ssa(&self.db, self.img, f).as_ref().unwrap_or_else(|e| panic!("{name}: SSA: {e}"));
+        let pages = PageSource::new(&self.db, self.img);
+        let p = build_structure(
+            &h.value,
+            Some(ssa),
+            Some(&pages),
+            Budget::deterministic(Profile::Default),
+        );
+        assert!(p.done, "{name}: {:?}", p.diagnostics);
+        stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("{name}: покрытие: {e}"));
+        p.value
+    }
+}
+
+fn assert_no_goto(name: &str, st: &Structured) {
+    assert_eq!(count_kind(st, |r| matches!(r, Region::Goto(_))), 0, "{name}: {st:?}");
+}
+
+fn assert_kind(name: &str, st: &Structured, pred: impl Fn(&Region) -> bool, what: &str) {
+    assert!(has_kind(st, pred), "{name}: нет {what}: {st:?}");
+    if let Some(root) = st.root {
+        let _ = skip_seq(st, root);
+    }
+}
+
+#[test]
+fn cond_x64_od_is_if_without_goto() {
+    let c = open_corpus("cond-x64-Od.exe");
+    for name in ["sign", "classify", "nested", "in_range", "either", "both_or_neither"] {
+        let st = c.structure_of(name);
+        assert_no_goto(name, &st);
+        assert_kind(name, &st, |r| matches!(r, Region::If { .. }), "If");
+    }
+}
+
+#[test]
+fn loops_x64_od_gold_kinds_without_goto() {
+    let c = open_corpus("loops-x64-Od.exe");
+    let sum_to = c.structure_of("sum_to");
+    assert_no_goto("sum_to", &sum_to);
+    assert_kind("sum_to", &sum_to, |r| matches!(r, Region::While { .. }), "While");
+
+    let count_down = c.structure_of("count_down");
+    assert_no_goto("count_down", &count_down);
+    assert_kind("count_down", &count_down, |r| matches!(r, Region::DoWhile { .. }), "DoWhile");
+
+    let product = c.structure_of("product");
+    assert_no_goto("product", &product);
+    assert_kind(
+        "product",
+        &product,
+        |r| matches!(r, Region::For { .. } | Region::While { .. }),
+        "For|While",
+    );
+
+    for name in ["first_over", "sum_odd", "grid", "collatz"] {
+        let st = c.structure_of(name);
+        assert_no_goto(name, &st);
+        assert_kind(
+            name,
+            &st,
+            |r| matches!(r, Region::For { .. } | Region::While { .. } | Region::DoWhile { .. }),
+            "цикл",
+        );
+    }
+}
+
+#[test]
+fn cond_x64_o2_and_loops_x86_od_smoke() {
+    let cond = open_corpus("cond-x64-O2.exe");
+    let sign = cond.structure_of("sign");
+    assert_no_goto("sign@O2", &sign);
+    assert_kind("sign@O2", &sign, |r| matches!(r, Region::If { .. }), "If");
+
+    let loops = open_corpus("loops-x86-Od.exe");
+    let sum_to = loops.structure_of("sum_to");
+    assert_no_goto("sum_to@x86", &sum_to);
+    assert_kind("sum_to@x86", &sum_to, |r| matches!(r, Region::While { .. }), "While");
+    let count_down = loops.structure_of("count_down");
+    assert_no_goto("count_down@x86", &count_down);
+    assert_kind("count_down@x86", &count_down, |r| matches!(r, Region::DoWhile { .. }), "DoWhile");
+    let product = loops.structure_of("product");
+    assert_no_goto("product@x86", &product);
+    assert_kind(
+        "product@x86",
+        &product,
+        |r| matches!(r, Region::For { .. } | Region::While { .. }),
+        "For|While",
+    );
+}

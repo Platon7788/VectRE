@@ -1,0 +1,430 @@
+//! Золотой вид регионов на asm (B3, задача 4): `If` / `While` / `DoWhile` /
+//! `Continue`, 0 `Goto`. Deopt jump-thread / хвостовое слияние — 2′ на 8
+//! состояниях (High до/после).
+
+mod common;
+use common::{ORIGIN, budget, build};
+use iced_x86::code_asm::*;
+use vect_analysis::oracle2::seed_machine;
+use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, build_high};
+use vect_decomp::{
+    Abi, Budget, Frame, Profile, Region, RegionId, Signature, Structured, build_structure,
+    deopt_jump_thread, deopt_tail_merge, eval_high, eval_structure, stmt_coverage,
+};
+use vect_ir::{CfgBuilder, SsaFunc, Varnode};
+use vect_vir_interp::states::states;
+
+const STATES: usize = 8;
+const EAX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 0, size: 4 };
+
+fn skip_seq(st: &Structured, id: RegionId) -> &Region {
+    match st.region(id) {
+        Region::Seq(xs) if xs.len() == 1 => skip_seq(st, xs[0]),
+        r => r,
+    }
+}
+
+fn from_ssa(ssa: &SsaFunc) -> HighFunc {
+    let abi = Abi::for_bits(64);
+    let p = build_high(ssa, &Frame::empty(), &abi, &Signature::bottom(&abi), &[], budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    p.value
+}
+
+fn walk_kinds(st: &Structured, mut pred: impl FnMut(&Region) -> bool) -> (usize, bool) {
+    let Some(root) = st.root else {
+        return (0, false);
+    };
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    let mut n = 0;
+    let mut any = false;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let r = st.region(id);
+        if pred(r) {
+            n += 1;
+            any = true;
+        }
+        match r {
+            Region::Seq(xs) => stack.extend(xs.iter().copied()),
+            Region::If { then, els, .. } => {
+                stack.push(*then);
+                if let Some(e) = els {
+                    stack.push(*e);
+                }
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => stack.push(*body),
+            Region::Switch { cases, default, .. } => {
+                stack.extend(cases.iter().map(|(_, b)| *b));
+                if let Some(d) = default {
+                    stack.push(*d);
+                }
+            }
+            _ => {}
+        }
+    }
+    (n, any)
+}
+
+fn count_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> usize {
+    walk_kinds(st, pred).0
+}
+
+fn has_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
+    walk_kinds(st, pred).1
+}
+
+fn structure_of(ssa: &SsaFunc) -> (HighFunc, Structured) {
+    let high = from_ssa(ssa);
+    let p = build_structure(&high, None, None, Budget::deterministic(Profile::Default));
+    assert!(p.done, "{:?}", p.diagnostics);
+    stmt_coverage(&high, &p.value).unwrap();
+    (high, p.value)
+}
+
+fn agree_eax_eight(ssa: &SsaFunc, high: &HighFunc, tree: &Structured) {
+    for (i, st) in states().iter().take(STATES).enumerate() {
+        let mut m_high = seed_machine(st, 64, None);
+        let mut m_tree = seed_machine(st, 64, None);
+        let high_stop = eval_high(&mut m_high, high, ssa.entry_addr, ssa.end)
+            .unwrap_or_else(|e| panic!("состояние #{i}: High отказала: {e}"));
+        let tree_stop = eval_structure(&mut m_tree, tree, high, ssa.entry_addr, ssa.end)
+            .unwrap_or_else(|e| panic!("состояние #{i}: дерево отказало: {e}"));
+        assert_eq!(high_stop, tree_stop, "состояние #{i}: Stop");
+        let high_eax = m_high.read(&EAX).expect("eax high");
+        let tree_eax = m_tree.read(&EAX).expect("eax tree");
+        assert_eq!(
+            high_eax, tree_eax,
+            "состояние #{i}: EAX High {high_eax:#x} дерево {tree_eax:#x}"
+        );
+    }
+}
+
+fn agree_high_eight(before: &HighFunc, after: &HighFunc, entry: u64, exit: u64) {
+    for (i, st) in states().iter().take(STATES).enumerate() {
+        let mut m0 = seed_machine(st, 64, None);
+        let mut m1 = seed_machine(st, 64, None);
+        let s0 = eval_high(&mut m0, before, entry, exit)
+            .unwrap_or_else(|e| panic!("состояние #{i}: до deopt: {e}"));
+        let s1 = eval_high(&mut m1, after, entry, exit)
+            .unwrap_or_else(|e| panic!("состояние #{i}: после deopt: {e}"));
+        assert_eq!(s0, s1, "состояние #{i}: Stop");
+        let a0 = m0.read(&EAX).expect("eax до");
+        let a1 = m1.read(&EAX).expect("eax после");
+        assert_eq!(a0, a1, "состояние #{i}: EAX до {a0:#x} после {a1:#x}");
+    }
+}
+
+/// `cmp`/`jg`/`jle` цепочка как `sign` — корень `If`.
+#[test]
+fn sign_like_cmp_jg_jle_is_if() {
+    let ssa = build(64, |a| {
+        let mut pos = a.create_label();
+        let mut neg = a.create_label();
+        a.cmp(eax, 0u32)?;
+        a.jg(pos)?;
+        a.jl(neg)?;
+        a.mov(eax, 0u32)?;
+        a.ret()?;
+        a.set_label(&mut neg)?;
+        a.mov(eax, u32::MAX)?;
+        a.ret()?;
+        a.set_label(&mut pos)?;
+        a.mov(eax, 1u32)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::If { .. })), "{tree:?}");
+    if let Some(root) = tree.root {
+        assert!(
+            matches!(skip_seq(&tree, root), Region::If { .. } | Region::Seq(_)),
+            "{:?}",
+            skip_seq(&tree, root)
+        );
+    }
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// `xor ecx,ecx; L: cmp ecx,n; jge E; add; inc; jmp L; E:` — `While`.
+#[test]
+fn counted_loop_is_while() {
+    let ssa = build(64, |a| {
+        let mut l = a.create_label();
+        let mut e = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.set_label(&mut l)?;
+        a.cmp(ecx, 4u32)?;
+        a.jge(e)?;
+        a.add(eax, ecx)?;
+        a.inc(ecx)?;
+        a.jmp(l)?;
+        a.set_label(&mut e)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::While { .. })), "{tree:?}");
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// Тело, затем `cmp`/`jg` назад — `DoWhile`.
+#[test]
+fn body_then_cmp_jg_back_is_do_while() {
+    let ssa = build(64, |a| {
+        let mut body = a.create_label();
+        a.mov(ecx, 10u32)?;
+        a.xor(edx, edx)?;
+        a.set_label(&mut body)?;
+        a.inc(edx)?;
+        a.sub(ecx, 3u32)?;
+        a.cmp(ecx, 0u32)?;
+        a.jg(body)?;
+        a.mov(eax, edx)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::DoWhile { .. })), "{tree:?}");
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// `for` с `inc` на защёлке + `cmp` — `For` или `While`.
+#[test]
+fn for_with_inc_latch_is_for_or_while() {
+    let ssa = build(64, |a| {
+        let mut test = a.create_label();
+        let mut latch = a.create_label();
+        let mut done = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.jmp(test)?;
+        a.set_label(&mut latch)?;
+        a.inc(ecx)?;
+        a.set_label(&mut test)?;
+        a.cmp(ecx, 4u32)?;
+        a.jge(done)?;
+        a.add(eax, ecx)?;
+        a.jmp(latch)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(
+        has_kind(&tree, |r| matches!(r, Region::For { .. } | Region::While { .. })),
+        "{tree:?}"
+    );
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// `jmp` из середины на `inc` — `Continue` внутри цикла, 0 `Goto`.
+#[test]
+fn jmp_to_inc_is_continue_not_goto() {
+    let ssa = build(64, |a| {
+        let mut l = a.create_label();
+        let mut inc = a.create_label();
+        let mut e = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.set_label(&mut l)?;
+        a.cmp(ecx, 4u32)?;
+        a.jge(e)?;
+        a.test(eax, 1u32)?;
+        a.jz(inc)?;
+        a.add(eax, ecx)?;
+        a.set_label(&mut inc)?;
+        a.inc(ecx)?;
+        a.jmp(l)?;
+        a.set_label(&mut e)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::Continue)), "{tree:?}");
+    assert!(
+        has_kind(&tree, |r| matches!(
+            r,
+            Region::While { .. } | Region::For { .. } | Region::DoWhile { .. }
+        )),
+        "{tree:?}"
+    );
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// Неприводимый цикл (два входа) — `Goto` или `Opaque`, не притворный `While`.
+#[test]
+fn irreducible_loop_is_goto_or_opaque_not_while() {
+    let mut high = HighFunc::empty();
+    let pred = high.intern_var(
+        "v0".to_owned(),
+        vect_decomp::high::TypeHint::Unsigned { size: 4 },
+        vect_decomp::high::VarOrigin::LiveOut { slot: 0 },
+    );
+    let cond = high.intern(ExprKind::Var(pred));
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let entry = cfg.add_block(ORIGIN, ORIGIN + 4);
+    let a = cfg.add_block(ORIGIN + 4, ORIGIN + 8);
+    let b = cfg.add_block(ORIGIN + 8, ORIGIN + 12);
+    let exit = cfg.add_block(ORIGIN + 12, ORIGIN + 16);
+    high.entry = Some(entry);
+    high.blocks.push(HighBlock {
+        id: entry,
+        start: ORIGIN,
+        end: ORIGIN + 4,
+        succs: vec![a, b],
+        preds: Vec::new(),
+        stmts: vec![Stmt::Branch {
+            cond: Some(cond),
+            taken: a,
+            fall: Some(b),
+            leave: None,
+            addr: ORIGIN,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: a,
+        start: ORIGIN + 4,
+        end: ORIGIN + 8,
+        succs: vec![b, exit],
+        preds: vec![entry, b],
+        stmts: vec![
+            Stmt::Assign { dst: pred, src: cond, addr: ORIGIN + 4 },
+            Stmt::Branch {
+                cond: Some(cond),
+                taken: b,
+                fall: Some(exit),
+                leave: None,
+                addr: ORIGIN + 6,
+            },
+        ],
+    });
+    high.blocks.push(HighBlock {
+        id: b,
+        start: ORIGIN + 8,
+        end: ORIGIN + 12,
+        succs: vec![a],
+        preds: vec![entry, a],
+        stmts: vec![
+            Stmt::Assign { dst: pred, src: cond, addr: ORIGIN + 8 },
+            Stmt::Branch { cond: None, taken: a, fall: None, leave: None, addr: ORIGIN + 10 },
+        ],
+    });
+    high.blocks.push(HighBlock {
+        id: exit,
+        start: ORIGIN + 12,
+        end: ORIGIN + 16,
+        succs: Vec::new(),
+        preds: vec![a],
+        stmts: vec![Stmt::Return { val: None, addr: ORIGIN + 12 }],
+    });
+    let p = build_structure(&high, None, None, Budget::deterministic(Profile::Default));
+    assert!(
+        has_kind(&p.value, |r| matches!(r, Region::Goto(_) | Region::Opaque { .. })),
+        "{:?}",
+        p.value
+    );
+    assert!(
+        !has_kind(&p.value, |r| matches!(r, Region::While { .. } | Region::DoWhile { .. })),
+        "неприводимый цикл не While: {:?}",
+        p.value
+    );
+}
+
+/// Deopt 1: пустой блок и константный `cbranch` не меняют EAX на 8 состояниях.
+#[test]
+fn jump_thread_deopt_agrees_on_eight_states() {
+    let mut high = HighFunc::empty();
+    let zero = high.intern(ExprKind::Const { value: 0, size: 4 });
+    let two = high.intern(ExprKind::Const { value: 2, size: 4 });
+    let dst = high.intern_var(
+        "v0".to_owned(),
+        vect_decomp::high::TypeHint::Unsigned { size: 4 },
+        vect_decomp::high::VarOrigin::LiveOut { slot: 0 },
+    );
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let entry = cfg.add_block(ORIGIN, ORIGIN + 4);
+    let empty = cfg.add_block(ORIGIN + 4, ORIGIN + 8);
+    let dead = cfg.add_block(ORIGIN + 8, ORIGIN + 12);
+    let live = cfg.add_block(ORIGIN + 12, ORIGIN + 16);
+    high.entry = Some(entry);
+    high.blocks.push(HighBlock {
+        id: entry,
+        start: ORIGIN,
+        end: ORIGIN + 4,
+        succs: vec![empty],
+        preds: Vec::new(),
+        stmts: vec![Stmt::Branch {
+            cond: None,
+            taken: empty,
+            fall: None,
+            leave: None,
+            addr: ORIGIN,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: empty,
+        start: ORIGIN + 4,
+        end: ORIGIN + 8,
+        succs: vec![dead, live],
+        preds: vec![entry],
+        stmts: vec![Stmt::Branch {
+            cond: Some(zero),
+            taken: dead,
+            fall: Some(live),
+            leave: None,
+            addr: ORIGIN + 4,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: dead,
+        start: ORIGIN + 8,
+        end: ORIGIN + 12,
+        succs: Vec::new(),
+        preds: vec![empty],
+        stmts: vec![
+            Stmt::Assign { dst, src: zero, addr: ORIGIN + 8 },
+            Stmt::Return { val: None, addr: ORIGIN + 10 },
+        ],
+    });
+    high.blocks.push(HighBlock {
+        id: live,
+        start: ORIGIN + 12,
+        end: ORIGIN + 16,
+        succs: Vec::new(),
+        preds: vec![empty],
+        stmts: vec![
+            Stmt::Assign { dst, src: two, addr: ORIGIN + 12 },
+            Stmt::Return { val: None, addr: ORIGIN + 14 },
+        ],
+    });
+    let after = deopt_jump_thread(&high);
+    agree_high_eight(&high, &after, ORIGIN, ORIGIN + 0x100);
+    let entry_b = after.blocks.iter().find(|b| b.id == entry).expect("entry");
+    assert_eq!(entry_b.succs, vec![live], "пустой/константный cbranch схлопнут: {:?}", entry_b);
+}
+
+/// Deopt 2: два одинаковых `Return` не схлопываются в `Goto` на общий хвост.
+#[test]
+fn tail_merge_does_not_join_two_returns_into_goto() {
+    let ssa = build(64, |a| {
+        let mut t = a.create_label();
+        let mut e = a.create_label();
+        a.cmp(eax, 0u32)?;
+        a.jz(t)?;
+        a.mov(eax, 2u32)?;
+        a.jmp(e)?;
+        a.set_label(&mut t)?;
+        a.mov(eax, 1u32)?;
+        a.set_label(&mut e)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let after = deopt_tail_merge(&high);
+    agree_high_eight(&high, &after, ssa.entry_addr, ssa.end);
+    let p = build_structure(&after, None, None, Budget::deterministic(Profile::Default));
+    assert_eq!(count_kind(&p.value, |r| matches!(r, Region::Goto(_))), 0, "{:?}", p.value);
+}

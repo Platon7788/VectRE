@@ -110,3 +110,34 @@ jmp e; t: mov eax,1; e: ret` — в дереве есть `If`, не два `Got
 -- -D warnings`, `cargo test -p vect-decomp` (98), `cargo test --workspace
 --exclude vect-db`, `cargo test -p vect-db --release` (`high_agrees` 324.80s;
 два time-теста ignored). Havlak / switch / золото конструкторов — не эта задача.
+
+### Задача 4 — конструкторы cond/loops: 0 Goto и золотой вид
+
+Deopt jump-thread (пустой блок / константный `cbranch`) и отказ схлопывать
+два одинаковых `Return` в общий хвост. Доминаторы — `petgraph 0.8.3`
+`simple_fast` (+ `Reversed` для постдоминаторов). Циклы — свой Havlak
+(в petgraph нет API). Неприводимый цикл (несколько входов) — `Goto`/`Opaque`,
+не `While`. Схемы: `While` / `DoWhile` / `Break` / `Continue`. `For` не
+эмитим: `eval_for` считает `init`/`step` как `ExprId` без записи; золото
+`product` допускает `For`|`While`. `&&`/`||` — вложенные `If` (High занят,
+новые `BoolAnd`/`BoolOr` не интернируем).
+
+Золото asm (`structure_gold_test`): `sign`-цепочка → `If`; counted loop →
+`While`; тело+`jg` назад → `DoWhile`; `for` с защёлкой `inc` → `While`;
+`jmp` на `inc` → `Continue`, 0 `Goto`. Каждый deopt — 2′ на 8 состояниях,
+EAX совпал. Неприводимый двухвходовый цикл — `Goto`, не `While`.
+
+Корпус (`structure_ctor_test`), PDB без `_`:
+
+- `cond-x64-Od`: `sign`, `classify`, `nested`, `in_range`, `either`,
+  `both_or_neither` — `If`, 0 `Goto`.
+- `loops-x64-Od`: `sum_to` — `While`; `count_down` — `DoWhile`; `product` —
+  `While`; `first_over`, `sum_odd`, `grid`, `collatz` — цикл, 0 `Goto`.
+- дым: `cond-x64-O2` / `sign` — `If`; `loops-x86-Od` / `sum_to` — `While`,
+  `count_down` — `DoWhile`, `product` — `While`.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
+--exclude vect-db`, `cargo test -p vect-db --release --test structure_ctor_test`.
+Полный `vect-db --release` не гоняли (время). Switch / salsa `structure` —
+не эта задача.
