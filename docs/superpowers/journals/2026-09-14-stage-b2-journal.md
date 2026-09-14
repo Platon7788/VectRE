@@ -107,3 +107,31 @@ call two` складывает дерево `1` в `args[0]`.
 Ворота: `cargo fmt --all --check`, `cargo clippy -p vect-decomp --all-targets
 -- -D warnings`, `cargo test -p vect-decomp` (75: abi 3, budget 6, frame 29,
 high 7, signature 30), `cargo test --workspace --exclude vect-db`.
+
+### Задача 4 — интерпретатор High и оракул 2′ на синтетике
+
+`eval_high(&mut Machine, &HighFunc, entry, exit) -> Result<Stop, InterpError>`
+в `crates/vect-decomp/src/high_eval.rs`. Деревья — рекурсия по `ExprKind`;
+`Op`/`Load`/`Store` собираются в `vect_ir::Op` над временными (смещение
+`1<<40`, как SSA) и идут в `Machine::step_op`. Арифметика не копируется из
+`eval.rs`. Регистровый `VarOrigin::LiveOut { slot }` и регистровый `Param`
+пишутся сквозь в файл; `Call` — `clobber` по адресу инструкции, возврат —
+`clobber::synthetic`; `Return` — `Stop::Left(цель)`, как `run_ssa`.
+Топливо внутреннее: 5_000 передач управления (сигнатура топлива не несёт).
+
+Чтобы сквозная запись знала слот и ширину, `build_high` классифицирует
+регистровый `Location::Slot` как `LiveOut { slot }` (после Param/Frame) и
+кладёт `size` в `ExprKind::Op` — размер выхода SSA, без которого
+`SubPiece`/`IntZExt` в дереве `add eax, 1` считались бы в неверной ширине.
+
+Оракул 2′ на синтетике, 8 первых состояний `states()`, `add eax, 1; ret`:
+
+| | |
+|---|---|
+| Состояний | **8** |
+| `Stop` | все `Left(адрес возврата со стека)`: `Left(0)` на нулевой странице (состояния 0,1,3–7); `Left(u64::MAX)` на состоянии 2 (страница из единиц) |
+| EAX | совпал с `run_ssa` на всех восьми |
+| Саботаж `IntAdd` +1→+2 | расходится: состояние #0, EAX `0x5060701` vs `0x5060702`, `Stop` оба `Left(0)` |
+
+Ворота: `cargo fmt --all --check`, `cargo clippy -p vect-decomp --all-targets
+-- -D warnings`, `cargo test -p vect-decomp` (77: +2 high_eval).

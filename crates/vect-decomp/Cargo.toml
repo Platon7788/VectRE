@@ -13,15 +13,15 @@ publish.workspace      = true
 thiserror.workspace   = true
 serde.workspace       = true
 schemars.workspace    = true
-vect-ir.workspace     = true
-rustc-hash.workspace  = true
-smallvec.workspace    = true
+vect-ir.workspace         = true
+vect-vir-interp.workspace = true
+rustc-hash.workspace      = true
+smallvec.workspace        = true
 
 # Тесты гоняют лифтер и SSA-проходы на реальном коде: `Abi` сверяется со
 # слотами `X86Lifter::layout()`, а не просто верит числам в комментарии.
 [dev-dependencies]
-vect-lift.workspace       = true
-vect-analysis.workspace   = true
-vect-disasm.workspace     = true
-vect-vir-interp.workspace = true
+vect-lift.workspace     = true
+vect-analysis.workspace = true
+vect-disasm.workspace   = true
 iced-x86 = { workspace = true, features = ["code_asm"] }

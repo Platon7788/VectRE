@@ -26,6 +26,7 @@ mod budget;
 mod diagnostic;
 pub mod frame;
 pub mod high;
+mod high_eval;
 pub mod signature;
 
 pub use abi::{Abi, Convention};
@@ -36,6 +37,7 @@ pub use high::{
     AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
     VarOrigin, build_high,
 };
+pub use high_eval::eval_high;
 pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     infer_signature,

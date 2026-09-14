@@ -52,7 +52,13 @@ fn a_single_use_lea_folds_into_the_add_tree() {
         "в блоке входа есть Return: {:?}",
         entry.stmts
     );
-    assert!(high.vars.iter().all(|v| v.origin == VarOrigin::Scratch));
+    assert!(
+        high.vars
+            .iter()
+            .all(|v| matches!(v.origin, VarOrigin::Scratch | VarOrigin::LiveOut { .. })),
+        "без сигнатуры и кадра — Scratch или LiveOut слота, не Param/Frame: {:?}",
+        high.vars
+    );
 }
 
 /// `mov eax, 1; mov [rcx], eax; ret` — однократное определение складывается
@@ -288,7 +294,7 @@ fn entry_block(high: &HighFunc) -> &vect_decomp::high::HighBlock {
 
 fn is_lea_plus_add(high: &HighFunc, e: vect_decomp::ExprId) -> bool {
     match high.expr(e) {
-        ExprKind::Op { code: OpCode::IntAdd, args } if args.len() == 2 => {
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
             (is_add_var_const_any(high, args[0], 8) && is_var(high, args[1]))
                 || (is_add_var_const_any(high, args[1], 8) && is_var(high, args[0]))
         }
@@ -298,7 +304,7 @@ fn is_lea_plus_add(high: &HighFunc, e: vect_decomp::ExprId) -> bool {
 
 fn lea_base(high: &HighFunc, nested: vect_decomp::ExprId) -> Option<vect_decomp::VarId> {
     match high.expr(nested) {
-        ExprKind::Op { code: OpCode::IntAdd, args } if args.len() == 2 => {
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
             let inner = if is_add_var_const_any(high, args[0], 8) { args[0] } else { args[1] };
             match high.expr(inner) {
                 ExprKind::Op { args, .. } => args.iter().find_map(|&a| match high.expr(a) {
@@ -314,7 +320,7 @@ fn lea_base(high: &HighFunc, nested: vect_decomp::ExprId) -> Option<vect_decomp:
 
 fn is_add_var_const_any(high: &HighFunc, e: vect_decomp::ExprId, c: u64) -> bool {
     match high.expr(e) {
-        ExprKind::Op { code: OpCode::IntAdd, args } if args.len() == 2 => {
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
             (is_var(high, args[0]) && is_const(high, args[1], c))
                 || (is_var(high, args[1]) && is_const(high, args[0], c))
         }
@@ -329,7 +335,7 @@ fn is_add_var_const(
     c: u64,
 ) -> bool {
     match high.expr(e) {
-        ExprKind::Op { code: OpCode::IntAdd, args } if args.len() == 2 => {
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
             (is_var_id(high, args[0], v) && is_const(high, args[1], c))
                 || (is_var_id(high, args[1], v) && is_const(high, args[0], c))
         }
@@ -339,7 +345,7 @@ fn is_add_var_const(
 
 fn is_add_of_var(high: &HighFunc, e: vect_decomp::ExprId, v: vect_decomp::ExprId) -> bool {
     match high.expr(e) {
-        ExprKind::Op { code: OpCode::IntAdd, args } => args.iter().any(|&a| {
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } => args.iter().any(|&a| {
             high.expr(a) == high.expr(v)
                 || matches!((high.expr(a), high.expr(v)), (ExprKind::Var(x), ExprKind::Var(y)) if x == y)
         }),

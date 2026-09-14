@@ -13,7 +13,9 @@
 //! `Refusal`).
 
 use smallvec::SmallVec;
-use vect_ir::{BlockId, Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
+use vect_ir::{
+    BlockId, Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, ValueId, Varnode,
+};
 
 use crate::Partial;
 use crate::abi::Abi;
@@ -88,7 +90,7 @@ pub enum VarOrigin {
 pub enum ExprKind {
     Const { value: u64, size: u16 },
     Var(VarId),
-    Op { code: OpCode, args: SmallVec<[ExprId; 2]> },
+    Op { code: OpCode, args: SmallVec<[ExprId; 2]>, size: u16 },
     Load { addr: ExprId, size: u16, class: AliasClass },
 }
 
@@ -258,6 +260,11 @@ impl<'a> Builder<'a> {
             if self.is_named_frame_slot(offset) {
                 return (frame_var_name(offset), VarOrigin::Frame { offset }, hint);
             }
+        }
+        if let Location::Slot(vn) = def.location
+            && vn.space == Space::Register
+        {
+            return (format!("v{index}"), VarOrigin::LiveOut { slot: vn.offset }, hint);
         }
         (format!("v{index}"), VarOrigin::Scratch, hint)
     }
@@ -536,7 +543,8 @@ impl<'a> Builder<'a> {
             code => {
                 let args: SmallVec<[ExprId; 2]> =
                     op.inputs.iter().map(|i| self.intern_operand(i)).collect();
-                self.intern(ExprKind::Op { code, args })
+                let size = op.output.map(|o| self.ssa.values[o.index()].size).unwrap_or(0);
+                self.intern(ExprKind::Op { code, args, size })
             }
         }
     }
