@@ -30,6 +30,7 @@ mod high_eval;
 mod high_simplify;
 pub mod signature;
 pub mod structure;
+mod structure_eval;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
@@ -46,6 +47,7 @@ pub use signature::{
     infer_signature,
 };
 pub use structure::{Label, Region, RegionId, Structured, SwitchArm};
+pub use structure_eval::eval_structure;
 
 /// Ответ стадии: значение и честная оговорка о том, что осталось несделанным.
 ///

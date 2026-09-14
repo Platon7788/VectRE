@@ -46,3 +46,33 @@
 `cargo test -p vect-db --release`. Метрик по разделу «Порядок и измерение»
 эта задача не даёт — она кладёт только типы, которыми будут пользоваться
 интерпретатор (задача 2) и построитель (задачи 3–7).
+
+### Задача 2 — `eval_structure` и синтетический оракул 2″
+
+Завёл `crates/vect-decomp/src/structure_eval.rs` — исполнение дерева регионов
+на той же `Machine`, что `eval_high`. Лист: операторы блока High кроме
+терминатора `Branch`/`Return` (они уже в дереве). `If`/`While`/`DoWhile`/
+`For`/`Switch`/`Break`/`Continue`/`Goto`/`Return`/`Opaque` — семантика
+спека §5. Арифметика не копируется: `Eval` в `high_eval.rs` стал `pub(crate)`
+(`eval_expr`, `exec_leaf`, `seed_slots`, `burn`, `run_opaque`) и зовёт тот
+же `Machine::step_op`. Топливо 5000 передач. φ не пишется на невзятом
+преемнике: исполняется выбранная ветка, write-through как High. `leave` →
+`Stop::Left` (как High: `Exit`, если адрес совпал с `exit`). `Goto` внутрь
+исполняемого `Seq` продолжает с этого элемента; синтетические тесты меток
+не содержат.
+
+Тест написан первым (`tests/structure_eval_test.rs`): без `eval_structure`
+не компилируется (`unresolved import vect_decomp::eval_structure`). Ручной
+High+дерево `if (eax==0) eax=1 else eax=2; ret`: два блока (`then`/`els`)
+плюс `Stmt::Branch { cond, taken, fall, leave: None }`; дерево
+`Seq([If { then: Leaf(t), els: Some(Leaf(e)) }, Return])`; cond — тот же
+узел `ExprKind::Op` `IntEqual` с нулём, что в High.
+
+8 состояний `states()`: EAX совпал с `eval_high`, Stop каждой — `Left(0)`.
+Саботаж: `then`/`els` переставлены — состояние #0, EAX High `0x2` vs
+дерево `0x1`.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
+--exclude vect-db`, `cargo test -p vect-db --release`. Метрика оракула 2″
+на корпусе — не эта задача: здесь синтетика, 8 состояний, саботаж пойман.

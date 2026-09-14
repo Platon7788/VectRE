@@ -8,7 +8,7 @@
 //! регистровый файл; `Call` портит волатильные слоты [`Machine::clobber`]
 //! по адресу инструкции; `Return` — `Stop::Left`, как SSA.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vect_ir::{BlockId, Op, OpCode, Varnode};
 use vect_vir_interp::{InterpError, Machine, Stop, clobber};
 
@@ -23,7 +23,7 @@ const SCRATCH: u64 = 1 << 40;
 
 /// Передач управления, после которых — [`InterpError::OutOfFuel`].
 /// То же число, что у оракула 2: сигнатура [`eval_high`] топлива не несёт.
-const FUEL: usize = 5_000;
+pub(crate) const FUEL: usize = 5_000;
 
 /// Исполнить High `high` с адреса `entry` до `exit` на той же машине, что SSA.
 ///
@@ -42,7 +42,7 @@ pub fn eval_high(
     Eval::new(machine, high).run(entry, exit)
 }
 
-struct Eval<'a> {
+pub(crate) struct Eval<'a> {
     machine: &'a mut Machine,
     high: &'a HighFunc,
     vals: Vec<Option<u128>>,
@@ -56,7 +56,7 @@ struct Eval<'a> {
 }
 
 impl<'a> Eval<'a> {
-    fn new(machine: &'a mut Machine, high: &'a HighFunc) -> Self {
+    pub(crate) fn new(machine: &'a mut Machine, high: &'a HighFunc) -> Self {
         let mut assigned = vec![false; high.vars.len()];
         for b in &high.blocks {
             for s in &b.stmts {
@@ -88,9 +88,9 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn run(&mut self, entry: u64, exit: u64) -> Result<Stop, InterpError> {
-        // Param и прочие не-φ со слотом — как Entry в run_ssa: снять до
-        // первой записи. φ заполняет `refresh_unassigned` с предшественника.
+    /// Param и прочие не-φ со слотом — как Entry в run_ssa: снять до
+    /// первой записи. φ заполняет `refresh_unassigned` с предшественника.
+    pub(crate) fn seed_slots(&mut self) -> Result<(), InterpError> {
         for i in 0..self.high.vars.len() {
             if self.assigned[i] || self.high.phi.get(i) == Some(&true) {
                 continue;
@@ -99,6 +99,121 @@ impl<'a> Eval<'a> {
                 self.vals[i] = Some(self.machine.read_wide(&vn)?);
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn burn(&mut self) -> Result<(), InterpError> {
+        if self.spent == FUEL {
+            return Err(InterpError::OutOfFuel { fuel: FUEL });
+        }
+        self.spent += 1;
+        Ok(())
+    }
+
+    /// Операторы блока High кроме терминатора: `Branch`/`Return` уже в дереве.
+    pub(crate) fn exec_leaf(&mut self, id: BlockId) -> Result<(), InterpError> {
+        self.refresh_unassigned()?;
+        let stmts = self.block(id).stmts.clone();
+        for stmt in &stmts {
+            if matches!(stmt, Stmt::Call { .. }) {
+                self.burn()?;
+            }
+            match stmt {
+                Stmt::Assign { dst, src, .. } => {
+                    let (v, _) = self.eval_expr(*src)?;
+                    self.define(*dst, v)?;
+                }
+                Stmt::Store { addr, val, size, .. } => self.eval_store(*addr, *val, *size)?,
+                Stmt::Call { target, args, ret, addr } => {
+                    self.eval_call(target, args, *ret, *addr)?;
+                }
+                Stmt::Branch { .. } | Stmt::Return { .. } => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// [`crate::eval_high`] на `blocks` до выхода из множества.
+    pub(crate) fn run_opaque(
+        &mut self,
+        blocks: &[BlockId],
+        exit: u64,
+    ) -> Result<Option<Stop>, InterpError> {
+        let allowed: FxHashSet<BlockId> = blocks.iter().copied().collect();
+        let Some(mut cur) = blocks.iter().copied().find(|b| self.by_id.contains_key(b)) else {
+            return Ok(None);
+        };
+        loop {
+            self.refresh_unassigned()?;
+            let bi = self.by_id[&cur];
+            let end = self.high.blocks[bi].end;
+            let stmts = self.high.blocks[bi].stmts.clone();
+            let mut taken: Option<BlockId> = None;
+            for stmt in &stmts {
+                if is_control(stmt) {
+                    self.burn()?;
+                }
+                match stmt {
+                    Stmt::Assign { dst, src, .. } => {
+                        let (v, _) = self.eval_expr(*src)?;
+                        self.define(*dst, v)?;
+                    }
+                    Stmt::Store { addr, val, size, .. } => self.eval_store(*addr, *val, *size)?,
+                    Stmt::Call { target, args, ret, addr } => {
+                        self.eval_call(target, args, *ret, *addr)?;
+                    }
+                    Stmt::Branch { cond, taken: t, fall, leave, .. } => {
+                        let go = match cond {
+                            None => true,
+                            Some(c) => self.eval_expr(*c)?.0 != 0,
+                        };
+                        if go {
+                            if let Some(addr) = *leave {
+                                return Ok(Some(if addr == exit {
+                                    Stop::Exit
+                                } else {
+                                    Stop::Left(addr)
+                                }));
+                            }
+                            taken = Some(*t);
+                        } else {
+                            taken = *fall;
+                        }
+                        break;
+                    }
+                    Stmt::Return { val, .. } => {
+                        let target = match val {
+                            Some(e) => self.eval_expr(*e)?.0 as u64,
+                            None => 0,
+                        };
+                        return Ok(Some(Stop::Left(target)));
+                    }
+                }
+            }
+            let dest = match taken {
+                Some(id) => id,
+                None => match self.resolve(end, exit)? {
+                    Dest::Block(b) => b,
+                    Dest::Stop(s) => return Ok(Some(s)),
+                },
+            };
+            if !allowed.contains(&dest) {
+                return Ok(None);
+            }
+            cur = match self.resolve(self.block(dest).start, exit)? {
+                Dest::Block(id) => {
+                    if !allowed.contains(&id) {
+                        return Ok(None);
+                    }
+                    id
+                }
+                Dest::Stop(s) => return Ok(Some(s)),
+            };
+        }
+    }
+
+    fn run(&mut self, entry: u64, exit: u64) -> Result<Stop, InterpError> {
+        self.seed_slots()?;
         let synthetic = synthetic_entry(self.high);
         let mut cur = match synthetic {
             Some(s) if self.block(s).start == entry && entry != exit => s,
@@ -115,10 +230,7 @@ impl<'a> Eval<'a> {
             let mut taken: Option<BlockId> = None;
             for stmt in &stmts {
                 if is_control(stmt) {
-                    if self.spent == FUEL {
-                        return Err(InterpError::OutOfFuel { fuel: FUEL });
-                    }
-                    self.spent += 1;
+                    self.burn()?;
                 }
                 match stmt {
                     Stmt::Assign { dst, src, .. } => {
@@ -221,7 +333,7 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
-    fn eval_expr(&mut self, id: ExprId) -> Result<(u128, u16), InterpError> {
+    pub(crate) fn eval_expr(&mut self, id: ExprId) -> Result<(u128, u16), InterpError> {
         match self.high.expr(id) {
             ExprKind::Const { value, size } => Ok((u128::from(*value), *size)),
             ExprKind::Var(v) => {
