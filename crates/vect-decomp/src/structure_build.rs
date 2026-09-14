@@ -4,6 +4,10 @@
 //! [`Region::Leaf`] и [`Region::Return`], если возврат есть; условный
 //! `Branch` — `Leaf` тела плюс [`Region::If`]; безусловный без `leave` —
 //! схлоп в [`Region::Seq`] по единственному преемнику, иначе [`Region::Goto`].
+//! `leave: Some(addr)` — не молчаливый `Return { val: None }`: существующий
+//! [`ExprKind::Const`] адреса даёт `Return { val: Some }`, иначе
+//! [`Region::Opaque`] с [`DiagnosticKind::IndirectUnresolved`].
+//! `spend_ops(1)` на блок; [`Meter::tick`] один раз на наивный обход.
 //! `ssa` и `code` здесь не читаются: их возьмут задачи 4–5.
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -12,7 +16,7 @@ use vect_ir::{BlockId, SsaFunc};
 use crate::Partial;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::high::{ExprId, HighBlock, HighFunc, Stmt};
+use crate::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt};
 use crate::structure::{Label, Region, RegionId, Structured};
 
 /// Построить дерево регионов из High. Пустой High — пустое дерево, `done`.
@@ -27,6 +31,7 @@ pub fn build_structure(
         return Partial::complete(Structured::empty());
     }
     let mut b = Builder::new(high, budget);
+    b.tick_walk();
     let entry = high.entry.unwrap_or(high.blocks[0].id);
     let root = b.block_region(entry);
     let leftover: Vec<BlockId> =
@@ -165,11 +170,28 @@ impl<'a> Builder<'a> {
         self.in_progress.remove(&id);
     }
 
+    /// Одна итерация на весь наивный обход (спек §4.4), не на каждый блок.
+    fn tick_walk(&mut self) {
+        if let Err(e) = self.meter.tick() {
+            let addr = self
+                .high
+                .entry
+                .and_then(|id| self.by_id.get(&id).copied())
+                .map(|i| self.high.blocks[i].start)
+                .unwrap_or(self.high.blocks[0].start);
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr,
+                message: e.to_string(),
+            });
+        }
+    }
+
     fn spend(&mut self, addr: u64) -> bool {
         if self.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
             return false;
         }
-        match self.meter.tick().and_then(|_| self.meter.spend_ops(1)) {
+        match self.meter.spend_ops(1) {
             Ok(()) => true,
             Err(e) => {
                 self.diagnostics.push(Diagnostic {
@@ -219,7 +241,7 @@ impl<'a> Builder<'a> {
                 self.seq([leaf, ret])
             }
             Some(Stmt::Branch { cond, taken, fall, leave, .. }) => {
-                self.branch_region(leaf, cond, taken, fall, leave)
+                self.branch_region(id, leaf, cond, taken, fall, leave)
             }
             _ if succs.len() == 1 => {
                 let next = self.block_region(succs[0]);
@@ -231,16 +253,43 @@ impl<'a> Builder<'a> {
         rid
     }
 
+    fn const_of(&self, addr: u64) -> Option<ExprId> {
+        self.high.exprs.iter().enumerate().find_map(|(i, k)| match k {
+            ExprKind::Const { value, .. } if *value == addr => Some(ExprId(i as u32)),
+            _ => None,
+        })
+    }
+
+    fn leave_region(&mut self, id: BlockId, addr: u64) -> RegionId {
+        if let Some(val) = self.const_of(addr) {
+            return self.st.intern(Region::Return { val: Some(val) });
+        }
+        if !self
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::IndirectUnresolved && d.addr == addr)
+        {
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::IndirectUnresolved,
+                addr,
+                message: format!("leave {addr:#x}: в High нет Const адреса"),
+            });
+        }
+        self.st
+            .intern(Region::Opaque { blocks: vec![id], reason: DiagnosticKind::IndirectUnresolved })
+    }
+
     fn branch_region(
         &mut self,
+        id: BlockId,
         leaf: RegionId,
         cond: Option<ExprId>,
         taken: BlockId,
         fall: Option<BlockId>,
         leave: Option<u64>,
     ) -> RegionId {
-        if leave.is_some() {
-            let leave_r = self.st.intern(Region::Return { val: None });
+        if let Some(addr) = leave {
+            let leave_r = self.leave_region(id, addr);
             return match (cond, fall) {
                 (Some(c), Some(f)) => {
                     let els = self.block_region(f);

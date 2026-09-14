@@ -1,15 +1,15 @@
 //! `structure` (B3): типы дерева регионов, пустое дерево и наивный `build_structure`.
 
 mod common;
-use common::{budget, build};
+use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::seed_machine;
-use vect_decomp::high::{HighFunc, Stmt, build_high};
+use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, build_high};
 use vect_decomp::{
-    Abi, Budget, Frame, Profile, Region, Signature, Structured, build_structure, eval_high,
-    eval_structure, stmt_coverage,
+    Abi, Budget, DiagnosticKind, Frame, Profile, Region, Signature, Structured, build_structure,
+    eval_high, eval_structure, stmt_coverage,
 };
-use vect_ir::{SsaFunc, Varnode};
+use vect_ir::{CfgBuilder, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
 use vect_vir_interp::{InterpError, Machine, Stop};
 
@@ -71,6 +71,89 @@ fn cmp_jz_is_an_if_not_two_gotos() {
     stmt_coverage(&high, &p.value).unwrap();
     assert!(has_kind(&p.value, |r| matches!(r, Region::If { .. })), "{:?}", p.value);
     agree_eax_eight(&ssa, &high, &p.value);
+}
+
+/// `leave: Some(addr)` — не молчаливый `Return { val: None }`; Stop как у High.
+#[test]
+fn leave_is_not_a_silent_return() {
+    const LEAVE: u64 = ORIGIN + 0x100;
+    const EXIT: u64 = ORIGIN + 0x200;
+    let mut high = HighFunc::empty();
+    let dest = high.intern(ExprKind::Const { value: LEAVE, size: 8 });
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let id = cfg.add_block(ORIGIN, ORIGIN + 4);
+    high.entry = Some(id);
+    high.blocks.push(HighBlock {
+        id,
+        start: ORIGIN,
+        end: ORIGIN + 4,
+        succs: Vec::new(),
+        preds: Vec::new(),
+        stmts: vec![Stmt::Branch {
+            cond: None,
+            taken: id,
+            fall: None,
+            leave: Some(LEAVE),
+            addr: ORIGIN,
+        }],
+    });
+    let p = build_structure(&high, None, None, Budget::deterministic(Profile::Default));
+    assert!(
+        !has_kind(&p.value, |r| matches!(r, Region::Return { val: None })),
+        "leave не молчаливый Return {{ None }}: {:?}",
+        p.value
+    );
+    assert!(
+        has_kind(&p.value, |r| matches!(r, Region::Return { val: Some(v) } if *v == dest)),
+        "leave с Const адреса — Return {{ Some }}: {:?}",
+        p.value
+    );
+
+    let st = &states()[0];
+    let mut m_high = seed_machine(st, 64, None);
+    let mut m_tree = seed_machine(st, 64, None);
+    let high_stop = eval_high(&mut m_high, &high, ORIGIN, EXIT).expect("High leave");
+    let tree_stop =
+        eval_structure(&mut m_tree, &p.value, &high, ORIGIN, EXIT).expect("дерево leave");
+    assert_eq!(high_stop, tree_stop, "Stop leave");
+    assert_eq!(high_stop, Stop::Left(LEAVE));
+}
+
+/// 33 блока при Default (32 итерации) не должны стать Opaque из-за tick на блок.
+#[test]
+fn thirty_three_fallthrough_blocks_complete_on_default_budget() {
+    const N: usize = 33;
+    let mut high = HighFunc::empty();
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let ids: Vec<_> = (0..N)
+        .map(|i| {
+            let start = ORIGIN + (i as u64) * 4;
+            cfg.add_block(start, start + 4)
+        })
+        .collect();
+    high.entry = Some(ids[0]);
+    for i in 0..N {
+        let start = ORIGIN + (i as u64) * 4;
+        let last = i + 1 == N;
+        high.blocks.push(HighBlock {
+            id: ids[i],
+            start,
+            end: start + 4,
+            succs: if last { Vec::new() } else { vec![ids[i + 1]] },
+            preds: if i == 0 { Vec::new() } else { vec![ids[i - 1]] },
+            stmts: if last { vec![Stmt::Return { val: None, addr: start }] } else { Vec::new() },
+        });
+    }
+    let p = build_structure(&high, None, None, Budget::deterministic(Profile::Default));
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(
+        !has_kind(&p.value, |r| matches!(
+            r,
+            Region::Opaque { reason: DiagnosticKind::BudgetExhausted, .. }
+        )),
+        "tick не должен исчерпаться на 32 блоках: {:?}",
+        p.value
+    );
 }
 
 /// Саботаж: выкинуть Leaf с Assign — покрытие ловит дыру.
