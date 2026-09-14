@@ -29,6 +29,7 @@ pub mod high;
 mod high_eval;
 mod high_simplify;
 pub mod signature;
+pub mod structure;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
@@ -44,6 +45,7 @@ pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     infer_signature,
 };
+pub use structure::{Label, Region, RegionId, Structured, SwitchArm};
 
 /// Ответ стадии: значение и честная оговорка о том, что осталось несделанным.
 ///
