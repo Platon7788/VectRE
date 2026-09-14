@@ -593,3 +593,32 @@ pub struct FrameOut {
     pub done: bool,
     pub diagnostics: Vec<DiagnosticOut>,
 }
+
+/// Одна переменная High.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct HighVarOut {
+    pub name: String,
+    /// `"param 0"`, `"live rax"`, `"frame -40"`, `"scratch"`.
+    pub origin: String,
+    /// `"uint:8"`, `"int:4"`, `"ptr:8"`, `"unk:8"`.
+    pub hint: String,
+}
+
+/// Блок High: границы и операторы тем же текстом, что печатает `vect-print`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct HighBlockOut {
+    pub start: u64,
+    pub end: u64,
+    pub stmts: Vec<String>,
+}
+
+/// Ответ `high`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct HighOut {
+    pub addr: u64,
+    pub vars: Vec<HighVarOut>,
+    pub blocks: Vec<HighBlockOut>,
+    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
+    pub done: bool,
+    pub diagnostics: Vec<DiagnosticOut>,
+}

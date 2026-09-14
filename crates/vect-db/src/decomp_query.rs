@@ -1,4 +1,4 @@
-//! Запросы декомпилятора (B1) — по строчке на ядро.
+//! Запросы декомпилятора (B1–B2) — по строчке на ядро.
 //!
 //! `abi_of` — не запрос: `Abi::for_bits(bits)` дешевле, чем искать его в
 //! кэше, как `queries::disassembler`. `frame` — простой запрос по функции:
@@ -17,11 +17,16 @@
 //! [`cap_cycle`] обрывает их на `Budget::deterministic(Default).iterations`.
 //! Почему зависимости от вызывающих нет и как считается `FrameUnbalanced` —
 //! в доке самого запроса.
+//!
+//! [`high`] — VIR-High функции: `build_high` + `simplify` на
+//! `Budget::deterministic(Default)`. Цикла нет: запрос *читает* [`signature`]
+//! (в том числе вызываемых), но `high` вызываемых не спрашивает.
 
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame};
+use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
-use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Partial, Profile};
+use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Meter, Partial, Profile, simplify};
 use vect_ir::{OpCode, Operand, SsaFunc};
 
 use crate::calls_query::call_graph;
@@ -66,6 +71,64 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
         }
     };
     analyze_frame(ssa, &abi_of(db, img), Budget::deterministic(Profile::Default))
+}
+
+/// VIR-High функции `f` (B2, задача 6): SSA после проходов, кадр, сигнатура
+/// и сигнатуры прямых вызываемых — в [`build_high`], затем [`simplify`].
+///
+/// **Не цикличный.** [`signature`] цикличный, и `high` его читает (свою и
+/// вызываемых), но `high` вызываемых не спрашивает: аргументы вызова ядро
+/// берёт из уже посчитанной сигнатуры цели, а не из её деревьев.
+///
+/// Отказ лифтера проверяется первым, как у [`frame`]: его диагностика
+/// называет инструкцию, а отказ построителя SSA на той же причине — только
+/// общее «функция поднята не целиком». И то и другое — `HighFunc::empty()`
+/// с `Refusal` (спек §5.1).
+///
+/// Бюджет — [`Budget::deterministic`] с профилем Default: мемоизированный
+/// запрос обязан быть чистой функцией от входов (рулинг R12). Профиль
+/// Default, поэтому `simplify` зовётся всегда; Fast (если появится) его
+/// не зовёт — ядро `egraph_nodes` само в ноль не ставит.
+#[salsa::tracked(returns(ref))]
+pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
+    let entry = f.entry(db);
+    if let Some(r) = vir_low(db, img, f).refused.first() {
+        return Partial::partial(
+            HighFunc::empty(),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
+        );
+    }
+    let ssa = match vir_ssa(db, img, f) {
+        Ok(ssa) => ssa,
+        Err(e) => {
+            return Partial::partial(
+                HighFunc::empty(),
+                Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+            );
+        }
+    };
+    let fr = frame(db, img, f);
+    let self_sig = signature(db, img, f);
+    let found = functions(db, img);
+    let mut callees: Vec<(u64, Signature)> = Vec::new();
+    for (_, target) in direct_calls_of(ssa) {
+        if found.binary_search(&target).is_err() {
+            continue;
+        }
+        callees.push((target, signature(db, img, Function::new(db, target)).value.clone()));
+    }
+    let budget = Budget::deterministic(Profile::Default);
+    let mut p = build_high(ssa, &fr.value, &abi_of(db, img), &self_sig.value, &callees, budget);
+    let mut meter = Meter::new(budget);
+    if let Err(e) = simplify(&mut p.value, &mut meter) {
+        p.done = false;
+        p.push(Diagnostic {
+            kind: DiagnosticKind::BudgetExhausted,
+            addr: entry,
+            message: e.to_string(),
+        });
+    }
+    p
 }
 
 /// Сигнатура функции `f` (B1, задача 5) — **первый цикличный запрос

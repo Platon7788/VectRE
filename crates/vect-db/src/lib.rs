@@ -55,6 +55,15 @@
 //! `g` пересчитывается `stack_purge(g)`, и при равном ответе salsa
 //! откатывает дату — `vir_ssa` вызывающих не трогается.
 //!
+//! Стадия B2 (задача 6) добавила [`high`] — VIR-High функции: `build_high`
+//! из SSA, кадра и сигнатур, затем `simplify` (egg) в
+//! [`Budget::deterministic(Default)`]. Запрос **не цикличный**: он читает
+//! [`signature`] (цикличный) и сигнатуры прямых вызываемых, но `high`
+//! вызываемых не спрашивает. Отказ лифтера или построителя SSA —
+//! `HighFunc::empty()` с `Refusal`, как у [`frame`]. Оракул 2′
+//! (`crates/vect-db/tests/high_gate.rs`) сверяет `eval_high` с `run_ssa` по
+//! тем же live_out, что оракул 2 (GPRs, xmm, страница, оверлеи; не флаги).
+//!
 //! Задача 5 добавила [`signature`] — **первый цикличный запрос VectRE**.
 //! Сигнатура функции зависит от сигнатур её прямых вызываемых, а рекурсия в
 //! графе вызовов замыкает эту зависимость в цикл, поэтому запрос объявлен с
@@ -103,7 +112,7 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use decomp_query::{abi_of, cap_cycle, frame, signature};
+pub use decomp_query::{abi_of, cap_cycle, frame, high, signature};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};

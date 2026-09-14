@@ -16,7 +16,8 @@ use vect_db::queries::{
     Function, cfg as cfg_of, disassembler, functions as functions_of, vir_low, vir_ssa, vir_ssa_raw,
 };
 use vect_db::{
-    Database, ImageInput, PageSource, abi_of, frame as frame_of, signature as signature_of,
+    Database, ImageInput, PageSource, abi_of, frame as frame_of, high as high_of,
+    signature as signature_of,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -76,6 +77,15 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// VIR-High функции: деревья выражений, переменные, операторы блоков.
+    /// Функция, которую разобрать не удалось, тоже получает ответ — с
+    /// диагностикой и кодом выхода 0 (запрос отвечает всегда).
+    High {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -117,6 +127,7 @@ fn main() -> Result<()> {
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Signature { path, addr } => signature(&path, addr),
         Command::Frame { path, addr } => frame(&path, addr),
+        Command::High { path, addr } => high(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
@@ -242,6 +253,18 @@ fn frame(path: &str, addr: u64) -> Result<()> {
     let bits = img.parsed(&db).bits();
     let abi = abi_of(&db, img);
     print!("{}", vect_print::frame(path, bits, addr, frame_of(&db, img, f), &abi));
+    Ok(())
+}
+
+/// VIR-High функции — то же правило тотальности, что у `signature`.
+fn high(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    print!("{}", vect_print::high(path, bits, addr, high_of(&db, img, f)));
     Ok(())
 }
 

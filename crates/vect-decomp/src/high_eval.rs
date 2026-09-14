@@ -1,0 +1,364 @@
+//! Исполнение VIR-High — тот же `Machine`, что у SSA.
+//!
+//! [`eval_high`] обходит блоки и операторы, деревья считает рекурсией по
+//! [`ExprKind`]. Арифметика не переписывается: [`ExprKind::Op`] и `Load`
+//! собираются в [`vect_ir::Op`] над временными варнодами и отдаются
+//! [`Machine::step_op`] — та же семантика, что у [`Machine::run_ssa`].
+//! Переменная со слотом (`LiveOut` / регистровый `Param`) пишется сквозь в
+//! регистровый файл; `Call` портит волатильные слоты [`Machine::clobber`]
+//! по адресу инструкции; `Return` — `Stop::Left`, как SSA.
+
+use rustc_hash::FxHashMap;
+use vect_ir::{BlockId, Op, OpCode, Varnode};
+use vect_vir_interp::{InterpError, Machine, Stop, clobber};
+
+use crate::abi::Abi;
+use crate::high::{
+    CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin,
+};
+
+/// Смещение временных, через которые значения выражений проходят в `step_op`.
+/// Как у `run_ssa`: заведомо выше временных лифтера.
+const SCRATCH: u64 = 1 << 40;
+
+/// Передач управления, после которых — [`InterpError::OutOfFuel`].
+/// То же число, что у оракула 2: сигнатура [`eval_high`] топлива не несёт.
+const FUEL: usize = 5_000;
+
+/// Исполнить High `high` с адреса `entry` до `exit` на той же машине, что SSA.
+///
+/// # Errors
+///
+/// Те же, что у `run_ssa`: `Unmapped`, `DivideByZero`, `Unsupported` на
+/// интринсике, `OutOfFuel`. Сверх них — `UndefinedValue`, если выражение
+/// читает переменную, которой исполнение ещё не произвело и у которой нет
+/// слота в регистровом файле.
+pub fn eval_high(
+    machine: &mut Machine,
+    high: &HighFunc,
+    entry: u64,
+    exit: u64,
+) -> Result<Stop, InterpError> {
+    Eval::new(machine, high).run(entry, exit)
+}
+
+struct Eval<'a> {
+    machine: &'a mut Machine,
+    high: &'a HighFunc,
+    vals: Vec<Option<u128>>,
+    /// `true`, если переменная — назначение `Assign` или `Call.ret`: её не
+    /// освежают с регистра на входе блока (это φ и Entry без определения).
+    assigned: Vec<bool>,
+    by_id: FxHashMap<BlockId, usize>,
+    by_start: FxHashMap<u64, BlockId>,
+    next_temp: u64,
+    spent: usize,
+}
+
+impl<'a> Eval<'a> {
+    fn new(machine: &'a mut Machine, high: &'a HighFunc) -> Self {
+        let mut assigned = vec![false; high.vars.len()];
+        for b in &high.blocks {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Assign { dst, .. } => assigned[dst.index()] = true,
+                    Stmt::Call { ret: Some(dst), .. } => assigned[dst.index()] = true,
+                    _ => {}
+                }
+            }
+        }
+        let synthetic = synthetic_entry(high);
+        let by_id: FxHashMap<BlockId, usize> =
+            high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let by_start: FxHashMap<u64, BlockId> = high
+            .blocks
+            .iter()
+            .filter(|b| Some(b.id) != synthetic)
+            .map(|b| (b.start, b.id))
+            .collect();
+        Eval {
+            machine,
+            high,
+            vals: vec![None; high.vars.len()],
+            assigned,
+            by_id,
+            by_start,
+            next_temp: 0,
+            spent: 0,
+        }
+    }
+
+    fn run(&mut self, entry: u64, exit: u64) -> Result<Stop, InterpError> {
+        // Param и прочие не-φ со слотом — как Entry в run_ssa: снять до
+        // первой записи. φ заполняет `refresh_unassigned` с предшественника.
+        for i in 0..self.high.vars.len() {
+            if self.assigned[i] || self.high.phi.get(i) == Some(&true) {
+                continue;
+            }
+            if let Some(vn) = self.slot(self.high.vars[i].id) {
+                self.vals[i] = Some(self.machine.read_wide(&vn)?);
+            }
+        }
+        let synthetic = synthetic_entry(self.high);
+        let mut cur = match synthetic {
+            Some(s) if self.block(s).start == entry && entry != exit => s,
+            _ => match self.resolve(entry, exit)? {
+                Dest::Block(b) => b,
+                Dest::Stop(s) => return Ok(s),
+            },
+        };
+        loop {
+            self.refresh_unassigned()?;
+            let bi = self.by_id[&cur];
+            let end = self.high.blocks[bi].end;
+            let stmts = self.high.blocks[bi].stmts.clone();
+            let mut taken: Option<BlockId> = None;
+            for stmt in &stmts {
+                if is_control(stmt) {
+                    if self.spent == FUEL {
+                        return Err(InterpError::OutOfFuel { fuel: FUEL });
+                    }
+                    self.spent += 1;
+                }
+                match stmt {
+                    Stmt::Assign { dst, src, .. } => {
+                        let (v, _) = self.eval_expr(*src)?;
+                        self.define(*dst, v)?;
+                    }
+                    Stmt::Store { addr, val, size, .. } => self.eval_store(*addr, *val, *size)?,
+                    Stmt::Call { target, args, ret, addr } => {
+                        self.eval_call(target, args, *ret, *addr)?;
+                    }
+                    Stmt::Branch { cond, taken: t, fall, leave, .. } => {
+                        let go = match cond {
+                            None => true,
+                            Some(c) => self.eval_expr(*c)?.0 != 0,
+                        };
+                        if go {
+                            if let Some(addr) = *leave {
+                                return Ok(if addr == exit {
+                                    Stop::Exit
+                                } else {
+                                    Stop::Left(addr)
+                                });
+                            }
+                            taken = Some(*t);
+                        } else {
+                            taken = *fall;
+                        }
+                        break;
+                    }
+                    Stmt::Return { val, .. } => {
+                        let target = match val {
+                            Some(e) => self.eval_expr(*e)?.0 as u64,
+                            None => 0,
+                        };
+                        return Ok(Stop::Left(target));
+                    }
+                }
+            }
+            let dest = match taken {
+                Some(id) => Dest::Block(id),
+                None => self.resolve(end, exit)?,
+            };
+            cur = match dest {
+                Dest::Block(b) => {
+                    let start = self.block(b).start;
+                    match self.resolve(start, exit)? {
+                        Dest::Block(id) => id,
+                        Dest::Stop(s) => return Ok(s),
+                    }
+                }
+                Dest::Stop(s) => return Ok(s),
+            };
+        }
+    }
+
+    fn resolve(&self, addr: u64, exit: u64) -> Result<Dest, InterpError> {
+        if addr == exit {
+            return Ok(Dest::Stop(Stop::Exit));
+        }
+        match self.by_start.get(&addr) {
+            Some(&b) => Ok(Dest::Block(b)),
+            None => Ok(Dest::Stop(Stop::Left(addr))),
+        }
+    }
+
+    fn block(&self, id: BlockId) -> &HighBlock {
+        &self.high.blocks[self.by_id[&id]]
+    }
+
+    /// φ: значение слота — то, что предшественник записал сквозь. Param и
+    /// Entry уже сняты на входе; определённые `Assign`/`Call` не трогаем.
+    fn refresh_unassigned(&mut self) -> Result<(), InterpError> {
+        for i in 0..self.high.vars.len() {
+            if self.assigned[i] || self.high.phi.get(i) != Some(&true) {
+                continue;
+            }
+            let id = self.high.vars[i].id;
+            if let Some(vn) = self.slot(id) {
+                self.vals[i] = Some(self.machine.read_wide(&vn)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_clobbered(&mut self) -> Result<(), InterpError> {
+        let volatile = clobber::volatile_slots(self.machine.bits());
+        for i in 0..self.high.vars.len() {
+            if self.assigned[i] {
+                continue;
+            }
+            if matches!(self.high.vars[i].origin, VarOrigin::Param { .. }) {
+                continue;
+            }
+            let id = self.high.vars[i].id;
+            let Some(vn) = self.slot(id) else { continue };
+            if volatile.iter().any(|v| v.offset == vn.offset) {
+                self.vals[i] = Some(self.machine.read_wide(&vn)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_expr(&mut self, id: ExprId) -> Result<(u128, u16), InterpError> {
+        match self.high.expr(id) {
+            ExprKind::Const { value, size } => Ok((u128::from(*value), *size)),
+            ExprKind::Var(v) => {
+                let v = *v;
+                let size = var_size(&self.high.vars[v.index()].hint);
+                Ok((self.read_var(v)?, size))
+            }
+            ExprKind::Load { addr, size, .. } => {
+                let (addr, size) = (*addr, *size);
+                let (a, asz) = self.eval_expr(addr)?;
+                let addr_vn = self.write_temp(a, asz)?;
+                let out = self.alloc(size);
+                self.machine.step_op(&Op::with_output(OpCode::Load, out, &[addr_vn]))?;
+                Ok((self.machine.read_wide(&out)?, size))
+            }
+            ExprKind::Op { code, args, size } => {
+                let (code, size, args) = (*code, *size, args.clone());
+                let mut inputs = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, sz) = self.eval_expr(a)?;
+                    inputs.push(self.write_temp(v, sz)?);
+                }
+                let out = self.alloc(size);
+                self.machine.step_op(&Op::with_output(code, out, &inputs))?;
+                Ok((self.machine.read_wide(&out)?, size))
+            }
+        }
+    }
+
+    fn eval_store(&mut self, addr: ExprId, val: ExprId, size: u16) -> Result<(), InterpError> {
+        let (a, asz) = self.eval_expr(addr)?;
+        let (v, _) = self.eval_expr(val)?;
+        let addr_vn = self.write_temp(a, asz)?;
+        let val_vn = self.write_temp(v, size)?;
+        self.machine.step_op(&Op::new(OpCode::Store, &[addr_vn, val_vn]))
+    }
+
+    fn eval_call(
+        &mut self,
+        target: &CallTarget,
+        args: &[ExprId],
+        ret: Option<VarId>,
+        addr: u64,
+    ) -> Result<(), InterpError> {
+        match target {
+            CallTarget::Indirect(e) => {
+                let _ = self.eval_expr(*e)?;
+            }
+            CallTarget::Direct(_) => {}
+        }
+        for &a in args {
+            let _ = self.eval_expr(a)?;
+        }
+        self.machine.clobber(addr)?;
+        // SSA в этот момент определяет все `Origin::Call`. High держит
+        // прочие живые выходы волатильных слотов (edx после `_allmul`) как
+        // неassigned LiveOut — их значение с входа блока иначе переживает
+        // clobber. Перечитать с машины, как `run_ssa` пишет синтетику.
+        self.refresh_clobbered()?;
+        if let Some(dst) = ret {
+            let vn = self.slot(dst).unwrap_or_else(|| Abi::for_bits(self.machine.bits()).ret_int);
+            self.define(dst, clobber::synthetic(addr, &vn))?;
+        }
+        Ok(())
+    }
+
+    fn read_var(&mut self, id: VarId) -> Result<u128, InterpError> {
+        if let Some(v) = self.vals.get(id.index()).copied().flatten() {
+            return Ok(v);
+        }
+        if let Some(vn) = self.slot(id) {
+            let v = self.machine.read_wide(&vn)?;
+            if let Some(slot) = self.vals.get_mut(id.index()) {
+                *slot = Some(v);
+            }
+            return Ok(v);
+        }
+        Err(InterpError::UndefinedValue(id.index() as u32))
+    }
+
+    fn define(&mut self, id: VarId, val: u128) -> Result<(), InterpError> {
+        if let Some(slot) = self.vals.get_mut(id.index()) {
+            *slot = Some(val);
+        }
+        if let Some(vn) = self.slot(id) {
+            self.machine.write_wide(&vn, val)?;
+        }
+        Ok(())
+    }
+
+    fn slot(&self, id: VarId) -> Option<Varnode> {
+        let var = self.high.vars.get(id.index())?;
+        match var.origin {
+            VarOrigin::LiveOut { slot } => Some(Varnode::reg(slot, var_size(&var.hint))),
+            VarOrigin::Param { index } => {
+                let abi = Abi::for_bits(self.machine.bits());
+                let regs = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
+                regs.get(index).copied()
+            }
+            VarOrigin::Frame { .. } | VarOrigin::Scratch => None,
+        }
+    }
+
+    fn alloc(&mut self, size: u16) -> Varnode {
+        let vn = Varnode::temp(SCRATCH + self.next_temp * 16, size);
+        self.next_temp += 1;
+        vn
+    }
+
+    fn write_temp(&mut self, val: u128, size: u16) -> Result<Varnode, InterpError> {
+        let vn = self.alloc(size);
+        self.machine.write_wide(&vn, val)?;
+        Ok(vn)
+    }
+}
+
+enum Dest {
+    Block(BlockId),
+    Stop(Stop),
+}
+
+fn is_control(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Branch { .. } | Stmt::Call { .. } | Stmt::Return { .. })
+}
+
+fn var_size(hint: &TypeHint) -> u16 {
+    match *hint {
+        TypeHint::Unsigned { size }
+        | TypeHint::Signed { size }
+        | TypeHint::Pointer { size }
+        | TypeHint::Unknown { size } => size,
+    }
+}
+
+/// Синтетический вход SSA: тот же адрес, что у настоящего, пустой, в `entry`.
+fn synthetic_entry(high: &HighFunc) -> Option<BlockId> {
+    let id = high.entry?;
+    let start = high.blocks.iter().find(|b| b.id == id)?.start;
+    high.blocks.iter().any(|b| b.id != id && b.start == start).then_some(id)
+}

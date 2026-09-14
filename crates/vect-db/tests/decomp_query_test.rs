@@ -1,4 +1,4 @@
-//! Запросы `frame` и `signature` (B1) на настоящем корпусе, по именам из PDB.
+//! Запросы `frame`, `signature` (B1) и `high` (B2) на настоящем корпусе, по именам из PDB.
 //!
 //! Задача 3: сбалансированный `two` из `calls-x64-Od.exe` (два домашних
 //! слота) и ловушка `trap_callpop`, у которой нет обязательства сойтись, но
@@ -18,11 +18,11 @@ use common::corpus::{Traps, corpus_dir};
 
 use vect_db::oracle::{PatchPlan, plan_patches};
 use vect_db::queries::{Function, call_purges, functions, stack_purge, vir_ssa};
-use vect_db::{Database, ImageInput, cap_cycle, frame, patch, signature};
+use vect_db::{Database, ImageInput, cap_cycle, frame, high, patch, signature};
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
 use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
-use vect_decomp::{Diagnostic, DiagnosticKind, Partial};
+use vect_decomp::{Diagnostic, DiagnosticKind, HighFunc, Partial};
 use vect_symbols::pdb_functions;
 
 /// Адрес функции `name` по PDB — без ведущего подчёркивания декорации x86.
@@ -589,4 +589,22 @@ fn signatures_after_a_patch_equal_a_fresh_database() {
             assert_eq!(l, r, "патч {:#x}: сигнатура {a:#x} разошлась", p.addr);
         }
     }
+}
+
+// ── Задача 6: `high` ──────────────────────────────────────────────────────
+
+/// `calls-x64-Od.exe` / `two` — High не пустой, стадия ручается за ответ.
+#[test]
+fn high_of_two_in_calls_x64_is_not_empty_and_done() {
+    let exe = corpus_dir().join("build").join("calls-x64-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let addr = addr_of(&pdb, base, "two");
+
+    let h = high(&db, img, Function::new(&db, addr));
+    assert_ne!(h.value, HighFunc::empty(), "{:?}", h.diagnostics);
+    assert!(!h.value.blocks.is_empty(), "{:?}", h.value);
+    assert!(h.done, "{:?}", h.diagnostics);
 }

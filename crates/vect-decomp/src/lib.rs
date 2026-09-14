@@ -25,12 +25,21 @@ pub mod abi;
 mod budget;
 mod diagnostic;
 pub mod frame;
+pub mod high;
+mod high_eval;
+mod high_simplify;
 pub mod signature;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use frame::{CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, check_frame};
+pub use high::{
+    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
+    VarOrigin, build_high,
+};
+pub use high_eval::eval_high;
+pub use high_simplify::{simplify, simplify_wrong_add0_to_zero};
 pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,
     infer_signature,
