@@ -154,6 +154,9 @@ pub struct HighBlock {
 pub struct HighFunc {
     pub exprs: Vec<ExprKind>,
     pub vars: Vec<Var>,
+    /// `true` у `vars[i]`, если это φ: eval читает слот на входе блока.
+    /// Entry/Param снимаются один раз, как в `run_ssa`.
+    pub phi: Vec<bool>,
     pub blocks: Vec<HighBlock>,
     pub entry: Option<BlockId>,
 }
@@ -163,7 +166,13 @@ impl HighFunc {
     /// ни блоков, входа нет. Ответ для функций, которые стадия отказалась
     /// разбирать.
     pub fn empty() -> Self {
-        HighFunc { exprs: Vec::new(), vars: Vec::new(), blocks: Vec::new(), entry: None }
+        HighFunc {
+            exprs: Vec::new(),
+            vars: Vec::new(),
+            phi: Vec::new(),
+            blocks: Vec::new(),
+            entry: None,
+        }
     }
 
     /// Выражение по идентификатору.
@@ -197,7 +206,13 @@ pub fn build_high(
 ) -> Partial<HighFunc> {
     let mut b = Builder::new(ssa, frame, abi, self_sig, callees, budget);
     b.build();
-    let high = HighFunc { exprs: b.exprs, vars: b.vars, blocks: b.blocks, entry: Some(ssa.entry) };
+    let high = HighFunc {
+        exprs: b.exprs,
+        vars: b.vars,
+        phi: b.phi,
+        blocks: b.blocks,
+        entry: Some(ssa.entry),
+    };
     if b.diagnostics.is_empty() {
         Partial::complete(high)
     } else {
@@ -216,10 +231,14 @@ struct Builder<'a> {
     meter: Meter,
     exprs: Vec<ExprKind>,
     vars: Vec<Var>,
+    phi: Vec<bool>,
     blocks: Vec<HighBlock>,
     var_of: Vec<Option<VarId>>,
     value_expr: Vec<Option<ExprId>>,
     can_fold: Vec<bool>,
+    /// Аргумент φ регистрового слота (GPR/xmm): live_out этого слота — использование,
+    /// запись не снимается даже если значение — временная SSA.
+    phi_reg: Vec<Option<u64>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -249,10 +268,12 @@ impl<'a> Builder<'a> {
             meter: Meter::new(budget),
             exprs: Vec::new(),
             vars: Vec::new(),
+            phi: Vec::new(),
             blocks: Vec::new(),
             var_of: vec![None; n],
             value_expr: vec![None; n],
             can_fold: vec![false; n],
+            phi_reg: phi_reg_slots(ssa),
             diagnostics: Vec::new(),
         }
     }
@@ -270,6 +291,7 @@ impl<'a> Builder<'a> {
         let (name, origin, hint) = self.classify_var(index);
         let id = VarId(self.vars.len() as u32);
         self.vars.push(Var { id, name, hint, origin });
+        self.phi.push(self.ssa.values[index].origin == Origin::Phi);
         self.var_of[index] = Some(id);
         id
     }
@@ -299,6 +321,12 @@ impl<'a> Builder<'a> {
             && vn.space == Space::Register
         {
             return (format!("v{index}"), VarOrigin::LiveOut { slot: vn.offset }, hint);
+        }
+        // φ читает слот с машины; SSA пишет аргумент сквозь в этот слот, даже
+        // когда он временная. Без LiveOut eval не запишет регистр — счётчик
+        // цикла и SP-temp зависают, φ видит старое значение.
+        if let Some(slot) = self.phi_reg[index] {
+            return (format!("v{index}"), VarOrigin::LiveOut { slot }, hint);
         }
         (format!("v{index}"), VarOrigin::Scratch, hint)
     }
@@ -396,7 +424,12 @@ impl<'a> Builder<'a> {
                 Origin::Phi => true,
                 Origin::Entry => !matches!(uses[i], UseSite::None),
                 Origin::Call { .. } => !matches!(uses[i], UseSite::None) || live_out[i],
-                Origin::Op => !self.can_fold[i] || live_out[i],
+                Origin::Op => {
+                    !self.can_fold[i]
+                        || live_out[i]
+                        || self.phi_reg[i].is_some()
+                        || is_gp_xmm_copy(self.ssa, i)
+                }
             };
             if !need {
                 continue;
@@ -430,6 +463,7 @@ impl<'a> Builder<'a> {
 
     fn emit_block(&mut self, bi: usize, live_out: &[bool]) {
         let ops_len = self.ssa.blocks[bi].ops.len();
+        let mut edge = false;
         for oi in 0..ops_len {
             if !self.spend() {
                 return;
@@ -438,9 +472,66 @@ impl<'a> Builder<'a> {
             match op.code {
                 OpCode::Store => self.emit_store(bi, &op),
                 OpCode::Call | OpCode::CallInd => self.emit_call(bi, oi, &op),
-                OpCode::Branch | OpCode::CBranch | OpCode::BranchInd => self.emit_branch(bi, &op),
-                OpCode::Return => self.emit_return(bi, &op),
+                OpCode::Branch | OpCode::CBranch | OpCode::BranchInd => {
+                    if !edge {
+                        self.emit_phi_edge_writes(bi);
+                        edge = true;
+                    }
+                    self.emit_branch(bi, &op);
+                }
+                OpCode::Return => {
+                    if !edge {
+                        self.emit_phi_edge_writes(bi);
+                        edge = true;
+                    }
+                    self.emit_return(bi, &op);
+                }
                 _ => self.emit_value(bi, &op, live_out),
+            }
+        }
+        if !edge {
+            self.emit_phi_edge_writes(bi);
+        }
+    }
+
+    /// Запись слота φ на исходящем ребре, если аргумент сам этот слот не пишет
+    /// (другой регистр после протяжки копий). До перехода: eval его исполнит.
+    fn emit_phi_edge_writes(&mut self, bi: usize) {
+        let pred = self.ssa.blocks[bi].id;
+        let succs = self.ssa.blocks[bi].succs.clone();
+        let addr =
+            self.ssa.blocks[bi].ops.last().map(|o| o.addr).unwrap_or(self.ssa.blocks[bi].start);
+        for succ in succs {
+            let phis = self.ssa.block(succ).phis.clone();
+            for phi in phis {
+                let Location::Slot(vn) = self.ssa.values[phi.output.index()].location else {
+                    continue;
+                };
+                if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
+                    continue;
+                }
+                let Some((_, arg)) = phi.args.iter().find(|(p, _)| *p == pred) else {
+                    continue;
+                };
+                // Только собственный слот аргумента пишет его; `phi_reg` может
+                // быть Param/другой регистр (rcx→φ r8 в strcpy) — тогда запись
+                // ребра обязана скопировать значение в слот φ.
+                if writes_register_slot(self.ssa, arg.index(), vn.offset) {
+                    continue;
+                }
+                let src = self.intern_operand(&Operand::Value(*arg));
+                let dst = {
+                    let id = VarId(self.vars.len() as u32);
+                    self.vars.push(Var {
+                        id,
+                        name: format!("live_{}_{}", vn.offset, arg.index()),
+                        hint: TypeHint::Unknown { size: self.ssa.values[phi.output.index()].size },
+                        origin: VarOrigin::LiveOut { slot: vn.offset },
+                    });
+                    self.phi.push(false);
+                    id
+                };
+                self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr });
             }
         }
     }
@@ -479,7 +570,27 @@ impl<'a> Builder<'a> {
             }
         };
         let places = arg_places(self.ssa, self.frame, self.abi, self.callees, op);
-        let args = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
+        let args: Vec<ExprId> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
+        // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево
+        // подставили в Call.args. Без Assign rdx = n-1 в ackermann не пишется.
+        for (place, &src) in places.iter().zip(args.iter()) {
+            let ArgPlace::Reg(slot) = *place else { continue };
+            if slot.space != Space::Register || !is_gp_or_xmm(slot.offset) {
+                continue;
+            }
+            let dst = {
+                let id = VarId(self.vars.len() as u32);
+                self.vars.push(Var {
+                    id,
+                    name: format!("arg_{}", slot.offset),
+                    hint: TypeHint::Unknown { size: slot.size },
+                    origin: VarOrigin::LiveOut { slot: slot.offset },
+                });
+                self.phi.push(false);
+                id
+            };
+            self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
+        }
         let ret = self.call_ret(op, &target);
         self.blocks[bi].stmts.push(Stmt::Call { target, args, ret, addr: op.addr });
         if let Some(dst) = ret {
@@ -570,6 +681,7 @@ impl<'a> Builder<'a> {
                     hint: TypeHint::Unknown { size: 1 },
                     origin: VarOrigin::Scratch,
                 });
+                self.phi.push(false);
                 id
             };
             self.blocks[bi].stmts.push(Stmt::Assign { dst, src: expr, addr: op.addr });
@@ -577,7 +689,10 @@ impl<'a> Builder<'a> {
         };
         if self.can_fold[out.index()] {
             self.value_expr[out.index()] = Some(expr);
-            if live_out[out.index()] {
+            if live_out[out.index()]
+                || self.phi_reg[out.index()].is_some()
+                || (op.code == OpCode::Copy && is_gp_or_xmm_location(self.ssa, out.index()))
+            {
                 let dst = self.intern_var(out.index());
                 self.blocks[bi].stmts.push(Stmt::Assign { dst, src: expr, addr: op.addr });
             }
@@ -660,6 +775,60 @@ fn live_out_values(ssa: &SsaFunc) -> Vec<bool> {
         }
     }
     live
+}
+
+/// GPR (0..128) и xmm (256..): не флаги/RIP/FS/GS. Запись SF-временных
+/// ломает leftover_sf; φ флагов оракул 2′ не сравнивает.
+fn is_gp_or_xmm(offset: u64) -> bool {
+    !(128..256).contains(&offset)
+}
+
+fn is_gp_or_xmm_location(ssa: &SsaFunc, index: usize) -> bool {
+    matches!(
+        ssa.values[index].location,
+        Location::Slot(vn) if vn.space == Space::Register && is_gp_or_xmm(vn.offset)
+    )
+}
+
+fn is_gp_xmm_copy(ssa: &SsaFunc, index: usize) -> bool {
+    if !is_gp_or_xmm_location(ssa, index) {
+        return false;
+    }
+    ssa.blocks.iter().any(|b| {
+        b.ops
+            .iter()
+            .any(|op| op.output.map(|o| o.index()) == Some(index) && op.code == OpCode::Copy)
+    })
+}
+
+fn writes_register_slot(ssa: &SsaFunc, index: usize, slot: u64) -> bool {
+    matches!(
+        ssa.values[index].location,
+        Location::Slot(vn) if vn.space == Space::Register && vn.offset == slot
+    )
+}
+
+/// Аргументы φ, чей выход — регистровый GPR/xmm: слот, который SSA пишет
+/// сквозь при определении аргумента. Первое вхождение, если значение кормит
+/// две φ — второе закроет [`Builder::emit_phi_edge_writes`].
+fn phi_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
+    let mut slots = vec![None; ssa.values.len()];
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            let Location::Slot(vn) = ssa.values[phi.output.index()].location else {
+                continue;
+            };
+            if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
+                continue;
+            }
+            for (_, arg) in &phi.args {
+                if slots[arg.index()].is_none() {
+                    slots[arg.index()] = Some(vn.offset);
+                }
+            }
+        }
+    }
+    slots
 }
 
 fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {

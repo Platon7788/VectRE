@@ -217,3 +217,34 @@ egg 0.11; в граф только `Op`/`Const`/`Var`, `Load` — непрозр
 `cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release --test high_gate`,
 `cargo test -p vect-db --release`.
 
+### Задача 6 — fix: LiveOut регистра пишется сквозь
+
+Контроллер: live_out регистрового слота — использование; подстановка не
+снимает запись. Не писать сквозь каждый свёрнутый Assign (SF, leftover_sf).
+
+`build_high`:
+- временная SSA, аргумент φ GPR/xmm, классифицируется как `LiveOut` этого слота;
+- на исходящем ребре — Assign в слот φ, если аргумент сам его не пишет (rcx→φ r8);
+- свёрнутый `Copy` в GPR/xmm оставляет Assign;
+- перед `Call` — Assign в регистры аргументов (rdx = n−1 в ackermann).
+
+`eval_high`: Param/не-φ со слотом снимаются один раз на входе (как Entry в
+`run_ssa`); `refresh_unassigned` только φ; после Call Param не перечитывается
+(иначе lua читает L->top по синтетическому rcx). leftover_sf и `lea` без
+промежуточного Assign зелёные.
+
+Оракул 2′ после фикса (32 состояния, Compared/Same):
+
+| | |
+|---|---|
+| Функций PDB корпуса | **4339** |
+| Compared/Same | **3215** |
+| Пропуск | **1124** |
+| Расхождений | **23** (именной остаток lua, не потолок) |
+| egraph exhausted | **0** |
+
+Было 333 (lua + recursion-x64 + strings-x64 + apply_all). Сейчас 0 вне lua.
+Именной список — 14 в lua-x64-O2, 8 в lua-x64-Od, `luaS_init` в lua-x86-O2:
+свёрнутый Piece/IntZExt, xmm LiveOut, SP-temp, OutOfFuel на цикле. Ворота
+падают на безымянном промахе, не на числе.
+

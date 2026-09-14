@@ -105,3 +105,74 @@ fn a_sabotaged_intadd_plus_two_diverges_from_ssa() {
     }
     assert!(diverged, "IntAdd +2 вместо +1 обязан разойтись с SSA по EAX");
 }
+
+/// Счётчик цикла — временная SSA, аргумент φ регистра: live_out слота есть
+/// использование, Assign пишет регистр. Иначе φ читает старое значение с
+/// машины и цикл не кончается (apply_all, OutOfFuel).
+#[test]
+fn a_loop_counter_temp_that_feeds_a_phi_writes_the_register() {
+    let ssa = build(64, |a| {
+        a.xor(ebx, ebx)?;
+        let mut loop_top = a.create_label();
+        a.set_label(&mut loop_top)?;
+        a.add(ebx, 1u32)?;
+        a.cmp(ebx, 8u32)?;
+        a.jl(loop_top)?;
+        a.mov(eax, ebx)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    agree_on_eight(&ssa, &high);
+}
+
+/// После Call rcx в машине — синтетика; Param a0 — значение на входе, как
+/// Entry в `run_ssa`. Перечитывать a0 с машины после clobber — lua auxgetstr
+/// читает L->top по синтетическому rcx.
+#[test]
+fn a_param_is_not_refreshed_from_the_machine_after_a_call() {
+    use vect_decomp::abi::RCX;
+    use vect_decomp::{Confidence, Convention, Param, ParamLoc, ValueKind};
+    const CALLEE: u64 = 0x1_4000_2000;
+    let ssa = build(64, |a| {
+        a.sub(rsp, 40)?;
+        a.call(CALLEE)?;
+        a.add(rsp, 40)?;
+        a.mov(rax, rcx)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let sig = Signature {
+        convention: Convention::Win64,
+        convention_confidence: Confidence::Confirmed,
+        params: vec![Param {
+            index: 0,
+            loc: ParamLoc::Reg(RCX),
+            kind: ValueKind::Int,
+            size: 8,
+            confidence: Confidence::Confirmed,
+        }],
+        ret: None,
+        purge: 0,
+        preserved: vec![],
+        noreturn: false,
+        confidence: Confidence::Confirmed,
+    };
+    let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    agree_on_eight(&ssa, &p.value);
+}
+
+fn agree_on_eight(ssa: &SsaFunc, high: &HighFunc) {
+    let names = ["rax", "rcx", "rdx", "rbx", "rsp"];
+    for (i, st) in states().iter().take(STATES).enumerate() {
+        let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(ssa, high, st);
+        assert_eq!(ssa_stop, high_stop, "состояние #{i}: Stop SSA={ssa_stop:?} High={high_stop:?}");
+        let (Ok(_), Ok(_)) = (&ssa_stop, &high_stop) else { continue };
+        for (g, name) in names.iter().enumerate() {
+            let vn = Varnode::reg(g as u64 * 8, 8);
+            let ssa_v = m_ssa.read(&vn).expect(name);
+            let high_v = m_high.read(&vn).expect(name);
+            assert_eq!(ssa_v, high_v, "состояние #{i}: {name} SSA {ssa_v:#x} High {high_v:#x}");
+        }
+    }
+}

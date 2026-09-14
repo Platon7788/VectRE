@@ -89,6 +89,16 @@ impl<'a> Eval<'a> {
     }
 
     fn run(&mut self, entry: u64, exit: u64) -> Result<Stop, InterpError> {
+        // Param и прочие не-φ со слотом — как Entry в run_ssa: снять до
+        // первой записи. φ заполняет `refresh_unassigned` с предшественника.
+        for i in 0..self.high.vars.len() {
+            if self.assigned[i] || self.high.phi.get(i) == Some(&true) {
+                continue;
+            }
+            if let Some(vn) = self.slot(self.high.vars[i].id) {
+                self.vals[i] = Some(self.machine.read_wide(&vn)?);
+            }
+        }
         let synthetic = synthetic_entry(self.high);
         let mut cur = match synthetic {
             Some(s) if self.block(s).start == entry && entry != exit => s,
@@ -178,12 +188,11 @@ impl<'a> Eval<'a> {
         &self.high.blocks[self.by_id[&id]]
     }
 
-    /// φ и Entry: значение слота — то, что сейчас в регистре (предшественник
-    /// уже записал сквозь). Определённые `Assign`/`Call` не трогаем: это
-    /// живые выходы, а не вход блока.
+    /// φ: значение слота — то, что предшественник записал сквозь. Param и
+    /// Entry уже сняты на входе; определённые `Assign`/`Call` не трогаем.
     fn refresh_unassigned(&mut self) -> Result<(), InterpError> {
         for i in 0..self.high.vars.len() {
-            if self.assigned[i] {
+            if self.assigned[i] || self.high.phi.get(i) != Some(&true) {
                 continue;
             }
             let id = self.high.vars[i].id;
@@ -198,6 +207,9 @@ impl<'a> Eval<'a> {
         let volatile = clobber::volatile_slots(self.machine.bits());
         for i in 0..self.high.vars.len() {
             if self.assigned[i] {
+                continue;
+            }
+            if matches!(self.high.vars[i].origin, VarOrigin::Param { .. }) {
                 continue;
             }
             let id = self.high.vars[i].id;

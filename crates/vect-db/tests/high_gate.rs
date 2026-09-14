@@ -25,19 +25,37 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 /// цель оракула 2′. 32 влезло (~5 мин release на всём корпусе).
 const STATES: usize = 32;
 
-/// Остаток оракула 2′ (замер задачи 6): свёрнутая запись регистра не
-/// пишется сквозь в `eval_high` — счётчик цикла / SP-temp / rcx после
-/// Call. Спек требует 0; потолок пинит регресс, пока ядро не пишет
-/// свёрнутый слот. Состав: lua-* + recursion-x64-* + strings-x64-* +
-/// `apply_all` в fptr-x64-*.
-const REMAINDER_CEILING: usize = 333;
-
-fn is_remainder(bin: &str, func: &str) -> bool {
-    let func = func.trim_start_matches('_');
-    bin.starts_with("lua-")
-        || bin.starts_with("recursion-x64")
-        || bin.starts_with("strings-x64")
-        || (bin.starts_with("fptr-x64") && func == "apply_all")
+/// Именной остаток оракула 2′ после записи сквозь LiveOut регистра (φ-temp,
+/// Copy, аргумент Call) и однократного снятия Param/Entry. Не потолок:
+/// безымянный промах — ошибка. Свёрнутый Piece/IntZExt, xmm LiveOut и
+/// SP-temp в lua ещё не пишутся; цикл без записи счётчика — OutOfFuel.
+fn is_named_leftover(bin: &str, func: &str) -> bool {
+    matches!(
+        (bin, func.trim_start_matches('_')),
+        ("lua-x64-O2.exe", "lua_getfield")
+            | ("lua-x64-O2.exe", "lua_pushfstring")
+            | ("lua-x64-O2.exe", "lua_pushlstring")
+            | ("lua-x64-O2.exe", "lua_pushnumber")
+            | ("lua-x64-O2.exe", "lua_pushvfstring")
+            | ("lua-x64-O2.exe", "lua_setfield")
+            | ("lua-x64-O2.exe", "luaL_checknumber")
+            | ("lua-x64-O2.exe", "luaL_newstate")
+            | ("lua-x64-O2.exe", "luaL_optnumber")
+            | ("lua-x64-O2.exe", "luaC_freeallobjects")
+            | ("lua-x64-O2.exe", "luaopen_io")
+            | ("lua-x64-O2.exe", "luaX_token2str")
+            | ("lua-x64-O2.exe", "numarith")
+            | ("lua-x64-O2.exe", "getfield")
+            | ("lua-x64-Od.exe", "lua_pushnumber")
+            | ("lua-x64-Od.exe", "luaL_checkversion_")
+            | ("lua-x64-Od.exe", "luaL_optnumber")
+            | ("lua-x64-Od.exe", "swapexps")
+            | ("lua-x64-Od.exe", "dumpNumber")
+            | ("lua-x64-Od.exe", "luaX_next")
+            | ("lua-x64-Od.exe", "numarith")
+            | ("lua-x64-Od.exe", "recfield")
+            | ("lua-x86-O2.exe", "luaS_init")
+    )
 }
 
 /// Общие регистры в порядке регистрового файла (`n * 8`) — те же, что у
@@ -240,30 +258,24 @@ fn high_agrees_with_ssa_on_every_complete_corpus_function() {
         );
     }
 
-    let (remainder, unexpected): (Vec<&String>, Vec<&String>) = diverged.iter().partition(|d| {
+    let (named, unnamed): (Vec<&String>, Vec<&String>) = diverged.iter().partition(|d| {
         let mut parts = d.split_whitespace();
         let bin = parts.next().unwrap_or("");
         let func = parts.next().unwrap_or("");
-        is_remainder(bin, func)
+        is_named_leftover(bin, func)
     });
     eprintln!(
-        "oracle 2′: functions {functions_total}, compared {compared}, skipped {skipped}, diverged {}, remainder {}, unexpected {}, egraph-exhausted {egraph_hit}, states {}",
+        "oracle 2′: functions {functions_total}, compared {compared}, skipped {skipped}, diverged {}, named {}, unnamed {}, egraph-exhausted {egraph_hit}, states {}",
         diverged.len(),
-        remainder.len(),
-        unexpected.len(),
+        named.len(),
+        unnamed.len(),
         states_used.len()
     );
     assert!(
-        unexpected.is_empty(),
-        "оракул 2′ разошёлся вне известного остатка ({}): {:#?}",
-        unexpected.len(),
-        unexpected.iter().take(20).collect::<Vec<_>>()
-    );
-    assert!(
-        remainder.len() <= REMAINDER_CEILING,
-        "остаток оракула 2′ {} > потолка {REMAINDER_CEILING} (первые 20): {:#?}",
-        remainder.len(),
-        remainder.iter().take(20).collect::<Vec<_>>()
+        unnamed.is_empty(),
+        "оракул 2′ разошёлся вне именного остатка ({}): {:#?}",
+        unnamed.len(),
+        unnamed.iter().take(20).collect::<Vec<_>>()
     );
     assert!(compared > 0, "ни одной функции с Compared/Same — оракулу 2′ нечего сверять");
 }
