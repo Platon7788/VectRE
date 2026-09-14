@@ -76,3 +76,37 @@ High+дерево `if (eax==0) eax=1 else eax=2; ret`: два блока (`then`
 -- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
 --exclude vect-db`, `cargo test -p vect-db --release`. Метрика оракула 2″
 на корпусе — не эта задача: здесь синтетика, 8 состояний, саботаж пойман.
+
+### Задача 3 — `build_structure`: покрытие Stmt и наивные If/Goto
+
+Завёл `crates/vect-decomp/src/structure_build.rs` — наивный построитель
+дерева регионов из High, без Havlak, без таблиц `switch`, без `petgraph`.
+Пустой High (`blocks.is_empty()`) — `Partial::complete(Structured::empty())`.
+`Meter::tick` и `spend_ops(1)` на блок; исчерпание — `Opaque` +
+`BudgetExhausted`, не паника. Сигнатура как в плане: `ssa: Option<&SsaFunc>`,
+`code: Option<&dyn vect_analysis::CodeSource>` (в этой задаче оба `None`;
+`vect-analysis` — обычная зависимость `vect-decomp`, цикла нет).
+
+Схема: блок без `Branch` — `Leaf` + `Return`, если возврат есть; условный
+`Branch { cond: Some, taken, fall: Some, leave: None }` — `Leaf` тела +
+`If { then: taken, els: fall }`; безусловный без `leave` — схлоп в `Seq`
+по единственному преемнику (общий join разделяет `RegionId`); обратное
+ребро — `Goto` на метку блока. `stmt_coverage`: каждый не-терминальный
+`Stmt` High ровно один раз в арене (в `Leaf`, либо в `cond`/`val`/`init`/`step`,
+если листа нет).
+
+Тесты написаны первыми (`tests/structure_test.rs`): без модуля не
+компилируется (`unresolved import vect_decomp::build_structure`).
+`add eax,1; ret` — 0 `Goto`, покрытие полное. `cmp eax,0; jz t; mov eax,2;
+jmp e; t: mov eax,1; e: ret` — в дереве есть `If`, не два `Goto`.
+
+Оракул 2″, 8 состояний `states()`, EAX совпал с `eval_high` на обоих
+сниппетах. Stop: `Left(0)` на нулевой странице (состояния 0,1,3–7);
+`Left(u64::MAX)` на состоянии 2 (страница 0xFF) — как у High. Саботаж
+покрытия: `Leaf` с `Assign` заменён на пустой `Seq` —
+`stmt_coverage` вернул Err.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp` (98), `cargo test --workspace
+--exclude vect-db`, `cargo test -p vect-db --release` (`high_agrees` 324.80s;
+два time-теста ignored). Havlak / switch / золото конструкторов — не эта задача.

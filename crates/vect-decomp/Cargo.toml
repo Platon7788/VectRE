@@ -15,6 +15,7 @@ serde.workspace       = true
 schemars.workspace    = true
 vect-ir.workspace         = true
 vect-vir-interp.workspace = true
+vect-analysis.workspace   = true
 rustc-hash.workspace      = true
 smallvec.workspace        = true
 egg.workspace             = true
@@ -23,6 +24,5 @@ egg.workspace             = true
 # слотами `X86Lifter::layout()`, а не просто верит числам в комментарии.
 [dev-dependencies]
 vect-lift.workspace     = true
-vect-analysis.workspace = true
 vect-disasm.workspace   = true
 iced-x86 = { workspace = true, features = ["code_asm"] }
