@@ -7,7 +7,7 @@ authors.workspace      = true
 license.workspace      = true
 publish.workspace      = true
 
-# Ядро декомпилятора: типы устойчивости и, с B1, кадр и сигнатура.
+# Ядро декомпилятора: типы устойчивости, кадр, сигнатура и, с B2, High.
 # Базу не видит — только vect-ir и свои алгоритмы.
 [dependencies]
 thiserror.workspace   = true
