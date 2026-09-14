@@ -36,17 +36,19 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
 use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
+use vect_db::{abi_of, frame as frame_of, signature as signature_of};
 use vect_lift::x86::X86Lifter;
 
 use crate::VectServer;
 use crate::tasks::Progress;
 use crate::workspace::{ImageId, ImageSlot, ReadError};
 use args::{
-    AddrArgs, BoundsOut, BytesArgs, BytesOut, CallsOut, CensusArgs, CensusOut, CfgBlock, CfgOut,
-    Closed, CodeTally, DisasmBlock, DisasmOut, EntryOut, ExportOut, ExportsOut, FindBytesArgs,
-    FindBytesOut, Finding, FlagsOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut,
-    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, PatchArgs,
-    PatchItem, PatchOut, PatchesOut, ReexecutedOut, SectionOut, SectionsOut, SsaArgs, SsaBlockOut,
+    AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
+    CfgOut, Closed, CodeTally, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut, ExitOut, ExportOut,
+    ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut, FrameOut, FunctionItem,
+    FunctionOut, FunctionsArgs, FunctionsOut, ImageArgs, ImageInfo, ImagesOut, ImportOut,
+    ImportsOut, InsnOut, OpenArgs, Opened, ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut,
+    ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
     SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, VirOut,
 };
 
@@ -129,6 +131,32 @@ fn finish<T: Serialize>(answer: Answer<T>) -> Result<CallToolResult, McpError> {
     match answer {
         Ok((text, value)) => both(text, &value),
         Err(text) => Ok(refused(text)),
+    }
+}
+
+/// Уверенность словом — тем же, что печатает `vect-print`: клиент читает
+/// `"hypothesis"`, а не номер варианта.
+fn confidence_word(c: vect_decomp::signature::Confidence) -> String {
+    format!("{c:?}").to_lowercase()
+}
+
+/// Диагностики стадии как JSON. Вид — строкой по той же причине.
+fn diagnostics_out(ds: &[vect_decomp::Diagnostic]) -> Vec<DiagnosticOut> {
+    ds.iter()
+        .map(|d| DiagnosticOut {
+            kind: format!("{:?}", d.kind),
+            addr: d.addr,
+            message: d.message.clone(),
+        })
+        .collect()
+}
+
+/// Известное смещение SP или `None`: в JSON «неизвестно» и «потеряно»
+/// сливаются в `null`, а различает их текст — там у них разные слова.
+fn known_of(r: vect_decomp::Rel) -> Option<i64> {
+    match r {
+        vect_decomp::Rel::Known(k) => Some(k),
+        _ => None,
     }
 }
 
@@ -924,6 +952,134 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.read_ssa(&image, addr, raw, ctx.ct).await
+    }
+
+    #[tool(
+        name = "signature",
+        description = "Сигнатура функции: параметры, возврат, соглашение, сохраняемые регистры; текст — как `vectre signature`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        output_schema = schema_for_type::<SignatureOut>()
+    )]
+    async fn signature(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<SignatureOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let abi = abi_of(db, img);
+                let p = signature_of(db, img, f);
+                let text = vect_print::signature(&path, bits, addr, p, &abi);
+                let v = &p.value;
+                let out = SignatureOut {
+                    addr,
+                    convention: format!("{:?}", v.convention).to_lowercase(),
+                    convention_confidence: confidence_word(v.convention_confidence),
+                    confidence: confidence_word(v.confidence),
+                    params: v
+                        .params
+                        .iter()
+                        .map(|p| ParamOut {
+                            index: p.index,
+                            loc: vect_print::param_location(p.loc, &abi),
+                            kind: format!("{:?}", p.kind).to_lowercase(),
+                            size: p.size,
+                            confidence: confidence_word(p.confidence),
+                        })
+                        .collect(),
+                    confirmed: v.confirmed_count(),
+                    ret: v.ret.map(|r| RetOut {
+                        kind: format!("{:?}", r.kind).to_lowercase(),
+                        size: r.size,
+                        confidence: confidence_word(r.confidence),
+                    }),
+                    purge: v.purge,
+                    preserved: v
+                        .preserved
+                        .iter()
+                        .map(|vn| abi.name(*vn).map_or_else(|| format!("{vn}"), str::to_owned))
+                        .collect(),
+                    noreturn: v.noreturn,
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "frame",
+        description = "Кадр стека функции: слоты, точки вызова, выходы; текст — как `vectre frame`. Как и `signature`, отвечает на любую функцию — неполный ответ объясняется в `diagnostics`",
+        output_schema = schema_for_type::<FrameOut>()
+    )]
+    async fn frame(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<FrameOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let abi = abi_of(db, img);
+                let p = frame_of(db, img, f);
+                let text = vect_print::frame(&path, bits, addr, p, &abi);
+                let v = &p.value;
+                let exits = |xs: &[(u64, vect_decomp::Rel)]| -> Vec<ExitOut> {
+                    xs.iter().map(|(at, r)| ExitOut { at: *at, sp: known_of(*r) }).collect()
+                };
+                let out = FrameOut {
+                    addr,
+                    balanced: v.balanced,
+                    purge: v.purge,
+                    slots: v
+                        .slots
+                        .iter()
+                        .map(|s| SlotOut {
+                            offset: s.offset,
+                            size: s.size,
+                            kind: vect_print::slot_kind(&s.kind, &abi),
+                            reads: s.reads,
+                            writes: s.writes,
+                            indexed: s.indexed,
+                        })
+                        .collect(),
+                    calls: v
+                        .calls
+                        .iter()
+                        .map(|c| CallOut {
+                            at: c.at,
+                            sp: c.sp,
+                            target: c.target,
+                            stack_args: c.stack_args.iter().map(|a| (a.index, a.size)).collect(),
+                            cleanup: c.cleanup,
+                            purge: c.purge,
+                        })
+                        .collect(),
+                    returns: exits(&v.returns),
+                    tails: exits(&v.tails),
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
     }
 
     #[tool(

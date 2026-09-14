@@ -2348,6 +2348,7 @@ dependencies = [
  "vect-ir",
  "vect-lift",
  "vect-print",
+ "vect-symbols",
  "vect-vir-interp",
 ]
 
@@ -2447,6 +2448,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vect-db",
+ "vect-decomp",
  "vect-image",
  "vect-lift",
  "vect-print",
@@ -2458,6 +2460,7 @@ version = "0.1.0"
 dependencies = [
  "vect-analysis",
  "vect-db",
+ "vect-decomp",
  "vect-disasm",
  "vect-ir",
  "vect-lift",

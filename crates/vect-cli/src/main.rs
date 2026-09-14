@@ -15,7 +15,9 @@ use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
 use vect_db::queries::{
     Function, cfg as cfg_of, disassembler, functions as functions_of, vir_low, vir_ssa, vir_ssa_raw,
 };
-use vect_db::{Database, ImageInput, PageSource};
+use vect_db::{
+    Database, ImageInput, PageSource, abi_of, frame as frame_of, signature as signature_of,
+};
 use vect_lift::x86::X86Lifter;
 
 #[derive(Parser)]
@@ -57,6 +59,23 @@ enum Command {
         #[arg(long)]
         raw: bool,
     },
+    /// Сигнатура функции: параметры, возврат, соглашение, сохраняемые
+    /// регистры. Функция, которую разобрать не удалось, тоже получает ответ
+    /// — с диагностикой и кодом выхода 0 (запрос отвечает всегда).
+    Signature {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
+    /// Кадр стека функции: слоты, точки вызова, выходы. Как и `signature`,
+    /// отвечает на любую функцию — неполный ответ объясняется диагностикой.
+    Frame {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -96,6 +115,8 @@ fn main() -> Result<()> {
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Vir { path, addr } => vir(&path, addr),
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
+        Command::Signature { path, addr } => signature(&path, addr),
+        Command::Frame { path, addr } => frame(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
@@ -190,6 +211,37 @@ fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
         )
     );
     print!("{}", vect_print::ssa_body(lifted, ssa));
+    Ok(())
+}
+
+/// Сигнатура функции.
+///
+/// Отказ печатается как ответ, а не как ошибка: запрос отвечает на любую
+/// функцию (тотальность, спек §5.1), и то, чего он не смог, названо в
+/// диагностиках. Ошибкой остаётся одно — адрес, который не код: там
+/// отвечать не о чем.
+fn signature(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    let abi = abi_of(&db, img);
+    print!("{}", vect_print::signature(path, bits, addr, signature_of(&db, img, f), &abi));
+    Ok(())
+}
+
+/// Кадр стека функции — то же правило тотальности, что у `signature`.
+fn frame(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    let abi = abi_of(&db, img);
+    print!("{}", vect_print::frame(path, bits, addr, frame_of(&db, img, f), &abi));
     Ok(())
 }
 
