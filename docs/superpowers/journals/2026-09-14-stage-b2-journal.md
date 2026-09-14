@@ -272,3 +272,44 @@ blocks, done, diagnostics }`, `both(text, HighOut)`. Отказ / неполно
 `cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release`
 (`high_gate` зелёный, 23 именных lua не трогали).
 
+### Закрытие фазы B2
+
+HEAD `c25f042` на `stage-b2`, база `master` `b730da0`. Задачи 1–7 закрыты
+с task-ревью; два фикса (яйцо: снять неверное правило 5 и стенные часы;
+оракул 2′: LiveOut сквозь, потолок 333 → 23 имени). Whole-branch review:
+Ready, Critical 0, Important 0.
+
+Ворота фазы на `c25f042` (контроллер, `phase-gates.log`): `fmt`,
+`clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release`
+— все exit 0.
+
+| Метрика | Число |
+|---|---|
+| PDB функций корпуса | 4339 |
+| Compared/Same (оракул 2, база 2′) | 3215 |
+| Пропуск | 1124 |
+| Состояний | 32 |
+| Безымянных расхождений High vs SSA | **0** |
+| Именной остаток lua | **23** |
+| egraph exhausted | 0 |
+| MCP инструментов | **25** |
+| lua-x64-O2 Default / Fast | 724 ms / 256 ms |
+| kernel32 Default / Fast | 1.98 s / 1.01 s |
+
+### Что фаза честно оставляет
+
+Это не спрятанный потолок и не хвост Task 7 — границы стадии:
+
+| Что | Почему не «0» / не B3 |
+|---|---|
+| 23 lua (Piece/IntZExt, xmm LiveOut, SP-temp, OutOfFuel) | именной список; безымянный промах красный; спек всё ещё хочет 0 |
+| Регрессия *внутри* этих 23 не валит ворота | принятый рулинг Task 6; не prefix-потолок |
+| `emit_phi_edge_writes` на всех succs из предшественника | латентно vs `run_ssa`; 0 безымянных сегодня |
+| Нет trap-теста Refusal для `high` | запрос и CLI/MCP тотальны; юнит на ловушке не писали |
+| Правило egg 5 снято | wrapping-SF ≠ SETL; оракул поймал |
+| Fastcall / `.pdata` / noreturn-CFG | долги B1, не B2 |
+| `if`/`while`/C / типы сверх TypeHint | B3 / B4 / C |
+
+Merge не делался в этом абзаце — решение владельца ветки после Ready.
+
