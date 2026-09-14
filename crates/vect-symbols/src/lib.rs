@@ -41,7 +41,9 @@ pub struct PdbFunction {
 pub enum PdbConvention {
     /// `__cdecl` — `NEAR_C` (0x00).
     NearC,
-    /// `__fastcall` — `NEAR_FAST` (0x02).
+    /// `__fastcall` — `NEAR_FAST` (0x04). Не 0x02: под 0x02 в `CV_call_e`
+    /// стоит `NEAR_PASCAL`, и с ним `__fastcall` приходил как `Other(4)` —
+    /// ошибку нашёл замер задачи 7 на `conv-x86-Od`.
     NearFast,
     /// `__stdcall` — `NEAR_STD` (0x07).
     NearStd,
@@ -315,7 +317,7 @@ fn resolve_signature(
 
     let convention = match attributes.calling_convention() {
         0x00 => PdbConvention::NearC,
-        0x02 => PdbConvention::NearFast,
+        0x04 => PdbConvention::NearFast,
         0x07 => PdbConvention::NearStd,
         0x0b => PdbConvention::ThisCall,
         other => PdbConvention::Other(other),

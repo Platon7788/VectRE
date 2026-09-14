@@ -1,0 +1,479 @@
+//! Сигнатуры против PDB корпуса. Правда — типы процедур модулей корпуса
+//! (`pdb_signatures`, фильтр по `corpus_objects`, как в `corpus_gate` и
+//! `frame_gate`). Пять долей на бинарь под порогом, ещё две — печатью, и
+//! разбор промахов по механизмам прямо в выводе: регресс должен читаться с
+//! первой строки, а не из разницы средних.
+//!
+//! # Единица счёта
+//!
+//! Правда перечисляет типы, мы — позиции. Приводим к одному: **позиция —
+//! слот аргумента**, восемь байт на Win64 и четыре на x86. Поэтому `double`
+//! и `long long` на x86 занимают по две позиции, а на Win64 — по одной; и
+//! наш параметр (`index`, `size`) занимает `ceil(size / ptr)` позиций,
+//! начиная со своей. Считать восьмибайтовый стековый параметр x86 за одну
+//! позицию, когда правда считает его за две, значило бы мерить разными
+//! линейками: [`our_positions`] и [`pdb_positions`] обязаны быть одной.
+//!
+//! # Колонки
+//!
+//! - `conv` — соглашение совпало с `CV_call_e` PDB. Своя колонка, потому
+//!   что на x86 это сегодня самое слабое место вывода и прятать его в
+//!   среднем нельзя (см. `FLOORS`).
+//! - `count` — [`our_positions`] подтверждённых равно числу позиций правды.
+//! - `bracket` — подтверждённых ≤ правды ≤ всех наших: правда лежит между
+//!   тем, что мы доказали, и тем, что допустили.
+//! - `ret` — класс возврата совпал (включая «обоим void»).
+//! - `strict` — `conv` и `ret`, и все наши позиции совпали с правдой по
+//!   числу и по роду каждой.
+//! - `noreturn` — совпал флаг «не возвращает».
+//! - `refused` — сигнатур, у которых `done == false` (лифтер или SSA
+//!   отказали): на x86 это почти целиком x87, который лифтер не поднимает.
+
+mod common;
+use common::corpus::*;
+
+use std::collections::BTreeSet;
+
+use vect_db::queries::{Function, functions};
+use vect_db::{ImageInput, signature};
+use vect_decomp::abi::Convention;
+use vect_decomp::signature::{Confidence, Signature, ValueKind};
+use vect_symbols::{ArgClass, PdbArg, PdbConvention, PdbSignature, pdb_modules, pdb_signatures};
+
+/// Пороги на бинарь: (`бинарь`, `conv`, `count`, `ret`, `strict`,
+/// `noreturn`).
+///
+/// Заполнено **первым замером** задачи 7, а не желаемым: `conv` — ровно
+/// измеренное (с точностью печати), четыре остальные — измеренное минус
+/// 0.01. `noreturn` под порогом тоже: без него регресс «перестали видеть,
+/// что функция не возвращает» прошёл бы через ворота молча — на корпусе он
+/// сегодня 1.0000 всюду, кроме lua.
+///
+/// Бинаря нет в таблице — порога нет, только печать; так судятся `traps-*`:
+/// их CFG неполны намеренно, и стадия B3, разрешив таблицы переходов,
+/// сдвинет эти числа в обе стороны — порог тут мешал бы работе, а не ловил
+/// регресс.
+///
+/// **Чем держится каждое число.** Разбор с именами функций — в журнале
+/// (`## Задача 7`); коротко, по убыванию веса:
+///
+/// 1. *`xor reg, reg` читает регистр* — главная причина завышенного `count`
+///    на x64 `-O1`/`-O2` и ложного `Fastcall` на x86 `-O1`/`-O2`. Идиома
+///    обнуления читает свой операнд по-настоящему, значение при этом
+///    мёртвое: `sum_to(int)` из `loops-x64-O1` начинается с `xor eax,eax;
+///    xor edx,edx`, и `edx` становится **подтверждённым** вторым
+///    параметром. Отсюда `loops-x64-O1` `count` 0.375 и `loops-x86-O1`
+///    `conv` 0.25. Лечится либо сворачиванием `x ^ x` в ноль (лифтер), либо
+///    правилом «операция, чей результат не зависит от значения, регистра не
+///    читает» (ядро) — и то и другое требует рулинга, здесь не делалось.
+/// 2. *Возврат у void-функции* — мёртвая запись `eax`/`rax` перед `ret`
+///    неотличима от настоящего возврата, пока вызывающих нет или они
+///    результат не читают: `nothing` из `conv.c`, `fill`, `to_upper`, в lua
+///    — 237 функций на `-O2` и 422 на `-Od` (колонка `ret extra`). Это
+///    почти весь промах колонки `ret`.
+/// 3. *Окно исходящих аргументов достаёт до локальных вызывающего* — на
+///    x64 `-Od` `main` пишет свои локальные в `[rsp + 0x20 …]`, куда на
+///    Win64 кладут пятый и далее аргументы; одна такая запись даёт гипотезу
+///    о позиции 8–11, и пропуски до неё достраиваются. Отсюда `count()` 11
+///    у трёхаргументного `std3` и 12 у одноаргументного `chain_sum`. Бьёт
+///    по `strict`, не по `count`: подтверждённых ровно столько, сколько
+///    надо.
+/// 4. *x87 не поднимается* — `float-x86-*` целиком (шесть функций из семи)
+///    и `main`/`mixed`/`single` из `conv-x86-*`: `Unsupported("Fld")`, SSA
+///    нет, сигнатуры нет. Это отказ лифтера, а не вывода, и виден он
+///    колонкой `refused`. Он же гасит свидетельства вызывающих для всех
+///    остальных функций такого образа — их единственный вызывающий `main`.
+/// 5. *Ложный `Fastcall` на x86 помимо `xor`* — два механизма, названные
+///    замером задачи 5b и подтверждённые здесь: `push ecx` как резерв
+///    локальной при `-Od` (`dense`/`sparse`/`ranges` из `switch-x86-Od`,
+///    `die` из `conv-x86-Od`) и запись подрегистра `mov cl, x` (`wide` из
+///    `conv-x86-Od`, `rotl`, `fill`). Оба требуют побайтовой живости —
+///    работа за пределами B1.
+/// 6. *Неиспользуемый параметр* — `unused_second` из `conv.c`: читается
+///    только `a`, и подтвердить вторую позицию некому (см. п. 4).
+/// 7. *Агрегат по значению на x86* — `scale`/`weigh` из `structs-x86-*`:
+///    правда знает только forward-reference размера 0 (задача 6), а машина
+///    кладёт восемь байт двумя словами. Две точки зрения на одну запись;
+///    [`arg_positions`] считает такой аргумент за одну позицию и на x86
+///    заведомо занижает.
+///
+/// **У колонки `conv` зубы только на `conv-*`.** Проверено подменой: если
+/// вывод соглашения сломать так, что всё станет `Cdecl`, покраснеют ровно
+/// `conv-x86-{Od,O1,O2}` — на всём остальном корпусе `__cdecl` и есть
+/// правда, и потеря распознавания `__stdcall`/`__fastcall` там невидима.
+/// Ради этого `conv.c` в корпус и добавлена.
+const FLOORS: &[(&str, f64, f64, f64, f64, f64)] = &[
+    ("arrays-x64-O1.exe", 1.0000, 0.2756, 0.8470, 0.1328, 0.9899),
+    ("arrays-x64-O2.exe", 1.0000, 0.7042, 0.5613, 0.1328, 0.9899),
+    ("arrays-x64-Od.exe", 1.0000, 0.9899, 0.7042, 0.4185, 0.9899),
+    ("arrays-x86-O1.exe", 0.4285, 0.2756, 0.7042, 0.1328, 0.9899),
+    ("arrays-x86-O2.exe", 0.5713, 0.4185, 0.7042, 0.1328, 0.9899),
+    ("arrays-x86-Od.exe", 0.7142, 0.5613, 0.7042, 0.2756, 0.9899),
+    ("bits-x64-O1.exe", 1.0000, 0.8788, 0.9899, 0.8788, 0.9899),
+    ("bits-x64-O2.exe", 1.0000, 0.8788, 0.9899, 0.8788, 0.9899),
+    ("bits-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.8788, 0.9899),
+    ("bits-x86-O1.exe", 0.7777, 0.6566, 0.9899, 0.6566, 0.9899),
+    ("bits-x86-O2.exe", 0.7777, 0.6566, 0.9899, 0.6566, 0.9899),
+    ("bits-x86-Od.exe", 0.4443, 0.3232, 0.9899, 0.2121, 0.9899),
+    ("calls-x64-O1.exe", 1.0000, 0.8788, 0.9899, 0.7677, 0.9899),
+    ("calls-x64-O2.exe", 1.0000, 0.8788, 0.9899, 0.7677, 0.9899),
+    ("calls-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.8788, 0.9899),
+    ("calls-x86-O1.exe", 1.0000, 0.8788, 0.9899, 0.8788, 0.9899),
+    ("calls-x86-O2.exe", 1.0000, 0.8788, 0.9899, 0.8788, 0.9899),
+    ("calls-x86-Od.exe", 1.0000, 0.8788, 0.9899, 0.8788, 0.9899),
+    ("cond-x64-O1.exe", 1.0000, 0.8470, 0.9899, 0.8470, 0.9899),
+    ("cond-x64-O2.exe", 1.0000, 0.8470, 0.9899, 0.8470, 0.9899),
+    ("cond-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.8470, 0.9899),
+    ("cond-x86-O1.exe", 0.8570, 0.8470, 0.9899, 0.8470, 0.9899),
+    ("cond-x86-O2.exe", 0.8570, 0.8470, 0.9899, 0.8470, 0.9899),
+    ("cond-x86-Od.exe", 1.0000, 0.8470, 0.9899, 0.7042, 0.9899),
+    ("conv-x64-O1.exe", 1.0000, 0.8649, 0.9899, 0.8649, 0.9899),
+    ("conv-x64-O2.exe", 1.0000, 0.8649, 0.9899, 0.8649, 0.9899),
+    ("conv-x64-Od.exe", 1.0000, 0.9899, 0.9274, 0.8024, 0.9899),
+    ("conv-x86-O1.exe", 0.8124, 0.7399, 0.7399, 0.6149, 0.9899),
+    ("conv-x86-O2.exe", 0.8124, 0.7399, 0.7399, 0.6149, 0.9899),
+    ("conv-x86-Od.exe", 0.6874, 0.6149, 0.7399, 0.4899, 0.9899),
+    ("float-x64-O1.exe", 1.0000, 0.7042, 0.9899, 0.5613, 0.9899),
+    ("float-x64-O2.exe", 1.0000, 0.7042, 0.9899, 0.4185, 0.9899),
+    ("float-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.4185, 0.9899),
+    ("float-x86-O1.exe", 0.1428, 0.1328, 0.1328, 0.0000, 0.9899),
+    ("float-x86-O2.exe", 0.1428, 0.1328, 0.1328, 0.0000, 0.9899),
+    ("float-x86-Od.exe", 0.1428, 0.1328, 0.1328, 0.0000, 0.9899),
+    ("fptr-x64-O1.exe", 1.0000, 0.9066, 0.9899, 0.9066, 0.9899),
+    ("fptr-x64-O2.exe", 1.0000, 0.9066, 0.9899, 0.9066, 0.9899),
+    ("fptr-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.9066, 0.9899),
+    ("fptr-x86-O1.exe", 0.9166, 0.8232, 0.9899, 0.8232, 0.9899),
+    ("fptr-x86-O2.exe", 1.0000, 0.9066, 0.9899, 0.9066, 0.9899),
+    ("fptr-x86-Od.exe", 0.8332, 0.7399, 0.9899, 0.7399, 0.9899),
+    ("goto-x64-O1.exe", 1.0000, 0.9899, 0.9899, 0.7399, 0.9899),
+    ("goto-x64-O2.exe", 1.0000, 0.9899, 0.9899, 0.4899, 0.9899),
+    ("goto-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.7399, 0.9899),
+    ("goto-x86-O1.exe", 0.4999, 0.4899, 0.9899, 0.4899, 0.9899),
+    ("goto-x86-O2.exe", 1.0000, 0.7399, 0.9899, 0.4899, 0.9899),
+    ("goto-x86-Od.exe", 0.7499, 0.4899, 0.9899, 0.4899, 0.9899),
+    ("loops-x64-O1.exe", 1.0000, 0.3649, 0.9899, 0.3649, 0.9899),
+    ("loops-x64-O2.exe", 1.0000, 0.3649, 0.9899, 0.3649, 0.9899),
+    ("loops-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.8649, 0.9899),
+    ("loops-x86-O1.exe", 0.2499, 0.1149, 0.9899, 0.1149, 0.9899),
+    ("loops-x86-O2.exe", 0.3749, 0.2399, 0.9899, 0.2399, 0.9899),
+    ("loops-x86-Od.exe", 0.7499, 0.6149, 0.9899, 0.4899, 0.9899),
+    ("lua-x64-O2.exe", 1.0000, 0.6625, 0.6489, 0.1394, 0.9858),
+    ("lua-x64-Od.exe", 1.0000, 0.8140, 0.5930, 0.2910, 0.9715),
+    ("lua-x86-O2.exe", 0.8201, 0.7959, 0.6134, 0.4698, 0.9860),
+    ("lua-x86-Od.exe", 0.7446, 0.7235, 0.5696, 0.3641, 0.9715),
+    ("recursion-x64-O1.exe", 1.0000, 0.8470, 0.9899, 0.7042, 0.9899),
+    ("recursion-x64-O2.exe", 1.0000, 0.8470, 0.9899, 0.7042, 0.9899),
+    ("recursion-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.8470, 0.9899),
+    ("recursion-x86-O1.exe", 1.0000, 0.8470, 0.9899, 0.8470, 0.9899),
+    ("recursion-x86-O2.exe", 1.0000, 0.8470, 0.9899, 0.8470, 0.9899),
+    ("recursion-x86-Od.exe", 1.0000, 0.8470, 0.9899, 0.7042, 0.9899),
+    ("strings-x64-O1.exe", 1.0000, 0.5613, 0.8470, 0.4185, 0.9899),
+    ("strings-x64-O2.exe", 1.0000, 0.8470, 0.8470, 0.5613, 0.9899),
+    ("strings-x64-Od.exe", 1.0000, 0.9899, 0.8470, 0.7042, 0.9899),
+    ("strings-x86-O1.exe", 0.4285, 0.4185, 0.8470, 0.4185, 0.9899),
+    ("strings-x86-O2.exe", 0.5713, 0.5613, 0.8470, 0.4185, 0.9899),
+    ("strings-x86-Od.exe", 0.7142, 0.7042, 0.8470, 0.4185, 0.9899),
+    ("structs-x64-O1.exe", 1.0000, 0.8232, 0.8232, 0.4899, 0.9899),
+    ("structs-x64-O2.exe", 1.0000, 0.8232, 0.8232, 0.4899, 0.9899),
+    ("structs-x64-Od.exe", 1.0000, 0.9899, 0.8232, 0.3232, 0.9899),
+    ("structs-x86-O1.exe", 1.0000, 0.6566, 0.8232, 0.4899, 0.9899),
+    ("structs-x86-O2.exe", 1.0000, 0.6566, 0.8232, 0.4899, 0.9899),
+    ("structs-x86-Od.exe", 0.6666, 0.3232, 0.8232, 0.3232, 0.9899),
+    ("switch-x64-O1.exe", 1.0000, 0.6566, 0.9899, 0.6566, 0.9899),
+    ("switch-x64-O2.exe", 1.0000, 0.6566, 0.9899, 0.6566, 0.9899),
+    ("switch-x64-Od.exe", 1.0000, 0.9899, 0.9899, 0.8232, 0.9899),
+    ("switch-x86-O1.exe", 1.0000, 0.8232, 0.9899, 0.8232, 0.9899),
+    ("switch-x86-O2.exe", 0.8332, 0.6566, 0.9899, 0.6566, 0.9899),
+    ("switch-x86-Od.exe", 0.4999, 0.3232, 0.9899, 0.3232, 0.9899),
+];
+
+/// Одна строка замера — доли считаются от `total`.
+#[derive(Default)]
+struct Tally {
+    total: usize,
+    refused: usize,
+    conv: usize,
+    count_confirmed: usize,
+    count_bracket: usize,
+    ret: usize,
+    strict: usize,
+    noreturn_ok: usize,
+    /// Промахи соглашения: мы сказали `Fastcall`, правда — `__cdecl`.
+    false_fastcall: usize,
+    /// Промахи возврата: правда `void`, у нас значение.
+    ret_extra: usize,
+    /// Промахи возврата: правда со значением, у нас `None`.
+    ret_missing: usize,
+    /// Промахи числа: подтверждено **больше** позиций, чем в правде, —
+    /// свидетельство есть там, где параметра нет.
+    count_over: usize,
+    /// Промахи числа: подтверждено меньше — параметр есть, доказать нечем.
+    count_under: usize,
+}
+
+fn share(n: usize, total: usize) -> f64 {
+    if total == 0 { 1.0 } else { n as f64 / total as f64 }
+}
+
+/// Как соглашение B1 называется на языке PDB. `Unknown` — отказ, а не
+/// соглашение: сверять нечего, и запись идёт в промах.
+fn our_convention(c: Convention) -> Option<PdbConvention> {
+    match c {
+        // На x64 соглашение одно, и MSVC записывает его тем же `NEAR_C`:
+        // `__stdcall`/`__fastcall` там игнорируются компилятором.
+        Convention::Win64 | Convention::Cdecl => Some(PdbConvention::NearC),
+        Convention::Stdcall => Some(PdbConvention::NearStd),
+        Convention::Fastcall => Some(PdbConvention::NearFast),
+        Convention::Unknown => None,
+    }
+}
+
+fn class_of(k: ValueKind) -> ArgClass {
+    match k {
+        ValueKind::Int => ArgClass::Int,
+        ValueKind::Float => ArgClass::Float,
+    }
+}
+
+/// Агрегат правды сводится к `Int`: B1 знает два регистровых файла, и
+/// агрегат едет либо в общем регистре, либо скрытым указателем — и то и
+/// другое для нас `Int`.
+fn same_class(ours: ArgClass, pdb: ArgClass) -> bool {
+    ours == pdb || (ours == ArgClass::Int && pdb == ArgClass::Struct)
+}
+
+/// Сколько позиций занимают аргументы прототипа (см. «Единица счёта»).
+fn pdb_positions(sig: &PdbSignature, bits: u32) -> usize {
+    sig.args.iter().map(|a| arg_positions(a, bits)).sum()
+}
+
+/// Сколько позиций занимает один аргумент правды.
+///
+/// Агрегат по значению — особый случай, и он **занижен**: MSVC ссылается на
+/// тип параметра forward-reference'ом, у которого `size == 0` (задача 6), и
+/// настоящей ширины в правде нет. Считаем его за одну позицию — верно на
+/// Win64 (регистр или скрытый указатель) и мало на x86, где восьмибайтовый
+/// `struct point` кладётся двумя словами. Это две точки зрения на одну
+/// запись, а не ошибка правды.
+fn arg_positions(a: &PdbArg, bits: u32) -> usize {
+    let ptr = bits / 8;
+    let size = if a.class == ArgClass::Struct && a.size == 0 { ptr } else { a.size };
+    (size.max(1) as usize).div_ceil(ptr as usize)
+}
+
+/// Сколько позиций занимает наш список параметров: наибольшее «индекс плюс
+/// ширина в позициях». Стековый `double` x86 стоит на позиции `i` и
+/// занимает `i` и `i + 1` — ровно так же, как его считает правда.
+fn our_positions(s: &Signature, bits: u32, only_confirmed: bool) -> usize {
+    let ptr = (bits / 8) as usize;
+    s.params
+        .iter()
+        .filter(|p| !only_confirmed || p.confidence == Confidence::Confirmed)
+        .map(|p| p.index + usize::from(p.size).max(1).div_ceil(ptr))
+        .max()
+        .unwrap_or(0)
+}
+
+fn show_ours(s: &Signature, positions: usize, confirmed: usize) -> String {
+    format!(
+        "{:?}/{:?} positions {positions} confirmed {confirmed} ret {:?} purge {} noreturn {}",
+        s.convention,
+        s.convention_confidence,
+        s.ret.map(|r| (r.kind, r.size)),
+        s.purge,
+        s.noreturn
+    )
+}
+
+fn show_pdb(t: &PdbSignature, positions: usize) -> String {
+    format!(
+        "{:?} args {:?} positions {positions} ret {:?} variadic {} noreturn {}",
+        t.convention,
+        t.args.iter().map(|a| (a.class, a.size)).collect::<Vec<_>>(),
+        t.ret.map(|r| (r.class, r.size)),
+        t.variadic,
+        t.noreturn
+    )
+}
+
+/// Адреса процедур из модулей корпуса — то же множество, что судят
+/// `corpus_gate` и `frame_gate` (без CRT).
+fn corpus_addrs(exe: &std::path::Path, pdb_bytes: &[u8], base: u64) -> BTreeSet<u64> {
+    let objects = corpus_objects(exe);
+    pdb_modules(pdb_bytes, base)
+        .unwrap()
+        .iter()
+        .filter(|m| objects.contains(&module_file(&m.name)))
+        .flat_map(|m| m.functions.iter().map(|f| f.addr))
+        .collect()
+}
+
+#[test]
+fn signatures_match_the_pdb_on_every_corpus_binary() {
+    let pairs = corpus_pairs();
+    assert!(!pairs.is_empty(), "corpus/build is empty — run `cargo xtask corpus`");
+    let mut violations: Vec<String> = Vec::new();
+    for (exe, pdb) in pairs {
+        let name = exe.file_name().unwrap().to_str().unwrap().to_owned();
+        let file = std::fs::read(&exe).unwrap();
+        let (db, img): (vect_db::Database, ImageInput) = vect_db::open(&file).unwrap();
+        let bits = img.parsed(&db).bits();
+        let base = img.parsed(&db).base();
+        let pdb_bytes = std::fs::read(&pdb).unwrap();
+
+        let addrs = corpus_addrs(&exe, &pdb_bytes, base);
+        let truth: Vec<PdbSignature> = pdb_signatures(&pdb_bytes, base)
+            .unwrap()
+            .into_iter()
+            .filter(|s| addrs.contains(&s.addr))
+            .collect();
+        assert!(!truth.is_empty(), "{}: no corpus prototypes in the PDB", exe.display());
+        let found: BTreeSet<u64> = functions(&db, img).iter().copied().collect();
+
+        let mut t = Tally::default();
+        let mut misses: Vec<String> = Vec::new();
+        for p in &truth {
+            t.total += 1;
+            if !found.contains(&p.addr) {
+                misses.push(format!("{}: not a function of ours", p.name));
+                continue;
+            }
+            let partial = signature(&db, img, Function::new(&db, p.addr));
+            let s = &partial.value;
+            t.refused += usize::from(!partial.done);
+            let positions = pdb_positions(p, bits);
+            let ours = our_positions(s, bits, false);
+            let confirmed = our_positions(s, bits, true);
+
+            let conv = our_convention(s.convention) == Some(p.convention);
+            let ret = match (s.ret.map(|r| class_of(r.kind)), p.ret.map(|r| r.class)) {
+                (None, None) => true,
+                (Some(o), Some(pc)) => same_class(o, pc),
+                (Some(_), None) => {
+                    t.ret_extra += 1;
+                    false
+                }
+                (None, Some(_)) => {
+                    t.ret_missing += 1;
+                    false
+                }
+            };
+            // Род каждой позиции правды — по нашему параметру, стоящему на
+            // ней; широкий аргумент x86 занимает две, класс сверяем по первой.
+            let mut at = 0usize;
+            let kinds = ours == positions
+                && p.args.iter().all(|a| {
+                    let ok =
+                        s.params.get(at).is_some_and(|q| same_class(class_of(q.kind), a.class));
+                    at += arg_positions(a, bits);
+                    ok
+                });
+            let strict = conv && kinds && ret;
+
+            t.conv += usize::from(conv);
+            t.false_fastcall += usize::from(
+                !conv
+                    && s.convention == Convention::Fastcall
+                    && p.convention == PdbConvention::NearC,
+            );
+            t.count_confirmed += usize::from(confirmed == positions);
+            t.count_over += usize::from(confirmed > positions);
+            t.count_under += usize::from(confirmed < positions);
+            t.count_bracket += usize::from(confirmed <= positions && positions <= ours);
+            t.ret += usize::from(ret);
+            t.strict += usize::from(strict);
+            t.noreturn_ok += usize::from(s.noreturn == p.noreturn);
+            if !strict {
+                misses.push(format!(
+                    "{}: ours {} vs pdb {}",
+                    p.name,
+                    show_ours(s, ours, confirmed),
+                    show_pdb(p, positions)
+                ));
+            }
+        }
+
+        let (conv, count, ret, strict) = (
+            share(t.conv, t.total),
+            share(t.count_confirmed, t.total),
+            share(t.ret, t.total),
+            share(t.strict, t.total),
+        );
+        eprintln!(
+            "{name}: n {} conv {conv:.4} count {count:.4} bracket {:.4} ret {ret:.4} strict {strict:.4} noreturn {:.4} | refused {} false-fastcall {} ret extra {} missing {} count over {} under {}",
+            t.total,
+            share(t.count_bracket, t.total),
+            share(t.noreturn_ok, t.total),
+            t.refused,
+            t.false_fastcall,
+            t.ret_extra,
+            t.ret_missing,
+            t.count_over,
+            t.count_under,
+        );
+        for m in misses.iter().take(10) {
+            eprintln!("    {m}");
+        }
+
+        if let Some(&(_, fc, fcount, fr, fs, fnoret)) = FLOORS.iter().find(|(n, ..)| *n == name) {
+            for (what, got, floor) in [
+                ("conv", conv, fc),
+                ("count", count, fcount),
+                ("ret", ret, fr),
+                ("strict", strict, fs),
+                ("noreturn", share(t.noreturn_ok, t.total), fnoret),
+            ] {
+                if got + 1e-9 < floor {
+                    violations.push(format!("{name}: {what} {got:.4} < floor {floor:.4}"));
+                }
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+}
+
+// ── Время (метрика 4 журнала; ворота скорости — B4) ──────────────────────────
+
+/// Сигнатуры всех функций образа на чистой базе: сколько это времени и
+/// сколько исполнений `signature` на функцию. Второе число — цена цикла по
+/// графу вызовов: единица значит «каждая функция посчитана ровно раз».
+fn time_signatures(path: &std::path::Path) {
+    let Ok(file) = std::fs::read(path) else {
+        eprintln!("skipping {}: not present on this host", path.display());
+        return;
+    };
+    let (db, img) = vect_db::open(&file).expect("valid PE");
+    // Прогрев: обнаружение функций и всё, от чего зависит `signature`, кроме
+    // самой `signature`, — иначе в замер попадёт разбор образа.
+    let entries: Vec<u64> = functions(&db, img).clone();
+    for &e in &entries {
+        let _ = vect_db::frame(&db, img, Function::new(&db, e));
+    }
+    db.take_executed();
+
+    let started = std::time::Instant::now();
+    for &e in &entries {
+        let _ = signature(&db, img, Function::new(&db, e));
+    }
+    let elapsed = started.elapsed();
+    let executed = db.take_executed().iter().filter(|e| e.starts_with("signature(")).count();
+    eprintln!(
+        "{}: {} functions, signature in {elapsed:?} ({:.1} µs each), executed {executed} (×{:.3})",
+        path.display(),
+        entries.len(),
+        elapsed.as_secs_f64() * 1e6 / entries.len().max(1) as f64,
+        executed as f64 / entries.len().max(1) as f64,
+    );
+}
+
+#[test]
+#[ignore = "замер времени, не ворота: запускать `-- --ignored --nocapture`"]
+fn time_signatures_of_lua_x64_o2() {
+    time_signatures(&corpus_dir().join("build").join("lua-x64-O2.exe"));
+}
+
+#[test]
+#[ignore = "замер времени, не ворота: запускать `-- --ignored --nocapture`"]
+fn time_signatures_of_kernel32_if_it_is_on_this_host() {
+    time_signatures(std::path::Path::new(r"C:\Windows\System32\kernel32.dll"));
+}

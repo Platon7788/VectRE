@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use vect_symbols::{
-    ArgClass, PdbArg, PdbConvention, pdb_functions, pdb_modules, pdb_public_functions,
-    pdb_signatures,
+    ArgClass, PdbArg, PdbConvention, PdbSignature, pdb_functions, pdb_modules,
+    pdb_public_functions, pdb_signatures,
 };
 
 const BASE: u64 = 0x1_4000_0000;
@@ -236,4 +236,41 @@ fn a_bare_char_pointer_takes_the_pointer_width_of_the_image() {
     assert_eq!(up86.args, vec![PdbArg { class: ArgClass::Int, size: 4 }]);
     assert_eq!(up64.ret, None); // void
     assert_eq!(up86.ret, None);
+}
+
+#[test]
+fn stdcall_and_fastcall_of_conv_are_the_near_std_and_near_fast_codes() {
+    // conv.c: std3/std1 — `__stdcall`, fast1/fast3 — `__fastcall`, cdecl4 и
+    // остальные — `__cdecl`. Замер задачи 7 на этом и поймал ошибку таблицы:
+    // `CV_call_e` кодирует `NEAR_FAST` числом 0x04, а 0x02 — это
+    // `NEAR_PASCAL`; `__fastcall` приходил в ворота как `Other(4)`, то есть
+    // правда объявляла соглашение неизвестным там, где оно в PDB записано.
+    // На x64 `__stdcall`/`__fastcall` компилятор игнорирует — все `NearC`.
+    let x86 = pdb_signatures(&corpus_pdb("conv-x86-Od.pdb"), BASE32).unwrap();
+    let x64 = pdb_signatures(&corpus_pdb("conv-x64-Od.pdb"), BASE).unwrap();
+    let by = |sigs: &[PdbSignature], n: &str| {
+        sigs.iter().find(|s| s.name == n).unwrap_or_else(|| panic!("{n}")).clone()
+    };
+    for n in ["std1", "std3"] {
+        assert_eq!(by(&x86, n).convention, PdbConvention::NearStd, "{n} x86");
+    }
+    for n in ["fast1", "fast3"] {
+        assert_eq!(by(&x86, n).convention, PdbConvention::NearFast, "{n} x86");
+    }
+    assert_eq!(by(&x86, "cdecl4").convention, PdbConvention::NearC);
+    for n in ["std3", "fast3", "cdecl4"] {
+        assert_eq!(by(&x64, n).convention, PdbConvention::NearC, "{n} x64");
+    }
+    // `die` помечен `__declspec(noreturn)` в обеих разрядностях.
+    assert!(by(&x86, "die").noreturn && by(&x64, "die").noreturn);
+    // `nothing(int *out, int v)` — void; `single(float, float)` — Float 4.
+    assert_eq!(by(&x64, "nothing").ret, None);
+    assert_eq!(by(&x64, "single").ret, Some(PdbArg { class: ArgClass::Float, size: 4 }));
+    assert_eq!(
+        by(&x64, "single").args,
+        vec![
+            PdbArg { class: ArgClass::Float, size: 4 },
+            PdbArg { class: ArgClass::Float, size: 4 },
+        ]
+    );
 }

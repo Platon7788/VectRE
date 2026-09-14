@@ -305,6 +305,115 @@ fn a_recursive_function_converges_without_exhausting_the_budget() {
     assert!(again.is_empty(), "{again:?}");
 }
 
+// ── Задача 7: соглашения x86 и смешанные аргументы на `conv.c` ───────────
+
+/// `conv-x86-Od.exe`: три соглашения x86 на функциях, которые их правда
+/// объявляют (`corpus/src/conv.c`), — то, чего в корпусе не было до задачи 7.
+///
+/// `__stdcall` и `__fastcall` вывод берёт из `ret imm`: `std3` снимает
+/// двенадцать байт (три `int`), `std1` — четыре, `fast3` — четыре (два
+/// аргумента уехали в `ecx`/`edx`, третий остался на стеке). `fast1` снимать
+/// нечего, и соглашение у неё — гипотеза по использованному `ecx`; вторая
+/// позиция достраивается парой к первой, потому что регистровых у
+/// `__fastcall` ровно две. `cdecl4` не снимает ничего и стоит на стеке
+/// целиком.
+///
+/// Уверенность возврата у всех — `Hypothesis`: в `conv-x86-*` их зовёт один
+/// `main`, а его SSA не строится (x87 в `(int)mixed(...)`, `Unsupported`),
+/// так что свидетельств вызывающего в этом образе нет ни у кого. Это же
+/// объясняет, почему у `unused_second(a, b)` одна позиция вместо двух:
+/// читается только `a`, а подтвердить вторую некому. У `unused_first(a, b)`
+/// позиций две — вторую читают, а первая достроена пропуском.
+#[test]
+fn the_three_x86_conventions_of_conv_are_read_off_the_stack_purge() {
+    let c = open_corpus("conv-x86-Od.exe");
+    for (name, conv, purge, arity) in [
+        ("std3", Convention::Stdcall, 12, 3),
+        ("std1", Convention::Stdcall, 4, 1),
+        ("fast3", Convention::Fastcall, 4, 3),
+        ("cdecl4", Convention::Cdecl, 0, 4),
+        ("seven", Convention::Cdecl, 0, 7),
+    ] {
+        let s = c.sig(name);
+        assert!(s.done, "{name}: {:?}", s.diagnostics);
+        assert_eq!(s.value.convention, conv, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.purge, purge, "{name}");
+        assert_eq!(s.value.count(), arity, "{name}: {:?}", s.value.params);
+        assert_eq!(s.value.confirmed_count(), arity, "{name}: {:?}", s.value.params);
+    }
+    // `__fastcall`: два регистра, потом стек — третий аргумент по `[esp+4]`.
+    let fast3 = c.sig("fast3");
+    assert!(matches!(fast3.value.params[0].loc, ParamLoc::Reg(_)));
+    assert!(matches!(fast3.value.params[1].loc, ParamLoc::Reg(_)));
+    assert_eq!(fast3.value.params[2].loc, ParamLoc::Stack { offset: 4 });
+    // `fast1(int)`: соглашение — гипотеза (снимать нечего), позиций две.
+    let fast1 = c.sig("fast1");
+    assert_eq!(fast1.value.convention, Convention::Fastcall);
+    assert_eq!(fast1.value.convention_confidence, Confidence::Hypothesis);
+    assert_eq!((fast1.value.count(), fast1.value.confirmed_count()), (2, 1));
+    // `std3` снимает аргументы сам — соглашение подтверждено, а не гипотеза.
+    assert_eq!(c.sig("std3").value.convention_confidence, Confidence::Confirmed);
+
+    let unused_second = c.sig("unused_second");
+    assert_eq!(unused_second.value.count(), 1, "{:?}", unused_second.value.params);
+    let unused_first = c.sig("unused_first");
+    assert_eq!(unused_first.value.count(), 2, "{:?}", unused_first.value.params);
+    assert_eq!(unused_first.value.params[0].confidence, Confidence::Hypothesis);
+    assert_eq!(unused_first.value.params[1].confidence, Confidence::Confirmed);
+    // x87 в `main` лифтер не поднимает — отказ, а не сигнатура.
+    let main = c.sig("main");
+    assert!(!main.done, "{:?}", main.diagnostics);
+    assert_eq!(main.value.convention, Convention::Unknown);
+}
+
+/// `conv-x64-Od.exe`: на Win64 `__stdcall`/`__fastcall` компилятор
+/// игнорирует, и мерить там нечего, зато видны смешанные int/double и
+/// `noreturn`.
+///
+/// `mixed(int, double, int, double)` — позиции 1 и 3 вещественные (`xmm1`,
+/// `xmm3`), 0 и 2 целые: на Win64 позиция одна на оба регистровых файла, и
+/// правило «`int_args[i]` использован → Int, `float_args[i]` → Float»
+/// раскладывает их по родам без единой гипотезы. `single(float, float)`
+/// возвращает `Float` шириной 4 — ширину даёт `Piece`/`IntZExt` над
+/// четырёхбайтовым куском, а не `ptr`.
+///
+/// `die` помечена `__declspec(noreturn)`, и обе разрядности отвечают
+/// `noreturn == true`. При этом `done == false`: у функции нет ни `Return`,
+/// ни хвостового перехода (тело кончается `jmp $`), и кадр честно говорит
+/// «в функции нет выхода». Это и есть форма, по которой `noreturn` выводится
+/// сегодня, — утверждается фактическое, а не желаемое.
+#[test]
+fn mixed_int_and_double_parameters_land_in_the_right_files_on_win64() {
+    let c = open_corpus("conv-x64-Od.exe");
+    let mixed = c.sig("mixed");
+    assert!(mixed.done, "{:?}", mixed.diagnostics);
+    assert_eq!(mixed.value.count(), 4, "{:?}", mixed.value.params);
+    let kinds: Vec<ValueKind> = mixed.value.params.iter().map(|p| p.kind).collect();
+    assert_eq!(kinds, [ValueKind::Int, ValueKind::Float, ValueKind::Int, ValueKind::Float]);
+    assert!(mixed.value.params.iter().all(|p| p.confidence == Confidence::Confirmed));
+    assert_eq!(mixed.value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 8)));
+
+    let single = c.sig("single");
+    assert_eq!(
+        single.value.params.iter().map(|p| p.kind).collect::<Vec<_>>(),
+        [ValueKind::Float, ValueKind::Float]
+    );
+    assert_eq!(single.value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Float, 4)));
+
+    // `long long wide(int)` — целый возврат шириной 8; `void nothing(...)` —
+    // возврат есть и он ложный: мёртвая запись `rax` перед `ret` неотличима
+    // от настоящей (замер задачи 7, главная причина промахов колонки `ret`).
+    assert_eq!(c.sig("wide").value.ret.map(|r| (r.kind, r.size)), Some((ValueKind::Int, 8)));
+    assert!(c.sig("nothing").value.ret.is_some(), "void, а мы отвечаем значением");
+
+    let die = c.sig("die");
+    assert!(die.value.noreturn, "die: {:?}", die.value);
+    assert!(!die.done, "die: у функции нет выхода — кадр не сбалансирован");
+    assert_eq!(die.value.ret, None);
+    // То же на x86 — `noreturn` от разрядности не зависит.
+    assert!(open_corpus("conv-x86-Od.exe").sig("die").value.noreturn);
+}
+
 /// Потолок итераций: [`cap_cycle`] ниже потолка отдаёт значение итерации, на
 /// потолке — прошлое значение с `BudgetExhausted`, и второй раз — то же
 /// самое (иначе salsa не увидит сходимости).

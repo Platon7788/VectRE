@@ -148,14 +148,17 @@ fn functions_match_the_pdb_on_every_corpus_binary() {
 //
 // `corpus/build/traps-<arch>-Od.exe` — девять функций с приёмами, на которых
 // статические инструменты застревают (`corpus/traps/`). Ворота здесь двух
-// родов. Тотальность: каждая найденная функция даёт CFG, VIR-Low и SSA
-// (`Ok` или `Err` — оба законны) без паники и в бюджете. И по одному тесту
-// на ловушку — что ядра B0 делают с ней сегодня, адрес — из PDB по имени.
+// родов. Тотальность: каждая найденная функция даёт CFG, VIR-Low, SSA, а с
+// задачи 7 — ещё кадр и сигнатуру (`Ok`/`Err` и `done`/`!done` — всё
+// законно) без паники и в бюджете; имя теста осталось прежним — на него
+// ссылаются журнал и план B0. И по одному тесту на ловушку — что ядра B0
+// делают с ней сегодня, адрес — из PDB по имени.
 // Где ядра не дотягивают (цель `push/ret` не прослежена, тела `case` за
 // таблицей переходов не в CFG), тест утверждает нынешнее честное поведение
 // и говорит, что стадия B3 его изменит; пустых утверждений нет.
 
 use vect_db::queries::{Function, cfg, vir_low, vir_ssa};
+use vect_db::{frame, signature};
 use vect_ir::OpCode;
 
 #[test]
@@ -170,12 +173,24 @@ fn every_trap_function_yields_cfg_low_and_ssa_without_panicking_inside_budget() 
             let low = vir_low(&t.db, t.img, func);
             // Ok или Err — оба законны; паника — нет.
             let ssa = vir_ssa(&t.db, t.img, func);
+            // Кадр и сигнатура (B1, задача 7) — та же тотальность: у ловушки
+            // нет обязательства сойтись, но есть обязательство ответить.
+            // `Partial` несёт `done` и причины; и то и другое печатается.
+            let fr = frame(&t.db, t.img, func);
+            let sig = signature(&t.db, t.img, func);
             eprintln!(
-                "{} {f:#x}: blocks {}, refused {}, ssa {}",
+                "{} {f:#x}: blocks {}, refused {}, ssa {}, frame done {} ({:?}), signature done {} {:?}/{:?} params {} ({:?})",
                 t.arch,
                 cfg.blocks().count(),
                 low.refused.len(),
-                ssa.is_ok()
+                ssa.is_ok(),
+                fr.done,
+                fr.diagnostics.iter().map(|d| &d.kind).collect::<Vec<_>>(),
+                sig.done,
+                sig.value.convention,
+                sig.value.confidence,
+                sig.value.count(),
+                sig.diagnostics.iter().map(|d| &d.kind).collect::<Vec<_>>(),
             );
         }
         let budget = vect_decomp::Budget::for_profile(vect_decomp::Profile::Default);
