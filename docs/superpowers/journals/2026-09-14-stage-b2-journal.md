@@ -248,3 +248,27 @@ egg 0.11; в граф только `Op`/`Const`/`Var`, `Load` — непрозр
 свёрнутый Piece/IntZExt, xmm LiveOut, SP-temp, OutOfFuel на цикле. Ворота
 падают на безымянном промахе, не на числе.
 
+### Задача 7 — печать, CLI, MCP
+
+`pub fn high(path, bits, addr, &Partial<HighFunc>) -> String` в `vect-print`.
+Заголовок `complete`/`partial` из `done`; переменные `name origin hint`
+(`a0 param 0 uint:8`, `v0 live rax uint:8`); блоки по `start`; операторы
+деревьями (`v0 = a0 + 1:8`, `return v0`, `[a0] = 1:8`, `call 0x…(…)`,
+`cbranch`/`goto`/`leave` — без `if`/`while`). Диагностики `none`, когда пусто.
+`HighFunc::intern_var` — пара `intern`: иначе `VarId` снаружи не собрать.
+
+CLI `vectre high <path> <addr>` — копия `signature`: пустой CFG →
+`bail!("{addr:#x} is not executable code in {path}")`; иначе печать даже
+при `done == false` (код 0). MCP инструмент `high`, `HighOut { addr, vars,
+blocks, done, diagnostics }`, `both(text, HighOut)`. Отказ / неполнота —
+не `is_error`; адрес не код — `is_error`, тот же текст. Инструментов 25.
+
+Тест формата — ручной `HighFunc` (`high_print_test`), не корпус. CLI smoke —
+`calls-x64-Od` / `two` из PDB. `mirror_test` точки входа пяти образов
+зеркалит CLI; `docs_test` len 25; `tools_test` — не-код `is_error`,
+неполный `signature` не делает `high` ошибкой.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release`
+(`high_gate` зелёный, 23 именных lua не трогали).
+

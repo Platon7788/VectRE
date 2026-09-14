@@ -15,7 +15,7 @@ use std::time::Duration;
 use vect_analysis::{CodeSource, Refusal};
 use vect_db::{Census, SsaCensus};
 use vect_disasm::Disassembler;
-use vect_ir::{BasicBlock, Cfg};
+use vect_ir::{BasicBlock, BlockId, Cfg, OpCode, Space, Varnode};
 use vect_lift::x86::X86Lifter;
 
 /// Текст подкоманды `ssa` (тело) — расшифровка интринсиков и строка метрик
@@ -279,6 +279,7 @@ pub fn ssa_census(path: &str, bits: u32, c: &SsaCensus, elapsed: Option<Duration
 // разная: соглашение может быть подтверждено, а третий параметр — только
 // предположен.
 
+use vect_decomp::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarOrigin};
 use vect_decomp::signature::{Confidence, Param, ParamLoc, Return, Signature, ValueKind};
 use vect_decomp::{Abi, CallSite, Convention, Diagnostic, Frame, Partial, Rel, Slot, SlotKind};
 
@@ -479,5 +480,184 @@ pub fn frame(path: &str, bits: u32, addr: u64, f: &Partial<Frame>, abi: &Abi) ->
         let _ = writeln!(out, "    {at:#x} {}", rel_text(*r));
     }
     out.push_str(&diagnostics_text(&f.diagnostics));
+    out
+}
+
+// ── VIR-High (стадия B2) ─────────────────────────────────────────────────────
+//
+// Текст `vectre high` и инструмента MCP `high` — одни и те же байты, как у
+// `signature`/`frame`. Деревья, не линейная SSA; C-синтаксиса (`if`/`while`)
+// нет — структурирование это B3.
+
+/// Происхождение переменной High: `param 0`, `live rax`, `frame -40`, `scratch`.
+pub fn high_origin(origin: VarOrigin, abi: &Abi) -> String {
+    match origin {
+        VarOrigin::Param { index } => format!("param {index}"),
+        VarOrigin::Frame { offset } => format!("frame {offset}"),
+        VarOrigin::LiveOut { slot } => format!("live {}", live_name(abi, slot)),
+        VarOrigin::Scratch => "scratch".to_owned(),
+    }
+}
+
+/// Намёк на тип: `uint:8`, `int:4`, `ptr:8`, `unk:8`.
+pub fn high_hint(hint: TypeHint) -> String {
+    match hint {
+        TypeHint::Unsigned { size } => format!("uint:{size}"),
+        TypeHint::Signed { size } => format!("int:{size}"),
+        TypeHint::Pointer { size } => format!("ptr:{size}"),
+        TypeHint::Unknown { size } => format!("unk:{size}"),
+    }
+}
+
+fn live_name(abi: &Abi, slot: u64) -> String {
+    for size in [8u16, 16] {
+        let vn = Varnode { space: Space::Register, offset: slot, size };
+        if let Some(n) = abi.name(vn) {
+            return n.to_owned();
+        }
+    }
+    format!("{slot}")
+}
+
+fn block_start(h: &HighFunc, id: BlockId) -> u64 {
+    h.blocks.iter().find(|b| b.id == id).map(|b| b.start).unwrap_or(0)
+}
+
+fn expr_text(h: &HighFunc, e: ExprId, paren: bool) -> String {
+    match h.expr(e) {
+        ExprKind::Const { value, size } => format!("{value}:{size}"),
+        ExprKind::Var(id) => h.vars[id.index()].name.clone(),
+        ExprKind::Load { addr, size, .. } => {
+            let t = format!("[{}]:{size}", expr_text(h, *addr, false));
+            if paren { format!("({t})") } else { t }
+        }
+        ExprKind::Op { code, args, size } => {
+            let t = op_text(h, *code, args, *size);
+            if paren { format!("({t})") } else { t }
+        }
+    }
+}
+
+fn op_text(h: &HighFunc, code: OpCode, args: &[ExprId], size: u16) -> String {
+    let a = |i: usize, paren: bool| {
+        args.get(i).map(|e| expr_text(h, *e, paren)).unwrap_or_else(|| "?".to_owned())
+    };
+    match code {
+        OpCode::Copy => a(0, false),
+        OpCode::IntAdd => format!("{} + {}", a(0, true), a(1, true)),
+        OpCode::IntSub => format!("{} - {}", a(0, true), a(1, true)),
+        OpCode::IntMult => format!("{} * {}", a(0, true), a(1, true)),
+        OpCode::IntNegate => format!("-{}", a(0, true)),
+        OpCode::IntNot => format!("~{}", a(0, true)),
+        OpCode::IntAnd => format!("{} & {}", a(0, true), a(1, true)),
+        OpCode::IntOr => format!("{} | {}", a(0, true), a(1, true)),
+        OpCode::IntXor => format!("{} ^ {}", a(0, true), a(1, true)),
+        OpCode::IntLeft => format!("{} << {}", a(0, true), a(1, true)),
+        OpCode::IntRight => format!("{} >> {}", a(0, true), a(1, true)),
+        OpCode::IntSRight => format!("{} s>> {}", a(0, true), a(1, true)),
+        OpCode::IntDiv => format!("{} / {}", a(0, true), a(1, true)),
+        OpCode::IntSDiv => format!("{} s/ {}", a(0, true), a(1, true)),
+        OpCode::IntRem => format!("{} % {}", a(0, true), a(1, true)),
+        OpCode::IntSRem => format!("{} s% {}", a(0, true), a(1, true)),
+        OpCode::IntEqual => format!("{} == {}", a(0, true), a(1, true)),
+        OpCode::IntNotEqual => format!("{} != {}", a(0, true), a(1, true)),
+        OpCode::IntLess => format!("{} < {}", a(0, true), a(1, true)),
+        OpCode::IntSLess => format!("{} s< {}", a(0, true), a(1, true)),
+        OpCode::IntLessEqual => format!("{} <= {}", a(0, true), a(1, true)),
+        OpCode::IntSLessEqual => format!("{} s<= {}", a(0, true), a(1, true)),
+        OpCode::IntCarry => format!("carry({}, {})", a(0, false), a(1, false)),
+        OpCode::IntSCarry => format!("scarry({}, {})", a(0, false), a(1, false)),
+        OpCode::IntSBorrow => format!("sborrow({}, {})", a(0, false), a(1, false)),
+        OpCode::IntZExt => format!("zext({}):{size}", a(0, false)),
+        OpCode::IntSExt => format!("sext({}):{size}", a(0, false)),
+        OpCode::SubPiece => format!("subpiece({}, {}):{size}", a(0, false), a(1, false)),
+        OpCode::Piece => format!("piece({}, {}):{size}", a(0, false), a(1, false)),
+        OpCode::BoolAnd => format!("band({}, {})", a(0, false), a(1, false)),
+        OpCode::BoolOr => format!("bor({}, {})", a(0, false), a(1, false)),
+        OpCode::BoolNot => format!("bnot({})", a(0, false)),
+        OpCode::Intrinsic(id) => {
+            let inner: Vec<String> = args.iter().map(|e| expr_text(h, *e, false)).collect();
+            format!("intrinsic#{}({}):{size}", id.0, inner.join(", "))
+        }
+        other => {
+            let inner: Vec<String> = args.iter().map(|e| expr_text(h, *e, false)).collect();
+            format!("{other:?}({}):{size}", inner.join(", "))
+        }
+    }
+}
+
+/// Один оператор блока High — тем же текстом, что строка тела `vectre high`.
+pub fn high_stmt(h: &HighFunc, stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::Assign { dst, src, .. } => {
+            format!("{} = {}", h.vars[dst.index()].name, expr_text(h, *src, false))
+        }
+        Stmt::Store { addr, val, .. } => {
+            format!("[{}] = {}", expr_text(h, *addr, false), expr_text(h, *val, false))
+        }
+        Stmt::Call { target, args, ret, .. } => {
+            let t = match target {
+                CallTarget::Direct(a) => format!("{a:#x}"),
+                CallTarget::Indirect(e) => format!("*{}", expr_text(h, *e, true)),
+            };
+            let args: Vec<String> = args.iter().map(|e| expr_text(h, *e, false)).collect();
+            let call = format!("call {t}({})", args.join(", "));
+            match ret {
+                Some(v) => format!("{} = {call}", h.vars[v.index()].name),
+                None => call,
+            }
+        }
+        Stmt::Branch { cond, taken, fall, leave, .. } => {
+            let dest = match *leave {
+                Some(a) => format!("leave {a:#x}"),
+                None => format!("{:#x}", block_start(h, *taken)),
+            };
+            match cond {
+                None if leave.is_some() => dest,
+                None => format!("goto {dest}"),
+                Some(c) => {
+                    let mut s = format!("cbranch {} {dest}", expr_text(h, *c, false));
+                    if let Some(f) = *fall {
+                        s.push_str(&format!(" {:#x}", block_start(h, f)));
+                    }
+                    s
+                }
+            }
+        }
+        Stmt::Return { val, .. } => match val {
+            Some(e) => format!("return {}", expr_text(h, *e, false)),
+            None => "return".to_owned(),
+        },
+    }
+}
+
+/// Текст подкоманды `high`.
+///
+/// `complete` / `partial` — из `done`: отказ разбора это ответ, а не ошибка.
+/// Диагностики — `none`, когда их нет. Операторы — деревья, не C.
+pub fn high(path: &str, bits: u32, addr: u64, h: &Partial<HighFunc>) -> String {
+    let abi = Abi::for_bits(bits);
+    let v = &h.value;
+    let mut out = format!(
+        "{path}: {bits}-bit, high of {addr:#x} ({})\n",
+        if h.done { "complete" } else { "partial" }
+    );
+    let _ = writeln!(out, "  vars: {}", v.vars.len());
+    for var in &v.vars {
+        let _ = writeln!(
+            out,
+            "    {} {} {}",
+            var.name,
+            high_origin(var.origin, &abi),
+            high_hint(var.hint)
+        );
+    }
+    for b in &v.blocks {
+        let _ = writeln!(out, "  {:#x}:", b.start);
+        for s in &b.stmts {
+            let _ = writeln!(out, "    {}", high_stmt(v, s));
+        }
+    }
+    out.push_str(&diagnostics_text(&h.diagnostics));
     out
 }

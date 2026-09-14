@@ -51,7 +51,7 @@ async fn functions_through_mcp_prints_what_the_cli_prints() {
     }
 }
 
-/// `signature` и `frame` точки входа — байт в байт как у `vectre`.
+/// `signature`, `frame` и `high` точки входа — байт в байт как у `vectre`.
 ///
 /// Точка входа годится обеим: она есть у любого образа и это настоящая
 /// функция, а не выдумка обнаружения. Обе подкоманды отвечают и на
@@ -74,7 +74,7 @@ async fn signature_and_frame_of_the_entry_mirror_the_cli() {
         let params = out["params"].as_array().unwrap().len() as u64;
         assert!(out["confirmed"].as_u64().unwrap() <= params, "{path}");
 
-        let got = call(&live, "frame", args).await;
+        let got = call(&live, "frame", args.clone()).await;
         assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
         assert_mirrors(&got, &["frame", path, &hex(addr)]);
         let printed = text(&got);
@@ -89,6 +89,17 @@ async fn signature_and_frame_of_the_entry_mirror_the_cli() {
             )),
             "{path}"
         );
+
+        let got = call(&live, "high", args).await;
+        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
+        assert_mirrors(&got, &["high", path, &hex(addr)]);
+        let printed = text(&got);
+        let out = got.structured_content.as_ref().unwrap();
+        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
+        let vars = out["vars"].as_array().unwrap().len();
+        assert!(printed.contains(&format!("  vars: {vars}\n")), "{path}");
+        assert!(out["done"].is_boolean(), "{path}");
+        assert!(out["blocks"].is_array(), "{path}");
     }
 }
 

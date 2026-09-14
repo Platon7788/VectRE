@@ -1,4 +1,4 @@
-//! `vectre signature` и `vectre frame` на бинаре корпуса.
+//! `vectre signature`, `vectre frame` и `vectre high` на бинаре корпуса.
 //!
 //! Тест гоняет собранную программу (`CARGO_BIN_EXE_vectre`), а не библиотеку:
 //! проверяется разбор подкоманды, код выхода и то, что напечатано в stdout, —
@@ -75,6 +75,27 @@ fn frame_of_the_same_function_is_balanced_and_names_its_return_address_slot() {
     assert!(stdout.contains("  diagnostics: none"), "{stdout}");
 }
 
+#[test]
+fn high_of_the_same_function_prints_trees_not_c() {
+    let exe = corpus("calls-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let addr = addr_of(&exe, "two");
+    let (stdout, stderr, ok) =
+        run(&["high".into(), exe.display().to_string(), format!("{addr:#x}")]);
+    assert!(ok, "exit failure: {stderr}");
+    assert!(stdout.contains(&format!("high of {addr:#x}")), "{stdout}");
+    assert!(stdout.contains("(complete)") || stdout.contains("(partial)"), "{stdout}");
+    assert!(stdout.contains("  vars:"), "{stdout}");
+    assert!(stdout.contains("    a0 param 0 "), "{stdout}");
+    assert!(stdout.contains("    return "), "{stdout}");
+    assert!(stdout.contains("  diagnostics:"), "{stdout}");
+    assert!(!stdout.contains("if "), "{stdout}");
+    assert!(!stdout.contains("while "), "{stdout}");
+}
+
 /// Адрес, который не код, — единственная ошибка этих подкоманд: отвечать
 /// там не о чем. Всё остальное, включая отказ разбора, печатается ответом с
 /// кодом выхода 0.
@@ -85,7 +106,7 @@ fn an_address_that_is_not_code_is_an_error_for_both_subcommands() {
         eprintln!("skipping: {} is not built", exe.display());
         return;
     }
-    for sub in ["signature", "frame"] {
+    for sub in ["signature", "frame", "high"] {
         let (stdout, stderr, ok) = run(&[sub.into(), exe.display().to_string(), "0x1".into()]);
         assert!(!ok, "{sub}: expected failure, got {stdout}");
         assert!(stderr.contains("is not executable code"), "{sub}: {stderr}");

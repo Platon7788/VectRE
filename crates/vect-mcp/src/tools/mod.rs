@@ -36,7 +36,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
 use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
-use vect_db::{abi_of, frame as frame_of, signature as signature_of};
+use vect_db::{abi_of, frame as frame_of, high as high_of, signature as signature_of};
 use vect_lift::x86::X86Lifter;
 
 use crate::VectServer;
@@ -46,10 +46,11 @@ use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
     CfgOut, Closed, CodeTally, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut, ExitOut, ExportOut,
     ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut, FrameOut, FunctionItem,
-    FunctionOut, FunctionsArgs, FunctionsOut, ImageArgs, ImageInfo, ImagesOut, ImportOut,
-    ImportsOut, InsnOut, OpenArgs, Opened, ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut,
-    ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
-    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, VirOut,
+    FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut, ImageArgs,
+    ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut, PatchArgs,
+    PatchItem, PatchOut, PatchesOut, ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut,
+    SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs,
+    StringsOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -1072,6 +1073,59 @@ impl VectServer {
                         .collect(),
                     returns: exits(&v.returns),
                     tails: exits(&v.tails),
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "high",
+        description = "VIR-High функции: деревья выражений, переменные, операторы блоков; текст — как `vectre high`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        output_schema = schema_for_type::<HighOut>()
+    )]
+    async fn high(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<HighOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let abi = abi_of(db, img);
+                let p = high_of(db, img, f);
+                let text = vect_print::high(&path, bits, addr, p);
+                let v = &p.value;
+                let out = HighOut {
+                    addr,
+                    vars: v
+                        .vars
+                        .iter()
+                        .map(|var| HighVarOut {
+                            name: var.name.clone(),
+                            origin: vect_print::high_origin(var.origin, &abi),
+                            hint: vect_print::high_hint(var.hint),
+                        })
+                        .collect(),
+                    blocks: v
+                        .blocks
+                        .iter()
+                        .map(|b| HighBlockOut {
+                            start: b.start,
+                            end: b.end,
+                            stmts: b.stmts.iter().map(|s| vect_print::high_stmt(v, s)).collect(),
+                        })
+                        .collect(),
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
                 };

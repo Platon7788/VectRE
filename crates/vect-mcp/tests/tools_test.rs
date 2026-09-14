@@ -50,6 +50,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "frame",
             "function",
             "functions",
+            "high",
             "images",
             "imports",
             "open",
@@ -530,8 +531,8 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
     assert_eq!(msg, format!("{base:#x} is not executable code in {path}"));
 }
 
-/// Тотальность на стороне сервера: `signature` и `frame` отвечают о любой
-/// функции, а ошибкой считают одно — адрес, который не код.
+/// Тотальность на стороне сервера: `signature`, `frame` и `high` отвечают о
+/// любой функции, а ошибкой считают одно — адрес, который не код.
 ///
 /// Разница важна для клиента-агента: `is_error` значит «спрашивать было не о
 /// чем», а `done: false` — «ответ есть, но неполон, и вот почему». Свалить
@@ -543,7 +544,7 @@ async fn signature_and_frame_answer_about_any_function_but_refuse_an_address_tha
     let image = open(&live, path).await;
     let addr = entry(&live, &image).await;
 
-    for tool in ["signature", "frame"] {
+    for tool in ["signature", "frame", "high"] {
         let got = call(&live, tool, serde_json::json!({ "image": image, "addr": addr })).await;
         assert_ne!(got.is_error, Some(true), "{tool}: {}", text(&got));
         let out = got.structured_content.unwrap();
@@ -584,6 +585,14 @@ async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
             let ds = out["diagnostics"].as_array().unwrap();
             assert!(!ds.is_empty(), "{addr:#x}: done is false with no reason");
             assert!(ds[0]["kind"].is_string() && ds[0]["message"].is_string(), "{addr:#x}");
+            // Неполный `signature` не обязан делать `high` неполным, но
+            // отвечать тот всё равно должен — отказ стадии не `is_error`.
+            let high =
+                call(&live, "high", serde_json::json!({ "image": image, "addr": addr })).await;
+            assert_ne!(high.is_error, Some(true), "high {addr:#x}: {}", text(&high));
+            let hout = high.structured_content.unwrap();
+            assert!(hout["done"].is_boolean(), "high {addr:#x}");
+            assert!(hout["diagnostics"].is_array(), "high {addr:#x}");
             seen = true;
             break;
         }

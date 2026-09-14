@@ -190,6 +190,15 @@ impl HighFunc {
         self.exprs.push(kind);
         id
     }
+
+    /// Положить переменную в арену и вернуть её идентификатор. Пара [`intern`]:
+    /// ручная сборка `HighFunc` (печать, тесты) иначе не из чего взять [`VarId`].
+    pub fn intern_var(&mut self, name: String, hint: TypeHint, origin: VarOrigin) -> VarId {
+        let id = VarId(self.vars.len() as u32);
+        self.vars.push(Var { id, name, hint, origin });
+        self.phi.push(false);
+        id
+    }
 }
 
 /// Построить VIR-High из SSA: однократные значения без разделяющего
