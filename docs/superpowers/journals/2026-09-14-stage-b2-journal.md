@@ -79,3 +79,31 @@ Assign, 1 Return). Второй Load домашнего слота — Unknown, 
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
 --exclude vect-db`.
+
+### Задача 3 — переменные кадра и аргументы вызова
+
+`build_high` читает `self_sig` и `callees`. Входные значения регистровых
+параметров (`Confirmed` / `Hypothesis`) становятся `VarOrigin::Param { index }`
+с именем `a{index}`; Load из слота кадра с `reads+writes>0` — `Frame { offset }`
+с именем `s{offset}` (минус как `m`: `s_m40`). `AliasClass`: `Rel::Known(k)` →
+`Frame { offset: k }`; адрес-константа → `Global { addr }` (секций образа у
+ядра нет); иначе `Unknown`.
+
+Прямой `Call`, чей адрес есть в `callees`, заполняет `args` по `Abi` и
+сигнатуре цели (`reaching_versions` на регистр, `Store` в исходящий слот
+на стек). Иначе — только то, что положил бы `caller_site` (регистры
+`int_args`/`float_args` и исходящие слоты из `Frame::calls`), без набивки
+до `MAX_PARAMS`. Косвенный вызов — `CallTarget::Indirect(expr)`. Не-void
+возврат цели — `Call.ret` = `Var` регистра возврата и `Assign` сразу после
+`Call`. Аргументы считаются использованиями для подстановки: `mov ecx, 1;
+call two` складывает дерево `1` в `args[0]`.
+
+Тесты написаны первыми (RED: параметр — Scratch, `Call.args` пуст), затем
+классификация и аргументы. `mov rax, rcx; ret` с Confirmed Int rcx → `a0`,
+не Scratch; Assign или Return несёт `Var(a0)`. `call two` с
+`callees: [(addr, 2×Int)]` → `Stmt::Call { args: [expr_rcx, expr_rdx] }`.
+`eval_high`, egg и CLI — не эта задача.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy -p vect-decomp --all-targets
+-- -D warnings`, `cargo test -p vect-decomp` (75: abi 3, budget 6, frame 29,
+high 7, signature 30), `cargo test --workspace --exclude vect-db`.
