@@ -3,15 +3,20 @@
 //! дерево `cmp` — 2′ на 8 состояниях (High до/после).
 
 mod common;
-use common::{ORIGIN, budget, build};
+use common::{ORIGIN, Slice, budget, build};
 use iced_x86::code_asm::*;
+use smallvec::smallvec;
 use vect_analysis::oracle2::seed_machine;
-use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, build_high};
+use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin, build_high};
 use vect_decomp::{
-    Abi, Budget, Frame, Profile, Region, RegionId, Signature, Structured, build_structure,
-    deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, eval_high, eval_structure, stmt_coverage,
+    Abi, Budget, Frame, Profile, Region, RegionId, Signature, Structured, SwitchArm,
+    build_structure, deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, eval_high,
+    eval_structure, stmt_coverage,
 };
-use vect_ir::{CfgBuilder, SsaFunc, Varnode};
+use vect_ir::{
+    CfgBuilder, Location, OpCode, Operand, Origin, RegisterLayout, SsaBlock, SsaFunc, SsaOp,
+    Varnode,
+};
 use vect_vir_interp::states::states;
 
 const STATES: usize = 8;
@@ -499,6 +504,162 @@ fn fall_0_1_2_is_switch_and_falls_through() {
         eval_structure(&mut m_tree, &tree, &high, ssa.entry_addr, ssa.end).unwrap();
         assert_eq!(m_high.read(&EAX).unwrap(), want, "High x={x}");
         assert_eq!(m_tree.read(&EAX).unwrap(), want, "дерево x={x}");
+    }
+}
+
+/// Таблица: CFG не растит тела case из `BranchInd`. Missing arm —
+/// `Return { Some(const dest) }`, не `Break` (тот же `Stop::Left`, что High).
+#[test]
+fn table_missing_arm_is_return_dest_not_break() {
+    const TABLE: u64 = ORIGIN + 0x80;
+    const DEST: [u64; 4] = [ORIGIN + 0x30, ORIGIN + 0x40, ORIGIN + 0x50, ORIGIN + 0x60];
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let head = cfg.add_block(ORIGIN, ORIGIN + 0x10);
+    let table = cfg.add_block(ORIGIN + 0x10, ORIGIN + 0x20);
+    let default = cfg.add_block(ORIGIN + 0x20, ORIGIN + 0x28);
+
+    let mut ssa = SsaFunc::new(
+        RegisterLayout::new(vec![Varnode::reg(0, 8)], vec![]),
+        head,
+        ORIGIN,
+        ORIGIN + 0x100,
+    );
+    let v_idx = ssa.new_value(Location::Slot(Varnode::reg(0, 8)), 8, Origin::Entry);
+    let v_scale = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let v_addr = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let v_load = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    ssa.add_block(SsaBlock {
+        id: head,
+        start: ORIGIN,
+        end: ORIGIN + 0x10,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![table, default],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    ssa.add_block(SsaBlock {
+        id: table,
+        start: ORIGIN + 0x10,
+        end: ORIGIN + 0x20,
+        phis: vec![],
+        ops: vec![
+            SsaOp {
+                code: OpCode::IntMult,
+                output: Some(v_scale),
+                inputs: smallvec![Operand::Value(v_idx), Operand::Const { value: 8, size: 8 }],
+                addr: ORIGIN + 0x10,
+            },
+            SsaOp {
+                code: OpCode::IntAdd,
+                output: Some(v_addr),
+                inputs: smallvec![
+                    Operand::Const { value: TABLE, size: 8 },
+                    Operand::Value(v_scale)
+                ],
+                addr: ORIGIN + 0x12,
+            },
+            SsaOp {
+                code: OpCode::Load,
+                output: Some(v_load),
+                inputs: smallvec![Operand::Value(v_addr)],
+                addr: ORIGIN + 0x14,
+            },
+            SsaOp {
+                code: OpCode::BranchInd,
+                output: None,
+                inputs: smallvec![Operand::Value(v_load)],
+                addr: ORIGIN + 0x16,
+            },
+        ],
+        succs: vec![],
+        preds: vec![head],
+        live_out_candidates: vec![],
+    });
+    ssa.add_block(SsaBlock {
+        id: default,
+        start: ORIGIN + 0x20,
+        end: ORIGIN + 0x28,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![],
+        preds: vec![head],
+        live_out_candidates: vec![],
+    });
+
+    let mut high = HighFunc::empty();
+    let v0 = high.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 4 },
+        VarOrigin::LiveOut { slot: 0 },
+    );
+    let val = high.intern(ExprKind::Var(v0));
+    let three = high.intern(ExprKind::Const { value: 3, size: 4 });
+    let cond =
+        high.intern(ExprKind::Op { code: OpCode::IntLess, args: smallvec![three, val], size: 1 });
+    let dest_ids: Vec<_> =
+        DEST.iter().map(|&d| high.intern(ExprKind::Const { value: d, size: 8 })).collect();
+    high.entry = Some(head);
+    high.blocks.push(HighBlock {
+        id: head,
+        start: ORIGIN,
+        end: ORIGIN + 0x10,
+        succs: vec![default, table],
+        preds: Vec::new(),
+        stmts: vec![Stmt::Branch {
+            cond: Some(cond),
+            taken: default,
+            fall: Some(table),
+            leave: None,
+            addr: ORIGIN,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: table,
+        start: ORIGIN + 0x10,
+        end: ORIGIN + 0x20,
+        succs: Vec::new(),
+        preds: vec![head],
+        stmts: vec![Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 }],
+    });
+    high.blocks.push(HighBlock {
+        id: default,
+        start: ORIGIN + 0x20,
+        end: ORIGIN + 0x28,
+        succs: Vec::new(),
+        preds: vec![head],
+        stmts: vec![Stmt::Return { val: None, addr: ORIGIN + 0x20 }],
+    });
+
+    let mut table_bytes = Vec::with_capacity(32);
+    for d in DEST {
+        table_bytes.extend_from_slice(&d.to_le_bytes());
+    }
+    let code = Slice { base: TABLE, bytes: table_bytes };
+    let p =
+        build_structure(&high, Some(&ssa), Some(&code), Budget::deterministic(Profile::Default));
+    assert!(p.done, "{:?}", p.diagnostics);
+    stmt_coverage(&high, &p.value).unwrap();
+    assert_eq!(count_kind(&p.value, |r| matches!(r, Region::Goto(_))), 0, "{:?}", p.value);
+    assert!(has_kind(&p.value, |r| matches!(r, Region::Switch { .. })), "{:?}", p.value);
+
+    let Region::Switch { cases, .. } = skip_seq(&p.value, p.value.root.expect("root")) else {
+        panic!("корень не Switch: {:?}", p.value);
+    };
+    assert_eq!(cases.len(), DEST.len(), "четыре слота: {cases:?}");
+    for (i, (arm, body)) in cases.iter().enumerate() {
+        assert_eq!(arm, &SwitchArm::Dense(i as i64), "{arm:?}");
+        assert!(
+            !matches!(p.value.region(*body), Region::Break),
+            "слот {i}: missing arm не Break: {:?}",
+            p.value.region(*body)
+        );
+        assert!(
+            matches!(p.value.region(*body), Region::Return { val: Some(v) } if *v == dest_ids[i]),
+            "слот {i}: Return dest, не {:?}: {:?}",
+            p.value.region(*body),
+            p.value
+        );
     }
 }
 

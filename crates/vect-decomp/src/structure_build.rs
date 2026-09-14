@@ -1243,7 +1243,7 @@ impl<'a> Builder<'a> {
         &mut self,
         id: BlockId,
         leaf: Option<RegionId>,
-        shape: SwitchShape,
+        mut shape: SwitchShape,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
     ) -> RegionId {
@@ -1270,9 +1270,9 @@ impl<'a> Builder<'a> {
             let r = self.maybe_break(r, *body, next, shape.join);
             cases.push((arm.clone(), r));
         }
-        for (arm, _) in &shape.missing {
-            let br = self.intern(Region::Break);
-            cases.push((arm.clone(), br));
+        let table = shape.chain.get(1).copied().unwrap_or(id);
+        for (arm, dest) in std::mem::take(&mut shape.missing) {
+            cases.push((arm, self.leave_region(table, dest)));
         }
         let default = match shape.default {
             Some(d) => {

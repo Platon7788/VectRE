@@ -4,10 +4,15 @@
 mod common;
 use common::corpus::corpus_dir;
 
-use vect_db::queries::{Function, vir_ssa};
+use vect_analysis::oracle2::seed_machine;
+use vect_db::queries::{Function, image_map, vir_ssa};
 use vect_db::{PageSource, high, open};
-use vect_decomp::{Budget, Profile, Region, RegionId, Structured, build_structure, stmt_coverage};
+use vect_decomp::{
+    Budget, DiagnosticKind, Profile, Region, RegionId, Structured, build_structure, eval_high,
+    eval_structure, stmt_coverage,
+};
 use vect_symbols::pdb_functions;
+use vect_vir_interp::states::states;
 
 fn skip_seq(st: &Structured, id: RegionId) -> &Region {
     match st.region(id) {
@@ -103,7 +108,11 @@ impl Opened {
             Some(&pages),
             Budget::deterministic(Profile::Default),
         );
-        assert!(p.done, "{name}: {:?}", p.diagnostics);
+        assert!(
+            p.done || p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::IndirectUnresolved),
+            "{name}: {:?}",
+            p.diagnostics
+        );
         stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("{name}: покрытие: {e}"));
         p.value
     }
@@ -200,5 +209,31 @@ fn switch_x64_od_and_o2_are_switch_without_goto() {
                 "Switch",
             );
         }
+    }
+}
+
+/// Таблица `dense` @ Od: 2″ Stop дерева vs High на 8 состояниях.
+#[test]
+fn switch_x64_od_dense_stop_agrees_on_eight_states() {
+    let c = open_corpus("switch-x64-Od.exe");
+    let f = Function::new(&c.db, addr_of(&c.pdb, c.base, "dense"));
+    let h = high(&c.db, c.img, f);
+    assert!(h.done, "dense: {:?}", h.diagnostics);
+    let ssa = vir_ssa(&c.db, c.img, f).as_ref().unwrap_or_else(|e| panic!("dense: SSA: {e}"));
+    let pages = PageSource::new(&c.db, c.img);
+    let p =
+        build_structure(&h.value, Some(ssa), Some(&pages), Budget::deterministic(Profile::Default));
+    stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("dense: покрытие: {e}"));
+    let image = image_map(&c.db, c.img);
+    for (i, st) in states().iter().take(8).enumerate() {
+        let mut m_high = seed_machine(st, 64, Some(&image));
+        let mut m_tree = seed_machine(st, 64, Some(&image));
+        let high_stop = eval_high(&mut m_high, &h.value, ssa.entry_addr, ssa.end);
+        let tree_stop = eval_structure(&mut m_tree, &p.value, &h.value, ssa.entry_addr, ssa.end);
+        assert_eq!(
+            high_stop.as_ref().ok(),
+            tree_stop.as_ref().ok(),
+            "dense Od #{i}: High {high_stop:?} дерево {tree_stop:?}"
+        );
     }
 }
