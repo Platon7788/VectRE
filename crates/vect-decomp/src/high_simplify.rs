@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use egg::{
     Applier, CostFunction, EGraph, Extractor, Id, Language, PatternAst, RecExpr, Rewrite, Runner,
-    SimpleScheduler, Subst, Symbol, Var, rewrite,
+    SimpleScheduler, StopReason, Subst, Symbol, Var, rewrite,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -105,8 +105,10 @@ impl FromStr for OpaqueRef {
 ///
 /// # Errors
 ///
-/// [`Exhausted::Egraph`], если после прогона `total_size` превысил лимит. Лучший
-/// терм к этому моменту уже записан — частичное упрощение, не откат.
+/// [`Exhausted::Egraph`], если после прогона `total_size` превысил лимит;
+/// [`Exhausted::Wall`], если `egg::Runner` остановился по времени при
+/// `Budget.wall == Some(d)`. Лучший терм к этому моменту уже записан —
+/// частичное упрощение, не откат.
 pub fn simplify(high: &mut HighFunc, meter: &mut Meter) -> Result<(), Exhausted> {
     simplify_with(high, meter, &rules())
 }
@@ -133,10 +135,11 @@ fn simplify_with(
         return Ok(());
     }
     let recs: Vec<RecExpr<HighLang>> = roots.iter().map(|&r| to_recexpr(high, r)).collect();
+    let wall = meter.budget().wall.unwrap_or(Duration::MAX);
     let mut runner = Runner::<HighLang, ()>::default()
         .with_node_limit(meter.budget().egraph_nodes as usize)
         .with_iter_limit(meter.budget().iterations as usize)
-        .with_time_limit(Duration::from_secs(3600))
+        .with_time_limit(wall)
         .with_scheduler(SimpleScheduler);
     for rec in &recs {
         runner = runner.with_expr(rec);
@@ -151,6 +154,9 @@ fn simplify_with(
         map.insert(root, intern_recexpr(high, &best));
     }
     remap(high, &map);
+    if matches!(runner.stop_reason, Some(StopReason::TimeLimit(_))) {
+        return Err(Exhausted::Wall(meter.budget().wall.unwrap_or(Duration::MAX)));
+    }
     meter.spend_egraph(u32::try_from(runner.egraph.total_size()).unwrap_or(u32::MAX))
 }
 
@@ -168,7 +174,7 @@ fn rules() -> Vec<Rewrite<HighLang, ()>> {
         rewrite!("subpiece-zext"; "(subpiece ?w (zext ?wz ?x) ?off)" => "?x"
             if is_zero("?off")
             if width_matches("?w", "?x")),
-        rewrite!("sls-sub"; "(sls ?w (- ?ws ?x ?y) ?c)" => "(sls ?w ?x ?y)" if is_zero("?c")),
+        // Нет `IntSLess(x-y, 0) → IntSLess(x, y)`: это SF wrapping-sub, не SETL (SF⊕OF).
         rewrite!("mul-pow2"; "(* ?w ?x ?c)" => { MulPow2 { w: v("?w"), x: v("?x"), c: v("?c") } }
             if is_pow2("?c")),
         rewrite!("mul-pow2-comm"; "(* ?w ?c ?x)" => { MulPow2 { w: v("?w"), x: v("?x"), c: v("?c") } }

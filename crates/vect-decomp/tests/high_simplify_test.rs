@@ -7,7 +7,7 @@ mod common;
 use common::{budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::{self, seed_machine};
-use vect_decomp::high::{ExprKind, HighFunc, Stmt, TypeHint, VarOrigin, build_high};
+use vect_decomp::high::{ExprKind, HighFunc, Stmt, VarId, VarOrigin, build_high};
 use vect_decomp::{Abi, ExprId, Frame, Meter, Signature, eval_high, simplify};
 use vect_ir::{OpCode, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
@@ -358,68 +358,71 @@ fn subpiece_of_zext_at_zero_folds_when_sizes_match() {
     agree_on_eight(&ssa, &high);
 }
 
-/// Правило 5: `IntSLess(x-y, 0) → IntSLess(x, y)`.
+/// Оставшийся SF: `IntSLess(x wrapping_sub y, 0)` ≠ `IntSLess(x, y)` (SETL = SF⊕OF).
 ///
-/// Оракул — `cmp eax, ecx; setl al`: знаковое сравнение, а не SF после wrapping-sub.
+/// Оракул — `sub eax, ecx; sets al`: SSA так и пишет SF. `t` в High — Var
+/// (результат `sub` ещё жив в eax), поэтому подставляем Assign, чтобы
+/// левая часть тождества стояла в дереве. На переполнении (состояние #5)
+/// SF и знаковое сравнение расходятся — свёртка обязана упасть.
 #[test]
-fn signed_less_of_sub_and_zero_folds_to_compare_and_matches_ssa() {
+fn leftover_sf_of_wrapping_sub_matches_ssa_including_overflow() {
     let ssa = build(64, |a| {
-        a.cmp(eax, ecx)?;
-        a.setl(al)?;
+        a.sub(eax, ecx)?;
+        a.sets(al)?;
         a.ret()
     });
     let mut high = from_ssa(&ssa);
-    wrap_sls_as_sub_lt_zero(&mut high);
+    inline_sf_sub(&mut high);
     let sls = find_sls(&high).expect("IntSLess");
     assert!(contains_op(&high, sls, OpCode::IntSub), "до: {}", dump_expr(&high, sls));
-    simplify_ok(&mut high);
-    let sls = find_sls(&high).expect("IntSLess после");
-    assert!(!contains_op(&high, sls, OpCode::IntSub), "IntSLess(x, y): {}", dump_expr(&high, sls));
     match high.expr(sls) {
-        ExprKind::Op { code: OpCode::IntSLess, args, .. } if args.len() == 2 => {}
-        other => panic!("ожидали IntSLess(x, y), а не {other:?}"),
+        ExprKind::Op { code: OpCode::IntSLess, args, .. } if args.len() == 2 => {
+            assert!(
+                matches!(high.expr(args[1]), ExprKind::Const { value: 0, .. }),
+                "SF = IntSLess(t, 0): {}",
+                dump_expr(&high, sls)
+            );
+        }
+        other => panic!("ожидали IntSLess(t, 0), а не {other:?}"),
     }
+    simplify_ok(&mut high);
     agree_on_eight(&ssa, &high);
+    let sls = find_sls(&high).expect("IntSLess после");
+    assert!(
+        contains_op(&high, sls, OpCode::IntSub),
+        "SF не сворачивается в SETL: {}",
+        dump_expr(&high, sls)
+    );
 }
 
-fn wrap_sls_as_sub_lt_zero(high: &mut HighFunc) {
+fn assigned_src(high: &HighFunc, v: VarId) -> Option<ExprId> {
+    high.blocks.iter().flat_map(|b| &b.stmts).find_map(|s| match s {
+        Stmt::Assign { dst, src, .. } if *dst == v => Some(*src),
+        _ => None,
+    })
+}
+
+fn inline_sf_sub(high: &mut HighFunc) {
     let sls = find_sls(high).expect("IntSLess");
-    let (x, y, size) = match high.expr(sls) {
-        ExprKind::Op { code: OpCode::IntSLess, args, size } if args.len() == 2 => {
-            (args[0], args[1], *size)
-        }
+    let t = match high.expr(sls) {
+        ExprKind::Op { code: OpCode::IntSLess, args, .. } if args.len() == 2 => args[0],
         other => panic!("IntSLess: {other:?}"),
     };
-    let sub = high.intern(ExprKind::Op {
-        code: OpCode::IntSub,
-        args: [x, y].into_iter().collect(),
-        size: match high.expr(x) {
-            ExprKind::Op { size, .. } => *size,
-            ExprKind::Const { size, .. } => *size,
-            ExprKind::Var(v) => match high.vars[v.index()].hint {
-                TypeHint::Unknown { size }
-                | TypeHint::Unsigned { size }
-                | TypeHint::Signed { size }
-                | TypeHint::Pointer { size } => size,
-            },
-            ExprKind::Load { size, .. } => *size,
-        },
-    });
-    let zero = high.intern(ExprKind::Const {
-        value: 0,
-        size: match high.expr(sub) {
-            ExprKind::Op { size, .. } => *size,
-            _ => 4,
-        },
-    });
-    match &mut high.exprs[sls.index()] {
-        ExprKind::Op { code: OpCode::IntSLess, args, size: sz } => {
-            *sz = size;
-            args.clear();
-            args.push(sub);
-            args.push(zero);
+    let mut cur = t;
+    let sub = loop {
+        match high.expr(cur) {
+            ExprKind::Op { code: OpCode::IntSub, .. } => break cur,
+            ExprKind::Var(v) => {
+                cur = assigned_src(high, *v).unwrap_or_else(|| {
+                    panic!("нет Assign у {}: {}", high.vars[v.index()].name, dump_expr(high, sls))
+                });
+            }
+            other => panic!("ожидали IntSub за SF, а не {other:?}: {}", dump_expr(high, sls)),
         }
-        other => panic!("{other:?}"),
+    };
+    match &mut high.exprs[sls.index()] {
+        ExprKind::Op { args, .. } => args[0] = sub,
+        _ => unreachable!(),
     }
 }
 

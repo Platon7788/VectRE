@@ -141,10 +141,12 @@ high 7, signature 30), `cargo test --workspace --exclude vect-db`.
 `pub fn simplify(high: &mut HighFunc, meter: &mut Meter) -> Result<(), Exhausted>`
 в `crates/vect-decomp/src/high_simplify.rs`. Язык — `define_language!` / `rewrite!`
 egg 0.11; в граф только `Op`/`Const`/`Var`, `Load` — непрозрачный лист. `Runner`
-с `with_node_limit(egraph_nodes)`, `with_iter_limit(iterations)`; после прогона
-лучший терм пишется обратно, затем `Meter::spend_egraph(total_size)` —
-превышение `Exhausted::Egraph` не откатывает упрощение. Ядро не читает `Profile`
-и не пропускает Fast: `egraph_nodes == 0` — единственный внутренний отказ.
+с `with_node_limit(egraph_nodes)`, `with_iter_limit(iterations)`; `with_time_limit`
+берёт `Budget.wall` или `Duration::MAX` (нет частных 3600s). `StopReason::TimeLimit`
+— `Exhausted::Wall`, не `Ok`. После прогона лучший терм пишется обратно, затем
+`Meter::spend_egraph(total_size)` — превышение `Exhausted::Egraph` не откатывает
+упрощение. Ядро не читает `Profile` и не пропускает Fast: `egraph_nodes == 0` —
+единственный внутренний отказ.
 
 Правила (каждое — тест оракула 2′ на 8 состояниях `states()`):
 
@@ -152,7 +154,8 @@ egg 0.11; в граф только `Op`/`Const`/`Var`, `Load` — непрозр
 2. `x*1 → x`, `x*0 → 0`
 3. `(x+y)-y → x`
 4. `SubPiece(ZExt(x), 0) → x`, если размер SubPiece = размер `x`
-5. `IntSLess(x-y, 0) → IntSLess(x, y)`
+5. нет: `IntSLess(x-y, 0) → IntSLess(x, y)` не звучит (SF wrapping-sub ≠ SETL).
+   Оракул `sub eax, ecx; sets al`; на состоянии #5 RAX `…00` vs `…01`, если свернуть.
 6. `x * Const(1<<n) → IntLeft(x, n)` для `n` в `1..=63`, константа — точная степень 2
 7. `(x ^ y) + ((x & y) << 1) → x + y` — одно MBA-тождество
 
