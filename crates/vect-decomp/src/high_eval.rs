@@ -100,7 +100,6 @@ impl<'a> Eval<'a> {
         loop {
             self.refresh_unassigned()?;
             let bi = self.by_id[&cur];
-            let succs = self.high.blocks[bi].succs.clone();
             let end = self.high.blocks[bi].end;
             let stmts = self.high.blocks[bi].stmts.clone();
             let mut taken: Option<BlockId> = None;
@@ -120,14 +119,23 @@ impl<'a> Eval<'a> {
                     Stmt::Call { target, args, ret, addr } => {
                         self.eval_call(target, args, *ret, *addr)?;
                     }
-                    Stmt::Branch { cond, taken: t, fall, .. } => {
-                        taken = match cond {
-                            None => Some(*t),
-                            Some(c) => {
-                                let (v, _) = self.eval_expr(*c)?;
-                                if v != 0 { Some(*t) } else { *fall }
-                            }
+                    Stmt::Branch { cond, taken: t, fall, leave, .. } => {
+                        let go = match cond {
+                            None => true,
+                            Some(c) => self.eval_expr(*c)?.0 != 0,
                         };
+                        if go {
+                            if let Some(addr) = *leave {
+                                return Ok(if addr == exit {
+                                    Stop::Exit
+                                } else {
+                                    Stop::Left(addr)
+                                });
+                            }
+                            taken = Some(*t);
+                        } else {
+                            taken = *fall;
+                        }
                         break;
                     }
                     Stmt::Return { val, .. } => {
@@ -141,10 +149,7 @@ impl<'a> Eval<'a> {
             }
             let dest = match taken {
                 Some(id) => Dest::Block(id),
-                None => match succs.first() {
-                    Some(&id) => Dest::Block(id),
-                    None => self.resolve(end, exit)?,
-                },
+                None => self.resolve(end, exit)?,
             };
             cur = match dest {
                 Dest::Block(b) => {
@@ -183,6 +188,21 @@ impl<'a> Eval<'a> {
             }
             let id = self.high.vars[i].id;
             if let Some(vn) = self.slot(id) {
+                self.vals[i] = Some(self.machine.read_wide(&vn)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_clobbered(&mut self) -> Result<(), InterpError> {
+        let volatile = clobber::volatile_slots(self.machine.bits());
+        for i in 0..self.high.vars.len() {
+            if self.assigned[i] {
+                continue;
+            }
+            let id = self.high.vars[i].id;
+            let Some(vn) = self.slot(id) else { continue };
+            if volatile.iter().any(|v| v.offset == vn.offset) {
                 self.vals[i] = Some(self.machine.read_wide(&vn)?);
             }
         }
@@ -244,6 +264,11 @@ impl<'a> Eval<'a> {
             let _ = self.eval_expr(a)?;
         }
         self.machine.clobber(addr)?;
+        // SSA в этот момент определяет все `Origin::Call`. High держит
+        // прочие живые выходы волатильных слотов (edx после `_allmul`) как
+        // неassigned LiveOut — их значение с входа блока иначе переживает
+        // clobber. Перечитать с машины, как `run_ssa` пишет синтетику.
+        self.refresh_clobbered()?;
         if let Some(dst) = ret {
             let vn = self.slot(dst).unwrap_or_else(|| Abi::for_bits(self.machine.bits()).ret_int);
             self.define(dst, clobber::synthetic(addr, &vn))?;

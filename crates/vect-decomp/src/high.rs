@@ -97,11 +97,38 @@ pub enum ExprKind {
 /// Оператор блока: присваивание, запись в память, вызов, переход, возврат.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
-    Assign { dst: VarId, src: ExprId, addr: u64 },
-    Store { addr: ExprId, val: ExprId, size: u16, class: AliasClass, addr_insn: u64 },
-    Call { target: CallTarget, args: Vec<ExprId>, ret: Option<VarId>, addr: u64 },
-    Branch { cond: Option<ExprId>, taken: BlockId, fall: Option<BlockId>, addr: u64 },
-    Return { val: Option<ExprId>, addr: u64 },
+    Assign {
+        dst: VarId,
+        src: ExprId,
+        addr: u64,
+    },
+    Store {
+        addr: ExprId,
+        val: ExprId,
+        size: u16,
+        class: AliasClass,
+        addr_insn: u64,
+    },
+    Call {
+        target: CallTarget,
+        args: Vec<ExprId>,
+        ret: Option<VarId>,
+        addr: u64,
+    },
+    /// `leave` — цель вне этой функции: при взятии перехода исполнитель
+    /// уходит (`Stop::Left`), как `run_ssa` на цели, которой нет среди
+    /// начал блоков. `taken` тогда не читается.
+    Branch {
+        cond: Option<ExprId>,
+        taken: BlockId,
+        fall: Option<BlockId>,
+        leave: Option<u64>,
+        addr: u64,
+    },
+    Return {
+        val: Option<ExprId>,
+        addr: u64,
+    },
 }
 
 /// Цель вызова: прямой адрес или вычисленное выражение.
@@ -484,15 +511,46 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_branch(&mut self, bi: usize, op: &SsaOp) {
-        let succs = &self.ssa.blocks[bi].succs;
-        let taken = succs.first().copied().unwrap_or(self.ssa.blocks[bi].id);
-        let fall = succs.get(1).copied();
+        // Косвенный переход на уровне функции — уход, как `run_ssa`
+        // (`is_indirect`). Без этого `succs` пуст и `taken` становился
+        // текущим блоком — бесконечный цикл.
+        if op.code == OpCode::BranchInd {
+            let val = op.inputs.first().map(|o| self.intern_operand(o));
+            self.blocks[bi].stmts.push(Stmt::Return { val, addr: op.addr });
+            return;
+        }
+        let target = match op.inputs.first() {
+            Some(Operand::Const { value, .. }) => *value,
+            _ => self.ssa.blocks[bi].end,
+        };
+        let taken_id = self.ssa.blocks.iter().find(|b| b.start == target).map(|b| b.id);
+        let fall =
+            self.ssa.blocks[bi].succs.iter().copied().find(|&s| self.ssa.block(s).start != target);
         let cond = if op.code == OpCode::CBranch {
             op.inputs.get(1).map(|o| self.intern_operand(o))
         } else {
             None
         };
-        self.blocks[bi].stmts.push(Stmt::Branch { cond, taken, fall, addr: op.addr });
+        match taken_id {
+            Some(id) => self.blocks[bi].stmts.push(Stmt::Branch {
+                cond,
+                taken: id,
+                fall,
+                leave: None,
+                addr: op.addr,
+            }),
+            None if cond.is_none() => {
+                let val = op.inputs.first().map(|o| self.intern_operand(o));
+                self.blocks[bi].stmts.push(Stmt::Return { val, addr: op.addr });
+            }
+            None => self.blocks[bi].stmts.push(Stmt::Branch {
+                cond,
+                taken: self.ssa.blocks[bi].id,
+                fall,
+                leave: Some(target),
+                addr: op.addr,
+            }),
+        }
     }
 
     fn emit_return(&mut self, bi: usize, op: &SsaOp) {

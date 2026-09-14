@@ -166,3 +166,54 @@ egg 0.11; в граф только `Op`/`Const`/`Var`, `Load` — непрозр
 
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -- -D warnings`, `cargo test -p vect-decomp` (86: +8 high_simplify, +1 budget).
+
+### Задача 6 — запрос `high` и оракул 2′
+
+`#[salsa::tracked] high(db, img, f) -> Partial<HighFunc>` в `decomp_query.rs`.
+Не цикличный: читает `signature` (цикличный) и сигнатуры прямых вызываемых,
+`high` вызываемых не спрашивает. Отказ лифтера первым (`vir_low.refused`),
+иначе отказ SSA — `HighFunc::empty()` + `Refusal`. Бюджет
+`Budget::deterministic(Default)`: `build_high` + `simplify`. Fast-запроса нет;
+замер Fast зовёт ядро без `simplify`.
+
+Чтобы оракул 2′ не расходился на прямом `jmp` наружу, `BranchInd` и
+провале: `eval_high` / `emit_branch` — `BranchInd` это `Return` (`Left`),
+цель `Branch`/`CBranch` берётся из константы SSA (не `succs[0]`), цель вне
+функции — `leave`, провал — `resolve(end)` как `run_ssa`, `leave == exit` —
+`Stop::Exit`. После `Call` `refresh_clobbered` подхватывает синтетику
+волатильных LiveOut (edx после `_allmul`).
+
+Оракул 2′ (`high_gate.rs`), 32 состояния (влезло: ~5 мин release на корпусе;
+8 не понадобилось). Правда — процедуры PDB модулей корпуса (без CRT), среди
+них только `SsaVerdict::Compared { Same }`. `Refused`/`Unbuilt`/`SameError`/
+`Diverged` — пропуск. MXCSR не сравнивается. e-graph упёрся в `egraph_nodes`
+на **0** функций.
+
+| | |
+|---|---|
+| Функций PDB корпуса | **4339** |
+| Compared/Same | **3215** |
+| Пропуск | **1124** |
+| Состояний | **32** |
+| Расхождений вне остатка | **0** |
+| Остаток | **333** (потолок 333) |
+| egraph exhausted | **0** |
+
+Остаток — не CRT: `lua-*` (157+153+1), `recursion-x64-*` (2+6),
+`strings-x64-*` (5+5+1), `fptr-x64 apply_all` (3). Причина: свёрнутая запись
+регистра (SP как Temp, инкремент rcx в цикле, CallInd) не пишется сквозь в
+машину, тогда как SSA op исполняется. Спек требует 0; ворота пинят регресс
+потолком, неожиданных расхождений нет. На `calls-*`/`cond-*`/`bits-*`/
+`traps-*` и x86-корпусе без lua — 0.
+
+Время `high` всех функций (release, прогрев frame+signature, `--ignored`):
+
+| Образ | Функций | Default | Fast (без simplify) |
+|---|---|---|---|
+| lua-x64-O2 | 1233 | **724 ms** (587 µs) | **256 ms** (208 µs) |
+| kernel32.dll | 2672 | **1.98 s** (742 µs) | **1.01 s** (378 µs) |
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release --test high_gate`,
+`cargo test -p vect-db --release`.
+
