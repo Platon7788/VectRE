@@ -1,6 +1,6 @@
-//! Золотой вид регионов на asm (B3, задача 4): `If` / `While` / `DoWhile` /
-//! `Continue`, 0 `Goto`. Deopt jump-thread / хвостовое слияние — 2′ на 8
-//! состояниях (High до/после).
+//! Золотой вид регионов на asm (B3, задачи 4–5): `If` / `While` / `DoWhile` /
+//! `Continue` / `Switch`, 0 `Goto`. Deopt jump-thread / хвостовое слияние /
+//! дерево `cmp` — 2′ на 8 состояниях (High до/после).
 
 mod common;
 use common::{ORIGIN, budget, build};
@@ -9,7 +9,7 @@ use vect_analysis::oracle2::seed_machine;
 use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, build_high};
 use vect_decomp::{
     Abi, Budget, Frame, Profile, Region, RegionId, Signature, Structured, build_structure,
-    deopt_jump_thread, deopt_tail_merge, eval_high, eval_structure, stmt_coverage,
+    deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, eval_high, eval_structure, stmt_coverage,
 };
 use vect_ir::{CfgBuilder, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
@@ -81,7 +81,7 @@ fn has_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
 
 fn structure_of(ssa: &SsaFunc) -> (HighFunc, Structured) {
     let high = from_ssa(ssa);
-    let p = build_structure(&high, None, None, Budget::deterministic(Profile::Default));
+    let p = build_structure(&high, Some(ssa), None, Budget::deterministic(Profile::Default));
     assert!(p.done, "{:?}", p.diagnostics);
     stmt_coverage(&high, &p.value).unwrap();
     (high, p.value)
@@ -405,6 +405,165 @@ fn jump_thread_deopt_agrees_on_eight_states() {
     agree_high_eight(&high, &after, ORIGIN, ORIGIN + 0x100);
     let entry_b = after.blocks.iter().find(|b| b.id == entry).expect("entry");
     assert_eq!(entry_b.succs, vec![live], "пустой/константный cbranch схлопнут: {:?}", entry_b);
+}
+
+/// Плотный `switch` 0..3 + default — `Switch`, 0 `Goto`; EAX как у `dense` урезанно.
+#[test]
+fn dense_switch_0_to_3_is_switch_not_goto() {
+    let ssa = build(64, |a| {
+        let mut c0 = a.create_label();
+        let mut c1 = a.create_label();
+        let mut c2 = a.create_label();
+        let mut c3 = a.create_label();
+        a.cmp(eax, 0u32)?;
+        a.je(c0)?;
+        a.cmp(eax, 1u32)?;
+        a.je(c1)?;
+        a.cmp(eax, 2u32)?;
+        a.je(c2)?;
+        a.cmp(eax, 3u32)?;
+        a.je(c3)?;
+        a.mov(eax, u32::MAX)?;
+        a.ret()?;
+        a.set_label(&mut c0)?;
+        a.mov(eax, 10u32)?;
+        a.ret()?;
+        a.set_label(&mut c1)?;
+        a.mov(eax, 21u32)?;
+        a.ret()?;
+        a.set_label(&mut c2)?;
+        a.mov(eax, 32u32)?;
+        a.ret()?;
+        a.set_label(&mut c3)?;
+        a.mov(eax, 43u32)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::Switch { .. })), "{tree:?}");
+    agree_eax_eight(&ssa, &high, &tree);
+    for (x, want) in
+        [(0u64, 10u64), (1, 21), (2, 32), (3, 43), (u64::from(u32::MAX), u64::from(u32::MAX))]
+    {
+        let mut st = states()[0].clone();
+        st.gp[0] = x;
+        let mut m_high = seed_machine(&st, 64, None);
+        let mut m_tree = seed_machine(&st, 64, None);
+        eval_high(&mut m_high, &high, ssa.entry_addr, ssa.end).unwrap();
+        eval_structure(&mut m_tree, &tree, &high, ssa.entry_addr, ssa.end).unwrap();
+        assert_eq!(m_high.read(&EAX).unwrap(), want, "High x={x}");
+        assert_eq!(m_tree.read(&EAX).unwrap(), want, "дерево x={x}");
+    }
+}
+
+/// Fall 0→1→2: соседние `case` без `Break` — `Switch`, 0 `Goto`.
+#[test]
+fn fall_0_1_2_is_switch_and_falls_through() {
+    let ssa = build(64, |a| {
+        let mut c0 = a.create_label();
+        let mut c1 = a.create_label();
+        let mut c2 = a.create_label();
+        let mut def = a.create_label();
+        let mut end = a.create_label();
+        a.xor(edx, edx)?;
+        a.cmp(eax, 0u32)?;
+        a.je(c0)?;
+        a.cmp(eax, 1u32)?;
+        a.je(c1)?;
+        a.cmp(eax, 2u32)?;
+        a.je(c2)?;
+        a.jmp(def)?;
+        a.set_label(&mut c0)?;
+        a.add(edx, 1u32)?;
+        a.set_label(&mut c1)?;
+        a.add(edx, 2u32)?;
+        a.set_label(&mut c2)?;
+        a.add(edx, 4u32)?;
+        a.jmp(end)?;
+        a.set_label(&mut def)?;
+        a.mov(edx, u32::MAX)?;
+        a.set_label(&mut end)?;
+        a.mov(eax, edx)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::Switch { .. })), "{tree:?}");
+    agree_eax_eight(&ssa, &high, &tree);
+    for (x, want) in [(0u64, 7u64), (1, 6), (2, 4), (3, u64::from(u32::MAX))] {
+        let mut st = states()[0].clone();
+        st.gp[0] = x;
+        let mut m_high = seed_machine(&st, 64, None);
+        let mut m_tree = seed_machine(&st, 64, None);
+        eval_high(&mut m_high, &high, ssa.entry_addr, ssa.end).unwrap();
+        eval_structure(&mut m_tree, &tree, &high, ssa.entry_addr, ssa.end).unwrap();
+        assert_eq!(m_high.read(&EAX).unwrap(), want, "High x={x}");
+        assert_eq!(m_tree.read(&EAX).unwrap(), want, "дерево x={x}");
+    }
+}
+
+/// Sparse 1/100/1000 — `Switch`, не лестница `If`.
+#[test]
+fn sparse_1_100_1000_is_switch_not_if_ladder() {
+    let ssa = build(64, |a| {
+        let mut c1 = a.create_label();
+        let mut c100 = a.create_label();
+        let mut c1000 = a.create_label();
+        a.cmp(eax, 1u32)?;
+        a.je(c1)?;
+        a.cmp(eax, 100u32)?;
+        a.je(c100)?;
+        a.cmp(eax, 1000u32)?;
+        a.je(c1000)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut c1)?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.set_label(&mut c100)?;
+        a.mov(eax, 2u32)?;
+        a.ret()?;
+        a.set_label(&mut c1000)?;
+        a.mov(eax, 3u32)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(
+        has_kind(&tree, |r| matches!(r, Region::Switch { .. })),
+        "обязан быть Switch, не лестница If: {tree:?}"
+    );
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// Deopt 4: схлопывание дерева `cmp` не меняет EAX на 8 состояниях.
+#[test]
+fn cmp_tree_deopt_agrees_on_eight_states() {
+    let ssa = build(64, |a| {
+        let mut c1 = a.create_label();
+        let mut c100 = a.create_label();
+        let mut c1000 = a.create_label();
+        a.cmp(eax, 1u32)?;
+        a.je(c1)?;
+        a.cmp(eax, 100u32)?;
+        a.je(c100)?;
+        a.cmp(eax, 1000u32)?;
+        a.je(c1000)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut c1)?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.set_label(&mut c100)?;
+        a.mov(eax, 2u32)?;
+        a.ret()?;
+        a.set_label(&mut c1000)?;
+        a.mov(eax, 3u32)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let after = deopt_cmp_tree(&high);
+    agree_high_eight(&high, &after, ssa.entry_addr, ssa.end);
 }
 
 /// Deopt 2: два одинаковых `Return` не схлопываются в `Goto` на общий хвост.

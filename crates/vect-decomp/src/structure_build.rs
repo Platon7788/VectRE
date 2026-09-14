@@ -1,22 +1,23 @@
-//! Построитель дерева регионов из VIR-High (B3, задачи 3–4).
+//! Построитель дерева регионов из VIR-High (B3, задачи 3–5).
 //!
-//! Deopt §4.1: jump-thread (пустой блок / константный `cbranch`) и отказ
-//! схлопывать одинаковые `Return` в общий хвост. Циклы — свой Havlak
+//! Deopt §4.1: jump-thread (пустой блок / константный `cbranch`), отказ
+//! схлопывать одинаковые `Return` в общий хвост, дерево `cmp`/`jcc` в
+//! [`Region::Switch`] до каскада [`Region::If`]. Циклы — свой Havlak
 //! (в petgraph его нет); доминаторы — [`petgraph::algo::dominators::simple_fast`].
 //! Неприводимый цикл — [`Region::Goto`] или [`Region::Opaque`], не притворный
-//! [`Region::While`]. `ssa` и `code` не читаются (таблицы `switch` — задача 5).
+//! [`Region::While`]. Таблицы `switch` — SSA + [`vect_analysis::CodeSource`].
 
 use petgraph::algo::dominators::simple_fast;
 use petgraph::graph::DiGraph;
 use petgraph::visit::Reversed;
 use rustc_hash::{FxHashMap, FxHashSet};
-use vect_ir::{BlockId, SsaFunc};
+use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
 
 use crate::Partial;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt};
-use crate::structure::{Label, Region, RegionId, Structured};
+use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
 /// High после прохода даёт тот же 2′ (смысл не меняется).
@@ -57,6 +58,13 @@ pub fn deopt_tail_merge(high: &HighFunc) -> HighFunc {
     high.clone()
 }
 
+/// Deopt §4.1.4: дерево `cmp`/`jcc` с общим значением — группировка в
+/// [`Region::Switch`], не перепись High (ветвление High остаётся двоичным).
+/// Смысл на 2′ не меняется.
+pub fn deopt_cmp_tree(high: &HighFunc) -> HighFunc {
+    high.clone()
+}
+
 /// Построить дерево регионов из High. Пустой High — пустое дерево, `done`.
 pub fn build_structure(
     high: &HighFunc,
@@ -64,13 +72,12 @@ pub fn build_structure(
     code: Option<&dyn vect_analysis::CodeSource>,
     budget: Budget,
 ) -> Partial<Structured> {
-    let _ = (ssa, code);
     if high.blocks.is_empty() {
         return Partial::complete(Structured::empty());
     }
     let overlay = Overlay::new(high);
     let loops = havlak(high, &overlay);
-    let mut b = Builder::new(high, overlay, loops, budget);
+    let mut b = Builder::new(high, overlay, loops, budget, ssa, code);
     b.tick_walk();
     let entry = follow(high, high.entry.unwrap_or(high.blocks[0].id));
     let root = b.structure_from(entry, &FxHashSet::default(), None);
@@ -481,6 +488,15 @@ enum LoopKind {
     Irreducible,
 }
 
+struct SwitchShape {
+    val: ExprId,
+    chain: Vec<BlockId>,
+    cases: Vec<(SwitchArm, BlockId)>,
+    missing: Vec<(SwitchArm, u64)>,
+    default: Option<BlockId>,
+    join: Option<BlockId>,
+}
+
 struct Builder<'a> {
     high: &'a HighFunc,
     overlay: Overlay,
@@ -494,10 +510,19 @@ struct Builder<'a> {
     seen: FxHashSet<BlockId>,
     in_progress: FxHashSet<BlockId>,
     diagnostics: Vec<Diagnostic>,
+    ssa: Option<&'a SsaFunc>,
+    code: Option<&'a dyn vect_analysis::CodeSource>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(high: &'a HighFunc, overlay: Overlay, loops: Vec<Loop>, budget: Budget) -> Self {
+    fn new(
+        high: &'a HighFunc,
+        overlay: Overlay,
+        loops: Vec<Loop>,
+        budget: Budget,
+        ssa: Option<&'a SsaFunc>,
+        code: Option<&'a dyn vect_analysis::CodeSource>,
+    ) -> Self {
         let by_id = high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
         let mut innermost = FxHashMap::default();
         for (i, lp) in loops.iter().enumerate() {
@@ -527,6 +552,8 @@ impl<'a> Builder<'a> {
             seen: FxHashSet::default(),
             in_progress: FxHashSet::default(),
             diagnostics: Vec::new(),
+            ssa,
+            code,
         }
     }
 
@@ -849,6 +876,9 @@ impl<'a> Builder<'a> {
         ctx: Option<LoopCtx>,
     ) -> RegionId {
         let leaf = self.leaf(id);
+        if let Some(shape) = self.discover_switch(id) {
+            return self.emit_switch(id, leaf, shape, stop, ctx);
+        }
         let term = terminator(self.block(id)).cloned();
         match term {
             Some(Stmt::Return { val, .. }) => {
@@ -1016,6 +1046,292 @@ impl<'a> Builder<'a> {
         None
     }
 
+    fn discover_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        if let Some(shape) = self.discover_table_switch(id) {
+            return Some(shape);
+        }
+        self.discover_cmp_switch(id)
+    }
+
+    fn discover_table_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        let ssa = self.ssa?;
+        let code = self.code?;
+        let cond = self.cond_of(id)?;
+        let env = FxHashMap::default();
+        let cmp = parse_cmp(self.high, cond, &env)?;
+        let (base, bound, out_is_taken) = match cmp {
+            CmpKind::UGt { raw, bound, .. } => (raw, bound, true),
+            CmpKind::UGe { raw, bound, .. } => (raw, bound.saturating_sub(1), true),
+            CmpKind::ULt { raw, bound, .. } => (raw, bound.saturating_sub(1), false),
+            CmpKind::ULe { raw, bound, .. } => (raw, bound, false),
+            _ => return None,
+        };
+        if bound < 0 || bound >= MAX_SWITCH_SLOTS as i64 {
+            return None;
+        }
+        let nslots = usize::try_from(bound + 1).ok()?;
+        let taken = self.taken_of(id)?;
+        let fall = match terminator(self.block(id)) {
+            Some(Stmt::Branch { fall: Some(f), .. }) => follow(self.high, *f),
+            _ => return None,
+        };
+        let (default, table_blk) = if out_is_taken { (taken, fall) } else { (fall, taken) };
+        let table_start = self.block(table_blk).start;
+        let ssa_blk = ssa.blocks.iter().find(|b| b.start == table_start)?;
+        let fn_lo = ssa.entry_addr;
+        let fn_hi = ssa.end;
+        let slots = read_jump_table(ssa, code, ssa_blk, nslots, fn_lo, fn_hi)?;
+        if slots.len() < 2 {
+            return None;
+        }
+        let mut pairs: Vec<(i64, BlockId)> = Vec::new();
+        let mut missing: Vec<(i64, u64)> = Vec::new();
+        for (i, addr) in slots {
+            if let Some(b) = self.block_at(addr) {
+                pairs.push((i, follow(self.high, b)));
+            } else {
+                missing.push((i, addr));
+            }
+        }
+        let cases = coalesce_arms(pairs);
+        let miss_arms = coalesce_missing(missing);
+        if cases.is_empty() && miss_arms.is_empty() {
+            return None;
+        }
+        let join = self.switch_join(id, &cases, Some(default));
+        Some(SwitchShape {
+            val: base,
+            chain: vec![id, table_blk],
+            cases,
+            missing: miss_arms,
+            default: Some(default),
+            join,
+        })
+    }
+
+    fn discover_cmp_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        let mut chain = Vec::new();
+        let mut pairs: Vec<(i64, BlockId)> = Vec::new();
+        let mut env: FxHashMap<u32, (ExprId, i64)> = FxHashMap::default();
+        let mut val: Option<ExprId> = None;
+        let mut key: Option<ExprId> = None;
+        let mut cur = id;
+        let mut default = None;
+        let mut guard = 0usize;
+        while guard < 256 {
+            guard += 1;
+            if chain.contains(&cur) {
+                break;
+            }
+            self.feed_env(cur, &mut env);
+            let Some(cond) = self.cond_of(cur) else {
+                default = Some(cur);
+                break;
+            };
+            let Some(cmp) = parse_cmp(self.high, cond, &env) else {
+                default = Some(cur);
+                break;
+            };
+            let taken = self.taken_of(cur).unwrap_or(cur);
+            let fall = match terminator(self.block(cur)) {
+                Some(Stmt::Branch { fall: Some(f), .. }) => follow(self.high, *f),
+                _ => {
+                    default = Some(cur);
+                    break;
+                }
+            };
+            match cmp {
+                CmpKind::Eq { base, value, raw } | CmpKind::Ne { base, value, raw } => {
+                    if let Some(k) = key {
+                        if !expr_eq(self.high, k, base) {
+                            default = Some(cur);
+                            break;
+                        }
+                    } else {
+                        key = Some(base);
+                        val = Some(raw);
+                    }
+                    chain.push(cur);
+                    let equal_taken = matches!(cmp, CmpKind::Eq { .. });
+                    let (case_t, other) = if equal_taken { (taken, fall) } else { (fall, taken) };
+                    pairs.push((value, case_t));
+                    cur = other;
+                }
+                CmpKind::UGt { base, raw, .. }
+                | CmpKind::UGe { base, raw, .. }
+                | CmpKind::ULt { base, raw, .. }
+                | CmpKind::ULe { base, raw, .. }
+                    if pairs.is_empty() =>
+                {
+                    if let Some(k) = key {
+                        if !expr_eq(self.high, k, base) {
+                            break;
+                        }
+                    } else {
+                        key = Some(base);
+                        val = Some(raw);
+                    }
+                    chain.push(cur);
+                    let out_is_taken = matches!(cmp, CmpKind::UGt { .. } | CmpKind::UGe { .. });
+                    let (def, next) = if out_is_taken { (taken, fall) } else { (fall, taken) };
+                    default = Some(def);
+                    cur = next;
+                }
+                _ => {
+                    default = Some(cur);
+                    break;
+                }
+            }
+        }
+        if pairs.len() < 2 {
+            return None;
+        }
+        let val = val?;
+        if default.is_none() {
+            default = Some(cur);
+        }
+        let default = default.filter(|&d| !pairs.iter().any(|&(_, b)| b == d));
+        let cases = coalesce_arms(pairs);
+        if cases.len() + usize::from(default.is_some()) < 2 {
+            return None;
+        }
+        let join = self.switch_join(id, &cases, default);
+        Some(SwitchShape { val, chain, cases, missing: Vec::new(), default, join })
+    }
+
+    fn feed_env(&self, id: BlockId, env: &mut FxHashMap<u32, (ExprId, i64)>) {
+        for s in &self.block(id).stmts {
+            if let Stmt::Assign { dst, src, .. } = s {
+                let (base, off) = expr_offset(self.high, *src, env);
+                env.insert(dst.index() as u32, (base, off));
+            }
+        }
+    }
+
+    fn switch_join(
+        &self,
+        head: BlockId,
+        cases: &[(SwitchArm, BlockId)],
+        default: Option<BlockId>,
+    ) -> Option<BlockId> {
+        if let Some(j) = self.ipdom.get(&head).copied() {
+            let is_arm = cases.iter().any(|&(_, b)| b == j) || default == Some(j);
+            if !is_arm {
+                return Some(j);
+            }
+        }
+        let mut bodies: Vec<BlockId> = cases.iter().map(|&(_, b)| b).collect();
+        if let Some(d) = default {
+            bodies.push(d);
+        }
+        let mut common: Option<Vec<BlockId>> = None;
+        for b in bodies {
+            let ss = self.overlay.succs(b).to_vec();
+            common = Some(match common {
+                None => ss,
+                Some(cur) => cur.into_iter().filter(|s| ss.contains(s)).collect(),
+            });
+        }
+        common.and_then(|c| c.into_iter().find(|&s| cases.iter().all(|&(_, b)| b != s)))
+    }
+
+    fn block_at(&self, addr: u64) -> Option<BlockId> {
+        self.high.blocks.iter().find(|b| b.start == addr).map(|b| b.id)
+    }
+
+    fn emit_switch(
+        &mut self,
+        id: BlockId,
+        leaf: Option<RegionId>,
+        shape: SwitchShape,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        for &c in &shape.chain {
+            self.seen.insert(c);
+            self.in_progress.remove(&c);
+        }
+        let mut arm_stop = stop.clone();
+        if let Some(j) = shape.join {
+            arm_stop.insert(j);
+        }
+        for &(_, b) in &shape.cases {
+            arm_stop.insert(b);
+        }
+        if let Some(d) = shape.default {
+            arm_stop.insert(d);
+        }
+        let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
+        for (i, (arm, body)) in shape.cases.iter().enumerate() {
+            let next = shape.cases.get(i + 1).map(|(_, b)| *b);
+            let mut body_stop = arm_stop.clone();
+            body_stop.remove(body);
+            let r = self.arm(*body, &body_stop, ctx);
+            let r = self.maybe_break(r, *body, next, shape.join);
+            cases.push((arm.clone(), r));
+        }
+        for (arm, _) in &shape.missing {
+            let br = self.intern(Region::Break);
+            cases.push((arm.clone(), br));
+        }
+        let default = match shape.default {
+            Some(d) => {
+                let mut ds = arm_stop.clone();
+                ds.remove(&d);
+                let r = self.arm(d, &ds, ctx);
+                Some(self.maybe_break(r, d, None, shape.join))
+            }
+            None => None,
+        };
+        let sw = self.intern(Region::Switch { val: shape.val, cases, default });
+        let mut parts: Vec<RegionId> = Vec::new();
+        if let Some(l) = leaf {
+            parts.push(l);
+        }
+        for &c in &shape.chain {
+            if c == id {
+                continue;
+            }
+            if let Some(l) = self.leaf(c) {
+                parts.push(l);
+            }
+        }
+        parts.push(sw);
+        if let Some(j) = shape.join
+            && !stop.contains(&j)
+        {
+            parts.push(self.structure_from(j, stop, ctx));
+        }
+        self.seq(parts)
+    }
+
+    fn maybe_break(
+        &mut self,
+        arm: RegionId,
+        body: BlockId,
+        next: Option<BlockId>,
+        join: Option<BlockId>,
+    ) -> RegionId {
+        if region_stops(&self.st, arm) {
+            return arm;
+        }
+        let ss = self.overlay.succs(body);
+        if ss.is_empty() {
+            return arm;
+        }
+        if let Some(n) = next
+            && ss.len() == 1
+            && ss[0] == n
+        {
+            return arm;
+        }
+        if join.is_some() || next.is_some() {
+            let br = self.intern(Region::Break);
+            return self.seq([arm, br]);
+        }
+        arm
+    }
+
     fn const_of(&self, addr: u64) -> Option<ExprId> {
         self.high.exprs.iter().enumerate().find_map(|(i, k)| match k {
             ExprKind::Const { value, .. } if *value == addr => Some(ExprId(i as u32)),
@@ -1078,4 +1394,574 @@ fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
         }
     }
     out
+}
+
+const MAX_SWITCH_SLOTS: usize = 1024;
+
+enum CmpKind {
+    Eq { base: ExprId, value: i64, raw: ExprId },
+    Ne { base: ExprId, value: i64, raw: ExprId },
+    UGt { base: ExprId, bound: i64, raw: ExprId },
+    UGe { base: ExprId, bound: i64, raw: ExprId },
+    ULt { base: ExprId, bound: i64, raw: ExprId },
+    ULe { base: ExprId, bound: i64, raw: ExprId },
+}
+
+fn peel_expr(high: &HighFunc, mut e: ExprId) -> ExprId {
+    for _ in 0..8 {
+        match high.expr(e) {
+            ExprKind::Op {
+                code: OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+                args,
+                ..
+            } if !args.is_empty() => {
+                e = args[0];
+            }
+            ExprKind::Op { code: OpCode::IntAnd, args, .. }
+                if args.len() == 2 && expr_eq(high, args[0], args[1]) =>
+            {
+                e = args[0];
+            }
+            ExprKind::Op { code: OpCode::Copy, args, .. } if !args.is_empty() => e = args[0],
+            _ => break,
+        }
+    }
+    e
+}
+
+fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
+    let a = peel_expr(high, a);
+    let b = peel_expr(high, b);
+    if a == b {
+        return true;
+    }
+    match (high.expr(a), high.expr(b)) {
+        (ExprKind::Const { value: va, size: sa }, ExprKind::Const { value: vb, size: sb }) => {
+            va == vb && sa == sb
+        }
+        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
+        (ExprKind::Load { addr: aa, size: sa, .. }, ExprKind::Load { addr: ab, size: sb, .. }) => {
+            sa == sb && expr_eq(high, *aa, *ab)
+        }
+        (
+            ExprKind::Op { code: ca, args: aa, size: sa },
+            ExprKind::Op { code: cb, args: ab, size: sb },
+        ) => {
+            ca == cb
+                && sa == sb
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab.iter()).all(|(x, y)| expr_eq(high, *x, *y))
+        }
+        _ => false,
+    }
+}
+
+fn const_i64(high: &HighFunc, e: ExprId) -> Option<i64> {
+    match high.expr(peel_expr(high, e)) {
+        ExprKind::Const { value, size } => Some(sign_ext(*value, *size)),
+        _ => None,
+    }
+}
+
+fn sign_ext(value: u64, size: u16) -> i64 {
+    let bits = u32::from(size).saturating_mul(8).min(64);
+    if bits == 0 {
+        0
+    } else if bits == 64 {
+        value as i64
+    } else {
+        let shift = 64 - bits;
+        ((value << shift) as i64) >> shift
+    }
+}
+
+fn expr_offset(high: &HighFunc, e: ExprId, env: &FxHashMap<u32, (ExprId, i64)>) -> (ExprId, i64) {
+    let e = peel_expr(high, e);
+    match high.expr(e) {
+        ExprKind::Var(v) => env.get(&(v.index() as u32)).copied().unwrap_or((e, 0)),
+        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+            if let Some(k) = const_i64(high, args[1]) {
+                let (b, o) = expr_offset(high, args[0], env);
+                return (b, o.saturating_add(k));
+            }
+            (e, 0)
+        }
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+            if let Some(k) = const_i64(high, args[1]) {
+                let (b, o) = expr_offset(high, args[0], env);
+                return (b, o.saturating_sub(k));
+            }
+            if let Some(k) = const_i64(high, args[0]) {
+                let (b, o) = expr_offset(high, args[1], env);
+                return (b, o.saturating_sub(k));
+            }
+            (e, 0)
+        }
+        _ => (e, 0),
+    }
+}
+
+fn parse_cmp(
+    high: &HighFunc,
+    cond: ExprId,
+    env: &FxHashMap<u32, (ExprId, i64)>,
+) -> Option<CmpKind> {
+    let cond = peel_expr(high, cond);
+    let ExprKind::Op { code, args, .. } = high.expr(cond) else {
+        return None;
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    let (a, b) = (args[0], args[1]);
+    let pair = |lhs: ExprId, rhs: ExprId| -> Option<(ExprId, i64, ExprId)> {
+        if const_i64(high, rhs).is_some() {
+            let k = const_i64(high, rhs)?;
+            let (base, off) = expr_offset(high, lhs, env);
+            return Some((base, k.saturating_add(off), lhs));
+        }
+        if const_i64(high, lhs).is_some() {
+            let k = const_i64(high, lhs)?;
+            let (base, off) = expr_offset(high, rhs, env);
+            return Some((base, k.saturating_add(off), rhs));
+        }
+        None
+    };
+    match *code {
+        OpCode::IntEqual => {
+            let (base, value, raw) = pair(a, b)?;
+            Some(CmpKind::Eq { base, value, raw })
+        }
+        OpCode::IntNotEqual => {
+            let (base, value, raw) = pair(a, b)?;
+            Some(CmpKind::Ne { base, value, raw })
+        }
+        OpCode::IntLess => {
+            if let Some(k) = const_i64(high, a) {
+                let (base, off) = expr_offset(high, b, env);
+                Some(CmpKind::UGt { base, bound: k.saturating_add(off), raw: b })
+            } else if let Some(k) = const_i64(high, b) {
+                let (base, off) = expr_offset(high, a, env);
+                Some(CmpKind::ULt { base, bound: k.saturating_add(off), raw: a })
+            } else {
+                None
+            }
+        }
+        OpCode::IntLessEqual => {
+            if let Some(k) = const_i64(high, a) {
+                let (base, off) = expr_offset(high, b, env);
+                Some(CmpKind::UGe { base, bound: k.saturating_add(off), raw: b })
+            } else if let Some(k) = const_i64(high, b) {
+                let (base, off) = expr_offset(high, a, env);
+                Some(CmpKind::ULe { base, bound: k.saturating_add(off), raw: a })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn coalesce_arms(mut pairs: Vec<(i64, BlockId)>) -> Vec<(SwitchArm, BlockId)> {
+    pairs.sort_by_key(|p| p.0);
+    let mut groups: Vec<(BlockId, Vec<i64>)> = Vec::new();
+    for (v, b) in pairs {
+        if let Some(last) = groups.last_mut()
+            && last.0 == b
+            && last.1.last().is_some_and(|p| *p + 1 == v)
+        {
+            last.1.push(v);
+            continue;
+        }
+        groups.push((b, vec![v]));
+    }
+    merge_groups(groups)
+}
+
+fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
+    pairs.sort_by_key(|p| p.0);
+    let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
+    for (v, addr) in pairs {
+        if let Some(last) = groups.last_mut()
+            && last.0 == addr
+            && last.1.last().is_some_and(|p| *p + 1 == v)
+        {
+            last.1.push(v);
+            continue;
+        }
+        groups.push((addr, vec![v]));
+    }
+    let mut used = vec![false; groups.len()];
+    let mut out = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let addr = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == addr {
+                vals.extend_from_slice(&groups[j].1);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        out.push((arm_from_vals(&vals), addr));
+    }
+    out
+}
+
+fn merge_groups(groups: Vec<(BlockId, Vec<i64>)>) -> Vec<(SwitchArm, BlockId)> {
+    let mut used = vec![false; groups.len()];
+    let mut out = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let b = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == b {
+                vals.extend_from_slice(&groups[j].1);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        out.push((arm_from_vals(&vals), b));
+    }
+    out
+}
+
+fn arm_from_vals(vals: &[i64]) -> SwitchArm {
+    match vals {
+        [v] => SwitchArm::Dense(*v),
+        xs if xs.len() > 1 && xs.windows(2).all(|w| w[1] == w[0] + 1) => {
+            SwitchArm::Range { lo: xs[0], hi: *xs.last().unwrap() }
+        }
+        xs => SwitchArm::Cluster(xs.to_vec()),
+    }
+}
+
+fn region_stops(st: &Structured, id: RegionId) -> bool {
+    match st.region(id) {
+        Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_) => true,
+        Region::Seq(xs) => xs.last().is_some_and(|&l| region_stops(st, l)),
+        _ => false,
+    }
+}
+
+fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
+    let b = code.bytes_at(addr, 4)?;
+    let a: [u8; 4] = b.try_into().ok()?;
+    Some(u32::from_le_bytes(a))
+}
+
+fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
+    code.bytes_at(addr, 1)?.first().copied()
+}
+
+fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
+    let b = code.bytes_at(addr, 8)?;
+    let a: [u8; 8] = b.try_into().ok()?;
+    Some(u64::from_le_bytes(a))
+}
+
+fn ssa_def(ssa: &SsaFunc, v: ValueId) -> Option<&SsaOp> {
+    ssa.blocks.iter().flat_map(|b| b.ops.iter()).find(|op| op.output == Some(v))
+}
+
+fn skip_copy(ssa: &SsaFunc, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some(op) = ssa_def(ssa, v) else { break };
+        if op.code != OpCode::Copy {
+            break;
+        }
+        match op.inputs.first() {
+            Some(Operand::Value(u)) => v = *u,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn operand_const(ssa: &SsaFunc, op: &Operand) -> Option<u64> {
+    match *op {
+        Operand::Const { value, .. } => Some(value),
+        Operand::Value(v) => {
+            let v = skip_copy(ssa, v);
+            let d = ssa_def(ssa, v)?;
+            if d.code == OpCode::Copy { operand_const(ssa, d.inputs.first()?) } else { None }
+        }
+    }
+}
+
+fn flatten_term(
+    ssa: &SsaFunc,
+    op: &Operand,
+    coeff: i64,
+    terms: &mut Vec<(ValueId, i64)>,
+    k: &mut i64,
+) {
+    match *op {
+        Operand::Const { value, .. } => *k = k.saturating_add(coeff.saturating_mul(value as i64)),
+        Operand::Value(v) => flatten_value(ssa, v, coeff, terms, k),
+    }
+}
+
+fn flatten_value(
+    ssa: &SsaFunc,
+    v: ValueId,
+    coeff: i64,
+    terms: &mut Vec<(ValueId, i64)>,
+    k: &mut i64,
+) {
+    let v = skip_copy(ssa, v);
+    if let Some(op) = ssa_def(ssa, v) {
+        match op.code {
+            OpCode::IntAdd if op.inputs.len() == 2 => {
+                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
+                flatten_term(ssa, &op.inputs[1], coeff, terms, k);
+                return;
+            }
+            OpCode::IntSub if op.inputs.len() == 2 => {
+                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
+                flatten_term(ssa, &op.inputs[1], -coeff, terms, k);
+                return;
+            }
+            OpCode::IntMult if op.inputs.len() == 2 => {
+                if let Some(c) = operand_const(ssa, &op.inputs[1]) {
+                    flatten_term(ssa, &op.inputs[0], coeff.saturating_mul(c as i64), terms, k);
+                    return;
+                }
+                if let Some(c) = operand_const(ssa, &op.inputs[0]) {
+                    flatten_term(ssa, &op.inputs[1], coeff.saturating_mul(c as i64), terms, k);
+                    return;
+                }
+            }
+            OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy
+                if !op.inputs.is_empty() =>
+            {
+                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
+                return;
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = terms.iter_mut().find(|(id, _)| *id == v) {
+        t.1 = t.1.saturating_add(coeff);
+    } else {
+        terms.push((v, coeff));
+    }
+}
+
+fn as_load(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u16)> {
+    let mut v = skip_copy(ssa, v);
+    for _ in 0..4 {
+        let Some(op) = ssa_def(ssa, v) else { break };
+        if matches!(op.code, OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy)
+            && let Some(Operand::Value(u)) = op.inputs.first()
+        {
+            v = skip_copy(ssa, *u);
+            continue;
+        }
+        if op.code == OpCode::Load
+            && let Some(Operand::Value(addr)) = op.inputs.first()
+        {
+            let size = ssa.values[op.output.unwrap_or(v).index()].size;
+            return Some((skip_copy(ssa, *addr), size));
+        }
+        break;
+    }
+    None
+}
+
+fn read_jump_table(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    block: &vect_ir::SsaBlock,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let op = block.ops.iter().rev().find(|o| o.code == OpCode::BranchInd)?;
+    let target = match op.inputs.first()? {
+        Operand::Value(v) => skip_copy(ssa, *v),
+        _ => return None,
+    };
+    let nslots = nslots.min(MAX_SWITCH_SLOTS);
+    if nslots < 2 {
+        return None;
+    }
+    // x64 RVA: jmp base + load32(base + idx*4 + disp)
+    if let Some(slots) = table_rva(ssa, code, target, nslots, fn_lo, fn_hi) {
+        return Some(slots);
+    }
+    // x86 abs: jmp [table + idx*4]
+    table_abs(ssa, code, target, nslots, fn_lo, fn_hi)
+}
+
+fn table_rva(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    target: ValueId,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let op = ssa_def(ssa, target)?;
+    if op.code != OpCode::IntAdd || op.inputs.len() != 2 {
+        return None;
+    }
+    let (a, b) = (&op.inputs[0], &op.inputs[1]);
+    let (base, loaded) = if let Some(c) = operand_const(ssa, a) {
+        (c, b)
+    } else {
+        let c = operand_const(ssa, b)?;
+        (c, a)
+    };
+    let Operand::Value(lv) = *loaded else { return None };
+    if let Some((addr, size)) = as_load(ssa, lv) {
+        if size == 4 {
+            return read_rva_slots(ssa, code, addr, base, nslots, fn_lo, fn_hi);
+        }
+        if size == 1 {
+            return two_level_table(ssa, code, addr, base, nslots, fn_lo, fn_hi);
+        }
+    }
+    None
+}
+
+fn read_rva_slots(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    addr: ValueId,
+    image_base: u64,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    // two-level: index term is itself a byte load
+    if let Some(&(idx_v, scale)) = terms.iter().find(|(_, c)| *c != 0)
+        && let Some((baddr, bsz)) = as_load(ssa, idx_v)
+        && bsz == 1
+        && (scale == 4 || scale == 1)
+    {
+        return two_level_from_loads(ssa, code, baddr, image_base, k, nslots, (fn_lo, fn_hi));
+    }
+    let table = (image_base as i64).saturating_add(k) as u64;
+    // If k already includes image_base (addr = base + idx*4 + disp, flatten puts base in k)
+    let table =
+        if terms.iter().any(|(v, _)| operand_const(ssa, &Operand::Value(*v)) == Some(image_base)) {
+            k as u64
+        } else if k >= 0 && (k as u64) < 0x1_0000_0000 {
+            table
+        } else {
+            k as u64
+        };
+    let mut out = Vec::new();
+    for i in 0..nslots {
+        let slot = table.checked_add((i as u64).checked_mul(4)?)?;
+        let rva = u64::from(read_u32(code, slot)?);
+        let dest = image_base.checked_add(rva)?;
+        if dest < fn_lo || dest >= fn_hi {
+            if i < 2 {
+                return None;
+            }
+            break;
+        }
+        out.push((i as i64, dest));
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+fn two_level_table(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    addr: ValueId,
+    image_base: u64,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    two_level_from_loads(ssa, code, addr, image_base, k, nslots, (fn_lo, fn_hi))
+}
+
+fn two_level_from_loads(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    byte_addr: ValueId,
+    image_base: u64,
+    rva_disp: i64,
+    nslots: usize,
+    span: (u64, u64),
+) -> Option<Vec<(i64, u64)>> {
+    let (fn_lo, fn_hi) = span;
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, byte_addr, 1, &mut terms, &mut k);
+    let byte_table = if k > 0 { k as u64 } else { image_base.wrapping_add(k as u64) };
+    // rva table: image_base + rva_disp, or rva_disp already absolute
+    let rva_table = if rva_disp >= 0 && (rva_disp as u64) < 0x1_0000_0000 {
+        image_base.wrapping_add(rva_disp as u64)
+    } else {
+        rva_disp as u64
+    };
+    let mut out = Vec::new();
+    for i in 0..nslots {
+        let bi = byte_table.checked_add(i as u64)?;
+        let idx = u64::from(read_u8(code, bi)?);
+        let slot = rva_table.checked_add(idx.checked_mul(4)?)?;
+        let rva = u64::from(read_u32(code, slot)?);
+        let dest = image_base.checked_add(rva)?;
+        if dest < fn_lo || dest >= fn_hi {
+            if i < 2 {
+                return None;
+            }
+            break;
+        }
+        out.push((i as i64, dest));
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+fn table_abs(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    target: ValueId,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let (addr, size) = as_load(ssa, target)?;
+    if size != 4 && size != 8 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    let table = k as u64;
+    let width = u64::from(size);
+    let mut out = Vec::new();
+    for i in 0..nslots {
+        let slot = table.checked_add((i as u64).checked_mul(width)?)?;
+        let dest = if size == 4 { u64::from(read_u32(code, slot)?) } else { read_u64(code, slot)? };
+        if dest < fn_lo || dest >= fn_hi {
+            if i < 2 {
+                return None;
+            }
+            break;
+        }
+        out.push((i as i64, dest));
+    }
+    (out.len() >= 2).then_some(out)
 }

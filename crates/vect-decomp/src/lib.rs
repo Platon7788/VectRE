@@ -48,7 +48,9 @@ pub use signature::{
     infer_signature,
 };
 pub use structure::{Label, Region, RegionId, Structured, SwitchArm};
-pub use structure_build::{build_structure, deopt_jump_thread, deopt_tail_merge, stmt_coverage};
+pub use structure_build::{
+    build_structure, deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, stmt_coverage,
+};
 pub use structure_eval::eval_structure;
 
 /// Ответ стадии: значение и честная оговорка о том, что осталось несделанным.

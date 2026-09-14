@@ -141,3 +141,38 @@ EAX совпал. Неприводимый двухвходовый цикл —
 --exclude vect-db`, `cargo test -p vect-db --release --test structure_ctor_test`.
 Полный `vect-db --release` не гоняли (время). Switch / salsa `structure` —
 не эта задача.
+
+### Задача 5 — Switch из таблицы и дерева cmp
+
+`build_structure` читает `ssa` и `code`: `Region::Switch` собирается **до**
+каскада `If`. Три входа: (1) дерево `cmp`/`je` с общим значением (≥2
+равенства); (2) цепочка `sub`/`je` MSVC /O2 — смещения копятся в env по
+`Assign`; (3) таблица x64 `lea ImageBase; movsxd; load RVA; add; jmp` и
+двухуровневая (байт-индекс + RVA), слоты по 4 байта через `bytes_at`
+(у `PageSource` потолок 16 байт). `default` нет — fall в следующий `Seq`.
+Соседние `case` без `Break` — последовательные руки; 2″ уже исполняет fall.
+`deopt_cmp_tree` — тождество High (ветвление High двоичное); 2′ на 8
+состояниях, EAX совпал. `val` — сырой операнд сравнения (4-байтовый
+`SubPiece`), не полный `rax`.
+
+Золото asm: плотный 0..3+default → `Switch`, EAX 10/21/32/43/−1; fall 0→1→2
+(0→7, 1→6, 2→4); sparse 1/100/1000 → `Switch`, не лестница `If`. 0 `Goto`,
+2″ vs High на 8 состояниях.
+
+Корпус, PDB без `_`:
+
+- `switch-x64-Od`: `dense`/`ranges` — таблица RVA от ImageBase
+  (`lea rcx,[rip+__ImageBase]; mov eax,[rcx+rax*4+disp]; add rax,rcx; jmp rax`).
+  CFG `recover_cfg` за `BranchInd` не идёт: у `dense` в High 3 блока
+  (bounds, таблица как `Return`, default); тела `case` в дереве — пустые
+  `Break`. `sparse`/`fall`/`chained` — каскад `cmp`/`je`, тела в High.
+  Все пять — `Switch`, 0 `Goto`.
+- `switch-x64-O2`: `dense`/`ranges` — та же таблица (`ranges` — байтовая
+  таблица индексов + RVA). `sparse`/`fall` — дерево `sub`/`je` (1, 100=1+99,
+  1000=100+900, …; fall — `test`/`je` затем `sub $1`). `chained` — короткий
+  каскад. Все пять — `Switch`, 0 `Goto`.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
+--exclude vect-db`, `cargo test -p vect-db --release --test structure_ctor_test`.
+Полный `vect-db --release` не гоняли. salsa `structure` — задача 8.

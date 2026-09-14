@@ -1,5 +1,5 @@
-//! Золотой вид `structure` на конструкторах `cond`/`loops` (B3, задача 4).
-//! Дым: Od и хотя бы `cond-x64-O2` / `loops-x86-Od`. Полная матрица — задача 6.
+//! Золотой вид `structure` на конструкторах `cond`/`loops`/`switch` (B3, задачи 4–5).
+//! Дым: Od и хотя бы `cond-x64-O2` / `loops-x86-Od` / `switch-x64-O2`. Полная матрица — задача 6.
 
 mod common;
 use common::corpus::corpus_dir;
@@ -184,4 +184,21 @@ fn cond_x64_o2_and_loops_x86_od_smoke() {
         |r| matches!(r, Region::For { .. } | Region::While { .. }),
         "For|While",
     );
+}
+
+#[test]
+fn switch_x64_od_and_o2_are_switch_without_goto() {
+    for bin in ["switch-x64-Od.exe", "switch-x64-O2.exe"] {
+        let c = open_corpus(bin);
+        for name in ["dense", "sparse", "fall", "ranges", "chained"] {
+            let st = c.structure_of(name);
+            assert_no_goto(&format!("{name}@{bin}"), &st);
+            assert_kind(
+                &format!("{name}@{bin}"),
+                &st,
+                |r| matches!(r, Region::Switch { .. }),
+                "Switch",
+            );
+        }
+    }
 }
