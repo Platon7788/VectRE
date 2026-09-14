@@ -2,8 +2,9 @@
 //!
 //! Ядро чистое, как `frame` и `signature`: база не видна. Построение из SSA —
 //! [`build_high`]: однократные значения без разделяющего эффекта становятся
-//! поддеревьями, φ остаются [`ExprKind::Var`]. Аргументы вызова по сигнатуре
-//! — задача 3; здесь `Call.args` пуст.
+//! поддеревьями, φ остаются [`ExprKind::Var`]. Параметры сигнатуры на входе —
+//! [`VarOrigin::Param`]; слоты кадра — [`VarOrigin::Frame`]. Прямой `Call`
+//! берёт аргументы из [`Abi`] и сигнатуры цели, если она есть в `callees`.
 //!
 //! Выражения живут в арене [`HighFunc::exprs`] и адресуются [`ExprId`];
 //! переменные — в [`HighFunc::vars`] и [`VarId`]. Блоки несут те же
@@ -12,14 +13,16 @@
 //! `Refusal`).
 
 use smallvec::SmallVec;
-use vect_ir::{BlockId, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId};
+use vect_ir::{BlockId, Location, OpCode, Operand, Origin, SsaFunc, SsaOp, ValueId, Varnode};
 
 use crate::Partial;
 use crate::abi::Abi;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::frame::{Frame, Rel};
-use crate::signature::Signature;
+use crate::frame::{Frame, Rel, SlotKind};
+use crate::signature::{
+    Confidence, ParamLoc, Signature, ValueKind, caller_site, reaching_versions,
+};
 
 /// Индекс выражения в [`HighFunc::exprs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -146,8 +149,8 @@ impl HighFunc {
 
 /// Построить VIR-High из SSA: однократные значения без разделяющего
 /// эффекта подставляются в дерево; φ, живые выходы и повторные использования
-/// остаются переменными. `callees` в этой задаче не читается — аргументы
-/// вызова пусты.
+/// остаются переменными. Аргументы прямого вызова — по сигнатуре цели, если
+/// её адрес есть в `callees`, иначе только то, что положил бы [`caller_site`].
 pub fn build_high(
     ssa: &SsaFunc,
     frame: &Frame,
@@ -156,8 +159,7 @@ pub fn build_high(
     callees: &[(u64, Signature)],
     budget: Budget,
 ) -> Partial<HighFunc> {
-    let _ = (abi, self_sig, callees);
-    let mut b = Builder::new(ssa, frame, budget);
+    let mut b = Builder::new(ssa, frame, abi, self_sig, callees, budget);
     b.build();
     let high = HighFunc { exprs: b.exprs, vars: b.vars, blocks: b.blocks, entry: Some(ssa.entry) };
     if b.diagnostics.is_empty() {
@@ -172,6 +174,9 @@ pub fn build_high(
 struct Builder<'a> {
     ssa: &'a SsaFunc,
     frame: &'a Frame,
+    abi: &'a Abi,
+    self_sig: &'a Signature,
+    callees: &'a [(u64, Signature)],
     meter: Meter,
     exprs: Vec<ExprKind>,
     vars: Vec<Var>,
@@ -190,11 +195,21 @@ enum UseSite {
 }
 
 impl<'a> Builder<'a> {
-    fn new(ssa: &'a SsaFunc, frame: &'a Frame, budget: Budget) -> Self {
+    fn new(
+        ssa: &'a SsaFunc,
+        frame: &'a Frame,
+        abi: &'a Abi,
+        self_sig: &'a Signature,
+        callees: &'a [(u64, Signature)],
+        budget: Budget,
+    ) -> Self {
         let n = ssa.values.len();
         Builder {
             ssa,
             frame,
+            abi,
+            self_sig,
+            callees,
             meter: Meter::new(budget),
             exprs: Vec::new(),
             vars: Vec::new(),
@@ -216,16 +231,85 @@ impl<'a> Builder<'a> {
         if let Some(id) = self.var_of[index] {
             return id;
         }
-        let def = &self.ssa.values[index];
+        let (name, origin, hint) = self.classify_var(index);
         let id = VarId(self.vars.len() as u32);
-        self.vars.push(Var {
-            id,
-            name: format!("v{index}"),
-            hint: TypeHint::Unknown { size: def.size },
-            origin: VarOrigin::Scratch,
-        });
+        self.vars.push(Var { id, name, hint, origin });
         self.var_of[index] = Some(id);
         id
+    }
+
+    fn classify_var(&self, index: usize) -> (String, VarOrigin, TypeHint) {
+        let def = self.ssa.values[index];
+        let hint = TypeHint::Unknown { size: def.size };
+        if def.origin == Origin::Entry
+            && let Location::Slot(slot) = def.location
+            && let Some((i, size)) = self.sig_param_reg(slot)
+        {
+            return (format!("a{i}"), VarOrigin::Param { index: i }, TypeHint::Unknown { size });
+        }
+        if let Some(offset) = self.load_frame_offset(index) {
+            if let Some((i, size)) = self.sig_param_stack(offset) {
+                return (
+                    format!("a{i}"),
+                    VarOrigin::Param { index: i },
+                    TypeHint::Unknown { size },
+                );
+            }
+            if self.is_named_frame_slot(offset) {
+                return (frame_var_name(offset), VarOrigin::Frame { offset }, hint);
+            }
+        }
+        (format!("v{index}"), VarOrigin::Scratch, hint)
+    }
+
+    fn sig_param_reg(&self, slot: Varnode) -> Option<(usize, u16)> {
+        self.self_sig.params.iter().find_map(|p| {
+            if !param_named(p.confidence) {
+                return None;
+            }
+            match p.loc {
+                ParamLoc::Reg(r) if r == slot => Some((p.index, p.size)),
+                _ => None,
+            }
+        })
+    }
+
+    fn sig_param_stack(&self, offset: i64) -> Option<(usize, u16)> {
+        self.self_sig.params.iter().find_map(|p| {
+            if !param_named(p.confidence) {
+                return None;
+            }
+            match p.loc {
+                ParamLoc::Stack { offset: o } if o == offset => Some((p.index, p.size)),
+                _ => None,
+            }
+        })
+    }
+
+    fn load_frame_offset(&self, index: usize) -> Option<i64> {
+        for b in &self.ssa.blocks {
+            for op in &b.ops {
+                if op.output.map(|o| o.index()) != Some(index) || op.code != OpCode::Load {
+                    continue;
+                }
+                return match op.inputs.first() {
+                    Some(Operand::Value(v)) => match self.frame.rel.get(v.index()) {
+                        Some(Rel::Known(k)) => Some(*k),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    fn is_named_frame_slot(&self, offset: i64) -> bool {
+        self.frame.slots.iter().any(|s| {
+            s.offset == offset
+                && s.kind != SlotKind::ReturnAddress
+                && s.reads.saturating_add(s.writes) > 0
+        })
     }
 
     fn intern_operand(&mut self, op: &Operand) -> ExprId {
@@ -262,7 +346,7 @@ impl<'a> Builder<'a> {
     }
 
     fn build(&mut self) {
-        let uses = collect_uses(self.ssa);
+        let uses = collect_uses(self.ssa, self.frame, self.abi, self.callees);
         let live_out = live_out_values(self.ssa);
         self.can_fold = decide_fold(self.ssa, self.frame, &uses);
 
@@ -312,7 +396,7 @@ impl<'a> Builder<'a> {
             let op = self.ssa.blocks[bi].ops[oi].clone();
             match op.code {
                 OpCode::Store => self.emit_store(bi, &op),
-                OpCode::Call | OpCode::CallInd => self.emit_call(bi, &op),
+                OpCode::Call | OpCode::CallInd => self.emit_call(bi, oi, &op),
                 OpCode::Branch | OpCode::CBranch | OpCode::BranchInd => self.emit_branch(bi, &op),
                 OpCode::Return => self.emit_return(bi, &op),
                 _ => self.emit_value(bi, &op, live_out),
@@ -340,7 +424,7 @@ impl<'a> Builder<'a> {
         self.blocks[bi].stmts.push(Stmt::Store { addr, val, size, class, addr_insn: op.addr });
     }
 
-    fn emit_call(&mut self, bi: usize, op: &SsaOp) {
+    fn emit_call(&mut self, bi: usize, oi: usize, op: &SsaOp) {
         let target = if op.code == OpCode::Call {
             match op.inputs.first() {
                 Some(Operand::Const { value, .. }) => CallTarget::Direct(*value),
@@ -353,12 +437,36 @@ impl<'a> Builder<'a> {
                 None => CallTarget::Direct(0),
             }
         };
-        self.blocks[bi].stmts.push(Stmt::Call {
-            target,
-            args: Vec::new(),
-            ret: None,
-            addr: op.addr,
-        });
+        let places = arg_places(self.ssa, self.frame, self.abi, self.callees, op);
+        let args = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
+        let ret = self.call_ret(op, &target);
+        self.blocks[bi].stmts.push(Stmt::Call { target, args, ret, addr: op.addr });
+        if let Some(dst) = ret {
+            let src = self.intern(ExprKind::Var(dst));
+            self.blocks[bi].stmts.push(Stmt::Assign { dst, src, addr: op.addr });
+        }
+    }
+
+    fn intern_place(&mut self, bi: usize, oi: usize, place: ArgPlace) -> ExprId {
+        match operand_at_place(self.ssa, self.frame, bi, oi, place) {
+            Some(op) => self.intern_operand(&op),
+            None => self.intern(ExprKind::Const { value: 0, size: self.abi.ptr }),
+        }
+    }
+
+    fn call_ret(&mut self, op: &SsaOp, target: &CallTarget) -> Option<VarId> {
+        let CallTarget::Direct(addr) = *target else {
+            return None;
+        };
+        let ret = self.callees.iter().find(|(a, _)| *a == addr)?.1.ret?;
+        let slot = match ret.kind {
+            ValueKind::Int => self.abi.ret_int,
+            ValueKind::Float => self.abi.ret_float?,
+        };
+        let v = self.ssa.call_results().get(&op.addr).into_iter().flatten().copied().find(
+            |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == slot),
+        )?;
+        Some(self.intern_var(v.index()))
     }
 
     fn emit_branch(&mut self, bi: usize, op: &SsaOp) {
@@ -434,7 +542,12 @@ impl<'a> Builder<'a> {
     }
 }
 
-fn collect_uses(ssa: &SsaFunc) -> Vec<UseSite> {
+fn collect_uses(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    callees: &[(u64, Signature)],
+) -> Vec<UseSite> {
     let mut uses = vec![UseSite::None; ssa.values.len()];
     let add = |uses: &mut [UseSite], v: ValueId, block: usize, op: usize, phi: bool| {
         uses[v.index()] = match uses[v.index()] {
@@ -452,6 +565,13 @@ fn collect_uses(ssa: &SsaFunc) -> Vec<UseSite> {
             for inp in &op.inputs {
                 if let Operand::Value(v) = inp {
                     add(&mut uses, *v, bi, oi, false);
+                }
+            }
+            if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+                for place in arg_places(ssa, frame, abi, callees, op) {
+                    if let Some(Operand::Value(v)) = operand_at_place(ssa, frame, bi, oi, place) {
+                        add(&mut uses, v, bi, oi, false);
+                    }
                 }
             }
         }
@@ -518,8 +638,115 @@ fn alias_of(frame: &Frame, addr: Option<&Operand>) -> AliasClass {
             Some(Rel::Known(k)) => AliasClass::Frame { offset: *k },
             _ => AliasClass::Unknown,
         },
+        Some(Operand::Const { value, .. }) => AliasClass::Global { addr: *value },
         _ => AliasClass::Unknown,
     }
+}
+
+fn param_named(c: Confidence) -> bool {
+    matches!(c, Confidence::Confirmed | Confidence::Hypothesis)
+}
+
+fn frame_var_name(offset: i64) -> String {
+    if offset < 0 { format!("s_m{}", offset.unsigned_abs()) } else { format!("s{offset}") }
+}
+
+#[derive(Clone, Copy)]
+enum ArgPlace {
+    Reg(Varnode),
+    Frame { offset: i64 },
+    Unknown,
+}
+
+fn arg_places(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    callees: &[(u64, Signature)],
+    op: &SsaOp,
+) -> Vec<ArgPlace> {
+    let target = match (op.code, op.inputs.first()) {
+        (OpCode::Call, Some(Operand::Const { value, .. })) => Some(*value),
+        _ => None,
+    };
+    if let Some(addr) = target
+        && let Some((_, sig)) = callees.iter().find(|(a, _)| *a == addr)
+    {
+        return sig.params.iter().map(|p| place_from_loc(frame, abi, op.addr, p.loc)).collect();
+    }
+    let Some(site) = caller_site(ssa, frame, abi, op.addr) else {
+        return Vec::new();
+    };
+    site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, op.addr, i, kind)).collect()
+}
+
+fn place_from_loc(frame: &Frame, abi: &Abi, at: u64, loc: ParamLoc) -> ArgPlace {
+    match loc {
+        ParamLoc::Reg(r) => ArgPlace::Reg(r),
+        ParamLoc::Stack { offset } => {
+            match frame.calls.iter().find(|c| c.at == at).and_then(|c| c.sp) {
+                Some(sp) => ArgPlace::Frame { offset: sp - i64::from(abi.ptr) + offset },
+                None => ArgPlace::Unknown,
+            }
+        }
+    }
+}
+
+fn place_from_placed(frame: &Frame, abi: &Abi, at: u64, index: usize, kind: ValueKind) -> ArgPlace {
+    let int = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
+    let reg = match kind {
+        ValueKind::Int => int.get(index),
+        ValueKind::Float => abi.float_args.get(index),
+    };
+    if let Some(&r) = reg {
+        return ArgPlace::Reg(r);
+    }
+    let Some(c) = frame.calls.iter().find(|c| c.at == at) else {
+        return ArgPlace::Unknown;
+    };
+    let Some(sp) = c.sp else {
+        return ArgPlace::Unknown;
+    };
+    let ptr = i64::from(abi.ptr);
+    let base = if abi.bits == 64 { 4 } else { 0 };
+    ArgPlace::Frame { offset: sp + abi.shadow + ptr * (index as i64 - base) }
+}
+
+fn operand_at_place(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    bi: usize,
+    oi: usize,
+    place: ArgPlace,
+) -> Option<Operand> {
+    match place {
+        ArgPlace::Reg(slot) => {
+            reaching_versions(ssa, ssa.blocks[bi].id, oi, slot).first().copied().map(Operand::Value)
+        }
+        ArgPlace::Frame { offset } => stored_at(ssa, frame, bi, oi, offset),
+        ArgPlace::Unknown => None,
+    }
+}
+
+fn stored_at(ssa: &SsaFunc, frame: &Frame, bi: usize, oi: usize, offset: i64) -> Option<Operand> {
+    for op in ssa.blocks[bi].ops[..oi].iter().rev() {
+        if matches!(op.code, OpCode::Call | OpCode::CallInd) {
+            break;
+        }
+        if op.code != OpCode::Store {
+            continue;
+        }
+        let here = match op.inputs.first() {
+            Some(Operand::Value(v)) => {
+                matches!(frame.rel.get(v.index()), Some(Rel::Known(k)) if *k == offset)
+            }
+            _ => false,
+        };
+        if here {
+            return op.inputs.get(1).copied();
+        }
+    }
+    None
 }
 
 fn aliases(a: AliasClass, b: AliasClass) -> bool {

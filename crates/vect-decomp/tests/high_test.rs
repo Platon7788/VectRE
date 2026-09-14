@@ -2,11 +2,11 @@
 //! значений.
 
 mod common;
-use common::{budget, build};
+use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
-use vect_decomp::abi::Abi;
+use vect_decomp::abi::{Abi, RCX, RDX};
 use vect_decomp::high::{ExprKind, HighFunc, Stmt, VarOrigin, build_high};
-use vect_decomp::{Frame, Signature};
+use vect_decomp::{Confidence, Convention, Frame, Param, ParamLoc, Return, Signature, ValueKind};
 use vect_ir::{OpCode, Origin};
 
 #[test]
@@ -150,6 +150,124 @@ fn two_from_calls_od_counts_substitutions() {
     // (`two` @ 0x140001350 в calls-x64-Od, домашние слоты, пустой кадр).
     eprintln!("two (calls-x64-Od): assigns={assigns} folded={folded} stmts={stmts}");
     assert_eq!((folded, assigns, stmts), (17, 3, 6));
+}
+
+/// `mov rax, rcx; ret` с сигнатурой Confirmed Int rcx: вход — `a0`, не Scratch.
+#[test]
+fn rcx_as_a_confirmed_param_is_a0_not_scratch() {
+    let ssa = build(64, |a| {
+        a.mov(rax, rcx)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let sig = Signature {
+        convention: Convention::Win64,
+        convention_confidence: Confidence::Confirmed,
+        params: vec![Param {
+            index: 0,
+            loc: ParamLoc::Reg(RCX),
+            kind: ValueKind::Int,
+            size: 8,
+            confidence: Confidence::Confirmed,
+        }],
+        ret: Some(Return { kind: ValueKind::Int, size: 8, confidence: Confidence::Confirmed }),
+        purge: 0,
+        preserved: vec![],
+        noreturn: false,
+        confidence: Confidence::Confirmed,
+    };
+    let p = build_high(&ssa, &Frame::empty(), &abi, &sig, &[], budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    let high = p.value;
+    let a0 = high
+        .vars
+        .iter()
+        .find(|v| v.origin == VarOrigin::Param { index: 0 })
+        .expect("параметр 0 есть");
+    assert_eq!(a0.name, "a0");
+    assert!(
+        high.vars.iter().all(|v| v.origin != VarOrigin::Scratch || v.name != "a0"),
+        "a0 не Scratch: {:?}",
+        high.vars
+    );
+    let entry = entry_block(&high);
+    let uses_a0 = entry.stmts.iter().any(|s| match s {
+        Stmt::Assign { src, .. } => is_var_id(&high, *src, a0.id),
+        Stmt::Return { val: Some(v), .. } => is_var_id(&high, *v, a0.id),
+        _ => false,
+    });
+    assert!(uses_a0, "Assign.dst live rax src=Var(a0) или Return val=Var(a0): {:?}", entry.stmts);
+}
+
+/// Как `call two` в корпусе `calls`: два int-аргумента из rcx/rdx по сигнатуре цели.
+#[test]
+fn a_direct_call_to_two_places_rcx_and_rdx_args() {
+    const TWO: u64 = ORIGIN + 0x1000;
+    let ssa = build(64, |a| {
+        a.sub(rsp, 40)?;
+        a.mov(ecx, 1)?;
+        a.mov(edx, 2)?;
+        a.call(TWO)?;
+        a.add(rsp, 40)?;
+        a.ret()
+    });
+    let abi = Abi::for_bits(64);
+    let sig_two = Signature {
+        convention: Convention::Win64,
+        convention_confidence: Confidence::Confirmed,
+        params: vec![
+            Param {
+                index: 0,
+                loc: ParamLoc::Reg(RCX),
+                kind: ValueKind::Int,
+                size: 4,
+                confidence: Confidence::Confirmed,
+            },
+            Param {
+                index: 1,
+                loc: ParamLoc::Reg(RDX),
+                kind: ValueKind::Int,
+                size: 4,
+                confidence: Confidence::Confirmed,
+            },
+        ],
+        ret: Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed }),
+        purge: 0,
+        preserved: vec![],
+        noreturn: false,
+        confidence: Confidence::Confirmed,
+    };
+    let p = build_high(
+        &ssa,
+        &Frame::empty(),
+        &abi,
+        &Signature::bottom(&abi),
+        &[(TWO, sig_two)],
+        budget(),
+    );
+    assert!(p.done, "{:?}", p.diagnostics);
+    let high = p.value;
+    let entry = entry_block(&high);
+    let (args, target) = entry
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            Stmt::Call { target, args, .. } => Some((args, target)),
+            _ => None,
+        })
+        .expect("в блоке есть Call");
+    assert_eq!(*target, vect_decomp::CallTarget::Direct(TWO));
+    assert_eq!(args.len(), 2, "два int-аргумента: {:?}", args);
+    assert!(
+        contains_const(&high, args[0], 1),
+        "args[0] — значение rcx (1): {:?}",
+        high.expr(args[0])
+    );
+    assert!(
+        contains_const(&high, args[1], 2),
+        "args[1] — значение rdx (2): {:?}",
+        high.expr(args[1])
+    );
 }
 
 fn high64(f: impl FnOnce(&mut CodeAssembler) -> Result<(), iced_x86::IcedError>) -> HighFunc {
