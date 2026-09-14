@@ -34,7 +34,7 @@ pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use frame::{CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, check_frame};
 pub use high::{
     AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
-    VarOrigin,
+    VarOrigin, build_high,
 };
 pub use signature::{
     CallerSite, Confidence, Param, ParamLoc, Return, Signature, ValueKind, caller_site,

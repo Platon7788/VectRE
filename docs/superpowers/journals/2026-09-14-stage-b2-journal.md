@@ -49,3 +49,33 @@
 Метрик по разделу «Порядок и измерение» эта задача не даёт — она кладёт
 только типы, которыми будут пользоваться построение (задача 2) и оракул 2′
 (задача 6).
+
+### Задача 2 — подстановка однократных значений
+
+`build_high(&SsaFunc, &Frame, &Abi, &Signature, &[(u64, Signature)], Budget)
+-> Partial<HighFunc>`. Обход блоков в порядке SSA, `Meter::spend_ops(1)` на
+каждую SSA-операцию. Значение с ровно одним использованием в том же блоке
+становится поддеревом, если между определением и использованием нет
+`Store`/`Call`/`CallInd`/`Load` того же `AliasClass` (Unknown алиасит всё;
+Load Unknown не проходит через Store Unknown). φ, Entry и `Origin::Call`
+остаются `Var`. Константы — всегда листья. `Copy` в дереве снимается:
+`Assign` живого регистра получает вход копии. `Call.args` в этой задаче
+пуст. Пока нет кадра/сигнатуры — переменные `Scratch` с именем `v{ValueId}`.
+
+Тесты написаны первыми (`unresolved import build_high`), затем построитель.
+`lea rax, [rcx+8]; add rax, rdx; ret` — Assign на живой rax с деревом
+`IntAdd(IntAdd(Var(rcx), Const 8), Var(rdx))`, промежуточного Assign на
+`lea` нет. `mov eax, 1; mov [rcx], eax; ret` — Store.val содержит Const 1
+(как лифтер: `SubPiece(IntZExt(1), 0)`), Assign на SubPiece нет. Два
+использования `lea` оставляют `Var`, дерево не дублируется в Store и Add.
+
+Метрика на `two` из `calls-x64-Od` (тело @ 0x140001350, MSVC /Od с домашними
+слотами, собрано тем же ассемблером в тесте, `Frame::empty()`):
+**17 подстановок / 3 оставшихся Assign / 6 операторов блока** (2 Store, 3
+Assign, 1 Return). Второй Load домашнего слота — Unknown, как и первый, и
+не даёт сложить первый Load в `imul`; с `AliasClass::Frame { offset }`
+задачи 3 слоты +8 и +16 перестанут алиасить.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
+--exclude vect-db`.
