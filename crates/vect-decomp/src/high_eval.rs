@@ -430,7 +430,16 @@ impl<'a> Eval<'a> {
             VarOrigin::LiveOut { slot } => Some(Varnode::reg(slot, var_size(&var.hint))),
             VarOrigin::Param { index } => {
                 let abi = Abi::for_bits(self.machine.bits());
-                let regs = if abi.bits == 64 { abi.int_args } else { abi.fastcall_args };
+                let size = var_size(&var.hint);
+                // xmm-параметр — 16 байт слота (`float_args`), не int_args:
+                // иначе a1 читается из rdx, а SSA — из xmm1.
+                let regs = if size >= 16 {
+                    abi.float_args
+                } else if abi.bits == 64 {
+                    abi.int_args
+                } else {
+                    abi.fastcall_args
+                };
                 regs.get(index).copied()
             }
             VarOrigin::Frame { .. } | VarOrigin::Scratch => None,

@@ -25,34 +25,25 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 /// цель оракула 2′. 32 влезло (~5 мин release на всём корпусе).
 const STATES: usize = 32;
 
-/// Именной остаток оракула 2′ после записи сквозь LiveOut регистра (φ-temp,
-/// Copy, аргумент Call) и однократного снятия Param/Entry. Не потолок:
-/// безымянный промах — ошибка. Свёрнутый Piece/IntZExt, xmm LiveOut и
-/// SP-temp в lua ещё не пишутся; цикл без записи счётчика — OutOfFuel.
+/// Именной остаток оракула 2′ после xmm LiveOut / SP-temp write-through.
+/// Не потолок: безымянный промах — ошибка. Снято 8 имён (spill xmm-параметра
+/// в слот). Остаток: GPR Piece, память, `luaL_checknumber` xmm0, OutOfFuel.
 fn is_named_leftover(bin: &str, func: &str) -> bool {
     matches!(
         (bin, func.trim_start_matches('_')),
         ("lua-x64-O2.exe", "lua_getfield")
             | ("lua-x64-O2.exe", "lua_pushfstring")
             | ("lua-x64-O2.exe", "lua_pushlstring")
-            | ("lua-x64-O2.exe", "lua_pushnumber")
             | ("lua-x64-O2.exe", "lua_pushvfstring")
             | ("lua-x64-O2.exe", "lua_setfield")
             | ("lua-x64-O2.exe", "luaL_checknumber")
             | ("lua-x64-O2.exe", "luaL_newstate")
-            | ("lua-x64-O2.exe", "luaL_optnumber")
             | ("lua-x64-O2.exe", "luaC_freeallobjects")
             | ("lua-x64-O2.exe", "luaopen_io")
             | ("lua-x64-O2.exe", "luaX_token2str")
-            | ("lua-x64-O2.exe", "numarith")
             | ("lua-x64-O2.exe", "getfield")
-            | ("lua-x64-Od.exe", "lua_pushnumber")
-            | ("lua-x64-Od.exe", "luaL_checkversion_")
-            | ("lua-x64-Od.exe", "luaL_optnumber")
             | ("lua-x64-Od.exe", "swapexps")
-            | ("lua-x64-Od.exe", "dumpNumber")
             | ("lua-x64-Od.exe", "luaX_next")
-            | ("lua-x64-Od.exe", "numarith")
             | ("lua-x64-Od.exe", "recfield")
             | ("lua-x86-O2.exe", "luaS_init")
     )

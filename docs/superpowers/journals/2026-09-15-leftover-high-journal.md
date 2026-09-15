@@ -41,3 +41,41 @@ High vs SSA по `live_out`, unnamed 0. Затем пересчёт 14 named 2�
 Список `is_named_leftover` не менялся. GPR-расхождения, у которых IntZExt
 уже был Assign (`lua_getfield` rax `0xd`/`0xc`, `luaX_token2str` r8 со
 старшей половиной, `getfield`), и xmm / память / OutOfFuel — не этот класс.
+
+## Задача 2 — xmm LiveOut и SP-temp write-through
+
+Dump `lua_pushnumber` Od: High xmm0 `0x4080c1014181c80` (rdx / seed(2)) vs
+SSA `0x20406080a0c0e20` (xmm1 / seed(1)). Сигнатура param 1 — `xmm1 float:8`,
+но `eval_high` читал Param только из `int_args` (rdx). Spill `movsd [rsp+…]
+,xmm1` писал rdx, reload `IntZExt` в xmm0 подхватывал чужой слот.
+
+`build_high`: hint регистрового Param — ширина слота машины (xmm 16 байт);
+значение в `live_out_candidates` GPR/xmm классифицируется LiveOut, даже
+если `Location` Scratch (SP-temp). Свёрнутый Piece/ZExt/SubPiece в xmm —
+как Copy, оставляет Assign. Флаги не пишем (`leftover_sf`).
+
+`eval_high`: Param с размером ≥ 16 читает `float_args` (16 байт слота).
+
+Синтетика: `movaps`/`movsd xmm0, xmm1; ret` уже совпадала (Copy LiveOut).
+RED: spill xmm1 на стек + `movsd xmm0, [rsp+…]` при сигнатуре `(rcx, xmm1)`
+— High xmm0 ≠ SSA, пока Param шёл в rdx. `lea rax, [rsp+8]; ret` и lea+store
+уже зелёные (Copy в rax). `leftover_sf` зелёный.
+
+Оракул 2′ release, 32 состояния:
+
+| | |
+|---|---|
+| Функций PDB корпуса | **4339** |
+| Compared/Same | **3215** |
+| Пропуск | **1124** |
+| Расхождений | **15** |
+| Именных | **15** |
+| Безымянных | **0** |
+| Снято имён | **8** |
+| egraph exhausted | **0** |
+
+Снято: lua-x64-O2 `lua_pushnumber`, `luaL_optnumber`, `numarith`; lua-x64-Od
+`lua_pushnumber`, `luaL_checkversion_`, `luaL_optnumber`, `dumpNumber`,
+`numarith`. Остаток: GPR (`lua_getfield` rax, `luaX_token2str` r8, `getfield`),
+память (`lua_setfield`, `luaopen_io`), строки, `luaL_checknumber` xmm0 (не
+spill параметра), OutOfFuel (`swapexps`, `luaX_next`, `recfield`, `luaS_init`).
