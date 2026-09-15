@@ -37,3 +37,23 @@
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -- -D warnings`, `cargo test -p vect-decomp` (135, в том числе
 `leftover_sf` и structure). While/Switch/касты/оракул 3/MCP — не эта задача.
+
+### Задача 2 — все `Region` и касты размера
+
+`emit_c` печатает While / DoWhile / For / Switch / Break / Continue / Goto /
+Leaf / Opaque. `switch` не вставляет `break` сам: fall — соседние руки с
+одним телом (`case 0: case 1:`), как в дереве. Goto — `goto L_n;` и метка
+`L_n:` по `Structured.labels` (n = `Label.0`). Opaque — прототип
+`void __opaque_0xADDR(void);` на уровне файла (ADDR = start первого High-блока)
+и вызов `__opaque_0xADDR();`. Листья — Assign / Store / Call, терминаторы
+Branch/Return в листе пропускаются (они уже в дереве).
+
+Арифметика размера 1: `(uint8_t)(a0 + (uint8_t)1)` — каст результата и
+константного операнда, без `uint8_t a0 + 1`. Золотой `if` не изменился.
+
+TDD: сначала RED (`while`/`do`/`switch` без break / `goto L_0` / `__opaque_` /
+каст add печатали пустое тело или `return 0`), потом печать.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp` (141, было 135 + 6). Запрос,
+CLI, MCP, оракул 3, remu — не эта задача.

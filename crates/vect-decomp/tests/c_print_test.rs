@@ -2,13 +2,15 @@
 //!
 //! Печать проверяется здесь, а не на образе: дерево можно собрать таким,
 //! чтобы в нём встретился золотой `If` спека, и тест не зависит от корпуса.
-//! Это компилируемый C, не слова дерева `then:` из B3.
+//! Это компилируемый C, не слова дерева `then:` из B3. Задача 2 — циклы,
+//! `switch` без авто-`break`, `goto L_n`, `__opaque_` и касты размера.
 
-use vect_decomp::high::{ExprKind, HighFunc, TypeHint, VarOrigin};
+use vect_decomp::high::{ExprId, ExprKind, HighBlock, HighFunc, TypeHint, VarOrigin};
 use vect_decomp::{
-    Abi, Confidence, Decompiled, Param, ParamLoc, Region, Return, Signature, Span, Structured,
-    ValueKind, emit_c,
+    Abi, Confidence, Decompiled, DiagnosticKind, Label, Param, ParamLoc, Region, Return, Signature,
+    Span, Structured, SwitchArm, ValueKind, emit_c,
 };
+use vect_ir::{CfgBuilder, OpCode};
 
 const GOLD: &str = "\
 #include <stdint.h>
@@ -89,4 +91,124 @@ fn an_if_has_spans_for_if_and_returns() {
     let returns = spans_containing(&d, "return");
     assert_eq!(returns.len(), 2, "{:?}", d.spans);
     assert!(returns.iter().all(|s| s.line >= 1), "{returns:?}");
+}
+
+fn a_param() -> (HighFunc, ExprId, Signature) {
+    let mut h = HighFunc::empty();
+    let v0 = h.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 1 },
+        VarOrigin::Param { index: 0 },
+    );
+    let e0 = h.intern(ExprKind::Var(v0));
+    (h, e0, gold_sig())
+}
+
+#[test]
+fn a_while_emits_while() {
+    let (mut h, e0, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let body = st.intern(Region::Return { val: Some(e1) });
+    st.root = Some(st.intern(Region::While { cond: e0, body }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("while (a0) {"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+    assert!(!d.text.contains("then:"), "{}", d.text);
+}
+
+#[test]
+fn a_do_while_emits_do() {
+    let (mut h, e0, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let body = st.intern(Region::Return { val: Some(e1) });
+    st.root = Some(st.intern(Region::DoWhile { cond: e0, body }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("do {"), "{}", d.text);
+    assert!(d.text.contains("} while (a0);"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+}
+
+#[test]
+fn a_switch_fall_has_no_break() {
+    let (mut h, e0, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let body = st.intern(Region::Return { val: Some(e1) });
+    let root = st.intern(Region::Switch {
+        val: e0,
+        cases: vec![(SwitchArm::Dense(0), body), (SwitchArm::Dense(1), body)],
+        default: None,
+    });
+    st.root = Some(root);
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("switch (a0) {"), "{}", d.text);
+    assert!(d.text.contains("case 0:"), "{}", d.text);
+    assert!(d.text.contains("case 1:"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+    assert!(!d.text.contains("break"), "{}", d.text);
+}
+
+#[test]
+fn a_goto_emits_goto_and_label() {
+    let (mut h, _, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let target = st.intern(Region::Return { val: Some(e1) });
+    let label = Label(0);
+    st.labels.insert(label, target);
+    let g = st.intern(Region::Goto(label));
+    st.root = Some(st.intern(Region::Seq(vec![g, target])));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("goto L_0;"), "{}", d.text);
+    assert!(d.text.contains("L_0:"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+}
+
+#[test]
+fn an_opaque_emits_prototype_and_call() {
+    let mut h = HighFunc::empty();
+    let mut cfg = CfgBuilder::new(0x1_4000_1000);
+    let id = cfg.add_block(0x1_4000_1000, 0x1_4000_1004);
+    h.entry = Some(id);
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x1_4000_1000,
+        end: 0x1_4000_1004,
+        succs: Vec::new(),
+        preds: Vec::new(),
+        stmts: Vec::new(),
+    });
+    let mut st = Structured::empty();
+    st.root =
+        Some(st.intern(Region::Opaque {
+            blocks: vec![id],
+            reason: DiagnosticKind::IndirectUnresolved,
+        }));
+    let mut sig = Signature::bottom(&Abi::for_bits(64));
+    sig.confidence = Confidence::Confirmed;
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("void __opaque_0x140001000(void);"), "{}", d.text);
+    assert!(d.text.contains("__opaque_0x140001000();"), "{}", d.text);
+}
+
+#[test]
+fn a_uint8_add_emits_size_casts() {
+    let (mut h, e0, sig) = a_param();
+    let one = h.intern(ExprKind::Const { value: 1, size: 1 });
+    let add = h.intern(ExprKind::Op {
+        code: OpCode::IntAdd,
+        args: [e0, one].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    st.root = Some(st.intern(Region::Return { val: Some(add) }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("(uint8_t)(a0 + (uint8_t)1)"), "{}", d.text);
+    assert!(!d.text.contains("uint8_t a0 + 1"), "{}", d.text);
 }
