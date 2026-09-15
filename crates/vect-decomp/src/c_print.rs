@@ -120,9 +120,10 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
 fn emit_locals(p: &mut Printer, high: &HighFunc) {
     let mut names = HashSet::new();
     for v in &high.vars {
-        if matches!(v.origin, VarOrigin::Param { .. }) || is_sp_fp_var(v, &p.abi) {
+        if matches!(v.origin, VarOrigin::Param { .. }) {
             continue;
         }
+        // SP/FP assigns skipped; still declare — they appear in exprs (cl C2065).
         let name = var_c_name(v);
         if !names.insert(name.clone()) {
             continue;

@@ -193,6 +193,36 @@ const LOOPS: &[&str] =
 const SWITCH: &[&str] = &["dense", "sparse", "fall", "ranges", "chained"];
 const GOTO: &[&str] = &["with_cleanup", "find_pair", "retry"];
 
+/// B3: case-тела `Region::Switch` — лист диспетчера jump-table (ImageBase),
+/// не `return 10`. Skip 3, не 3=0. `cl` обязателен. Безымянный skip — fail.
+const SWITCH_B3_WHY: &str =
+    "B3 jump-table leaf: case body is dispatcher (ImageBase), not return 10";
+
+/// goto.c @ O1/O2: C компилируется, 3 не 0 (φ/лист vs PE). Od — золото 3=0.
+/// Безымянный skip — fail.
+const GOTO_OPT_WHY: &str =
+    "goto.c O1/O2: register-φ / opt-level leaf mismatch vs PE; Od is 3=0 gold";
+
+/// Именной leftover оракула 3 на `goto.c` O1/O2. Od сюда не входит.
+const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[
+    ("goto-x64-O1.exe", "with_cleanup", GOTO_OPT_WHY),
+    ("goto-x64-O1.exe", "find_pair", GOTO_OPT_WHY),
+    ("goto-x64-O1.exe", "retry", GOTO_OPT_WHY),
+    ("goto-x64-O2.exe", "with_cleanup", GOTO_OPT_WHY),
+    ("goto-x64-O2.exe", "find_pair", GOTO_OPT_WHY),
+    ("goto-x64-O2.exe", "retry", GOTO_OPT_WHY),
+    ("goto-x86-O1.exe", "with_cleanup", GOTO_OPT_WHY),
+    ("goto-x86-O1.exe", "find_pair", GOTO_OPT_WHY),
+    ("goto-x86-O1.exe", "retry", GOTO_OPT_WHY),
+    ("goto-x86-O2.exe", "with_cleanup", GOTO_OPT_WHY),
+    ("goto-x86-O2.exe", "find_pair", GOTO_OPT_WHY),
+    ("goto-x86-O2.exe", "retry", GOTO_OPT_WHY),
+];
+
+/// `done == false` на конструкторе — именной why. Безымянный — fail.
+const NAMED_DONE_FALSE: &[(&str, &str, &str)] =
+    &[("goto-x64-O2.exe", "find_pair", "IndirectUnresolved: leave has no Const addr in High")];
+
 fn is_leftover_high(bin: &str, func: &str) -> bool {
     let f = func.trim_start_matches('_');
     LEFTOVER_HIGH.iter().any(|&(b, n)| b == bin && n == f)
@@ -338,12 +368,18 @@ fn bits_of(bin: &str) -> u32 {
     if bin.contains("-x86-") { 32 } else { 64 }
 }
 
-/// Дерево B3 вешает на case тот же блок диспетчера таблицы, не `return N`.
-/// В C это загрузка с базы образа (`0x140000000` / `0x400000`) — не смысл case.
-fn is_image_base_dispatch(text: &str) -> bool {
-    text.contains("5368709120")
-        || text.contains("4194304")
-        || (text.contains("switch (") && text.contains("<< ") && text.contains("*)("))
+/// Именной skip оракула 3 (не 3=0). Безымянный — fail.
+fn named_oracle3_skip_3(bin: &str, func: &str) -> Option<&'static str> {
+    let f = func.trim_start_matches('_');
+    if bin.starts_with("switch-") && SWITCH.contains(&f) {
+        return Some(SWITCH_B3_WHY);
+    }
+    NAMED_GOTO_OPT.iter().find(|&&(b, n, _)| b == bin && n == f).map(|&(_, _, why)| why)
+}
+
+fn named_done_false(bin: &str, func: &str) -> Option<&'static str> {
+    let f = func.trim_start_matches('_');
+    NAMED_DONE_FALSE.iter().find(|&&(b, n, _)| b == bin && n == f).map(|&(_, _, why)| why)
 }
 
 /// `decompile` → `cl /Od` один раз → 32 состояния, EAX+DATA.
@@ -361,30 +397,27 @@ fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize) {
     let addr = addr_of(&pdb, base, func);
     let f = Function::new(&db, addr);
     let d = decompile(&db, img, f);
-    let skip_3 = bin.starts_with("switch-") || (bin.starts_with("goto-") && !bin.contains("-Od"));
+    let incomplete = named_done_false(bin, func);
     if !d.done {
-        if skip_3 {
-            eprintln!("{func}@{bin}: done=false, 3 пропущен {:?}", d.diagnostics);
-            return (0, 0, 0);
-        }
-        assert!(d.done, "{func}@{bin}: done=false {:?}", d.diagnostics);
+        let why =
+            incomplete.unwrap_or_else(|| panic!("{func}@{bin}: done=false {:?}", d.diagnostics));
+        eprintln!("{func}@{bin}: done=false ({why})");
     }
     let text = &d.value.text;
-    assert!(!text.contains("__opaque_"), "{func}@{bin}: __opaque_\n{text}");
+    if incomplete.is_none() {
+        assert!(!text.contains("__opaque_"), "{func}@{bin}: __opaque_\n{text}");
+    }
     let st = structure(&db, img, f);
     require_keywords(&st.value, text, &format!("{func}@{bin}"));
-    if skip_3 || is_image_base_dispatch(text) {
-        match compile_od(text, bits) {
-            Ok(_) => eprintln!("{func}@{bin}: 3 пропущен (jump-table/O1+), cl ok"),
-            Err(e) => eprintln!("{func}@{bin}: 3 пропущен, cl:\n{e}"),
-        }
+    let obj = compile_od(text, bits).unwrap_or_else(|e| {
+        panic!("{func}@{bin} cl:\n{text}\n{e}");
+    });
+    if let Some(why) = named_oracle3_skip_3(bin, func) {
+        eprintln!("{func}@{bin}: 3 skipped ({why}), cl ok");
         return (0, 0, 0);
     }
 
-    let coff = load_coff(&compile_od(text, bits).unwrap_or_else(|e| {
-        panic!("{func}@{bin} cl:\n{text}\n{e}");
-    }))
-    .unwrap_or_else(|e| panic!("{func}@{bin} coff: {e}"));
+    let coff = load_coff(&obj).unwrap_or_else(|e| panic!("{func}@{bin} coff: {e}"));
     let name = emit_c_fn_name(addr);
     let obj_entry = coff.symbol(&name).unwrap_or_else(|e| {
         panic!("{func}@{bin} {e}; symbols {:?}", coff.symbols.keys().collect::<Vec<_>>());
@@ -434,6 +467,79 @@ fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize) {
 fn leftover_lists_are_copied_not_expanded() {
     assert_eq!(LEFTOVER_HIGH.len(), 11);
     assert_eq!(NAMED_2PP.len(), 4);
+    assert_eq!(NAMED_GOTO_OPT.len(), 12);
+    assert!(NAMED_GOTO_OPT.iter().all(|(b, ..)| !b.contains("-Od")));
+    assert!(NAMED_DONE_FALSE.iter().all(|(b, f, _)| named_oracle3_skip_3(b, f).is_some()));
+}
+
+#[test]
+fn oracle3_skip_3_is_named_not_silent() {
+    for bin in ctor_bins("switch", true) {
+        for &func in SWITCH {
+            assert_eq!(named_oracle3_skip_3(&bin, func), Some(SWITCH_B3_WHY), "{func}@{bin}");
+        }
+    }
+    for bin in ctor_bins("goto", true) {
+        for &func in GOTO {
+            let skip = named_oracle3_skip_3(&bin, func);
+            if bin.contains("-Od") {
+                assert_eq!(skip, None, "{func}@{bin}: Od не leftover");
+            } else {
+                assert_eq!(skip, Some(GOTO_OPT_WHY), "{func}@{bin}");
+            }
+        }
+    }
+    assert_eq!(named_oracle3_skip_3("cond-x64-Od.exe", "sign"), None);
+    assert_eq!(named_oracle3_skip_3("loops-x86-O2.exe", "sum_to"), None);
+    assert_eq!(named_oracle3_skip_3("goto-x64-O1.exe", "unknown"), None);
+}
+
+#[test]
+fn constructor_done_false_is_named() {
+    let mut unnamed = Vec::new();
+    let mut named = Vec::new();
+    for (family, funcs) in [("cond", COND), ("loops", LOOPS), ("switch", SWITCH), ("goto", GOTO)] {
+        for bin in ctor_bins(family, true) {
+            let exe = corpus_dir().join("build").join(&bin);
+            let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+            let (db, img) = open(&pe).unwrap();
+            let base = img.parsed(&db).base();
+            let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+            for func in funcs.iter().copied() {
+                let addr = addr_of(&pdb, base, func);
+                let d = decompile(&db, img, Function::new(&db, addr));
+                if d.done {
+                    assert!(
+                        named_done_false(&bin, func).is_none(),
+                        "{func}@{bin}: done=true, но в NAMED_DONE_FALSE"
+                    );
+                    continue;
+                }
+                match named_done_false(&bin, func) {
+                    Some(why) => named.push(format!("{func}@{bin}: {why}")),
+                    None => unnamed.push(format!("{func}@{bin}: {:?}", d.diagnostics)),
+                }
+            }
+        }
+    }
+    for n in &named {
+        eprintln!("done=false named: {n}");
+    }
+    assert!(unnamed.is_empty(), "unnamed done=false: {unnamed:#?}");
+}
+
+#[test]
+fn named_goto_opt_leftovers_compile() {
+    if skip_without_cl() {
+        return;
+    }
+    let x86 = find_msvc(32).is_some();
+    for &(bin, func, _) in NAMED_GOTO_OPT {
+        if bin.contains("-x86-") && !x86 {
+            continue;
+        }
+        assert_eq!(oracle3_constructor(bin, func), (0, 0, 0), "{func}@{bin}");
+    }
 }
 
 /// RED→GREEN задачи 5: `sign` на `cond-x64-Od` компилируется, 3 = 0 на 32.
@@ -541,6 +647,7 @@ fn constructors_compile_and_oracle3_is_zero() {
         eprintln!("MSVC x86 не найден, матрица только x64");
     }
     let mut n = 0usize;
+    let mut skipped_3 = 0usize;
     let mut completed = 0usize;
     let mut same_err = 0usize;
     for (family, funcs) in [("cond", COND), ("loops", LOOPS), ("switch", SWITCH), ("goto", GOTO)] {
@@ -548,12 +655,15 @@ fn constructors_compile_and_oracle3_is_zero() {
             for func in funcs.iter().copied() {
                 let (c, e, _) = oracle3_constructor(&bin, func);
                 n += 1;
+                if c == 0 && e == 0 {
+                    skipped_3 += 1;
+                }
                 completed += c;
                 same_err += e;
             }
         }
     }
     eprintln!(
-        "oracle3 constructors: {n} функций, состояний completed={completed} same_err={same_err} diverge=0 x86={x86}"
+        "oracle3 constructors: {n} функций (3 skipped={skipped_3} named B3/goto-opt), состояний completed={completed} same_err={same_err} diverge=0 x86={x86}"
     );
 }

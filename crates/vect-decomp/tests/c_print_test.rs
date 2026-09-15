@@ -230,6 +230,43 @@ fn a_signed_less_equal_casts_operands_signed() {
 }
 
 #[test]
+fn sp_liveout_used_in_expr_is_declared() {
+    let abi = Abi::for_bits(64);
+    let mut h = HighFunc::empty();
+    let v0 = h.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 8 },
+        VarOrigin::Param { index: 0 },
+    );
+    let vsp = h.intern_var(
+        "v50".to_owned(),
+        TypeHint::Unsigned { size: 8 },
+        VarOrigin::LiveOut { slot: abi.sp.offset },
+    );
+    let e0 = h.intern(ExprKind::Var(v0));
+    let esp = h.intern(ExprKind::Var(vsp));
+    let eq = h.intern(ExprKind::Op {
+        code: OpCode::IntEqual,
+        args: [e0, esp].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    let then = st.intern(Region::Return { val: Some(e0) });
+    st.root = Some(st.intern(Region::If { cond: eq, then, els: None }));
+    let mut sig = Signature::bottom(&abi);
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 8 },
+        kind: ValueKind::Int,
+        size: 8,
+        confidence: Confidence::Confirmed,
+    });
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("uint64_t v50 = 0;"), "{}", d.text);
+    assert!(d.text.contains("v50"), "{}", d.text);
+}
+
+#[test]
 fn a_piece_emits_shift_or_of_halves() {
     let (mut h, e0, sig) = a_param();
     let one = h.intern(ExprKind::Const { value: 1, size: 4 });

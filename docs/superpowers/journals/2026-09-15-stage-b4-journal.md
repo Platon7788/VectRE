@@ -129,10 +129,20 @@ remu64 не трогал. Нет `cl` — eprintln «MSVC не найден, ora
 состояния **completed=2342**, **same_err=346**, **diverge=0**. x86 ABI готов.
 
 3 = 0 на золоте B3 `cond` и `loops` (все 18 бинарей) и `goto.c` @ Od
-(`with_cleanup`, `find_pair`, `retry`). `switch-*`: cl принимает, в тексте
-`switch (`; 3 пропущен — case-тела дерева B3 это диспетчер jump-table
-(`0x140000000` / дискриминант), не `return 10`. `goto` O1/O2: cl ok, 3
-пропущен (листья O1+ не те). `goto` в C только где дерево `Goto`.
+(`with_cleanup`, `find_pair`, `retry`). Skip 3 — не 3=0:
+
+- **switch-*** — именной долг B3 (не дырка принтера): case-тела дерева —
+  лист диспетчера jump-table (`ImageBase` / дискриминант), не `return 10`.
+  `emit_c` тела не выдумывает. `cl` обязателен (fail, не eprintln).
+  `done` обязателен. В тексте `switch (`.
+- **goto.c O1/O2** — именной leftover `(bin, func, why)` × 12; Od остаётся
+  3=0. Безымянный skip — fail. `cl` обязателен. `done` обязателен, кроме
+  именного `find_pair@goto-x64-O2` (`IndirectUnresolved`: leave без Const
+  адреса в High).
+
+`goto` в C только где дерево `Goto`. leftover High 11 и named 2″ 4 не
+расширялись. `emit_c` объявляет LiveOut SP/FP (`= 0`): присваивания по
+прежнему пропускаются, но идентификатор в выражениях больше не C2065.
 
 Списки leftover High 11 и named 2″ 4 скопированы, не расширялись.
 `emit_c`: кадр как `sN` (не `*(v0+8)`), знаковые сравнения `intN_t`,
