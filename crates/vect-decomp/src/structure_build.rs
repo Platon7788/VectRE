@@ -94,6 +94,12 @@ pub fn build_structure(
         }
         let _ = b.structure_from(id, &FxHashSet::default(), None);
     }
+    let root = if needs_implicit_return(&b.st, root) {
+        let ret = b.intern(Region::Return { val: None });
+        b.seq([root, ret])
+    } else {
+        root
+    };
     b.st.root = Some(root);
     if b.diagnostics.is_empty() {
         Partial::complete(b.st)
@@ -512,6 +518,7 @@ struct Builder<'a> {
     diagnostics: Vec<Diagnostic>,
     ssa: Option<&'a SsaFunc>,
     code: Option<&'a dyn vect_analysis::CodeSource>,
+    depth: u32,
 }
 
 impl<'a> Builder<'a> {
@@ -554,6 +561,7 @@ impl<'a> Builder<'a> {
             diagnostics: Vec::new(),
             ssa,
             code,
+            depth: 0,
         }
     }
 
@@ -753,6 +761,26 @@ impl<'a> Builder<'a> {
         if stop.contains(&id) {
             return self.intern(Region::Seq(Vec::new()));
         }
+        if self.depth > 512 {
+            let rid = self.intern(Region::Opaque {
+                blocks: vec![id],
+                reason: DiagnosticKind::BudgetExhausted,
+            });
+            self.st.labels.insert(Self::label(id), rid);
+            return rid;
+        }
+        self.depth += 1;
+        let rid = self.structure_from_inner(id, stop, ctx);
+        self.depth -= 1;
+        rid
+    }
+
+    fn structure_from_inner(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
         if let Some(li) = self.innermost.get(&id).copied()
             && self.loops[li].header == id
             && ctx.is_none_or(|c| c.idx != li)
@@ -974,9 +1002,20 @@ impl<'a> Builder<'a> {
         let els_r = self.arm(fall, &arm_stop, ctx);
         let els = if self.is_nop(els_r) { None } else { Some(els_r) };
         let iff = self.intern(Region::If { cond, then: then_r, els });
+        self.finish_ctrl(leaf, iff, join, stop, ctx)
+    }
+
+    fn finish_ctrl(
+        &mut self,
+        leaf: Option<RegionId>,
+        inner: RegionId,
+        join: Option<BlockId>,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
         let head = match leaf {
-            Some(l) => self.seq([l, iff]),
-            None => iff,
+            Some(l) => self.seq([l, inner]),
+            None => inner,
         };
         match join {
             Some(j) if !stop.contains(&j) => {
@@ -1030,9 +1069,50 @@ impl<'a> Builder<'a> {
             return r;
         }
         if stop.contains(&target) {
+            if let Some(ctx) = ctx
+                && self.is_enclosing_exit(target, ctx)
+            {
+                return self.enclosing_goto(target, stop, ctx);
+            }
             return self.intern(Region::Seq(Vec::new()));
         }
         self.structure_from(target, stop, ctx)
+    }
+
+    fn is_enclosing_exit(&self, target: BlockId, ctx: LoopCtx) -> bool {
+        if target == ctx.header || Some(target) == ctx.after {
+            return false;
+        }
+        !self.in_loop(ctx.idx, target)
+    }
+
+    fn outermost_after(&self, ctx: LoopCtx) -> Option<BlockId> {
+        let mut best = ctx.after;
+        let mut best_sz = self.loops[ctx.idx].nodes.len();
+        for (i, lp) in self.loops.iter().enumerate() {
+            if i != ctx.idx && lp.nodes.contains(&ctx.header) && lp.nodes.len() >= best_sz {
+                best_sz = lp.nodes.len();
+                best = self.loop_after(i);
+            }
+        }
+        best
+    }
+
+    fn enclosing_goto(
+        &mut self,
+        target: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: LoopCtx,
+    ) -> RegionId {
+        let after = self.outermost_after(ctx).unwrap_or(target);
+        let g = self.intern(Region::Goto(Self::label(after)));
+        if self.seen.contains(&target) || target == after {
+            return g;
+        }
+        let mut inner_stop = stop.clone();
+        inner_stop.remove(&target);
+        let body = self.structure_from(target, &inner_stop, None);
+        self.seq([body, g])
     }
 
     fn loop_jump(&mut self, target: BlockId, ctx: Option<LoopCtx>) -> Option<RegionId> {
@@ -1479,6 +1559,9 @@ fn expr_offset(high: &HighFunc, e: ExprId, env: &FxHashMap<u32, (ExprId, i64)>) 
     let e = peel_expr(high, e);
     match high.expr(e) {
         ExprKind::Var(v) => env.get(&(v.index() as u32)).copied().unwrap_or((e, 0)),
+        ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
+            expr_offset(high, args[1], env)
+        }
         ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
             if let Some(k) = const_i64(high, args[1]) {
                 let (b, o) = expr_offset(high, args[0], env);
@@ -1651,6 +1734,17 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
         Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_) => true,
         Region::Seq(xs) => xs.last().is_some_and(|&l| region_stops(st, l)),
         _ => false,
+    }
+}
+
+fn needs_implicit_return(st: &Structured, mut id: RegionId) -> bool {
+    loop {
+        match st.region(id) {
+            Region::Seq(xs) if xs.len() == 1 => id = xs[0],
+            Region::Seq(xs) if xs.is_empty() => return true,
+            Region::Leaf(_) => return true,
+            _ => return false,
+        }
     }
 }
 

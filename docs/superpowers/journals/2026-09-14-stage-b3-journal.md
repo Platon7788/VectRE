@@ -176,3 +176,55 @@ EAX совпал. Неприводимый двухвходовый цикл —
 -- -D warnings`, `cargo test -p vect-decomp`, `cargo test --workspace
 --exclude vect-db`, `cargo test -p vect-db --release --test structure_ctor_test`.
 Полный `vect-db --release` не гоняли. salsa `structure` — задача 8.
+
+### Задача 6 — оракул 2″ на корпусе, золото конструкторов, lua leftover
+
+Ворота `structure_gate.rs` через `high` + `build_structure` (`Some(ssa)` +
+`PageSource`). Запроса `structure` нет (задача 8). 23 leftover B2 скопированы
+байт в байт из `high_gate`; в счётчик 2″ не входят. 32 состояния, live_out как
+у 2′ (GPR, xmm, страница, оверлей; не флаги/MXCSR). Сравнение —
+`eval_structure` vs `eval_high`.
+
+Ядро: `expr_offset` снимает `Piece` до младшей половины — x86 `sub`/`je` через
+`Piece`/`SubPiece` слота EAX собирается в `Switch`. Выход из вложенного цикла
+на внешний `after` (`goto done`) — `Goto` на метку, тело `found=…` строится
+(блок снимается из `stop`). Глубина `structure_from` > 512 — `Opaque`, не
+переполнение стека на lua-x86. Тест 2″ гоняет корпус в потоке с 64 МиБ стека.
+
+Конструкторы, все 18 бинарей `cond`/`loops`/`switch` × arch × Od/O1/O2: 0
+`Goto` + золотой вид. `count_down` на O1/O2 — замкнутая форма MSVC (1 блок
+High, нет цикла); вид `DoWhile` только если High имеет обратное ребро.
+`sum_to`/`collatz` допускают `While|DoWhile` (O1/O2 повёрнутый while).
+`product`/`first_over`/`sum_odd`/`grid` — `For|While|DoWhile`.
+
+`goto.c` все 6: 2″ = 0 на Compared/Same. `with_cleanup` ≤ 2 Goto и есть `If`;
+`find_pair` ≤ 1; `retry` ≤ 1. `find_pair` Od/O1 не Compared/Same — 2″ не
+считает (как 2′).
+
+Lua `goto`/1000: **10.06** (321 `Goto` / 31924 denom). Именной leftover —
+**134** пары `(bin, func)` с классом `SourceGoto` (исходный `goto` в lua 5.4.7:
+`luaD_pretailcall`, `str_format`, `match`, `lua_resume`) или `Irreducible`.
+Безымянный — fail. Числового потолка нет. `HighIncomplete` = 23 B2, в 2″ и
+в leftover не входят.
+
+| | |
+|---|---|
+| Функций PDB корпуса | **4339** |
+| Compared/Same минус 23 | **3192** |
+| leftover B2 (пропуск) | **23** |
+| Состояний | **32** |
+| 2″ unnamed | **163** (ещё не ноль) |
+| lua leftover | **134** |
+| lua goto/1000 | **10.06** |
+
+2″ unnamed 163: `collatz`/`first_over` — дерево `OutOfFuel`, High `Left`
+(While(true) жжёт топливо иначе); `switch` table — rcx не тот (тела case нет
+в High, `Return dest` пишет не тот слот); lua — `Left(0)` vs `Exit`, регистры
+и память. Это долг ядра, не потолок leftover.
+
+Время `structure` lua-x64-O2 / kernel32 — не замерили (2″ unnamed ещё красный).
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`cargo test -p vect-decomp`, `cargo test -p vect-db --release --test structure_gate`
+(конструкторы и `goto.c` зелёные; оракул 2″ — 163 unnamed). salsa `structure` —
+задача 8. `cargo build -p vect-mcp --release` не гоняли.

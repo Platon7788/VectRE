@@ -226,8 +226,8 @@ fn switch_x64_od_dense_stop_agrees_on_eight_states() {
     stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("dense: покрытие: {e}"));
     let image = image_map(&c.db, c.img);
     for (i, st) in states().iter().take(8).enumerate() {
-        let mut m_high = seed_machine(st, 64, Some(&image));
-        let mut m_tree = seed_machine(st, 64, Some(&image));
+        let mut m_high = seed_machine(st, 64, Some(image));
+        let mut m_tree = seed_machine(st, 64, Some(image));
         let high_stop = eval_high(&mut m_high, &h.value, ssa.entry_addr, ssa.end);
         let tree_stop = eval_structure(&mut m_tree, &p.value, &h.value, ssa.entry_addr, ssa.end);
         assert_eq!(

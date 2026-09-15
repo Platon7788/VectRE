@@ -748,3 +748,117 @@ fn tail_merge_does_not_join_two_returns_into_goto() {
     let p = build_structure(&after, None, None, Budget::deterministic(Profile::Default));
     assert_eq!(count_kind(&p.value, |r| matches!(r, Region::Goto(_))), 0, "{:?}", p.value);
 }
+
+fn from_ssa_bits(ssa: &SsaFunc, bits: u32) -> HighFunc {
+    let abi = Abi::for_bits(bits);
+    let p = build_high(ssa, &Frame::empty(), &abi, &Signature::bottom(&abi), &[], budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    p.value
+}
+
+/// x86 `sub`/`je` через `Piece`/`SubPiece` слота EAX — всё равно `Switch`.
+#[test]
+fn x86_sub_je_piece_chain_is_switch() {
+    let ssa = build(32, |a| {
+        let mut c1 = a.create_label();
+        let mut c100 = a.create_label();
+        let mut c1000 = a.create_label();
+        a.cmp(eax, 1u32)?;
+        a.je(c1)?;
+        a.sub(eax, 1u32)?;
+        a.cmp(eax, 99u32)?;
+        a.je(c100)?;
+        a.sub(eax, 99u32)?;
+        a.cmp(eax, 900u32)?;
+        a.je(c1000)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut c1)?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.set_label(&mut c100)?;
+        a.mov(eax, 2u32)?;
+        a.ret()?;
+        a.set_label(&mut c1000)?;
+        a.mov(eax, 3u32)?;
+        a.ret()
+    });
+    let high = from_ssa_bits(&ssa, 32);
+    let p = build_structure(&high, Some(&ssa), None, Budget::deterministic(Profile::Default));
+    assert!(p.done, "{:?}", p.diagnostics);
+    stmt_coverage(&high, &p.value).unwrap();
+    assert_eq!(count_kind(&p.value, |r| matches!(r, Region::Goto(_))), 0, "{:?}", p.value);
+    assert!(
+        has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
+        "x86 sub/je: Switch, не лестница If: {:?}",
+        p.value
+    );
+    for (i, st) in states().iter().take(STATES).enumerate() {
+        let mut m_high = seed_machine(st, 32, None);
+        let mut m_tree = seed_machine(st, 32, None);
+        let high_stop = eval_high(&mut m_high, &high, ssa.entry_addr, ssa.end)
+            .unwrap_or_else(|e| panic!("#{i}: High: {e}"));
+        let tree_stop = eval_structure(&mut m_tree, &p.value, &high, ssa.entry_addr, ssa.end)
+            .unwrap_or_else(|e| panic!("#{i}: дерево: {e}"));
+        assert_eq!(high_stop, tree_stop, "#{i}: Stop");
+        assert_eq!(m_high.read(&EAX).expect("eax"), m_tree.read(&EAX).expect("eax"), "#{i}: EAX");
+    }
+}
+
+/// Повёрнутый while: `if (exit) skip; do { body } while (cond)` — `While`.
+#[test]
+fn inverted_do_while_with_guard_is_while() {
+    let ssa = build(64, |a| {
+        let mut body = a.create_label();
+        let mut done = a.create_label();
+        a.xor(eax, eax)?;
+        a.cmp(ecx, 4u32)?;
+        a.jae(done)?;
+        a.set_label(&mut body)?;
+        a.add(eax, 1u32)?;
+        a.inc(ecx)?;
+        a.cmp(ecx, 4u32)?;
+        a.jb(body)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(
+        has_kind(&tree, |r| matches!(r, Region::While { .. } | Region::DoWhile { .. })),
+        "повёрнутый while: {tree:?}"
+    );
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// `goto` из внутреннего цикла на выход обоих — `Goto`, не `Break` внутреннего.
+#[test]
+fn goto_out_of_nested_loops_is_goto_not_inner_break() {
+    let ssa = build(64, |a| {
+        let mut outer = a.create_label();
+        let mut inner = a.create_label();
+        let mut next = a.create_label();
+        let mut done = a.create_label();
+        a.xor(eax, eax)?;
+        a.xor(ecx, ecx)?;
+        a.set_label(&mut outer)?;
+        a.cmp(ecx, 2u32)?;
+        a.jae(done)?;
+        a.xor(edx, edx)?;
+        a.set_label(&mut inner)?;
+        a.cmp(edx, 2u32)?;
+        a.jae(next)?;
+        a.cmp(eax, 99u32)?;
+        a.je(done)?;
+        a.inc(edx)?;
+        a.jmp(inner)?;
+        a.set_label(&mut next)?;
+        a.inc(ecx)?;
+        a.jmp(outer)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert!(count_kind(&tree, |r| matches!(r, Region::Goto(_))) <= 1, "goto out: {tree:?}");
+    agree_eax_eight(&ssa, &high, &tree);
+}
