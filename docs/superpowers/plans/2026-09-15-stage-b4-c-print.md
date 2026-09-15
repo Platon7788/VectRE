@@ -130,6 +130,8 @@ fn run_text(text: &[u8], bits: u32, seed: &State) -> Result<(u64, Vec<u8>), Stri
 ```
 CODE = `0x1_0000` как lift oracle. DATA/PAGE как `vect_vir_interp::states`. x64: RSP 16-aligned, shadow 0x20. Seed RCX = a0 для одного uint-аргумента.
 
+COFF: мапить **все** секции (`.text`, `.rdata`, `.data`, `.bss`), применить relocs, VirtualSize > raw → нули. Без `.rdata`+reloc `switch` в 3 не взлетит. Виртуализированные секции VMP оригинала — не мапить в obj; skip.
+
 **Контроль шима:** исходник `corpus/src/cond.c` функции `sign` скомпилировать `/Od` (извлечь только `sign` — или весь TU с `static` остальными? Проще: временный `.c` только с телом `sign` из исходника). Прогнать vs `cond-x64-Od.exe` `sign` на 8 состояниях: EAX совпадает. Если нет — чинить обвязку, не принтер.
 
 Саботаж: C с переставленным `if` → diverge.
