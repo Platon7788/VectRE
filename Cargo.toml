@@ -54,6 +54,8 @@ proptest   = { version = "1.11", default-features = false, features = ["std", "b
 # сверяет контрольную сумму тарбола lua в `xtask corpus`.
 pdb2       = "0.10.2"
 sha2       = "0.10"
+# Разбор COFF `.obj` в оракуле 3 (B4): секции, relocs, нулевой хвост VirtualSize.
+object     = "0.36"
 egg        = "0.11"
 petgraph   = "0.8.3"
 

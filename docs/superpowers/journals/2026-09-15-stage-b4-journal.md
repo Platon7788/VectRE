@@ -88,3 +88,29 @@ CLI smoke: `cond-x64-Od` / `sign` из PDB — текст содержит `if (
 `cargo test -p vect-db --release --test decomp_query_test` — 16 passed, в том
 числе `decompile_of_sign_on_cond_x64_od_is_c_with_if`. Оракул 3, remu, DLL —
 не эта задача.
+
+### Задача 4 — оракул 3: `.obj` → Engine + контроль ABI на `sign`
+
+Не DLL и не rdex-процесс: `cl /c /Od /TC` → COFF, маппинг всех секций
+(`.text` / `.rdata` / `.data` / `.bss`, плюс `.pdata`/`.xdata` как их
+называет cl), релоки, VirtualSize нулями, `remu64::Engine`. CODE =
+`0x1_0000`. DATA/PAGE — `vect_vir_interp::states`. Стек на отдельной
+странице `0x3_0000`: иначе spill оригинала и нашего `.obj` портил бы DATA.
+x64: RSP вызывающего 16-выровнен, тень `0x20`, вход 8 по модулю 16, RCX = a0.
+
+`cl` найден как `xtask corpus` (`vswhere` → `vcvarsall x64` → PATH):
+`C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\MSVC\14.51.36231\bin\HostX64\x64\cl.exe`.
+
+Контроль ABI: исходный `sign` из `corpus/src/cond.c` тем же `/Od` против
+`cond-x64-Od.exe` `sign` на 8 состояниях — **EAX расхождений 0**. Саботаж
+переставленного `if` расходится. `switch` + литерал без секции данных+reloc
+не совпадает, с ними — совпадает (`/Od` без `/GF` кладёт литерал в `.data`,
+не `.rdata`; харнесс мапит оба).
+
+`object = "0.36"` и `remu64` — **dev-dependencies** `vect-db`. Репозиторий
+remu64 не трогал. Нет `cl` — eprintln «MSVC не найден, oracle3 пропущен» и
+выход 0 (не красный).
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`cargo test -p vect-db --test oracle3_gate` (5 passed), `cargo test -p vect-decomp`
+(141). Конструкторы, lua, ghidra — не эта задача.
