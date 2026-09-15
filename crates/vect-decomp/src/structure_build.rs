@@ -695,6 +695,28 @@ impl<'a> Builder<'a> {
         LoopKind::Infinite
     }
 
+    fn has_skip_preheader(&self, li: usize) -> bool {
+        let header = self.loops[li].header;
+        let mut seen = FxHashSet::default();
+        let mut stack: Vec<BlockId> =
+            self.overlay.preds(header).iter().copied().filter(|&p| !self.in_loop(li, p)).collect();
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p) {
+                continue;
+            }
+            let skips = self.overlay.succs(p).iter().any(|&s| !self.in_loop(li, s));
+            if skips && self.cond_of(p).is_some() {
+                return true;
+            }
+            for &pp in self.overlay.preds(p) {
+                if !self.in_loop(li, pp) {
+                    stack.push(pp);
+                }
+            }
+        }
+        false
+    }
+
     fn cond_of(&self, id: BlockId) -> Option<ExprId> {
         match terminator(self.block(id)) {
             Some(Stmt::Branch { cond, leave: None, .. }) => *cond,
@@ -863,12 +885,26 @@ impl<'a> Builder<'a> {
                 let mut body_stop = self.loop_stop(li, stop, after);
                 body_stop.remove(&header);
                 let body_r = self.structure_from(header, &body_stop, Some(ctx));
+                // Preheader skip + latch-cond is a rotated while (spec §2.2:
+                // sum_to → While). True do-while (count_down) has no skip.
+                let rotated = self.has_skip_preheader(li);
                 if inverted {
                     let ktrue = self.ktrue().unwrap_or(cond);
                     let brk = self.intern(Region::Break);
                     let iff = self.intern(Region::If { cond, then: brk, els: None });
                     let inner = self.seq([body_r, iff]);
-                    self.intern(Region::DoWhile { cond: ktrue, body: inner })
+                    if rotated {
+                        self.intern(Region::While { cond: ktrue, body: inner })
+                    } else {
+                        self.intern(Region::DoWhile { cond: ktrue, body: inner })
+                    }
+                } else if rotated {
+                    let ktrue = self.ktrue().unwrap_or(cond);
+                    let brk = self.intern(Region::Break);
+                    let nop = self.intern(Region::Seq(Vec::new()));
+                    let iff = self.intern(Region::If { cond, then: nop, els: Some(brk) });
+                    let inner = self.seq([body_r, iff]);
+                    self.intern(Region::While { cond: ktrue, body: inner })
                 } else {
                     self.intern(Region::DoWhile { cond, body: body_r })
                 }
@@ -1120,7 +1156,17 @@ impl<'a> Builder<'a> {
                     None => ret,
                 }
             }
-            Some(Stmt::Branch { leave: Some(addr), cond: None, .. }) => self.leave_region(id, addr),
+            Some(Stmt::Branch { leave: Some(addr), cond: None, .. }) => {
+                let leave_r = self.leave_region(id, addr);
+                if self.const_of(addr).is_some() {
+                    match self.leaf(id) {
+                        Some(l) => self.seq([l, leave_r]),
+                        None => leave_r,
+                    }
+                } else {
+                    leave_r
+                }
+            }
             _ => return None,
         };
         self.seen.insert(id);
@@ -1384,11 +1430,11 @@ impl<'a> Builder<'a> {
     /// the dest body, which CFG never entered.
     fn emit_table_arm(&mut self, table: BlockId, dest: Option<u64>) -> RegionId {
         let leaf = self.leaf(table);
-        let ret = match dest.and_then(|a| self.const_of(a)) {
-            Some(val) => self.intern(Region::Return { val: Some(val) }),
-            None => match terminator(self.block(table)).cloned() {
-                Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
-                _ => match dest {
+        let ret = match terminator(self.block(table)).cloned() {
+            Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
+            _ => match dest.and_then(|a| self.const_of(a)) {
+                Some(val) => self.intern(Region::Return { val: Some(val) }),
+                None => match dest {
                     Some(a) => self.leave_region(table, a),
                     None => self.intern(Region::Return { val: None }),
                 },

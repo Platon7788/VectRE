@@ -15,8 +15,8 @@ use vect_analysis::oracle2::seed_machine;
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
 use vect_db::{Comparison, ImageInput, PageSource, SsaVerdict, high, ssa_verdict};
 use vect_decomp::{
-    Budget, DiagnosticKind, HighFunc, Profile, Region, Structured, build_structure, eval_high,
-    eval_structure, stmt_coverage,
+    Budget, DiagnosticKind, HighFunc, Profile, Region, RegionId, Structured, build_structure,
+    eval_high, eval_structure, stmt_coverage,
 };
 use vect_ir::Varnode;
 use vect_lift::x86::regfile;
@@ -60,180 +60,165 @@ fn is_named_leftover(bin: &str, func: &str) -> bool {
     )
 }
 
-/// Именной остаток 2″ после Left/Exit и table-dest: live_out, не Stop.
-/// Не потолок: безымянный промах — ошибка. Класс — факт этого прогона.
-fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
+/// Именной остаток 2″: `(why, what)` — `what` обязан совпасть с полем
+/// расхождения (`r8`/`rax`/память/исход). Смена регистра — безымянный fail.
+fn named_2pp_spec(bin: &str, func: &str) -> Option<(&'static str, &'static str)> {
     match (bin, func.trim_start_matches('_')) {
-        ("lua-x64-O2.exe", "changedline")
-        | ("lua-x64-O2.exe", "forstat")
-        | ("lua-x64-Od.exe", "luaB_collectgarbage")
-        | ("lua-x64-Od.exe", "pushmode")
-        | ("lua-x64-Od.exe", "match_class")
-        | ("lua-x86-O2.exe", "singlevaraux")
-        | ("lua-x86-O2.exe", "utf8_decode")
-        | ("lua-x86-Od.exe", "luaB_collectgarbage")
-        | ("lua-x86-Od.exe", "pushmode")
-        | ("lua-x86-Od.exe", "findsetreg")
-        | ("lua-x86-Od.exe", "llex")
-        | ("lua-x86-Od.exe", "luaE_resetthread")
-        | ("lua-x86-Od.exe", "match_class")
-        | ("lua-x86-Od.exe", "runargs") => {
-            Some("wrong arm / extra header leaf / store High did not execute")
+        ("lua-x64-O2.exe", "changedline") => {
+            Some(("changedline r8: extra header leaf / store High did not execute", "r8"))
         }
+        ("lua-x64-O2.exe", "forstat") => {
+            Some(("forstat память: extra header leaf / store High did not execute", "память"))
+        }
+        ("lua-x64-Od.exe", "luaB_collectgarbage") => {
+            Some(("luaB_collectgarbage rax: wrong arm", "rax"))
+        }
+        ("lua-x64-Od.exe", "pushmode") => Some(("pushmode rcx: extra header leaf", "rcx")),
+        ("lua-x64-Od.exe", "match_class") => Some(("match_class rax: wrong arm", "rax")),
+        ("lua-x86-O2.exe", "singlevaraux") => Some(("singlevaraux rax: extra header leaf", "rax")),
+        ("lua-x86-O2.exe", "utf8_decode") => Some(("utf8_decode rcx: extra header leaf", "rcx")),
+        ("lua-x86-Od.exe", "luaB_collectgarbage") => {
+            Some(("luaB_collectgarbage rax: wrong arm", "rax"))
+        }
+        ("lua-x86-Od.exe", "pushmode") => Some(("pushmode rcx: extra header leaf", "rcx")),
+        ("lua-x86-Od.exe", "findsetreg") => Some(("findsetreg xmm0: extra header leaf", "xmm0")),
+        ("lua-x86-Od.exe", "llex") => Some(("llex rax: extra header leaf", "rax")),
+        ("lua-x86-Od.exe", "luaE_resetthread") => Some((
+            "luaE_resetthread память: extra header leaf / store High did not execute",
+            "память",
+        )),
+        ("lua-x86-Od.exe", "match_class") => Some(("match_class rax: wrong arm", "rax")),
+        ("lua-x86-Od.exe", "runargs") => Some(("runargs rax: extra header leaf", "rax")),
         _ => None,
     }
+}
+
+fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
+    named_2pp_spec(bin, func).map(|(why, _)| why)
 }
 
 /// Класс именного остатка `Goto` на lua (спек §2.3). Безымянный — fail.
 /// `HighIncomplete` = пересечение с 23 leftover B2; такие функции 2″
 /// пропускает целиком и в остаток не кладёт.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 enum LuaGotoClass {
     SourceGoto,
     Irreducible,
+    #[allow(dead_code)]
     VmDispatcher,
+    #[allow(dead_code)]
     HighIncomplete,
 }
 
-/// Именной остаток lua с `Goto`. Список — факт первого прогона, класс
-/// по исходнику lua 5.4.7 (`SourceGoto`) или неприводимый CFG.
+/// Именной остаток lua с `Goto`. Класс на каждой паре (спек §2.3).
+/// Список — факт прогона: только функции, у которых было `Goto` (104).
 fn named_lua_goto(bin: &str, func: &str) -> Option<LuaGotoClass> {
+    use LuaGotoClass::{Irreducible, SourceGoto};
     match (bin, func.trim_start_matches('_')) {
-        ("lua-x64-O2.exe", "checkcontrol")
-        | ("lua-x64-O2.exe", "findfield")
-        | ("lua-x64-O2.exe", "luaL_argerror")
-        | ("lua-x64-O2.exe", "luaL_typeerror")
-        | ("lua-x64-O2.exe", "warnfoff")
-        | ("lua-x64-O2.exe", "warnfon")
-        | ("lua-x64-O2.exe", "need_value")
-        | ("lua-x64-O2.exe", "changedline")
-        | ("lua-x64-O2.exe", "isEnv")
-        | ("lua-x64-O2.exe", "markmt")
-        | ("lua-x64-O2.exe", "g_read")
-        | ("lua-x64-O2.exe", "searchpath")
-        | ("lua-x64-O2.exe", "l_str2int")
-        | ("lua-x64-O2.exe", "adjustlocalvars")
-        | ("lua-x64-O2.exe", "close_func")
-        | ("lua-x64-O2.exe", "forlist")
-        | ("lua-x64-O2.exe", "funcstat")
-        | ("lua-x64-O2.exe", "leaveblock")
-        | ("lua-x64-O2.exe", "luaY_nvarstack")
-        | ("lua-x64-O2.exe", "retstat")
-        | ("lua-x64-O2.exe", "str_match")
-        | ("lua-x64-O2.exe", "gmatch_aux")
-        | ("lua-x64-O2.exe", "luaH_getstr")
-        | ("lua-x64-O2.exe", "pmain")
-        | ("lua-x64-O2.exe", "utflen")
-        | ("lua-x64-O2.exe", "codepoint")
-        | ("lua-x64-O2.exe", "iter_aux")
-        | ("lua-x64-O2.exe", "iter_auxlax")
-        | ("lua-x64-O2.exe", "iter_auxstrict")
-        | ("lua-x64-O2.exe", "l_strcmp")
-        | ("lua-x64-Od.exe", "findfield")
-        | ("lua-x64-Od.exe", "finaltarget")
-        | ("lua-x64-Od.exe", "need_value")
-        | ("lua-x64-Od.exe", "changedline")
-        | ("lua-x64-Od.exe", "findpcall")
-        | ("lua-x64-Od.exe", "g_read")
-        | ("lua-x64-Od.exe", "searchpath")
-        | ("lua-x64-Od.exe", "l_str2int")
-        | ("lua-x64-Od.exe", "checkoption")
-        | ("lua-x64-Od.exe", "reglevel")
-        | ("lua-x64-Od.exe", "searchvar")
-        | ("lua-x64-Od.exe", "statlist")
-        | ("lua-x64-Od.exe", "luaS_new")
-        | ("lua-x64-Od.exe", "str_gsub")
-        | ("lua-x64-Od.exe", "capture_to_close")
-        | ("lua-x64-Od.exe", "gmatch_aux")
-        | ("lua-x64-Od.exe", "matchbalance")
-        | ("lua-x64-Od.exe", "matchbracketclass")
-        | ("lua-x64-Od.exe", "min_expand")
-        | ("lua-x64-Od.exe", "nospecials")
-        | ("lua-x64-Od.exe", "str_find_aux")
-        | ("lua-x64-Od.exe", "getfreepos")
-        | ("lua-x64-Od.exe", "getgeneric")
-        | ("lua-x64-Od.exe", "hash_search")
-        | ("lua-x64-Od.exe", "luaH_next")
-        | ("lua-x64-Od.exe", "runargs")
-        | ("lua-x64-Od.exe", "utflen")
-        | ("lua-x64-Od.exe", "codepoint")
-        | ("lua-x64-Od.exe", "l_strcmp")
-        | ("lua-x86-O2.exe", "findfield")
-        | ("lua-x86-O2.exe", "luaL_argerror")
-        | ("lua-x86-O2.exe", "warnfoff")
-        | ("lua-x86-O2.exe", "warnfon")
-        | ("lua-x86-O2.exe", "luaB_tonumber")
-        | ("lua-x86-O2.exe", "luaK_finish")
-        | ("lua-x86-O2.exe", "need_value")
-        | ("lua-x86-O2.exe", "auxgetinfo")
-        | ("lua-x86-O2.exe", "basicgetobjname")
-        | ("lua-x86-O2.exe", "isEnv")
-        | ("lua-x86-O2.exe", "luaF_getlocalname")
-        | ("lua-x86-O2.exe", "deletelist")
-        | ("lua-x86-O2.exe", "luaC_step")
-        | ("lua-x86-O2.exe", "markbeingfnz")
-        | ("lua-x86-O2.exe", "markmt")
-        | ("lua-x86-O2.exe", "markold")
-        | ("lua-x86-O2.exe", "propagateall")
-        | ("lua-x86-O2.exe", "remarkupvals")
-        | ("lua-x86-O2.exe", "sweepgen")
-        | ("lua-x86-O2.exe", "traverseLclosure")
-        | ("lua-x86-O2.exe", "g_read")
-        | ("lua-x86-O2.exe", "searchpath")
-        | ("lua-x86-O2.exe", "l_str2int")
-        | ("lua-x86-O2.exe", "close_func")
-        | ("lua-x86-O2.exe", "luaY_nvarstack")
-        | ("lua-x86-O2.exe", "reglevel")
-        | ("lua-x86-O2.exe", "singlevaraux")
-        | ("lua-x86-O2.exe", "luaS_eqlngstr")
-        | ("lua-x86-O2.exe", "luaS_new")
-        | ("lua-x86-O2.exe", "getnum")
-        | ("lua-x86-O2.exe", "gmatch_aux")
-        | ("lua-x86-O2.exe", "luaH_getn")
-        | ("lua-x86-O2.exe", "luaH_getstr")
-        | ("lua-x86-O2.exe", "luaH_next")
-        | ("lua-x86-O2.exe", "codepoint")
-        | ("lua-x86-O2.exe", "utf8_decode")
-        | ("lua-x86-O2.exe", "l_strcmp")
-        | ("lua-x86-O2.exe", "luaZ_read")
-        | ("lua-x86-Od.exe", "findfield")
-        | ("lua-x86-Od.exe", "need_value")
-        | ("lua-x86-Od.exe", "changedline")
-        | ("lua-x86-Od.exe", "getupvalname")
-        | ("lua-x86-Od.exe", "findpcall")
-        | ("lua-x86-Od.exe", "luaF_getlocalname")
-        | ("lua-x86-Od.exe", "g_read")
-        | ("lua-x86-Od.exe", "searchpath")
-        | ("lua-x86-Od.exe", "l_str2int")
-        | ("lua-x86-Od.exe", "checkoption")
-        | ("lua-x86-Od.exe", "reglevel")
-        | ("lua-x86-Od.exe", "searchupvalue")
-        | ("lua-x86-Od.exe", "searchvar")
-        | ("lua-x86-Od.exe", "statlist")
-        | ("lua-x86-Od.exe", "luaS_new")
-        | ("lua-x86-Od.exe", "capture_to_close")
-        | ("lua-x86-Od.exe", "gmatch_aux")
-        | ("lua-x86-Od.exe", "matchbalance")
-        | ("lua-x86-Od.exe", "min_expand")
-        | ("lua-x86-Od.exe", "nospecials")
-        | ("lua-x86-Od.exe", "str_find_aux")
-        | ("lua-x86-Od.exe", "getfreepos")
-        | ("lua-x86-Od.exe", "getgeneric")
-        | ("lua-x86-Od.exe", "luaH_next")
-        | ("lua-x86-Od.exe", "runargs")
-        | ("lua-x86-Od.exe", "utflen")
-        | ("lua-x86-Od.exe", "codepoint")
-        | ("lua-x86-Od.exe", "utf8_decode")
-        | ("lua-x86-Od.exe", "l_strcmp")
-        | ("lua-x86-Od.exe", "luaV_finishget") => Some(LuaGotoClass::Irreducible),
-        ("lua-x64-O2.exe", "luaD_pretailcall")
-        | ("lua-x64-O2.exe", "str_format")
-        | ("lua-x64-Od.exe", "str_format")
-        | ("lua-x86-O2.exe", "lua_resume")
-        | ("lua-x86-O2.exe", "str_format")
-        | ("lua-x86-O2.exe", "match")
-        | ("lua-x86-Od.exe", "str_format") => Some(LuaGotoClass::SourceGoto),
+        ("lua-x64-O2.exe", "luaL_argerror") => Some(Irreducible), // CFG
+        ("lua-x64-O2.exe", "luaL_typeerror") => Some(Irreducible), // CFG
+        ("lua-x64-O2.exe", "warnfon") => Some(Irreducible),       // CFG
+        ("lua-x64-O2.exe", "changedline") => Some(Irreducible),   // CFG
+        ("lua-x64-O2.exe", "luaD_pretailcall") => Some(SourceGoto), // ldo.c retry
+        ("lua-x64-O2.exe", "searchpath") => Some(Irreducible),    // CFG
+        ("lua-x64-O2.exe", "adjustlocalvars") => Some(Irreducible), // CFG
+        ("lua-x64-O2.exe", "close_func") => Some(Irreducible),    // CFG
+        ("lua-x64-O2.exe", "forlist") => Some(Irreducible),       // CFG
+        ("lua-x64-O2.exe", "funcstat") => Some(Irreducible),      // CFG
+        ("lua-x64-O2.exe", "leaveblock") => Some(Irreducible),    // CFG
+        ("lua-x64-O2.exe", "retstat") => Some(Irreducible),       // CFG
+        ("lua-x64-O2.exe", "str_match") => Some(Irreducible),     // CFG
+        ("lua-x64-O2.exe", "str_format") => Some(SourceGoto),     // lstrlib.c intcase
+        ("lua-x64-O2.exe", "luaH_getstr") => Some(Irreducible),   // CFG
+        ("lua-x64-O2.exe", "utflen") => Some(Irreducible),        // CFG
+        ("lua-x64-O2.exe", "codepoint") => Some(Irreducible),     // CFG
+        ("lua-x64-O2.exe", "iter_aux") => Some(Irreducible),      // CFG
+        ("lua-x64-O2.exe", "iter_auxlax") => Some(Irreducible),   // CFG
+        ("lua-x64-O2.exe", "iter_auxstrict") => Some(Irreducible), // CFG
+        ("lua-x64-O2.exe", "l_strcmp") => Some(Irreducible),      // CFG
+        ("lua-x64-Od.exe", "findfield") => Some(Irreducible),     // CFG
+        ("lua-x64-Od.exe", "finaltarget") => Some(Irreducible),   // CFG
+        ("lua-x64-Od.exe", "need_value") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "changedline") => Some(Irreducible),   // CFG
+        ("lua-x64-Od.exe", "findpcall") => Some(Irreducible),     // CFG
+        ("lua-x64-Od.exe", "searchpath") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "l_str2int") => Some(Irreducible),     // CFG
+        ("lua-x64-Od.exe", "checkoption") => Some(Irreducible),   // CFG
+        ("lua-x64-Od.exe", "reglevel") => Some(Irreducible),      // CFG
+        ("lua-x64-Od.exe", "searchvar") => Some(Irreducible),     // CFG
+        ("lua-x64-Od.exe", "statlist") => Some(Irreducible),      // CFG
+        ("lua-x64-Od.exe", "luaS_new") => Some(Irreducible),      // CFG
+        ("lua-x64-Od.exe", "str_gsub") => Some(Irreducible),      // CFG
+        ("lua-x64-Od.exe", "str_format") => Some(SourceGoto),     // lstrlib.c intcase
+        ("lua-x64-Od.exe", "capture_to_close") => Some(Irreducible), // CFG
+        ("lua-x64-Od.exe", "gmatch_aux") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "matchbalance") => Some(Irreducible),  // CFG
+        ("lua-x64-Od.exe", "matchbracketclass") => Some(Irreducible), // CFG
+        ("lua-x64-Od.exe", "min_expand") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "nospecials") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "str_find_aux") => Some(Irreducible),  // CFG
+        ("lua-x64-Od.exe", "getfreepos") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "getgeneric") => Some(Irreducible),    // CFG
+        ("lua-x64-Od.exe", "hash_search") => Some(Irreducible),   // CFG
+        ("lua-x64-Od.exe", "luaH_next") => Some(Irreducible),     // CFG
+        ("lua-x64-Od.exe", "runargs") => Some(Irreducible),       // CFG
+        ("lua-x64-Od.exe", "utflen") => Some(Irreducible),        // CFG
+        ("lua-x64-Od.exe", "codepoint") => Some(Irreducible),     // CFG
+        ("lua-x64-Od.exe", "l_strcmp") => Some(Irreducible),      // CFG
+        ("lua-x86-O2.exe", "luaL_argerror") => Some(Irreducible), // CFG
+        ("lua-x86-O2.exe", "warnfoff") => Some(Irreducible),      // CFG
+        ("lua-x86-O2.exe", "warnfon") => Some(Irreducible),       // CFG
+        ("lua-x86-O2.exe", "luaB_tonumber") => Some(Irreducible), // CFG
+        ("lua-x86-O2.exe", "luaK_finish") => Some(Irreducible),   // CFG
+        ("lua-x86-O2.exe", "auxgetinfo") => Some(Irreducible),    // CFG
+        ("lua-x86-O2.exe", "basicgetobjname") => Some(Irreducible), // CFG
+        ("lua-x86-O2.exe", "isEnv") => Some(Irreducible),         // CFG
+        ("lua-x86-O2.exe", "lua_resume") => Some(Irreducible),    // CFG, no C goto in lua_resume
+        ("lua-x86-O2.exe", "deletelist") => Some(Irreducible),    // CFG
+        ("lua-x86-O2.exe", "propagateall") => Some(Irreducible),  // CFG
+        ("lua-x86-O2.exe", "g_read") => Some(Irreducible),        // CFG
+        ("lua-x86-O2.exe", "searchpath") => Some(Irreducible),    // CFG
+        ("lua-x86-O2.exe", "close_func") => Some(Irreducible),    // CFG
+        ("lua-x86-O2.exe", "singlevaraux") => Some(Irreducible),  // CFG
+        ("lua-x86-O2.exe", "luaS_eqlngstr") => Some(Irreducible), // CFG
+        ("lua-x86-O2.exe", "luaS_new") => Some(Irreducible),      // CFG
+        ("lua-x86-O2.exe", "str_format") => Some(SourceGoto),     // lstrlib.c intcase
+        ("lua-x86-O2.exe", "luaH_getn") => Some(Irreducible),     // CFG
+        ("lua-x86-O2.exe", "luaH_getstr") => Some(Irreducible),   // CFG
+        ("lua-x86-O2.exe", "luaH_next") => Some(Irreducible),     // CFG
+        ("lua-x86-O2.exe", "utf8_decode") => Some(Irreducible),   // CFG
+        ("lua-x86-O2.exe", "l_strcmp") => Some(Irreducible),      // CFG
+        ("lua-x86-Od.exe", "findfield") => Some(Irreducible),     // CFG
+        ("lua-x86-Od.exe", "need_value") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "changedline") => Some(Irreducible),   // CFG
+        ("lua-x86-Od.exe", "getupvalname") => Some(Irreducible),  // CFG
+        ("lua-x86-Od.exe", "findpcall") => Some(Irreducible),     // CFG
+        ("lua-x86-Od.exe", "luaF_getlocalname") => Some(Irreducible), // CFG
+        ("lua-x86-Od.exe", "g_read") => Some(Irreducible),        // CFG
+        ("lua-x86-Od.exe", "searchpath") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "l_str2int") => Some(Irreducible),     // CFG
+        ("lua-x86-Od.exe", "checkoption") => Some(Irreducible),   // CFG
+        ("lua-x86-Od.exe", "reglevel") => Some(Irreducible),      // CFG
+        ("lua-x86-Od.exe", "searchupvalue") => Some(Irreducible), // CFG
+        ("lua-x86-Od.exe", "searchvar") => Some(Irreducible),     // CFG
+        ("lua-x86-Od.exe", "statlist") => Some(Irreducible),      // CFG
+        ("lua-x86-Od.exe", "luaS_new") => Some(Irreducible),      // CFG
+        ("lua-x86-Od.exe", "str_format") => Some(SourceGoto),     // lstrlib.c intcase
+        ("lua-x86-Od.exe", "capture_to_close") => Some(Irreducible), // CFG
+        ("lua-x86-Od.exe", "gmatch_aux") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "matchbalance") => Some(Irreducible),  // CFG
+        ("lua-x86-Od.exe", "min_expand") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "nospecials") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "str_find_aux") => Some(Irreducible),  // CFG
+        ("lua-x86-Od.exe", "getfreepos") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "getgeneric") => Some(Irreducible),    // CFG
+        ("lua-x86-Od.exe", "luaH_next") => Some(Irreducible),     // CFG
+        ("lua-x86-Od.exe", "runargs") => Some(Irreducible),       // CFG
+        ("lua-x86-Od.exe", "utflen") => Some(Irreducible),        // CFG
+        ("lua-x86-Od.exe", "codepoint") => Some(Irreducible),     // CFG
+        ("lua-x86-Od.exe", "utf8_decode") => Some(Irreducible),   // CFG
+        ("lua-x86-Od.exe", "l_strcmp") => Some(Irreducible),      // CFG
+        ("lua-x86-Od.exe", "luaV_finishget") => Some(Irreducible), // CFG
         _ => None,
     }
 }
@@ -526,6 +511,72 @@ impl Opened {
     }
 }
 
+const NAMED_2PP_PAIRS: &[(&str, &str)] = &[
+    ("lua-x64-O2.exe", "changedline"),
+    ("lua-x64-O2.exe", "forstat"),
+    ("lua-x64-Od.exe", "luaB_collectgarbage"),
+    ("lua-x64-Od.exe", "pushmode"),
+    ("lua-x64-Od.exe", "match_class"),
+    ("lua-x86-O2.exe", "singlevaraux"),
+    ("lua-x86-O2.exe", "utf8_decode"),
+    ("lua-x86-Od.exe", "luaB_collectgarbage"),
+    ("lua-x86-Od.exe", "pushmode"),
+    ("lua-x86-Od.exe", "findsetreg"),
+    ("lua-x86-Od.exe", "llex"),
+    ("lua-x86-Od.exe", "luaE_resetthread"),
+    ("lua-x86-Od.exe", "match_class"),
+    ("lua-x86-Od.exe", "runargs"),
+];
+
+#[test]
+fn named_2pp_pairs_pin_dump_backed_what() {
+    let mut dumps = Vec::new();
+    let mut fails = Vec::new();
+    for &(bin, func) in NAMED_2PP_PAIRS {
+        let c = open_corpus(bin);
+        let (high, tree) = c.structure_of(func);
+        let f = Function::new(&c.db, addr_of(&c.pdb, c.base, func));
+        let ssa = vir_ssa(&c.db, c.img, f).as_ref().expect("SSA");
+        let image = image_map(&c.db, c.img);
+        let mut hit = None;
+        for (i, st) in states().iter().take(STATES).enumerate() {
+            match compare_one_structure(
+                &high,
+                &tree,
+                c.bits,
+                st,
+                Some(image),
+                ssa.entry_addr,
+                ssa.end,
+            ) {
+                Outcome::Same | Outcome::SameError => {}
+                Outcome::Diverged { what, high: hv, tree: tv } => {
+                    hit = Some((i, what, hv, tv));
+                    break;
+                }
+            }
+        }
+        match hit {
+            None => dumps.push(format!("{bin} {func}: AGREED")),
+            Some((i, what, hv, tv)) => {
+                dumps.push(format!("{bin} {func} #{i} {what}: High {hv}, дерево {tv}"));
+                match named_2pp_spec(bin, func) {
+                    Some((why, needle)) if !needle.is_empty() && what.contains(needle) => {
+                        let _ = why;
+                    }
+                    Some((why, needle)) => fails
+                        .push(format!("{bin} {func}: why={why:?} needle={needle:?} dump={what}")),
+                    None => fails.push(format!("{bin} {func}: unnamed {what}")),
+                }
+            }
+        }
+    }
+    for d in &dumps {
+        eprintln!("{d}");
+    }
+    assert!(fails.is_empty(), "named 2″ dump-backed why: {fails:#?}\n{dumps:#?}");
+}
+
 fn ctor_bins() -> impl Iterator<Item = String> {
     ["cond", "loops", "switch"].into_iter().flat_map(|kind| {
         ["x64", "x86"].into_iter().flat_map(move |arch| {
@@ -536,19 +587,71 @@ fn ctor_bins() -> impl Iterator<Item = String> {
 
 type GoldKind = fn(&Region) -> bool;
 
+fn skip_seq<'a>(st: &'a Structured, id: RegionId) -> &'a Region {
+    match st.region(id) {
+        Region::Seq(xs) if xs.len() == 1 => skip_seq(st, xs[0]),
+        r => r,
+    }
+}
+
+fn is_exit_arm(st: &Structured, id: RegionId) -> bool {
+    match skip_seq(st, id) {
+        Region::Seq(xs) => xs.iter().all(|&c| is_exit_arm(st, c)),
+        Region::If { then, els, .. } => {
+            is_exit_arm(st, *then) && els.is_none_or(|e| is_exit_arm(st, e))
+        }
+        Region::Return { .. }
+        | Region::Break
+        | Region::Continue
+        | Region::Leaf(_)
+        | Region::Goto(_) => true,
+        _ => false,
+    }
+}
+
+/// Вид спека §2.2: корень после обёртки `Seq` и preheader-`If` (одна рука —
+/// выход, другая — цикл/`Switch`). Не любой `While` внутри `Switch`.
+fn gold_root_has(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
+    let Some(root) = st.root else {
+        return false;
+    };
+    fn rec(st: &Structured, id: RegionId, pred: &impl Fn(&Region) -> bool) -> bool {
+        match skip_seq(st, id) {
+            Region::Seq(xs) => {
+                let xs = xs.clone();
+                xs.iter().any(|&c| rec(st, c, pred))
+            }
+            Region::If { then, els: Some(e), .. } => {
+                let then = *then;
+                let e = *e;
+                if pred(st.region(id)) {
+                    return true;
+                }
+                let t_exit = is_exit_arm(st, then);
+                let e_exit = is_exit_arm(st, e);
+                let t_has = rec(st, then, pred);
+                let e_has = rec(st, e, pred);
+                match (t_exit, e_exit, t_has, e_has) {
+                    (true, false, _, true) | (false, true, true, _) => true,
+                    (false, false, true, true) => true,
+                    _ => false,
+                }
+            }
+            r => pred(r),
+        }
+    }
+    rec(st, root, &pred)
+}
+
 fn gold_of(func: &str) -> Option<(&'static str, GoldKind)> {
     match func {
         "sign" | "classify" | "nested" | "in_range" | "either" | "both_or_neither" => {
             Some(("If", |r: &Region| matches!(r, Region::If { .. })))
         }
-        "sum_to" | "collatz" => Some(("While|DoWhile", |r: &Region| {
-            matches!(r, Region::While { .. } | Region::DoWhile { .. })
-        })),
+        "sum_to" | "collatz" => Some(("While", |r: &Region| matches!(r, Region::While { .. }))),
         "count_down" => Some(("DoWhile", |r: &Region| matches!(r, Region::DoWhile { .. }))),
         "product" | "first_over" | "sum_odd" | "grid" => {
-            Some(("For|While|DoWhile", |r: &Region| {
-                matches!(r, Region::For { .. } | Region::While { .. } | Region::DoWhile { .. })
-            }))
+            Some(("For|While", |r: &Region| matches!(r, Region::For { .. } | Region::While { .. })))
         }
         "dense" | "sparse" | "fall" | "ranges" | "chained" => {
             Some(("Switch", |r: &Region| matches!(r, Region::Switch { .. })))
@@ -692,7 +795,11 @@ fn structure_agrees_with_high_inner() {
         let mut it = d.split_whitespace();
         let bin = it.next().unwrap_or("");
         let func = it.next().unwrap_or("");
-        named_2pp_why(bin, func).is_some()
+        match named_2pp_spec(bin, func) {
+            Some((_, what)) if !what.is_empty() => d.contains(what),
+            Some((_, _)) => true,
+            None => false,
+        }
     });
     let lua_per_1000 =
         if lua_denom == 0 { 0.0 } else { 1000.0 * lua_gotos as f64 / lua_denom as f64 };
@@ -720,6 +827,7 @@ fn structure_agrees_with_high_inner() {
     let dump = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     let _ = std::fs::create_dir_all(&dump);
     let _ = std::fs::write(dump.join("lua_goto_unnamed.txt"), lua_unnamed.join("\n"));
+    let _ = std::fs::write(dump.join("lua_goto_named.txt"), lua_named.join("\n"));
     let _ = std::fs::write(
         dump.join("oracle2pp_unnamed.txt"),
         unnamed_2pp.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"),
@@ -788,9 +896,10 @@ fn constructors_cond_loops_switch_have_gold_kind_and_no_goto() {
             if need_loop && !high_has_cycle(&h) {
                 continue;
             }
-            if !has_kind(&st, pred) {
+            if !gold_root_has(&st, pred) {
                 let kinds = region_summary(&st);
-                fails.push(format!("{tag}: нет {what}; {kinds}"));
+                let spine = st.root.map(|id| gold_spine(&st, id)).unwrap_or_default();
+                fails.push(format!("{tag}: нет {what}; spine={spine}; {kinds}"));
             }
         }
         let (_h, main) = c.structure_of("main");
@@ -803,6 +912,40 @@ fn constructors_cond_loops_switch_have_gold_kind_and_no_goto() {
         eprintln!("{f}");
     }
     assert!(fails.is_empty(), "constructor gold: {} fails", fails.len());
+}
+
+fn region_kind_name(r: &Region) -> &'static str {
+    match r {
+        Region::Seq(_) => "Seq",
+        Region::If { .. } => "If",
+        Region::While { .. } => "While",
+        Region::DoWhile { .. } => "DoWhile",
+        Region::For { .. } => "For",
+        Region::Switch { .. } => "Switch",
+        Region::Break => "Break",
+        Region::Continue => "Continue",
+        Region::Return { .. } => "Return",
+        Region::Goto(_) => "Goto",
+        Region::Leaf(_) => "Leaf",
+        Region::Opaque { .. } => "Opaque",
+    }
+}
+
+fn gold_spine(st: &Structured, id: RegionId) -> String {
+    match skip_seq(st, id) {
+        Region::Seq(xs) => {
+            let inner: Vec<_> = xs.iter().map(|&c| gold_spine(st, c)).collect();
+            format!("Seq[{}]", inner.join(", "))
+        }
+        Region::If { then, els, .. } => {
+            let t = gold_spine(st, *then);
+            match els {
+                Some(e) => format!("If[{t} | {}]", gold_spine(st, *e)),
+                None => format!("If[{t}]"),
+            }
+        }
+        r => region_kind_name(r).to_owned(),
+    }
 }
 
 fn region_summary(st: &Structured) -> String {

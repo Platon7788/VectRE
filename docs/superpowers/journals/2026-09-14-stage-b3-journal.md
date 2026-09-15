@@ -314,3 +314,29 @@ live_out (`changedline` r8, `luaB_collectgarbage` rax, `match_class`), x86
 Именной 2″: `changedline`, `forstat`, `luaB_collectgarbage`, `pushmode`,
 `match_class`, `singlevaraux`, `utf8_decode`, `findsetreg`, `llex`,
 `luaE_resetthread`, `runargs`. Не потолок — безымянный красный.
+
+### Задача 6 fix4 — why, gold kinds, leaf terminators, lua class
+
+- Именной 2″: 14 пар, у каждой свой dump-backed why и игла `what`
+  (`changedline` r8, `forstat` память, `luaB_collectgarbage` rax,
+  `pushmode` rcx, `match_class` rax, `singlevaraux` rax, `utf8_decode` rcx,
+  `findsetreg` xmm0, `llex` rax, `luaE_resetthread` память, `runargs` rax).
+  Смена регистра/поля — безымянный fail. До нуля не довели.
+- Золото конструкторов: спек §2.2 (`While` / `For|While`). Вид — skip-seq
+  корень, не любой `While` в дереве. Повёрнутый latch-cond + skip
+  preheader — `While`, не `DoWhile`. Kind пропускается только без цикла
+  High (`count_down` O1/O2).
+- Лист не исполняет `Return`/`leave`: Stop из `Region::Return` /
+  `leave_region`. Рука таблицы — High `Return` val, не const слота
+  (`markbeingfnz` Left(addr) vs Left(0)).
+- Lua leftover: 104 пары, класс на каждой. Список сужен до факта прогона.
+
+| | |
+|---|---|
+| 2″ unnamed | **0** |
+| 2″ named | **14** (dump-backed why) |
+| lua leftover Goto | **104** named, unnamed **0** |
+| lua goto/1000 | **4.26** (164 / 38471) |
+| конструкторы | **0** Goto, spec kinds |
+| leftover B2 | **23** |
+| states | **32** |

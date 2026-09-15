@@ -30,14 +30,13 @@ fn addr_of(pdb: &[u8], base: u64, name: &str) -> u64 {
         .addr
 }
 
-fn walk_kinds(st: &Structured, mut pred: impl FnMut(&Region) -> bool) -> (usize, bool) {
+fn walk_kinds(st: &Structured, mut pred: impl FnMut(&Region) -> bool) -> usize {
     let Some(root) = st.root else {
-        return (0, false);
+        return 0;
     };
     let mut stack = vec![root];
     let mut seen = std::collections::HashSet::new();
     let mut n = 0;
-    let mut any = false;
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
@@ -45,7 +44,6 @@ fn walk_kinds(st: &Structured, mut pred: impl FnMut(&Region) -> bool) -> (usize,
         let r = st.region(id);
         if pred(r) {
             n += 1;
-            any = true;
         }
         match r {
             Region::Seq(xs) => stack.extend(xs.iter().copied()),
@@ -67,15 +65,11 @@ fn walk_kinds(st: &Structured, mut pred: impl FnMut(&Region) -> bool) -> (usize,
             _ => {}
         }
     }
-    (n, any)
+    n
 }
 
 fn count_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> usize {
-    walk_kinds(st, pred).0
-}
-
-fn has_kind(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
-    walk_kinds(st, pred).1
+    walk_kinds(st, pred)
 }
 
 struct Opened {
@@ -122,11 +116,55 @@ fn assert_no_goto(name: &str, st: &Structured) {
     assert_eq!(count_kind(st, |r| matches!(r, Region::Goto(_))), 0, "{name}: {st:?}");
 }
 
-fn assert_kind(name: &str, st: &Structured, pred: impl Fn(&Region) -> bool, what: &str) {
-    assert!(has_kind(st, pred), "{name}: нет {what}: {st:?}");
-    if let Some(root) = st.root {
-        let _ = skip_seq(st, root);
+fn is_exit_arm(st: &Structured, id: RegionId) -> bool {
+    match skip_seq(st, id) {
+        Region::Seq(xs) => xs.iter().all(|&c| is_exit_arm(st, c)),
+        Region::If { then, els, .. } => {
+            is_exit_arm(st, *then) && els.is_none_or(|e| is_exit_arm(st, e))
+        }
+        Region::Return { .. }
+        | Region::Break
+        | Region::Continue
+        | Region::Leaf(_)
+        | Region::Goto(_) => true,
+        _ => false,
     }
+}
+
+fn gold_root_has(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
+    let Some(root) = st.root else {
+        return false;
+    };
+    fn rec(st: &Structured, id: RegionId, pred: &impl Fn(&Region) -> bool) -> bool {
+        match skip_seq(st, id) {
+            Region::Seq(xs) => {
+                let xs = xs.clone();
+                xs.iter().any(|&c| rec(st, c, pred))
+            }
+            Region::If { then, els: Some(e), .. } => {
+                let then = *then;
+                let e = *e;
+                if pred(st.region(id)) {
+                    return true;
+                }
+                let t_exit = is_exit_arm(st, then);
+                let e_exit = is_exit_arm(st, e);
+                let t_has = rec(st, then, pred);
+                let e_has = rec(st, e, pred);
+                match (t_exit, e_exit, t_has, e_has) {
+                    (true, false, _, true) | (false, true, true, _) => true,
+                    (false, false, true, true) => true,
+                    _ => false,
+                }
+            }
+            r => pred(r),
+        }
+    }
+    rec(st, root, &pred)
+}
+
+fn assert_kind(name: &str, st: &Structured, pred: impl Fn(&Region) -> bool, what: &str) {
+    assert!(gold_root_has(st, pred), "{name}: нет {what}: {st:?}");
 }
 
 #[test]
@@ -159,14 +197,18 @@ fn loops_x64_od_gold_kinds_without_goto() {
         "For|While",
     );
 
-    for name in ["first_over", "sum_odd", "grid", "collatz"] {
+    let collatz = c.structure_of("collatz");
+    assert_no_goto("collatz", &collatz);
+    assert_kind("collatz", &collatz, |r| matches!(r, Region::While { .. }), "While");
+
+    for name in ["first_over", "sum_odd", "grid"] {
         let st = c.structure_of(name);
         assert_no_goto(name, &st);
         assert_kind(
             name,
             &st,
-            |r| matches!(r, Region::For { .. } | Region::While { .. } | Region::DoWhile { .. }),
-            "цикл",
+            |r| matches!(r, Region::For { .. } | Region::While { .. }),
+            "For|While",
         );
     }
 }

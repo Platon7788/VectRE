@@ -284,3 +284,56 @@ fn goto_into_nested_seq_runs_sibling_after() {
         "после cleanup должен исполниться сосед внешнего Seq (eax=2)"
     );
 }
+
+fn return_dest_block() -> (HighFunc, BlockId, ExprId) {
+    let (mut high, eax, _) = eax_live();
+    let e_one = high.intern(ExprKind::Const { value: 1, size: 4 });
+    let dest = high.intern(ExprKind::Const { value: 0x100, size: 8 });
+    let mut cfg = CfgBuilder::new(ENTRY);
+    let id = cfg.add_block(ENTRY, EXIT);
+    high.entry = Some(id);
+    high.blocks.push(HighBlock {
+        id,
+        start: ENTRY,
+        end: EXIT,
+        succs: Vec::new(),
+        preds: Vec::new(),
+        stmts: vec![
+            Stmt::Assign { dst: eax, src: e_one, addr: ENTRY },
+            Stmt::Return { val: Some(dest), addr: ENTRY + 4 },
+        ],
+    });
+    (high, id, dest)
+}
+
+/// Лист Return-блока без `Region::Return` не даёт Stop: терминатор в дереве.
+#[test]
+fn a_bare_return_leaf_does_not_invent_stop() {
+    let (high, id, _) = return_dest_block();
+    let mut tree = Structured::empty();
+    tree.root = Some(tree.intern(Region::Leaf(id)));
+    let st = &states()[0];
+    let mut m_high = seed_machine(st, 64, None);
+    let mut m_tree = seed_machine(st, 64, None);
+    let high_stop = eval_high(&mut m_high, &high, ENTRY, EXIT).expect("High Return");
+    let tree_stop = eval_structure(&mut m_tree, &tree, &high, ENTRY, EXIT).expect("лист");
+    assert_eq!(high_stop, Stop::Left(0x100), "High Return dest");
+    assert_eq!(tree_stop, Stop::Exit, "голый Leaf не подменяет Region::Return");
+}
+
+/// `Seq(Leaf, Return)` — Stop как у High: терминатор в дереве, не в листе.
+#[test]
+fn leaf_then_region_return_matches_high_stop() {
+    let (high, id, dest) = return_dest_block();
+    let mut tree = Structured::empty();
+    let leaf = tree.intern(Region::Leaf(id));
+    let ret = tree.intern(Region::Return { val: Some(dest) });
+    tree.root = Some(tree.intern(Region::Seq(vec![leaf, ret])));
+    let st = &states()[0];
+    let mut m_high = seed_machine(st, 64, None);
+    let mut m_tree = seed_machine(st, 64, None);
+    let high_stop = eval_high(&mut m_high, &high, ENTRY, EXIT).expect("High Return");
+    let tree_stop = eval_structure(&mut m_tree, &tree, &high, ENTRY, EXIT).expect("дерево");
+    assert_eq!(high_stop, tree_stop, "Stop");
+    assert_eq!(high_stop, Stop::Left(0x100));
+}

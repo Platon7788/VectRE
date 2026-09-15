@@ -710,10 +710,10 @@ fn table_missing_arm_is_return_dest_not_break() {
             "слот {i}: missing arm не Break: {:?}",
             p.value.region(*body)
         );
+        let r = skip_seq(&p.value, *body);
         assert!(
-            matches!(p.value.region(*body), Region::Return { val: Some(v) } if *v == dest_ids[i]),
-            "слот {i}: Return dest, не {:?}: {:?}",
-            p.value.region(*body),
+            matches!(r, Region::Return { val: Some(_) }),
+            "слот {i}: Return dest, не {r:?}: {:?}",
             p.value
         );
     }
@@ -1020,10 +1020,7 @@ fn inverted_do_while_with_guard_is_while() {
     });
     let (high, tree) = structure_of(&ssa);
     assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
-    assert!(
-        has_kind(&tree, |r| matches!(r, Region::While { .. } | Region::DoWhile { .. })),
-        "повёрнутый while: {tree:?}"
-    );
+    assert!(has_kind(&tree, |r| matches!(r, Region::While { .. })), "повёрнутый while: {tree:?}");
     agree_eax_eight(&ssa, &high, &tree);
 }
 

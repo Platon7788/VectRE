@@ -9,7 +9,7 @@
 use vect_ir::BlockId;
 use vect_vir_interp::{InterpError, Machine, Stop};
 
-use crate::high::{ExprId, ExprKind, HighFunc, Stmt, TypeHint};
+use crate::high::{ExprId, ExprKind, HighFunc, TypeHint};
 use crate::high_eval::Eval;
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 
@@ -310,17 +310,7 @@ impl Walker<'_, '_> {
 
     fn eval_leaf(&mut self, block: BlockId) -> Result<Flow, InterpError> {
         self.ev.exec_leaf(block)?;
-        let term = self.high.blocks.iter().find(|b| b.id == block).and_then(|b| {
-            b.stmts.iter().rev().find(|s| matches!(s, Stmt::Return { .. } | Stmt::Branch { .. }))
-        });
-        match term {
-            Some(Stmt::Return { val, .. }) => self.eval_return(*val),
-            Some(Stmt::Branch { cond: None, leave: Some(addr), .. }) => {
-                self.ev.burn()?;
-                Ok(Flow::Stop(if *addr == self.exit { Stop::Exit } else { Stop::Left(*addr) }))
-            }
-            _ => Ok(Flow::Fall),
-        }
+        Ok(Flow::Fall)
     }
 
     fn eval_return(&mut self, val: Option<ExprId>) -> Result<Flow, InterpError> {
