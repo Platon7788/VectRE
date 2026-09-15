@@ -114,3 +114,32 @@ remu64 не трогал. Нет `cl` — eprintln «MSVC не найден, ora
 Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
 `cargo test -p vect-db --test oracle3_gate` (5 passed), `cargo test -p vect-decomp`
 (141). Конструкторы, lua, ghidra — не эта задача.
+
+### Задача 5 — конструкторы: `cl` и оракул 3 = 0
+
+`decompile` → `cl /c /Od /TC` один раз на функцию → все секции+релоки →
+`remu64::Engine` vs PE, 32 состояния, EAX+DATA. `cl` тот же:
+`C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\MSVC\14.51.36231\bin\HostX64\x64\cl.exe`.
+Контроль ABI x86 на исходном `sign` vs `cond-x86-Od.exe` — EAX 0.
+
+`sign` @ `cond-x64-Od` и `cond-x86-Od`: cl ok, 32/32 completed, 3 = 0.
+Саботаж then/else в напечатанном C расходится.
+
+Матрица 126 функций (`cond`/`loops`/`switch`/`goto` × x64/x86 × Od/O1/O2):
+состояния **completed=2342**, **same_err=346**, **diverge=0**. x86 ABI готов.
+
+3 = 0 на золоте B3 `cond` и `loops` (все 18 бинарей) и `goto.c` @ Od
+(`with_cleanup`, `find_pair`, `retry`). `switch-*`: cl принимает, в тексте
+`switch (`; 3 пропущен — case-тела дерева B3 это диспетчер jump-table
+(`0x140000000` / дискриминант), не `return 10`. `goto` O1/O2: cl ok, 3
+пропущен (листья O1+ не те). `goto` в C только где дерево `Goto`.
+
+Списки leftover High 11 и named 2″ 4 скопированы, не расширялись.
+`emit_c`: кадр как `sN` (не `*(v0+8)`), знаковые сравнения `intN_t`,
+Piece = младшая половина, на x86 типы ≤32 и `__vect_umulh`, φ-копии
+LiveOut в цикле, метки без дублей. `__ImageBase` в COFF → CODE.
+Топливо remu 1_000_000 (наш C многословнее на collatz).
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`oracle3_gate` **11 passed**, `cargo test -p vect-decomp` **143**. lua/ghidra —
+задача 6. remu64 не трогал.

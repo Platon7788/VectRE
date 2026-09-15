@@ -6,10 +6,16 @@
 //! [`VarOrigin::Param`]. Печатаются все [`Region`]; арифметика — с явным
 //! кастом размера, иначе промоции C ломают 8-битный wrap.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use vect_ir::{BlockId, OpCode};
 
+use crate::abi::Abi;
 use crate::diagnostic::Diagnostic;
-use crate::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, Var, VarOrigin};
+use crate::high::{
+    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
+    VarOrigin,
+};
 use crate::signature::Signature;
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
@@ -49,7 +55,8 @@ impl Decompiled {
 /// Напечатать подмножество C из дерева регионов.
 ///
 /// Пустой [`Structured`] (нет корня) даёт заголовок `stdint` и `/* empty */`.
-/// `bits` зарезервирован для ABI; на этом подмножестве не влияет.
+/// `bits` задаёт ABI: слоты SP/FP и регистр возврата, чтобы кадр не печатался
+/// как запись по нулевому указателю.
 pub fn emit_c(
     high: &HighFunc,
     st: &Structured,
@@ -57,9 +64,17 @@ pub fn emit_c(
     addr: u64,
     bits: u32,
 ) -> Decompiled {
-    let _ = bits;
-    let mut p = Printer::new();
+    let mut p = Printer::new(Abi::for_bits(bits));
     p.write("#include <stdint.h>\n");
+    if bits == 32 {
+        p.write(
+            "static uint32_t __vect_umulh(uint32_t a, uint32_t b) {\n    \
+             uint32_t al = a & 0xffffu, ah = a >> 16, bl = b & 0xffffu, bh = b >> 16;\n    \
+             uint32_t p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;\n    \
+             uint32_t c = (p0 >> 16) + (p1 & 0xffffu) + (p2 & 0xffffu);\n    \
+             return p3 + (p1 >> 16) + (p2 >> 16) + (c >> 16);\n}\n",
+        );
+    }
     let Some(root) = st.root else {
         p.write("/* empty */\n");
         return p.finish();
@@ -69,6 +84,7 @@ pub fn emit_c(
     }
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
+    emit_frame_slots(&mut p, high, sig);
     emit_region(&mut p, high, st, root, 1);
     p.write("}\n");
     p.finish()
@@ -76,7 +92,7 @@ pub fn emit_c(
 
 fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
     let ret_ty = match sig.ret {
-        Some(r) => c_type(TypeHint::Unknown { size: r.size }),
+        Some(r) => c_type(TypeHint::Unknown { size: r.size }, &p.abi),
         None => "void".to_owned(),
     };
     p.write(&ret_ty);
@@ -91,8 +107,8 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
             VarOrigin::Param { index } => index == param.index,
             _ => false,
         }) {
-            Some(v) => c_type(v.hint),
-            None => c_type(TypeHint::Unknown { size: param.size }),
+            Some(v) => c_type(v.hint, &p.abi),
+            None => c_type(TypeHint::Unknown { size: param.size }, &p.abi),
         };
         p.write(&ty);
         p.write(" ");
@@ -102,14 +118,49 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
 }
 
 fn emit_locals(p: &mut Printer, high: &HighFunc) {
+    let mut names = HashSet::new();
     for v in &high.vars {
-        if matches!(v.origin, VarOrigin::Param { .. }) {
+        if matches!(v.origin, VarOrigin::Param { .. }) || is_sp_fp_var(v, &p.abi) {
+            continue;
+        }
+        let name = var_c_name(v);
+        if !names.insert(name.clone()) {
             continue;
         }
         p.write("    ");
-        p.write(&c_type(v.hint));
+        p.write(&c_type(v.hint, &p.abi));
         p.write(" ");
-        p.write(&v.name);
+        p.write(&name);
+        if matches!(v.origin, VarOrigin::LiveOut { .. }) {
+            p.write(" = 0");
+        }
+        p.write(";\n");
+    }
+}
+
+fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature) {
+    let named: Vec<i64> = high
+        .vars
+        .iter()
+        .filter_map(|v| match v.origin {
+            VarOrigin::Frame { offset } => Some(offset),
+            _ => None,
+        })
+        .collect();
+    for (offset, size) in collect_slots(high, &p.abi) {
+        if offset == 0 || named.contains(&offset) {
+            continue;
+        }
+        p.write("    ");
+        p.write(tname(&p.abi, false, size));
+        p.write(" ");
+        p.write(&slot_c_name(offset));
+        if let Some(i) = param_index_at(offset, p.abi.ptr)
+            && sig.params.iter().any(|par| par.index == i)
+        {
+            p.write(" = a");
+            p.write(&i.to_string());
+        }
         p.write(";\n");
     }
 }
@@ -131,9 +182,11 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.write(")");
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
+            let saved = p.last_live.clone();
             emit_region(p, high, st, then, indent + 1);
             p.indent(indent);
             if let Some(els) = els {
+                p.last_live = saved;
                 p.write("} else {\n");
                 emit_region(p, high, st, els, indent + 1);
                 p.indent(indent);
@@ -149,14 +202,20 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.write(")");
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
+            let prev = p.loop_body.replace(body);
+            emit_loop_entry_phis(p, high, indent + 1);
             emit_region(p, high, st, body, indent + 1);
+            p.loop_body = prev;
             p.indent(indent);
             p.write("}\n");
         }
         Region::DoWhile { cond, body } => {
             p.indent(indent);
             p.write("do {\n");
+            let prev = p.loop_body.replace(body);
+            emit_loop_entry_phis(p, high, indent + 1);
             emit_region(p, high, st, body, indent + 1);
+            p.loop_body = prev;
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
@@ -183,7 +242,10 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.write(")");
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
+            let prev = p.loop_body.replace(body);
+            emit_loop_entry_phis(p, high, indent + 1);
             emit_region(p, high, st, body, indent + 1);
+            p.loop_body = prev;
             p.indent(indent);
             p.write("}\n");
         }
@@ -197,7 +259,10 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             let line = p.line;
             let col_start = p.col;
             p.write("return");
-            if let Some(e) = val {
+            if let Some(v) = p.ret_var {
+                p.write(" ");
+                p.write(&var_c_name(&high.vars[v.index()]));
+            } else if let Some(e) = val {
                 p.write(" ");
                 emit_expr(p, high, e);
             }
@@ -304,11 +369,69 @@ fn emit_arm_labels(p: &mut Printer, arm: &SwitchArm, indent: u32) {
     }
 }
 
+fn emit_loop_entry_phis(p: &mut Printer, high: &HighFunc, indent: u32) {
+    let last = p.last_live.clone();
+    for v in &high.vars {
+        let VarOrigin::LiveOut { slot } = v.origin else { continue };
+        if is_sp_fp_var(v, &p.abi) {
+            continue;
+        }
+        let Some(&src) = last.get(&slot) else { continue };
+        if src == v.id {
+            continue;
+        }
+        p.indent(indent);
+        p.write(&var_c_name(v));
+        p.write(" = ");
+        p.write(&var_c_name(&high.vars[src.index()]));
+        p.write(";\n");
+    }
+}
+
+fn emit_leaf_phis(p: &mut Printer, high: &HighFunc, block: &HighBlock, indent: u32) {
+    let mut last: HashMap<u64, VarId> = HashMap::new();
+    for stmt in &block.stmts {
+        if let Stmt::Assign { dst, src, .. } = stmt {
+            let v = &high.vars[dst.index()];
+            if is_sp_fp_var(v, &p.abi) || expr_is_sp_fp(high, *src, &p.abi) {
+                continue;
+            }
+            if let VarOrigin::LiveOut { slot } = v.origin {
+                last.insert(slot, *dst);
+            }
+        }
+    }
+    if last.is_empty() {
+        return;
+    }
+    for v in &high.vars {
+        let VarOrigin::LiveOut { slot } = v.origin else { continue };
+        if is_sp_fp_var(v, &p.abi) {
+            continue;
+        }
+        let Some(&src) = last.get(&slot) else { continue };
+        if src == v.id {
+            continue;
+        }
+        p.indent(indent);
+        p.write(&var_c_name(v));
+        p.write(" = ");
+        p.write(&var_c_name(&high.vars[src.index()]));
+        p.write(";\n");
+    }
+    for (slot, src) in last {
+        p.last_live.insert(slot, src);
+    }
+}
+
 fn emit_labels(p: &mut Printer, st: &Structured, id: RegionId, indent: u32) {
     let mut ns: Vec<u32> = st.labels.iter().filter(|(_, r)| **r == id).map(|(l, _)| l.0).collect();
     ns.sort_unstable();
     ns.dedup();
     for n in ns {
+        if !p.emitted_labels.insert(n) {
+            continue;
+        }
         p.indent(indent);
         p.write(&format!("L_{n}:\n"));
     }
@@ -321,25 +444,74 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Assign { dst, src, addr } => {
+                let var = &high.vars[dst.index()];
+                if is_sp_fp_var(var, &p.abi) || expr_is_sp_fp(high, *src, &p.abi) {
+                    continue;
+                }
+                let src_alt = if matches!(var.origin, VarOrigin::LiveOut { slot } if slot == p.abi.ret_int.offset)
+                {
+                    match high.expr(*src) {
+                        ExprKind::Var(_)
+                        | ExprKind::Op {
+                            code:
+                                OpCode::Copy
+                                | OpCode::IntZExt
+                                | OpCode::IntSExt
+                                | OpCode::SubPiece
+                                | OpCode::Piece,
+                            ..
+                        } => inner_var(high, *src).and_then(|id| {
+                            if p.last_src.contains_key(&id) {
+                                return None;
+                            }
+                            match high.vars[id.index()].origin {
+                                VarOrigin::LiveOut { slot } => p.last_live.get(&slot).copied(),
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let VarOrigin::LiveOut { slot } = var.origin {
+                    p.last_live.insert(slot, *dst);
+                    if slot == p.abi.ret_int.offset {
+                        p.ret_var = Some(*dst);
+                    }
+                }
+                p.last_src.insert(*dst, *src);
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                p.write(&var_c_name(&high.vars[dst.index()]));
+                p.write(&var_c_name(var));
                 p.write(" = ");
-                emit_expr(p, high, *src);
+                if let Some(alt) = src_alt {
+                    p.write(&var_c_name(&high.vars[alt.index()]));
+                } else {
+                    emit_expr(p, high, *src);
+                }
                 p.write(";");
                 p.push_span(line, col_start, vec![*addr], Some(*src));
                 p.write("\n");
             }
-            Stmt::Store { addr, val, size, addr_insn, .. } => {
+            Stmt::Store { addr, val, size, class, addr_insn, .. } => {
+                if expr_is_sp_fp(high, *val, &p.abi) {
+                    continue;
+                }
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                p.write("*(");
-                p.write(int_name(false, *size));
-                p.write(" *)(");
-                emit_expr(p, high, *addr);
-                p.write(") = ");
+                if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
+                    p.write(&slot_c_name(offset));
+                } else {
+                    p.write("*(");
+                    p.write(tname(&p.abi, false, *size));
+                    p.write(" *)(");
+                    emit_expr(p, high, *addr);
+                    p.write(")");
+                }
+                p.write(" = ");
                 emit_expr(p, high, *val);
                 p.write(";");
                 p.push_span(line, col_start, vec![*addr_insn], Some(*val));
@@ -375,18 +547,25 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
             Stmt::Branch { .. } | Stmt::Return { .. } => {}
         }
     }
+    if p.loop_body.is_some() {
+        emit_leaf_phis(p, high, block, indent);
+    }
 }
 
 fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
     match high.expr(id) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
         ExprKind::Const { value, .. } => p.write(&value.to_string()),
-        ExprKind::Load { addr, size, .. } => {
-            p.write("*(");
-            p.write(int_name(false, *size));
-            p.write(" *)(");
-            emit_expr(p, high, *addr);
-            p.write(")");
+        ExprKind::Load { addr, size, class } => {
+            if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
+                p.write(&slot_c_name(offset));
+            } else {
+                p.write("*(");
+                p.write(tname(&p.abi, false, *size));
+                p.write(" *)(");
+                emit_expr(p, high, *addr);
+                p.write(")");
+            }
         }
         ExprKind::Op { code, args, size } => emit_op(p, high, *code, args, *size),
     }
@@ -398,9 +577,9 @@ fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size
             Some(&a) => emit_expr(p, high, a),
             None => p.write("0"),
         },
-        OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece => {
+        OpCode::IntZExt => {
             p.write("(");
-            p.write(int_name(code == OpCode::IntSExt, size));
+            p.write(tname(&p.abi, false, size));
             p.write(")(");
             match args.first() {
                 Some(&a) => emit_expr(p, high, a),
@@ -408,48 +587,174 @@ fn emit_op(p: &mut Printer, high: &HighFunc, code: OpCode, args: &[ExprId], size
             }
             p.write(")");
         }
+        OpCode::IntSExt => {
+            let src = args.first().copied();
+            let src_size = src.map(|a| expr_size(high, a)).unwrap_or(size);
+            p.write("(");
+            p.write(tname(&p.abi, true, size));
+            p.write(")(");
+            p.write("(");
+            p.write(tname(&p.abi, true, src_size));
+            p.write(")(");
+            match src {
+                Some(a) => emit_expr(p, high, a),
+                None => p.write("0"),
+            }
+            p.write("))");
+        }
+        OpCode::SubPiece => emit_subpiece(p, high, args, size),
+        OpCode::Piece => emit_piece(p, high, args, size),
         OpCode::BoolNot => {
             p.write("!");
-            emit_operand(p, high, args.first().copied(), size, false);
+            emit_operand(p, high, args.first().copied(), size, false, false);
         }
         OpCode::IntNegate => emit_unary(p, high, "-", args, size, true),
         OpCode::IntNot => emit_unary(p, high, "~", args, size, true),
         _ => match bin_op(code) {
-            Some(op) => emit_bin(p, high, op, args, size, is_arith(code)),
+            Some(op) => emit_bin(p, high, op, args, size, is_arith(code), is_signed_code(code)),
             None => p.write("0"),
         },
     }
 }
 
+fn emit_subpiece(p: &mut Printer, high: &HighFunc, args: &[ExprId], size: u16) {
+    let shift = args.get(1).and_then(|&a| as_const(high, a)).unwrap_or(0).saturating_mul(8);
+    p.write("(");
+    p.write(tname(&p.abi, false, size));
+    p.write(")(");
+    if p.abi.bits == 32 && shift >= 32 {
+        let mul =
+            args.first().and_then(|&a| match high.expr(a) {
+                ExprKind::Op { code: OpCode::IntMult, .. } => Some(a),
+                ExprKind::Var(v) => p.last_src.get(v).copied().filter(|&e| {
+                    matches!(high.expr(e), ExprKind::Op { code: OpCode::IntMult, .. })
+                }),
+                _ => None,
+            });
+        if let Some(a) = mul {
+            let (x, y) = match high.expr(a) {
+                ExprKind::Op { args: m, .. } => (m.first().copied(), m.get(1).copied()),
+                _ => (None, None),
+            };
+            p.write("__vect_umulh(");
+            match x {
+                Some(e) => emit_expr(p, high, e),
+                None => p.write("0"),
+            }
+            p.write(", ");
+            match y {
+                Some(e) => emit_expr(p, high, e),
+                None => p.write("0"),
+            }
+            p.write(")");
+            p.write(")");
+            return;
+        }
+        match args.first() {
+            Some(&a) if matches!(high.expr(a), ExprKind::Op { code: OpCode::IntSExt, .. }) => {
+                let inner = match high.expr(a) {
+                    ExprKind::Op { args, .. } => args.first().copied(),
+                    _ => None,
+                };
+                p.write("((int32_t)(");
+                match inner {
+                    Some(x) => emit_expr(p, high, x),
+                    None => p.write("0"),
+                }
+                p.write(") >> 31)");
+            }
+            _ => p.write("0"),
+        }
+    } else {
+        match args.first() {
+            Some(&a) if shift == 0 => emit_expr(p, high, a),
+            Some(&a) => {
+                emit_expr(p, high, a);
+                p.write(" >> ");
+                p.write(&shift.to_string());
+            }
+            None => p.write("0"),
+        }
+    }
+    p.write(")");
+}
+
+fn emit_piece(p: &mut Printer, high: &HighFunc, args: &[ExprId], size: u16) {
+    // Младшая половина — машинное слово (EAX на x86). Сдвиг uint64_t на x86
+    // тянет `__aullshr`; конструкторы сравнивают EAX, старшая половина слота
+    // в C не нужна.
+    let lo = args.get(1).copied().or_else(|| args.first().copied());
+    p.write("(");
+    p.write(tname(&p.abi, false, size));
+    p.write(")(");
+    match lo {
+        Some(e) => emit_expr(p, high, e),
+        None => p.write("0"),
+    }
+    p.write(")");
+}
+
 fn emit_unary(p: &mut Printer, high: &HighFunc, op: &str, args: &[ExprId], size: u16, arith: bool) {
     p.write("(");
-    p.write(int_name(false, size));
+    p.write(tname(&p.abi, false, size));
     p.write(")(");
     p.write(op);
-    emit_operand(p, high, args.first().copied(), size, arith);
+    emit_operand(p, high, args.first().copied(), size, arith, false);
     p.write(")");
 }
 
-fn emit_bin(p: &mut Printer, high: &HighFunc, op: &str, args: &[ExprId], size: u16, arith: bool) {
+fn emit_bin(
+    p: &mut Printer,
+    high: &HighFunc,
+    op: &str,
+    args: &[ExprId],
+    size: u16,
+    arith: bool,
+    signed: bool,
+) {
+    let cmp = is_cmp_op(op);
     p.write("(");
-    p.write(int_name(false, size));
+    p.write(tname(&p.abi, signed && !cmp, size));
     p.write(")(");
-    emit_operand(p, high, args.first().copied(), size, arith);
+    let lsz = args.first().map(|&a| expr_size(high, a)).unwrap_or(size);
+    let rsz = args.get(1).map(|&a| expr_size(high, a)).unwrap_or(size);
+    emit_operand(p, high, args.first().copied(), lsz, arith, signed);
     p.write(" ");
     p.write(op);
     p.write(" ");
-    emit_operand(p, high, args.get(1).copied(), size, arith);
+    emit_operand(p, high, args.get(1).copied(), rsz, arith, signed);
     p.write(")");
 }
 
-fn emit_operand(p: &mut Printer, high: &HighFunc, id: Option<ExprId>, size: u16, arith: bool) {
+fn emit_operand(
+    p: &mut Printer,
+    high: &HighFunc,
+    id: Option<ExprId>,
+    size: u16,
+    arith: bool,
+    signed: bool,
+) {
     let Some(id) = id else {
         p.write("0");
         return;
     };
+    if signed {
+        p.write("(");
+        p.write(tname(&p.abi, true, size));
+        p.write(")");
+        match high.expr(id) {
+            ExprKind::Const { value, .. } => p.write(&signed_const(*value, size)),
+            _ => {
+                p.write("(");
+                emit_expr(p, high, id);
+                p.write(")");
+            }
+        }
+        return;
+    }
     if arith && let ExprKind::Const { value, .. } = high.expr(id) {
         p.write("(");
-        p.write(int_name(false, size));
+        p.write(tname(&p.abi, false, size));
         p.write(")");
         p.write(&value.to_string());
         return;
@@ -474,6 +779,21 @@ fn is_arith(code: OpCode) -> bool {
             | OpCode::IntRight
             | OpCode::IntSRight
     )
+}
+
+fn is_signed_code(code: OpCode) -> bool {
+    matches!(
+        code,
+        OpCode::IntSLess
+            | OpCode::IntSLessEqual
+            | OpCode::IntSDiv
+            | OpCode::IntSRem
+            | OpCode::IntSRight
+    )
+}
+
+fn is_cmp_op(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=")
 }
 
 fn bin_op(code: OpCode) -> Option<&'static str> {
@@ -554,18 +874,177 @@ fn opaque_name(addr: u64) -> String {
 fn var_c_name(v: &Var) -> String {
     match v.origin {
         VarOrigin::Param { index } => format!("a{index}"),
+        VarOrigin::Frame { offset } => slot_c_name(offset),
         _ => v.name.clone(),
     }
 }
 
-fn c_type(hint: TypeHint) -> String {
-    match hint {
-        TypeHint::Pointer { .. } => "void *".to_owned(),
-        TypeHint::Signed { size } => int_name(true, size).to_owned(),
-        TypeHint::Unsigned { size } | TypeHint::Unknown { size } => {
-            int_name(false, size).to_owned()
+fn slot_c_name(offset: i64) -> String {
+    if offset < 0 { format!("s_m{}", offset.unsigned_abs()) } else { format!("s{offset}") }
+}
+
+fn is_sp_fp_var(v: &Var, abi: &Abi) -> bool {
+    match v.origin {
+        VarOrigin::LiveOut { slot } => slot == abi.sp.offset || slot == abi.fp.offset,
+        _ => false,
+    }
+}
+
+fn is_sp_fp_id(high: &HighFunc, id: VarId, abi: &Abi) -> bool {
+    high.vars.get(id.index()).is_some_and(|v| is_sp_fp_var(v, abi))
+}
+
+fn inner_var(high: &HighFunc, id: ExprId) -> Option<VarId> {
+    match high.expr(id) {
+        ExprKind::Var(v) => Some(*v),
+        ExprKind::Op { code: OpCode::Piece, args, .. } => {
+            args.get(1).or(args.first()).and_then(|&a| inner_var(high, a))
+        }
+        ExprKind::Op {
+            code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+            args,
+            ..
+        } => args.first().and_then(|&a| inner_var(high, a)),
+        _ => None,
+    }
+}
+
+fn as_const(high: &HighFunc, id: ExprId) -> Option<u64> {
+    match high.expr(id) {
+        ExprKind::Const { value, .. } => Some(*value),
+        ExprKind::Op {
+            code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+            args,
+            ..
+        } => args.first().and_then(|&a| as_const(high, a)),
+        _ => None,
+    }
+}
+
+fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i64> {
+    match high.expr(addr) {
+        ExprKind::Var(v) if is_sp_fp_id(high, *v, abi) => Some(0),
+        ExprKind::Op {
+            code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+            args,
+            ..
+        } => args.first().and_then(|&a| stack_offset(high, a, abi)),
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+            match (stack_offset(high, args[0], abi), as_const(high, args[1])) {
+                (Some(base), Some(c)) => Some(base.wrapping_add(c as i64)),
+                _ => match (as_const(high, args[0]), stack_offset(high, args[1], abi)) {
+                    (Some(c), Some(base)) => Some(base.wrapping_add(c as i64)),
+                    _ => None,
+                },
+            }
+        }
+        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+            match (stack_offset(high, args[0], abi), as_const(high, args[1])) {
+                (Some(base), Some(c)) => Some(base.wrapping_sub(c as i64)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn frame_slot(high: &HighFunc, addr: ExprId, class: AliasClass, abi: &Abi) -> Option<i64> {
+    match class {
+        AliasClass::Frame { offset } => Some(offset),
+        _ => stack_offset(high, addr, abi),
+    }
+}
+
+fn collect_slots(high: &HighFunc, abi: &Abi) -> BTreeMap<i64, u16> {
+    let mut m = BTreeMap::new();
+    let mut add = |offset: i64, size: u16| {
+        m.entry(offset).and_modify(|s: &mut u16| *s = (*s).max(size)).or_insert(size);
+    };
+    for e in &high.exprs {
+        if let ExprKind::Load { addr, size, class } = e
+            && let Some(o) = frame_slot(high, *addr, *class, abi)
+        {
+            add(o, *size);
         }
     }
+    for b in &high.blocks {
+        for s in &b.stmts {
+            if let Stmt::Store { addr, size, class, .. } = s
+                && let Some(o) = frame_slot(high, *addr, *class, abi)
+            {
+                add(o, *size);
+            }
+        }
+    }
+    m
+}
+
+fn expr_size(high: &HighFunc, id: ExprId) -> u16 {
+    match high.expr(id) {
+        ExprKind::Const { size, .. } | ExprKind::Load { size, .. } | ExprKind::Op { size, .. } => {
+            *size
+        }
+        ExprKind::Var(v) => match high.vars.get(v.index()).map(|x| x.hint) {
+            Some(
+                TypeHint::Unsigned { size }
+                | TypeHint::Signed { size }
+                | TypeHint::Pointer { size }
+                | TypeHint::Unknown { size },
+            ) => size,
+            None => 8,
+        },
+    }
+}
+
+fn param_index_at(offset: i64, ptr: u16) -> Option<usize> {
+    let ptr = i64::from(ptr);
+    if offset <= 0 || ptr == 0 || offset % ptr != 0 {
+        return None;
+    }
+    usize::try_from(offset / ptr - 1).ok()
+}
+
+fn expr_is_sp_fp(high: &HighFunc, id: ExprId, abi: &Abi) -> bool {
+    match high.expr(id) {
+        ExprKind::Var(v) => is_sp_fp_id(high, *v, abi),
+        ExprKind::Op {
+            code:
+                OpCode::Copy
+                | OpCode::IntZExt
+                | OpCode::IntSExt
+                | OpCode::SubPiece
+                | OpCode::Piece
+                | OpCode::IntAdd
+                | OpCode::IntSub,
+            args,
+            ..
+        } => args.iter().any(|&a| expr_is_sp_fp(high, a, abi)),
+        _ => false,
+    }
+}
+
+fn signed_const(value: u64, size: u16) -> String {
+    let s = match size {
+        1 => value as i8 as i64,
+        2 => value as i16 as i64,
+        4 => value as i32 as i64,
+        _ => value as i64,
+    };
+    if s < 0 { format!("({s})") } else { s.to_string() }
+}
+
+fn c_type(hint: TypeHint, abi: &Abi) -> String {
+    match hint {
+        TypeHint::Pointer { .. } => "void *".to_owned(),
+        TypeHint::Signed { size } => tname(abi, true, size).to_owned(),
+        TypeHint::Unsigned { size } | TypeHint::Unknown { size } => {
+            tname(abi, false, size).to_owned()
+        }
+    }
+}
+
+fn tname(abi: &Abi, signed: bool, size: u16) -> &'static str {
+    int_name(signed, if abi.bits == 32 { size.min(abi.ptr) } else { size })
 }
 
 fn int_name(signed: bool, size: u16) -> &'static str {
@@ -588,11 +1067,28 @@ struct Printer {
     spans: Vec<Span>,
     line: u32,
     col: u32,
+    abi: Abi,
+    ret_var: Option<VarId>,
+    loop_body: Option<RegionId>,
+    last_live: HashMap<u64, VarId>,
+    last_src: HashMap<VarId, ExprId>,
+    emitted_labels: HashSet<u32>,
 }
 
 impl Printer {
-    fn new() -> Self {
-        Printer { text: String::new(), spans: Vec::new(), line: 1, col: 1 }
+    fn new(abi: Abi) -> Self {
+        Printer {
+            text: String::new(),
+            spans: Vec::new(),
+            line: 1,
+            col: 1,
+            abi,
+            ret_var: None,
+            loop_body: None,
+            last_live: HashMap::new(),
+            last_src: HashMap::new(),
+            emitted_labels: HashSet::new(),
+        }
     }
 
     fn write(&mut self, s: &str) {

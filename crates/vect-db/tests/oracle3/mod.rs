@@ -32,8 +32,9 @@ const STACK: u64 = STACK_PAGE + 0x800;
 const SHADOW: u64 = 0x20;
 /// Адрес, который кладём на стек как возврат; `emu_start(..., until)` стопорится.
 const RET_ADDR: u64 = 0x4_0000;
-/// Детерминированный лимит insn remu. `sign` — десятки; запас на циклы Task 5.
-const FUEL: usize = 50_000;
+/// Детерминированный лимит insn remu. Наш C многословнее оригинала: collatz
+/// на 1000 шагов в `.obj` легко съедает десятки тысяч insn на итерацию.
+const FUEL: usize = 1_000_000;
 
 const GP: [RemuReg; 16] = [
     RemuReg::RAX,
@@ -101,6 +102,9 @@ pub fn run_text(text: &[u8], bits: u32, seed: &State) -> Result<(u64, Vec<u8>), 
 }
 
 /// Скомпилировать C, исполнить функцию `name` на полном COFF (все секции).
+///
+/// Компилирует на каждый вызов. Для 32 состояний — [`compile_od`] + [`load_coff`]
+/// один раз и [`run_coff`] на состояние (задача 5, не `cl` на каждое).
 pub fn run_c_function(
     src: &str,
     name: &str,
@@ -109,7 +113,22 @@ pub fn run_c_function(
 ) -> Result<(u64, Vec<u8>), String> {
     let image = load_coff(&compile_od(src, bits)?)?;
     let entry = image.symbol(name)?;
+    run_coff(&image, entry, bits, seed)
+}
+
+/// Исполнить уже загруженный COFF: секции и релоки готовы, `cl` не зовётся.
+pub fn run_coff(
+    image: &CoffImage,
+    entry: u64,
+    bits: u32,
+    seed: &State,
+) -> Result<(u64, Vec<u8>), String> {
     run_mapped(&image.sections, entry, bits, seed)
+}
+
+/// Имя, которое [`vect_decomp::emit_c`] даёт функции по VA.
+pub fn emit_c_fn_name(addr: u64) -> String {
+    format!("sub_{addr:X}")
 }
 
 /// Исполнить функцию PE по VA, секции — как `vect-image` (raw + нулевой хвост).
@@ -407,7 +426,11 @@ fn reloc_symbol_va(
                 SymbolSection::Absolute => Ok(sym.address()),
                 SymbolSection::Undefined => {
                     let name = sym.name().unwrap_or("?");
-                    Err(format!("неразрешённый символ {name}"))
+                    if name == "__ImageBase" || name == "___ImageBase" {
+                        Ok(CODE)
+                    } else {
+                        Err(format!("неразрешённый символ {name}"))
+                    }
                 }
                 other => Err(format!("reloc: цель {other:?}")),
             }
@@ -514,13 +537,17 @@ fn run_mapped(
         engine.reg_write(RemuReg::RSP, rsp);
         engine.memory.write(rsp, &RET_ADDR.to_le_bytes()).map_err(|e| e.to_string())?;
     } else {
+        // cdecl: [esp]=ret, дальше a0..a3 как RCX/RDX/R8/R9 на x64 (тот же seed).
+        let args = [seed.gp[1] as u32, seed.gp[2] as u32, seed.gp[8] as u32, seed.gp[9] as u32];
         let esp = STACK - 4;
         engine.reg_write(RemuReg::RSP, esp);
         engine.memory.write(esp, &(RET_ADDR as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        engine
-            .memory
-            .write(esp + 4, &(seed.gp[1] as u32).to_le_bytes())
-            .map_err(|e| e.to_string())?;
+        for (i, a) in args.iter().enumerate() {
+            engine
+                .memory
+                .write(esp + 4 + (i as u64) * 4, &a.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+        }
     }
 
     engine.emu_start(entry, RET_ADDR, 0, FUEL).map_err(|e| e.to_string())?;

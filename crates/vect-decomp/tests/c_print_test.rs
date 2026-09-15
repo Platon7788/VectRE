@@ -212,3 +212,36 @@ fn a_uint8_add_emits_size_casts() {
     assert!(d.text.contains("(uint8_t)(a0 + (uint8_t)1)"), "{}", d.text);
     assert!(!d.text.contains("uint8_t a0 + 1"), "{}", d.text);
 }
+
+#[test]
+fn a_signed_less_equal_casts_operands_signed() {
+    let (mut h, e0, sig) = a_param();
+    let zero = h.intern(ExprKind::Const { value: 0, size: 1 });
+    let cmp = h.intern(ExprKind::Op {
+        code: OpCode::IntSLessEqual,
+        args: [zero, e0].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    let then = st.intern(Region::Return { val: Some(e0) });
+    st.root = Some(st.intern(Region::If { cond: cmp, then, els: None }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("(int8_t)0 <= (int8_t)(a0)"), "{}", d.text);
+}
+
+#[test]
+fn a_piece_emits_shift_or_of_halves() {
+    let (mut h, e0, sig) = a_param();
+    let one = h.intern(ExprKind::Const { value: 1, size: 4 });
+    let piece = h.intern(ExprKind::Op {
+        code: OpCode::Piece,
+        args: [e0, one].into_iter().collect(),
+        size: 8,
+    });
+    let mut st = Structured::empty();
+    st.root = Some(st.intern(Region::Return { val: Some(piece) }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("(uint64_t)("), "{}", d.text);
+    assert!(d.text.contains("1"), "{}", d.text);
+    assert!(!d.text.contains("<< 32"), "{}", d.text);
+}
