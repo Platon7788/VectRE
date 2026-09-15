@@ -25,27 +25,32 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 /// цель оракула 2′. 32 влезло (~5 мин release на всём корпусе).
 const STATES: usize = 32;
 
-/// Именной остаток оракула 2′ после xmm LiveOut / SP-temp write-through.
-/// Не потолок: безымянный промах — ошибка. Снято 8 имён (spill xmm-параметра
-/// в слот). Остаток: GPR Piece, память, `luaL_checknumber` xmm0, OutOfFuel.
+/// Именной остаток оракула 2′ после latch `rep` (CBranch не последний).
+/// Не потолок: безымянный промах — ошибка. Снято 4 OutOfFuel. Остаток —
+/// не счётчик цикла; why у пары.
 fn is_named_leftover(bin: &str, func: &str) -> bool {
     matches!(
         (bin, func.trim_start_matches('_')),
+        // rax 0xd/0xc: GPR tag, не fuel
         ("lua-x64-O2.exe", "lua_getfield")
+            // rax: указатель/интерн строки, не fuel
             | ("lua-x64-O2.exe", "lua_pushfstring")
             | ("lua-x64-O2.exe", "lua_pushlstring")
             | ("lua-x64-O2.exe", "lua_pushvfstring")
+            // память: High не записал байт, не fuel
             | ("lua-x64-O2.exe", "lua_setfield")
+            // xmm0: не spill параметра, не fuel
             | ("lua-x64-O2.exe", "luaL_checknumber")
+            // rax: указатель состояния, не fuel
             | ("lua-x64-O2.exe", "luaL_newstate")
+            // rbx: расхождение слота, не fuel
             | ("lua-x64-O2.exe", "luaC_freeallobjects")
+            // память 0xf/0x12, не fuel
             | ("lua-x64-O2.exe", "luaopen_io")
+            // r8: старшая половина, не fuel
             | ("lua-x64-O2.exe", "luaX_token2str")
+            // rax: не fuel
             | ("lua-x64-O2.exe", "getfield")
-            | ("lua-x64-Od.exe", "swapexps")
-            | ("lua-x64-Od.exe", "luaX_next")
-            | ("lua-x64-Od.exe", "recfield")
-            | ("lua-x86-O2.exe", "luaS_init")
     )
 }
 

@@ -6,7 +6,9 @@
 //! [`Machine::step_op`] — та же семантика, что у [`Machine::run_ssa`].
 //! Переменная со слотом (`LiveOut` / регистровый `Param`) пишется сквозь в
 //! регистровый файл; `Call` портит волатильные слоты [`Machine::clobber`]
-//! по адресу инструкции; `Return` — `Stop::Left`, как SSA.
+//! по адресу инструкции; `Return` — `Stop::Left`, как SSA. Не взятый
+//! `CBranch` в середине блока (`rep`) продолжает операторы: latch пишет
+//! счётчик, иначе φ читает старое rcx и `OutOfFuel`.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use vect_ir::{BlockId, Op, OpCode, Varnode};
@@ -149,7 +151,7 @@ impl<'a> Eval<'a> {
             let end = self.high.blocks[bi].end;
             let stmts = self.high.blocks[bi].stmts.clone();
             let mut taken: Option<BlockId> = None;
-            for stmt in &stmts {
+            for (si, stmt) in stmts.iter().enumerate() {
                 if is_control(stmt) {
                     self.burn()?;
                 }
@@ -176,9 +178,14 @@ impl<'a> Eval<'a> {
                                 }));
                             }
                             taken = Some(*t);
-                        } else {
-                            taken = *fall;
+                            break;
                         }
+                        // Не взятый CBranch в середине блока (`rep`): latch
+                        // `rcx -= 1` после него. Иначе φ читает старое rcx.
+                        if si + 1 < stmts.len() {
+                            continue;
+                        }
+                        taken = *fall;
                         break;
                     }
                     Stmt::Return { val, .. } => {
@@ -228,7 +235,7 @@ impl<'a> Eval<'a> {
             let end = self.high.blocks[bi].end;
             let stmts = self.high.blocks[bi].stmts.clone();
             let mut taken: Option<BlockId> = None;
-            for stmt in &stmts {
+            for (si, stmt) in stmts.iter().enumerate() {
                 if is_control(stmt) {
                     self.burn()?;
                 }
@@ -255,9 +262,14 @@ impl<'a> Eval<'a> {
                                 });
                             }
                             taken = Some(*t);
-                        } else {
-                            taken = *fall;
+                            break;
                         }
+                        // Не взятый CBranch в середине блока (`rep`): latch
+                        // `rcx -= 1` после него. Иначе φ читает старое rcx.
+                        if si + 1 < stmts.len() {
+                            continue;
+                        }
+                        taken = *fall;
                         break;
                     }
                     Stmt::Return { val, .. } => {

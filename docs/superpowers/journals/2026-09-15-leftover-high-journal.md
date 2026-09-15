@@ -79,3 +79,38 @@ RED: spill xmm1 на стек + `movsd xmm0, [rsp+…]` при сигнатур�
 `numarith`. Остаток: GPR (`lua_getfield` rax, `luaX_token2str` r8, `getfield`),
 память (`lua_setfield`, `luaopen_io`), строки, `luaL_checknumber` xmm0 (не
 spill параметра), OutOfFuel (`swapexps`, `luaX_next`, `recfield`, `luaS_init`).
+
+## Задача 3 — OutOfFuel / счётчик цикла
+
+Dump 15 имён: Od `swapexps`/`luaX_next`/`recfield` и x86-O2 `luaS_init` —
+High `OutOfFuel` 5000, SSA `Left`. Это `rep movsb`/`stos`: CBranch проверки
+rcx не последний в блоке, latch `rcx -= 1` после него. `eval_high` брал
+CBranch как терминатор и не исполнял latch — φ читала старое rcx.
+
+Синтетика `xor ecx,ecx; L: inc ecx; cmp ecx,n; jl L; ret` уже совпадала
+(jl — терминатор, отдельные блоки). RED: `and rcx,15; lea rdi,[rsp-0x40];
+xor eax,eax; rep stosb; ret` — CBranch не последний, без fall-through
+High OutOfFuel. FUEL не поднимали.
+
+`eval_high` / `run_opaque`: не взятый CBranch в середине блока продолжает
+операторы (latch пишет LiveOut rcx). `leftover_sf` зелёный.
+
+Оракул 2′ release, 32 состояния:
+
+| | |
+|---|---|
+| Функций PDB корпуса | **4339** |
+| Compared/Same | **3215** |
+| Пропуск | **1124** |
+| Расхождений | **11** |
+| Именных | **11** |
+| Безымянных | **0** |
+| Снято имён | **4** |
+| egraph exhausted | **0** |
+
+Снято: lua-x64-Od `swapexps`, `luaX_next`, `recfield`; lua-x86-O2 `luaS_init`.
+Остаток lua-x64-O2, не счётчик цикла: `lua_getfield` rax 0xd/0xc; строки
+`lua_pushfstring`/`lua_pushlstring`/`lua_pushvfstring` rax; `lua_setfield`
+память не записана; `luaL_checknumber` xmm0; `luaL_newstate` rax;
+`luaC_freeallobjects` rbx; `luaopen_io` память 0xf/0x12; `luaX_token2str` r8
+старшая половина; `getfield` rax. Why у пары в `is_named_leftover`, не потолок.
