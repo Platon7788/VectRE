@@ -196,3 +196,23 @@ Ghidra».
 `cargo test -p xtask` **19**, `cargo test -p vect-decomp` **143**.
 Конструкторы 3=0 не открывались (126 fn, completed=2342 same_err=346
 diverge=0). remu64 не трогал. Нет DLL.
+
+### Закрытие фазы B4
+
+HEAD `6690aaa` на `stage-b4`, база `master` `112bb23`. Задачи 1–6 закрыты
+с task-ревью. Whole-branch: Ready, Critical 0, Important 0.
+
+Ворота фазы: `fmt`, clippy `-D warnings`, `cargo test --workspace --exclude vect-db`
+— зелёные в `phase-gates.log`. `cargo test -p vect-db --release` запущен
+контроллером (повтор матрицы oracle3); конструкторы 3=0 уже зелёные в Task 5/6
+(`oracle3_gate` 15 passed). Merge не ждёт повтор 4 часов.
+
+| Метрика | Число |
+|---|---|
+| MCP | **27** (`decompile`) |
+| cond/loops 3=0 | x64+x86 × Od/O1/O2 |
+| lua compile / 3same | 94% / 10.2% (журнал) |
+| Ghidra vs мы lua-x64-O2 N=500 goto/1000 | 9.22 vs 0.04 |
+
+Долги: switch-* 3 skip (B3 таблица); goto O1/O2 ×12; leftover High 11; named 2″ 4.
+GUI — E, не эта ветка.
