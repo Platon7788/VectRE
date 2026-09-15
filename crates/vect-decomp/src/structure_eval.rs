@@ -9,7 +9,7 @@
 use vect_ir::BlockId;
 use vect_vir_interp::{InterpError, Machine, Stop};
 
-use crate::high::{ExprId, ExprKind, HighFunc, TypeHint};
+use crate::high::{ExprId, ExprKind, HighFunc, Stmt, TypeHint};
 use crate::high_eval::Eval;
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 
@@ -79,10 +79,7 @@ impl Walker<'_, '_> {
             Region::Continue => Ok(Flow::Continue),
             Region::Return { val } => self.eval_return(val),
             Region::Goto(label) => self.eval_goto(label),
-            Region::Leaf(block) => {
-                self.ev.exec_leaf(block)?;
-                Ok(Flow::Fall)
-            }
+            Region::Leaf(block) => self.eval_leaf(block),
             Region::Opaque { blocks, reason: _ } => self.eval_opaque(&blocks),
         }
     }
@@ -308,6 +305,21 @@ impl Walker<'_, '_> {
             }
         } else {
             Ok(Flow::Fall)
+        }
+    }
+
+    fn eval_leaf(&mut self, block: BlockId) -> Result<Flow, InterpError> {
+        self.ev.exec_leaf(block)?;
+        let term = self.high.blocks.iter().find(|b| b.id == block).and_then(|b| {
+            b.stmts.iter().rev().find(|s| matches!(s, Stmt::Return { .. } | Stmt::Branch { .. }))
+        });
+        match term {
+            Some(Stmt::Return { val, .. }) => self.eval_return(*val),
+            Some(Stmt::Branch { cond: None, leave: Some(addr), .. }) => {
+                self.ev.burn()?;
+                Ok(Flow::Stop(if *addr == self.exit { Stop::Exit } else { Stop::Left(*addr) }))
+            }
+            _ => Ok(Flow::Fall),
         }
     }
 

@@ -719,6 +719,146 @@ fn table_missing_arm_is_return_dest_not_break() {
     }
 }
 
+/// Dest вне [entry, end) — missing arm, не обрыв таблицы на первом слоте.
+#[test]
+fn table_dest_outside_function_is_missing_arm() {
+    const TABLE: u64 = ORIGIN + 0x80;
+    const DEST: [u64; 4] = [ORIGIN + 0x200, ORIGIN + 0x210, ORIGIN + 0x220, ORIGIN + 0x230];
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let head = cfg.add_block(ORIGIN, ORIGIN + 0x10);
+    let table = cfg.add_block(ORIGIN + 0x10, ORIGIN + 0x20);
+    let default = cfg.add_block(ORIGIN + 0x20, ORIGIN + 0x28);
+
+    let mut ssa = SsaFunc::new(
+        RegisterLayout::new(vec![Varnode::reg(0, 8)], vec![]),
+        head,
+        ORIGIN,
+        ORIGIN + 0x28,
+    );
+    let v_idx = ssa.new_value(Location::Slot(Varnode::reg(0, 8)), 8, Origin::Entry);
+    let v_scale = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let v_addr = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    let v_load = ssa.new_value(Location::Scratch, 8, Origin::Op);
+    ssa.add_block(SsaBlock {
+        id: head,
+        start: ORIGIN,
+        end: ORIGIN + 0x10,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![table, default],
+        preds: vec![],
+        live_out_candidates: vec![],
+    });
+    ssa.add_block(SsaBlock {
+        id: table,
+        start: ORIGIN + 0x10,
+        end: ORIGIN + 0x20,
+        phis: vec![],
+        ops: vec![
+            SsaOp {
+                code: OpCode::IntMult,
+                output: Some(v_scale),
+                inputs: smallvec![Operand::Value(v_idx), Operand::Const { value: 8, size: 8 }],
+                addr: ORIGIN + 0x10,
+            },
+            SsaOp {
+                code: OpCode::IntAdd,
+                output: Some(v_addr),
+                inputs: smallvec![
+                    Operand::Const { value: TABLE, size: 8 },
+                    Operand::Value(v_scale)
+                ],
+                addr: ORIGIN + 0x12,
+            },
+            SsaOp {
+                code: OpCode::Load,
+                output: Some(v_load),
+                inputs: smallvec![Operand::Value(v_addr)],
+                addr: ORIGIN + 0x14,
+            },
+            SsaOp {
+                code: OpCode::BranchInd,
+                output: None,
+                inputs: smallvec![Operand::Value(v_load)],
+                addr: ORIGIN + 0x16,
+            },
+        ],
+        succs: vec![],
+        preds: vec![head],
+        live_out_candidates: vec![],
+    });
+    ssa.add_block(SsaBlock {
+        id: default,
+        start: ORIGIN + 0x20,
+        end: ORIGIN + 0x28,
+        phis: vec![],
+        ops: vec![],
+        succs: vec![],
+        preds: vec![head],
+        live_out_candidates: vec![],
+    });
+
+    let mut high = HighFunc::empty();
+    let v0 = high.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 4 },
+        VarOrigin::LiveOut { slot: 0 },
+    );
+    let val = high.intern(ExprKind::Var(v0));
+    let three = high.intern(ExprKind::Const { value: 3, size: 4 });
+    let cond =
+        high.intern(ExprKind::Op { code: OpCode::IntLess, args: smallvec![three, val], size: 1 });
+    let dest_ids: Vec<_> =
+        DEST.iter().map(|&d| high.intern(ExprKind::Const { value: d, size: 8 })).collect();
+    high.entry = Some(head);
+    high.blocks.push(HighBlock {
+        id: head,
+        start: ORIGIN,
+        end: ORIGIN + 0x10,
+        succs: vec![default, table],
+        preds: Vec::new(),
+        stmts: vec![Stmt::Branch {
+            cond: Some(cond),
+            taken: default,
+            fall: Some(table),
+            leave: None,
+            addr: ORIGIN,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: table,
+        start: ORIGIN + 0x10,
+        end: ORIGIN + 0x20,
+        succs: Vec::new(),
+        preds: vec![head],
+        stmts: vec![Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 }],
+    });
+    high.blocks.push(HighBlock {
+        id: default,
+        start: ORIGIN + 0x20,
+        end: ORIGIN + 0x28,
+        succs: Vec::new(),
+        preds: vec![head],
+        stmts: vec![Stmt::Return { val: None, addr: ORIGIN + 0x20 }],
+    });
+
+    let mut table_bytes = Vec::with_capacity(32);
+    for d in DEST {
+        table_bytes.extend_from_slice(&d.to_le_bytes());
+    }
+    let code = Slice { base: TABLE, bytes: table_bytes };
+    let p =
+        build_structure(&high, Some(&ssa), Some(&code), Budget::deterministic(Profile::Default));
+    assert!(p.done, "{:?}", p.diagnostics);
+    stmt_coverage(&high, &p.value).unwrap();
+    let Region::Switch { cases, .. } =
+        p.value.regions.iter().find(|r| matches!(r, Region::Switch { .. })).expect("Switch")
+    else {
+        unreachable!()
+    };
+    assert_eq!(cases.len(), DEST.len(), "четыре слота вне функции: {cases:?}");
+}
+
 /// Sparse 1/100/1000 — `Switch`, не лестница `If`.
 #[test]
 fn sparse_1_100_1000_is_switch_not_if_ladder() {

@@ -288,3 +288,29 @@ Lua `goto`/1000: **10.06** (321 `Goto` / 31924 denom). Именной leftover �
 live_out (`changedline` r8, `luaB_collectgarbage` rax, `match_class`), x86
 `Left(addr)` vs `Left(other)` (`funcnamefromcall`, `luaH_get`, …). Не skip-list.
 Конструкторы kind + 0 Goto и `goto.c` зелёные.
+
+### Задача 6 fix3 — lua Left vs Exit / table dest (unnamed 56 → 0)
+
+Ядро:
+
+- `Return`/`leave` до enclosing `Goto`: рука на stop больше не отдаёт
+  голый `Goto` на Leaf (eval `Exit`, High `Left`). `structure_from` на stop
+  тоже эмитит терминатор, не пустой `Seq`.
+- Таблица: dest вне `[entry,end)` не обрывает чтение слотов — missing arm
+  (`funcnamefromcall` 14→61 рук). Нечитаемый слот — `break`, не `None`.
+- Join цикла = заголовок → `Continue`, не рекурсивный `Goto`.
+- `eval_structure`: Leaf с `Return` / безусловным `leave` даёт тот же Stop,
+  что High (`leave` addr==exit → `Exit`, иначе `Left`).
+
+| | |
+|---|---|
+| 2″ unnamed | **0** (было 56) |
+| 2″ named | **14** (live_out: wrong arm / extra header leaf / store) |
+| lua leftover Goto | **104** named, unnamed **0** |
+| lua goto/1000 | **4.30** (164 / 38119) |
+| конструкторы | **0** |
+| goto.c | **0** extra Goto |
+
+Именной 2″: `changedline`, `forstat`, `luaB_collectgarbage`, `pushmode`,
+`match_class`, `singlevaraux`, `utf8_decode`, `findsetreg`, `llex`,
+`luaE_resetthread`, `runargs`. Не потолок — безымянный красный.

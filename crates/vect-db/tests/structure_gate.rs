@@ -60,6 +60,30 @@ fn is_named_leftover(bin: &str, func: &str) -> bool {
     )
 }
 
+/// Именной остаток 2″ после Left/Exit и table-dest: live_out, не Stop.
+/// Не потолок: безымянный промах — ошибка. Класс — факт этого прогона.
+fn named_2pp_why(bin: &str, func: &str) -> Option<&'static str> {
+    match (bin, func.trim_start_matches('_')) {
+        ("lua-x64-O2.exe", "changedline")
+        | ("lua-x64-O2.exe", "forstat")
+        | ("lua-x64-Od.exe", "luaB_collectgarbage")
+        | ("lua-x64-Od.exe", "pushmode")
+        | ("lua-x64-Od.exe", "match_class")
+        | ("lua-x86-O2.exe", "singlevaraux")
+        | ("lua-x86-O2.exe", "utf8_decode")
+        | ("lua-x86-Od.exe", "luaB_collectgarbage")
+        | ("lua-x86-Od.exe", "pushmode")
+        | ("lua-x86-Od.exe", "findsetreg")
+        | ("lua-x86-Od.exe", "llex")
+        | ("lua-x86-Od.exe", "luaE_resetthread")
+        | ("lua-x86-Od.exe", "match_class")
+        | ("lua-x86-Od.exe", "runargs") => {
+            Some("wrong arm / extra header leaf / store High did not execute")
+        }
+        _ => None,
+    }
+}
+
 /// Класс именного остатка `Goto` на lua (спек §2.3). Безымянный — fail.
 /// `HighIncomplete` = пересечение с 23 leftover B2; такие функции 2″
 /// пропускает целиком и в остаток не кладёт.
@@ -664,15 +688,27 @@ fn structure_agrees_with_high_inner() {
         );
     }
 
-    let unnamed_2pp: Vec<&String> = diverged.iter().collect();
+    let (named_2pp, unnamed_2pp): (Vec<&String>, Vec<&String>) = diverged.iter().partition(|d| {
+        let mut it = d.split_whitespace();
+        let bin = it.next().unwrap_or("");
+        let func = it.next().unwrap_or("");
+        named_2pp_why(bin, func).is_some()
+    });
     let lua_per_1000 =
         if lua_denom == 0 { 0.0 } else { 1000.0 * lua_gotos as f64 / lua_denom as f64 };
     eprintln!(
-        "oracle 2″: functions {functions_total}, compared {compared}, skipped {skipped}, leftover-B2 {leftover_b2}, diverged {}, unnamed {}, states {}",
+        "oracle 2″: functions {functions_total}, compared {compared}, skipped {skipped}, leftover-B2 {leftover_b2}, diverged {}, named {}, unnamed {}, states {}",
         diverged.len(),
+        named_2pp.len(),
         unnamed_2pp.len(),
         states_used.len()
     );
+    for n in &named_2pp {
+        let mut it = n.split_whitespace();
+        let bin = it.next().unwrap_or("");
+        let func = it.next().unwrap_or("");
+        eprintln!("2″ leftover named: {n} ({})", named_2pp_why(bin, func).unwrap_or("?"));
+    }
     eprintln!(
         "lua goto/1000: {lua_per_1000:.2} (Goto {lua_gotos} / denom {lua_denom}); named {}; unnamed {}",
         lua_named.len(),

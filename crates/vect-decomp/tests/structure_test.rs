@@ -4,7 +4,7 @@ mod common;
 use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::seed_machine;
-use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, build_high};
+use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin, build_high};
 use vect_decomp::{
     Abi, Budget, DiagnosticKind, Frame, Profile, Region, Signature, Structured, build_structure,
     eval_high, eval_structure, stmt_coverage,
@@ -117,6 +117,83 @@ fn leave_is_not_a_silent_return() {
         eval_structure(&mut m_tree, &p.value, &high, ORIGIN, EXIT).expect("дерево leave");
     assert_eq!(high_stop, tree_stop, "Stop leave");
     assert_eq!(high_stop, Stop::Left(LEAVE));
+}
+
+/// Return вне цикла (jump-table) — не enclosing `Goto` (тот даёт Exit vs High Left).
+#[test]
+fn return_from_loop_body_is_not_enclosing_goto() {
+    let mut high = HighFunc::empty();
+    let pred = high.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 4 },
+        VarOrigin::LiveOut { slot: 0 },
+    );
+    let cond = high.intern(ExprKind::Var(pred));
+    let dest = high.intern(ExprKind::Const { value: 0x20, size: 8 });
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let header = cfg.add_block(ORIGIN, ORIGIN + 4);
+    let body = cfg.add_block(ORIGIN + 4, ORIGIN + 8);
+    let ret = cfg.add_block(ORIGIN + 8, ORIGIN + 12);
+    let after = cfg.add_block(ORIGIN + 12, ORIGIN + 16);
+    high.entry = Some(header);
+    high.blocks.push(HighBlock {
+        id: header,
+        start: ORIGIN,
+        end: ORIGIN + 4,
+        succs: vec![body, after],
+        preds: vec![body],
+        stmts: vec![Stmt::Branch {
+            cond: Some(cond),
+            taken: body,
+            fall: Some(after),
+            leave: None,
+            addr: ORIGIN,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: body,
+        start: ORIGIN + 4,
+        end: ORIGIN + 8,
+        succs: vec![ret, header],
+        preds: vec![header],
+        stmts: vec![Stmt::Branch {
+            cond: Some(cond),
+            taken: ret,
+            fall: Some(header),
+            leave: None,
+            addr: ORIGIN + 4,
+        }],
+    });
+    high.blocks.push(HighBlock {
+        id: ret,
+        start: ORIGIN + 8,
+        end: ORIGIN + 12,
+        succs: Vec::new(),
+        preds: vec![body],
+        stmts: vec![Stmt::Return { val: Some(dest), addr: ORIGIN + 8 }],
+    });
+    high.blocks.push(HighBlock {
+        id: after,
+        start: ORIGIN + 12,
+        end: ORIGIN + 16,
+        succs: Vec::new(),
+        preds: vec![header],
+        stmts: vec![Stmt::Return { val: None, addr: ORIGIN + 12 }],
+    });
+    let p = build_structure(&high, None, None, Budget::deterministic(Profile::Default));
+    stmt_coverage(&high, &p.value).unwrap();
+    assert!(
+        has_kind(&p.value, |r| matches!(r, Region::Return { val: Some(v) } if *v == dest)),
+        "Return dest в дереве, не Goto: {:?}",
+        p.value
+    );
+    let st = &states()[0];
+    let mut m_high = seed_machine(st, 64, None);
+    let mut m_tree = seed_machine(st, 64, None);
+    let high_stop = eval_high(&mut m_high, &high, ORIGIN, ORIGIN + 0x20).expect("High");
+    let tree_stop =
+        eval_structure(&mut m_tree, &p.value, &high, ORIGIN, ORIGIN + 0x20).expect("tree");
+    assert_eq!(high_stop, tree_stop, "Stop");
 }
 
 /// 33 блока при Default (32 итерации) не должны стать Opaque из-за tick на блок.

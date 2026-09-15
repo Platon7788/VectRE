@@ -727,7 +727,29 @@ impl<'a> Builder<'a> {
         if outs.len() == 1 {
             return Some(outs[0]);
         }
+        if let Some(e) = self.latch_exit(li) {
+            return Some(e);
+        }
         self.ipdom.get(&header).copied().filter(|j| !self.in_loop(li, *j))
+    }
+
+    /// Cond-false target of the latch, even when other nodes `Return`/`leave`
+    /// (those are not CFG succs, so `outs` can look empty or ambiguous).
+    fn latch_exit(&self, li: usize) -> Option<BlockId> {
+        let header = self.loops[li].header;
+        let latch = self
+            .overlay
+            .preds(header)
+            .iter()
+            .copied()
+            .find(|&p| self.in_loop(li, p))
+            .unwrap_or(header);
+        let exits: Vec<BlockId> =
+            self.overlay.succs(latch).iter().copied().filter(|&s| !self.in_loop(li, s)).collect();
+        match exits.as_slice() {
+            [e] => Some(*e),
+            _ => None,
+        }
     }
 
     fn loop_stop(
@@ -758,7 +780,7 @@ impl<'a> Builder<'a> {
         ctx: Option<LoopCtx>,
     ) -> RegionId {
         if stop.contains(&id) {
-            return self.intern(Region::Seq(Vec::new()));
+            return self.stopped_exit(id);
         }
         if self.depth > 512 {
             let rid = self.intern(Region::Opaque {
@@ -785,6 +807,9 @@ impl<'a> Builder<'a> {
             && ctx.is_none_or(|c| c.idx != li)
         {
             return self.structure_loop(li, stop, ctx);
+        }
+        if let Some(r) = self.emit_exit(id) {
+            return r;
         }
         if self.in_progress.contains(&id) {
             return self.intern(Region::Goto(Self::label(id)));
@@ -859,9 +884,10 @@ impl<'a> Builder<'a> {
                 None => self.structure_cfg(header, stop, outer),
             },
         };
+        let after = after.or_else(|| self.latch_exit(li));
         let rest = match after {
-            Some(a) if !stop.contains(&a) => self.structure_from(a, stop, outer),
-            _ => self.intern(Region::Seq(Vec::new())),
+            Some(a) => self.structure_from(a, stop, outer),
+            None => self.intern(Region::Seq(Vec::new())),
         };
         self.seq([loop_r, rest])
     }
@@ -873,7 +899,10 @@ impl<'a> Builder<'a> {
         ctx: Option<LoopCtx>,
     ) -> RegionId {
         if stop.contains(&id) {
-            return self.intern(Region::Seq(Vec::new()));
+            return self.stopped_exit(id);
+        }
+        if let Some(r) = self.emit_exit(id) {
+            return r;
         }
         if self.in_progress.contains(&id) {
             return self.intern(Region::Goto(Self::label(id)));
@@ -1000,7 +1029,8 @@ impl<'a> Builder<'a> {
         };
         match join {
             Some(j) if !stop.contains(&j) => {
-                let rest = self.structure_from(j, stop, ctx);
+                let rest =
+                    self.loop_jump(j, ctx).unwrap_or_else(|| self.structure_from(j, stop, ctx));
                 self.seq([head, rest])
             }
             _ => head,
@@ -1050,32 +1080,52 @@ impl<'a> Builder<'a> {
             return r;
         }
         if stop.contains(&target) {
+            if let Some(&rid) = self.st.labels.get(&Self::label(target))
+                && region_stops(&self.st, rid)
+            {
+                return rid;
+            }
+            if let Some(r) = self.emit_exit(target) {
+                return r;
+            }
             if let Some(ctx) = ctx
                 && self.is_enclosing_exit(target, ctx)
             {
                 return self.enclosing_goto(target, stop, ctx);
             }
-            if let Some(&rid) = self.st.labels.get(&Self::label(target))
-                && region_is_terminal(&self.st, rid)
-            {
-                return rid;
-            }
-            match terminator(self.block(target)).cloned() {
-                Some(Stmt::Return { val, .. }) => {
-                    let ret = self.intern(Region::Return { val });
-                    return match self.leaf(target) {
-                        Some(l) => self.seq([l, ret]),
-                        None => ret,
-                    };
-                }
-                Some(Stmt::Branch { leave: Some(addr), .. }) => {
-                    return self.leave_region(target, addr);
-                }
-                _ => {}
-            }
             return self.intern(Region::Seq(Vec::new()));
         }
         self.structure_from(target, stop, ctx)
+    }
+
+    /// Stop-set target: `Return`/`leave` instead of empty Seq (`Exit` vs High `Left`).
+    fn stopped_exit(&mut self, target: BlockId) -> RegionId {
+        if let Some(&rid) = self.st.labels.get(&Self::label(target))
+            && region_stops(&self.st, rid)
+        {
+            return rid;
+        }
+        if let Some(r) = self.emit_exit(target) {
+            return r;
+        }
+        self.intern(Region::Seq(Vec::new()))
+    }
+
+    fn emit_exit(&mut self, id: BlockId) -> Option<RegionId> {
+        let r = match terminator(self.block(id)).cloned() {
+            Some(Stmt::Return { val, .. }) => {
+                let ret = self.intern(Region::Return { val });
+                match self.leaf(id) {
+                    Some(l) => self.seq([l, ret]),
+                    None => ret,
+                }
+            }
+            Some(Stmt::Branch { leave: Some(addr), cond: None, .. }) => self.leave_region(id, addr),
+            _ => return None,
+        };
+        self.seen.insert(id);
+        self.st.labels.insert(Self::label(id), r);
+        Some(r)
     }
 
     fn is_enclosing_exit(&self, target: BlockId, ctx: LoopCtx) -> bool {
@@ -1467,7 +1517,9 @@ impl<'a> Builder<'a> {
         if let Some(j) = shape.join
             && !stop.contains(&j)
         {
-            parts.push(self.structure_from(j, stop, ctx));
+            // Loop header as join is Continue, not a recursive Goto (extra latch).
+            let rest = self.loop_jump(j, ctx).unwrap_or_else(|| self.structure_from(j, stop, ctx));
+            parts.push(rest);
         }
         self.seq(parts)
     }
@@ -1859,19 +1911,6 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
     }
 }
 
-fn region_is_terminal(st: &Structured, id: RegionId) -> bool {
-    match st.region(id) {
-        Region::Return { .. }
-        | Region::Break
-        | Region::Continue
-        | Region::Goto(_)
-        | Region::Leaf(_)
-        | Region::Opaque { .. } => true,
-        Region::Seq(xs) => xs.iter().all(|&c| region_is_terminal(st, c)),
-        _ => false,
-    }
-}
-
 fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
     let b = code.bytes_at(addr, 4)?;
     let a: [u8; 4] = b.try_into().ok()?;
@@ -2059,8 +2098,8 @@ fn read_rva_slots(
     addr: ValueId,
     image_base: u64,
     nslots: usize,
-    fn_lo: u64,
-    fn_hi: u64,
+    _fn_lo: u64,
+    _fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let mut terms = Vec::new();
     let mut k = 0i64;
@@ -2071,7 +2110,7 @@ fn read_rva_slots(
         && bsz == 1
         && (scale == 4 || scale == 1)
     {
-        return two_level_from_loads(ssa, code, baddr, image_base, k, nslots, (fn_lo, fn_hi));
+        return two_level_from_loads(ssa, code, baddr, image_base, k, nslots);
     }
     let table = (image_base as i64).saturating_add(k) as u64;
     // If k already includes image_base (addr = base + idx*4 + disp, flatten puts base in k)
@@ -2086,14 +2125,8 @@ fn read_rva_slots(
     let mut out = Vec::new();
     for i in 0..nslots {
         let slot = table.checked_add((i as u64).checked_mul(4)?)?;
-        let rva = u64::from(read_u32(code, slot)?);
-        let dest = image_base.checked_add(rva)?;
-        if dest < fn_lo || dest >= fn_hi {
-            if i < 2 {
-                return None;
-            }
-            break;
-        }
+        let Some(rva) = read_u32(code, slot) else { break };
+        let Some(dest) = image_base.checked_add(u64::from(rva)) else { break };
         out.push((i as i64, dest));
     }
     (out.len() >= 2).then_some(out)
@@ -2105,13 +2138,13 @@ fn two_level_table(
     addr: ValueId,
     image_base: u64,
     nslots: usize,
-    fn_lo: u64,
-    fn_hi: u64,
+    _fn_lo: u64,
+    _fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let mut terms = Vec::new();
     let mut k = 0i64;
     flatten_value(ssa, addr, 1, &mut terms, &mut k);
-    two_level_from_loads(ssa, code, addr, image_base, k, nslots, (fn_lo, fn_hi))
+    two_level_from_loads(ssa, code, addr, image_base, k, nslots)
 }
 
 fn two_level_from_loads(
@@ -2121,9 +2154,7 @@ fn two_level_from_loads(
     image_base: u64,
     rva_disp: i64,
     nslots: usize,
-    span: (u64, u64),
 ) -> Option<Vec<(i64, u64)>> {
-    let (fn_lo, fn_hi) = span;
     let mut terms = Vec::new();
     let mut k = 0i64;
     flatten_value(ssa, byte_addr, 1, &mut terms, &mut k);
@@ -2136,17 +2167,11 @@ fn two_level_from_loads(
     };
     let mut out = Vec::new();
     for i in 0..nslots {
-        let bi = byte_table.checked_add(i as u64)?;
-        let idx = u64::from(read_u8(code, bi)?);
-        let slot = rva_table.checked_add(idx.checked_mul(4)?)?;
-        let rva = u64::from(read_u32(code, slot)?);
-        let dest = image_base.checked_add(rva)?;
-        if dest < fn_lo || dest >= fn_hi {
-            if i < 2 {
-                return None;
-            }
-            break;
-        }
+        let Some(bi) = byte_table.checked_add(i as u64) else { break };
+        let Some(idx) = read_u8(code, bi).map(u64::from) else { break };
+        let Some(slot) = rva_table.checked_add(idx.saturating_mul(4)) else { break };
+        let Some(rva) = read_u32(code, slot) else { break };
+        let Some(dest) = image_base.checked_add(u64::from(rva)) else { break };
         out.push((i as i64, dest));
     }
     (out.len() >= 2).then_some(out)
@@ -2157,8 +2182,8 @@ fn table_abs(
     code: &dyn vect_analysis::CodeSource,
     target: ValueId,
     nslots: usize,
-    fn_lo: u64,
-    fn_hi: u64,
+    _fn_lo: u64,
+    _fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let (addr, size) = as_load(ssa, target)?;
     if size != 4 && size != 8 {
@@ -2171,14 +2196,12 @@ fn table_abs(
     let width = u64::from(size);
     let mut out = Vec::new();
     for i in 0..nslots {
-        let slot = table.checked_add((i as u64).checked_mul(width)?)?;
-        let dest = if size == 4 { u64::from(read_u32(code, slot)?) } else { read_u64(code, slot)? };
-        if dest < fn_lo || dest >= fn_hi {
-            if i < 2 {
-                return None;
-            }
+        let Some(slot) = table.checked_add((i as u64).saturating_mul(width)) else { break };
+        let Some(dest) =
+            (if size == 4 { read_u32(code, slot).map(u64::from) } else { read_u64(code, slot) })
+        else {
             break;
-        }
+        };
         out.push((i as i64, dest));
     }
     (out.len() >= 2).then_some(out)
