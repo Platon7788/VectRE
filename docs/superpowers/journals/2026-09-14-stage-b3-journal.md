@@ -413,3 +413,39 @@ CLI smoke: `cond-x64-Od` / `sign` из PDB — текст содержит `if`,
 `cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release --test structure_gate`
 (9 passed, 2 ignored). Полный `vect-db --release` не гоняли (время).
 `cargo build -p vect-mcp --release` не гоняли.
+
+### Закрытие фазы B3
+
+HEAD `6c1f30d` на `stage-b3`, база `master` `d5bbc87`. Задачи 1–8 закрыты
+с task-ревью. Whole-branch review: Ready, Critical 0, Important 0.
+
+Ворота фазы на `6c1f30d` (контроллер, `phase-gates.log`): `fmt`,
+`clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release`
+— все exit 0.
+
+| Метрика | Число |
+|---|---|
+| 2″ unnamed | **0** |
+| 2″ named lua live_out | **14** (why + иголка поля) |
+| leftover High B2 | **23** (не в 2″) |
+| lua Goto leftover | **104** named, unnamed **0** |
+| lua goto/1000 | **3.81** (165 / 43307) |
+| конструкторы Goto | **0** + золотой вид §2.2 |
+| MCP инструментов | **26** |
+| trap_flatten / trap_vm | Flattening / VmDispatcher, оба бита |
+
+### Что фаза честно оставляет
+
+| Что | Почему не «0» / не B4 |
+|---|---|
+| 14 lua 2″ live_out | именной список с иголкой; безымянный промах красный |
+| 104 lua Goto | SourceGoto / Irreducible; спек не требует 0 goto на lua |
+| 23 leftover High | долг B2 |
+| `Region::For` не строится | золото допускает `While`; eval For не пишет init/step |
+| нет тел кейсов BranchInd в CFG | arm = High Return dest; 2″ согласен |
+| печать C / оракул 3 | B4 |
+| типы сверх TypeHint | C |
+| разворот trap_vm в `(x+2)*3` | G |
+
+Merge не делался в этом абзаце — решение владельца ветки после Ready.
