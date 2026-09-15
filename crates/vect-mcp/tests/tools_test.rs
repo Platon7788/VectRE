@@ -61,6 +61,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "ssa",
             "ssa_census",
             "strings",
+            "structure",
             "vir",
         ]
     );
@@ -531,8 +532,8 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
     assert_eq!(msg, format!("{base:#x} is not executable code in {path}"));
 }
 
-/// Тотальность на стороне сервера: `signature`, `frame` и `high` отвечают о
-/// любой функции, а ошибкой считают одно — адрес, который не код.
+/// Тотальность на стороне сервера: `signature`, `frame`, `high` и `structure`
+/// отвечают о любой функции, а ошибкой считают одно — адрес, который не код.
 ///
 /// Разница важна для клиента-агента: `is_error` значит «спрашивать было не о
 /// чем», а `done: false` — «ответ есть, но неполон, и вот почему». Свалить
@@ -544,7 +545,7 @@ async fn signature_and_frame_answer_about_any_function_but_refuse_an_address_tha
     let image = open(&live, path).await;
     let addr = entry(&live, &image).await;
 
-    for tool in ["signature", "frame", "high"] {
+    for tool in ["signature", "frame", "high", "structure"] {
         let got = call(&live, tool, serde_json::json!({ "image": image, "addr": addr })).await;
         assert_ne!(got.is_error, Some(true), "{tool}: {}", text(&got));
         let out = got.structured_content.unwrap();
@@ -593,6 +594,13 @@ async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
             let hout = high.structured_content.unwrap();
             assert!(hout["done"].is_boolean(), "high {addr:#x}");
             assert!(hout["diagnostics"].is_array(), "high {addr:#x}");
+            let st =
+                call(&live, "structure", serde_json::json!({ "image": image, "addr": addr })).await;
+            assert_ne!(st.is_error, Some(true), "structure {addr:#x}: {}", text(&st));
+            let sout = st.structured_content.unwrap();
+            assert!(sout["done"].is_boolean(), "structure {addr:#x}");
+            assert!(sout["diagnostics"].is_array(), "structure {addr:#x}");
+            assert!(sout["regions"].is_array(), "structure {addr:#x}");
             seen = true;
             break;
         }

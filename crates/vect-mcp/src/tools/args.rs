@@ -622,3 +622,14 @@ pub struct HighOut {
     pub done: bool,
     pub diagnostics: Vec<DiagnosticOut>,
 }
+
+/// Ответ `structure`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct StructureOut {
+    pub addr: u64,
+    /// Слова дерева регионов (`if v0`, `return v1`, `seq 2`, …), не C.
+    pub regions: Vec<String>,
+    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
+    pub done: bool,
+    pub diagnostics: Vec<DiagnosticOut>,
+}

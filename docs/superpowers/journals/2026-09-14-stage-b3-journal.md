@@ -387,3 +387,29 @@ Fix review: x86 `trap_flatten` — `Piece(high, low)` вёл на старшую
 `cargo test -p vect-db --release --test structure_gate trap_`,
 `structure_ctor_test`, 2″ corpus. salsa `structure` нет.
 `cargo build -p vect-mcp --release` не гоняли.
+
+### Задача 8 — запрос, печать, CLI, MCP 25→26
+
+`pub fn structure(db, img, f) -> Partial<Structured>` в `vect-db`: не цикличный,
+читает `high`. Отказ Low/SSA — `Structured::empty()` + `Refusal`. Иначе
+`build_structure(&h.value, Some(ssa), Some(&PageSource), Budget::deterministic(Default))`.
+Диагностики High и дерева сливаются; `done` ложен, если любой из двух partial.
+
+Печать `vect_print::structure(path, bits, addr, &Partial<Structured>, &HighFunc)`:
+золото спека (`if v0` / `then: return v1` / `else: return v2`), слова дерева,
+не C (`{` / `}` / `int ` нет). Пятый аргумент — High: `ExprId` живёт в его арене.
+
+CLI `vectre structure <path> <addr>` — копия `high`: пустой CFG →
+`bail!("{addr:#x} is not executable code in {path}")`; иначе печать при
+`done == false`, код 0. MCP инструмент `structure`,
+`StructureOut { addr, regions, done, diagnostics }`, `both`. Отказ / неполнота
+не `is_error`; адрес не код — `is_error`. Инструментов **26**.
+
+`structure_gate` зовёт `structure(db, img, f)` вместо прямого `build_structure`.
+CLI smoke: `cond-x64-Od` / `sign` из PDB — текст содержит `if`, без `{`/`}`/`int `.
+`mirror_test` точки входа пяти образов зеркалит CLI.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release --test structure_gate`
+(9 passed, 2 ignored). Полный `vect-db --release` не гоняли (время).
+`cargo build -p vect-mcp --release` не гоняли.

@@ -281,7 +281,10 @@ pub fn ssa_census(path: &str, bits: u32, c: &SsaCensus, elapsed: Option<Duration
 
 use vect_decomp::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarOrigin};
 use vect_decomp::signature::{Confidence, Param, ParamLoc, Return, Signature, ValueKind};
-use vect_decomp::{Abi, CallSite, Convention, Diagnostic, Frame, Partial, Rel, Slot, SlotKind};
+use vect_decomp::{
+    Abi, CallSite, Convention, Diagnostic, Frame, Partial, Region, RegionId, Rel, Slot, SlotKind,
+    Structured, SwitchArm,
+};
 
 /// Значок уверенности: подтверждённое печатается без пометки, чтобы глаз
 /// цеплялся за неподтверждённое, а не наоборот.
@@ -659,5 +662,202 @@ pub fn high(path: &str, bits: u32, addr: u64, h: &Partial<HighFunc>) -> String {
         }
     }
     out.push_str(&diagnostics_text(&h.diagnostics));
+    out
+}
+
+// ── Дерево регионов (стадия B3) ──────────────────────────────────────────────
+//
+// Текст `vectre structure` и инструмента MCP `structure` — одни и те же байты.
+// Слова `if`/`while`/`switch` — узлы дерева, не компилируемый C (это B4).
+// Выражения печатаются тем же текстом, что High, поэтому кроме дерева нужна
+// функция, из которой взяты `ExprId`.
+
+/// Одна строка региона — для `StructureOut.regions` и отладки. Не C.
+pub fn structure_region(h: &HighFunc, r: &Region) -> String {
+    match r {
+        Region::Seq(xs) => format!("seq {}", xs.len()),
+        Region::If { cond, .. } => format!("if {}", expr_text(h, *cond, false)),
+        Region::While { cond, .. } => format!("while {}", expr_text(h, *cond, false)),
+        Region::DoWhile { cond, .. } => format!("do-while {}", expr_text(h, *cond, false)),
+        Region::For { init, cond, step, .. } => {
+            format!(
+                "for {}; {}; {}",
+                opt_expr(h, *init),
+                expr_text(h, *cond, false),
+                opt_expr(h, *step)
+            )
+        }
+        Region::Switch { val, .. } => format!("switch {}", expr_text(h, *val, false)),
+        Region::Break => "break".to_owned(),
+        Region::Continue => "continue".to_owned(),
+        Region::Return { val } => match val {
+            Some(e) => format!("return {}", expr_text(h, *e, false)),
+            None => "return".to_owned(),
+        },
+        Region::Goto(label) => format!("goto L{}", label.0),
+        Region::Leaf(id) => format!("leaf {:#x}", block_start(h, *id)),
+        Region::Opaque { reason, .. } => format!("opaque {reason:?}"),
+    }
+}
+
+fn opt_expr(h: &HighFunc, e: Option<ExprId>) -> String {
+    e.map(|id| expr_text(h, id, false)).unwrap_or_default()
+}
+
+fn leaf_stmts(h: &HighFunc, id: vect_ir::BlockId) -> Vec<&Stmt> {
+    h.blocks
+        .iter()
+        .find(|b| b.id == id)
+        .map(|b| {
+            b.stmts
+                .iter()
+                .filter(|s| !matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_simple(st: &Structured, h: &HighFunc, id: RegionId) -> bool {
+    match st.region(id) {
+        Region::Seq(xs) if xs.len() == 1 => is_simple(st, h, xs[0]),
+        Region::Return { .. }
+        | Region::Break
+        | Region::Continue
+        | Region::Goto(_)
+        | Region::Opaque { .. } => true,
+        Region::Leaf(bid) => leaf_stmts(h, *bid).len() <= 1,
+        _ => false,
+    }
+}
+
+fn region_inline(st: &Structured, h: &HighFunc, id: RegionId) -> String {
+    match st.region(id) {
+        Region::Seq(xs) if xs.len() == 1 => region_inline(st, h, xs[0]),
+        Region::Return { val } => match val {
+            Some(e) => format!("return {}", expr_text(h, *e, false)),
+            None => "return".to_owned(),
+        },
+        Region::Break => "break".to_owned(),
+        Region::Continue => "continue".to_owned(),
+        Region::Goto(label) => format!("goto L{}", label.0),
+        Region::Leaf(bid) => match leaf_stmts(h, *bid).as_slice() {
+            [] => "leaf".to_owned(),
+            [s] => high_stmt(h, s),
+            _ => unreachable!("compound leaf is not inline"),
+        },
+        Region::Opaque { reason, .. } => format!("opaque {reason:?}"),
+        other => structure_region(h, other),
+    }
+}
+
+fn switch_arm(arm: &SwitchArm) -> String {
+    match arm {
+        SwitchArm::Dense(v) => format!("{v}"),
+        SwitchArm::Range { lo, hi } => format!("{lo}..{hi}"),
+        SwitchArm::Cluster(xs) => xs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "),
+    }
+}
+
+fn arm_block(st: &Structured, h: &HighFunc, label: &str, body: RegionId, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    if is_simple(st, h, body) {
+        format!("{pad}{label}: {}\n", region_inline(st, h, body))
+    } else {
+        format!("{pad}{label}:\n{}", region_text(st, h, body, indent + 2))
+    }
+}
+
+fn region_text(st: &Structured, h: &HighFunc, id: RegionId, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    match st.region(id) {
+        Region::Seq(xs) if xs.len() == 1 => region_text(st, h, xs[0], indent),
+        Region::Seq(xs) => {
+            xs.iter().map(|c| region_text(st, h, *c, indent)).filter(|s| !s.is_empty()).collect()
+        }
+        Region::If { cond, then, els } => {
+            let mut out = format!("{pad}if {}\n", expr_text(h, *cond, false));
+            out.push_str(&arm_block(st, h, "then", *then, indent + 2));
+            if let Some(e) = els {
+                out.push_str(&arm_block(st, h, "else", *e, indent + 2));
+            }
+            out
+        }
+        Region::While { cond, body } => {
+            format!(
+                "{pad}while {}\n{}",
+                expr_text(h, *cond, false),
+                region_text(st, h, *body, indent + 2)
+            )
+        }
+        Region::DoWhile { cond, body } => {
+            format!(
+                "{pad}do\n{}{pad}while {}\n",
+                region_text(st, h, *body, indent + 2),
+                expr_text(h, *cond, false)
+            )
+        }
+        Region::For { init, cond, step, body } => {
+            format!(
+                "{pad}for {}; {}; {}\n{}",
+                opt_expr(h, *init),
+                expr_text(h, *cond, false),
+                opt_expr(h, *step),
+                region_text(st, h, *body, indent + 2)
+            )
+        }
+        Region::Switch { val, cases, default } => {
+            let mut out = format!("{pad}switch {}\n", expr_text(h, *val, false));
+            for (arm, body) in cases {
+                out.push_str(&arm_block(
+                    st,
+                    h,
+                    &format!("case {}", switch_arm(arm)),
+                    *body,
+                    indent + 2,
+                ));
+            }
+            if let Some(d) = default {
+                out.push_str(&arm_block(st, h, "default", *d, indent + 2));
+            }
+            out
+        }
+        Region::Break => format!("{pad}break\n"),
+        Region::Continue => format!("{pad}continue\n"),
+        Region::Return { val } => match val {
+            Some(e) => format!("{pad}return {}\n", expr_text(h, *e, false)),
+            None => format!("{pad}return\n"),
+        },
+        Region::Goto(label) => format!("{pad}goto L{}\n", label.0),
+        Region::Leaf(bid) => {
+            let stmts = leaf_stmts(h, *bid);
+            if stmts.is_empty() {
+                String::new()
+            } else {
+                stmts.iter().map(|s| format!("{pad}{}\n", high_stmt(h, s))).collect()
+            }
+        }
+        Region::Opaque { reason, .. } => format!("{pad}opaque {reason:?}\n"),
+    }
+}
+
+/// Текст подкоманды `structure`.
+///
+/// `complete` / `partial` — из `done`: отказ разбора это ответ, а не ошибка.
+/// Диагностики — `none`, когда их нет. Слова дерева, не C.
+pub fn structure(
+    path: &str,
+    bits: u32,
+    addr: u64,
+    s: &Partial<Structured>,
+    h: &HighFunc,
+) -> String {
+    let mut out = format!(
+        "{path}: {bits}-bit, structure of {addr:#x} ({})\n",
+        if s.done { "complete" } else { "partial" }
+    );
+    if let Some(root) = s.value.root {
+        out.push_str(&region_text(&s.value, h, root, 2));
+    }
+    out.push_str(&diagnostics_text(&s.diagnostics));
     out
 }

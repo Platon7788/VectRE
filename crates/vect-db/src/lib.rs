@@ -64,6 +64,12 @@
 //! (`crates/vect-db/tests/high_gate.rs`) сверяет `eval_high` с `run_ssa` по
 //! тем же live_out, что оракул 2 (GPRs, xmm, страница, оверлеи; не флаги).
 //!
+//! Стадия B3 (задача 8) добавила [`structure`] — дерево регионов из High:
+//! `build_structure` с SSA и [`PageSource`], бюджет
+//! `Budget::deterministic(Default)`. Запрос **не цикличный**: читает
+//! [`high`]. Отказ Low/SSA — `Structured::empty()` с `Refusal`; диагностики
+//! High и дерева сливаются, `done` ложен, если любой из двух частичный.
+//!
 //! Задача 5 добавила [`signature`] — **первый цикличный запрос VectRE**.
 //! Сигнатура функции зависит от сигнатур её прямых вызываемых, а рекурсия в
 //! графе вызовов замыкает эту зависимость в цикл, поэтому запрос объявлен с
@@ -112,7 +118,7 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use decomp_query::{abi_of, cap_cycle, frame, high, signature};
+pub use decomp_query::{abi_of, cap_cycle, frame, high, signature, structure};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};

@@ -5,18 +5,18 @@
 //! [`ssa_verdict`] — `Compared { outcome: Same }`, **кроме** 23 именных
 //! leftover B2 (High дырявый; 2″ их не считает). Сравнение —
 //! `eval_structure` vs `eval_high`, не `run_ssa`. GPRs, xmm, страница и
-//! оверлеи; флаги и MXCSR нет. Запрос `structure` ещё не экспорт (задача 8):
-//! ворота зовут `high` + `build_structure` с `Some(ssa)` и `PageSource`.
+//! оверлеи; флаги и MXCSR нет. Ворота зовут запрос [`vect_db::structure`],
+//! а не `build_structure` напрямую.
 
 mod common;
 use common::corpus::*;
 
 use vect_analysis::oracle2::seed_machine;
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
-use vect_db::{Comparison, ImageInput, PageSource, SsaVerdict, high, ssa_verdict};
+use vect_db::{Comparison, ImageInput, SsaVerdict, high, ssa_verdict, structure};
 use vect_decomp::{
-    Budget, DiagnosticKind, HighFunc, Profile, Region, RegionId, Structured, build_structure,
-    eval_high, eval_structure, stmt_coverage,
+    Budget, DiagnosticKind, HighFunc, Profile, Region, RegionId, Structured, eval_high,
+    eval_structure, stmt_coverage,
 };
 use vect_ir::Varnode;
 use vect_lift::x86::regfile;
@@ -470,22 +470,14 @@ impl Opened {
         let f = Function::new(&self.db, addr_of(&self.pdb, self.base, name));
         let h = high(&self.db, self.img, f);
         assert!(h.done, "{name}: {:?}", h.diagnostics);
-        let ssa =
-            vir_ssa(&self.db, self.img, f).as_ref().unwrap_or_else(|e| panic!("{name}: SSA: {e}"));
-        let pages = PageSource::new(&self.db, self.img);
-        let p = build_structure(
-            &h.value,
-            Some(ssa),
-            Some(&pages),
-            Budget::deterministic(Profile::Default),
-        );
+        let p = structure(&self.db, self.img, f);
         assert!(
             p.done || p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::IndirectUnresolved),
             "{name}: {:?}",
             p.diagnostics
         );
         stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("{name}: покрытие: {e}"));
-        (h.value.clone(), p.value)
+        (h.value.clone(), p.value.clone())
     }
 
     /// Ловушка: High может быть неполон; SSA может отказаться. Ответ всё равно
@@ -504,18 +496,11 @@ impl Opened {
     ) -> (vect_decomp::HighFunc, vect_decomp::Partial<Structured>) {
         let f = Function::new(&self.db, addr);
         let h = high(&self.db, self.img, f);
-        let ssa = vir_ssa(&self.db, self.img, f);
-        let pages = PageSource::new(&self.db, self.img);
-        let p = build_structure(
-            &h.value,
-            ssa.as_ref().ok(),
-            Some(&pages),
-            Budget::deterministic(Profile::Default),
-        );
+        let p = structure(&self.db, self.img, f);
         if !h.value.blocks.is_empty() {
             stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("{tag}: покрытие: {e}"));
         }
-        (h.value.clone(), p)
+        (h.value.clone(), p.clone())
     }
 
     fn agrees_on_states(&self, name: &str, high: &vect_decomp::HighFunc, tree: &Structured) {
@@ -736,7 +721,6 @@ fn structure_agrees_with_high_inner() {
         let found: std::collections::BTreeSet<u64> = functions(&db, img).iter().copied().collect();
         functions_total += truth.len();
         let image = image_map(&db, img);
-        let pages = PageSource::new(&db, img);
         let is_lua = name.starts_with("lua-");
         let mut bin_compared = 0usize;
         let mut bin_skipped = 0usize;
@@ -770,14 +754,8 @@ fn structure_agrees_with_high_inner() {
                 bin_skipped += 1;
                 continue;
             }
-            let ssa = vir_ssa(&db, img, f).as_ref().expect("Compared/Same — SSA построена");
             let lifted = vir_low(&db, img, f);
-            let p = build_structure(
-                &h.value,
-                Some(ssa),
-                Some(&pages),
-                Budget::deterministic(Profile::Default),
-            );
+            let p = structure(&db, img, f);
             if is_lua {
                 let (g, d) = metric_parts(&p.value);
                 lua_gotos += g;
@@ -1061,15 +1039,7 @@ fn time_structure(path: &std::path::Path) {
     let started = std::time::Instant::now();
     for &e in &entries {
         let f = Function::new(&db, e);
-        let h = high(&db, img, f);
-        let ssa = vir_ssa(&db, img, f);
-        let pages = PageSource::new(&db, img);
-        let _ = build_structure(
-            &h.value,
-            ssa.as_ref().ok(),
-            Some(&pages),
-            Budget::deterministic(Profile::Default),
-        );
+        let _ = structure(&db, img, f);
     }
     let elapsed = started.elapsed();
     eprintln!(

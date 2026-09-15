@@ -36,7 +36,10 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
 use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
-use vect_db::{abi_of, frame as frame_of, high as high_of, signature as signature_of};
+use vect_db::{
+    abi_of, frame as frame_of, high as high_of, signature as signature_of,
+    structure as structure_of,
+};
 use vect_lift::x86::X86Lifter;
 
 use crate::VectServer;
@@ -50,7 +53,7 @@ use args::{
     ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut, PatchArgs,
     PatchItem, PatchOut, PatchesOut, ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut,
     SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs,
-    StringsOut, VirOut,
+    StringsOut, StructureOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -1125,6 +1128,46 @@ impl VectServer {
                             end: b.end,
                             stmts: b.stmts.iter().map(|s| vect_print::high_stmt(v, s)).collect(),
                         })
+                        .collect(),
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "structure",
+        description = "Дерево регионов функции: `if`/`while`/`switch` как слова дерева, не C; текст — как `vectre structure`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        output_schema = schema_for_type::<StructureOut>()
+    )]
+    async fn structure(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<StructureOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let h = high_of(db, img, f);
+                let p = structure_of(db, img, f);
+                let text = vect_print::structure(&path, bits, addr, p, &h.value);
+                let out = StructureOut {
+                    addr,
+                    regions: p
+                        .value
+                        .regions
+                        .iter()
+                        .map(|r| vect_print::structure_region(&h.value, r))
                         .collect(),
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),

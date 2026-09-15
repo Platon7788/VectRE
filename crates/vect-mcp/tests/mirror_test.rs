@@ -51,7 +51,7 @@ async fn functions_through_mcp_prints_what_the_cli_prints() {
     }
 }
 
-/// `signature`, `frame` и `high` точки входа — байт в байт как у `vectre`.
+/// `signature`, `frame`, `high` и `structure` точки входа — байт в байт как у `vectre`.
 ///
 /// Точка входа годится обеим: она есть у любого образа и это настоящая
 /// функция, а не выдумка обнаружения. Обе подкоманды отвечают и на
@@ -90,7 +90,7 @@ async fn signature_and_frame_of_the_entry_mirror_the_cli() {
             "{path}"
         );
 
-        let got = call(&live, "high", args).await;
+        let got = call(&live, "high", args.clone()).await;
         assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
         assert_mirrors(&got, &["high", path, &hex(addr)]);
         let printed = text(&got);
@@ -100,6 +100,20 @@ async fn signature_and_frame_of_the_entry_mirror_the_cli() {
         assert!(printed.contains(&format!("  vars: {vars}\n")), "{path}");
         assert!(out["done"].is_boolean(), "{path}");
         assert!(out["blocks"].is_array(), "{path}");
+
+        let got = call(&live, "structure", args).await;
+        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
+        assert_mirrors(&got, &["structure", path, &hex(addr)]);
+        let printed = text(&got);
+        let out = got.structured_content.as_ref().unwrap();
+        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
+        assert!(out["done"].is_boolean(), "{path}");
+        assert!(out["regions"].is_array(), "{path}");
+        assert!(out["diagnostics"].is_array(), "{path}");
+        assert!(printed.contains("structure of"), "{path}: {printed}");
+        assert!(!printed.contains('{'), "{path}: {printed}");
+        assert!(!printed.contains('}'), "{path}: {printed}");
+        assert!(!printed.contains("int "), "{path}: {printed}");
     }
 }
 
