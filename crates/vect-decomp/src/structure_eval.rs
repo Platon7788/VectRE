@@ -289,7 +289,10 @@ impl Walker<'_, '_> {
     ) -> Result<Flow, InterpError> {
         self.ev.burn()?;
         let (v, size) = self.ev.eval_expr(val)?;
-        let signed = expr_signed(self.high, val);
+        // Keys are sign_ext i64 (`Dense(-1)` from 4-byte 0xffffffff). Load/EAX
+        // is unsigned in TypeHint; still match on width, and force signed if
+        // any key is negative (pushmode oldmode == -1).
+        let signed = expr_signed(self.high, val) || cases.iter().any(|(arm, _)| arm_negative(arm));
         // One arm only: C-style fall-through of later arms would re-run their
         // dispatch prefixes (`sub`/`cmp` chain). Builder bakes successor
         // *bodies* into the matched arm.
@@ -350,6 +353,14 @@ fn expr_signed(high: &HighFunc, id: ExprId) -> bool {
     }
 }
 
+fn arm_negative(arm: &SwitchArm) -> bool {
+    match arm {
+        SwitchArm::Dense(k) => *k < 0,
+        SwitchArm::Range { lo, hi } => *lo < 0 || *hi < 0,
+        SwitchArm::Cluster(ks) => ks.iter().any(|k| *k < 0),
+    }
+}
+
 fn arm_hit(arm: &SwitchArm, val: u128, size: u16, signed: bool) -> bool {
     match arm {
         SwitchArm::Dense(k) => switch_eq(val, size, signed, *k),
@@ -359,7 +370,7 @@ fn arm_hit(arm: &SwitchArm, val: u128, size: u16, signed: bool) -> bool {
                 v >= *lo && v <= *hi
             } else {
                 let v = as_unsigned(val, size);
-                v >= *lo as u64 && v <= *hi as u64
+                v >= as_unsigned(*lo as u128, size) && v <= as_unsigned(*hi as u128, size)
             }
         }
         SwitchArm::Cluster(ks) => ks.iter().any(|k| switch_eq(val, size, signed, *k)),
@@ -367,7 +378,11 @@ fn arm_hit(arm: &SwitchArm, val: u128, size: u16, signed: bool) -> bool {
 }
 
 fn switch_eq(val: u128, size: u16, signed: bool, k: i64) -> bool {
-    if signed { as_signed(val, size) == k } else { as_unsigned(val, size) == k as u64 }
+    if signed {
+        as_signed(val, size) == k
+    } else {
+        as_unsigned(val, size) == as_unsigned(k as u128, size)
+    }
 }
 
 fn as_signed(val: u128, size: u16) -> i64 {

@@ -70,24 +70,10 @@ fn named_2pp_spec(bin: &str, func: &str) -> Option<(&'static str, &'static str)>
         ("lua-x64-O2.exe", "forstat") => {
             Some(("forstat память: extra header leaf / store High did not execute", "память"))
         }
-        ("lua-x64-Od.exe", "luaB_collectgarbage") => {
-            Some(("luaB_collectgarbage rax: wrong arm", "rax"))
-        }
-        ("lua-x64-Od.exe", "pushmode") => Some(("pushmode rcx: extra header leaf", "rcx")),
-        ("lua-x64-Od.exe", "match_class") => Some(("match_class rax: wrong arm", "rax")),
-        ("lua-x86-O2.exe", "singlevaraux") => Some(("singlevaraux rax: extra header leaf", "rax")),
-        ("lua-x86-O2.exe", "utf8_decode") => Some(("utf8_decode rcx: extra header leaf", "rcx")),
-        ("lua-x86-Od.exe", "luaB_collectgarbage") => {
-            Some(("luaB_collectgarbage rax: wrong arm", "rax"))
-        }
-        ("lua-x86-Od.exe", "pushmode") => Some(("pushmode rcx: extra header leaf", "rcx")),
-        ("lua-x86-Od.exe", "findsetreg") => Some(("findsetreg xmm0: extra header leaf", "xmm0")),
-        ("lua-x86-Od.exe", "llex") => Some(("llex rax: extra header leaf", "rax")),
         ("lua-x86-Od.exe", "luaE_resetthread") => Some((
             "luaE_resetthread память: extra header leaf / store High did not execute",
             "память",
         )),
-        ("lua-x86-Od.exe", "match_class") => Some(("match_class rax: wrong arm", "rax")),
         ("lua-x86-Od.exe", "runargs") => Some(("runargs rax: extra header leaf", "rax")),
         _ => None,
     }
@@ -529,17 +515,7 @@ impl Opened {
 const NAMED_2PP_PAIRS: &[(&str, &str)] = &[
     ("lua-x64-O2.exe", "changedline"),
     ("lua-x64-O2.exe", "forstat"),
-    ("lua-x64-Od.exe", "luaB_collectgarbage"),
-    ("lua-x64-Od.exe", "pushmode"),
-    ("lua-x64-Od.exe", "match_class"),
-    ("lua-x86-O2.exe", "singlevaraux"),
-    ("lua-x86-O2.exe", "utf8_decode"),
-    ("lua-x86-Od.exe", "luaB_collectgarbage"),
-    ("lua-x86-Od.exe", "pushmode"),
-    ("lua-x86-Od.exe", "findsetreg"),
-    ("lua-x86-Od.exe", "llex"),
     ("lua-x86-Od.exe", "luaE_resetthread"),
-    ("lua-x86-Od.exe", "match_class"),
     ("lua-x86-Od.exe", "runargs"),
 ];
 

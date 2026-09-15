@@ -1228,15 +1228,17 @@ impl<'a> Builder<'a> {
         stop: &FxHashSet<BlockId>,
         ctx: LoopCtx,
     ) -> RegionId {
-        let after = self.outermost_after(ctx).unwrap_or(target);
-        let g = self.intern(Region::Goto(Self::label(after)));
-        if self.seen.contains(&target) || target == after {
-            return g;
+        // Side exit already structured (utf8_decode B5→B6 vs loop `after`
+        // B16): resume at that block, not the header's outside succ.
+        if self.seen.contains(&target) {
+            return self.intern(Region::Goto(Self::label(target)));
+        }
+        if target == self.outermost_after(ctx).unwrap_or(target) {
+            return self.intern(Region::Goto(Self::label(target)));
         }
         let mut inner_stop = stop.clone();
         inner_stop.remove(&target);
-        let body = self.structure_from(target, &inner_stop, None);
-        self.seq([body, g])
+        self.structure_from(target, &inner_stop, None)
     }
 
     fn loop_jump(&mut self, target: BlockId, ctx: Option<LoopCtx>) -> Option<RegionId> {
@@ -1487,17 +1489,25 @@ impl<'a> Builder<'a> {
             self.seen.insert(c);
             self.in_progress.remove(&c);
         }
+        let jump_table = self.is_jump_table(&shape);
+        // Table arms are `Return` dest, not dest bodies. ipdom/join of those
+        // dests is not a post-switch Seq: it sits inside default (B4 of
+        // match_class / collectgarbage) and arm_stop empties that then-arm.
+        if jump_table {
+            shape.join = None;
+        }
         let mut arm_stop = stop.clone();
         if let Some(j) = shape.join {
             arm_stop.insert(j);
         }
-        for &(_, b) in &shape.cases {
-            arm_stop.insert(b);
+        if !jump_table {
+            for &(_, b) in &shape.cases {
+                arm_stop.insert(b);
+            }
+            if let Some(d) = shape.default {
+                arm_stop.insert(d);
+            }
         }
-        if let Some(d) = shape.default {
-            arm_stop.insert(d);
-        }
-        let jump_table = self.is_jump_table(&shape);
         let table = shape.chain.get(1).copied().unwrap_or(id);
         let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
         if jump_table {
@@ -1557,7 +1567,8 @@ impl<'a> Builder<'a> {
                     // Default that falls into a case body (lua type-switch:
                     // typeerror then the shared continuation) must bake that
                     // arm; `stop` would otherwise emit an empty Seq and Exit.
-                    let r = if let Some(succ) = self.unique_succ(d)
+                    let r = if !jump_table
+                        && let Some(succ) = self.unique_succ(d)
                         && let Some(i) = shape.cases.iter().position(|(_, b)| *b == succ)
                     {
                         self.seq([r, cases[i].1])

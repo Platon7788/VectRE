@@ -7,7 +7,7 @@ mod common;
 use common::{budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::{self, seed_machine};
-use vect_decomp::high::{ExprKind, HighFunc, build_high};
+use vect_decomp::high::{ExprKind, HighFunc, Stmt, VarOrigin, build_high};
 use vect_decomp::{Abi, Frame, Signature, eval_high};
 use vect_ir::{OpCode, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
@@ -17,6 +17,7 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 const STATES: usize = 8;
 /// EAX — младшие четыре байта слота `rax`.
 const EAX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 0, size: 4 };
+const RAX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 0, size: 8 };
 
 fn add_eax_1() -> (SsaFunc, HighFunc) {
     let ssa = build(64, |a| {
@@ -44,6 +45,76 @@ fn run_pair(
     let ssa_stop = m_ssa.run_ssa(ssa, ssa.entry_addr, ssa.end, oracle2::FUEL);
     let high_stop = eval_high(&mut m_high, high, ssa.entry_addr, ssa.end);
     (ssa_stop, high_stop, m_ssa, m_high)
+}
+
+/// `movzx eax, cl; ret` — свёрнутый IntZExt обязан писать EAX/RAX.
+#[test]
+fn movzx_eax_cl_ret_matches_ssa_eax_on_eight_states() {
+    let ssa = build(64, |a| {
+        a.movzx(eax, cl)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    agree_on_eight(&ssa, &high);
+    for st in states().iter().take(STATES) {
+        let (s, h, ms, mh) = run_pair(&ssa, &high, st);
+        assert!(s.is_ok() && h.is_ok(), "{st:?} SSA={s:?} High={h:?}");
+        assert_eq!(ms.read(&EAX), mh.read(&EAX), "{st:?}");
+        assert_eq!(ms.read(&RAX), mh.read(&RAX), "rax {st:?}");
+    }
+}
+
+/// `mov al, cl; ret` — Piece ширины 1 в живой EAX.
+#[test]
+fn mov_al_cl_ret_matches_ssa_eax_on_eight_states() {
+    let ssa = build(64, |a| {
+        a.mov(al, cl)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    agree_on_eight(&ssa, &high);
+    for st in states().iter().take(STATES) {
+        let (s, h, ms, mh) = run_pair(&ssa, &high, st);
+        assert!(s.is_ok() && h.is_ok(), "{st:?} SSA={s:?} High={h:?}");
+        assert_eq!(ms.read(&EAX), mh.read(&EAX), "{st:?}");
+        assert_eq!(ms.read(&RAX), mh.read(&RAX), "rax {st:?}");
+    }
+}
+
+/// `or al, 0x40; ret` — Piece read-modify-write в EAX, как lua_getfield.
+#[test]
+fn or_al_40_ret_matches_ssa_eax_on_eight_states() {
+    let ssa = build(64, |a| {
+        a.or(al, 0x40i32)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    agree_on_eight(&ssa, &high);
+}
+
+/// Свёрнутый Piece в слот EAX, который потом перезаписывают: `live_out` у
+/// Piece нет, но Assign остаётся — иначе SSA пишет AL, а High нет.
+#[test]
+fn folded_piece_to_eax_keeps_assign_when_not_live_out() {
+    let ssa = build(64, |a| {
+        a.or(al, 0x40i32)?;
+        a.add(rbx, rax)?;
+        a.mov(eax, 1u32)?;
+        a.ret()
+    });
+    let high = from_ssa(&ssa);
+    let piece_assign = high.blocks.iter().flat_map(|b| &b.stmts).any(|s| match s {
+        Stmt::Assign { dst, src, .. } => {
+            matches!(high.vars[dst.index()].origin, VarOrigin::LiveOut { slot: 0 })
+                && matches!(high.expr(*src), ExprKind::Op { code: OpCode::Piece, .. })
+        }
+        _ => false,
+    });
+    assert!(
+        piece_assign,
+        "свёрнутый Piece в EAX оставляет Assign, даже если слот потом перезаписан"
+    );
+    agree_on_eight(&ssa, &high);
 }
 
 /// `add eax, 1; ret` — High и SSA дают один EAX на 8 состояниях.

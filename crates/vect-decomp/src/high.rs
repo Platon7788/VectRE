@@ -248,6 +248,9 @@ struct Builder<'a> {
     /// Аргумент φ регистрового слота (GPR/xmm): live_out этого слота — использование,
     /// запись не снимается даже если значение — временная SSA.
     phi_reg: Vec<Option<u64>>,
+    /// Значение в `live_out_candidates` регистрового GPR/xmm: temp от SP и
+    /// свёрнутый xmm всё равно пишут слот, даже если `Location` — Scratch.
+    live_out_reg: Vec<Option<u64>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -283,6 +286,7 @@ impl<'a> Builder<'a> {
             value_expr: vec![None; n],
             can_fold: vec![false; n],
             phi_reg: phi_reg_slots(ssa),
+            live_out_reg: live_out_reg_slots(ssa),
             diagnostics: Vec::new(),
         }
     }
@@ -310,9 +314,15 @@ impl<'a> Builder<'a> {
         let hint = TypeHint::Unknown { size: def.size };
         if def.origin == Origin::Entry
             && let Location::Slot(slot) = def.location
-            && let Some((i, size)) = self.sig_param_reg(slot)
+            && let Some(i) = self.sig_param_reg(slot).map(|(i, _)| i)
         {
-            return (format!("a{i}"), VarOrigin::Param { index: i }, TypeHint::Unknown { size });
+            // Ширина слота машины, не `Param.size`: xmm — 16 байт, иначе
+            // eval читает rdx вместо xmm1 (`lua_pushnumber`).
+            return (
+                format!("a{i}"),
+                VarOrigin::Param { index: i },
+                TypeHint::Unknown { size: slot.size },
+            );
         }
         if let Some(offset) = self.load_frame_offset(index) {
             if let Some((i, size)) = self.sig_param_stack(offset) {
@@ -335,6 +345,9 @@ impl<'a> Builder<'a> {
         // когда он временная. Без LiveOut eval не запишет регистр — счётчик
         // цикла и SP-temp зависают, φ видит старое значение.
         if let Some(slot) = self.phi_reg[index] {
+            return (format!("v{index}"), VarOrigin::LiveOut { slot }, hint);
+        }
+        if let Some(slot) = self.live_out_reg[index] {
             return (format!("v{index}"), VarOrigin::LiveOut { slot }, hint);
         }
         (format!("v{index}"), VarOrigin::Scratch, hint)
@@ -437,7 +450,7 @@ impl<'a> Builder<'a> {
                     !self.can_fold[i]
                         || live_out[i]
                         || self.phi_reg[i].is_some()
-                        || is_gp_xmm_copy(self.ssa, i)
+                        || keep_folded_slot_write(self.ssa, i)
                 }
             };
             if !need {
@@ -700,7 +713,7 @@ impl<'a> Builder<'a> {
             self.value_expr[out.index()] = Some(expr);
             if live_out[out.index()]
                 || self.phi_reg[out.index()].is_some()
-                || (op.code == OpCode::Copy && is_gp_or_xmm_location(self.ssa, out.index()))
+                || keep_folded_assign(self.ssa, op, out.index())
             {
                 let dst = self.intern_var(out.index());
                 self.blocks[bi].stmts.push(Stmt::Assign { dst, src: expr, addr: op.addr });
@@ -786,6 +799,21 @@ fn live_out_values(ssa: &SsaFunc) -> Vec<bool> {
     live
 }
 
+/// Слот GPR/xmm, чьё `live_out_candidates` указывает на это значение.
+/// Temp от SP и xmm, у которых `Location` не регистр, всё равно LiveOut.
+fn live_out_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
+    let mut slots = vec![None; ssa.values.len()];
+    for b in &ssa.blocks {
+        for (vn, v) in &b.live_out_candidates {
+            if vn.space == Space::Register && is_gp_or_xmm(vn.offset) && slots[v.index()].is_none()
+            {
+                slots[v.index()] = Some(vn.offset);
+            }
+        }
+    }
+    slots
+}
+
 /// GPR (0..128) и xmm (256..): не флаги/RIP/FS/GS. Запись SF-временных
 /// ломает leftover_sf; φ флагов оракул 2′ не сравнивает.
 fn is_gp_or_xmm(offset: u64) -> bool {
@@ -799,14 +827,23 @@ fn is_gp_or_xmm_location(ssa: &SsaFunc, index: usize) -> bool {
     )
 }
 
-fn is_gp_xmm_copy(ssa: &SsaFunc, index: usize) -> bool {
-    if !is_gp_or_xmm_location(ssa, index) {
-        return false;
+/// Свёрнутый Copy / Piece / ZExt / SubPiece в GPR/xmm — слот всё равно
+/// пишется: `live_out_candidates` после DCE неполон, без Assign eval не
+/// запишет регистр. Флаги не трогаем (`leftover_sf`).
+fn keep_folded_assign(ssa: &SsaFunc, op: &SsaOp, index: usize) -> bool {
+    match op.code {
+        OpCode::Copy | OpCode::Piece | OpCode::IntZExt | OpCode::SubPiece => {
+            is_gp_or_xmm_location(ssa, index)
+        }
+        _ => false,
     }
+}
+
+fn keep_folded_slot_write(ssa: &SsaFunc, index: usize) -> bool {
     ssa.blocks.iter().any(|b| {
-        b.ops
-            .iter()
-            .any(|op| op.output.map(|o| o.index()) == Some(index) && op.code == OpCode::Copy)
+        b.ops.iter().any(|op| {
+            op.output.map(|o| o.index()) == Some(index) && keep_folded_assign(ssa, op, index)
+        })
     })
 }
 

@@ -152,10 +152,10 @@ fn two_from_calls_od_counts_substitutions() {
     let folded =
         ssa.values.iter().filter(|d| d.origin == Origin::Op).count().saturating_sub(assigns);
     let stmts: usize = high.blocks.iter().map(|b| b.stmts.len()).sum();
-    // Журнал задачи 2: 17 подстановок, 3 Assign, 6 операторов блока
-    // (`two` @ 0x140001350 в calls-x64-Od, домашние слоты, пустой кадр).
+    // Журнал leftover High: свёрнутый IntZExt в EAX оставляет Assign
+    // (`mov eax, [home]`), поэтому 16 подстановок, 4 Assign, 7 операторов.
     eprintln!("two (calls-x64-Od): assigns={assigns} folded={folded} stmts={stmts}");
-    assert_eq!((folded, assigns, stmts), (17, 3, 6));
+    assert_eq!((folded, assigns, stmts), (16, 4, 7));
 }
 
 /// `mov rax, rcx; ret` с сигнатурой Confirmed Int rcx: вход — `a0`, не Scratch.
