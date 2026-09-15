@@ -103,7 +103,14 @@ impl Opened {
             Budget::deterministic(Profile::Default),
         );
         assert!(
-            p.done || p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::IndirectUnresolved),
+            p.done
+                || p.diagnostics.iter().all(|d| matches!(
+                    d.kind,
+                    DiagnosticKind::IndirectUnresolved
+                        | DiagnosticKind::Flattening
+                        | DiagnosticKind::VmDispatcher
+                        | DiagnosticKind::ExceptionFlow
+                )),
             "{name}: {:?}",
             p.diagnostics
         );
@@ -151,11 +158,10 @@ fn gold_root_has(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
                 let e_exit = is_exit_arm(st, e);
                 let t_has = rec(st, then, pred);
                 let e_has = rec(st, e, pred);
-                match (t_exit, e_exit, t_has, e_has) {
-                    (true, false, _, true) | (false, true, true, _) => true,
-                    (false, false, true, true) => true,
-                    _ => false,
-                }
+                matches!(
+                    (t_exit, e_exit, t_has, e_has),
+                    (true, false, _, true) | (false, true, true, _) | (false, false, true, true)
+                )
             }
             r => pred(r),
         }

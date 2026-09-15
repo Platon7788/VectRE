@@ -1,4 +1,4 @@
-//! Построитель дерева регионов из VIR-High (B3, задачи 3–5).
+//! Построитель дерева регионов из VIR-High (B3, задачи 3–7).
 //!
 //! Deopt §4.1: jump-thread (пустой блок / константный `cbranch`), отказ
 //! схлопывать одинаковые `Return` в общий хвост, дерево `cmp`/`jcc` в
@@ -6,6 +6,8 @@
 //! (в petgraph его нет); доминаторы — [`petgraph::algo::dominators::simple_fast`].
 //! Неприводимый цикл — [`Region::Goto`] или [`Region::Opaque`], не притворный
 //! [`Region::While`]. Таблицы `switch` — SSA + [`vect_analysis::CodeSource`].
+//! Диспетчер: переменная состояния + `switch` в цикле — [`DiagnosticKind::Flattening`];
+//! выборка байткода — [`DiagnosticKind::VmDispatcher`]. Не G.
 
 use petgraph::algo::dominators::simple_fast;
 use petgraph::graph::DiGraph;
@@ -16,7 +18,9 @@ use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
 use crate::Partial;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt};
+use crate::high::{
+    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin,
+};
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
@@ -142,6 +146,21 @@ pub fn stmt_coverage(high: &HighFunc, st: &Structured) -> Result<(), String> {
                 extras.extend(*step);
             }
             Region::Switch { val, .. } => extras.push(*val),
+            Region::Opaque { blocks, .. } => {
+                for id in blocks {
+                    if st.regions.iter().any(|r| matches!(r, Region::Leaf(x) if x == id)) {
+                        continue;
+                    }
+                    if let Some(b) = high.blocks.iter().find(|b| b.id == *id) {
+                        for (si, s) in b.stmts.iter().enumerate() {
+                            if is_terminator(s) {
+                                continue;
+                            }
+                            *counts.entry(key(*id, si)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -967,10 +986,17 @@ impl<'a> Builder<'a> {
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
     ) -> RegionId {
-        let leaf = self.leaf_always(id);
         if let Some(shape) = self.discover_switch(id) {
+            let leaf = self.leaf_always(id);
             return self.emit_switch(id, Some(leaf), shape, stop, ctx);
         }
+        if self.has_null_store(id) {
+            return self.emit_trap_opaque(id, DiagnosticKind::ExceptionFlow, stop, ctx);
+        }
+        if self.has_unresolved_callind(id) {
+            return self.emit_trap_opaque(id, DiagnosticKind::IndirectUnresolved, stop, ctx);
+        }
+        let leaf = self.leaf_always(id);
         let term = terminator(self.block(id)).cloned();
         match term {
             Some(Stmt::Return { val, .. }) => {
@@ -1148,6 +1174,9 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_exit(&mut self, id: BlockId) -> Option<RegionId> {
+        if self.has_unresolved_callind(id) || self.has_null_store(id) {
+            return None;
+        }
         let r = match terminator(self.block(id)).cloned() {
             Some(Stmt::Return { val, .. }) => {
                 let ret = self.intern(Region::Return { val });
@@ -1449,7 +1478,7 @@ impl<'a> Builder<'a> {
     fn emit_switch(
         &mut self,
         id: BlockId,
-        leaf: Option<RegionId>,
+        mut leaf: Option<RegionId>,
         mut shape: SwitchShape,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
@@ -1469,6 +1498,7 @@ impl<'a> Builder<'a> {
             arm_stop.insert(d);
         }
         let jump_table = self.is_jump_table(&shape);
+        let dispatch = self.dispatcher_kind(&shape, ctx.is_some());
         let table = shape.chain.get(1).copied().unwrap_or(id);
         let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
         if jump_table {
@@ -1545,7 +1575,30 @@ impl<'a> Builder<'a> {
             }
             None => None,
         };
+        let arms_stop = cases.iter().all(|(_, r)| region_exits_fn(&self.st, *r))
+            && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
         let sw = self.intern(Region::Switch { val: shape.val, cases, default });
+        let sw = if let Some(kind) = dispatch {
+            self.note(kind, self.block(id).start);
+            // CFG often has no back-edge: recover_cfg does not follow
+            // BranchInd, so Havlak sees no loop. Wrap only when every arm
+            // stops — a falling arm would make While(true) burn fuel.
+            if ctx.is_none() && arms_stop {
+                if let Some(k) = self.ktrue() {
+                    let body = match leaf.take() {
+                        Some(l) => self.seq([l, sw]),
+                        None => sw,
+                    };
+                    self.intern(Region::While { cond: k, body })
+                } else {
+                    sw
+                }
+            } else {
+                sw
+            }
+        } else {
+            sw
+        };
         let mut parts: Vec<RegionId> = Vec::new();
         if let Some(l) = leaf {
             parts.push(l);
@@ -1644,6 +1697,263 @@ impl<'a> Builder<'a> {
         }
         self.intern(Region::Opaque { blocks: vec![id], reason: DiagnosticKind::IndirectUnresolved })
     }
+
+    fn note(&mut self, kind: DiagnosticKind, addr: u64) {
+        if self.diagnostics.iter().any(|d| d.kind == kind && d.addr == addr) {
+            return;
+        }
+        let message = match kind {
+            DiagnosticKind::Flattening => {
+                "уплощение: переменная состояния и switch в цикле".to_owned()
+            }
+            DiagnosticKind::VmDispatcher => {
+                "диспетчер VM: выборка байткода и switch в цикле".to_owned()
+            }
+            DiagnosticKind::IndirectUnresolved => {
+                format!("косвенный переход или вызов не разрешён @{addr:#x}")
+            }
+            DiagnosticKind::ExceptionFlow => {
+                "поток управления через обработку исключений".to_owned()
+            }
+            _ => format!("{kind:?}"),
+        };
+        self.diagnostics.push(Diagnostic { kind, addr, message });
+    }
+
+    fn has_null_store(&self, id: BlockId) -> bool {
+        self.block(id).stmts.iter().any(|s| match s {
+            Stmt::Store { addr, .. } => {
+                matches!(
+                    self.high.expr(peel_expr(self.high, *addr)),
+                    ExprKind::Const { value: 0, .. }
+                )
+            }
+            _ => false,
+        })
+    }
+
+    fn has_unresolved_callind(&self, id: BlockId) -> bool {
+        self.block(id)
+            .stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+    }
+
+    fn emit_trap_opaque(
+        &mut self,
+        id: BlockId,
+        kind: DiagnosticKind,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        self.note(kind.clone(), self.block(id).start);
+        let opaque = self.intern(Region::Opaque { blocks: vec![id], reason: kind });
+        match terminator(self.block(id)).cloned() {
+            Some(Stmt::Return { .. }) => opaque,
+            Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => {
+                let next = self.arm(follow(self.high, taken), stop, ctx);
+                self.seq([opaque, next])
+            }
+            Some(Stmt::Branch { cond: None, leave: Some(addr), .. }) => {
+                let leave_r = self.leave_region(id, addr);
+                self.seq([opaque, leave_r])
+            }
+            Some(Stmt::Branch { cond: Some(c), taken, fall, leave, .. }) => {
+                let then_r = match leave {
+                    Some(addr) => self.leave_region(id, addr),
+                    None => self.arm(follow(self.high, taken), stop, ctx),
+                };
+                let els = fall.map(|f| self.arm(follow(self.high, f), stop, ctx));
+                let iff = self.intern(Region::If { cond: c, then: then_r, els });
+                self.seq([opaque, iff])
+            }
+            _ => {
+                let succs = self.overlay.succs(id).to_vec();
+                match succs.as_slice() {
+                    [s] => {
+                        let next = self.arm(*s, stop, ctx);
+                        self.seq([opaque, next])
+                    }
+                    _ => opaque,
+                }
+            }
+        }
+    }
+
+    fn dispatcher_kind(&self, shape: &SwitchShape, in_loop: bool) -> Option<DiagnosticKind> {
+        let table = self.is_jump_table(shape);
+        if !(in_loop || table) {
+            return None;
+        }
+        if self.flows_from_const(shape.val) || self.is_state_var(shape.val) {
+            Some(DiagnosticKind::Flattening)
+        } else if self.selector_is_array_load(shape.val) {
+            Some(DiagnosticKind::VmDispatcher)
+        } else {
+            None
+        }
+    }
+
+    /// Состояние CFF пишут константами (`state = 0`); копия слота — тоже.
+    fn flows_from_const(&self, e: ExprId) -> bool {
+        let mut seen = FxHashSet::default();
+        self.flows_from_const_rec(e, &mut seen)
+    }
+
+    fn flows_from_const_rec(&self, e: ExprId, seen: &mut FxHashSet<u32>) -> bool {
+        let e = peel_expr(self.high, e);
+        if !seen.insert(e.0) {
+            return false;
+        }
+        match *self.high.expr(e) {
+            ExprKind::Var(v) => self.high.blocks.iter().any(|b| {
+                b.stmts.iter().any(|s| match s {
+                    Stmt::Assign { dst, src, .. } if *dst == v => {
+                        const_i64(self.high, *src).is_some()
+                            || self.flows_from_const_rec(*src, seen)
+                    }
+                    _ => false,
+                })
+            }),
+            ExprKind::Load { addr, class, .. } => self.high.blocks.iter().any(|b| {
+                b.stmts.iter().any(|s| match s {
+                    Stmt::Store { addr: a, val, class: sc, .. } => {
+                        let same = expr_eq(self.high, *a, addr)
+                            || matches!(
+                                (class, sc),
+                                (AliasClass::Frame { offset: x }, AliasClass::Frame { offset: y })
+                                    if x == *y
+                            );
+                        same && (const_i64(self.high, *val).is_some()
+                            || self.flows_from_const_rec(*val, seen))
+                    }
+                    Stmt::Assign { dst, src, .. } => {
+                        self.high.vars.get(dst.index()).is_some_and(|var| {
+                            match (class, var.origin) {
+                                (
+                                    AliasClass::Frame { offset: x },
+                                    VarOrigin::Frame { offset: y },
+                                ) if x == y => {
+                                    const_i64(self.high, *src).is_some()
+                                        || self.flows_from_const_rec(*src, seen)
+                                }
+                                _ => false,
+                            }
+                        })
+                    }
+                    _ => false,
+                })
+            }),
+            ExprKind::Op {
+                code:
+                    OpCode::Piece | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
+                ref args,
+                ..
+            } => args.first().is_some_and(|&a| self.flows_from_const_rec(a, seen)),
+            _ => false,
+        }
+    }
+
+    fn selector_is_array_load(&self, e: ExprId) -> bool {
+        selector_array_rec(self.high, e, &mut FxHashSet::default())
+    }
+
+    fn is_state_var(&self, e: ExprId) -> bool {
+        let e = peel_expr(self.high, e);
+        let ExprKind::Var(v) = *self.high.expr(e) else {
+            return false;
+        };
+        if matches!(self.high.vars.get(v.index()).map(|x| x.origin), Some(VarOrigin::Param { .. }))
+        {
+            return false;
+        }
+        assigned_const(self.high, v, 0)
+    }
+}
+
+fn frame_spills_array(high: &HighFunc, offset: i64, seen: &mut FxHashSet<u32>) -> bool {
+    high.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| match s {
+            Stmt::Store { class: AliasClass::Frame { offset: o }, val, .. } if *o == offset => {
+                selector_array_rec(high, *val, seen)
+            }
+            Stmt::Assign { dst, src, .. } => high.vars.get(dst.index()).is_some_and(|v| {
+                v.origin == VarOrigin::Frame { offset } && selector_array_rec(high, *src, seen)
+            }),
+            _ => false,
+        })
+    })
+}
+
+fn selector_array_rec(high: &HighFunc, e: ExprId, seen: &mut FxHashSet<u32>) -> bool {
+    let e = peel_expr(high, e);
+    if !seen.insert(e.0) {
+        return false;
+    }
+    match high.expr(e) {
+        ExprKind::Load { addr, class, .. } => match class {
+            AliasClass::Global { .. } => true,
+            AliasClass::Unknown => !is_simple_frame_addr(high, *addr),
+            AliasClass::Frame { offset } => frame_spills_array(high, *offset, seen),
+        },
+        ExprKind::Op { args, .. } => args.iter().any(|&a| selector_array_rec(high, a, seen)),
+        ExprKind::Var(v) => high.blocks.iter().any(|b| {
+            b.stmts.iter().any(|s| match s {
+                Stmt::Assign { dst, src, .. } if *dst == *v => selector_array_rec(high, *src, seen),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn is_sp_fp(high: &HighFunc, e: ExprId) -> bool {
+    match high.expr(peel_expr(high, e)) {
+        ExprKind::Var(v) => matches!(
+            high.vars.get(v.index()).map(|x| x.origin),
+            Some(VarOrigin::LiveOut { slot: 32 | 40 })
+        ),
+        _ => false,
+    }
+}
+
+fn is_simple_frame_addr(high: &HighFunc, addr: ExprId) -> bool {
+    let addr = peel_expr(high, addr);
+    match high.expr(addr) {
+        ExprKind::Var(_) if is_sp_fp(high, addr) => true,
+        ExprKind::Op { code: OpCode::IntAdd | OpCode::IntSub, args, .. } if args.len() == 2 => {
+            let c0 = const_i64(high, args[0]).is_some();
+            let c1 = const_i64(high, args[1]).is_some();
+            (is_sp_fp(high, args[0]) && c1)
+                || (is_sp_fp(high, args[1]) && c0)
+                || (is_simple_frame_addr(high, args[0]) && c1)
+                || (is_simple_frame_addr(high, args[1]) && c0)
+        }
+        _ => false,
+    }
+}
+
+fn assigned_const(high: &HighFunc, v: VarId, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    for b in &high.blocks {
+        for s in &b.stmts {
+            let Stmt::Assign { dst, src, .. } = s else { continue };
+            if *dst != v {
+                continue;
+            }
+            if const_i64(high, *src).is_some() {
+                return true;
+            }
+            if let ExprKind::Var(u) = *high.expr(peel_expr(high, *src))
+                && assigned_const(high, u, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
@@ -1953,6 +2263,15 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
     match st.region(id) {
         Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_) => true,
         Region::Seq(xs) => xs.last().is_some_and(|&l| region_stops(st, l)),
+        _ => false,
+    }
+}
+
+/// Arm ends the function (`Return`/`Goto`), not just the `switch` (`Break`).
+fn region_exits_fn(st: &Structured, id: RegionId) -> bool {
+    match st.region(id) {
+        Region::Return { .. } | Region::Goto(_) | Region::Opaque { .. } => true,
+        Region::Seq(xs) => xs.last().is_some_and(|&l| region_exits_fn(st, l)),
         _ => false,
     }
 }

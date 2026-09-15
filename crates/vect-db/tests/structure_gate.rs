@@ -480,12 +480,49 @@ impl Opened {
             Budget::deterministic(Profile::Default),
         );
         assert!(
-            p.done || p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::IndirectUnresolved),
+            p.done
+                || p.diagnostics.iter().all(|d| matches!(
+                    d.kind,
+                    DiagnosticKind::IndirectUnresolved
+                        | DiagnosticKind::Flattening
+                        | DiagnosticKind::VmDispatcher
+                        | DiagnosticKind::ExceptionFlow
+                )),
             "{name}: {:?}",
             p.diagnostics
         );
         stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("{name}: покрытие: {e}"));
         (h.value.clone(), p.value)
+    }
+
+    /// Ловушка: High может быть неполон; SSA может отказаться. Ответ всё равно
+    /// обязан быть `Partial<Structured>` без паники.
+    fn structure_partial(
+        &self,
+        name: &str,
+    ) -> (vect_decomp::HighFunc, vect_decomp::Partial<Structured>) {
+        self.structure_at(addr_of(&self.pdb, self.base, name), name)
+    }
+
+    fn structure_at(
+        &self,
+        addr: u64,
+        tag: &str,
+    ) -> (vect_decomp::HighFunc, vect_decomp::Partial<Structured>) {
+        let f = Function::new(&self.db, addr);
+        let h = high(&self.db, self.img, f);
+        let ssa = vir_ssa(&self.db, self.img, f);
+        let pages = PageSource::new(&self.db, self.img);
+        let p = build_structure(
+            &h.value,
+            ssa.as_ref().ok(),
+            Some(&pages),
+            Budget::deterministic(Profile::Default),
+        );
+        if !h.value.blocks.is_empty() {
+            stmt_coverage(&h.value, &p.value).unwrap_or_else(|e| panic!("{tag}: покрытие: {e}"));
+        }
+        (h.value.clone(), p)
     }
 
     fn agrees_on_states(&self, name: &str, high: &vect_decomp::HighFunc, tree: &Structured) {
@@ -587,7 +624,7 @@ fn ctor_bins() -> impl Iterator<Item = String> {
 
 type GoldKind = fn(&Region) -> bool;
 
-fn skip_seq<'a>(st: &'a Structured, id: RegionId) -> &'a Region {
+fn skip_seq(st: &Structured, id: RegionId) -> &Region {
     match st.region(id) {
         Region::Seq(xs) if xs.len() == 1 => skip_seq(st, xs[0]),
         r => r,
@@ -631,11 +668,10 @@ fn gold_root_has(st: &Structured, pred: impl Fn(&Region) -> bool) -> bool {
                 let e_exit = is_exit_arm(st, e);
                 let t_has = rec(st, then, pred);
                 let e_has = rec(st, e, pred);
-                match (t_exit, e_exit, t_has, e_has) {
-                    (true, false, _, true) | (false, true, true, _) => true,
-                    (false, false, true, true) => true,
-                    _ => false,
-                }
+                matches!(
+                    (t_exit, e_exit, t_has, e_has),
+                    (true, false, _, true) | (false, true, true, _) | (false, false, true, true)
+                )
             }
             r => pred(r),
         }
@@ -1049,6 +1085,186 @@ fn time_structure(path: &std::path::Path) {
         entries.len(),
         elapsed.as_secs_f64() * 1e6 / entries.len().max(1) as f64,
     );
+}
+
+fn is_loop_region(r: &Region) -> bool {
+    matches!(r, Region::While { .. } | Region::DoWhile { .. } | Region::For { .. })
+}
+
+fn has_diag(p: &vect_decomp::Partial<Structured>, kind: DiagnosticKind) -> bool {
+    p.diagnostics.iter().any(|d| d.kind == kind)
+}
+
+/// Линейный `x*3+1` / `(x+2)*3` — Seq из Leaf/Return без цикла и без Switch.
+fn is_linear_arith(st: &Structured) -> bool {
+    !has_kind(st, is_loop_region) && !has_kind(st, |r| matches!(r, Region::Switch { .. }))
+}
+
+/// RED задачи 7: `trap_flatten` — цикл + `Switch` + `Flattening`, не `x*3+1`.
+#[test]
+fn trap_flatten_is_a_loop_and_switch_with_flattening_diagnostic() {
+    let c = open_corpus("traps-x64-Od.exe");
+    let (_h, p) = c.structure_partial("trap_flatten");
+    assert!(
+        has_kind(&p.value, is_loop_region),
+        "trap_flatten: нет цикла: {:?}",
+        region_summary(&p.value)
+    );
+    assert!(
+        has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
+        "trap_flatten: нет Switch: {:?}",
+        region_summary(&p.value)
+    );
+    assert!(
+        has_diag(&p, DiagnosticKind::Flattening),
+        "trap_flatten: нет Flattening: {:?}",
+        p.diagnostics
+    );
+    assert!(!is_linear_arith(&p.value), "trap_flatten: развернули в x*3+1: {:?}", p.value);
+}
+
+#[test]
+fn trap_vm_is_a_loop_and_switch_with_vmdispatcher_diagnostic() {
+    Traps::each(|t| {
+        let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
+        let (_h, p) = c.structure_partial("trap_vm");
+        assert!(
+            has_kind(&p.value, is_loop_region),
+            "{} trap_vm: нет цикла: {:?}",
+            t.arch,
+            region_summary(&p.value)
+        );
+        assert!(
+            has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
+            "{} trap_vm: нет Switch: {:?}",
+            t.arch,
+            region_summary(&p.value)
+        );
+        assert!(
+            has_diag(&p, DiagnosticKind::VmDispatcher),
+            "{} trap_vm: нет VmDispatcher: {:?}",
+            t.arch,
+            p.diagnostics
+        );
+        assert!(
+            !is_linear_arith(&p.value),
+            "{} trap_vm: развернули в (x+2)*3: {:?}",
+            t.arch,
+            p.value
+        );
+    });
+}
+
+#[test]
+fn trap_indirect_is_opaque_unresolved_or_goto_and_does_not_hang() {
+    Traps::each(|t| {
+        let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
+        let started = std::time::Instant::now();
+        let (_h, p) = c.structure_partial("trap_indirect");
+        let budget = Budget::deterministic(Profile::Default);
+        assert!(
+            started.elapsed() < budget.wall.unwrap_or(std::time::Duration::from_secs(2)) * 10,
+            "{} trap_indirect hung: {:?}",
+            t.arch,
+            started.elapsed()
+        );
+        let opaque_unresolved = has_kind(&p.value, |r| {
+            matches!(r, Region::Opaque { reason: DiagnosticKind::IndirectUnresolved, .. })
+        }) && has_diag(&p, DiagnosticKind::IndirectUnresolved);
+        let goto = has_kind(&p.value, |r| matches!(r, Region::Goto(_)));
+        assert!(
+            opaque_unresolved || goto,
+            "{} trap_indirect: нет Opaque+IndirectUnresolved и нет Goto; diags={:?}; {}",
+            t.arch,
+            p.diagnostics,
+            region_summary(&p.value)
+        );
+    });
+}
+
+#[test]
+fn every_trap_function_yields_structure_without_panicking_inside_budget() {
+    Traps::each(|t| {
+        let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
+        let started = std::time::Instant::now();
+        let budget = Budget::deterministic(Profile::Default);
+        let names: Vec<String> = pdb_functions(&c.pdb, c.base)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name.trim_start_matches('_').to_string())
+            .filter(|n| n.starts_with("trap_"))
+            .collect();
+        assert!(!names.is_empty(), "{}: no trap_* in the PDB", t.arch);
+        for name in &names {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (h, p) = c.structure_partial(name);
+                let kinds: Vec<_> = p.diagnostics.iter().map(|d| d.kind.clone()).collect();
+                eprintln!(
+                    "{} {name}: done={} kinds={kinds:?} tree={}",
+                    t.arch,
+                    p.done,
+                    region_summary(&p.value)
+                );
+                let _ = &h;
+            }));
+            assert!(
+                caught.is_ok(),
+                "{} {name}: panic {:?}",
+                t.arch,
+                caught.err().and_then(|e| e.downcast_ref::<String>().cloned())
+            );
+        }
+        assert!(
+            started.elapsed() < budget.wall.unwrap_or(std::time::Duration::from_secs(2)) * 10,
+            "{}: {:?}",
+            t.arch,
+            started.elapsed()
+        );
+        eprintln!("{} trap_*: {} functions, {:?}", t.arch, names.len(), started.elapsed());
+    });
+}
+
+#[test]
+fn trap_functions_agree_on_2pp_when_high_is_done_and_ssa_same() {
+    Traps::each(|t| {
+        let bin = format!("traps-{}-Od.exe", t.arch);
+        let c = open_corpus(&bin);
+        let mut fails: Vec<String> = Vec::new();
+        let names: Vec<String> = pdb_functions(&c.pdb, c.base)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name.trim_start_matches('_').to_string())
+            .filter(|n| n.starts_with("trap_"))
+            .collect();
+        for name in &names {
+            let f = Function::new(&c.db, addr_of(&c.pdb, c.base, name));
+            let same = matches!(
+                ssa_verdict(&c.db, c.img, f, STATES),
+                SsaVerdict::Compared { outcome: Comparison::Same, .. }
+            );
+            let h = high(&c.db, c.img, f);
+            if !h.done || !same {
+                eprintln!("{} {name}: skip 2″ (high.done={}, ssa same={same})", t.arch, h.done);
+                continue;
+            }
+            let (_h, p) = c.structure_partial(name);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                c.agrees_on_states(name, &h.value, &p.value);
+            }));
+            if let Err(e) = caught {
+                let msg = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "panic".into());
+                fails.push(format!("{} {name}: {msg}", t.arch));
+            }
+        }
+        for f in &fails {
+            eprintln!("{f}");
+        }
+        assert!(fails.is_empty(), "trap 2″: {} fails", fails.len());
+    });
 }
 
 #[test]

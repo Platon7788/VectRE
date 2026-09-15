@@ -340,3 +340,43 @@ live_out (`changedline` r8, `luaB_collectgarbage` rax, `match_class`), x86
 | конструкторы | **0** Goto, spec kinds |
 | leftover B2 | **23** |
 | states | **32** |
+
+### Задача 7 — ловушки: Flattening / VmDispatcher, тотальность
+
+Диагностики `build_structure` (не G: дерево остаётся цикл+`Switch`, не
+линейный `x*3+1` / `(x+2)*3`). Конкретное исполнение косвенных на Default
+нет. salsa `structure` — задача 8.
+
+Распознавание диспетчера: таблица `switch` (missing dest / `BranchInd` как
+`Return`); селектор, в который пишут константы — `Flattening`; селектор —
+загрузка из массива / пролитый байткод — `VmDispatcher`. Если в CFG нет
+обратного ребра (тела `case` за таблицей), оборачиваем в `While(true)`
+только когда все руки заканчивают функцию (`Return`/`Goto`/`Opaque`), иначе
+`Break` внутри `While(true)` жжёт топливо (lua `subexpr`).
+
+`CallInd` без табличных целей — `Opaque` + `IndirectUnresolved` (не hang).
+Запись по адресу 0 — `Opaque` + `ExceptionFlow`. Покрытие: `Opaque` считает
+stmt, если блока нет в `Leaf`.
+
+Диагностики на `trap_*` (оба `traps-*-Od.exe`):
+
+| функция | x64 | x86 |
+|---|---|---|
+| `trap_flatten` | `Flattening`, While+Switch | Switch, **без** Flattening |
+| `trap_vm` | `VmDispatcher`, While+Switch | `VmDispatcher`, While+Switch |
+| `trap_indirect` | `Opaque`+`IndirectUnresolved` | то же |
+| `trap_seh` | `Opaque`+`ExceptionFlow` | то же |
+| `trap_opaque` | If, без диагностики | то же |
+| `trap_overlap` / `junk` / `pushret` / `callpop` / `trap_seh$filt$0` | без ловушечной диагностики | то же |
+
+Тотальность: 10/10 x64 и 9/9 x86 `trap_*` — `Partial<Structured>` без паники,
+в бюджет. 2″ на Compared/Same: traps-x64 15 и traps-x86 14, diverged 0.
+
+2″ корпус: unnamed **0**, named **14** (тот же список), lua leftover **104**
+named / unnamed 0. lua goto/1000 **3.80** (165 / 43390) — знаменатель вырос
+за счёт `While`/`Opaque`; список leftover не трогали.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D
+warnings`, `cargo test -p vect-decomp`, focused trap tests, `cargo test -p
+vect-db --release --test structure_gate`. salsa `structure` нет.
+`cargo build -p vect-mcp --release` не гоняли.
