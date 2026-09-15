@@ -18,7 +18,7 @@ use common::corpus::{Traps, corpus_dir};
 
 use vect_db::oracle::{PatchPlan, plan_patches};
 use vect_db::queries::{Function, call_purges, functions, stack_purge, vir_ssa};
-use vect_db::{Database, ImageInput, cap_cycle, frame, high, patch, signature};
+use vect_db::{Database, ImageInput, cap_cycle, decompile, frame, high, patch, signature};
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
 use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
@@ -607,4 +607,23 @@ fn high_of_two_in_calls_x64_is_not_empty_and_done() {
     assert_ne!(h.value, HighFunc::empty(), "{:?}", h.diagnostics);
     assert!(!h.value.blocks.is_empty(), "{:?}", h.value);
     assert!(h.done, "{:?}", h.diagnostics);
+}
+
+// ── Задача B4.3: `decompile` ───────────────────────────────────────────────
+
+/// `cond-x64-Od.exe` / `sign` — C с `if (` и `stdint.h`, без слов дерева `then:`.
+#[test]
+fn decompile_of_sign_on_cond_x64_od_is_c_with_if() {
+    let exe = corpus_dir().join("build").join("cond-x64-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let addr = addr_of(&pdb, base, "sign");
+
+    let d = decompile(&db, img, Function::new(&db, addr));
+    assert!(d.value.text.contains("#include <stdint.h>"), "{}", d.value.text);
+    assert!(d.value.text.contains("if ("), "{}", d.value.text);
+    assert!(!d.value.text.contains("then:"), "{}", d.value.text);
+    assert!(!d.value.spans.is_empty(), "spans: {:?}", d.value.spans);
 }

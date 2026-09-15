@@ -57,3 +57,34 @@ TDD: сначала RED (`while`/`do`/`switch` без break / `goto L_0` / `__op
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -- -D warnings`, `cargo test -p vect-decomp` (141, было 135 + 6). Запрос,
 CLI, MCP, оракул 3, remu — не эта задача.
+
+### Задача 3 — запрос, CLI, MCP 26→27
+
+`pub fn decompile(db, img, f) -> Partial<Decompiled>` в `vect-db`: не цикличный,
+читает `structure`/`high`/`signature`. Отказ Low/SSA — `Decompiled::empty()` +
+`Refusal`. Иначе `vect_decomp::emit_c(&high.value, &st.value, &sig.value, addr, bits)`.
+`vect-print` не зовётся (цикл `vect-print` → `vect-db`). Диагностики дерева
+(уже со слитыми High) и печати сливаются; `done` ложен, если High или дерево
+частичны.
+
+Печать `vect_print::decompile_text(path, bits, addr, &Partial<Decompiled>)`:
+заголовок CLI (`decompile of {addr} (complete|partial)`), затем C, затем
+диагностики. Спаны в stdout не валятся. Золотой `if` в заголовке — C с
+`if (` и `#include <stdint.h>`, без `then:`.
+
+CLI `vectre decompile <path> <addr>` — копия `high`: пустой CFG →
+`bail!("{addr:#x} is not executable code in {path}")`; иначе печать при
+`done == false`, код 0. MCP инструмент `decompile`,
+`DecompileOut { addr, done, diagnostics, span_count }`, `both`. Отказ /
+неполнота не `is_error`; адрес не код — `is_error`. Инструментов **27**.
+
+CLI smoke: `cond-x64-Od` / `sign` из PDB — текст содержит `if (` и
+`#include <stdint.h>`, нет `then:`. `mirror_test` точки входа пяти образов
+зеркалит CLI.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace --exclude vect-db` (exit 0, 295 с), focused vect-mcp:
+`docs_test` 2, `stdio_test` 2 (tools 27), `tools_test` 9, `mirror_test` 8.
+`cargo test -p vect-db --release --test decomp_query_test` — 16 passed, в том
+числе `decompile_of_sign_on_cond_x64_od_is_c_with_if`. Оракул 3, remu, DLL —
+не эта задача.

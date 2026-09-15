@@ -39,6 +39,13 @@ pub struct Decompiled {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl Decompiled {
+    /// Пустой текст: ответ при отказе Low/SSA (спек §5.1: тотальность).
+    pub fn empty() -> Self {
+        Decompiled { text: String::new(), spans: Vec::new(), diagnostics: Vec::new() }
+    }
+}
+
 /// Напечатать подмножество C из дерева регионов.
 ///
 /// Пустой [`Structured`] (нет корня) даёт заголовок `stdint` и `/* empty */`.

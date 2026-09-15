@@ -43,6 +43,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "census",
             "cfg",
             "close",
+            "decompile",
             "disasm",
             "entry",
             "exports",
@@ -532,8 +533,9 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
     assert_eq!(msg, format!("{base:#x} is not executable code in {path}"));
 }
 
-/// Тотальность на стороне сервера: `signature`, `frame`, `high` и `structure`
-/// отвечают о любой функции, а ошибкой считают одно — адрес, который не код.
+/// Тотальность на стороне сервера: `signature`, `frame`, `high`, `structure`
+/// и `decompile` отвечают о любой функции, а ошибкой считают одно — адрес,
+/// который не код.
 ///
 /// Разница важна для клиента-агента: `is_error` значит «спрашивать было не о
 /// чем», а `done: false` — «ответ есть, но неполон, и вот почему». Свалить
@@ -545,7 +547,7 @@ async fn signature_and_frame_answer_about_any_function_but_refuse_an_address_tha
     let image = open(&live, path).await;
     let addr = entry(&live, &image).await;
 
-    for tool in ["signature", "frame", "high", "structure"] {
+    for tool in ["signature", "frame", "high", "structure", "decompile"] {
         let got = call(&live, tool, serde_json::json!({ "image": image, "addr": addr })).await;
         assert_ne!(got.is_error, Some(true), "{tool}: {}", text(&got));
         let out = got.structured_content.unwrap();
@@ -601,6 +603,13 @@ async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
             assert!(sout["done"].is_boolean(), "structure {addr:#x}");
             assert!(sout["diagnostics"].is_array(), "structure {addr:#x}");
             assert!(sout["regions"].is_array(), "structure {addr:#x}");
+            let dc =
+                call(&live, "decompile", serde_json::json!({ "image": image, "addr": addr })).await;
+            assert_ne!(dc.is_error, Some(true), "decompile {addr:#x}: {}", text(&dc));
+            let dout = dc.structured_content.unwrap();
+            assert!(dout["done"].is_boolean(), "decompile {addr:#x}");
+            assert!(dout["diagnostics"].is_array(), "decompile {addr:#x}");
+            assert!(dout["span_count"].is_number(), "decompile {addr:#x}");
             seen = true;
             break;
         }

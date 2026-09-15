@@ -282,8 +282,8 @@ pub fn ssa_census(path: &str, bits: u32, c: &SsaCensus, elapsed: Option<Duration
 use vect_decomp::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarOrigin};
 use vect_decomp::signature::{Confidence, Param, ParamLoc, Return, Signature, ValueKind};
 use vect_decomp::{
-    Abi, CallSite, Convention, Diagnostic, Frame, Partial, Region, RegionId, Rel, Slot, SlotKind,
-    Structured, SwitchArm,
+    Abi, CallSite, Convention, Decompiled, Diagnostic, Frame, Partial, Region, RegionId, Rel, Slot,
+    SlotKind, Structured, SwitchArm,
 };
 
 /// Значок уверенности: подтверждённое печатается без пометки, чтобы глаз
@@ -859,5 +859,28 @@ pub fn structure(
         out.push_str(&region_text(&s.value, h, root, 2));
     }
     out.push_str(&diagnostics_text(&s.diagnostics));
+    out
+}
+
+// ── Печать C (стадия B4) ─────────────────────────────────────────────────────
+//
+// Текст `vectre decompile` и инструмента MCP `decompile` — одни и те же байты.
+// Ядро C живёт в `vect_decomp::emit_c`; здесь только заголовок CLI и диагностики.
+// Спаны в stdout не валятся (спек §6).
+
+/// Текст подкоманды `decompile`.
+///
+/// `complete` / `partial` — из `done`: отказ разбора это ответ, а не ошибка.
+/// Тело — C из [`Decompiled::text`]; слова дерева B3 (`then:`) сюда не попадают.
+pub fn decompile_text(path: &str, bits: u32, addr: u64, d: &Partial<Decompiled>) -> String {
+    let mut out = format!(
+        "{path}: {bits}-bit, decompile of {addr:#x} ({})\n",
+        if d.done { "complete" } else { "partial" }
+    );
+    out.push_str(&d.value.text);
+    if !d.value.text.is_empty() && !d.value.text.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&diagnostics_text(&d.diagnostics));
     out
 }

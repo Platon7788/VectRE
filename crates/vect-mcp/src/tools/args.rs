@@ -633,3 +633,14 @@ pub struct StructureOut {
     pub done: bool,
     pub diagnostics: Vec<DiagnosticOut>,
 }
+
+/// Ответ `decompile`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DecompileOut {
+    pub addr: u64,
+    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
+    pub done: bool,
+    pub diagnostics: Vec<DiagnosticOut>,
+    /// Сколько спанов покрытия в напечатанном C.
+    pub span_count: usize,
+}
