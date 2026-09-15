@@ -437,7 +437,7 @@ impl<'a> Builder<'a> {
                     !self.can_fold[i]
                         || live_out[i]
                         || self.phi_reg[i].is_some()
-                        || is_gp_xmm_copy(self.ssa, i)
+                        || keep_folded_slot_write(self.ssa, i)
                 }
             };
             if !need {
@@ -700,7 +700,7 @@ impl<'a> Builder<'a> {
             self.value_expr[out.index()] = Some(expr);
             if live_out[out.index()]
                 || self.phi_reg[out.index()].is_some()
-                || (op.code == OpCode::Copy && is_gp_or_xmm_location(self.ssa, out.index()))
+                || keep_folded_assign(self.ssa, op, out.index())
             {
                 let dst = self.intern_var(out.index());
                 self.blocks[bi].stmts.push(Stmt::Assign { dst, src: expr, addr: op.addr });
@@ -792,6 +792,10 @@ fn is_gp_or_xmm(offset: u64) -> bool {
     !(128..256).contains(&offset)
 }
 
+fn is_gp(offset: u64) -> bool {
+    offset < 128
+}
+
 fn is_gp_or_xmm_location(ssa: &SsaFunc, index: usize) -> bool {
     matches!(
         ssa.values[index].location,
@@ -799,14 +803,29 @@ fn is_gp_or_xmm_location(ssa: &SsaFunc, index: usize) -> bool {
     )
 }
 
-fn is_gp_xmm_copy(ssa: &SsaFunc, index: usize) -> bool {
-    if !is_gp_or_xmm_location(ssa, index) {
-        return false;
+fn is_gp_location(ssa: &SsaFunc, index: usize) -> bool {
+    matches!(
+        ssa.values[index].location,
+        Location::Slot(vn) if vn.space == Space::Register && is_gp(vn.offset)
+    )
+}
+
+/// Свёрнутый Copy в GPR/xmm и Piece/ZExt/SubPiece в GPR — слот всё равно
+/// пишется: `live_out_candidates` после DCE неполон, без Assign eval не
+/// запишет регистр. xmm Piece/ZExt — не здесь (LiveOut xmm — отдельная задача).
+fn keep_folded_assign(ssa: &SsaFunc, op: &SsaOp, index: usize) -> bool {
+    match op.code {
+        OpCode::Copy => is_gp_or_xmm_location(ssa, index),
+        OpCode::Piece | OpCode::IntZExt | OpCode::SubPiece => is_gp_location(ssa, index),
+        _ => false,
     }
+}
+
+fn keep_folded_slot_write(ssa: &SsaFunc, index: usize) -> bool {
     ssa.blocks.iter().any(|b| {
-        b.ops
-            .iter()
-            .any(|op| op.output.map(|o| o.index()) == Some(index) && op.code == OpCode::Copy)
+        b.ops.iter().any(|op| {
+            op.output.map(|o| o.index()) == Some(index) && keep_folded_assign(ssa, op, index)
+        })
     })
 }
 
