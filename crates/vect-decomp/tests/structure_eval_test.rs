@@ -337,3 +337,30 @@ fn leaf_then_region_return_matches_high_stop() {
     assert_eq!(high_stop, tree_stop, "Stop");
     assert_eq!(high_stop, Stop::Left(0x100));
 }
+
+/// Builder stores `case -1` as `Dense(-1)` (sign_ext of 4-byte 0xffffffff).
+/// Load/EAX is unsigned in `expr_signed`; matching must still hit that arm.
+#[test]
+fn switch_dense_minus_one_matches_eax_all_ones() {
+    let (mut high, eax, e_eax) = eax_live();
+    let e_one = high.intern(ExprKind::Const { value: 1, size: 4 });
+    let e_two = high.intern(ExprKind::Const { value: 2, size: 4 });
+    let mut cfg = CfgBuilder::new(ENTRY);
+    let set1 = push_assign(&mut high, &mut cfg, eax, e_one, THEN, ELSE);
+    let set2 = push_assign(&mut high, &mut cfg, eax, e_two, ELSE, EXIT);
+
+    let mut tree = Structured::empty();
+    let set1 = tree.intern(Region::Leaf(set1));
+    let set2 = tree.intern(Region::Leaf(set2));
+    let sw = tree.intern(Region::Switch {
+        val: e_eax,
+        cases: vec![(SwitchArm::Dense(-1), set1)],
+        default: Some(set2),
+    });
+    let ret = tree.intern(Region::Return { val: None });
+    tree.root = Some(tree.intern(Region::Seq(vec![sw, ret])));
+
+    assert_eq!(run_eax(&high, &tree, 0xffff_ffff), 1, "EAX=-1 должен взять case -1, не default");
+    assert_eq!(run_eax(&high, &tree, 0), 2, "EAX=0 — default");
+    assert_eq!(run_eax(&high, &tree, 11), 2, "EAX=11 — default");
+}

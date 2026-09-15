@@ -114,3 +114,35 @@ High OutOfFuel. FUEL не поднимали.
 память не записана; `luaL_checknumber` xmm0; `luaL_newstate` rax;
 `luaC_freeallobjects` rbx; `luaopen_io` память 0xf/0x12; `luaX_token2str` r8
 старшая половина; `getfield` rax. Why у пары в `is_named_leftover`, не потолок.
+
+## Задача 4 — пересчёт 14 named 2″
+
+После High write-through все 14 ещё расходились. Ядро дерева, не High.
+
+`eval_structure`: ключ `Dense(-1)` (sign_ext 4-байт 0xffffffff) не попадал
+в unsigned `Load`/`EAX` — `k as u64` = 2⁶⁴−1. `pushmode` oldmode==−1 шёл
+в default. Совпадение по ширине + signed, если ключ отрицательный.
+
+`emit_switch` jump-table: join/ipdom dest-тел и `arm_stop` на dest опустошали
+then default (`match_class` / `luaB_collectgarbage` B4). Руки таблицы —
+`Return` dest, dest не в stop. `enclosing_goto`: side-exit уже в дереве
+(utf8_decode B5→B6) — `Goto` на него, не на `after` заголовка.
+
+Оракул 2″ release, 32 состояния:
+
+| | |
+|---|---|
+| Функций PDB корпуса | **4339** |
+| Compared | **3192** |
+| Пропуск | **1147** |
+| leftover B2 | **23** |
+| Расхождений | **4** |
+| Именных 2″ | **4** |
+| Безымянных 2″ | **0** |
+| Снято имён | **10** |
+| lua Goto unnamed | **0** (список 104 не трогали) |
+
+Снято: `pushmode` x64/x86; `luaB_collectgarbage` x64/x86; `match_class`
+x64/x86; `singlevaraux`; `utf8_decode`; `findsetreg`; `llex`. Остаток:
+`changedline` r8, `forstat` память, `luaE_resetthread` память, `runargs` rax
+— why+игла. Конструкторы и ловушки зелёные. `leftover_sf` зелёный.
