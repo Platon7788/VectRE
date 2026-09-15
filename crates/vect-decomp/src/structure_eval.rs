@@ -73,10 +73,10 @@ impl Walker<'_, '_> {
                 self.ev.burn()?;
                 Ok(Flow::Break)
             }
-            Region::Continue => {
-                self.ev.burn()?;
-                Ok(Flow::Continue)
-            }
+            // Continue is the latch of the enclosing loop; the loop itself
+            // already burned the back-edge. Burning here triples fuel on
+            // While(true)+If+Continue vs High's cbranch+jmp.
+            Region::Continue => Ok(Flow::Continue),
             Region::Return { val } => self.eval_return(val),
             Region::Goto(label) => self.eval_goto(label),
             Region::Leaf(block) => {
@@ -223,7 +223,7 @@ impl Walker<'_, '_> {
 
     fn eval_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
         loop {
-            self.ev.burn()?;
+            self.burn_loop(cond)?;
             if self.ev.eval_expr(cond)?.0 == 0 {
                 return Ok(Flow::Fall);
             }
@@ -237,7 +237,7 @@ impl Walker<'_, '_> {
 
     fn eval_do_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
         loop {
-            self.ev.burn()?;
+            self.burn_loop(cond)?;
             match self.region(body)? {
                 Flow::Fall | Flow::Continue => {}
                 Flow::Break => return Ok(Flow::Fall),
@@ -260,7 +260,7 @@ impl Walker<'_, '_> {
             let _ = self.ev.eval_expr(e)?;
         }
         loop {
-            self.ev.burn()?;
+            self.burn_loop(cond)?;
             if self.ev.eval_expr(cond)?.0 == 0 {
                 return Ok(Flow::Fall);
             }
@@ -273,6 +273,15 @@ impl Walker<'_, '_> {
                 let _ = self.ev.eval_expr(e)?;
             }
         }
+    }
+
+    /// `While(true)` / inverted `DoWhile(true)` is an encoding wrapper around
+    /// the real `If`; High burned the header `cbranch` once, not twice.
+    fn burn_loop(&mut self, cond: ExprId) -> Result<(), InterpError> {
+        if is_nonzero_const(self.high, cond) {
+            return Ok(());
+        }
+        self.ev.burn()
     }
 
     fn eval_switch(
@@ -329,6 +338,10 @@ impl Walker<'_, '_> {
             None => Ok(Flow::Fall),
         }
     }
+}
+
+fn is_nonzero_const(high: &HighFunc, id: ExprId) -> bool {
+    matches!(high.expr(id), ExprKind::Const { value, .. } if *value != 0)
 }
 
 fn expr_signed(high: &HighFunc, id: ExprId) -> bool {

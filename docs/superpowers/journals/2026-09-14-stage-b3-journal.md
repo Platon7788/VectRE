@@ -228,3 +228,34 @@ Lua `goto`/1000: **10.06** (321 `Goto` / 31924 denom). Именной leftover �
 `cargo test -p vect-decomp`, `cargo test -p vect-db --release --test structure_gate`
 (конструкторы и `goto.c` зелёные; оракул 2″ — 163 unnamed). salsa `structure` —
 задача 8. `cargo build -p vect-mcp --release` не гоняли.
+
+### Задача 6 fix — unnamed 2″ 163 → 78
+
+Ядро:
+
+- `eval_structure`: `While(true)` / `DoWhile(true)` не жжёт топливо (обёртка
+  вокруг настоящего `If`); `Continue` не жжёт (защёлка уже в цикле). `collatz`
+  / `first_over` все arch/opt: дерево доигрывает, когда High даёт `Left`.
+- Таблица `switch`: лист блока `jmp [table]` не перед `Switch` (иначе default
+  пишет rcx). Руки — `Leaf` таблицы + `Return` dest/выражение High, не тела
+  case (CFG не следует за `BranchInd`). Default `ja` не разделяет руку таблицы.
+- Cmp-дерево: префиксы chain-блоков в руках (High исполняет `sub`/`cmp` только
+  по взятому пути). Default cmp-дерева оставляем, даже если это уже case.
+- `arm`: reuse терминального уже построенного региона; на `stop` с `Return` /
+  `leave` — тот же `Return`/`leave_region`, не пустой `Seq` (иначе `Exit`).
+- Не добавлять немой `Return { None }` на голый `Leaf`: High без `Stmt::Return`
+  даёт `Exit` (fall-off), не `Left(0)`.
+
+| | |
+|---|---|
+| 2″ unnamed | **78** (было 163) |
+| lua leftover | **134** (без изменений списка) |
+| lua goto/1000 | **8.98** (317 / 35320) |
+| lua unnamed Goto | **0** |
+| loops collatz/first_over | **0** |
+| switch-*-Od | **0** |
+| switch-x86-O1/O2 | **0** |
+
+Остаток 78: lua `Left` vs `Exit` и live_out (`luaB_setmetatable`, `freeregs`,
+`changedline`, …); `parse_int` x86 O1/O2 rax; `switch-x64-O1` fall/ranges rcx;
+`switch-x64-O2` fall rcx. Конструкторы kind + 0 Goto и `goto.c` зелёные.

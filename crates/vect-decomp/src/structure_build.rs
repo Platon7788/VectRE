@@ -94,12 +94,9 @@ pub fn build_structure(
         }
         let _ = b.structure_from(id, &FxHashSet::default(), None);
     }
-    let root = if needs_implicit_return(&b.st, root) {
-        let ret = b.intern(Region::Return { val: None });
-        b.seq([root, ret])
-    } else {
-        root
-    };
+    // A lone Leaf with no Return in High is fall-off (`Stop::Exit`), not
+    // `Return { None }` (`Left(0)`). `structure_block` already emits Return
+    // when the terminator is `Stmt::Return`.
     b.st.root = Some(root);
     if b.diagnostics.is_empty() {
         Partial::complete(b.st)
@@ -498,6 +495,8 @@ struct SwitchShape {
     val: ExprId,
     chain: Vec<BlockId>,
     cases: Vec<(SwitchArm, BlockId)>,
+    /// Cmp-tree blocks after the head that High executed before this arm.
+    prefixes: Vec<Vec<BlockId>>,
     missing: Vec<(SwitchArm, u64)>,
     default: Option<BlockId>,
     join: Option<BlockId>,
@@ -1074,6 +1073,24 @@ impl<'a> Builder<'a> {
             {
                 return self.enclosing_goto(target, stop, ctx);
             }
+            if let Some(&rid) = self.st.labels.get(&Self::label(target))
+                && region_is_terminal(&self.st, rid)
+            {
+                return rid;
+            }
+            match terminator(self.block(target)).cloned() {
+                Some(Stmt::Return { val, .. }) => {
+                    let ret = self.intern(Region::Return { val });
+                    return match self.leaf(target) {
+                        Some(l) => self.seq([l, ret]),
+                        None => ret,
+                    };
+                }
+                Some(Stmt::Branch { leave: Some(addr), .. }) => {
+                    return self.leave_region(target, addr);
+                }
+                _ => {}
+            }
             return self.intern(Region::Seq(Vec::new()));
         }
         self.structure_from(target, stop, ctx)
@@ -1179,10 +1196,12 @@ impl<'a> Builder<'a> {
             return None;
         }
         let join = self.switch_join(id, &cases, Some(default));
+        let prefixes = vec![Vec::new(); cases.len()];
         Some(SwitchShape {
             val: base,
             chain: vec![id, table_blk],
             cases,
+            prefixes,
             missing: miss_arms,
             default: Some(default),
             join,
@@ -1191,7 +1210,7 @@ impl<'a> Builder<'a> {
 
     fn discover_cmp_switch(&self, id: BlockId) -> Option<SwitchShape> {
         let mut chain = Vec::new();
-        let mut pairs: Vec<(i64, BlockId)> = Vec::new();
+        let mut pairs: Vec<(i64, BlockId, usize)> = Vec::new();
         let mut env: FxHashMap<u32, (ExprId, i64)> = FxHashMap::default();
         let mut val: Option<ExprId> = None;
         let mut key: Option<ExprId> = None;
@@ -1234,7 +1253,7 @@ impl<'a> Builder<'a> {
                     chain.push(cur);
                     let equal_taken = matches!(cmp, CmpKind::Eq { .. });
                     let (case_t, other) = if equal_taken { (taken, fall) } else { (fall, taken) };
-                    pairs.push((value, case_t));
+                    pairs.push((value, case_t, chain.len() - 1));
                     cur = other;
                 }
                 CmpKind::UGt { base, raw, .. }
@@ -1270,13 +1289,12 @@ impl<'a> Builder<'a> {
         if default.is_none() {
             default = Some(cur);
         }
-        let default = default.filter(|&d| !pairs.iter().any(|&(_, b)| b == d));
-        let cases = coalesce_arms(pairs);
+        let (cases, prefixes) = coalesce_arms_prefixed(&chain, pairs);
         if cases.len() + usize::from(default.is_some()) < 2 {
             return None;
         }
         let join = self.switch_join(id, &cases, default);
-        Some(SwitchShape { val, chain, cases, missing: Vec::new(), default, join })
+        Some(SwitchShape { val, chain, cases, prefixes, missing: Vec::new(), default, join })
     }
 
     fn feed_env(&self, id: BlockId, env: &mut FxHashMap<u32, (ExprId, i64)>) {
@@ -1319,6 +1337,37 @@ impl<'a> Builder<'a> {
         self.high.blocks.iter().find(|b| b.start == addr).map(|b| b.id)
     }
 
+    fn is_jump_table(&self, shape: &SwitchShape) -> bool {
+        if !shape.missing.is_empty() {
+            return true;
+        }
+        shape
+            .chain
+            .get(1)
+            .is_some_and(|&b| matches!(terminator(self.block(b)), Some(Stmt::Return { .. })))
+    }
+
+    /// High models `jmp [table+idx]` as `Return` of the computed dest. Dummy
+    /// arms must run the table block (slot writes) then that Return — not
+    /// the dest body, which CFG never entered.
+    fn emit_table_arm(&mut self, table: BlockId, dest: Option<u64>) -> RegionId {
+        let leaf = self.leaf(table);
+        let ret = match dest.and_then(|a| self.const_of(a)) {
+            Some(val) => self.intern(Region::Return { val: Some(val) }),
+            None => match terminator(self.block(table)).cloned() {
+                Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
+                _ => match dest {
+                    Some(a) => self.leave_region(table, a),
+                    None => self.intern(Region::Return { val: None }),
+                },
+            },
+        };
+        match leaf {
+            Some(l) => self.seq([l, ret]),
+            None => ret,
+        }
+    }
+
     fn emit_switch(
         &mut self,
         id: BlockId,
@@ -1341,25 +1390,53 @@ impl<'a> Builder<'a> {
         if let Some(d) = shape.default {
             arm_stop.insert(d);
         }
-        let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
-        for (i, (arm, body)) in shape.cases.iter().enumerate() {
-            let next = shape.cases.get(i + 1).map(|(_, b)| *b);
-            let mut body_stop = arm_stop.clone();
-            body_stop.remove(body);
-            let r = self.arm(*body, &body_stop, ctx);
-            let r = self.maybe_break(r, *body, next, shape.join);
-            cases.push((arm.clone(), r));
-        }
+        let jump_table = self.is_jump_table(&shape);
         let table = shape.chain.get(1).copied().unwrap_or(id);
-        for (arm, dest) in std::mem::take(&mut shape.missing) {
-            cases.push((arm, self.leave_region(table, dest)));
+        let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
+        if jump_table {
+            let shared = self.emit_table_arm(table, None);
+            for (arm, body) in &shape.cases {
+                let dest = self.block(*body).start;
+                let r = if self.const_of(dest).is_some() {
+                    self.emit_table_arm(table, Some(dest))
+                } else {
+                    shared
+                };
+                cases.push((arm.clone(), r));
+            }
+            for (arm, dest) in std::mem::take(&mut shape.missing) {
+                cases.push((arm, self.emit_table_arm(table, Some(dest))));
+            }
+        } else {
+            for (i, (arm, body)) in shape.cases.iter().enumerate() {
+                let next = shape.cases.get(i + 1).map(|(_, b)| *b);
+                let mut body_stop = arm_stop.clone();
+                body_stop.remove(body);
+                let r = self.arm(*body, &body_stop, ctx);
+                let r = self.maybe_break(r, *body, next, shape.join);
+                let prefix = shape.prefixes.get(i).cloned().unwrap_or_default();
+                let r = self.with_prefix(&prefix, r);
+                cases.push((arm.clone(), r));
+            }
         }
         let default = match shape.default {
             Some(d) => {
-                let mut ds = arm_stop.clone();
-                ds.remove(&d);
-                let r = self.arm(d, &ds, ctx);
-                Some(self.maybe_break(r, d, None, shape.join))
+                // Jump-table default is the bound-check `ja` body. Sharing a
+                // table arm would run the table block on that path (rcx / Stop).
+                if !jump_table && let Some(i) = shape.cases.iter().position(|(_, b)| *b == d) {
+                    Some(cases[i].1)
+                } else {
+                    let mut ds = arm_stop.clone();
+                    ds.remove(&d);
+                    let r = self.arm(d, &ds, ctx);
+                    let r = self.maybe_break(r, d, None, shape.join);
+                    let rest: Vec<BlockId> = if jump_table {
+                        Vec::new()
+                    } else {
+                        shape.chain.iter().skip(1).copied().collect()
+                    };
+                    Some(self.with_prefix(&rest, r))
+                }
             }
             None => None,
         };
@@ -1372,9 +1449,10 @@ impl<'a> Builder<'a> {
             if c == id {
                 continue;
             }
-            if let Some(l) = self.leaf(c) {
-                parts.push(l);
-            }
+            // Chain assigns live in interned leaves for coverage, but must
+            // not run before every arm: High only executes them on the
+            // taken path (table block) or not at all (cmp/`je` temps).
+            let _ = self.leaf(c);
         }
         parts.push(sw);
         if let Some(j) = shape.join
@@ -1382,6 +1460,15 @@ impl<'a> Builder<'a> {
         {
             parts.push(self.structure_from(j, stop, ctx));
         }
+        self.seq(parts)
+    }
+
+    fn with_prefix(&mut self, prefix: &[BlockId], body: RegionId) -> RegionId {
+        let mut parts: Vec<RegionId> = prefix.iter().filter_map(|&c| self.leaf(c)).collect();
+        if parts.is_empty() {
+            return body;
+        }
+        parts.push(body);
         self.seq(parts)
     }
 
@@ -1645,20 +1732,56 @@ fn parse_cmp(
     }
 }
 
-fn coalesce_arms(mut pairs: Vec<(i64, BlockId)>) -> Vec<(SwitchArm, BlockId)> {
+fn coalesce_arms(pairs: Vec<(i64, BlockId)>) -> Vec<(SwitchArm, BlockId)> {
+    coalesce_arms_prefixed(&[], pairs.into_iter().map(|(v, b)| (v, b, 0)).collect()).0
+}
+
+fn coalesce_arms_prefixed(
+    chain: &[BlockId],
+    mut pairs: Vec<(i64, BlockId, usize)>,
+) -> (Vec<(SwitchArm, BlockId)>, Vec<Vec<BlockId>>) {
     pairs.sort_by_key(|p| p.0);
-    let mut groups: Vec<(BlockId, Vec<i64>)> = Vec::new();
-    for (v, b) in pairs {
+    let mut groups: Vec<(BlockId, Vec<i64>, usize)> = Vec::new();
+    for (v, b, idx) in pairs {
         if let Some(last) = groups.last_mut()
             && last.0 == b
             && last.1.last().is_some_and(|p| *p + 1 == v)
         {
             last.1.push(v);
+            last.2 = last.2.max(idx);
             continue;
         }
-        groups.push((b, vec![v]));
+        groups.push((b, vec![v], idx));
     }
-    merge_groups(groups)
+    let mut used = vec![false; groups.len()];
+    let mut cases = Vec::new();
+    let mut prefixes = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let b = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        let mut max_idx = groups[i].2;
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == b {
+                vals.extend_from_slice(&groups[j].1);
+                max_idx = max_idx.max(groups[j].2);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        cases.push((arm_from_vals(&vals), b));
+        let prefix = if chain.len() > 1 && max_idx >= 1 {
+            chain[1..=max_idx.min(chain.len() - 1)].to_vec()
+        } else {
+            Vec::new()
+        };
+        prefixes.push(prefix);
+    }
+    (cases, prefixes)
 }
 
 fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
@@ -1696,29 +1819,6 @@ fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
     out
 }
 
-fn merge_groups(groups: Vec<(BlockId, Vec<i64>)>) -> Vec<(SwitchArm, BlockId)> {
-    let mut used = vec![false; groups.len()];
-    let mut out = Vec::new();
-    for i in 0..groups.len() {
-        if used[i] {
-            continue;
-        }
-        let b = groups[i].0;
-        let mut vals = groups[i].1.clone();
-        used[i] = true;
-        for j in i + 1..groups.len() {
-            if !used[j] && groups[j].0 == b {
-                vals.extend_from_slice(&groups[j].1);
-                used[j] = true;
-            }
-        }
-        vals.sort_unstable();
-        vals.dedup();
-        out.push((arm_from_vals(&vals), b));
-    }
-    out
-}
-
 fn arm_from_vals(vals: &[i64]) -> SwitchArm {
     match vals {
         [v] => SwitchArm::Dense(*v),
@@ -1737,14 +1837,16 @@ fn region_stops(st: &Structured, id: RegionId) -> bool {
     }
 }
 
-fn needs_implicit_return(st: &Structured, mut id: RegionId) -> bool {
-    loop {
-        match st.region(id) {
-            Region::Seq(xs) if xs.len() == 1 => id = xs[0],
-            Region::Seq(xs) if xs.is_empty() => return true,
-            Region::Leaf(_) => return true,
-            _ => return false,
-        }
+fn region_is_terminal(st: &Structured, id: RegionId) -> bool {
+    match st.region(id) {
+        Region::Return { .. }
+        | Region::Break
+        | Region::Continue
+        | Region::Goto(_)
+        | Region::Leaf(_)
+        | Region::Opaque { .. } => true,
+        Region::Seq(xs) => xs.iter().all(|&c| region_is_terminal(st, c)),
+        _ => false,
     }
 }
 
