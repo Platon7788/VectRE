@@ -103,14 +103,7 @@ impl Opened {
             Budget::deterministic(Profile::Default),
         );
         assert!(
-            p.done
-                || p.diagnostics.iter().all(|d| matches!(
-                    d.kind,
-                    DiagnosticKind::IndirectUnresolved
-                        | DiagnosticKind::Flattening
-                        | DiagnosticKind::VmDispatcher
-                        | DiagnosticKind::ExceptionFlow
-                )),
+            p.done || p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::IndirectUnresolved),
             "{name}: {:?}",
             p.diagnostics
         );

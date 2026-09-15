@@ -480,14 +480,7 @@ impl Opened {
             Budget::deterministic(Profile::Default),
         );
         assert!(
-            p.done
-                || p.diagnostics.iter().all(|d| matches!(
-                    d.kind,
-                    DiagnosticKind::IndirectUnresolved
-                        | DiagnosticKind::Flattening
-                        | DiagnosticKind::VmDispatcher
-                        | DiagnosticKind::ExceptionFlow
-                )),
+            p.done || p.diagnostics.iter().all(|d| d.kind == DiagnosticKind::IndirectUnresolved),
             "{name}: {:?}",
             p.diagnostics
         );
@@ -1103,24 +1096,34 @@ fn is_linear_arith(st: &Structured) -> bool {
 /// RED задачи 7: `trap_flatten` — цикл + `Switch` + `Flattening`, не `x*3+1`.
 #[test]
 fn trap_flatten_is_a_loop_and_switch_with_flattening_diagnostic() {
-    let c = open_corpus("traps-x64-Od.exe");
-    let (_h, p) = c.structure_partial("trap_flatten");
-    assert!(
-        has_kind(&p.value, is_loop_region),
-        "trap_flatten: нет цикла: {:?}",
-        region_summary(&p.value)
-    );
-    assert!(
-        has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
-        "trap_flatten: нет Switch: {:?}",
-        region_summary(&p.value)
-    );
-    assert!(
-        has_diag(&p, DiagnosticKind::Flattening),
-        "trap_flatten: нет Flattening: {:?}",
-        p.diagnostics
-    );
-    assert!(!is_linear_arith(&p.value), "trap_flatten: развернули в x*3+1: {:?}", p.value);
+    Traps::each(|t| {
+        let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
+        let (_h, p) = c.structure_partial("trap_flatten");
+        assert!(
+            has_kind(&p.value, is_loop_region),
+            "{} trap_flatten: нет цикла: {:?}",
+            t.arch,
+            region_summary(&p.value)
+        );
+        assert!(
+            has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
+            "{} trap_flatten: нет Switch: {:?}",
+            t.arch,
+            region_summary(&p.value)
+        );
+        assert!(
+            has_diag(&p, DiagnosticKind::Flattening),
+            "{} trap_flatten: нет Flattening: {:?}",
+            t.arch,
+            p.diagnostics
+        );
+        assert!(
+            !is_linear_arith(&p.value),
+            "{} trap_flatten: развернули в x*3+1: {:?}",
+            t.arch,
+            p.value
+        );
+    });
 }
 
 #[test]

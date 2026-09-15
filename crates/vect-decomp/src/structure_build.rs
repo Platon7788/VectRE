@@ -1498,7 +1498,6 @@ impl<'a> Builder<'a> {
             arm_stop.insert(d);
         }
         let jump_table = self.is_jump_table(&shape);
-        let dispatch = self.dispatcher_kind(&shape, ctx.is_some());
         let table = shape.chain.get(1).copied().unwrap_or(id);
         let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
         if jump_table {
@@ -1577,6 +1576,7 @@ impl<'a> Builder<'a> {
         };
         let arms_stop = cases.iter().all(|(_, r)| region_exits_fn(&self.st, *r))
             && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
+        let dispatch = self.dispatcher_kind(&shape, ctx.is_some(), arms_stop);
         let sw = self.intern(Region::Switch { val: shape.val, cases, default });
         let sw = if let Some(kind) = dispatch {
             self.note(kind, self.block(id).start);
@@ -1780,9 +1780,17 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn dispatcher_kind(&self, shape: &SwitchShape, in_loop: bool) -> Option<DiagnosticKind> {
+    fn dispatcher_kind(
+        &self,
+        shape: &SwitchShape,
+        in_loop: bool,
+        arms_stop: bool,
+    ) -> Option<DiagnosticKind> {
         let table = self.is_jump_table(shape);
-        if !(in_loop || table) {
+        // Spec §2.4 / plan step 2: switch in a loop, or a jump-table dispatcher
+        // whose arms all exit (CFG has no back-edge: recover_cfg skips BranchInd).
+        // A Break-joining MSVC table is not Flattening/VmDispatcher.
+        if !(in_loop || (table && arms_stop)) {
             return None;
         }
         if self.flows_from_const(shape.val) || self.is_state_var(shape.val) {
@@ -1845,11 +1853,15 @@ impl<'a> Builder<'a> {
                 })
             }),
             ExprKind::Op {
-                code:
-                    OpCode::Piece | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
+                code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
                 ref args,
                 ..
             } => args.first().is_some_and(|&a| self.flows_from_const_rec(a, seen)),
+            // Piece(high, low): x86 /Od writes the 32-bit state in the low half;
+            // args[0] is leftover register high bits, a different slot.
+            ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
+                args.get(1).is_some_and(|&a| self.flows_from_const_rec(a, seen))
+            }
             _ => false,
         }
     }
@@ -1891,9 +1903,10 @@ fn selector_array_rec(high: &HighFunc, e: ExprId, seen: &mut FxHashSet<u32>) -> 
         return false;
     }
     match high.expr(e) {
-        ExprKind::Load { addr, class, .. } => match class {
-            AliasClass::Global { .. } => true,
-            AliasClass::Unknown => !is_simple_frame_addr(high, *addr),
+        ExprKind::Load { addr, size, class } => match class {
+            AliasClass::Global { .. } | AliasClass::Unknown => {
+                is_bytecode_fetch(high, *addr, *size)
+            }
             AliasClass::Frame { offset } => frame_spills_array(high, *offset, seen),
         },
         ExprKind::Op { args, .. } => args.iter().any(|&a| selector_array_rec(high, a, seen)),
@@ -1907,29 +1920,51 @@ fn selector_array_rec(high: &HighFunc, e: ExprId, seen: &mut FxHashSet<u32>) -> 
     }
 }
 
-fn is_sp_fp(high: &HighFunc, e: ExprId) -> bool {
-    match high.expr(peel_expr(high, e)) {
-        ExprKind::Var(v) => matches!(
-            high.vars.get(v.index()).map(|x| x.origin),
-            Some(VarOrigin::LiveOut { slot: 32 | 40 })
-        ),
-        _ => false,
+/// Opcode fetch: byte from a static array (`code[pc]`), not `argv[i][1]` /
+/// `optsnum[i]`. Base is an image address; the other addend varies.
+fn is_bytecode_fetch(high: &HighFunc, addr: ExprId, size: u16) -> bool {
+    if size != 1 {
+        return false;
     }
+    let addr = peel_expr(high, addr);
+    let ExprKind::Op { code: OpCode::IntAdd | OpCode::IntSub, args, .. } = high.expr(addr) else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    let a = folded_image_const(high, args[0]);
+    let b = folded_image_const(high, args[1]);
+    matches!((a, b), (true, false) | (false, true))
 }
 
-fn is_simple_frame_addr(high: &HighFunc, addr: ExprId) -> bool {
-    let addr = peel_expr(high, addr);
-    match high.expr(addr) {
-        ExprKind::Var(_) if is_sp_fp(high, addr) => true,
-        ExprKind::Op { code: OpCode::IntAdd | OpCode::IntSub, args, .. } if args.len() == 2 => {
-            let c0 = const_i64(high, args[0]).is_some();
-            let c1 = const_i64(high, args[1]).is_some();
-            (is_sp_fp(high, args[0]) && c1)
-                || (is_sp_fp(high, args[1]) && c0)
-                || (is_simple_frame_addr(high, args[0]) && c1)
-                || (is_simple_frame_addr(high, args[1]) && c0)
+fn folded_image_const(high: &HighFunc, e: ExprId) -> bool {
+    folded_const_u64(high, e).is_some_and(|k| k >= 0x10000)
+}
+
+fn folded_const_u64(high: &HighFunc, e: ExprId) -> Option<u64> {
+    if let Some(k) = const_i64(high, e) {
+        return Some(k as u64);
+    }
+    let e = peel_expr(high, e);
+    match *high.expr(e) {
+        ExprKind::Var(v) => {
+            let mut k = None;
+            for b in &high.blocks {
+                for s in &b.stmts {
+                    let Stmt::Assign { dst, src, .. } = s else { continue };
+                    if *dst != v {
+                        continue;
+                    }
+                    k = Some(const_i64(high, *src)? as u64);
+                }
+            }
+            k
         }
-        _ => false,
+        ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
+            args.get(1).and_then(|&a| folded_const_u64(high, a))
+        }
+        _ => None,
     }
 }
 
