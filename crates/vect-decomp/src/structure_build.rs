@@ -1,0 +1,2608 @@
+//! Построитель дерева регионов из VIR-High (B3, задачи 3–7).
+//!
+//! Deopt §4.1: jump-thread (пустой блок / константный `cbranch`), отказ
+//! схлопывать одинаковые `Return` в общий хвост, дерево `cmp`/`jcc` в
+//! [`Region::Switch`] до каскада [`Region::If`]. Циклы — свой Havlak
+//! (в petgraph его нет); доминаторы — [`petgraph::algo::dominators::simple_fast`].
+//! Неприводимый цикл — [`Region::Goto`] или [`Region::Opaque`], не притворный
+//! [`Region::While`]. Таблицы `switch` — SSA + [`vect_analysis::CodeSource`].
+//! Диспетчер: переменная состояния + `switch` в цикле — [`DiagnosticKind::Flattening`];
+//! выборка байткода — [`DiagnosticKind::VmDispatcher`]. Не G.
+
+use petgraph::algo::dominators::simple_fast;
+use petgraph::graph::DiGraph;
+use petgraph::visit::Reversed;
+use rustc_hash::{FxHashMap, FxHashSet};
+use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
+
+use crate::Partial;
+use crate::budget::{Budget, Meter};
+use crate::diagnostic::{Diagnostic, DiagnosticKind};
+use crate::high::{
+    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin,
+};
+use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
+
+/// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
+/// High после прохода даёт тот же 2′ (смысл не меняется).
+pub fn deopt_jump_thread(high: &HighFunc) -> HighFunc {
+    let mut h = high.clone();
+    if h.blocks.is_empty() {
+        return h;
+    }
+    for i in 0..h.blocks.len() {
+        let id = h.blocks[i].id;
+        let Some(term) = terminator(&h.blocks[i]).cloned() else { continue };
+        match term {
+            Stmt::Branch { cond: Some(c), taken, fall, leave: None, addr } => {
+                let (new_taken, new_fall, new_cond) = if let Some(v) = const_value(&h, c) {
+                    let live = if v != 0 { taken } else { fall.unwrap_or(taken) };
+                    (follow(&h, live), None, None)
+                } else {
+                    (follow(&h, taken), fall.map(|f| follow(&h, f)), Some(c))
+                };
+                rewrite_branch(&mut h.blocks[i], new_cond, new_taken, new_fall, addr);
+            }
+            Stmt::Branch { cond: None, taken, leave: None, addr, .. } => {
+                let t = follow(&h, taken);
+                rewrite_branch(&mut h.blocks[i], None, t, None, addr);
+            }
+            _ => {
+                h.blocks[i].succs = live_succs(&h, id);
+            }
+        }
+    }
+    rebuild_preds(&mut h);
+    h
+}
+
+/// Deopt §4.1.2: одинаковые `Return` не схлопываются в общий хвост, если это
+/// вводит неприводимость. Предпочесть два `Return`.
+pub fn deopt_tail_merge(high: &HighFunc) -> HighFunc {
+    high.clone()
+}
+
+/// Deopt §4.1.4: дерево `cmp`/`jcc` с общим значением — группировка в
+/// [`Region::Switch`], не перепись High (ветвление High остаётся двоичным).
+/// Смысл на 2′ не меняется.
+pub fn deopt_cmp_tree(high: &HighFunc) -> HighFunc {
+    high.clone()
+}
+
+/// Построить дерево регионов из High. Пустой High — пустое дерево, `done`.
+pub fn build_structure(
+    high: &HighFunc,
+    ssa: Option<&SsaFunc>,
+    code: Option<&dyn vect_analysis::CodeSource>,
+    budget: Budget,
+) -> Partial<Structured> {
+    if high.blocks.is_empty() {
+        return Partial::complete(Structured::empty());
+    }
+    let overlay = Overlay::new(high);
+    let loops = havlak(high, &overlay);
+    let mut b = Builder::new(high, overlay, loops, budget, ssa, code);
+    b.tick_walk();
+    let entry = follow(high, high.entry.unwrap_or(high.blocks[0].id));
+    let root = b.structure_from(entry, &FxHashSet::default(), None);
+    let leftover: Vec<BlockId> = high
+        .blocks
+        .iter()
+        .map(|bl| bl.id)
+        .filter(|id| !b.seen.contains(id) && !b.leaves.contains_key(id))
+        .collect();
+    for id in leftover {
+        if !has_non_terminal(b.block(id)) {
+            b.seen.insert(id);
+            continue;
+        }
+        let _ = b.structure_from(id, &FxHashSet::default(), None);
+    }
+    // A lone Leaf with no Return in High is fall-off (`Stop::Exit`), not
+    // `Return { None }` (`Left(0)`). `structure_block` already emits Return
+    // when the terminator is `Stmt::Return`.
+    b.st.root = Some(root);
+    if b.diagnostics.is_empty() {
+        Partial::complete(b.st)
+    } else {
+        Partial { value: b.st, done: false, diagnostics: b.diagnostics }
+    }
+}
+
+/// Каждый не-терминальный [`Stmt`] High ровно один раз в дереве: в [`Region::Leaf`]
+/// или в `cond`/`val`/`init`/`step`, если листа нет.
+pub fn stmt_coverage(high: &HighFunc, st: &Structured) -> Result<(), String> {
+    let mut counts: FxHashMap<(u32, usize), u32> = FxHashMap::default();
+    let mut need: Vec<(BlockId, usize, Stmt)> = Vec::new();
+    for b in &high.blocks {
+        for (si, s) in b.stmts.iter().enumerate() {
+            if is_terminator(s) {
+                continue;
+            }
+            need.push((b.id, si, s.clone()));
+            counts.insert(key(b.id, si), 0);
+        }
+    }
+
+    let mut extras: Vec<ExprId> = Vec::new();
+    for r in &st.regions {
+        match r {
+            Region::Leaf(id) => {
+                if let Some(b) = high.blocks.iter().find(|b| b.id == *id) {
+                    for (si, s) in b.stmts.iter().enumerate() {
+                        if is_terminator(s) {
+                            continue;
+                        }
+                        *counts.entry(key(*id, si)).or_insert(0) += 1;
+                    }
+                }
+            }
+            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
+                extras.push(*cond)
+            }
+            Region::For { init, cond, step, .. } => {
+                extras.push(*cond);
+                extras.extend(*init);
+                extras.extend(*step);
+            }
+            Region::Switch { val, .. } => extras.push(*val),
+            Region::Opaque { blocks, .. } => {
+                for id in blocks {
+                    if st.regions.iter().any(|r| matches!(r, Region::Leaf(x) if x == id)) {
+                        continue;
+                    }
+                    if let Some(b) = high.blocks.iter().find(|b| b.id == *id) {
+                        for (si, s) in b.stmts.iter().enumerate() {
+                            if is_terminator(s) {
+                                continue;
+                            }
+                            *counts.entry(key(*id, si)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for e in extras {
+        for b in &high.blocks {
+            for (si, s) in b.stmts.iter().enumerate() {
+                if is_terminator(s) {
+                    continue;
+                }
+                let k = key(b.id, si);
+                if counts.get(&k) == Some(&0) && stmt_expr(s) == Some(e) {
+                    counts.insert(k, 1);
+                }
+            }
+        }
+    }
+
+    for (id, si, s) in need {
+        match counts.get(&key(id, si)).copied().unwrap_or(0) {
+            1 => {}
+            0 => {
+                return Err(format!("нет в дереве: блок {} stmt {si}: {s:?}", id.index()));
+            }
+            n => {
+                return Err(format!("stmt блока {} #{si} встречается {n} раз: {s:?}", id.index()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn key(id: BlockId, si: usize) -> (u32, usize) {
+    (id.index() as u32, si)
+}
+
+fn is_terminator(s: &Stmt) -> bool {
+    matches!(s, Stmt::Branch { .. } | Stmt::Return { .. })
+}
+
+fn stmt_expr(s: &Stmt) -> Option<ExprId> {
+    match s {
+        Stmt::Assign { src, .. } => Some(*src),
+        Stmt::Store { val, .. } => Some(*val),
+        _ => None,
+    }
+}
+
+fn terminator(block: &HighBlock) -> Option<&Stmt> {
+    block.stmts.iter().rev().find(|s| is_terminator(s))
+}
+
+fn const_value(high: &HighFunc, e: ExprId) -> Option<u64> {
+    match high.expr(e) {
+        ExprKind::Const { value, .. } => Some(*value),
+        _ => None,
+    }
+}
+
+fn nonzero_const(high: &HighFunc) -> Option<ExprId> {
+    high.exprs.iter().enumerate().find_map(|(i, k)| match k {
+        ExprKind::Const { value, .. } if *value != 0 => Some(ExprId(i as u32)),
+        _ => None,
+    })
+}
+
+fn has_non_terminal(block: &HighBlock) -> bool {
+    block.stmts.iter().any(|s| !is_terminator(s))
+}
+
+fn is_skippable(high: &HighFunc, id: BlockId) -> bool {
+    let Some(b) = high.blocks.iter().find(|b| b.id == id) else {
+        return false;
+    };
+    if has_non_terminal(b) {
+        return false;
+    }
+    match terminator(b) {
+        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) if *taken != id => true,
+        Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
+            match const_value(high, *c) {
+                Some(0) => fall.is_some_and(|f| f != id),
+                Some(_) => *taken != id,
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn uncond_target(high: &HighFunc, id: BlockId) -> Option<BlockId> {
+    let b = high.blocks.iter().find(|b| b.id == id)?;
+    match terminator(b) {
+        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => Some(*taken),
+        Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
+            match const_value(high, *c) {
+                Some(0) => *fall,
+                Some(_) => Some(*taken),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn follow(high: &HighFunc, mut id: BlockId) -> BlockId {
+    let mut seen = FxHashSet::default();
+    while is_skippable(high, id) && seen.insert(id) {
+        match uncond_target(high, id) {
+            Some(t) if t != id => id = t,
+            _ => break,
+        }
+    }
+    id
+}
+
+fn live_succs(high: &HighFunc, id: BlockId) -> Vec<BlockId> {
+    let Some(b) = high.blocks.iter().find(|b| b.id == id) else {
+        return Vec::new();
+    };
+    let raw = match terminator(b) {
+        Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
+            if let Some(v) = const_value(high, *c) {
+                if v != 0 { vec![*taken] } else { fall.iter().copied().collect() }
+            } else {
+                let mut s = vec![*taken];
+                if let Some(f) = *fall
+                    && f != *taken
+                {
+                    s.push(f);
+                }
+                s
+            }
+        }
+        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => vec![*taken],
+        Some(Stmt::Branch { leave: Some(_), .. }) => Vec::new(),
+        _ => b.succs.clone(),
+    };
+    let mut out = Vec::new();
+    for t in raw {
+        let t = follow(high, t);
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn rewrite_branch(
+    block: &mut HighBlock,
+    cond: Option<ExprId>,
+    taken: BlockId,
+    fall: Option<BlockId>,
+    addr: u64,
+) {
+    let stmt = Stmt::Branch { cond, taken, fall, leave: None, addr };
+    if let Some(i) = block.stmts.iter().rposition(is_terminator) {
+        block.stmts[i] = stmt;
+    } else {
+        block.stmts.push(stmt);
+    }
+    let mut succs = vec![taken];
+    if let Some(f) = fall
+        && f != taken
+    {
+        succs.push(f);
+    }
+    block.succs = succs;
+}
+
+fn rebuild_preds(high: &mut HighFunc) {
+    for b in &mut high.blocks {
+        b.preds.clear();
+    }
+    let edges: Vec<(BlockId, BlockId)> =
+        high.blocks.iter().flat_map(|b| b.succs.iter().map(|&s| (b.id, s))).collect();
+    let ix: FxHashMap<BlockId, usize> =
+        high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    for (from, to) in edges {
+        if let Some(&i) = ix.get(&to) {
+            high.blocks[i].preds.push(from);
+        }
+    }
+}
+
+struct Overlay {
+    succs: FxHashMap<BlockId, Vec<BlockId>>,
+    preds: FxHashMap<BlockId, Vec<BlockId>>,
+}
+
+impl Overlay {
+    fn new(high: &HighFunc) -> Self {
+        let mut succs = FxHashMap::default();
+        let mut preds: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+        for b in &high.blocks {
+            succs.insert(b.id, live_succs(high, b.id));
+            preds.entry(b.id).or_default();
+        }
+        for (id, ss) in &succs {
+            for &s in ss {
+                preds.entry(s).or_default().push(*id);
+            }
+        }
+        Overlay { succs, preds }
+    }
+
+    fn succs(&self, id: BlockId) -> &[BlockId] {
+        self.succs.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    fn preds(&self, id: BlockId) -> &[BlockId] {
+        self.preds.get(&id).map_or(&[], Vec::as_slice)
+    }
+}
+
+struct Loop {
+    header: BlockId,
+    nodes: FxHashSet<BlockId>,
+    irreducible: bool,
+}
+
+fn havlak(high: &HighFunc, overlay: &Overlay) -> Vec<Loop> {
+    let n = high.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let ix: FxHashMap<BlockId, usize> =
+        high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let ids: Vec<BlockId> = high.blocks.iter().map(|b| b.id).collect();
+    let mut number = vec![0i32; n];
+    let mut last = vec![0i32; n];
+    let mut counter = 1i32;
+    let entry = follow(high, high.entry.unwrap_or(ids[0]));
+    let Some(&ei) = ix.get(&entry) else {
+        return Vec::new();
+    };
+    fn dfs(
+        u: usize,
+        ids: &[BlockId],
+        ix: &FxHashMap<BlockId, usize>,
+        overlay: &Overlay,
+        number: &mut [i32],
+        last: &mut [i32],
+        counter: &mut i32,
+    ) {
+        number[u] = *counter;
+        *counter += 1;
+        let succs: Vec<BlockId> = overlay.succs(ids[u]).to_vec();
+        for s in succs {
+            if let Some(&v) = ix.get(&s)
+                && number[v] == 0
+            {
+                dfs(v, ids, ix, overlay, number, last, counter);
+            }
+        }
+        last[u] = *counter - 1;
+    }
+    dfs(ei, &ids, &ix, overlay, &mut number, &mut last, &mut counter);
+
+    let is_anc = |w: usize, v: usize, number: &[i32], last: &[i32]| {
+        number[w] > 0 && number[v] > 0 && number[w] <= number[v] && number[v] <= last[w]
+    };
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            let p = parent[x];
+            parent[x] = parent[p];
+            x = p;
+        }
+        x
+    }
+
+    let mut loops: Vec<Loop> = Vec::new();
+    let mut loop_of_header: FxHashMap<BlockId, usize> = FxHashMap::default();
+    let mut order: Vec<usize> = (0..n).filter(|&i| number[i] > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(number[i]));
+
+    for w in order {
+        let mut back: Vec<usize> = Vec::new();
+        for &p in overlay.preds(ids[w]) {
+            let Some(&vi) = ix.get(&p) else { continue };
+            if is_anc(w, vi, &number, &last) {
+                back.push(find(&mut parent, vi));
+            }
+        }
+        if back.is_empty() {
+            continue;
+        }
+        let mut seen: FxHashSet<usize> = back.iter().copied().collect();
+        seen.insert(w);
+        let mut work = back;
+        let mut irreducible = false;
+        while let Some(x) = work.pop() {
+            for &p in overlay.preds(ids[x]) {
+                let Some(&yi) = ix.get(&p) else { continue };
+                if number[yi] == 0 {
+                    continue;
+                }
+                let y = find(&mut parent, yi);
+                if !is_anc(w, y, &number, &last) {
+                    if x != w {
+                        irreducible = true;
+                    }
+                    continue;
+                }
+                if seen.insert(y) {
+                    work.push(y);
+                }
+            }
+        }
+        let mut nodes = FxHashSet::default();
+        for &x in &seen {
+            nodes.insert(ids[x]);
+            if let Some(&inner) = loop_of_header.get(&ids[x]) {
+                nodes.extend(loops[inner].nodes.iter().copied());
+            }
+        }
+        nodes.insert(ids[w]);
+        for &x in &seen {
+            if x != w {
+                let rx = find(&mut parent, x);
+                let rw = find(&mut parent, w);
+                if rx != rw {
+                    parent[rx] = rw;
+                }
+            }
+        }
+        let idx = loops.len();
+        loop_of_header.insert(ids[w], idx);
+        loops.push(Loop { header: ids[w], nodes, irreducible });
+    }
+    loops
+}
+
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    idx: usize,
+    header: BlockId,
+    after: Option<BlockId>,
+}
+
+enum LoopKind {
+    While { cond: ExprId, inverted: bool, body: BlockId },
+    DoWhile { cond: ExprId, inverted: bool },
+    Infinite,
+    Irreducible,
+}
+
+struct SwitchShape {
+    val: ExprId,
+    chain: Vec<BlockId>,
+    cases: Vec<(SwitchArm, BlockId)>,
+    /// Cmp-tree blocks after the head that High executed before this arm.
+    prefixes: Vec<Vec<BlockId>>,
+    missing: Vec<(SwitchArm, u64)>,
+    default: Option<BlockId>,
+    join: Option<BlockId>,
+}
+
+struct Builder<'a> {
+    high: &'a HighFunc,
+    overlay: Overlay,
+    loops: Vec<Loop>,
+    innermost: FxHashMap<BlockId, usize>,
+    ipdom: FxHashMap<BlockId, BlockId>,
+    meter: Meter,
+    st: Structured,
+    by_id: FxHashMap<BlockId, usize>,
+    leaves: FxHashMap<BlockId, RegionId>,
+    seen: FxHashSet<BlockId>,
+    in_progress: FxHashSet<BlockId>,
+    diagnostics: Vec<Diagnostic>,
+    ssa: Option<&'a SsaFunc>,
+    code: Option<&'a dyn vect_analysis::CodeSource>,
+    depth: u32,
+}
+
+impl<'a> Builder<'a> {
+    fn new(
+        high: &'a HighFunc,
+        overlay: Overlay,
+        loops: Vec<Loop>,
+        budget: Budget,
+        ssa: Option<&'a SsaFunc>,
+        code: Option<&'a dyn vect_analysis::CodeSource>,
+    ) -> Self {
+        let by_id = high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let mut innermost = FxHashMap::default();
+        for (i, lp) in loops.iter().enumerate() {
+            for &n in &lp.nodes {
+                match innermost.get(&n).copied() {
+                    None => {
+                        innermost.insert(n, i);
+                    }
+                    Some(j) if lp.nodes.len() < loops[j].nodes.len() => {
+                        innermost.insert(n, i);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ipdom = postdoms(high, &overlay);
+        Builder {
+            high,
+            overlay,
+            loops,
+            innermost,
+            ipdom,
+            meter: Meter::new(budget),
+            st: Structured::empty(),
+            by_id,
+            leaves: FxHashMap::default(),
+            seen: FxHashSet::default(),
+            in_progress: FxHashSet::default(),
+            diagnostics: Vec::new(),
+            ssa,
+            code,
+            depth: 0,
+        }
+    }
+
+    fn block(&self, id: BlockId) -> &HighBlock {
+        &self.high.blocks[self.by_id[&id]]
+    }
+
+    fn label(id: BlockId) -> Label {
+        Label(id.index() as u32)
+    }
+
+    fn tick_walk(&mut self) {
+        if let Err(e) = self.meter.tick() {
+            let addr = self
+                .high
+                .entry
+                .and_then(|id| self.by_id.get(&id).copied())
+                .map(|i| self.high.blocks[i].start)
+                .unwrap_or(self.high.blocks[0].start);
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr,
+                message: e.to_string(),
+            });
+        }
+    }
+
+    fn spend(&mut self, addr: u64) -> bool {
+        if self.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
+            return false;
+        }
+        match self.meter.spend_ops(1) {
+            Ok(()) => true,
+            Err(e) => {
+                self.diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::BudgetExhausted,
+                    addr,
+                    message: e.to_string(),
+                });
+                false
+            }
+        }
+    }
+
+    fn intern(&mut self, r: Region) -> RegionId {
+        self.st.intern(r)
+    }
+
+    fn is_nop(&self, id: RegionId) -> bool {
+        matches!(self.st.region(id), Region::Seq(xs) if xs.is_empty())
+    }
+
+    fn seq(&mut self, parts: impl IntoIterator<Item = RegionId>) -> RegionId {
+        let parts: Vec<RegionId> = parts.into_iter().filter(|&p| !self.is_nop(p)).collect();
+        match parts.len() {
+            0 => self.intern(Region::Seq(Vec::new())),
+            1 => parts[0],
+            _ => self.intern(Region::Seq(parts)),
+        }
+    }
+
+    fn leaf(&mut self, id: BlockId) -> Option<RegionId> {
+        if !self.by_id.contains_key(&id) || !has_non_terminal(self.block(id)) {
+            return None;
+        }
+        Some(self.leaf_always(id))
+    }
+
+    fn leaf_always(&mut self, id: BlockId) -> RegionId {
+        if let Some(&rid) = self.leaves.get(&id) {
+            return rid;
+        }
+        let rid = self.intern(Region::Leaf(id));
+        self.leaves.insert(id, rid);
+        rid
+    }
+
+    fn ktrue(&self) -> Option<ExprId> {
+        nonzero_const(self.high)
+    }
+
+    fn in_loop(&self, li: usize, id: BlockId) -> bool {
+        self.loops[li].nodes.contains(&id)
+    }
+
+    fn classify(&self, li: usize) -> LoopKind {
+        let lp = &self.loops[li];
+        if lp.irreducible {
+            return LoopKind::Irreducible;
+        }
+        let header = lp.header;
+        let hs: Vec<BlockId> = self.overlay.succs(header).to_vec();
+        let inside: Vec<BlockId> = hs.iter().copied().filter(|s| self.in_loop(li, *s)).collect();
+        let outside: Vec<BlockId> = hs.iter().copied().filter(|s| !self.in_loop(li, *s)).collect();
+        let cond = self.cond_of(header);
+        if let (Some(c), 1, 1) = (cond, inside.len(), outside.len()) {
+            if inside[0] == header {
+                let taken = self.taken_of(header).unwrap_or(header);
+                return LoopKind::DoWhile { cond: c, inverted: taken != header };
+            }
+            let taken = self.taken_of(header).unwrap_or(inside[0]);
+            let inverted = !self.in_loop(li, taken);
+            return LoopKind::While { cond: c, inverted, body: inside[0] };
+        }
+        if lp.nodes.len() == 1
+            && let Some(c) = cond
+        {
+            let taken = self.taken_of(header);
+            let inverted = taken.is_some_and(|t| t != header);
+            return LoopKind::DoWhile { cond: c, inverted };
+        }
+        let latches: Vec<BlockId> =
+            self.overlay.preds(header).iter().copied().filter(|p| self.in_loop(li, *p)).collect();
+        if let Some(&latch) = latches.first()
+            && let Some(c) = self.cond_of(latch)
+        {
+            let ls: Vec<BlockId> = self.overlay.succs(latch).to_vec();
+            let to_header = ls.contains(&header);
+            let to_exit = ls.iter().any(|&s| !self.in_loop(li, s));
+            if to_header && to_exit {
+                let taken = self.taken_of(latch).unwrap_or(header);
+                let inverted = taken != header;
+                return LoopKind::DoWhile { cond: c, inverted };
+            }
+        }
+        if inside.is_empty() && outside.is_empty() && cond.is_none() {
+            return LoopKind::Infinite;
+        }
+        if !inside.is_empty() && outside.is_empty() {
+            return LoopKind::Infinite;
+        }
+        LoopKind::Infinite
+    }
+
+    fn has_skip_preheader(&self, li: usize) -> bool {
+        let header = self.loops[li].header;
+        let mut seen = FxHashSet::default();
+        let mut stack: Vec<BlockId> =
+            self.overlay.preds(header).iter().copied().filter(|&p| !self.in_loop(li, p)).collect();
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p) {
+                continue;
+            }
+            let skips = self.overlay.succs(p).iter().any(|&s| !self.in_loop(li, s));
+            if skips && self.cond_of(p).is_some() {
+                return true;
+            }
+            for &pp in self.overlay.preds(p) {
+                if !self.in_loop(li, pp) {
+                    stack.push(pp);
+                }
+            }
+        }
+        false
+    }
+
+    fn cond_of(&self, id: BlockId) -> Option<ExprId> {
+        match terminator(self.block(id)) {
+            Some(Stmt::Branch { cond, leave: None, .. }) => *cond,
+            _ => None,
+        }
+    }
+
+    fn taken_of(&self, id: BlockId) -> Option<BlockId> {
+        match terminator(self.block(id)) {
+            Some(Stmt::Branch { taken, leave: None, .. }) => Some(follow(self.high, *taken)),
+            _ => None,
+        }
+    }
+
+    fn loop_after(&self, li: usize) -> Option<BlockId> {
+        let header = self.loops[li].header;
+        let mut outs = Vec::new();
+        for &n in &self.loops[li].nodes {
+            for &s in self.overlay.succs(n) {
+                if !self.in_loop(li, s) && !outs.contains(&s) {
+                    outs.push(s);
+                }
+            }
+        }
+        let hs: Vec<BlockId> =
+            self.overlay.succs(header).iter().copied().filter(|s| !self.in_loop(li, *s)).collect();
+        if hs.len() == 1 {
+            return Some(hs[0]);
+        }
+        if outs.len() == 1 {
+            return Some(outs[0]);
+        }
+        if let Some(e) = self.latch_exit(li) {
+            return Some(e);
+        }
+        self.ipdom.get(&header).copied().filter(|j| !self.in_loop(li, *j))
+    }
+
+    /// Cond-false target of the latch, even when other nodes `Return`/`leave`
+    /// (those are not CFG succs, so `outs` can look empty or ambiguous).
+    fn latch_exit(&self, li: usize) -> Option<BlockId> {
+        let header = self.loops[li].header;
+        let latch = self
+            .overlay
+            .preds(header)
+            .iter()
+            .copied()
+            .find(|&p| self.in_loop(li, p))
+            .unwrap_or(header);
+        let exits: Vec<BlockId> =
+            self.overlay.succs(latch).iter().copied().filter(|&s| !self.in_loop(li, s)).collect();
+        match exits.as_slice() {
+            [e] => Some(*e),
+            _ => None,
+        }
+    }
+
+    fn loop_stop(
+        &self,
+        li: usize,
+        outer: &FxHashSet<BlockId>,
+        after: Option<BlockId>,
+    ) -> FxHashSet<BlockId> {
+        let mut s = outer.clone();
+        if let Some(a) = after {
+            s.insert(a);
+        }
+        for &n in &self.loops[li].nodes {
+            for &t in self.overlay.succs(n) {
+                if !self.in_loop(li, t) {
+                    s.insert(t);
+                }
+            }
+        }
+        s.insert(self.loops[li].header);
+        s
+    }
+
+    fn structure_from(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if stop.contains(&id) {
+            return self.stopped_exit(id);
+        }
+        if self.depth > 512 {
+            let rid = self.intern(Region::Opaque {
+                blocks: vec![id],
+                reason: DiagnosticKind::BudgetExhausted,
+            });
+            self.st.labels.insert(Self::label(id), rid);
+            return rid;
+        }
+        self.depth += 1;
+        let rid = self.structure_from_inner(id, stop, ctx);
+        self.depth -= 1;
+        rid
+    }
+
+    fn structure_from_inner(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if let Some(li) = self.innermost.get(&id).copied()
+            && self.loops[li].header == id
+            && ctx.is_none_or(|c| c.idx != li)
+        {
+            return self.structure_loop(li, stop, ctx);
+        }
+        if let Some(r) = self.emit_exit(id) {
+            return r;
+        }
+        if self.in_progress.contains(&id) {
+            return self.intern(Region::Goto(Self::label(id)));
+        }
+        self.in_progress.insert(id);
+        self.seen.insert(id);
+        let start = self.block(id).start;
+        if !self.spend(start) {
+            let rid = self.intern(Region::Opaque {
+                blocks: vec![id],
+                reason: DiagnosticKind::BudgetExhausted,
+            });
+            self.st.labels.insert(Self::label(id), rid);
+            self.in_progress.remove(&id);
+            return rid;
+        }
+        let rid = self.structure_block(id, stop, ctx);
+        self.st.labels.insert(Self::label(id), rid);
+        self.in_progress.remove(&id);
+        rid
+    }
+
+    fn structure_loop(
+        &mut self,
+        li: usize,
+        stop: &FxHashSet<BlockId>,
+        outer: Option<LoopCtx>,
+    ) -> RegionId {
+        let header = self.loops[li].header;
+        self.seen.insert(header);
+        let after = self.loop_after(li);
+        let ctx = LoopCtx { idx: li, header, after };
+        let kind = self.classify(li);
+        let loop_r = match kind {
+            LoopKind::Irreducible => self.structure_cfg(header, stop, outer),
+            LoopKind::While { cond, inverted, body } => {
+                let body_stop = self.loop_stop(li, stop, after);
+                let body_r = self.structure_from(body, &body_stop, Some(ctx));
+                let hleaf = self.leaf_always(header);
+                let ktrue = self.ktrue().unwrap_or(cond);
+                let brk = self.intern(Region::Break);
+                let iff = if inverted {
+                    self.intern(Region::If { cond, then: brk, els: Some(body_r) })
+                } else {
+                    self.intern(Region::If { cond, then: body_r, els: Some(brk) })
+                };
+                let inner = self.seq([hleaf, iff]);
+                self.intern(Region::While { cond: ktrue, body: inner })
+            }
+            LoopKind::DoWhile { cond, inverted } => {
+                let mut body_stop = self.loop_stop(li, stop, after);
+                body_stop.remove(&header);
+                let body_r = self.structure_from(header, &body_stop, Some(ctx));
+                // Preheader skip + latch-cond is a rotated while (spec §2.2:
+                // sum_to → While). True do-while (count_down) has no skip.
+                let rotated = self.has_skip_preheader(li);
+                if inverted {
+                    let ktrue = self.ktrue().unwrap_or(cond);
+                    let brk = self.intern(Region::Break);
+                    let iff = self.intern(Region::If { cond, then: brk, els: None });
+                    let inner = self.seq([body_r, iff]);
+                    if rotated {
+                        self.intern(Region::While { cond: ktrue, body: inner })
+                    } else {
+                        self.intern(Region::DoWhile { cond: ktrue, body: inner })
+                    }
+                } else if rotated {
+                    let ktrue = self.ktrue().unwrap_or(cond);
+                    let brk = self.intern(Region::Break);
+                    let nop = self.intern(Region::Seq(Vec::new()));
+                    let iff = self.intern(Region::If { cond, then: nop, els: Some(brk) });
+                    let inner = self.seq([body_r, iff]);
+                    self.intern(Region::While { cond: ktrue, body: inner })
+                } else {
+                    self.intern(Region::DoWhile { cond, body: body_r })
+                }
+            }
+            LoopKind::Infinite => match self.ktrue() {
+                Some(k) => {
+                    let body_stop = self.loop_stop(li, stop, after);
+                    let mut body_stop = body_stop;
+                    body_stop.remove(&header);
+                    let body_r = self.structure_from(header, &body_stop, Some(ctx));
+                    self.intern(Region::While { cond: k, body: body_r })
+                }
+                None => self.structure_cfg(header, stop, outer),
+            },
+        };
+        let after = after.or_else(|| self.latch_exit(li));
+        let rest = match after {
+            Some(a) => self.structure_from(a, stop, outer),
+            None => self.intern(Region::Seq(Vec::new())),
+        };
+        self.seq([loop_r, rest])
+    }
+
+    fn structure_cfg(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if stop.contains(&id) {
+            return self.stopped_exit(id);
+        }
+        if let Some(r) = self.emit_exit(id) {
+            return r;
+        }
+        if self.in_progress.contains(&id) {
+            return self.intern(Region::Goto(Self::label(id)));
+        }
+        self.in_progress.insert(id);
+        self.seen.insert(id);
+        let start = self.block(id).start;
+        if !self.spend(start) {
+            let rid = self.intern(Region::Opaque {
+                blocks: vec![id],
+                reason: DiagnosticKind::BudgetExhausted,
+            });
+            self.st.labels.insert(Self::label(id), rid);
+            self.in_progress.remove(&id);
+            return rid;
+        }
+        let rid = self.structure_block(id, stop, ctx);
+        self.st.labels.insert(Self::label(id), rid);
+        self.in_progress.remove(&id);
+        rid
+    }
+
+    fn structure_block(
+        &mut self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if let Some(shape) = self.discover_switch(id) {
+            let leaf = self.leaf_always(id);
+            return self.emit_switch(id, Some(leaf), shape, stop, ctx);
+        }
+        if self.has_null_store(id) {
+            return self.emit_trap_opaque(id, DiagnosticKind::ExceptionFlow, stop, ctx);
+        }
+        if self.has_unresolved_callind(id) {
+            return self.emit_trap_opaque(id, DiagnosticKind::IndirectUnresolved, stop, ctx);
+        }
+        let leaf = self.leaf_always(id);
+        let term = terminator(self.block(id)).cloned();
+        match term {
+            Some(Stmt::Return { val, .. }) => {
+                let ret = self.intern(Region::Return { val });
+                self.seq([leaf, ret])
+            }
+            Some(Stmt::Branch { cond, taken, fall, leave, .. }) => {
+                if let Some(addr) = leave {
+                    let leave_r = self.leave_region(id, addr);
+                    return match (cond, fall) {
+                        (Some(c), Some(f)) => {
+                            let els = self.arm(f, stop, ctx);
+                            let iff =
+                                self.intern(Region::If { cond: c, then: leave_r, els: Some(els) });
+                            self.seq([leaf, iff])
+                        }
+                        (Some(c), None) => {
+                            let iff = self.intern(Region::If { cond: c, then: leave_r, els: None });
+                            self.seq([leaf, iff])
+                        }
+                        _ => self.seq([leaf, leave_r]),
+                    };
+                }
+                let taken = follow(self.high, taken);
+                let fall = fall.map(|f| follow(self.high, f));
+                match (cond, fall) {
+                    (Some(c), Some(f)) if self.overlay.succs(id).len() > 1 => {
+                        self.structure_if(id, c, taken, f, stop, ctx)
+                    }
+                    (Some(c), None) => {
+                        let then_r = self.arm(taken, stop, ctx);
+                        let iff = self.intern(Region::If { cond: c, then: then_r, els: None });
+                        self.seq([leaf, iff])
+                    }
+                    _ => {
+                        let next = self.arm(taken, stop, ctx);
+                        self.seq([leaf, next])
+                    }
+                }
+            }
+            _ => {
+                let succs = self.overlay.succs(id).to_vec();
+                match succs.len() {
+                    1 => {
+                        let next = self.arm(succs[0], stop, ctx);
+                        self.seq([leaf, next])
+                    }
+                    _ => leaf,
+                }
+            }
+        }
+    }
+
+    fn structure_if(
+        &mut self,
+        id: BlockId,
+        cond: ExprId,
+        taken: BlockId,
+        fall: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        // Cond-only blocks have no non-terminal stmts, but eval still needs
+        // the Leaf so φ refresh happens at this block (High does it too).
+        let leaf = self.leaf_always(id);
+        if self.is_do_while_latch(id, ctx) {
+            return leaf;
+        }
+        let join = self.join_of(id, stop, ctx);
+        let mut arm_stop = stop.clone();
+        if let Some(j) = join {
+            arm_stop.insert(j);
+        }
+        let then_r = self.arm(taken, &arm_stop, ctx);
+        let els_r = self.arm(fall, &arm_stop, ctx);
+        let els = if self.is_nop(els_r) { None } else { Some(els_r) };
+        let iff = self.intern(Region::If { cond, then: then_r, els });
+        self.finish_ctrl(Some(leaf), iff, join, stop, ctx)
+    }
+
+    fn finish_ctrl(
+        &mut self,
+        leaf: Option<RegionId>,
+        inner: RegionId,
+        join: Option<BlockId>,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        let head = match leaf {
+            Some(l) => self.seq([l, inner]),
+            None => inner,
+        };
+        match join {
+            Some(j) if !stop.contains(&j) => {
+                let rest =
+                    self.loop_jump(j, ctx).unwrap_or_else(|| self.structure_from(j, stop, ctx));
+                self.seq([head, rest])
+            }
+            _ => head,
+        }
+    }
+
+    fn is_do_while_latch(&self, id: BlockId, ctx: Option<LoopCtx>) -> bool {
+        let Some(ctx) = ctx else { return false };
+        match self.classify(ctx.idx) {
+            LoopKind::DoWhile { .. } => {
+                let succs = self.overlay.succs(id);
+                succs.contains(&ctx.header)
+                    && succs.iter().any(|&s| Some(s) == ctx.after || !self.in_loop(ctx.idx, s))
+            }
+            _ => false,
+        }
+    }
+
+    fn join_of(
+        &self,
+        id: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> Option<BlockId> {
+        let j = *self.ipdom.get(&id)?;
+        if stop.contains(&j) {
+            return None;
+        }
+        if let Some(c) = ctx {
+            if j == c.header || Some(j) == c.after {
+                return None;
+            }
+            if !self.in_loop(c.idx, j) {
+                return None;
+            }
+        }
+        Some(j)
+    }
+
+    fn arm(
+        &mut self,
+        target: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if let Some(r) = self.loop_jump(target, ctx) {
+            return r;
+        }
+        if stop.contains(&target) {
+            if let Some(&rid) = self.st.labels.get(&Self::label(target))
+                && region_stops(&self.st, rid)
+            {
+                return rid;
+            }
+            if let Some(r) = self.emit_exit(target) {
+                return r;
+            }
+            if let Some(ctx) = ctx
+                && self.is_enclosing_exit(target, ctx)
+            {
+                return self.enclosing_goto(target, stop, ctx);
+            }
+            return self.intern(Region::Seq(Vec::new()));
+        }
+        self.structure_from(target, stop, ctx)
+    }
+
+    /// Stop-set target: `Return`/`leave` instead of empty Seq (`Exit` vs High `Left`).
+    fn stopped_exit(&mut self, target: BlockId) -> RegionId {
+        if let Some(&rid) = self.st.labels.get(&Self::label(target))
+            && region_stops(&self.st, rid)
+        {
+            return rid;
+        }
+        if let Some(r) = self.emit_exit(target) {
+            return r;
+        }
+        self.intern(Region::Seq(Vec::new()))
+    }
+
+    fn emit_exit(&mut self, id: BlockId) -> Option<RegionId> {
+        if self.has_unresolved_callind(id) || self.has_null_store(id) {
+            return None;
+        }
+        let r = match terminator(self.block(id)).cloned() {
+            Some(Stmt::Return { val, .. }) => {
+                let ret = self.intern(Region::Return { val });
+                match self.leaf(id) {
+                    Some(l) => self.seq([l, ret]),
+                    None => ret,
+                }
+            }
+            Some(Stmt::Branch { leave: Some(addr), cond: None, .. }) => {
+                let leave_r = self.leave_region(id, addr);
+                if self.const_of(addr).is_some() {
+                    match self.leaf(id) {
+                        Some(l) => self.seq([l, leave_r]),
+                        None => leave_r,
+                    }
+                } else {
+                    leave_r
+                }
+            }
+            _ => return None,
+        };
+        self.seen.insert(id);
+        self.st.labels.insert(Self::label(id), r);
+        Some(r)
+    }
+
+    fn is_enclosing_exit(&self, target: BlockId, ctx: LoopCtx) -> bool {
+        if target == ctx.header || Some(target) == ctx.after {
+            return false;
+        }
+        !self.in_loop(ctx.idx, target)
+    }
+
+    fn outermost_after(&self, ctx: LoopCtx) -> Option<BlockId> {
+        let mut best = ctx.after;
+        let mut best_sz = self.loops[ctx.idx].nodes.len();
+        for (i, lp) in self.loops.iter().enumerate() {
+            if i != ctx.idx && lp.nodes.contains(&ctx.header) && lp.nodes.len() >= best_sz {
+                best_sz = lp.nodes.len();
+                best = self.loop_after(i);
+            }
+        }
+        best
+    }
+
+    fn enclosing_goto(
+        &mut self,
+        target: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: LoopCtx,
+    ) -> RegionId {
+        let after = self.outermost_after(ctx).unwrap_or(target);
+        let g = self.intern(Region::Goto(Self::label(after)));
+        if self.seen.contains(&target) || target == after {
+            return g;
+        }
+        let mut inner_stop = stop.clone();
+        inner_stop.remove(&target);
+        let body = self.structure_from(target, &inner_stop, None);
+        self.seq([body, g])
+    }
+
+    fn loop_jump(&mut self, target: BlockId, ctx: Option<LoopCtx>) -> Option<RegionId> {
+        let ctx = ctx?;
+        if target == ctx.header {
+            return Some(self.intern(Region::Continue));
+        }
+        if Some(target) == ctx.after {
+            return Some(self.intern(Region::Break));
+        }
+        None
+    }
+
+    fn discover_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        if let Some(shape) = self.discover_table_switch(id) {
+            return Some(shape);
+        }
+        self.discover_cmp_switch(id)
+    }
+
+    fn discover_table_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        let ssa = self.ssa?;
+        let code = self.code?;
+        let cond = self.cond_of(id)?;
+        let env = FxHashMap::default();
+        let cmp = parse_cmp(self.high, cond, &env)?;
+        let (base, bound, out_is_taken) = match cmp {
+            CmpKind::UGt { raw, bound, .. } => (raw, bound, true),
+            CmpKind::UGe { raw, bound, .. } => (raw, bound.saturating_sub(1), true),
+            CmpKind::ULt { raw, bound, .. } => (raw, bound.saturating_sub(1), false),
+            CmpKind::ULe { raw, bound, .. } => (raw, bound, false),
+            _ => return None,
+        };
+        if bound < 0 || bound >= MAX_SWITCH_SLOTS as i64 {
+            return None;
+        }
+        let nslots = usize::try_from(bound + 1).ok()?;
+        let taken = self.taken_of(id)?;
+        let fall = match terminator(self.block(id)) {
+            Some(Stmt::Branch { fall: Some(f), .. }) => follow(self.high, *f),
+            _ => return None,
+        };
+        let (default, table_blk) = if out_is_taken { (taken, fall) } else { (fall, taken) };
+        let table_start = self.block(table_blk).start;
+        let ssa_blk = ssa.blocks.iter().find(|b| b.start == table_start)?;
+        let fn_lo = ssa.entry_addr;
+        let fn_hi = ssa.end;
+        let slots = read_jump_table(ssa, code, ssa_blk, nslots, fn_lo, fn_hi)?;
+        if slots.len() < 2 {
+            return None;
+        }
+        let mut pairs: Vec<(i64, BlockId)> = Vec::new();
+        let mut missing: Vec<(i64, u64)> = Vec::new();
+        for (i, addr) in slots {
+            if let Some(b) = self.block_at(addr) {
+                pairs.push((i, follow(self.high, b)));
+            } else {
+                missing.push((i, addr));
+            }
+        }
+        let cases = coalesce_arms(pairs);
+        let miss_arms = coalesce_missing(missing);
+        if cases.is_empty() && miss_arms.is_empty() {
+            return None;
+        }
+        let join = self.switch_join(id, &cases, Some(default));
+        let prefixes = vec![Vec::new(); cases.len()];
+        Some(SwitchShape {
+            val: base,
+            chain: vec![id, table_blk],
+            cases,
+            prefixes,
+            missing: miss_arms,
+            default: Some(default),
+            join,
+        })
+    }
+
+    fn discover_cmp_switch(&self, id: BlockId) -> Option<SwitchShape> {
+        let mut chain = Vec::new();
+        let mut pairs: Vec<(i64, BlockId, usize)> = Vec::new();
+        let mut env: FxHashMap<u32, (ExprId, i64)> = FxHashMap::default();
+        let mut val: Option<ExprId> = None;
+        let mut key: Option<ExprId> = None;
+        let mut cur = id;
+        let mut default = None;
+        let mut guard = 0usize;
+        while guard < 256 {
+            guard += 1;
+            if chain.contains(&cur) {
+                break;
+            }
+            self.feed_env(cur, &mut env);
+            let Some(cond) = self.cond_of(cur) else {
+                default = Some(cur);
+                break;
+            };
+            let Some(cmp) = parse_cmp(self.high, cond, &env) else {
+                default = Some(cur);
+                break;
+            };
+            let taken = self.taken_of(cur).unwrap_or(cur);
+            let fall = match terminator(self.block(cur)) {
+                Some(Stmt::Branch { fall: Some(f), .. }) => follow(self.high, *f),
+                _ => {
+                    default = Some(cur);
+                    break;
+                }
+            };
+            match cmp {
+                CmpKind::Eq { base, value, raw } | CmpKind::Ne { base, value, raw } => {
+                    if let Some(k) = key {
+                        if !expr_eq(self.high, k, base) {
+                            default = Some(cur);
+                            break;
+                        }
+                    } else {
+                        key = Some(base);
+                        val = Some(raw);
+                    }
+                    chain.push(cur);
+                    let equal_taken = matches!(cmp, CmpKind::Eq { .. });
+                    let (case_t, other) = if equal_taken { (taken, fall) } else { (fall, taken) };
+                    pairs.push((value, case_t, chain.len() - 1));
+                    cur = other;
+                }
+                CmpKind::UGt { base, raw, .. }
+                | CmpKind::UGe { base, raw, .. }
+                | CmpKind::ULt { base, raw, .. }
+                | CmpKind::ULe { base, raw, .. }
+                    if pairs.is_empty() =>
+                {
+                    if let Some(k) = key {
+                        if !expr_eq(self.high, k, base) {
+                            break;
+                        }
+                    } else {
+                        key = Some(base);
+                        val = Some(raw);
+                    }
+                    chain.push(cur);
+                    let out_is_taken = matches!(cmp, CmpKind::UGt { .. } | CmpKind::UGe { .. });
+                    let (def, next) = if out_is_taken { (taken, fall) } else { (fall, taken) };
+                    default = Some(def);
+                    cur = next;
+                }
+                _ => {
+                    default = Some(cur);
+                    break;
+                }
+            }
+        }
+        if pairs.len() < 2 {
+            return None;
+        }
+        let val = val?;
+        if default.is_none() {
+            default = Some(cur);
+        }
+        let (cases, prefixes) = coalesce_arms_prefixed(&chain, pairs);
+        if cases.len() + usize::from(default.is_some()) < 2 {
+            return None;
+        }
+        let join = self.switch_join(id, &cases, default);
+        Some(SwitchShape { val, chain, cases, prefixes, missing: Vec::new(), default, join })
+    }
+
+    fn feed_env(&self, id: BlockId, env: &mut FxHashMap<u32, (ExprId, i64)>) {
+        for s in &self.block(id).stmts {
+            if let Stmt::Assign { dst, src, .. } = s {
+                let (base, off) = expr_offset(self.high, *src, env);
+                env.insert(dst.index() as u32, (base, off));
+            }
+        }
+    }
+
+    fn switch_join(
+        &self,
+        head: BlockId,
+        cases: &[(SwitchArm, BlockId)],
+        default: Option<BlockId>,
+    ) -> Option<BlockId> {
+        if let Some(j) = self.ipdom.get(&head).copied() {
+            let is_arm = cases.iter().any(|&(_, b)| b == j) || default == Some(j);
+            if !is_arm {
+                return Some(j);
+            }
+        }
+        let mut bodies: Vec<BlockId> = cases.iter().map(|&(_, b)| b).collect();
+        if let Some(d) = default {
+            bodies.push(d);
+        }
+        let mut common: Option<Vec<BlockId>> = None;
+        for b in bodies {
+            let ss = self.overlay.succs(b).to_vec();
+            common = Some(match common {
+                None => ss,
+                Some(cur) => cur.into_iter().filter(|s| ss.contains(s)).collect(),
+            });
+        }
+        common.and_then(|c| c.into_iter().find(|&s| cases.iter().all(|&(_, b)| b != s)))
+    }
+
+    fn block_at(&self, addr: u64) -> Option<BlockId> {
+        self.high.blocks.iter().find(|b| b.start == addr).map(|b| b.id)
+    }
+
+    fn is_jump_table(&self, shape: &SwitchShape) -> bool {
+        if !shape.missing.is_empty() {
+            return true;
+        }
+        shape
+            .chain
+            .get(1)
+            .is_some_and(|&b| matches!(terminator(self.block(b)), Some(Stmt::Return { .. })))
+    }
+
+    /// High models `jmp [table+idx]` as `Return` of the computed dest. Dummy
+    /// arms must run the table block (slot writes) then that Return — not
+    /// the dest body, which CFG never entered.
+    fn emit_table_arm(&mut self, table: BlockId, dest: Option<u64>) -> RegionId {
+        let leaf = self.leaf(table);
+        let ret = match terminator(self.block(table)).cloned() {
+            Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
+            _ => match dest.and_then(|a| self.const_of(a)) {
+                Some(val) => self.intern(Region::Return { val: Some(val) }),
+                None => match dest {
+                    Some(a) => self.leave_region(table, a),
+                    None => self.intern(Region::Return { val: None }),
+                },
+            },
+        };
+        match leaf {
+            Some(l) => self.seq([l, ret]),
+            None => ret,
+        }
+    }
+
+    fn emit_switch(
+        &mut self,
+        id: BlockId,
+        mut leaf: Option<RegionId>,
+        mut shape: SwitchShape,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        for &c in &shape.chain {
+            self.seen.insert(c);
+            self.in_progress.remove(&c);
+        }
+        let mut arm_stop = stop.clone();
+        if let Some(j) = shape.join {
+            arm_stop.insert(j);
+        }
+        for &(_, b) in &shape.cases {
+            arm_stop.insert(b);
+        }
+        if let Some(d) = shape.default {
+            arm_stop.insert(d);
+        }
+        let jump_table = self.is_jump_table(&shape);
+        let table = shape.chain.get(1).copied().unwrap_or(id);
+        let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
+        if jump_table {
+            let shared = self.emit_table_arm(table, None);
+            for (arm, body) in &shape.cases {
+                let dest = self.block(*body).start;
+                let r = if self.const_of(dest).is_some() {
+                    self.emit_table_arm(table, Some(dest))
+                } else {
+                    shared
+                };
+                cases.push((arm.clone(), r));
+            }
+            for (arm, dest) in std::mem::take(&mut shape.missing) {
+                cases.push((arm, self.emit_table_arm(table, Some(dest))));
+            }
+        } else {
+            // Own body (no dispatch prefix). Fall-through is baked into the
+            // matched arm so eval does not re-run later `sub`/`cmp` prefixes.
+            let mut prepared: Vec<(SwitchArm, RegionId, bool)> = Vec::new();
+            for (i, (arm, body)) in shape.cases.iter().enumerate() {
+                let next = shape.cases.get(i + 1).map(|(_, b)| *b);
+                let mut body_stop = arm_stop.clone();
+                body_stop.remove(body);
+                let r = self.arm(*body, &body_stop, ctx);
+                // `arm` on a Return in `stop` already inlined the tail; baking
+                // the next case would run that leaf twice.
+                let falls = self.falls_to_next(*body, next) && !region_stops(&self.st, r);
+                let r = if falls { r } else { self.maybe_break(r, *body, next, shape.join) };
+                prepared.push((arm.clone(), r, falls));
+            }
+            for i in 0..prepared.len() {
+                let mut bodies = vec![prepared[i].1];
+                if prepared[i].2 {
+                    for succ in prepared.iter().skip(i + 1) {
+                        bodies.push(succ.1);
+                        if !succ.2 {
+                            break;
+                        }
+                    }
+                }
+                let r = self.seq(bodies);
+                let prefix = shape.prefixes.get(i).cloned().unwrap_or_default();
+                cases.push((prepared[i].0.clone(), self.with_prefix(&prefix, r)));
+            }
+        }
+        let default = match shape.default {
+            Some(d) => {
+                // Jump-table default is the bound-check `ja` body. Sharing a
+                // table arm would run the table block on that path (rcx / Stop).
+                if !jump_table && let Some(i) = shape.cases.iter().position(|(_, b)| *b == d) {
+                    Some(cases[i].1)
+                } else {
+                    let mut ds = arm_stop.clone();
+                    ds.remove(&d);
+                    let r = self.arm(d, &ds, ctx);
+                    // Default that falls into a case body (lua type-switch:
+                    // typeerror then the shared continuation) must bake that
+                    // arm; `stop` would otherwise emit an empty Seq and Exit.
+                    let r = if let Some(succ) = self.unique_succ(d)
+                        && let Some(i) = shape.cases.iter().position(|(_, b)| *b == succ)
+                    {
+                        self.seq([r, cases[i].1])
+                    } else {
+                        self.maybe_break(r, d, None, shape.join)
+                    };
+                    let rest: Vec<BlockId> = if jump_table {
+                        Vec::new()
+                    } else {
+                        shape.chain.iter().skip(1).copied().collect()
+                    };
+                    Some(self.with_prefix(&rest, r))
+                }
+            }
+            None => None,
+        };
+        let arms_stop = cases.iter().all(|(_, r)| region_exits_fn(&self.st, *r))
+            && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
+        let dispatch = self.dispatcher_kind(&shape, ctx.is_some(), arms_stop);
+        let sw = self.intern(Region::Switch { val: shape.val, cases, default });
+        let sw = if let Some(kind) = dispatch {
+            self.note(kind, self.block(id).start);
+            // CFG often has no back-edge: recover_cfg does not follow
+            // BranchInd, so Havlak sees no loop. Wrap only when every arm
+            // stops — a falling arm would make While(true) burn fuel.
+            if ctx.is_none() && arms_stop {
+                if let Some(k) = self.ktrue() {
+                    let body = match leaf.take() {
+                        Some(l) => self.seq([l, sw]),
+                        None => sw,
+                    };
+                    self.intern(Region::While { cond: k, body })
+                } else {
+                    sw
+                }
+            } else {
+                sw
+            }
+        } else {
+            sw
+        };
+        let mut parts: Vec<RegionId> = Vec::new();
+        if let Some(l) = leaf {
+            parts.push(l);
+        }
+        for &c in &shape.chain {
+            if c == id {
+                continue;
+            }
+            // Chain assigns live in interned leaves for coverage, but must
+            // not run before every arm: High only executes them on the
+            // taken path (table block) or not at all (cmp/`je` temps).
+            let _ = self.leaf(c);
+        }
+        parts.push(sw);
+        if let Some(j) = shape.join
+            && !stop.contains(&j)
+        {
+            // Loop header as join is Continue, not a recursive Goto (extra latch).
+            let rest = self.loop_jump(j, ctx).unwrap_or_else(|| self.structure_from(j, stop, ctx));
+            parts.push(rest);
+        }
+        self.seq(parts)
+    }
+
+    fn with_prefix(&mut self, prefix: &[BlockId], body: RegionId) -> RegionId {
+        let mut parts: Vec<RegionId> = prefix.iter().filter_map(|&c| self.leaf(c)).collect();
+        if parts.is_empty() {
+            return body;
+        }
+        parts.push(body);
+        self.seq(parts)
+    }
+
+    fn unique_succ(&self, body: BlockId) -> Option<BlockId> {
+        match self.overlay.succs(body) {
+            [s] => Some(*s),
+            _ => None,
+        }
+    }
+
+    fn falls_to_next(&self, body: BlockId, next: Option<BlockId>) -> bool {
+        let Some(n) = next else {
+            return false;
+        };
+        self.unique_succ(body) == Some(n)
+    }
+
+    fn maybe_break(
+        &mut self,
+        arm: RegionId,
+        body: BlockId,
+        next: Option<BlockId>,
+        join: Option<BlockId>,
+    ) -> RegionId {
+        if region_stops(&self.st, arm) {
+            return arm;
+        }
+        let ss = self.overlay.succs(body);
+        if ss.is_empty() {
+            return arm;
+        }
+        if let Some(n) = next
+            && ss.len() == 1
+            && ss[0] == n
+        {
+            return arm;
+        }
+        if join.is_some() || next.is_some() {
+            let br = self.intern(Region::Break);
+            return self.seq([arm, br]);
+        }
+        arm
+    }
+
+    fn const_of(&self, addr: u64) -> Option<ExprId> {
+        self.high.exprs.iter().enumerate().find_map(|(i, k)| match k {
+            ExprKind::Const { value, .. } if *value == addr => Some(ExprId(i as u32)),
+            _ => None,
+        })
+    }
+
+    fn leave_region(&mut self, id: BlockId, addr: u64) -> RegionId {
+        if let Some(val) = self.const_of(addr) {
+            return self.intern(Region::Return { val: Some(val) });
+        }
+        if !self
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::IndirectUnresolved && d.addr == addr)
+        {
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::IndirectUnresolved,
+                addr,
+                message: format!("leave {addr:#x}: в High нет Const адреса"),
+            });
+        }
+        self.intern(Region::Opaque { blocks: vec![id], reason: DiagnosticKind::IndirectUnresolved })
+    }
+
+    fn note(&mut self, kind: DiagnosticKind, addr: u64) {
+        if self.diagnostics.iter().any(|d| d.kind == kind && d.addr == addr) {
+            return;
+        }
+        let message = match kind {
+            DiagnosticKind::Flattening => {
+                "уплощение: переменная состояния и switch в цикле".to_owned()
+            }
+            DiagnosticKind::VmDispatcher => {
+                "диспетчер VM: выборка байткода и switch в цикле".to_owned()
+            }
+            DiagnosticKind::IndirectUnresolved => {
+                format!("косвенный переход или вызов не разрешён @{addr:#x}")
+            }
+            DiagnosticKind::ExceptionFlow => {
+                "поток управления через обработку исключений".to_owned()
+            }
+            _ => format!("{kind:?}"),
+        };
+        self.diagnostics.push(Diagnostic { kind, addr, message });
+    }
+
+    fn has_null_store(&self, id: BlockId) -> bool {
+        self.block(id).stmts.iter().any(|s| match s {
+            Stmt::Store { addr, .. } => {
+                matches!(
+                    self.high.expr(peel_expr(self.high, *addr)),
+                    ExprKind::Const { value: 0, .. }
+                )
+            }
+            _ => false,
+        })
+    }
+
+    fn has_unresolved_callind(&self, id: BlockId) -> bool {
+        self.block(id)
+            .stmts
+            .iter()
+            .any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+    }
+
+    fn emit_trap_opaque(
+        &mut self,
+        id: BlockId,
+        kind: DiagnosticKind,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        self.note(kind.clone(), self.block(id).start);
+        let opaque = self.intern(Region::Opaque { blocks: vec![id], reason: kind });
+        match terminator(self.block(id)).cloned() {
+            Some(Stmt::Return { .. }) => opaque,
+            Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => {
+                let next = self.arm(follow(self.high, taken), stop, ctx);
+                self.seq([opaque, next])
+            }
+            Some(Stmt::Branch { cond: None, leave: Some(addr), .. }) => {
+                let leave_r = self.leave_region(id, addr);
+                self.seq([opaque, leave_r])
+            }
+            Some(Stmt::Branch { cond: Some(c), taken, fall, leave, .. }) => {
+                let then_r = match leave {
+                    Some(addr) => self.leave_region(id, addr),
+                    None => self.arm(follow(self.high, taken), stop, ctx),
+                };
+                let els = fall.map(|f| self.arm(follow(self.high, f), stop, ctx));
+                let iff = self.intern(Region::If { cond: c, then: then_r, els });
+                self.seq([opaque, iff])
+            }
+            _ => {
+                let succs = self.overlay.succs(id).to_vec();
+                match succs.as_slice() {
+                    [s] => {
+                        let next = self.arm(*s, stop, ctx);
+                        self.seq([opaque, next])
+                    }
+                    _ => opaque,
+                }
+            }
+        }
+    }
+
+    fn dispatcher_kind(
+        &self,
+        shape: &SwitchShape,
+        in_loop: bool,
+        arms_stop: bool,
+    ) -> Option<DiagnosticKind> {
+        let table = self.is_jump_table(shape);
+        // Spec §2.4 / plan step 2: switch in a loop, or a jump-table dispatcher
+        // whose arms all exit (CFG has no back-edge: recover_cfg skips BranchInd).
+        // A Break-joining MSVC table is not Flattening/VmDispatcher.
+        if !(in_loop || (table && arms_stop)) {
+            return None;
+        }
+        if self.flows_from_const(shape.val) || self.is_state_var(shape.val) {
+            Some(DiagnosticKind::Flattening)
+        } else if self.selector_is_array_load(shape.val) {
+            Some(DiagnosticKind::VmDispatcher)
+        } else {
+            None
+        }
+    }
+
+    /// Состояние CFF пишут константами (`state = 0`); копия слота — тоже.
+    fn flows_from_const(&self, e: ExprId) -> bool {
+        let mut seen = FxHashSet::default();
+        self.flows_from_const_rec(e, &mut seen)
+    }
+
+    fn flows_from_const_rec(&self, e: ExprId, seen: &mut FxHashSet<u32>) -> bool {
+        let e = peel_expr(self.high, e);
+        if !seen.insert(e.0) {
+            return false;
+        }
+        match *self.high.expr(e) {
+            ExprKind::Var(v) => self.high.blocks.iter().any(|b| {
+                b.stmts.iter().any(|s| match s {
+                    Stmt::Assign { dst, src, .. } if *dst == v => {
+                        const_i64(self.high, *src).is_some()
+                            || self.flows_from_const_rec(*src, seen)
+                    }
+                    _ => false,
+                })
+            }),
+            ExprKind::Load { addr, class, .. } => self.high.blocks.iter().any(|b| {
+                b.stmts.iter().any(|s| match s {
+                    Stmt::Store { addr: a, val, class: sc, .. } => {
+                        let same = expr_eq(self.high, *a, addr)
+                            || matches!(
+                                (class, sc),
+                                (AliasClass::Frame { offset: x }, AliasClass::Frame { offset: y })
+                                    if x == *y
+                            );
+                        same && (const_i64(self.high, *val).is_some()
+                            || self.flows_from_const_rec(*val, seen))
+                    }
+                    Stmt::Assign { dst, src, .. } => {
+                        self.high.vars.get(dst.index()).is_some_and(|var| {
+                            match (class, var.origin) {
+                                (
+                                    AliasClass::Frame { offset: x },
+                                    VarOrigin::Frame { offset: y },
+                                ) if x == y => {
+                                    const_i64(self.high, *src).is_some()
+                                        || self.flows_from_const_rec(*src, seen)
+                                }
+                                _ => false,
+                            }
+                        })
+                    }
+                    _ => false,
+                })
+            }),
+            ExprKind::Op {
+                code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
+                ref args,
+                ..
+            } => args.first().is_some_and(|&a| self.flows_from_const_rec(a, seen)),
+            // Piece(high, low): x86 /Od writes the 32-bit state in the low half;
+            // args[0] is leftover register high bits, a different slot.
+            ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
+                args.get(1).is_some_and(|&a| self.flows_from_const_rec(a, seen))
+            }
+            _ => false,
+        }
+    }
+
+    fn selector_is_array_load(&self, e: ExprId) -> bool {
+        selector_array_rec(self.high, e, &mut FxHashSet::default())
+    }
+
+    fn is_state_var(&self, e: ExprId) -> bool {
+        let e = peel_expr(self.high, e);
+        let ExprKind::Var(v) = *self.high.expr(e) else {
+            return false;
+        };
+        if matches!(self.high.vars.get(v.index()).map(|x| x.origin), Some(VarOrigin::Param { .. }))
+        {
+            return false;
+        }
+        assigned_const(self.high, v, 0)
+    }
+}
+
+fn frame_spills_array(high: &HighFunc, offset: i64, seen: &mut FxHashSet<u32>) -> bool {
+    high.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| match s {
+            Stmt::Store { class: AliasClass::Frame { offset: o }, val, .. } if *o == offset => {
+                selector_array_rec(high, *val, seen)
+            }
+            Stmt::Assign { dst, src, .. } => high.vars.get(dst.index()).is_some_and(|v| {
+                v.origin == VarOrigin::Frame { offset } && selector_array_rec(high, *src, seen)
+            }),
+            _ => false,
+        })
+    })
+}
+
+fn selector_array_rec(high: &HighFunc, e: ExprId, seen: &mut FxHashSet<u32>) -> bool {
+    let e = peel_expr(high, e);
+    if !seen.insert(e.0) {
+        return false;
+    }
+    match high.expr(e) {
+        ExprKind::Load { addr, size, class } => match class {
+            AliasClass::Global { .. } | AliasClass::Unknown => {
+                is_bytecode_fetch(high, *addr, *size)
+            }
+            AliasClass::Frame { offset } => frame_spills_array(high, *offset, seen),
+        },
+        ExprKind::Op { args, .. } => args.iter().any(|&a| selector_array_rec(high, a, seen)),
+        ExprKind::Var(v) => high.blocks.iter().any(|b| {
+            b.stmts.iter().any(|s| match s {
+                Stmt::Assign { dst, src, .. } if *dst == *v => selector_array_rec(high, *src, seen),
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// Opcode fetch: byte from a static array (`code[pc]`), not `argv[i][1]` /
+/// `optsnum[i]`. Base is an image address; the other addend varies.
+fn is_bytecode_fetch(high: &HighFunc, addr: ExprId, size: u16) -> bool {
+    if size != 1 {
+        return false;
+    }
+    let addr = peel_expr(high, addr);
+    let ExprKind::Op { code: OpCode::IntAdd | OpCode::IntSub, args, .. } = high.expr(addr) else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    let a = folded_image_const(high, args[0]);
+    let b = folded_image_const(high, args[1]);
+    matches!((a, b), (true, false) | (false, true))
+}
+
+fn folded_image_const(high: &HighFunc, e: ExprId) -> bool {
+    folded_const_u64(high, e).is_some_and(|k| k >= 0x10000)
+}
+
+fn folded_const_u64(high: &HighFunc, e: ExprId) -> Option<u64> {
+    if let Some(k) = const_i64(high, e) {
+        return Some(k as u64);
+    }
+    let e = peel_expr(high, e);
+    match *high.expr(e) {
+        ExprKind::Var(v) => {
+            let mut k = None;
+            for b in &high.blocks {
+                for s in &b.stmts {
+                    let Stmt::Assign { dst, src, .. } = s else { continue };
+                    if *dst != v {
+                        continue;
+                    }
+                    k = Some(const_i64(high, *src)? as u64);
+                }
+            }
+            k
+        }
+        ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
+            args.get(1).and_then(|&a| folded_const_u64(high, a))
+        }
+        _ => None,
+    }
+}
+
+fn assigned_const(high: &HighFunc, v: VarId, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    for b in &high.blocks {
+        for s in &b.stmts {
+            let Stmt::Assign { dst, src, .. } = s else { continue };
+            if *dst != v {
+                continue;
+            }
+            if const_i64(high, *src).is_some() {
+                return true;
+            }
+            if let ExprKind::Var(u) = *high.expr(peel_expr(high, *src))
+                && assigned_const(high, u, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
+    let mut g: DiGraph<Option<BlockId>, ()> = DiGraph::new();
+    let mut nx = FxHashMap::default();
+    for b in &high.blocks {
+        nx.insert(b.id, g.add_node(Some(b.id)));
+    }
+    let vexit = g.add_node(None);
+    for b in &high.blocks {
+        let ss = overlay.succs(b.id);
+        if ss.is_empty() {
+            g.add_edge(nx[&b.id], vexit, ());
+        } else {
+            for &s in ss {
+                if let Some(&t) = nx.get(&s) {
+                    g.add_edge(nx[&b.id], t, ());
+                }
+            }
+        }
+    }
+    let mut out = FxHashMap::default();
+    if g.neighbors(vexit).next().is_none()
+        && high.blocks.iter().all(|b| !overlay.succs(b.id).is_empty())
+    {
+        return out;
+    }
+    let pdoms = simple_fast(Reversed(&g), vexit);
+    for b in &high.blocks {
+        let Some(&n) = nx.get(&b.id) else { continue };
+        if let Some(d) = pdoms.immediate_dominator(n)
+            && d != vexit
+            && let Some(Some(id)) = g.node_weight(d).copied()
+        {
+            out.insert(b.id, id);
+        }
+    }
+    out
+}
+
+const MAX_SWITCH_SLOTS: usize = 1024;
+
+enum CmpKind {
+    Eq { base: ExprId, value: i64, raw: ExprId },
+    Ne { base: ExprId, value: i64, raw: ExprId },
+    UGt { base: ExprId, bound: i64, raw: ExprId },
+    UGe { base: ExprId, bound: i64, raw: ExprId },
+    ULt { base: ExprId, bound: i64, raw: ExprId },
+    ULe { base: ExprId, bound: i64, raw: ExprId },
+}
+
+fn peel_expr(high: &HighFunc, mut e: ExprId) -> ExprId {
+    for _ in 0..8 {
+        match high.expr(e) {
+            ExprKind::Op {
+                code: OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+                args,
+                ..
+            } if !args.is_empty() => {
+                e = args[0];
+            }
+            ExprKind::Op { code: OpCode::IntAnd, args, .. }
+                if args.len() == 2 && expr_eq(high, args[0], args[1]) =>
+            {
+                e = args[0];
+            }
+            ExprKind::Op { code: OpCode::Copy, args, .. } if !args.is_empty() => e = args[0],
+            _ => break,
+        }
+    }
+    e
+}
+
+fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
+    let a = peel_expr(high, a);
+    let b = peel_expr(high, b);
+    if a == b {
+        return true;
+    }
+    match (high.expr(a), high.expr(b)) {
+        (ExprKind::Const { value: va, size: sa }, ExprKind::Const { value: vb, size: sb }) => {
+            va == vb && sa == sb
+        }
+        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
+        (ExprKind::Load { addr: aa, size: sa, .. }, ExprKind::Load { addr: ab, size: sb, .. }) => {
+            sa == sb && expr_eq(high, *aa, *ab)
+        }
+        (
+            ExprKind::Op { code: ca, args: aa, size: sa },
+            ExprKind::Op { code: cb, args: ab, size: sb },
+        ) => {
+            ca == cb
+                && sa == sb
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab.iter()).all(|(x, y)| expr_eq(high, *x, *y))
+        }
+        _ => false,
+    }
+}
+
+fn const_i64(high: &HighFunc, e: ExprId) -> Option<i64> {
+    match high.expr(peel_expr(high, e)) {
+        ExprKind::Const { value, size } => Some(sign_ext(*value, *size)),
+        _ => None,
+    }
+}
+
+fn sign_ext(value: u64, size: u16) -> i64 {
+    let bits = u32::from(size).saturating_mul(8).min(64);
+    if bits == 0 {
+        0
+    } else if bits == 64 {
+        value as i64
+    } else {
+        let shift = 64 - bits;
+        ((value << shift) as i64) >> shift
+    }
+}
+
+fn expr_offset(high: &HighFunc, e: ExprId, env: &FxHashMap<u32, (ExprId, i64)>) -> (ExprId, i64) {
+    let e = peel_expr(high, e);
+    match high.expr(e) {
+        ExprKind::Var(v) => env.get(&(v.index() as u32)).copied().unwrap_or((e, 0)),
+        ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
+            expr_offset(high, args[1], env)
+        }
+        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+            if let Some(k) = const_i64(high, args[1]) {
+                let (b, o) = expr_offset(high, args[0], env);
+                return (b, o.saturating_add(k));
+            }
+            (e, 0)
+        }
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+            if let Some(k) = const_i64(high, args[1]) {
+                let (b, o) = expr_offset(high, args[0], env);
+                return (b, o.saturating_sub(k));
+            }
+            if let Some(k) = const_i64(high, args[0]) {
+                let (b, o) = expr_offset(high, args[1], env);
+                return (b, o.saturating_sub(k));
+            }
+            (e, 0)
+        }
+        _ => (e, 0),
+    }
+}
+
+fn parse_cmp(
+    high: &HighFunc,
+    cond: ExprId,
+    env: &FxHashMap<u32, (ExprId, i64)>,
+) -> Option<CmpKind> {
+    let cond = peel_expr(high, cond);
+    let ExprKind::Op { code, args, .. } = high.expr(cond) else {
+        return None;
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    let (a, b) = (args[0], args[1]);
+    let pair = |lhs: ExprId, rhs: ExprId| -> Option<(ExprId, i64, ExprId)> {
+        if const_i64(high, rhs).is_some() {
+            let k = const_i64(high, rhs)?;
+            let (base, off) = expr_offset(high, lhs, env);
+            return Some((base, k.saturating_add(off), lhs));
+        }
+        if const_i64(high, lhs).is_some() {
+            let k = const_i64(high, lhs)?;
+            let (base, off) = expr_offset(high, rhs, env);
+            return Some((base, k.saturating_add(off), rhs));
+        }
+        None
+    };
+    match *code {
+        OpCode::IntEqual => {
+            let (base, value, raw) = pair(a, b)?;
+            Some(CmpKind::Eq { base, value, raw })
+        }
+        OpCode::IntNotEqual => {
+            let (base, value, raw) = pair(a, b)?;
+            Some(CmpKind::Ne { base, value, raw })
+        }
+        OpCode::IntLess => {
+            if let Some(k) = const_i64(high, a) {
+                let (base, off) = expr_offset(high, b, env);
+                Some(CmpKind::UGt { base, bound: k.saturating_add(off), raw: b })
+            } else if let Some(k) = const_i64(high, b) {
+                let (base, off) = expr_offset(high, a, env);
+                Some(CmpKind::ULt { base, bound: k.saturating_add(off), raw: a })
+            } else {
+                None
+            }
+        }
+        OpCode::IntLessEqual => {
+            if let Some(k) = const_i64(high, a) {
+                let (base, off) = expr_offset(high, b, env);
+                Some(CmpKind::UGe { base, bound: k.saturating_add(off), raw: b })
+            } else if let Some(k) = const_i64(high, b) {
+                let (base, off) = expr_offset(high, a, env);
+                Some(CmpKind::ULe { base, bound: k.saturating_add(off), raw: a })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn coalesce_arms(pairs: Vec<(i64, BlockId)>) -> Vec<(SwitchArm, BlockId)> {
+    coalesce_arms_prefixed(&[], pairs.into_iter().map(|(v, b)| (v, b, 0)).collect()).0
+}
+
+fn coalesce_arms_prefixed(
+    chain: &[BlockId],
+    mut pairs: Vec<(i64, BlockId, usize)>,
+) -> (Vec<(SwitchArm, BlockId)>, Vec<Vec<BlockId>>) {
+    pairs.sort_by_key(|p| p.0);
+    let mut groups: Vec<(BlockId, Vec<i64>, usize)> = Vec::new();
+    for (v, b, idx) in pairs {
+        if let Some(last) = groups.last_mut()
+            && last.0 == b
+            && last.2 == idx
+            && last.1.last().is_some_and(|p| *p + 1 == v)
+        {
+            last.1.push(v);
+            continue;
+        }
+        groups.push((b, vec![v], idx));
+    }
+    let mut used = vec![false; groups.len()];
+    let mut cases = Vec::new();
+    let mut prefixes = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let b = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        let max_idx = groups[i].2;
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == b && groups[j].2 == max_idx {
+                vals.extend_from_slice(&groups[j].1);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        cases.push((arm_from_vals(&vals), b));
+        let prefix = if chain.len() > 1 && max_idx >= 1 {
+            chain[1..=max_idx.min(chain.len() - 1)].to_vec()
+        } else {
+            Vec::new()
+        };
+        prefixes.push(prefix);
+    }
+    (cases, prefixes)
+}
+
+fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
+    pairs.sort_by_key(|p| p.0);
+    let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
+    for (v, addr) in pairs {
+        if let Some(last) = groups.last_mut()
+            && last.0 == addr
+            && last.1.last().is_some_and(|p| *p + 1 == v)
+        {
+            last.1.push(v);
+            continue;
+        }
+        groups.push((addr, vec![v]));
+    }
+    let mut used = vec![false; groups.len()];
+    let mut out = Vec::new();
+    for i in 0..groups.len() {
+        if used[i] {
+            continue;
+        }
+        let addr = groups[i].0;
+        let mut vals = groups[i].1.clone();
+        used[i] = true;
+        for j in i + 1..groups.len() {
+            if !used[j] && groups[j].0 == addr {
+                vals.extend_from_slice(&groups[j].1);
+                used[j] = true;
+            }
+        }
+        vals.sort_unstable();
+        vals.dedup();
+        out.push((arm_from_vals(&vals), addr));
+    }
+    out
+}
+
+fn arm_from_vals(vals: &[i64]) -> SwitchArm {
+    match vals {
+        [v] => SwitchArm::Dense(*v),
+        xs if xs.len() > 1 && xs.windows(2).all(|w| w[1] == w[0] + 1) => {
+            SwitchArm::Range { lo: xs[0], hi: *xs.last().unwrap() }
+        }
+        xs => SwitchArm::Cluster(xs.to_vec()),
+    }
+}
+
+fn region_stops(st: &Structured, id: RegionId) -> bool {
+    match st.region(id) {
+        Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_) => true,
+        Region::Seq(xs) => xs.last().is_some_and(|&l| region_stops(st, l)),
+        _ => false,
+    }
+}
+
+/// Arm ends the function (`Return`/`Goto`), not just the `switch` (`Break`).
+fn region_exits_fn(st: &Structured, id: RegionId) -> bool {
+    match st.region(id) {
+        Region::Return { .. } | Region::Goto(_) | Region::Opaque { .. } => true,
+        Region::Seq(xs) => xs.last().is_some_and(|&l| region_exits_fn(st, l)),
+        _ => false,
+    }
+}
+
+fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {
+    let b = code.bytes_at(addr, 4)?;
+    let a: [u8; 4] = b.try_into().ok()?;
+    Some(u32::from_le_bytes(a))
+}
+
+fn read_u8(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u8> {
+    code.bytes_at(addr, 1)?.first().copied()
+}
+
+fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
+    let b = code.bytes_at(addr, 8)?;
+    let a: [u8; 8] = b.try_into().ok()?;
+    Some(u64::from_le_bytes(a))
+}
+
+fn ssa_def(ssa: &SsaFunc, v: ValueId) -> Option<&SsaOp> {
+    ssa.blocks.iter().flat_map(|b| b.ops.iter()).find(|op| op.output == Some(v))
+}
+
+fn skip_copy(ssa: &SsaFunc, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some(op) = ssa_def(ssa, v) else { break };
+        if op.code != OpCode::Copy {
+            break;
+        }
+        match op.inputs.first() {
+            Some(Operand::Value(u)) => v = *u,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn operand_const(ssa: &SsaFunc, op: &Operand) -> Option<u64> {
+    match *op {
+        Operand::Const { value, .. } => Some(value),
+        Operand::Value(v) => {
+            let v = skip_copy(ssa, v);
+            let d = ssa_def(ssa, v)?;
+            if d.code == OpCode::Copy { operand_const(ssa, d.inputs.first()?) } else { None }
+        }
+    }
+}
+
+fn flatten_term(
+    ssa: &SsaFunc,
+    op: &Operand,
+    coeff: i64,
+    terms: &mut Vec<(ValueId, i64)>,
+    k: &mut i64,
+) {
+    match *op {
+        Operand::Const { value, .. } => *k = k.saturating_add(coeff.saturating_mul(value as i64)),
+        Operand::Value(v) => flatten_value(ssa, v, coeff, terms, k),
+    }
+}
+
+fn flatten_value(
+    ssa: &SsaFunc,
+    v: ValueId,
+    coeff: i64,
+    terms: &mut Vec<(ValueId, i64)>,
+    k: &mut i64,
+) {
+    let v = skip_copy(ssa, v);
+    if let Some(op) = ssa_def(ssa, v) {
+        match op.code {
+            OpCode::IntAdd if op.inputs.len() == 2 => {
+                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
+                flatten_term(ssa, &op.inputs[1], coeff, terms, k);
+                return;
+            }
+            OpCode::IntSub if op.inputs.len() == 2 => {
+                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
+                flatten_term(ssa, &op.inputs[1], -coeff, terms, k);
+                return;
+            }
+            OpCode::IntMult if op.inputs.len() == 2 => {
+                if let Some(c) = operand_const(ssa, &op.inputs[1]) {
+                    flatten_term(ssa, &op.inputs[0], coeff.saturating_mul(c as i64), terms, k);
+                    return;
+                }
+                if let Some(c) = operand_const(ssa, &op.inputs[0]) {
+                    flatten_term(ssa, &op.inputs[1], coeff.saturating_mul(c as i64), terms, k);
+                    return;
+                }
+            }
+            OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy
+                if !op.inputs.is_empty() =>
+            {
+                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
+                return;
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = terms.iter_mut().find(|(id, _)| *id == v) {
+        t.1 = t.1.saturating_add(coeff);
+    } else {
+        terms.push((v, coeff));
+    }
+}
+
+fn as_load(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u16)> {
+    let mut v = skip_copy(ssa, v);
+    for _ in 0..4 {
+        let Some(op) = ssa_def(ssa, v) else { break };
+        if matches!(op.code, OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy)
+            && let Some(Operand::Value(u)) = op.inputs.first()
+        {
+            v = skip_copy(ssa, *u);
+            continue;
+        }
+        if op.code == OpCode::Load
+            && let Some(Operand::Value(addr)) = op.inputs.first()
+        {
+            let size = ssa.values[op.output.unwrap_or(v).index()].size;
+            return Some((skip_copy(ssa, *addr), size));
+        }
+        break;
+    }
+    None
+}
+
+fn read_jump_table(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    block: &vect_ir::SsaBlock,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let op = block.ops.iter().rev().find(|o| o.code == OpCode::BranchInd)?;
+    let target = match op.inputs.first()? {
+        Operand::Value(v) => skip_copy(ssa, *v),
+        _ => return None,
+    };
+    let nslots = nslots.min(MAX_SWITCH_SLOTS);
+    if nslots < 2 {
+        return None;
+    }
+    // x64 RVA: jmp base + load32(base + idx*4 + disp)
+    if let Some(slots) = table_rva(ssa, code, target, nslots, fn_lo, fn_hi) {
+        return Some(slots);
+    }
+    // x86 abs: jmp [table + idx*4]
+    table_abs(ssa, code, target, nslots, fn_lo, fn_hi)
+}
+
+fn table_rva(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    target: ValueId,
+    nslots: usize,
+    fn_lo: u64,
+    fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let op = ssa_def(ssa, target)?;
+    if op.code != OpCode::IntAdd || op.inputs.len() != 2 {
+        return None;
+    }
+    let (a, b) = (&op.inputs[0], &op.inputs[1]);
+    let (base, loaded) = if let Some(c) = operand_const(ssa, a) {
+        (c, b)
+    } else {
+        let c = operand_const(ssa, b)?;
+        (c, a)
+    };
+    let Operand::Value(lv) = *loaded else { return None };
+    if let Some((addr, size)) = as_load(ssa, lv) {
+        if size == 4 {
+            return read_rva_slots(ssa, code, addr, base, nslots, fn_lo, fn_hi);
+        }
+        if size == 1 {
+            return two_level_table(ssa, code, addr, base, nslots, fn_lo, fn_hi);
+        }
+    }
+    None
+}
+
+fn read_rva_slots(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    addr: ValueId,
+    image_base: u64,
+    nslots: usize,
+    _fn_lo: u64,
+    _fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    // two-level: index term is itself a byte load
+    if let Some(&(idx_v, scale)) = terms.iter().find(|(_, c)| *c != 0)
+        && let Some((baddr, bsz)) = as_load(ssa, idx_v)
+        && bsz == 1
+        && (scale == 4 || scale == 1)
+    {
+        return two_level_from_loads(ssa, code, baddr, image_base, k, nslots);
+    }
+    let table = (image_base as i64).saturating_add(k) as u64;
+    // If k already includes image_base (addr = base + idx*4 + disp, flatten puts base in k)
+    let table =
+        if terms.iter().any(|(v, _)| operand_const(ssa, &Operand::Value(*v)) == Some(image_base)) {
+            k as u64
+        } else if k >= 0 && (k as u64) < 0x1_0000_0000 {
+            table
+        } else {
+            k as u64
+        };
+    let mut out = Vec::new();
+    for i in 0..nslots {
+        let slot = table.checked_add((i as u64).checked_mul(4)?)?;
+        let Some(rva) = read_u32(code, slot) else { break };
+        let Some(dest) = image_base.checked_add(u64::from(rva)) else { break };
+        out.push((i as i64, dest));
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+fn two_level_table(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    addr: ValueId,
+    image_base: u64,
+    nslots: usize,
+    _fn_lo: u64,
+    _fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    two_level_from_loads(ssa, code, addr, image_base, k, nslots)
+}
+
+fn two_level_from_loads(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    byte_addr: ValueId,
+    image_base: u64,
+    rva_disp: i64,
+    nslots: usize,
+) -> Option<Vec<(i64, u64)>> {
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, byte_addr, 1, &mut terms, &mut k);
+    let byte_table = if k > 0 { k as u64 } else { image_base.wrapping_add(k as u64) };
+    // rva table: image_base + rva_disp, or rva_disp already absolute
+    let rva_table = if rva_disp >= 0 && (rva_disp as u64) < 0x1_0000_0000 {
+        image_base.wrapping_add(rva_disp as u64)
+    } else {
+        rva_disp as u64
+    };
+    let mut out = Vec::new();
+    for i in 0..nslots {
+        let Some(bi) = byte_table.checked_add(i as u64) else { break };
+        let Some(idx) = read_u8(code, bi).map(u64::from) else { break };
+        let Some(slot) = rva_table.checked_add(idx.saturating_mul(4)) else { break };
+        let Some(rva) = read_u32(code, slot) else { break };
+        let Some(dest) = image_base.checked_add(u64::from(rva)) else { break };
+        out.push((i as i64, dest));
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+fn table_abs(
+    ssa: &SsaFunc,
+    code: &dyn vect_analysis::CodeSource,
+    target: ValueId,
+    nslots: usize,
+    _fn_lo: u64,
+    _fn_hi: u64,
+) -> Option<Vec<(i64, u64)>> {
+    let (addr, size) = as_load(ssa, target)?;
+    if size != 4 && size != 8 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut k = 0i64;
+    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    let table = k as u64;
+    let width = u64::from(size);
+    let mut out = Vec::new();
+    for i in 0..nslots {
+        let Some(slot) = table.checked_add((i as u64).saturating_mul(width)) else { break };
+        let Some(dest) =
+            (if size == 4 { read_u32(code, slot).map(u64::from) } else { read_u64(code, slot) })
+        else {
+            break;
+        };
+        out.push((i as i64, dest));
+    }
+    (out.len() >= 2).then_some(out)
+}

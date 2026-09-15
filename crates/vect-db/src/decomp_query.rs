@@ -1,4 +1,4 @@
-//! Запросы декомпилятора (B1–B2) — по строчке на ядро.
+//! Запросы декомпилятора (B1–B3) — по строчке на ядро.
 //!
 //! `abi_of` — не запрос: `Abi::for_bits(bits)` дешевле, чем искать его в
 //! кэше, как `queries::disassembler`. `frame` — простой запрос по функции:
@@ -21,17 +21,24 @@
 //! [`high`] — VIR-High функции: `build_high` + `simplify` на
 //! `Budget::deterministic(Default)`. Цикла нет: запрос *читает* [`signature`]
 //! (в том числе вызываемых), но `high` вызываемых не спрашивает.
+//!
+//! [`structure`] — дерево регионов из High (B3). Цикла нет: читает [`high`],
+//! SSA и страницы (таблицы `switch`), зовёт `build_structure`. Отказ Low/SSA
+//! — пустое дерево с `Refusal`, как у [`high`].
 
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame};
 use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
-use vect_decomp::{Budget, Diagnostic, DiagnosticKind, Meter, Partial, Profile, simplify};
+use vect_decomp::{
+    Budget, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured, build_structure,
+    simplify,
+};
 use vect_ir::{OpCode, Operand, SsaFunc};
 
 use crate::calls_query::call_graph;
 use crate::queries::{Function, functions, vir_low, vir_ssa};
-use crate::{Db, ImageInput};
+use crate::{Db, ImageInput, PageSource};
 
 /// ABI образа: `bits` только из `ImageInput.parsed`, как у `disassembler`.
 pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
@@ -127,6 +134,53 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
             addr: entry,
             message: e.to_string(),
         });
+    }
+    p
+}
+
+/// Дерево регионов функции `f` (B3, задача 8): [`high`] + [`build_structure`]
+/// на `Budget::deterministic(Default)` с SSA и страницами образа.
+///
+/// **Не цикличный.** Читает [`high`], но `structure` вызываемых не спрашивает.
+///
+/// Отказ лифтера проверяется первым, как у [`high`]: его диагностика называет
+/// инструкцию, а отказ построителя SSA на той же причине — только общее
+/// «функция поднята не целиком». И то и другое — `Structured::empty()` с
+/// `Refusal` (спек §5.1). Иначе диагностики High и дерева сливаются; `done`
+/// ложен, если любой из двух ответов частичный.
+///
+/// Бюджет — [`Budget::deterministic`] с профилем Default: мемоизированный
+/// запрос обязан быть чистой функцией от входов (рулинг R12).
+#[salsa::tracked(returns(ref))]
+pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Structured> {
+    let entry = f.entry(db);
+    if let Some(r) = vir_low(db, img, f).refused.first() {
+        return Partial::partial(
+            Structured::empty(),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
+        );
+    }
+    let ssa = match vir_ssa(db, img, f) {
+        Ok(ssa) => ssa,
+        Err(e) => {
+            return Partial::partial(
+                Structured::empty(),
+                Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+            );
+        }
+    };
+    let h = high(db, img, f);
+    let pages = PageSource::new(db, img);
+    let mut p =
+        build_structure(&h.value, Some(ssa), Some(&pages), Budget::deterministic(Profile::Default));
+    if !h.done {
+        p.done = false;
+    }
+    if !h.diagnostics.is_empty() {
+        p.done = false;
+        let mut all = h.diagnostics.clone();
+        all.append(&mut p.diagnostics);
+        p.diagnostics = all;
     }
     p
 }

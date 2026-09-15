@@ -17,7 +17,7 @@ use vect_db::queries::{
 };
 use vect_db::{
     Database, ImageInput, PageSource, abi_of, frame as frame_of, high as high_of,
-    signature as signature_of,
+    signature as signature_of, structure as structure_of,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -86,6 +86,15 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Дерево регионов функции: `if`/`while`/`switch` как слова дерева, не C.
+    /// Функция, которую разобрать не удалось, тоже получает ответ — с
+    /// диагностикой и кодом выхода 0 (запрос отвечает всегда).
+    Structure {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -128,6 +137,7 @@ fn main() -> Result<()> {
         Command::Signature { path, addr } => signature(&path, addr),
         Command::Frame { path, addr } => frame(&path, addr),
         Command::High { path, addr } => high(&path, addr),
+        Command::Structure { path, addr } => structure(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
@@ -265,6 +275,19 @@ fn high(path: &str, addr: u64) -> Result<()> {
     }
     let bits = img.parsed(&db).bits();
     print!("{}", vect_print::high(path, bits, addr, high_of(&db, img, f)));
+    Ok(())
+}
+
+/// Дерево регионов функции — то же правило тотальности, что у `high`.
+fn structure(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    let h = high_of(&db, img, f);
+    print!("{}", vect_print::structure(path, bits, addr, structure_of(&db, img, f), &h.value));
     Ok(())
 }
 

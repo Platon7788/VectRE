@@ -1,0 +1,395 @@
+//! Исполнение дерева регионов — та же `Machine`, что у High.
+//!
+//! [`eval_structure`] обходит [`Region`], листья считает теми же операторами
+//! High, что [`crate::eval_high`], без терминатора (`Branch`/`Return` уже в
+//! дереве). Арифметика не переписывается: [`ExprKind::Op`] и `Load` идут в
+//! [`crate::high_eval::Eval`] и [`Machine::step_op`]. φ не пишется на
+//! невзятом преемнике: исполняется выбранная ветка, write-through — как High.
+
+use vect_ir::BlockId;
+use vect_vir_interp::{InterpError, Machine, Stop};
+
+use crate::high::{ExprId, ExprKind, HighFunc, TypeHint};
+use crate::high_eval::Eval;
+use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
+
+/// Исполнить дерево `st` с адреса `entry` до `exit` на той же машине, что High.
+///
+/// Топливо — 5000 передач, как у [`crate::eval_high`]. `leave` — `Stop::Left`
+/// (или `Exit`, если адрес совпал с `exit`), как High.
+///
+/// # Errors
+///
+/// Те же, что у [`crate::eval_high`].
+pub fn eval_structure(
+    machine: &mut Machine,
+    st: &Structured,
+    high: &HighFunc,
+    entry: u64,
+    exit: u64,
+) -> Result<Stop, InterpError> {
+    let mut ev = Eval::new(machine, high);
+    ev.seed_slots()?;
+    let Some(root) = st.root else {
+        return Ok(if entry == exit { Stop::Exit } else { Stop::Left(entry) });
+    };
+    let mut w = Walker { ev: &mut ev, st, high, exit };
+    match w.region(root)? {
+        Flow::Stop(s) => Ok(s),
+        Flow::Goto(id) => match w.resume_goto(id)? {
+            Flow::Stop(s) => Ok(s),
+            _ => Ok(Stop::Exit),
+        },
+        _ => Ok(Stop::Exit),
+    }
+}
+
+enum Flow {
+    Fall,
+    Break,
+    Continue,
+    /// Цель [`Region::Goto`]: метка может указывать внутрь `Seq`.
+    Goto(RegionId),
+    Stop(Stop),
+}
+
+struct Walker<'e, 'a> {
+    ev: &'e mut Eval<'a>,
+    st: &'e Structured,
+    high: &'e HighFunc,
+    exit: u64,
+}
+
+impl Walker<'_, '_> {
+    fn region(&mut self, id: RegionId) -> Result<Flow, InterpError> {
+        match self.st.region(id).clone() {
+            Region::Seq(ids) => self.seq(&ids),
+            Region::If { cond, then, els } => self.eval_if(cond, then, els),
+            Region::While { cond, body } => self.eval_while(cond, body),
+            Region::DoWhile { cond, body } => self.eval_do_while(cond, body),
+            Region::For { init, cond, step, body } => self.eval_for(init, cond, step, body),
+            Region::Switch { val, cases, default } => self.eval_switch(val, cases, default),
+            Region::Break => {
+                self.ev.burn()?;
+                Ok(Flow::Break)
+            }
+            // Continue is the latch of the enclosing loop; the loop itself
+            // already burned the back-edge. Burning here triples fuel on
+            // While(true)+If+Continue vs High's cbranch+jmp.
+            Region::Continue => Ok(Flow::Continue),
+            Region::Return { val } => self.eval_return(val),
+            Region::Goto(label) => self.eval_goto(label),
+            Region::Leaf(block) => self.eval_leaf(block),
+            Region::Opaque { blocks, reason: _ } => self.eval_opaque(&blocks),
+        }
+    }
+
+    /// Goto внутрь Seq продолжает с этого элемента (спек §5). Метка может
+    /// указывать на вложенный регион: тогда путь от корня доигрывает соседей
+    /// каждого объемлющего Seq.
+    fn seq(&mut self, ids: &[RegionId]) -> Result<Flow, InterpError> {
+        self.seq_loop(ids, 0, None)
+    }
+
+    fn seq_from(&mut self, ids: &[RegionId], target: RegionId) -> Result<Flow, InterpError> {
+        let Some(j) = ids.iter().position(|&r| self.contains(r, target)) else {
+            return Ok(Flow::Goto(target));
+        };
+        self.seq_loop(ids, j, Some(target))
+    }
+
+    fn seq_loop(
+        &mut self,
+        ids: &[RegionId],
+        mut i: usize,
+        mut enter: Option<RegionId>,
+    ) -> Result<Flow, InterpError> {
+        while i < ids.len() {
+            let flow = match enter.take() {
+                Some(target) if ids[i] != target => self.region_from(ids[i], target)?,
+                _ => self.region(ids[i])?,
+            };
+            match flow {
+                Flow::Fall => i += 1,
+                Flow::Goto(target) => match self.seq_index(ids, target) {
+                    Some((j, nested)) => {
+                        i = j;
+                        enter = nested.then_some(target);
+                    }
+                    None => return Ok(Flow::Goto(target)),
+                },
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Fall)
+    }
+
+    fn seq_index(&self, ids: &[RegionId], target: RegionId) -> Option<(usize, bool)> {
+        if let Some(j) = ids.iter().position(|&r| r == target) {
+            return Some((j, false));
+        }
+        ids.iter().position(|&r| self.contains(r, target)).map(|j| (j, true))
+    }
+
+    fn contains(&self, id: RegionId, target: RegionId) -> bool {
+        if id == target {
+            return true;
+        }
+        match self.st.region(id) {
+            Region::Seq(ids) => ids.iter().any(|&c| self.contains(c, target)),
+            Region::If { then, els, .. } => {
+                self.contains(*then, target) || els.is_some_and(|e| self.contains(e, target))
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => self.contains(*body, target),
+            Region::Switch { cases, default, .. } => {
+                cases.iter().any(|(_, b)| self.contains(*b, target))
+                    || default.is_some_and(|d| self.contains(d, target))
+            }
+            _ => false,
+        }
+    }
+
+    /// Продолжить с метки: каждый объемлющий Seq — после ребёнка, в котором она.
+    fn region_from(&mut self, id: RegionId, target: RegionId) -> Result<Flow, InterpError> {
+        if id == target {
+            return self.region(id);
+        }
+        match self.st.region(id).clone() {
+            Region::Seq(ids) => self.seq_from(&ids, target),
+            Region::If { then, els, .. } => {
+                if self.contains(then, target) {
+                    self.region_from(then, target)
+                } else if let Some(e) = els.filter(|&e| self.contains(e, target)) {
+                    self.region_from(e, target)
+                } else {
+                    Ok(Flow::Goto(target))
+                }
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => {
+                if self.contains(body, target) {
+                    self.region_from(body, target)
+                } else {
+                    Ok(Flow::Goto(target))
+                }
+            }
+            Region::Switch { cases, default, .. } => {
+                for (_, body) in &cases {
+                    if self.contains(*body, target) {
+                        return self.region_from(*body, target);
+                    }
+                }
+                if let Some(d) = default.filter(|&d| self.contains(d, target)) {
+                    return self.region_from(d, target);
+                }
+                Ok(Flow::Goto(target))
+            }
+            _ => Ok(Flow::Goto(target)),
+        }
+    }
+
+    fn resume_goto(&mut self, target: RegionId) -> Result<Flow, InterpError> {
+        let Some(root) = self.st.root else {
+            return self.region(target);
+        };
+        if self.contains(root, target) {
+            self.region_from(root, target)
+        } else {
+            self.region(target)
+        }
+    }
+
+    fn eval_if(
+        &mut self,
+        cond: ExprId,
+        then: RegionId,
+        els: Option<RegionId>,
+    ) -> Result<Flow, InterpError> {
+        self.ev.burn()?;
+        if self.ev.eval_expr(cond)?.0 != 0 {
+            self.region(then)
+        } else if let Some(e) = els {
+            self.region(e)
+        } else {
+            Ok(Flow::Fall)
+        }
+    }
+
+    fn eval_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
+        loop {
+            self.burn_loop(cond)?;
+            if self.ev.eval_expr(cond)?.0 == 0 {
+                return Ok(Flow::Fall);
+            }
+            match self.region(body)? {
+                Flow::Fall | Flow::Continue => {}
+                Flow::Break => return Ok(Flow::Fall),
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn eval_do_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
+        loop {
+            self.burn_loop(cond)?;
+            match self.region(body)? {
+                Flow::Fall | Flow::Continue => {}
+                Flow::Break => return Ok(Flow::Fall),
+                other => return Ok(other),
+            }
+            if self.ev.eval_expr(cond)?.0 == 0 {
+                return Ok(Flow::Fall);
+            }
+        }
+    }
+
+    fn eval_for(
+        &mut self,
+        init: Option<ExprId>,
+        cond: ExprId,
+        step: Option<ExprId>,
+        body: RegionId,
+    ) -> Result<Flow, InterpError> {
+        if let Some(e) = init {
+            let _ = self.ev.eval_expr(e)?;
+        }
+        loop {
+            self.burn_loop(cond)?;
+            if self.ev.eval_expr(cond)?.0 == 0 {
+                return Ok(Flow::Fall);
+            }
+            match self.region(body)? {
+                Flow::Fall | Flow::Continue => {}
+                Flow::Break => return Ok(Flow::Fall),
+                other => return Ok(other),
+            }
+            if let Some(e) = step {
+                let _ = self.ev.eval_expr(e)?;
+            }
+        }
+    }
+
+    /// `While(true)` / inverted `DoWhile(true)` is an encoding wrapper around
+    /// the real `If`; High burned the header `cbranch` once, not twice.
+    fn burn_loop(&mut self, cond: ExprId) -> Result<(), InterpError> {
+        if is_nonzero_const(self.high, cond) {
+            return Ok(());
+        }
+        self.ev.burn()
+    }
+
+    fn eval_switch(
+        &mut self,
+        val: ExprId,
+        cases: Vec<(SwitchArm, RegionId)>,
+        default: Option<RegionId>,
+    ) -> Result<Flow, InterpError> {
+        self.ev.burn()?;
+        let (v, size) = self.ev.eval_expr(val)?;
+        let signed = expr_signed(self.high, val);
+        // One arm only: C-style fall-through of later arms would re-run their
+        // dispatch prefixes (`sub`/`cmp` chain). Builder bakes successor
+        // *bodies* into the matched arm.
+        if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
+            match self.region(*body)? {
+                Flow::Fall | Flow::Break => Ok(Flow::Fall),
+                other => Ok(other),
+            }
+        } else if let Some(d) = default {
+            match self.region(d)? {
+                Flow::Fall | Flow::Break => Ok(Flow::Fall),
+                other => Ok(other),
+            }
+        } else {
+            Ok(Flow::Fall)
+        }
+    }
+
+    fn eval_leaf(&mut self, block: BlockId) -> Result<Flow, InterpError> {
+        self.ev.exec_leaf(block)?;
+        Ok(Flow::Fall)
+    }
+
+    fn eval_return(&mut self, val: Option<ExprId>) -> Result<Flow, InterpError> {
+        self.ev.burn()?;
+        let target = match val {
+            Some(e) => self.ev.eval_expr(e)?.0 as u64,
+            None => 0,
+        };
+        Ok(Flow::Stop(Stop::Left(target)))
+    }
+
+    fn eval_goto(&mut self, label: Label) -> Result<Flow, InterpError> {
+        self.ev.burn()?;
+        Ok(self.st.labels.get(&label).copied().map(Flow::Goto).unwrap_or(Flow::Fall))
+    }
+
+    fn eval_opaque(&mut self, blocks: &[BlockId]) -> Result<Flow, InterpError> {
+        self.ev.burn()?;
+        match self.ev.run_opaque(blocks, self.exit)? {
+            Some(s) => Ok(Flow::Stop(s)),
+            None => Ok(Flow::Fall),
+        }
+    }
+}
+
+fn is_nonzero_const(high: &HighFunc, id: ExprId) -> bool {
+    matches!(high.expr(id), ExprKind::Const { value, .. } if *value != 0)
+}
+
+fn expr_signed(high: &HighFunc, id: ExprId) -> bool {
+    match high.expr(id) {
+        ExprKind::Var(v) => {
+            matches!(high.vars.get(v.index()).map(|x| x.hint), Some(TypeHint::Signed { .. }))
+        }
+        ExprKind::Op { args, .. } => args.first().is_some_and(|&a| expr_signed(high, a)),
+        _ => false,
+    }
+}
+
+fn arm_hit(arm: &SwitchArm, val: u128, size: u16, signed: bool) -> bool {
+    match arm {
+        SwitchArm::Dense(k) => switch_eq(val, size, signed, *k),
+        SwitchArm::Range { lo, hi } => {
+            if signed {
+                let v = as_signed(val, size);
+                v >= *lo && v <= *hi
+            } else {
+                let v = as_unsigned(val, size);
+                v >= *lo as u64 && v <= *hi as u64
+            }
+        }
+        SwitchArm::Cluster(ks) => ks.iter().any(|k| switch_eq(val, size, signed, *k)),
+    }
+}
+
+fn switch_eq(val: u128, size: u16, signed: bool, k: i64) -> bool {
+    if signed { as_signed(val, size) == k } else { as_unsigned(val, size) == k as u64 }
+}
+
+fn as_signed(val: u128, size: u16) -> i64 {
+    let bits = u32::from(size).saturating_mul(8).min(64);
+    let raw = val as u64;
+    if bits == 0 {
+        0
+    } else if bits == 64 {
+        raw as i64
+    } else {
+        let shift = 64 - bits;
+        ((raw << shift) as i64) >> shift
+    }
+}
+
+fn as_unsigned(val: u128, size: u16) -> u64 {
+    let bits = u32::from(size).saturating_mul(8).min(64);
+    if bits == 0 {
+        0
+    } else if bits == 64 {
+        val as u64
+    } else {
+        (val as u64) & ((1u64 << bits) - 1)
+    }
+}
