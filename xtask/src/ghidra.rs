@@ -11,7 +11,8 @@
 //!
 //! - сколько функций у нас, у Ghidra, в PDB; recall каждого против PDB;
 //! - пересечение, «только у нас», «только у Ghidra» — с первыми адресами;
-//! - `goto` на 1000 строк у Ghidra (наш — с B4, когда будет что печатать);
+//! - `goto` на 1000 строк у Ghidra и наш столбец по `decompile`/`emit_c` на
+//!   тех же первых N функциях (спек B4 §2.3, §6); не ворота;
 //! - на бинаре ловушек — по каждой `trap_*`: что Ghidra сделала с хвостом
 //!   `push/ret`, с продолжением `call/pop`, с телами за таблицей переходов,
 //!   с телом `__except`, и сколько `goto` напечатала.
@@ -160,6 +161,102 @@ impl GotoRate {
     /// `goto` на 1000 строк; `None`, если строк нет.
     pub fn per_1000(&self) -> Option<f64> {
         (self.lines > 0).then(|| self.gotos as f64 * 1000.0 / self.lines as f64)
+    }
+}
+
+/// Число `\bgoto\b` в C; строки-комментарии (`/*`, `*`, `//`) пропускаются,
+/// как у Ghidra `ExportFunctions.countGotos`.
+fn count_gotos(c: &str) -> u32 {
+    let mut n = 0u32;
+    for line in c.lines() {
+        let t = line.trim_start();
+        if t.starts_with("/*") || t.starts_with('*') || t.starts_with("//") {
+            continue;
+        }
+        n += count_word(line, "goto");
+    }
+    n
+}
+
+/// Строки как у Ghidra: пусто → 0, иначе 1 + число `'\n'`.
+fn count_lines(c: &str) -> u32 {
+    if c.is_empty() { 0 } else { 1 + c.bytes().filter(|&b| b == b'\n').count() as u32 }
+}
+
+fn count_word(s: &str, word: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let w = word.as_bytes();
+    let mut n = 0u32;
+    let mut i = 0;
+    while i + w.len() <= bytes.len() {
+        if &bytes[i..i + w.len()] == w {
+            let before = i == 0 || !is_word_byte(bytes[i - 1]);
+            let after = i + w.len() == bytes.len() || !is_word_byte(bytes[i + w.len()]);
+            if before && after {
+                n += 1;
+            }
+            i += w.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Наш `goto`/1000: `decompile`/`emit_c` по адресам столбца Ghidra (первые N).
+/// lua на основном стеке Windows (1 МиБ) переполняет `structure_from`;
+/// тот же 64 МиБ, что у `structure_gate`.
+fn ours_goto_rate(db: &vect_db::Database, img: vect_db::ImageInput, addrs: &[u64]) -> GotoRate {
+    let db = db.clone();
+    let addrs = addrs.to_vec();
+    std::thread::Builder::new()
+        .name("ours-goto".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || ours_goto_rate_inner(&db, img, &addrs))
+        .expect("spawn ours-goto")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+fn ours_goto_rate_inner(
+    db: &vect_db::Database,
+    img: vect_db::ImageInput,
+    addrs: &[u64],
+) -> GotoRate {
+    use vect_db::queries::Function;
+    let mut r = GotoRate::default();
+    for &addr in addrs {
+        r.functions += 1;
+        let d = vect_db::decompile(db, img, Function::new(db, addr));
+        if d.value.text.is_empty() {
+            continue;
+        }
+        r.ok += 1;
+        let gotos = u64::from(count_gotos(&d.value.text));
+        r.gotos += gotos;
+        r.lines += u64::from(count_lines(&d.value.text));
+        if gotos > 0 {
+            r.with_goto += 1;
+        }
+    }
+    r
+}
+
+fn print_goto_rate(who: &str, rate: &GotoRate) {
+    match rate.per_1000() {
+        Some(per) => println!(
+            "{who} goto: {} in {} lines = {per:.2} per 1000 lines; {} of {} functions carry a goto; {} failed to decompile",
+            rate.gotos,
+            rate.lines,
+            rate.with_goto,
+            rate.ok,
+            rate.functions - rate.ok
+        ),
+        None => println!("{who} goto: nothing decompiled"),
     }
 }
 
@@ -668,6 +765,15 @@ pub fn compare_ghidra(args: &[String]) -> anyhow::Result<()> {
                 println!(
                     "Ghidra не найдена, сравнение пропущено (--ghidra <dir> или GHIDRA_INSTALL_DIR)"
                 );
+                let n = if a.limit == 0 { ours.len() } else { a.limit as usize };
+                let addrs: Vec<u64> = ours.iter().copied().take(n).collect();
+                let started = Instant::now();
+                let rate = ours_goto_rate(&db, img, &addrs);
+                print_goto_rate("ours", &rate);
+                println!(
+                    "        ours decompile {:.1} s (first {n} by address)",
+                    started.elapsed().as_secs_f64()
+                );
                 return Ok(());
             };
             let out = a.out.clone().unwrap_or_else(|| std::env::temp_dir().join("vectre-ghidra"));
@@ -737,18 +843,16 @@ pub fn compare_ghidra(args: &[String]) -> anyhow::Result<()> {
         explain_ours_only(&c);
     }
 
-    let rate = export.goto_rate();
-    match rate.per_1000() {
-        Some(per) => println!(
-            "ghidra goto: {} in {} lines = {per:.2} per 1000 lines; {} of {} functions carry a goto; {} failed to decompile",
-            rate.gotos,
-            rate.lines,
-            rate.with_goto,
-            rate.ok,
-            rate.functions - rate.ok
-        ),
-        None => println!("ghidra goto: nothing decompiled"),
-    }
+    print_goto_rate("ghidra", &export.goto_rate());
+    let ours_addrs: Vec<u64> = export.decompiled.iter().map(|d| d.addr).collect();
+    let started = Instant::now();
+    let ours_rate = ours_goto_rate(&db, img, &ours_addrs);
+    print_goto_rate("ours", &ours_rate);
+    println!(
+        "        ours decompile {:.1} s (same {} as Ghidra column)",
+        started.elapsed().as_secs_f64(),
+        ours_addrs.len()
+    );
 
     // Ошибки декомпилятора — поимённо, их обычно единицы.
     let failed: Vec<&Decompiled> = export.decompiled.iter().filter(|d| !d.ok).collect();
@@ -801,6 +905,27 @@ mod tests {
         let r = e.goto_rate();
         assert_eq!(r, GotoRate { functions: 3, ok: 2, with_goto: 1, gotos: 3, lines: 150 });
         assert_eq!(r.per_1000(), Some(20.0));
+        assert_eq!(count_gotos("int f(void)\n{\n  goto L;\nL:\n  return 1;\n}\n"), 1);
+        assert_eq!(count_gotos("  goto L; gotos;\n"), 1);
+        assert_eq!(count_gotos("// goto L;\n/* goto */\n * goto\nint x;\n"), 0);
+        assert_eq!(count_lines("a\n"), 2);
+        assert_eq!(count_lines(""), 0);
+        let mut ours = GotoRate::default();
+        for c in
+            ["int f(void)\n{\n  goto L;\nL:\n  return 1;\n}\n", "int g(void)\n{\n  return 1;\n}\n"]
+        {
+            ours.functions += 1;
+            ours.ok += 1;
+            let g = u64::from(count_gotos(c));
+            ours.gotos += g;
+            ours.lines += u64::from(count_lines(c));
+            if g > 0 {
+                ours.with_goto += 1;
+            }
+        }
+        assert_eq!(ours.gotos, 1);
+        assert_eq!(ours.with_goto, 1);
+        assert!(ours.per_1000().unwrap() > 0.0);
         assert_eq!(e.decompiled_at(0x140001100).unwrap().error.as_deref(), Some("timeout"));
         assert_eq!(
             e.decompiled_at(0x140001000).unwrap().c.as_deref(),

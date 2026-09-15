@@ -153,3 +153,46 @@ LiveOut в цикле, метки без дублей. `__ImageBase` в COFF →
 Ворота: `fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
 `oracle3_gate` **11 passed**, `cargo test -p vect-decomp` **143**. lua/ghidra —
 задача 6. remu64 не трогал.
+
+### Задача 6 — lua журнал, compare-ghidra goto/1000, ловушки
+
+lua — доля, не fail на ненуле uncompiled. leftover High 11 и named 2″ 4
+скопированы, не расширялись. `#[ignore]` замер `--release` (~2 ч, 64 МиБ
+стека как `structure_gate`). PDB корпуса, 4 бинаря `{x64,x86}×{Od,O2}`:
+
+| бинарь | fn | leftover | compiled | uncompiled | 3same | 3skip `__opaque_` | 3div | goto/1000 |
+|---|---|---|---|---|---|---|---|---|
+| lua-x64-Od | 1086 | 0 | 1061 | 25 | 121 | 96 | 844 | 0.07 |
+| lua-x64-O2 | 736 | 13 | 694 | 29 | 68 | 175 | 451 | 0.10 |
+| lua-x86-Od | 1085 | 2 | 1036 | 47 | 113 | 125 | 798 | 0.00 |
+| lua-x86-O2 | 773 | 0 | 652 | 121 | 71 | 114 | 467 | 0.62 |
+| **сумма** | **3680** | **15** | **3443** | **222** | **373** | **510** | **2560** | **0.23** (830/3_675_921) |
+
+compiled+uncompiled+leftover = 3680. 3same+3skip+3div = compiled. Доля
+компиляции 3443/3665 = 94.0 % (без leftover). oracle3-same 373/3665 =
+10.2 %; ненуле uncompiled не красный. Образцы uncompiled: `lua_version`,
+`l_alloc`, `luaL_addlstring`, `skipcomment` (cl не принял текст).
+
+`xtask compare-ghidra`: столбец наш `goto`/1000 по `decompile`/`emit_c` на
+тех же первых N, что Ghidra (`export.decompiled`). `\bgoto\b`, строки как
+у ExportFunctions. Без Ghidra — первые `--limit` наших по адресу. lua на
+1 МиБ стека Windows — overflow; поток 64 МиБ.
+
+| бинарь | N | Ghidra goto/1000 | наш goto/1000 |
+|---|---|---|---|
+| traps-x64-Od | 84 | 10/1645 = **6.08** (6/84 с goto, 0 fail) | 0/8410 = **0.00** (0/84, 0 fail), 0.6 с |
+| lua-x64-O2 | 500 | 183/19851 = **9.22** (76/500, 0 fail) | 16/366853 = **0.04** (10/499, 1 fail), 27.7 с |
+
+Наш C многословнее (366k строк vs 20k на тех же 500). Не ворота «меньше
+Ghidra».
+
+Ловушки: все `trap_*` (x64 10 вкл. `trap_seh$filt$0`, x86 9) — `decompile`
+без паники. `trap_flatten`/`trap_vm` × x64/x86: в тексте `switch`, не
+линейный `return n * 3 + 1`. done=false + 1 diag на flatten/vm
+(Flattening / VmDispatcher); оракул 3 на них не требовался.
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -- -D warnings`,
+`oracle3_gate` **15 passed, 1 ignored**, `decomp_query_test` **18**,
+`cargo test -p xtask` **19**, `cargo test -p vect-decomp` **143**.
+Конструкторы 3=0 не открывались (126 fn, completed=2342 same_err=346
+diverge=0). remu64 не трогал. Нет DLL.
