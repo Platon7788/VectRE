@@ -259,3 +259,32 @@ Lua `goto`/1000: **10.06** (321 `Goto` / 31924 denom). Именной leftover �
 Остаток 78: lua `Left` vs `Exit` и live_out (`luaB_setmetatable`, `freeregs`,
 `changedline`, …); `parse_int` x86 O1/O2 rax; `switch-x64-O1` fall/ranges rcx;
 `switch-x64-O2` fall rcx. Конструкторы kind + 0 Goto и `goto.c` зелёные.
+
+### Задача 6 fix2 — unnamed 2″ 78 → 56 (switch rcx, parse_int, lua Stop)
+
+Ядро:
+
+- Cmp-`switch` `sub`/`je`: eval исполняет одну руку; fall-through тел
+  запекается в matched arm, иначе последующие префиксы `sub` портят rcx
+  (`fall` O1/O2). Не сливать в `Range` значения с разным idx префикса
+  (`ranges` O1: `Range{0,3}` гонял все `sub` на x=0).
+- Default, который падает в тело case (lua type-switch: typeerror → общая
+  продолжение), запекает ту руку — иначе `stop` даёт пустой `Seq` / `Exit`.
+- Cond-only блок (`cbranch` без Assign) всё равно `Leaf`: eval снимает φ
+  на входе, как High. `parse_int` x86: `*s s< '0'` видит ecx после загрузки.
+
+| | |
+|---|---|
+| 2″ unnamed | **56** (было 78) |
+| lua leftover | **134** |
+| lua goto/1000 | **9.20** (345 / 37507) |
+| lua unnamed Goto | **0** |
+| конструкторы cond/loops/switch | **0** |
+| parse_int x86 O1/O2 | **0** |
+| switch-x64-O1 fall/ranges rcx | **0** |
+| switch-x64-O2 fall rcx | **0** |
+
+Остаток 56 — lua: `Left` vs `Exit` (`markmt`, `codepoint`, `l_str2int`, …),
+live_out (`changedline` r8, `luaB_collectgarbage` rax, `match_class`), x86
+`Left(addr)` vs `Left(other)` (`funcnamefromcall`, `luaH_get`, …). Не skip-list.
+Конструкторы kind + 0 Goto и `goto.c` зелёные.

@@ -902,42 +902,31 @@ impl<'a> Builder<'a> {
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
     ) -> RegionId {
-        let leaf = self.leaf(id);
+        let leaf = self.leaf_always(id);
         if let Some(shape) = self.discover_switch(id) {
-            return self.emit_switch(id, leaf, shape, stop, ctx);
+            return self.emit_switch(id, Some(leaf), shape, stop, ctx);
         }
         let term = terminator(self.block(id)).cloned();
         match term {
             Some(Stmt::Return { val, .. }) => {
                 let ret = self.intern(Region::Return { val });
-                match leaf {
-                    Some(l) => self.seq([l, ret]),
-                    None => ret,
-                }
+                self.seq([leaf, ret])
             }
             Some(Stmt::Branch { cond, taken, fall, leave, .. }) => {
                 if let Some(addr) = leave {
                     let leave_r = self.leave_region(id, addr);
-                    return match (cond, fall, leaf) {
-                        (Some(c), Some(f), Some(l)) => {
+                    return match (cond, fall) {
+                        (Some(c), Some(f)) => {
                             let els = self.arm(f, stop, ctx);
                             let iff =
                                 self.intern(Region::If { cond: c, then: leave_r, els: Some(els) });
-                            self.seq([l, iff])
+                            self.seq([leaf, iff])
                         }
-                        (Some(c), Some(f), None) => {
-                            let els = self.arm(f, stop, ctx);
-                            self.intern(Region::If { cond: c, then: leave_r, els: Some(els) })
-                        }
-                        (Some(c), None, Some(l)) => {
+                        (Some(c), None) => {
                             let iff = self.intern(Region::If { cond: c, then: leave_r, els: None });
-                            self.seq([l, iff])
+                            self.seq([leaf, iff])
                         }
-                        (Some(c), None, None) => {
-                            self.intern(Region::If { cond: c, then: leave_r, els: None })
-                        }
-                        (_, _, Some(l)) => self.seq([l, leave_r]),
-                        _ => leave_r,
+                        _ => self.seq([leaf, leave_r]),
                     };
                 }
                 let taken = follow(self.high, taken);
@@ -949,17 +938,11 @@ impl<'a> Builder<'a> {
                     (Some(c), None) => {
                         let then_r = self.arm(taken, stop, ctx);
                         let iff = self.intern(Region::If { cond: c, then: then_r, els: None });
-                        match leaf {
-                            Some(l) => self.seq([l, iff]),
-                            None => iff,
-                        }
+                        self.seq([leaf, iff])
                     }
                     _ => {
                         let next = self.arm(taken, stop, ctx);
-                        match leaf {
-                            Some(l) => self.seq([l, next]),
-                            None => next,
-                        }
+                        self.seq([leaf, next])
                     }
                 }
             }
@@ -968,12 +951,9 @@ impl<'a> Builder<'a> {
                 match succs.len() {
                     1 => {
                         let next = self.arm(succs[0], stop, ctx);
-                        match leaf {
-                            Some(l) => self.seq([l, next]),
-                            None => next,
-                        }
+                        self.seq([leaf, next])
                     }
-                    _ => leaf.unwrap_or_else(|| self.intern(Region::Seq(Vec::new()))),
+                    _ => leaf,
                 }
             }
         }
@@ -988,9 +968,11 @@ impl<'a> Builder<'a> {
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
     ) -> RegionId {
-        let leaf = self.leaf(id);
+        // Cond-only blocks have no non-terminal stmts, but eval still needs
+        // the Leaf so φ refresh happens at this block (High does it too).
+        let leaf = self.leaf_always(id);
         if self.is_do_while_latch(id, ctx) {
-            return leaf.unwrap_or_else(|| self.intern(Region::Seq(Vec::new())));
+            return leaf;
         }
         let join = self.join_of(id, stop, ctx);
         let mut arm_stop = stop.clone();
@@ -1001,7 +983,7 @@ impl<'a> Builder<'a> {
         let els_r = self.arm(fall, &arm_stop, ctx);
         let els = if self.is_nop(els_r) { None } else { Some(els_r) };
         let iff = self.intern(Region::If { cond, then: then_r, els });
-        self.finish_ctrl(leaf, iff, join, stop, ctx)
+        self.finish_ctrl(Some(leaf), iff, join, stop, ctx)
     }
 
     fn finish_ctrl(
@@ -1408,15 +1390,33 @@ impl<'a> Builder<'a> {
                 cases.push((arm, self.emit_table_arm(table, Some(dest))));
             }
         } else {
+            // Own body (no dispatch prefix). Fall-through is baked into the
+            // matched arm so eval does not re-run later `sub`/`cmp` prefixes.
+            let mut prepared: Vec<(SwitchArm, RegionId, bool)> = Vec::new();
             for (i, (arm, body)) in shape.cases.iter().enumerate() {
                 let next = shape.cases.get(i + 1).map(|(_, b)| *b);
                 let mut body_stop = arm_stop.clone();
                 body_stop.remove(body);
                 let r = self.arm(*body, &body_stop, ctx);
-                let r = self.maybe_break(r, *body, next, shape.join);
+                // `arm` on a Return in `stop` already inlined the tail; baking
+                // the next case would run that leaf twice.
+                let falls = self.falls_to_next(*body, next) && !region_stops(&self.st, r);
+                let r = if falls { r } else { self.maybe_break(r, *body, next, shape.join) };
+                prepared.push((arm.clone(), r, falls));
+            }
+            for i in 0..prepared.len() {
+                let mut bodies = vec![prepared[i].1];
+                if prepared[i].2 {
+                    for succ in prepared.iter().skip(i + 1) {
+                        bodies.push(succ.1);
+                        if !succ.2 {
+                            break;
+                        }
+                    }
+                }
+                let r = self.seq(bodies);
                 let prefix = shape.prefixes.get(i).cloned().unwrap_or_default();
-                let r = self.with_prefix(&prefix, r);
-                cases.push((arm.clone(), r));
+                cases.push((prepared[i].0.clone(), self.with_prefix(&prefix, r)));
             }
         }
         let default = match shape.default {
@@ -1429,7 +1429,16 @@ impl<'a> Builder<'a> {
                     let mut ds = arm_stop.clone();
                     ds.remove(&d);
                     let r = self.arm(d, &ds, ctx);
-                    let r = self.maybe_break(r, d, None, shape.join);
+                    // Default that falls into a case body (lua type-switch:
+                    // typeerror then the shared continuation) must bake that
+                    // arm; `stop` would otherwise emit an empty Seq and Exit.
+                    let r = if let Some(succ) = self.unique_succ(d)
+                        && let Some(i) = shape.cases.iter().position(|(_, b)| *b == succ)
+                    {
+                        self.seq([r, cases[i].1])
+                    } else {
+                        self.maybe_break(r, d, None, shape.join)
+                    };
                     let rest: Vec<BlockId> = if jump_table {
                         Vec::new()
                     } else {
@@ -1470,6 +1479,20 @@ impl<'a> Builder<'a> {
         }
         parts.push(body);
         self.seq(parts)
+    }
+
+    fn unique_succ(&self, body: BlockId) -> Option<BlockId> {
+        match self.overlay.succs(body) {
+            [s] => Some(*s),
+            _ => None,
+        }
+    }
+
+    fn falls_to_next(&self, body: BlockId, next: Option<BlockId>) -> bool {
+        let Some(n) = next else {
+            return false;
+        };
+        self.unique_succ(body) == Some(n)
     }
 
     fn maybe_break(
@@ -1745,10 +1768,10 @@ fn coalesce_arms_prefixed(
     for (v, b, idx) in pairs {
         if let Some(last) = groups.last_mut()
             && last.0 == b
+            && last.2 == idx
             && last.1.last().is_some_and(|p| *p + 1 == v)
         {
             last.1.push(v);
-            last.2 = last.2.max(idx);
             continue;
         }
         groups.push((b, vec![v], idx));
@@ -1762,12 +1785,11 @@ fn coalesce_arms_prefixed(
         }
         let b = groups[i].0;
         let mut vals = groups[i].1.clone();
-        let mut max_idx = groups[i].2;
+        let max_idx = groups[i].2;
         used[i] = true;
         for j in i + 1..groups.len() {
-            if !used[j] && groups[j].0 == b {
+            if !used[j] && groups[j].0 == b && groups[j].2 == max_idx {
                 vals.extend_from_slice(&groups[j].1);
-                max_idx = max_idx.max(groups[j].2);
                 used[j] = true;
             }
         }

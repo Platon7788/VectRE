@@ -293,20 +293,14 @@ impl Walker<'_, '_> {
         self.ev.burn()?;
         let (v, size) = self.ev.eval_expr(val)?;
         let signed = expr_signed(self.high, val);
-        if let Some(start) = cases.iter().position(|(arm, _)| arm_hit(arm, v, size, signed)) {
-            let mut seen = Vec::new();
-            for (_, body) in cases.iter().skip(start) {
-                if seen.contains(body) {
-                    continue;
-                }
-                seen.push(*body);
-                match self.region(*body)? {
-                    Flow::Fall => {}
-                    Flow::Break => return Ok(Flow::Fall),
-                    other => return Ok(other),
-                }
+        // One arm only: C-style fall-through of later arms would re-run their
+        // dispatch prefixes (`sub`/`cmp` chain). Builder bakes successor
+        // *bodies* into the matched arm.
+        if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
+            match self.region(*body)? {
+                Flow::Fall | Flow::Break => Ok(Flow::Fall),
+                other => Ok(other),
             }
-            Ok(Flow::Fall)
         } else if let Some(d) = default {
             match self.region(d)? {
                 Flow::Fall | Flow::Break => Ok(Flow::Fall),

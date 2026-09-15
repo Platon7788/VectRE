@@ -507,6 +507,60 @@ fn fall_0_1_2_is_switch_and_falls_through() {
     }
 }
 
+/// `test`/`je` + `sub $1` fall: префиксы chain не переисполняются на
+/// провале в соседний `case` — ecx как у High.
+#[test]
+fn sub_je_fall_does_not_rerun_dispatch_prefixes() {
+    let ssa = build(64, |a| {
+        let mut c0 = a.create_label();
+        let mut c1 = a.create_label();
+        let mut c2 = a.create_label();
+        let mut def = a.create_label();
+        let mut end = a.create_label();
+        a.xor(edx, edx)?;
+        a.test(ecx, ecx)?;
+        a.je(c0)?;
+        a.sub(ecx, 1u32)?;
+        a.je(c1)?;
+        a.sub(ecx, 1u32)?;
+        a.je(c2)?;
+        a.jmp(def)?;
+        a.set_label(&mut c0)?;
+        a.add(edx, 1u32)?;
+        a.set_label(&mut c1)?;
+        a.add(edx, 2u32)?;
+        a.set_label(&mut c2)?;
+        a.add(edx, 4u32)?;
+        a.jmp(end)?;
+        a.set_label(&mut def)?;
+        a.mov(edx, u32::MAX)?;
+        a.set_label(&mut end)?;
+        a.mov(eax, edx)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::Switch { .. })), "{tree:?}");
+    const ECX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 8, size: 4 };
+    for (x, want) in [(0u64, 7u64), (1, 6), (2, 4), (3, u64::from(u32::MAX))] {
+        let mut st = states()[0].clone();
+        st.gp[1] = x;
+        let mut m_high = seed_machine(&st, 64, None);
+        let mut m_tree = seed_machine(&st, 64, None);
+        eval_high(&mut m_high, &high, ssa.entry_addr, ssa.end).unwrap();
+        eval_structure(&mut m_tree, &tree, &high, ssa.entry_addr, ssa.end).unwrap();
+        assert_eq!(m_high.read(&EAX).unwrap(), want, "High eax x={x}");
+        assert_eq!(m_tree.read(&EAX).unwrap(), want, "дерево eax x={x}");
+        assert_eq!(
+            m_high.read(&ECX).unwrap(),
+            m_tree.read(&ECX).unwrap(),
+            "ecx x={x}: High {:#x} дерево {:#x}",
+            m_high.read(&ECX).unwrap(),
+            m_tree.read(&ECX).unwrap()
+        );
+    }
+}
+
 /// Таблица: CFG не растит тела case из `BranchInd`. Missing arm —
 /// `Return { Some(const dest) }`, не `Break` (тот же `Stop::Left`, что High).
 #[test]
@@ -643,8 +697,10 @@ fn table_missing_arm_is_return_dest_not_break() {
     assert_eq!(count_kind(&p.value, |r| matches!(r, Region::Goto(_))), 0, "{:?}", p.value);
     assert!(has_kind(&p.value, |r| matches!(r, Region::Switch { .. })), "{:?}", p.value);
 
-    let Region::Switch { cases, .. } = skip_seq(&p.value, p.value.root.expect("root")) else {
-        panic!("корень не Switch: {:?}", p.value);
+    let Region::Switch { cases, .. } =
+        p.value.regions.iter().find(|r| matches!(r, Region::Switch { .. })).expect("Switch")
+    else {
+        unreachable!()
     };
     assert_eq!(cases.len(), DEST.len(), "четыре слота: {cases:?}");
     for (i, (arm, body)) in cases.iter().enumerate() {
