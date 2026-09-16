@@ -171,3 +171,16 @@ GREEN — запрос, sidecar, инструмент, оракул 3 manhattan 
 `a0->value` / `a0->next`. Как `from_pdb`: placeholder intern, потом
 `TypeStore::set`. Пины: `types`/`decompile` `chain_sum` — `struct node` и
 поля; `fill` — `struct mixed`. manhattan `struct point` без регрессии.
+
+### Закрытие фазы C
+
+HEAD `13366ea` на `stage-c-types`, база `master` `7198fe4`. Задачи 1–6 Approved;
+merge-gate recursive `node` ADDRESSED (`13366ea`). Whole-branch Ready.
+
+MCP **28** (`types`). `manhattan` / `chain_sum` / `fill` с PDB печатают
+`struct point` / `node` / `mixed`. oracle3 manhattan = 0. Minidump — rdex
+read-only. Ординалы экспорта — затравки. remu64 не правили. GUI (E) не
+открывали.
+
+Долги: unmetered infer; `Var.ty`; dump IAT пустой; PdbArg::Struct size 0;
+PDB size cap.
