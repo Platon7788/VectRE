@@ -98,6 +98,7 @@ npx @modelcontextprotocol/inspector
 | `cfg` | CFG функции: блоки с преемниками и предшественниками; текст — как `vectre cfg` |
 | `close` | Закрыть образ; его идентификатор больше не действует |
 | `decompile` | Печать C функции; текст — как `vectre decompile`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics` |
+| `deobf` | Диагностики деобфа (`recovered` / Flattening / OpaquePredicate / VmDispatcher) и краткий C; текст — как `vectre deobf`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics` |
 | `disasm` | Листинг функции по блокам CFG: адрес, байты и текст каждой инструкции, преемники блоков |
 | `entry` | Точка входа образа (`null`, если её нет) |
 | `exports` | Экспорты образа: имя, адрес и ординал |
@@ -163,6 +164,10 @@ npx @modelcontextprotocol/inspector
   они, отвечает на любую функцию: `done: false` и `diagnostics` вместо ошибки.
 - `types` рядом с `decompile`: структуры PDB и вывод по High. Нет PDB —
   выведенные/`Unknown`, `done: true`, не ошибка. Адрес не код — `is_error`.
+- `deobf` рядом с `decompile`: диагностики recovered (`Flattening` /
+  `OpaquePredicate` / `VmDispatcher`) и краткий C. `decompile` уже идёт
+  через `high()` — отдельной кнопки «включить G» нет. Адрес не код —
+  `is_error`; отказ разбора — `done: false`.
 - `functions`, `strings`, `find_bytes` — страницами (`limit`, по умолчанию
   500; `cursor` из ответа — на следующую). Курсор привязан к версии образа:
   после `patch` он отвергается (`stale cursor`) — перечитать с начала.

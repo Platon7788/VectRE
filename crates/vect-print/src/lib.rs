@@ -914,6 +914,34 @@ pub fn decompile_text(path: &str, bits: u32, addr: u64, d: &Partial<Decompiled>)
     out
 }
 
+// ── Деобф (стадия G) ─────────────────────────────────────────────────────────
+//
+// Текст `vectre deobf` и инструмента MCP `deobf` — одни и те же байты.
+// Отдельного salsa-запроса нет: `high()` уже зовёт ядро, `decompile`
+// пробивает. Явный запрос печатает диагностики recovered и краткий C.
+
+/// Виды диагностик, в сообщении которых есть `recovered`.
+pub fn deobf_recovered(ds: &[Diagnostic]) -> Vec<String> {
+    ds.iter().filter(|d| d.message.contains("recovered")).map(|d| format!("{:?}", d.kind)).collect()
+}
+
+/// Текст подкоманды `deobf`.
+///
+/// Диагностики (`recovered` / Flattening / OpaquePredicate / VmDispatcher)
+/// и краткий C. `complete` / `partial` — из `done`, как у `decompile`.
+pub fn deobf_text(path: &str, bits: u32, addr: u64, d: &Partial<Decompiled>) -> String {
+    let mut out = format!(
+        "{path}: {bits}-bit, deobf of {addr:#x} ({})\n",
+        if d.done { "complete" } else { "partial" }
+    );
+    out.push_str(&diagnostics_text(&d.diagnostics));
+    out.push_str(&d.value.text);
+    if !d.value.text.is_empty() && !d.value.text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 // ── Типы (стадия C) ──────────────────────────────────────────────────────────
 //
 // Текст `vectre types` и инструмента MCP `types` — одни и те же байты.

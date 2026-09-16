@@ -44,6 +44,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "cfg",
             "close",
             "decompile",
+            "deobf",
             "disasm",
             "entry",
             "exports",
@@ -537,7 +538,7 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
 }
 
 /// Тотальность на стороне сервера: `signature`, `frame`, `high`, `structure`,
-/// `decompile` и `types` отвечают о любой функции, а ошибкой считают одно —
+/// `decompile`, `deobf` и `types` отвечают о любой функции, а ошибкой считают одно —
 /// адрес, который не код.
 ///
 /// Разница важна для клиента-агента: `is_error` значит «спрашивать было не о
@@ -550,7 +551,7 @@ async fn signature_and_frame_answer_about_any_function_but_refuse_an_address_tha
     let image = open(&live, path).await;
     let addr = entry(&live, &image).await;
 
-    for tool in ["signature", "frame", "high", "structure", "decompile", "types"] {
+    for tool in ["signature", "frame", "high", "structure", "decompile", "deobf", "types"] {
         let got = call(&live, tool, serde_json::json!({ "image": image, "addr": addr })).await;
         assert_ne!(got.is_error, Some(true), "{tool}: {}", text(&got));
         let out = got.structured_content.unwrap();
@@ -613,6 +614,13 @@ async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
             assert!(dout["done"].is_boolean(), "decompile {addr:#x}");
             assert!(dout["diagnostics"].is_array(), "decompile {addr:#x}");
             assert!(dout["span_count"].is_number(), "decompile {addr:#x}");
+            let df =
+                call(&live, "deobf", serde_json::json!({ "image": image, "addr": addr })).await;
+            assert_ne!(df.is_error, Some(true), "deobf {addr:#x}: {}", text(&df));
+            let fout = df.structured_content.unwrap();
+            assert!(fout["done"].is_boolean(), "deobf {addr:#x}");
+            assert!(fout["diagnostics"].is_array(), "deobf {addr:#x}");
+            assert!(fout["recovered"].is_array(), "deobf {addr:#x}");
             let ty =
                 call(&live, "types", serde_json::json!({ "image": image, "addr": addr })).await;
             assert_ne!(ty.is_error, Some(true), "types {addr:#x}: {}", text(&ty));

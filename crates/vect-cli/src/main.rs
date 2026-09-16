@@ -114,6 +114,16 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Диагностики деобфа (`recovered` / Flattening / OpaquePredicate /
+    /// VmDispatcher) и краткий C. `decompile` уже идёт через `high()` —
+    /// отдельной кнопки «включить G» нет. Функция, которую разобрать не
+    /// удалось, тоже получает ответ — с диагностикой и кодом выхода 0.
+    Deobf {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
     /// Файл `.vectre`: создать, открыть, добавить образ, rename, undo.
     Project {
         #[command(subcommand)]
@@ -202,6 +212,7 @@ fn main() -> Result<()> {
         Command::High { path, addr } => high(&path, addr),
         Command::Structure { path, addr } => structure(&path, addr),
         Command::Decompile { path, addr, project } => decompile(&path, addr, project.as_deref()),
+        Command::Deobf { path, addr } => deobf(&path, addr),
         Command::Types { path, addr } => types(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
@@ -490,6 +501,19 @@ fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
         None => vect_print::decompile_text(path, bits, addr, decompile_of(&db, img, f)),
     };
     print!("{printed}");
+    Ok(())
+}
+
+/// Диагностики recovered и краткий C — то же правило тотальности, что у
+/// `decompile`: не-код — ошибка, иначе текст даже при `done == false`.
+fn deobf(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    print!("{}", vect_print::deobf_text(path, bits, addr, decompile_of(&db, img, f)));
     Ok(())
 }
 

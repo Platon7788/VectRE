@@ -51,7 +51,7 @@ async fn functions_through_mcp_prints_what_the_cli_prints() {
     }
 }
 
-/// `signature`, `frame`, `high`, `structure`, `decompile` и `types` точки
+/// `signature`, `frame`, `high`, `structure`, `decompile`, `deobf` и `types` точки
 /// входа — байт в байт как у `vectre`.
 ///
 /// Точка входа годится обеим: она есть у любого образа и это настоящая
@@ -127,6 +127,17 @@ async fn signature_and_frame_of_the_entry_mirror_the_cli() {
         assert!(out["span_count"].is_number(), "{path}");
         assert!(printed.contains("decompile of"), "{path}: {printed}");
         assert!(!printed.contains("then:"), "{path}: {printed}");
+
+        let got = call(&live, "deobf", args.clone()).await;
+        assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
+        assert_mirrors(&got, &["deobf", path, &hex(addr)]);
+        let printed = text(&got);
+        let out = got.structured_content.as_ref().unwrap();
+        assert_eq!(out["addr"].as_u64().unwrap(), addr, "{path}");
+        assert!(out["done"].is_boolean(), "{path}");
+        assert!(out["diagnostics"].is_array(), "{path}");
+        assert!(out["recovered"].is_array(), "{path}");
+        assert!(printed.contains("deobf of"), "{path}: {printed}");
 
         let got = call(&live, "types", args).await;
         assert_ne!(got.is_error, Some(true), "{path}: {}", text(&got));
@@ -285,6 +296,36 @@ fn corpus_exe(name: &str) -> String {
     let path = root.join("corpus").join("build").join(name);
     assert!(path.is_file(), "{}: run `cargo xtask traps`", path.display());
     path.to_str().expect("UTF-8 path").to_owned()
+}
+
+fn addr_of(exe: &str, name: &str) -> u64 {
+    let path = std::path::Path::new(exe);
+    let image = vect_image::Image::open(&std::fs::read(path).unwrap()).unwrap();
+    let pdb = std::fs::read(path.with_extension("pdb")).unwrap();
+    vect_symbols::pdb_functions(&pdb, image.base())
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name.trim_start_matches('_') == name)
+        .unwrap_or_else(|| panic!("{name} is not in the pdb of {exe}"))
+        .addr
+}
+
+/// G Task 6: `deobf` на `trap_flatten` — `recovered`, текст = CLI.
+#[tokio::test(flavor = "multi_thread")]
+async fn deobf_of_trap_flatten_mirrors_the_cli_and_prints_recovered() {
+    let path = corpus_exe("traps-x64-Od.exe");
+    let addr = addr_of(&path, "trap_flatten");
+    let live = start().await;
+    let image = open(&live, &path).await;
+    let got = call(&live, "deobf", serde_json::json!({ "image": image, "addr": addr })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_mirrors(&got, &["deobf", &path, &hex(addr)]);
+    let printed = text(&got);
+    assert!(printed.contains("recovered"), "{printed}");
+    assert!(printed.contains("Flattening"), "{printed}");
+    let out = got.structured_content.unwrap();
+    let recovered = out["recovered"].as_array().unwrap();
+    assert!(recovered.iter().any(|v| v.as_str() == Some("Flattening")), "{out}");
 }
 
 /// Отказ лифтера в `ssa` — зеркало: `is_error` с текстом, равным stdout и

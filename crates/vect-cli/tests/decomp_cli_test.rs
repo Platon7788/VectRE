@@ -1,5 +1,5 @@
-//! `vectre signature`, `vectre frame`, `vectre high`, `vectre structure` и
-//! `vectre decompile` на бинаре корпуса.
+//! `vectre signature`, `vectre frame`, `vectre high`, `vectre structure`,
+//! `vectre decompile` и `vectre deobf` на бинаре корпуса.
 //!
 //! Тест гоняет собранную программу (`CARGO_BIN_EXE_vectre`), а не библиотеку:
 //! проверяется разбор подкоманды, код выхода и то, что напечатано в stdout, —
@@ -149,6 +149,23 @@ fn types_of_manhattan_prints_struct_point() {
     assert!(stdout.contains("struct point"), "{stdout}");
 }
 
+/// G Task 6: явный `vectre deobf` на `trap_flatten` печатает `recovered`.
+#[test]
+fn deobf_of_trap_flatten_prints_recovered() {
+    let exe = corpus("traps-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let addr = addr_of(&exe, "trap_flatten");
+    let (stdout, stderr, ok) =
+        run(&["deobf".into(), exe.display().to_string(), format!("{addr:#x}")]);
+    assert!(ok, "exit failure: {stderr}");
+    assert!(stdout.contains(&format!("deobf of {addr:#x}")), "{stdout}");
+    assert!(stdout.contains("recovered"), "{stdout}");
+    assert!(stdout.contains("Flattening"), "{stdout}");
+}
+
 /// Адрес, который не код, — единственная ошибка этих подкоманд: отвечать
 /// там не о чем. Всё остальное, включая отказ разбора, печатается ответом с
 /// кодом выхода 0.
@@ -159,7 +176,7 @@ fn an_address_that_is_not_code_is_an_error_for_both_subcommands() {
         eprintln!("skipping: {} is not built", exe.display());
         return;
     }
-    for sub in ["signature", "frame", "high", "structure", "decompile", "types"] {
+    for sub in ["signature", "frame", "high", "structure", "decompile", "deobf", "types"] {
         let (stdout, stderr, ok) = run(&[sub.into(), exe.display().to_string(), "0x1".into()]);
         assert!(!ok, "{sub}: expected failure, got {stdout}");
         assert!(stderr.contains("is not executable code"), "{sub}: {stderr}");

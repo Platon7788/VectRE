@@ -164,3 +164,38 @@ oracle3 vm ×2, leftover_sf.
 
 Фаза G не закрыта: CLI+MCP 31 впереди.
 
+### Задача 6 — CLI + MCP 31 + тотальность ловушек
+
+Явный запрос, не кнопка «включить G»: `high()` уже зовёт `deobf`,
+`decompile` уже пробивает. Текст — в `vect-print::deobf_text` (диагностики
+recovered, затем краткий C), CLI и MCP слово в слово.
+
+`vectre deobf <image> <addr>` — код выхода 0 даже при `done: false`, как
+`decompile`. Не-код — ошибка. MCP инструмент `deobf` (31): `DeobfOut`
+`{addr, done, diagnostics, recovered}`. Нет `--project`. Нет отдельного
+salsa-запроса. Не `cargo build -p vect-mcp --release`. remu64 не трогали.
+unused High locals после recovered flatten/vm не DCE.
+
+TDD: RED `docs_test` `assert_eq!(expected.len(), 31)` при живых 30.
+GREEN: CLI `trap_flatten` печатает `Flattening` / `recovered`; MCP таблица
+31 (`docs/mcp.md`, `stdio_test`, `list_tools`).
+
+Тотальность `every_trap_function_decompiles_without_panicking`: x64 10 /
+x86 9, 0 паник. `trap_seh` — `done=false` (ExceptionFlow). oracle3
+opaque/flatten/vm = 0 не гоняли в этой задаче (пин Tasks 2/4/5).
+
+Именные leftover (не этот коммит, не расширяли):
+
+- unused High locals после recovered flatten/vm
+- нет пина 2′ live_out на `trap_vm` (семантика — oracle3)
+- `trap_indirect` oracle3 named skip (нет тел callee в obj)
+- MBA без egg (`HighLang` Other для `IntOr`)
+- leftover High **11** / named 2″ **4** / lua Goto 104 / switch-* skip 3
+  (`SWITCH_B3_WHY`: case body is dispatcher, not return 10)
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `docs_test` 31, focused MCP/CLI, totality ловушек.
+
+Фаза G не закрыта merge: leftover High / named 2″ / lua Goto / switch-*
+skip / unused High locals остаются именными.
+

@@ -661,6 +661,18 @@ pub struct DecompileOut {
     pub span_count: usize,
 }
 
+/// Ответ `deobf`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct DeobfOut {
+    pub addr: u64,
+    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
+    pub done: bool,
+    pub diagnostics: Vec<DiagnosticOut>,
+    /// Виды диагностик с `recovered` в сообщении (`Flattening`,
+    /// `OpaquePredicate`, `VmDispatcher`).
+    pub recovered: Vec<String>,
+}
+
 /// Ответ `types`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TypesOut {

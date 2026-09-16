@@ -47,13 +47,14 @@ use crate::tasks::Progress;
 use crate::workspace::{ImageId, ImageSlot, ReadError};
 use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
-    CfgOut, Closed, CodeTally, DecompileOut, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut,
-    ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut, FrameOut,
-    FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut,
-    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut,
-    PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RetOut,
-    SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs,
-    SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut,
+    CfgOut, Closed, CodeTally, DecompileOut, DeobfOut, DiagnosticOut, DisasmBlock, DisasmOut,
+    EntryOut, ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut,
+    FrameOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut,
+    HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened,
+    ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs,
+    ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
+    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut,
+    TypesOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -1308,6 +1309,40 @@ impl VectServer {
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
                     span_count: p.value.spans.len(),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "deobf",
+        description = "Диагностики деобфа (`recovered` / Flattening / OpaquePredicate / VmDispatcher) и краткий C; текст — как `vectre deobf`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        output_schema = schema_for_type::<DeobfOut>()
+    )]
+    async fn deobf(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<DeobfOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let p = decompile_of(db, img, f);
+                let text = vect_print::deobf_text(&path, bits, addr, p);
+                let out = DeobfOut {
+                    addr,
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
+                    recovered: vect_print::deobf_recovered(&p.diagnostics),
                 };
                 Ok((text, out))
             })
