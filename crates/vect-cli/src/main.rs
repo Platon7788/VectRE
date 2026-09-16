@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use vect_db::oracle::{PatchPlan, SEED, plan_patches, step, warm};
@@ -17,7 +19,8 @@ use vect_db::queries::{
 };
 use vect_db::{
     Database, ImageInput, PageSource, abi_of, decompile as decompile_of, frame as frame_of,
-    high as high_of, signature as signature_of, structure as structure_of,
+    high as high_of, open_with_pdb, sidecar_pdb, signature as signature_of,
+    structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -103,6 +106,15 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Типы функции: PDB TPI и вывод по High. Нет PDB — выведенные типы,
+    /// не ошибка. Функция, которую разобрать не удалось, тоже получает ответ
+    /// — с диагностикой и кодом выхода 0.
+    Types {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -147,6 +159,7 @@ fn main() -> Result<()> {
         Command::High { path, addr } => high(&path, addr),
         Command::Structure { path, addr } => structure(&path, addr),
         Command::Decompile { path, addr } => decompile(&path, addr),
+        Command::Types { path, addr } => types(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
@@ -157,7 +170,9 @@ fn main() -> Result<()> {
 /// нужны, чтобы открыть свежую базу.
 fn open(path: &str) -> Result<(Vec<u8>, Database, ImageInput)> {
     let file = std::fs::read(path).with_context(|| format!("reading {path}"))?;
-    let (db, img) = vect_db::open(&file).with_context(|| format!("parsing {path}"))?;
+    let pdb = sidecar_pdb(Path::new(path));
+    let (db, img) =
+        open_with_pdb(&file, pdb.as_deref()).with_context(|| format!("parsing {path}"))?;
     Ok((file, db, img))
 }
 
@@ -310,6 +325,19 @@ fn decompile(path: &str, addr: u64) -> Result<()> {
     }
     let bits = img.parsed(&db).bits();
     print!("{}", vect_print::decompile_text(path, bits, addr, decompile_of(&db, img, f)));
+    Ok(())
+}
+
+/// Типы функции — то же правило тотальности, что у `high`: не-код —
+/// ошибка, иначе текст даже при `done == false`. Нет PDB — не ошибка.
+fn types(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    print!("{}", vect_print::types(path, bits, addr, types_of(&db, img, f)));
     Ok(())
 }
 

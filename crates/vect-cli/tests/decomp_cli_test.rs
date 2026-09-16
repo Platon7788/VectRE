@@ -134,6 +134,21 @@ fn decompile_of_sign_prints_c_if_not_tree_words() {
     assert!(!stdout.contains("then:"), "{stdout}");
 }
 
+#[test]
+fn types_of_manhattan_prints_struct_point() {
+    let exe = corpus("structs-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let addr = addr_of(&exe, "manhattan");
+    let (stdout, stderr, ok) =
+        run(&["types".into(), exe.display().to_string(), format!("{addr:#x}")]);
+    assert!(ok, "exit failure: {stderr}");
+    assert!(stdout.contains(&format!("types of {addr:#x}")), "{stdout}");
+    assert!(stdout.contains("struct point"), "{stdout}");
+}
+
 /// Адрес, который не код, — единственная ошибка этих подкоманд: отвечать
 /// там не о чем. Всё остальное, включая отказ разбора, печатается ответом с
 /// кодом выхода 0.
@@ -144,7 +159,7 @@ fn an_address_that_is_not_code_is_an_error_for_both_subcommands() {
         eprintln!("skipping: {} is not built", exe.display());
         return;
     }
-    for sub in ["signature", "frame", "high", "structure", "decompile"] {
+    for sub in ["signature", "frame", "high", "structure", "decompile", "types"] {
         let (stdout, stderr, ok) = run(&[sub.into(), exe.display().to_string(), "0x1".into()]);
         assert!(!ok, "{sub}: expected failure, got {stdout}");
         assert!(stderr.contains("is not executable code"), "{sub}: {stderr}");

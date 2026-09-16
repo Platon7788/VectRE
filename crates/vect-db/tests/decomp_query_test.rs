@@ -18,7 +18,9 @@ use common::corpus::{Traps, corpus_dir};
 
 use vect_db::oracle::{PatchPlan, plan_patches};
 use vect_db::queries::{Function, call_purges, functions, stack_purge, vir_ssa};
-use vect_db::{Database, ImageInput, cap_cycle, decompile, frame, high, patch, signature};
+use vect_db::{
+    Database, ImageInput, cap_cycle, decompile, frame, high, open_with_pdb, patch, signature, types,
+};
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
 use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
@@ -626,6 +628,103 @@ fn decompile_of_sign_on_cond_x64_od_is_c_with_if() {
     assert!(d.value.text.contains("if ("), "{}", d.value.text);
     assert!(!d.value.text.contains("then:"), "{}", d.value.text);
     assert!(!d.value.spans.is_empty(), "spans: {:?}", d.value.spans);
+}
+
+// ── Задача C.6: `types` и `decompile` с PDB ─────────────────────────────────
+
+fn structs_x64_od() -> (Vec<u8>, Vec<u8>, u64) {
+    structs_x64_od_named("manhattan")
+}
+
+fn structs_x64_od_named(name: &str) -> (Vec<u8>, Vec<u8>, u64) {
+    let exe = corpus_dir().join("build").join("structs-x64-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let image = vect_image::Image::open(&file).unwrap();
+    let addr = addr_of(&pdb, image.base(), name);
+    (file, pdb, addr)
+}
+
+#[test]
+fn types_of_manhattan_without_pdb_infers_and_is_done() {
+    let (file, _, addr) = structs_x64_od();
+    let (db, img) = vect_db::open(&file).unwrap();
+    let t = types(&db, img, Function::new(&db, addr));
+    assert!(t.done, "{:?}", t.diagnostics);
+    assert!(t.diagnostics.is_empty(), "{:?}", t.diagnostics);
+    assert!(t.value.struct_named("T_0").is_some(), "{t:?}");
+    assert!(t.value.struct_named("point").is_none(), "{t:?}");
+}
+
+#[test]
+fn types_of_manhattan_with_pdb_has_point_and_is_done() {
+    let (file, pdb, addr) = structs_x64_od();
+    let (db, img) = open_with_pdb(&file, Some(&pdb)).unwrap();
+    let t = types(&db, img, Function::new(&db, addr));
+    assert!(t.done, "{:?}", t.diagnostics);
+    assert!(t.value.struct_named("point").is_some(), "{t:?}");
+}
+
+#[test]
+fn decompile_of_manhattan_with_pdb_prints_struct_point() {
+    let (file, pdb, addr) = structs_x64_od();
+    let (db, img) = open_with_pdb(&file, Some(&pdb)).unwrap();
+    let d = decompile(&db, img, Function::new(&db, addr));
+    assert!(d.value.text.contains("struct point"), "{}", d.value.text);
+    assert!(d.value.text.contains("a0->x"), "{}", d.value.text);
+}
+
+#[test]
+fn types_of_chain_sum_with_pdb_has_node_and_is_done() {
+    let (file, pdb, addr) = structs_x64_od_named("chain_sum");
+    let (db, img) = open_with_pdb(&file, Some(&pdb)).unwrap();
+    let t = types(&db, img, Function::new(&db, addr));
+    assert!(t.done, "{:?}", t.diagnostics);
+    assert!(t.value.struct_named("node").is_some(), "{t:?}");
+}
+
+#[test]
+fn decompile_of_chain_sum_with_pdb_prints_struct_node() {
+    let (file, pdb, addr) = structs_x64_od_named("chain_sum");
+    let (db, img) = open_with_pdb(&file, Some(&pdb)).unwrap();
+    let d = decompile(&db, img, Function::new(&db, addr));
+    assert!(d.value.text.contains("struct node"), "{}", d.value.text);
+    assert!(d.value.text.contains("->value"), "{}", d.value.text);
+    assert!(d.value.text.contains("->next"), "{}", d.value.text);
+}
+
+#[test]
+fn types_of_fill_with_pdb_has_mixed_and_is_done() {
+    let (file, pdb, addr) = structs_x64_od_named("fill");
+    let (db, img) = open_with_pdb(&file, Some(&pdb)).unwrap();
+    let t = types(&db, img, Function::new(&db, addr));
+    assert!(t.done, "{:?}", t.diagnostics);
+    assert!(t.value.struct_named("mixed").is_some(), "{t:?}");
+}
+
+#[test]
+fn decompile_of_fill_with_pdb_prints_struct_mixed() {
+    let (file, pdb, addr) = structs_x64_od_named("fill");
+    let (db, img) = open_with_pdb(&file, Some(&pdb)).unwrap();
+    let d = decompile(&db, img, Function::new(&db, addr));
+    assert!(d.value.text.contains("struct mixed"), "{}", d.value.text);
+}
+
+#[test]
+fn a_broken_pdb_is_pdbtypes_and_decompile_still_infers() {
+    let (file, _, addr) = structs_x64_od();
+    let (db, img) = open_with_pdb(&file, Some(b"not a pdb")).unwrap();
+    let t = types(&db, img, Function::new(&db, addr));
+    assert!(!t.done, "{:?}", t.diagnostics);
+    assert!(
+        t.diagnostics.iter().any(|d| d.kind == DiagnosticKind::PdbTypes),
+        "{:?}",
+        t.diagnostics
+    );
+    assert!(t.value.struct_named("T_0").is_some(), "{t:?}");
+    let d = decompile(&db, img, Function::new(&db, addr));
+    assert!(d.value.text.contains("struct T_0"), "{}", d.value.text);
+    assert!(d.value.text.contains("a0->f0"), "{}", d.value.text);
 }
 
 // ── Задача B4.6: ловушки ───────────────────────────────────────────────────

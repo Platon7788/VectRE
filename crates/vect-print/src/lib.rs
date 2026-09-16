@@ -285,6 +285,7 @@ use vect_decomp::{
     Abi, CallSite, Convention, Decompiled, Diagnostic, Frame, Partial, Region, RegionId, Rel, Slot,
     SlotKind, Structured, SwitchArm,
 };
+use vect_types::{Type, TypeId, TypeStore};
 
 /// Значок уверенности: подтверждённое печатается без пометки, чтобы глаз
 /// цеплялся за неподтверждённое, а не наоборот.
@@ -883,4 +884,83 @@ pub fn decompile_text(path: &str, bits: u32, addr: u64, d: &Partial<Decompiled>)
     }
     out.push_str(&diagnostics_text(&d.diagnostics));
     out
+}
+
+// ── Типы (стадия C) ──────────────────────────────────────────────────────────
+//
+// Текст `vectre types` и инструмента MCP `types` — одни и те же байты.
+// Полный TPI не валится: только пользовательские и выведенные `T_N`.
+
+/// Одна строка структуры — для `TypesOut.structs` и отладки.
+pub fn type_struct_line(store: &TypeStore, id: TypeId) -> Option<String> {
+    let Type::Struct { name, size, fields } = store.get(id) else {
+        return None;
+    };
+    if !printable_struct_name(name) {
+        return None;
+    }
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|f| format!("{} @{} {}", f.name, f.offset, type_name(store, f.ty)))
+        .collect();
+    Some(format!("struct {name} size {size} {{ {} }}", fields.join("; ")))
+}
+
+/// Текст подкоманды `types`.
+///
+/// `complete` / `partial` — из `done`. Нет PDB — выведенные `T_N`, не ошибка.
+pub fn types(path: &str, bits: u32, addr: u64, t: &Partial<TypeStore>) -> String {
+    let mut lines: Vec<String> =
+        t.value.iter().filter_map(|(id, _)| type_struct_line(&t.value, id)).collect();
+    lines.sort();
+    let mut out = format!(
+        "{path}: {bits}-bit, types of {addr:#x} ({})\n",
+        if t.done { "complete" } else { "partial" }
+    );
+    let _ = writeln!(out, "  structs: {}", lines.len());
+    for line in &lines {
+        let _ = writeln!(out, "    {line}");
+    }
+    out.push_str(&diagnostics_text(&t.diagnostics));
+    out
+}
+
+fn printable_struct_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("T_") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn type_name(store: &TypeStore, id: TypeId) -> String {
+    match store.get(id) {
+        Type::Int { signed: true, size: 1 } => "int8_t".to_owned(),
+        Type::Int { signed: true, size: 2 } => "int16_t".to_owned(),
+        Type::Int { signed: true, size: 4 } => "int32_t".to_owned(),
+        Type::Int { signed: true, size: 8 } => "int64_t".to_owned(),
+        Type::Int { signed: false, size: 1 } => "uint8_t".to_owned(),
+        Type::Int { signed: false, size: 2 } => "uint16_t".to_owned(),
+        Type::Int { signed: false, size: 4 } => "uint32_t".to_owned(),
+        Type::Int { signed: false, size: 8 } => "uint64_t".to_owned(),
+        Type::Int { signed, size } => {
+            format!("{}int{}_t", if *signed { "" } else { "u" }, size.saturating_mul(8))
+        }
+        Type::Float { size } if *size == 4 => "float".to_owned(),
+        Type::Float { .. } => "double".to_owned(),
+        Type::Ptr { pointee, .. } => format!("{} *", type_name(store, *pointee)),
+        Type::Struct { name, .. } => format!("struct {name}"),
+        Type::Void => "void".to_owned(),
+        Type::Unknown { size } => format!("unk:{size}"),
+        Type::Array { elem, count } => match count {
+            Some(n) => format!("{}[{n}]", type_name(store, *elem)),
+            None => format!("{}[]", type_name(store, *elem)),
+        },
+    }
 }

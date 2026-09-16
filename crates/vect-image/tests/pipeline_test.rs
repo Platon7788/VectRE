@@ -110,3 +110,33 @@ fn a_32_bit_image_yields_its_exact_call_graph() {
     assert_eq!((b.start, b.end), (third, ORIGIN + 15));
     assert!(b.succs.is_empty());
 }
+
+#[test]
+fn an_ordinal_only_export_is_a_function_seed() {
+    // x86, без `.pdata`: функция не зовётся и не именована. Её слот в
+    // AddressOfFunctions — единственная затравка, кроме точки входа, которая
+    // на неё не ссылается.
+    let text = vec![0xC3, 0x31, 0xC0, 0xC3]; // entry: ret; orphan: xor eax,eax; ret
+    let orphan = ORIGIN + 1;
+    let orphan_rva = (orphan - PREFERRED_BASE_32) as u32;
+    let file = pe_fixture::x86()
+        .with_text(text)
+        .with_exports(vec![Export { name: "", rva: orphan_rva }])
+        .build();
+
+    let image = Image::open(&file).expect("valid fixture");
+    let exports = image.exports();
+    assert_eq!(exports.len(), 1, "the nameless AddressOfFunctions slot is dropped");
+    assert_eq!(exports[0].addr, orphan);
+    assert_eq!(exports[0].ordinal, 1, "Base=1, index=0");
+    assert_eq!(exports[0].name, "ord_1");
+
+    let dis = Disassembler::new(image.bits()).expect("32");
+    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
+    seeds.extend(image.entry_point());
+    let functions = discover_functions(&image, &dis, &seeds, &[]);
+    assert!(
+        functions.contains(&orphan),
+        "ordinal-only export must be a function seed: {functions:x?}"
+    );
+}

@@ -11,16 +11,20 @@
 //! остаётся в PDB с сервера символов Microsoft, — и всё, чем можно судить
 //! `discover_functions` на системных DLL.
 //!
-//! На стадии C отсюда же придут типы; сегодня крейт — только про функции.
+//! Типы агрегатов — [`pdb_tpi`]: один проход TPI в граф `LF_STRUCTURE` /
+//! `LF_POINTER` / примитивов. Арену `TypeStore` собирает `vect-types`;
+//! `pdb2` в декомпилятор не копируется.
 
 #![forbid(unsafe_code)]
 
 use std::io::Cursor;
 
 use pdb2::{
-    FallibleIterator, Indirection, MachineType, PDB, PrimitiveKind, SymbolData, TypeData,
-    TypeFinder, TypeIndex,
+    FallibleIterator, MachineType, PDB, PrimitiveKind, SymbolData, TypeData, TypeFinder, TypeIndex,
 };
+
+mod tpi;
+pub use tpi::{TpiField, TpiGraph, TpiRec, pdb_tpi};
 
 /// Функция, как её описывает PDB.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,40 +376,13 @@ fn classify(idx: TypeIndex, finder: &TypeFinder<'_>, ptr_width: u32, depth: u8) 
     match data {
         TypeData::Primitive(pt) => {
             if let Some(ind) = pt.indirection {
-                return int(indirection_width(ind, ptr_width));
+                return int(crate::tpi::indirection_width(ind, ptr_width));
             }
-            match pt.kind {
-                PrimitiveKind::Char
-                | PrimitiveKind::UChar
-                | PrimitiveKind::RChar
-                | PrimitiveKind::I8
-                | PrimitiveKind::U8
-                | PrimitiveKind::Bool8
-                | PrimitiveKind::Char8 => int(1),
-                PrimitiveKind::WChar
-                | PrimitiveKind::RChar16
-                | PrimitiveKind::Short
-                | PrimitiveKind::UShort
-                | PrimitiveKind::I16
-                | PrimitiveKind::U16
-                | PrimitiveKind::Bool16 => int(2),
-                PrimitiveKind::Long
-                | PrimitiveKind::ULong
-                | PrimitiveKind::I32
-                | PrimitiveKind::U32
-                | PrimitiveKind::Bool32
-                | PrimitiveKind::HRESULT
-                | PrimitiveKind::RChar32 => int(4),
-                PrimitiveKind::Quad
-                | PrimitiveKind::UQuad
-                | PrimitiveKind::I64
-                | PrimitiveKind::U64
-                | PrimitiveKind::Bool64 => int(8),
-                PrimitiveKind::F32 => float(4),
-                PrimitiveKind::F64 => float(8),
-                PrimitiveKind::F80 => float(10),
-                PrimitiveKind::Void => None,
-                _ => agg(0),
+            match crate::tpi::primitive_kind_layout(pt.kind) {
+                Some(crate::tpi::Prim::Int { size, .. }) => int(u32::from(size)),
+                Some(crate::tpi::Prim::Float { size }) => float(u32::from(size)),
+                Some(crate::tpi::Prim::Void) => None,
+                None => agg(0),
             }
         }
         TypeData::Pointer(pt) => {
@@ -420,16 +397,5 @@ fn classify(idx: TypeIndex, finder: &TypeFinder<'_>, ptr_width: u32, depth: u8) 
         // Массив-параметр в C распадается в указатель.
         TypeData::Array(_) => int(ptr_width),
         _ => agg(0),
-    }
-}
-
-/// Ширина указателя-примитива по его `Indirection`; неизвестное — ширина образа.
-fn indirection_width(ind: Indirection, ptr_width: u32) -> u32 {
-    match ind {
-        Indirection::Near16 => 2,
-        Indirection::Near32 | Indirection::Far32 => 4,
-        Indirection::Near64 => 8,
-        Indirection::Near128 => 16,
-        _ => ptr_width,
     }
 }

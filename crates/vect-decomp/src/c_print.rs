@@ -1,14 +1,20 @@
-//! Печать подмножества C из дерева регионов (B4).
+//! Печать подмножества C из дерева регионов (B4, C типы).
 //!
 //! Ядро чистое: базы и salsa не видно. Вход — уже построенные [`HighFunc`],
 //! [`Structured`] и [`Signature`]. Пустое дерево — `#include <stdint.h>` и
 //! `/* empty */`. Имя функции — `sub_{addr:X}`. Параметры — `a0`… по
 //! [`VarOrigin::Param`]. Печатаются все [`Region`]; арифметика — с явным
 //! кастом размера, иначе промоции C ломают 8-битный wrap.
+//!
+//! С [`TypeStore`]: объявление `struct point { … }` один раз, параметр
+//! `struct point *a0`, доступ `a0->x` при совпадении смещения. PDB побеждает
+//! вывод `T_N`. Без типов — как B4.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vect_ir::{BlockId, OpCode};
+
+use vect_types::{Field, Type, TypeId, TypeStore};
 
 use crate::abi::Abi;
 use crate::diagnostic::Diagnostic;
@@ -57,14 +63,16 @@ impl Decompiled {
 /// Пустой [`Structured`] (нет корня) даёт заголовок `stdint` и `/* empty */`.
 /// `bits` задаёт ABI: слоты SP/FP и регистр возврата, чтобы кадр не печатался
 /// как запись по нулевому указателю.
+/// `types` — PDB или вывод [`crate::infer`]; нет типов — как B4 (`uintN_t` / смещения).
 pub fn emit_c(
     high: &HighFunc,
     st: &Structured,
     sig: &Signature,
     addr: u64,
     bits: u32,
+    types: Option<&TypeStore>,
 ) -> Decompiled {
-    let mut p = Printer::new(Abi::for_bits(bits));
+    let mut p = Printer::new(Abi::for_bits(bits), types);
     p.write("#include <stdint.h>\n");
     if bits == 32 {
         p.write(
@@ -82,12 +90,381 @@ pub fn emit_c(
     for opaque in collect_opaques(high, st, root) {
         p.write(&format!("void {}(void);\n", opaque_name(opaque)));
     }
+    if let Some(store) = types {
+        p.param_alias = crate::infer::param_aliases(high);
+        p.param_ty = bind_params(high, store, &p.param_alias);
+        emit_struct_defs(&mut p);
+    }
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
     emit_frame_slots(&mut p, high, sig);
     emit_region(&mut p, high, st, root, 1);
     p.write("}\n");
     p.finish()
+}
+
+/// Срез арены: структуры параметров этой функции и их поля, не весь TPI.
+/// Циклы (`node.next` → тот же id) сохраняются: placeholder intern, затем set.
+pub fn types_for_func(high: &HighFunc, store: &TypeStore) -> TypeStore {
+    let aliases = crate::infer::param_aliases(high);
+    let bound = bind_params(high, store, &aliases);
+    let roots: Vec<TypeId> = bound.values().copied().collect();
+    let ids = used_structs(store, &roots);
+    slice_store(store, &ids)
+}
+
+fn slice_store(store: &TypeStore, roots: &[TypeId]) -> TypeStore {
+    let mut needed = Vec::new();
+    let mut stack = roots.to_vec();
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        needed.push(id);
+        match store.get(id) {
+            Type::Struct { fields, .. } => stack.extend(fields.iter().map(|f| f.ty)),
+            Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => stack.push(*pointee),
+            _ => {}
+        }
+    }
+    let mut out = TypeStore::new();
+    let mut map = HashMap::new();
+    for &id in &needed {
+        map.insert(id, out.intern(Type::Unknown { size: 0 }));
+    }
+    for &id in &needed {
+        out.set(map[&id], remap_into(store.get(id), &map));
+    }
+    out
+}
+
+fn remap_into(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
+    let resolve = |id: TypeId| map.get(&id).copied().expect("TypeId interned in order");
+    match ty {
+        Type::Int { signed, size } => Type::Int { signed: *signed, size: *size },
+        Type::Float { size } => Type::Float { size: *size },
+        Type::Void => Type::Void,
+        Type::Unknown { size } => Type::Unknown { size: *size },
+        Type::Ptr { pointee, size } => Type::Ptr { pointee: resolve(*pointee), size: *size },
+        Type::Array { elem, count } => Type::Array { elem: resolve(*elem), count: *count },
+        Type::Struct { name, size, fields } => Type::Struct {
+            name: name.clone(),
+            size: *size,
+            fields: fields
+                .iter()
+                .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
+                .collect(),
+        },
+    }
+}
+
+fn bind_params(
+    high: &HighFunc,
+    store: &TypeStore,
+    aliases: &crate::infer::ParamAliases,
+) -> HashMap<usize, TypeId> {
+    let accesses = collect_param_accesses(high, aliases);
+    let mut cands: BTreeMap<usize, Vec<TypeId>> = BTreeMap::new();
+    for (idx, acc) in &accesses {
+        if acc.is_empty() {
+            continue;
+        }
+        let cs = struct_candidates(store, *idx, acc);
+        if !cs.is_empty() {
+            cands.insert(*idx, cs);
+        }
+    }
+    let mut freq: HashMap<TypeId, usize> = HashMap::new();
+    for ids in cands.values() {
+        for &id in ids {
+            *freq.entry(id).or_insert(0) += 1;
+        }
+    }
+    let mut out = HashMap::new();
+    for (idx, ids) in cands {
+        if let Some(id) = pick_struct(store, &ids, &freq) {
+            out.insert(idx, id);
+        }
+    }
+    out
+}
+
+fn collect_param_accesses(
+    high: &HighFunc,
+    aliases: &crate::infer::ParamAliases,
+) -> BTreeMap<usize, BTreeMap<u32, u16>> {
+    let mut fields: BTreeMap<usize, BTreeMap<u32, u16>> = BTreeMap::new();
+    let mut add = |addr: ExprId, size: u16| {
+        let Some((idx, offset)) = param_base(high, addr, aliases) else {
+            return;
+        };
+        fields
+            .entry(idx)
+            .or_default()
+            .entry(offset)
+            .and_modify(|old| *old = (*old).max(size))
+            .or_insert(size);
+    };
+    for e in &high.exprs {
+        if let ExprKind::Load { addr, size, class } = e
+            && *size > 0
+            && !matches!(class, AliasClass::Frame { .. })
+        {
+            add(*addr, *size);
+        }
+    }
+    for b in &high.blocks {
+        for s in &b.stmts {
+            if let Stmt::Store { addr, size, class, .. } = s
+                && *size > 0
+                && !matches!(class, AliasClass::Frame { .. })
+            {
+                add(*addr, *size);
+            }
+        }
+    }
+    fields
+}
+
+fn param_base(
+    high: &HighFunc,
+    addr: ExprId,
+    aliases: &crate::infer::ParamAliases,
+) -> Option<(usize, u32)> {
+    crate::infer::peel_param(high, addr, aliases)
+}
+
+fn struct_candidates(store: &TypeStore, idx: usize, acc: &BTreeMap<u32, u16>) -> Vec<TypeId> {
+    let t_name = format!("T_{idx}");
+    let mut out = Vec::new();
+    for (id, ty) in store.iter() {
+        let Type::Struct { name, fields, .. } = ty else { continue };
+        if name.as_str() != t_name && (is_inferred_name(name) || !is_user_struct_name(name)) {
+            continue;
+        }
+        if fields_cover(store, fields, acc) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn fields_cover(store: &TypeStore, fields: &[Field], acc: &BTreeMap<u32, u16>) -> bool {
+    acc.iter().all(|(&off, &sz)| {
+        fields.iter().any(|f| f.offset == off && type_size_of(store, f.ty) == Some(sz))
+    })
+}
+
+fn is_inferred_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("T_") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_user_struct_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !is_inferred_name(name)
+}
+
+fn pick_struct(store: &TypeStore, ids: &[TypeId], freq: &HashMap<TypeId, usize>) -> Option<TypeId> {
+    ids.iter().copied().min_by_key(|&id| {
+        let inferred = match store.get(id) {
+            Type::Struct { name, .. } if is_inferred_name(name) => 1u8,
+            _ => 0u8,
+        };
+        let nfields = match store.get(id) {
+            Type::Struct { fields, .. } => fields.len(),
+            _ => usize::MAX,
+        };
+        let rare = usize::MAX - freq.get(&id).copied().unwrap_or(0);
+        (inferred, rare, nfields, id.0)
+    })
+}
+
+fn type_size_of(store: &TypeStore, id: TypeId) -> Option<u16> {
+    match store.get(id) {
+        Type::Int { size, .. }
+        | Type::Float { size }
+        | Type::Ptr { size, .. }
+        | Type::Unknown { size } => Some(*size),
+        Type::Void => Some(0),
+        Type::Struct { size, .. } => u16::try_from(*size).ok(),
+        Type::Array { elem, count } => {
+            let es = type_size_of(store, *elem)?;
+            let n = (*count)?;
+            u16::try_from(u32::from(es).saturating_mul(n)).ok()
+        }
+    }
+}
+
+fn used_structs(store: &TypeStore, roots: &[TypeId]) -> Vec<TypeId> {
+    let mut out = Vec::new();
+    let mut stack: Vec<TypeId> = roots.to_vec();
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match store.get(id) {
+            Type::Struct { fields, .. } => {
+                out.push(id);
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => stack.push(*pointee),
+            _ => {}
+        }
+    }
+    out.sort_by_key(|id| id.0);
+    out
+}
+
+fn emit_struct_defs(p: &mut Printer) {
+    let Some(store) = p.types else {
+        return;
+    };
+    let roots: Vec<TypeId> = p.param_ty.values().copied().collect();
+    let ids = used_structs(store, &roots);
+    for id in ids {
+        emit_one_struct(p, id);
+    }
+}
+
+fn emit_one_struct(p: &mut Printer, id: TypeId) {
+    let Some(store) = p.types else {
+        return;
+    };
+    let Type::Struct { name, size, fields } = store.get(id) else {
+        return;
+    };
+    let name = name.clone();
+    let size = *size;
+    let mut fields = fields.clone();
+    fields.sort_by_key(|f| f.offset);
+    p.write("struct ");
+    p.write(&name);
+    p.write(" {\n");
+    let mut off = 0u32;
+    for f in &fields {
+        if f.offset > off {
+            emit_pad(p, off, f.offset - off);
+        }
+        p.write("    ");
+        emit_field_decl(p, f);
+        p.write(";\n");
+        let sz = p.types.and_then(|s| type_size_of(s, f.ty)).unwrap_or(0);
+        off = off.max(f.offset.saturating_add(u32::from(sz)));
+    }
+    if off < size {
+        emit_pad(p, off, size - off);
+    }
+    p.write("};\n");
+}
+
+fn emit_pad(p: &mut Printer, offset: u32, gap: u32) {
+    p.write("    uint8_t _pad");
+    p.write(&offset.to_string());
+    p.write("[");
+    p.write(&gap.to_string());
+    p.write("];\n");
+}
+
+fn emit_field_decl(p: &mut Printer, f: &Field) {
+    let Some(store) = p.types else {
+        p.write("uint32_t ");
+        p.write(&f.name);
+        return;
+    };
+    match store.get(f.ty) {
+        Type::Array { elem, count } => {
+            let elem = *elem;
+            let count = *count;
+            let ty = c_type_id(p, elem);
+            p.write(&ty);
+            p.write(" ");
+            p.write(&f.name);
+            p.write("[");
+            if let Some(n) = count {
+                p.write(&n.to_string());
+            }
+            p.write("]");
+        }
+        _ => {
+            let ty = c_type_id(p, f.ty);
+            p.write(&ty);
+            p.write(" ");
+            p.write(&f.name);
+        }
+    }
+}
+
+fn c_type_id(p: &Printer, id: TypeId) -> String {
+    let Some(store) = p.types else {
+        return "uint32_t".to_owned();
+    };
+    match store.get(id) {
+        Type::Int { signed, size } => int_name(*signed, *size).to_owned(),
+        Type::Float { size } if *size == 4 => "float".to_owned(),
+        Type::Float { .. } => "double".to_owned(),
+        Type::Ptr { pointee, .. } => format!("{} *", c_type_id(p, *pointee)),
+        Type::Struct { name, .. } => format!("struct {name}"),
+        Type::Void => "void".to_owned(),
+        Type::Unknown { size } => int_name(false, if *size == 0 { 8 } else { *size }).to_owned(),
+        Type::Array { elem, count } => match count {
+            Some(n) => format!("{}[{n}]", c_type_id(p, *elem)),
+            None => format!("{}[]", c_type_id(p, *elem)),
+        },
+    }
+}
+
+fn struct_ptr_ty(p: &Printer, sid: TypeId) -> String {
+    match p.types.map(|s| s.get(sid)) {
+        Some(Type::Struct { name, .. }) => format!("struct {name} *"),
+        _ => "void *".to_owned(),
+    }
+}
+
+fn try_emit_typed_mem(p: &mut Printer, high: &HighFunc, addr: ExprId, size: u16) -> bool {
+    let Some((index, offset)) = crate::infer::peel_param(high, addr, &p.param_alias) else {
+        return false;
+    };
+    let Some(&sid) = p.param_ty.get(&index) else {
+        return false;
+    };
+    let Some(store) = p.types else {
+        return false;
+    };
+    let base = format!("a{index}");
+    if let Type::Struct { fields, .. } = store.get(sid)
+        && let Some(f) = fields.iter().find(|f| f.offset == offset)
+        && type_size_of(store, f.ty) == Some(size)
+    {
+        let fname = f.name.clone();
+        p.write(&base);
+        p.write("->");
+        p.write(&fname);
+        return true;
+    }
+    p.write("*(");
+    p.write(tname(&p.abi, false, size));
+    p.write(" *)((uint8_t *)");
+    p.write(&base);
+    if offset == 0 {
+        p.write(")");
+    } else {
+        p.write(" + ");
+        p.write(&offset.to_string());
+        p.write(")");
+    }
+    true
 }
 
 fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
@@ -103,12 +480,16 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
         if i > 0 {
             p.write(", ");
         }
-        let ty = match high.vars.iter().find(|v| match v.origin {
-            VarOrigin::Param { index } => index == param.index,
-            _ => false,
-        }) {
-            Some(v) => c_type(v.hint, &p.abi),
-            None => c_type(TypeHint::Unknown { size: param.size }, &p.abi),
+        let ty = if let Some(&sid) = p.param_ty.get(&param.index) {
+            struct_ptr_ty(p, sid)
+        } else {
+            match high.vars.iter().find(|v| match v.origin {
+                VarOrigin::Param { index } => index == param.index,
+                _ => false,
+            }) {
+                Some(v) => c_type(v.hint, &p.abi),
+                None => c_type(TypeHint::Unknown { size: param.size }, &p.abi),
+            }
         };
         p.write(&ty);
         p.write(" ");
@@ -503,14 +884,16 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                 p.indent(indent);
                 let line = p.line;
                 let col_start = p.col;
-                if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
-                    p.write(&slot_c_name(offset));
-                } else {
-                    p.write("*(");
-                    p.write(tname(&p.abi, false, *size));
-                    p.write(" *)(");
-                    emit_expr(p, high, *addr);
-                    p.write(")");
+                if !try_emit_typed_mem(p, high, *addr, *size) {
+                    if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
+                        p.write(&slot_c_name(offset));
+                    } else {
+                        p.write("*(");
+                        p.write(tname(&p.abi, false, *size));
+                        p.write(" *)(");
+                        emit_expr(p, high, *addr);
+                        p.write(")");
+                    }
                 }
                 p.write(" = ");
                 emit_expr(p, high, *val);
@@ -558,14 +941,16 @@ fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
         ExprKind::Const { value, .. } => p.write(&value.to_string()),
         ExprKind::Load { addr, size, class } => {
-            if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
-                p.write(&slot_c_name(offset));
-            } else {
-                p.write("*(");
-                p.write(tname(&p.abi, false, *size));
-                p.write(" *)(");
-                emit_expr(p, high, *addr);
-                p.write(")");
+            if !try_emit_typed_mem(p, high, *addr, *size) {
+                if let Some(offset) = frame_slot(high, *addr, *class, &p.abi) {
+                    p.write(&slot_c_name(offset));
+                } else {
+                    p.write("*(");
+                    p.write(tname(&p.abi, false, *size));
+                    p.write(" *)(");
+                    emit_expr(p, high, *addr);
+                    p.write(")");
+                }
             }
         }
         ExprKind::Op { code, args, size } => emit_op(p, high, *code, args, *size),
@@ -1063,7 +1448,7 @@ fn int_name(signed: bool, size: u16) -> &'static str {
     }
 }
 
-struct Printer {
+struct Printer<'a> {
     text: String,
     spans: Vec<Span>,
     line: u32,
@@ -1074,10 +1459,13 @@ struct Printer {
     last_live: HashMap<u64, VarId>,
     last_src: HashMap<VarId, ExprId>,
     emitted_labels: HashSet<u32>,
+    types: Option<&'a TypeStore>,
+    param_ty: HashMap<usize, TypeId>,
+    param_alias: crate::infer::ParamAliases,
 }
 
-impl Printer {
-    fn new(abi: Abi) -> Self {
+impl<'a> Printer<'a> {
+    fn new(abi: Abi, types: Option<&'a TypeStore>) -> Self {
         Printer {
             text: String::new(),
             spans: Vec::new(),
@@ -1089,6 +1477,9 @@ impl Printer {
             last_live: HashMap::new(),
             last_src: HashMap::new(),
             emitted_labels: HashSet::new(),
+            types,
+            param_ty: HashMap::new(),
+            param_alias: crate::infer::ParamAliases::default(),
         }
     }
 

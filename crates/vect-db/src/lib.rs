@@ -76,6 +76,13 @@
 //! `Decompiled::empty()` с `Refusal`; диагностики дерева и печати сливаются,
 //! `done` ложен, если High или дерево частичны.
 //!
+//! Стадия C добавила [`types`] — арена типов функции: [`vect_decomp::infer`]
+//! по High и, если opener положил sidecar PDB в [`ImageInput::pdb`],
+//! [`vect_types::TypeStore::from_pdb`] (PDB побеждает вывод). Цикла нет.
+//! Нет PDB — выведенные типы, `done: true`, не ошибка. Битый PDB —
+//! `DiagnosticKind::PdbTypes`, печать как без PDB. [`decompile`] передаёт
+//! эту арену в [`vect_decomp::emit_c`].
+//!
 //! Задача 5 добавила [`signature`] — **первый цикличный запрос VectRE**.
 //! Сигнатура функции зависит от сигнатур её прямых вызываемых, а рекурсия в
 //! графе вызовов замыкает эту зависимость в цикл, поэтому запрос объявлен с
@@ -124,7 +131,7 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use decomp_query::{abi_of, cap_cycle, decompile, frame, high, signature, structure};
+pub use decomp_query::{abi_of, cap_cycle, decompile, frame, high, signature, structure, types};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
@@ -134,6 +141,7 @@ pub use ssa_census_query::{
     ssa_verdict,
 };
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use vect_image::Image;
@@ -141,10 +149,16 @@ use vect_image::Image;
 /// Разобранный образ — вход, а не запрос: он не меняется, и хранить его
 /// как `Arc` в поле входа дешевле, чем как результат запроса (спек §4.2).
 /// Длительность `HIGH` — выставляется в [`open`].
+///
+/// [`Self::pdb`] — байты sidecar `{path}.pdb`, если opener их нашёл; нет
+/// файла — `None`, и [`types`] выводит по High. Битый PDB — не здесь:
+/// разбор TPI в запросе, диагностика `PdbTypes`.
 #[salsa::input]
 pub struct ImageInput {
     #[returns(ref)]
     pub parsed: Arc<Image>,
+    #[returns(ref)]
+    pub pdb: Option<Arc<[u8]>>,
 }
 
 /// База, какой её видят запросы: salsa плюс карта страниц.
@@ -240,8 +254,14 @@ pub enum OpenError {
     NotAPe(#[from] vect_image::ImageError),
 }
 
+/// Байты sidecar `{path}.pdb`, если файл читается. Нет файла — `None`,
+/// не ошибка: [`types`] тогда выводит по High.
+pub fn sidecar_pdb(path: impl AsRef<Path>) -> Option<Vec<u8>> {
+    std::fs::read(path.as_ref().with_extension("pdb")).ok()
+}
+
 /// Открыть образ: разобрать PE, завести базу, нарезать исполняемые секции на
-/// страницы.
+/// страницы. PDB нет — [`types`] выведет по High.
 ///
 /// Длительности — при создании и навсегда, потому что сеттер salsa
 /// длительность поля сохраняет: `ImageInput.parsed` — `HIGH` (образ не
@@ -252,6 +272,12 @@ pub enum OpenError {
 /// бы его, а значение, ставшее менее долговечным, salsa по дате не
 /// откатывает — все читатели страницы пересчитали бы всё один раз.
 pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
+    open_with_pdb(file, None)
+}
+
+/// Открыть образ и, если даны, положить байты PDB во вход. Разбор TPI —
+/// в [`types`], не здесь: битый файл станет диагностикой, не `OpenError`.
+pub fn open_with_pdb(file: &[u8], pdb: Option<&[u8]>) -> Result<(Database, ImageInput), OpenError> {
     let image = Arc::new(Image::open(file)?);
     let executed: Arc<Mutex<Vec<String>>> = Default::default();
     let iterations: Arc<Mutex<Vec<(String, u32)>>> = Default::default();
@@ -275,8 +301,11 @@ pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
         }
     })));
     let mut db = Database { storage, pages: Arc::new(PageMap::default()), executed, iterations };
-    let img =
-        ImageInput::builder(image.clone()).parsed_durability(salsa::Durability::HIGH).new(&db);
+    let pdb = pdb.map(|b| Arc::<[u8]>::from(b.to_vec()));
+    let img = ImageInput::builder(image.clone(), pdb)
+        .parsed_durability(salsa::Durability::HIGH)
+        .pdb_durability(salsa::Durability::HIGH)
+        .new(&db);
     db.pages = Arc::new(PageMap::build(&db, &image));
     Ok((db, img))
 }

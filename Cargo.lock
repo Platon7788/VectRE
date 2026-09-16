@@ -2592,6 +2592,7 @@ dependencies = [
  "vect-lift",
  "vect-print",
  "vect-symbols",
+ "vect-types",
  "vect-vir-interp",
 ]
 
@@ -2611,6 +2612,7 @@ dependencies = [
  "vect-disasm",
  "vect-ir",
  "vect-lift",
+ "vect-types",
  "vect-vir-interp",
 ]
 
@@ -2629,6 +2631,7 @@ dependencies = [
  "iced-x86",
  "proptest",
  "rdex",
+ "remu64",
  "thiserror 2.0.20",
  "vect-analysis",
  "vect-disasm",
@@ -2690,6 +2693,7 @@ dependencies = [
  "vect-disasm",
  "vect-ir",
  "vect-lift",
+ "vect-types",
 ]
 
 [[package]]
@@ -2698,6 +2702,14 @@ version = "0.1.0"
 dependencies = [
  "pdb2",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "vect-types"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.20",
+ "vect-symbols",
 ]
 
 [[package]]

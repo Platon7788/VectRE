@@ -61,6 +61,15 @@ fn a_file_that_is_not_a_pe_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn a_native_subsystem_pe_is_not_a_parse_reject() {
+    // `.sys` is PE with IMAGE_SUBSYSTEM_NATIVE (1). Same parser as .exe/.dll.
+    let file = pe_fixture::x64().with_subsystem(1).build();
+    let image = Image::open(&file).expect("native subsystem is not a parse reject");
+    assert_eq!(image.bits(), 64);
+    assert_eq!(image.base(), pe_fixture::PREFERRED_BASE_64);
+}
+
+#[test]
 fn a_base_at_the_top_of_the_address_space_is_an_error_not_an_overflow() {
     let file = pe_fixture::x64().with_base(u64::MAX - 0x1000).build();
     assert!(Image::open(&file).is_err());

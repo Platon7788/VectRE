@@ -38,7 +38,7 @@ use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, 
 use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
 use vect_db::{
     abi_of, decompile as decompile_of, frame as frame_of, high as high_of,
-    signature as signature_of, structure as structure_of,
+    signature as signature_of, structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -53,7 +53,7 @@ use args::{
     ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut,
     PatchArgs, PatchItem, PatchOut, PatchesOut, ReexecutedOut, RetOut, SectionOut, SectionsOut,
     SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
-    StringsArgs, StringsOut, StructureOut, VirOut,
+    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -593,7 +593,7 @@ impl VectServer {
 
     #[tool(
         name = "exports",
-        description = "Экспорты образа: имя и адрес",
+        description = "Экспорты образа: имя, адрес и ординал",
         output_schema = schema_for_type::<ExportsOut>()
     )]
     async fn exports(
@@ -609,7 +609,7 @@ impl VectServer {
                     .parsed(db)
                     .exports()
                     .into_iter()
-                    .map(|e| ExportOut { name: e.name, addr: e.addr })
+                    .map(|e| ExportOut { name: e.name, addr: e.addr, ordinal: e.ordinal })
                     .collect();
                 let mut text = format!("{path}: {} exports\n", exports.len());
                 for e in &exports {
@@ -1205,6 +1205,46 @@ impl VectServer {
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
                     span_count: p.value.spans.len(),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "types",
+        description = "Типы функции: PDB TPI и вывод по High; текст — как `vectre types`. Нет PDB — выведенные типы, не ошибка. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        output_schema = schema_for_type::<TypesOut>()
+    )]
+    async fn types(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<TypesOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let p = types_of(db, img, f);
+                let text = vect_print::types(&path, bits, addr, p);
+                let mut structs: Vec<String> = p
+                    .value
+                    .iter()
+                    .filter_map(|(id, _)| vect_print::type_struct_line(&p.value, id))
+                    .collect();
+                structs.sort();
+                let out = TypesOut {
+                    addr,
+                    structs,
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
                 };
                 Ok((text, out))
             })

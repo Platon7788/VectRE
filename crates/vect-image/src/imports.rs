@@ -29,8 +29,12 @@ impl Image {
     /// отказывать в открытии из-за директории, которая коду не нужна, было
     /// бы хуже обоих.
     pub fn imports(&self) -> Vec<Import> {
+        let Some(pe) = self.pe() else {
+            // Minidump: mapped IAT pages may be absent; empty, not a hang.
+            return Vec::new();
+        };
         let base = self.base();
-        let mut out: Vec<Import> = read_pe_imports(self.pe())
+        let mut out: Vec<Import> = read_pe_imports(pe)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|i| {

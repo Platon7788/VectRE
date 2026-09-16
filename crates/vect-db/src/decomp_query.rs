@@ -27,8 +27,16 @@
 //! — пустое дерево с `Refusal`, как у [`high`].
 //!
 //! [`decompile`] — печать C из дерева (B4). Цикла нет: читает [`structure`],
-//! [`high`] и [`signature`], зовёт [`emit_c`]. `vect-print` не зовётся
-//! (цикл `vect-print` → `vect-db`). Отказ Low/SSA — пустой текст с `Refusal`.
+//! [`high`], [`signature`] и [`types`], зовёт [`emit_c`]. `vect-print` не
+//! зовётся (цикл `vect-print` → `vect-db`). Отказ Low/SSA — пустой текст с
+//! `Refusal`.
+//!
+//! [`types`] — арена типов функции (C). Цикла нет: читает [`high`] и
+//! sidecar PDB из [`ImageInput::pdb`]. Нет PDB — [`infer`], `done: true`.
+//! PDB есть — `from_pdb` побеждает вывод (правило печати задачи 5). Битый
+//! PDB — `PdbTypes`, арена как без PDB.
+
+use std::collections::HashMap;
 
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame};
@@ -36,9 +44,10 @@ use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
 use vect_decomp::{
     Budget, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured,
-    build_structure, emit_c, simplify,
+    build_structure, emit_c, infer, simplify, types_for_func,
 };
 use vect_ir::{OpCode, Operand, SsaFunc};
+use vect_types::{Field, Type, TypeId, TypeStore};
 
 use crate::calls_query::call_graph;
 use crate::queries::{Function, functions, vir_low, vir_ssa};
@@ -189,18 +198,115 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     p
 }
 
-/// Напечатанный C функции `f` (B4): [`emit_c`] из High, дерева и сигнатуры.
+/// Арена типов функции `f` (C): [`infer`] по High и, если есть, TPI PDB.
 ///
-/// **Не цикличный.** Читает [`structure`] (а через него [`high`]) и
-/// [`signature`], но `decompile` вызываемых не спрашивает. Ядро печати
-/// salsa не видит: запрос зовёт [`vect_decomp::emit_c`], не `vect-print`
-/// (цикл `vect-print` → `vect-db`).
+/// **Не цикличный.** Читает [`high`], sidecar PDB с диска через
+/// [`ImageInput::pdb`] (байты кладёт opener). `types` вызываемых не
+/// спрашивает. PDB на образ мемоизируется отдельно, не на каждую функцию.
+///
+/// Нет PDB — выведенные типы, `done` как у High (на полном High — `true`),
+/// не ошибка. PDB есть — `from_pdb` в той же арене, что вывод: печать
+/// выбирает пользовательское имя (`point`, не `T_0`). Битый PDB —
+/// `PdbTypes` и арена как без PDB. Отказ Low/SSA — пустая арена с
+/// `Refusal`, как у [`high`].
+#[salsa::tracked(returns(ref))]
+pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<TypeStore> {
+    let entry = f.entry(db);
+    if let Some(r) = vir_low(db, img, f).refused.first() {
+        return Partial::partial(
+            TypeStore::new(),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
+        );
+    }
+    if let Err(e) = vir_ssa(db, img, f) {
+        return Partial::partial(
+            TypeStore::new(),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+        );
+    }
+    let h = high(db, img, f);
+    let inferred = infer(&h.value);
+    let pdb = pdb_type_store(db, img);
+    let merged = match &pdb.value {
+        Some(store) => merge_pdb_over_infer(store, &inferred),
+        None => inferred,
+    };
+    let value = types_for_func(&h.value, &merged);
+    let mut diagnostics = h.diagnostics.clone();
+    if !pdb.diagnostics.is_empty() {
+        diagnostics.extend(pdb.diagnostics.iter().cloned());
+    }
+    Partial { value, done: h.done && pdb.done, diagnostics }
+}
+
+/// TPI образа: один раз на `ImageInput`, не на функцию. Нет байт — `None`
+/// и `done`. Битый файл — `None` с `PdbTypes` по базе образа.
+#[salsa::tracked(returns(ref))]
+fn pdb_type_store(db: &dyn Db, img: ImageInput) -> Partial<Option<TypeStore>> {
+    let Some(bytes) = img.pdb(db) else {
+        return Partial::complete(None);
+    };
+    match TypeStore::from_pdb(bytes) {
+        Ok(store) => Partial::complete(Some(store)),
+        Err(e) => Partial::partial(
+            None,
+            Diagnostic {
+                kind: DiagnosticKind::PdbTypes,
+                addr: img.parsed(db).base(),
+                message: e.to_string(),
+            },
+        ),
+    }
+}
+
+/// PDB в арену, затем вывод: печать предпочтёт пользовательское имя.
+fn merge_pdb_over_infer(pdb: &TypeStore, inferred: &TypeStore) -> TypeStore {
+    let mut store = pdb.clone();
+    intern_all(&mut store, inferred);
+    store
+}
+
+fn intern_all(dst: &mut TypeStore, src: &TypeStore) {
+    let mut map = HashMap::with_capacity(src.len());
+    for (id, ty) in src.iter() {
+        let mapped = remap_type(ty, &map);
+        map.insert(id, dst.intern(mapped));
+    }
+}
+
+fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
+    let resolve = |id: TypeId| map.get(&id).copied().expect("TypeId interned in order");
+    match ty {
+        Type::Int { signed, size } => Type::Int { signed: *signed, size: *size },
+        Type::Float { size } => Type::Float { size: *size },
+        Type::Void => Type::Void,
+        Type::Unknown { size } => Type::Unknown { size: *size },
+        Type::Ptr { pointee, size } => Type::Ptr { pointee: resolve(*pointee), size: *size },
+        Type::Array { elem, count } => Type::Array { elem: resolve(*elem), count: *count },
+        Type::Struct { name, size, fields } => Type::Struct {
+            name: name.clone(),
+            size: *size,
+            fields: fields
+                .iter()
+                .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
+                .collect(),
+        },
+    }
+}
+
+/// Напечатанный C функции `f` (B4/C): [`emit_c`] из High, дерева, сигнатуры и [`types`].
+///
+/// **Не цикличный.** Читает [`structure`] (а через него [`high`]),
+/// [`signature`] и [`types`], но `decompile` вызываемых не спрашивает. Ядро
+/// печати salsa не видит: запрос зовёт [`vect_decomp::emit_c`], не
+/// `vect-print` (цикл `vect-print` → `vect-db`).
 ///
 /// Отказ лифтера проверяется первым, как у [`structure`]: его диагностика
 /// называет инструкцию, а отказ построителя SSA на той же причине — только
 /// общее «функция поднята не целиком». И то и другое — [`Decompiled::empty`]
-/// с `Refusal` (спек §5.1). Иначе диагностики дерева (уже со слитыми High)
-/// и печати сливаются; `done` ложен, если High или дерево частичны.
+/// с `Refusal` (спек §5.1). Иначе диагностики дерева (уже со слитыми High),
+/// типов и печати сливаются; `done` ложен, если High, дерево или типы
+/// частичны.
 #[salsa::tracked(returns(ref))]
 pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Decompiled> {
     let entry = f.entry(db);
@@ -219,9 +325,13 @@ pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     let h = high(db, img, f);
     let st = structure(db, img, f);
     let sig = signature(db, img, f);
+    let t = types(db, img, f);
     let bits = img.parsed(db).bits();
-    let emitted = emit_c(&h.value, &st.value, &sig.value, entry, bits);
+    let emitted = emit_c(&h.value, &st.value, &sig.value, entry, bits, Some(&t.value));
     let mut diagnostics = st.diagnostics.clone();
+    if !t.diagnostics.is_empty() {
+        diagnostics.extend(t.diagnostics.iter().cloned());
+    }
     if !emitted.diagnostics.is_empty() {
         diagnostics.extend(emitted.diagnostics.iter().cloned());
     }
@@ -231,7 +341,7 @@ pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
             spans: emitted.spans,
             diagnostics: diagnostics.clone(),
         },
-        done: h.done && st.done && emitted.diagnostics.is_empty(),
+        done: h.done && st.done && t.done && emitted.diagnostics.is_empty(),
         diagnostics,
     }
 }

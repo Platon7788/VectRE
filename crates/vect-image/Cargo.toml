@@ -9,6 +9,8 @@ publish.workspace      = true
 
 [dependencies]
 rdex.workspace          = true
+# `MinidumpMemory` отдаёт `remu64::Permission` на захваченных диапазонах.
+remu64.workspace        = true
 thiserror.workspace     = true
 vect-analysis.workspace = true
 # `Segment` карты памяти оракула 2 (`impl From<&Image> for ImageMap`).

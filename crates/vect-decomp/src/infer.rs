@@ -1,0 +1,294 @@
+//! Вывод типов по Load/Store High без PDB.
+//!
+//! Каждый доступ `base+const` размера n даёт поле `f{offset}` на структуре
+//! `T_N` параметра-указателя. Копия параметра через Assign (`s8 = a0`) —
+//! тот же параметр. Целый параметр без памяти не становится `char *`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use vect_ir::OpCode;
+use vect_types::{Field, Type, TypeStore};
+
+use crate::high::{AliasClass, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId, VarOrigin};
+
+/// Типы агрегатов по Load/Store High. PDB сюда не входит.
+pub fn infer(high: &HighFunc) -> TypeStore {
+    let aliases = param_aliases(high);
+    let mut fields: BTreeMap<usize, BTreeMap<u32, u16>> = BTreeMap::new();
+    let mut ptr_size: BTreeMap<usize, u16> = BTreeMap::new();
+
+    for e in &high.exprs {
+        if let ExprKind::Load { addr, size, class } = e
+            && *size > 0
+            && !matches!(class, AliasClass::Frame { .. })
+        {
+            record(high, *addr, *size, &aliases, &mut fields, &mut ptr_size);
+        }
+    }
+    for b in &high.blocks {
+        for s in &b.stmts {
+            if let Stmt::Store { addr, size, class, .. } = s
+                && *size > 0
+                && !matches!(class, AliasClass::Frame { .. })
+            {
+                record(high, *addr, *size, &aliases, &mut fields, &mut ptr_size);
+            }
+        }
+    }
+
+    let mut store = TypeStore::new();
+    for (idx, by_off) in fields {
+        if by_off.is_empty() {
+            continue;
+        }
+        let mut layout = Vec::new();
+        let mut end = 0u32;
+        for (offset, size) in by_off {
+            let ty = store.intern(Type::Int { signed: true, size });
+            layout.push(Field { name: format!("f{offset}"), offset, ty });
+            end = end.max(offset.saturating_add(u32::from(size)));
+        }
+        let sid =
+            store.intern(Type::Struct { name: format!("T_{idx}"), size: end, fields: layout });
+        let psz = ptr_size.get(&idx).copied().filter(|&s| s == 4 || s == 8).unwrap_or(8);
+        store.intern(Type::Ptr { pointee: sid, size: psz });
+    }
+    store
+}
+
+fn record(
+    high: &HighFunc,
+    addr: ExprId,
+    size: u16,
+    aliases: &ParamAliases,
+    fields: &mut BTreeMap<usize, BTreeMap<u32, u16>>,
+    ptr_size: &mut BTreeMap<usize, u16>,
+) {
+    let Some((idx, offset, psz)) = param_base_offset(high, addr, aliases) else {
+        return;
+    };
+    fields
+        .entry(idx)
+        .or_default()
+        .entry(offset)
+        .and_modify(|old| *old = (*old).max(size))
+        .or_insert(size);
+    ptr_size.entry(idx).or_insert(psz);
+}
+
+/// Копии параметра-указателя: `Param` и слот кадра, куда его записали.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParamAliases {
+    by_var: HashMap<VarId, usize>,
+    by_frame: HashMap<i64, usize>,
+}
+
+impl ParamAliases {
+    pub(crate) fn of(&self, high: &HighFunc, var: VarId) -> Option<usize> {
+        if let Some(&i) = self.by_var.get(&var) {
+            return Some(i);
+        }
+        match high.vars.get(var.index()).map(|v| v.origin) {
+            Some(VarOrigin::Param { index }) => Some(index),
+            Some(VarOrigin::Frame { offset }) => self.of_frame(offset),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn of_frame(&self, offset: i64) -> Option<usize> {
+        self.by_frame.get(&offset).copied()
+    }
+}
+
+/// Копии параметра-указателя: сам `Param` и `Assign` dst ← этот параметр.
+pub(crate) fn param_aliases(high: &HighFunc) -> ParamAliases {
+    let mut m = HashMap::new();
+    for v in &high.vars {
+        if let VarOrigin::Param { index } = v.origin {
+            m.insert(v.id, index);
+        }
+    }
+    let mut poison = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &high.blocks {
+            for s in &b.stmts {
+                let Stmt::Assign { dst, src, .. } = s else { continue };
+                if poison.contains(dst) {
+                    continue;
+                }
+                let Some(idx) = expr_param(high, *src, &m) else { continue };
+                match m.get(dst) {
+                    Some(&old) if old == idx => {}
+                    Some(_) => {
+                        m.remove(dst);
+                        poison.insert(*dst);
+                        changed = true;
+                    }
+                    None => {
+                        m.insert(*dst, idx);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut by_frame = HashMap::new();
+    let mut frame_poison = HashSet::new();
+    for v in &high.vars {
+        let VarOrigin::Frame { offset } = v.origin else { continue };
+        let Some(&idx) = m.get(&v.id) else { continue };
+        if frame_poison.contains(&offset) {
+            continue;
+        }
+        match by_frame.get(&offset) {
+            Some(&old) if old != idx => {
+                by_frame.remove(&offset);
+                frame_poison.insert(offset);
+            }
+            None => {
+                by_frame.insert(offset, idx);
+            }
+            _ => {}
+        }
+    }
+    let params: HashSet<usize> = high
+        .vars
+        .iter()
+        .filter_map(|v| match v.origin {
+            VarOrigin::Param { index } => Some(index),
+            _ => None,
+        })
+        .collect();
+    let ptr = high
+        .vars
+        .iter()
+        .find_map(|v| match v.origin {
+            VarOrigin::Param { .. } => Some(hint_size(v.hint)),
+            _ => None,
+        })
+        .filter(|&s| s == 4 || s == 8)
+        .unwrap_or(8);
+    for v in &high.vars {
+        let VarOrigin::Frame { offset } = v.origin else { continue };
+        let Some(idx) = home_index(offset, ptr) else { continue };
+        if !params.contains(&idx) {
+            continue;
+        }
+        m.entry(v.id).or_insert(idx);
+        by_frame.entry(offset).or_insert(idx);
+    }
+    let mut seed_frame = |offset: i64| {
+        let Some(idx) = home_index(offset, ptr) else { return };
+        if params.contains(&idx) {
+            by_frame.entry(offset).or_insert(idx);
+        }
+    };
+    for e in &high.exprs {
+        if let ExprKind::Load { class: AliasClass::Frame { offset }, .. } = e {
+            seed_frame(*offset);
+        }
+    }
+    for b in &high.blocks {
+        for s in &b.stmts {
+            if let Stmt::Store { class: AliasClass::Frame { offset }, .. } = s {
+                seed_frame(*offset);
+            }
+        }
+    }
+    ParamAliases { by_var: m, by_frame }
+}
+
+fn home_index(offset: i64, ptr: u16) -> Option<usize> {
+    let ptr = i64::from(ptr);
+    if offset <= 0 || ptr == 0 || offset % ptr != 0 {
+        return None;
+    }
+    usize::try_from(offset / ptr - 1).ok()
+}
+
+fn expr_param(high: &HighFunc, e: ExprId, aliases: &HashMap<VarId, usize>) -> Option<usize> {
+    match high.expr(e) {
+        ExprKind::Var(v) => aliases.get(v).copied(),
+        ExprKind::Op {
+            code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
+            args,
+            ..
+        } if !args.is_empty() => expr_param(high, args[0], aliases),
+        _ => None,
+    }
+}
+
+fn param_base_offset(
+    high: &HighFunc,
+    addr: ExprId,
+    aliases: &ParamAliases,
+) -> Option<(usize, u32, u16)> {
+    let (idx, offset) = peel_param(high, addr, aliases)?;
+    let psz = high
+        .vars
+        .iter()
+        .find_map(|v| match v.origin {
+            VarOrigin::Param { index } if index == idx => Some(hint_size(v.hint)),
+            _ => None,
+        })
+        .unwrap_or(8);
+    Some((idx, offset, psz))
+}
+
+/// База `param+const`: переменная параметра, слот дома или Load этого слота.
+pub(crate) fn peel_param(
+    high: &HighFunc,
+    e: ExprId,
+    aliases: &ParamAliases,
+) -> Option<(usize, u32)> {
+    peel_param_acc(high, e, 0, aliases)
+}
+
+fn peel_param_acc(
+    high: &HighFunc,
+    e: ExprId,
+    acc: u64,
+    aliases: &ParamAliases,
+) -> Option<(usize, u32)> {
+    match high.expr(e) {
+        ExprKind::Var(v) => Some((aliases.of(high, *v)?, u32::try_from(acc).ok()?)),
+        ExprKind::Load { class: AliasClass::Frame { offset }, .. } => {
+            Some((aliases.of_frame(*offset)?, u32::try_from(acc).ok()?))
+        }
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+            match (const_value(high, args[0]), const_value(high, args[1])) {
+                (Some(c), None) => peel_param_acc(high, args[1], acc.saturating_add(c), aliases),
+                (None, Some(c)) => peel_param_acc(high, args[0], acc.saturating_add(c), aliases),
+                _ => None,
+            }
+        }
+        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+            let c = const_value(high, args[1])?;
+            peel_param_acc(high, args[0], acc.saturating_sub(c), aliases)
+        }
+        ExprKind::Op {
+            code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
+            args,
+            ..
+        } if !args.is_empty() => peel_param_acc(high, args[0], acc, aliases),
+        _ => None,
+    }
+}
+
+fn hint_size(hint: TypeHint) -> u16 {
+    match hint {
+        TypeHint::Unsigned { size }
+        | TypeHint::Signed { size }
+        | TypeHint::Pointer { size }
+        | TypeHint::Unknown { size } => size,
+    }
+}
+
+fn const_value(high: &HighFunc, e: ExprId) -> Option<u64> {
+    match high.expr(e) {
+        ExprKind::Const { value, .. } => Some(*value),
+        _ => None,
+    }
+}
