@@ -569,6 +569,33 @@ fn sign_on_cond_x86_od_compiles_and_oracle3_is_zero() {
     assert_eq!(completed, 32, "sign x86: все 32 состояния дошли до ret");
 }
 
+/// G Task 2: `trap_opaque` на `traps-x64-Od` компилируется, 3 = 0 на 32.
+#[test]
+fn trap_opaque_on_traps_x64_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("traps-x64-Od.exe", "trap_opaque");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "trap_opaque без циклов: не должен исчерпать топливо");
+    assert_eq!(completed, 32, "trap_opaque: все 32 состояния дошли до ret");
+}
+
+#[test]
+fn trap_opaque_on_traps_x86_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    if find_msvc(32).is_none() {
+        eprintln!("MSVC x86 не найден, trap_opaque x86 пропущен");
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_opaque");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "trap_opaque без циклов: не должен исчерпать топливо");
+    assert_eq!(completed, 32, "trap_opaque x86: все 32 состояния дошли до ret");
+}
+
 /// Саботаж принтера: then/else в напечатанном `sign` расходятся с оригиналом.
 #[test]
 fn printed_sign_swapped_if_diverges() {

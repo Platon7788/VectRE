@@ -197,7 +197,6 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
         p.done = false;
     }
     if !h.diagnostics.is_empty() {
-        p.done = false;
         let mut all = h.diagnostics.clone();
         all.append(&mut p.diagnostics);
         p.diagnostics = all;

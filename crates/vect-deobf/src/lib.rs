@@ -2,18 +2,19 @@
 //!
 //! Salsa нет, rayon нет, базу не видит. [`deobf`] зовётся из `high()` после
 //! `simplify`. Порядок внутри: MBA → opaque → jump-table → unflatten → vm.
-//! Opaque / unflatten / vm в этой задаче — no-op.
+//! Jump-table / unflatten / vm в этой задаче — no-op.
 
 #![forbid(unsafe_code)]
 
 mod mba;
+mod opaque;
 
 use vect_analysis::CodeSource;
 use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, HighFunc, Meter};
 use vect_ir::SsaFunc;
 
-/// Пробить обфускацию в `high`. MBA — пакет именованных тождеств; остальные
-/// шаги пока пустые. Исчерпание [`Meter`] останавливает следующие шаги,
+/// Пробить обфускацию в `high`. MBA — пакет именованных тождеств; opaque —
+/// алгебра по модулю 2. Исчерпание [`Meter`] останавливает следующие шаги,
 /// уже сделанное не откатывается.
 pub fn deobf(
     high: &mut HighFunc,
@@ -29,6 +30,10 @@ pub fn deobf(
     if let Err(e) = mba::apply(high, meter) {
         diags.push(budget_diag(high, e));
         return diags;
+    }
+    match opaque::apply(high, meter) {
+        Ok(ds) => diags.extend(ds),
+        Err(e) => diags.push(budget_diag(high, e)),
     }
     diags
 }

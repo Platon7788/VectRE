@@ -38,3 +38,33 @@ warnings`, `cargo test -p vect-deobf` (5 ok), `cargo test -p vect-decomp`
 Отклонение от egg: пакет — структурный matcher, не второй `HighLang`.
 B2 e-graph в `high_simplify` не трогали; Or там всё равно `Other`.
 
+### Задача 2 — opaque predicates; `trap_opaque` → `x+5`, oracle3 = 0
+
+`opaque.rs` после MBA в том же `deobf()`. Алгебра по модулю 2, без z3:
+LSB как АНФ; `x*(x+1)` чётно. `% 2` — `IntSRem`/`IntRem`, MSVC x64
+`cdq`/`and 1`/`xor`/`sub`, MSVC x86 `and 0x80000001` + `jns` +
+`((t-1)|-2)+1` и φ. Доказанный `Branch` → безусловный на живую руку,
+мёртвая рука недостижима. Недоказанная ветка остаётся веткой.
+
+Диагностика `OpaquePredicate` message содержит `recovered`. `high.done`
+остаётся true (не BudgetExhausted). `structure()` больше не ставит
+`done=false` только из-за непустых диагностик High: recovered не делает
+дерево частичным. CFG-тест `trap_opaque_both_arms_*` не трогали.
+
+TDD: RED `trap_opaque_decompile_is_x_plus_5` (else жив, 23130 в C).
+GREEN: C без `5A5A`/`23130`, есть `+5`, `done=true`, recovered.
+Синтетика `vect-deobf`: consecutive product складывает junk; `x&1`
+остаётся веткой. leftover High / named 2″ не расширяли. `leftover_sf`
+зелёный.
+
+oracle3 `trap_opaque` × `traps-{x64,x86}-Od.exe` = 0 (cl есть).
+x86 C ещё содержит `If` идиомы `% 2` (`jns`), не мёртвый `else` с
+`^ 0x5A5A`. x64 — линейный Seq.
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-deobf` (7 ok), focused
+`trap_opaque_decompile_is_x_plus_5`, oracle3 trap_opaque ×2,
+`structure_gate` trap_*, leftover_sf.
+
+Фаза G не закрыта: unflatten / vm / jump-table / CLI+MCP 31 впереди.
+

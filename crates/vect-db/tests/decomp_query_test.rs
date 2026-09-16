@@ -787,6 +787,39 @@ fn every_trap_function_decompiles_without_panicking() {
     });
 }
 
+/// G Task 2: `trap_opaque` — C семантики `x+5`, без мёртвого `0x5A5A` / 23130.
+#[test]
+fn trap_opaque_decompile_is_x_plus_5() {
+    Traps::each(|t| {
+        let d = decompile(&t.db, t.img, t.function("trap_opaque"));
+        let text = &d.value.text;
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            !lower.contains("5a5a") && !text.contains("23130"),
+            "{} trap_opaque: мёртвый else жив:\n{text}",
+            t.arch
+        );
+        assert!(d.done, "{} trap_opaque: done=false {:?}", t.arch, d.diagnostics);
+        assert!(
+            d.diagnostics.iter().any(|diag| {
+                diag.kind == DiagnosticKind::OpaquePredicate && diag.message.contains("recovered")
+            }),
+            "{} trap_opaque: нет OpaquePredicate recovered: {:?}",
+            t.arch,
+            d.diagnostics
+        );
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("+5")
+                || compact.contains("+(int32_t)5")
+                || compact.contains("+(uint32_t)5"),
+            "{} trap_opaque: нет x+5:\n{text}",
+            t.arch
+        );
+        eprintln!("{} trap_opaque: done={} bytes={} recovered", t.arch, d.done, text.len());
+    });
+}
+
 /// `trap_flatten` / `trap_vm`: в C есть `switch`, тело не линейное `return n * 3 + 1`.
 #[test]
 fn trap_flatten_and_vm_print_switch_not_linear_times3() {
