@@ -364,3 +364,25 @@ lua Goto unnamed **0**. Switch-* 2″ зелёные. `runargs` по-прежн�
 Ворота: `cargo test -p vect-db --release --test frame_gate -- --test-threads=1`;
 `leftover_sf`.
 
+## Strengthening — signature_gate lua floors after jump-table CFG edges
+
+Коммит `fix(signature): lua floors after jump-table CFG edges`.
+Не merge. Не push. remu64 не правили. leftover High **11** / named 2″ **3**
+не расширяли. Вывод соглашения не меняли.
+
+Не слепой потолок. Сверка с CFG без рёбер таблицы: false-fastcall на
+x86-O2/Od **85 / 231** как без рёбер (не ecx-scratch → новый Fastcall).
+Пять красных клеток — замер минус 0.01:
+
+- x86-O2/Od: +10 отказов `FrameUnbalanced` на switch, чьи руки зовут
+  noreturn (`read_string` / `simpleexp` / `luaT_trybinTM` / `luaV_equalobj`
+  / `luaK_posfix` / … — та же причина, что потолок кадра). Отказ — промах
+  во всех колонках, отсюда conv/count/noreturn.
+- x64-Od strict: case-scratch `r8`/`r9` завышает confirmed
+  (`luaV_execute` 4 vs 2, `statement` 4 vs 1). Игнор table-arm регистров
+  ломает настоящие параметры, живые только в case (`intarith` v1/v2).
+
+Остальные строки `FLOORS` не трогали.
+
+Ворота: `cargo test -p vect-db --release --test signature_gate -- --test-threads=1`.
+
