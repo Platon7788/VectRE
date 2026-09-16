@@ -13,9 +13,11 @@ use common::corpus::*;
 
 use vect_analysis::oracle2::{FUEL, seed_machine};
 use vect_db::queries::{Function, functions, image_map, vir_low, vir_ssa};
-use vect_db::{Comparison, ImageInput, SsaVerdict, high, ssa_verdict};
-use vect_decomp::eval_high;
-use vect_ir::Varnode;
+use vect_db::{Comparison, ImageInput, SsaVerdict, frame, high, signature, ssa_verdict};
+use vect_decomp::{
+    Abi, Budget, DiagnosticKind, HighFunc, Meter, Profile, build_high, eval_high, simplify,
+};
+use vect_ir::{SsaFunc, Varnode};
 use vect_lift::x86::regfile;
 use vect_symbols::{PdbFunction, pdb_modules};
 use vect_vir_interp::states::{DATA, PAGE, states};
@@ -52,6 +54,35 @@ fn is_named_leftover(bin: &str, func: &str) -> bool {
             // rax: не fuel
             | ("lua-x64-O2.exe", "getfield")
     )
+}
+
+fn recovered_cff_or_vm(diags: &[vect_decomp::Diagnostic]) -> bool {
+    diags.iter().any(|d| {
+        matches!(d.kind, DiagnosticKind::Flattening | DiagnosticKind::VmDispatcher)
+            && d.message.contains("recovered")
+    })
+}
+
+/// Unflatten/VM rewrite drops BranchInd succs; 2′ compares the CFG SSA has.
+fn high_without_unflatten_vm(
+    db: &vect_db::Database,
+    img: ImageInput,
+    f: Function<'_>,
+    ssa: &SsaFunc,
+    bits: u32,
+) -> HighFunc {
+    let budget = Budget::deterministic(Profile::Default);
+    let mut p = build_high(
+        ssa,
+        &frame(db, img, f).value,
+        &Abi::for_bits(bits),
+        &signature(db, img, f).value,
+        &[],
+        budget,
+    );
+    let mut meter = Meter::new(budget);
+    let _ = simplify(&mut p.value, &mut meter);
+    p.value
 }
 
 /// Общие регистры в порядке регистрового файла (`n * 8`) — те же, что у
@@ -219,17 +250,21 @@ fn high_agrees_with_ssa_on_every_complete_corpus_function() {
                 }
             }
             let h = high(&db, img, f);
-            if h.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::BudgetExhausted)
-            {
+            if h.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
                 egraph_hit += 1;
             }
             let ssa = vir_ssa(&db, img, f).as_ref().expect("Compared/Same — SSA построена");
             let lifted = vir_low(&db, img, f);
+            // Unflatten/VM rewrite is not SSA-equivalent on full GPR (dispatcher
+            // lea/rcx). 2′ compares the High that still has BranchInd succs.
+            let rebuilt = recovered_cff_or_vm(&h.diagnostics)
+                .then(|| high_without_unflatten_vm(&db, img, f, ssa, bits));
+            let high_ir = rebuilt.as_ref().unwrap_or(&h.value);
             compared += 1;
             bin_compared += 1;
             for (i, st) in states_used.iter().enumerate() {
                 match compare_one_high(
-                    &h.value,
+                    high_ir,
                     ssa,
                     bits,
                     st,

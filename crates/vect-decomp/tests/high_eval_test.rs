@@ -4,12 +4,12 @@
 //! порча `IntAdd` (+2 вместо +1) обязана разойтись.
 
 mod common;
-use common::{budget, build};
+use common::{ORIGIN, budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::{self, seed_machine};
-use vect_decomp::high::{ExprKind, HighFunc, Stmt, VarOrigin, build_high};
+use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin, build_high};
 use vect_decomp::{Abi, Frame, Signature, eval_high};
-use vect_ir::{OpCode, SsaFunc, Varnode};
+use vect_ir::{CfgBuilder, OpCode, SsaFunc, Varnode};
 use vect_vir_interp::states::states;
 use vect_vir_interp::{InterpError, Machine, Stop};
 
@@ -246,4 +246,61 @@ fn agree_on_eight(ssa: &SsaFunc, high: &HighFunc) {
             assert_eq!(ssa_v, high_v, "состояние #{i}: {name} SSA {ssa_v:#x} High {high_v:#x}");
         }
     }
+}
+
+const SUCC: u64 = ORIGIN + 0x10;
+const EXIT: u64 = ORIGIN + 0x20;
+
+/// Два блока: `Return { Const(succ.start) }` в голове. `with_edge` — дуга
+/// b0 → b1, как у SSA `BranchInd` после recover_cfg.
+fn two_block_return(with_edge: bool) -> HighFunc {
+    let mut high = HighFunc::empty();
+    let v0 = high.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 4 },
+        VarOrigin::LiveOut { slot: 0 },
+    );
+    let e_one = high.intern(ExprKind::Const { value: 1, size: 4 });
+    let dest = high.intern(ExprKind::Const { value: SUCC, size: 8 });
+    let mut cfg = CfgBuilder::new(ORIGIN);
+    let entry_id = cfg.add_block(ORIGIN, SUCC);
+    let succ_id = cfg.add_block(SUCC, EXIT);
+    high.entry = Some(entry_id);
+    high.blocks.push(HighBlock {
+        id: entry_id,
+        start: ORIGIN,
+        end: SUCC,
+        succs: if with_edge { vec![succ_id] } else { Vec::new() },
+        preds: Vec::new(),
+        stmts: vec![Stmt::Return { val: Some(dest), addr: ORIGIN }],
+    });
+    high.blocks.push(HighBlock {
+        id: succ_id,
+        start: SUCC,
+        end: EXIT,
+        succs: Vec::new(),
+        preds: if with_edge { vec![entry_id] } else { Vec::new() },
+        stmts: vec![Stmt::Assign { dst: v0, src: e_one, addr: SUCC }],
+    });
+    high
+}
+
+/// `Return` dest = начало преемника и dest в `succs` — вход в блок, не Left.
+#[test]
+fn a_return_dest_along_a_cfg_edge_enters_the_successor() {
+    let high = two_block_return(true);
+    let mut m = Machine::new(64);
+    let stop = eval_high(&mut m, &high, ORIGIN, EXIT).expect("runs");
+    assert_eq!(stop, Stop::Exit, "преемник по дуге исполняется до exit");
+    assert_eq!(m.read(&EAX).unwrap(), 1, "блок-преемник исполнился");
+}
+
+/// Тот же dest, дуги нет — Left, преемник не исполняется.
+#[test]
+fn a_return_dest_that_is_not_a_successor_start_leaves() {
+    let high = two_block_return(false);
+    let mut m = Machine::new(64);
+    let stop = eval_high(&mut m, &high, ORIGIN, EXIT).expect("runs");
+    assert_eq!(stop, Stop::Left(SUCC), "нет дуги — Left(цель)");
+    assert_eq!(m.read(&EAX).unwrap(), 0, "преемник не исполняется");
 }

@@ -789,9 +789,10 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_branch(&mut self, bi: usize, op: &SsaOp) {
-        // Косвенный переход на уровне функции — уход, как `run_ssa`
-        // (`is_indirect`). Без этого `succs` пуст и `taken` становился
-        // текущим блоком — бесконечный цикл.
+        // BranchInd остаётся Return (печать; тела switch — позже).
+        // eval_high идёт по dest, если это начало преемника в succs;
+        // иначе Left (настоящий ret). Branch { taken: self } при пустых
+        // succs зацикливался.
         if op.code == OpCode::BranchInd {
             let val = op.inputs.first().map(|o| self.intern_operand(o));
             self.blocks[bi].stmts.push(Stmt::Return { val, addr: op.addr });

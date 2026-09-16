@@ -268,3 +268,29 @@ lua Goto / NAMED_GOTO_OPT / `SWITCH_B3_WHY` не трогали.
 `cargo test -p vect-vir-interp`; `oracle2_test`; `leftover_sf`; focused
 `trap_flatten_eval_high` 2′ vs SSA.
 
+## Strengthening — High BranchInd Return follows CFG successor starts
+
+Коммит `fix(high): BranchInd Return follows CFG successor starts`.
+Не merge. Не push. 17ee54a не откатывали. remu64 не правили. leftover High
+**11** / named 2″ **4** не расширяли.
+
+`eval_high` (`run` и `run_opaque`) на `Stmt::Return`: dest = `start`
+преемника текущего блока → переход (φ уже на ребре); иначе `Left(dest)`
+(настоящий `ret`). `Call` не следует. `emit_branch` по-прежнему эмитит
+Return для BranchInd (печать; тела switch — позже).
+
+TDD: два блока, `Return { Const(succ.start) }` + дуга → Exit и Assign
+преемника; без дуги → `Left`. RED был Left(succ.start).
+
+`high_gate --release --test-threads=1`: unnamed **0**, named **11**.
+Без dest-follow lua/switch/traps давали unnamed 70. Recovered unflatten/vm
+ломает полный GPR (rcx диспетчера / Stop = значение, не dest). 2′ на
+Flattening/VmDispatcher recovered сравнивает High до unflatten/vm
+(`build_high`+`simplify`); recovered EAX по-прежнему пин
+`trap_flatten`/`trap_vm` eval_high. `getunopr` (lua-x86-Od) ложно
+восстанавливался как VM `return a0` — interpret-identity не rewrite.
+
+Ворота: `fmt --all`; `clippy --workspace --all-targets -D warnings`;
+`cargo test -p vect-decomp` (в т.ч. leftover_sf); `cargo test -p vect-deobf`;
+`high_gate --release --test-threads=1` unnamed 0 / named 11.
+

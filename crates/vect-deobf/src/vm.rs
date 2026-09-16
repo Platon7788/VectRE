@@ -49,6 +49,12 @@ pub(crate) fn apply(
         spend_blocks(high, meter)?;
         return Ok(Vec::new());
     };
+    // Jump table that is not a VM (lua `getunopr`): interpret may yield
+    // widened a0. Rewriting that to `return a0` lies to C and 2′.
+    if is_identity_param0(high, expr) {
+        spend_blocks(high, meter)?;
+        return Ok(Vec::new());
+    }
     let addr = plan.addr;
     rewrite(high, expr);
     spend_blocks(high, meter)?;
@@ -482,6 +488,14 @@ fn jump_load(
 
 fn param0(high: &HighFunc) -> Option<VarId> {
     high.vars.iter().find(|v| matches!(v.origin, VarOrigin::Param { index: 0 })).map(|v| v.id)
+}
+
+fn is_identity_param0(high: &HighFunc, expr: ExprId) -> bool {
+    let assigns = unique_assigns(high);
+    matches!(
+        high.expr(peel(high, expr, &assigns)),
+        ExprKind::Var(v) if matches!(high.vars[v.index()].origin, VarOrigin::Param { index: 0 })
+    )
 }
 
 fn live_out0(high: &HighFunc) -> Option<VarId> {
