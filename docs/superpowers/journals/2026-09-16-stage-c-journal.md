@@ -63,3 +63,29 @@ PDB, правки remu64 — не эта задача.
 Отклонения: `MinidumpLoader` не читает `&[u8]`, поэтому temp file.
 `vect-image` напрямую зависит от `remu64` ради `Permission::EXEC` с
 `MinidumpMemory`. PE `modules()` — один модуль с пустым именем.
+
+### Задача 3 — `vect-types` + PDB TPI для `structs.c`
+
+Новый крейт `vect-types` (salsa нет, `pdb2` нет): арена `TypeStore`,
+`TypeId`, `Type` = Int/Ptr/Struct/Array/Void/Float/Unknown, `Field`.
+`TypeStore::from_pdb` зовёт `vect_symbols::pdb_tpi` — один проход TPI
+(`TypeFinder`) плюс добор примитивов по ссылкам. Незнакомый LF_* —
+`Unknown`, не ошибка. Forward-ref на `point`/`node` схлопывается в полное
+определение того же имени, поэтому `node.next` — `Ptr` на тот же `TypeId`.
+
+`classify` сигнатур переведён на общую `primitive_kind_layout` (знак и
+размер); класс `PdbArg` не менялся.
+
+TDD: RED `point_from_structs_pdb_has_x_and_y` (`structs-x64-Od.pdb`,
+пустое хранилище). GREEN — `point` size 8, x@0 i32, y@4 i32; `mixed` size
+24 (tag/count/value/big/flags); `node` size 16, `next` @8 указатель на
+себя. Усечённый PDB — ошибка, не паника.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-types`, `cargo test -p vect-symbols`.
+Вывод типов, `emit_c`, MCP, remu64 — не эта задача.
+
+Отклонения: union пишется как `Struct` (в `Type` нет варианта Union).
+Лимита размера PDB, «как у образа», нет — `pdb2` читает сколько дали.
+`PdbArg::Struct` по-прежнему size 0 у `scale` — связь с `TypeId` не эта
+задача.

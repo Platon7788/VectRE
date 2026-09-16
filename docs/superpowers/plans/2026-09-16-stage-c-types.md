@@ -57,8 +57,8 @@ impl TypeStore {
 ```
 `structs-x64-Od.pdb`: тип `point` size 8, fields x@0 i32, y@4 i32.
 
-- [ ] **Step 1: RED** `point_from_structs_pdb_has_x_and_y`.
-- [ ] **Step 2: GREEN.** Коммит: `feat(types): PDB TPI structs for point/mixed/node`
+- [x] **Step 1: RED** `point_from_structs_pdb_has_x_and_y`.
+- [x] **Step 2: GREEN.** Коммит: `feat(types): PDB TPI structs for point/mixed/node`
 
 ---
 

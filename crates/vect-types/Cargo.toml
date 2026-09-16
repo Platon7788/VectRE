@@ -1,0 +1,13 @@
+[package]
+name = "vect-types"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# Арена типов: salsa не видит. PDB TPI приходит через vect-symbols, не через pdb2.
+[dependencies]
+thiserror.workspace     = true
+vect-symbols.workspace  = true

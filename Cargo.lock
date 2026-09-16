@@ -2702,6 +2702,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-types"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.20",
+ "vect-symbols",
+]
+
+[[package]]
 name = "vect-vir-interp"
 version = "0.1.0"
 dependencies = [
