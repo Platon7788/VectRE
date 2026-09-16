@@ -344,3 +344,23 @@ lua Goto unnamed **0**. Switch-* 2″ зелёные. `runargs` по-прежн�
 Ворота: `fmt --all --check`; `clippy --workspace --all-targets -D warnings`;
 `leftover_sf`; structure_gold/eval/test; structure_gate unnamed 0.
 
+## Strengthening — lua-x86-Od FrameUnbalanced 47 > 46
+
+Коммит `fix(frame): lua-x86-Od FrameUnbalanced after jump-table CFG edges`.
+Не merge. Не push. remu64 не правили. leftover High **11** / named 2″ **3**
+не расширяли. `check_frame` не трогали.
+
+Не слепой потолок. Сверка с CFG без рёбер таблицы: было 46, стало 47.
+`luaV_execute` и `loadConstants` больше не «нет выхода» — руки таблицы
+дают `Return`. Три новые `FrameUnbalanced` — та же причина 2 (вызываемый
+не возвращается), впервые видимая, потому что `switch` теперь в CFG:
+`read_string` (`lexerror`, две таблицы), `simpleexp` (`check_condition`
+на `...`), `luaT_trybinTM` (`luaG_opinterror`). Выход у всех трёх
+сбалансирован (`balanced == true`); Lost — φ по SP с путём ошибки.
+`read_long_string` сменила «нет выхода» на Lost. Лишняя относительно
+старого потолка — `read_string`. Потолок 46 → 47, 48-я краснеет.
+Другие потолки не поднимали.
+
+Ворота: `cargo test -p vect-db --release --test frame_gate -- --test-threads=1`;
+`leftover_sf`.
+

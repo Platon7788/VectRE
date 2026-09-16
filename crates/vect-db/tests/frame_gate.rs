@@ -72,6 +72,19 @@ const STATES: usize = 8;
 /// функции нет выхода». По одной такой функции на каждый из шести
 /// `conv-*`; `signature` при этом отвечает `noreturn == true` и совпадает с
 /// флагом PDB.
+///
+/// Стадия G проводит рёбра CFG от `BranchInd` к слотам таблицы внутри
+/// функции. Это не ложный дисбаланс кадра: `check_frame` по-прежнему 0
+/// расхождений, выход у новых функций сбалансирован (`balanced == true`).
+/// На `lua-x86-Od` диспетчер `luaV_execute` и `loadConstants` перестали
+/// быть «нет выхода» — руки таблицы содержат `Return`. Три функции, чей
+/// `switch` раньше обрывался на `jmp [table]`, теперь в CFG целиком, и
+/// это та же причина 2 (вызываемый не возвращается), только впервые
+/// видимая: `read_string` (`lexerror` в кейсах EOZ/`\\n`, две таблицы),
+/// `simpleexp` (`check_condition` на `...`), `luaT_trybinTM`
+/// (`luaG_opinterror`). `read_long_string` сменила «нет выхода» на Lost
+/// по тем же `lexerror`. Net 46 → 47; лишняя относительно старого
+/// потолка — `read_string`. Потолок 47, чтобы 48-я краснела.
 const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("arrays-x64-O2.exe", 2),
     ("conv-x64-O1.exe", 1),
@@ -86,7 +99,7 @@ const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("lua-x64-O2.exe", 154),
     ("lua-x64-Od.exe", 1),
     ("lua-x86-O2.exe", 71),
-    ("lua-x86-Od.exe", 46),
+    ("lua-x86-Od.exe", 47),
     ("recursion-x64-O2.exe", 1),
 ];
 
