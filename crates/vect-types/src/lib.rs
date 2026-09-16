@@ -53,7 +53,7 @@ pub enum TypesError {
 }
 
 /// Арена типов. Индексация — [`TypeId`], поиск структуры по имени — [`Self::struct_named`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypeStore {
     types: Vec<Type>,
     by_name: HashMap<String, TypeId>,

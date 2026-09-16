@@ -63,6 +63,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "ssa_census",
             "strings",
             "structure",
+            "types",
             "vir",
         ]
     );
@@ -450,7 +451,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     let expect: Vec<serde_json::Value> = img
         .exports()
         .iter()
-        .map(|e| serde_json::json!({ "name": e.name, "addr": e.addr }))
+        .map(|e| serde_json::json!({ "name": e.name, "addr": e.addr, "ordinal": e.ordinal }))
         .collect();
     assert_eq!(exports, serde_json::Value::Array(expect));
 }
@@ -533,9 +534,9 @@ async fn resources_list_the_images_and_read_what_the_tools_print() {
     assert_eq!(msg, format!("{base:#x} is not executable code in {path}"));
 }
 
-/// Тотальность на стороне сервера: `signature`, `frame`, `high`, `structure`
-/// и `decompile` отвечают о любой функции, а ошибкой считают одно — адрес,
-/// который не код.
+/// Тотальность на стороне сервера: `signature`, `frame`, `high`, `structure`,
+/// `decompile` и `types` отвечают о любой функции, а ошибкой считают одно —
+/// адрес, который не код.
 ///
 /// Разница важна для клиента-агента: `is_error` значит «спрашивать было не о
 /// чем», а `done: false` — «ответ есть, но неполон, и вот почему». Свалить
@@ -547,7 +548,7 @@ async fn signature_and_frame_answer_about_any_function_but_refuse_an_address_tha
     let image = open(&live, path).await;
     let addr = entry(&live, &image).await;
 
-    for tool in ["signature", "frame", "high", "structure", "decompile"] {
+    for tool in ["signature", "frame", "high", "structure", "decompile", "types"] {
         let got = call(&live, tool, serde_json::json!({ "image": image, "addr": addr })).await;
         assert_ne!(got.is_error, Some(true), "{tool}: {}", text(&got));
         let out = got.structured_content.unwrap();
@@ -610,6 +611,13 @@ async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
             assert!(dout["done"].is_boolean(), "decompile {addr:#x}");
             assert!(dout["diagnostics"].is_array(), "decompile {addr:#x}");
             assert!(dout["span_count"].is_number(), "decompile {addr:#x}");
+            let ty =
+                call(&live, "types", serde_json::json!({ "image": image, "addr": addr })).await;
+            assert_ne!(ty.is_error, Some(true), "types {addr:#x}: {}", text(&ty));
+            let tout = ty.structured_content.unwrap();
+            assert!(tout["done"].is_boolean(), "types {addr:#x}");
+            assert!(tout["diagnostics"].is_array(), "types {addr:#x}");
+            assert!(tout["structs"].is_array(), "types {addr:#x}");
             seen = true;
             break;
         }

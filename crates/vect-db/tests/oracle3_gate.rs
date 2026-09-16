@@ -13,7 +13,7 @@ use oracle3::{
     run_coff, run_pe_function, run_text, sabotaged_sign_c,
 };
 use vect_db::queries::Function;
-use vect_db::{decompile, open, structure};
+use vect_db::{decompile, open, open_with_pdb, structure};
 use vect_decomp::{Region, Structured};
 use vect_symbols::{pdb_functions, pdb_modules};
 use vect_vir_interp::states::states;
@@ -638,23 +638,23 @@ fn original_sign_c_matches_cond_x86_od_exe_on_eight_states() {
 fn manhattan_decompile(bin: &str) -> String {
     let exe = corpus_dir().join("build").join(bin);
     let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
-    let (db, img) = open(&pe).unwrap();
-    let base = img.parsed(&db).base();
     let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let (db, img) = open_with_pdb(&pe, Some(&pdb)).unwrap();
+    let base = img.parsed(&db).base();
     let addr = addr_of(&pdb, base, "manhattan");
     decompile(&db, img, Function::new(&db, addr)).value.text.clone()
 }
 
-/// Стадия C задача 5: типы — печать, не другие load; `manhattan` 3 = 0.
+/// Стадия C задача 6: `decompile` с PDB печатает `struct point` и `a0->x`; 3 = 0.
 #[test]
 fn manhattan_on_structs_x64_od_compiles_and_oracle3_is_zero() {
     if skip_without_cl() {
         return;
     }
     let text = manhattan_decompile("structs-x64-Od.exe");
-    assert!(text.contains("struct T_0"), "{text}");
-    assert!(text.contains("a0->f0"), "{text}");
-    assert!(text.contains("a1->f0") || text.contains("a1->f4"), "{text}");
+    assert!(text.contains("struct point"), "{text}");
+    assert!(text.contains("a0->x"), "{text}");
+    assert!(text.contains("a1->y") || text.contains("a1->x"), "{text}");
     let (_completed, _same_err, diverged) = oracle3_constructor("structs-x64-Od.exe", "manhattan");
     assert_eq!(diverged, 0);
 }

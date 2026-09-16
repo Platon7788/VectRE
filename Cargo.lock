@@ -2592,6 +2592,7 @@ dependencies = [
  "vect-lift",
  "vect-print",
  "vect-symbols",
+ "vect-types",
  "vect-vir-interp",
 ]
 
@@ -2692,6 +2693,7 @@ dependencies = [
  "vect-disasm",
  "vect-ir",
  "vect-lift",
+ "vect-types",
 ]
 
 [[package]]

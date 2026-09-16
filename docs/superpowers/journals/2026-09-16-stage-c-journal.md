@@ -142,3 +142,23 @@ MCP types, remu64 — не эта задача.
 Отклонения: `Var.ty` нет — привязка по доступам и домашним слотам.
 Диагностики конфликта PDB/infer нет (печатаем PDB). Полный TPI содержит
 CRT-структуры с тем же layout (`_ldiv_t`); фильтр — пользовательское имя.
+
+### Задача 6 — запрос `types`, MCP 28, decompile с PDB
+
+`types(db, img, f) -> Partial<TypeStore>`: не цикличный, читает `high` и
+sidecar PDB (`ImageInput.pdb`, байты кладёт opener). Нет PDB — `infer`,
+`done: true`. PDB есть — `from_pdb` в ту же арену, печать выбирает
+`point`, не `T_0`. Битый PDB — `DiagnosticKind::PdbTypes`, арена как без
+PDB. Срез `types_for_func` — только структуры параметров функции, не весь
+TPI. `decompile` передаёт эту арену в `emit_c`.
+
+CLI `vectre types` зеркалит `high`. MCP инструмент `types` (28): не-код
+`is_error`, нет PDB — не ошибка. `exports` отдаёт `ordinal`. Opener CLI/MCP
+читает `{path}.pdb`.
+
+TDD: RED `docs_test` 28 и `manhattan` decompile `struct point` / `a0->x`.
+GREEN — запрос, sidecar, инструмент, оракул 3 manhattan = 0.
+
+Ворота: `fmt`, clippy workspace `-D warnings`, `docs_test` 28,
+`c_print_test`, `oracle3_gate manhattan`, `stdio_test`, `tools_test`,
+`mirror_test` (types). remu64 не правили. Нет merge, нет push.

@@ -103,6 +103,79 @@ pub fn emit_c(
     p.finish()
 }
 
+/// Срез арены: структуры параметров этой функции и их поля, не весь TPI.
+pub fn types_for_func(high: &HighFunc, store: &TypeStore) -> TypeStore {
+    let aliases = crate::infer::param_aliases(high);
+    let bound = bind_params(high, store, &aliases);
+    let roots: Vec<TypeId> = bound.values().copied().collect();
+    let ids = used_structs(store, &roots);
+    slice_store(store, &ids)
+}
+
+fn slice_store(store: &TypeStore, roots: &[TypeId]) -> TypeStore {
+    let mut needed = Vec::new();
+    let mut stack = roots.to_vec();
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        needed.push(id);
+        match store.get(id) {
+            Type::Struct { fields, .. } => stack.extend(fields.iter().map(|f| f.ty)),
+            Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => stack.push(*pointee),
+            _ => {}
+        }
+    }
+    let mut out = TypeStore::new();
+    let mut map = HashMap::new();
+    while map.len() < needed.len() {
+        let mut progress = false;
+        for &id in &needed {
+            if map.contains_key(&id) {
+                continue;
+            }
+            if !deps_ready(store.get(id), &map) {
+                continue;
+            }
+            map.insert(id, out.intern(remap_into(store.get(id), &map)));
+            progress = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    out
+}
+
+fn deps_ready(ty: &Type, map: &HashMap<TypeId, TypeId>) -> bool {
+    match ty {
+        Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => map.contains_key(pointee),
+        Type::Struct { fields, .. } => fields.iter().all(|f| map.contains_key(&f.ty)),
+        _ => true,
+    }
+}
+
+fn remap_into(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
+    let resolve = |id: TypeId| map.get(&id).copied().expect("TypeId interned in order");
+    match ty {
+        Type::Int { signed, size } => Type::Int { signed: *signed, size: *size },
+        Type::Float { size } => Type::Float { size: *size },
+        Type::Void => Type::Void,
+        Type::Unknown { size } => Type::Unknown { size: *size },
+        Type::Ptr { pointee, size } => Type::Ptr { pointee: resolve(*pointee), size: *size },
+        Type::Array { elem, count } => Type::Array { elem: resolve(*elem), count: *count },
+        Type::Struct { name, size, fields } => Type::Struct {
+            name: name.clone(),
+            size: *size,
+            fields: fields
+                .iter()
+                .map(|f| Field { name: f.name.clone(), offset: f.offset, ty: resolve(f.ty) })
+                .collect(),
+        },
+    }
+}
+
 fn bind_params(
     high: &HighFunc,
     store: &TypeStore,

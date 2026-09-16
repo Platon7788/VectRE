@@ -34,6 +34,8 @@ pub enum DiagnosticKind {
     EntryHasPredecessors,
     /// Стадия отказалась разбирать вход.
     Refusal,
+    /// Разбор PDB TPI не удался; печать как без PDB.
+    PdbTypes,
 }
 
 /// Одна диагностическая запись: род, адрес и человекочитаемое пояснение.

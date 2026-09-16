@@ -91,8 +91,8 @@ impl TypeStore {
 
 `types(f)` не цикличный. Нет PDB → inferred. `decompile` передаёт store в `emit_c`. Tools 28.
 
-- [ ] **Step 1: RED** docs_test 28 + `manhattan` decompile contains `struct point`.
-- [ ] **Step 2: GREEN.** Коммит: `feat(cli,mcp): types — запрос и инструмент; decompile с PDB`
+- [x] **Step 1: RED** docs_test 28 + `manhattan` decompile contains `struct point`.
+- [x] **Step 2: GREEN.** Коммит: `feat(cli,mcp): types — запрос и инструмент; decompile с PDB`
 
 ## Не в плане
 

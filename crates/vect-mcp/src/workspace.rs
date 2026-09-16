@@ -190,7 +190,8 @@ impl ImageSlot {
         let shown = path.to_string_lossy().into_owned();
         let file = std::fs::read(path)
             .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
-        let (db, img) = vect_db::open(&file)
+        let pdb = vect_db::sidecar_pdb(path);
+        let (db, img) = vect_db::open_with_pdb(&file, pdb.as_deref())
             .map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
         let image = img.parsed(&db).clone();
         Ok(ImageSlot {

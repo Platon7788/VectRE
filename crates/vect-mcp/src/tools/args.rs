@@ -233,6 +233,7 @@ pub struct EntryOut {
 pub struct ExportOut {
     pub name: String,
     pub addr: u64,
+    pub ordinal: u16,
 }
 
 /// Ответ `exports`.
@@ -643,4 +644,15 @@ pub struct DecompileOut {
     pub diagnostics: Vec<DiagnosticOut>,
     /// Сколько спанов покрытия в напечатанном C.
     pub span_count: usize,
+}
+
+/// Ответ `types`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct TypesOut {
+    pub addr: u64,
+    /// Пользовательские и выведенные (`T_N`) структуры, тем же текстом, что печатает `vect-print`.
+    pub structs: Vec<String>,
+    /// `false`, если стадия чего-то не смогла: причина — в `diagnostics`.
+    pub done: bool,
+    pub diagnostics: Vec<DiagnosticOut>,
 }
