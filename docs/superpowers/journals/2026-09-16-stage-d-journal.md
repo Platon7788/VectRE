@@ -85,3 +85,31 @@ TDD: RED `docs_test` 30 и overlay в functions/decompile. GREEN — CLI и MCP.
 Ворота: fmt, clippy workspace `-D warnings`, docs_test 30, focused MCP/CLI,
 `cargo test -p vect-project`. remu64 не править. Не `cargo build -p vect-mcp
 --release`. salsa в redb нет.
+
+### Закрытие фазы D
+
+HEAD `01652dc` на `stage-d-project`, база `master` `d4bb900`. Задачи 1–5
+Approved (Critical 0 / Important 0). Whole-branch: Ready.
+
+Ворота фазы (`phase-gates.log` на `01652dc`): `fmt --all --check`,
+clippy `--workspace --all-targets -D warnings`, `cargo test --workspace
+--exclude vect-db`, `cargo test -p vect-db --release` — OK 2026-09-16T06:11:14.
+
+MCP **30** (`project_open` / `project_save`). salsa не в redb. Overlay —
+печать, не salsa value. remu64 не правили. GUI (E) не открывали.
+
+| Метрика | Число |
+|---|---|
+| MCP | **30** |
+| schema | 1 |
+| redb | `=4.2.0` |
+
+Долги D (именованные, не потолок): addr-only overlay; нет comments/redo;
+нет MCP rename/undo; `project_save` = open+register, не save-as; байты
+образа не встроены. leftover High 11 / named 2″ 4 / switch-* oracle 3 skip
+/ lua Goto 104 — не эта стадия.
+
+## Merge
+
+`stage-d-project` → `master`. Дальше по дорожной карте: E (UI) пропускаем;
+следующая логика — **G** (MBA, unflatten, opaque, VM-диспетчер корпуса).
