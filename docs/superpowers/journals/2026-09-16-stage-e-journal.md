@@ -119,3 +119,19 @@ TDD без окна/GPU: headless `Context` pointer-click по C line 3 →
 Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
 warnings`, `cargo test -p vect-ui` (17 ok), `cargo test -p vect-project`
 (13 ok). remu64 не правили. leftover High не трогали.
+
+### Закрытие фазы E
+
+HEAD `18b28bb` на `stage-e-ui`. Задачи 1–3 Approved. Whole-branch **Ready**.
+Ворота фазы: fmt, clippy `-D warnings`, `vect-ui`, `vect-project`, workspace
+exclude vect-db, `vect-db --release` — OK 2026-09-17T00:03:21.
+
+Одно окно: библиотека | Functions | вкладки сэмплов | listing/C по спанам.
+salsa на worker. Overlay `(image_id, rva)`. Не eframe. remu64 не правили.
+
+Долги: CLI/MCP VA как rva; граф-заглушка; hex не TableBuilder; прыжок импорта
+во вкладку; пустые printer addrs; splash ≠ §8.8.
+
+## Merge
+
+`stage-e-ui` → `master`. Запуск: `cargo run -p vect-ui -- <образ>`.
