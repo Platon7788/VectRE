@@ -28,6 +28,7 @@ use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
 use vect_decomp::{Diagnostic, DiagnosticKind, HighFunc, Partial, eval_high};
 use vect_ir::Varnode;
 use vect_symbols::pdb_functions;
+use vect_vir_interp::Stop;
 use vect_vir_interp::states::states;
 
 /// Адрес функции `name` по PDB — без ведущего подчёркивания декорации x86.
@@ -965,9 +966,9 @@ fn assert_no_unused_c_locals(arch: &str, func: &str, text: &str) {
 }
 
 /// G closeout 2′: eval_high recovered live_out EAX/RAX (слот 0), 8 состояний.
-/// Полный GPR сравнивать нельзя: эпилог. `run_ssa` на оригинале — `Left` на
-/// `BranchInd` (φ без предшественника), EAX диспетчера не 3x+1. Истина
-/// recovered — замкнутая форма от rcx/ecx; vs SSA, когда SSA дошла до той же.
+/// Полный GPR сравнивать нельзя: эпилог. `run_ssa` на `trap_flatten` × x64
+/// следует за `BranchInd` по дугам CFG; `ret` даёт `Left`/`Exit` с EAX =
+/// `3x+1`, High recovered совпадает. x86 flatten — cdecl, `x` в кадре.
 fn pin_live_out_eax(t: &Traps, func: &str) {
     let f = t.function(func);
     let h = high(&t.db, t.img, f);
@@ -1006,7 +1007,25 @@ fn pin_live_out_eax(t: &Traps, func: &str) {
                 t.arch
             );
         }
-        let _ = (m_ssa.read(&eax), want);
+        if func == "trap_flatten" && bits == 64 {
+            // `ret` без дуги — `Left(адрес со стека)`, не `Exit`. EAX уже 3x+1.
+            assert!(
+                matches!(&ss, Ok(Stop::Exit) | Ok(Stop::Left(_))),
+                "{} {func} #{i}: SSA={ss:?}",
+                t.arch
+            );
+            let ssa_eax = m_ssa.read(&eax).expect("ssa eax") as u32;
+            assert_eq!(
+                ssa_eax, want,
+                "{} {func} #{i} SSA EAX {ssa_eax:#x} want {want:#x} stop={ss:?}",
+                t.arch
+            );
+            assert_eq!(
+                high_eax, ssa_eax,
+                "{} {func} #{i} High EAX vs SSA {high_eax:#x} {ssa_eax:#x}",
+                t.arch
+            );
+        }
     }
 }
 

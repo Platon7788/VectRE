@@ -245,3 +245,26 @@ x86 flatten — cdecl `x` в кадре, не ecx: формула только x
 Именные leftover после closeout: High 11 / named 2″ 4 / lua Goto /
 switch-* skip 3 / trap_indirect skip / `run_ssa` BranchInd=Left.
 
+## Strengthening — BranchInd follows CFG edges
+
+Коммит `fix(interp): BranchInd follows CFG successors; Left only with no edge`.
+Не merge. Не push. remu64 не правили. leftover High **11** / named 2″ **4** /
+lua Goto / NAMED_GOTO_OPT / `SWITCH_B3_WHY` не трогали.
+
+`run` и `run_ssa` больше не уходят `Left` по опкоду `BranchInd`/`Return`.
+Правило: цель — **начало** преемника текущего блока → переход (SSA: φ с
+этого предшественника); иначе `Left(цель)` (kernel32 таблица без ребра,
+настоящий `ret`, вызов). `Call`/`CallInd` по-прежнему возврат, не CFG.
+`is_indirect` остался классификатором.
+
+`BlockIr.succs` — копия CFG при `lift_function`. Без дуги в синтетике
+оба исполнителя по-прежнему `Left` (пин kernel32). С дугой — `Exit`.
+
+`trap_flatten` × x64 Od, 8 `states()`: `run_ssa` доходит (`Left` на `ret`
+со стека, не на диспетчере), EAX = `3x+1`, `eval_high` recovered = SSA EAX.
+Замкнутую форму не снимали, добавили пин SSA.
+
+Ворота: `fmt --all --check`; `clippy --workspace --all-targets -D warnings`;
+`cargo test -p vect-vir-interp`; `oracle2_test`; `leftover_sf`; focused
+`trap_flatten_eval_high` 2′ vs SSA.
+

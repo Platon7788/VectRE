@@ -132,6 +132,8 @@ pub fn lift_function(
             }
         }
         ir.add_block(id, block.start, block.end, first..ir.len());
+        ir.blocks_mut().last_mut().expect("add_block just pushed").succs =
+            block.succs.iter().copied().collect();
     }
 
     LiftedFunc { ir, refused, entry, end, bits: u32::from(lifter.pointer_size()) * 8 }

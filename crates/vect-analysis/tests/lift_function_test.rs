@@ -52,6 +52,14 @@ fn a_two_block_function_lifts_into_two_ranges_in_address_order() {
 
     assert!(lifted.is_complete());
     assert_eq!(lifted.ir.blocks().len(), cfg.len());
+    for b in lifted.ir.blocks() {
+        assert_eq!(
+            b.succs.as_slice(),
+            cfg.block(b.id).succs.as_slice(),
+            "succs of {:#x} copied from CFG",
+            b.start
+        );
+    }
     // Адреса операций не убывают.
     let addrs: Vec<u64> = lifted.ir.ops().map(|(id, _)| lifted.ir.addr_of(id)).collect();
     assert!(addrs.windows(2).all(|w| w[0] <= w[1]));

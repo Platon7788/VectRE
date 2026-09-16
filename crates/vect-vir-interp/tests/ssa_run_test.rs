@@ -533,9 +533,9 @@ fn falling_through_the_synthetic_entry_costs_no_fuel() {
 
 #[test]
 fn an_indirect_jump_onto_a_block_of_the_same_function_leaves_rather_than_enters_it() {
-    // Как в `run_test`: `BranchInd` на начало второго блока — уход
-    // `Left(цель)`, а не исполнение блока с φ, у которой нет аргумента для
-    // такого предшественника (B0, задача 4; kernel32 `0x180004391`).
+    // Как в `run_test`: `BranchInd` на начало второго блока **без дуги** —
+    // уход `Left(цель)`, а не исполнение блока с φ, у которой нет аргумента
+    // для такого предшественника (kernel32 `0x180004391`).
     let mut cb = CfgBuilder::new(0x100);
     let b0 = cb.add_block(0x100, 0x110);
     let b1 = cb.add_block(0x110, 0x120);
@@ -554,4 +554,28 @@ fn an_indirect_jump_onto_a_block_of_the_same_function_leaves_rather_than_enters_
     let mut m = Machine::new(REGS);
     assert_eq!(m.run_ssa(&f, 0x100, 0x120, 100).unwrap(), Stop::Left(0x110));
     assert_eq!(m.read(&R3).unwrap(), 0, "блок за косвенным переходом не исполняется");
+}
+
+#[test]
+fn an_indirect_jump_along_a_cfg_edge_enters_the_successor() {
+    // Тот же граф с дугой b0 → b1: `BranchInd` на начало преемника —
+    // переход, φ с этого предшественника, второй блок исполняется.
+    let mut cb = CfgBuilder::new(0x100);
+    let b0 = cb.add_block(0x100, 0x110);
+    let b1 = cb.add_block(0x110, 0x120);
+    let mut f = SsaFunc::new(layout(), b0, 0x100, 0x120);
+    let target = slot(&mut f, R0, Origin::Op);
+    let inside = slot(&mut f, R3, Origin::Op);
+    let mut head = block(b0, 0x100, 0x110, &[b1], &[]);
+    head.ops.push(op(OpCode::Copy, Some(target), &[c(0x110, 8)], 0x100));
+    head.ops.push(op(OpCode::BranchInd, None, &[v(target)], 0x103));
+    f.add_block(head);
+    let mut other = block(b1, 0x110, 0x120, &[], &[b0]);
+    other.ops.push(op(OpCode::Copy, Some(inside), &[c(1, 8)], 0x110));
+    f.add_block(other);
+    assert_eq!(f.validate(), Ok(()));
+
+    let mut m = Machine::new(REGS);
+    assert_eq!(m.run_ssa(&f, 0x100, 0x120, 100).unwrap(), Stop::Exit);
+    assert_eq!(m.read(&R3).unwrap(), 1, "преемник по дуге исполняется");
 }
