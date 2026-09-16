@@ -321,3 +321,26 @@ BranchInd-Left. Имена в `named_2pp` не добавляли.
 Ворота: `fmt --all`; `clippy --workspace --all-targets -D warnings`;
 `cargo test -p vect-decomp` (leftover_sf); structure_gate unnamed 2.
 
+## Strengthening — extra header leaf vs eval_high
+
+Коммит `fix(structure): do not execute extra header leaf vs eval_high`.
+Не merge. Не push. remu64 не правили. leftover High **11** не расширяли.
+В `named_2pp` имена не добавляли.
+
+`emit_switch`: default, который уже в `stop` и внутри цикла (latch /
+join родителя, не header/after/выход), не инлайнится — `None`, fall в
+Seq после Switch. Иначе Leaf защёлки в default **и** в finish_ctrl:
+High на `ja`/`jmp` latch один раз, дерево — два (`markmt` rax,
+`traverseLclosure` память). Header → Continue, after → Break, выход
+из цикла → Goto; без `in_loop` `g_read`/`match` жгли топливо.
+
+TDD: do-while + Switch default=latch, EAX как High на 8 состояниях.
+
+`structure_gate --release --test-threads=1`: unnamed **0**, named **3**,
+lua Goto unnamed **0**. Switch-* 2″ зелёные. `runargs` по-прежнему
+зелёный (в списке). Именной остаток: `changedline` r8, `forstat` память,
+`luaE_resetthread` память.
+
+Ворота: `fmt --all --check`; `clippy --workspace --all-targets -D warnings`;
+`leftover_sf`; structure_gold/eval/test; structure_gate unnamed 0.
+

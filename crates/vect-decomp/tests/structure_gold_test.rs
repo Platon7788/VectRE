@@ -1001,6 +1001,43 @@ fn x86_sub_je_piece_chain_is_switch() {
     }
 }
 
+/// Switch default = latch do-while, join родителя тоже latch: default не
+/// инлайнит Leaf защёлки (иначе i++ дважды, High на `ja`/`jmp` — один раз).
+#[test]
+fn switch_default_that_is_loop_latch_is_not_replayed() {
+    let ssa = build(64, |a| {
+        let mut header = a.create_label();
+        let mut c0 = a.create_label();
+        let mut c1 = a.create_label();
+        let mut latch = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.set_label(&mut header)?;
+        a.test(esi, esi)?;
+        a.jz(latch)?;
+        a.cmp(eax, 0u32)?;
+        a.je(c0)?;
+        a.cmp(eax, 1u32)?;
+        a.je(c1)?;
+        a.jmp(latch)?;
+        a.set_label(&mut c0)?;
+        a.mov(edx, 10u32)?;
+        a.jmp(latch)?;
+        a.set_label(&mut c1)?;
+        a.mov(edx, 21u32)?;
+        a.jmp(latch)?;
+        a.set_label(&mut latch)?;
+        a.inc(ecx)?;
+        a.cmp(ecx, 3u32)?;
+        a.jl(header)?;
+        a.mov(eax, ecx)?;
+        a.ret()
+    });
+    let (high, tree) = structure_of(&ssa);
+    assert_eq!(count_kind(&tree, |r| matches!(r, Region::Goto(_))), 0, "{tree:?}");
+    assert!(has_kind(&tree, |r| matches!(r, Region::Switch { .. })), "Switch: {tree:?}");
+    agree_eax_eight(&ssa, &high, &tree);
+}
+
 /// Повёрнутый while: `if (exit) skip; do { body } while (cond)` — `While`.
 #[test]
 fn inverted_do_while_with_guard_is_while() {

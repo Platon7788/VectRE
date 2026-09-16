@@ -1566,6 +1566,16 @@ impl<'a> Builder<'a> {
                 // table arm would run the table block on that path (rcx / Stop).
                 if !jump_table && let Some(i) = shape.cases.iter().position(|(_, b)| *b == d) {
                     Some(cases[i].1)
+                } else if stop.contains(&d)
+                    && ctx.is_none_or(|c| {
+                        d != c.header && Some(d) != c.after && self.in_loop(c.idx, d)
+                    })
+                {
+                    // In-loop join / do-while latch is already sequenced after
+                    // the Switch. Inlining it as default replays that leaf
+                    // (High took `ja` to the latch once). Header/after/exit
+                    // still go through `arm` (Continue/Break/Goto).
+                    None
                 } else {
                     let mut ds = arm_stop.clone();
                     ds.remove(&d);
