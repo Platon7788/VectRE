@@ -63,3 +63,19 @@ warnings`, `cargo test -p vect-ui` (7 ok), `cargo test -p vect-project`
 
 Отклонение: CLI/MCP по-прежнему могут класть VA в overlay; UI ищет по
 настоящему RVA — чужие имена, записанные как VA, он не увидит.
+
+### Задача 2 — fix-loop: wake parked Wait; open не на UI-потоке
+
+Worker после каждой `Msg` зовёт `wake` → `UserEvent::Repaint(Duration::ZERO)`
+(E-NxT). `try_recv` только в `App::ui` больше не оставляет «считается» на
+`ControlFlow::Wait` без ввода.
+
+`App::new(wake)` не вызывает `Project::open` и не читает PE. `queue_open`
+только `send(Job::Open)`. Magic — первые 4 байта на рабочем потоке.
+
+TDD без окна: `job_completion_wakes_parked_loop` (wake ≥ 1),
+`new_does_not_open_on_the_ui_thread`, `queue_open_error_arrives_via_worker`.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-ui` (11 ok), `cargo test -p vect-project`
+(13 ok). remu64 не правили. leftover High не трогали.

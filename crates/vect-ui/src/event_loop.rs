@@ -138,7 +138,16 @@ impl ActiveHost {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let renderer = Renderer::new(&gpu.device, gpu.format, RendererOptions::default());
-        let app = App::new(path);
+        // Worker Msg must wake a parked Wait; try_recv inside ui() is not enough.
+        let mut app = App::new({
+            let proxy = proxy.clone();
+            move || {
+                let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
+            }
+        });
+        if let Some(path) = path {
+            app.queue_open(path);
+        }
 
         Ok(Self {
             window,

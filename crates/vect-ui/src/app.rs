@@ -9,10 +9,10 @@ use egui::{
     WidgetText,
 };
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
-use vect_project::{ImageKind, Project};
+use vect_project::ImageKind;
 
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
-use crate::view::{FunctionSnapshot, ImageTab, LoadState, SCRATCH_IMAGE_ID, ViewState};
+use crate::view::{FunctionSnapshot, LoadState, ViewState};
 use crate::worker::{Job, Msg, Worker};
 
 const SPLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
@@ -42,27 +42,25 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(path: Option<PathBuf>) -> Self {
-        let worker = Worker::spawn();
-        let mut app = Self {
+    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
+        Self {
             phase: Phase::Splash,
             splash_at: Instant::now(),
             entered_main: false,
             view: ViewState::new(),
-            worker,
+            worker: Worker::spawn(wake),
             tiles: Tree::new_grid(
                 "vect_panes",
                 vec![Pane::Listing, Pane::Graph, Pane::C, Pane::Hex],
             ),
             filter: String::new(),
             error: None,
-        };
-        if let Some(path) = path
-            && let Err(e) = app.open_path(&path)
-        {
-            app.error = Some(e);
         }
-        app
+    }
+
+    /// Только `send(Job)`: `Project::open` / magic — на рабочем потоке.
+    pub fn queue_open(&mut self, path: PathBuf) {
+        self.worker.send(Job::Open { path });
     }
 
     pub fn wants_animation(&self) -> bool {
@@ -350,6 +348,18 @@ impl App {
     fn poll_worker(&mut self) {
         while let Some(msg) = self.worker.try_recv() {
             match msg {
+                Msg::OpenedProject { path, images, overlay } => {
+                    self.view.set_project(path, images);
+                    for ((id, rva), name) in overlay {
+                        self.view.set_overlay_name(id, rva, name);
+                    }
+                }
+                Msg::OpenedScratch { image } => {
+                    self.view.set_scratch(image);
+                }
+                Msg::OpenFailed { err } => {
+                    self.error = Some(err);
+                }
                 Msg::Functions { image_id, bits, base, rows } => {
                     self.view.set_image_meta(image_id, bits, base);
                     self.view.set_functions(image_id, rows);
@@ -385,34 +395,6 @@ impl App {
             let names = names_va(&self.view, image_id);
             self.worker.send(Job::Snapshot { image_id, addr, rva, names });
         }
-    }
-
-    fn open_path(&mut self, path: &Path) -> Result<(), String> {
-        if path.extension().and_then(|e| e.to_str()) == Some("vectre") {
-            self.open_project(path)
-        } else {
-            self.open_scratch(path)
-        }
-    }
-
-    fn open_project(&mut self, path: &Path) -> Result<(), String> {
-        let project = Project::open(path).map_err(|e| e.to_string())?;
-        let records = project.images().map_err(|e| e.to_string())?;
-        let names = project.names().map_err(|e| e.to_string())?;
-        let images: Vec<ImageTab> =
-            records.iter().map(|r| ImageTab::from_path(r.id, &r.path, r.kind)).collect();
-        self.view.set_project(path.to_path_buf(), images);
-        for ((id, rva), name) in names {
-            self.view.set_overlay_name(id, rva, name);
-        }
-        Ok(())
-    }
-
-    fn open_scratch(&mut self, path: &Path) -> Result<(), String> {
-        let kind =
-            sniff_kind(path).ok_or_else(|| format!("not a PE or minidump: {}", path.display()))?;
-        self.view.set_scratch(ImageTab::from_path(SCRATCH_IMAGE_ID, path, kind));
-        Ok(())
     }
 }
 
@@ -483,17 +465,40 @@ fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     pdb.is_file().then_some(pdb)
 }
 
-fn sniff_kind(path: &Path) -> Option<ImageKind> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(b"MZ") {
-        Some(ImageKind::Pe)
-    } else if bytes.starts_with(b"MDMP") {
-        Some(ImageKind::Minidump)
-    } else {
-        None
-    }
-}
-
 fn bits_label(bits: u32) -> String {
     if bits == 0 { String::new() } else { format!("x{bits}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn new_does_not_open_on_the_ui_thread() {
+        let mut app = App::new(|| {});
+        app.queue_open(PathBuf::from("no-such-vect-ui-app-open.exe"));
+        assert!(app.error.is_none());
+        assert!(app.view.images().is_empty());
+    }
+
+    #[test]
+    fn queue_open_error_arrives_via_worker() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let mut app = App::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        app.queue_open(PathBuf::from("no-such-vect-ui-app-open.exe"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && app.error.is_none() {
+            app.poll_worker();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.error.is_some(), "OpenFailed via worker");
+        assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
+    }
 }

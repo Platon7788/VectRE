@@ -1,20 +1,23 @@
-//! Рабочий поток: salsa-запросы `functions` / listing / decompile.
+//! Рабочий поток: открытие образа и salsa-запросы `functions` / listing / decompile.
 //!
 //! UI-поток этот модуль не зовёт синхронно — только шлёт `Job` и забирает
-//! `Msg`. Overlay в salsa не пишется: карта имён — аргумент свёртки, ключ
-//! overlay — RVA (`addr - image_base`).
+//! `Msg`. После каждой `Msg` вызывается `wake`, чтобы поднять
+//! `ControlFlow::Wait`. Overlay в salsa не пишется: карта имён — аргумент
+//! свёртки, ключ overlay — RVA (`addr - image_base`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use vect_db::queries::{Function, functions as functions_of};
 use vect_db::{Database, ImageInput, Listing, decompile_with_names, listing, open_with_pdb};
 use vect_print::decompile_text;
+use vect_project::{ImageKind, Project};
 
-use crate::view::{FunctionRow, FunctionSnapshot};
+use crate::view::{FunctionRow, FunctionSnapshot, ImageTab, SCRATCH_IMAGE_ID};
 
 pub struct Worker {
     jobs: Sender<Job>,
@@ -22,6 +25,10 @@ pub struct Worker {
 }
 
 pub enum Job {
+    /// Открыть `.vectre` или PE/minidump. I/O только здесь, не в `App::new`.
+    Open {
+        path: PathBuf,
+    },
     LoadFunctions {
         image_id: u64,
         path: PathBuf,
@@ -37,6 +44,9 @@ pub enum Job {
 }
 
 pub enum Msg {
+    OpenedProject { path: PathBuf, images: Vec<ImageTab>, overlay: BTreeMap<(u64, u64), String> },
+    OpenedScratch { image: ImageTab },
+    OpenFailed { err: String },
     Functions { image_id: u64, bits: u32, base: u64, rows: Vec<FunctionRow> },
     Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
     Failed { image_id: u64, rva: Option<u64>, err: String },
@@ -50,12 +60,12 @@ struct Opened {
 }
 
 impl Worker {
-    pub fn spawn() -> Self {
+    pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
         let (job_tx, job_rx) = mpsc::channel();
         let (msg_tx, msg_rx) = mpsc::channel();
         thread::Builder::new()
             .name("vect-ui-worker".into())
-            .spawn(move || run(job_rx, msg_tx))
+            .spawn(move || run(job_rx, msg_tx, wake))
             .expect("vect-ui worker thread");
         Self { jobs: job_tx, msgs: msg_rx }
     }
@@ -69,10 +79,11 @@ impl Worker {
     }
 }
 
-fn run(jobs: Receiver<Job>, msgs: Sender<Msg>) {
+fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
     let mut opened: BTreeMap<u64, Opened> = BTreeMap::new();
     while let Ok(job) = jobs.recv() {
-        match job {
+        let msg = match job {
+            Job::Open { path } => open_path(&path),
             Job::LoadFunctions { image_id, path, pdb, overlay } => {
                 match load_functions(&path, pdb.as_deref(), &overlay) {
                     Ok(loaded) => {
@@ -83,15 +94,9 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>) {
                             rows: loaded.rows,
                         };
                         opened.insert(image_id, loaded.opened);
-                        if msgs.send(msg).is_err() {
-                            break;
-                        }
+                        msg
                     }
-                    Err(err) => {
-                        if msgs.send(Msg::Failed { image_id, rva: None, err }).is_err() {
-                            break;
-                        }
-                    }
+                    Err(err) => Msg::Failed { image_id, rva: None, err },
                 }
             }
             Job::Snapshot { image_id, addr, rva, names } => {
@@ -99,15 +104,59 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>) {
                     Some(slot) => snapshot_of(slot, addr, &names),
                     None => Err("image is not loaded".into()),
                 };
-                let msg = match out {
+                match out {
                     Ok(snap) => Msg::Snapshot { image_id, rva, snap },
                     Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
-                };
-                if msgs.send(msg).is_err() {
-                    break;
                 }
             }
+        };
+        if msgs.send(msg).is_err() {
+            break;
         }
+        wake();
+    }
+}
+
+fn open_path(path: &Path) -> Msg {
+    if path.extension().and_then(|e| e.to_str()) == Some("vectre") {
+        match open_project_msg(path) {
+            Ok(msg) => msg,
+            Err(err) => Msg::OpenFailed { err },
+        }
+    } else {
+        match open_scratch(path) {
+            Ok(image) => Msg::OpenedScratch { image },
+            Err(err) => Msg::OpenFailed { err },
+        }
+    }
+}
+
+fn open_project_msg(path: &Path) -> Result<Msg, String> {
+    let project = Project::open(path).map_err(|e| e.to_string())?;
+    let records = project.images().map_err(|e| e.to_string())?;
+    let overlay = project.names().map_err(|e| e.to_string())?;
+    let images = records.iter().map(|r| ImageTab::from_path(r.id, &r.path, r.kind)).collect();
+    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay })
+}
+
+fn open_scratch(path: &Path) -> Result<ImageTab, String> {
+    let shown = path.display().to_string();
+    let mut file = std::fs::File::open(path).map_err(|e| format!("reading {shown}: {e}"))?;
+    let kind = sniff_magic(&mut file).ok_or_else(|| format!("not a PE or minidump: {shown}"))?;
+    Ok(ImageTab::from_path(SCRATCH_IMAGE_ID, path, kind))
+}
+
+/// Только magic (до 4 байт). Не `std::fs::read` всего файла.
+fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).ok()?;
+    let head = &magic[..n];
+    if head.starts_with(b"MDMP") {
+        Some(ImageKind::Minidump)
+    } else if head.starts_with(b"MZ") {
+        Some(ImageKind::Pe)
+    } else {
+        None
     }
 }
 
@@ -214,4 +263,58 @@ fn hex_bytes(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02X}");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn recv_timeout(worker: &Worker, timeout: Duration) -> Option<Msg> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(msg) = worker.try_recv() {
+                return Some(msg);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn job_completion_wakes_parked_loop() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let worker = Worker::spawn(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        worker.send(Job::Open { path: PathBuf::from("no-such-vect-ui-wake-test.exe") });
+        let msg = recv_timeout(&worker, Duration::from_secs(2)).expect("worker Msg");
+        assert!(matches!(msg, Msg::OpenFailed { .. }));
+        assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
+    }
+
+    #[test]
+    fn sniff_magic_reads_four_bytes_not_the_whole_file() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("vect-ui-magic-{}-{n}.bin", std::process::id()));
+        std::fs::write(&path, b"MZ\0\0").expect("write MZ stub");
+        let mut file = std::fs::File::open(&path).expect("open MZ stub");
+        assert_eq!(sniff_magic(&mut file), Some(ImageKind::Pe));
+        std::fs::write(&path, b"MDMP").expect("write MDMP stub");
+        let mut file = std::fs::File::open(&path).expect("open MDMP stub");
+        assert_eq!(sniff_magic(&mut file), Some(ImageKind::Minidump));
+        std::fs::write(&path, b"XXXX").expect("write junk stub");
+        let mut file = std::fs::File::open(&path).expect("open junk stub");
+        assert_eq!(sniff_magic(&mut file), None);
+        let _ = std::fs::remove_file(&path);
+    }
 }
