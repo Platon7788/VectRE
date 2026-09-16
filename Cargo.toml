@@ -41,6 +41,18 @@ vect-deobf    = { path = "crates/vect-deobf" }
 vect-symbols  = { path = "crates/vect-symbols" }
 vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }
+vect-ui       = { path = "crates/vect-ui" }
+
+# GUI (архитектура §11). Свой цикл winit + egui-wgpu, не eframe.
+egui       = "=0.36.2"
+egui-winit = "=0.36.2"
+egui-wgpu  = "=0.36.2"
+winit      = "=0.30.13"
+wgpu       = "=30.0.1"
+pollster   = "1.0.1"
+raw-window-handle = "0.6.2"
+egui_tiles = { version = "=0.17.1", default-features = false }
+egui_extras = "=0.36.2"
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.

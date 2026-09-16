@@ -36,3 +36,30 @@ tests. remu64 не правили. Окно UI — не эта задача.
 пользователь (в pin-тесте — VA из PDB), без перевода VA→RVA. Свёртка имён
 смотрит тот же номер. UI стадии E должен передавать RVA, либо CLI начнёт
 вычитать base.
+
+### Задача 2 — `vect-ui`: одно окно, Functions текущего образа
+
+Крейт `vect-ui`: egui / egui-winit / egui-wgpu **0.36.2**, winit 0.30.13,
+wgpu 30.0.1, egui_tiles 0.17.1. Не eframe. Цикл по образцу E-NxT
+`event_loop.rs`: одно HWND, сплэш 480×360, затем рост до 1200×800.
+Плотный фон, без Mica, без кастомного хрома (нативные декорации).
+
+Три колонки: библиотека проекта | Functions **текущего** образа (имя + RVA)
+| вкладки = образы. Плитки listing / graph / C / hex через `egui_tiles`
+сетку. Клик по функции задаёт current RVA; listing и C — текстовые снимки
+(C — `vect_print::decompile_text`; listing — формат как у MCP `disasm`;
+граф — заглушка). salsa только на потоке `vect-ui-worker`; UI показывает
+«считается», пока канал не принёс снимок.
+
+Overlay: `names_of_image`, ключ **RVA** (`addr - image_base`), не PDB VA.
+
+Тесты `ViewState` без окна/GPU: две вкладки, список Functions scoped к
+текущему табу, клик меняет RVA, overlay `alpha`/`beta` на одном RVA разных
+`image_id`. `cargo test -p vect-ui` окно не открывает.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-ui` (7 ok), `cargo test -p vect-project`
+(13 ok). remu64 не правили.
+
+Отклонение: CLI/MCP по-прежнему могут класть VA в overlay; UI ищет по
+настоящему RVA — чужие имена, записанные как VA, он не увидит.

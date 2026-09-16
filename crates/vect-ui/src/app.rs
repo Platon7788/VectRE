@@ -1,0 +1,499 @@
+//! Оболочка: сплэш → три колонки (библиотека | Functions | вкладки образов).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use egui::{
+    Color32, CornerRadius, Frame, Label, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
+    WidgetText,
+};
+use egui_tiles::{Behavior, TileId, Tree, UiResponse};
+use vect_project::{ImageKind, Project};
+
+use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
+use crate::view::{FunctionSnapshot, ImageTab, LoadState, SCRATCH_IMAGE_ID, ViewState};
+use crate::worker::{Job, Msg, Worker};
+
+const SPLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Listing,
+    Graph,
+    C,
+    Hex,
+}
+
+enum Phase {
+    Splash,
+    Main,
+}
+
+pub struct App {
+    phase: Phase,
+    splash_at: Instant,
+    entered_main: bool,
+    view: ViewState,
+    worker: Worker,
+    tiles: Tree<Pane>,
+    filter: String,
+    error: Option<String>,
+}
+
+impl App {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let worker = Worker::spawn();
+        let mut app = Self {
+            phase: Phase::Splash,
+            splash_at: Instant::now(),
+            entered_main: false,
+            view: ViewState::new(),
+            worker,
+            tiles: Tree::new_grid(
+                "vect_panes",
+                vec![Pane::Listing, Pane::Graph, Pane::C, Pane::Hex],
+            ),
+            filter: String::new(),
+            error: None,
+        };
+        if let Some(path) = path
+            && let Err(e) = app.open_path(&path)
+        {
+            app.error = Some(e);
+        }
+        app
+    }
+
+    pub fn wants_animation(&self) -> bool {
+        matches!(self.phase, Phase::Splash)
+    }
+
+    pub fn take_entered_main(&mut self) -> bool {
+        std::mem::take(&mut self.entered_main)
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        self.poll_worker();
+        self.request_missing();
+        match self.phase {
+            Phase::Splash => self.splash(ui),
+            Phase::Main => self.main(ui),
+        }
+    }
+
+    fn splash(&mut self, ui: &mut Ui) {
+        Frame::new().fill(BG).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                ui.label(RichText::new("VectRE").size(28.0).color(TEXT));
+                ui.label(
+                    RichText::new("DISASSEMBLY / EMULATION / ANALYSIS").size(11.0).color(MUTE),
+                );
+                ui.add_space(16.0);
+                let status =
+                    if self.view.images().is_empty() { "окно" } else { "считается" };
+                ui.label(RichText::new(status).color(TEAL));
+            });
+        });
+        if self.splash_at.elapsed() >= SPLASH_HOLD {
+            self.phase = Phase::Main;
+            self.entered_main = true;
+        }
+    }
+
+    fn main(&mut self, ui: &mut Ui) {
+        self.status_bar(ui);
+        if !self.view.library_collapsed() {
+            egui::Panel::left("library")
+                .exact_size(200.0)
+                .resizable(false)
+                .frame(Frame::new().fill(BG3).inner_margin(Margin::symmetric(0, 8)))
+                .show(ui, |ui| self.library(ui));
+        }
+        egui::Panel::left("functions")
+            .exact_size(228.0)
+            .resizable(false)
+            .frame(Frame::new().fill(Color32::from_rgb(0x14, 0x19, 0x1e)).inner_margin(0))
+            .show(ui, |ui| self.functions(ui));
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG2).inner_margin(0))
+            .show(ui, |ui| self.workspace(ui));
+    }
+
+    fn library(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("ПРОЕКТ").size(10.0).color(MUTE));
+        if let Some(path) = self.view.project_path() {
+            let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            let n = self.view.images().len();
+            Frame::new().fill(SEL).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.label(RichText::new(name).color(TEXT));
+                ui.label(RichText::new(format!("{n} образа · overlay")).size(11.0).color(MUTE));
+            });
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("СЭМПЛЫ").size(10.0).color(MUTE));
+        let current = self.view.current_tab();
+        let tabs: Vec<(u64, String, String)> = self
+            .view
+            .images()
+            .iter()
+            .map(|img| {
+                let kind = match img.kind {
+                    ImageKind::Pe => format!("PE {}", bits_label(img.bits)),
+                    ImageKind::Minidump => "dmp".into(),
+                };
+                (img.image_id, img.name.clone(), kind)
+            })
+            .collect();
+        for (id, name, kind) in tabs {
+            let on = current == Some(id);
+            let fill = if on { SEL } else { Color32::TRANSPARENT };
+            let resp =
+                Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&name).monospace().color(if on {
+                            TEAL
+                        } else {
+                            DIM
+                        }));
+                        ui.label(RichText::new(&kind).size(11.0).color(MUTE));
+                    });
+                });
+            if resp.response.interact(Sense::click()).clicked() {
+                self.view.select_tab(id);
+            }
+        }
+    }
+
+    fn functions(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("FUNCTIONS").size(10.0).color(MUTE));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .hint_text("фильтр")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("NAME").size(10.0).color(MUTE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("RVA").size(10.0).color(MUTE));
+            });
+        });
+        let filter = self.filter.to_ascii_lowercase();
+        let current_rva = self.view.current_rva();
+        let mut clicked = None;
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            match self.view.current_functions() {
+                None | Some(LoadState::Loading) => {
+                    ui.label(RichText::new("считается").color(MUTE));
+                }
+                Some(LoadState::Failed(err)) => {
+                    ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+                }
+                Some(LoadState::Ready(rows)) => {
+                    for row in rows {
+                        if !filter.is_empty()
+                            && !row.name.to_ascii_lowercase().contains(&filter)
+                            && !format!("{:x}", row.rva).contains(&filter)
+                        {
+                            continue;
+                        }
+                        let on = current_rva == Some(row.rva);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 18.0),
+                            Sense::click(),
+                        );
+                        if on {
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+                                CornerRadius::ZERO,
+                                AMBER,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                        }
+                        let name_color = if on { FN } else { DIM };
+                        let rva_color = if on { AMBER } else { MUTE };
+                        ui.put(
+                            egui::Rect::from_min_max(
+                                rect.min + egui::vec2(8.0, 0.0),
+                                egui::pos2(rect.max.x - 68.0, rect.max.y),
+                            ),
+                            Label::new(
+                                RichText::new(&row.name).monospace().size(11.5).color(name_color),
+                            )
+                            .truncate(),
+                        );
+                        ui.put(
+                            egui::Rect::from_min_max(
+                                egui::pos2(rect.max.x - 64.0, rect.min.y),
+                                rect.max,
+                            ),
+                            Label::new(
+                                RichText::new(format!("{:X}", row.rva))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(rva_color),
+                            ),
+                        );
+                        if resp.clicked() {
+                            clicked = Some(row.rva);
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(rva) = clicked {
+            self.view.select_function(rva);
+        }
+        ui.separator();
+        let meta = match (self.view.current_functions(), self.view.current_image()) {
+            (Some(LoadState::Ready(rows)), Some(img)) => {
+                format!("{} функций · {}", rows.len(), bits_label(img.bits))
+            }
+            _ => String::new(),
+        };
+        ui.label(RichText::new(meta).size(11.0).color(MUTE));
+    }
+
+    fn workspace(&mut self, ui: &mut Ui) {
+        self.image_tabs(ui);
+        if let Some(err) = &self.error {
+            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+        }
+        let mut behavior = PaneBehavior { view: &self.view };
+        self.tiles.ui(&mut behavior, ui);
+    }
+
+    fn image_tabs(&mut self, ui: &mut Ui) {
+        let current = self.view.current_tab();
+        let tabs: Vec<(u64, String, &'static str)> = self
+            .view
+            .images()
+            .iter()
+            .map(|img| {
+                let kind = match img.kind {
+                    ImageKind::Pe => "pe",
+                    ImageKind::Minidump => "dmp",
+                };
+                (img.image_id, img.name.clone(), kind)
+            })
+            .collect();
+        Frame::new().fill(TAB).inner_margin(0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (id, name, kind) in &tabs {
+                    let on = current == Some(*id);
+                    let fill = if on { BG2 } else { TAB };
+                    let resp = Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .inner_margin(Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).size(12.0).color(if on {
+                                    TEXT
+                                } else {
+                                    MUTE
+                                }));
+                                ui.label(RichText::new(*kind).size(10.0).color(MUTE));
+                            });
+                        });
+                    if on {
+                        let rect = resp.response.rect;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(rect.min.x, rect.max.y - 2.0),
+                                rect.max,
+                            ),
+                            CornerRadius::ZERO,
+                            AMBER,
+                        );
+                    }
+                    if resp.response.interact(Sense::click()).clicked() {
+                        self.view.select_tab(*id);
+                    }
+                }
+            });
+        });
+    }
+
+    fn status_bar(&self, ui: &mut Ui) {
+        egui::Panel::bottom("status")
+            .exact_size(26.0)
+            .resizable(false)
+            .frame(Frame::new().fill(Color32::from_rgb(0x0b, 0x0e, 0x10)).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 4,
+                bottom: 4,
+            }))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(img) = self.view.current_image() {
+                        ui.label(RichText::new(&img.name).size(11.0).color(MUTE));
+                    }
+                    if let Some(row) = self.view.current_row() {
+                        ui.label(
+                            RichText::new(format!("{}  RVA {:X}", row.name, row.rva))
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                    }
+                });
+            });
+    }
+
+    fn poll_worker(&mut self) {
+        while let Some(msg) = self.worker.try_recv() {
+            match msg {
+                Msg::Functions { image_id, bits, base, rows } => {
+                    self.view.set_image_meta(image_id, bits, base);
+                    self.view.set_functions(image_id, rows);
+                }
+                Msg::Snapshot { image_id, rva, snap } => {
+                    self.view.set_snapshot(image_id, rva, snap);
+                }
+                Msg::Failed { image_id, rva, err } => match rva {
+                    Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
+                    None => self.view.set_functions_failed(image_id, err),
+                },
+            }
+        }
+    }
+
+    fn request_missing(&mut self) {
+        let ids: Vec<u64> = self.view.images().iter().map(|img| img.image_id).collect();
+        for id in ids {
+            if !self.view.needs_functions_load(id) {
+                continue;
+            }
+            let Some(img) = self.view.images().iter().find(|i| i.image_id == id) else {
+                continue;
+            };
+            let overlay = self.view.overlay_of_image(id);
+            let path = img.path.clone();
+            let pdb = sidecar_pdb_path(&img.path);
+            self.view.set_functions_loading(id);
+            self.worker.send(Job::LoadFunctions { image_id: id, path, pdb, overlay });
+        }
+        if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
+            self.view.set_snapshot_loading(image_id, rva);
+            let names = names_va(&self.view, image_id);
+            self.worker.send(Job::Snapshot { image_id, addr, rva, names });
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        if path.extension().and_then(|e| e.to_str()) == Some("vectre") {
+            self.open_project(path)
+        } else {
+            self.open_scratch(path)
+        }
+    }
+
+    fn open_project(&mut self, path: &Path) -> Result<(), String> {
+        let project = Project::open(path).map_err(|e| e.to_string())?;
+        let records = project.images().map_err(|e| e.to_string())?;
+        let names = project.names().map_err(|e| e.to_string())?;
+        let images: Vec<ImageTab> =
+            records.iter().map(|r| ImageTab::from_path(r.id, &r.path, r.kind)).collect();
+        self.view.set_project(path.to_path_buf(), images);
+        for ((id, rva), name) in names {
+            self.view.set_overlay_name(id, rva, name);
+        }
+        Ok(())
+    }
+
+    fn open_scratch(&mut self, path: &Path) -> Result<(), String> {
+        let kind =
+            sniff_kind(path).ok_or_else(|| format!("not a PE or minidump: {}", path.display()))?;
+        self.view.set_scratch(ImageTab::from_path(SCRATCH_IMAGE_ID, path, kind));
+        Ok(())
+    }
+}
+
+struct PaneBehavior<'a> {
+    view: &'a ViewState,
+}
+
+impl Behavior<Pane> for PaneBehavior<'_> {
+    fn tab_title_for_pane(&mut self, pane: &Pane) -> WidgetText {
+        match pane {
+            Pane::Listing => "Listing".into(),
+            Pane::Graph => "Graph".into(),
+            Pane::C => "C".into(),
+            Pane::Hex => "Hex".into(),
+        }
+    }
+
+    fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut Pane) -> UiResponse {
+        let title = match pane {
+            Pane::Listing => "LISTING",
+            Pane::Graph => "GRAPH",
+            Pane::C => "C",
+            Pane::Hex => "HEX",
+        };
+        ui.label(RichText::new(title).size(10.0).color(MUTE));
+        let body = pane_body(pane, self.view.current_snapshot());
+        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            ui.monospace(RichText::new(body).size(12.0).color(DIM));
+        });
+        UiResponse::None
+    }
+}
+
+fn pane_body(pane: &Pane, snap: Option<&LoadState<FunctionSnapshot>>) -> String {
+    match pane {
+        Pane::Graph => "граф — заглушка".into(),
+        Pane::Listing | Pane::C | Pane::Hex => match snap {
+            None | Some(LoadState::Loading) => "считается".into(),
+            Some(LoadState::Failed(err)) => err.clone(),
+            Some(LoadState::Ready(s)) => match pane {
+                Pane::Listing => s.listing.clone(),
+                Pane::C => s.c.clone(),
+                Pane::Hex => {
+                    if s.hex.is_empty() {
+                        s.listing.clone()
+                    } else {
+                        s.hex.clone()
+                    }
+                }
+                Pane::Graph => unreachable!(),
+            },
+        },
+    }
+}
+
+fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
+    let mut out = BTreeMap::new();
+    if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
+        for row in rows {
+            out.insert(row.addr, row.name.clone());
+        }
+    }
+    out
+}
+
+fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
+    let pdb = image.with_extension("pdb");
+    pdb.is_file().then_some(pdb)
+}
+
+fn sniff_kind(path: &Path) -> Option<ImageKind> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(b"MZ") {
+        Some(ImageKind::Pe)
+    } else if bytes.starts_with(b"MDMP") {
+        Some(ImageKind::Minidump)
+    } else {
+        None
+    }
+}
+
+fn bits_label(bits: u32) -> String {
+    if bits == 0 { String::new() } else { format!("x{bits}") }
+}

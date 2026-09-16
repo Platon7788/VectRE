@@ -1,0 +1,256 @@
+//! Состояние вида: библиотека, вкладки-образы, Functions текущего образа.
+//!
+//! Без окна и GPU: тесты гоняют это напрямую. salsa сюда не входит — только
+//! уже свёрнутые строки и RVA.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use vect_print::folded_function_name;
+use vect_project::ImageKind;
+
+/// Идентификатор единственного файла без `.vectre`. Id образов проекта
+/// начинаются с 1.
+pub const SCRATCH_IMAGE_ID: u64 = 0;
+
+/// RVA = виртуальный адрес минус база образа. Overlay ищется по RVA, не по VA.
+pub fn rva_of(addr: u64, image_base: u64) -> u64 {
+    addr.saturating_sub(image_base)
+}
+
+/// Вкладка рабочей поверхности — один образ, не функция.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageTab {
+    pub image_id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: ImageKind,
+    pub bits: u32,
+    pub base: u64,
+}
+
+impl ImageTab {
+    pub fn from_path(image_id: u64, path: &Path, kind: ImageKind) -> Self {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { image_id, name, path: path.to_path_buf(), kind, bits: 0, base: 0 }
+    }
+}
+
+/// Строка колонки Functions: имя и RVA текущего образа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionRow {
+    pub addr: u64,
+    pub rva: u64,
+    pub name: String,
+}
+
+impl FunctionRow {
+    /// Overlay передаётся уже выбранным по `(image_id, rva)`, не по VA.
+    pub fn folded(
+        addr: u64,
+        image_base: u64,
+        overlay: Option<&str>,
+        export: Option<&str>,
+        pdb: Option<&str>,
+    ) -> Self {
+        let rva = rva_of(addr, image_base);
+        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb) }
+    }
+}
+
+/// Фоновая работа ещё идёт, либо снимок уже здесь, либо отказ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState<T> {
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+/// Текстовый снимок текущей функции: listing и C из принтеров, hex — байты
+/// инструкций листинга. Граф этой задачей не заполняется.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FunctionSnapshot {
+    pub listing: String,
+    pub c: String,
+    pub hex: String,
+}
+
+/// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
+#[derive(Debug, Clone, Default)]
+pub struct ViewState {
+    project_path: Option<PathBuf>,
+    images: Vec<ImageTab>,
+    current_tab: Option<u64>,
+    functions: BTreeMap<u64, LoadState<Vec<FunctionRow>>>,
+    current_rva: BTreeMap<u64, u64>,
+    overlay: BTreeMap<(u64, u64), String>,
+    snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
+}
+
+impl ViewState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Без проекта — один файл, колонка библиотеки свёрнута.
+    pub fn library_collapsed(&self) -> bool {
+        self.project_path.is_none()
+    }
+
+    pub fn project_path(&self) -> Option<&Path> {
+        self.project_path.as_deref()
+    }
+
+    pub fn images(&self) -> &[ImageTab] {
+        &self.images
+    }
+
+    pub fn current_tab(&self) -> Option<u64> {
+        self.current_tab
+    }
+
+    pub fn current_image(&self) -> Option<&ImageTab> {
+        let id = self.current_tab?;
+        self.images.iter().find(|img| img.image_id == id)
+    }
+
+    pub fn set_project(&mut self, path: PathBuf, images: Vec<ImageTab>) {
+        self.project_path = Some(path);
+        self.images = images;
+        self.current_tab = self.images.first().map(|img| img.image_id);
+    }
+
+    pub fn set_scratch(&mut self, image: ImageTab) {
+        self.project_path = None;
+        let id = image.image_id;
+        self.images = vec![image];
+        self.current_tab = Some(id);
+    }
+
+    pub fn select_tab(&mut self, image_id: u64) -> bool {
+        if !self.images.iter().any(|img| img.image_id == image_id) {
+            return false;
+        }
+        self.current_tab = Some(image_id);
+        true
+    }
+
+    pub fn set_image_meta(&mut self, image_id: u64, bits: u32, base: u64) {
+        if let Some(img) = self.images.iter_mut().find(|img| img.image_id == image_id) {
+            img.bits = bits;
+            img.base = base;
+        }
+    }
+
+    /// Overlay: ключ `(image_id, rva)`. Имя — value.
+    pub fn set_overlay_name(&mut self, image_id: u64, rva: u64, name: impl Into<String>) {
+        self.overlay.insert((image_id, rva), name.into());
+    }
+
+    pub fn overlay_name(&self, image_id: u64, rva: u64) -> Option<&str> {
+        self.overlay.get(&(image_id, rva)).map(String::as_str)
+    }
+
+    /// Overlay одного образа: `rva → name`. То, что уходит в worker.
+    pub fn overlay_of_image(&self, image_id: u64) -> BTreeMap<u64, String> {
+        let mut out = BTreeMap::new();
+        for ((id, rva), name) in &self.overlay {
+            if *id == image_id {
+                out.insert(*rva, name.clone());
+            }
+        }
+        out
+    }
+
+    pub fn set_functions_loading(&mut self, image_id: u64) {
+        self.functions.insert(image_id, LoadState::Loading);
+    }
+
+    pub fn set_functions(&mut self, image_id: u64, rows: Vec<FunctionRow>) {
+        if !self.current_rva.contains_key(&image_id)
+            && let Some(first) = rows.first()
+        {
+            self.current_rva.insert(image_id, first.rva);
+        }
+        self.functions.insert(image_id, LoadState::Ready(rows));
+    }
+
+    pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
+        self.functions.insert(image_id, LoadState::Failed(err.into()));
+    }
+
+    pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
+        self.functions.get(&image_id)
+    }
+
+    /// Functions **текущего** образа, не общая куча на проект.
+    pub fn current_functions(&self) -> Option<&LoadState<Vec<FunctionRow>>> {
+        self.functions_of(self.current_tab?)
+    }
+
+    pub fn select_function(&mut self, rva: u64) -> bool {
+        let Some(image_id) = self.current_tab else {
+            return false;
+        };
+        let Some(LoadState::Ready(rows)) = self.functions.get(&image_id) else {
+            return false;
+        };
+        if !rows.iter().any(|row| row.rva == rva) {
+            return false;
+        }
+        self.current_rva.insert(image_id, rva);
+        true
+    }
+
+    pub fn current_rva(&self) -> Option<u64> {
+        self.current_rva.get(&self.current_tab?).copied()
+    }
+
+    pub fn current_row(&self) -> Option<&FunctionRow> {
+        let image_id = self.current_tab?;
+        let rva = self.current_rva.get(&image_id)?;
+        let LoadState::Ready(rows) = self.functions.get(&image_id)? else {
+            return None;
+        };
+        rows.iter().find(|row| row.rva == *rva)
+    }
+
+    pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {
+        self.snapshots.insert((image_id, rva), LoadState::Loading);
+    }
+
+    pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
+        self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
+    }
+
+    pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
+        self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
+    }
+
+    pub fn snapshot_of(&self, image_id: u64, rva: u64) -> Option<&LoadState<FunctionSnapshot>> {
+        self.snapshots.get(&(image_id, rva))
+    }
+
+    pub fn current_snapshot(&self) -> Option<&LoadState<FunctionSnapshot>> {
+        let image_id = self.current_tab?;
+        let rva = self.current_rva.get(&image_id)?;
+        self.snapshot_of(image_id, *rva)
+    }
+
+    pub fn needs_functions_load(&self, image_id: u64) -> bool {
+        !self.functions.contains_key(&image_id)
+            && self.images.iter().any(|img| img.image_id == image_id)
+    }
+
+    pub fn needs_snapshot(&self) -> Option<(u64, u64, u64)> {
+        let image_id = self.current_tab?;
+        let rva = *self.current_rva.get(&image_id)?;
+        let row = self.current_row()?;
+        match self.snapshots.get(&(image_id, rva)) {
+            None => Some((image_id, row.addr, rva)),
+            Some(LoadState::Loading) | Some(LoadState::Ready(_)) | Some(LoadState::Failed(_)) => {
+                None
+            }
+        }
+    }
+}
