@@ -1,8 +1,8 @@
 //! Проект VectRE — файл `*.vectre` на redb, только входы.
 //!
 //! Salsa сюда не пишется: CFG/SSA пересчитываются из байтов. Здесь —
-//! [`Project::create`] / [`Project::open`] и список образов (`add_image`).
-//! Overlay имён и undo — следующие задачи стадии D.
+//! [`Project::create`] / [`Project::open`], список образов (`add_image`)
+//! и overlay имён (`rename_function` / `name_of`). Undo — следующая задача.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,8 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// id → (path, kind pe|minidump, optional pdb, sha256 bytes).
 type ImageRow = (&'static str, &'static str, Option<&'static str>, &'static [u8]);
 const IMAGES: TableDefinition<u64, ImageRow> = TableDefinition::new("images");
+/// addr → user name. Overlay поверх export/PDB/`sub_*`; salsa не видит.
+const OVERLAY: TableDefinition<u64, &str> = TableDefinition::new("overlay");
 const SCHEMA_VERSION: u64 = 1;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
@@ -120,6 +122,7 @@ impl Project {
             meta.insert(KEY_CREATED, created).map_err(Error::from_redb)?;
         }
         txn.open_table(IMAGES).map_err(Error::from_redb)?;
+        txn.open_table(OVERLAY).map_err(Error::from_redb)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db })
     }
@@ -203,6 +206,28 @@ impl Project {
             });
         }
         Ok(out)
+    }
+
+    /// Overlay имя функции. Одна write-транзакция; salsa не трогает.
+    pub fn rename_function(&self, addr: u64, name: &str) -> Result<(), Error> {
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        {
+            let mut table = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            table.insert(addr, name).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Имя из overlay, если задано. Нет записи / нет таблицы — None, не `sub_*`.
+    pub fn name_of(&self, addr: u64) -> Result<Option<String>, Error> {
+        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let table = match txn.open_table(OVERLAY) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        Ok(table.get(addr).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
     }
 }
 

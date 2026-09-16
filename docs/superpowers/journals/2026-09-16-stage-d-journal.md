@@ -41,3 +41,17 @@ path и minidump kind.
 
 Ворота: fmt, clippy workspace `-D warnings`, `cargo test -p vect-project`.
 Rename, undo, MCP, remu64 — не эта задача. salsa в redb нет.
+
+### Задача 3 — overlay имён функций
+
+`Project::rename_function(addr, name)` пишет таблицу `overlay` (addr → имя)
+одной write-транзакцией. `name_of(addr)` читает её и возвращает
+`Option<String>` (имя из redb, не `&str`). Нет записи или нет таблицы —
+`None`, не `sub_*` / экспорт / PDB: свёртка с символами — задача 5.
+Reopen сохраняет имя. Ops/undo нет.
+
+TDD: RED `rename_survives_reopen` (stub `not implemented`). GREEN —
+`0x140001000` → `parse_header` после drop/open; чужой addr остаётся `None`.
+
+Ворота: fmt, clippy workspace `-D warnings`, `cargo test -p vect-project`.
+Undo, MCP, remu64 — не эта задача. salsa в redb нет.
