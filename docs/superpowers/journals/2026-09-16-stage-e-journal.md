@@ -1,0 +1,38 @@
+# Журнал стадии E — GUI: одно окно, overlay `(image_id, rva)` первым
+
+Спек: `docs/superpowers/specs/2026-09-16-stage-e-ui-design.md`.
+План: `docs/superpowers/plans/2026-09-16-stage-e-ui.md`.
+Ветка: `stage-e-ui`, в основном чекауте. База: 1e8cb0e.
+
+Цель E: одно окно по макету. Сначала overlay `(image_id, rva)`, потом оболочка.
+Salsa не в UI-потоке и не в redb. remu64 не править. leftover High не трогать.
+
+## Задачи
+
+### Задача 1 — overlay `(image_id, rva)`
+
+`vect-project` schema **2**. Ключ overlay — `(image_id, rva) → name`; имя —
+value, не часть ключа. `rename_function(image_id, rva, name)`,
+`name_of(image_id, rva)`, `names_of_image`. Журнал `ops` несёт `image_id`.
+salsa overlay не видит.
+
+Schema 1: один образ — старые `addr → name` (и ops) переносятся на его id;
+два и больше образов при непустом overlay/ops — `NotAVectre`, не гадать;
+пустой overlay при нескольких образах — только bump схемы.
+
+TDD: RED `two_images_same_rva_keep_distinct_names_after_reopen`. GREEN —
+два minidump, RVA `0x1000`, имена `alpha`/`beta` после drop/open; плюс
+migrate schema 1 (id=7) и отказ гадать при двух образах. Undo одной записи
+не снимает имя другого образа.
+
+CLI `project rename` принимает `image_id`; `functions`/`decompile --project`
+берут overlay того образа, чей путь совпал. MCP `overlay_table(path)` — то же.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-project` (13 ok), focused CLI/MCP project
+tests. remu64 не правили. Окно UI — не эта задача.
+
+Отклонение: CLI/MCP по-прежнему кладут в ключ тот адрес, который дал
+пользователь (в pin-тесте — VA из PDB), без перевода VA→RVA. Свёртка имён
+смотрит тот же номер. UI стадии E должен передавать RVA, либо CLI начнёт
+вычитать base.

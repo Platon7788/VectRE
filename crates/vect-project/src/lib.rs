@@ -19,12 +19,16 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// id → (path, kind pe|minidump, optional pdb, sha256 bytes).
 type ImageRow = (&'static str, &'static str, Option<&'static str>, &'static [u8]);
 const IMAGES: TableDefinition<u64, ImageRow> = TableDefinition::new("images");
-/// addr → user name. Overlay поверх export/PDB/`sub_*`; salsa не видит.
-const OVERLAY: TableDefinition<u64, &str> = TableDefinition::new("overlay");
-/// seq → (kind, addr, old, new). Append-only журнал; undo берёт last.
-type OpRow = (&'static str, u64, Option<&'static str>, &'static str);
+/// (image_id, rva) → user name. Overlay поверх export/PDB/`sub_*`; salsa не видит.
+const OVERLAY: TableDefinition<(u64, u64), &str> = TableDefinition::new("overlay");
+const OVERLAY_V1: TableDefinition<u64, &str> = TableDefinition::new("overlay");
+/// seq → (kind, image_id, rva, old, new). Append-only журнал; undo берёт last.
+type OpRow = (&'static str, u64, u64, Option<&'static str>, &'static str);
+type OpRowV1 = (&'static str, u64, Option<&'static str>, &'static str);
 const OPS: TableDefinition<u64, OpRow> = TableDefinition::new("ops");
-const SCHEMA_VERSION: u64 = 1;
+const OPS_V1: TableDefinition<u64, OpRowV1> = TableDefinition::new("ops");
+const SCHEMA_VERSION: u64 = 2;
+const SCHEMA_V1: u64 = 1;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
 const KIND_PE: &str = "pe";
@@ -136,21 +140,113 @@ impl Project {
     }
 
     fn require_schema(db: Database) -> Result<Self, Error> {
-        {
+        let version = {
             let txn = db.begin_read().map_err(Error::from_redb)?;
             let meta = txn.open_table(META).map_err(Error::from_redb)?;
-            let version = meta
-                .get(KEY_SCHEMA)
+            meta.get(KEY_SCHEMA)
                 .map_err(Error::from_redb)?
                 .ok_or_else(|| Error::NotAVectre("missing schema_version".into()))?
-                .value();
-            if version != SCHEMA_VERSION {
-                return Err(Error::NotAVectre(format!(
-                    "schema_version {version}, expected {SCHEMA_VERSION}"
-                )));
+                .value()
+        };
+        match version {
+            SCHEMA_VERSION => Ok(Self { db }),
+            SCHEMA_V1 => {
+                Self::migrate_v1(&db)?;
+                Ok(Self { db })
+            }
+            other => {
+                Err(Error::NotAVectre(format!("schema_version {other}, expected {SCHEMA_VERSION}")))
             }
         }
-        Ok(Self { db })
+    }
+
+    /// Schema 1 `addr → name`: один образ — ключи `(id, addr)`; 2+ — не гадать.
+    fn migrate_v1(db: &Database) -> Result<(), Error> {
+        let txn = db.begin_write().map_err(Error::from_redb)?;
+        let image_ids = {
+            match txn.open_table(IMAGES) {
+                Ok(table) => {
+                    let mut ids = Vec::new();
+                    for entry in table.iter().map_err(Error::from_redb)? {
+                        let (k, _) = entry.map_err(Error::from_redb)?;
+                        ids.push(k.value());
+                    }
+                    ids
+                }
+                Err(TableError::TableDoesNotExist(_)) => Vec::new(),
+                Err(e) => return Err(Error::from_redb(e)),
+            }
+        };
+        let overlay_rows = {
+            match txn.open_table(OVERLAY_V1) {
+                Ok(table) => {
+                    let mut rows = Vec::new();
+                    for entry in table.iter().map_err(Error::from_redb)? {
+                        let (k, v) = entry.map_err(Error::from_redb)?;
+                        rows.push((k.value(), v.value().to_owned()));
+                    }
+                    rows
+                }
+                Err(TableError::TableDoesNotExist(_)) => Vec::new(),
+                Err(e) => return Err(Error::from_redb(e)),
+            }
+        };
+        let ops_rows = {
+            match txn.open_table(OPS_V1) {
+                Ok(table) => {
+                    let mut rows = Vec::new();
+                    for entry in table.iter().map_err(Error::from_redb)? {
+                        let (k, v) = entry.map_err(Error::from_redb)?;
+                        let (kind, addr, old, new) = v.value();
+                        rows.push((
+                            k.value(),
+                            kind.to_owned(),
+                            addr,
+                            old.map(str::to_owned),
+                            new.to_owned(),
+                        ));
+                    }
+                    rows
+                }
+                Err(TableError::TableDoesNotExist(_)) => Vec::new(),
+                Err(e) => return Err(Error::from_redb(e)),
+            }
+        };
+        let migrate_id = if overlay_rows.is_empty() && ops_rows.is_empty() {
+            None
+        } else {
+            match image_ids.as_slice() {
+                [id] => Some(*id),
+                other => {
+                    return Err(Error::NotAVectre(format!(
+                        "schema 1 overlay cannot be migrated: {} images, need exactly one",
+                        other.len()
+                    )));
+                }
+            }
+        };
+        txn.delete_table(OVERLAY_V1).map_err(Error::from_redb)?;
+        txn.delete_table(OPS_V1).map_err(Error::from_redb)?;
+        {
+            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+            if let Some(image_id) = migrate_id {
+                for (addr, name) in &overlay_rows {
+                    overlay.insert((image_id, *addr), name.as_str()).map_err(Error::from_redb)?;
+                }
+                for (seq, kind, addr, old, new) in &ops_rows {
+                    ops.insert(
+                        *seq,
+                        (kind.as_str(), image_id, *addr, old.as_deref(), new.as_str()),
+                    )
+                    .map_err(Error::from_redb)?;
+                }
+            }
+            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
+            meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
     }
 
     /// Записать путь образа и optional PDB. sha256 — хеш байтов файла.
@@ -217,11 +313,12 @@ impl Project {
     }
 
     /// Overlay имя функции. Одна write-транзакция: append op + overlay.
-    pub fn rename_function(&self, addr: u64, name: &str) -> Result<(), Error> {
+    pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(Error::from_redb)?;
         {
             let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            let old = overlay.get(addr).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
+            let key = (image_id, rva);
+            let old = overlay.get(key).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
             let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
             let seq = match ops.last().map_err(Error::from_redb)? {
                 Some((k, _)) => k
@@ -230,15 +327,16 @@ impl Project {
                     .ok_or_else(|| Error::NotAVectre("op seq overflow".into()))?,
                 None => 1,
             };
-            ops.insert(seq, (KIND_RENAME, addr, old.as_deref(), name)).map_err(Error::from_redb)?;
-            overlay.insert(addr, name).map_err(Error::from_redb)?;
+            ops.insert(seq, (KIND_RENAME, image_id, rva, old.as_deref(), name))
+                .map_err(Error::from_redb)?;
+            overlay.insert(key, name).map_err(Error::from_redb)?;
         }
         txn.commit().map_err(Error::from_redb)?;
         Ok(())
     }
 
-    /// Вся overlay-таблица. Нет таблицы — пустая карта, не ошибка.
-    pub fn names(&self) -> Result<BTreeMap<u64, String>, Error> {
+    /// Вся overlay-таблица: `(image_id, rva) → name`. Нет таблицы — пустая карта.
+    pub fn names(&self) -> Result<BTreeMap<(u64, u64), String>, Error> {
         let txn = self.db.begin_read().map_err(Error::from_redb)?;
         let table = match txn.open_table(OVERLAY) {
             Ok(t) => t,
@@ -253,15 +351,26 @@ impl Project {
         Ok(out)
     }
 
+    /// Overlay одного образа: rva → name. Нет записей / нет таблицы — пустая карта.
+    pub fn names_of_image(&self, image_id: u64) -> Result<BTreeMap<u64, String>, Error> {
+        let mut out = BTreeMap::new();
+        for ((id, rva), name) in self.names()? {
+            if id == image_id {
+                out.insert(rva, name);
+            }
+        }
+        Ok(out)
+    }
+
     /// Имя из overlay, если задано. Нет записи / нет таблицы — None, не `sub_*`.
-    pub fn name_of(&self, addr: u64) -> Result<Option<String>, Error> {
+    pub fn name_of(&self, image_id: u64, rva: u64) -> Result<Option<String>, Error> {
         let txn = self.db.begin_read().map_err(Error::from_redb)?;
         let table = match txn.open_table(OVERLAY) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(e) => return Err(Error::from_redb(e)),
         };
-        Ok(table.get(addr).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
+        Ok(table.get((image_id, rva)).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
     }
 
     /// Inverse последней op. Пустой журнал — ошибка, не паника.
@@ -273,10 +382,10 @@ impl Project {
                 Err(TableError::TableDoesNotExist(_)) => return Err(Error::NothingToUndo),
                 Err(e) => return Err(Error::from_redb(e)),
             };
-            let (seq, kind, addr, old) = match ops.last().map_err(Error::from_redb)? {
+            let (seq, kind, image_id, rva, old) = match ops.last().map_err(Error::from_redb)? {
                 Some((k, v)) => {
-                    let (kind, addr, old, _new) = v.value();
-                    (k.value(), kind.to_owned(), addr, old.map(str::to_owned))
+                    let (kind, image_id, rva, old, _new) = v.value();
+                    (k.value(), kind.to_owned(), image_id, rva, old.map(str::to_owned))
                 }
                 None => return Err(Error::NothingToUndo),
             };
@@ -285,12 +394,13 @@ impl Project {
             }
             ops.remove(seq).map_err(Error::from_redb)?;
             let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            let key = (image_id, rva);
             match old.as_deref() {
                 Some(name) => {
-                    overlay.insert(addr, name).map_err(Error::from_redb)?;
+                    overlay.insert(key, name).map_err(Error::from_redb)?;
                 }
                 None => {
-                    overlay.remove(addr).map_err(Error::from_redb)?;
+                    overlay.remove(key).map_err(Error::from_redb)?;
                 }
             }
         }

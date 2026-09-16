@@ -481,10 +481,17 @@ impl Workspace {
         Ok((ImageId::from_number(n), slot))
     }
 
-    /// Overlay-таблица, если проект открыт. Пустая карта — проект есть, имён нет.
-    pub fn overlay_table(&self) -> Option<BTreeMap<u64, String>> {
+    /// Overlay одного образа, если проект открыт. Нет совпадения пути — пустая карта.
+    pub fn overlay_table(&self, image_path: &Path) -> Option<BTreeMap<u64, String>> {
         let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().map(|p| p.inner.names().unwrap_or_default())
+        let p = g.as_ref()?;
+        let id = p.inner.images().ok().and_then(|imgs| {
+            imgs.into_iter().find(|i| paths_eq(&i.path, image_path)).map(|i| i.id)
+        });
+        match id {
+            Some(id) => Some(p.inner.names_of_image(id).unwrap_or_default()),
+            None => Some(BTreeMap::new()),
+        }
     }
 
     /// Открыть существующий `.vectre`. Потерянный path образа — диагностика, не wipe.

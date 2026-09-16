@@ -53,8 +53,8 @@ async fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     let _g = Guard(&vectre);
     {
         let project = Project::create(&vectre).unwrap();
-        project.add_image(&exe, Some(&pdb)).unwrap();
-        project.rename_function(addr, "parse_header").unwrap();
+        let image_id = project.add_image(&exe, Some(&pdb)).unwrap();
+        project.rename_function(image_id, addr, "parse_header").unwrap();
     }
 
     let live = start().await;

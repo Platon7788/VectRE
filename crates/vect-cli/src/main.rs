@@ -185,9 +185,10 @@ enum ProjectCommand {
         #[arg(long)]
         pdb: Option<String>,
     },
-    /// Overlay-имя функции.
+    /// Overlay-имя функции: `(image_id, rva)`.
     Rename {
         project: String,
+        image_id: u64,
         #[arg(value_parser = parse_addr)]
         addr: u64,
         name: String,
@@ -223,7 +224,9 @@ fn main() -> Result<()> {
             ProjectCommand::Add { project, image, pdb } => {
                 project_add(&project, &image, pdb.as_deref())
             }
-            ProjectCommand::Rename { project, addr, name } => project_rename(&project, addr, &name),
+            ProjectCommand::Rename { project, image_id, addr, name } => {
+                project_rename(&project, image_id, addr, &name)
+            }
             ProjectCommand::Undo { project } => project_undo(&project),
         },
     }
@@ -239,12 +242,27 @@ fn open(path: &str) -> Result<(Vec<u8>, Database, ImageInput)> {
     Ok((file, db, img))
 }
 
-fn load_overlay(project: Option<&str>) -> Result<Option<BTreeMap<u64, String>>> {
+fn image_paths_match(stored: &Path, given: &Path) -> bool {
+    if stored == given {
+        return true;
+    }
+    match (stored.canonicalize(), given.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn load_overlay(project: Option<&str>, image_path: &str) -> Result<Option<BTreeMap<u64, String>>> {
     let Some(path) = project else {
         return Ok(None);
     };
     let p = Project::open(Path::new(path)).with_context(|| format!("opening {path}"))?;
-    Ok(Some(p.names().with_context(|| format!("reading overlay of {path}"))?))
+    let given = Path::new(image_path);
+    let id = match p.images()?.into_iter().find(|img| image_paths_match(&img.path, given)) {
+        Some(img) => img.id,
+        None => return Ok(Some(BTreeMap::new())),
+    };
+    Ok(Some(p.names_of_image(id).with_context(|| format!("reading overlay of {path}"))?))
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
@@ -318,10 +336,10 @@ fn project_add(project: &str, image: &str, pdb: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn project_rename(project: &str, addr: u64, name: &str) -> Result<()> {
+fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result<()> {
     let p = Project::open(Path::new(project))?;
-    p.rename_function(addr, name)?;
-    println!("renamed {addr:#x} -> {name}");
+    p.rename_function(image_id, addr, name)?;
+    println!("renamed {image_id} {addr:#x} -> {name}");
     Ok(())
 }
 
@@ -333,7 +351,7 @@ fn project_undo(project: &str) -> Result<()> {
 }
 
 fn functions(path: &str, project: Option<&str>) -> Result<()> {
-    let overlay = load_overlay(project)?;
+    let overlay = load_overlay(project, path)?;
     let (_, db, img) = open(path)?;
     let image = img.parsed(&db);
     let found = functions_of(&db, img);
@@ -485,7 +503,7 @@ fn structure(path: &str, addr: u64) -> Result<()> {
 /// Печать C функции — то же правило тотальности, что у `high`: не-код —
 /// ошибка, иначе текст даже при `done == false`.
 fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
-    let overlay = load_overlay(project)?;
+    let overlay = load_overlay(project, path)?;
     let (_, db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {

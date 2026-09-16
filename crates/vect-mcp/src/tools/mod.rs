@@ -860,7 +860,7 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let versioned = slot.clone();
-        let overlay = self.ws.overlay_table();
+        let overlay = self.ws.overlay_table(Path::new(&slot.path));
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
@@ -1287,7 +1287,7 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
-        let overlay = self.ws.overlay_table();
+        let overlay = self.ws.overlay_table(Path::new(&slot.path));
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Answer<DecompileOut> {
                 let f = Function::new(db, addr);

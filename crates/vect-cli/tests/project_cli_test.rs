@@ -70,8 +70,14 @@ fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
         run(&["project".into(), "add".into(), proj.clone(), exe_s.clone(), "--pdb".into(), pdb_s]);
     assert!(ok, "project add: {stderr}{stdout}");
 
-    let (stdout, stderr, ok) =
-        run(&["project".into(), "rename".into(), proj.clone(), hex.clone(), "parse_header".into()]);
+    let (stdout, stderr, ok) = run(&[
+        "project".into(),
+        "rename".into(),
+        proj.clone(),
+        "1".into(),
+        hex.clone(),
+        "parse_header".into(),
+    ]);
     assert!(ok, "project rename: {stderr}{stdout}");
 
     let (stdout, stderr, ok) =
