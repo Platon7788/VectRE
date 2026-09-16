@@ -1,0 +1,13 @@
+[package]
+name = "vect-project"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# Файл `*.vectre`: salsa не видит. Только входы в redb.
+[dependencies]
+redb.workspace      = true
+thiserror.workspace = true
