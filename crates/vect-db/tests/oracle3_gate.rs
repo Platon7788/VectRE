@@ -198,6 +198,9 @@ const GOTO: &[&str] = &["with_cleanup", "find_pair", "retry"];
 const SWITCH_B3_WHY: &str =
     "B3 jump-table leaf: case body is dispatcher (ImageBase), not return 10";
 
+/// G Task 3: C называет четыре цели, но это чужие функции; obj без их тел.
+const TRAP_INDIRECT_WHY: &str = "trap_indirect: C зовёт четыре цели; obj без их тел, 3 не гоняется";
+
 /// goto.c @ O1/O2: C компилируется, 3 не 0 (φ/лист vs PE). Od — золото 3=0.
 /// Безымянный skip — fail.
 const GOTO_OPT_WHY: &str =
@@ -373,6 +376,9 @@ fn named_oracle3_skip_3(bin: &str, func: &str) -> Option<&'static str> {
     let f = func.trim_start_matches('_');
     if bin.starts_with("switch-") && SWITCH.contains(&f) {
         return Some(SWITCH_B3_WHY);
+    }
+    if bin.starts_with("traps-") && f == "trap_indirect" {
+        return Some(TRAP_INDIRECT_WHY);
     }
     NAMED_GOTO_OPT.iter().find(|&&(b, n, _)| b == bin && n == f).map(|&(_, _, why)| why)
 }
@@ -594,6 +600,59 @@ fn trap_opaque_on_traps_x86_od_compiles_and_oracle3_is_zero() {
     assert_eq!(diverged, 0);
     assert_eq!(same_err, 0, "trap_opaque без циклов: не должен исчерпать топливо");
     assert_eq!(completed, 32, "trap_opaque x86: все 32 состояния дошли до ret");
+}
+
+/// G Task 3: `trap_overlap` — C `x+1` компилируется, 3 = 0.
+#[test]
+fn trap_overlap_on_traps_x64_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("traps-x64-Od.exe", "trap_overlap");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "trap_overlap без циклов");
+    assert_eq!(completed, 32, "trap_overlap: все 32 состояния дошли до ret");
+}
+
+#[test]
+fn trap_overlap_on_traps_x86_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    if find_msvc(32).is_none() {
+        eprintln!("MSVC x86 не найден, trap_overlap x86 пропущен");
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_overlap");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "trap_overlap x86 без циклов");
+    assert_eq!(completed, 32, "trap_overlap x86: все 32 состояния дошли до ret");
+}
+
+/// G Task 3: `trap_indirect` — именной skip 3 (четыре цели без тел в obj).
+#[test]
+fn trap_indirect_on_traps_od_is_oracle3_zero_or_named_skip() {
+    if skip_without_cl() {
+        return;
+    }
+    for (bin, bits) in [("traps-x64-Od.exe", 64u32), ("traps-x86-Od.exe", 32)] {
+        if bits == 32 && find_msvc(32).is_none() {
+            eprintln!("MSVC x86 не найден, trap_indirect x86 пропущен");
+            continue;
+        }
+        assert_eq!(named_oracle3_skip_3(bin, "trap_indirect"), Some(TRAP_INDIRECT_WHY));
+        let exe = corpus_dir().join("build").join(bin);
+        let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        let (db, img) = open(&pe).unwrap();
+        let base = img.parsed(&db).base();
+        let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+        let addr = addr_of(&pdb, base, "trap_indirect");
+        let d = decompile(&db, img, Function::new(&db, addr));
+        match compile_od(&d.value.text, bits) {
+            Ok(_) => eprintln!("trap_indirect@{bin}: 3 skipped ({TRAP_INDIRECT_WHY}), cl ok"),
+            Err(e) => eprintln!("trap_indirect@{bin}: 3 skipped ({TRAP_INDIRECT_WHY}): {e}"),
+        }
+    }
 }
 
 /// Саботаж принтера: then/else в напечатанном `sign` расходятся с оригиналом.

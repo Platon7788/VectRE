@@ -820,6 +820,75 @@ fn trap_opaque_decompile_is_x_plus_5() {
     });
 }
 
+/// G Task 3: `trap_indirect` — четыре цели таблицы, не один `__opaque`.
+#[test]
+fn trap_indirect_decompile_names_the_four_targets() {
+    Traps::each(|t| {
+        let started = std::time::Instant::now();
+        let d = decompile(&t.db, t.img, t.function("trap_indirect"));
+        let budget = vect_decomp::Budget::deterministic(vect_decomp::Profile::Default);
+        assert!(
+            started.elapsed() < budget.wall.unwrap_or(std::time::Duration::from_secs(2)) * 10,
+            "{} trap_indirect hung: {:?}",
+            t.arch,
+            started.elapsed()
+        );
+        let text = &d.value.text;
+        let mut missing = Vec::new();
+        for name in ["ind_a", "ind_b", "ind_c", "ind_d"] {
+            let addr = t.addr(name);
+            let sub = format!("sub_{addr:X}");
+            if !(text.contains(name) || text.contains(&sub)) {
+                missing.push(format!("{name}/{sub}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{} trap_indirect: нет четырёх целей {missing:?}:\n{text}",
+            t.arch
+        );
+        let opaques = text.matches("__opaque_").count();
+        assert!(
+            opaques == 0 || missing.is_empty() && opaques < 4,
+            "{} trap_indirect: один __opaque, нет целей:\n{text}",
+            t.arch
+        );
+        eprintln!(
+            "{} trap_indirect: done={} bytes={} opaques={opaques}",
+            t.arch,
+            d.done,
+            text.len()
+        );
+    });
+}
+
+/// G Task 3: `trap_overlap` — живой путь `x+1`, не hang.
+#[test]
+fn trap_overlap_decompile_is_x_plus_1_and_does_not_hang() {
+    Traps::each(|t| {
+        let started = std::time::Instant::now();
+        let d = decompile(&t.db, t.img, t.function("trap_overlap"));
+        let budget = vect_decomp::Budget::deterministic(vect_decomp::Profile::Default);
+        assert!(
+            started.elapsed() < budget.wall.unwrap_or(std::time::Duration::from_secs(2)) * 10,
+            "{} trap_overlap hung: {:?}",
+            t.arch,
+            started.elapsed()
+        );
+        let text = &d.value.text;
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("+1")
+                || compact.contains("+(int32_t)1")
+                || compact.contains("+(uint32_t)1")
+                || compact.contains("++"),
+            "{} trap_overlap: нет x+1:\n{text}",
+            t.arch
+        );
+        eprintln!("{} trap_overlap: done={} bytes={}", t.arch, d.done, text.len());
+    });
+}
+
 /// `trap_flatten` / `trap_vm`: в C есть `switch`, тело не линейное `return n * 3 + 1`.
 #[test]
 fn trap_flatten_and_vm_print_switch_not_linear_times3() {

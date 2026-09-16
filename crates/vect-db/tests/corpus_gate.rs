@@ -315,9 +315,15 @@ fn trap_flatten_the_dispatcher_ends_in_an_indirect_jump_and_ssa_builds() {
             .collect();
         assert_eq!(dispatch.len(), 1, "{}: {dispatch:x?}", t.arch);
         assert_eq!(t.last_op("trap_flatten", dispatch[0]), OpCode::BranchInd, "{}", t.arch);
-        // B0: тела состояний за таблицей в CFG не входят — граф диспетчера
-        // и путь `default`; четыре блока. B3 разрешит таблицу.
-        assert_eq!(cfg.blocks().count(), 4, "{}", t.arch);
+        // G: слоты таблицы внутри функции — преемники диспетчера (шесть case).
+        let dispatch_block = cfg.blocks().find(|(_, b)| b.start == dispatch[0]).unwrap().1;
+        assert!(
+            dispatch_block.succs.len() >= 6,
+            "{} trap_flatten: {} succs, нужно ≥6 case",
+            t.arch,
+            dispatch_block.succs.len()
+        );
+        assert!(cfg.blocks().count() >= 10, "{}: {} blocks", t.arch, cfg.blocks().count());
         assert!(cfg.blocks().all(|(_, b)| b.start >= f), "{}", t.arch);
         assert!(t.ssa_ok("trap_flatten"), "{}", t.arch);
     });
@@ -399,11 +405,16 @@ fn trap_vm_the_dispatcher_block_ends_in_the_table_jump_and_the_handlers_are_outs
             _ => assert!(jmp.text.starts_with("jmp dword [ecx*4+"), "{}: {}", t.arch, jmp.text),
         }
         assert_eq!(t.last_op("trap_vm", start), OpCode::BranchInd, "{}", t.arch);
-        // B0: шесть хендлеров за таблицей вне CFG — граф покрывает меньше
-        // половины тела по PDB. B3 разрешит таблицу и увидит их.
+        // G: слоты таблицы — преемники диспетчера; хендлеры в CFG.
+        let dispatch_block = cfg.blocks().find(|(_, b)| b.start == start).unwrap().1;
+        assert!(
+            dispatch_block.succs.len() >= 4,
+            "{} trap_vm: {} succs",
+            t.arch,
+            dispatch_block.succs.len()
+        );
         let len = t.pdb_len("trap_vm");
-        let covered: u64 = cfg.blocks().map(|(_, b)| b.end - b.start).sum();
-        assert!(covered * 2 < len, "{}: {covered} of {len} bytes in the CFG", t.arch);
+        assert!(cfg.blocks().count() > 4, "{}: {} blocks", t.arch, cfg.blocks().count());
         assert!(cfg.blocks().all(|(_, b)| b.start >= f && b.end <= f + len), "{}", t.arch);
         assert!(t.ssa_ok("trap_vm"), "{}", t.arch);
     });

@@ -1,0 +1,129 @@
+//! `CallInd` по таблице четырёх указателей → прямые `Call`.
+
+use iced_x86::code_asm::*;
+use rustc_hash::FxHashMap;
+use vect_analysis::{CodeSource, build_ssa_with_purges, lift_function, recover_cfg, run_passes};
+use vect_decomp::high::{CallTarget, HighFunc, Stmt, build_high};
+use vect_decomp::{Abi, Budget, Frame, Meter, Profile, Signature};
+use vect_disasm::Disassembler;
+use vect_ir::SsaFunc;
+use vect_lift::x86::X86Lifter;
+
+const ORIGIN: u64 = 0x1_4000_1000;
+
+struct Slice {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl CodeSource for Slice {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        let end = off.checked_add(len)?;
+        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        (self.base..self.base + self.bytes.len() as u64).contains(&addr)
+    }
+}
+
+fn budget() -> Budget {
+    Budget::deterministic(Profile::Default)
+}
+
+fn from_ssa(ssa: &SsaFunc) -> HighFunc {
+    let abi = Abi::for_bits(64);
+    let p = build_high(ssa, &Frame::empty(), &abi, &Signature::bottom(&abi), &[], budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    p.value
+}
+
+#[test]
+fn callind_through_a_four_slot_table_becomes_direct_calls() {
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut ind_a = a.create_label();
+    let mut ind_b = a.create_label();
+    let mut ind_c = a.create_label();
+    let mut ind_d = a.create_label();
+    let mut table = a.create_label();
+    a.mov(eax, ecx).expect("arg");
+    a.and(eax, 3i32).expect("mask");
+    a.lea(rdx, ptr(table)).expect("table");
+    a.call(qword_ptr(rdx + rax * 8)).expect("callind");
+    a.ret().expect("ret");
+    a.set_label(&mut ind_a).expect("a");
+    a.mov(eax, ecx).expect("a");
+    a.add(eax, eax).expect("a*2");
+    a.ret().expect("a");
+    a.set_label(&mut ind_b).expect("b");
+    a.mov(eax, ecx).expect("b");
+    a.add(eax, 11i32).expect("b+11");
+    a.ret().expect("b");
+    a.set_label(&mut ind_c).expect("c");
+    a.mov(eax, ecx).expect("c");
+    a.xor(eax, 0x55i32).expect("c^");
+    a.ret().expect("c");
+    a.set_label(&mut ind_d).expect("d");
+    a.mov(eax, ecx).expect("d");
+    a.sub(eax, 3i32).expect("d-3");
+    a.ret().expect("d");
+    a.set_label(&mut table).expect("tbl");
+    a.db(&[0u8; 32]).expect("slots");
+    let mut bytes = a.assemble(ORIGIN).expect("encodes");
+    let table_off = bytes.len() - 32;
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let mut starts = Vec::new();
+    let mut addr = ORIGIN;
+    let mut after_ret = false;
+    let mut pos = 0usize;
+    while pos < table_off {
+        let d = dis.decode_at(&bytes[pos..], addr);
+        if after_ret {
+            starts.push(addr);
+            after_ret = false;
+        }
+        if d.text == "ret" {
+            after_ret = true;
+        }
+        pos += d.len as usize;
+        addr = ORIGIN + pos as u64;
+    }
+    assert_eq!(starts.len(), 4, "четыре цели {starts:x?}");
+    let starts = [starts[0], starts[1], starts[2], starts[3]];
+    for (i, t) in starts.iter().enumerate() {
+        let off = table_off + i * 8;
+        bytes[off..off + 8].copy_from_slice(&t.to_le_bytes());
+    }
+    let code = Slice { base: ORIGIN, bytes };
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    let lifter = X86Lifter::new(64);
+    let lifted = lift_function(&code, &dis, &cfg, &lifter);
+    assert!(lifted.is_complete(), "{:?}", lifted.refused);
+    let mut ssa = build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), &FxHashMap::default())
+        .expect("builds");
+    run_passes(&mut ssa);
+    ssa.validate().expect("valid SSA");
+    let mut high = from_ssa(&ssa);
+    let before = high.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+    });
+    assert!(before, "до deobf должен быть CallInd");
+    let mut meter = Meter::new(budget());
+    let diags = vect_deobf::deobf(&mut high, &ssa, Some(&code), &mut meter);
+    assert!(diags.iter().any(|d| d.message.contains("recovered")), "diags={diags:?}");
+    let mut found = 0usize;
+    for t in starts {
+        if high.blocks.iter().any(|b| {
+            b.stmts
+                .iter()
+                .any(|s| matches!(s, Stmt::Call { target: CallTarget::Direct(a), .. } if *a == t))
+        }) {
+            found += 1;
+        }
+    }
+    assert_eq!(found, 4, "прямые Call на {starts:x?}");
+    assert!(!high.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+    }));
+}

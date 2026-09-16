@@ -847,7 +847,11 @@ impl<'a> Builder<'a> {
             && self.loops[li].header == id
             && ctx.is_none_or(|c| c.idx != li)
         {
-            return self.structure_loop(li, stop, ctx);
+            // G: recover_cfg проводит рёбра от BranchInd, Havlak видит цикл.
+            // Диспетчер jump-table всё равно Switch (flatten/vm), не While+If.
+            if self.discover_switch(id).is_none() {
+                return self.structure_loop(li, stop, ctx);
+            }
         }
         if let Some(r) = self.emit_exit(id) {
             return r;

@@ -183,3 +183,131 @@ fn a_rep_instruction_is_its_own_block_with_an_edge_to_itself_and_onward() {
     assert!(rep.succs.iter().any(|&s| cfg.block(s).start == rep_start + 2), "ребро дальше");
     assert_eq!(rep.succs.len(), 2);
 }
+
+/// Образ из кода и данных: код исполняем, данные — нет.
+struct Memory {
+    code: (u64, Vec<u8>),
+    data: (u64, Vec<u8>),
+}
+
+impl Memory {
+    fn slice(region: &(u64, Vec<u8>), addr: u64, len: usize) -> Option<&[u8]> {
+        let off = usize::try_from(addr.checked_sub(region.0)?).ok()?;
+        let end = off.checked_add(len)?;
+        (end <= region.1.len()).then(|| &region.1[off..end])
+    }
+}
+
+impl CodeSource for Memory {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        if let Some(s) = Self::slice(&self.code, addr, len) {
+            return Some(s);
+        }
+        // Адрес в коде, но окно длиннее хвоста — не подставлять данные,
+        // иначе `window` примет нули `.data` вместо укороченного кода.
+        if self.is_executable(addr) {
+            return None;
+        }
+        Self::slice(&self.data, addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        (self.code.0..self.code.0 + self.code.1.len() as u64).contains(&addr)
+    }
+}
+
+fn le32(v: u64) -> [u8; 4] {
+    (v as u32).to_le_bytes()
+}
+
+#[test]
+fn an_x86_jump_table_makes_case_bodies_block_successors() {
+    const CODE: u64 = 0x40_1000;
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut case0 = a.create_label();
+    let mut case1 = a.create_label();
+    let mut table = a.create_label();
+    a.jmp(dword_ptr(eax * 4 + 0x1234_5678u32)).expect("jmp through the table");
+    a.set_label(&mut case0).expect("label");
+    a.mov(eax, 0).expect("case 0");
+    a.ret().expect("ret");
+    a.set_label(&mut case1).expect("label");
+    a.mov(eax, 1).expect("case 1");
+    a.ret().expect("ret");
+    a.set_label(&mut table).expect("label");
+    a.db(&[0; 8]).expect("table placeholder");
+    let mut bytes = a.assemble(CODE).expect("encodes");
+    let case0_addr = CODE + 7;
+    let case1_addr = case0_addr + 6;
+    let table_addr = case1_addr + 6;
+    bytes[3..7].copy_from_slice(&le32(table_addr));
+    let t = (table_addr - CODE) as usize;
+    bytes[t..t + 4].copy_from_slice(&le32(case0_addr));
+    bytes[t + 4..t + 8].copy_from_slice(&le32(case1_addr));
+    let code = Slice { base: CODE, bytes };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, CODE, None);
+    let entry = cfg.entry().expect("entry");
+    let jmp = cfg.block(entry);
+    let starts: Vec<u64> = jmp.succs.iter().map(|&s| cfg.block(s).start).collect();
+    assert!(starts.contains(&case0_addr), "case0 {case0_addr:#x} succs={starts:x?}");
+    assert!(starts.contains(&case1_addr), "case1 {case1_addr:#x} succs={starts:x?}");
+    assert!(cfg.block_at(case0_addr).is_some());
+    assert!(cfg.block_at(case1_addr).is_some());
+}
+
+#[test]
+fn an_x64_rva_table_makes_case_bodies_block_successors() {
+    const BASE: u64 = 0x1_4000_0000;
+    const CODE: u64 = BASE + 0x1000;
+    let mut bytes: Vec<u8> = vec![0x48, 0x8D, 0x15];
+    bytes.extend_from_slice(&(-(0x1007i32)).to_le_bytes());
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut case0 = a.create_label();
+    let mut case1 = a.create_label();
+    a.mov(ecx, dword_ptr(rdx + rax * 4 + 0x2000)).expect("load rva");
+    a.add(rcx, rdx).expect("add");
+    a.jmp(rcx).expect("jmp");
+    a.set_label(&mut case0).expect("label");
+    a.mov(eax, 0).expect("case 0");
+    a.ret().expect("ret");
+    a.set_label(&mut case1).expect("label");
+    a.mov(eax, 1).expect("case 1");
+    a.ret().expect("ret");
+    bytes.extend(a.assemble(CODE + 7).expect("encodes"));
+    let case0_addr = CODE + 7 + 7 + 3 + 2;
+    let case1_addr = case0_addr + 6;
+    let mut data = vec![0u8; 0x2000 + 8];
+    data[0] = b'M';
+    data[1] = b'Z';
+    data[0x2000..0x2004].copy_from_slice(&le32(case0_addr - BASE));
+    data[0x2004..0x2008].copy_from_slice(&le32(case1_addr - BASE));
+    let code = Memory { code: (CODE, bytes), data: (BASE, data) };
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, CODE, None);
+    let entry = cfg.entry().expect("entry");
+    let starts: Vec<u64> = cfg.block(entry).succs.iter().map(|&s| cfg.block(s).start).collect();
+    assert!(
+        starts.contains(&case0_addr),
+        "case0 {case0_addr:#x} succs={starts:x?} blocks={:?}",
+        cfg.blocks().map(|(_, b)| (b.start, b.end)).collect::<Vec<_>>()
+    );
+    assert!(starts.contains(&case1_addr), "case1 {case1_addr:#x} succs={starts:x?}");
+}
+
+#[test]
+fn a_short_jmp_over_a_prefix_byte_keeps_the_live_inc_path() {
+    // trap_overlap: `mov eax, ecx; jmp +3; db 0xB8; inc eax; ret`
+    let bytes = vec![0x8B, 0xC1, 0xEB, 0x01, 0xB8, 0xFF, 0xC0, 0xC3];
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    assert_eq!(cfg.len(), 2);
+    let entry = cfg.entry().expect("entry");
+    let live = ORIGIN + 5;
+    assert_eq!(cfg.block(entry).end, ORIGIN + 4);
+    let succs: Vec<u64> = cfg.block(entry).succs.iter().map(|&s| cfg.block(s).start).collect();
+    assert_eq!(succs, [live]);
+    assert!(cfg.block_at(ORIGIN + 4).is_none(), "B8 is not a leader");
+    assert!(cfg.block_at(live).is_some());
+}

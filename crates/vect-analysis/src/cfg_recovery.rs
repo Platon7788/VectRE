@@ -3,6 +3,7 @@ use vect_disasm::{Disassembler, Flow};
 use vect_ir::{BlockId, Cfg, CfgBuilder};
 
 use crate::CodeSource;
+use crate::discovery::{Owner, jump_table, rva_table};
 
 /// Восстановить CFG функции, начинающейся в `entry`, рекурсивным спуском.
 ///
@@ -21,7 +22,13 @@ use crate::CodeSource;
 /// анти-дизассемблирования, где один байт читается и как хвост одной
 /// инструкции, и как начало другой, — такой границей не является, и на выходе
 /// получаются два блока с перекрывающимися диапазонами. Это свойство спуска по
-/// лидерам вообще; разрешение перекрытий — работа стадии G.
+/// лидерам вообще; hang на таком входе недопустим, Dual-decode образа — нет.
+///
+/// **Таблица переходов.** `Flow::IndirectJump` сам по себе цели не имеет, но
+/// если селектор — индекс в таблицу в образе (`jmp [table+idx]`, x64 RVA),
+/// слоты, указывающие внутрь этой функции, становятся лидерами и преемниками
+/// блока. Те же `jump_table` / `rva_table`, что у discovery: затравки
+/// функций не меняются.
 pub fn recover_cfg(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -38,49 +45,74 @@ pub fn recover_cfg(
     let mut leaders: FxHashSet<u64> = FxHashSet::default();
     leaders.insert(entry);
 
-    // Для каждого адреса инструкции — её длина и поток. Заполняется один раз и
-    // переиспользуется вторым проходом, чтобы не декодировать дважды.
-    let mut insns: FxHashMap<u64, (u8, Flow, Option<u64>)> = FxHashMap::default();
+    // Для каждого адреса инструкции — длина, поток и якоря таблиц. Заполняется
+    // один раз и переиспользуется вторым проходом, чтобы не декодировать дважды.
+    let mut insns: FxHashMap<u64, Insn> = FxHashMap::default();
 
     let mut queue = vec![entry];
     let mut seen: FxHashSet<u64> = FxHashSet::default();
 
-    while let Some(mut addr) = queue.pop() {
-        loop {
-            if !within(addr) || !seen.insert(addr) {
-                break;
-            }
-            let Some(bytes) = window(code, addr, limit, dis.max_insn_len()) else {
-                break;
-            };
-            let d = dis.decode_at(bytes, addr);
-            insns.insert(addr, (d.len, d.flow, d.target));
-
-            if d.flow == Flow::Invalid {
-                break;
-            }
-
-            if let Some(target) = d.target
-                && matches!(d.flow, Flow::Jump | Flow::CondJump)
-                && within(target)
-            {
-                leaders.insert(target);
-                queue.push(target);
-            }
-
-            let next = d.next_addr();
-            if d.flow.terminates_block() {
-                // Блок кончился. У условного перехода поток продолжается и на
-                // следующей инструкции — она становится отдельным лидером; у
-                // `jmp`, `ret` и косвенного перехода следующая инструкция
-                // достижима только чужой дугой, и сами мы её не заводим.
-                if d.flow.falls_through() && within(next) {
-                    leaders.insert(next);
-                    queue.push(next);
+    loop {
+        while let Some(mut addr) = queue.pop() {
+            loop {
+                if !within(addr) || !seen.insert(addr) {
+                    break;
                 }
-                break;
+                let Some(bytes) = window(code, addr, limit, dis.max_insn_len()) else {
+                    break;
+                };
+                let d = dis.decode_at(bytes, addr);
+                insns.insert(addr, Insn::from_decoded(&d));
+
+                if d.flow == Flow::Invalid {
+                    break;
+                }
+
+                if let Some(target) = d.target
+                    && matches!(d.flow, Flow::Jump | Flow::CondJump)
+                    && within(target)
+                {
+                    leaders.insert(target);
+                    queue.push(target);
+                }
+
+                if d.flow == Flow::IndirectJump {
+                    for t in table_targets(code, dis, &insns, entry, limit) {
+                        if within(t) {
+                            leaders.insert(t);
+                            queue.push(t);
+                        }
+                    }
+                }
+
+                let next = d.next_addr();
+                if d.flow.terminates_block() {
+                    // Блок кончился. У условного перехода поток продолжается и на
+                    // следующей инструкции — она становится отдельным лидером; у
+                    // `jmp`, `ret` и косвенного перехода следующая инструкция
+                    // достижима только чужой дугой, и сами мы её не заводим —
+                    // кроме слотов таблицы, которые уже поставлены в очередь.
+                    if d.flow.falls_through() && within(next) {
+                        leaders.insert(next);
+                        queue.push(next);
+                    }
+                    break;
+                }
+                addr = next;
             }
-            addr = next;
+        }
+        // Таблица могла ссылаться на блоки, чьи `lea`/`mem_ref` декодировались
+        // после первого IndirectJump. Пока находятся новые слоты — спускаемся.
+        let extra: Vec<u64> = table_targets(code, dis, &insns, entry, limit)
+            .into_iter()
+            .filter(|&t| within(t) && !seen.contains(&t))
+            .collect();
+        if extra.is_empty() {
+            break;
+        }
+        for t in extra {
+            leaders.insert(t);
+            queue.push(t);
         }
     }
 
@@ -97,10 +129,10 @@ pub fn recover_cfg(
     for &start in &sorted {
         let mut addr = start;
         let end = loop {
-            let Some(&(len, flow, target)) = insns.get(&addr) else {
+            let Some(insn) = insns.get(&addr).copied() else {
                 break addr;
             };
-            let next = addr.saturating_add(u64::from(len));
+            let next = addr.saturating_add(u64::from(insn.len));
             if next <= addr {
                 // Инструкция нулевой длины или адрес у самого потолка `u64`:
                 // и то и другое означает, что курсор не двинется, а цикл
@@ -109,17 +141,24 @@ pub fn recover_cfg(
                 break next;
             }
 
-            if flow == Flow::Invalid {
+            if insn.flow == Flow::Invalid {
                 break next;
             }
-            if let Some(target) = target
-                && matches!(flow, Flow::Jump | Flow::CondJump)
+            if let Some(target) = insn.target
+                && matches!(insn.flow, Flow::Jump | Flow::CondJump)
                 && leaders.contains(&target)
             {
                 edges.push((start, target));
             }
-            if flow.terminates_block() {
-                if flow.falls_through() && leaders.contains(&next) {
+            if insn.flow == Flow::IndirectJump {
+                for t in table_targets(code, dis, &insns, entry, limit) {
+                    if leaders.contains(&t) {
+                        edges.push((start, t));
+                    }
+                }
+            }
+            if insn.flow.terminates_block() {
+                if insn.flow.falls_through() && leaders.contains(&next) {
                     edges.push((start, next));
                 }
                 break next;
@@ -143,6 +182,68 @@ pub fn recover_cfg(
     }
 
     builder.build()
+}
+
+#[derive(Clone, Copy)]
+struct Insn {
+    len: u8,
+    flow: Flow,
+    target: Option<u64>,
+    mem_ref: Option<u64>,
+    indexed_disp: Option<u64>,
+    value_ref: Option<u64>,
+}
+
+impl Insn {
+    fn from_decoded(d: &vect_disasm::Decoded) -> Self {
+        Insn {
+            len: d.len,
+            flow: d.flow,
+            target: d.target,
+            mem_ref: d.mem_ref,
+            indexed_disp: d.indexed_disp,
+            value_ref: d.value_ref,
+        }
+    }
+}
+
+/// Слоты таблиц переходов, видимых из уже декодированных инструкций: те же
+/// `jump_table` / `rva_table`, что у discovery. `Owner` без `.pdata` — только
+/// `entry` и `limit` этой функции.
+fn table_targets(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    insns: &FxHashMap<u64, Insn>,
+    entry: u64,
+    limit: Option<u64>,
+) -> Vec<u64> {
+    let ptr = (dis.bits() / 8) as usize;
+    let owner = Owner { function: entry, limit, bounds: &[] };
+    let mut out = Vec::new();
+    for insn in insns.values() {
+        if let Some(mem) = insn.mem_ref
+            && code.is_executable(mem)
+        {
+            out.extend(jump_table(code, dis, ptr, mem, &owner));
+        }
+    }
+    let image_base = insns.values().filter_map(|i| i.value_ref).find(|&v| is_image_base(code, v));
+    if let Some(base) = image_base {
+        for insn in insns.values() {
+            if let Some(disp) = insn.indexed_disp
+                && let Some(table) = base.checked_add(disp)
+            {
+                out.extend(rva_table(code, dis, base, table, &owner));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
+    code.bytes_at(addr, 2) == Some(b"MZ")
 }
 
 /// Окно байтов под одну инструкцию: до `max_len` байт, обрезанное границей

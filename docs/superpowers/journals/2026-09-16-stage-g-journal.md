@@ -68,3 +68,33 @@ warnings`, `cargo test -p vect-deobf` (7 ok), focused
 
 Фаза G не закрыта: unflatten / vm / jump-table / CLI+MCP 31 впереди.
 
+### Задача 3 — jump-table successors, overlap путь, `trap_indirect`
+
+`recover_cfg` проводит рёбра от `Flow::IndirectJump`, если селектор —
+индекс в таблицу в образе: те же `jump_table` / `rva_table`, что у
+discovery (слоты внутри функции, `Owner` без `.pdata` — `entry`+`limit`).
+Discovery-семена не ломали. `trap_flatten` CFG: ≥6 succs у диспетчера.
+`trap_vm`: хендлеры в CFG.
+
+Havlak после рёбер видит цикл на диспетчере; `structure_from` на заголовке
+с `discover_switch` не уходит в `structure_loop` (иначе While+If без
+Switch). Руки таблицы по-прежнему dummy Return (BranchInd = Return в High);
+unflatten — задача 4.
+
+`trap_overlap`: живой `jmp +3` → C `x+1`, не hang. oracle3 = 0 × x64/x86 Od.
+
+`trap_indirect`: `CallInd` `tbl[x & 3]` → каскад Eq + прямые `Call` на
+четыре слота (база таблицы часто в слоте кадра; unique Store const).
+C содержит `sub_<addr>` четырёх целей, не один `__opaque`. oracle3 —
+именной skip: C зовёт чужие функции, obj без их тел.
+
+leftover High 11 / named 2″ 4 / lua Goto не расширяли. remu64 не трогали.
+switch-* skip 3 не снимали.
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -D warnings`,
+`cargo test -p vect-analysis`, `cargo test -p vect-deobf` (8 ok),
+`structure_gate` trap_*, leftover_sf, oracle3 trap_overlap = 0,
+trap_indirect named skip.
+
+Фаза G не закрыта: unflatten / vm / CLI+MCP 31 впереди.
+

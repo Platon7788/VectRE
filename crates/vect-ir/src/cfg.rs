@@ -13,11 +13,23 @@ impl BlockId {
         self.0 as usize
     }
 
-    /// Идентификатор по индексу — только для арен этого крейта
-    /// (`CfgBuilder::add_block`, `SsaFunc::add_synthetic_entry`): снаружи
-    /// `BlockId` по-прежнему не сконструировать.
+    /// Идентификатор по индексу — для арен этого крейта
+    /// (`CfgBuilder::add_block`, `SsaFunc::add_synthetic_entry`) и для
+    /// дописывания блоков High (деобф: руки таблицы косвенного вызова).
     pub(crate) fn from_index(i: usize) -> Self {
         Self(u32::try_from(i).expect("блоков меньше 2^32"))
+    }
+
+    /// Свободный идентификатор после всех `used`. Деобф дописывает блоки
+    /// рук таблицы, это не CFG-арена.
+    pub fn after(used: impl IntoIterator<Item = BlockId>) -> Self {
+        let n = used.into_iter().map(|id| id.index()).max().unwrap_or(0);
+        Self::from_index(n.saturating_add(1))
+    }
+
+    /// Следующий идентификатор. Пара [`Self::after`].
+    pub fn next(self) -> Self {
+        Self(self.0.checked_add(1).expect("блоков меньше 2^32"))
     }
 }
 

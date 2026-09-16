@@ -1105,11 +1105,11 @@ fn trap_vm_is_a_loop_and_switch_with_vmdispatcher_diagnostic() {
 }
 
 #[test]
-fn trap_indirect_is_opaque_unresolved_or_goto_and_does_not_hang() {
+fn trap_indirect_names_the_four_targets_and_does_not_hang() {
     Traps::each(|t| {
         let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
         let started = std::time::Instant::now();
-        let (_h, p) = c.structure_partial("trap_indirect");
+        let (h, p) = c.structure_partial("trap_indirect");
         let budget = Budget::deterministic(Profile::Default);
         assert!(
             started.elapsed() < budget.wall.unwrap_or(std::time::Duration::from_secs(2)) * 10,
@@ -1117,15 +1117,34 @@ fn trap_indirect_is_opaque_unresolved_or_goto_and_does_not_hang() {
             t.arch,
             started.elapsed()
         );
-        let opaque_unresolved = has_kind(&p.value, |r| {
-            matches!(r, Region::Opaque { reason: DiagnosticKind::IndirectUnresolved, .. })
-        }) && has_diag(&p, DiagnosticKind::IndirectUnresolved);
-        let goto = has_kind(&p.value, |r| matches!(r, Region::Goto(_)));
-        assert!(
-            opaque_unresolved || goto,
-            "{} trap_indirect: нет Opaque+IndirectUnresolved и нет Goto; diags={:?}; {}",
+        let mut named = 0usize;
+        for name in ["ind_a", "ind_b", "ind_c", "ind_d"] {
+            let addr = t.addr(name);
+            let hit = h.blocks.iter().any(|b| {
+                b.stmts.iter().any(|s| {
+                    matches!(s, vect_decomp::Stmt::Call { target: vect_decomp::CallTarget::Direct(a), .. } if *a == addr)
+                })
+            });
+            if hit {
+                named += 1;
+            }
+        }
+        assert_eq!(
+            named,
+            4,
+            "{} trap_indirect: High видит {named}/4 прямых Call; diags={:?}; {}",
             t.arch,
             p.diagnostics,
+            region_summary(&p.value)
+        );
+        let opaque_only =
+            has_kind(&p.value, |r| {
+                matches!(r, Region::Opaque { reason: DiagnosticKind::IndirectUnresolved, .. })
+            }) && !has_kind(&p.value, |r| matches!(r, Region::Switch { .. } | Region::If { .. }));
+        assert!(
+            !opaque_only,
+            "{} trap_indirect: остался один Opaque, нет Switch/If; {}",
+            t.arch,
             region_summary(&p.value)
         );
     });
