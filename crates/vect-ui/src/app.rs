@@ -216,29 +216,29 @@ impl App {
                         }
                         let name_color = if on { FN } else { DIM };
                         let rva_color = if on { AMBER } else { MUTE };
-                        ui.put(
+                        let name_resp = ui.put(
                             egui::Rect::from_min_max(
                                 rect.min + egui::vec2(8.0, 0.0),
                                 egui::pos2(rect.max.x - 68.0, rect.max.y),
                             ),
-                            Label::new(
+                            clickable_label(
                                 RichText::new(&row.name).monospace().size(11.5).color(name_color),
                             )
                             .truncate(),
                         );
-                        ui.put(
+                        let rva_resp = ui.put(
                             egui::Rect::from_min_max(
                                 egui::pos2(rect.max.x - 64.0, rect.min.y),
                                 rect.max,
                             ),
-                            Label::new(
+                            clickable_label(
                                 RichText::new(format!("{:X}", row.rva))
                                     .monospace()
                                     .size(11.5)
                                     .color(rva_color),
                             ),
                         );
-                        if resp.clicked() {
+                        if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
                             clicked = Some(row.rva);
                         }
                     }
@@ -485,33 +485,22 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                         let insn = &insns[row.index()];
                         let on = highlighted.contains(&insn.addr);
                         row.set_selected(on);
+                        let mut glyph_hit = false;
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:#018x}", insn.addr))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(if on { AMBER } else { DIM }),
+                            glyph_hit |= listing_cell(
+                                ui,
+                                &format!("{:#018x}", insn.addr),
+                                if on { AMBER } else { DIM },
                             );
                         });
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(&insn.bytes).monospace().size(11.5).color(if on {
-                                    TEXT
-                                } else {
-                                    MUTE
-                                }),
-                            );
+                            glyph_hit |=
+                                listing_cell(ui, &insn.bytes, if on { TEXT } else { MUTE });
                         });
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(&insn.text).monospace().size(11.5).color(if on {
-                                    TEXT
-                                } else {
-                                    DIM
-                                }),
-                            );
+                            glyph_hit |= listing_cell(ui, &insn.text, if on { TEXT } else { DIM });
                         });
-                        if row.response().clicked() {
+                        if glyph_hit || row.response().clicked() {
                             *click = Some(insn.addr);
                         }
                     });
@@ -533,34 +522,55 @@ fn c_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u32>) {
             let header = snap.c_header_lines;
             let on_lines = view.highlighted_c_lines();
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                for (i, line) in snap.c.lines().enumerate() {
-                    let body = displayed_to_body_line(i, header);
-                    let on = body.is_some_and(|l| on_lines.contains(&l));
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().max(1.0), 18.0),
-                        Sense::click(),
-                    );
-                    if on || resp.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
-                    }
-                    ui.put(
-                        rect,
-                        Label::new(RichText::new(line).monospace().size(12.0).color(if on {
-                            TEXT
-                        } else {
-                            DIM
-                        }))
-                        .truncate(),
-                    );
-                    if resp.clicked()
-                        && let Some(line) = body
-                    {
-                        *click = Some(line);
-                    }
-                }
+                let _ = c_source_lines(ui, snap.c.as_str(), header, on_lines, click);
             });
         }
     }
+}
+
+/// `Label` поверх строки: `Sense::click`, без `selectable` (egui 0.36.2).
+/// Иначе `selectable_labels` даёт `click_and_drag` и клик не доходит до `select_*`.
+fn clickable_label(text: impl Into<WidgetText>) -> Label {
+    Label::new(text).sense(Sense::click()).selectable(false)
+}
+
+fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
+    ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
+}
+
+fn c_source_lines(
+    ui: &mut Ui,
+    source: &str,
+    header_lines: u32,
+    on_lines: &[u32],
+    click: &mut Option<u32>,
+) -> Vec<egui::Rect> {
+    let mut rects = Vec::new();
+    for (i, line) in source.lines().enumerate() {
+        let body = displayed_to_body_line(i, header_lines);
+        let on = body.is_some_and(|l| on_lines.contains(&l));
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), 18.0), Sense::hover());
+        if on || ui.rect_contains_pointer(rect) {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+        }
+        let resp = ui.put(
+            rect,
+            clickable_label(RichText::new(line).monospace().size(12.0).color(if on {
+                TEXT
+            } else {
+                DIM
+            }))
+            .truncate(),
+        );
+        if resp.clicked()
+            && let Some(line) = body
+        {
+            *click = Some(line);
+        }
+        rects.push(rect);
+    }
+    rects
 }
 
 /// Строка на экране (0-based) → 1-based линия тела C. Заголовок `decompile_text`
@@ -642,5 +652,95 @@ mod tests {
         }
         assert!(app.error.is_some(), "OpenFailed via worker");
         assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
+    }
+
+    #[test]
+    fn displayed_to_body_line_skips_decompile_header() {
+        assert_eq!(displayed_to_body_line(0, 0), Some(1));
+        assert_eq!(displayed_to_body_line(2, 0), Some(3));
+        assert_eq!(displayed_to_body_line(0, 1), None);
+        assert_eq!(displayed_to_body_line(1, 1), Some(1));
+        assert_eq!(displayed_to_body_line(3, 1), Some(3));
+    }
+
+    fn run_ui(ctx: &egui::Context, input: egui::RawInput, add: impl FnMut(&mut Ui)) {
+        ctx.run_ui(input, add).drop_without_applying_deltas();
+    }
+
+    fn pointer_click_input(pos: egui::Pos2, pressed: bool) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn view_with_c_line_three() -> ViewState {
+        use crate::view::{CSpan, FunctionRow, ImageTab, ListingInsn};
+        let base = 0x1400_0000;
+        let mut view = ViewState::new();
+        view.set_scratch(ImageTab {
+            image_id: 1,
+            name: "foo.exe".into(),
+            path: PathBuf::from("foo.exe"),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base,
+        });
+        view.set_functions(
+            1,
+            vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)],
+        );
+        view.set_snapshot(
+            1,
+            0x1000,
+            FunctionSnapshot {
+                listing: "list".into(),
+                listing_insns: vec![
+                    ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
+                    ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into() },
+                ],
+                c: "#include\nint sub() {\n    return a0;\n}\n".into(),
+                c_header_lines: 0,
+                spans: vec![CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] }],
+                hex: String::new(),
+            },
+        );
+        view
+    }
+
+    #[test]
+    fn pointer_click_c_line_three_calls_select_c_line() {
+        let source = "#include\nint sub() {\n    return a0;\n}\n";
+        let ctx = egui::Context::default();
+        let mut line3 = None;
+        run_ui(&ctx, egui::RawInput::default(), |ui| {
+            let mut click = None;
+            let rects = c_source_lines(ui, source, 0, &[], &mut click);
+            line3 = rects.get(2).copied();
+        });
+        let rect = line3.expect("displayed line 3 laid out");
+        assert!(rect.width() > 0.0 && rect.height() > 0.0);
+        let pos = rect.center();
+
+        run_ui(&ctx, pointer_click_input(pos, true), |ui| {
+            let mut click = None;
+            let _ = c_source_lines(ui, source, 0, &[], &mut click);
+        });
+        let mut click = None;
+        run_ui(&ctx, pointer_click_input(pos, false), |ui| {
+            let _ = c_source_lines(ui, source, 0, &[], &mut click);
+        });
+        assert_eq!(click, Some(3), "Label Sense::click on C line 3");
+
+        let mut view = view_with_c_line_three();
+        assert_eq!(view.select_c_line(click.unwrap()), vec![0x1400_1244, 0x1400_1248]);
     }
 }

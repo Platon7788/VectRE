@@ -99,3 +99,23 @@ TDD без окна: `select_c_line(3)` даёт listing addrs; `select_listing(
 Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
 warnings`, `cargo test -p vect-ui` (15 ok), `cargo test -p vect-project`
 (13 ok). remu64 не правили. leftover High не трогали.
+
+### Задача 3 — fix-loop: клик по C/listing доходит до `select_*`
+
+Default `Label` при `selectable_labels` берёт `Sense::click_and_drag`. C-плитка
+клала `Label` поверх `allocate_exact_size(Sense::click())` — глифы крали клик,
+`resp.clicked()` на скрытом rect молчал. Listing: `ui.label` внутри ячейки
+`TableBuilder` крал глифы у `row.response()`. Functions — тот же `put(Label)`.
+
+Фикс (egui 0.36.2, сигнатуры из pinned source):
+`Label::new(...).sense(Sense::click()).selectable(false)`. `select_c_line` /
+`select_listing` / `select_function` с Label/`row` response, не с rect под
+текстом. Пустые `addrs` по-прежнему без выдуманной карты. Overlay RVA. salsa
+не на UI-потоке.
+
+TDD без окна/GPU: headless `Context` pointer-click по C line 3 →
+`select_c_line(3)`; `displayed_to_body_line` пропускает заголовок.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-ui` (17 ok), `cargo test -p vect-project`
+(13 ok). remu64 не правили. leftover High не трогали.
