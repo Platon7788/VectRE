@@ -1,8 +1,8 @@
 //! Проект VectRE — файл `*.vectre` на redb, только входы.
 //!
 //! Salsa сюда не пишется: CFG/SSA пересчитываются из байтов. Здесь —
-//! [`Project::create`] / [`Project::open`], список образов (`add_image`)
-//! и overlay имён (`rename_function` / `name_of`). Undo — следующая задача.
+//! [`Project::create`] / [`Project::open`], список образов (`add_image`),
+//! overlay имён (`rename_function` / `name_of`) и undo по журналу `ops`.
 
 #![forbid(unsafe_code)]
 
@@ -20,18 +20,22 @@ type ImageRow = (&'static str, &'static str, Option<&'static str>, &'static [u8]
 const IMAGES: TableDefinition<u64, ImageRow> = TableDefinition::new("images");
 /// addr → user name. Overlay поверх export/PDB/`sub_*`; salsa не видит.
 const OVERLAY: TableDefinition<u64, &str> = TableDefinition::new("overlay");
+/// seq → (kind, addr, old, new). Append-only журнал; undo берёт last.
+type OpRow = (&'static str, u64, Option<&'static str>, &'static str);
+const OPS: TableDefinition<u64, OpRow> = TableDefinition::new("ops");
 const SCHEMA_VERSION: u64 = 1;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
 const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
+const KIND_RENAME: &str = "rename";
 const MINIDUMP_MAGIC: &[u8] = b"MDMP";
 const PE_MAGIC: &[u8] = b"MZ";
 
-/// Почему `.vectre` не открылся или не создался, или образ не добавился.
+/// Почему `.vectre` не открылся или не создался, образ не добавился, или undo пуст.
 ///
 /// Битый или усечённый файл — ошибка, не паника. Нет пути на диске — ошибка,
-/// не wipe списка образов.
+/// не wipe списка образов. Пустой журнал — `NothingToUndo`, не паника.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("not a usable .vectre: {0}")]
@@ -40,6 +44,8 @@ pub enum Error {
     MissingPath(String),
     #[error("not a PE or minidump: {0}")]
     NotAnImage(String),
+    #[error("nothing to undo")]
+    NothingToUndo,
 }
 
 /// PE (`MZ`) или minidump (`MDMP`).
@@ -123,6 +129,7 @@ impl Project {
         }
         txn.open_table(IMAGES).map_err(Error::from_redb)?;
         txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+        txn.open_table(OPS).map_err(Error::from_redb)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db })
     }
@@ -208,12 +215,22 @@ impl Project {
         Ok(out)
     }
 
-    /// Overlay имя функции. Одна write-транзакция; salsa не трогает.
+    /// Overlay имя функции. Одна write-транзакция: append op + overlay.
     pub fn rename_function(&self, addr: u64, name: &str) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(Error::from_redb)?;
         {
-            let mut table = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            table.insert(addr, name).map_err(Error::from_redb)?;
+            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            let old = overlay.get(addr).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
+            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+            let seq = match ops.last().map_err(Error::from_redb)? {
+                Some((k, _)) => k
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::NotAVectre("op seq overflow".into()))?,
+                None => 1,
+            };
+            ops.insert(seq, (KIND_RENAME, addr, old.as_deref(), name)).map_err(Error::from_redb)?;
+            overlay.insert(addr, name).map_err(Error::from_redb)?;
         }
         txn.commit().map_err(Error::from_redb)?;
         Ok(())
@@ -228,6 +245,40 @@ impl Project {
             Err(e) => return Err(Error::from_redb(e)),
         };
         Ok(table.get(addr).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
+    }
+
+    /// Inverse последней op. Пустой журнал — ошибка, не паника.
+    pub fn undo(&self) -> Result<(), Error> {
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        {
+            let mut ops = match txn.open_table(OPS) {
+                Ok(t) => t,
+                Err(TableError::TableDoesNotExist(_)) => return Err(Error::NothingToUndo),
+                Err(e) => return Err(Error::from_redb(e)),
+            };
+            let (seq, kind, addr, old) = match ops.last().map_err(Error::from_redb)? {
+                Some((k, v)) => {
+                    let (kind, addr, old, _new) = v.value();
+                    (k.value(), kind.to_owned(), addr, old.map(str::to_owned))
+                }
+                None => return Err(Error::NothingToUndo),
+            };
+            if kind != KIND_RENAME {
+                return Err(Error::NotAVectre(format!("unknown op kind {kind}")));
+            }
+            ops.remove(seq).map_err(Error::from_redb)?;
+            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            match old.as_deref() {
+                Some(name) => {
+                    overlay.insert(addr, name).map_err(Error::from_redb)?;
+                }
+                None => {
+                    overlay.remove(addr).map_err(Error::from_redb)?;
+                }
+            }
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
     }
 }
 

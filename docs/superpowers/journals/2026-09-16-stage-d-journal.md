@@ -55,3 +55,18 @@ TDD: RED `rename_survives_reopen` (stub `not implemented`). GREEN —
 
 Ворота: fmt, clippy workspace `-D warnings`, `cargo test -p vect-project`.
 Undo, MCP, remu64 — не эта задача. salsa в redb нет.
+
+### Задача 4 — undo по append-only журналу ops
+
+`rename_function` в одной write-транзакции пишет `ops` `{seq, kind, addr,
+old, new}` и обновляет overlay. `undo()` применяет inverse последней op
+(для rename: вернуть `old` или снять ключ) и снимает её с вершины стека.
+Пустой журнал / нет таблицы `ops` — `Error::NothingToUndo`, не паника.
+Reopen сохраняет журнал: второе undo после open снимает первое имя.
+salsa-free; MCP нет (задача 5). schema_version остаётся 1.
+
+TDD: RED `undo_rename_restores_old_name` (stub `not implemented`). GREEN —
+`parse_header` → `read_header` → undo → `parse_header`; плюс пустой журнал.
+
+Ворота: fmt, clippy workspace `-D warnings`, `cargo test -p vect-project`.
+MCP, remu64 — не эта задача. salsa в redb нет.
