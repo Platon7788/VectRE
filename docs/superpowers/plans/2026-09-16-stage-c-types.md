@@ -68,8 +68,8 @@ impl TypeStore {
 
 Каждый `Load`/`Store` `base+const` размера n → поле `f{offset}` на struct параметра. Не ломать `leftover_sf`.
 
-- [ ] **Step 1: RED** синтетика `mov eax, [rcx]; ret` → Ptr to struct { f0: i32 }.
-- [ ] **Step 2: GREEN.** Коммит: `feat(decomp): infer struct fields from High loads`
+- [x] **Step 1: RED** синтетика `mov eax, [rcx]; ret` → Ptr to struct { f0: i32 }.
+- [x] **Step 2: GREEN.** Коммит: `feat(decomp): infer struct fields from High loads`
 
 ---
 

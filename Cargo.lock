@@ -2611,6 +2611,7 @@ dependencies = [
  "vect-disasm",
  "vect-ir",
  "vect-lift",
+ "vect-types",
  "vect-vir-interp",
 ]
 

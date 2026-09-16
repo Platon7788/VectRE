@@ -89,6 +89,21 @@ impl TypeStore {
         self.by_name.get(name).copied()
     }
 
+    /// Число записей в арене.
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    /// Пустая арена.
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    /// Типы по возрастанию [`TypeId`].
+    pub fn iter(&self) -> impl Iterator<Item = (TypeId, &Type)> {
+        self.types.iter().enumerate().map(|(i, ty)| (TypeId(i as u32), ty))
+    }
+
     fn set(&mut self, id: TypeId, ty: Type) {
         self.remember(id, &ty);
         self.types[id.0 as usize] = ty;

@@ -16,6 +16,7 @@ schemars.workspace    = true
 vect-ir.workspace         = true
 vect-vir-interp.workspace = true
 vect-analysis.workspace   = true
+vect-types.workspace      = true
 rustc-hash.workspace      = true
 smallvec.workspace        = true
 egg.workspace             = true

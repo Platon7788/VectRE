@@ -89,3 +89,25 @@ TDD: RED `point_from_structs_pdb_has_x_and_y` (`structs-x64-Od.pdb`,
 Лимита размера PDB, «как у образа», нет — `pdb2` читает сколько дали.
 `PdbArg::Struct` по-прежнему size 0 у `scale` — связь с `TypeId` не эта
 задача.
+
+### Задача 4 — вывод типов по Load/Store без PDB
+
+`vect_decomp::infer(high) -> TypeStore`. Каждый Load/Store `base+const`
+размера n даёт поле `f{offset}` (`Int` signed, ширина доступа) на
+структуре `T_N` параметра, который был базой; рядом — `Ptr` на неё
+(4 или 8). Целый параметр без памяти не становится `char *`. PDB и
+`emit_c` не трогали.
+
+TDD: RED `mov_eax_from_rcx_infers_ptr_to_struct_f0_i32` на
+`mov eax, [rcx]; ret` (High: `Load { addr: a0, size: 4 }`, пустой store).
+GREEN — `T_0` size 4, `f0` @0 i32, `Ptr` size 8. Второй тест:
+`mov eax, ecx; ret` — арена пустая.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp` (в т.ч. `leftover_sf`),
+`cargo test -p vect-types`. `emit_c`, MCP, remu64 — не эта задача.
+
+Отклонения: `infer` без `Budget` (план: `infer(high) -> TypeStore`).
+`Var.ty` не заводили — печать в задаче 5. На x86 hint параметра — ширина
+слота 8, поэтому `Ptr.size` по умолчанию 8. Копии через Assign и
+индексный `base+index` не гоняем.
