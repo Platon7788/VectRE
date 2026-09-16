@@ -834,7 +834,7 @@ fn region_text(st: &Structured, h: &HighFunc, id: RegionId, indent: usize) -> St
                 region_text(st, h, *body, indent + 2)
             )
         }
-        Region::Switch { val, cases, default } => {
+        Region::Switch { val, cases, default, dispatch: _ } => {
             let mut out = format!("{pad}switch {}\n", expr_text(h, *val, false));
             for (arm, body) in cases {
                 out.push_str(&arm_block(

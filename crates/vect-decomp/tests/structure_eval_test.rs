@@ -16,6 +16,8 @@ use vect_vir_interp::{InterpError, Machine, Stop};
 const STATES: usize = 8;
 /// EAX — младшие четыре байта слота `rax`.
 const EAX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 0, size: 4 };
+const RCX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 8, size: 8 };
+const IMAGE_BASE: u64 = 0x1_4000_0000;
 
 const ENTRY: u64 = ORIGIN;
 const THEN: u64 = ORIGIN + 0x10;
@@ -220,6 +222,7 @@ fn switch_default_break_does_not_leave_enclosing_while() {
         val: e_eax,
         cases: vec![(SwitchArm::Dense(99), brk)],
         default: Some(brk),
+        dispatch: None,
     });
     let body = tree.intern(Region::Seq(vec![sw, set1]));
     let wh = tree.intern(Region::While { cond: e_eq, body });
@@ -248,6 +251,7 @@ fn switch_shared_region_on_consecutive_arms_runs_once() {
         val: e_eax,
         cases: vec![(SwitchArm::Dense(1), body), (SwitchArm::Dense(2), body)],
         default: None,
+        dispatch: None,
     });
     let ret = tree.intern(Region::Return { val: None });
     tree.root = Some(tree.intern(Region::Seq(vec![sw, ret])));
@@ -356,6 +360,7 @@ fn switch_dense_minus_one_matches_eax_all_ones() {
         val: e_eax,
         cases: vec![(SwitchArm::Dense(-1), set1)],
         default: Some(set2),
+        dispatch: None,
     });
     let ret = tree.intern(Region::Return { val: None });
     tree.root = Some(tree.intern(Region::Seq(vec![sw, ret])));
@@ -363,6 +368,57 @@ fn switch_dense_minus_one_matches_eax_all_ones() {
     assert_eq!(run_eax(&high, &tree, 0xffff_ffff), 1, "EAX=-1 должен взять case -1, не default");
     assert_eq!(run_eax(&high, &tree, 0), 2, "EAX=0 — default");
     assert_eq!(run_eax(&high, &tree, 11), 2, "EAX=11 — default");
+}
+
+/// Jump-table `dispatch`: Assigns таблицы (lea rcx=ImageBase) до руки, не на default.
+#[test]
+fn switch_dispatch_assigns_run_before_arm_not_default() {
+    let (mut high, eax, e_eax) = eax_live();
+    let rcx = high.intern_var(
+        "rcx".to_owned(),
+        TypeHint::Unsigned { size: 8 },
+        VarOrigin::LiveOut { slot: 8 },
+    );
+    let e_ib = high.intern(ExprKind::Const { value: IMAGE_BASE, size: 8 });
+    let e_ten = high.intern(ExprKind::Const { value: 10, size: 4 });
+    let e_two = high.intern(ExprKind::Const { value: 2, size: 4 });
+    let mut cfg = CfgBuilder::new(ENTRY);
+    let table = cfg.add_block(ENTRY, THEN);
+    high.blocks.push(HighBlock {
+        id: table,
+        start: ENTRY,
+        end: THEN,
+        succs: Vec::new(),
+        preds: Vec::new(),
+        stmts: vec![Stmt::Assign { dst: rcx, src: e_ib, addr: ENTRY }],
+    });
+    let dest = push_assign(&mut high, &mut cfg, eax, e_ten, THEN, ELSE);
+    let def = push_assign(&mut high, &mut cfg, eax, e_two, ELSE, EXIT);
+
+    let mut tree = Structured::empty();
+    let dest_r = tree.intern(Region::Leaf(dest));
+    let def_r = tree.intern(Region::Leaf(def));
+    let sw = tree.intern(Region::Switch {
+        val: e_eax,
+        cases: vec![(SwitchArm::Dense(0), dest_r)],
+        default: Some(def_r),
+        dispatch: Some(table),
+    });
+    let ret = tree.intern(Region::Return { val: None });
+    tree.root = Some(tree.intern(Region::Seq(vec![sw, ret])));
+
+    let mut m = seed_machine(&states()[1], 64, None);
+    m.write(&EAX, 0).expect("eax");
+    eval_structure(&mut m, &tree, &high, ENTRY, EXIT).expect("case");
+    assert_eq!(m.read(&EAX).unwrap(), 10, "рука dest");
+    assert_eq!(m.read(&RCX).unwrap(), IMAGE_BASE, "dispatch lea rcx=ImageBase");
+
+    let mut m = seed_machine(&states()[1], 64, None);
+    m.write(&EAX, 99).expect("eax");
+    let rcx0 = m.read(&RCX).unwrap();
+    eval_structure(&mut m, &tree, &high, ENTRY, EXIT).expect("default");
+    assert_eq!(m.read(&EAX).unwrap(), 2, "default");
+    assert_eq!(m.read(&RCX).unwrap(), rcx0, "default не исполняет dispatch");
 }
 
 const SUCC: u64 = ORIGIN + 0x10;

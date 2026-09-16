@@ -1495,8 +1495,10 @@ impl<'a> Builder<'a> {
     /// CFG succs exist since G; dest blocks are High copies of SSA. Arm a
     /// constructor dest body (returns, or unique succ is a Return epilogue /
     /// fall-through chain of those). Dummy `Return dest` if dest is missing
-    /// from High or jumps back to the dispatcher (lua). Do not seq the
-    /// dispatcher `Return dest` leaf — that `Left`s the slot address.
+    /// from High or jumps back to the dispatcher (lua). Table Assigns live on
+    /// `Switch.dispatch` (eval only) — do not seq the dispatcher leaf into the
+    /// arm (C would load the PE-absolute table; terminator `Return dest` `Left`s
+    /// the slot address).
     fn emit_table_arm(
         &mut self,
         table: BlockId,
@@ -1514,8 +1516,7 @@ impl<'a> Builder<'a> {
                 return self.arm(body, &body_stop, ctx);
             }
         }
-        let leaf = self.leaf(table);
-        let ret = match terminator(self.block(table)).cloned() {
+        match terminator(self.block(table)).cloned() {
             Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
             _ => match dest.and_then(|a| self.const_of(a)) {
                 Some(val) => self.intern(Region::Return { val: Some(val) }),
@@ -1524,10 +1525,6 @@ impl<'a> Builder<'a> {
                     None => self.intern(Region::Return { val: None }),
                 },
             },
-        };
-        match leaf {
-            Some(l) => self.seq([l, ret]),
-            None => ret,
         }
     }
 
@@ -1646,7 +1643,15 @@ impl<'a> Builder<'a> {
         let arms_stop = cases.iter().all(|(_, r)| region_exits_fn(&self.st, *r))
             && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
         let dispatch = self.dispatcher_kind(&shape, ctx.is_some(), arms_stop);
-        let sw = self.intern(Region::Switch { val: shape.val, cases, default });
+        let table_dispatch = shape.chain.get(1).copied().filter(|&b| {
+            jump_table && matches!(terminator(self.block(b)), Some(Stmt::Return { .. }))
+        });
+        let sw = self.intern(Region::Switch {
+            val: shape.val,
+            cases,
+            default,
+            dispatch: table_dispatch,
+        });
         let sw = if let Some(kind) = dispatch {
             self.note(kind, self.block(id).start);
             // CFG often has no back-edge: recover_cfg does not follow

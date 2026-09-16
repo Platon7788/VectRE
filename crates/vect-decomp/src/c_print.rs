@@ -651,7 +651,7 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.indent(indent);
             p.write("}\n");
         }
-        Region::Switch { val, ref cases, default } => {
+        Region::Switch { val, ref cases, default, dispatch: _ } => {
             emit_switch(p, high, st, val, cases, default, indent);
         }
         Region::Break => emit_simple(p, indent, "break;", None),
@@ -1412,7 +1412,7 @@ fn collect_slots_region(
             }
             collect_slots_region(high, st, body, abi, m);
         }
-        Region::Switch { val, ref cases, default } => {
+        Region::Switch { val, ref cases, default, dispatch: _ } => {
             collect_slot_expr(high, abi, val, m);
             for &(_, body) in cases {
                 collect_slots_region(high, st, body, abi, m);
@@ -1579,7 +1579,7 @@ fn mark_region_print_vars(
             }
             mark_region_print_vars(high, st, body, abi, used);
         }
-        Region::Switch { val, ref cases, default } => {
+        Region::Switch { val, ref cases, default, dispatch: _ } => {
             mark_expr_print_vars(high, val, abi, used);
             for &(_, body) in cases {
                 mark_region_print_vars(high, st, body, abi, used);

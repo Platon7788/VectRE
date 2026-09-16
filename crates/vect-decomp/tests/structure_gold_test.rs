@@ -807,10 +807,17 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         TypeHint::Unsigned { size: 4 },
         VarOrigin::LiveOut { slot: 0 },
     );
+    let v_rcx = high.intern_var(
+        "rcx".to_owned(),
+        TypeHint::Unsigned { size: 8 },
+        VarOrigin::LiveOut { slot: 8 },
+    );
     let val = high.intern(ExprKind::Var(v0));
     let one = high.intern(ExprKind::Const { value: 1, size: 4 });
     let ten = high.intern(ExprKind::Const { value: 10, size: 4 });
     let twenty_one = high.intern(ExprKind::Const { value: 21, size: 4 });
+    const IMAGE_BASE: u64 = 0x1_4000_0000;
+    let e_ib = high.intern(ExprKind::Const { value: IMAGE_BASE, size: 8 });
     let cond =
         high.intern(ExprKind::Op { code: OpCode::IntLess, args: smallvec![one, val], size: 1 });
     let dest_ids: Vec<_> =
@@ -836,7 +843,10 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         end: ORIGIN + 0x20,
         succs: vec![dest0, dest1],
         preds: vec![head],
-        stmts: vec![Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 }],
+        stmts: vec![
+            Stmt::Assign { dst: v_rcx, src: e_ib, addr: ORIGIN + 0x10 },
+            Stmt::Return { val: Some(dest_ids[0]), addr: ORIGIN + 0x16 },
+        ],
     });
     high.blocks.push(HighBlock {
         id: default,
@@ -875,11 +885,12 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
     assert_eq!(count_kind(&p.value, |r| matches!(r, Region::Goto(_))), 0, "{:?}", p.value);
     assert!(has_kind(&p.value, |r| matches!(r, Region::Switch { .. })), "{:?}", p.value);
 
-    let Region::Switch { cases, .. } =
+    let Region::Switch { cases, dispatch, .. } =
         p.value.regions.iter().find(|r| matches!(r, Region::Switch { .. })).expect("Switch")
     else {
         unreachable!()
     };
+    assert_eq!(*dispatch, Some(table), "Switch.dispatch — table leaf, не в C");
     assert_eq!(cases.len(), DEST.len(), "два слота: {cases:?}");
     let r0 = skip_seq(&p.value, cases[0].1);
     let Region::Return { val: Some(v) } = r0 else {
@@ -897,6 +908,12 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
     let mut m_tree = seed_machine(&st, 64, None);
     let stop = eval_structure(&mut m_tree, &p.value, &high, ORIGIN, ORIGIN + 0x100).unwrap();
     assert_eq!(stop, Stop::Left(10), "eval руки dest — 10, не dest VA");
+    const RCX: Varnode = Varnode { space: vect_ir::Space::Register, offset: 8, size: 8 };
+    assert_eq!(
+        m_tree.read(&RCX).unwrap(),
+        IMAGE_BASE,
+        "eval: dispatch lea rcx=ImageBase, как High"
+    );
 
     let d = emit_c(&high, &p.value, &Signature::bottom(&Abi::for_bits(64)), ORIGIN, 64, None);
     assert!(d.text.contains("return 10"), "C тела dest, не dest VA:\n{}", d.text);
@@ -904,6 +921,11 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
         !d.text.contains(&DEST[0].to_string()),
         "C не должен печатать dest VA {}:\n{}",
         DEST[0],
+        d.text
+    );
+    assert!(
+        !d.text.contains("140000000") && !d.text.contains(&IMAGE_BASE.to_string()),
+        "C не печатает dispatch ImageBase:\n{}",
         d.text
     );
 }

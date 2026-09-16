@@ -6,7 +6,8 @@
 //! [`crate::high_eval::Eval`] и [`Machine::step_op`]. φ не пишется на
 //! невзятом преемнике: исполняется выбранная ветка, write-through — как High.
 //! `Region::Return`: dest = `start` преемника текущего High-блока — переход,
-//! как [`crate::eval_high`]; иначе `Stop::Left`.
+//! как [`crate::eval_high`]; иначе `Stop::Left`. `Switch.dispatch` — Assigns
+//! таблицы до руки (не терминатор); в C их нет.
 
 use vect_ir::BlockId;
 use vect_vir_interp::{InterpError, Machine, Stop};
@@ -74,7 +75,9 @@ impl Walker<'_, '_> {
             Region::While { cond, body } => self.eval_while(cond, body),
             Region::DoWhile { cond, body } => self.eval_do_while(cond, body),
             Region::For { init, cond, step, body } => self.eval_for(init, cond, step, body),
-            Region::Switch { val, cases, default } => self.eval_switch(val, cases, default),
+            Region::Switch { val, cases, default, dispatch } => {
+                self.eval_switch(val, cases, default, dispatch)
+            }
             Region::Break => {
                 self.ev.burn()?;
                 Ok(Flow::Break)
@@ -301,6 +304,7 @@ impl Walker<'_, '_> {
         val: ExprId,
         cases: Vec<(SwitchArm, RegionId)>,
         default: Option<RegionId>,
+        dispatch: Option<BlockId>,
     ) -> Result<Flow, InterpError> {
         self.ev.burn()?;
         let (v, size) = self.ev.eval_expr(val)?;
@@ -312,6 +316,18 @@ impl Walker<'_, '_> {
         // dispatch prefixes (`sub`/`cmp` chain). Builder bakes successor
         // *bodies* into the matched arm.
         if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
+            // High: table-block Assigns (lea rcx=ImageBase) then BranchInd dest.
+            // Print ignores `dispatch` so C does not load the PE table. Eval
+            // follows the table `Return dest` (dest_succ), not the structured
+            // arm: lua two-level tables arm dest-table slots 1:1, High jumps
+            // to the loaded dest. C still prints dest bodies (oracle3).
+            if let Some(d) = dispatch {
+                self.eval_leaf(d)?;
+                if let Some(ret) = self.table_return_val(d) {
+                    let flow = self.eval_return(Some(ret))?;
+                    return self.after_switch_arm(flow);
+                }
+            }
             let flow = self.region(*body)?;
             self.after_switch_arm(flow)
         } else if let Some(d) = default {
@@ -350,6 +366,13 @@ impl Walker<'_, '_> {
         self.cur = Some(block);
         self.ev.exec_leaf(block)?;
         Ok(Flow::Fall)
+    }
+
+    fn table_return_val(&self, id: BlockId) -> Option<ExprId> {
+        match self.high_block(id)?.stmts.last() {
+            Some(Stmt::Return { val, .. }) => *val,
+            _ => None,
+        }
     }
 
     /// Dest = `start` преемника блока с этим `Return` — доигрываем как High.

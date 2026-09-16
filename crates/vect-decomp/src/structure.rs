@@ -39,17 +39,45 @@ pub enum SwitchArm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Region {
     Seq(Vec<RegionId>),
-    If { cond: ExprId, then: RegionId, els: Option<RegionId> },
-    While { cond: ExprId, body: RegionId },
-    DoWhile { cond: ExprId, body: RegionId },
-    For { init: Option<ExprId>, cond: ExprId, step: Option<ExprId>, body: RegionId },
-    Switch { val: ExprId, cases: Vec<(SwitchArm, RegionId)>, default: Option<RegionId> },
+    If {
+        cond: ExprId,
+        then: RegionId,
+        els: Option<RegionId>,
+    },
+    While {
+        cond: ExprId,
+        body: RegionId,
+    },
+    DoWhile {
+        cond: ExprId,
+        body: RegionId,
+    },
+    For {
+        init: Option<ExprId>,
+        cond: ExprId,
+        step: Option<ExprId>,
+        body: RegionId,
+    },
+    /// `dispatch` — High-блок jump-table (lea ImageBase). Eval исполняет его
+    /// Assigns до взятой руки, как High; печать игнорирует — иначе C грузит
+    /// PE-absolute таблицу.
+    Switch {
+        val: ExprId,
+        cases: Vec<(SwitchArm, RegionId)>,
+        default: Option<RegionId>,
+        dispatch: Option<BlockId>,
+    },
     Break,
     Continue,
-    Return { val: Option<ExprId> },
+    Return {
+        val: Option<ExprId>,
+    },
     Goto(Label),
     Leaf(BlockId),
-    Opaque { blocks: Vec<BlockId>, reason: DiagnosticKind },
+    Opaque {
+        blocks: Vec<BlockId>,
+        reason: DiagnosticKind,
+    },
 }
 
 /// Исполняемое дерево регионов: арена, корень и метки `Goto`.

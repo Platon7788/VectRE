@@ -146,6 +146,7 @@ fn a_switch_fall_has_no_break() {
         val: e0,
         cases: vec![(SwitchArm::Dense(0), body), (SwitchArm::Dense(1), body)],
         default: None,
+        dispatch: None,
     });
     st.root = Some(root);
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);

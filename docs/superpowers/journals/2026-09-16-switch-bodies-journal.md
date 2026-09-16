@@ -30,11 +30,17 @@ oracle3 (`cl` есть):
 leftover High **11**. named 2″ length **4**. flatten/vm oracle3 **0**.
 lua Goto unnamed **0**.
 
-### 2″ unnamed
+### 2″ unnamed — закрыто
 
-`structure_gate` unnamed 2″ **не 0** (~30): dest-тело без dispatcher leaf
-не пишет rcx=ImageBase (High пишет). Seq table leaf в C даёт unmapped load
-в obj. eval replay dispatcher ломает lua dests. Не закрыто.
+`Region::Switch.dispatch: Option<BlockId>` — High-блок таблицы. Eval:
+Assigns (lea rcx=ImageBase), затем `Return dest` / dest_succ как High
+(lua two-level: слоты dest-table 1:1, High прыгает на загруженный dest).
+Печать игнорирует `dispatch` — C только dest-тело, PE-absolute load нет.
+
+Dummy-рука больше не seq `Leaf(table)`: Assigns на `dispatch`, не в C.
+
+`structure_gate` unnamed 2″ **0**. named 2″ length **4**. leftover High **11**.
+oracle3 switch Od dense/sparse/fall/chained + x64 ranges **0**; flatten/vm **0**.
 
 Ворота: `fmt --all --check`, clippy `-D warnings`, `cargo test -p vect-decomp`,
-oracle3 switch Od + flatten/vm, leftover_sf. structure_gate unnamed 2″ — concern.
+leftover_sf, `structure_gate` unnamed 0, `oracle3_gate` switch Od.
