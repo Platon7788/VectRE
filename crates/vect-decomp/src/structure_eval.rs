@@ -5,11 +5,13 @@
 //! дереве). Арифметика не переписывается: [`ExprKind::Op`] и `Load` идут в
 //! [`crate::high_eval::Eval`] и [`Machine::step_op`]. φ не пишется на
 //! невзятом преемнике: исполняется выбранная ветка, write-through — как High.
+//! `Region::Return`: dest = `start` преемника текущего High-блока — переход,
+//! как [`crate::eval_high`]; иначе `Stop::Left`.
 
 use vect_ir::BlockId;
 use vect_vir_interp::{InterpError, Machine, Stop};
 
-use crate::high::{ExprId, ExprKind, HighFunc, TypeHint};
+use crate::high::{ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint};
 use crate::high_eval::Eval;
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 
@@ -33,7 +35,7 @@ pub fn eval_structure(
     let Some(root) = st.root else {
         return Ok(if entry == exit { Stop::Exit } else { Stop::Left(entry) });
     };
-    let mut w = Walker { ev: &mut ev, st, high, exit };
+    let mut w = Walker { ev: &mut ev, st, high, exit, cur: None, loops: 0 };
     match w.region(root)? {
         Flow::Stop(s) => Ok(s),
         Flow::Goto(id) => match w.resume_goto(id)? {
@@ -58,6 +60,10 @@ struct Walker<'e, 'a> {
     st: &'e Structured,
     high: &'e HighFunc,
     exit: u64,
+    /// Последний High-блок: `Leaf` или `Opaque`. `Return` смотрит его `succs`.
+    cur: Option<BlockId>,
+    /// Вложенность While/DoWhile/For: Break из Switch внутри цикла — latch.
+    loops: usize,
 }
 
 impl Walker<'_, '_> {
@@ -219,31 +225,37 @@ impl Walker<'_, '_> {
     }
 
     fn eval_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
-        loop {
+        self.loops += 1;
+        let flow = loop {
             self.burn_loop(cond)?;
             if self.ev.eval_expr(cond)?.0 == 0 {
-                return Ok(Flow::Fall);
+                break Ok(Flow::Fall);
             }
             match self.region(body)? {
                 Flow::Fall | Flow::Continue => {}
-                Flow::Break => return Ok(Flow::Fall),
-                other => return Ok(other),
+                Flow::Break => break Ok(Flow::Fall),
+                other => break Ok(other),
             }
-        }
+        };
+        self.loops -= 1;
+        flow
     }
 
     fn eval_do_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
-        loop {
+        self.loops += 1;
+        let flow = loop {
             self.burn_loop(cond)?;
             match self.region(body)? {
                 Flow::Fall | Flow::Continue => {}
-                Flow::Break => return Ok(Flow::Fall),
-                other => return Ok(other),
+                Flow::Break => break Ok(Flow::Fall),
+                other => break Ok(other),
             }
             if self.ev.eval_expr(cond)?.0 == 0 {
-                return Ok(Flow::Fall);
+                break Ok(Flow::Fall);
             }
-        }
+        };
+        self.loops -= 1;
+        flow
     }
 
     fn eval_for(
@@ -256,20 +268,23 @@ impl Walker<'_, '_> {
         if let Some(e) = init {
             let _ = self.ev.eval_expr(e)?;
         }
-        loop {
+        self.loops += 1;
+        let flow = loop {
             self.burn_loop(cond)?;
             if self.ev.eval_expr(cond)?.0 == 0 {
-                return Ok(Flow::Fall);
+                break Ok(Flow::Fall);
             }
             match self.region(body)? {
                 Flow::Fall | Flow::Continue => {}
-                Flow::Break => return Ok(Flow::Fall),
-                other => return Ok(other),
+                Flow::Break => break Ok(Flow::Fall),
+                other => break Ok(other),
             }
             if let Some(e) = step {
                 let _ = self.ev.eval_expr(e)?;
             }
-        }
+        };
+        self.loops -= 1;
+        flow
     }
 
     /// `While(true)` / inverted `DoWhile(true)` is an encoding wrapper around
@@ -297,32 +312,94 @@ impl Walker<'_, '_> {
         // dispatch prefixes (`sub`/`cmp` chain). Builder bakes successor
         // *bodies* into the matched arm.
         if let Some((_, body)) = cases.iter().find(|(arm, _)| arm_hit(arm, v, size, signed)) {
-            match self.region(*body)? {
-                Flow::Fall | Flow::Break => Ok(Flow::Fall),
-                other => Ok(other),
-            }
+            let flow = self.region(*body)?;
+            self.after_switch_arm(flow)
         } else if let Some(d) = default {
-            match self.region(d)? {
-                Flow::Fall | Flow::Break => Ok(Flow::Fall),
-                other => Ok(other),
-            }
+            let flow = self.region(d)?;
+            self.after_switch_arm(flow)
         } else {
             Ok(Flow::Fall)
         }
     }
 
+    /// Break/Fall из руки Switch внутри цикла: единственный преемник Leaf —
+    /// latch, доигрываем как High (иначе DoWhile без счётчика жжёт топливо).
+    fn after_switch_arm(&mut self, flow: Flow) -> Result<Flow, InterpError> {
+        match flow {
+            Flow::Fall | Flow::Break if self.loops > 0 => {
+                if let Some(succ) = self.unique_succ() {
+                    return Ok(Flow::Stop(self.ev.continue_from(succ, self.exit)?));
+                }
+                Ok(Flow::Fall)
+            }
+            Flow::Fall | Flow::Break => Ok(Flow::Fall),
+            other => Ok(other),
+        }
+    }
+
+    fn unique_succ(&self) -> Option<BlockId> {
+        let cur = self.cur?;
+        let succs = &self.high_block(cur)?.succs;
+        match succs.as_slice() {
+            &[s] => Some(s),
+            _ => None,
+        }
+    }
+
     fn eval_leaf(&mut self, block: BlockId) -> Result<Flow, InterpError> {
+        self.cur = Some(block);
         self.ev.exec_leaf(block)?;
         Ok(Flow::Fall)
     }
 
+    /// Dest = `start` преемника блока с этим `Return` — доигрываем как High.
+    /// Голый `Return` (таблица без Leaf) не берёт `succs` последнего Leaf
+    /// (диспетчер / latch цикла).
     fn eval_return(&mut self, val: Option<ExprId>) -> Result<Flow, InterpError> {
         self.ev.burn()?;
         let target = match val {
             Some(e) => self.ev.eval_expr(e)?.0 as u64,
             None => 0,
         };
+        if let Some(succ) = self.dest_succ(target) {
+            return Ok(Flow::Stop(self.ev.continue_from(succ, self.exit)?));
+        }
         Ok(Flow::Stop(Stop::Left(target)))
+    }
+
+    fn dest_succ(&self, target: u64) -> Option<BlockId> {
+        if let Some(cur) = self.cur
+            && self.high_block(cur).is_some_and(block_returns)
+            && let Some(s) = self.succ_at(cur, target)
+        {
+            return Some(s);
+        }
+        let mut hit = None;
+        for b in &self.high.blocks {
+            if !block_returns(b) {
+                continue;
+            }
+            let Some(s) = self.succ_at(b.id, target) else {
+                continue;
+            };
+            if hit.is_some_and(|h| h != s) {
+                return None;
+            }
+            hit = Some(s);
+        }
+        hit
+    }
+
+    fn succ_at(&self, cur: BlockId, target: u64) -> Option<BlockId> {
+        self.high_block(cur)?
+            .succs
+            .iter()
+            .copied()
+            .find(|&s| self.high_block(s).is_some_and(|b| b.start == target))
+    }
+
+    fn high_block(&self, id: BlockId) -> Option<&HighBlock> {
+        self.high.blocks.iter().find(|b| b.id == id)
     }
 
     fn eval_goto(&mut self, label: Label) -> Result<Flow, InterpError> {
@@ -332,11 +409,18 @@ impl Walker<'_, '_> {
 
     fn eval_opaque(&mut self, blocks: &[BlockId]) -> Result<Flow, InterpError> {
         self.ev.burn()?;
+        if let Some(&b) = blocks.last() {
+            self.cur = Some(b);
+        }
         match self.ev.run_opaque(blocks, self.exit)? {
             Some(s) => Ok(Flow::Stop(s)),
             None => Ok(Flow::Fall),
         }
     }
+}
+
+fn block_returns(b: &HighBlock) -> bool {
+    b.stmts.iter().any(|s| matches!(s, Stmt::Return { .. }))
 }
 
 fn is_nonzero_const(high: &HighFunc, id: ExprId) -> bool {

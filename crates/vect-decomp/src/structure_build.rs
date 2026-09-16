@@ -847,9 +847,11 @@ impl<'a> Builder<'a> {
             && self.loops[li].header == id
             && ctx.is_none_or(|c| c.idx != li)
         {
-            // G: recover_cfg проводит рёбра от BranchInd, Havlak видит цикл.
-            // Диспетчер jump-table всё равно Switch (flatten/vm), не While+If.
-            if self.discover_switch(id).is_none() {
+            // BranchInd-диспетчер (flatten/vm): Switch, не While+If.
+            // Цикл с таблицей в теле (`apply_all`) — обычный While.
+            let table_dispatcher = matches!(terminator(self.block(id)), Some(Stmt::Return { .. }))
+                && self.discover_switch(id).is_some();
+            if !table_dispatcher {
                 return self.structure_loop(li, stop, ctx);
             }
         }

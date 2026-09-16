@@ -294,3 +294,30 @@ Flattening/VmDispatcher recovered сравнивает High до unflatten/vm
 `cargo test -p vect-decomp` (в т.ч. leftover_sf); `cargo test -p vect-deobf`;
 `high_gate --release --test-threads=1` unnamed 0 / named 11.
 
+## Strengthening — structure Return follows CFG successor starts
+
+Коммит `fix(structure): Return follows CFG successor starts like eval_high`.
+Не merge. Не push. remu64 не правили. leftover High **11** не расширяли.
+В `named_2pp` имена не добавляли.
+
+`eval_structure` `Region::Return`: dest = `start` преемника блока с этим
+Return (Leaf с терминатором Return, иначе уникальный Return-блок High) —
+`Eval::continue_from` как `eval_high`; иначе `Left(dest)`. Голый Return
+без Leaf (dummy arm таблицы) больше не смотрит `succs` диспетчера/latch.
+
+Цикл, чей заголовок — Switch, но не BranchInd-`Return` (fptr `apply_all`):
+`structure_loop`, не голый Switch. Break/Fall руки Switch внутри цикла при
+единственном преемнике Leaf — тоже `continue_from` (latch).
+
+TDD: два блока `Return { Const(succ.start) }` + дуга → Stop/EAX как High;
+без Leaf в дереве — то же; без дуги — `Left`.
+
+`structure_gate --release --test-threads=1`: unnamed **2**, named **3**,
+lua Goto unnamed **0**. Switch-* 2″ зелёные. `runargs` больше не расходится
+(был named). Остаток unnamed — `lua-x86-O2` `markmt` (rax) и
+`traverseLclosure` (память): extra header leaf, как named leftover, не
+BranchInd-Left. Имена в `named_2pp` не добавляли.
+
+Ворота: `fmt --all`; `clippy --workspace --all-targets -D warnings`;
+`cargo test -p vect-decomp` (leftover_sf); structure_gate unnamed 2.
+

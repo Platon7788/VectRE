@@ -223,13 +223,25 @@ impl<'a> Eval<'a> {
     fn run(&mut self, entry: u64, exit: u64) -> Result<Stop, InterpError> {
         self.seed_slots()?;
         let synthetic = synthetic_entry(self.high);
-        let mut cur = match synthetic {
+        let cur = match synthetic {
             Some(s) if self.block(s).start == entry && entry != exit => s,
             _ => match self.resolve(entry, exit)? {
                 Dest::Block(b) => b,
                 Dest::Stop(s) => return Ok(s),
             },
         };
+        self.loop_from(cur, exit)
+    }
+
+    /// Продолжить High с блока `id` (как после `BranchInd` на `start` преемника).
+    pub(crate) fn continue_from(&mut self, id: BlockId, exit: u64) -> Result<Stop, InterpError> {
+        match self.resolve(self.block(id).start, exit)? {
+            Dest::Block(b) => self.loop_from(b, exit),
+            Dest::Stop(s) => Ok(s),
+        }
+    }
+
+    fn loop_from(&mut self, mut cur: BlockId, exit: u64) -> Result<Stop, InterpError> {
         loop {
             self.refresh_unassigned()?;
             let bi = self.by_id[&cur];
