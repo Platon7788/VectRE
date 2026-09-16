@@ -1,5 +1,7 @@
 use rdex::pe_image::PeImage;
 
+use crate::minidump::{self, DumpImage};
+
 /// Почему открытие образа может не состояться.
 ///
 /// Один вариант, а не десять: вызывающему нужно знать, что файл не разобран,
@@ -8,6 +10,8 @@ use rdex::pe_image::PeImage;
 pub enum ImageError {
     #[error("not a usable PE image: {0}")]
     NotAPe(String),
+    #[error("not a usable minidump: {0}")]
+    NotAMinidump(String),
 }
 
 /// Одна секция образа в адресах, а не в RVA.
@@ -25,20 +29,58 @@ impl Section {
     }
 }
 
+/// Модуль: сам PE или запись из списка модулей minidump.
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub name: String,
+    pub base: u64,
+    pub size: u64,
+}
+
+enum Inner {
+    Pe(PeImage),
+    Dump(DumpImage),
+}
+
 /// Статический read-only вид образа.
 pub struct Image {
-    pe: PeImage,
+    inner: Inner,
     sections: Vec<Section>,
+    modules: Vec<Module>,
 }
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+/// Сигнатура minidump: little-endian `MDMP`.
+const MINIDUMP_MAGIC: &[u8; 4] = b"MDMP";
 
 impl Image {
     /// Разобрать `file` и отобразить его по предпочитаемой базе.
     ///
     /// Предпочитаемая база — намеренно: аналитик смотрит на адреса из образа, и
     /// молча переехавший образ печатал бы адреса, не совпадающие ни с чем.
+    ///
+    /// Сигнатура `MDMP` идёт в rdex [`MinidumpLoader`](rdex::MinidumpLoader);
+    /// всё остальное — PE, включая `.sys` (подсистема Native).
     pub fn open(file: &[u8]) -> Result<Self, ImageError> {
+        Self::open_bytes(file)
+    }
+
+    /// То же, что [`open`](Self::open): байты, не путь.
+    pub fn open_bytes(file: &[u8]) -> Result<Self, ImageError> {
+        if file.starts_with(MINIDUMP_MAGIC) {
+            Self::open_minidump(file)
+        } else {
+            Self::open_pe(file)
+        }
+    }
+
+    fn open_minidump(file: &[u8]) -> Result<Self, ImageError> {
+        let (dump, sections, modules) = minidump::open(file)?;
+        Ok(Self { inner: Inner::Dump(dump), sections, modules })
+    }
+
+    fn open_pe(file: &[u8]) -> Result<Self, ImageError> {
         let pe = PeImage::load(file).map_err(|e| ImageError::NotAPe(e.to_string()))?;
         let base = pe.base();
 
@@ -75,11 +117,16 @@ impl Image {
             });
         }
 
-        Ok(Self { pe, sections })
+        let size = pe.image().len() as u64;
+        let modules = vec![Module { name: String::new(), base, size }];
+        Ok(Self { inner: Inner::Pe(pe), sections, modules })
     }
 
     pub fn base(&self) -> u64 {
-        self.pe.base()
+        match &self.inner {
+            Inner::Pe(pe) => pe.base(),
+            Inner::Dump(d) => d.base(),
+        }
     }
 
     /// Ширина указателя в битах — 32 или 64.
@@ -88,48 +135,118 @@ impl Image {
     /// архитектура за этой шириной стоит. Своё перечисление здесь означало бы
     /// ровно то знание, которое живёт в `vect-disasm`.
     pub fn bits(&self) -> u32 {
-        if self.pe.is_64_bit() { 64 } else { 32 }
+        match &self.inner {
+            Inner::Pe(pe) => {
+                if pe.is_64_bit() {
+                    64
+                } else {
+                    32
+                }
+            }
+            Inner::Dump(d) => d.bits(),
+        }
     }
 
     pub fn entry_point(&self) -> Option<u64> {
-        self.pe.entry_point()
+        match &self.inner {
+            Inner::Pe(pe) => pe.entry_point(),
+            Inner::Dump(d) => d.entry_point(),
+        }
     }
 
     pub fn sections(&self) -> &[Section] {
         &self.sections
     }
 
+    /// Модули: сам PE (один) или список из minidump.
+    pub fn modules(&self) -> &[Module] {
+        &self.modules
+    }
+
     /// Первый адрес за отображённым образом: `bytes_at(addr, len)` отвечает
     /// ровно тогда, когда `addr + len <= end()`.
+    ///
+    /// У minidump это конец последнего захваченного диапазона, а не «дырка
+    /// до потолка»: страницы, которых в дампе нет, `bytes_at` не выдумывает.
     pub fn end(&self) -> u64 {
-        self.base() + self.pe.image().len() as u64
+        match &self.inner {
+            Inner::Pe(pe) => self.base() + pe.image().len() as u64,
+            Inner::Dump(d) => d.end(),
+        }
     }
 
     /// `len` байт по адресу `addr`, или `None`, если диапазон не помещается
     /// целиком в образ.
     ///
     /// Отдельно проверяется, что *конец* внутри: диапазон, начинающийся у
-    /// последнего байта, — самый частый способ уронить парсер.
+    /// последнего байта, — самый частый способ уронить парсер. У minidump
+    /// «внутри» значит внутри одного захваченного диапазона: дырка между
+    /// страницами — `None`, не hang и не нули.
     pub fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
-        let rva = addr.checked_sub(self.base())?;
-        let start = usize::try_from(rva).ok()?;
-        let end = start.checked_add(len)?;
-        let image = self.pe.image();
-        if end > image.len() {
-            return None;
+        match &self.inner {
+            Inner::Pe(pe) => {
+                let rva = addr.checked_sub(self.base())?;
+                let start = usize::try_from(rva).ok()?;
+                let end = start.checked_add(len)?;
+                let image = pe.image();
+                if end > image.len() {
+                    return None;
+                }
+                Some(&image[start..end])
+            }
+            Inner::Dump(d) => d.bytes_at(addr, len),
         }
-        Some(&image[start..end])
     }
 
     pub fn is_executable(&self, addr: u64) -> bool {
         self.sections.iter().any(|s| s.executable && s.contains(addr))
     }
 
-    /// Доступ к нижележащему образу — нужен разборщикам директорий внутри
-    /// этого крейта (`pdata`, `exports`), но не наружу.
-    pub(crate) fn pe(&self) -> &PeImage {
-        &self.pe
+    /// Доступ к нижележащему PE — нужен разборщикам директорий внутри
+    /// этого крейта (`imports`), но не наружу. Minidump PE не держит.
+    pub(crate) fn pe(&self) -> Option<&PeImage> {
+        match &self.inner {
+            Inner::Pe(pe) => Some(pe),
+            Inner::Dump(_) => None,
+        }
     }
+
+    /// Каждый PE, с которого можно читать директории: сам образ или модули
+    /// дампа, у которых заголовочные страницы есть.
+    pub(crate) fn pe_views(&self) -> Vec<PeView> {
+        match &self.inner {
+            Inner::Pe(pe) => vec![PeView {
+                base: pe.base(),
+                cap: pe.image().len(),
+                bits: if pe.is_64_bit() { 64 } else { 32 },
+            }],
+            Inner::Dump(d) => {
+                let cap = d.captured_len();
+                self.modules
+                    .iter()
+                    .map(|m| PeView {
+                        base: m.base,
+                        cap,
+                        bits: d.mapped_pe_bits(m.base).unwrap_or(d.bits()),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub(crate) fn data_directory(&self, view: &PeView, index: usize) -> Option<(u32, u32)> {
+        match &self.inner {
+            Inner::Pe(pe) => pe.data_directory(index),
+            Inner::Dump(d) => d.mapped_data_directory(view.base, index),
+        }
+    }
+}
+
+/// Один PE внутри образа: сам файл или модуль дампа.
+pub(crate) struct PeView {
+    pub base: u64,
+    pub cap: usize,
+    pub bits: u32,
 }
 
 /// Образ как источник кода для анализов.

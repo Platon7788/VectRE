@@ -50,6 +50,9 @@ pub struct Fixture {
     text: Vec<u8>,
     pdata: Vec<RuntimeFunction>,
     exports: Vec<Export>,
+    /// `IMAGE_OPTIONAL_HEADER.Subsystem`. Native (1) is a `.sys`, not a
+    /// different format — [`Image::open`] must not refuse it.
+    subsystem: u16,
 }
 
 /// 64-битная фикстура: точка входа `ret`, ничего лишнего.
@@ -60,6 +63,7 @@ pub fn x64() -> Fixture {
         text: vec![0xC3], // ret
         pdata: Vec::new(),
         exports: Vec::new(),
+        subsystem: 3, // IMAGE_SUBSYSTEM_WINDOWS_CUI
     }
 }
 
@@ -72,6 +76,7 @@ pub fn x86() -> Fixture {
         text: vec![0xC3],
         pdata: Vec::new(),
         exports: Vec::new(),
+        subsystem: 3,
     }
 }
 
@@ -98,6 +103,12 @@ impl Fixture {
     /// пространства, где обычное сложение переполняется.
     pub fn with_base(mut self, base: u64) -> Self {
         self.base = base;
+        self
+    }
+
+    /// `IMAGE_SUBSYSTEM_*`. Native (1) — то, что у `.sys`.
+    pub fn with_subsystem(mut self, subsystem: u16) -> Self {
+        self.subsystem = subsystem;
         self
     }
 
@@ -154,7 +165,7 @@ impl Fixture {
         write16(&mut f, tail + 16, 6); // MajorSubsystemVersion
         write32(&mut f, tail + 24, SIZE_OF_IMAGE);
         write32(&mut f, tail + 28, SIZE_OF_HEADERS);
-        write16(&mut f, tail + 36, 3); // Subsystem = CONSOLE
+        write16(&mut f, tail + 36, self.subsystem);
 
         // Числовые поля стека и кучи — четыре значения указательной ширины,
         // затем LoaderFlags (u32) и NumberOfRvaAndSizes (u32). Отсюда и вся

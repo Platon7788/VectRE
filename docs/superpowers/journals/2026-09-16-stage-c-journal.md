@@ -36,3 +36,30 @@ TDD: фикстура PE с пустым `Export.name` пишет `NumberOfNames
 Отклонение от таблицы спека §1: там `ordinal: Option<u16>`, в брифе и
 плане — `u16`. Поле обязательное: у каждого слота AddressOfFunctions есть
 `Base + index`. MCP `exports` ординал по-прежнему не отдаёт — задача 6.
+
+### Задача 2 — minidump как Image; .sys = PE
+
+`Image::open` / `open_bytes` нюхают сигнатуру `MDMP`: дамп идёт в
+`rdex::MinidumpLoader::load` (временный файл — у loader только mmap/путь),
+иначе PE. Захваченные диапазоны копируются в `DumpImage`; `bytes_at` ищет
+диапазон, дырка между страницами — `None`, не нули и не hang. Модули —
+`list_modules()`. Секции — захваченные диапазоны с `Permission::EXEC`.
+Битый/усечённый дамп — `ImageError::NotAMinidump`, не panic. ARM64 дамп
+отказывается. Экспорты/pdata модулей читаются с mapped PE-заголовков, если
+эти страницы есть; импорты дампа пустые (`read_pe_imports` хочет `PeImage`).
+
+`.sys` — тот же PE: тест `a_native_subsystem_pe_is_not_a_parse_reject`
+открывает фикстуру с `IMAGE_SUBSYSTEM_NATIVE` (1).
+
+TDD: RED `a_truncated_minidump_is_an_error_not_a_panic` (ошибка именует
+minidump, не PE) и `a_minidump_fixture_yields_mapped_bytes` (компактный
+дамп SystemInfo+MemoryList+ModuleList, не копия rdex CONTEXT-builder).
+GREEN — sniff + rdex loader.
+
+Ворота: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D
+warnings`, `cargo test -p vect-image`. Вызов функций из дампа (H/remu),
+PDB, правки remu64 — не эта задача.
+
+Отклонения: `MinidumpLoader` не читает `&[u8]`, поэтому temp file.
+`vect-image` напрямую зависит от `remu64` ради `Permission::EXEC` с
+`MinidumpMemory`. PE `modules()` — один модуль с пустым именем.

@@ -23,29 +23,37 @@ impl Image {
     /// подделанной. Запись, у которой конец не строго больше начала, молча
     /// выбрасывается, потому что доверять ей было бы хуже, чем не иметь её.
     pub fn function_bounds(&self) -> Vec<FunctionBounds> {
-        if self.bits() != 64 {
+        let mut out = Vec::new();
+        for view in self.pe_views() {
+            out.extend(self.bounds_of(&view));
+        }
+        out
+    }
+
+    fn bounds_of(&self, view: &crate::pe::PeView) -> Vec<FunctionBounds> {
+        if view.bits != 64 {
             return Vec::new();
         }
-        let Some((rva, size)) = self.pe().data_directory(DIR_EXCEPTION) else {
+        let Some((rva, size)) = self.data_directory(view, DIR_EXCEPTION) else {
             return Vec::new();
         };
 
-        let base = self.base();
+        let base = view.base;
 
         // Сколько записей объявляет директория — и сколько их может быть на
         // самом деле. `size` пришёл из файла и не проверен ничем: директория,
         // объявившая размер под `u32::MAX`, попросила бы резерв на гигабайты
         // ещё до того, как прочитан первый байт таблицы. Потолок — то, что
-        // физически помещается в образ.
+        // физически помещается в образ (или в модуль дампа).
         let declared = size as usize / RUNTIME_FUNCTION_SIZE;
-        let possible = self.pe().image().len() / RUNTIME_FUNCTION_SIZE;
+        let possible = view.cap / RUNTIME_FUNCTION_SIZE;
         let count = declared.min(possible);
         let mut out = Vec::with_capacity(count);
 
         for i in 0..count {
             // checked, потому что `base` — это `ImageBase` из файла, ничем не
             // ограниченный. Переполнение означает, что таблица не адресуема, и
-            // дальше читать нечего.
+            // дальше читать нечего. Нет страницы — `bytes_at` = None, не hang.
             let Some(at) = base
                 .checked_add(u64::from(rva))
                 .and_then(|a| a.checked_add((i * RUNTIME_FUNCTION_SIZE) as u64))

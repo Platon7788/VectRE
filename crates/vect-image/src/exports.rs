@@ -23,10 +23,18 @@ impl Image {
     /// Слот AddressOfFunctions без имени в Name Pointer Table остаётся
     /// затравкой: имя тогда `ord_{ordinal}`.
     pub fn exports(&self) -> Vec<ExportedSymbol> {
-        let Some((dir_rva, dir_size)) = self.pe().data_directory(DIR_EXPORT) else {
+        let mut out = Vec::new();
+        for view in self.pe_views() {
+            out.extend(self.exports_of(&view));
+        }
+        out
+    }
+
+    fn exports_of(&self, view: &crate::pe::PeView) -> Vec<ExportedSymbol> {
+        let Some((dir_rva, dir_size)) = self.data_directory(view, DIR_EXPORT) else {
             return Vec::new();
         };
-        let base = self.base();
+        let base = view.base;
         let Some(dir) = self.entry(base, dir_rva, 0, 0, 40) else {
             return Vec::new();
         };
@@ -56,7 +64,7 @@ impl Image {
         // не на размер читаемого поля-указателя: объявленное число под
         // `u32::MAX` иначе означало бы резерв на многие размеры образа по
         // одному полю из файла.
-        let max_syms = self.pe().image().len() / std::mem::size_of::<ExportedSymbol>();
+        let max_syms = view.cap / std::mem::size_of::<ExportedSymbol>();
         let n_funcs = (n_funcs_decl as usize).min(max_syms);
         let n_names = (n_names_decl as usize).min(max_syms);
 

@@ -38,8 +38,8 @@ pub struct ExportedSymbol { pub name: String, pub addr: u64, pub ordinal: u16 }
 
 **Interfaces:** `Image::open` / `open_bytes`: если сигнатура minidump — rdex loader, иначе PE. Секции, `bytes_at`, модули. Битый дамп → `ImageError`, не panic. `.sys`: тот же PE; тест `Image::open` на PE с subsystem native **или** комментарий+тест что native subsystem не отказ.
 
-- [ ] **Step 1: RED** `a_truncated_minidump_is_an_error_not_a_panic`; `a_minidump_fixture_yields_mapped_bytes` (фикстура rdex tests, не копировать 1000 строк — `rdex` public API).
-- [ ] **Step 2: GREEN.** Коммит: `feat(image): minidump as read-only Image via rdex`
+- [x] **Step 1: RED** `a_truncated_minidump_is_an_error_not_a_panic`; `a_minidump_fixture_yields_mapped_bytes` (фикстура rdex tests, не копировать 1000 строк — `rdex` public API).
+- [x] **Step 2: GREEN.** Коммит: `feat(image): minidump as read-only Image via rdex`
 
 ---
 

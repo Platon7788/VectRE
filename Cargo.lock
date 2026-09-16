@@ -2629,6 +2629,7 @@ dependencies = [
  "iced-x86",
  "proptest",
  "rdex",
+ "remu64",
  "thiserror 2.0.20",
  "vect-analysis",
  "vect-disasm",
