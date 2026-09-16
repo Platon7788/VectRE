@@ -629,6 +629,33 @@ fn trap_overlap_on_traps_x86_od_compiles_and_oracle3_is_zero() {
     assert_eq!(completed, 32, "trap_overlap x86: все 32 состояния дошли до ret");
 }
 
+/// G Task 4: `trap_flatten` — C `3x+1` компилируется, 3 = 0.
+#[test]
+fn trap_flatten_on_traps_x64_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("traps-x64-Od.exe", "trap_flatten");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "trap_flatten без циклов: не должен исчерпать топливо");
+    assert_eq!(completed, 32, "trap_flatten: все 32 состояния дошли до ret");
+}
+
+#[test]
+fn trap_flatten_on_traps_x86_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    if find_msvc(32).is_none() {
+        eprintln!("MSVC x86 не найден, trap_flatten x86 пропущен");
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_flatten");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "trap_flatten x86 без циклов: не должен исчерпать топливо");
+    assert_eq!(completed, 32, "trap_flatten x86: все 32 состояния дошли до ret");
+}
+
 /// G Task 3: `trap_indirect` — именной skip 3 (четыре цели без тел в obj).
 #[test]
 fn trap_indirect_on_traps_od_is_oracle3_zero_or_named_skip() {

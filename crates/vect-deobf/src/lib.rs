@@ -2,20 +2,22 @@
 //!
 //! Salsa нет, rayon нет, базу не видит. [`deobf`] зовётся из `high()` после
 //! `simplify`. Порядок внутри: MBA → opaque → jump-table/indirect → unflatten → vm.
-//! Unflatten / vm в этой задаче — no-op.
+//! VM в этой задаче — no-op.
 
 #![forbid(unsafe_code)]
 
 mod indirect;
 mod mba;
 mod opaque;
+mod unflatten;
 
 use vect_analysis::CodeSource;
 use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, HighFunc, Meter};
 use vect_ir::SsaFunc;
 
 /// Пробить обфускацию в `high`. MBA — пакет именованных тождеств; opaque —
-/// алгебра по модулю 2; косвенный вызов по таблице — прямые `Call`.
+/// алгебра по модулю 2; косвенный вызов по таблице — прямые `Call`;
+/// CFF — сшивка `state = const` без диспетчера.
 /// Исчерпание [`Meter`] останавливает следующие шаги, уже сделанное не
 /// откатывается.
 pub fn deobf(
@@ -24,7 +26,6 @@ pub fn deobf(
     code: Option<&dyn CodeSource>,
     meter: &mut Meter,
 ) -> Vec<Diagnostic> {
-    let _ = ssa;
     let mut diags = Vec::new();
     if meter.exhausted().is_some() {
         return diags;
@@ -44,6 +45,16 @@ pub fn deobf(
         return diags;
     }
     match indirect::apply(high, code, meter) {
+        Ok(ds) => diags.extend(ds),
+        Err(e) => {
+            diags.push(budget_diag(high, e));
+            return diags;
+        }
+    }
+    if meter.exhausted().is_some() {
+        return diags;
+    }
+    match unflatten::apply(high, ssa, code, meter) {
         Ok(ds) => diags.extend(ds),
         Err(e) => diags.push(budget_diag(high, e)),
     }

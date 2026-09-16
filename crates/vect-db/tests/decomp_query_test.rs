@@ -889,26 +889,47 @@ fn trap_overlap_decompile_is_x_plus_1_and_does_not_hang() {
     });
 }
 
-/// `trap_flatten` / `trap_vm`: в C есть `switch`, тело не линейное `return n * 3 + 1`.
+/// G Task 4: `trap_flatten` — C семантики `3x+1`, не диспетчер `switch`.
+#[test]
+fn trap_flatten_decompile_is_3x_plus_1() {
+    Traps::each(|t| {
+        let d = decompile(&t.db, t.img, t.function("trap_flatten"));
+        let text = &d.value.text;
+        assert!(!text.contains("switch"), "{} trap_flatten: диспетчер жив:\n{text}", t.arch);
+        assert!(d.done, "{} trap_flatten: done=false {:?}", t.arch, d.diagnostics);
+        assert!(
+            d.diagnostics.iter().any(|diag| {
+                diag.kind == DiagnosticKind::Flattening && diag.message.contains("recovered")
+            }),
+            "{} trap_flatten: нет Flattening recovered: {:?}",
+            t.arch,
+            d.diagnostics
+        );
+        let has_loop = text.contains("for (") || text.contains("while (") || text.contains("do {");
+        assert!(!has_loop, "{} trap_flatten: цикл диспетчера жив:\n{text}", t.arch);
+        eprintln!("{} trap_flatten: done={} bytes={} recovered", t.arch, d.done, text.len());
+    });
+}
+
+/// `trap_vm`: в C есть `switch`, тело не линейное `return n * 3 + 1`.
 #[test]
 fn trap_flatten_and_vm_print_switch_not_linear_times3() {
     Traps::each(|t| {
-        for name in ["trap_flatten", "trap_vm"] {
-            let d = decompile(&t.db, t.img, t.function(name));
-            let text = &d.value.text;
-            assert!(text.contains("switch"), "{} {name}: нет switch:\n{text}", t.arch);
-            assert!(
-                !is_linear_return_n_times_3_plus_1(text),
-                "{} {name}: линейный return n*3+1:\n{text}",
-                t.arch
-            );
-            eprintln!(
-                "{} {name}: switch={} linear3n+1={} bytes={}",
-                t.arch,
-                text.contains("switch"),
-                is_linear_return_n_times_3_plus_1(text),
-                text.len()
-            );
-        }
+        let name = "trap_vm";
+        let d = decompile(&t.db, t.img, t.function(name));
+        let text = &d.value.text;
+        assert!(text.contains("switch"), "{} {name}: нет switch:\n{text}", t.arch);
+        assert!(
+            !is_linear_return_n_times_3_plus_1(text),
+            "{} {name}: линейный return n*3+1:\n{text}",
+            t.arch
+        );
+        eprintln!(
+            "{} {name}: switch={} linear3n+1={} bytes={}",
+            t.arch,
+            text.contains("switch"),
+            is_linear_return_n_times_3_plus_1(text),
+            text.len()
+        );
     });
 }

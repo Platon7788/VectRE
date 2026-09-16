@@ -98,3 +98,36 @@ trap_indirect named skip.
 
 Фаза G не закрыта: unflatten / vm / CLI+MCP 31 впереди.
 
+### Задача 4 — unflatten `trap_flatten` → `3x+1`, oracle3 = 0
+
+High моделировал `BranchInd` как `Return`; CFG Task 3 уже дал ≥6 succs
+диспетчеру. `unflatten.rs` после indirect в `deobf()`:
+
+- диспетчер = `Return` с ≥3 succs (`BranchInd` в SSA, если блок есть);
+- слот состояния — Frame, куда case пишут **только** малые константы
+  (≥3 различных), без mixed computed stores;
+- init из pre-loop store; таблица jump-table из Return-выражения
+  (RVA/abs) или порядок адресов case;
+- сшивка `0→3→2→5→1→4`: entry → case 0, case→case по `state = const`,
+  выходной case на эпилог; недостижимый диспетчер/заголовок/latch
+  опустошаются (иначе leftover `structure_from` снова видит Switch).
+- Не доказали все переходы — диспетчер жив, без `recovered`.
+- `trap_vm` не тронут: нет слота состояния.
+
+Диагностика `Flattening` message содержит `recovered`. `done: true`.
+C без `switch`/`while`/`for`. structure — линейная арифметика
+(`is_linear_arith`).
+
+TDD: RED `trap_flatten_decompile_is_3x_plus_1`. GREEN — синтетика
+`vect-deobf` 3 теста (сшивка 0-3-2-5-1-4; дырявый next не recovered;
+обычный Return не тронут). B3-тест инвертирован. leftover High 11 /
+named 2″ 4 не расширяли. remu64 не трогали. VM не реализовывали.
+
+oracle3 `trap_flatten` × `traps-{x64,x86}-Od.exe` = 0 (cl есть).
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-deobf` (11 ok), `structure_gate`
+flatten, oracle3 flatten ×2, leftover_sf.
+
+Фаза G не закрыта: vm / CLI+MCP 31 впереди.
+

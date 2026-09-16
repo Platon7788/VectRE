@@ -1039,36 +1039,27 @@ fn is_linear_arith(st: &Structured) -> bool {
     !has_kind(st, is_loop_region) && !has_kind(st, |r| matches!(r, Region::Switch { .. }))
 }
 
-/// RED задачи 7: `trap_flatten` — цикл + `Switch` + `Flattening`, не `x*3+1`.
+/// G Task 4: `trap_flatten` — линейная арифметика, Flattening recovered.
 #[test]
 fn trap_flatten_is_a_loop_and_switch_with_flattening_diagnostic() {
     Traps::each(|t| {
         let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
         let (_h, p) = c.structure_partial("trap_flatten");
         assert!(
-            has_kind(&p.value, is_loop_region),
-            "{} trap_flatten: нет цикла: {:?}",
+            is_linear_arith(&p.value),
+            "{} trap_flatten: не линейный 3x+1: {:?}",
             t.arch,
             region_summary(&p.value)
         );
         assert!(
-            has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
-            "{} trap_flatten: нет Switch: {:?}",
-            t.arch,
-            region_summary(&p.value)
-        );
-        assert!(
-            has_diag(&p, DiagnosticKind::Flattening),
-            "{} trap_flatten: нет Flattening: {:?}",
+            p.diagnostics.iter().any(|d| {
+                d.kind == DiagnosticKind::Flattening && d.message.contains("recovered")
+            }),
+            "{} trap_flatten: нет Flattening recovered: {:?}",
             t.arch,
             p.diagnostics
         );
-        assert!(
-            !is_linear_arith(&p.value),
-            "{} trap_flatten: развернули в x*3+1: {:?}",
-            t.arch,
-            p.value
-        );
+        assert!(p.done, "{} trap_flatten: done=false {:?}", t.arch, p.diagnostics);
     });
 }
 
