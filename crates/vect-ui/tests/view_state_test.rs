@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use vect_project::ImageKind;
-use vect_ui::{FunctionRow, FunctionSnapshot, ImageTab, LoadState, ViewState, rva_of};
+use vect_ui::{
+    CSpan, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, LoadState, ViewState, rva_of,
+};
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
     ImageTab {
@@ -118,7 +120,7 @@ fn snapshot_follows_current_function() {
     view.set_snapshot(
         1,
         0x1000,
-        FunctionSnapshot { listing: "list one".into(), c: "c one".into(), hex: String::new() },
+        FunctionSnapshot { listing: "list one".into(), c: "c one".into(), ..Default::default() },
     );
     let LoadState::Ready(snap) = view.current_snapshot().unwrap() else {
         panic!("snap 1000");
@@ -137,4 +139,79 @@ fn scratch_collapses_library() {
     assert!(view.library_collapsed());
     assert_eq!(view.images().len(), 1);
     assert_eq!(view.current_tab(), Some(0));
+}
+
+fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
+    FunctionSnapshot {
+        listing: "list".into(),
+        listing_insns: vec![
+            ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
+            ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into() },
+        ],
+        c: "#include\nint sub() {\n    return a0;\n}\n".into(),
+        c_header_lines: 0,
+        spans,
+        hex: String::new(),
+    }
+}
+
+fn view_with_snap(snap: FunctionSnapshot) -> ViewState {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))]);
+    view.set_snapshot(1, 0x1000, snap);
+    view
+}
+
+#[test]
+fn select_c_line_highlights_listing_addrs_from_spans() {
+    let mut view = view_with_snap(snap_with_spans(vec![
+        CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] },
+        CSpan { line: 5, addrs: vec![0x1400_1250] },
+    ]));
+    assert_eq!(view.select_c_line(3), vec![0x1400_1244, 0x1400_1248]);
+    assert_eq!(view.highlighted_listing_addrs(), &[0x1400_1244, 0x1400_1248]);
+    assert_eq!(view.highlighted_c_lines(), &[3]);
+}
+
+#[test]
+fn select_listing_highlights_c_lines_from_spans() {
+    let mut view = view_with_snap(snap_with_spans(vec![
+        CSpan { line: 3, addrs: vec![0x1400_1244] },
+        CSpan { line: 4, addrs: vec![0x1400_1248] },
+        CSpan { line: 7, addrs: vec![0x1400_1244] },
+    ]));
+    assert_eq!(view.select_listing(0x1400_1244), vec![3, 7]);
+    assert_eq!(view.highlighted_c_lines(), &[3, 7]);
+    assert_eq!(view.highlighted_listing_addrs(), &[0x1400_1244]);
+}
+
+#[test]
+fn empty_span_addrs_do_not_invent_a_map() {
+    let snap = snap_with_spans(vec![CSpan { line: 3, addrs: vec![] }]);
+    assert!(!snap.listing.is_empty());
+    assert!(!snap.c.is_empty());
+    let mut view = view_with_snap(snap);
+    assert!(view.select_c_line(3).is_empty());
+    assert!(view.highlighted_listing_addrs().is_empty());
+    assert_eq!(view.highlighted_c_lines(), &[3]);
+    assert!(view.select_listing(0x1400_1244).is_empty());
+    assert!(view.highlighted_c_lines().is_empty());
+    assert_eq!(view.highlighted_listing_addrs(), &[0x1400_1244]);
+}
+
+#[test]
+fn selecting_another_function_clears_span_highlight() {
+    let base = 0x1400_0000;
+    let mut view =
+        view_with_snap(snap_with_spans(vec![CSpan { line: 3, addrs: vec![0x1400_1244] }]));
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+    );
+    assert_eq!(view.select_c_line(3), vec![0x1400_1244]);
+    assert!(view.select_function(0x2000));
+    assert!(view.highlighted_listing_addrs().is_empty());
+    assert!(view.highlighted_c_lines().is_empty());
 }

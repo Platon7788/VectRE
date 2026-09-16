@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Color32, CornerRadius, Frame, Label, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
-    WidgetText,
+    Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Sense,
+    Stroke, Ui, WidgetText,
 };
+use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
 use vect_project::ImageKind;
 
@@ -262,8 +263,17 @@ impl App {
         if let Some(err) = &self.error {
             ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
         }
-        let mut behavior = PaneBehavior { view: &self.view };
+        let mut behavior =
+            PaneBehavior { view: &self.view, click_c_line: None, click_listing: None };
         self.tiles.ui(&mut behavior, ui);
+        let click_c = behavior.click_c_line;
+        let click_l = behavior.click_listing;
+        if let Some(line) = click_c {
+            self.view.select_c_line(line);
+        }
+        if let Some(addr) = click_l {
+            self.view.select_listing(addr);
+        }
     }
 
     fn image_tabs(&mut self, ui: &mut Ui) {
@@ -400,6 +410,8 @@ impl App {
 
 struct PaneBehavior<'a> {
     view: &'a ViewState,
+    click_c_line: Option<u32>,
+    click_listing: Option<u64>,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -413,19 +425,149 @@ impl Behavior<Pane> for PaneBehavior<'_> {
     }
 
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut Pane) -> UiResponse {
-        let title = match pane {
-            Pane::Listing => "LISTING",
-            Pane::Graph => "GRAPH",
-            Pane::C => "C",
-            Pane::Hex => "HEX",
-        };
-        ui.label(RichText::new(title).size(10.0).color(MUTE));
-        let body = pane_body(pane, self.view.current_snapshot());
-        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.monospace(RichText::new(body).size(12.0).color(DIM));
-        });
+        match pane {
+            Pane::Listing => listing_pane(ui, self.view, &mut self.click_listing),
+            Pane::C => c_pane(ui, self.view, &mut self.click_c_line),
+            Pane::Graph => {
+                ui.label(RichText::new("GRAPH").size(10.0).color(MUTE));
+                ui.label(RichText::new("граф — заглушка").monospace().size(12.0).color(DIM));
+            }
+            Pane::Hex => {
+                ui.label(RichText::new("HEX").size(10.0).color(MUTE));
+                let body = pane_body(&Pane::Hex, self.view.current_snapshot());
+                ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.monospace(RichText::new(body).size(12.0).color(DIM));
+                });
+            }
+        }
         UiResponse::None
     }
+}
+
+fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
+    ui.label(RichText::new("LISTING").size(10.0).color(MUTE));
+    match view.current_snapshot() {
+        None | Some(LoadState::Loading) => {
+            ui.label(RichText::new("считается").color(MUTE));
+        }
+        Some(LoadState::Failed(err)) => {
+            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+        }
+        Some(LoadState::Ready(snap)) if snap.listing_insns.is_empty() => {
+            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                ui.monospace(RichText::new(&snap.listing).size(12.0).color(DIM));
+            });
+        }
+        Some(LoadState::Ready(snap)) => {
+            let highlighted = view.highlighted_listing_addrs();
+            let insns = &snap.listing_insns;
+            TableBuilder::new(ui)
+                .id_salt("listing")
+                .striped(true)
+                .sense(Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::auto().at_least(108.0).resizable(true))
+                .column(Column::auto().at_least(72.0).resizable(true))
+                .column(Column::remainder().clip(true))
+                .header(18.0, |mut header| {
+                    header.col(|ui| {
+                        ui.label(RichText::new("ADDR").size(10.0).color(MUTE));
+                    });
+                    header.col(|ui| {
+                        ui.label(RichText::new("BYTES").size(10.0).color(MUTE));
+                    });
+                    header.col(|ui| {
+                        ui.label(RichText::new("TEXT").size(10.0).color(MUTE));
+                    });
+                })
+                .body(|body| {
+                    body.rows(18.0, insns.len(), |mut row| {
+                        let insn = &insns[row.index()];
+                        let on = highlighted.contains(&insn.addr);
+                        row.set_selected(on);
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:#018x}", insn.addr))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if on { AMBER } else { DIM }),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(&insn.bytes).monospace().size(11.5).color(if on {
+                                    TEXT
+                                } else {
+                                    MUTE
+                                }),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(&insn.text).monospace().size(11.5).color(if on {
+                                    TEXT
+                                } else {
+                                    DIM
+                                }),
+                            );
+                        });
+                        if row.response().clicked() {
+                            *click = Some(insn.addr);
+                        }
+                    });
+                });
+        }
+    }
+}
+
+fn c_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u32>) {
+    ui.label(RichText::new("C").size(10.0).color(MUTE));
+    match view.current_snapshot() {
+        None | Some(LoadState::Loading) => {
+            ui.label(RichText::new("считается").color(MUTE));
+        }
+        Some(LoadState::Failed(err)) => {
+            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+        }
+        Some(LoadState::Ready(snap)) => {
+            let header = snap.c_header_lines;
+            let on_lines = view.highlighted_c_lines();
+            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                for (i, line) in snap.c.lines().enumerate() {
+                    let body = displayed_to_body_line(i, header);
+                    let on = body.is_some_and(|l| on_lines.contains(&l));
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().max(1.0), 18.0),
+                        Sense::click(),
+                    );
+                    if on || resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                    }
+                    ui.put(
+                        rect,
+                        Label::new(RichText::new(line).monospace().size(12.0).color(if on {
+                            TEXT
+                        } else {
+                            DIM
+                        }))
+                        .truncate(),
+                    );
+                    if resp.clicked()
+                        && let Some(line) = body
+                    {
+                        *click = Some(line);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Строка на экране (0-based) → 1-based линия тела C. Заголовок `decompile_text`
+/// не синхронится: у него нет спанов.
+fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
+    let displayed = u32::try_from(index).ok()?.saturating_add(1);
+    displayed.checked_sub(header_lines).filter(|&line| line >= 1)
 }
 
 fn pane_body(pane: &Pane, snap: Option<&LoadState<FunctionSnapshot>>) -> String {

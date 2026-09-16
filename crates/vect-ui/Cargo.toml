@@ -21,6 +21,7 @@ winit.workspace      = true
 wgpu.workspace       = true
 pollster.workspace   = true
 egui_tiles.workspace = true
+egui_extras.workspace = true
 vect-db.workspace    = true
 vect-print.workspace = true
 vect-project.workspace = true

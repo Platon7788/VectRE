@@ -79,3 +79,23 @@ TDD без окна: `job_completion_wakes_parked_loop` (wake ≥ 1),
 Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
 warnings`, `cargo test -p vect-ui` (11 ok), `cargo test -p vect-project`
 (13 ok). remu64 не правили. leftover High не трогали.
+
+### Задача 3 — listing + C, синхрон по `Decompiled.spans`
+
+Снимок функции хранит `Decompiled.spans` (линия C 1-based в теле + `addrs`).
+`decompile_text` по-прежнему только текст; UI больше не отбрасывает спаны.
+Клик по строке C → подсветка listing-адресов из `span.addrs`. Клик по строке
+листинга (VA) → подсветка C-строк, чьи спаны содержат этот адрес. Пустые
+`addrs` — без выдуманной карты: обе плитки видны, синхрона нет.
+
+Listing — `egui_extras::TableBuilder` 0.36.2 (ADDR / BYTES / TEXT), клик по
+строке. C — построчный вид; заголовок `decompile_text` (`c_header_lines`) не
+входит в спаны. Граф — заглушка. Overlay по-прежнему RVA. salsa только на
+`vect-ui-worker`.
+
+TDD без окна: `select_c_line(3)` даёт listing addrs; `select_listing(0x140001244)`
+даёт C-линии; пустые `addrs` не маппятся.
+
+Ворота: `cargo fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-ui` (15 ok), `cargo test -p vect-project`
+(13 ok). remu64 не правили. leftover High не трогали.

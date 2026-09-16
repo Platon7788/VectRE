@@ -3,7 +3,7 @@
 //! Без окна и GPU: тесты гоняют это напрямую. salsa сюда не входит — только
 //! уже свёрнутые строки и RVA.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use vect_print::folded_function_name;
@@ -66,12 +66,34 @@ pub enum LoadState<T> {
     Failed(String),
 }
 
+/// Инструкция листинга: VA, байты и текст NASM. Строка таблицы, не заголовок блока.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListingInsn {
+    pub addr: u64,
+    pub bytes: String,
+    pub text: String,
+}
+
+/// Покрытие строки C из `Decompiled.spans`. `line` — 1-based в теле C
+/// (`Decompiled.text`), не в заголовке `decompile_text`. Пустые `addrs` —
+/// честный Partial: синхрон не выдумываем.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CSpan {
+    pub line: u32,
+    pub addrs: Vec<u64>,
+}
+
 /// Текстовый снимок текущей функции: listing и C из принтеров, hex — байты
-/// инструкций листинга. Граф этой задачей не заполняется.
+/// инструкций листинга. Спаны B4 остаются в снимке — `decompile_text` их
+/// отбрасывает. Граф этой задачей не заполняется.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FunctionSnapshot {
     pub listing: String,
+    pub listing_insns: Vec<ListingInsn>,
     pub c: String,
+    /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).
+    pub c_header_lines: u32,
+    pub spans: Vec<CSpan>,
     pub hex: String,
 }
 
@@ -85,6 +107,8 @@ pub struct ViewState {
     current_rva: BTreeMap<u64, u64>,
     overlay: BTreeMap<(u64, u64), String>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
+    highlighted_listing_addrs: Vec<u64>,
+    highlighted_c_lines: Vec<u32>,
 }
 
 impl ViewState {
@@ -118,6 +142,7 @@ impl ViewState {
         self.project_path = Some(path);
         self.images = images;
         self.current_tab = self.images.first().map(|img| img.image_id);
+        self.clear_sync();
     }
 
     pub fn set_scratch(&mut self, image: ImageTab) {
@@ -125,11 +150,15 @@ impl ViewState {
         let id = image.image_id;
         self.images = vec![image];
         self.current_tab = Some(id);
+        self.clear_sync();
     }
 
     pub fn select_tab(&mut self, image_id: u64) -> bool {
         if !self.images.iter().any(|img| img.image_id == image_id) {
             return false;
+        }
+        if self.current_tab != Some(image_id) {
+            self.clear_sync();
         }
         self.current_tab = Some(image_id);
         true
@@ -198,6 +227,9 @@ impl ViewState {
         if !rows.iter().any(|row| row.rva == rva) {
             return false;
         }
+        if self.current_rva.get(&image_id).copied() != Some(rva) {
+            self.clear_sync();
+        }
         self.current_rva.insert(image_id, rva);
         true
     }
@@ -252,5 +284,58 @@ impl ViewState {
                 None
             }
         }
+    }
+
+    /// Клик по строке C (1-based в `Decompiled.text` / `CSpan.line`).
+    /// Подсветка листинга — объединение `span.addrs` этой строки; пустые
+    /// `addrs` не маппятся на соседние инструкции.
+    pub fn select_c_line(&mut self, line: u32) -> Vec<u64> {
+        self.highlighted_c_lines = vec![line];
+        let mut addrs = BTreeSet::new();
+        if let Some(snap) = self.ready_snapshot() {
+            for span in &snap.spans {
+                if span.line == line {
+                    addrs.extend(span.addrs.iter().copied());
+                }
+            }
+        }
+        self.highlighted_listing_addrs = addrs.into_iter().collect();
+        self.highlighted_listing_addrs.clone()
+    }
+
+    /// Клик по строке листинга (VA инструкции). Подсветка C — строки, чьи
+    /// спаны содержат этот адрес. Адреса без спана не выдумывают карту.
+    pub fn select_listing(&mut self, addr: u64) -> Vec<u32> {
+        self.highlighted_listing_addrs = vec![addr];
+        let mut lines = BTreeSet::new();
+        if let Some(snap) = self.ready_snapshot() {
+            for span in &snap.spans {
+                if span.addrs.contains(&addr) {
+                    lines.insert(span.line);
+                }
+            }
+        }
+        self.highlighted_c_lines = lines.into_iter().collect();
+        self.highlighted_c_lines.clone()
+    }
+
+    pub fn highlighted_listing_addrs(&self) -> &[u64] {
+        &self.highlighted_listing_addrs
+    }
+
+    pub fn highlighted_c_lines(&self) -> &[u32] {
+        &self.highlighted_c_lines
+    }
+
+    fn ready_snapshot(&self) -> Option<&FunctionSnapshot> {
+        match self.current_snapshot()? {
+            LoadState::Ready(snap) => Some(snap),
+            _ => None,
+        }
+    }
+
+    fn clear_sync(&mut self) {
+        self.highlighted_listing_addrs.clear();
+        self.highlighted_c_lines.clear();
     }
 }

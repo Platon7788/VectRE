@@ -17,7 +17,7 @@ use vect_db::{Database, ImageInput, Listing, decompile_with_names, listing, open
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
-use crate::view::{FunctionRow, FunctionSnapshot, ImageTab, SCRATCH_IMAGE_ID};
+use crate::view::{CSpan, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, SCRATCH_IMAGE_ID};
 
 pub struct Worker {
     jobs: Sender<Job>,
@@ -221,10 +221,31 @@ fn snapshot_of(
     let f = Function::new(&slot.db, addr);
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
+    let listing_insns = listing_insns(listing);
     let hex = hex_text(listing);
     let printed = decompile_with_names(&slot.db, slot.img, f, Some(names));
     let c = decompile_text(&slot.path, slot.bits, addr, &printed);
-    Ok(FunctionSnapshot { listing: listing_text, c, hex })
+    let spans = printed
+        .value
+        .spans
+        .iter()
+        .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
+        .collect();
+    Ok(FunctionSnapshot { listing: listing_text, listing_insns, c, c_header_lines: 1, spans, hex })
+}
+
+fn listing_insns(listing: &Listing) -> Vec<ListingInsn> {
+    let mut out = Vec::new();
+    for b in &listing.blocks {
+        for i in &b.insns {
+            out.push(ListingInsn {
+                addr: i.addr,
+                bytes: hex_bytes(&i.bytes),
+                text: i.text.clone(),
+            });
+        }
+    }
+    out
 }
 
 fn listing_text(addr: u64, listing: &Listing) -> String {
