@@ -37,8 +37,8 @@ use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
 use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
 use vect_db::{
-    abi_of, frame as frame_of, high as high_of, signature as signature_of,
-    structure as structure_of,
+    abi_of, decompile as decompile_of, frame as frame_of, high as high_of,
+    signature as signature_of, structure as structure_of,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -47,13 +47,13 @@ use crate::tasks::Progress;
 use crate::workspace::{ImageId, ImageSlot, ReadError};
 use args::{
     AddrArgs, BoundsOut, BytesArgs, BytesOut, CallOut, CallsOut, CensusArgs, CensusOut, CfgBlock,
-    CfgOut, Closed, CodeTally, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut, ExitOut, ExportOut,
-    ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut, FrameOut, FunctionItem,
-    FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut, ImageArgs,
-    ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut, PatchArgs,
-    PatchItem, PatchOut, PatchesOut, ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut,
-    SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs,
-    StringsOut, StructureOut, VirOut,
+    CfgOut, Closed, CodeTally, DecompileOut, DiagnosticOut, DisasmBlock, DisasmOut, EntryOut,
+    ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut, FrameOut,
+    FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut,
+    ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut,
+    PatchArgs, PatchItem, PatchOut, PatchesOut, ReexecutedOut, RetOut, SectionOut, SectionsOut,
+    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
+    StringsArgs, StringsOut, StructureOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -1171,6 +1171,40 @@ impl VectServer {
                         .collect(),
                     done: p.done,
                     diagnostics: diagnostics_out(&p.diagnostics),
+                };
+                Ok((text, out))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+
+    #[tool(
+        name = "decompile",
+        description = "Печать C функции; текст — как `vectre decompile`. Функция, которую разобрать не удалось, тоже отвечает: `done` = false и причина в `diagnostics`",
+        output_schema = schema_for_type::<DecompileOut>()
+    )]
+    async fn decompile(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<DecompileOut> {
+                let f = Function::new(db, addr);
+                if cfg(db, img, f).is_empty() {
+                    return Err(not_code(addr, &path));
+                }
+                let bits = img.parsed(db).bits();
+                let p = decompile_of(db, img, f);
+                let text = vect_print::decompile_text(&path, bits, addr, p);
+                let out = DecompileOut {
+                    addr,
+                    done: p.done,
+                    diagnostics: diagnostics_out(&p.diagnostics),
+                    span_count: p.value.spans.len(),
                 };
                 Ok((text, out))
             })

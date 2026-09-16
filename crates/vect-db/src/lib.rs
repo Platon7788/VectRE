@@ -70,6 +70,12 @@
 //! [`high`]. Отказ Low/SSA — `Structured::empty()` с `Refusal`; диагностики
 //! High и дерева сливаются, `done` ложен, если любой из двух частичный.
 //!
+//! Стадия B4 добавила [`decompile`] — печать C из дерева: [`vect_decomp::emit_c`]
+//! из High, `structure` и `signature`. Запрос **не цикличный** и **не** зовёт
+//! `vect-print` (цикл `vect-print` → `vect-db`). Отказ Low/SSA —
+//! `Decompiled::empty()` с `Refusal`; диагностики дерева и печати сливаются,
+//! `done` ложен, если High или дерево частичны.
+//!
 //! Задача 5 добавила [`signature`] — **первый цикличный запрос VectRE**.
 //! Сигнатура функции зависит от сигнатур её прямых вызываемых, а рекурсия в
 //! графе вызовов замыкает эту зависимость в цикл, поэтому запрос объявлен с
@@ -118,7 +124,7 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use decomp_query::{abi_of, cap_cycle, frame, high, signature, structure};
+pub use decomp_query::{abi_of, cap_cycle, decompile, frame, high, signature, structure};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};

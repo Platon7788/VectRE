@@ -16,8 +16,8 @@ use vect_db::queries::{
     Function, cfg as cfg_of, disassembler, functions as functions_of, vir_low, vir_ssa, vir_ssa_raw,
 };
 use vect_db::{
-    Database, ImageInput, PageSource, abi_of, frame as frame_of, high as high_of,
-    signature as signature_of, structure as structure_of,
+    Database, ImageInput, PageSource, abi_of, decompile as decompile_of, frame as frame_of,
+    high as high_of, signature as signature_of, structure as structure_of,
 };
 use vect_lift::x86::X86Lifter;
 
@@ -95,6 +95,14 @@ enum Command {
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
+    /// Печать C функции. Функция, которую разобрать не удалось, тоже получает
+    /// ответ — с диагностикой и кодом выхода 0 (запрос отвечает всегда).
+    Decompile {
+        path: String,
+        /// Адрес начала функции.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
     /// Перепись покрытия лифтера по всему образу.
     Census {
         path: String,
@@ -138,6 +146,7 @@ fn main() -> Result<()> {
         Command::Frame { path, addr } => frame(&path, addr),
         Command::High { path, addr } => high(&path, addr),
         Command::Structure { path, addr } => structure(&path, addr),
+        Command::Decompile { path, addr } => decompile(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
@@ -288,6 +297,19 @@ fn structure(path: &str, addr: u64) -> Result<()> {
     let bits = img.parsed(&db).bits();
     let h = high_of(&db, img, f);
     print!("{}", vect_print::structure(path, bits, addr, structure_of(&db, img, f), &h.value));
+    Ok(())
+}
+
+/// Печать C функции — то же правило тотальности, что у `high`: не-код —
+/// ошибка, иначе текст даже при `done == false`.
+fn decompile(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let f = Function::new(&db, addr);
+    if cfg_of(&db, img, f).is_empty() {
+        bail!("{addr:#x} is not executable code in {path}");
+    }
+    let bits = img.parsed(&db).bits();
+    print!("{}", vect_print::decompile_text(path, bits, addr, decompile_of(&db, img, f)));
     Ok(())
 }
 

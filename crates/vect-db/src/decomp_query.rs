@@ -25,14 +25,18 @@
 //! [`structure`] — дерево регионов из High (B3). Цикла нет: читает [`high`],
 //! SSA и страницы (таблицы `switch`), зовёт `build_structure`. Отказ Low/SSA
 //! — пустое дерево с `Refusal`, как у [`high`].
+//!
+//! [`decompile`] — печать C из дерева (B4). Цикла нет: читает [`structure`],
+//! [`high`] и [`signature`], зовёт [`emit_c`]. `vect-print` не зовётся
+//! (цикл `vect-print` → `vect-db`). Отказ Low/SSA — пустой текст с `Refusal`.
 
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame};
 use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
 use vect_decomp::{
-    Budget, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured, build_structure,
-    simplify,
+    Budget, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured,
+    build_structure, emit_c, simplify,
 };
 use vect_ir::{OpCode, Operand, SsaFunc};
 
@@ -183,6 +187,53 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
         p.diagnostics = all;
     }
     p
+}
+
+/// Напечатанный C функции `f` (B4): [`emit_c`] из High, дерева и сигнатуры.
+///
+/// **Не цикличный.** Читает [`structure`] (а через него [`high`]) и
+/// [`signature`], но `decompile` вызываемых не спрашивает. Ядро печати
+/// salsa не видит: запрос зовёт [`vect_decomp::emit_c`], не `vect-print`
+/// (цикл `vect-print` → `vect-db`).
+///
+/// Отказ лифтера проверяется первым, как у [`structure`]: его диагностика
+/// называет инструкцию, а отказ построителя SSA на той же причине — только
+/// общее «функция поднята не целиком». И то и другое — [`Decompiled::empty`]
+/// с `Refusal` (спек §5.1). Иначе диагностики дерева (уже со слитыми High)
+/// и печати сливаются; `done` ложен, если High или дерево частичны.
+#[salsa::tracked(returns(ref))]
+pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Decompiled> {
+    let entry = f.entry(db);
+    if let Some(r) = vir_low(db, img, f).refused.first() {
+        return Partial::partial(
+            Decompiled::empty(),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: r.error.to_string() },
+        );
+    }
+    if let Err(e) = vir_ssa(db, img, f) {
+        return Partial::partial(
+            Decompiled::empty(),
+            Diagnostic { kind: DiagnosticKind::Refusal, addr: entry, message: e.to_string() },
+        );
+    }
+    let h = high(db, img, f);
+    let st = structure(db, img, f);
+    let sig = signature(db, img, f);
+    let bits = img.parsed(db).bits();
+    let emitted = emit_c(&h.value, &st.value, &sig.value, entry, bits);
+    let mut diagnostics = st.diagnostics.clone();
+    if !emitted.diagnostics.is_empty() {
+        diagnostics.extend(emitted.diagnostics.iter().cloned());
+    }
+    Partial {
+        value: Decompiled {
+            text: emitted.text,
+            spans: emitted.spans,
+            diagnostics: diagnostics.clone(),
+        },
+        done: h.done && st.done && emitted.diagnostics.is_empty(),
+        diagnostics,
+    }
 }
 
 /// Сигнатура функции `f` (B1, задача 5) — **первый цикличный запрос

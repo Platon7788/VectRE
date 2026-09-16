@@ -1,0 +1,284 @@
+//! `emit_c` (B4): золотой `if` и спаны по значению, собранному руками.
+//!
+//! Печать проверяется здесь, а не на образе: дерево можно собрать таким,
+//! чтобы в нём встретился золотой `If` спека, и тест не зависит от корпуса.
+//! Это компилируемый C, не слова дерева `then:` из B3. Задача 2 — циклы,
+//! `switch` без авто-`break`, `goto L_n`, `__opaque_` и касты размера.
+
+use vect_decomp::high::{ExprId, ExprKind, HighBlock, HighFunc, TypeHint, VarOrigin};
+use vect_decomp::{
+    Abi, Confidence, Decompiled, DiagnosticKind, Label, Param, ParamLoc, Region, Return, Signature,
+    Span, Structured, SwitchArm, ValueKind, emit_c,
+};
+use vect_ir::{CfgBuilder, OpCode};
+
+const GOLD: &str = "\
+#include <stdint.h>
+uint8_t sub_140001000(uint8_t a0) {
+    uint8_t v1;
+    uint8_t v2;
+    if (a0) {
+        return v1;
+    } else {
+        return v2;
+    }
+}
+";
+
+fn gold_sig() -> Signature {
+    let mut sig = Signature::bottom(&Abi::for_bits(64));
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 8 },
+        kind: ValueKind::Int,
+        size: 1,
+        confidence: Confidence::Confirmed,
+    });
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 1, confidence: Confidence::Confirmed });
+    sig.confidence = Confidence::Confirmed;
+    sig
+}
+
+fn a_if() -> (HighFunc, Structured, Signature) {
+    let mut h = HighFunc::empty();
+    let v0 = h.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 1 },
+        VarOrigin::Param { index: 0 },
+    );
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let v2 = h.intern_var("v2".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e0 = h.intern(ExprKind::Var(v0));
+    let e1 = h.intern(ExprKind::Var(v1));
+    let e2 = h.intern(ExprKind::Var(v2));
+    let mut st = Structured::empty();
+    let then = st.intern(Region::Return { val: Some(e1) });
+    let els = st.intern(Region::Return { val: Some(e2) });
+    let root = st.intern(Region::If { cond: e0, then, els: Some(els) });
+    st.root = Some(root);
+    (h, st, gold_sig())
+}
+
+fn span_text(text: &str, span: &Span) -> String {
+    let line = text.lines().nth((span.line as usize).saturating_sub(1)).unwrap_or("");
+    let start = (span.col_start as usize).saturating_sub(1);
+    let end = (span.col_end as usize).saturating_sub(1).min(line.len());
+    if start >= line.len() || start >= end { String::new() } else { line[start..end].to_owned() }
+}
+
+fn spans_containing<'a>(d: &'a Decompiled, needle: &str) -> Vec<&'a Span> {
+    d.spans.iter().filter(|s| span_text(&d.text, s).contains(needle)).collect()
+}
+
+#[test]
+fn an_if_emits_the_spec_gold_c() {
+    let (h, st, sig) = a_if();
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert_eq!(d.text, GOLD);
+    assert!(!d.text.contains("then:"), "{}", d.text);
+    let braces = d.text.matches('{').count();
+    assert_eq!(braces, 3, "{}", d.text);
+    assert!(d.text.contains("if (a0) {"), "{}", d.text);
+}
+
+#[test]
+fn an_if_has_spans_for_if_and_returns() {
+    let (h, st, sig) = a_if();
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    let ifs = spans_containing(&d, "if");
+    assert_eq!(ifs.len(), 1, "{:?}", d.spans);
+    assert!(ifs[0].line >= 1, "{:?}", ifs[0]);
+    let returns = spans_containing(&d, "return");
+    assert_eq!(returns.len(), 2, "{:?}", d.spans);
+    assert!(returns.iter().all(|s| s.line >= 1), "{returns:?}");
+}
+
+fn a_param() -> (HighFunc, ExprId, Signature) {
+    let mut h = HighFunc::empty();
+    let v0 = h.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 1 },
+        VarOrigin::Param { index: 0 },
+    );
+    let e0 = h.intern(ExprKind::Var(v0));
+    (h, e0, gold_sig())
+}
+
+#[test]
+fn a_while_emits_while() {
+    let (mut h, e0, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let body = st.intern(Region::Return { val: Some(e1) });
+    st.root = Some(st.intern(Region::While { cond: e0, body }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("while (a0) {"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+    assert!(!d.text.contains("then:"), "{}", d.text);
+}
+
+#[test]
+fn a_do_while_emits_do() {
+    let (mut h, e0, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let body = st.intern(Region::Return { val: Some(e1) });
+    st.root = Some(st.intern(Region::DoWhile { cond: e0, body }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("do {"), "{}", d.text);
+    assert!(d.text.contains("} while (a0);"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+}
+
+#[test]
+fn a_switch_fall_has_no_break() {
+    let (mut h, e0, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let body = st.intern(Region::Return { val: Some(e1) });
+    let root = st.intern(Region::Switch {
+        val: e0,
+        cases: vec![(SwitchArm::Dense(0), body), (SwitchArm::Dense(1), body)],
+        default: None,
+    });
+    st.root = Some(root);
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("switch (a0) {"), "{}", d.text);
+    assert!(d.text.contains("case 0:"), "{}", d.text);
+    assert!(d.text.contains("case 1:"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+    assert!(!d.text.contains("break"), "{}", d.text);
+}
+
+#[test]
+fn a_goto_emits_goto_and_label() {
+    let (mut h, _, sig) = a_param();
+    let v1 = h.intern_var("v1".to_owned(), TypeHint::Unsigned { size: 1 }, VarOrigin::Scratch);
+    let e1 = h.intern(ExprKind::Var(v1));
+    let mut st = Structured::empty();
+    let target = st.intern(Region::Return { val: Some(e1) });
+    let label = Label(0);
+    st.labels.insert(label, target);
+    let g = st.intern(Region::Goto(label));
+    st.root = Some(st.intern(Region::Seq(vec![g, target])));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("goto L_0;"), "{}", d.text);
+    assert!(d.text.contains("L_0:"), "{}", d.text);
+    assert!(d.text.contains("return v1;"), "{}", d.text);
+}
+
+#[test]
+fn an_opaque_emits_prototype_and_call() {
+    let mut h = HighFunc::empty();
+    let mut cfg = CfgBuilder::new(0x1_4000_1000);
+    let id = cfg.add_block(0x1_4000_1000, 0x1_4000_1004);
+    h.entry = Some(id);
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x1_4000_1000,
+        end: 0x1_4000_1004,
+        succs: Vec::new(),
+        preds: Vec::new(),
+        stmts: Vec::new(),
+    });
+    let mut st = Structured::empty();
+    st.root =
+        Some(st.intern(Region::Opaque {
+            blocks: vec![id],
+            reason: DiagnosticKind::IndirectUnresolved,
+        }));
+    let mut sig = Signature::bottom(&Abi::for_bits(64));
+    sig.confidence = Confidence::Confirmed;
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("void __opaque_0x140001000(void);"), "{}", d.text);
+    assert!(d.text.contains("__opaque_0x140001000();"), "{}", d.text);
+}
+
+#[test]
+fn a_uint8_add_emits_size_casts() {
+    let (mut h, e0, sig) = a_param();
+    let one = h.intern(ExprKind::Const { value: 1, size: 1 });
+    let add = h.intern(ExprKind::Op {
+        code: OpCode::IntAdd,
+        args: [e0, one].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    st.root = Some(st.intern(Region::Return { val: Some(add) }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("(uint8_t)(a0 + (uint8_t)1)"), "{}", d.text);
+    assert!(!d.text.contains("uint8_t a0 + 1"), "{}", d.text);
+}
+
+#[test]
+fn a_signed_less_equal_casts_operands_signed() {
+    let (mut h, e0, sig) = a_param();
+    let zero = h.intern(ExprKind::Const { value: 0, size: 1 });
+    let cmp = h.intern(ExprKind::Op {
+        code: OpCode::IntSLessEqual,
+        args: [zero, e0].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    let then = st.intern(Region::Return { val: Some(e0) });
+    st.root = Some(st.intern(Region::If { cond: cmp, then, els: None }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("(int8_t)0 <= (int8_t)(a0)"), "{}", d.text);
+}
+
+#[test]
+fn sp_liveout_used_in_expr_is_declared() {
+    let abi = Abi::for_bits(64);
+    let mut h = HighFunc::empty();
+    let v0 = h.intern_var(
+        "v0".to_owned(),
+        TypeHint::Unsigned { size: 8 },
+        VarOrigin::Param { index: 0 },
+    );
+    let vsp = h.intern_var(
+        "v50".to_owned(),
+        TypeHint::Unsigned { size: 8 },
+        VarOrigin::LiveOut { slot: abi.sp.offset },
+    );
+    let e0 = h.intern(ExprKind::Var(v0));
+    let esp = h.intern(ExprKind::Var(vsp));
+    let eq = h.intern(ExprKind::Op {
+        code: OpCode::IntEqual,
+        args: [e0, esp].into_iter().collect(),
+        size: 1,
+    });
+    let mut st = Structured::empty();
+    let then = st.intern(Region::Return { val: Some(e0) });
+    st.root = Some(st.intern(Region::If { cond: eq, then, els: None }));
+    let mut sig = Signature::bottom(&abi);
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 8 },
+        kind: ValueKind::Int,
+        size: 8,
+        confidence: Confidence::Confirmed,
+    });
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("uint64_t v50 = 0;"), "{}", d.text);
+    assert!(d.text.contains("v50"), "{}", d.text);
+}
+
+#[test]
+fn a_piece_emits_shift_or_of_halves() {
+    let (mut h, e0, sig) = a_param();
+    let one = h.intern(ExprKind::Const { value: 1, size: 4 });
+    let piece = h.intern(ExprKind::Op {
+        code: OpCode::Piece,
+        args: [e0, one].into_iter().collect(),
+        size: 8,
+    });
+    let mut st = Structured::empty();
+    st.root = Some(st.intern(Region::Return { val: Some(piece) }));
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64);
+    assert!(d.text.contains("(uint64_t)("), "{}", d.text);
+    assert!(d.text.contains("1"), "{}", d.text);
+    assert!(!d.text.contains("<< 32"), "{}", d.text);
+}

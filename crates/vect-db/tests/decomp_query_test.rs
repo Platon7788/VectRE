@@ -18,7 +18,7 @@ use common::corpus::{Traps, corpus_dir};
 
 use vect_db::oracle::{PatchPlan, plan_patches};
 use vect_db::queries::{Function, call_purges, functions, stack_purge, vir_ssa};
-use vect_db::{Database, ImageInput, cap_cycle, frame, high, patch, signature};
+use vect_db::{Database, ImageInput, cap_cycle, decompile, frame, high, patch, signature};
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
 use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
@@ -607,4 +607,107 @@ fn high_of_two_in_calls_x64_is_not_empty_and_done() {
     assert_ne!(h.value, HighFunc::empty(), "{:?}", h.diagnostics);
     assert!(!h.value.blocks.is_empty(), "{:?}", h.value);
     assert!(h.done, "{:?}", h.diagnostics);
+}
+
+// ── Задача B4.3: `decompile` ───────────────────────────────────────────────
+
+/// `cond-x64-Od.exe` / `sign` — C с `if (` и `stdint.h`, без слов дерева `then:`.
+#[test]
+fn decompile_of_sign_on_cond_x64_od_is_c_with_if() {
+    let exe = corpus_dir().join("build").join("cond-x64-Od.exe");
+    let file = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = vect_db::open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let addr = addr_of(&pdb, base, "sign");
+
+    let d = decompile(&db, img, Function::new(&db, addr));
+    assert!(d.value.text.contains("#include <stdint.h>"), "{}", d.value.text);
+    assert!(d.value.text.contains("if ("), "{}", d.value.text);
+    assert!(!d.value.text.contains("then:"), "{}", d.value.text);
+    assert!(!d.value.spans.is_empty(), "spans: {:?}", d.value.spans);
+}
+
+// ── Задача B4.6: ловушки ───────────────────────────────────────────────────
+
+fn trap_names(t: &Traps) -> Vec<String> {
+    let exe = corpus_dir().join("build").join(format!("traps-{}-Od.exe", t.arch));
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    pdb_functions(&pdb, t.img.parsed(&t.db).base())
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name.trim_start_matches('_').to_string())
+        .filter(|n| n.starts_with("trap_"))
+        .collect()
+}
+
+/// Линейное `return n * 3 + 1` без диспетчера: нет `switch`/`for`/`while`.
+fn is_linear_return_n_times_3_plus_1(text: &str) -> bool {
+    let has_cf = text.contains("switch")
+        || text.contains("for (")
+        || text.contains("while (")
+        || text.contains("do {");
+    if has_cf {
+        return false;
+    }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let times3 = compact.contains("*3")
+        || compact.contains("*(int32_t)3")
+        || compact.contains("*(uint32_t)3");
+    let plus1 = compact.contains("+1")
+        || compact.contains("+(int32_t)1")
+        || compact.contains("+(uint32_t)1");
+    times3 && plus1 && text.matches("return ").count() <= 1
+}
+
+/// Все `trap_*`: `decompile` без паники.
+#[test]
+fn every_trap_function_decompiles_without_panicking() {
+    Traps::each(|t| {
+        let names = trap_names(t);
+        assert!(!names.is_empty(), "{}: no trap_* in the PDB", t.arch);
+        for name in &names {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decompile(&t.db, t.img, t.function(name))
+            }));
+            assert!(
+                caught.is_ok(),
+                "{} {name}: panic {:?}",
+                t.arch,
+                caught.err().and_then(|e| e.downcast_ref::<String>().cloned())
+            );
+            let d = caught.unwrap();
+            eprintln!(
+                "{} {name}: done={} bytes={} diags={}",
+                t.arch,
+                d.done,
+                d.value.text.len(),
+                d.diagnostics.len()
+            );
+        }
+    });
+}
+
+/// `trap_flatten` / `trap_vm`: в C есть `switch`, тело не линейное `return n * 3 + 1`.
+#[test]
+fn trap_flatten_and_vm_print_switch_not_linear_times3() {
+    Traps::each(|t| {
+        for name in ["trap_flatten", "trap_vm"] {
+            let d = decompile(&t.db, t.img, t.function(name));
+            let text = &d.value.text;
+            assert!(text.contains("switch"), "{} {name}: нет switch:\n{text}", t.arch);
+            assert!(
+                !is_linear_return_n_times_3_plus_1(text),
+                "{} {name}: линейный return n*3+1:\n{text}",
+                t.arch
+            );
+            eprintln!(
+                "{} {name}: switch={} linear3n+1={} bytes={}",
+                t.arch,
+                text.contains("switch"),
+                is_linear_return_n_times_3_plus_1(text),
+                text.len()
+            );
+        }
+    });
 }

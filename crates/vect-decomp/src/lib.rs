@@ -1,12 +1,9 @@
-//! Ядро декомпилятора VectRE — типы устойчивости, общие для всех стадий.
+//! Ядро декомпилятора VectRE — типы устойчивости и печать C.
 //!
-//! Здесь нет ни одной строки декомпиляции: это тот минимум, на который
-//! опираются все остальные стадии B. Сами стадии придут позже — B1 добавит
-//! `frame` и `signature`, B2 `high`, B3 `structure`, B4 `decompile`, — но
-//! каждая будет
-//! считать свой бюджет одним [`Meter`] и возвращать свой ответ одним
-//! [`Partial`]. Крейт базу (`vect-db`, salsa) не видит и видеть не должен:
-//! он оперирует только чистыми типами, а входы ему передают запросы.
+//! Крейт базу (`vect-db`, salsa) не видит и видеть не должен: он оперирует
+//! только чистыми типами, а входы ему передают запросы. Каждая стадия
+//! считает свой бюджет одним [`Meter`] и возвращает свой ответ одним
+//! [`Partial`]. [`emit_c`] печатает подмножество C из дерева регионов.
 //!
 //! [`Budget`] — единственное место во всём декомпиляторе, где живут лимиты.
 //! Ни одна стадия не заводит своих порогов: она получает [`Budget`],
@@ -23,6 +20,7 @@
 
 pub mod abi;
 mod budget;
+pub mod c_print;
 mod diagnostic;
 pub mod frame;
 pub mod high;
@@ -35,6 +33,7 @@ mod structure_eval;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
+pub use c_print::{Decompiled, Span, emit_c};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use frame::{CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, check_frame};
 pub use high::{
