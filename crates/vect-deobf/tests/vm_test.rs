@@ -333,6 +333,11 @@ fn trap_vm_shape_recovers_x_plus_2_times_3() {
     let disp = high.blocks.iter().find(|b| b.id == id[1]).expect("disp");
     assert!(disp.succs.is_empty() && disp.stmts.is_empty(), "dispatcher still live");
     assert_eq!(live_line(&high), vec![id[0]]);
+    assert!(
+        high.vars.iter().all(|v| v.name != "pc" && v.name != "idx"),
+        "dispatcher locals survived DCE: {:?}",
+        high.vars.iter().map(|v| &v.name).collect::<Vec<_>>()
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Unflatten: `state = const` arms stitch to a line; missing next keeps dispatcher.
 
 use rustc_hash::FxHashSet;
-use vect_decomp::high::{AliasClass, ExprKind, HighBlock, HighFunc, Stmt};
+use vect_decomp::high::{AliasClass, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin};
 use vect_decomp::{Budget, DiagnosticKind, Meter, Profile};
 use vect_ir::{BlockId, RegisterLayout, SsaFunc, Varnode};
 
@@ -149,6 +149,18 @@ fn trap_flatten_shape_stitches_0_3_2_5_1_4() {
     assert_eq!(got, want, "stitched {:?}", got);
     let disp = high.blocks.iter().find(|b| b.id == id[2]).expect("disp");
     assert!(disp.succs.is_empty() && disp.stmts.is_empty(), "dispatcher still live");
+}
+
+#[test]
+fn recovered_flatten_drops_unreachable_dispatcher_vars() {
+    let (mut high, _) = flatten_high(true);
+    high.intern_var("junk".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
+    apply(&mut high);
+    assert!(
+        high.vars.iter().all(|v| v.name != "junk"),
+        "junk survived DCE: {:?}",
+        high.vars.iter().map(|v| &v.name).collect::<Vec<_>>()
+    );
 }
 
 #[test]

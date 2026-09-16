@@ -421,6 +421,7 @@ fn rewrite(high: &mut HighFunc, plan: Plan) {
         }
     }
     rebuild_preds(high);
+    high.keep_reachable_vars();
 }
 
 fn reachable(high: &HighFunc) -> FxHashSet<BlockId> {

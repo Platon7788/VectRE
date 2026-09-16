@@ -199,3 +199,49 @@ warnings`, `docs_test` 31, focused MCP/CLI, totality ловушек.
 Фаза G не закрыта merge: leftover High / named 2″ / lua Goto / switch-*
 skip / unused High locals остаются именными.
 
+## Quality closeout (перед merge)
+
+Коммит `fix(deobf,analysis): DCE recovered locals, live_out 2′, bind jump-table to jmp`.
+Не merge. Не push. leftover High **11** / named 2″ **4** / lua Goto / NAMED_GOTO_OPT
+не трогали. remu64 не правили. UI нет.
+
+### 1. DCE recovered locals
+
+После unflatten/vm `rewrite` — `HighFunc::keep_reachable_vars()`: Vars, не
+достижимые из оставшихся stmts (деревья выражений), плюс Param. Печать:
+`emit_locals` / `collect_slots` только по дереву регионов (не арена, не
+Opaque). SP/FP не бросаем, если имя печатается как значение. Пин:
+`trap_flatten` / `trap_vm` decompile без неиспользуемых имён кадра
+диспетчера (`pc`/`idx` сняты в синтетике). oracle3 flatten/vm = 0.
+
+### 2. 2′ live_out
+
+`trap_flatten` и `trap_vm` × x64/x86 Od, 8 `states()`, EAX/RAX слот 0.
+`eval_high` recovered = замкнутая форма от rcx/ecx (`3x+1` / `(x+2)*3`).
+x86 flatten — cdecl `x` в кадре, не ecx: формула только x64 и `trap_vm`.
+`run_ssa` на оригинале всё ещё `Left` на `BranchInd` (φ без предшественника
+— комментарий `ssa_run.rs`); EAX диспетчера не 3x+1. Полный GPR не
+сравнивали (эпилог).
+
+### 3. Jump-table к этому IndirectJump
+
+`table_targets` берёт `mem_ref` / `indexed_disp` инструкций блока jmp
+(`[block_start, jmp_addr]`), ImageBase — по всей функции. Две таблицы в
+одной функции не смешивают преемников (`two_x86_jump_tables_do_not_mix_successors`).
+Одиночные x86/x64 тесты зелёные.
+
+### 4. switch-* skip — измерено
+
+`oracle3_constructor("switch-x64-Od.exe", "dense")`: cl ок, **9** расхождений
+на 32 (unmapped read `0x1400010ec` vs PE EAX). 3 ≠ 0. `SWITCH_B3_WHY`
+оставлен на всех switch-* (Od/O1/O2 × x64/x86). Не красили в зелёный.
+
+### Ворота
+
+`cargo fmt --all --check`; `clippy --workspace --all-targets -- -D warnings`;
+`cargo test -p vect-deobf` (15 ok); `cargo test -p vect-analysis`;
+`leftover_sf`; focused flatten/vm decompile + 2′ + oracle3 = 0 × x64/x86 Od.
+
+Именные leftover после closeout: High 11 / named 2″ 4 / lua Goto /
+switch-* skip 3 / trap_indirect skip / `run_ssa` BranchInd=Left.
+

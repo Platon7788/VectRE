@@ -51,9 +51,12 @@ pub fn recover_cfg(
 
     let mut queue = vec![entry];
     let mut seen: FxHashSet<u64> = FxHashSet::default();
+    // Косвенные переходы: (начало блока, адрес jmp). Таблицу вяжем к этому jmp.
+    let mut jmps: Vec<(u64, u64)> = Vec::new();
 
     loop {
         while let Some(mut addr) = queue.pop() {
+            let block_start = addr;
             loop {
                 if !within(addr) || !seen.insert(addr) {
                     break;
@@ -77,7 +80,8 @@ pub fn recover_cfg(
                 }
 
                 if d.flow == Flow::IndirectJump {
-                    for t in table_targets(code, dis, &insns, entry, limit) {
+                    jmps.push((block_start, addr));
+                    for t in table_targets(code, dis, &insns, entry, limit, block_start, addr) {
                         if within(t) {
                             leaders.insert(t);
                             queue.push(t);
@@ -103,8 +107,11 @@ pub fn recover_cfg(
         }
         // Таблица могла ссылаться на блоки, чьи `lea`/`mem_ref` декодировались
         // после первого IndirectJump. Пока находятся новые слоты — спускаемся.
-        let extra: Vec<u64> = table_targets(code, dis, &insns, entry, limit)
-            .into_iter()
+        let extra: Vec<u64> = jmps
+            .iter()
+            .flat_map(|&(block_start, jmp)| {
+                table_targets(code, dis, &insns, entry, limit, block_start, jmp)
+            })
             .filter(|&t| within(t) && !seen.contains(&t))
             .collect();
         if extra.is_empty() {
@@ -151,7 +158,7 @@ pub fn recover_cfg(
                 edges.push((start, target));
             }
             if insn.flow == Flow::IndirectJump {
-                for t in table_targets(code, dis, &insns, entry, limit) {
+                for t in table_targets(code, dis, &insns, entry, limit, start, addr) {
                     if leaders.contains(&t) {
                         edges.push((start, t));
                     }
@@ -207,20 +214,25 @@ impl Insn {
     }
 }
 
-/// Слоты таблиц переходов, видимых из уже декодированных инструкций: те же
-/// `jump_table` / `rva_table`, что у discovery. `Owner` без `.pdata` — только
-/// `entry` и `limit` этой функции.
+/// Слоты таблицы этого `IndirectJump`: `mem_ref` / `indexed_disp` инструкций
+/// его блока (включая сам jmp), плюс ImageBase, уже найденный в функции.
+/// `Owner` без `.pdata` — только `entry` и `limit` этой функции.
 fn table_targets(
     code: &dyn CodeSource,
     dis: &Disassembler,
     insns: &FxHashMap<u64, Insn>,
     entry: u64,
     limit: Option<u64>,
+    block_start: u64,
+    jmp_addr: u64,
 ) -> Vec<u64> {
     let ptr = (dis.bits() / 8) as usize;
     let owner = Owner { function: entry, limit, bounds: &[] };
     let mut out = Vec::new();
-    for insn in insns.values() {
+    for (&addr, insn) in insns {
+        if addr < block_start || addr > jmp_addr {
+            continue;
+        }
         if let Some(mem) = insn.mem_ref
             && code.is_executable(mem)
         {
@@ -229,7 +241,10 @@ fn table_targets(
     }
     let image_base = insns.values().filter_map(|i| i.value_ref).find(|&v| is_image_base(code, v));
     if let Some(base) = image_base {
-        for insn in insns.values() {
+        for (&addr, insn) in insns {
+            if addr < block_start || addr > jmp_addr {
+                continue;
+            }
             if let Some(disp) = insn.indexed_disp
                 && let Some(table) = base.checked_add(disp)
             {

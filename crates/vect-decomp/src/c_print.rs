@@ -110,9 +110,10 @@ pub fn emit_c_named(
         p.param_ty = bind_params(high, store, &p.param_alias);
         emit_struct_defs(&mut p);
     }
+    p.used_vars = reachable_print_vars(high, st, &p.abi);
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
-    emit_frame_slots(&mut p, high, sig);
+    emit_frame_slots(&mut p, high, st, sig);
     emit_region(&mut p, high, st, root, 1);
     p.write("}\n");
     p.finish()
@@ -520,6 +521,9 @@ fn emit_locals(p: &mut Printer, high: &HighFunc) {
         if matches!(v.origin, VarOrigin::Param { .. }) {
             continue;
         }
+        if !p.used_vars.contains(&v.id) {
+            continue;
+        }
         // SP/FP assigns skipped; still declare — they appear in exprs (cl C2065).
         let name = var_c_name(v);
         if !names.insert(name.clone()) {
@@ -536,16 +540,16 @@ fn emit_locals(p: &mut Printer, high: &HighFunc) {
     }
 }
 
-fn emit_frame_slots(p: &mut Printer, high: &HighFunc, sig: &Signature) {
+fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Signature) {
     let named: Vec<i64> = high
         .vars
         .iter()
         .filter_map(|v| match v.origin {
-            VarOrigin::Frame { offset } => Some(offset),
+            VarOrigin::Frame { offset } if p.used_vars.contains(&v.id) => Some(offset),
             _ => None,
         })
         .collect();
-    for (offset, size) in collect_slots(high, &p.abi) {
+    for (offset, size) in collect_slots(high, st, &p.abi) {
         if offset == 0 || named.contains(&offset) {
             continue;
         }
@@ -774,6 +778,9 @@ fn emit_loop_entry_phis(p: &mut Printer, high: &HighFunc, indent: u32) {
         if is_sp_fp_var(v, &p.abi) {
             continue;
         }
+        if !p.used_vars.contains(&v.id) {
+            continue;
+        }
         let Some(&src) = last.get(&slot) else { continue };
         if src == v.id {
             continue;
@@ -805,6 +812,9 @@ fn emit_leaf_phis(p: &mut Printer, high: &HighFunc, block: &HighBlock, indent: u
     for v in &high.vars {
         let VarOrigin::LiveOut { slot } = v.origin else { continue };
         if is_sp_fp_var(v, &p.abi) {
+            continue;
+        }
+        if !p.used_vars.contains(&v.id) {
             continue;
         }
         let Some(&src) = last.get(&slot) else { continue };
@@ -1360,28 +1370,235 @@ fn frame_slot(high: &HighFunc, addr: ExprId, class: AliasClass, abi: &Abi) -> Op
     }
 }
 
-fn collect_slots(high: &HighFunc, abi: &Abi) -> BTreeMap<i64, u16> {
+fn collect_slots(high: &HighFunc, st: &Structured, abi: &Abi) -> BTreeMap<i64, u16> {
     let mut m = BTreeMap::new();
-    let mut add = |offset: i64, size: u16| {
-        m.entry(offset).and_modify(|s: &mut u16| *s = (*s).max(size)).or_insert(size);
-    };
-    for e in &high.exprs {
-        if let ExprKind::Load { addr, size, class } = e
-            && let Some(o) = frame_slot(high, *addr, *class, abi)
-        {
-            add(o, *size);
-        }
+    if let Some(root) = st.root {
+        collect_slots_region(high, st, root, abi, &mut m);
     }
-    for b in &high.blocks {
-        for s in &b.stmts {
-            if let Stmt::Store { addr, size, class, .. } = s
-                && let Some(o) = frame_slot(high, *addr, *class, abi)
-            {
-                add(o, *size);
+    m
+}
+
+fn collect_slots_region(
+    high: &HighFunc,
+    st: &Structured,
+    id: RegionId,
+    abi: &Abi,
+    m: &mut BTreeMap<i64, u16>,
+) {
+    match *st.region(id) {
+        Region::Seq(ref ids) => {
+            for &c in ids {
+                collect_slots_region(high, st, c, abi, m);
+            }
+        }
+        Region::If { cond, then, els } => {
+            collect_slot_expr(high, abi, cond, m);
+            collect_slots_region(high, st, then, abi, m);
+            if let Some(e) = els {
+                collect_slots_region(high, st, e, abi, m);
+            }
+        }
+        Region::While { cond, body } | Region::DoWhile { cond, body } => {
+            collect_slot_expr(high, abi, cond, m);
+            collect_slots_region(high, st, body, abi, m);
+        }
+        Region::For { init, cond, step, body } => {
+            if let Some(e) = init {
+                collect_slot_expr(high, abi, e, m);
+            }
+            collect_slot_expr(high, abi, cond, m);
+            if let Some(e) = step {
+                collect_slot_expr(high, abi, e, m);
+            }
+            collect_slots_region(high, st, body, abi, m);
+        }
+        Region::Switch { val, ref cases, default } => {
+            collect_slot_expr(high, abi, val, m);
+            for &(_, body) in cases {
+                collect_slots_region(high, st, body, abi, m);
+            }
+            if let Some(d) = default {
+                collect_slots_region(high, st, d, abi, m);
+            }
+        }
+        Region::Return { val: Some(e) } => collect_slot_expr(high, abi, e, m),
+        Region::Leaf(bid) => {
+            if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
+                for s in &b.stmts {
+                    collect_slots_stmt(high, abi, s, m);
+                }
+            }
+        }
+        Region::Opaque { .. } => {}
+        Region::Break | Region::Continue | Region::Goto(_) | Region::Return { val: None } => {}
+    }
+}
+
+fn collect_slots_stmt(high: &HighFunc, abi: &Abi, s: &Stmt, m: &mut BTreeMap<i64, u16>) {
+    match s {
+        Stmt::Assign { dst, src, .. } => {
+            if is_sp_fp_id(high, *dst, abi) || expr_is_sp_fp(high, *src, abi) {
+                return;
+            }
+            collect_slot_expr(high, abi, *src, m);
+        }
+        Stmt::Store { addr, val, size, class, .. } => {
+            if expr_is_sp_fp(high, *val, abi) {
+                return;
+            }
+            collect_slot_expr(high, abi, *addr, m);
+            collect_slot_expr(high, abi, *val, m);
+            if let Some(o) = frame_slot(high, *addr, *class, abi) {
+                m.entry(o).and_modify(|s| *s = (*s).max(*size)).or_insert(*size);
+            }
+        }
+        Stmt::Call { target, args, .. } => {
+            if let CallTarget::Indirect(e) = target {
+                collect_slot_expr(high, abi, *e, m);
+            }
+            for &a in args {
+                collect_slot_expr(high, abi, a, m);
+            }
+        }
+        Stmt::Branch { cond: Some(c), .. } => collect_slot_expr(high, abi, *c, m),
+        Stmt::Return { val: Some(v), .. } => collect_slot_expr(high, abi, *v, m),
+        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
+    }
+}
+
+fn collect_slot_expr(high: &HighFunc, abi: &Abi, id: ExprId, slots: &mut BTreeMap<i64, u16>) {
+    match *high.expr(id) {
+        ExprKind::Const { .. } | ExprKind::Var(_) => {}
+        ExprKind::Op { ref args, .. } => {
+            for &a in args {
+                collect_slot_expr(high, abi, a, slots);
+            }
+        }
+        ExprKind::Load { addr, size, class } => {
+            collect_slot_expr(high, abi, addr, slots);
+            if let Some(o) = frame_slot(high, addr, class, abi) {
+                slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
             }
         }
     }
-    m
+}
+
+/// Переменные, которые печать ещё назовёт: дерево регионов (не опустошённые
+/// блоки вне него — мусор диспетчера).
+fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<VarId> {
+    let mut used = HashSet::new();
+    if let Some(root) = st.root {
+        mark_region_print_vars(high, st, root, abi, &mut used);
+    }
+    used
+}
+
+fn mark_stmt_print_vars(high: &HighFunc, s: &Stmt, abi: &Abi, used: &mut HashSet<VarId>) {
+    match s {
+        Stmt::Assign { dst, src, .. } => {
+            // Assign на SP/FP (или из них) печать пропускает — dst не объявляем,
+            // если имя больше нигде не живёт. SP/FP в деревьях — mark_expr.
+            if !(is_sp_fp_id(high, *dst, abi) || expr_is_sp_fp(high, *src, abi)) {
+                used.insert(*dst);
+            }
+            mark_expr_print_vars(high, *src, abi, used);
+        }
+        Stmt::Store { addr, val, class, .. } => {
+            if frame_slot(high, *addr, *class, abi).is_none() {
+                mark_expr_print_vars(high, *addr, abi, used);
+            }
+            mark_expr_print_vars(high, *val, abi, used);
+        }
+        Stmt::Call { target, args, ret, .. } => {
+            if let CallTarget::Indirect(e) = target {
+                mark_expr_print_vars(high, *e, abi, used);
+            }
+            for &a in args {
+                mark_expr_print_vars(high, a, abi, used);
+            }
+            if let Some(r) = ret {
+                used.insert(*r);
+            }
+        }
+        Stmt::Branch { cond: Some(c), .. } => mark_expr_print_vars(high, *c, abi, used),
+        Stmt::Return { val: Some(v), .. } => mark_expr_print_vars(high, *v, abi, used),
+        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
+    }
+}
+
+fn mark_expr_print_vars(high: &HighFunc, id: ExprId, abi: &Abi, used: &mut HashSet<VarId>) {
+    match *high.expr(id) {
+        ExprKind::Const { .. } => {}
+        ExprKind::Var(v) => {
+            used.insert(v);
+        }
+        ExprKind::Op { ref args, .. } => {
+            for &a in args {
+                mark_expr_print_vars(high, a, abi, used);
+            }
+        }
+        ExprKind::Load { addr, class, .. } => {
+            if frame_slot(high, addr, class, abi).is_none() {
+                mark_expr_print_vars(high, addr, abi, used);
+            }
+        }
+    }
+}
+
+fn mark_region_print_vars(
+    high: &HighFunc,
+    st: &Structured,
+    id: RegionId,
+    abi: &Abi,
+    used: &mut HashSet<VarId>,
+) {
+    match *st.region(id) {
+        Region::Seq(ref ids) => {
+            for &c in ids {
+                mark_region_print_vars(high, st, c, abi, used);
+            }
+        }
+        Region::If { cond, then, els } => {
+            mark_expr_print_vars(high, cond, abi, used);
+            mark_region_print_vars(high, st, then, abi, used);
+            if let Some(e) = els {
+                mark_region_print_vars(high, st, e, abi, used);
+            }
+        }
+        Region::While { cond, body } | Region::DoWhile { cond, body } => {
+            mark_expr_print_vars(high, cond, abi, used);
+            mark_region_print_vars(high, st, body, abi, used);
+        }
+        Region::For { init, cond, step, body } => {
+            if let Some(e) = init {
+                mark_expr_print_vars(high, e, abi, used);
+            }
+            mark_expr_print_vars(high, cond, abi, used);
+            if let Some(e) = step {
+                mark_expr_print_vars(high, e, abi, used);
+            }
+            mark_region_print_vars(high, st, body, abi, used);
+        }
+        Region::Switch { val, ref cases, default } => {
+            mark_expr_print_vars(high, val, abi, used);
+            for &(_, body) in cases {
+                mark_region_print_vars(high, st, body, abi, used);
+            }
+            if let Some(d) = default {
+                mark_region_print_vars(high, st, d, abi, used);
+            }
+        }
+        Region::Return { val: Some(e) } => mark_expr_print_vars(high, e, abi, used),
+        Region::Leaf(bid) => {
+            if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
+                for s in &b.stmts {
+                    mark_stmt_print_vars(high, s, abi, used);
+                }
+            }
+        }
+        Region::Opaque { .. } => {}
+        Region::Break | Region::Continue | Region::Goto(_) | Region::Return { val: None } => {}
+    }
 }
 
 fn expr_size(high: &HighFunc, id: ExprId) -> u16 {
@@ -1478,6 +1695,7 @@ struct Printer<'a> {
     last_live: HashMap<u64, VarId>,
     last_src: HashMap<VarId, ExprId>,
     emitted_labels: HashSet<u32>,
+    used_vars: HashSet<VarId>,
     types: Option<&'a TypeStore>,
     names: Option<&'a BTreeMap<u64, String>>,
     param_ty: HashMap<usize, TypeId>,
@@ -1501,6 +1719,7 @@ impl<'a> Printer<'a> {
             last_live: HashMap::new(),
             last_src: HashMap::new(),
             emitted_labels: HashSet::new(),
+            used_vars: HashSet::new(),
             types,
             names,
             param_ty: HashMap::new(),

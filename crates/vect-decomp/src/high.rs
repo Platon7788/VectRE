@@ -12,6 +12,8 @@
 //! лифтера или построителя SSA (спек §5.1: тотальность, `Partial` с
 //! `Refusal`).
 
+use std::collections::HashSet;
+
 use smallvec::SmallVec;
 use vect_ir::{
     BlockId, Location, OpCode, Operand, Origin, Space, SsaFunc, SsaOp, ValueId, Varnode,
@@ -198,6 +200,149 @@ impl HighFunc {
         self.vars.push(Var { id, name, hint, origin });
         self.phi.push(false);
         id
+    }
+
+    /// После recovered rewrite: оставить переменные, достижимые из оставшихся
+    /// операторов (деревья выражений), плюс параметры. SP/FP не трогаем, если
+    /// они ещё встречаются в этих деревьях.
+    pub fn keep_reachable_vars(&mut self) {
+        let mut used = HashSet::new();
+        for b in &self.blocks {
+            for s in &b.stmts {
+                mark_stmt_vars(self, s, &mut used);
+            }
+        }
+        for v in &self.vars {
+            if matches!(v.origin, VarOrigin::Param { .. }) {
+                used.insert(v.id);
+            }
+        }
+        if used.len() == self.vars.len() {
+            return;
+        }
+
+        let mut map = vec![None; self.vars.len()];
+        let mut new_vars = Vec::new();
+        let mut new_phi = Vec::new();
+        for v in &self.vars {
+            if !used.contains(&v.id) {
+                continue;
+            }
+            let nid = VarId(new_vars.len() as u32);
+            map[v.id.index()] = Some(nid);
+            new_vars.push(Var { id: nid, name: v.name.clone(), hint: v.hint, origin: v.origin });
+            new_phi.push(self.phi.get(v.id.index()).copied().unwrap_or(false));
+        }
+
+        let mut seen = HashSet::new();
+        let roots: Vec<ExprId> =
+            self.blocks.iter().flat_map(|b| b.stmts.iter()).flat_map(stmt_exprs).collect();
+        for e in roots {
+            remap_expr_vars(self, e, &map, &mut seen);
+        }
+        for b in &mut self.blocks {
+            for s in &mut b.stmts {
+                remap_stmt_vars(s, &map);
+            }
+        }
+        self.vars = new_vars;
+        self.phi = new_phi;
+    }
+}
+
+fn mark_stmt_vars(high: &HighFunc, s: &Stmt, used: &mut HashSet<VarId>) {
+    match s {
+        Stmt::Assign { dst, src, .. } => {
+            used.insert(*dst);
+            mark_expr_vars(high, *src, used);
+        }
+        Stmt::Store { addr, val, .. } => {
+            mark_expr_vars(high, *addr, used);
+            mark_expr_vars(high, *val, used);
+        }
+        Stmt::Call { target, args, ret, .. } => {
+            if let CallTarget::Indirect(e) = target {
+                mark_expr_vars(high, *e, used);
+            }
+            for &a in args {
+                mark_expr_vars(high, a, used);
+            }
+            if let Some(r) = ret {
+                used.insert(*r);
+            }
+        }
+        Stmt::Branch { cond: Some(c), .. } => mark_expr_vars(high, *c, used),
+        Stmt::Return { val: Some(v), .. } => mark_expr_vars(high, *v, used),
+        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
+    }
+}
+
+fn mark_expr_vars(high: &HighFunc, id: ExprId, used: &mut HashSet<VarId>) {
+    match *high.expr(id) {
+        ExprKind::Const { .. } => {}
+        ExprKind::Var(v) => {
+            used.insert(v);
+        }
+        ExprKind::Op { ref args, .. } => {
+            for &a in args {
+                mark_expr_vars(high, a, used);
+            }
+        }
+        ExprKind::Load { addr, .. } => mark_expr_vars(high, addr, used),
+    }
+}
+
+fn stmt_exprs(s: &Stmt) -> Vec<ExprId> {
+    match s {
+        Stmt::Assign { src, .. } => vec![*src],
+        Stmt::Store { addr, val, .. } => vec![*addr, *val],
+        Stmt::Call { target, args, .. } => {
+            let mut v = args.clone();
+            if let CallTarget::Indirect(e) = target {
+                v.push(*e);
+            }
+            v
+        }
+        Stmt::Branch { cond: Some(c), .. } => vec![*c],
+        Stmt::Return { val: Some(v), .. } => vec![*v],
+        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => Vec::new(),
+    }
+}
+
+fn remap_expr_vars(
+    high: &mut HighFunc,
+    id: ExprId,
+    map: &[Option<VarId>],
+    seen: &mut HashSet<ExprId>,
+) {
+    if !seen.insert(id) {
+        return;
+    }
+    let children: Vec<ExprId> = match high.expr(id) {
+        ExprKind::Op { args, .. } => args.iter().copied().collect(),
+        ExprKind::Load { addr, .. } => vec![*addr],
+        ExprKind::Const { .. } | ExprKind::Var(_) => Vec::new(),
+    };
+    if let ExprKind::Var(v) = &mut high.exprs[id.index()]
+        && let Some(n) = map.get(v.index()).copied().flatten()
+    {
+        *v = n;
+    }
+    for c in children {
+        remap_expr_vars(high, c, map, seen);
+    }
+}
+
+fn remap_stmt_vars(s: &mut Stmt, map: &[Option<VarId>]) {
+    let map_var = |v: &mut VarId| {
+        if let Some(n) = map.get(v.index()).copied().flatten() {
+            *v = n;
+        }
+    };
+    match s {
+        Stmt::Assign { dst, .. } => map_var(dst),
+        Stmt::Call { ret: Some(dst), .. } => map_var(dst),
+        _ => {}
     }
 }
 

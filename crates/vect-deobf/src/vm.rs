@@ -194,6 +194,7 @@ fn rewrite(high: &mut HighFunc, expr: ExprId) {
         }
     }
     rebuild_preds(high);
+    high.keep_reachable_vars();
 }
 
 fn dispatcher_index(high: &HighFunc, ssa: &SsaFunc) -> Option<usize> {

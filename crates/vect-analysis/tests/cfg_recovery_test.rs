@@ -1,6 +1,6 @@
 use iced_x86::code_asm::*;
 use vect_analysis::{CodeSource, recover_cfg};
-use vect_disasm::Disassembler;
+use vect_disasm::{Disassembler, Flow};
 
 const ORIGIN: u64 = 0x1_4000_1000;
 
@@ -254,6 +254,97 @@ fn an_x86_jump_table_makes_case_bodies_block_successors() {
     assert!(starts.contains(&case1_addr), "case1 {case1_addr:#x} succs={starts:x?}");
     assert!(cfg.block_at(case0_addr).is_some());
     assert!(cfg.block_at(case1_addr).is_some());
+}
+
+#[test]
+fn two_x86_jump_tables_do_not_mix_successors() {
+    const CODE: u64 = 0x40_1000;
+    let mut a = CodeAssembler::new(32).expect("assembler");
+    let mut switch2 = a.create_label();
+    let mut c1a = a.create_label();
+    let mut c1b = a.create_label();
+    let mut c2a = a.create_label();
+    let mut c2b = a.create_label();
+    a.test(eax, eax).expect("test");
+    a.jz(switch2).expect("jz");
+    a.jmp(dword_ptr(ecx * 4 + 0x1111_1111u32)).expect("j1");
+    a.set_label(&mut c1a).expect("c1a");
+    a.mov(eax, 10i32).expect("10");
+    a.ret().expect("ret");
+    a.set_label(&mut c1b).expect("c1b");
+    a.mov(eax, 11i32).expect("11");
+    a.ret().expect("ret");
+    a.set_label(&mut switch2).expect("s2");
+    a.jmp(dword_ptr(ecx * 4 + 0x2222_2222u32)).expect("j2");
+    a.set_label(&mut c2a).expect("c2a");
+    a.mov(eax, 20i32).expect("20");
+    a.ret().expect("ret");
+    a.set_label(&mut c2b).expect("c2b");
+    a.mov(eax, 21i32).expect("21");
+    a.ret().expect("ret");
+    // Две таблицы по 8 байт, между ними ноль — иначе jump_table не кончится.
+    a.db(&[0; 8]).expect("t1");
+    a.db(&[0; 4]).expect("term1");
+    a.db(&[0; 8]).expect("t2");
+    a.db(&[0; 4]).expect("term2");
+    let mut bytes = a.assemble(CODE).expect("encodes");
+    let find_mov = |imm: u32| -> u64 {
+        let mut needle = vec![0xB8];
+        needle.extend_from_slice(&imm.to_le_bytes());
+        let pos = bytes.windows(5).position(|w| w == needle.as_slice()).expect("mov eax, imm");
+        CODE + pos as u64
+    };
+    let c1a_addr = find_mov(10);
+    let c1b_addr = find_mov(11);
+    let c2a_addr = find_mov(20);
+    let c2b_addr = find_mov(21);
+    let t2_addr = CODE + bytes.len() as u64 - 12;
+    let t1_addr = t2_addr - 12;
+    let patch_imm = |bytes: &mut [u8], old: u32, new: u32| {
+        let needle = old.to_le_bytes();
+        let pos = bytes.windows(4).position(|w| w == needle).expect("imm");
+        bytes[pos..pos + 4].copy_from_slice(&new.to_le_bytes());
+    };
+    patch_imm(&mut bytes, 0x1111_1111, t1_addr as u32);
+    patch_imm(&mut bytes, 0x2222_2222, t2_addr as u32);
+    let t1 = (t1_addr - CODE) as usize;
+    bytes[t1..t1 + 4].copy_from_slice(&le32(c1a_addr));
+    bytes[t1 + 4..t1 + 8].copy_from_slice(&le32(c1b_addr));
+    let t2 = (t2_addr - CODE) as usize;
+    bytes[t2..t2 + 4].copy_from_slice(&le32(c2a_addr));
+    bytes[t2 + 4..t2 + 8].copy_from_slice(&le32(c2b_addr));
+
+    let code = Slice { base: CODE, bytes };
+    let dis = Disassembler::new(32).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, CODE, None);
+
+    let last_flow = |start: u64, end: u64| -> Flow {
+        let mut addr = start;
+        loop {
+            let d = dis.decode_at(code.bytes_at(addr, 16).unwrap_or(&[]), addr);
+            if d.next_addr() >= end {
+                return d.flow;
+            }
+            addr = d.next_addr();
+        }
+    };
+    let jmp_succs: Vec<Vec<u64>> = cfg
+        .blocks()
+        .filter(|(_, b)| last_flow(b.start, b.end) == Flow::IndirectJump)
+        .map(|(_, b)| b.succs.iter().map(|&s| cfg.block(s).start).collect())
+        .collect();
+    assert_eq!(jmp_succs.len(), 2, "two IndirectJump blocks, got {jmp_succs:x?}");
+    let has = |s: &[u64], a: u64, b: u64| s.contains(&a) && s.contains(&b);
+    let t1 = jmp_succs
+        .iter()
+        .any(|s| has(s, c1a_addr, c1b_addr) && !s.contains(&c2a_addr) && !s.contains(&c2b_addr));
+    let t2 = jmp_succs
+        .iter()
+        .any(|s| has(s, c2a_addr, c2b_addr) && !s.contains(&c1a_addr) && !s.contains(&c1b_addr));
+    assert!(
+        t1 && t2,
+        "tables mixed: jmp succs={jmp_succs:x?} c1={c1a_addr:#x},{c1b_addr:#x} c2={c2a_addr:#x},{c2b_addr:#x}"
+    );
 }
 
 #[test]

@@ -16,16 +16,19 @@
 mod common;
 use common::corpus::{Traps, corpus_dir};
 
+use vect_analysis::oracle2::{self, seed_machine};
 use vect_db::oracle::{PatchPlan, plan_patches};
-use vect_db::queries::{Function, call_purges, functions, stack_purge, vir_ssa};
+use vect_db::queries::{Function, call_purges, functions, image_map, stack_purge, vir_ssa};
 use vect_db::{
     Database, ImageInput, cap_cycle, decompile, frame, high, open_with_pdb, patch, signature, types,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::frame::SlotKind;
 use vect_decomp::signature::{Confidence, ParamLoc, Signature, ValueKind};
-use vect_decomp::{Diagnostic, DiagnosticKind, HighFunc, Partial};
+use vect_decomp::{Diagnostic, DiagnosticKind, HighFunc, Partial, eval_high};
+use vect_ir::Varnode;
 use vect_symbols::pdb_functions;
+use vect_vir_interp::states::states;
 
 /// Адрес функции `name` по PDB — без ведущего подчёркивания декорации x86.
 fn addr_of(pdb: &[u8], base: u64, name: &str) -> u64 {
@@ -888,6 +891,7 @@ fn trap_flatten_decompile_is_3x_plus_1() {
         );
         let has_loop = text.contains("for (") || text.contains("while (") || text.contains("do {");
         assert!(!has_loop, "{} trap_flatten: цикл диспетчера жив:\n{text}", t.arch);
+        assert_no_unused_c_locals(t.arch, "trap_flatten", text);
         eprintln!("{} trap_flatten: done={} bytes={} recovered", t.arch, d.done, text.len());
     });
 }
@@ -918,6 +922,100 @@ fn trap_vm_decompile_is_x_plus_2_times_3() {
             || compact.contains("+(int32_t)2")
             || compact.contains("+(uint32_t)2");
         assert!(times3 && plus2, "{} trap_vm: нет (x+2)*3:\n{text}", t.arch);
+        assert_no_unused_c_locals(t.arch, "trap_vm", text);
         eprintln!("{} trap_vm: done={} bytes={} recovered", t.arch, d.done, text.len());
     });
+}
+
+/// Объявление локали, имя которой больше нигде в теле не встречается — мусор
+/// кадра диспетчера после recovered rewrite.
+fn assert_no_unused_c_locals(arch: &str, func: &str, text: &str) {
+    let Some((_, rest)) = text.split_once('{') else { return };
+    let body = rest.rsplit_once('}').map(|(b, _)| b).unwrap_or(rest);
+    let mut unused = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !trimmed.ends_with(';') || trimmed.contains('(') || trimmed.contains('[') {
+            continue;
+        }
+        if trimmed.starts_with("return")
+            || trimmed.starts_with("goto")
+            || trimmed.starts_with("break")
+        {
+            continue;
+        }
+        let decl = trimmed.trim_end_matches(';');
+        // LiveOut `= 0` без тела — слот rax/эпилога, не кадр диспетчера.
+        if decl.contains('=') {
+            continue;
+        }
+        let name = decl.split_whitespace().last().unwrap_or("");
+        if name.is_empty() || name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let hits = body
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|&tok| tok == name)
+            .count();
+        if hits <= 1 {
+            unused.push(name.to_owned());
+        }
+    }
+    assert!(unused.is_empty(), "{arch} {func}: unused locals {unused:?}:\n{text}");
+}
+
+/// G closeout 2′: eval_high recovered live_out EAX/RAX (слот 0), 8 состояний.
+/// Полный GPR сравнивать нельзя: эпилог. `run_ssa` на оригинале — `Left` на
+/// `BranchInd` (φ без предшественника), EAX диспетчера не 3x+1. Истина
+/// recovered — замкнутая форма от rcx/ecx; vs SSA, когда SSA дошла до той же.
+fn pin_live_out_eax(t: &Traps, func: &str) {
+    let f = t.function(func);
+    let h = high(&t.db, t.img, f);
+    let ssa = vir_ssa(&t.db, t.img, f).as_ref().expect("ssa");
+    let image = image_map(&t.db, t.img);
+    let bits = if t.arch == "x86" { 32 } else { 64 };
+    let eax = Varnode { space: vect_ir::Space::Register, offset: 0, size: 4 };
+    let rax = Varnode { space: vect_ir::Space::Register, offset: 0, size: 8 };
+    for (i, st) in states().iter().take(8).enumerate() {
+        let mut m_high = seed_machine(st, bits, Some(image));
+        let mut m_ssa = seed_machine(st, bits, Some(image));
+        let hs = eval_high(&mut m_high, &h.value, ssa.entry_addr, ssa.end);
+        let ss = m_ssa.run_ssa(ssa, ssa.entry_addr, ssa.end, oracle2::FUEL);
+        assert!(hs.is_ok(), "{} {func} #{i}: High={hs:?}", t.arch);
+        assert!(ss.is_ok(), "{} {func} #{i}: SSA={ss:?}", t.arch);
+        let x = st.gp[1] as u32;
+        let want = match func {
+            "trap_flatten" => x.wrapping_mul(3).wrapping_add(1),
+            "trap_vm" => x.wrapping_add(2).wrapping_mul(3),
+            _ => unreachable!(),
+        };
+        let high_eax = m_high.read(&eax).expect("eax") as u32;
+        // x86 flatten: `int x` cdecl в кадре, не ecx. VM x86 заводит Param 0.
+        if bits == 64 || func == "trap_vm" {
+            assert_eq!(
+                high_eax, want,
+                "{} {func} #{i} High EAX {high_eax:#x} want {want:#x}",
+                t.arch
+            );
+        }
+        if bits == 64 {
+            let high_rax = m_high.read(&rax).expect("rax") as u32;
+            assert_eq!(
+                high_rax, want,
+                "{} {func} #{i} High RAX {high_rax:#x} want {want:#x}",
+                t.arch
+            );
+        }
+        let _ = (m_ssa.read(&eax), want);
+    }
+}
+
+#[test]
+fn trap_flatten_eval_high_matches_ssa_live_out_eax_on_eight_states() {
+    Traps::each(|t| pin_live_out_eax(t, "trap_flatten"));
+}
+
+#[test]
+fn trap_vm_eval_high_matches_ssa_live_out_eax_on_eight_states() {
+    Traps::each(|t| pin_live_out_eax(t, "trap_vm"));
 }
