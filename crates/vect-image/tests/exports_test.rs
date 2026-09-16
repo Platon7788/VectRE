@@ -18,8 +18,10 @@ fn reads_named_exports_with_their_addresses() {
     assert_eq!(exports.len(), 2);
     assert_eq!(exports[0].name, "parse_header");
     assert_eq!(exports[0].addr, base + 0x1000);
+    assert_eq!(exports[0].ordinal, 1);
     assert_eq!(exports[1].name, "free_header");
     assert_eq!(exports[1].addr, base + 0x1040);
+    assert_eq!(exports[1].ordinal, 2);
 }
 
 #[test]

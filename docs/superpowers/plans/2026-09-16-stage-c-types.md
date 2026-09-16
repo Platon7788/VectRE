@@ -27,8 +27,8 @@ pub struct ExportedSymbol { pub name: String, pub addr: u64, pub ordinal: u16 }
 ```
 `NumberOfFunctions` / AddressOfFunctions: слот без имени → `name: format!("ord_{ordinal}")` или пустое имя + ordinal. Форвардеры skip. x86 `discover_functions` сеет и безымянные ординалы.
 
-- [ ] **Step 1: RED** фикстура PE с экспортом только по ординалу → сейчас теряется; тест `an_ordinal_only_export_is_a_function_seed`.
-- [ ] **Step 2: GREEN.** Коммит: `feat(image): export ordinals are function seeds`
+- [x] **Step 1: RED** фикстура PE с экспортом только по ординалу → сейчас теряется; тест `an_ordinal_only_export_is_a_function_seed`.
+- [x] **Step 2: GREEN.** Коммит: `feat(image): export ordinals are function seeds`
 
 ---
 

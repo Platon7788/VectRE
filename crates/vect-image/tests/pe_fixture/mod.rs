@@ -36,7 +36,8 @@ pub struct RuntimeFunction {
     pub end_rva: u32,
 }
 
-/// Один экспорт по имени.
+/// Один экспорт. Пустое `name` — только ординал: слот в AddressOfFunctions
+/// без записи в Name Pointer Table.
 #[derive(Clone)]
 pub struct Export {
     pub name: &'static str,
@@ -227,35 +228,46 @@ impl Fixture {
     }
 
     /// `IMAGE_EXPORT_DIRECTORY` с таблицами адресов, имён и ординалов подряд.
+    ///
+    /// Пустое имя не попадает в AddressOfNames: `NumberOfFunctions` считает
+    /// все слоты, `NumberOfNames` — только именованные.
     fn put_export_directory(&self, f: &mut [u8], at: usize) {
-        let n = self.exports.len() as u32;
+        let n_funcs = self.exports.len() as u32;
+        let n_names = self.exports.iter().filter(|e| !e.name.is_empty()).count() as u32;
         let addr_rva = EDATA_RVA + 40;
-        let names_rva = addr_rva + n * 4;
-        let ordinals_rva = names_rva + n * 4;
-        let strings_rva = ordinals_rva + n * 2;
+        let names_rva = addr_rva + n_funcs * 4;
+        let ordinals_rva = names_rva + n_names * 4;
+        let strings_rva = ordinals_rva + n_names * 2;
 
         write32(f, at + 16, 1); // Base (первый ординал)
-        write32(f, at + 20, n); // NumberOfFunctions
-        write32(f, at + 24, n); // NumberOfNames
+        write32(f, at + 20, n_funcs); // NumberOfFunctions
+        write32(f, at + 24, n_names); // NumberOfNames
         write32(f, at + 28, addr_rva);
         write32(f, at + 32, names_rva);
         write32(f, at + 36, ordinals_rva);
 
-        let mut string_at = strings_rva;
         for (i, export) in self.exports.iter().enumerate() {
             let off = at + (addr_rva - EDATA_RVA) as usize + i * 4;
             write32(f, off, export.rva);
+        }
 
-            let name_off = at + (names_rva - EDATA_RVA) as usize + i * 4;
+        let mut string_at = strings_rva;
+        let mut name_i = 0usize;
+        for (i, export) in self.exports.iter().enumerate() {
+            if export.name.is_empty() {
+                continue;
+            }
+            let name_off = at + (names_rva - EDATA_RVA) as usize + name_i * 4;
             write32(f, name_off, string_at);
 
-            let ord_off = at + (ordinals_rva - EDATA_RVA) as usize + i * 2;
+            let ord_off = at + (ordinals_rva - EDATA_RVA) as usize + name_i * 2;
             write16(f, ord_off, i as u16);
 
             let bytes = export.name.as_bytes();
             let dst = at + (string_at - EDATA_RVA) as usize;
             f[dst..dst + bytes.len()].copy_from_slice(bytes);
             string_at += bytes.len() as u32 + 1;
+            name_i += 1;
         }
     }
 }
