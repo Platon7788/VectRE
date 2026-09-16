@@ -104,6 +104,7 @@ pub fn emit_c(
 }
 
 /// Срез арены: структуры параметров этой функции и их поля, не весь TPI.
+/// Циклы (`node.next` → тот же id) сохраняются: placeholder intern, затем set.
 pub fn types_for_func(high: &HighFunc, store: &TypeStore) -> TypeStore {
     let aliases = crate::infer::param_aliases(high);
     let bound = bind_params(high, store, &aliases);
@@ -129,31 +130,13 @@ fn slice_store(store: &TypeStore, roots: &[TypeId]) -> TypeStore {
     }
     let mut out = TypeStore::new();
     let mut map = HashMap::new();
-    while map.len() < needed.len() {
-        let mut progress = false;
-        for &id in &needed {
-            if map.contains_key(&id) {
-                continue;
-            }
-            if !deps_ready(store.get(id), &map) {
-                continue;
-            }
-            map.insert(id, out.intern(remap_into(store.get(id), &map)));
-            progress = true;
-        }
-        if !progress {
-            break;
-        }
+    for &id in &needed {
+        map.insert(id, out.intern(Type::Unknown { size: 0 }));
+    }
+    for &id in &needed {
+        out.set(map[&id], remap_into(store.get(id), &map));
     }
     out
-}
-
-fn deps_ready(ty: &Type, map: &HashMap<TypeId, TypeId>) -> bool {
-    match ty {
-        Type::Ptr { pointee, .. } | Type::Array { elem: pointee, .. } => map.contains_key(pointee),
-        Type::Struct { fields, .. } => fields.iter().all(|f| map.contains_key(&f.ty)),
-        _ => true,
-    }
 }
 
 fn remap_into(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {

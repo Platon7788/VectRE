@@ -104,7 +104,9 @@ impl TypeStore {
         self.types.iter().enumerate().map(|(i, ty)| (TypeId(i as u32), ty))
     }
 
-    fn set(&mut self, id: TypeId, ty: Type) {
+    /// Заменяет тип по уже выделенному [`TypeId`]. Циклы (`node.next` → тот же
+    /// id): сначала placeholder через [`Self::intern`], потом это.
+    pub fn set(&mut self, id: TypeId, ty: Type) {
         self.remember(id, &ty);
         self.types[id.0 as usize] = ty;
     }

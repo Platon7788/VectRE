@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use vect_decomp::high::{AliasClass, ExprId, ExprKind, HighBlock, HighFunc, TypeHint, VarOrigin};
 use vect_decomp::{
     Abi, Confidence, Decompiled, DiagnosticKind, Label, Param, ParamLoc, Region, Return, Signature,
-    Span, Structured, SwitchArm, ValueKind, emit_c, infer,
+    Span, Structured, SwitchArm, ValueKind, emit_c, infer, types_for_func,
 };
 use vect_ir::{CfgBuilder, OpCode};
 use vect_types::{Field, Type, TypeStore};
@@ -396,4 +396,55 @@ fn pdb_struct_wins_over_inferred_t_n_on_conflict() {
     assert!(!d.text.contains("a0->f0"), "{}", d.text);
     assert!(!d.text.contains("a1->f4"), "{}", d.text);
     assert!(!d.text.contains("struct T_0"), "{}", d.text);
+}
+
+fn one_ptr_param_sig() -> Signature {
+    let mut sig = Signature::bottom(&Abi::for_bits(64));
+    sig.params.push(Param {
+        index: 0,
+        loc: ParamLoc::Stack { offset: 8 },
+        kind: ValueKind::Int,
+        size: 8,
+        confidence: Confidence::Confirmed,
+    });
+    sig.ret = Some(Return { kind: ValueKind::Int, size: 4, confidence: Confidence::Confirmed });
+    sig.confidence = Confidence::Confirmed;
+    sig
+}
+
+/// `a0->value` at 0, `a0->next` at 8 — цикл `node → Ptr(node)`.
+fn a_node_value_and_next() -> (HighFunc, Structured, Signature) {
+    let mut h = HighFunc::empty();
+    let v0 =
+        h.intern_var("v0".to_owned(), TypeHint::Pointer { size: 8 }, VarOrigin::Param { index: 0 });
+    let e0 = h.intern(ExprKind::Var(v0));
+    let eight = h.intern(ExprKind::Const { value: 8, size: 8 });
+    let next_addr = h.intern(ExprKind::Op {
+        code: OpCode::IntAdd,
+        args: [e0, eight].into_iter().collect(),
+        size: 8,
+    });
+    let value = h.intern(ExprKind::Load { addr: e0, size: 4, class: AliasClass::Unknown });
+    let _next = h.intern(ExprKind::Load { addr: next_addr, size: 8, class: AliasClass::Unknown });
+    let mut st = Structured::empty();
+    st.root = Some(st.intern(Region::Return { val: Some(value) }));
+    (h, st, one_ptr_param_sig())
+}
+
+#[test]
+fn types_for_func_keeps_recursive_node_and_prints_fields() {
+    let store = TypeStore::from_pdb(&corpus_pdb("structs-x64-Od.pdb")).unwrap();
+    let (h, st, sig) = a_node_value_and_next();
+    let sliced = types_for_func(&h, &store);
+    let id = sliced.struct_named("node").expect("node dropped by slice_store");
+    let Type::Struct { fields, size, .. } = sliced.get(id) else {
+        panic!("{:?}", sliced.get(id));
+    };
+    assert_eq!(*size, 16, "{:?}", sliced.get(id));
+    let next = fields.iter().find(|f| f.name == "next").expect("next");
+    assert_eq!(sliced.get(next.ty), &Type::Ptr { pointee: id, size: 8 });
+    let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, Some(&sliced));
+    assert!(d.text.contains("struct node"), "{}", d.text);
+    assert!(d.text.contains("struct node *"), "{}", d.text);
+    assert!(d.text.contains("a0->value"), "{}", d.text);
 }

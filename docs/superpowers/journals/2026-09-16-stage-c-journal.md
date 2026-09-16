@@ -162,3 +162,12 @@ GREEN — запрос, sidecar, инструмент, оракул 3 manhattan 
 Ворота: `fmt`, clippy workspace `-D warnings`, `docs_test` 28,
 `c_print_test`, `oracle3_gate manhattan`, `stdio_test`, `tools_test`,
 `mirror_test` (types). remu64 не правили. Нет merge, нет push.
+
+### Merge-gate fix — `slice_store` держит рекурсивный `node`
+
+`types_for_func` / `slice_store` терял цикл `node → Ptr(node)`: intern
+требовал `deps_ready`, прогресс останавливался на Int, структура не
+попадала в срез. `decompile` `chain_sum` с PDB печатал B4-касты, не
+`a0->value` / `a0->next`. Как `from_pdb`: placeholder intern, потом
+`TypeStore::set`. Пины: `types`/`decompile` `chain_sum` — `struct node` и
+поля; `fill` — `struct mixed`. manhattan `struct point` без регрессии.
