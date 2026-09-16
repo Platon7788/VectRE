@@ -44,3 +44,12 @@ oracle3 switch Od dense/sparse/fall/chained + x64 ranges **0**; flatten/vm **0**
 
 Ворота: `fmt --all --check`, clippy `-D warnings`, `cargo test -p vect-decomp`,
 leftover_sf, `structure_gate` unnamed 0, `oracle3_gate` switch Od.
+
+### Закрытие
+
+HEAD `518b674`. Whole-branch **Ready**. Parked: eval dest_succ vs printed
+dest-body (lua two-level 2″). Focused gates OK 2026-09-16T21:54:44.
+
+## Merge
+
+`stage-switch-bodies` → `master`. Дальше **E UI**.
