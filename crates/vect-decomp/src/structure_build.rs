@@ -1452,6 +1452,36 @@ impl<'a> Builder<'a> {
         self.high.blocks.iter().find(|b| b.start == addr).map(|b| b.id)
     }
 
+    /// Constructor dest: returns, unique succ is a Return epilogue, or a
+    /// fall-through chain of those. Lua dests that jump back to the dispatcher
+    /// or share a multi-succ join stay dummy `Return dest`.
+    fn is_simple_case_body(&self, body: BlockId, table: BlockId) -> bool {
+        self.case_epilogue_rec(body, table, &mut FxHashSet::default())
+    }
+
+    fn case_epilogue_rec(
+        &self,
+        body: BlockId,
+        table: BlockId,
+        seen: &mut FxHashSet<BlockId>,
+    ) -> bool {
+        if body == table || !seen.insert(body) {
+            return false;
+        }
+        let ss = self.overlay.succs(body);
+        if ss.contains(&table) {
+            return false;
+        }
+        match ss {
+            [] => true,
+            [s] => {
+                matches!(terminator(self.block(*s)), Some(Stmt::Return { .. }))
+                    || self.case_epilogue_rec(*s, table, seen)
+            }
+            _ => false,
+        }
+    }
+
     fn is_jump_table(&self, shape: &SwitchShape) -> bool {
         if !shape.missing.is_empty() {
             return true;
@@ -1462,10 +1492,28 @@ impl<'a> Builder<'a> {
             .is_some_and(|&b| matches!(terminator(self.block(b)), Some(Stmt::Return { .. })))
     }
 
-    /// High models `jmp [table+idx]` as `Return` of the computed dest. Dummy
-    /// arms must run the table block (slot writes) then that Return — not
-    /// the dest body, which CFG never entered.
-    fn emit_table_arm(&mut self, table: BlockId, dest: Option<u64>) -> RegionId {
+    /// CFG succs exist since G; dest blocks are High copies of SSA. Arm a
+    /// constructor dest body (returns, or unique succ is a Return epilogue /
+    /// fall-through chain of those). Dummy `Return dest` if dest is missing
+    /// from High or jumps back to the dispatcher (lua). Do not seq the
+    /// dispatcher `Return dest` leaf — that `Left`s the slot address.
+    fn emit_table_arm(
+        &mut self,
+        table: BlockId,
+        dest: Option<u64>,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if let Some(addr) = dest
+            && let Some(b) = self.block_at(addr)
+        {
+            let body = follow(self.high, b);
+            if self.is_simple_case_body(body, table) {
+                let mut body_stop = stop.clone();
+                body_stop.remove(&body);
+                return self.arm(body, &body_stop, ctx);
+            }
+        }
         let leaf = self.leaf(table);
         let ret = match terminator(self.block(table)).cloned() {
             Some(Stmt::Return { val, .. }) => self.intern(Region::Return { val }),
@@ -1496,9 +1544,9 @@ impl<'a> Builder<'a> {
             self.in_progress.remove(&c);
         }
         let jump_table = self.is_jump_table(&shape);
-        // Table arms are `Return` dest, not dest bodies. ipdom/join of those
-        // dests is not a post-switch Seq: it sits inside default (B4 of
-        // match_class / collectgarbage) and arm_stop empties that then-arm.
+        // Dest bodies are armed; ipdom/join of those dests can sit inside
+        // default (B4 of match_class / collectgarbage) and arm_stop would
+        // empty that then-arm. Keep join out of the stop set.
         if jump_table {
             shape.join = None;
         }
@@ -1517,18 +1565,12 @@ impl<'a> Builder<'a> {
         let table = shape.chain.get(1).copied().unwrap_or(id);
         let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
         if jump_table {
-            let shared = self.emit_table_arm(table, None);
             for (arm, body) in &shape.cases {
                 let dest = self.block(*body).start;
-                let r = if self.const_of(dest).is_some() {
-                    self.emit_table_arm(table, Some(dest))
-                } else {
-                    shared
-                };
-                cases.push((arm.clone(), r));
+                cases.push((arm.clone(), self.emit_table_arm(table, Some(dest), &arm_stop, ctx)));
             }
             for (arm, dest) in std::mem::take(&mut shape.missing) {
-                cases.push((arm, self.emit_table_arm(table, Some(dest))));
+                cases.push((arm, self.emit_table_arm(table, Some(dest), &arm_stop, ctx)));
             }
         } else {
             // Own body (no dispatch prefix). Fall-through is baked into the

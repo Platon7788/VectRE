@@ -193,10 +193,17 @@ const LOOPS: &[&str] =
 const SWITCH: &[&str] = &["dense", "sparse", "fall", "ranges", "chained"];
 const GOTO: &[&str] = &["with_cleanup", "find_pair", "retry"];
 
-/// B3: case-тела `Region::Switch` — лист диспетчера jump-table (ImageBase),
-/// не `return 10`. Skip 3, не 3=0. `cl` обязателен. Безымянный skip — fail.
-const SWITCH_B3_WHY: &str =
-    "B3 jump-table leaf: case body is dispatcher (ImageBase), not return 10";
+/// `fall` @ O1/O2: dest-тела пекут fall-through, но φ `r` не протянут
+/// (`v29|2`/`v33|4` → EAX=4, PE case 0 = 7). Od — золото 3=0.
+/// Dump `fall@switch-x64-O1.exe`.
+const SWITCH_FALL_OPT_WHY: &str =
+    "fall O1/O2: baked dests use stale φ (v29|2 → EAX=4) not chained r+=; Od is 3=0 gold";
+
+/// x86 Od/O2 `ranges`: двухэтажная таблица (байт-индекс + dest). Руки 0..3 —
+/// dest-таблица 1:1, не кластеры `0..3 → 1`; слоты ≥4 читают `.rdata` как код
+/// (`*(uint8_t*)(x+4198992)`, unmapped). Dump `ranges@switch-x86-Od.exe`.
+/// x86 O1 — 3=0.
+const SWITCH_X86_RANGES_WHY: &str = "ranges@switch-x86-Od/O2: two-level table; cases 0..3 are dest-table not clusters, slots>=4 load .rdata";
 
 /// G Task 3: C называет четыре цели, но это чужие функции; obj без их тел.
 const TRAP_INDIRECT_WHY: &str = "trap_indirect: C зовёт четыре цели; obj без их тел, 3 не гоняется";
@@ -375,7 +382,12 @@ fn bits_of(bin: &str) -> u32 {
 fn named_oracle3_skip_3(bin: &str, func: &str) -> Option<&'static str> {
     let f = func.trim_start_matches('_');
     if bin.starts_with("switch-") && SWITCH.contains(&f) {
-        return Some(SWITCH_B3_WHY);
+        if f == "fall" && !bin.contains("-Od") {
+            return Some(SWITCH_FALL_OPT_WHY);
+        }
+        if f == "ranges" && bin.contains("-x86-") && !bin.contains("-O1") {
+            return Some(SWITCH_X86_RANGES_WHY);
+        }
     }
     if bin.starts_with("traps-") && f == "trap_indirect" {
         return Some(TRAP_INDIRECT_WHY);
@@ -482,7 +494,14 @@ fn leftover_lists_are_copied_not_expanded() {
 fn oracle3_skip_3_is_named_not_silent() {
     for bin in ctor_bins("switch", true) {
         for &func in SWITCH {
-            assert_eq!(named_oracle3_skip_3(&bin, func), Some(SWITCH_B3_WHY), "{func}@{bin}");
+            let skip = named_oracle3_skip_3(&bin, func);
+            if func == "fall" && !bin.contains("-Od") {
+                assert_eq!(skip, Some(SWITCH_FALL_OPT_WHY), "{func}@{bin}");
+            } else if func == "ranges" && bin.contains("-x86-") && !bin.contains("-O1") {
+                assert_eq!(skip, Some(SWITCH_X86_RANGES_WHY), "{func}@{bin}");
+            } else {
+                assert_eq!(skip, None, "{func}@{bin}: не leftover");
+            }
         }
     }
     for bin in ctor_bins("goto", true) {
@@ -573,6 +592,59 @@ fn sign_on_cond_x86_od_compiles_and_oracle3_is_zero() {
     assert_eq!(diverged, 0);
     assert_eq!(same_err, 0, "sign без циклов: не должен исчерпать топливо");
     assert_eq!(completed, 32, "sign x86: все 32 состояния дошли до ret");
+}
+
+/// Jump-table dest-тела: `dense` на `switch-x64-Od` компилируется, 3 = 0 на 32.
+#[test]
+fn dense_on_switch_x64_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("switch-x64-Od.exe", "dense");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "dense без циклов: не должен исчерпать топливо");
+    assert_eq!(completed, 32, "dense: все 32 состояния дошли до ret");
+}
+
+#[test]
+fn dense_on_switch_x86_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    if find_msvc(32).is_none() {
+        eprintln!("MSVC x86 не найден, dense x86 пропущен");
+        return;
+    }
+    let (completed, same_err, diverged) = oracle3_constructor("switch-x86-Od.exe", "dense");
+    assert_eq!(diverged, 0);
+    assert_eq!(same_err, 0, "dense без циклов: не должен исчерпать топливо");
+    assert_eq!(completed, 32, "dense x86: все 32 состояния дошли до ret");
+}
+
+#[test]
+fn switch_od_constructors_compile_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    let x86 = find_msvc(32).is_some();
+    if !x86 {
+        eprintln!("MSVC x86 не найден, switch Od только x64");
+    }
+    for bin in ["switch-x64-Od.exe", "switch-x86-Od.exe"] {
+        if bin.contains("-x86-") && !x86 {
+            continue;
+        }
+        for &func in SWITCH {
+            if named_oracle3_skip_3(bin, func).is_some() {
+                let _ = oracle3_constructor(bin, func);
+                continue;
+            }
+            let (completed, same_err, diverged) = oracle3_constructor(bin, func);
+            assert_eq!(diverged, 0, "{func}@{bin}");
+            assert_eq!(same_err, 0, "{func}@{bin}: не должен исчерпать топливо");
+            assert_eq!(completed, 32, "{func}@{bin}: все 32 состояния дошли до ret");
+        }
+    }
 }
 
 /// G Task 2: `trap_opaque` на `traps-x64-Od` компилируется, 3 = 0 на 32.
