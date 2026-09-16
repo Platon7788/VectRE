@@ -111,3 +111,34 @@ GREEN — `T_0` size 4, `f0` @0 i32, `Ptr` size 8. Второй тест:
 `Var.ty` не заводили — печать в задаче 5. На x86 hint параметра — ширина
 слота 8, поэтому `Ptr.size` по умолчанию 8. Копии через Assign и
 индексный `base+index` не гоняем.
+
+### Задача 5 — `emit_c` печатает поля структур; manhattan oracle3=0
+
+`emit_c(..., types: Option<&TypeStore>)`. С PDB: перед функцией
+`struct point { int32_t x; int32_t y; };`, параметр `struct point *a0`,
+доступ `a0->x` / `a1->y`. Без PDB — `infer`: `struct T_0` и `a0->f0`.
+PDB-имя (не `T_N`, не `_ldiv_t`) побеждает вывод на том же смещении.
+Касты B4 на скалярах не трогали. `None` — как B4.
+
+На корпусе параметр живёт в домашнем слоте (`s8 = a0`, Load через
+`Frame{8}` / `Frame{16}`), а не в `VarOrigin::Param`. `infer` сеет
+домашние слоты (`offset/ptr-1`) и peel'ит Load этого слота как базу
+указателя; Load/Store класса `Frame` сами по себе — не поля.
+
+`decompile` передаёт `infer(high)` в `emit_c` (PDB — задача 6).
+`manhattan@structs-x64-Od`: `struct T_0`/`T_1`, `a0->f0`/`a1->f4`, 3=0.
+x86 то же, 3=0. Золотой `if` B4 и `leftover_sf` зелёные.
+
+TDD: RED золотой фрагмент `point` (печать без типов — `*(uint32_t *)(a0)`).
+GREEN — `point_from_structs_pdb_prints_struct_and_field_access`,
+`without_pdb_inferred_f0_still_prints_and_is_c`,
+`pdb_struct_wins_over_inferred_t_n_on_conflict`.
+
+Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p vect-decomp --test c_print_test`,
+`leftover_sf`, `cargo test -p vect-db --test oracle3_gate manhattan`.
+MCP types, remu64 — не эта задача.
+
+Отклонения: `Var.ty` нет — привязка по доступам и домашним слотам.
+Диагностики конфликта PDB/infer нет (печатаем PDB). Полный TPI содержит
+CRT-структуры с тем же layout (`_ldiv_t`); фильтр — пользовательское имя.

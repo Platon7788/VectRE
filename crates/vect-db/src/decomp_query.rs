@@ -36,7 +36,7 @@ use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
 use vect_decomp::{
     Budget, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured,
-    build_structure, emit_c, simplify,
+    build_structure, emit_c, infer, simplify,
 };
 use vect_ir::{OpCode, Operand, SsaFunc};
 
@@ -189,7 +189,7 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     p
 }
 
-/// Напечатанный C функции `f` (B4): [`emit_c`] из High, дерева и сигнатуры.
+/// Напечатанный C функции `f` (B4/C): [`emit_c`] из High, дерева, сигнатуры и [`infer`].
 ///
 /// **Не цикличный.** Читает [`structure`] (а через него [`high`]) и
 /// [`signature`], но `decompile` вызываемых не спрашивает. Ядро печати
@@ -220,7 +220,8 @@ pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     let st = structure(db, img, f);
     let sig = signature(db, img, f);
     let bits = img.parsed(db).bits();
-    let emitted = emit_c(&h.value, &st.value, &sig.value, entry, bits);
+    let types = infer(&h.value);
+    let emitted = emit_c(&h.value, &st.value, &sig.value, entry, bits, Some(&types));
     let mut diagnostics = st.diagnostics.clone();
     if !emitted.diagnostics.is_empty() {
         diagnostics.extend(emitted.diagnostics.iter().cloned());

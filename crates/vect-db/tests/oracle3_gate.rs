@@ -635,6 +635,43 @@ fn original_sign_c_matches_cond_x86_od_exe_on_eight_states() {
     assert_eq!(diverged, 0, "контроль ABI x86: {diverged} расхождений EAX на 8");
 }
 
+fn manhattan_decompile(bin: &str) -> String {
+    let exe = corpus_dir().join("build").join(bin);
+    let pe = std::fs::read(&exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    let (db, img) = open(&pe).unwrap();
+    let base = img.parsed(&db).base();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    let addr = addr_of(&pdb, base, "manhattan");
+    decompile(&db, img, Function::new(&db, addr)).value.text.clone()
+}
+
+/// Стадия C задача 5: типы — печать, не другие load; `manhattan` 3 = 0.
+#[test]
+fn manhattan_on_structs_x64_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    let text = manhattan_decompile("structs-x64-Od.exe");
+    assert!(text.contains("struct T_0"), "{text}");
+    assert!(text.contains("a0->f0"), "{text}");
+    assert!(text.contains("a1->f0") || text.contains("a1->f4"), "{text}");
+    let (_completed, _same_err, diverged) = oracle3_constructor("structs-x64-Od.exe", "manhattan");
+    assert_eq!(diverged, 0);
+}
+
+#[test]
+fn manhattan_on_structs_x86_od_compiles_and_oracle3_is_zero() {
+    if skip_without_cl() {
+        return;
+    }
+    if find_msvc(32).is_none() {
+        eprintln!("MSVC x86 не найден, manhattan x86 пропущен");
+        return;
+    }
+    let (_completed, _same_err, diverged) = oracle3_constructor("structs-x86-Od.exe", "manhattan");
+    assert_eq!(diverged, 0);
+}
+
 /// Золото B3: `cond`/`loops`/`switch` × матрица, `goto.c` — 3 = 0, `goto` только из дерева.
 #[test]
 fn constructors_compile_and_oracle3_is_zero() {

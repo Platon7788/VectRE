@@ -79,9 +79,9 @@ impl TypeStore {
 
 С PDB: `struct point` + `a0->x`. Без PDB: `a0->f0` или смещение, но **компилируется**. `manhattan` 3=0 на `structs-x64-Od` (и x86 если ABI готов).
 
-- [ ] **Step 1: RED** gold C fragment for `point`.
-- [ ] **Step 2:** `emit_c(..., types: Option<&TypeStore>)`.
-- [ ] **Step 3:** oracle3. Коммит: `feat(decomp): emit_c prints struct fields; manhattan oracle3=0`
+- [x] **Step 1: RED** gold C fragment for `point`.
+- [x] **Step 2:** `emit_c(..., types: Option<&TypeStore>)`.
+- [x] **Step 3:** oracle3. Коммит: `feat(decomp): emit_c prints struct fields; manhattan oracle3=0`
 
 ---
 
