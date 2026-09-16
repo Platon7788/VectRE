@@ -131,3 +131,36 @@ flatten, oracle3 flatten ×2, leftover_sf.
 
 Фаза G не закрыта: vm / CLI+MCP 31 впереди.
 
+### Задача 5 — VM корпуса `trap_vm` → `(x+2)*3`, oracle3 = 0
+
+`vm.rs` после unflatten в `deobf()`. Диспетчер = `Return` с ≥3 succs
+(`BranchInd` в SSA, если блок есть), как у flatten, но селектор —
+байтовая выборка `code[pc]` из образа, не слот состояния. Хендлеры
+классифицируются по деревьям High: PUSH (load 1 байта из образа),
+ADD/MUL/SUB (бинарная операция двух stack-load), DUP (копия слота),
+RET (переход на Return). Байткод читается по 1 байту через
+`CodeSource` (лимит `PageSource` HALO+1); нет байт — диспетчер жив,
+без `recovered`. Интерпретатор символический: стек `[x]`, ISA
+PUSH/ADD/MUL/SUB/DUP/RET, результат — выражение High. x64: param 0;
+x86: Param в High нет (кадр), заводим `VarOrigin::Param { index: 0 }`,
+иначе C печатало `v42=0`. Piece/subpiece x86 — peel на младшую
+половину. Rewrite: entry = Assign live_out + Return `(x+2)*3`,
+недостижимый диспетчер опустошается.
+
+Диагностика `VmDispatcher` message содержит `recovered`. `done: true`.
+C без `switch`/`while`/`for`. structure — линейная арифметика.
+
+TDD: RED `trap_vm_decompile_is_x_plus_2_times_3`. GREEN — синтетика
+`vect-deobf` 3 теста (сшивка PUSH 2 ADD PUSH 3 MUL RET; дырка в
+страницах не recovered; обычный Return не тронут). B3-тест
+инвертирован. leftover High 11 / named 2″ 4 не расширяли. remu64 не
+трогали. CLI/MCP не делали.
+
+oracle3 `trap_vm` × `traps-{x64,x86}-Od.exe` = 0 (cl есть).
+
+Ворота: `fmt --all --check`, `clippy --workspace --all-targets -D
+warnings`, `cargo test -p vect-deobf` (14 ok), `structure_gate` vm,
+oracle3 vm ×2, leftover_sf.
+
+Фаза G не закрыта: CLI+MCP 31 впереди.
+

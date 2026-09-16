@@ -740,25 +740,6 @@ fn trap_names(t: &Traps) -> Vec<String> {
         .collect()
 }
 
-/// Линейное `return n * 3 + 1` без диспетчера: нет `switch`/`for`/`while`.
-fn is_linear_return_n_times_3_plus_1(text: &str) -> bool {
-    let has_cf = text.contains("switch")
-        || text.contains("for (")
-        || text.contains("while (")
-        || text.contains("do {");
-    if has_cf {
-        return false;
-    }
-    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let times3 = compact.contains("*3")
-        || compact.contains("*(int32_t)3")
-        || compact.contains("*(uint32_t)3");
-    let plus1 = compact.contains("+1")
-        || compact.contains("+(int32_t)1")
-        || compact.contains("+(uint32_t)1");
-    times3 && plus1 && text.matches("return ").count() <= 1
-}
-
 /// Все `trap_*`: `decompile` без паники.
 #[test]
 fn every_trap_function_decompiles_without_panicking() {
@@ -911,25 +892,32 @@ fn trap_flatten_decompile_is_3x_plus_1() {
     });
 }
 
-/// `trap_vm`: в C есть `switch`, тело не линейное `return n * 3 + 1`.
+/// G Task 5: `trap_vm` — C семантики `(x+2)*3`, не цикл по `code[pc]`.
 #[test]
-fn trap_flatten_and_vm_print_switch_not_linear_times3() {
+fn trap_vm_decompile_is_x_plus_2_times_3() {
     Traps::each(|t| {
-        let name = "trap_vm";
-        let d = decompile(&t.db, t.img, t.function(name));
+        let d = decompile(&t.db, t.img, t.function("trap_vm"));
         let text = &d.value.text;
-        assert!(text.contains("switch"), "{} {name}: нет switch:\n{text}", t.arch);
+        assert!(!text.contains("switch"), "{} trap_vm: диспетчер жив:\n{text}", t.arch);
+        assert!(d.done, "{} trap_vm: done=false {:?}", t.arch, d.diagnostics);
         assert!(
-            !is_linear_return_n_times_3_plus_1(text),
-            "{} {name}: линейный return n*3+1:\n{text}",
-            t.arch
-        );
-        eprintln!(
-            "{} {name}: switch={} linear3n+1={} bytes={}",
+            d.diagnostics.iter().any(|diag| {
+                diag.kind == DiagnosticKind::VmDispatcher && diag.message.contains("recovered")
+            }),
+            "{} trap_vm: нет VmDispatcher recovered: {:?}",
             t.arch,
-            text.contains("switch"),
-            is_linear_return_n_times_3_plus_1(text),
-            text.len()
+            d.diagnostics
         );
+        let has_loop = text.contains("for (") || text.contains("while (") || text.contains("do {");
+        assert!(!has_loop, "{} trap_vm: цикл диспетчера жив:\n{text}", t.arch);
+        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let times3 = compact.contains("*3")
+            || compact.contains("*(int32_t)3")
+            || compact.contains("*(uint32_t)3");
+        let plus2 = compact.contains("+2")
+            || compact.contains("+(int32_t)2")
+            || compact.contains("+(uint32_t)2");
+        assert!(times3 && plus2, "{} trap_vm: нет (x+2)*3:\n{text}", t.arch);
+        eprintln!("{} trap_vm: done={} bytes={} recovered", t.arch, d.done, text.len());
     });
 }

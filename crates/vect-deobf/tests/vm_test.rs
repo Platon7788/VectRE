@@ -1,0 +1,370 @@
+//! VM: байткод PUSH/ADD/MUL/RET → `(x+2)*3`; дырка в страницах не recovered.
+
+use rustc_hash::FxHashSet;
+use smallvec::smallvec;
+use vect_analysis::CodeSource;
+use vect_decomp::high::{AliasClass, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin};
+use vect_decomp::{Budget, DiagnosticKind, Meter, Profile};
+use vect_ir::{BlockId, OpCode, RegisterLayout, SsaFunc, Varnode};
+
+const BYTECODE: u64 = 0x1_4000_B220;
+const CODE: [u8; 7] = [0, 2, 1, 0, 3, 2, 5];
+
+struct Slice {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl CodeSource for Slice {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        let end = off.checked_add(len)?;
+        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+    }
+
+    fn is_executable(&self, _addr: u64) -> bool {
+        false
+    }
+}
+
+struct Hole;
+
+impl CodeSource for Hole {
+    fn bytes_at(&self, _addr: u64, _len: usize) -> Option<&[u8]> {
+        None
+    }
+
+    fn is_executable(&self, _addr: u64) -> bool {
+        false
+    }
+}
+
+fn dummy_ssa() -> SsaFunc {
+    let layout = RegisterLayout::new(vec![Varnode::reg(0, 8)], vec![]);
+    SsaFunc::new(layout, BlockId::after([]), 0, 1)
+}
+
+fn budget() -> Budget {
+    Budget::deterministic(Profile::Default)
+}
+
+fn apply(high: &mut HighFunc, code: Option<&dyn CodeSource>) -> Vec<vect_decomp::Diagnostic> {
+    let ssa = dummy_ssa();
+    let mut meter = Meter::new(budget());
+    vect_deobf::deobf(high, &ssa, code, &mut meter)
+}
+
+fn ids(n: usize) -> Vec<BlockId> {
+    let mut id = BlockId::after([]);
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(id);
+        id = id.next();
+    }
+    v
+}
+
+fn br(taken: BlockId, at: u64) -> Stmt {
+    Stmt::Branch { cond: None, taken, fall: None, leave: None, addr: at }
+}
+
+fn ret(h: &mut HighFunc, at: u64) -> Stmt {
+    let z = h.intern(ExprKind::Const { value: 0, size: 8 });
+    Stmt::Return { val: Some(z), addr: at }
+}
+
+fn push(
+    h: &mut HighFunc,
+    id: BlockId,
+    start: u64,
+    succs: Vec<BlockId>,
+    preds: Vec<BlockId>,
+    stmts: Vec<Stmt>,
+) {
+    h.blocks.push(HighBlock { id, start, end: start + 0x10, succs, preds, stmts });
+}
+
+fn scaled(h: &mut HighFunc) -> vect_decomp::ExprId {
+    let sp = h.intern(ExprKind::Const { value: 0x100, size: 8 });
+    let idx = h.intern_var("idx".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
+    let idx_e = h.intern(ExprKind::Var(idx));
+    let two = h.intern(ExprKind::Const { value: 2, size: 8 });
+    let sh = h.intern(ExprKind::Op { code: OpCode::IntLeft, args: smallvec![idx_e, two], size: 8 });
+    let sum = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![sp, sh], size: 8 });
+    let off = h.intern(ExprKind::Const { value: 16, size: 8 });
+    h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![sum, off], size: 8 })
+}
+
+fn stack_load(h: &mut HighFunc) -> vect_decomp::ExprId {
+    let addr = scaled(h);
+    h.intern(ExprKind::Load { addr, size: 4, class: AliasClass::Unknown })
+}
+
+fn byte_load(h: &mut HighFunc) -> vect_decomp::ExprId {
+    let base = h.intern(ExprKind::Const { value: BYTECODE, size: 8 });
+    let pc = h.intern_var("pc".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
+    let pc_e = h.intern(ExprKind::Var(pc));
+    let addr =
+        h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![base, pc_e], size: 8 });
+    h.intern(ExprKind::Load { addr, size: 1, class: AliasClass::Global { addr: BYTECODE } })
+}
+
+fn vm_high() -> (HighFunc, Vec<BlockId>) {
+    let id = ids(10);
+    let mut h = HighFunc::empty();
+    h.entry = Some(id[0]);
+    h.intern_var("a0".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Param { index: 0 });
+    h.intern_var("ret".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::LiveOut { slot: 0 });
+    push(&mut h, id[0], 0x100, vec![id[1]], vec![], vec![br(id[1], 0x108)]);
+    let disp_ret = ret(&mut h, 0x128);
+    push(&mut h, id[1], 0x120, id[2..8].to_vec(), vec![id[0], id[8]], vec![disp_ret]);
+    let byte = byte_load(&mut h);
+    let st_addr = scaled(&mut h);
+    push(
+        &mut h,
+        id[2],
+        0x130,
+        vec![id[8]],
+        vec![id[1]],
+        vec![
+            Stmt::Store {
+                addr: st_addr,
+                val: byte,
+                size: 4,
+                class: AliasClass::Unknown,
+                addr_insn: 0x130,
+            },
+            br(id[8], 0x138),
+        ],
+    );
+    let a = stack_load(&mut h);
+    let b = stack_load(&mut h);
+    let add = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![a, b], size: 4 });
+    let add_addr = scaled(&mut h);
+    push(
+        &mut h,
+        id[3],
+        0x140,
+        vec![id[8]],
+        vec![id[1]],
+        vec![
+            Stmt::Store {
+                addr: add_addr,
+                val: add,
+                size: 4,
+                class: AliasClass::Unknown,
+                addr_insn: 0x140,
+            },
+            br(id[8], 0x148),
+        ],
+    );
+    let ma = stack_load(&mut h);
+    let mb = stack_load(&mut h);
+    let mul = h.intern(ExprKind::Op { code: OpCode::IntMult, args: smallvec![ma, mb], size: 4 });
+    let mul_addr = scaled(&mut h);
+    push(
+        &mut h,
+        id[4],
+        0x150,
+        vec![id[8]],
+        vec![id[1]],
+        vec![
+            Stmt::Store {
+                addr: mul_addr,
+                val: mul,
+                size: 4,
+                class: AliasClass::Unknown,
+                addr_insn: 0x150,
+            },
+            br(id[8], 0x158),
+        ],
+    );
+    let sa = stack_load(&mut h);
+    let sb = stack_load(&mut h);
+    let sub = h.intern(ExprKind::Op { code: OpCode::IntSub, args: smallvec![sa, sb], size: 4 });
+    let sub_addr = scaled(&mut h);
+    push(
+        &mut h,
+        id[5],
+        0x160,
+        vec![id[8]],
+        vec![id[1]],
+        vec![
+            Stmt::Store {
+                addr: sub_addr,
+                val: sub,
+                size: 4,
+                class: AliasClass::Unknown,
+                addr_insn: 0x160,
+            },
+            br(id[8], 0x168),
+        ],
+    );
+    let dup_src = stack_load(&mut h);
+    let dup_addr = scaled(&mut h);
+    push(
+        &mut h,
+        id[6],
+        0x170,
+        vec![id[8]],
+        vec![id[1]],
+        vec![
+            Stmt::Store {
+                addr: dup_addr,
+                val: dup_src,
+                size: 4,
+                class: AliasClass::Unknown,
+                addr_insn: 0x170,
+            },
+            br(id[8], 0x178),
+        ],
+    );
+    push(&mut h, id[7], 0x180, vec![id[9]], vec![id[1]], vec![br(id[9], 0x188)]);
+    push(
+        &mut h,
+        id[8],
+        0x190,
+        vec![id[1]],
+        vec![id[2], id[3], id[4], id[5], id[6]],
+        vec![br(id[1], 0x194)],
+    );
+    let ep = ret(&mut h, 0x1a8);
+    push(&mut h, id[9], 0x1a0, vec![], vec![id[7]], vec![ep]);
+    (h, id)
+}
+
+fn pages() -> Slice {
+    Slice { base: BYTECODE, bytes: CODE.to_vec() }
+}
+
+fn recovered_expr(high: &HighFunc) -> Option<vect_decomp::ExprId> {
+    let entry = high.entry?;
+    let b = high.blocks.iter().find(|b| b.id == entry)?;
+    match b.stmts.last() {
+        Some(Stmt::Return { val, .. }) => *val,
+        _ => None,
+    }
+}
+
+fn is_x_plus_2_times_3(high: &HighFunc, e: vect_decomp::ExprId) -> bool {
+    match high.expr(e) {
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::Copy | OpCode::SubPiece, args, .. }
+            if !args.is_empty() =>
+        {
+            is_x_plus_2_times_3(high, args[0])
+        }
+        ExprKind::Op { code: OpCode::IntMult, args, .. } if args.len() == 2 => {
+            (is_add2(high, args[0]) && is_const(high, args[1], 3))
+                || (is_add2(high, args[1]) && is_const(high, args[0], 3))
+        }
+        _ => false,
+    }
+}
+
+fn is_add2(high: &HighFunc, e: vect_decomp::ExprId) -> bool {
+    match high.expr(e) {
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::Copy | OpCode::SubPiece, args, .. }
+            if !args.is_empty() =>
+        {
+            is_add2(high, args[0])
+        }
+        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+            (is_param(high, args[0]) && is_const(high, args[1], 2))
+                || (is_param(high, args[1]) && is_const(high, args[0], 2))
+        }
+        _ => false,
+    }
+}
+
+fn is_param(high: &HighFunc, e: vect_decomp::ExprId) -> bool {
+    match high.expr(e) {
+        ExprKind::Var(v) => matches!(high.vars[v.index()].origin, VarOrigin::Param { index: 0 }),
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::Copy | OpCode::SubPiece, args, .. }
+            if !args.is_empty() =>
+        {
+            is_param(high, args[0])
+        }
+        _ => false,
+    }
+}
+
+fn is_const(high: &HighFunc, e: vect_decomp::ExprId, want: u64) -> bool {
+    match high.expr(e) {
+        ExprKind::Const { value, .. } => *value == want,
+        ExprKind::Op { code: OpCode::IntZExt | OpCode::Copy | OpCode::SubPiece, args, .. }
+            if !args.is_empty() =>
+        {
+            is_const(high, args[0], want)
+        }
+        _ => false,
+    }
+}
+
+fn live_line(high: &HighFunc) -> Vec<BlockId> {
+    let mut cur = high.entry.expect("entry");
+    let mut out = vec![cur];
+    let mut seen = FxHashSet::default();
+    seen.insert(cur);
+    while let Some(b) = high.blocks.iter().find(|b| b.id == cur) {
+        match b.succs.as_slice() {
+            [s] if seen.insert(*s) => {
+                cur = *s;
+                out.push(cur);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+#[test]
+fn trap_vm_shape_recovers_x_plus_2_times_3() {
+    let (mut high, id) = vm_high();
+    let pages = pages();
+    let diags = apply(&mut high, Some(&pages));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::VmDispatcher && d.message.contains("recovered")),
+        "diags={diags:?}"
+    );
+    let expr = recovered_expr(&high).expect("return");
+    assert!(is_x_plus_2_times_3(&high, expr), "expr not (x+2)*3");
+    let disp = high.blocks.iter().find(|b| b.id == id[1]).expect("disp");
+    assert!(disp.succs.is_empty() && disp.stmts.is_empty(), "dispatcher still live");
+    assert_eq!(live_line(&high), vec![id[0]]);
+}
+
+#[test]
+fn missing_bytecode_keeps_dispatcher() {
+    let (mut high, id) = vm_high();
+    let diags = apply(&mut high, Some(&Hole));
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::VmDispatcher && d.message.contains("recovered")),
+        "claimed recovered: {diags:?}"
+    );
+    let disp = high.blocks.iter().find(|b| b.id == id[1]).expect("disp");
+    assert_eq!(disp.succs.len(), 6, "dispatcher succs {:?}", disp.succs);
+}
+
+#[test]
+fn return_without_vm_is_untouched() {
+    let mut high = HighFunc::empty();
+    let id = BlockId::after([]);
+    high.entry = Some(id);
+    let z = high.intern(ExprKind::Const { value: 1, size: 4 });
+    high.blocks.push(HighBlock {
+        id,
+        start: 0x100,
+        end: 0x108,
+        succs: vec![],
+        preds: vec![],
+        stmts: vec![Stmt::Return { val: Some(z), addr: 0x100 }],
+    });
+    let pages = pages();
+    let diags = apply(&mut high, Some(&pages));
+    assert!(!diags.iter().any(|d| d.kind == DiagnosticKind::VmDispatcher), "{diags:?}");
+    assert_eq!(high.blocks[0].stmts.len(), 1);
+}

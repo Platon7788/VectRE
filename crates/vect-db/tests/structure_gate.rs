@@ -1030,10 +1030,6 @@ fn is_loop_region(r: &Region) -> bool {
     matches!(r, Region::While { .. } | Region::DoWhile { .. } | Region::For { .. })
 }
 
-fn has_diag(p: &vect_decomp::Partial<Structured>, kind: DiagnosticKind) -> bool {
-    p.diagnostics.iter().any(|d| d.kind == kind)
-}
-
 /// Линейный `x*3+1` / `(x+2)*3` — Seq из Leaf/Return без цикла и без Switch.
 fn is_linear_arith(st: &Structured) -> bool {
     !has_kind(st, is_loop_region) && !has_kind(st, |r| matches!(r, Region::Switch { .. }))
@@ -1064,34 +1060,26 @@ fn trap_flatten_is_a_loop_and_switch_with_flattening_diagnostic() {
 }
 
 #[test]
+/// G Task 5: `trap_vm` — линейная арифметика, VmDispatcher recovered.
 fn trap_vm_is_a_loop_and_switch_with_vmdispatcher_diagnostic() {
     Traps::each(|t| {
         let c = open_corpus(&format!("traps-{}-Od.exe", t.arch));
         let (_h, p) = c.structure_partial("trap_vm");
         assert!(
-            has_kind(&p.value, is_loop_region),
-            "{} trap_vm: нет цикла: {:?}",
+            is_linear_arith(&p.value),
+            "{} trap_vm: не линейный (x+2)*3: {:?}",
             t.arch,
             region_summary(&p.value)
         );
         assert!(
-            has_kind(&p.value, |r| matches!(r, Region::Switch { .. })),
-            "{} trap_vm: нет Switch: {:?}",
-            t.arch,
-            region_summary(&p.value)
-        );
-        assert!(
-            has_diag(&p, DiagnosticKind::VmDispatcher),
-            "{} trap_vm: нет VmDispatcher: {:?}",
+            p.diagnostics.iter().any(|d| {
+                d.kind == DiagnosticKind::VmDispatcher && d.message.contains("recovered")
+            }),
+            "{} trap_vm: нет VmDispatcher recovered: {:?}",
             t.arch,
             p.diagnostics
         );
-        assert!(
-            !is_linear_arith(&p.value),
-            "{} trap_vm: развернули в (x+2)*3: {:?}",
-            t.arch,
-            p.value
-        );
+        assert!(p.done, "{} trap_vm: done=false {:?}", t.arch, p.diagnostics);
     });
 }
 
