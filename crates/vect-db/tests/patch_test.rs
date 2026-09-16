@@ -6,9 +6,11 @@
 //! и `vir_ssa` только тех функций, чей CFG читал патченную страницу, — и ни
 //! одной другой; `functions` пересчитывается, но отдаёт прежний список.
 
-use vect_analysis::CodeSource;
+use std::cell::RefCell;
+
+use vect_analysis::{CodeSource, recover_cfg};
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low, vir_ssa};
-use vect_db::{Database, Db, ImageInput, PAGE, PageSource, PatchError, open, patch};
+use vect_db::{Database, Db, HALO, ImageInput, PAGE, PageSource, PatchError, open, patch};
 use vect_disasm::Flow;
 use vect_ir::SsaFunc;
 
@@ -185,20 +187,28 @@ fn patching_one_byte_reexecutes_ssa_only_for_the_functions_that_read_that_page()
     let ssa_before: Option<SsaFunc> = vir_ssa(&db, img, f).as_ref().ok().cloned();
     assert!(ssa_before.is_some(), "{:#x} has no SSA", target.entry);
 
-    // Кто читал патченную страницу: `bytes_at(addr, …)` обслуживается
-    // страницей, владеющей `addr`, так что запрос функции зависит ровно от
-    // страниц, владеющих адресами её инструкций. Нахлёст предыдущей страницы
-    // — та же копия байтов: её читатели тоже в числе затронутых.
+    // Кто читал патченную страницу: блоки на ней, и `bytes_at` в `recover_cfg`
+    // — таблица переходов в `.text` лежит вне блоков, но salsa зависит от
+    // той страницы. Нахлёст предыдущей страницы — та же копия байтов.
+    // Проба ImageBase (`MZ`) по `value_ref` в коде страницы не читает.
     let owned: Vec<(u64, u64)> =
         db.pages().pages_covering(target.addr).map(|p| (p.start(&db), p.end(&db))).collect();
     assert!(!owned.is_empty() && owned.len() <= 2, "{owned:x?}");
+    let owned_starts: Vec<u64> = owned.iter().map(|&(lo, _)| lo).collect();
     let touches = |entry: u64, lo: u64, hi: u64| {
         cfg(&db, img, Function::new(&db, entry)).blocks().any(|(_, b)| b.start < hi && lo < b.end)
     };
-    let affected: Vec<u64> =
-        all.iter().copied().filter(|&e| owned.iter().any(|&(lo, hi)| touches(e, lo, hi))).collect();
+    let reads_page = |entry: u64| {
+        cfg_reads(&db, img, entry).iter().any(|&(a, n)| page_dep(&db, img, a, n, &owned_starts))
+    };
+    let affected: Vec<u64> = all
+        .iter()
+        .copied()
+        .filter(|&e| owned.iter().any(|&(lo, hi)| touches(e, lo, hi)) || reads_page(e))
+        .collect();
     assert!(affected.contains(&target.entry));
     assert!(affected.len() > 1, "a page with a single function measures nothing");
+    assert!(affected.len() < all.len(), "a random function off the page must not rerun");
 
     // Первый патч: `cfg` и `vir_low` читателей страницы пересчитаны и
     // откачены по дате — `vir_ssa` заново только у `f`, чей `vir_low`
@@ -349,4 +359,46 @@ fn a_patch_that_changes_nothing_reexecutes_nothing() {
     let executed = db.take_executed();
     let names: Vec<&str> = executed.iter().map(|e| name(e)).collect();
     assert_eq!(names, ["functions"], "{executed:?}");
+}
+
+/// `bytes_at` во время `recover_cfg`: те же вызовы, что записывает salsa.
+struct TraceSrc<'a> {
+    inner: PageSource<'a>,
+    reads: RefCell<Vec<(u64, usize)>>,
+}
+
+impl CodeSource for TraceSrc<'_> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        self.reads.borrow_mut().push((addr, len));
+        self.inner.bytes_at(addr, len)
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        self.inner.is_executable(addr)
+    }
+}
+
+/// Зависимость `cfg` от страницы: `PageSource` читает `page.bytes` только
+/// если окно целиком или краем лежит в исполняемой секции и `locate(addr)`
+/// нашёл владельца. Длина > HALO+1 и нулевая — `None` без страницы.
+fn page_dep(db: &Database, img: ImageInput, addr: u64, len: usize, owned_starts: &[u64]) -> bool {
+    if len == 0 || len > HALO + 1 {
+        return false;
+    }
+    let Some(last) = addr.checked_add(len as u64 - 1) else {
+        return false;
+    };
+    let image = img.parsed(db);
+    if !image.is_executable(addr) && !image.is_executable(last) {
+        return false;
+    }
+    db.pages().page_at(addr).is_some_and(|p| owned_starts.contains(&p.start(db)))
+}
+
+fn cfg_reads(db: &Database, img: ImageInput, entry: u64) -> Vec<(u64, usize)> {
+    let src = TraceSrc { inner: PageSource::new(db, img), reads: RefCell::new(Vec::new()) };
+    let limit = function_bounds(db, img).iter().find(|(b, _)| *b == entry).map(|(_, e)| *e);
+    let dis = disassembler(img.parsed(db).bits());
+    let _ = recover_cfg(&src, &dis, entry, limit);
+    src.reads.into_inner()
 }

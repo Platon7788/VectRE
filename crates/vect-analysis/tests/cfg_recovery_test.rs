@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use iced_x86::code_asm::*;
 use vect_analysis::{CodeSource, recover_cfg};
 use vect_disasm::{Disassembler, Flow};
@@ -401,4 +403,41 @@ fn a_short_jmp_over_a_prefix_byte_keeps_the_live_inc_path() {
     assert_eq!(succs, [live]);
     assert!(cfg.block_at(ORIGIN + 4).is_none(), "B8 is not a leader");
     assert!(cfg.block_at(live).is_some());
+}
+
+/// `mov rax, other; jmp rax`: `other` исполняем и начинается с `MZ`. Проба
+/// ImageBase не читает `other` — иначе salsa `cfg` зависела бы от чужой
+/// страницы кода.
+#[test]
+fn an_executable_value_ref_is_not_probed_as_image_base() {
+    const CODE: u64 = 0x1_4000_1000;
+    const OTHER: u64 = 0x1_4001_0000;
+    struct TwoExec {
+        code: (u64, Vec<u8>),
+        other: (u64, Vec<u8>),
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+    impl CodeSource for TwoExec {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            self.reads.borrow_mut().push((addr, len));
+            Memory::slice(&self.code, addr, len).or_else(|| Memory::slice(&self.other, addr, len))
+        }
+        fn is_executable(&self, addr: u64) -> bool {
+            Memory::slice(&self.code, addr, 1).is_some()
+                || Memory::slice(&self.other, addr, 1).is_some()
+        }
+    }
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    a.mov(rax, OTHER).expect("imm64");
+    a.jmp(rax).expect("jmp");
+    let src = TwoExec {
+        code: (CODE, a.assemble(CODE).expect("encodes")),
+        other: (OTHER, b"MZ\0\0\0\0\0\0".to_vec()),
+        reads: RefCell::new(Vec::new()),
+    };
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let _ = recover_cfg(&src, &dis, CODE, None);
+    let probes: Vec<(u64, usize)> =
+        src.reads.into_inner().into_iter().filter(|&(a, _)| a == OTHER).collect();
+    assert!(probes.is_empty(), "ImageBase probe of executable {OTHER:#x}: {probes:x?}");
 }

@@ -3,7 +3,7 @@ use vect_disasm::{Disassembler, Flow};
 use vect_ir::{BlockId, Cfg, CfgBuilder};
 
 use crate::CodeSource;
-use crate::discovery::{Owner, jump_table, rva_table};
+use crate::discovery::{Owner, is_image_base, jump_table, rva_table};
 
 /// Восстановить CFG функции, начинающейся в `entry`, рекурсивным спуском.
 ///
@@ -255,10 +255,6 @@ fn table_targets(
     out.sort_unstable();
     out.dedup();
     out
-}
-
-fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
-    code.bytes_at(addr, 2) == Some(b"MZ")
 }
 
 /// Окно байтов под одну инструкцию: до `max_len` байт, обрезанное границей

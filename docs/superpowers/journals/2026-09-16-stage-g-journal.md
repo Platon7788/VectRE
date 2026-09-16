@@ -386,3 +386,24 @@ x86-O2/Od **85 / 231** как без рёбер (не ecx-scratch → новый
 
 Ворота: `cargo test -p vect-db --release --test signature_gate -- --test-threads=1`.
 
+## Strengthening — patch_test jump-table page reads
+
+Коммит `fix(db): patch invalidation includes jump-table page reads`.
+Не merge. Не push. remu64 не правили. leftover High **11** / named 2″ **3**
+не расширяли.
+
+`patch_test` notepad: `cfg re-executed off the page: [140010108]`. Дамп:
+патч `0x14000100a` в `0x140001008`, страница `0x140001000..0x140002000`.
+Блоки `140010108` — `0x140010108..0x1400104a6`, не на странице. `recover_cfg`
+читал `0x140001260+2` дважды: IndirectJump, `value_ref` на адрес в `.text`,
+проба ImageBase (`MZ`). Не таблица переходов.
+
+`is_image_base`: только неисполняемый адрес (заголовок PE). Проба `MZ` в
+`.text` больше не создаёт зависимость `cfg` от чужой страницы. `affected`
+в тесте — блоки на странице **или** `bytes_at` `recover_cfg` (таблица в
+`.text`). Пин: не все функции, случайная вне страницы не пересчитывается.
+
+Ворота: `cargo test -p vect-db --release --test patch_test -- --test-threads=1`
+(5 ok; 525 функций, 50 на странице, cfg 50, vir_ssa 1). `queries_test`,
+`snapshot_test` ok.
+

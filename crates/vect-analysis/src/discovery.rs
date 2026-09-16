@@ -270,9 +270,11 @@ pub(crate) fn operand_references(
     out
 }
 
-/// База образа узнаётся по заголовку: `MZ` в первых двух байтах.
-fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
-    code.bytes_at(addr, 2) == Some(b"MZ")
+/// База образа — заголовок PE (`MZ`), не исполняемая секция. Проба в `.text`
+/// (`lea` на соседнюю функцию) читала бы чужую страницу кода, и salsa
+/// пересчитывала бы `cfg` без таблицы на этой странице.
+pub(crate) fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
+    !code.is_executable(addr) && code.bytes_at(addr, 2) == Some(b"MZ")
 }
 
 /// Верхняя граница таблицы в слотах: `luaL_Reg` самой большой библиотеки —
