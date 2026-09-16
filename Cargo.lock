@@ -2596,6 +2596,7 @@ dependencies = [
  "thiserror 2.0.20",
  "vect-analysis",
  "vect-decomp",
+ "vect-deobf",
  "vect-disasm",
  "vect-image",
  "vect-ir",
@@ -2623,6 +2624,21 @@ dependencies = [
  "vect-ir",
  "vect-lift",
  "vect-types",
+ "vect-vir-interp",
+]
+
+[[package]]
+name = "vect-deobf"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "rustc-hash",
+ "smallvec",
+ "vect-analysis",
+ "vect-decomp",
+ "vect-disasm",
+ "vect-ir",
+ "vect-lift",
  "vect-vir-interp",
 ]
 

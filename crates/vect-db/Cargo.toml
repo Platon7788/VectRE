@@ -19,6 +19,8 @@ iced-x86.workspace      = true
 thiserror.workspace     = true
 # Запрос `frame` (B1, задача 3): `Frame`, `Partial`, `analyze_frame`.
 vect-decomp.workspace   = true
+# `high` после `simplify` зовёт `vect_deobf::deobf` (G, задача 1).
+vect-deobf.workspace    = true
 # Запрос `types` (C, задача 6): `TypeStore` из TPI / `infer`.
 vect-types.workspace    = true
 # Таблица снятий `call_purges` (B1, задача 3b) — тот же тип, что у ядра.

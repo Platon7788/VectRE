@@ -18,7 +18,7 @@
 //! Почему зависимости от вызывающих нет и как считается `FrameUnbalanced` —
 //! в доке самого запроса.
 //!
-//! [`high`] — VIR-High функции: `build_high` + `simplify` на
+//! [`high`] — VIR-High функции: `build_high` + `simplify` + `deobf` на
 //! `Budget::deterministic(Default)`. Цикла нет: запрос *читает* [`signature`]
 //! (в том числе вызываемых), но `high` вызываемых не спрашивает.
 //!
@@ -93,8 +93,9 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
     analyze_frame(ssa, &abi_of(db, img), Budget::deterministic(Profile::Default))
 }
 
-/// VIR-High функции `f` (B2, задача 6): SSA после проходов, кадр, сигнатура
-/// и сигнатуры прямых вызываемых — в [`build_high`], затем [`simplify`].
+/// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура
+/// и сигнатуры прямых вызываемых — в [`build_high`], затем [`simplify`],
+/// затем [`vect_deobf::deobf`].
 ///
 /// **Не цикличный.** [`signature`] цикличный, и `high` его читает (свою и
 /// вызываемых), но `high` вызываемых не спрашивает: аргументы вызова ядро
@@ -107,8 +108,8 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 ///
 /// Бюджет — [`Budget::deterministic`] с профилем Default: мемоизированный
 /// запрос обязан быть чистой функцией от входов (рулинг R12). Профиль
-/// Default, поэтому `simplify` зовётся всегда; Fast (если появится) его
-/// не зовёт — ядро `egraph_nodes` само в ноль не ставит.
+/// Default, поэтому `simplify` и `deobf` зовутся всегда; Fast (если
+/// появится) их не зовёт — ядро `egraph_nodes` само в ноль не ставит.
 #[salsa::tracked(returns(ref))]
 pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
     let entry = f.entry(db);
@@ -148,6 +149,12 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
             message: e.to_string(),
         });
     }
+    let pages = PageSource::new(db, img);
+    let extra = vect_deobf::deobf(&mut p.value, ssa, Some(&pages), &mut meter);
+    if extra.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
+        p.done = false;
+    }
+    p.diagnostics.extend(extra);
     p
 }
 

@@ -37,6 +37,7 @@ vect-lift     = { path = "crates/vect-lift" }
 vect-db       = { path = "crates/vect-db" }
 vect-print    = { path = "crates/vect-print" }
 vect-decomp   = { path = "crates/vect-decomp" }
+vect-deobf    = { path = "crates/vect-deobf" }
 vect-symbols  = { path = "crates/vect-symbols" }
 vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }

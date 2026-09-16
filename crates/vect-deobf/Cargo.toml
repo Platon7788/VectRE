@@ -1,0 +1,26 @@
+[package]
+name = "vect-deobf"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+publish.workspace      = true
+
+# Деобф High: salsa нет, rayon нет, базу не видит. remu64 не зависимость.
+[dependencies]
+vect-decomp.workspace     = true
+vect-ir.workspace         = true
+vect-analysis.workspace   = true
+rustc-hash.workspace      = true
+smallvec.workspace        = true
+
+[dev-dependencies]
+vect-decomp.workspace     = true
+vect-ir.workspace         = true
+vect-analysis.workspace   = true
+vect-lift.workspace       = true
+vect-disasm.workspace     = true
+vect-vir-interp.workspace = true
+rustc-hash.workspace      = true
+iced-x86 = { workspace = true, features = ["code_asm"] }
