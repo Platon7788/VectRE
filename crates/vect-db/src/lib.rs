@@ -131,7 +131,9 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
-pub use decomp_query::{abi_of, cap_cycle, decompile, frame, high, signature, structure, types};
+pub use decomp_query::{
+    abi_of, cap_cycle, decompile, decompile_with_names, frame, high, signature, structure, types,
+};
 pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};

@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
+use vect_project::Project;
 
 /// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
 /// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
@@ -367,6 +368,13 @@ fn panic_text(e: tokio::task::JoinError) -> String {
 /// `\\?\UNC\…`, `\\.\pipe\…`, `\\?\GLOBALROOT\…`) или имя DOS-устройства
 /// (`CON`, `NUL`, `COM1`…`COM9`, `LPT1`…`LPT9`, с расширением или без —
 /// `con.txt` тоже консоль).
+fn paths_eq(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 fn is_share_or_device(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     if let Some(Component::Prefix(p)) = path.components().next()
@@ -387,11 +395,36 @@ fn is_share_or_device(path: &Path) -> bool {
     }
 }
 
+/// Открытый `.vectre` рабочего пространства: overlay имён и список образов.
+struct OpenProject {
+    path: PathBuf,
+    inner: Project,
+}
+
+/// Сводка открытого или сохранённого проекта.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub path: String,
+    pub images: usize,
+}
+
+/// Ошибка `project_open` / `project_save`.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectFailure {
+    #[error(
+        "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
+    )]
+    NotAFile { path: String },
+    #[error("{0}")]
+    Vectre(#[from] vect_project::Error),
+}
+
 /// Открытые образы сервера.
 #[derive(Default)]
 pub struct Workspace {
     images: RwLock<BTreeMap<u32, Arc<ImageSlot>>>,
     next_id: AtomicU32,
+    project: Mutex<Option<OpenProject>>,
 }
 
 impl Workspace {
@@ -443,7 +476,83 @@ impl Workspace {
         }
         let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         images.insert(n, slot.clone());
+        drop(images);
+        self.register_image(path);
         Ok((ImageId::from_number(n), slot))
+    }
+
+    /// Overlay-таблица, если проект открыт. Пустая карта — проект есть, имён нет.
+    pub fn overlay_table(&self) -> Option<BTreeMap<u64, String>> {
+        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|p| p.inner.names().unwrap_or_default())
+    }
+
+    /// Открыть существующий `.vectre`. Потерянный path образа — диагностика, не wipe.
+    pub fn project_open(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
+        self.guard_project_path(path)?;
+        let shown = path.to_string_lossy().into_owned();
+        let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|p| paths_eq(&p.path, path)) {
+            let images =
+                g.as_ref().map(|p| p.inner.images().map(|i| i.len()).unwrap_or(0)).unwrap_or(0);
+            return Ok(ProjectInfo { path: shown, images });
+        }
+        let inner = Project::open(path)?;
+        let images = inner.images()?.len();
+        *g = Some(OpenProject { path: path.to_path_buf(), inner });
+        Ok(ProjectInfo { path: shown, images })
+    }
+
+    /// Создать или открыть `.vectre` и дописать открытые образы рабочего пространства.
+    pub fn project_save(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
+        self.guard_project_path(path)?;
+        let shown = path.to_string_lossy().into_owned();
+        {
+            let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.as_ref().is_some_and(|p| paths_eq(&p.path, path)) {
+                let inner =
+                    if path.exists() { Project::open(path)? } else { Project::create(path)? };
+                *g = Some(OpenProject { path: path.to_path_buf(), inner });
+            }
+        }
+        for (_, slot) in self.list() {
+            self.register_image(Path::new(&slot.path));
+        }
+        let images = self
+            .project
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|p| p.inner.images().ok())
+            .map(|i| i.len())
+            .unwrap_or(0);
+        Ok(ProjectInfo { path: shown, images })
+    }
+
+    fn guard_project_path(&self, path: &Path) -> Result<(), ProjectFailure> {
+        let shown = path.to_string_lossy().into_owned();
+        if is_share_or_device(path) {
+            return Err(ProjectFailure::NotAFile { path: shown });
+        }
+        Ok(())
+    }
+
+    fn register_image(&self, path: &Path) {
+        let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(project) = g.as_mut() else {
+            return;
+        };
+        let already = project
+            .inner
+            .images()
+            .ok()
+            .is_some_and(|imgs| imgs.iter().any(|i| paths_eq(&i.path, path)));
+        if already {
+            return;
+        }
+        let sidecar = path.with_extension("pdb");
+        let pdb = sidecar.is_file().then_some(sidecar.as_path());
+        let _ = project.inner.add_image(path, pdb);
     }
 
     fn find(&self, key: &Path) -> Option<(ImageId, Arc<ImageSlot>)> {

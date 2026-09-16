@@ -32,6 +32,34 @@ pub fn functions(path: &str, bits: u32, base: u64, found: &[u64]) -> String {
     s
 }
 
+/// Имя функции при открытом проекте: overlay ?? export ?? pdb ?? `sub_{addr}`.
+pub fn folded_function_name(
+    addr: u64,
+    overlay: Option<&str>,
+    export: Option<&str>,
+    pdb: Option<&str>,
+) -> String {
+    if let Some(n) = overlay.filter(|s| !s.is_empty()) {
+        return n.to_owned();
+    }
+    if let Some(n) = export.filter(|s| !s.is_empty()) {
+        return n.to_owned();
+    }
+    if let Some(n) = pdb.filter(|s| !s.is_empty()) {
+        return n.to_owned();
+    }
+    format!("sub_{addr:X}")
+}
+
+/// Текст `functions` с именами: адрес и имя, когда проект открыт.
+pub fn functions_named(path: &str, bits: u32, base: u64, found: &[(u64, String)]) -> String {
+    let mut s = format!("{path}: {bits}-bit, base {base:#x}, {} functions\n", found.len());
+    for (addr, name) in found {
+        let _ = writeln!(s, "  {addr:#018x}  {name}");
+    }
+    s
+}
+
 /// Текст подкоманды `cfg`: заголовок с числом блоков, затем по строке на
 /// блок — `*` у входного, диапазон адресов и адреса преемников.
 pub fn cfg(addr: u64, cfg: &Cfg) -> String {

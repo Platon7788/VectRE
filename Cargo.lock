@@ -2579,6 +2579,7 @@ dependencies = [
  "vect-ir",
  "vect-lift",
  "vect-print",
+ "vect-project",
  "vect-symbols",
  "vect-vir-interp",
 ]
@@ -2690,6 +2691,8 @@ dependencies = [
  "vect-image",
  "vect-lift",
  "vect-print",
+ "vect-project",
+ "vect-symbols",
 ]
 
 [[package]]

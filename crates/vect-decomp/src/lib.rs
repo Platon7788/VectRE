@@ -34,7 +34,7 @@ mod structure_eval;
 
 pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
-pub use c_print::{Decompiled, Span, emit_c, types_for_func};
+pub use c_print::{Decompiled, Span, emit_c, emit_c_named, types_for_func};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use frame::{CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, check_frame};
 pub use high::{

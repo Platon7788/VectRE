@@ -21,6 +21,10 @@ vect-lift.workspace     = true
 vect-ir.workspace       = true
 vect-db.workspace       = true
 vect-print.workspace    = true
+vect-project.workspace  = true
+# Адрес функции по имени из PDB — overlay `functions`/`decompile` и тестам
+# подкоманд: магическая константа протухла бы от пересборки корпуса.
+vect-symbols.workspace  = true
 anyhow.workspace        = true
 clap.workspace          = true
 
@@ -31,6 +35,3 @@ vect-disasm.workspace   = true
 vect-vir-interp.workspace = true
 # Пустая таблица снятий для `compare_one` (B1, задача 3b).
 rustc-hash.workspace      = true
-# Адрес функции по имени из PDB — тесту подкоманд `signature`/`frame`
-# (B1, задача 8): магическая константа протухла бы от пересборки корпуса.
-vect-symbols.workspace    = true

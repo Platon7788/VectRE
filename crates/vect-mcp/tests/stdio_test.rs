@@ -30,7 +30,7 @@ async fn over_stdio_functions_prints_what_the_cli_prints() {
     assert!(info.capabilities.supports_tasks());
 
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 30);
 
     let opened =
         client
@@ -91,7 +91,7 @@ fn stdout_carries_only_the_protocol_and_eof_ends_the_server() {
         assert_eq!(v["jsonrpc"], "2.0", "{line}");
         ids.push(v["id"].as_u64().unwrap());
         if ids.len() == 2 {
-            assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(28), "{line}");
+            assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(30), "{line}");
         }
     }
     assert_eq!(ids, [1, 2]);

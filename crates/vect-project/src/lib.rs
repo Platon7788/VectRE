@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,7 +57,7 @@ pub enum ImageKind {
 }
 
 impl ImageKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Pe => KIND_PE,
             Self::Minidump => KIND_MINIDUMP,
@@ -234,6 +235,22 @@ impl Project {
         }
         txn.commit().map_err(Error::from_redb)?;
         Ok(())
+    }
+
+    /// Вся overlay-таблица. Нет таблицы — пустая карта, не ошибка.
+    pub fn names(&self) -> Result<BTreeMap<u64, String>, Error> {
+        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let table = match txn.open_table(OVERLAY) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut out = BTreeMap::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            out.insert(k.value(), v.value().to_owned());
+        }
+        Ok(out)
     }
 
     /// Имя из overlay, если задано. Нет записи / нет таблицы — None, не `sub_*`.

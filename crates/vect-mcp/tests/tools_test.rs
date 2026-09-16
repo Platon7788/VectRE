@@ -57,6 +57,8 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "open",
             "patch",
             "patches",
+            "project_open",
+            "project_save",
             "sections",
             "signature",
             "ssa",

@@ -20,6 +20,21 @@ pub struct OpenArgs {
     pub path: String,
 }
 
+/// `project_open(path)` / `project_save(path)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectPathArgs {
+    /// Путь к файлу `.vectre`.
+    pub path: String,
+}
+
+/// Ответ `project_open` / `project_save`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectOut {
+    pub path: String,
+    /// Сколько образов в таблице `images`.
+    pub images: usize,
+}
+
 /// Аргумент инструментов, которым нужен только образ.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImageArgs {

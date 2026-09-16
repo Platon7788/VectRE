@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
 use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
 use vect_db::{
-    abi_of, decompile as decompile_of, frame as frame_of, high as high_of,
+    abi_of, decompile as decompile_of, decompile_with_names, frame as frame_of, high as high_of,
     signature as signature_of, structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
@@ -51,9 +51,9 @@ use args::{
     ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut, FrameOut,
     FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut, HighVarOut,
     ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened, ParamOut,
-    PatchArgs, PatchItem, PatchOut, PatchesOut, ReexecutedOut, RetOut, SectionOut, SectionsOut,
-    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
-    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut,
+    PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs, ReexecutedOut, RetOut,
+    SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs,
+    SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut, TypesOut, VirOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -93,6 +93,45 @@ pub fn invalid(e: impl std::fmt::Display) -> McpError {
 /// Ошибка чтения снимка — не вина клиента.
 pub fn read_failed(e: ReadError) -> McpError {
     McpError::internal_error(e.to_string(), None)
+}
+
+fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
+    let Some(bytes) = img.pdb(db) else {
+        return BTreeMap::new();
+    };
+    match vect_symbols::pdb_functions(bytes, img.parsed(db).base()) {
+        Ok(fns) => fns.into_iter().map(|f| (f.addr, f.name)).collect(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn fold_names(
+    db: &Database,
+    img: ImageInput,
+    found: &[u64],
+    overlay: &BTreeMap<u64, String>,
+) -> BTreeMap<u64, String> {
+    let exports: BTreeMap<u64, String> =
+        img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect();
+    let pdb = pdb_names(db, img);
+    let mut addrs: Vec<u64> = found.to_vec();
+    addrs.extend(overlay.keys().copied());
+    addrs.sort_unstable();
+    addrs.dedup();
+    addrs
+        .into_iter()
+        .map(|addr| {
+            (
+                addr,
+                vect_print::folded_function_name(
+                    addr,
+                    overlay.get(&addr).map(String::as_str),
+                    exports.get(&addr).map(String::as_str),
+                    pdb.get(&addr).map(String::as_str),
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Байты как hex без пробелов, строчными.
@@ -523,6 +562,44 @@ impl VectServer {
     }
 
     #[tool(
+        name = "project_open",
+        description = "Открыть файл `.vectre` в рабочем пространстве; последующие `open` регистрируют пути, `functions` и `decompile` читают overlay имён",
+        output_schema = schema_for_type::<ProjectOut>()
+    )]
+    async fn project_open(
+        &self,
+        Parameters(ProjectPathArgs { path }): Parameters<ProjectPathArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let ws = self.ws.clone();
+        let shown = path.clone();
+        let info = tokio::task::spawn_blocking(move || ws.project_open(Path::new(&shown)))
+            .await
+            .map_err(join_failed)?
+            .map_err(invalid)?;
+        let out = ProjectOut { path: info.path, images: info.images };
+        both(format!("opened {}: {} images", out.path, out.images), &out)
+    }
+
+    #[tool(
+        name = "project_save",
+        description = "Сохранить открытые образы в файл `.vectre` (создать, если нет); overlay и список образов остаются на диске",
+        output_schema = schema_for_type::<ProjectOut>()
+    )]
+    async fn project_save(
+        &self,
+        Parameters(ProjectPathArgs { path }): Parameters<ProjectPathArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let ws = self.ws.clone();
+        let shown = path.clone();
+        let info = tokio::task::spawn_blocking(move || ws.project_save(Path::new(&shown)))
+            .await
+            .map_err(join_failed)?
+            .map_err(invalid)?;
+        let out = ProjectOut { path: info.path, images: info.images };
+        both(format!("saved {}: {} images", out.path, out.images), &out)
+    }
+
+    #[tool(
         name = "images",
         description = "Открытые образы: идентификатор, путь, разрядность, число патчей",
         output_schema = schema_for_type::<ImagesOut>()
@@ -782,6 +859,7 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let versioned = slot.clone();
+        let overlay = self.ws.overlay_table();
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
@@ -790,21 +868,38 @@ impl VectServer {
                 let image = img.parsed(db);
                 let sizes: BTreeMap<u64, u64> =
                     function_bounds(db, img).iter().map(|&(s, e)| (s, e - s)).collect();
-                let names: BTreeMap<u64, String> =
-                    image.exports().into_iter().map(|e| (e.addr, e.name)).collect();
-                let text = vect_print::functions(&path, image.bits(), image.base(), &page);
-                let items = page
-                    .into_iter()
-                    .map(|addr| FunctionItem {
-                        addr,
-                        size: sizes.get(&addr).copied(),
-                        name: names.get(&addr).cloned(),
-                    })
-                    .collect();
-                Ok::<_, cursor::CursorError>((
-                    text,
-                    FunctionsOut { items, total: found.len(), next_cursor },
-                ))
+                if let Some(ref overlay) = overlay {
+                    let names = fold_names(db, img, found, overlay);
+                    let rows: Vec<(u64, String)> =
+                        page.iter().map(|&addr| (addr, names[&addr].clone())).collect();
+                    let text =
+                        vect_print::functions_named(&path, image.bits(), image.base(), &rows);
+                    let items = page
+                        .into_iter()
+                        .map(|addr| FunctionItem {
+                            addr,
+                            size: sizes.get(&addr).copied(),
+                            name: names.get(&addr).cloned(),
+                        })
+                        .collect();
+                    Ok::<_, cursor::CursorError>((
+                        text,
+                        FunctionsOut { items, total: found.len(), next_cursor },
+                    ))
+                } else {
+                    let names: BTreeMap<u64, String> =
+                        image.exports().into_iter().map(|e| (e.addr, e.name)).collect();
+                    let text = vect_print::functions(&path, image.bits(), image.base(), &page);
+                    let items = page
+                        .into_iter()
+                        .map(|addr| FunctionItem {
+                            addr,
+                            size: sizes.get(&addr).copied(),
+                            name: names.get(&addr).cloned(),
+                        })
+                        .collect();
+                    Ok((text, FunctionsOut { items, total: found.len(), next_cursor }))
+                }
             })
             .await
             .map_err(read_failed)?
@@ -1191,6 +1286,7 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
+        let overlay = self.ws.overlay_table();
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Answer<DecompileOut> {
                 let f = Function::new(db, addr);
@@ -1198,7 +1294,14 @@ impl VectServer {
                     return Err(not_code(addr, &path));
                 }
                 let bits = img.parsed(db).bits();
-                let p = decompile_of(db, img, f);
+                let named;
+                let p = if let Some(ref overlay) = overlay {
+                    let names = fold_names(db, img, functions(db, img), overlay);
+                    named = decompile_with_names(db, img, f, Some(&names));
+                    &named
+                } else {
+                    decompile_of(db, img, f)
+                };
                 let text = vect_print::decompile_text(&path, bits, addr, p);
                 let out = DecompileOut {
                     addr,

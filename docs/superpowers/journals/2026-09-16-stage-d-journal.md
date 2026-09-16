@@ -70,3 +70,18 @@ TDD: RED `undo_rename_restores_old_name` (stub `not implemented`). GREEN —
 
 Ворота: fmt, clippy workspace `-D warnings`, `cargo test -p vect-project`.
 MCP, remu64 — не эта задача. salsa в redb нет.
+
+### Задача 5 — CLI + MCP
+
+`vectre project new|open|add` плюс `rename`/`undo` той же подкоманды.
+`--project` у `functions`/`decompile`. MCP `project_open` / `project_save`
+(инструменты 30). Открытый проект в workspace: `open` регистрирует путь,
+`functions`/`decompile` складывают имя `overlay ?? export ?? pdb ?? sub_*`.
+Карта имён в `emit_c` как аргумент, не вход salsa. Pin: rename `sign` →
+`parse_header` видно в тексте обеих команд.
+
+TDD: RED `docs_test` 30 и overlay в functions/decompile. GREEN — CLI и MCP.
+
+Ворота: fmt, clippy workspace `-D warnings`, docs_test 30, focused MCP/CLI,
+`cargo test -p vect-project`. remu64 не править. Не `cargo build -p vect-mcp
+--release`. salsa в redb нет.

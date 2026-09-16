@@ -113,6 +113,8 @@ impl ServerHandler for VectServer {
         .with_instructions(
             "VectRE: статический анализ PE-образов x86/x64. Сначала `open(path)` — \
              он даёт идентификатор образа (`img1`, …) для остальных инструментов; \
+             `project_open` / `project_save` держат `.vectre` с overlay имён для \
+             `functions` и `decompile`; \
              `images` перечисляет открытые, `close` освобождает. Каждый ответ — \
              структура (structuredContent) и текст, совпадающий с выводом `vectre`. \
              Адреса в аргументах — числа; ответ с isError — отказ образа с текстом \

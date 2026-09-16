@@ -9,7 +9,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -18,11 +19,12 @@ use vect_db::queries::{
     Function, cfg as cfg_of, disassembler, functions as functions_of, vir_low, vir_ssa, vir_ssa_raw,
 };
 use vect_db::{
-    Database, ImageInput, PageSource, abi_of, decompile as decompile_of, frame as frame_of,
-    high as high_of, open_with_pdb, sidecar_pdb, signature as signature_of,
+    Database, ImageInput, PageSource, abi_of, decompile as decompile_of, decompile_with_names,
+    frame as frame_of, high as high_of, open_with_pdb, sidecar_pdb, signature as signature_of,
     structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
+use vect_project::Project;
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -37,6 +39,9 @@ enum Command {
     Functions {
         /// Путь к PE-образу.
         path: String,
+        /// Открытый `.vectre`: имена — overlay ?? export ?? pdb ?? `sub_*`.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Напечатать CFG одной функции.
     Cfg {
@@ -105,6 +110,14 @@ enum Command {
         /// Адрес начала функции.
         #[arg(value_parser = parse_addr)]
         addr: u64,
+        /// Открытый `.vectre`: имена — overlay ?? export ?? pdb ?? `sub_*`.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Файл `.vectre`: создать, открыть, добавить образ, rename, undo.
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
     },
     /// Типы функции: PDB TPI и вывод по High. Нет PDB — выведенные типы,
     /// не ошибка. Функция, которую разобрать не удалось, тоже получает ответ
@@ -143,6 +156,36 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Создать пустой `.vectre`.
+    New {
+        /// Путь к новому файлу.
+        path: String,
+    },
+    /// Открыть `.vectre` и напечатать список образов.
+    Open { path: String },
+    /// Добавить путь к образу (и sidecar PDB, если есть).
+    Add {
+        /// Файл `.vectre`.
+        project: String,
+        /// Путь к PE или minidump.
+        image: String,
+        /// Путь к PDB; без флага — `{image}.pdb`, если файл есть.
+        #[arg(long)]
+        pdb: Option<String>,
+    },
+    /// Overlay-имя функции.
+    Rename {
+        project: String,
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+        name: String,
+    },
+    /// Undo последней правки.
+    Undo { project: String },
+}
+
 fn parse_addr(s: &str) -> Result<u64, String> {
     let t = s.trim_start_matches("0x").trim_start_matches("0X");
     u64::from_str_radix(t, 16).map_err(|e| format!("not a hex address: {e}"))
@@ -150,7 +193,7 @@ fn parse_addr(s: &str) -> Result<u64, String> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Functions { path } => functions(&path),
+        Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Vir { path, addr } => vir(&path, addr),
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
@@ -158,11 +201,20 @@ fn main() -> Result<()> {
         Command::Frame { path, addr } => frame(&path, addr),
         Command::High { path, addr } => high(&path, addr),
         Command::Structure { path, addr } => structure(&path, addr),
-        Command::Decompile { path, addr } => decompile(&path, addr),
+        Command::Decompile { path, addr, project } => decompile(&path, addr, project.as_deref()),
         Command::Types { path, addr } => types(&path, addr),
         Command::Census { path, top, intrinsics } => census(&path, top, intrinsics),
         Command::SsaCensus { path, states } => ssa_census(&path, states),
         Command::Incremental { path, patches } => incremental(&path, patches),
+        Command::Project { command } => match command {
+            ProjectCommand::New { path } => project_new(&path),
+            ProjectCommand::Open { path } => project_open(&path),
+            ProjectCommand::Add { project, image, pdb } => {
+                project_add(&project, &image, pdb.as_deref())
+            }
+            ProjectCommand::Rename { project, addr, name } => project_rename(&project, addr, &name),
+            ProjectCommand::Undo { project } => project_undo(&project),
+        },
     }
 }
 
@@ -176,12 +228,116 @@ fn open(path: &str) -> Result<(Vec<u8>, Database, ImageInput)> {
     Ok((file, db, img))
 }
 
-fn functions(path: &str) -> Result<()> {
+fn load_overlay(project: Option<&str>) -> Result<Option<BTreeMap<u64, String>>> {
+    let Some(path) = project else {
+        return Ok(None);
+    };
+    let p = Project::open(Path::new(path)).with_context(|| format!("opening {path}"))?;
+    Ok(Some(p.names().with_context(|| format!("reading overlay of {path}"))?))
+}
+
+fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
+    let Some(bytes) = img.pdb(db) else {
+        return BTreeMap::new();
+    };
+    match vect_symbols::pdb_functions(bytes, img.parsed(db).base()) {
+        Ok(fns) => fns.into_iter().map(|f| (f.addr, f.name)).collect(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn folded_names(
+    db: &Database,
+    img: ImageInput,
+    found: &[u64],
+    overlay: &BTreeMap<u64, String>,
+) -> BTreeMap<u64, String> {
+    let exports: BTreeMap<u64, String> =
+        img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect();
+    let pdb = pdb_names(db, img);
+    let mut addrs: Vec<u64> = found.to_vec();
+    addrs.extend(overlay.keys().copied());
+    addrs.sort_unstable();
+    addrs.dedup();
+    addrs
+        .into_iter()
+        .map(|addr| {
+            (
+                addr,
+                vect_print::folded_function_name(
+                    addr,
+                    overlay.get(&addr).map(String::as_str),
+                    exports.get(&addr).map(String::as_str),
+                    pdb.get(&addr).map(String::as_str),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn project_new(path: &str) -> Result<()> {
+    Project::create(Path::new(path))?;
+    println!("created {path}");
+    Ok(())
+}
+
+fn project_open(path: &str) -> Result<()> {
+    let p = Project::open(Path::new(path))?;
+    let images = p.images()?;
+    println!("{path}: {} images", images.len());
+    for img in &images {
+        let kind = img.kind.as_str();
+        match &img.pdb {
+            Some(pdb) => {
+                println!("  {}  {kind}  {}  pdb {}", img.id, img.path.display(), pdb.display())
+            }
+            None => println!("  {}  {kind}  {}", img.id, img.path.display()),
+        }
+    }
+    Ok(())
+}
+
+fn project_add(project: &str, image: &str, pdb: Option<&str>) -> Result<()> {
+    let p = Project::open(Path::new(project))?;
+    let sidecar = Path::new(image).with_extension("pdb");
+    let pdb_buf: Option<PathBuf> =
+        pdb.map(PathBuf::from).or_else(|| sidecar.is_file().then_some(sidecar));
+    let id = p.add_image(Path::new(image), pdb_buf.as_deref())?;
+    println!("added {id} {image}");
+    Ok(())
+}
+
+fn project_rename(project: &str, addr: u64, name: &str) -> Result<()> {
+    let p = Project::open(Path::new(project))?;
+    p.rename_function(addr, name)?;
+    println!("renamed {addr:#x} -> {name}");
+    Ok(())
+}
+
+fn project_undo(project: &str) -> Result<()> {
+    let p = Project::open(Path::new(project))?;
+    p.undo()?;
+    println!("undone");
+    Ok(())
+}
+
+fn functions(path: &str, project: Option<&str>) -> Result<()> {
+    let overlay = load_overlay(project)?;
     let (_, db, img) = open(path)?;
     let image = img.parsed(&db);
     let found = functions_of(&db, img);
 
-    print!("{}", vect_print::functions(path, image.bits(), image.base(), &found[..]));
+    match overlay {
+        Some(overlay) => {
+            let names = folded_names(&db, img, found, &overlay);
+            let rows: Vec<(u64, String)> =
+                found.iter().map(|&addr| (addr, names[&addr].clone())).collect();
+            print!("{}", vect_print::functions_named(path, image.bits(), image.base(), &rows));
+        }
+        None => {
+            print!("{}", vect_print::functions(path, image.bits(), image.base(), &found[..]));
+        }
+    }
     Ok(())
 }
 
@@ -317,14 +473,23 @@ fn structure(path: &str, addr: u64) -> Result<()> {
 
 /// Печать C функции — то же правило тотальности, что у `high`: не-код —
 /// ошибка, иначе текст даже при `done == false`.
-fn decompile(path: &str, addr: u64) -> Result<()> {
+fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
+    let overlay = load_overlay(project)?;
     let (_, db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
     }
     let bits = img.parsed(&db).bits();
-    print!("{}", vect_print::decompile_text(path, bits, addr, decompile_of(&db, img, f)));
+    let printed = match overlay {
+        Some(overlay) => {
+            let names = folded_names(&db, img, functions_of(&db, img), &overlay);
+            let p = decompile_with_names(&db, img, f, Some(&names));
+            vect_print::decompile_text(path, bits, addr, &p)
+        }
+        None => vect_print::decompile_text(path, bits, addr, decompile_of(&db, img, f)),
+    };
+    print!("{printed}");
     Ok(())
 }
 

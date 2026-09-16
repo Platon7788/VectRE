@@ -36,7 +36,7 @@
 //! PDB есть — `from_pdb` побеждает вывод (правило печати задачи 5). Битый
 //! PDB — `PdbTypes`, арена как без PDB.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame};
@@ -44,7 +44,7 @@ use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
 use vect_decomp::{
     Budget, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured,
-    build_structure, emit_c, infer, simplify, types_for_func,
+    build_structure, emit_c_named, infer, simplify, types_for_func,
 };
 use vect_ir::{OpCode, Operand, SsaFunc};
 use vect_types::{Field, Type, TypeId, TypeStore};
@@ -309,6 +309,17 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
 /// частичны.
 #[salsa::tracked(returns(ref))]
 pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Decompiled> {
+    decompile_with_names(db, img, f, None)
+}
+
+/// Печать C с опциональной картой имён. Overlay в salsa не пишется: карта —
+/// аргумент CLI/MCP, не вход базы.
+pub fn decompile_with_names<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+    names: Option<&BTreeMap<u64, String>>,
+) -> Partial<Decompiled> {
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -327,7 +338,7 @@ pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
     let sig = signature(db, img, f);
     let t = types(db, img, f);
     let bits = img.parsed(db).bits();
-    let emitted = emit_c(&h.value, &st.value, &sig.value, entry, bits, Some(&t.value));
+    let emitted = emit_c_named(&h.value, &st.value, &sig.value, entry, bits, Some(&t.value), names);
     let mut diagnostics = st.diagnostics.clone();
     if !t.diagnostics.is_empty() {
         diagnostics.extend(t.diagnostics.iter().cloned());

@@ -2,7 +2,8 @@
 //!
 //! Ядро чистое: базы и salsa не видно. Вход — уже построенные [`HighFunc`],
 //! [`Structured`] и [`Signature`]. Пустое дерево — `#include <stdint.h>` и
-//! `/* empty */`. Имя функции — `sub_{addr:X}`. Параметры — `a0`… по
+//! `/* empty */`. Имя функции — `sub_{addr:X}`, либо карта overlay/export/PDB.
+//! Параметры — `a0`… по
 //! [`VarOrigin::Param`]. Печатаются все [`Region`]; арифметика — с явным
 //! кастом размера, иначе промоции C ломают 8-битный wrap.
 //!
@@ -72,7 +73,21 @@ pub fn emit_c(
     bits: u32,
     types: Option<&TypeStore>,
 ) -> Decompiled {
-    let mut p = Printer::new(Abi::for_bits(bits), types);
+    emit_c_named(high, st, sig, addr, bits, types, None)
+}
+
+/// То же, что [`emit_c`], с опциональной картой имён (overlay ?? export ?? pdb).
+/// Нет ключа — `sub_{addr:X}`. Карту в salsa не кладут: её передаёт CLI/MCP.
+pub fn emit_c_named(
+    high: &HighFunc,
+    st: &Structured,
+    sig: &Signature,
+    addr: u64,
+    bits: u32,
+    types: Option<&TypeStore>,
+    names: Option<&BTreeMap<u64, String>>,
+) -> Decompiled {
+    let mut p = Printer::new(Abi::for_bits(bits), types, names);
     p.write("#include <stdint.h>\n");
     if bits == 32 {
         p.write(
@@ -474,7 +489,8 @@ fn emit_header(p: &mut Printer, high: &HighFunc, sig: &Signature, addr: u64) {
     };
     p.write(&ret_ty);
     p.write(" ");
-    p.write(&format!("sub_{addr:X}"));
+    let name = p.func_name(addr);
+    p.write(&name);
     p.write("(");
     for (i, param) in sig.params.iter().enumerate() {
         if i > 0 {
@@ -910,7 +926,10 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     p.write(" = ");
                 }
                 match target {
-                    CallTarget::Direct(a) => p.write(&format!("sub_{a:X}")),
+                    CallTarget::Direct(a) => {
+                        let name = p.func_name(*a);
+                        p.write(&name);
+                    }
                     CallTarget::Indirect(e) => {
                         p.write("(void(*)())(");
                         emit_expr(p, high, *e);
@@ -1460,12 +1479,17 @@ struct Printer<'a> {
     last_src: HashMap<VarId, ExprId>,
     emitted_labels: HashSet<u32>,
     types: Option<&'a TypeStore>,
+    names: Option<&'a BTreeMap<u64, String>>,
     param_ty: HashMap<usize, TypeId>,
     param_alias: crate::infer::ParamAliases,
 }
 
 impl<'a> Printer<'a> {
-    fn new(abi: Abi, types: Option<&'a TypeStore>) -> Self {
+    fn new(
+        abi: Abi,
+        types: Option<&'a TypeStore>,
+        names: Option<&'a BTreeMap<u64, String>>,
+    ) -> Self {
         Printer {
             text: String::new(),
             spans: Vec::new(),
@@ -1478,9 +1502,14 @@ impl<'a> Printer<'a> {
             last_src: HashMap::new(),
             emitted_labels: HashSet::new(),
             types,
+            names,
             param_ty: HashMap::new(),
             param_alias: crate::infer::ParamAliases::default(),
         }
+    }
+
+    fn func_name(&self, addr: u64) -> String {
+        self.names.and_then(|m| m.get(&addr)).cloned().unwrap_or_else(|| format!("sub_{addr:X}"))
     }
 
     fn write(&mut self, s: &str) {
