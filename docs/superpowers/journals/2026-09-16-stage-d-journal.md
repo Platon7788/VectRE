@@ -26,3 +26,18 @@ crates.io брал 4.3.
 Ворота: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
 -- -D warnings`, `cargo test -p vect-project`. Образы, rename, undo, MCP,
 remu64 — не эта задача.
+
+### Задача 2 — список образов
+
+`Project::add_image(path, pdb)` пишет таблицу `images` (id, path, kind
+`pe`|`minidump`, optional pdb, sha256 байтов файла). `images()` читает её
+после reopen. Kind — sniff `MZ`/`MDMP`, без `vect-image`/remu64. Нет файла
+на диске — `Error::MissingPath`, запись не добавляется и уже лежащие не
+стираются. Пропавший после persist путь остаётся в таблице.
+
+TDD: RED `added_image_survives_reopen` (stub `not implemented`). GREEN —
+`cond-x64-Od.exe` + pdb, sha256 совпадает с `sha2` по байтам; плюс missing
+path и minidump kind.
+
+Ворота: fmt, clippy workspace `-D warnings`, `cargo test -p vect-project`.
+Rename, undo, MCP, remu64 — не эта задача. salsa в redb нет.

@@ -8,6 +8,11 @@ license.workspace      = true
 publish.workspace      = true
 
 # Файл `*.vectre`: salsa не видит. Только входы в redb.
+# sha2 — контрольная сумма байтов образа, не содержимое salsa.
 [dependencies]
 redb.workspace      = true
+sha2.workspace      = true
 thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace      = true

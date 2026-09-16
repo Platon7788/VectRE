@@ -2710,6 +2710,7 @@ name = "vect-project"
 version = "0.1.0"
 dependencies = [
  "redb",
+ "sha2",
  "thiserror 2.0.20",
 ]
 

@@ -1,30 +1,77 @@
 //! Проект VectRE — файл `*.vectre` на redb, только входы.
 //!
 //! Salsa сюда не пишется: CFG/SSA пересчитываются из байтов. Здесь —
-//! [`Project::create`] / [`Project::open`] пустого проекта. Образы, overlay
-//! имён и undo — следующие задачи стадии D.
+//! [`Project::create`] / [`Project::open`] и список образов (`add_image`).
+//! Overlay имён и undo — следующие задачи стадии D.
 
 #![forbid(unsafe_code)]
 
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+
+use sha2::{Digest, Sha256};
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// id → (path, kind pe|minidump, optional pdb, sha256 bytes).
+type ImageRow = (&'static str, &'static str, Option<&'static str>, &'static [u8]);
+const IMAGES: TableDefinition<u64, ImageRow> = TableDefinition::new("images");
 const SCHEMA_VERSION: u64 = 1;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
+const KIND_PE: &str = "pe";
+const KIND_MINIDUMP: &str = "minidump";
+const MINIDUMP_MAGIC: &[u8] = b"MDMP";
+const PE_MAGIC: &[u8] = b"MZ";
 
-/// Почему `.vectre` не открылся или не создался.
+/// Почему `.vectre` не открылся или не создался, или образ не добавился.
 ///
-/// Один вариант: вызывающему нужно знать, что файл не проект, а подробность
-/// живёт в тексте. Битый или усечённый файл — ошибка, не паника.
+/// Битый или усечённый файл — ошибка, не паника. Нет пути на диске — ошибка,
+/// не wipe списка образов.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("not a usable .vectre: {0}")]
     NotAVectre(String),
+    #[error("image path missing: {0}")]
+    MissingPath(String),
+    #[error("not a PE or minidump: {0}")]
+    NotAnImage(String),
+}
+
+/// PE (`MZ`) или minidump (`MDMP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    Pe,
+    Minidump,
+}
+
+impl ImageKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pe => KIND_PE,
+            Self::Minidump => KIND_MINIDUMP,
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, Error> {
+        match s {
+            KIND_PE => Ok(Self::Pe),
+            KIND_MINIDUMP => Ok(Self::Minidump),
+            other => Err(Error::NotAVectre(format!("unknown image kind {other}"))),
+        }
+    }
+}
+
+/// Строка таблицы `images`: путь, kind, sidecar PDB, sha256 байтов файла.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRecord {
+    pub id: u64,
+    pub path: PathBuf,
+    pub kind: ImageKind,
+    pub pdb: Option<PathBuf>,
+    pub sha256: [u8; 32],
 }
 
 impl Error {
@@ -35,8 +82,6 @@ impl Error {
 
 /// Открытый проект: exclusive lock на файл, пока значение живо.
 pub struct Project {
-    /// Держим БД, чтобы файл оставался залоченным до drop; читают задачи 2–4.
-    #[allow(dead_code)]
     db: Database,
 }
 
@@ -74,6 +119,7 @@ impl Project {
             meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
             meta.insert(KEY_CREATED, created).map_err(Error::from_redb)?;
         }
+        txn.open_table(IMAGES).map_err(Error::from_redb)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db })
     }
@@ -94,5 +140,82 @@ impl Project {
             }
         }
         Ok(Self { db })
+    }
+
+    /// Записать путь образа и optional PDB. sha256 — хеш байтов файла.
+    pub fn add_image(&self, path: &Path, pdb: Option<&Path>) -> Result<u64, Error> {
+        let path_s = path_utf8(path)?.to_owned();
+        let bytes =
+            std::fs::read(path).map_err(|e| Error::MissingPath(format!("{path_s}: {e}")))?;
+        let kind = sniff_kind(&bytes).ok_or_else(|| Error::NotAnImage(path_s.clone()))?;
+        let pdb_s = match pdb {
+            Some(p) => {
+                if !p.is_file() {
+                    return Err(Error::MissingPath(p.display().to_string()));
+                }
+                Some(path_utf8(p)?.to_owned())
+            }
+            None => None,
+        };
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let id = {
+            let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+            let id = match table.last().map_err(Error::from_redb)? {
+                Some((k, _)) => k
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::NotAVectre("image id overflow".into()))?,
+                None => 1,
+            };
+            table
+                .insert(id, (path_s.as_str(), kind.as_str(), pdb_s.as_deref(), sha256.as_slice()))
+                .map_err(Error::from_redb)?;
+            id
+        };
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(id)
+    }
+
+    /// Список образов, как лежит в redb. Потерянный файл на диске не стирает запись.
+    pub fn images(&self) -> Result<Vec<ImageRecord>, Error> {
+        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let table = match txn.open_table(IMAGES) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            let id = k.value();
+            let (stored_path, kind, pdb, sha) = v.value();
+            let sha256: [u8; 32] = sha
+                .try_into()
+                .map_err(|_| Error::NotAVectre(format!("image {id}: sha256 is not 32 bytes")))?;
+            out.push(ImageRecord {
+                id,
+                path: PathBuf::from(stored_path),
+                kind: ImageKind::parse(kind)?,
+                pdb: pdb.map(PathBuf::from),
+                sha256,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn path_utf8(path: &Path) -> Result<&str, Error> {
+    path.to_str().ok_or_else(|| Error::NotAnImage(format!("path is not UTF-8: {}", path.display())))
+}
+
+fn sniff_kind(bytes: &[u8]) -> Option<ImageKind> {
+    if bytes.starts_with(MINIDUMP_MAGIC) {
+        Some(ImageKind::Minidump)
+    } else if bytes.starts_with(PE_MAGIC) {
+        Some(ImageKind::Pe)
+    } else {
+        None
     }
 }
