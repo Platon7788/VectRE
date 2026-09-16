@@ -407,3 +407,34 @@ x86-O2/Od **85 / 231** как без рёбер (не ecx-scratch → новый
 (5 ok; 525 функций, 50 на странице, cfg 50, vir_ssa 1). `queries_test`,
 `snapshot_test` ok.
 
+### Закрытие фазы G
+
+HEAD `60ea71e` на `stage-g-deobf`. Задачи 1–6 Approved. Quality closeout,
+SSA/High/structure BranchInd, header-leaf, frame ceiling, signature floors,
+patch MZ-probe — Approved. Whole-branch Ready. Ворота фазы на `60ea71e`:
+`fmt --all --check`, clippy `--workspace --all-targets -D warnings`,
+`cargo test --workspace --exclude vect-db`, `cargo test -p vect-db --release`
+— OK 2026-09-16T18:10:55.
+
+MCP **31** (`deobf`). `high()` зовёт `vect_deobf`. trap_opaque / flatten / vm
+oracle3 = 0. 2′ unnamed **0**, 2″ unnamed **0**. remu64 не правили. GUI (E)
+не открывали.
+
+| Метрика | Число |
+|---|---|
+| MCP | **31** |
+| leftover High named | **11** |
+| named 2″ | **3** (`runargs` сошёлся) |
+| lua Goto unnamed | **0** |
+| lua-x86-Od FrameUnbalanced ceiling | **47** (`read_string`) |
+
+Долги (именованные, не потолок unnamed): unused High locals DCE landed;
+MBA без egg; C `return dest` на неразвёрнутом BranchInd; switch-* oracle3
+skip (тела case); Win64 `r8`/`r9` scratch в case как args; overlay всё ещё
+addr-only (D); Fastcall/.pdata; comments/redo; коммерческий VMP / H.
+
+## Merge
+
+`stage-g-deobf` → `master`. Дальше: E (UI по макету) или H — по решению
+владельца. Overlay `(image_id, rva)` — до мульти-вкладок.
+

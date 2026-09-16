@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>VectRE — оболочка: библиотека + рабочая поверхность</title>
+<style>
+  :root {
+    --bg: #0e1114;
+    --bg2: #161b20;
+    --bg3: #1c2329;
+    --line: #2a333c;
+    --text: #d7dde3;
+    --dim: #8b98a5;
+    --mute: #5c6b78;
+    --amber: #e0a04a;
+    --teal: #5ec8b8;
+    --red: #d36b6b;
+    --green: #7cb87c;
+    --tab: #12171b;
+    --sel: #243038;
+    --fn: #c9a06a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+  code, .mono { font-family: "Cascadia Code", "Consolas", ui-monospace, monospace; }
+  header {
+    padding: 28px 32px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; letter-spacing: .02em; }
+  header p { margin: 0; color: var(--dim); max-width: 72ch; }
+  .wrap { padding: 24px 32px 48px; display: grid; gap: 28px; }
+  .rule {
+    display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 12px;
+  }
+  .card {
+    background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .12em; color: var(--amber); }
+  .card p, .card li { color: var(--dim); font-size: 13px; }
+  .card ul { margin: 0; padding-left: 1.1em; }
+  .no { color: var(--red); }
+  .yes { color: var(--green); }
+
+  .chrome {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--bg2);
+    box-shadow: 0 24px 60px rgba(0,0,0,.45);
+  }
+  .titlebar {
+    height: 36px; display: flex; align-items: center; gap: 10px;
+    padding: 0 12px; background: #0b0e10; border-bottom: 1px solid var(--line);
+    font-size: 12px; color: var(--dim);
+  }
+  .dots { display: flex; gap: 6px; }
+  .dots i { width: 9px; height: 9px; border-radius: 50%; display: block; background: #3a4450; }
+  .shell { display: grid; grid-template-columns: 200px 228px 1fr; min-height: 520px; }
+  .fns {
+    background: #14191e; border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0;
+  }
+  .fns h4 {
+    margin: 10px 10px 6px; font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--mute);
+  }
+  .fns .filter {
+    margin: 0 10px 8px; background: #0b0e10; border: 1px solid var(--line); color: var(--text);
+    padding: 5px 8px; border-radius: 4px; font-size: 12px; width: calc(100% - 20px);
+  }
+  .fns .head, .fns .fn {
+    display: grid; grid-template-columns: 1fr 64px; gap: 4px; padding: 3px 10px;
+    font-family: Consolas, ui-monospace, monospace; font-size: 11.5px;
+  }
+  .fns .head { color: var(--mute); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+  .fns .fn { color: var(--dim); cursor: pointer; }
+  .fns .fn:hover { background: var(--sel); }
+  .fns .fn.on { background: var(--sel); color: var(--fn); border-left: 2px solid var(--amber); padding-left: 8px; }
+  .fns .fn .rva { color: var(--mute); text-align: right; }
+  .fns .fn.on .rva { color: var(--amber); }
+  .fns .meta { padding: 8px 10px; color: var(--mute); font-size: 11px; border-top: 1px solid var(--line); margin-top: auto; }
+  .lib {
+    background: var(--bg3); border-right: 1px solid var(--line); padding: 12px 0;
+    font-size: 13px;
+  }
+  .lib h4 {
+    margin: 0 12px 8px; font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--mute);
+  }
+  .lib .item { padding: 5px 12px; color: var(--dim); cursor: default; }
+  .lib .item.cur { background: var(--sel); color: var(--text); border-left: 2px solid var(--teal); padding-left: 10px; }
+  .lib .item small { display: block; color: var(--mute); font-size: 11px; }
+  .lib .file { padding-left: 22px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .lib .file.on { color: var(--teal); }
+
+  .work { display: flex; flex-direction: column; min-width: 0; }
+  .tabs { display: flex; gap: 0; background: var(--tab); border-bottom: 1px solid var(--line); }
+  .tab {
+    padding: 8px 14px; font-size: 12px; color: var(--mute); border-right: 1px solid var(--line);
+    cursor: pointer; user-select: none;
+  }
+  .tab.active { background: var(--bg2); color: var(--text); box-shadow: inset 0 -2px 0 var(--amber); }
+  .tab .kind { color: var(--mute); font-size: 10px; margin-left: 6px; }
+
+  .tiles {
+    display: grid; grid-template-columns: 1.1fr 1fr; grid-template-rows: 1fr 140px;
+    flex: 1; min-height: 0;
+  }
+  .pane { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 8px 10px; overflow: hidden; }
+  .pane:nth-child(2), .pane:nth-child(4) { border-right: none; }
+  .pane h5 {
+    margin: 0 0 6px; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--mute);
+  }
+  .listing .row { font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; color: var(--dim); white-space: nowrap; }
+  .listing .row.hit { background: #2a2418; color: var(--fn); }
+  .graph {
+    font-family: Consolas, monospace; font-size: 11px; color: var(--dim);
+  }
+  .box {
+    display: inline-block; border: 1px solid var(--line); padding: 4px 8px; margin: 4px; background: #12171b;
+  }
+  .box.cur { border-color: var(--amber); color: var(--amber); }
+  .pseudo { font-family: Consolas, monospace; font-size: 12px; color: #b7c4ce; }
+  .pseudo .kw { color: #6ea8d8; }
+  .pseudo .nm { color: var(--teal); cursor: pointer; text-decoration: underline; text-decoration-color: #2a5a54; }
+  .pseudo .cm { color: var(--mute); }
+  .hex { font-family: Consolas, monospace; font-size: 11px; color: var(--mute); }
+
+  .status {
+    height: 26px; display: flex; align-items: center; gap: 16px; padding: 0 12px;
+    border-top: 1px solid var(--line); font-size: 11px; color: var(--mute); background: #0b0e10;
+  }
+
+  .modes { display: flex; gap: 8px; margin: 8px 0 16px; }
+  button.mode {
+    background: var(--bg3); color: var(--dim); border: 1px solid var(--line);
+    padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  button.mode.on { color: var(--text); border-color: var(--teal); }
+  .hint { color: var(--dim); font-size: 13px; margin: 0 0 10px; }
+
+  .keys { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  table.keys { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.keys th, table.keys td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  table.keys th { color: var(--mute); font-weight: 500; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+  .kv { font-family: Consolas, monospace; font-size: 12px; background: #0b0e10; padding: 10px 12px; border-radius: 6px; }
+  .kv .k { color: var(--amber); }
+  .kv .v { color: var(--teal); }
+
+  .scratch .lib { opacity: .35; filter: grayscale(.4); }
+  footer { color: var(--mute); font-size: 12px; padding: 0 32px 32px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VectRE — не два окна Ghidra, а две роли в одном процессе</h1>
+  <p>Библиотека — какие файлы в проекте. <b style="color:var(--fn);font-weight:600">Functions</b> — функции <i>текущего</i> сэмпла. Вкладки — сэмплы. Клик по функции меняет listing/граф/C. Кликните <span class="mono" style="color:var(--teal)">bar.dll!Ord4</span> — прыжок в соседнюю dll.</p>
+</header>
+
+<div class="wrap">
+  <div class="rule">
+    <div class="card">
+      <h3>Список функций</h3>
+      <p class="yes">Колонка текущего образа (имя + RVA)</p>
+      <p class="no">Не общая куча на весь проект — иначе столкнутся DllMain</p>
+    </div>
+    <div class="card">
+      <h3>Единица вкладки</h3>
+      <p class="yes">Образ: exe / dll / sys / dmp</p>
+      <p class="no">Не функция — функция выбирается в списке</p>
+    </div>
+    <div class="card">
+      <h3>Единица плитки</h3>
+      <p class="yes">Вид текущей функции: listing, graph, C, hex</p>
+      <p class="no">Не вторая лента вкладок на каждую sub_*</p>
+    </div>
+    <div class="card">
+      <h3>Окна ОС</h3>
+      <p class="yes">Один HWND. Сплэш вырастает в это.</p>
+      <p class="no">Не Project Window + CodeBrowser как два приложения</p>
+    </div>
+  </div>
+
+  <div>
+    <p class="hint">Режим сессии. Библиотека всегда та же колонка — не второе окно.</p>
+    <div class="modes">
+      <button class="mode on" data-mode="project" type="button">Проект foo.vectre</button>
+      <button class="mode" data-mode="scratch" type="button">Один файл, без проекта</button>
+    </div>
+
+    <div class="chrome" id="chrome">
+      <div class="titlebar">
+        <span class="dots"><i></i><i></i><i></i></span>
+        <span id="title">VectRE — foo.vectre</span>
+      </div>
+      <div class="shell">
+        <aside class="lib" id="lib">
+          <h4>Проект</h4>
+          <div class="item cur">foo.vectre<small>3 образа · overlay · undo</small></div>
+          <h4>Сэмплы</h4>
+          <div class="file on" data-tab="exe">foo.exe <span style="color:var(--mute)">PE x64</span></div>
+          <div class="file" data-tab="dll">bar.dll <span style="color:var(--mute)">PE x64</span></div>
+          <div class="file" data-tab="dmp">crash.dmp <span style="color:var(--mute)">minidump</span></div>
+          <h4>Не в проекте</h4>
+          <div class="item"><small>System32 не подмешиваем.<br>Добавить файл — явно.</small></div>
+        </aside>
+        <aside class="fns" id="fns"></aside>
+        <section class="work">
+          <div class="tabs">
+            <div class="tab active" data-tab="exe">foo.exe<span class="kind">exe</span></div>
+            <div class="tab" data-tab="dll">bar.dll<span class="kind">dll</span></div>
+            <div class="tab" data-tab="dmp">crash.dmp<span class="kind">dmp</span></div>
+          </div>
+          <div class="tiles" id="tiles"></div>
+          <div class="status">
+            <span id="st-fn">fn parse_header  RVA 0x1240</span>
+            <span>ключ overlay: (img:foo, rva:1240) → parse_header</span>
+            <span>salsa: снимок, не синхрон из UI</span>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div class="keys">
+    <div class="card">
+      <h3>Ключ в redb — без имени</h3>
+      <div class="kv">
+        (<span class="k">image_id</span>, <span class="k">rva</span>) → <span class="v">name</span>
+      </div>
+      <p>Rename меняет значение, не ключ. Undo живёт. Две dll с DllMain не сталкиваются.</p>
+      <table class="keys">
+        <tr><th>Поле</th><th>Зачем</th></tr>
+        <tr><td class="mono">image_id</td><td>какой файл (sha256 за ним)</td></tr>
+        <tr><td class="mono">rva</td><td>где в файле (не VA / не ASLR)</td></tr>
+        <tr><td class="mono">name</td><td>только value: PDB / экспорт / overlay</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3>На экране — id + addr + name</h3>
+      <p>Вкладка, список функций, статусбар — подпись для человека, не ключ.</p>
+      <div class="kv" style="margin-top:8px">
+        bar.dll &nbsp; parse_header &nbsp; <span class="k">180001240</span>
+      </div>
+      <ul>
+        <li>Поиск по имени — вторичный индекс (несколько хитов).</li>
+        <li>Импорт: прыжок по (image_id соседа, rva экспорта).</li>
+        <li>Чужая сборка той же dll — другой image_id, не то же имя.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+<footer>Макет стадии E. Не живой egui. Пока G не в master, это раскладка, не код окна.</footer>
+
+<script>
+const images = {
+  exe: {
+    title: "VectRE — foo.vectre — foo.exe",
+    funcs: [
+      { id: "entry", name: "start", rva: "1000",
+        listing: [["140001000", "48 83 ec 28", "sub", "rsp, 28h", true], ["140001004", "e8 37 02", "call", "parse_header", false]],
+        graph: `<div class="box cur">start</div> → <div class="box">parse_header</div>`,
+        pseudo: `<span class="kw">void</span> <span class="nm">start</span>(void) {\n  parse_header(GetCommandLineW());\n}`,
+        hex: "00001000  48 83 ec 28 e8 37 02 00 00" },
+      { id: "parse", name: "parse_header", rva: "1240",
+        listing: [["140001240", "48 89 5c", "mov", "rbx, rcx", true], ["140001244", "e8 2b 00", "call", "bar.dll!Ord4", true], ["140001249", "85 c0", "test", "eax, eax", false], ["14000124b", "74 0c", "je", "loc_140001259", false]],
+        graph: `<div class="box cur">entry</div> → <div class="box">call Ord4</div> → <div class="box">ret</div>`,
+        pseudo: `<span class="kw">int</span> <span class="nm">parse_header</span>(<span class="kw">void</span> *buf) {\n  <span class="kw">int</span> s = <span class="nm" data-jump="dll">bar.dll!Ord4</span>(buf);\n  <span class="kw">if</span> (s == 0) <span class="kw">return</span> -1;\n  <span class="kw">return</span> s;\n}`,
+        hex: "00001240  48 89 5c 24 08 e8 2b 00 00 00 85 c0 74 0c" },
+      { id: "crc", name: "crc32", rva: "1300",
+        listing: [["140001300", "33 c0", "xor", "eax, eax", true], ["140001302", "c3", "ret", "", false]],
+        graph: `<div class="box cur">crc32</div>`,
+        pseudo: `<span class="kw">uint32_t</span> <span class="nm">crc32</span>(<span class="kw">const</span> <span class="kw">void</span> *p, <span class="kw">size_t</span> n) {\n  <span class="kw">return</span> 0;\n}`,
+        hex: "00001300  33 c0 c3" },
+    ]
+  },
+  dll: {
+    title: "VectRE — foo.vectre — bar.dll",
+    funcs: [
+      { id: "dllmain", name: "DllMain", rva: "1000",
+        listing: [["180001000", "b8 01 00", "mov", "eax, 1", true], ["180001005", "c3", "ret", "", false]],
+        graph: `<div class="box cur">DllMain</div>`,
+        pseudo: `<span class="kw">BOOL</span> <span class="nm">DllMain</span>(HINSTANCE, DWORD, void *) {\n  <span class="kw">return</span> TRUE;\n}`,
+        hex: "00001000  b8 01 00 00 00 c3" },
+      { id: "ord4", name: "parse_chunk", rva: "0C10",
+        listing: [["180000c10", "55", "push", "rbp", true], ["180000c11", "48 8b ec", "mov", "rbp, rsp", true], ["180000c14", "8b 01", "mov", "eax, [rcx]", false]],
+        graph: `<div class="box cur">Ord4</div> → <div class="box">ret</div>`,
+        pseudo: `<span class="kw">int</span> <span class="nm">parse_chunk</span>(<span class="kw">void</span> *buf) {\n  <span class="cm">/* экспорт Ord4; overlay: parse_chunk */</span>\n  <span class="kw">return</span> *(<span class="kw">int</span>*)buf;\n}`,
+        hex: "00000c10  55 48 8b ec 8b 01 c3" },
+    ]
+  },
+  dmp: {
+    title: "VectRE — foo.vectre — crash.dmp",
+    funcs: [
+      { id: "mapped", name: "(mapped page)", rva: "1000",
+        listing: [["00001000", "?? ??", "db", "mapped", false], ["00001002", "", "", "нет в дампе — Partial", false]],
+        graph: null,
+        pseudo: `<span class="cm">/* minidump: только mapped ranges */</span>\n<span class="cm">/* вызов из dmp — стадия H */</span>`,
+        hex: "mapped  4d 5a 90 00  ..." },
+    ]
+  }
+};
+
+let curTab = "exe";
+let curFn = "parse";
+
+function listingHtml(rows) {
+  return rows.map(r =>
+    `<div class="row${r[4] ? " hit" : ""}"><span style="color:#6a7a88">${r[0]}</span>  ${r[1].padEnd(10)}  ${r[2]} ${r[3]}</div>`
+  ).join("");
+}
+
+function fnOf(tab, id) {
+  const img = images[tab];
+  return img.funcs.find(f => f.id === id) || img.funcs[0];
+}
+
+function renderFns(tab, fnId, q) {
+  const img = images[tab];
+  const qq = (q || "").toLowerCase();
+  const rows = img.funcs.filter(f => !qq || f.name.toLowerCase().includes(qq) || f.rva.includes(qq));
+  document.getElementById("fns").innerHTML = `
+    <h4>Functions · ${tab === "exe" ? "foo.exe" : tab === "dll" ? "bar.dll" : "crash.dmp"}</h4>
+    <input class="filter" id="fnq" placeholder="фильтр имени / rva" value="${q || ""}" />
+    <div class="head"><span>name</span><span style="text-align:right">rva</span></div>
+    ${rows.map(f => `<div class="fn${f.id === fnId ? " on" : ""}" data-fn="${f.id}"><span>${f.name}</span><span class="rva">${f.rva}</span></div>`).join("")}
+    <div class="meta">${img.funcs.length} в этом образе · ключ (image, rva)</div>`;
+  document.getElementById("fnq").addEventListener("input", e => renderFns(tab, fnId, e.target.value));
+  document.querySelectorAll(".fns .fn").forEach(el => {
+    el.addEventListener("click", () => render(tab, el.dataset.fn));
+  });
+}
+
+function render(tab, fnId) {
+  curTab = tab;
+  const img = images[tab];
+  const fn = fnOf(tab, fnId || curFn);
+  curFn = fn.id;
+  document.getElementById("title").textContent = img.title;
+  document.getElementById("st-fn").textContent = `fn ${fn.name}  RVA 0x${fn.rva}  ·  overlay (${tab},${fn.rva}) → ${fn.name}`;
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === tab));
+  document.querySelectorAll(".lib .file").forEach(f => f.classList.toggle("on", f.dataset.tab === tab));
+  renderFns(tab, fn.id, "");
+  const graph = fn.graph
+    ? fn.graph
+    : `<span class="mono">нет CFG: страница не исполнялась</span>`;
+  document.getElementById("tiles").innerHTML = `
+    <div class="pane listing"><h5>Listing</h5>${listingHtml(fn.listing)}</div>
+    <div class="pane graph"><h5>Graph</h5><div>${graph}</div></div>
+    <div class="pane"><h5>Pseudocode</h5><pre class="pseudo">${fn.pseudo}</pre></div>
+    <div class="pane hex"><h5>Hex</h5>${fn.hex}</div>`;
+  document.querySelectorAll("[data-jump]").forEach(el => {
+    el.addEventListener("click", () => render(el.dataset.jump, "ord4"));
+  });
+}
+
+document.querySelectorAll(".tab, .lib .file").forEach(el => {
+  el.addEventListener("click", () => render(el.dataset.tab, images[el.dataset.tab].funcs[0].id));
+});
+
+document.querySelectorAll("button.mode").forEach(b => {
+  b.addEventListener("click", () => {
+    document.querySelectorAll("button.mode").forEach(x => x.classList.remove("on"));
+    b.classList.add("on");
+    const scratch = b.dataset.mode === "scratch";
+    document.getElementById("chrome").classList.toggle("scratch", scratch);
+    document.getElementById("title").textContent = scratch
+      ? "VectRE — foo.exe (без проекта)"
+      : images.exe.title;
+  });
+});
+
+render("exe", "parse");
+</script>
+</body>
+</html>
