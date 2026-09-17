@@ -58,6 +58,16 @@ pub fn hero_crest() -> Color32 {
     NXT_DARK.hero_crest.to_color32()
 }
 
+#[must_use]
+pub fn ok() -> Color32 {
+    NXT_DARK.ok.to_color32()
+}
+
+#[must_use]
+pub fn accent() -> Color32 {
+    NXT_DARK.accent.to_color32()
+}
+
 /// Row / node selection wash. Same recipe as [`vect_theme::style::apply`].
 #[must_use]
 pub fn selection() -> Color32 {

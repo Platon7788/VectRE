@@ -24,7 +24,7 @@ use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
-    chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, selection, surface, warn,
+    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection, surface, warn,
 };
 use crate::tiles::{self, Pane};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
@@ -1040,10 +1040,10 @@ impl App {
                 self.error = Some(err);
                 self.invalidate_search();
             }
-            Msg::Functions { image_id, bits, base, rows } => {
+            Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.analysis.finish();
                 self.view.set_image_meta(image_id, bits, base);
-                self.view.set_functions(image_id, rows);
+                self.view.set_functions(image_id, rows, entry);
             }
             Msg::Snapshot { image_id, rva, snap } => {
                 self.analysis.finish();
@@ -1479,14 +1479,15 @@ fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64
                 return;
             }
             let highlighted = view.highlighted_listing_addrs();
+            let entry_id = snap.cfg_entry;
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                draw_cfg(ui, &layout, highlighted, click);
+                draw_cfg(ui, &layout, highlighted, entry_id, click);
             });
         }
     }
 }
 
-fn cfg_node_rect(origin: egui::Pos2, x: u8, y: usize) -> egui::Rect {
+fn cfg_node_rect(origin: egui::Pos2, x: u16, y: usize) -> egui::Rect {
     let min = origin
         + egui::vec2(
             CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X),
@@ -1495,15 +1496,33 @@ fn cfg_node_rect(origin: egui::Pos2, x: u8, y: usize) -> egui::Rect {
     egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, CFG_NODE_H))
 }
 
+fn cfg_edge_color(kind: crate::view::CfgEdgeKind) -> egui::Color32 {
+    use crate::view::CfgEdgeKind::*;
+    match kind {
+        Taken => ok(),
+        Fall => accent(),
+        Uncond => hero_crest(),
+        Back => warn(),
+    }
+}
+
 fn draw_cfg(
     ui: &mut Ui,
     layout: &crate::view::CfgLayout,
     highlighted: &[u64],
+    entry_id: Option<u32>,
     click: &mut Option<u64>,
 ) {
     let rows = layout.nodes.iter().map(|n| n.y).max().unwrap_or(0).saturating_add(1);
+    let cols = layout
+        .nodes
+        .iter()
+        .map(|n| n.x as usize)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     let size = egui::vec2(
-        CFG_MARGIN * 2.0 + CFG_NODE_W * 2.0 + CFG_GAP_X,
+        CFG_MARGIN * 2.0 + cols as f32 * (CFG_NODE_W + CFG_GAP_X) - CFG_GAP_X,
         CFG_MARGIN * 2.0 + rows as f32 * (CFG_NODE_H + CFG_GAP_Y) - CFG_GAP_Y,
     );
     let (canvas, _) = ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::hover());
@@ -1512,18 +1531,26 @@ fn draw_cfg(
     for node in &layout.nodes {
         rect_of.insert(node.id, cfg_node_rect(origin, node.x, node.y));
     }
-    for edge in &layout.edges {
+    for (ei, edge) in layout.edges.iter().enumerate() {
         let Some(from) = rect_of.get(&edge.from) else {
             continue;
         };
         let Some(to) = rect_of.get(&edge.to) else {
             continue;
         };
-        let color = if edge.back { warn() } else { hero_crest() };
-        ui.painter().line_segment(
-            [egui::pos2(from.center().x, from.bottom()), egui::pos2(to.center().x, to.top())],
-            Stroke::new(1.0, color),
-        );
+        let color = cfg_edge_color(edge.kind);
+        let stroke = Stroke::new(if edge.kind == crate::view::CfgEdgeKind::Back { 1.5 } else { 1.25 }, color);
+        // Orthogonal route: down → sideways → down. Nudge mid-Y per edge to reduce overlaps.
+        let nudge = ((ei % 5) as f32 - 2.0) * 3.0;
+        let y1 = from.bottom();
+        let y2 = to.top();
+        let mid_y = (y1 + y2) * 0.5 + nudge;
+        let x1 = from.center().x;
+        let x2 = to.center().x;
+        let painter = ui.painter();
+        painter.line_segment([egui::pos2(x1, y1), egui::pos2(x1, mid_y)], stroke);
+        painter.line_segment([egui::pos2(x1, mid_y), egui::pos2(x2, mid_y)], stroke);
+        painter.line_segment([egui::pos2(x2, mid_y), egui::pos2(x2, y2)], stroke);
     }
     for node in &layout.nodes {
         let Some(&rect) = rect_of.get(&node.id) else {
@@ -1531,15 +1558,27 @@ fn draw_cfg(
         };
         let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
         let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
+        let is_entry = entry_id == Some(node.id);
         let fill = if on || resp.hovered() { selection() } else { chrome_bg() };
-        let stroke = if on { Stroke::new(1.0, warn()) } else { Stroke::new(1.0, hair()) };
+        let stroke = if is_entry {
+            Stroke::new(2.0, ok())
+        } else if on {
+            Stroke::new(1.0, warn())
+        } else {
+            Stroke::new(1.0, hair())
+        };
         ui.painter().rect(rect, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside);
+        let label = if is_entry {
+            format!("EP {:#x}", node.start)
+        } else {
+            format!("{:#x}", node.start)
+        };
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            format!("{:#x}", node.start),
-            FontId::monospace(11.0),
-            if on { warn() } else { ink_dim() },
+            label,
+            FontId::monospace(if is_entry { 10.0 } else { 11.0 }),
+            if is_entry { ok() } else if on { warn() } else { ink_dim() },
         );
         if resp.clicked() {
             *click = Some(node.start);
@@ -1885,7 +1924,7 @@ mod tests {
         app.search_mode = SearchMode::String;
 
         app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
-        app.view.set_functions(id, vec![main_row()]);
+        app.view.set_functions(id, vec![main_row()], None);
         app.request_search();
         let seq_first = app.search_seq;
         assert!(seq_first > 0);
@@ -1911,7 +1950,7 @@ mod tests {
         app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
         assert!(app.view.search().is_none(), "stale seq ignored");
 
-        app.view.set_functions(id, vec![main_row()]);
+        app.view.set_functions(id, vec![main_row()], None);
         assert!(search_should_send(
             app.last_search.as_ref(),
             id,
@@ -1988,10 +2027,7 @@ mod tests {
             bits: 64,
             base,
         });
-        view.set_functions(
-            1,
-            vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)],
-        );
+        view.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)], None);
         view.set_snapshot(
             1,
             0x1000,

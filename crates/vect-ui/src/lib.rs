@@ -32,7 +32,7 @@ mod worker;
 use std::path::PathBuf;
 
 pub use view::{
-    CSpan, CfgBlock, CfgEdge, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
+    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
     ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, ViewStatus, XrefRow,
     layout_cfg, parse_import_ref, rva_of,
 };

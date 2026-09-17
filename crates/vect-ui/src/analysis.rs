@@ -175,11 +175,17 @@ pub(crate) fn paint_status_strip(
     let fill = egui::Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
     painter.rect_filled(fill, 3.0, tokens.hero_crest.to_color32());
 
-    let label = format!(
-        "{} · {}",
-        locale.t(Key::AnalysisBusy),
-        locale.t(cur.phase.key())
-    );
+    let phase = locale.t(cur.phase.key());
+    let label = if cur.detail.is_empty() {
+        format!("{} · {}", locale.t(Key::AnalysisBusy), phase)
+    } else {
+        let detail = if cur.detail.len() > 28 {
+            format!("{}…", &cur.detail.chars().take(27).collect::<String>())
+        } else {
+            cur.detail.clone()
+        };
+        format!("{} · {} · {}", locale.t(Key::AnalysisBusy), phase, detail)
+    };
     let text_pos = egui::pos2(track.right() + 8.0, bar_rect.center().y);
     painter.text(
         text_pos,

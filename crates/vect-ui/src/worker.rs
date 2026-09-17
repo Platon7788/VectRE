@@ -75,7 +75,7 @@ pub enum Msg {
     OpenFailed { err: String },
     AddedImage { image: ImageTab },
     RemovedImage { image_id: u64 },
-    Functions { image_id: u64, bits: u32, base: u64, rows: Vec<FunctionRow> },
+    Functions { image_id: u64, bits: u32, base: u64, entry: Option<u64>, rows: Vec<FunctionRow> },
     Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
     Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
     SearchFailed { image_id: u64, seq: u64, err: String },
@@ -160,6 +160,7 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                             image_id,
                             bits: loaded.bits,
                             base: loaded.base,
+                            entry: loaded.entry,
                             rows: loaded.rows,
                         };
                         opened.insert(image_id, loaded.opened);
@@ -299,6 +300,7 @@ struct Loaded {
     rows: Vec<FunctionRow>,
     bits: u32,
     base: u64,
+    entry: Option<u64>,
 }
 
 fn load_functions<F>(
@@ -323,6 +325,7 @@ where
     let parsed = img.parsed(&db);
     let bits = parsed.bits();
     let base = parsed.base();
+    let entry = parsed.entry_point();
     report(AnalysisPhase::Functions, Some(0.40), shown.clone());
     let found = functions_of(&db, img);
     let exports: BTreeMap<u64, String> =
@@ -346,7 +349,7 @@ where
             )
         })
         .collect();
-    Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base })
+    Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base, entry })
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {

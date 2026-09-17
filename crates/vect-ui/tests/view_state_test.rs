@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use vect_project::ImageKind;
 use vect_ui::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn, LoadState,
-    SearchHit, ViewState, ViewStatus, XrefRow, layout_cfg, parse_import_ref, rva_of,
+    CfgEdgeKind, SearchHit, ViewState, ViewStatus, XrefRow, layout_cfg, parse_import_ref, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -41,9 +41,8 @@ fn two_images_two_tabs_functions_scoped_to_current() {
         vec![
             row(base + 0x1000, base, Some("DllMain")),
             row(base + 0x2000, base, Some("foo_export")),
-        ],
-    );
-    view.set_functions(2, vec![row(base + 0x1000, base, Some("DllMain"))]);
+        ], None);
+    view.set_functions(2, vec![row(base + 0x1000, base, Some("DllMain"))], None);
 
     let LoadState::Ready(rows) = view.current_functions().unwrap() else {
         panic!("functions of tab 1");
@@ -66,7 +65,7 @@ fn click_changes_current_rva() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
     view.set_scratch(tab(1, "foo.exe", base));
-    view.set_functions(1, vec![row(base + 0x1000, base, None), row(base + 0x2A00, base, None)]);
+    view.set_functions(1, vec![row(base + 0x1000, base, None), row(base + 0x2A00, base, None)], None);
     assert_eq!(view.current_rva(), Some(0x1000));
     assert!(view.select_function(0x2A00));
     assert_eq!(view.current_rva(), Some(0x2A00));
@@ -101,8 +100,8 @@ fn overlay_names_are_per_image_id_and_rva_not_va() {
     // Тот же номер, что VA, на образе A не ищется как overlay-ключ.
     assert_eq!(view.overlay_name(1, va_a), None);
 
-    view.set_functions(1, vec![a]);
-    view.set_functions(2, vec![b]);
+    view.set_functions(1, vec![a], None);
+    view.set_functions(2, vec![b], None);
     view.select_tab(1);
     assert_eq!(view.current_row().unwrap().name, "alpha");
     view.select_tab(2);
@@ -116,8 +115,7 @@ fn snapshot_follows_current_function() {
     view.set_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
-    );
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))], None);
     view.set_snapshot(
         1,
         0x1000,
@@ -164,7 +162,7 @@ fn view_with_snap(snap: FunctionSnapshot) -> ViewState {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
     view.set_scratch(tab(1, "foo.exe", base));
-    view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))]);
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
     view.set_snapshot(1, 0x1000, snap);
     view
 }
@@ -213,8 +211,7 @@ fn selecting_another_function_clears_span_highlight() {
         view_with_snap(snap_with_spans(vec![CSpan { line: 3, addrs: vec![0x1400_1244] }]));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
-    );
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))], None);
     assert_eq!(view.select_c_line(3), vec![0x1400_1244]);
     assert!(view.select_function(0x2000));
     assert!(view.highlighted_listing_addrs().is_empty());
@@ -264,7 +261,7 @@ fn empty_cfg_is_placeholder_not_a_fake_graph() {
 }
 
 #[test]
-fn layered_layout_y_is_rpo_x_is_taken_vs_fall() {
+fn layered_layout_y_is_rpo_and_branch_kinds() {
     // succs[0] taken, succs[1] fall. DFS visits taken first.
     // postorder: 3, 1, 2, 0 → RPO: 0, 2, 1, 3.
     let cfg = vec![
@@ -279,9 +276,22 @@ fn layered_layout_y_is_rpo_x_is_taken_vs_fall() {
     assert_eq!(node(2).y, 1);
     assert_eq!(node(1).y, 2);
     assert_eq!(node(3).y, 3);
-    assert_eq!(node(1).x, 0, "taken");
-    assert_eq!(node(2).x, 1, "fall");
-    assert!(layout.edges.iter().all(|e| !e.back));
+    let mut seen = std::collections::BTreeSet::new();
+    for n in &layout.nodes {
+        assert!(seen.insert((n.y, n.x)), "overlap at layer {} slot {}", n.y, n.x);
+    }
+    let kind = |f: u32, to: u32| {
+        layout
+            .edges
+            .iter()
+            .find(|e| e.from == f && e.to == to)
+            .map(|e| e.kind)
+            .expect("edge")
+    };
+    assert_eq!(kind(0, 1), CfgEdgeKind::Taken);
+    assert_eq!(kind(0, 2), CfgEdgeKind::Fall);
+    assert_eq!(kind(1, 3), CfgEdgeKind::Uncond);
+    assert_eq!(kind(2, 3), CfgEdgeKind::Uncond);
 }
 
 #[test]
@@ -290,9 +300,9 @@ fn back_edge_when_succ_rpo_leq_from_rpo() {
         vec![block(0, 0x1000, vec![1]), block(1, 0x1010, vec![0, 2]), block(2, 0x1020, vec![])];
     let layout = layout_cfg(&cfg, Some(0));
     let back = layout.edges.iter().find(|e| e.from == 1 && e.to == 0).expect("back-edge");
-    assert!(back.back);
+    assert_eq!(back.kind, CfgEdgeKind::Back);
     let fall = layout.edges.iter().find(|e| e.from == 1 && e.to == 2).expect("fall");
-    assert!(!fall.back);
+    assert_eq!(fall.kind, CfgEdgeKind::Fall);
 }
 
 #[test]
@@ -302,8 +312,7 @@ fn click_code_xref_selects_that_function_same_image() {
     view.set_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
-    );
+        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))], None);
     view.set_snapshot(
         1,
         0x1000,
@@ -343,8 +352,7 @@ fn click_search_hit_selects_containing_function_and_listing() {
     view.set_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
-    );
+        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))], None);
     view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "list".into(), ..Default::default() });
     let hit = SearchHit {
         addr: base + 0x2010,
@@ -366,14 +374,13 @@ fn click_import_of_sibling_selects_that_tab_and_function() {
         PathBuf::from("foo.vectre"),
         vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
     );
-    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))], None);
     view.set_functions(
         2,
         vec![
             row(base + 0x1000, base, Some("DllMain")),
             row(base + 0x2000, base, Some("foo_export")),
-        ],
-    );
+        ], None);
     assert_eq!(view.current_tab(), Some(1));
     assert!(view.click_import("bar.dll!foo_export"));
     assert_eq!(view.current_tab(), Some(2));
@@ -390,11 +397,10 @@ fn click_import_ordn_selects_ordinal_export() {
         PathBuf::from("foo.vectre"),
         vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
     );
-    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))], None);
     view.set_functions(
         2,
-        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"), None)],
-    );
+        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"), None)], None);
     assert!(view.click_import("bar.dll!Ord4"));
     assert_eq!(view.current_tab(), Some(2));
     assert_eq!(view.current_rva(), Some(0x4000));
@@ -409,8 +415,8 @@ fn click_import_not_in_project_sets_status_and_does_not_open_system32() {
         PathBuf::from("foo.vectre"),
         vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
     );
-    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
-    view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))]);
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))], None);
+    view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))], None);
     assert!(!view.click_import("KERNEL32.dll!GetProcAddress"));
     assert_eq!(view.status(), Some(ViewStatus::NotInProject));
     assert_eq!(view.current_tab(), Some(1));
@@ -425,8 +431,8 @@ fn click_import_in_c_line_of_sibling_switches_tab() {
         PathBuf::from("foo.vectre"),
         vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
     );
-    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
-    view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))]);
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))], None);
+    view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))], None);
     view.set_snapshot(
         1,
         0x1000,

@@ -190,11 +190,6 @@ pub enum Key {
     ProjectRecent,
     ProjectRecentEmpty,
     ProjectNew,
-    ProjectOpen,
-    ProjectOpenFile,
-    ProjectName,
-    ProjectPath,
-    ProjectPathHint,
     ProjectCreate,
     SettingsBrowse,
     HomeTitle,
@@ -320,11 +315,6 @@ impl Key {
         Self::ProjectRecent,
         Self::ProjectRecentEmpty,
         Self::ProjectNew,
-        Self::ProjectOpen,
-        Self::ProjectOpenFile,
-        Self::ProjectName,
-        Self::ProjectPath,
-        Self::ProjectPathHint,
         Self::ProjectCreate,
         Self::SettingsBrowse,
         Self::HomeTitle,
@@ -463,11 +453,6 @@ impl Key {
             Self::ProjectRecent => ("Недавние", "Recent"),
             Self::ProjectRecentEmpty => ("Пока нет недавних проектов", "No recent projects yet"),
             Self::ProjectNew => ("Новый проект", "New project"),
-            Self::ProjectOpen => ("Открыть проект", "Open project"),
-            Self::ProjectOpenFile => ("Открыть файл", "Open file"),
-            Self::ProjectName => ("Имя", "Name"),
-            Self::ProjectPath => ("Путь", "Path"),
-            Self::ProjectPathHint => ("Полный путь к .vectre или PE/dmp", "Full path to .vectre or PE/dmp"),
             Self::ProjectCreate => ("Создать", "Create"),
             Self::SettingsBrowse => ("Обзор…", "Browse…"),
             Self::HomeTitle => ("Нет открытых образов", "No images open"),
@@ -570,7 +555,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 124);
+        assert_eq!(Key::ALL.len(), 119);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

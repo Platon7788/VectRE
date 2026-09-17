@@ -119,23 +119,35 @@ pub struct CfgBlock {
     pub succs: Vec<u32>,
 }
 
-/// Узел слоёной раскладки: Y — индекс reverse-postorder, X — 0/1 у двух
-/// преемников (взятая / fall).
+/// Узел слоёной раскладки: Y — слой (RPO), X — слот внутри слоя.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfgNode {
     pub id: u32,
     pub start: u64,
     pub end: u64,
-    pub x: u8,
+    pub x: u16,
     pub y: usize,
 }
 
-/// Дуга CFG. `back` — succ.RPO ≤ from.RPO (цикл, не Sugiyama).
+/// Семантика дуги для отрисовки (цвета / подписи).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfgEdgeKind {
+    /// Единственный преемник (jmp / fall без ветвления).
+    Uncond,
+    /// `succs[0]` — взятая ветвь (true / taken).
+    Taken,
+    /// `succs[1]` — fall-through (false).
+    Fall,
+    /// Обратная дуга (цикл): RPO(to) ≤ RPO(from).
+    Back,
+}
+
+/// Дуга CFG с семантикой ветвления.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfgEdge {
     pub from: u32,
     pub to: u32,
-    pub back: bool,
+    pub kind: CfgEdgeKind,
 }
 
 /// Слоёная раскладка снимка CFG. Пустой граф — пустые `nodes`/`edges`, не
@@ -320,11 +332,27 @@ impl ViewState {
         self.functions.insert(image_id, LoadState::Loading);
     }
 
-    pub fn set_functions(&mut self, image_id: u64, rows: Vec<FunctionRow>) {
-        if !self.current_rva.contains_key(&image_id)
-            && let Some(first) = rows.first()
-        {
-            self.current_rva.insert(image_id, first.rva);
+    pub fn set_functions(
+        &mut self,
+        image_id: u64,
+        rows: Vec<FunctionRow>,
+        prefer_entry: Option<u64>,
+    ) {
+        if !self.current_rva.contains_key(&image_id) {
+            let rva = prefer_entry
+                .and_then(|entry| rows.iter().find(|r| r.addr == entry).map(|r| r.rva))
+                .or_else(|| {
+                    prefer_entry.and_then(|entry| {
+                        rows.iter()
+                            .filter(|r| r.addr <= entry)
+                            .max_by_key(|r| r.addr)
+                            .map(|r| r.rva)
+                    })
+                })
+                .or_else(|| rows.first().map(|r| r.rva));
+            if let Some(rva) = rva {
+                self.current_rva.insert(image_id, rva);
+            }
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
     }
@@ -656,16 +684,41 @@ pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
     let y_of: BTreeMap<u32, usize> =
         rpo.iter().copied().enumerate().map(|(y, id)| (id, y)).collect();
     let by_id: BTreeMap<u32, &CfgBlock> = blocks.iter().map(|b| (b.id, b)).collect();
-    let mut x_of: BTreeMap<u32, u8> = rpo.iter().copied().map(|id| (id, 0)).collect();
+
+    // Soft X: taken=0, fall=1 from binary branches; later packed per layer.
+    let mut soft_x: BTreeMap<u32, f32> = rpo.iter().copied().map(|id| (id, 0.0)).collect();
     for &id in &rpo {
         let Some(block) = by_id.get(&id) else {
             continue;
         };
         if let [taken, fall] = block.succs.as_slice() {
-            x_of.insert(*taken, 0);
-            x_of.insert(*fall, 1);
+            soft_x.insert(*taken, 0.0);
+            soft_x.insert(*fall, 1.0);
         }
     }
+
+    // Pack unique slots per layer, ordered by soft_x then id (stable, less overlap).
+    let mut by_layer: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for &id in &rpo {
+        let y = y_of.get(&id).copied().unwrap_or(0);
+        by_layer.entry(y).or_default().push(id);
+    }
+    let mut x_of: BTreeMap<u32, u16> = BTreeMap::new();
+    for (_y, ids) in &mut by_layer {
+        ids.sort_by(|a, b| {
+            soft_x
+                .get(a)
+                .copied()
+                .unwrap_or(0.0)
+                .partial_cmp(&soft_x.get(b).copied().unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(b))
+        });
+        for (slot, id) in ids.iter().enumerate() {
+            x_of.insert(*id, slot as u16);
+        }
+    }
+
     let nodes = rpo
         .iter()
         .filter_map(|id| {
@@ -679,17 +732,30 @@ pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
             })
         })
         .collect();
+
     let mut edges = Vec::new();
     for &id in &rpo {
         let Some(block) = by_id.get(&id) else {
             continue;
         };
         let from_y = y_of.get(&id).copied().unwrap_or(0);
-        for &succ in &block.succs {
+        let n = block.succs.len();
+        for (i, &succ) in block.succs.iter().enumerate() {
             let Some(&to_y) = y_of.get(&succ) else {
                 continue;
             };
-            edges.push(CfgEdge { from: id, to: succ, back: to_y <= from_y });
+            let kind = if to_y <= from_y {
+                CfgEdgeKind::Back
+            } else if n == 1 {
+                CfgEdgeKind::Uncond
+            } else if i == 0 {
+                CfgEdgeKind::Taken
+            } else if i == 1 {
+                CfgEdgeKind::Fall
+            } else {
+                CfgEdgeKind::Uncond
+            };
+            edges.push(CfgEdge { from: id, to: succ, kind });
         }
     }
     CfgLayout { nodes, edges }
