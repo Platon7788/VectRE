@@ -10,7 +10,7 @@ use egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
-use egui_tiles::{Behavior, TileId, Tree, UiResponse};
+use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
 use sha2::{Digest, Sha256};
 use vect_project::{FunctionIndex, FunctionIndexRow, ImageKind};
 
@@ -2093,6 +2093,7 @@ impl App {
             click_graph: None,
             click_hex: None,
             scroll_listing_to: self.listing_scroll_to,
+            show_pane_header: !tiles::is_single_leaf(&self.tiles),
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
@@ -2764,9 +2765,29 @@ struct PaneBehavior<'a> {
     click_hex: Option<u64>,
     /// When set, listing scrolls to this VA and clears it.
     scroll_listing_to: Option<u64>,
+    /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
+    show_pane_header: bool,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
+    fn simplification_options(&self) -> SimplificationOptions {
+        // Default already has `all_panes_must_have_tabs: false`. Keep it
+        // explicit so a lone Listing is never wrapped in a tab bar.
+        SimplificationOptions {
+            all_panes_must_have_tabs: false,
+            prune_single_child_tabs: true,
+            ..SimplificationOptions::default()
+        }
+    }
+
+    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+        if self.show_pane_header { 24.0 } else { 0.0 }
+    }
+
+    fn is_tile_draggable(&self, _tiles: &egui_tiles::Tiles<Pane>, _tile_id: TileId) -> bool {
+        self.show_pane_header
+    }
+
     fn tab_title_for_pane(&mut self, pane: &Pane) -> WidgetText {
         self.locale
             .t(match pane {
@@ -2779,13 +2800,17 @@ impl Behavior<Pane> for PaneBehavior<'_> {
     }
 
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut Pane) -> UiResponse {
-        let title = self.locale.t(match *pane {
-            Pane::Listing => Key::PaneListing,
-            Pane::Graph => Key::PaneGraph,
-            Pane::C => Key::PaneC,
-            Pane::Hex => Key::PaneHex,
-        });
-        let drag = pane_drag_header(ui, title);
+        let drag = if self.show_pane_header {
+            let title = self.locale.t(match *pane {
+                Pane::Listing => Key::PaneListing,
+                Pane::Graph => Key::PaneGraph,
+                Pane::C => Key::PaneC,
+                Pane::Hex => Key::PaneHex,
+            });
+            pane_drag_header(ui, title)
+        } else {
+            UiResponse::None
+        };
         match *pane {
             Pane::C => {
                 Frame::new()
@@ -3554,6 +3579,10 @@ fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
 }
 
+/// Maps a 0-based displayed row (when the decompile banner is still
+/// on screen) to a 1-based body line. The production C view is
+/// body-only (`c_body_only` + `displayed + 1`), so this is test-only.
+#[cfg(test)]
 fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
     let displayed = u32::try_from(index).ok()?.saturating_add(1);
     displayed.checked_sub(header_lines).filter(|&line| line >= 1)

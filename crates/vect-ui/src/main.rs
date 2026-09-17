@@ -5,7 +5,9 @@
 //! process does not allocate a console host (the black `cmd.exe` /
 //! ConHost window beside the GUI). Debug keeps the console so tracing
 //! and `eprintln!` stay visible. Fatal `vect_ui::run` errors still
-//! surface on release Windows via a MessageBox from the event loop.
+//! surface on release Windows via a MessageBox. Panics (`panic!` /
+//! unwrap / OOB) write `panic-YYYYMMDD-HHMMSS.log` under `<exe>/logs`
+//! and show a MessageBox on release Windows.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]

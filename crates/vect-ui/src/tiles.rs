@@ -89,6 +89,12 @@ fn has_required_panes(tree: &Tree<Pane>) -> bool {
     seen[pane_index(Pane::Listing)]
 }
 
+/// True when the dock has at most one pane leaf. No tab strip / || grip.
+#[must_use]
+pub(crate) fn is_single_leaf(tree: &Tree<Pane>) -> bool {
+    tree.tiles.tiles().filter(|t| matches!(t, Tile::Pane(_))).count() <= 1
+}
+
 fn pane_index(pane: Pane) -> usize {
     match pane {
         Pane::Listing => 0,
@@ -127,6 +133,17 @@ mod tests {
             Some(Tile::Pane(Pane::Listing)) => {}
             other => panic!("expected Listing root, got {other:?}"),
         }
+        assert!(is_single_leaf(&tree), "Listing-only dock hides tab chrome");
+    }
+
+    #[test]
+    fn split_dock_is_not_single_leaf() {
+        let mut tiles = Tiles::default();
+        let listing = tiles.insert_pane(Pane::Listing);
+        let graph = tiles.insert_pane(Pane::Graph);
+        let root = tiles.insert_horizontal_tile(vec![listing, graph]);
+        let tree = Tree::new(TREE_ID, root, tiles);
+        assert!(!is_single_leaf(&tree));
     }
 
     #[test]

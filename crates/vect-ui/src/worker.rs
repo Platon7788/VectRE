@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 #[cfg(test)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -209,7 +210,33 @@ impl Worker {
 fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
     let mut opened: BTreeMap<u64, Opened> = BTreeMap::new();
     while let Ok(job) = jobs.recv() {
-        let msg = match job {
+        let fail = panic_fallback(&job);
+        let msg = match catch_unwind(AssertUnwindSafe(|| handle_job(&mut opened, job, &msgs, &wake)))
+        {
+            Ok(msg) => msg,
+            Err(payload) => {
+                let err = format!(
+                    "worker panicked: {}",
+                    crate::panic_hook::payload_as_str(&*payload)
+                );
+                tracing::error!("{err}");
+                fail.into_msg(err)
+            }
+        };
+        if msgs.send(msg).is_err() {
+            break;
+        }
+        wake();
+    }
+}
+
+fn handle_job(
+    opened: &mut BTreeMap<u64, Opened>,
+    job: Job,
+    msgs: &Sender<Msg>,
+    wake: &impl Fn(),
+) -> Msg {
+    match job {
             Job::Open { path } => {
                 let _ = emit_progress(
                     &msgs,
@@ -394,11 +421,50 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                     Err(err) => Msg::SearchFailed { image_id, seq, err },
                 }
             }
-        };
-        if msgs.send(msg).is_err() {
-            break;
         }
-        wake();
+}
+
+enum PanicFallback {
+    OpenFailed,
+    SampleProbed(u64),
+    Failed { image_id: u64, rva: Option<u64> },
+    SearchFailed { image_id: u64, seq: u64 },
+    CatalogFailed { image_id: u64 },
+    FunctionIndexSaved { image_id: u64 },
+}
+
+fn panic_fallback(job: &Job) -> PanicFallback {
+    match job {
+        Job::Open { .. } | Job::AddImage { .. } | Job::RemoveImage { .. } => {
+            PanicFallback::OpenFailed
+        }
+        Job::ProbeSample { image_id, .. } => PanicFallback::SampleProbed(*image_id),
+        Job::LoadFunctions { image_id, .. } => {
+            PanicFallback::Failed { image_id: *image_id, rva: None }
+        }
+        Job::PersistFunctionIndex { image_id, .. } => {
+            PanicFallback::FunctionIndexSaved { image_id: *image_id }
+        }
+        Job::Snapshot { image_id, rva, .. } => {
+            PanicFallback::Failed { image_id: *image_id, rva: Some(*rva) }
+        }
+        Job::Search { image_id, seq, .. } => {
+            PanicFallback::SearchFailed { image_id: *image_id, seq: *seq }
+        }
+        Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
+    }
+}
+
+impl PanicFallback {
+    fn into_msg(self, err: String) -> Msg {
+        match self {
+            Self::OpenFailed => Msg::OpenFailed { err },
+            Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
+            Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
+            Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
+            Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
+            Self::FunctionIndexSaved { image_id } => Msg::FunctionIndexSaved { image_id },
+        }
     }
 }
 
