@@ -35,7 +35,10 @@ use rmcp::{ErrorData as McpError, RoleServer, tool, tool_router};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use vect_db::queries::{Function, cfg, disassembler, function_bounds, functions, vir_low};
-use vect_db::{Census, Database, Db as _, ImageInput, PageSource, Pattern, SsaCensus, StringKind};
+use vect_db::{
+    Census, Database, Db as _, ImageInput, PageSource, Pattern, SearchError, SearchMode,
+    SearchQuery, SsaCensus, StringKind,
+};
 use vect_db::{
     abi_of, decompile as decompile_of, decompile_with_names, frame as frame_of, high as high_of,
     signature as signature_of, structure as structure_of, types as types_of,
@@ -53,9 +56,9 @@ use args::{
     FrameOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut,
     HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened,
     ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs,
-    ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
-    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut,
-    TypesOut, VirOut, XrefOut, XrefsOut,
+    ReexecutedOut, RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut,
+    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
+    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -1033,6 +1036,62 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.read_xrefs(&image, addr, ctx.ct).await
+    }
+
+    #[tool(
+        name = "search",
+        description = "Поиск: name (функции+overlay), string, insn (листинг текущей функции), hex, pattern с `??`, comment (только overlay-имена); текст — как `vectre search`",
+        output_schema = schema_for_type::<SearchOut>()
+    )]
+    async fn search(
+        &self,
+        Parameters(SearchArgs { image, mode, query, addr }): Parameters<SearchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let mode: SearchMode = mode.parse().map_err(invalid)?;
+        if mode == SearchMode::Insn && addr.is_none() {
+            return Err(invalid(SearchError::NeedAddr));
+        }
+        let slot = self.slot(&image)?;
+        let path = slot.path.clone();
+        let overlay = self.ws.overlay_table(Path::new(&slot.path)).unwrap_or_default();
+        let answer = slot
+            .with_db(ctx.ct, move |db, img| -> Answer<SearchOut> {
+                let found = functions(db, img);
+                let names = fold_names(db, img, found, &overlay);
+                let q = SearchQuery {
+                    mode,
+                    query: &query,
+                    insn_addr: addr,
+                    names: &names,
+                    overlay: &overlay,
+                };
+                let hits = match vect_db::search(db, img, &q) {
+                    Ok(hits) => hits,
+                    Err(SearchError::NeedFunction { addr }) => {
+                        return Err(format!("{addr:#x} is not a function in {path}"));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                let text = vect_print::search(&path, mode, &query, &hits);
+                let items = hits
+                    .iter()
+                    .map(|h| SearchHitOut { addr: h.addr, preview: h.preview.clone() })
+                    .collect();
+                Ok((text, SearchOut { total: hits.len(), items }))
+            })
+            .await
+            .map_err(read_failed)?;
+        match answer {
+            Ok((text, value)) => both(text, &value),
+            Err(text) => {
+                if text.contains("is not a function in") {
+                    Ok(refused(text))
+                } else {
+                    Err(invalid(text))
+                }
+            }
+        }
     }
 
     #[tool(

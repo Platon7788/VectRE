@@ -1,4 +1,5 @@
-//! Рабочий поток: открытие образа и salsa-запросы `functions` / listing / decompile / `call_graph`.
+//! Рабочий поток: открытие образа и salsa-запросы `functions` / listing /
+//! decompile / `call_graph` / поиск.
 //!
 //! UI-поток этот модуль не зовёт синхронно — только шлёт `Job` и забирает
 //! `Msg`. После каждой `Msg` вызывается `wake`, чтобы поднять
@@ -14,14 +15,15 @@ use std::thread;
 
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
-    Database, ImageInput, Listing, call_graph, decompile_with_names, listing, open_with_pdb,
+    Database, ImageInput, Listing, SearchMode, SearchQuery, call_graph, decompile_with_names,
+    listing, open_with_pdb, search as search_db,
 };
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
 use crate::view::{
-    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, SCRATCH_IMAGE_ID,
-    XrefRow, rva_of,
+    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn,
+    SCRATCH_IMAGE_ID, SearchHit, XrefRow, rva_of,
 };
 
 pub struct Worker {
@@ -46,6 +48,15 @@ pub enum Job {
         rva: u64,
         names: BTreeMap<u64, String>,
     },
+    Search {
+        image_id: u64,
+        seq: u64,
+        mode: SearchMode,
+        query: String,
+        addr: Option<u64>,
+        overlay: BTreeMap<u64, String>,
+        names: BTreeMap<u64, String>,
+    },
 }
 
 pub enum Msg {
@@ -54,6 +65,8 @@ pub enum Msg {
     OpenFailed { err: String },
     Functions { image_id: u64, bits: u32, base: u64, rows: Vec<FunctionRow> },
     Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
+    Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
+    SearchFailed { image_id: u64, seq: u64, err: String },
     Failed { image_id: u64, rva: Option<u64>, err: String },
 }
 
@@ -112,6 +125,16 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                 match out {
                     Ok(snap) => Msg::Snapshot { image_id, rva, snap },
                     Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
+                }
+            }
+            Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
+                let out = match opened.get(&image_id) {
+                    Some(slot) => search_of(slot, mode, &query, addr, &overlay, &names),
+                    None => Err("image is not loaded".into()),
+                };
+                match out {
+                    Ok(hits) => Msg::Search { image_id, seq, hits },
+                    Err(err) => Msg::SearchFailed { image_id, seq, err },
                 }
             }
         };
@@ -227,7 +250,7 @@ fn snapshot_of(
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
     let listing_insns = listing_insns(listing);
-    let hex = hex_text(listing);
+    let hex_rows = hex_rows(listing);
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
     let cfg = graph
@@ -259,7 +282,7 @@ fn snapshot_of(
         c,
         c_header_lines: 1,
         spans,
-        hex,
+        hex_rows,
         cfg,
         cfg_entry,
         xrefs_from,
@@ -312,14 +335,66 @@ fn listing_text(addr: u64, listing: &Listing) -> String {
     text
 }
 
-fn hex_text(listing: &Listing) -> String {
-    let mut out = String::new();
+fn search_of(
+    slot: &Opened,
+    mode: SearchMode,
+    query: &str,
+    addr: Option<u64>,
+    overlay: &BTreeMap<u64, String>,
+    names: &BTreeMap<u64, String>,
+) -> Result<Vec<SearchHit>, String> {
+    let q = SearchQuery { mode, query, insn_addr: addr, names, overlay };
+    let hits = search_db(&slot.db, slot.img, &q).map_err(|e| e.to_string())?;
+    let base = slot.img.parsed(&slot.db).base();
+    Ok(hits
+        .into_iter()
+        .map(|h| SearchHit {
+            addr: h.addr,
+            rva: rva_of(h.addr, base),
+            preview: h.preview,
+            func_rva: h.func.map(|a| rva_of(a, base)),
+        })
+        .collect())
+}
+
+fn hex_rows(listing: &Listing) -> Vec<HexRow> {
+    let mut map = BTreeMap::new();
     for b in &listing.blocks {
         for i in &b.insns {
-            let _ = writeln!(out, "{:#018x}  {}", i.addr, hex_bytes(&i.bytes));
+            for (k, byte) in i.bytes.iter().enumerate() {
+                map.insert(i.addr + k as u64, *byte);
+            }
         }
     }
-    out
+    let Some((&first, _)) = map.first_key_value() else {
+        return Vec::new();
+    };
+    let last = *map.last_key_value().map(|(k, _)| k).unwrap_or(&first);
+    let mut rows = Vec::new();
+    let mut at = first & !0xf;
+    while at <= last {
+        let mut hex = String::new();
+        let mut ascii = String::new();
+        let mut n = 0u8;
+        for i in 0..16u64 {
+            if i > 0 {
+                hex.push(' ');
+            }
+            if let Some(&b) = map.get(&(at + i)) {
+                let _ = write!(hex, "{b:02X}");
+                ascii.push(if (0x20..=0x7e).contains(&b) { char::from(b) } else { '.' });
+                n += 1;
+            } else {
+                hex.push_str("  ");
+                ascii.push(' ');
+            }
+        }
+        if n > 0 {
+            rows.push(HexRow { addr: at, n, hex, ascii });
+        }
+        at += 16;
+    }
+    rows
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -468,5 +543,59 @@ mod tests {
             "main calls busy: {:?}",
             snap.xrefs_from
         );
+        assert!(!snap.hex_rows.is_empty(), "hex table of busy");
+        assert!(snap.hex_rows.iter().all(|r| !r.ascii.is_empty()), "{:?}", snap.hex_rows);
+    }
+
+    #[test]
+    fn search_string_and_hex_on_strings_corpus() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+            overlay: BTreeMap::new(),
+        });
+        let Msg::Functions { rows, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
+        else {
+            panic!("LoadFunctions");
+        };
+        worker.send(Job::Search {
+            image_id: SCRATCH_IMAGE_ID,
+            seq: 1,
+            mode: SearchMode::String,
+            query: "hello, world".into(),
+            addr: None,
+            overlay: BTreeMap::new(),
+            names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+        });
+        let Msg::Search { hits, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("search")
+        else {
+            panic!("Search");
+        };
+        let hit = hits.iter().find(|h| h.preview.contains("hello, world")).expect("string hit");
+        worker.send(Job::Search {
+            image_id: SCRATCH_IMAGE_ID,
+            seq: 2,
+            mode: SearchMode::Hex,
+            query: "68656c6c6f2c20776f726c64".into(),
+            addr: None,
+            overlay: BTreeMap::new(),
+            names: BTreeMap::new(),
+        });
+        let Msg::Search { hits, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("hex search")
+        else {
+            panic!("hex Search");
+        };
+        assert!(hits.iter().any(|h| h.addr == hit.addr), "hex {hits:?} missing {:#x}", hit.addr);
     }
 }

@@ -52,6 +52,24 @@ pub struct XrefRow {
     pub name: String,
 }
 
+/// Строка hex-таблицы текущей функции: 16 байт, `addr │ hex │ ascii`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HexRow {
+    pub addr: u64,
+    pub n: u8,
+    pub hex: String,
+    pub ascii: String,
+}
+
+/// Находка поиска: адрес, preview, содержащая функция (RVA), если есть.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub addr: u64,
+    pub rva: u64,
+    pub preview: String,
+    pub func_rva: Option<u64>,
+}
+
 impl FunctionRow {
     /// Overlay передаётся уже выбранным по `(image_id, rva)`, не по VA.
     pub fn folded(
@@ -128,8 +146,8 @@ pub struct CfgLayout {
     pub edges: Vec<CfgEdge>,
 }
 
-/// Текстовый снимок текущей функции: listing и C из принтеров, hex — байты
-/// инструкций листинга. Спаны B4 остаются в снимке — `decompile_text` их
+/// Текстовый снимок текущей функции: listing и C из принтеров, hex — строки
+/// таблицы байт функции. Спаны B4 остаются в снимке — `decompile_text` их
 /// отбрасывает. `cfg` — блоки запроса `cfg`, не листинг. `xrefs_from` /
 /// `xrefs_to` — code xrefs из `call_graph`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -140,7 +158,7 @@ pub struct FunctionSnapshot {
     /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).
     pub c_header_lines: u32,
     pub spans: Vec<CSpan>,
-    pub hex: String,
+    pub hex_rows: Vec<HexRow>,
     pub cfg: Vec<CfgBlock>,
     pub cfg_entry: Option<u32>,
     pub xrefs_from: Vec<XrefRow>,
@@ -159,6 +177,7 @@ pub struct ViewState {
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
+    search: Option<LoadState<Vec<SearchHit>>>,
 }
 
 impl ViewState {
@@ -193,6 +212,7 @@ impl ViewState {
         self.images = images;
         self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
+        self.search = None;
     }
 
     pub fn set_scratch(&mut self, image: ImageTab) {
@@ -201,6 +221,7 @@ impl ViewState {
         self.images = vec![image];
         self.current_tab = Some(id);
         self.clear_sync();
+        self.search = None;
     }
 
     pub fn select_tab(&mut self, image_id: u64) -> bool {
@@ -209,6 +230,7 @@ impl ViewState {
         }
         if self.current_tab != Some(image_id) {
             self.clear_sync();
+            self.search = None;
         }
         self.current_tab = Some(image_id);
         true
@@ -372,6 +394,34 @@ impl ViewState {
     /// Клик по блоку графа: тот же синхрон, что listing/C — `select_listing(start)`.
     pub fn select_graph_block(&mut self, start: u64) -> Vec<u32> {
         self.select_listing(start)
+    }
+
+    /// Клик по находке: содержащая функция, затем listing (hex подсветит строку).
+    pub fn select_search_hit(&mut self, hit: &SearchHit) -> Vec<u32> {
+        if let Some(rva) = hit.func_rva {
+            let _ = self.select_function(rva);
+        }
+        self.select_listing(hit.addr)
+    }
+
+    pub fn set_search_loading(&mut self) {
+        self.search = Some(LoadState::Loading);
+    }
+
+    pub fn set_search(&mut self, hits: Vec<SearchHit>) {
+        self.search = Some(LoadState::Ready(hits));
+    }
+
+    pub fn set_search_failed(&mut self, err: impl Into<String>) {
+        self.search = Some(LoadState::Failed(err.into()));
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search = None;
+    }
+
+    pub fn search(&self) -> Option<&LoadState<Vec<SearchHit>>> {
+        self.search.as_ref()
     }
 
     pub fn highlighted_listing_addrs(&self) -> &[u64] {

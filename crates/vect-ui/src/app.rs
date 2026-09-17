@@ -12,8 +12,10 @@ use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
 use vect_project::ImageKind;
 
+use vect_db::SearchMode;
+
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
-use crate::view::{FunctionSnapshot, LoadState, ViewState, layout_cfg};
+use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
 use crate::worker::{Job, Msg, Worker};
 
 const SPLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
@@ -38,7 +40,10 @@ pub struct App {
     view: ViewState,
     worker: Worker,
     tiles: Tree<Pane>,
-    filter: String,
+    search_mode: SearchMode,
+    search_query: String,
+    search_seq: u64,
+    last_search: Option<(u64, SearchMode, String, Option<u64>)>,
     error: Option<String>,
 }
 
@@ -54,7 +59,10 @@ impl App {
                 "vect_panes",
                 vec![Pane::Listing, Pane::Graph, Pane::C, Pane::Hex],
             ),
-            filter: String::new(),
+            search_mode: SearchMode::Name,
+            search_query: String::new(),
+            search_seq: 0,
+            last_search: None,
             error: None,
         }
     }
@@ -169,22 +177,83 @@ impl App {
     fn functions(&mut self, ui: &mut Ui) {
         ui.add_space(8.0);
         ui.label(RichText::new("FUNCTIONS").size(10.0).color(MUTE));
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("search_mode")
+                .selected_text(self.search_mode.as_str())
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for mode in SearchMode::ALL {
+                        ui.selectable_value(&mut self.search_mode, mode, mode.as_str());
+                    }
+                });
+        });
         ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("фильтр")
+            egui::TextEdit::singleline(&mut self.search_query)
+                .hint_text("поиск")
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("NAME").size(10.0).color(MUTE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("RVA").size(10.0).color(MUTE));
+        let searching = !self.search_query.trim().is_empty();
+        if searching {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("ADDR").size(10.0).color(MUTE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("PREVIEW").size(10.0).color(MUTE));
+                });
             });
-        });
-        let filter = self.filter.to_ascii_lowercase();
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("NAME").size(10.0).color(MUTE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("RVA").size(10.0).color(MUTE));
+                });
+            });
+        }
         let current_rva = self.view.current_rva();
         let mut clicked = None;
+        let mut clicked_hit = None;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if searching {
+                match self.view.search() {
+                    None | Some(LoadState::Loading) => {
+                        ui.label(RichText::new("считается").color(MUTE));
+                    }
+                    Some(LoadState::Failed(err)) => {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+                    }
+                    Some(LoadState::Ready(hits)) => {
+                        if hits.is_empty() {
+                            ui.label(RichText::new("пусто").color(MUTE));
+                        }
+                        for hit in hits {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 18.0),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                            }
+                            let addr_resp = ui.put(
+                                egui::Rect::from_min_max(
+                                    rect.min + egui::vec2(8.0, 0.0),
+                                    egui::pos2(rect.max.x - 8.0, rect.max.y),
+                                ),
+                                clickable_label(
+                                    RichText::new(format!("{:X}  {}", hit.rva, hit.preview))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(DIM),
+                                )
+                                .truncate(),
+                            );
+                            if resp.clicked() || addr_resp.clicked() {
+                                clicked_hit = Some(hit.clone());
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             match self.view.current_functions() {
                 None | Some(LoadState::Loading) => {
                     ui.label(RichText::new("считается").color(MUTE));
@@ -194,12 +263,6 @@ impl App {
                 }
                 Some(LoadState::Ready(rows)) => {
                     for row in rows {
-                        if !filter.is_empty()
-                            && !row.name.to_ascii_lowercase().contains(&filter)
-                            && !format!("{:x}", row.rva).contains(&filter)
-                        {
-                            continue;
-                        }
                         let on = current_rva == Some(row.rva);
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 18.0),
@@ -249,6 +312,9 @@ impl App {
         if let Some(rva) = clicked {
             self.view.select_function(rva);
         }
+        if let Some(hit) = clicked_hit {
+            self.view.select_search_hit(&hit);
+        }
         ui.separator();
         let meta = match (self.view.current_functions(), self.view.current_image()) {
             (Some(LoadState::Ready(rows)), Some(img)) => {
@@ -269,11 +335,13 @@ impl App {
             click_c_line: None,
             click_listing: None,
             click_graph: None,
+            click_hex: None,
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
         let click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
+        let click_h = behavior.click_hex;
         if let Some(line) = click_c {
             self.view.select_c_line(line);
         }
@@ -282,6 +350,9 @@ impl App {
         }
         if let Some(start) = click_g {
             self.view.select_graph_block(start);
+        }
+        if let Some(addr) = click_h {
+            self.view.select_listing(addr);
         }
     }
 
@@ -421,6 +492,16 @@ impl App {
                 Msg::Snapshot { image_id, rva, snap } => {
                     self.view.set_snapshot(image_id, rva, snap);
                 }
+                Msg::Search { image_id, seq, hits } => {
+                    if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
+                        self.view.set_search(hits);
+                    }
+                }
+                Msg::SearchFailed { image_id, seq, err } => {
+                    if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
+                        self.view.set_search_failed(err);
+                    }
+                }
                 Msg::Failed { image_id, rva, err } => match rva {
                     Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
                     None => self.view.set_functions_failed(image_id, err),
@@ -449,6 +530,47 @@ impl App {
             let names = names_va(&self.view, image_id);
             self.worker.send(Job::Snapshot { image_id, addr, rva, names });
         }
+        self.request_search();
+    }
+
+    fn request_search(&mut self) {
+        let query = self.search_query.trim().to_string();
+        if query.is_empty() {
+            self.view.clear_search();
+            self.last_search = None;
+            return;
+        }
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        if !matches!(self.view.functions_of(image_id), Some(LoadState::Ready(_))) {
+            return;
+        }
+        let insn_addr = self.view.current_row().map(|r| r.addr);
+        let addr = (self.search_mode == SearchMode::Insn).then_some(insn_addr).flatten();
+        let key = (image_id, self.search_mode, query.clone(), addr);
+        if self.last_search.as_ref() == Some(&key) {
+            return;
+        }
+        if self.search_mode == SearchMode::Insn && addr.is_none() {
+            self.last_search = Some(key);
+            self.view.set_search(Vec::new());
+            return;
+        }
+        self.last_search = Some(key);
+        self.search_seq = self.search_seq.saturating_add(1);
+        self.view.set_search_loading();
+        let overlay = self.view.overlay_of_image(image_id);
+        let names = names_va(&self.view, image_id);
+        self.worker.send(Job::Search {
+            image_id,
+            seq: self.search_seq,
+            mode: self.search_mode,
+            query,
+            addr,
+            overlay,
+            names,
+        });
     }
 }
 
@@ -457,6 +579,7 @@ struct PaneBehavior<'a> {
     click_c_line: Option<u32>,
     click_listing: Option<u64>,
     click_graph: Option<u64>,
+    click_hex: Option<u64>,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -474,16 +597,78 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             Pane::Listing => listing_pane(ui, self.view, &mut self.click_listing),
             Pane::C => c_pane(ui, self.view, &mut self.click_c_line),
             Pane::Graph => graph_pane(ui, self.view, &mut self.click_graph),
-            Pane::Hex => {
-                ui.label(RichText::new("HEX").size(10.0).color(MUTE));
-                let body = pane_body(&Pane::Hex, self.view.current_snapshot());
-                ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.monospace(RichText::new(body).size(12.0).color(DIM));
-                });
-            }
+            Pane::Hex => hex_pane(ui, self.view, &mut self.click_hex),
         }
         UiResponse::None
     }
+}
+
+fn hex_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
+    ui.label(RichText::new("HEX").size(10.0).color(MUTE));
+    match view.current_snapshot() {
+        None | Some(LoadState::Loading) => {
+            ui.label(RichText::new("считается").color(MUTE));
+        }
+        Some(LoadState::Failed(err)) => {
+            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+        }
+        Some(LoadState::Ready(snap)) if snap.hex_rows.is_empty() => {
+            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                ui.monospace(RichText::new(&snap.listing).size(12.0).color(DIM));
+            });
+        }
+        Some(LoadState::Ready(snap)) => {
+            let highlighted = view.highlighted_listing_addrs();
+            let rows = &snap.hex_rows;
+            TableBuilder::new(ui)
+                .id_salt("hex")
+                .striped(true)
+                .sense(Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::auto().at_least(108.0).resizable(true))
+                .column(Column::auto().at_least(220.0).resizable(true))
+                .column(Column::remainder().clip(true))
+                .header(18.0, |mut header| {
+                    header.col(|ui| {
+                        ui.label(RichText::new("ADDR").size(10.0).color(MUTE));
+                    });
+                    header.col(|ui| {
+                        ui.label(RichText::new("HEX").size(10.0).color(MUTE));
+                    });
+                    header.col(|ui| {
+                        ui.label(RichText::new("ASCII").size(10.0).color(MUTE));
+                    });
+                })
+                .body(|body| {
+                    body.rows(18.0, rows.len(), |mut row| {
+                        let hex = &rows[row.index()];
+                        let on = hex_row_on(hex, highlighted);
+                        row.set_selected(on);
+                        let mut glyph_hit = false;
+                        row.col(|ui| {
+                            glyph_hit |= listing_cell(
+                                ui,
+                                &format!("{:#018x}", hex.addr),
+                                if on { AMBER } else { DIM },
+                            );
+                        });
+                        row.col(|ui| {
+                            glyph_hit |= listing_cell(ui, &hex.hex, if on { TEXT } else { MUTE });
+                        });
+                        row.col(|ui| {
+                            glyph_hit |= listing_cell(ui, &hex.ascii, if on { TEXT } else { DIM });
+                        });
+                        if glyph_hit || row.response().clicked() {
+                            *click = Some(hex.addr);
+                        }
+                    });
+                });
+        }
+    }
+}
+
+fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
+    addrs.iter().any(|a| *a >= row.addr && *a < row.addr + 16)
 }
 
 fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
@@ -742,33 +927,6 @@ fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
     displayed.checked_sub(header_lines).filter(|&line| line >= 1)
 }
 
-fn pane_body(pane: &Pane, snap: Option<&LoadState<FunctionSnapshot>>) -> String {
-    match pane {
-        Pane::Graph => match snap {
-            None | Some(LoadState::Loading) => "считается".into(),
-            Some(LoadState::Failed(err)) => err.clone(),
-            Some(LoadState::Ready(s)) if s.cfg.is_empty() => "считается".into(),
-            Some(LoadState::Ready(_)) => String::new(),
-        },
-        Pane::Listing | Pane::C | Pane::Hex => match snap {
-            None | Some(LoadState::Loading) => "считается".into(),
-            Some(LoadState::Failed(err)) => err.clone(),
-            Some(LoadState::Ready(s)) => match pane {
-                Pane::Listing => s.listing.clone(),
-                Pane::C => s.c.clone(),
-                Pane::Hex => {
-                    if s.hex.is_empty() {
-                        s.listing.clone()
-                    } else {
-                        s.hex.clone()
-                    }
-                }
-                Pane::Graph => unreachable!(),
-            },
-        },
-    }
-}
-
 fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
@@ -850,7 +1008,7 @@ mod tests {
     }
 
     fn view_with_c_line_three() -> ViewState {
-        use crate::view::{CSpan, FunctionRow, ImageTab, ListingInsn};
+        use crate::view::{CSpan, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn};
         let base = 0x1400_0000;
         let mut view = ViewState::new();
         view.set_scratch(ImageTab {
@@ -877,7 +1035,7 @@ mod tests {
                 c: "#include\nint sub() {\n    return a0;\n}\n".into(),
                 c_header_lines: 0,
                 spans: vec![CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] }],
-                hex: String::new(),
+                hex_rows: Vec::new(),
                 cfg: Vec::new(),
                 cfg_entry: None,
                 xrefs_from: Vec::new(),

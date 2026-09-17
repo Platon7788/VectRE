@@ -15,8 +15,8 @@ mod worker;
 use std::path::PathBuf;
 
 pub use view::{
-    CSpan, CfgBlock, CfgEdge, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, ImageTab,
-    ListingInsn, LoadState, SCRATCH_IMAGE_ID, ViewState, XrefRow, layout_cfg, rva_of,
+    CSpan, CfgBlock, CfgEdge, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
+    ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, XrefRow, layout_cfg, rva_of,
 };
 
 /// Открыть одно окно. `path` — `.vectre` или PE/minidump; без пути — пустой вид.

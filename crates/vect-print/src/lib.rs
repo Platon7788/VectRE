@@ -60,6 +60,20 @@ pub fn functions_named(path: &str, bits: u32, base: u64, found: &[(u64, String)]
     s
 }
 
+/// Текст подкоманды `search`: адрес и preview каждой находки.
+pub fn search(
+    path: &str,
+    mode: vect_db::SearchMode,
+    query: &str,
+    hits: &[vect_db::SearchHit],
+) -> String {
+    let mut out = format!("{path}: {} hits ({mode} {query:?})\n", hits.len());
+    for h in hits {
+        let _ = writeln!(out, "  {:#018x}  {}", h.addr, h.preview);
+    }
+    out
+}
+
 /// Кодовый xref: адрес функции и свёрнутое имя. Данных (dw в .rdata) нет.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Xref {

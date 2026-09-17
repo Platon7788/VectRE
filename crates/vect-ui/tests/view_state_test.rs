@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use vect_project::ImageKind;
 use vect_ui::{
-    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, LoadState, ViewState,
-    XrefRow, layout_cfg, rva_of,
+    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn, LoadState,
+    SearchHit, ViewState, XrefRow, layout_cfg, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -152,7 +152,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         c: "#include\nint sub() {\n    return a0;\n}\n".into(),
         c_header_lines: 0,
         spans,
-        hex: String::new(),
+        hex_rows: Vec::new(),
         cfg: Vec::new(),
         cfg_entry: None,
         xrefs_from: Vec::new(),
@@ -334,4 +334,39 @@ fn select_graph_block_sets_listing_highlight_to_block_start() {
     ));
     assert!(view.select_graph_block(0x1400_1000).is_empty());
     assert_eq!(view.highlighted_listing_addrs(), &[0x1400_1000]);
+}
+
+#[test]
+fn click_search_hit_selects_containing_function_and_listing() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
+    );
+    view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "list".into(), ..Default::default() });
+    let hit = SearchHit {
+        addr: base + 0x2010,
+        rva: 0x2010,
+        preview: "xor eax, eax".into(),
+        func_rva: Some(0x2000),
+    };
+    view.select_search_hit(&hit);
+    assert_eq!(view.current_rva(), Some(0x2000));
+    assert_eq!(view.current_row().unwrap().name, "one");
+    assert_eq!(view.highlighted_listing_addrs(), &[base + 0x2010]);
+}
+
+#[test]
+fn hex_row_covers_function_bytes() {
+    let row = HexRow {
+        addr: 0x1400_1000,
+        n: 8,
+        hex: "48 83 EC 28 E8 37 02 00".into(),
+        ascii: "H..(7...".into(),
+    };
+    assert_eq!(row.n, 8);
+    assert!(row.ascii.chars().any(|c| c == 'H'));
+    assert!(row.hex.contains("48"));
 }

@@ -310,6 +310,41 @@ fn addr_of(exe: &str, name: &str) -> u64 {
         .addr
 }
 
+/// E2 Task 4: `search` string/hex на `hello, world` — текст = CLI.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_string_and_hex_of_hello_world_mirror_the_cli() {
+    let path = corpus_exe("strings-x64-Od.exe");
+    let live = start().await;
+    let image = open(&live, &path).await;
+    let got = call(
+        &live,
+        "search",
+        serde_json::json!({ "image": image, "mode": "string", "query": "hello, world" }),
+    )
+    .await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_mirrors(&got, &["search", &path, "--mode", "string", "hello, world"]);
+    let printed = text(&got);
+    assert!(printed.contains("ascii  hello, world"), "{printed}");
+    let items = got.structured_content.unwrap()["items"].as_array().unwrap().clone();
+    assert!(!items.is_empty(), "{items:?}");
+    let addr = items[0]["addr"].as_u64().unwrap();
+
+    let hex = "68656c6c6f2c20776f726c64";
+    let got =
+        call(&live, "search", serde_json::json!({ "image": image, "mode": "hex", "query": hex }))
+            .await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_mirrors(&got, &["search", &path, "--mode", "hex", hex]);
+    let addrs: Vec<u64> = got.structured_content.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["addr"].as_u64().unwrap())
+        .collect();
+    assert!(addrs.contains(&addr), "hex hits {addrs:?} missing {addr:#x}");
+}
+
 /// E2 Task 3: `xrefs` на `busy` — callers/callees из `call_graph`, текст = CLI.
 #[tokio::test(flavor = "multi_thread")]
 async fn xrefs_of_busy_mirrors_the_cli_and_lists_callees() {

@@ -127,6 +127,7 @@ mod listing_query;
 pub mod oracle;
 mod pages;
 pub mod queries;
+mod search;
 mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
@@ -138,6 +139,7 @@ pub use find::{Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
 pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
+pub use search::{MAX_HITS, SearchError, SearchHit, SearchMode, SearchQuery, search};
 pub use ssa_census_query::{
     Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,
     ssa_verdict,

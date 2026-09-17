@@ -60,6 +60,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "patches",
             "project_open",
             "project_save",
+            "search",
             "sections",
             "signature",
             "ssa",

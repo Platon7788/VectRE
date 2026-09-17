@@ -405,6 +405,34 @@ pub struct XrefsOut {
     pub to: Vec<XrefOut>,
 }
 
+/// `search(image, mode, query, addr?)`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// `name`, `string`, `insn`, `hex`, `pattern`, `comment`.
+    pub mode: String,
+    /// Строка поиска (для hex/pattern — байты; `??` только в `pattern`).
+    pub query: String,
+    /// Адрес текущей функции — для `insn`.
+    #[serde(default)]
+    pub addr: Option<u64>,
+}
+
+/// Одна находка `search`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SearchHitOut {
+    pub addr: u64,
+    pub preview: String,
+}
+
+/// Ответ `search`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchOut {
+    pub items: Vec<SearchHitOut>,
+    pub total: usize,
+}
+
 /// Блок CFG.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CfgBlock {

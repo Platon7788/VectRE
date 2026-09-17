@@ -1,7 +1,7 @@
 //! Командная строка VectRE — зеркало запросов (спек A4 §8).
 //!
 //! Каждая команда открывает базу (`vect_db::open`) и зовёт запросы:
-//! `functions`, `cfg`, `xrefs`, `ssa`, `census`, `ssa-census` — запросы с теми же
+//! `functions`, `cfg`, `xrefs`, `search`, `ssa`, `census`, `ssa-census` — запросы с теми же
 //! именами, `incremental` — оракул кэша. Одно исключение — `vir`: блок он
 //! берёт из `cfg`, а каждую инструкцию декодирует и поднимает сам по байтам
 //! из `PageSource` — печать «инструкция → операции» пословно та же, что была
@@ -57,6 +57,18 @@ enum Command {
         /// Адрес начала функции.
         #[arg(value_parser = parse_addr)]
         addr: u64,
+    },
+    /// Поиск по образу: name / string / insn / hex / pattern / comment.
+    Search {
+        path: String,
+        /// Режим: `name`, `string`, `insn`, `hex`, `pattern`, `comment`.
+        #[arg(long, value_parser = parse_search_mode)]
+        mode: vect_db::SearchMode,
+        /// Строка поиска (для hex/pattern — байты, `??` только в pattern).
+        query: String,
+        /// Адрес текущей функции — только для `--mode insn`.
+        #[arg(long, value_parser = parse_addr)]
+        addr: Option<u64>,
     },
     /// Напечатать VIR одного базового блока рядом с породившими его
     /// инструкциями.
@@ -210,11 +222,16 @@ fn parse_addr(s: &str) -> Result<u64, String> {
     u64::from_str_radix(t, 16).map_err(|e| format!("not a hex address: {e}"))
 }
 
+fn parse_search_mode(s: &str) -> Result<vect_db::SearchMode, String> {
+    s.parse()
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Xrefs { path, addr } => xrefs(&path, addr),
+        Command::Search { path, mode, query, addr } => search(&path, mode, &query, addr),
         Command::Vir { path, addr } => vir(&path, addr),
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Signature { path, addr } => signature(&path, addr),
@@ -416,6 +433,28 @@ fn xrefs(path: &str, addr: u64) -> Result<()> {
     let from = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
     let to = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
     print!("{}", vect_print::xrefs(addr, &xref_items(from, &names), &xref_items(to, &names)));
+    Ok(())
+}
+
+fn search(path: &str, mode: vect_db::SearchMode, query: &str, addr: Option<u64>) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let found = functions_of(&db, img);
+    let names = folded_names(&db, img, found, &BTreeMap::new());
+    let q = vect_db::SearchQuery {
+        mode,
+        query,
+        insn_addr: addr,
+        names: &names,
+        overlay: &BTreeMap::new(),
+    };
+    let hits = match vect_db::search(&db, img, &q) {
+        Ok(hits) => hits,
+        Err(vect_db::SearchError::NeedFunction { addr }) => {
+            bail!("{addr:#x} is not a function in {path}")
+        }
+        Err(e) => bail!("{e}"),
+    };
+    print!("{}", vect_print::search(path, mode, query, &hits));
     Ok(())
 }
 
