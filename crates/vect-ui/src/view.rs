@@ -166,6 +166,12 @@ pub struct CfgLayout {
 pub struct FunctionSnapshot {
     pub listing: String,
     pub listing_insns: Vec<ListingInsn>,
+    /// Disassembly of the previous function by VA (MVP neighbor context).
+    pub listing_prev: Vec<ListingInsn>,
+    pub listing_prev_name: String,
+    /// Disassembly of the next function by VA (MVP neighbor context).
+    pub listing_next: Vec<ListingInsn>,
+    pub listing_next_name: String,
     pub c: String,
     /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).
     pub c_header_lines: u32,
@@ -464,6 +470,34 @@ impl ViewState {
             return None;
         };
         rows.iter().find(|row| row.rva == *rva)
+    }
+
+    /// Previous / next function by VA around the current selection (not the whole image).
+    pub fn neighbor_function_addrs(&self) -> (Option<u64>, Option<u64>) {
+        let Some(cur) = self.current_row() else {
+            return (None, None);
+        };
+        let Some(LoadState::Ready(rows)) = self.current_functions() else {
+            return (None, None);
+        };
+        let mut ordered: Vec<&FunctionRow> = rows.iter().collect();
+        ordered.sort_by_key(|r| r.addr);
+        let Some(idx) = ordered.iter().position(|r| r.rva == cur.rva) else {
+            return (None, None);
+        };
+        let prev = idx.checked_sub(1).map(|i| ordered[i].addr);
+        let next = ordered.get(idx + 1).map(|r| r.addr);
+        (prev, next)
+    }
+
+    /// Function that owns `addr` (largest start VA <= addr), if any.
+    pub fn function_row_for_addr(&self, addr: u64) -> Option<&FunctionRow> {
+        let LoadState::Ready(rows) = self.current_functions()? else {
+            return None;
+        };
+        rows.iter()
+            .filter(|r| r.addr <= addr)
+            .max_by_key(|r| r.addr)
     }
 
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {

@@ -1235,6 +1235,13 @@ impl App {
         if let Some(addr) = click_l
             && !self.view.click_import_in_listing(addr)
         {
+            // Click in a neighbor function switches selection (IDA-like).
+            if let Some(row) = self.view.function_row_for_addr(addr) {
+                let cur = self.view.current_rva();
+                if cur != Some(row.rva) {
+                    let _ = self.view.select_function(row.rva);
+                }
+            }
             self.view.select_listing(addr);
         }
         if let Some(start) = click_g {
@@ -1484,7 +1491,15 @@ impl App {
         if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
             self.view.set_snapshot_loading(image_id, rva);
             let names = names_va(&self.view, image_id);
-            self.worker.send(Job::Snapshot { image_id, addr, rva, names });
+            let (prev_addr, next_addr) = self.view.neighbor_function_addrs();
+            self.worker.send(Job::Snapshot {
+                image_id,
+                addr,
+                rva,
+                names,
+                prev_addr,
+                next_addr,
+            });
         }
         self.request_search();
     }
@@ -1768,14 +1783,59 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
         }
-        Some(LoadState::Ready(snap)) if snap.listing_insns.is_empty() => {
+        Some(LoadState::Ready(snap)) if snap.listing_insns.is_empty()
+            && snap.listing_prev.is_empty()
+            && snap.listing_next.is_empty() =>
+        {
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 ui.monospace(RichText::new(&snap.listing).size(12.0).color(ink_dim()));
             });
         }
         Some(LoadState::Ready(snap)) => {
             let highlighted = view.highlighted_listing_addrs();
-            let insns = &snap.listing_insns;
+            // Flat rows: optional prev + current + optional next, with separators.
+            enum Row<'a> {
+                Sep(&'a str),
+                Insn { insn: &'a crate::view::ListingInsn, in_current: bool },
+            }
+            let mut rows: Vec<Row<'_>> = Vec::new();
+            if !snap.listing_prev.is_empty() {
+                let title = if snap.listing_prev_name.is_empty() {
+                    "…"
+                } else {
+                    snap.listing_prev_name.as_str()
+                };
+                rows.push(Row::Sep(title));
+                for insn in &snap.listing_prev {
+                    rows.push(Row::Insn {
+                        insn,
+                        in_current: false,
+                    });
+                }
+            }
+            if let Some(cur) = view.current_row() {
+                rows.push(Row::Sep(cur.name.as_str()));
+            }
+            for insn in &snap.listing_insns {
+                rows.push(Row::Insn {
+                    insn,
+                    in_current: true,
+                });
+            }
+            if !snap.listing_next.is_empty() {
+                let title = if snap.listing_next_name.is_empty() {
+                    "…"
+                } else {
+                    snap.listing_next_name.as_str()
+                };
+                rows.push(Row::Sep(title));
+                for insn in &snap.listing_next {
+                    rows.push(Row::Insn {
+                        insn,
+                        in_current: false,
+                    });
+                }
+            }
             TableBuilder::new(ui)
                 .id_salt("listing")
                 .striped(true)
@@ -1796,28 +1856,69 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u
                     });
                 })
                 .body(|body| {
-                    body.rows(18.0, insns.len(), |mut row| {
-                        let insn = &insns[row.index()];
-                        let on = highlighted.contains(&insn.addr);
-                        row.set_selected(on);
-                        let mut glyph_hit = false;
-                        row.col(|ui| {
-                            glyph_hit |= listing_cell(
-                                ui,
-                                &format!("{:#018x}", insn.addr),
-                                if on { warn() } else { ink_dim() },
-                            );
-                        });
-                        row.col(|ui| {
-                            glyph_hit |=
-                                listing_cell(ui, &insn.bytes, if on { ink() } else { muted() });
-                        });
-                        row.col(|ui| {
-                            glyph_hit |=
-                                listing_cell(ui, &insn.text, if on { ink() } else { ink_dim() });
-                        });
-                        if glyph_hit || row.response().clicked() {
-                            *click = Some(insn.addr);
+                    body.rows(18.0, rows.len(), |mut row| {
+                        match rows[row.index()] {
+                            Row::Sep(title) => {
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(";")
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(muted()),
+                                    );
+                                });
+                                row.col(|_ui| {});
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("── {title} ──"))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(muted()),
+                                    );
+                                });
+                            }
+                            Row::Insn { insn, in_current } => {
+                                let on = highlighted.contains(&insn.addr);
+                                row.set_selected(on);
+                                let addr_c = if on {
+                                    warn()
+                                } else if in_current {
+                                    ink_dim()
+                                } else {
+                                    muted()
+                                };
+                                let bytes_c = if on {
+                                    ink()
+                                } else if in_current {
+                                    muted()
+                                } else {
+                                    muted().gamma_multiply(0.7)
+                                };
+                                let text_c = if on {
+                                    ink()
+                                } else if in_current {
+                                    ink_dim()
+                                } else {
+                                    muted()
+                                };
+                                let mut glyph_hit = false;
+                                row.col(|ui| {
+                                    glyph_hit |= listing_cell(
+                                        ui,
+                                        &format!("{:#018x}", insn.addr),
+                                        addr_c,
+                                    );
+                                });
+                                row.col(|ui| {
+                                    glyph_hit |= listing_cell(ui, &insn.bytes, bytes_c);
+                                });
+                                row.col(|ui| {
+                                    glyph_hit |= listing_cell(ui, &insn.text, text_c);
+                                });
+                                if glyph_hit || row.response().clicked() {
+                                    *click = Some(insn.addr);
+                                }
+                            }
                         }
                     });
                 });
@@ -2574,6 +2675,10 @@ mod tests {
                     ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
                     ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into() },
                 ],
+                listing_prev: Vec::new(),
+                listing_prev_name: String::new(),
+                listing_next: Vec::new(),
+                listing_next_name: String::new(),
                 c: "#include\nint sub() {\n    return a0;\n}\n".into(),
                 c_header_lines: 0,
                 spans: vec![CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] }],

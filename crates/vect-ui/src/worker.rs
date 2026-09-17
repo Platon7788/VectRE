@@ -57,6 +57,9 @@ pub enum Job {
         addr: u64,
         rva: u64,
         names: BTreeMap<u64, String>,
+        /// Optional neighbor function entry VAs for listing context (MVP).
+        prev_addr: Option<u64>,
+        next_addr: Option<u64>,
     },
     Search {
         image_id: u64,
@@ -169,13 +172,22 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                     Err(err) => Msg::Failed { image_id, rva: None, err },
                 }
             }
-            Job::Snapshot { image_id, addr, rva, names } => {
+            Job::Snapshot {
+                image_id,
+                addr,
+                rva,
+                names,
+                prev_addr,
+                next_addr,
+            } => {
                 let task = AnalysisTask::Snapshot { image_id };
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                     let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
                 };
                 let out = match opened.get(&image_id) {
-                    Some(slot) => snapshot_of(slot, addr, &names, &mut report),
+                    Some(slot) => {
+                        snapshot_of(slot, addr, prev_addr, next_addr, &names, &mut report)
+                    }
                     None => Err("image is not loaded".into()),
                 };
                 match out {
@@ -365,6 +377,8 @@ fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
 fn snapshot_of<F>(
     slot: &Opened,
     addr: u64,
+    prev_addr: Option<u64>,
+    next_addr: Option<u64>,
     names: &BTreeMap<u64, String>,
     report: &mut F,
 ) -> Result<FunctionSnapshot, String>
@@ -377,6 +391,10 @@ where
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
     let listing_insns = listing_insns(listing, &imports, slot.bits);
+    let (listing_prev, listing_prev_name) =
+        neighbor_listing(slot, prev_addr, &imports, names);
+    let (listing_next, listing_next_name) =
+        neighbor_listing(slot, next_addr, &imports, names);
     let hex_rows = hex_rows(listing);
     report(AnalysisPhase::Cfg, Some(0.78), format!("0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
@@ -413,6 +431,10 @@ where
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,
+        listing_prev,
+        listing_prev_name,
+        listing_next,
+        listing_next_name,
         c,
         c_header_lines: 1,
         spans,
@@ -422,6 +444,26 @@ where
         xrefs_from,
         xrefs_to,
     })
+}
+
+/// Listing-only for a neighbor function (no CFG / decompile).
+fn neighbor_listing(
+    slot: &Opened,
+    addr: Option<u64>,
+    imports: &BTreeMap<u64, String>,
+    names: &BTreeMap<u64, String>,
+) -> (Vec<ListingInsn>, String) {
+    let Some(addr) = addr else {
+        return (Vec::new(), String::new());
+    };
+    let f = Function::new(&slot.db, addr);
+    let listing = listing(&slot.db, slot.img, f);
+    let insns = listing_insns(listing, imports, slot.bits);
+    let name = names
+        .get(&addr)
+        .cloned()
+        .unwrap_or_else(|| format!("{addr:#x}"));
+    (insns, name)
 }
 
 fn xref_rows(addrs: &[u64], base: u64, names: &BTreeMap<u64, String>) -> Vec<XrefRow> {
@@ -678,11 +720,9 @@ mod tests {
         };
         let row =
             rows.iter().find(|r| r.name == "sign").or_else(|| rows.first()).expect("a function");
-        worker.send(Job::Snapshot {
-            image_id: SCRATCH_IMAGE_ID,
-            addr: row.addr,
-            rva: row.rva,
-            names: BTreeMap::new(),
+        worker.send(Job::Snapshot { image_id: SCRATCH_IMAGE_ID, addr: row.addr, rva: row.rva, names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
@@ -717,11 +757,9 @@ mod tests {
             panic!("LoadFunctions");
         };
         let busy = rows.iter().find(|r| r.name == "busy").expect("busy");
-        worker.send(Job::Snapshot {
-            image_id: SCRATCH_IMAGE_ID,
-            addr: busy.addr,
-            rva: busy.rva,
-            names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+        worker.send(Job::Snapshot { image_id: SCRATCH_IMAGE_ID, addr: busy.addr, rva: busy.rva, names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+            prev_addr: None,
+            next_addr: None,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
