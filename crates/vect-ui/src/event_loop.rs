@@ -8,12 +8,14 @@ use anyhow::{Context, Result};
 use egui::ViewportId;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::app::{App, ExitDecision};
 use crate::chrome::{self, ChromeAction};
+use crate::diag::Diagnostics;
 use crate::gpu::GpuState;
 use crate::logs::{self, LogRing, RING_CAPACITY, RingBufferLayer};
 
@@ -79,6 +81,10 @@ struct ActiveHost {
     egui_state: egui_winit::State,
     renderer: Renderer,
     app: App,
+    diag: Diagnostics,
+    /// Lives for the process after the first F11. Dropping it would
+    /// close the TCP listener; toggling F11 only gates scope collection.
+    puffin_server: Option<puffin_http::Server>,
     focused: bool,
     redraw_at: Option<Instant>,
     last_paint: Instant,
@@ -182,6 +188,12 @@ impl ActiveHost {
             app.queue_open(path);
         }
 
+        let mut diag = Diagnostics::new();
+        {
+            let info = gpu.adapter.get_info();
+            diag.set_backend(backend_slug(info.backend), &info.name);
+        }
+
         Ok(Self {
             window,
             gpu,
@@ -189,6 +201,8 @@ impl ActiveHost {
             egui_state,
             renderer,
             app,
+            diag,
+            puffin_server: None,
             focused: true,
             redraw_at: Some(Instant::now()),
             last_paint: Instant::now() - MIN_FRAME_INTERVAL,
@@ -218,7 +232,30 @@ impl ActiveHost {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = *focused;
+                self.diag.set_focused(*focused);
                 self.request_paint();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                match code {
+                    KeyCode::F12 => self.diag.toggle(),
+                    KeyCode::F11 => {
+                        self.diag.toggle_profiler();
+                        self.ensure_puffin_http();
+                    }
+                    _ => {}
+                }
+                if response.repaint || matches!(code, KeyCode::F11 | KeyCode::F12) {
+                    self.request_paint();
+                }
             }
             _ => {
                 if response.repaint {
@@ -261,9 +298,28 @@ impl ActiveHost {
     }
 
     fn schedule_next(&mut self, repaint_after: Duration) {
-        let base = if self.app.wants_animation() { Duration::ZERO } else { repaint_after };
+        let continuous = self.app.wants_animation() || self.diag.wants_continuous();
+        let base = if continuous { Duration::ZERO } else { repaint_after };
         self.redraw_at =
             next_paint_deadline(base, self.frame_floor(), Instant::now(), self.last_paint);
+    }
+
+    /// Bind `puffin_http` on first F11. Later toggles only gate scopes.
+    /// Bind failures (port in use) are warned, not fatal.
+    fn ensure_puffin_http(&mut self) {
+        if !self.diag.is_profiler_open() || self.puffin_server.is_some() {
+            return;
+        }
+        let addr = format!("127.0.0.1:{}", puffin_http::DEFAULT_PORT);
+        match puffin_http::Server::new(&addr) {
+            Ok(server) => {
+                tracing::info!(
+                    "puffin_http listening on {addr}; view with: puffin_viewer --url {addr}"
+                );
+                self.puffin_server = Some(server);
+            }
+            Err(e) => tracing::warn!("puffin_http failed to bind {addr}: {e}"),
+        }
     }
 
     fn request_paint(&mut self) {
@@ -296,12 +352,24 @@ impl ActiveHost {
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         self.last_paint = Instant::now();
+
+        puffin::GlobalProfiler::lock().new_frame();
+        puffin::set_scopes_on(self.diag.is_profiler_open());
+
+        self.diag.tick();
+        self.diag.maybe_refresh_system();
+
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let app = &mut self.app;
+        let diag = &mut self.diag;
         let mut chrome_action: Option<ChromeAction> = None;
+        let ui_start = Instant::now();
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            puffin::profile_scope!("ui");
             chrome_action = app.ui(ui);
+            diag.show(ui.ctx(), &vect_theme::NXT_DARK);
         });
+        let ui_ms = ms(ui_start.elapsed());
         let repaint_after = full_output
             .viewport_output
             .get(&ViewportId::ROOT)
@@ -325,7 +393,14 @@ impl ActiveHost {
         }
         self.egui_state.handle_platform_output(&self.window, full_output.platform_output);
 
-        let paint_jobs = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        let tess_start = Instant::now();
+        let paint_jobs = {
+            puffin::profile_scope!("tessellate");
+            self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
+        };
+        let tess_ms = ms(tess_start.elapsed());
+        let gpu_start = Instant::now();
+        puffin::profile_scope!("gpu");
         for (id, deltas) in &full_output.textures_delta.set {
             for delta in deltas {
                 self.renderer.update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
@@ -388,8 +463,32 @@ impl ActiveHost {
         self.gpu.queue.submit(user_cmds.into_iter().chain([encoder.finish()]));
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
+
+        let gpu_ms = ms(gpu_start.elapsed());
+        self.diag.set_ppp(full_output.pixels_per_point);
+        self.diag.set_phases(ui_ms, tess_ms, gpu_ms);
+
         self.schedule_next(repaint_after);
         Ok(())
+    }
+}
+
+/// Duration → milliseconds, for the diagnostics HUD.
+fn ms(d: Duration) -> f32 {
+    d.as_secs_f32() * 1000.0
+}
+
+/// Short slug for a `wgpu::Backend` — matches the vocabulary the
+/// diagnostics HUD displays. Kept here (not in `diag`) so `diag.rs`
+/// doesn't have to pull `wgpu` into its own dependency list.
+fn backend_slug(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "vk",
+        wgpu::Backend::Metal => "mtl",
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::BrowserWebGpu => "webgpu",
+        wgpu::Backend::Noop => "noop",
     }
 }
 
@@ -519,5 +618,17 @@ mod tests {
         let c = ground_clear_color();
         assert_eq!(c.a, 1.0);
         assert!((c.r - 47.0 / 255.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn backend_slug_covers_dx12_without_a_window() {
+        assert_eq!(backend_slug(wgpu::Backend::Dx12), "dx12");
+        assert_eq!(backend_slug(wgpu::Backend::Vulkan), "vk");
+        assert_eq!(backend_slug(wgpu::Backend::Noop), "noop");
+    }
+
+    #[test]
+    fn ms_converts_a_frame_budget() {
+        assert!((ms(Duration::from_micros(16_667)) - 16.667).abs() < 0.01);
     }
 }

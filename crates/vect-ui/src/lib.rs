@@ -12,6 +12,7 @@ mod app;
 mod chrome;
 mod confirm;
 mod console;
+mod diag;
 mod event_loop;
 mod gpu;
 mod logs;

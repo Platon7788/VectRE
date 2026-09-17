@@ -60,6 +60,12 @@ egui_extras = "=0.36.2"
 # Material Symbols glyphs for the nav rail and status-bar Console button.
 # 0.8 targets egui 0.36, same pin as E-NxT. Default feature `filled`.
 egui_material_icons = "0.8"
+# HUD process CPU/RSS (F12). Same pin as E-NxT; `system` only.
+sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
+# F11 streams scopes to an external puffin_viewer. No puffin_egui (that
+# crate's crates.io releases pin egui 0.33 and would pull a second copy).
+puffin = "0.20"
+puffin_http = "0.17"
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.
