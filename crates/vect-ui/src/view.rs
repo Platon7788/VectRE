@@ -192,6 +192,9 @@ pub struct ViewState {
     current_tab: Option<u64>,
     functions: BTreeMap<u64, LoadState<Vec<FunctionRow>>>,
     current_rva: BTreeMap<u64, u64>,
+    /// Ghidra-like back/forward through function selections (image_id, rva).
+    nav_stack: Vec<(u64, u64)>,
+    nav_index: usize,
     overlay: BTreeMap<(u64, u64), String>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
     highlighted_listing_addrs: Vec<u64>,
@@ -352,6 +355,7 @@ impl ViewState {
                 .or_else(|| rows.first().map(|r| r.rva));
             if let Some(rva) = rva {
                 self.current_rva.insert(image_id, rva);
+                self.push_nav(image_id, rva);
             }
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
@@ -371,6 +375,11 @@ impl ViewState {
     }
 
     pub fn select_function(&mut self, rva: u64) -> bool {
+        self.select_function_ex(rva, true)
+    }
+
+    /// Select a function. When `record` is true, push onto nav history (user click).
+    pub fn select_function_ex(&mut self, rva: u64, record: bool) -> bool {
         let Some(image_id) = self.current_tab else {
             return false;
         };
@@ -385,8 +394,64 @@ impl ViewState {
         }
         self.current_rva.insert(image_id, rva);
         self.status = None;
+        if record {
+            self.push_nav(image_id, rva);
+        }
         true
     }
+
+    pub fn can_nav_back(&self) -> bool {
+        self.nav_index > 0 && !self.nav_stack.is_empty()
+    }
+
+    pub fn can_nav_forward(&self) -> bool {
+        !self.nav_stack.is_empty() && self.nav_index + 1 < self.nav_stack.len()
+    }
+
+    pub fn nav_back(&mut self) -> bool {
+        if !self.can_nav_back() {
+            return false;
+        }
+        self.nav_index -= 1;
+        let (image_id, rva) = self.nav_stack[self.nav_index];
+        self.apply_nav(image_id, rva)
+    }
+
+    pub fn nav_forward(&mut self) -> bool {
+        if !self.can_nav_forward() {
+            return false;
+        }
+        self.nav_index += 1;
+        let (image_id, rva) = self.nav_stack[self.nav_index];
+        self.apply_nav(image_id, rva)
+    }
+
+    fn push_nav(&mut self, image_id: u64, rva: u64) {
+        let cur = (image_id, rva);
+        if self.nav_stack.get(self.nav_index).copied() == Some(cur) {
+            return;
+        }
+        if !self.nav_stack.is_empty() {
+            self.nav_stack.truncate(self.nav_index.saturating_add(1));
+        }
+        self.nav_stack.push(cur);
+        self.nav_index = self.nav_stack.len() - 1;
+        const CAP: usize = 64;
+        if self.nav_stack.len() > CAP {
+            let drop_n = self.nav_stack.len() - CAP;
+            self.nav_stack.drain(0..drop_n);
+            self.nav_index = self.nav_index.saturating_sub(drop_n);
+        }
+    }
+
+    fn apply_nav(&mut self, image_id: u64, rva: u64) -> bool {
+        if !self.images.iter().any(|img| img.image_id == image_id) {
+            return false;
+        }
+        self.current_tab = Some(image_id);
+        self.select_function_ex(rva, false)
+    }
+
 
     pub fn current_rva(&self) -> Option<u64> {
         self.current_rva.get(&self.current_tab?).copied()

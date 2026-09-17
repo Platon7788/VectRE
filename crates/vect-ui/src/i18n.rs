@@ -238,6 +238,8 @@ pub enum Key {
     AnalysisPhaseXrefs,
     AnalysisPhaseSearch,
     AnalysisPhaseDone,
+    NavBack,
+    NavForward,
 }
 
 impl Key {
@@ -363,6 +365,8 @@ impl Key {
         Self::AnalysisPhaseXrefs,
         Self::AnalysisPhaseSearch,
         Self::AnalysisPhaseDone,
+        Self::NavBack,
+        Self::NavForward,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -501,6 +505,8 @@ impl Key {
             Self::AnalysisPhaseXrefs => ("Перекрёстки", "Xrefs"),
             Self::AnalysisPhaseSearch => ("Поиск", "Search"),
             Self::AnalysisPhaseDone => ("Готово", "Done"),
+            Self::NavBack => ("Назад", "Back"),
+            Self::NavForward => ("Вперёд", "Forward"),
         }
     }
 
@@ -555,7 +561,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 119);
+        assert_eq!(Key::ALL.len(), 121);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

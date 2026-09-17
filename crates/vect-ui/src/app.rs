@@ -441,6 +441,20 @@ impl App {
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
     fn analysis_shell(&mut self, ui: &mut Ui) {
+        if !ui.ctx().text_edit_focused() {
+            let (back, forward) = ui.ctx().input(|i| {
+                let alt = i.modifiers.alt;
+                (
+                    alt && i.key_pressed(egui::Key::ArrowLeft),
+                    alt && i.key_pressed(egui::Key::ArrowRight),
+                )
+            });
+            if back {
+                let _ = self.view.nav_back();
+            } else if forward {
+                let _ = self.view.nav_forward();
+            }
+        }
         // Sample tabs only appear once an image/project is open. Until then
         // show a quiet home — not empty Listing/Graph/C/Hex with "computing".
         if self.view.images().is_empty() {
@@ -683,12 +697,28 @@ impl App {
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.label(
-            RichText::new(loc.t(Key::FunctionsHeader))
-                .size(11.0)
-                .color(muted())
-                .strong(),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.t(Key::FunctionsHeader))
+                    .size(11.0)
+                    .color(muted())
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let fwd = ui
+                    .add_enabled(self.view.can_nav_forward(), egui::Button::new("→").frame(false))
+                    .on_hover_text(loc.t(Key::NavForward));
+                let back = ui
+                    .add_enabled(self.view.can_nav_back(), egui::Button::new("←").frame(false))
+                    .on_hover_text(loc.t(Key::NavBack));
+                if back.clicked() {
+                    let _ = self.view.nav_back();
+                }
+                if fwd.clicked() {
+                    let _ = self.view.nav_forward();
+                }
+            });
+        });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             egui::ComboBox::from_id_salt("search_mode")
