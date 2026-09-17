@@ -2409,23 +2409,20 @@ impl App {
                                         activate = true;
                                     }
                                     ui.add_space(3.0);
-                                    let hover_key = egui::Id::new(("vect_tab_close_hover", *id));
-                                    let enlarge = ui.ctx().data(|d| d.get_temp::<bool>(hover_key)).unwrap_or(false);
-                                    let (glyph, hit) = if enlarge {
-                                        (22.0, egui::vec2(28.0, 28.0))
-                                    } else {
-                                        (18.0, egui::vec2(24.0, 24.0))
-                                    };
-                                    let close = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("×").size(glyph).color(danger()),
-                                            )
-                                            .frame(false)
-                                            .min_size(hit),
-                                        )
-                                        .on_hover_text(self.locale().t(Key::CloseTabTitle));
-                                    ui.ctx().data_mut(|d| d.insert_temp(hover_key, close.hovered()));
+                                    // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
+                                    // chrome does not reflow.
+                                    let close_size = egui::vec2(24.0, 24.0);
+                                    let (close_rect, close) = ui.allocate_exact_size(close_size, Sense::click());
+                                    let close = close.on_hover_text(self.locale().t(Key::CloseTabTitle));
+                                    let glyph = if close.hovered() { 20.0 } else { 16.0 };
+                                    let icon = egui_material_icons::icons::ICON_CLOSE;
+                                    ui.painter().text(
+                                        close_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        icon.codepoint,
+                                        egui::FontId::new(glyph, icon.font_family()),
+                                        danger(),
+                                    );
                                     if close.hovered() {
                                         ui.ctx().request_repaint();
                                     }
