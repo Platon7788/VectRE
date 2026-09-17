@@ -16,6 +16,9 @@ use crate::logs::{self, LogEntry, LogLevel};
 
 const ROW_HEIGHT: f32 = 18.0;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Count + gap + Clear — reserve so the action cluster stays on-screen
+/// when the filter row wraps.
+const TOOLBAR_ACTIONS_MIN_WIDTH: f32 = 140.0;
 
 pub(crate) const DEFAULT_POS: [f32; 2] = [80.0, 60.0];
 pub(crate) const DEFAULT_SIZE: [f32; 2] = [720.0, 420.0];
@@ -102,46 +105,66 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Loca
         return;
     };
 
-    ui.horizontal(|ui| {
-        for (label, enabled) in state.filter.checkboxes(locale) {
-            ui.checkbox(enabled, label);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(locale.t(Key::ConsoleClear)).clicked() {
-                ring.clear();
-            }
-            ui.add_space(8.0);
-            let total = ring.len();
-            ui.label(
-                RichText::new(locale.console_entries(total)).color(tokens.ink_dim.to_color32()),
-            );
-        });
-    });
-
+    toolbar(ui, tokens, state, ring, locale);
     ui.add_space(4.0);
     ui.separator();
 
     let snapshot_changed = state.refresh_snapshot_if_needed(ring);
     state.refresh_filter_if_needed(snapshot_changed);
 
-    if state.filtered.is_empty() {
-        empty_placeholder(ui, tokens, locale);
-        return;
-    }
+    // Consume the remaining window, not the desired-content height. The
+    // old `add_space(available_height() * 0.4)` spacer treated an
+    // unconstrained max-rect as "huge", shoved the empty label to an
+    // edge, and left the log list as a short strip when the user resized.
+    let remaining = ui.available_size().max(egui::vec2(1.0, 1.0));
+    ui.allocate_ui_with_layout(remaining, Layout::top_down(Align::Min), |ui| {
+        if state.filtered.is_empty() {
+            empty_placeholder(ui, tokens, locale);
+            return;
+        }
+        let total_rows = state.filtered.len();
+        ScrollArea::vertical()
+            .id_salt("vect_console_rows")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_rows(ui, ROW_HEIGHT, total_rows, |ui, range| {
+                for row_idx in range {
+                    let snap_idx = state.filtered[row_idx] as usize;
+                    let entry = &state.cached[snap_idx];
+                    row(ui, tokens, entry, row_idx);
+                }
+            });
+    });
+}
 
-    let total_rows = state.filtered.len();
-    ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(
-        ui,
-        ROW_HEIGHT,
-        total_rows,
-        |ui, range| {
-            for row_idx in range {
-                let snap_idx = state.filtered[row_idx] as usize;
-                let entry = &state.cached[snap_idx];
-                row(ui, tokens, entry, row_idx);
-            }
-        },
-    );
+fn toolbar(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    state: &mut ConsoleState,
+    ring: &logs::LogRing,
+    locale: Locale,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for (label, enabled) in state.filter.checkboxes(locale) {
+            ui.checkbox(enabled, label);
+        }
+        let leftover = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(leftover.max(TOOLBAR_ACTIONS_MIN_WIDTH), ui.spacing().interact_size.y),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if ui.button(locale.t(Key::ConsoleClear)).clicked() {
+                    ring.clear();
+                }
+                ui.add_space(8.0);
+                let total = ring.len();
+                ui.label(
+                    RichText::new(locale.console_entries(total)).color(tokens.ink_dim.to_color32()),
+                );
+            },
+        );
+    });
 }
 
 fn row(ui: &mut Ui, tokens: &Tokens, entry: &LogEntry, row_idx: usize) {
@@ -291,14 +314,15 @@ fn format_ts(unix_ms: u64) -> String {
 }
 
 fn empty_placeholder(ui: &mut Ui, tokens: &Tokens, locale: Locale) {
-    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-        ui.add_space(ui.available_height() * 0.4);
-        ui.label(
-            RichText::new(locale.t(Key::ConsoleEmpty))
-                .font(FontId::proportional(14.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-    });
+    let size = ui.available_size().max(egui::vec2(1.0, 1.0));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        locale.t(Key::ConsoleEmpty),
+        FontId::proportional(14.0),
+        tokens.ink_dim.to_color32(),
+    );
 }
 
 #[cfg(test)]
@@ -311,6 +335,10 @@ mod tests {
         assert_eq!(DEFAULT_SIZE, [720.0, 420.0]);
         assert_eq!(MIN_SIZE, [380.0, 180.0]);
         assert_eq!(ROW_HEIGHT, 18.0);
+        assert_eq!(TOOLBAR_ACTIONS_MIN_WIDTH, 140.0);
+        assert_eq!(Locale::En.t(Key::ConsoleEmpty), "No log entries yet");
+        assert_eq!(Locale::Ru.t(Key::ConsoleEmpty), "Пока нет записей");
+        const { assert!(MIN_SIZE[0] > TOOLBAR_ACTIONS_MIN_WIDTH) };
     }
 
     #[test]
@@ -412,6 +440,39 @@ mod tests {
             show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En);
         })
         .drop_without_applying_deltas();
+        assert!(state.filtered.is_empty());
+    }
+
+    #[test]
+    fn empty_placeholder_fills_available_rect() {
+        let ctx = egui::Context::default();
+        let mut allocated = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let size = egui::vec2(640.0, 280.0);
+            ui.set_min_size(size);
+            ui.set_max_size(size);
+            let available = ui.available_size();
+            empty_placeholder(ui, &vect_theme::NXT_DARK, Locale::En);
+            allocated = Some((available, ui.min_size()));
+        })
+        .drop_without_applying_deltas();
+        let (available, used) = allocated.expect("placeholder ran");
+        assert!(used.x >= available.x - 1.0, "width {used:?} vs {available:?}");
+        assert!(used.y >= available.y - 1.0, "height {used:?} vs {available:?}");
+    }
+
+    #[test]
+    fn paints_at_min_and_wide_sizes_without_a_window() {
+        let ctx = egui::Context::default();
+        let mut state = ConsoleState::default();
+        for size in [egui::vec2(MIN_SIZE[0], MIN_SIZE[1]), egui::vec2(960.0, 240.0)] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_min_size(size);
+                ui.set_max_size(size);
+                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru);
+            })
+            .drop_without_applying_deltas();
+        }
         assert!(state.filtered.is_empty());
     }
 

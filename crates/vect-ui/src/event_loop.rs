@@ -36,13 +36,34 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub fn run(path: Option<std::path::PathBuf>) -> Result<()> {
     init_tracing();
+    let result = run_inner(path);
+    if let Err(e) = &result {
+        report_fatal(e);
+    }
+    result
+}
 
+fn run_inner(path: Option<std::path::PathBuf>) -> Result<()> {
     let event_loop =
         EventLoop::<UserEvent>::with_user_event().build().context("EventLoop build")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut host = AppHost { path, proxy, inner: None };
-    event_loop.run_app(&mut host).context("run_app")
+    let mut host = AppHost { path, proxy, inner: None, boot_error: None };
+    event_loop.run_app(&mut host).context("run_app")?;
+    match host.boot_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Release Windows has no console (`windows_subsystem = "windows"`).
+/// Surface a blocking MessageBox so a failed boot is not silent.
+/// Debug keeps the host console; skip the box and let `eprintln!` / tracing
+/// do the talking.
+fn report_fatal(err: &anyhow::Error) {
+    tracing::error!("{err:#}");
+    #[cfg(all(windows, not(debug_assertions)))]
+    crate::chrome::win32::fatal_message_box(&format!("{err:#}"));
 }
 
 #[derive(Debug)]
@@ -77,6 +98,9 @@ struct AppHost {
     path: Option<std::path::PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
     inner: Option<ActiveHost>,
+    /// `resumed` cannot return `Err` through `run_app`; stash it so
+    /// [`run_inner`] can fail the process after the loop exits.
+    boot_error: Option<anyhow::Error>,
 }
 
 struct ActiveHost {
@@ -105,7 +129,7 @@ impl ApplicationHandler<UserEvent> for AppHost {
         match ActiveHost::new(event_loop, self.path.clone(), &self.proxy) {
             Ok(host) => self.inner = Some(host),
             Err(e) => {
-                eprintln!("failed to bring up vect-ui: {e:#}");
+                self.boot_error = Some(e);
                 event_loop.exit();
             }
         }
@@ -235,12 +259,12 @@ impl ActiveHost {
             WindowEvent::Resized(size) => {
                 self.gpu.resize(size.width, size.height);
                 if let Err(e) = self.paint(event_loop) {
-                    eprintln!("paint on resize failed: {e:#}");
+                    tracing::error!("paint on resize failed: {e:#}");
                 }
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.paint(event_loop) {
-                    eprintln!("paint failed: {e:#}");
+                    tracing::error!("paint failed: {e:#}");
                 }
             }
             WindowEvent::Focused(focused) => {

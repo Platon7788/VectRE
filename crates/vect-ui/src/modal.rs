@@ -151,6 +151,9 @@ pub(crate) fn show<R>(
 
 /// Tool window (Console): no dimmed backdrop, resizable + movable.
 /// Geometry is persisted by egui `Memory` after the first resize.
+/// The caller must fill the remaining rect after the title strip —
+/// `Frame` shrinks to content, so a short body leaves a dead chrome
+/// band when the user grows the window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_tool_window<R>(
     ctx: &egui::Context,
