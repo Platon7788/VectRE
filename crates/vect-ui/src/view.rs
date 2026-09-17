@@ -64,6 +64,40 @@ pub struct FunctionRow {
     pub name: String,
 }
 
+/// One PE import: IAT VA, optional ordinal, resolved name, source DLL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRow {
+    pub iat_addr: u64,
+    pub ordinal: Option<u16>,
+    pub name: String,
+    pub library: String,
+}
+
+/// One PE export. `is_entry` marks the image entry point (`[main entry]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRow {
+    pub name: String,
+    pub addr: u64,
+    pub ordinal: u16,
+    pub is_entry: bool,
+}
+
+/// Kind of a Local Types row — only real arena structs, not a fake typedef list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTypeKind {
+    Struct,
+}
+
+/// One Local Types row: name, size, pre-rendered C definition from `vect-print`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRow {
+    pub id: u32,
+    pub name: String,
+    pub size: u32,
+    pub kind: LocalTypeKind,
+    pub definition: String,
+}
+
 /// Кодовый xref текущей функции: имя + RVA. Данных (dw в .rdata) нет.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XrefRow {
@@ -228,6 +262,9 @@ pub struct ViewState {
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
+    imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
+    exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
+    types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
     /// Статус-строка: [`ViewStatus::NotInProject`] после клика по импорту вне проекта.
     status: Option<ViewStatus>,
 }
@@ -264,6 +301,7 @@ impl ViewState {
         self.images = images;
         self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
+        self.clear_catalog();
         self.search = None;
         self.status = None;
     }
@@ -274,6 +312,7 @@ impl ViewState {
         self.images = vec![image];
         self.current_tab = Some(id);
         self.clear_sync();
+        self.clear_catalog();
         self.search = None;
         self.status = None;
     }
@@ -284,6 +323,7 @@ impl ViewState {
         self.images.clear();
         self.current_tab = None;
         self.clear_sync();
+        self.clear_catalog();
         self.search = None;
         self.status = None;
     }
@@ -295,6 +335,9 @@ impl ViewState {
         self.current_rva.remove(&image_id);
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
+        self.imports.remove(&image_id);
+        self.exports.remove(&image_id);
+        self.types.remove(&image_id);
         if self.current_tab == Some(image_id) {
             self.current_tab = self.images.first().map(|img| img.image_id);
         }
@@ -403,6 +446,66 @@ impl ViewState {
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
         self.functions.get(&image_id)
+    }
+
+    pub fn set_catalog_loading(&mut self, image_id: u64) {
+        self.imports.insert(image_id, LoadState::Loading);
+        self.exports.insert(image_id, LoadState::Loading);
+        self.types.insert(image_id, LoadState::Loading);
+    }
+
+    pub fn set_catalog(
+        &mut self,
+        image_id: u64,
+        imports: Vec<ImportRow>,
+        exports: Vec<ExportRow>,
+        types: Result<Vec<TypeRow>, String>,
+    ) {
+        self.imports.insert(image_id, LoadState::Ready(imports));
+        self.exports.insert(image_id, LoadState::Ready(exports));
+        self.types.insert(
+            image_id,
+            match types {
+                Ok(rows) => LoadState::Ready(rows),
+                Err(err) => LoadState::Failed(err),
+            },
+        );
+    }
+
+    pub fn set_catalog_failed(&mut self, image_id: u64, err: impl Into<String>) {
+        let err = err.into();
+        self.imports.insert(image_id, LoadState::Failed(err.clone()));
+        self.exports.insert(image_id, LoadState::Failed(err.clone()));
+        self.types.insert(image_id, LoadState::Failed(err));
+    }
+
+    pub fn imports_of(&self, image_id: u64) -> Option<&LoadState<Vec<ImportRow>>> {
+        self.imports.get(&image_id)
+    }
+
+    pub fn exports_of(&self, image_id: u64) -> Option<&LoadState<Vec<ExportRow>>> {
+        self.exports.get(&image_id)
+    }
+
+    pub fn types_of(&self, image_id: u64) -> Option<&LoadState<Vec<TypeRow>>> {
+        self.types.get(&image_id)
+    }
+
+    pub fn current_imports(&self) -> Option<&LoadState<Vec<ImportRow>>> {
+        self.imports_of(self.current_tab?)
+    }
+
+    pub fn current_exports(&self) -> Option<&LoadState<Vec<ExportRow>>> {
+        self.exports_of(self.current_tab?)
+    }
+
+    pub fn current_types(&self) -> Option<&LoadState<Vec<TypeRow>>> {
+        self.types_of(self.current_tab?)
+    }
+
+    pub fn needs_catalog_load(&self, image_id: u64) -> bool {
+        !self.imports.contains_key(&image_id)
+            && self.images.iter().any(|img| img.image_id == image_id)
     }
 
     /// Functions **текущего** образа, не общая куча на проект.
@@ -709,6 +812,12 @@ impl ViewState {
     fn clear_sync(&mut self) {
         self.highlighted_listing_addrs.clear();
         self.highlighted_c_lines.clear();
+    }
+
+    fn clear_catalog(&mut self) {
+        self.imports.clear();
+        self.exports.clear();
+        self.types.clear();
     }
 }
 

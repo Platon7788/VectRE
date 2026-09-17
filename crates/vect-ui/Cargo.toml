@@ -36,6 +36,7 @@ puffin_http.workspace = true
 vect-print.workspace = true
 vect-project.workspace = true
 vect-image.workspace = true
+vect-types.workspace = true
 rdex.workspace = true
 vect-symbols.workspace = true
 anyhow.workspace     = true

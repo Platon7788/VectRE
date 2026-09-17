@@ -1032,6 +1032,94 @@ fn printable_struct_name(name: &str) -> bool {
     first.is_ascii_alphabetic() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// C type name for a [`TypeId`] — shared by `types` text and Local Types.
+pub fn type_c_name(store: &TypeStore, id: TypeId) -> String {
+    type_name(store, id)
+}
+
+/// Byte size of a type. Arrays without a count are 0 — we do not invent a length.
+pub fn type_byte_size(store: &TypeStore, id: TypeId) -> u32 {
+    match store.get(id) {
+        Type::Int { size, .. } | Type::Float { size } | Type::Unknown { size } => u32::from(*size),
+        Type::Ptr { size, .. } => u32::from(*size),
+        Type::Void => 0,
+        Type::Struct { size, .. } => *size,
+        Type::Array { elem, count } => {
+            count.unwrap_or(0).saturating_mul(type_byte_size(store, *elem))
+        }
+    }
+}
+
+/// IDA-like C definition for a named struct: offsets, field types, honest padding.
+///
+/// No XREF comments — this crate does not have type xrefs. Other kinds (ints,
+/// pointers interned as dependencies) return `None`; they are not Local Types.
+pub fn type_c_definition(store: &TypeStore, id: TypeId) -> Option<String> {
+    let Type::Struct { name, size, fields } = store.get(id) else {
+        return None;
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(format_struct_definition(store, name, *size, fields))
+}
+
+/// Named structs in the arena, in `TypeId` order. Empty-name / non-struct
+/// entries are omitted — those are interned dependents, not a parallel list.
+pub fn local_type_entries(store: &TypeStore) -> Vec<(TypeId, String, u32, String)> {
+    store
+        .iter()
+        .filter_map(|(id, ty)| {
+            let Type::Struct { name, size, .. } = ty else {
+                return None;
+            };
+            if name.is_empty() {
+                return None;
+            }
+            let def = type_c_definition(store, id)?;
+            Some((id, name.clone(), *size, def))
+        })
+        .collect()
+}
+
+fn format_struct_definition(
+    store: &TypeStore,
+    name: &str,
+    size: u32,
+    fields: &[vect_types::Field],
+) -> String {
+    let mut fields: Vec<&vect_types::Field> = fields.iter().collect();
+    fields.sort_by_key(|f| f.offset);
+    let mut out = String::new();
+    let _ = writeln!(out, "{:08X} struct {name}  // sizeof={size:#x}", 0u32);
+    let _ = writeln!(out, "{{");
+    let mut cursor = 0u32;
+    for field in fields {
+        if field.offset > cursor {
+            emit_padding(&mut out, cursor, field.offset - cursor);
+        }
+        let ty = type_name(store, field.ty);
+        let _ = writeln!(out, "{:08X}   {ty} {};", field.offset, field.name);
+        cursor = cursor.max(field.offset.saturating_add(type_byte_size(store, field.ty)));
+    }
+    if size > cursor {
+        emit_padding(&mut out, cursor, size - cursor);
+    }
+    let _ = writeln!(out, "}};");
+    out
+}
+
+fn emit_padding(out: &mut String, offset: u32, len: u32) {
+    if len == 0 {
+        return;
+    }
+    if len == 1 {
+        let _ = writeln!(out, "{offset:08X}   // padding byte");
+    } else {
+        let _ = writeln!(out, "{offset:08X}   // padding {len} bytes");
+    }
+}
+
 fn type_name(store: &TypeStore, id: TypeId) -> String {
     match store.get(id) {
         Type::Int { signed: true, size: 1 } => "int8_t".to_owned(),

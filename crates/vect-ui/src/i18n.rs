@@ -295,6 +295,23 @@ pub enum Key {
     SampleOfferLabelVerCompany,
     SampleOfferLabelVerDesc,
     SampleOfferLabelVerOrig,
+    PaneImports,
+    PaneExports,
+    PaneLocalTypes,
+    ColOrdinal,
+    ColLibrary,
+    ColSize,
+    TableFilterHint,
+    ImportsEmpty,
+    ExportsEmpty,
+    TypesEmpty,
+    ImportsLoading,
+    ExportsLoading,
+    TypesLoading,
+    MainEntry,
+    ImportsJumpHint,
+    ExportsJumpHint,
+    TypesDefEmpty,
 }
 
 impl Key {
@@ -477,6 +494,23 @@ impl Key {
         Self::SampleOfferLabelVerCompany,
         Self::SampleOfferLabelVerDesc,
         Self::SampleOfferLabelVerOrig,
+        Self::PaneImports,
+        Self::PaneExports,
+        Self::PaneLocalTypes,
+        Self::ColOrdinal,
+        Self::ColLibrary,
+        Self::ColSize,
+        Self::TableFilterHint,
+        Self::ImportsEmpty,
+        Self::ExportsEmpty,
+        Self::TypesEmpty,
+        Self::ImportsLoading,
+        Self::ExportsLoading,
+        Self::TypesLoading,
+        Self::MainEntry,
+        Self::ImportsJumpHint,
+        Self::ExportsJumpHint,
+        Self::TypesDefEmpty,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -540,7 +574,9 @@ impl Key {
             Self::SettingsAutosaveAutoanalyze => {
                 ("Индекс функций после автоанализа", "Function index after autoanalyze")
             }
-            Self::SettingsAutosaveLogs => ("Автоматически сохранять логи", "Automatically save logs"),
+            Self::SettingsAutosaveLogs => {
+                ("Автоматически сохранять логи", "Automatically save logs")
+            }
             Self::SettingsAutosaveLogsHint => (
                 "Писать кольцо консоли в программа/logs/ДД_ММ_ГГГГ_ЧЧ_ММ_СС.log",
                 "Write the console ring to program/logs/DD_MM_YYYY_HH_MM_SS.log",
@@ -665,13 +701,18 @@ impl Key {
             Self::HubAccept => ("Принять", "Accept"),
             Self::HubCancel => ("Отмена", "Cancel"),
             Self::HubSampleIdle => ("в проекте", "in project"),
-            Self::HubSampleDblOpen => ("Двойной клик — открыть в анализе", "Double-click to open in analysis"),
+            Self::HubSampleDblOpen => {
+                ("Двойной клик — открыть в анализе", "Double-click to open in analysis")
+            }
             Self::HubSampleUnlocked => ("анализ открыт", "analysis open"),
             Self::HubSampleAnalyzed => ("функции найдены", "functions ready"),
             Self::HubCurrentMark => ("текущий", "current"),
             Self::CloseTabTitle => ("Закрыть вкладку", "Close tab"),
             Self::CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
-            Self::CloseTabDirtyBody => ("Есть несохранённые данные. Сохранить индекс функций в проект перед закрытием?", "There are unsaved changes. Save the function index to the project before closing?"),
+            Self::CloseTabDirtyBody => (
+                "Есть несохранённые данные. Сохранить индекс функций в проект перед закрытием?",
+                "There are unsaved changes. Save the function index to the project before closing?",
+            ),
             Self::CloseTabSave => ("Сохранить", "Save"),
             Self::CloseTabDiscard => ("Не сохранять", "Don't save"),
             Self::CloseTabConfirm => ("Закрыть", "Close"),
@@ -729,6 +770,25 @@ impl Key {
             Self::SampleOfferLabelVerCompany => ("CompanyName", "CompanyName"),
             Self::SampleOfferLabelVerDesc => ("FileDescription", "FileDescription"),
             Self::SampleOfferLabelVerOrig => ("OriginalFilename", "OriginalFilename"),
+            Self::PaneImports => ("Импорты", "Imports"),
+            Self::PaneExports => ("Экспорты", "Exports"),
+            Self::PaneLocalTypes => ("Локальные типы", "Local Types"),
+            Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
+            Self::ColLibrary => ("БИБЛИОТЕКА", "LIBRARY"),
+            Self::ColSize => ("РАЗМЕР", "SIZE"),
+            Self::TableFilterHint => ("фильтр…", "Filter"),
+            Self::ImportsEmpty => ("Нет импортов", "No imports"),
+            Self::ExportsEmpty => ("Нет экспортов", "No exports"),
+            Self::TypesEmpty => {
+                ("Нет типов — нет PDB или арена пуста", "No types — no PDB or the arena is empty")
+            }
+            Self::ImportsLoading => ("чтение импортов…", "reading imports…"),
+            Self::ExportsLoading => ("чтение экспортов…", "reading exports…"),
+            Self::TypesLoading => ("чтение типов…", "reading types…"),
+            Self::MainEntry => ("[main entry]", "[main entry]"),
+            Self::ImportsJumpHint => ("Перейти к ячейке IAT", "Go to IAT slot"),
+            Self::ExportsJumpHint => ("Перейти к экспорту", "Go to export"),
+            Self::TypesDefEmpty => ("Выберите тип", "Select a type"),
         }
     }
 
@@ -783,7 +843,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 176);
+        assert_eq!(Key::ALL.len(), 193);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
