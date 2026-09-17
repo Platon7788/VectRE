@@ -39,7 +39,7 @@ impl Default for ProjectModalState {
         Self {
             focused_project: None,
             focused_sample: None,
-            new_name: "project.vectre".into(),
+            new_name: "project".into(),
             rename_to: String::new(),
             show_new: false,
             show_overflow: false,
@@ -57,7 +57,7 @@ impl ProjectModalState {
         self.pending_remove = None;
         self.pending_delete_project = false;
         self.rename_to.clear();
-        self.new_name = "project.vectre".into();
+        self.new_name = "project".into();
     }
 }
 
@@ -192,10 +192,9 @@ fn show_projects_pane(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add(
-                TextEdit::singleline(&mut state.new_name)
-                    .desired_width(160.0)
-                    .hint_text("project.vectre"),
+                TextEdit::singleline(&mut state.new_name).desired_width(140.0).hint_text("project"),
             );
+            ui.label(RichText::new(".vectre").size(12.0).color(tokens.muted.to_color32()));
             if ui.add_sized([72.0, 22.0], egui::Button::new(locale.t(Key::ProjectCreate))).clicked()
             {
                 let name = ensure_vectre_suffix(state.new_name.trim());
