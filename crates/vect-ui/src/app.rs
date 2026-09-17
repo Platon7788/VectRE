@@ -21,7 +21,7 @@ use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
-use crate::nav::{NavItem, NavState};
+use crate::nav::{NavAction, NavItem, NavState, ToolToggles};
 use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
@@ -294,13 +294,34 @@ impl App {
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
-        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale) {
-            if clicked == NavItem::Settings {
-                self.settings_open = !self.settings_open;
-            } else if clicked == NavItem::Project {
-                self.project_open = !self.project_open;
-            } else {
-                self.nav.selected = clicked;
+        let tools = ToolToggles {
+            graph: self.graph_open && !self.graph_minimized,
+            hex: self.hex_open,
+            xrefs: self.xrefs_open,
+        };
+        if let Some(action) =
+            crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale, tools)
+        {
+            match action {
+                NavAction::Section(NavItem::Settings) => {
+                    self.settings_open = !self.settings_open;
+                }
+                NavAction::Section(NavItem::Project) => {
+                    self.project_open = !self.project_open;
+                }
+                NavAction::Section(item) => {
+                    self.nav.selected = item;
+                }
+                NavAction::ToggleGraph => {
+                    if self.graph_open && !self.graph_minimized {
+                        self.graph_open = false;
+                    } else {
+                        self.graph_open = true;
+                        self.graph_minimized = false;
+                    }
+                }
+                NavAction::ToggleHex => self.hex_open = !self.hex_open,
+                NavAction::ToggleXrefs => self.xrefs_open = !self.xrefs_open,
             }
         }
 
@@ -463,7 +484,7 @@ impl App {
                         self.pending_hub_sample = sample;
                         self.queue_open(path);
                     } else if let Some(id) = sample {
-                        self.activate_sample(id);
+                        self.open_project_sample(id);
                         self.nav.selected = NavItem::Workspace;
                     }
                 }
@@ -947,6 +968,39 @@ impl App {
         image_id.is_some_and(|id| self.analysis_unlocked.contains(&id))
     }
 
+    /// Ensure `image_id` is a working tab (peek `.vectre` if needed), then activate.
+    fn open_project_sample(&mut self, image_id: u64) {
+        if !self.view.images().iter().any(|img| img.image_id == image_id) {
+            let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
+                return;
+            };
+            match vect_project::Project::open(&project) {
+                Ok(proj) => match proj.images() {
+                    Ok(records) => {
+                        if let Some(r) = records.into_iter().find(|r| r.id == image_id) {
+                            let tab = crate::view::ImageTab::from_path_with_hash(
+                                r.id, &r.path, r.kind, r.sha256,
+                            );
+                            self.view.push_image_ex(tab, true);
+                        } else {
+                            tracing::warn!(image_id, "hub sample missing from .vectre");
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        self.error = Some(err.to_string());
+                        return;
+                    }
+                },
+                Err(err) => {
+                    self.error = Some(err.to_string());
+                    return;
+                }
+            }
+        }
+        self.activate_sample(image_id);
+    }
+
     fn activate_sample(&mut self, image_id: u64) {
         if !self.view.select_tab(image_id) {
             return;
@@ -1185,18 +1239,7 @@ impl App {
                 .show(ui, |ui| self.empty_home(ui));
             return;
         }
-        if !self.view.library_collapsed() {
-            egui::Panel::left("library")
-                .exact_size(220.0)
-                .resizable(false)
-                .frame(
-                    Frame::new()
-                        .fill(surface())
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .stroke(Stroke::new(1.0, hair())),
-                )
-                .show(ui, |ui| self.library(ui));
-        }
+        // Sample catalog lives in the project hub modal only — no sidebar list.
         egui::Panel::left("left_stack")
             .exact_size(260.0)
             .resizable(true)
@@ -1377,43 +1420,6 @@ impl App {
             parts.push(format!("{}  RVA {:X}", row.name, row.rva));
         }
         parts.join("  ·  ")
-    }
-
-    fn library(&mut self, ui: &mut Ui) {
-        let loc = self.locale();
-        // Project file lives in the hub / status bar — keep this column for samples only.
-        ui.label(RichText::new(loc.t(Key::LibrarySamples)).size(10.0).color(muted()));
-        let current = self.view.current_tab();
-        let tabs: Vec<(u64, String, String)> = self
-            .view
-            .images()
-            .iter()
-            .map(|img| {
-                let kind = match img.kind {
-                    ImageKind::Pe => format!("PE {}", bits_label(img.bits)),
-                    ImageKind::Minidump => "dmp".into(),
-                };
-                (img.image_id, img.name.clone(), kind)
-            })
-            .collect();
-        for (id, name, kind) in tabs {
-            let on = current == Some(id);
-            let fill = if on { selection() } else { Color32::TRANSPARENT };
-            let resp =
-                Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&name).monospace().color(if on {
-                            hero_crest()
-                        } else {
-                            ink_dim()
-                        }));
-                        ui.label(RichText::new(&kind).size(11.0).color(muted()));
-                    });
-                });
-            if resp.response.interact(Sense::click()).clicked() {
-                self.activate_sample(id);
-            }
-        }
     }
 
     fn sections_pane(&mut self, ui: &mut Ui) {
@@ -1813,21 +1819,21 @@ impl App {
             .collect();
         Frame::new()
             .fill(chrome_bg())
-            .inner_margin(Margin::symmetric(12, 8))
+            .inner_margin(Margin::symmetric(8, 4))
             .stroke(Stroke::new(1.0, hair()))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     if tabs.is_empty() {
                         ui.label(
                             RichText::new(self.locale().t(Key::TabsEmptyHint))
-                                .size(12.0)
+                                .size(11.0)
                                 .color(muted()),
                         );
                     }
+                    let mut close_id: Option<u64> = None;
                     for (id, name, kind, unlocked) in &tabs {
                         let on = current == Some(*id);
-                        let fill = if on { surface() } else { chrome_bg() };
                         let name_color = if !*unlocked {
                             ink_dim()
                         } else if on {
@@ -1835,54 +1841,51 @@ impl App {
                         } else {
                             muted()
                         };
+                        let fill = if on { surface() } else { Color32::TRANSPARENT };
                         let resp = Frame::new()
                             .fill(fill)
-                            .stroke(Stroke::new(1.0, hair()))
-                            .inner_margin(Margin::symmetric(14, 8))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     ui.label(RichText::new(name).size(12.0).color(name_color));
-                                    ui.label(RichText::new(*kind).size(10.0).color(muted()));
+                                    ui.label(RichText::new(*kind).size(9.0).color(muted()));
+                                    let close = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(11.0).color(muted()),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(14.0, 14.0)),
+                                        )
+                                        .on_hover_text("Close tab");
+                                    if close.clicked() {
+                                        close_id = Some(*id);
+                                    }
                                 });
                             });
                         if on {
                             let rect = resp.response.rect;
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(rect.min.x, rect.max.y - 2.0),
-                                    rect.max,
-                                ),
-                                CornerRadius::ZERO,
-                                warn(),
+                            ui.painter().hline(
+                                rect.x_range(),
+                                rect.max.y - 1.5,
+                                Stroke::new(2.0, warn()),
                             );
                         }
                         if resp.response.interact(Sense::click()).clicked() {
                             self.activate_sample(*id);
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let loc = self.locale();
-                        for (open, key, tip, flag) in [
-                            (self.xrefs_open, Key::XrefsHeader, "F5", 0u8),
-                            (self.hex_open, Key::PaneHex, "F4", 1u8),
-                            (self.graph_open, Key::PaneGraph, "F3", 2u8),
-                        ] {
-                            let label = loc.t(key);
-                            let text =
-                                if open { format!("▾ {label}") } else { format!("▸ {label}") };
-                            if ui
-                                .add(egui::Button::new(RichText::new(text).size(12.0)).frame(false))
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                match flag {
-                                    0 => self.xrefs_open = !self.xrefs_open,
-                                    1 => self.hex_open = !self.hex_open,
-                                    _ => self.graph_open = !self.graph_open,
-                                }
-                            }
+                    if let Some(id) = close_id {
+                        self.view.remove_image_tab(id);
+                        self.analysis_unlocked.remove(&id);
+                        self.sample_sections.remove(&id);
+                        self.image_entry.remove(&id);
+                        if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
+                            self.sample_offer = None;
                         }
-                    });
+                    }
                 });
             });
     }
@@ -1908,9 +1911,10 @@ impl App {
                 tracing::info!(
                     path = %path.display(),
                     samples = images.len(),
-                    "project opened — samples locked until selected"
+                    "project opened — working tabs stay empty until a sample is opened"
                 );
-                self.view.set_project(path, images);
+                // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
+                self.view.set_project(path, Vec::new());
                 for ((id, rva), name) in overlay {
                     self.view.set_overlay_name(id, rva, name);
                 }
@@ -1923,7 +1927,8 @@ impl App {
                 self.hold_functions_load = false;
                 self.pending_autoanalyze = None;
                 if let Some(id) = self.pending_hub_sample.take() {
-                    if self.view.images().iter().any(|img| img.image_id == id) {
+                    if let Some(img) = images.into_iter().find(|img| img.image_id == id) {
+                        self.view.push_image_ex(img, true);
                         self.activate_sample(id);
                     }
                 }
@@ -1940,15 +1945,12 @@ impl App {
             Msg::AddedImage { image } => {
                 self.analysis.finish();
                 self.error = None;
-                let id = image.image_id;
                 tracing::info!(
-                    image_id = id,
+                    image_id = image.image_id,
                     name = %image.name,
-                    "sample registered in project UI (no autoanalyze)"
+                    "sample registered in .vectre only (no workspace tab)"
                 );
-                // Do not select / probe / unlock — hub add is metadata only.
-                self.view.push_image_ex(image, false);
-                self.invalidate_search();
+                // Hub peeks the catalog; do not open a working tab.
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();

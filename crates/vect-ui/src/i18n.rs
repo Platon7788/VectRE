@@ -558,7 +558,9 @@ impl Key {
             Self::SearchModeHex => ("hex", "hex"),
             Self::SearchModePattern => ("шаблон", "pattern"),
             Self::SearchModeComment => ("коммент.", "comment"),
-            Self::TabsEmptyHint => ("Нет образов — откройте файл", "No images — open a file"),
+            Self::TabsEmptyHint => {
+                ("Нет вкладок — открой семпл в Project", "No tabs — open a sample in Project")
+            }
             Self::SettingsProjectsDir => ("Каталог проектов", "Projects directory"),
             Self::SettingsArtifactsDir => ("Каталог артефактов", "Artifacts directory"),
             Self::SettingsProjectsDirHint => {

@@ -27,8 +27,8 @@ use egui::{
 };
 use egui_material_icons::MaterialIcon;
 use egui_material_icons::icons::{
-    ICON_ABC, ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_KEYBOARD_DOUBLE_ARROW_LEFT,
-    ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, ICON_SETTINGS,
+    ICON_ABC, ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW,
+    ICON_KEYBOARD_DOUBLE_ARROW_LEFT, ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, ICON_MEMORY, ICON_SETTINGS,
 };
 use vect_theme::{Rgba8, Tokens};
 
@@ -81,6 +81,23 @@ pub enum NavItem {
     /// App-wide settings. Click opens the Settings modal; does not
     /// switch `NavState::selected` to Settings.
     Settings,
+}
+
+/// Click from the left rail: section jump or workspace tool toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavAction {
+    Section(NavItem),
+    ToggleGraph,
+    ToggleHex,
+    ToggleXrefs,
+}
+
+/// Which floating tool windows are open (for rail icon emphasis).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolToggles {
+    pub graph: bool,
+    pub hex: bool,
+    pub xrefs: bool,
 }
 
 impl NavItem {
@@ -244,10 +261,11 @@ pub fn show(
     state: &mut NavState,
     collapse_toggle_visible: bool,
     locale: Locale,
-) -> Option<NavItem> {
+    tools: ToolToggles,
+) -> Option<NavAction> {
     let width = if state.collapsed { COLLAPSED_WIDTH } else { RAIL_WIDTH };
 
-    let mut clicked: Option<NavItem> = None;
+    let mut clicked: Option<NavAction> = None;
     Panel::left("vect_nav")
         .resizable(false)
         .exact_size(width)
@@ -272,8 +290,60 @@ pub fn show(
             for &item in NavItem::all() {
                 let selected = state.selected == item;
                 if nav_icon(ui, tokens, item, selected, locale).clicked() {
-                    clicked = Some(item);
+                    clicked = Some(NavAction::Section(item));
                 }
+            }
+
+            ui.add_space(8.0);
+            {
+                let sep = ui.available_rect_before_wrap();
+                let x0 = sep.left() + 6.0;
+                let x1 = sep.right() - 6.0;
+                if x1 > x0 {
+                    ui.painter().hline(
+                        x0..=x1,
+                        sep.top(),
+                        Stroke::new(1.0, tokens.hair.to_color32()),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+
+            if tool_icon(
+                ui,
+                tokens,
+                ICON_ACCOUNT_TREE,
+                tools.graph,
+                locale.t(crate::i18n::Key::PaneGraph),
+                "F3",
+            )
+            .clicked()
+            {
+                clicked = Some(NavAction::ToggleGraph);
+            }
+            if tool_icon(
+                ui,
+                tokens,
+                ICON_MEMORY,
+                tools.hex,
+                locale.t(crate::i18n::Key::PaneHex),
+                "F4",
+            )
+            .clicked()
+            {
+                clicked = Some(NavAction::ToggleHex);
+            }
+            if tool_icon(
+                ui,
+                tokens,
+                ICON_ALT_ROUTE,
+                tools.xrefs,
+                locale.t(crate::i18n::Key::XrefsHeader),
+                "F5",
+            )
+            .clicked()
+            {
+                clicked = Some(NavAction::ToggleXrefs);
             }
 
             if collapse_toggle_visible {
@@ -326,6 +396,33 @@ fn chevron_button(
 /// slightly larger icon in the item's semantic hue — no background
 /// fill, no left-side bar. Hover interpolates half-way toward the
 /// selected size so the affordance reads even before a click.
+fn tool_icon(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    icon: MaterialIcon,
+    on: bool,
+    tip: &str,
+    shortcut: &str,
+) -> Response {
+    let size = Vec2::new(ui.available_width(), ITEM_HEIGHT);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
+    let on_t = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, ANIM_DURATION);
+    let boost = on_t.max(hover_t * 0.5);
+    let icon_size = ICON_SIZE_NORMAL + (ICON_SIZE_SELECTED - ICON_SIZE_NORMAL) * boost;
+    let hue = if on { tokens.accent.to_color32() } else { tokens.muted.to_color32() };
+    let fg = lerp_color(hue, tokens.ink.to_color32(), boost * 0.35);
+    let painter = ui.painter_at(rect);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon.codepoint,
+        icon_font(icon, icon_size),
+        fg,
+    );
+    resp.on_hover_text(format!("{tip} ({shortcut})"))
+}
+
 fn nav_icon(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -512,14 +609,14 @@ mod tests {
         let tokens = &vect_theme::NXT_DARK;
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut state = NavState::default();
-            let clicked = show(ui, tokens, &mut state, true, Locale::En);
+            let clicked = show(ui, tokens, &mut state, true, Locale::En, ToolToggles::default());
             assert!(clicked.is_none());
             assert!(!state.collapsed);
         })
         .drop_without_applying_deltas();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut state = NavState { selected: NavItem::Workspace, collapsed: true };
-            let _ = show(ui, tokens, &mut state, true, Locale::Ru);
+            let _ = show(ui, tokens, &mut state, true, Locale::Ru, ToolToggles::default());
             assert!(state.collapsed);
         })
         .drop_without_applying_deltas();
