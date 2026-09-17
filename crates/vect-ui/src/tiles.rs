@@ -65,13 +65,11 @@ pub(crate) fn load(json: &str) -> Tree<Pane> {
     }
 }
 
-
 /// Docked Graph panes migrate to the tool-window layout (Listing|C / Hex).
 fn should_migrate_tool_panes_out_of_dock(tree: &Tree<Pane>) -> bool {
     use egui_tiles::Tile;
     tree.tiles.tiles().any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex)))
 }
-
 
 fn has_required_panes(tree: &Tree<Pane>) -> bool {
     if tree.root().is_none() {
@@ -143,12 +141,13 @@ mod tests {
         let (dir, panes) = linear_panes(&migrated, root).expect("root");
         assert_eq!(dir, LinearDir::Horizontal);
         assert_eq!(panes, vec![Pane::Listing, Pane::C]);
-        assert!(!migrated
-            .tiles
-            .tiles()
-            .any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex))));
+        assert!(
+            !migrated
+                .tiles
+                .tiles()
+                .any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex)))
+        );
     }
-
 
     fn default_tree_json_roundtrips() {
         let original = default_tree();

@@ -136,7 +136,12 @@ impl AnalysisState {
         // Progress is shown on the IDA-like strip under sample tabs (no HUD).
     }
 
-    pub fn update_phase(&mut self, phase: AnalysisPhase, frac: Option<f32>, detail: impl Into<String>) {
+    pub fn update_phase(
+        &mut self,
+        phase: AnalysisPhase,
+        frac: Option<f32>,
+        detail: impl Into<String>,
+    ) {
         let detail = detail.into();
         self.push_log(&detail);
         self.remember_phase_detail(phase, &detail);
@@ -178,8 +183,6 @@ impl AnalysisState {
     }
 }
 
-
-
 /// One cell on the idle function status map (under sample tabs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapStatus {
@@ -213,10 +216,8 @@ pub(crate) fn paint_ida_nav_bar(
     click_rva: &mut Option<u64>,
 ) {
     let height = 16.0;
-    let (rect, _resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        Sense::hover(),
-    );
+    let (rect, _resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     {
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, tokens.chrome.to_color32());
@@ -267,16 +268,14 @@ pub(crate) fn paint_ida_nav_bar(
     let mut x = inner.left();
     for seg in segs {
         let ww = (inner.width() * (seg.weight / total)).max(2.0);
-        let seg_rect =
-            egui::Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(ww - 1.0, inner.height()));
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x, inner.top()),
+            egui::vec2(ww - 1.0, inner.height()),
+        );
         let is_current = Some(seg.rva) == current_rva;
         let color = map_status_color(tokens, seg.status, is_current);
         ui.painter().rect_filled(seg_rect, 1.0, color);
-        let resp = ui.interact(
-            seg_rect,
-            ui.id().with(("ida_map", seg.rva)),
-            Sense::click(),
-        );
+        let resp = ui.interact(seg_rect, ui.id().with(("ida_map", seg.rva)), Sense::click());
         if resp.clicked() {
             *click_rva = Some(seg.rva);
         }
@@ -299,11 +298,7 @@ pub(crate) fn paint_ida_nav_bar(
                 let cx = x + ww * 0.5;
                 let tip = egui::pos2(cx, inner.top() - 1.0);
                 ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        tip,
-                        egui::pos2(cx - 4.0, tip.y - 5.0),
-                        egui::pos2(cx + 4.0, tip.y - 5.0),
-                    ],
+                    vec![tip, egui::pos2(cx - 4.0, tip.y - 5.0), egui::pos2(cx + 4.0, tip.y - 5.0)],
                     tokens.warn.to_color32(),
                     egui::Stroke::NONE,
                 ));
@@ -321,11 +316,7 @@ fn map_status_color(tokens: &Tokens, status: MapStatus, is_current: bool) -> egu
         MapStatus::Ready => tokens.ok.to_color32(),
         MapStatus::Failed => tokens.warn.to_color32(),
     };
-    if is_current {
-        tokens.hero_crest.to_color32()
-    } else {
-        base
-    }
+    if is_current { tokens.hero_crest.to_color32() } else { base }
 }
 
 fn paint_busy_pipeline(
@@ -349,24 +340,14 @@ fn paint_busy_pipeline(
         let fill = track.width() * cur.frac.clamp(0.0, 1.0);
         painter.rect_filled(track, 1.0, tokens.hair.to_color32());
         if fill > 0.0 {
-            let filled = egui::Rect::from_min_size(
-                track.min,
-                egui::vec2(fill, track.height()),
-            );
+            let filled = egui::Rect::from_min_size(track.min, egui::vec2(fill, track.height()));
             painter.rect_filled(filled, 1.0, tokens.ok.to_color32());
         }
         let secs = cur.started.elapsed().as_secs();
-        let detail_bit = if cur.detail.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", cur.detail)
-        };
+        let detail_bit =
+            if cur.detail.is_empty() { String::new() } else { format!(" · {}", cur.detail) };
         let label = if secs < 1 {
-            format!(
-                "{} · {}{detail_bit}",
-                locale.t(Key::AnalysisBusy),
-                locale.t(cur.phase.key())
-            )
+            format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
         } else {
             format!(
                 "{} · {}{detail_bit} · {secs}s",
@@ -403,7 +384,10 @@ fn paint_busy_pipeline(
     let pulse = 0.55 + 0.45 * (elapsed * 3.5).sin().abs();
     for (i, phase) in phases.iter().enumerate() {
         let x = track.left() + i as f32 * (cell_w + gap);
-        let cell = egui::Rect::from_min_size(egui::pos2(x, track.top()), egui::vec2(cell_w, track.height()));
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(x, track.top()),
+            egui::vec2(cell_w, track.height()),
+        );
         if i < cur_idx {
             painter.rect_filled(cell, 1.0, tokens.ok.to_color32());
         } else if i == cur_idx {
@@ -459,11 +443,7 @@ fn paint_busy_pipeline(
         format!(" · {d}")
     };
     let label = if secs < 1 {
-        format!(
-            "{} · {}{detail_bit}",
-            locale.t(Key::AnalysisBusy),
-            locale.t(cur.phase.key())
-        )
+        format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
     } else {
         format!(
             "{} · {}{detail_bit} · {secs}s",

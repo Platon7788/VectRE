@@ -81,11 +81,7 @@ pub(crate) fn paint_modal_title(ui: &mut egui::Ui, title: &str) -> bool {
     paint_tool_title(
         ui,
         title,
-        TitleOpts {
-            area_id: ui.id(),
-            show_minimize: false,
-            minimized: false,
-        },
+        TitleOpts { area_id: ui.id(), show_minimize: false, minimized: false },
     )
     .close
 }
@@ -103,26 +99,18 @@ pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) 
 
     ui.painter().rect_filled(
         rect,
-        egui::CornerRadius {
-            nw: MODAL_CORNER_RADIUS,
-            ne: MODAL_CORNER_RADIUS,
-            sw: 0,
-            se: 0,
-        },
+        egui::CornerRadius { nw: MODAL_CORNER_RADIUS, ne: MODAL_CORNER_RADIUS, sw: 0, se: 0 },
         MODAL_HEADER_BG,
     );
-    ui.painter()
-        .hline(rect.x_range(), rect.max.y, egui::Stroke::new(1.0, SEPARATOR));
+    ui.painter().hline(rect.x_range(), rect.max.y, egui::Stroke::new(1.0, SEPARATOR));
 
     let btn_w = if opts.show_minimize {
         MODAL_CLOSE_BTN_WIDTH + MODAL_MIN_BTN_WIDTH
     } else {
         MODAL_CLOSE_BTN_WIDTH
     };
-    let title_drag_rect = egui::Rect::from_min_max(
-        rect.min,
-        egui::pos2(rect.max.x - btn_w, rect.max.y),
-    );
+    let title_drag_rect =
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - btn_w, rect.max.y));
     // Id must be stable across frames and tied to the Window area id.
     let drag_resp = ui.interact(
         title_drag_rect,
@@ -216,17 +204,11 @@ pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) 
     let center = snap_pos(close_rect.center(), ppp);
     let s = r * 0.65;
     painter.line_segment(
-        [
-            egui::pos2(center.x - s, center.y - s),
-            egui::pos2(center.x + s, center.y + s),
-        ],
+        [egui::pos2(center.x - s, center.y - s), egui::pos2(center.x + s, center.y + s)],
         stroke,
     );
     painter.line_segment(
-        [
-            egui::pos2(center.x + s, center.y - s),
-            egui::pos2(center.x - s, center.y + s),
-        ],
+        [egui::pos2(center.x + s, center.y - s), egui::pos2(center.x - s, center.y + s)],
         stroke,
     );
     if close_resp.hovered() {
@@ -235,7 +217,6 @@ pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) 
     result.close = close_resp.clicked();
     result
 }
-
 
 fn snap_pos(p: egui::Pos2, ppp: f32) -> egui::Pos2 {
     let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;

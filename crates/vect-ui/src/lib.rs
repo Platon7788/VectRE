@@ -21,21 +21,21 @@ mod logs;
 mod modal;
 mod nav;
 mod project_modal;
+mod sample_probe;
 mod settings;
 mod status_bar;
 mod theme;
 mod tiles;
 mod tray;
 pub mod view;
-mod sample_probe;
 mod worker;
 
 use std::path::PathBuf;
 
 pub use view::{
-    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
-    ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, ViewStatus, XrefRow,
-    layout_cfg, parse_import_ref, rva_of,
+    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot,
+    HexRow, ImageTab, ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, ViewStatus,
+    XrefRow, layout_cfg, parse_import_ref, rva_of,
 };
 
 /// РћС‚РєСЂС‹С‚СЊ РѕРґРЅРѕ РѕРєРЅРѕ. `path` вЂ” `.vectre` РёР»Рё PE/minidump; Р±РµР· РїСѓС‚Рё вЂ” РїСѓСЃС‚РѕР№ РІРёРґ.

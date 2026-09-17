@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use vect_project::ImageKind;
 use vect_ui::{
-    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn, LoadState,
-    CfgEdgeKind, SearchHit, ViewState, ViewStatus, XrefRow, layout_cfg, parse_import_ref, rva_of,
+    CSpan, CfgBlock, CfgEdgeKind, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn,
+    LoadState, SearchHit, ViewState, ViewStatus, XrefRow, layout_cfg, parse_import_ref, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -41,7 +41,9 @@ fn two_images_two_tabs_functions_scoped_to_current() {
         vec![
             row(base + 0x1000, base, Some("DllMain")),
             row(base + 0x2000, base, Some("foo_export")),
-        ], None);
+        ],
+        None,
+    );
     view.set_functions(2, vec![row(base + 0x1000, base, Some("DllMain"))], None);
 
     let LoadState::Ready(rows) = view.current_functions().unwrap() else {
@@ -65,7 +67,11 @@ fn click_changes_current_rva() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
     view.set_scratch(tab(1, "foo.exe", base));
-    view.set_functions(1, vec![row(base + 0x1000, base, None), row(base + 0x2A00, base, None)], None);
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, None), row(base + 0x2A00, base, None)],
+        None,
+    );
     assert_eq!(view.current_rva(), Some(0x1000));
     assert!(view.select_function(0x2A00));
     assert_eq!(view.current_rva(), Some(0x2A00));
@@ -115,7 +121,9 @@ fn snapshot_follows_current_function() {
     view.set_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))], None);
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+        None,
+    );
     view.set_snapshot(
         1,
         0x1000,
@@ -216,7 +224,9 @@ fn selecting_another_function_clears_span_highlight() {
         view_with_snap(snap_with_spans(vec![CSpan { line: 3, addrs: vec![0x1400_1244] }]));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))], None);
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+        None,
+    );
     assert_eq!(view.select_c_line(3), vec![0x1400_1244]);
     assert!(view.select_function(0x2000));
     assert!(view.highlighted_listing_addrs().is_empty());
@@ -288,12 +298,7 @@ fn layered_layout_y_is_rpo_and_branch_kinds() {
         assert!(seen.insert((n.y, n.x)), "overlap at layer {} slot {}", n.y, n.x);
     }
     let kind = |f: u32, to: u32| {
-        layout
-            .edges
-            .iter()
-            .find(|e| e.from == f && e.to == to)
-            .map(|e| e.kind)
-            .expect("edge")
+        layout.edges.iter().find(|e| e.from == f && e.to == to).map(|e| e.kind).expect("edge")
     };
     assert_eq!(kind(0, 1), CfgEdgeKind::Taken);
     assert_eq!(kind(0, 2), CfgEdgeKind::Fall);
@@ -319,16 +324,18 @@ fn click_code_xref_selects_that_function_same_image() {
     view.set_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))], None);
+        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
+        None,
+    );
     view.set_snapshot(
         1,
         0x1000,
         FunctionSnapshot {
             listing: "list".into(),
-        listing_prev: Vec::new(),
-        listing_prev_name: String::new(),
-        listing_next: Vec::new(),
-        listing_next_name: String::new(),
+            listing_prev: Vec::new(),
+            listing_prev_name: String::new(),
+            listing_next: Vec::new(),
+            listing_next_name: String::new(),
             xrefs_to: vec![XrefRow { addr: base + 0x2000, rva: 0x2000, name: "one".into() }],
             ..Default::default()
         },
@@ -363,7 +370,9 @@ fn click_search_hit_selects_containing_function_and_listing() {
     view.set_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
-        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))], None);
+        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
+        None,
+    );
     view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "list".into(), ..Default::default() });
     let hit = SearchHit {
         addr: base + 0x2010,
@@ -391,7 +400,9 @@ fn click_import_of_sibling_selects_that_tab_and_function() {
         vec![
             row(base + 0x1000, base, Some("DllMain")),
             row(base + 0x2000, base, Some("foo_export")),
-        ], None);
+        ],
+        None,
+    );
     assert_eq!(view.current_tab(), Some(1));
     assert!(view.click_import("bar.dll!foo_export"));
     assert_eq!(view.current_tab(), Some(2));
@@ -411,7 +422,9 @@ fn click_import_ordn_selects_ordinal_export() {
     view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))], None);
     view.set_functions(
         2,
-        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"), None)], None);
+        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"), None)],
+        None,
+    );
     assert!(view.click_import("bar.dll!Ord4"));
     assert_eq!(view.current_tab(), Some(2));
     assert_eq!(view.current_rva(), Some(0x4000));

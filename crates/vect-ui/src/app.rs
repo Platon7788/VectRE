@@ -1,24 +1,24 @@
-//! Оболочка: сплэш → три колонки (библиотека | Functions | вкладки образов).
+//! Оболочка: сплэш → колонки (библиотека | Секции+Символы | вкладки образов).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::sample_probe::{self, SampleProbe};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
-use vect_project::ImageKind;
-use crate::sample_probe::{self, SampleProbe};
 use sha2::{Digest, Sha256};
+use vect_project::{FunctionIndex, FunctionIndexRow, ImageKind};
 
 use vect_db::SearchMode;
 
+use crate::analysis::AnalysisState;
 use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmKind, ConfirmState};
-use crate::analysis::AnalysisState;
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
 use crate::nav::{NavItem, NavState};
@@ -26,7 +26,8 @@ use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
-    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection, surface, warn,
+    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection,
+    surface, warn,
 };
 use crate::tiles::{self, Pane};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
@@ -82,6 +83,12 @@ pub struct App {
     /// Project samples stay locked until the user selects them and dismisses
     /// the open-sample offer (Later or Autoanalyze). Scratch unlocks the same way.
     analysis_unlocked: HashSet<u64>,
+    /// Section names from the last successful `SampleProbe` per image.
+    sample_sections: HashMap<u64, Vec<String>>,
+    /// When set, persist function index once autoanalyze queue for that image drains.
+    autosave_aa_image: Option<u64>,
+    /// Entry VA from last Functions msg per image.
+    image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
     checksum_warning: Option<String>,
     /// After Accept opens another project, activate this sample id once.
@@ -130,11 +137,7 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
 
 fn sample_offer_row(ui: &mut Ui, label: &str, value: &str) {
     ui.label(RichText::new(label).size(11.5).color(muted()));
-    ui.add(
-        egui::Label::new(RichText::new(value).size(11.5).color(ink()))
-            .wrap()
-            .selectable(true),
-    );
+    ui.add(egui::Label::new(RichText::new(value).size(11.5).color(ink())).wrap().selectable(true));
     ui.end_row();
 }
 
@@ -162,6 +165,9 @@ impl App {
             hold_functions_load: false,
             pending_autoanalyze: None,
             analysis_unlocked: HashSet::new(),
+            sample_sections: HashMap::new(),
+            autosave_aa_image: None,
+            image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
             sample_offer: None,
@@ -369,9 +375,8 @@ impl App {
                 action = next;
             }
         });
-                let discard_on_close = matches!(action, ProjectAction::None);
+        let discard_on_close = matches!(action, ProjectAction::None);
         match action {
-
             ProjectAction::None => {}
             ProjectAction::Open(path) => {
                 self.nav.selected = NavItem::Workspace;
@@ -435,20 +440,18 @@ impl App {
                     Err(e) => self.error = Some(format!("rename: {e}")),
                 }
             }
-            ProjectAction::DeleteProject(path) => {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        let shown = path.to_string_lossy().into_owned();
-                        self.settings.application.recent_projects.retain(|p| p != &shown);
-                        self.view.close_project();
-                        self.invalidate_search();
-                        self.save_settings();
-                        self.project_modal.pending_delete_project = false;
-                        self.project_modal.rename_to.clear();
-                    }
-                    Err(e) => self.error = Some(format!("delete: {e}")),
+            ProjectAction::DeleteProject(path) => match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    let shown = path.to_string_lossy().into_owned();
+                    self.settings.application.recent_projects.retain(|p| p != &shown);
+                    self.view.close_project();
+                    self.invalidate_search();
+                    self.save_settings();
+                    self.project_modal.pending_delete_project = false;
+                    self.project_modal.rename_to.clear();
                 }
-            }
+                Err(e) => self.error = Some(format!("delete: {e}")),
+            },
             ProjectAction::Accept => {
                 let focus = self.project_modal.focused_project.clone();
                 let sample = self.project_modal.focused_sample;
@@ -474,10 +477,9 @@ impl App {
                 open = false;
             }
         }
-                if self.project_open && !open && discard_on_close {
+        if self.project_open && !open && discard_on_close {
             self.project_modal.discard_edits();
-            self.project_modal.focused_project =
-                self.view.project_path().map(Path::to_path_buf);
+            self.project_modal.focused_project = self.view.project_path().map(Path::to_path_buf);
             self.project_modal.focused_sample = None;
         }
         self.project_open = open;
@@ -485,7 +487,8 @@ impl App {
 
     fn create_project_file(&self, path: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
         }
         vect_project::Project::create(path).map_err(|e| e.to_string())?;
         Ok(())
@@ -537,7 +540,6 @@ impl App {
         }
     }
 
-
     fn consume_tool_hotkeys(&mut self, ui: &Ui) {
         if ui.ctx().text_edit_focused() {
             return;
@@ -580,27 +582,16 @@ impl App {
         let mut click: Option<u64> = None;
         let title = match self.view.current_row() {
             Some(row) => {
-                let name = if row.name.is_empty() {
-                    format!("{:#x}", row.addr)
-                } else {
-                    row.name.clone()
-                };
+                let name =
+                    if row.name.is_empty() { format!("{:#x}", row.addr) } else { row.name.clone() };
                 format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneGraph))
             }
             None => locale.t(Key::PaneGraph).to_owned(),
         };
         let area_id = egui::Id::new("vect_graph_v1");
         let minimized = self.graph_minimized;
-        let min_size = if minimized {
-            [280.0, 28.0]
-        } else {
-            [420.0, 280.0]
-        };
-        let default_size = if minimized {
-            [480.0, 28.0]
-        } else {
-            [720.0, 520.0]
-        };
+        let min_size = if minimized { [280.0, 28.0] } else { [420.0, 280.0] };
+        let default_size = if minimized { [480.0, 28.0] } else { [720.0, 520.0] };
         crate::modal::show_tool_window(
             &ctx,
             "vect_graph_v1",
@@ -613,11 +604,7 @@ impl App {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     &title,
-                    crate::modal::TitleOpts {
-                        area_id,
-                        show_minimize: true,
-                        minimized,
-                    },
+                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
                 );
                 if hit.close {
                     is_open = false;
@@ -629,7 +616,13 @@ impl App {
                     egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                         let fill = ui.available_size();
                         ui.set_min_size(fill);
-                        graph_pane(ui, &self.view, locale, &mut click, self.sample_analysis_open(self.view.current_tab()));
+                        graph_pane(
+                            ui,
+                            &self.view,
+                            locale,
+                            &mut click,
+                            self.sample_analysis_open(self.view.current_tab()),
+                        );
                     });
                 }
             },
@@ -677,7 +670,13 @@ impl App {
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    hex_pane(ui, &self.view, locale, &mut click, self.sample_analysis_open(self.view.current_tab()));
+                    hex_pane(
+                        ui,
+                        &self.view,
+                        locale,
+                        &mut click,
+                        self.sample_analysis_open(self.view.current_tab()),
+                    );
                 });
             },
         );
@@ -731,7 +730,12 @@ impl App {
                             let from = snap.xrefs_from.clone();
                             let to = snap.xrefs_to.clone();
                             ui.columns(2, |cols| {
-                                xref_side(&mut cols[0], locale.t(Key::XrefsFrom), &from, &mut clicked);
+                                xref_side(
+                                    &mut cols[0],
+                                    locale.t(Key::XrefsFrom),
+                                    &from,
+                                    &mut clicked,
+                                );
                                 xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
                             });
                         }
@@ -747,7 +751,6 @@ impl App {
         }
     }
 
-
     fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         let Some(offer) = self.sample_offer.clone() else {
             return;
@@ -762,51 +765,23 @@ impl App {
             ImageKind::Pe => "PE",
             ImageKind::Minidump => "MDMP",
         };
-        let bits = if p.bits == 0 {
-            "?".into()
-        } else {
-            format!("x{}", p.bits)
-        };
-        let entry = p
-            .entry
-            .map(|e| format!("{e:#x}"))
-            .unwrap_or_else(|| "—".into());
-        let entry_rva = p
-            .entry_rva
-            .map(|e| format!("{e:#x}"))
-            .unwrap_or_else(|| "—".into());
+        let bits = if p.bits == 0 { "?".into() } else { format!("x{}", p.bits) };
+        let entry = p.entry.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());
+        let entry_rva = p.entry_rva.map(|e| format!("{e:#x}")).unwrap_or_else(|| "—".into());
         let virt = if p.kind == ImageKind::Minidump {
             p.captured_bytes.unwrap_or(p.size_of_image)
         } else {
             p.size_of_image
         };
-        let fn_n = offer
-            .function_count
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "…".into());
-        let sub = p
-            .subsystem
-            .map(sample_probe::subsystem_label)
-            .unwrap_or("—");
+        let fn_n = offer.function_count.map(|n| n.to_string()).unwrap_or_else(|| "…".into());
+        let sub = p.subsystem.map(sample_probe::subsystem_label).unwrap_or("—");
         let pdb = p
             .pdb
             .as_ref()
-            .map(|x| {
-                x.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("yes")
-                    .to_string()
-            })
+            .map(|x| x.file_name().and_then(|s| s.to_str()).unwrap_or("yes").to_string())
             .unwrap_or_else(|| "—".into());
-        let sections = if p.sections.is_empty() {
-            "—".into()
-        } else {
-            p.sections.join(", ")
-        };
-        let modules = p
-            .module_count
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "—".into());
+        let sections = if p.sections.is_empty() { "—".into() } else { p.sections.join(", ") };
+        let modules = p.module_count.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
         let v = &p.version;
 
         let path_shown = truncate_middle(&p.path.display().to_string(), 64);
@@ -819,109 +794,126 @@ impl App {
             if crate::modal::paint_modal_title(ui, locale.t(Key::SampleOfferTitle)) {
                 open = false;
             }
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(20, 12))
-                .show(ui, |ui| {
-                    ui.set_min_width(460.0);
-                    ui.label(
-                        RichText::new(&p.name)
-                            .size(13.5)
-                            .strong()
-                            .color(ink()),
-                    );
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(250.0)
-                        .id_salt("sample_offer_scroll")
-                        .show(ui, |ui| {
-                            egui::Grid::new("sample_offer_grid")
-                                .num_columns(2)
-                                .spacing([14.0, 3.0])
-                                .min_col_width(118.0)
-                                .striped(false)
-                                .show(ui, |ui| {
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelFile), &path_shown);
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelKind), kind);
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelBits), &bits);
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
+                ui.set_min_width(460.0);
+                ui.label(RichText::new(&p.name).size(13.5).strong().color(ink()));
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(250.0).id_salt("sample_offer_scroll").show(
+                    ui,
+                    |ui| {
+                        egui::Grid::new("sample_offer_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 3.0])
+                            .min_col_width(118.0)
+                            .striped(false)
+                            .show(ui, |ui| {
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelFile),
+                                    &path_shown,
+                                );
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelKind), kind);
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelBits), &bits);
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelBase),
+                                    &format!("{:#x}", p.base),
+                                );
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntry), &entry);
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelEntryRva),
+                                    &entry_rva,
+                                );
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelFileSize),
+                                    &format_bytes(p.file_size),
+                                );
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelVirtSize),
+                                    &format_bytes(virt),
+                                );
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelTimestamp),
+                                    &ts_shown,
+                                );
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelSubsystem), sub);
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelPdb), &pdb);
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelSections),
+                                    &sections,
+                                );
+                                if p.kind == ImageKind::Minidump {
                                     sample_offer_row(
                                         ui,
-                                        locale.t(Key::SampleOfferLabelBase),
-                                        &format!("{:#x}", p.base),
+                                        locale.t(Key::SampleOfferLabelModules),
+                                        &modules,
                                     );
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntry), &entry);
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntryRva), &entry_rva);
+                                }
+                                sample_offer_row(
+                                    ui,
+                                    locale.t(Key::SampleOfferLabelFunctions),
+                                    &fn_n,
+                                );
+                                if let Some(s) = &v.file_version {
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerFile), s);
+                                }
+                                if let Some(s) = &v.product_version {
                                     sample_offer_row(
                                         ui,
-                                        locale.t(Key::SampleOfferLabelFileSize),
-                                        &format_bytes(p.file_size),
+                                        locale.t(Key::SampleOfferLabelVerProduct),
+                                        s,
                                     );
+                                }
+                                if let Some(s) = &v.company {
                                     sample_offer_row(
                                         ui,
-                                        locale.t(Key::SampleOfferLabelVirtSize),
-                                        &format_bytes(virt),
+                                        locale.t(Key::SampleOfferLabelVerCompany),
+                                        s,
                                     );
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelTimestamp), &ts_shown);
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelSubsystem), sub);
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelPdb), &pdb);
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelSections), &sections);
-                                    if p.kind == ImageKind::Minidump {
-                                        sample_offer_row(
-                                            ui,
-                                            locale.t(Key::SampleOfferLabelModules),
-                                            &modules,
-                                        );
-                                    }
-                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelFunctions), &fn_n);
-                                    if let Some(s) = &v.file_version {
-                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerFile), s);
-                                    }
-                                    if let Some(s) = &v.product_version {
-                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerProduct), s);
-                                    }
-                                    if let Some(s) = &v.company {
-                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerCompany), s);
-                                    }
-                                    if let Some(s) = &v.description {
-                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerDesc), s);
-                                    }
-                                    if let Some(s) = &v.original_filename {
-                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerOrig), s);
-                                    }
-                                });
-                        });
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(locale.t(Key::SampleOfferBody))
-                            .size(12.0)
-                            .color(ink_dim()),
-                    );
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(locale.t(Key::SampleOfferAuto)).size(12.5),
-                                )
-                                .min_size([84.0, 24.0].into()),
+                                }
+                                if let Some(s) = &v.description {
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerDesc), s);
+                                }
+                                if let Some(s) = &v.original_filename {
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerOrig), s);
+                                }
+                            });
+                    },
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new(locale.t(Key::SampleOfferBody)).size(12.0).color(ink_dim()));
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(locale.t(Key::SampleOfferAuto)).size(12.5),
                             )
-                            .clicked()
-                        {
-                            auto = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(locale.t(Key::SampleOfferLater)).size(12.5),
-                                )
-                                .min_size([72.0, 24.0].into()),
+                            .min_size([84.0, 24.0].into()),
+                        )
+                        .clicked()
+                    {
+                        auto = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(locale.t(Key::SampleOfferLater)).size(12.5),
                             )
-                            .clicked()
-                        {
-                            later = true;
-                        }
-                    });
+                            .min_size([72.0, 24.0].into()),
+                        )
+                        .clicked()
+                    {
+                        later = true;
+                    }
                 });
+            });
         });
 
         if !open || later {
@@ -956,7 +948,6 @@ impl App {
     }
 
     fn activate_sample(&mut self, image_id: u64) {
-
         if !self.view.select_tab(image_id) {
             return;
         }
@@ -1078,76 +1069,67 @@ impl App {
                     ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
                     ui.add_space(8.0);
                     let mut clicked_hit: Option<crate::view::SearchHit> = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        match self.view.search() {
-                            None => {
-                                ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                            }
-                            Some(LoadState::Loading) => {
-                                ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                            }
-                            Some(LoadState::Failed(err)) => {
-                                ui.label(RichText::new(err).color(danger()));
-                            }
-                            Some(LoadState::Ready(hits)) => {
-                                let range = self.search_range_bounds();
-                                let filtered: Vec<&crate::view::SearchHit> = hits
-                                    .iter()
-                                    .filter(|hit| {
-                                        if !self.search_in_range {
-                                            return true;
-                                        }
-                                        match range {
-                                            Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
-                                            None => true,
-                                        }
-                                    })
-                                    .collect();
-                                if filtered.is_empty() {
-                                    ui.label(
-                                        RichText::new(locale.t(Key::SearchEmpty)).color(muted()),
-                                    );
-                                } else {
-                                    let cap = filtered.len().min(400);
-                                    egui::ScrollArea::vertical().show_rows(
-                                        ui,
-                                        18.0,
-                                        cap,
-                                        |ui, row_range| {
-                                            for i in row_range {
-                                                let hit = filtered[i];
-                                                let label =
-                                                    format!("{:#x}  {}", hit.addr, hit.preview);
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(label)
-                                                                .monospace()
-                                                                .size(12.0),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    clicked_hit = Some((*hit).clone());
-                                                }
-                                            }
-                                        },
-                                    );
-                                    if filtered.len() > cap {
-                                        ui.label(
-                                            RichText::new(
-                                                locale
-                                                    .t(Key::SearchMoreResults)
-                                                    .replace(
-                                                        "{n}",
-                                                        &(filtered.len() - cap).to_string(),
-                                                    ),
-                                            )
-                                            .size(11.0)
-                                            .color(muted()),
-                                        );
+                    egui::ScrollArea::vertical().show(ui, |ui| match self.view.search() {
+                        None => {
+                            ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                        }
+                        Some(LoadState::Loading) => {
+                            ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+                        }
+                        Some(LoadState::Failed(err)) => {
+                            ui.label(RichText::new(err).color(danger()));
+                        }
+                        Some(LoadState::Ready(hits)) => {
+                            let range = self.search_range_bounds();
+                            let filtered: Vec<&crate::view::SearchHit> = hits
+                                .iter()
+                                .filter(|hit| {
+                                    if !self.search_in_range {
+                                        return true;
                                     }
+                                    match range {
+                                        Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
+                                        None => true,
+                                    }
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                            } else {
+                                let cap = filtered.len().min(400);
+                                egui::ScrollArea::vertical().show_rows(
+                                    ui,
+                                    18.0,
+                                    cap,
+                                    |ui, row_range| {
+                                        for i in row_range {
+                                            let hit = filtered[i];
+                                            let label = format!("{:#x}  {}", hit.addr, hit.preview);
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(label).monospace().size(12.0),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .clicked()
+                                            {
+                                                clicked_hit = Some((*hit).clone());
+                                            }
+                                        }
+                                    },
+                                );
+                                if filtered.len() > cap {
+                                    ui.label(
+                                        RichText::new(
+                                            locale.t(Key::SearchMoreResults).replace(
+                                                "{n}",
+                                                &(filtered.len() - cap).to_string(),
+                                            ),
+                                        )
+                                        .size(11.0)
+                                        .color(muted()),
+                                    );
                                 }
                             }
                         }
@@ -1215,7 +1197,7 @@ impl App {
                 )
                 .show(ui, |ui| self.library(ui));
         }
-        egui::Panel::left("functions")
+        egui::Panel::left("left_stack")
             .exact_size(260.0)
             .resizable(true)
             .default_size(260.0)
@@ -1225,13 +1207,19 @@ impl App {
                     .inner_margin(Margin::symmetric(12, 10))
                     .stroke(Stroke::new(1.0, hair())),
             )
-            .show(ui, |ui| self.functions(ui));
+            .show(ui, |ui| {
+                egui::Panel::top("sections")
+                    .resizable(true)
+                    .default_size(150.0)
+                    .min_size(80.0)
+                    .frame(Frame::new().fill(ground()).inner_margin(Margin::symmetric(0, 0)))
+                    .show(ui, |ui| self.sections_pane(ui));
+                self.functions(ui);
+            });
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
     }
-
-
 
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
     /// `hovered_files`. One policy for the whole shell:
@@ -1239,9 +1227,8 @@ impl App {
     /// - image + project open → persist via `AddImage`
     /// - image otherwise → open as scratch
     fn consume_file_drops(&mut self, ui: &Ui) {
-        let (hovered, dropped) = ui.ctx().input(|i| {
-            (i.raw.hovered_files.clone(), i.raw.dropped_files.clone())
-        });
+        let (hovered, dropped) =
+            ui.ctx().input(|i| (i.raw.hovered_files.clone(), i.raw.dropped_files.clone()));
         if !hovered.is_empty() {
             paint_drop_overlay(ui, self.locale(), self.view.project_path().is_some(), &hovered);
         }
@@ -1271,11 +1258,7 @@ impl App {
             ui.add_space(8.0);
             ui.label(RichText::new(loc.t(Key::HomeTitle)).size(15.0).color(ink_dim()));
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(loc.t(Key::HomeBody))
-                    .size(12.0)
-                    .color(muted()),
-            );
+            ui.label(RichText::new(loc.t(Key::HomeBody)).size(12.0).color(muted()));
             ui.add_space(24.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -1304,19 +1287,14 @@ impl App {
             if !recent.is_empty() {
                 ui.add_space(36.0);
                 ui.label(
-                    RichText::new(loc.t(Key::ProjectRecent))
-                        .size(11.0)
-                        .color(muted())
-                        .strong(),
+                    RichText::new(loc.t(Key::ProjectRecent)).size(11.0).color(muted()).strong(),
                 );
                 ui.add_space(8.0);
                 for path in recent.iter().take(5) {
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(path).size(12.0).color(ink_dim()),
-                            )
-                            .frame(false),
+                            egui::Button::new(RichText::new(path).size(12.0).color(ink_dim()))
+                                .frame(false),
                         )
                         .clicked()
                     {
@@ -1438,16 +1416,72 @@ impl App {
         }
     }
 
+    fn sections_pane(&mut self, ui: &mut Ui) {
+        let loc = self.locale();
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new(loc.t(Key::SectionsHeader)).size(11.0).color(muted()).strong());
+        let sections = self
+            .view
+            .current_tab()
+            .and_then(|id| self.sample_sections.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        if sections.is_empty() {
+            ui.label(RichText::new(loc.t(Key::SectionsEmpty)).size(12.0).color(muted()));
+            return;
+        }
+        ScrollArea::vertical().id_salt("sections_list").auto_shrink([false, false]).show(
+            ui,
+            |ui| {
+                for name in &sections {
+                    ui.label(RichText::new(name).size(12.0).color(ink_dim()));
+                }
+            },
+        );
+    }
+
+    fn persist_function_index(&mut self, image_id: u64) {
+        let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(LoadState::Ready(rows)) = self.view.functions_of(image_id) else {
+            return;
+        };
+        let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) else {
+            return;
+        };
+        let entry = self.image_entry.get(&image_id).copied().flatten();
+        let index = FunctionIndex {
+            bits: img.bits,
+            base: img.base,
+            entry,
+            rows: rows
+                .iter()
+                .map(|r| FunctionIndexRow { rva: r.rva, addr: r.addr, name: r.name.clone() })
+                .collect(),
+        };
+        // Prefer entry from image meta if we stored it — bits/base already on ImageTab.
+        self.worker.send(Job::PersistFunctionIndex { project, image_id, index });
+    }
+
+    fn maybe_autosave_after_autoanalyze(&mut self, image_id: u64) {
+        if self.autosave_aa_image != Some(image_id) {
+            return;
+        }
+        if !self.autoanalyze_queue.is_empty() {
+            return;
+        }
+        self.autosave_aa_image = None;
+        if self.settings.application.autosave_functions_after_autoanalyze {
+            self.persist_function_index(image_id);
+        }
+    }
+
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(loc.t(Key::FunctionsHeader))
-                    .size(11.0)
-                    .color(muted())
-                    .strong(),
-            );
+            ui.label(RichText::new(loc.t(Key::SymbolsHeader)).size(11.0).color(muted()).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fwd = ui
                     .add_enabled(self.view.can_nav_forward(), egui::Button::new(">").frame(false))
@@ -1517,9 +1551,11 @@ impl App {
                         ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                     } else {
                         let total = hits.len().min(500);
-                        ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show_rows(ui, row_h, total, |ui, row_range| {
+                        ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+                            ui,
+                            row_h,
+                            total,
+                            |ui, row_range| {
                                 for i in row_range {
                                     let hit = &hits[i];
                                     let (rect, resp) = ui.allocate_exact_size(
@@ -1553,7 +1589,8 @@ impl App {
                                         clicked_hit = Some(hit.clone());
                                     }
                                 }
-                            });
+                            },
+                        );
                         if hits.len() > total {
                             ui.label(
                                 RichText::new(
@@ -1579,9 +1616,11 @@ impl App {
                     ui.label(RichText::new(err).color(danger()));
                 }
                 Some(LoadState::Ready(rows)) => {
-                    ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+                    ScrollArea::vertical().auto_shrink([false, false]).show_rows(
+                        ui,
+                        row_h,
+                        rows.len(),
+                        |ui, row_range| {
                             for i in row_range {
                                 let row = &rows[i];
                                 let on = current_rva == Some(row.rva);
@@ -1633,7 +1672,8 @@ impl App {
                                     clicked = Some(row.rva);
                                 }
                             }
-                        });
+                        },
+                    );
                 }
             }
         }
@@ -1658,19 +1698,15 @@ impl App {
         self.paint_ida_strip(ui);
         if let Some(err) = &self.error {
             ui.add_space(4.0);
-            Frame::new()
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(err).color(danger()));
-                });
+            Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.label(RichText::new(err).color(danger()));
+            });
         }
         if let Some(warn) = &self.checksum_warning {
             ui.add_space(4.0);
-            Frame::new()
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(warn).color(crate::theme::warn()));
-                });
+            Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.label(RichText::new(warn).color(crate::theme::warn()));
+            });
         }
         let mut behavior = PaneBehavior {
             view: &self.view,
@@ -1711,7 +1747,6 @@ impl App {
             self.view.select_listing(addr);
         }
     }
-
 
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
         let tokens = &vect_theme::NXT_DARK;
@@ -1763,7 +1798,7 @@ impl App {
 
     fn image_tabs(&mut self, ui: &mut Ui) {
         let current = self.view.current_tab();
-        let tabs: Vec<(u64, String, &'static str)> = self
+        let tabs: Vec<(u64, String, &'static str, bool)> = self
             .view
             .images()
             .iter()
@@ -1772,7 +1807,8 @@ impl App {
                     ImageKind::Pe => "pe",
                     ImageKind::Minidump => "dmp",
                 };
-                (img.image_id, img.name.clone(), kind)
+                let unlocked = self.analysis_unlocked.contains(&img.image_id);
+                (img.image_id, img.name.clone(), kind, unlocked)
             })
             .collect();
         Frame::new()
@@ -1780,73 +1816,76 @@ impl App {
             .inner_margin(Margin::symmetric(12, 8))
             .stroke(Stroke::new(1.0, hair()))
             .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if tabs.is_empty() {
-                    ui.label(
-                        RichText::new(self.locale().t(Key::TabsEmptyHint))
-                            .size(12.0)
-                            .color(muted()),
-                    );
-                }
-                for (id, name, kind) in &tabs {
-                    let on = current == Some(*id);
-                    let fill = if on { surface() } else { chrome_bg() };
-                    let resp = Frame::new()
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0, hair()))
-                        .inner_margin(Margin::symmetric(14, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).size(12.0).color(if on {
-                                    ink()
-                                } else {
-                                    muted()
-                                }));
-                                ui.label(RichText::new(*kind).size(10.0).color(muted()));
-                            });
-                        });
-                    if on {
-                        let rect = resp.response.rect;
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(rect.min.x, rect.max.y - 2.0),
-                                rect.max,
-                            ),
-                            CornerRadius::ZERO,
-                            warn(),
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if tabs.is_empty() {
+                        ui.label(
+                            RichText::new(self.locale().t(Key::TabsEmptyHint))
+                                .size(12.0)
+                                .color(muted()),
                         );
                     }
-                    if resp.response.interact(Sense::click()).clicked() {
-                        self.activate_sample(*id);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let loc = self.locale();
-                    for (open, key, tip, flag) in [
-                        (self.xrefs_open, Key::XrefsHeader, "F5", 0u8),
-                        (self.hex_open, Key::PaneHex, "F4", 1u8),
-                        (self.graph_open, Key::PaneGraph, "F3", 2u8),
-                    ] {
-                        let label = loc.t(key);
-                        let text = if open { format!("▾ {label}") } else { format!("▸ {label}") };
-                        if ui
-                            .add(egui::Button::new(RichText::new(text).size(12.0)).frame(false))
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            match flag {
-                                0 => self.xrefs_open = !self.xrefs_open,
-                                1 => self.hex_open = !self.hex_open,
-                                _ => self.graph_open = !self.graph_open,
-                            }
+                    for (id, name, kind, unlocked) in &tabs {
+                        let on = current == Some(*id);
+                        let fill = if on { surface() } else { chrome_bg() };
+                        let name_color = if !*unlocked {
+                            ink_dim()
+                        } else if on {
+                            ink()
+                        } else {
+                            muted()
+                        };
+                        let resp = Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, hair()))
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).size(12.0).color(name_color));
+                                    ui.label(RichText::new(*kind).size(10.0).color(muted()));
+                                });
+                            });
+                        if on {
+                            let rect = resp.response.rect;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(rect.min.x, rect.max.y - 2.0),
+                                    rect.max,
+                                ),
+                                CornerRadius::ZERO,
+                                warn(),
+                            );
+                        }
+                        if resp.response.interact(Sense::click()).clicked() {
+                            self.activate_sample(*id);
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let loc = self.locale();
+                        for (open, key, tip, flag) in [
+                            (self.xrefs_open, Key::XrefsHeader, "F5", 0u8),
+                            (self.hex_open, Key::PaneHex, "F4", 1u8),
+                            (self.graph_open, Key::PaneGraph, "F3", 2u8),
+                        ] {
+                            let label = loc.t(key);
+                            let text =
+                                if open { format!("▾ {label}") } else { format!("▸ {label}") };
+                            if ui
+                                .add(egui::Button::new(RichText::new(text).size(12.0)).frame(false))
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                match flag {
+                                    0 => self.xrefs_open = !self.xrefs_open,
+                                    1 => self.hex_open = !self.hex_open,
+                                    _ => self.graph_open = !self.graph_open,
+                                }
+                            }
+                        }
+                    });
                 });
             });
-        });
     }
-
 
     fn poll_worker(&mut self) {
         while let Some(msg) = self.worker.try_recv() {
@@ -1931,11 +1970,9 @@ impl App {
                             kind = ?probe.kind,
                             "sample probe ok — offering analyze/later"
                         );
-                        self.sample_offer = Some(SampleOffer {
-                            image_id,
-                            probe,
-                            function_count: None,
-                        });
+                        self.sample_sections.insert(image_id, probe.sections.clone());
+                        self.sample_offer =
+                            Some(SampleOffer { image_id, probe, function_count: None });
                     }
                     Err(err) => {
                         tracing::error!(image_id, error = %err, "sample probe failed");
@@ -1948,6 +1985,7 @@ impl App {
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.analysis.finish();
                 self.view.set_image_meta(image_id, bits, base);
+                self.image_entry.insert(image_id, entry);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
                 if let Some(offer) = self.sample_offer.as_mut() {
@@ -1955,15 +1993,22 @@ impl App {
                         offer.function_count = Some(n);
                     }
                 }
+                if self.settings.application.autosave_functions_after_discover {
+                    self.persist_function_index(image_id);
+                }
                 if self.pending_autoanalyze == Some(image_id) {
                     self.pending_autoanalyze = None;
                     self.enqueue_autoanalyze(image_id);
                 }
             }
+            Msg::FunctionIndexSaved { image_id } => {
+                tracing::debug!(image_id, "function index persist ack");
+            }
             Msg::Snapshot { image_id, rva, snap } => {
                 self.analysis.finish();
                 self.view.set_snapshot(image_id, rva, snap);
                 self.kick_autoanalyze();
+                self.maybe_autosave_after_autoanalyze(image_id);
             }
             Msg::Search { image_id, seq, hits } => {
                 self.analysis.finish();
@@ -1984,7 +2029,7 @@ impl App {
                     None => self.view.set_functions_failed(image_id, err),
                 }
                 self.kick_autoanalyze();
-            },
+            }
         }
     }
 
@@ -2013,8 +2058,9 @@ impl App {
             let overlay = self.view.overlay_of_image(id);
             let path = img.path.clone();
             let pdb = sidecar_pdb_path(&img.path);
+            let project = self.view.project_path().map(PathBuf::from);
             self.view.set_functions_loading(id);
-            self.worker.send(Job::LoadFunctions { image_id: id, path, pdb, overlay });
+            self.worker.send(Job::LoadFunctions { image_id: id, path, pdb, overlay, project });
         }
         if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
             self.view.set_snapshot_loading(image_id, rva);
@@ -2049,11 +2095,14 @@ impl App {
         }
         let total = self.autoanalyze_queue.len();
         if total > 0 {
+            self.autosave_aa_image = Some(image_id);
             self.analysis.begin(
                 crate::analysis::AnalysisTask::Snapshot { image_id },
                 crate::analysis::AnalysisPhase::Listing,
                 format!("autoanalyze {total}"),
             );
+        } else if self.settings.application.autosave_functions_after_autoanalyze {
+            self.persist_function_index(image_id);
         }
         self.kick_autoanalyze();
     }
@@ -2171,14 +2220,24 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             Pane::Hex => Key::PaneHex,
         });
         let drag = pane_drag_header(ui, title);
-        Frame::new()
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| match pane {
-                Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing, self.analysis_open),
-                Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open),
-                Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph, self.analysis_open),
-                Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open),
-            });
+        Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| match pane {
+            Pane::Listing => listing_pane(
+                ui,
+                self.view,
+                self.locale,
+                &mut self.click_listing,
+                self.analysis_open,
+            ),
+            Pane::C => {
+                c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open)
+            }
+            Pane::Graph => {
+                graph_pane(ui, self.view, self.locale, &mut self.click_graph, self.analysis_open)
+            }
+            Pane::Hex => {
+                hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open)
+            }
+        });
         drag
     }
 
@@ -2186,8 +2245,6 @@ impl Behavior<Pane> for PaneBehavior<'_> {
         2.0
     }
 }
-
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropAction {
@@ -2225,25 +2282,17 @@ fn paint_drop_overlay(ui: &Ui, locale: Locale, project_open: bool, hovered: &[eg
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
-            ui.painter().rect_filled(
-                screen,
-                0.0,
-                Color32::from_rgba_unmultiplied(20, 24, 32, 160),
-            );
-            let galley = ui.painter().layout_no_wrap(
-                hint.to_owned(),
-                FontId::proportional(18.0),
-                ink(),
-            );
+            ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(20, 24, 32, 160));
+            let galley =
+                ui.painter().layout_no_wrap(hint.to_owned(), FontId::proportional(18.0), ink());
             let pos = screen.center() - galley.size() * 0.5;
             ui.painter().galley(pos, galley, ink());
         });
 }
 
 fn pick_vectre_file(start: &Path) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("VectRE")
-        .add_filter("VectRE project", &["vectre"]);
+    let mut dialog =
+        rfd::FileDialog::new().set_title("VectRE").add_filter("VectRE project", &["vectre"]);
     if start.exists() {
         dialog = dialog.set_directory(start);
     }
@@ -2276,17 +2325,11 @@ fn pick_sample_files(start: &Path) -> Vec<PathBuf> {
 /// Drag handle for egui_tiles docking. Grab the title strip to tear off / retile.
 fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
     let height = 28.0;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        Sense::click_and_drag(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, chrome_bg());
-    painter.hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1.0, hair()),
-    );
+    painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, hair()));
     // Grip: two short vertical ticks (readable, not a checkbox-like glyph).
     let gx = rect.left() + 12.0;
     let cy = rect.center().y;
@@ -2306,11 +2349,7 @@ fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
     if response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
-    if response.drag_started() {
-        UiResponse::DragStarted
-    } else {
-        UiResponse::None
-    }
+    if response.drag_started() { UiResponse::DragStarted } else { UiResponse::None }
 }
 
 fn hex_pane(
@@ -2408,9 +2447,10 @@ fn listing_pane(
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
         }
-        Some(LoadState::Ready(snap)) if snap.listing_insns.is_empty()
-            && snap.listing_prev.is_empty()
-            && snap.listing_next.is_empty() =>
+        Some(LoadState::Ready(snap))
+            if snap.listing_insns.is_empty()
+                && snap.listing_prev.is_empty()
+                && snap.listing_next.is_empty() =>
         {
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 ui.monospace(RichText::new(&snap.listing).size(12.0).color(ink_dim()));
@@ -2432,20 +2472,14 @@ fn listing_pane(
                 };
                 rows.push(Row::Sep(title));
                 for insn in &snap.listing_prev {
-                    rows.push(Row::Insn {
-                        insn,
-                        in_current: false,
-                    });
+                    rows.push(Row::Insn { insn, in_current: false });
                 }
             }
             if let Some(cur) = view.current_row() {
                 rows.push(Row::Sep(cur.name.as_str()));
             }
             for insn in &snap.listing_insns {
-                rows.push(Row::Insn {
-                    insn,
-                    in_current: true,
-                });
+                rows.push(Row::Insn { insn, in_current: true });
             }
             if !snap.listing_next.is_empty() {
                 let title = if snap.listing_next_name.is_empty() {
@@ -2455,10 +2489,7 @@ fn listing_pane(
                 };
                 rows.push(Row::Sep(title));
                 for insn in &snap.listing_next {
-                    rows.push(Row::Insn {
-                        insn,
-                        in_current: false,
-                    });
+                    rows.push(Row::Insn { insn, in_current: false });
                 }
             }
             TableBuilder::new(ui)
@@ -2481,68 +2512,58 @@ fn listing_pane(
                     });
                 })
                 .body(|body| {
-                    body.rows(18.0, rows.len(), |mut row| {
-                        match rows[row.index()] {
-                            Row::Sep(title) => {
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(";")
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(muted()),
-                                    );
-                                });
-                                row.col(|_ui| {});
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("── {title} ──"))
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(muted()),
-                                    );
-                                });
-                            }
-                            Row::Insn { insn, in_current } => {
-                                let on = highlighted.contains(&insn.addr);
-                                row.set_selected(on);
-                                let addr_c = if on {
-                                    warn()
-                                } else if in_current {
-                                    ink_dim()
-                                } else {
-                                    muted()
-                                };
-                                let bytes_c = if on {
-                                    ink()
-                                } else if in_current {
-                                    muted()
-                                } else {
-                                    muted().gamma_multiply(0.7)
-                                };
-                                let text_c = if on {
-                                    ink()
-                                } else if in_current {
-                                    ink_dim()
-                                } else {
-                                    muted()
-                                };
-                                let mut glyph_hit = false;
-                                row.col(|ui| {
-                                    glyph_hit |= listing_cell(
-                                        ui,
-                                        &format!("{:#018x}", insn.addr),
-                                        addr_c,
-                                    );
-                                });
-                                row.col(|ui| {
-                                    glyph_hit |= listing_cell(ui, &insn.bytes, bytes_c);
-                                });
-                                row.col(|ui| {
-                                    glyph_hit |= listing_cell(ui, &insn.text, text_c);
-                                });
-                                if glyph_hit || row.response().clicked() {
-                                    *click = Some(insn.addr);
-                                }
+                    body.rows(18.0, rows.len(), |mut row| match rows[row.index()] {
+                        Row::Sep(title) => {
+                            row.col(|ui| {
+                                ui.label(RichText::new(";").size(11.0).monospace().color(muted()));
+                            });
+                            row.col(|_ui| {});
+                            row.col(|ui| {
+                                ui.label(
+                                    RichText::new(format!("── {title} ──"))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(muted()),
+                                );
+                            });
+                        }
+                        Row::Insn { insn, in_current } => {
+                            let on = highlighted.contains(&insn.addr);
+                            row.set_selected(on);
+                            let addr_c = if on {
+                                warn()
+                            } else if in_current {
+                                ink_dim()
+                            } else {
+                                muted()
+                            };
+                            let bytes_c = if on {
+                                ink()
+                            } else if in_current {
+                                muted()
+                            } else {
+                                muted().gamma_multiply(0.7)
+                            };
+                            let text_c = if on {
+                                ink()
+                            } else if in_current {
+                                ink_dim()
+                            } else {
+                                muted()
+                            };
+                            let mut glyph_hit = false;
+                            row.col(|ui| {
+                                glyph_hit |=
+                                    listing_cell(ui, &format!("{:#018x}", insn.addr), addr_c);
+                            });
+                            row.col(|ui| {
+                                glyph_hit |= listing_cell(ui, &insn.bytes, bytes_c);
+                            });
+                            row.col(|ui| {
+                                glyph_hit |= listing_cell(ui, &insn.text, text_c);
+                            });
+                            if glyph_hit || row.response().clicked() {
+                                *click = Some(insn.addr);
                             }
                         }
                     });
@@ -2615,39 +2636,23 @@ fn graph_pane(
             let highlighted = view.highlighted_listing_addrs();
             let entry_id = snap.cfg_entry;
             // drag_to_scroll: LMB drag pans the CFG (window itself is not movable).
-            ScrollArea::both()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    draw_cfg(
-                        ui,
-                        &layout,
-                        &snap.cfg,
-                        &snap.listing_insns,
-                        highlighted,
-                        entry_id,
-                        click,
-                    );
-                });
+            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                draw_cfg(ui, &layout, &snap.cfg, &snap.listing_insns, highlighted, entry_id, click);
+            });
         }
     }
 }
 
 fn cfg_node_size(insn_lines: usize) -> egui::Vec2 {
     let lines = insn_lines.clamp(1, CFG_MAX_LINES) + 1; // +1 header addr
-    egui::vec2(
-        CFG_NODE_W,
-        CFG_NODE_PAD * 2.0 + lines as f32 * CFG_LINE_H,
-    )
+    egui::vec2(CFG_NODE_W, CFG_NODE_PAD * 2.0 + lines as f32 * CFG_LINE_H)
 }
 
 fn cfg_node_rect(origin: egui::Pos2, x: u16, y: usize, heights: &[f32]) -> egui::Rect {
     let y_off: f32 = heights.iter().take(y).sum::<f32>() + y as f32 * CFG_GAP_Y;
     let h = heights.get(y).copied().unwrap_or(CFG_LINE_H * 2.0);
     let min = origin
-        + egui::vec2(
-            CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X),
-            CFG_MARGIN + y_off,
-        );
+        + egui::vec2(CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X), CFG_MARGIN + y_off);
     egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, h))
 }
 
@@ -2666,11 +2671,7 @@ fn block_lines<'a>(
     start: u64,
     end: u64,
 ) -> Vec<&'a crate::view::ListingInsn> {
-    insns
-        .iter()
-        .filter(|i| i.addr >= start && i.addr < end)
-        .take(CFG_MAX_LINES)
-        .collect()
+    insns.iter().filter(|i| i.addr >= start && i.addr < end).take(CFG_MAX_LINES).collect()
 }
 
 fn draw_cfg(
@@ -2685,30 +2686,21 @@ fn draw_cfg(
     let by_id: std::collections::BTreeMap<u32, &crate::view::CfgBlock> =
         blocks.iter().map(|b| (b.id, b)).collect();
     let rows = layout.nodes.iter().map(|n| n.y).max().unwrap_or(0).saturating_add(1);
-    let cols = layout
-        .nodes
-        .iter()
-        .map(|n| n.x as usize)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let cols = layout.nodes.iter().map(|n| n.x as usize).max().unwrap_or(0).saturating_add(1);
 
     // Per-layer max node height (variable with insn count).
     let mut layer_h = vec![CFG_LINE_H * 2.0; rows];
     for node in &layout.nodes {
-        let lines = by_id
-            .get(&node.id)
-            .map(|b| block_lines(insns, b.start, b.end).len())
-            .unwrap_or(0);
+        let lines =
+            by_id.get(&node.id).map(|b| block_lines(insns, b.start, b.end).len()).unwrap_or(0);
         let h = cfg_node_size(lines).y;
         if let Some(slot) = layer_h.get_mut(node.y) {
             *slot = (*slot).max(h);
         }
     }
 
-    let total_h: f32 = layer_h.iter().sum::<f32>()
-        + rows.saturating_sub(1) as f32 * CFG_GAP_Y
-        + CFG_MARGIN * 2.0;
+    let total_h: f32 =
+        layer_h.iter().sum::<f32>() + rows.saturating_sub(1) as f32 * CFG_GAP_Y + CFG_MARGIN * 2.0;
     let size = egui::vec2(
         CFG_MARGIN * 2.0 + cols as f32 * (CFG_NODE_W + CFG_GAP_X) - CFG_GAP_X,
         total_h.max(1.0),
@@ -2743,11 +2735,7 @@ fn draw_cfg(
         };
         let color = cfg_edge_color(edge.kind);
         let stroke = Stroke::new(
-            if matches!(edge.kind, crate::view::CfgEdgeKind::Back) {
-                1.6
-            } else {
-                1.35
-            },
+            if matches!(edge.kind, crate::view::CfgEdgeKind::Back) { 1.6 } else { 1.35 },
             color,
         );
         let nudge = ((ei % 5) as f32 - 2.0) * 4.0;
@@ -2775,22 +2763,14 @@ fn draw_cfg(
             continue;
         };
         let block = by_id.get(&node.id).copied();
-        let lines = block
-            .map(|b| block_lines(insns, b.start, b.end))
-            .unwrap_or_default();
+        let lines = block.map(|b| block_lines(insns, b.start, b.end)).unwrap_or_default();
         let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
         if resp.hovered() {
             over_block = true;
         }
-        let on = highlighted
-            .iter()
-            .any(|&addr| (node.start..node.end).contains(&addr));
+        let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
         let is_entry = entry_id == Some(node.id);
-        let fill = if on || resp.hovered() {
-            selection()
-        } else {
-            chrome_bg()
-        };
+        let fill = if on || resp.hovered() { selection() } else { chrome_bg() };
         let stroke = if is_entry {
             Stroke::new(2.0, ok())
         } else if on {
@@ -2798,14 +2778,10 @@ fn draw_cfg(
         } else {
             Stroke::new(1.0, hair())
         };
-        ui.painter()
-            .rect(rect, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
+        ui.painter().rect(rect, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
         let mut ty = rect.top() + CFG_NODE_PAD + CFG_LINE_H * 0.5;
-        let header = if is_entry {
-            format!("EP {:#x}", node.start)
-        } else {
-            format!("{:#x}", node.start)
-        };
+        let header =
+            if is_entry { format!("EP {:#x}", node.start) } else { format!("{:#x}", node.start) };
         ui.painter().text(
             egui::pos2(rect.left() + CFG_NODE_PAD, ty),
             Align2::LEFT_CENTER,
@@ -3049,29 +3025,16 @@ mod tests {
         assert_eq!(app.nav.selected, NavItem::Workspace);
     }
 
-
     #[test]
     fn classify_drop_vectre_always_opens() {
-        assert_eq!(
-            classify_drop(Path::new("foo.vectre"), true),
-            DropAction::Open
-        );
-        assert_eq!(
-            classify_drop(Path::new("foo.vectre"), false),
-            DropAction::Open
-        );
+        assert_eq!(classify_drop(Path::new("foo.vectre"), true), DropAction::Open);
+        assert_eq!(classify_drop(Path::new("foo.vectre"), false), DropAction::Open);
     }
 
     #[test]
     fn classify_drop_image_adds_only_with_project() {
-        assert_eq!(
-            classify_drop(Path::new("a.exe"), true),
-            DropAction::AddToProject
-        );
-        assert_eq!(
-            classify_drop(Path::new("a.exe"), false),
-            DropAction::Open
-        );
+        assert_eq!(classify_drop(Path::new("a.exe"), true), DropAction::AddToProject);
+        assert_eq!(classify_drop(Path::new("a.exe"), false), DropAction::Open);
     }
 
     #[test]
@@ -3310,7 +3273,11 @@ mod tests {
             base,
             sha256: [0u8; 32],
         });
-        view.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)], None);
+        view.set_functions(
+            1,
+            vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)],
+            None,
+        );
         view.set_snapshot(
             1,
             0x1000,

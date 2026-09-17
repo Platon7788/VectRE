@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
+use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     Database, ImageInput, Listing, SearchMode, SearchQuery, call_graph, decompile_with_names,
     listing, open_with_pdb, search as search_db,
 };
 use vect_print::decompile_text;
-use sha2::{Digest, Sha256};
 use vect_project::{ImageKind, Project};
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
@@ -59,6 +59,14 @@ pub enum Job {
         path: PathBuf,
         pdb: Option<PathBuf>,
         overlay: BTreeMap<u64, String>,
+        /// When set, try `.vectre` function_index before full discovery.
+        project: Option<PathBuf>,
+    },
+    /// Persist function index into an open `.vectre` (fire-and-forget).
+    PersistFunctionIndex {
+        project: PathBuf,
+        image_id: u64,
+        index: vect_project::FunctionIndex,
     },
     Snapshot {
         image_id: u64,
@@ -83,26 +91,64 @@ pub enum Job {
 }
 
 pub enum Msg {
-    OpenedProject { path: PathBuf, images: Vec<ImageTab>, overlay: BTreeMap<(u64, u64), String> },
-    OpenedScratch { image: ImageTab },
-    OpenFailed { err: String },
-    AddedImage { image: ImageTab },
-    RemovedImage { image_id: u64 },
-    Functions { image_id: u64, bits: u32, base: u64, entry: Option<u64>, rows: Vec<FunctionRow> },
+    OpenedProject {
+        path: PathBuf,
+        images: Vec<ImageTab>,
+        overlay: BTreeMap<(u64, u64), String>,
+    },
+    OpenedScratch {
+        image: ImageTab,
+    },
+    OpenFailed {
+        err: String,
+    },
+    AddedImage {
+        image: ImageTab,
+    },
+    RemovedImage {
+        image_id: u64,
+    },
+    Functions {
+        image_id: u64,
+        bits: u32,
+        base: u64,
+        entry: Option<u64>,
+        rows: Vec<FunctionRow>,
+    },
     SampleProbed {
         image_id: u64,
         probe: Result<SampleProbe, String>,
     },
-    Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
-    Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
-    SearchFailed { image_id: u64, seq: u64, err: String },
-    Failed { image_id: u64, rva: Option<u64>, err: String },
+    Snapshot {
+        image_id: u64,
+        rva: u64,
+        snap: FunctionSnapshot,
+    },
+    Search {
+        image_id: u64,
+        seq: u64,
+        hits: Vec<SearchHit>,
+    },
+    SearchFailed {
+        image_id: u64,
+        seq: u64,
+        err: String,
+    },
+    Failed {
+        image_id: u64,
+        rva: Option<u64>,
+        err: String,
+    },
     /// Intermediate phase while a job is still running.
     Progress {
         task: AnalysisTask,
         phase: AnalysisPhase,
         frac: Option<f32>,
         detail: String,
+    },
+    /// `.vectre` function_index write finished (ok or logged failure).
+    FunctionIndexSaved {
+        image_id: u64,
     },
 }
 
@@ -162,10 +208,12 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                     Err(err) => Msg::OpenFailed { err },
                 }
             }
-            Job::RemoveImage { project, image_id } => match remove_image_from_project(&project, image_id) {
-                Ok(()) => Msg::RemovedImage { image_id },
-                Err(err) => Msg::OpenFailed { err },
-            },
+            Job::RemoveImage { project, image_id } => {
+                match remove_image_from_project(&project, image_id) {
+                    Ok(()) => Msg::RemovedImage { image_id },
+                    Err(err) => Msg::OpenFailed { err },
+                }
+            }
             Job::ProbeSample { image_id, path } => {
                 let _ = emit_progress(
                     &msgs,
@@ -175,54 +223,91 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                     Some(0.15),
                     path.display().to_string(),
                 );
-                Msg::SampleProbed {
-                    image_id,
-                    probe: SampleProbe::probe(&path),
-                }
+                Msg::SampleProbed { image_id, probe: SampleProbe::probe(&path) }
             }
-            Job::LoadFunctions { image_id, path, pdb, overlay } => {
+            Job::LoadFunctions { image_id, path, pdb, overlay, project } => {
                 let task = AnalysisTask::Functions { image_id };
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                     let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
                 };
-                match load_functions(&path, pdb.as_deref(), &overlay, &mut report) {
-                    Ok(loaded) => {
-                        let msg = Msg::Functions {
-                            image_id,
-                            bits: loaded.bits,
-                            base: loaded.base,
-                            entry: loaded.entry,
-                            rows: loaded.rows,
-                        };
-                        opened.insert(image_id, loaded.opened);
-                        msg
+                if let Some(project_path) = project.as_ref() {
+                    match try_load_function_index(project_path, image_id) {
+                        Ok(Some(cached)) => {
+                            let _ = emit_progress(
+                                &msgs,
+                                &wake,
+                                task,
+                                AnalysisPhase::Symbols,
+                                Some(1.0),
+                                format!("{} cached functions", cached.rows.len()),
+                            );
+                            let rows: Vec<FunctionRow> = cached
+                                .rows
+                                .into_iter()
+                                .map(|r| FunctionRow { addr: r.addr, rva: r.rva, name: r.name })
+                                .collect();
+                            Msg::Functions {
+                                image_id,
+                                bits: cached.bits,
+                                base: cached.base,
+                                entry: cached.entry,
+                                rows,
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            match load_functions(&path, pdb.as_deref(), &overlay, &mut report) {
+                                Ok(loaded) => {
+                                    let msg = Msg::Functions {
+                                        image_id,
+                                        bits: loaded.bits,
+                                        base: loaded.base,
+                                        entry: loaded.entry,
+                                        rows: loaded.rows,
+                                    };
+                                    opened.insert(image_id, loaded.opened);
+                                    msg
+                                }
+                                Err(err) => Msg::Failed { image_id, rva: None, err },
+                            }
+                        }
                     }
-                    Err(err) => Msg::Failed { image_id, rva: None, err },
+                } else {
+                    match load_functions(&path, pdb.as_deref(), &overlay, &mut report) {
+                        Ok(loaded) => {
+                            let msg = Msg::Functions {
+                                image_id,
+                                bits: loaded.bits,
+                                base: loaded.base,
+                                entry: loaded.entry,
+                                rows: loaded.rows,
+                            };
+                            opened.insert(image_id, loaded.opened);
+                            msg
+                        }
+                        Err(err) => Msg::Failed { image_id, rva: None, err },
+                    }
                 }
             }
-            Job::Snapshot {
-                image_id,
-                addr,
-                rva,
-                names,
-                prev_addr,
-                next_addr,
-                light,
-            } => {
+            Job::PersistFunctionIndex { project, image_id, index } => {
+                match persist_function_index(&project, image_id, &index) {
+                    Ok(()) => {
+                        tracing::info!(image_id, path = %project.display(), "function index saved");
+                    }
+                    Err(err) => {
+                        tracing::warn!(image_id, error = %err, "function index save failed");
+                    }
+                }
+                Msg::FunctionIndexSaved { image_id }
+            }
+            Job::Snapshot { image_id, addr, rva, names, prev_addr, next_addr, light } => {
                 let task = AnalysisTask::Snapshot { image_id };
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                     let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
                 };
                 let out = match opened.get(&image_id) {
-                    Some(slot) => snapshot_of(
-                        slot,
-                        addr,
-                        prev_addr,
-                        next_addr,
-                        light,
-                        &names,
-                        &mut report,
-                    ),
+                    Some(slot) => {
+                        snapshot_of(slot, addr, prev_addr, next_addr, light, &names, &mut report)
+                    }
                     None => Err("image is not loaded".into()),
                 };
                 match out {
@@ -265,19 +350,28 @@ fn emit_progress(
     frac: Option<f32>,
     detail: String,
 ) -> bool {
-    if msgs
-        .send(Msg::Progress {
-            task,
-            phase,
-            frac,
-            detail,
-        })
-        .is_err()
-    {
+    if msgs.send(Msg::Progress { task, phase, frac, detail }).is_err() {
         return false;
     }
     wake();
     true
+}
+
+fn try_load_function_index(
+    project: &Path,
+    image_id: u64,
+) -> Result<Option<vect_project::FunctionIndex>, String> {
+    let project = Project::open(project).map_err(|e| e.to_string())?;
+    project.function_index(image_id).map_err(|e| e.to_string())
+}
+
+fn persist_function_index(
+    project: &Path,
+    image_id: u64,
+    index: &vect_project::FunctionIndex,
+) -> Result<(), String> {
+    let project = Project::open(project).map_err(|e| e.to_string())?;
+    project.set_function_index(image_id, index).map_err(|e| e.to_string())
 }
 
 fn open_path(path: &Path) -> Msg {
@@ -315,7 +409,6 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.
 
-
 fn remove_image_from_project(project_path: &Path, image_id: u64) -> Result<(), String> {
     let project = Project::open(project_path).map_err(|e| e.to_string())?;
     project.remove_image(image_id).map_err(|e| e.to_string())
@@ -337,7 +430,6 @@ fn add_image_to_project(project_path: &Path, image_path: &Path) -> Result<ImageT
     );
     Ok(ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256))
 }
-
 
 fn sniff_kind_bytes(bytes: &[u8]) -> Option<ImageKind> {
     if bytes.starts_with(b"MDMP") {
@@ -398,11 +490,7 @@ where
     let found = functions_of(&db, img);
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
-    report(
-        AnalysisPhase::Symbols,
-        Some(0.55),
-        format!("{} functions", found.len()),
-    );
+    report(AnalysisPhase::Symbols, Some(0.55), format!("{} functions", found.len()));
     let pdb_names = pdb_names(&db, img);
     let rows: Vec<FunctionRow> = found
         .iter()
@@ -448,10 +536,8 @@ where
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
     let listing_insns = listing_insns(listing, &imports, slot.bits);
-    let (listing_prev, listing_prev_name) =
-        neighbor_listing(slot, prev_addr, &imports, names);
-    let (listing_next, listing_next_name) =
-        neighbor_listing(slot, next_addr, &imports, names);
+    let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, &imports, names);
+    let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, &imports, names);
     let hex_rows = hex_rows(listing);
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
@@ -523,10 +609,7 @@ fn neighbor_listing(
     let f = Function::new(&slot.db, addr);
     let listing = listing(&slot.db, slot.img, f);
     let insns = listing_insns(listing, imports, slot.bits);
-    let name = names
-        .get(&addr)
-        .cloned()
-        .unwrap_or_else(|| format!("{addr:#x}"));
+    let name = names.get(&addr).cloned().unwrap_or_else(|| format!("{addr:#x}"));
     (insns, name)
 }
 
@@ -776,6 +859,7 @@ mod tests {
             path: path.clone(),
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
+            project: None,
         });
         let Msg::Functions { rows, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
@@ -784,7 +868,11 @@ mod tests {
         };
         let row =
             rows.iter().find(|r| r.name == "sign").or_else(|| rows.first()).expect("a function");
-        worker.send(Job::Snapshot { image_id: SCRATCH_IMAGE_ID, addr: row.addr, rva: row.rva, names: BTreeMap::new(),
+        worker.send(Job::Snapshot {
+            image_id: SCRATCH_IMAGE_ID,
+            addr: row.addr,
+            rva: row.rva,
+            names: BTreeMap::new(),
             prev_addr: None,
             next_addr: None,
             light: false,
@@ -815,6 +903,7 @@ mod tests {
             path: path.clone(),
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
+            project: None,
         });
         let Msg::Functions { rows, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
@@ -822,7 +911,11 @@ mod tests {
             panic!("LoadFunctions");
         };
         let busy = rows.iter().find(|r| r.name == "busy").expect("busy");
-        worker.send(Job::Snapshot { image_id: SCRATCH_IMAGE_ID, addr: busy.addr, rva: busy.rva, names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+        worker.send(Job::Snapshot {
+            image_id: SCRATCH_IMAGE_ID,
+            addr: busy.addr,
+            rva: busy.rva,
+            names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
             prev_addr: None,
             next_addr: None,
             light: false,
@@ -860,6 +953,7 @@ mod tests {
             path: path.clone(),
             pdb: Some(path.with_extension("pdb")),
             overlay: BTreeMap::new(),
+            project: None,
         });
         let Msg::Functions { rows, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("functions")

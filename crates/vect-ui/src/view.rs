@@ -42,27 +42,13 @@ impl ImageTab {
         kind: ImageKind,
         sha256: [u8; 32],
     ) -> Self {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Self {
-            image_id,
-            name,
-            path: path.to_path_buf(),
-            kind,
-            bits: 0,
-            base: 0,
-            sha256,
-        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { image_id, name, path: path.to_path_buf(), kind, bits: 0, base: 0, sha256 }
     }
 
     /// First 8 hex chars of the stored digest (for lists).
     pub fn short_sha(&self) -> String {
-        self.sha256[..4]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
+        self.sha256[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
     }
 
     pub fn has_stored_hash(&self) -> bool {
@@ -502,7 +488,6 @@ impl ViewState {
         self.select_function_ex(rva, false)
     }
 
-
     pub fn current_rva(&self) -> Option<u64> {
         self.current_rva.get(&self.current_tab?).copied()
     }
@@ -539,9 +524,7 @@ impl ViewState {
         let LoadState::Ready(rows) = self.current_functions()? else {
             return None;
         };
-        rows.iter()
-            .filter(|r| r.addr <= addr)
-            .max_by_key(|r| r.addr)
+        rows.iter().filter(|r| r.addr <= addr).max_by_key(|r| r.addr)
     }
 
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {

@@ -151,6 +151,14 @@ pub enum Key {
     LibraryProject,
     LibrarySamples,
     FunctionsHeader,
+    SymbolsHeader,
+    SectionsHeader,
+    SectionsEmpty,
+    SettingsAutosave,
+    SettingsAutosaveDiscover,
+    SettingsAutosaveDiscoverHint,
+    SettingsAutosaveAutoanalyze,
+    SettingsAutosaveAutoanalyzeHint,
     SearchHint,
     ColAddr,
     ColPreview,
@@ -314,6 +322,14 @@ impl Key {
         Self::LibraryProject,
         Self::LibrarySamples,
         Self::FunctionsHeader,
+        Self::SymbolsHeader,
+        Self::SectionsHeader,
+        Self::SectionsEmpty,
+        Self::SettingsAutosave,
+        Self::SettingsAutosaveDiscover,
+        Self::SettingsAutosaveDiscoverHint,
+        Self::SettingsAutosaveAutoanalyze,
+        Self::SettingsAutosaveAutoanalyzeHint,
         Self::SearchHint,
         Self::ColAddr,
         Self::ColPreview,
@@ -488,6 +504,24 @@ impl Key {
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
             Self::LibrarySamples => ("СЭМПЛЫ", "SAMPLES"),
             Self::FunctionsHeader => ("ФУНКЦИИ", "FUNCTIONS"),
+            Self::SymbolsHeader => ("Символы", "Symbols"),
+            Self::SectionsHeader => ("Секции", "Sections"),
+            Self::SectionsEmpty => ("Нет секций", "No sections"),
+            Self::SettingsAutosave => ("Автосохранение", "Autosave"),
+            Self::SettingsAutosaveDiscover => {
+                ("Индекс функций после discovery", "Function index after discovery")
+            }
+            Self::SettingsAutosaveDiscoverHint => (
+                "Писать список функций в `.vectre`, когда worker закончил поиск.",
+                "Write the function list into `.vectre` when discovery finishes.",
+            ),
+            Self::SettingsAutosaveAutoanalyze => {
+                ("Индекс функций после автоанализа", "Function index after autoanalyze")
+            }
+            Self::SettingsAutosaveAutoanalyzeHint => (
+                "Повторить запись индекса, когда очередь light-snapshot опустела.",
+                "Write the function index again when the light-snapshot queue drains.",
+            ),
             Self::SearchHint => ("поиск", "search"),
             Self::ColAddr => ("АДРЕС", "ADDR"),
             Self::ColPreview => ("ПРОСМОТР", "PREVIEW"),
@@ -527,8 +561,12 @@ impl Key {
             Self::TabsEmptyHint => ("Нет образов — откройте файл", "No images — open a file"),
             Self::SettingsProjectsDir => ("Каталог проектов", "Projects directory"),
             Self::SettingsArtifactsDir => ("Каталог артефактов", "Artifacts directory"),
-            Self::SettingsProjectsDirHint => ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects"),
-            Self::SettingsArtifactsDirHint => ("Пусто — LocalAppData/VectRE/scratch", "Empty — LocalAppData/VectRE/scratch"),
+            Self::SettingsProjectsDirHint => {
+                ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects")
+            }
+            Self::SettingsArtifactsDirHint => {
+                ("Пусто — LocalAppData/VectRE/scratch", "Empty — LocalAppData/VectRE/scratch")
+            }
             Self::ProjectTitle => ("Проект", "Project"),
             Self::ProjectRecent => ("Недавние", "Recent"),
             Self::ProjectRecentEmpty => ("Пока нет недавних проектов", "No recent projects yet"),
@@ -536,36 +574,65 @@ impl Key {
             Self::ProjectCreate => ("Создать", "Create"),
             Self::SettingsBrowse => ("Обзор…", "Browse…"),
             Self::HomeTitle => ("Нет открытых образов", "No images open"),
-            Self::HomeBody => ("Откройте .vectre или PE/minidump — вкладки семплов появятся сверху.", "Open a .vectre or PE/minidump — sample tabs appear on top."),
+            Self::HomeBody => (
+                "Откройте .vectre или PE/minidump — вкладки семплов появятся сверху.",
+                "Open a .vectre or PE/minidump — sample tabs appear on top.",
+            ),
             Self::HomeOpenProject => ("Открыть проект…", "Open project…"),
             Self::HomeOpenFile => ("Открыть файл…", "Open file…"),
-            Self::DropAddToProject => ("Отпустите, чтобы добавить в проект", "Drop to add to the project"),
+            Self::DropAddToProject => {
+                ("Отпустите, чтобы добавить в проект", "Drop to add to the project")
+            }
             Self::DropOpen => ("Отпустите, чтобы открыть", "Drop to open"),
-            Self::DropOpenProject => ("Отпустите, чтобы открыть проект", "Drop to open the project"),
+            Self::DropOpenProject => {
+                ("Отпустите, чтобы открыть проект", "Drop to open the project")
+            }
             Self::SettingsMcp => ("MCP", "MCP"),
-            Self::SettingsMcpEnabled => ("Показывать MCP в настройках как предпочтение", "Prefer MCP (saved preference)"),
+            Self::SettingsMcpEnabled => {
+                ("Показывать MCP в настройках как предпочтение", "Prefer MCP (saved preference)")
+            }
             Self::SettingsMcpPort => ("Порт", "Port"),
             Self::SettingsMcpNoToken => ("Без токена (--no-token)", "No token (--no-token)"),
-            Self::SettingsMcpToken => ("Bearer-токен (пусто — из stderr при старте)", "Bearer token (empty — from stderr on start)"),
+            Self::SettingsMcpToken => (
+                "Bearer-токен (пусто — из stderr при старте)",
+                "Bearer token (empty — from stderr on start)",
+            ),
             Self::SettingsMcpCopyUrl => ("Копировать URL", "Copy URL"),
             Self::SettingsMcpCopyJson => ("Копировать mcp.json", "Copy mcp.json"),
             Self::SettingsMcpCopyCmd => ("Копировать команду", "Copy command"),
-            Self::SettingsMcpHint => ("Сервер — отдельный процесс vectre-mcp. GUI пока не запускает его; скопируйте URL или mcp.json в Cursor/Claude.", "Server is the separate vectre-mcp process. The GUI does not spawn it yet; copy the URL or mcp.json into Cursor/Claude."),
+            Self::SettingsMcpHint => (
+                "Сервер — отдельный процесс vectre-mcp. GUI пока не запускает его; скопируйте URL или mcp.json в Cursor/Claude.",
+                "Server is the separate vectre-mcp process. The GUI does not spawn it yet; copy the URL or mcp.json into Cursor/Claude.",
+            ),
             Self::HubProjects => ("Проекты", "Projects"),
             Self::HubCurrent => ("Текущий", "Current"),
             Self::HubClose => ("Закрыть", "Close"),
             Self::HubDelete => ("Удалить файл…", "Delete file…"),
-            Self::HubDeleteConfirm => ("Удалить .vectre с диска? Это необратимо.", "Delete the .vectre from disk? This cannot be undone."),
+            Self::HubDeleteConfirm => (
+                "Удалить .vectre с диска? Это необратимо.",
+                "Delete the .vectre from disk? This cannot be undone.",
+            ),
             Self::HubConfirmYes => ("Да", "Yes"),
             Self::HubRename => ("Переименовать", "Rename"),
             Self::HubRenameApply => ("OK", "OK"),
-            Self::HubNoProject => ("Проект не открыт — выберите недавний или создайте новый.", "No project open — pick a recent one or create new."),
+            Self::HubNoProject => (
+                "Проект не открыт — выберите недавний или создайте новый.",
+                "No project open — pick a recent one or create new.",
+            ),
             Self::HubSamples => ("Семплы", "Samples"),
-            Self::HubSamplesNeedProject => ("Откройте проект, чтобы управлять семплами.", "Open a project to manage samples."),
+            Self::HubSamplesNeedProject => {
+                ("Откройте проект, чтобы управлять семплами.", "Open a project to manage samples.")
+            }
             Self::HubAddSample => ("Добавить семпл…", "Add sample…"),
-            Self::HubSamplesEmpty => ("В проекте пока нет образов — добавьте или перетащите файл.", "No images in the project yet — add one or drop a file."),
+            Self::HubSamplesEmpty => (
+                "В проекте пока нет образов — добавьте или перетащите файл.",
+                "No images in the project yet — add one or drop a file.",
+            ),
             Self::HubRemoveSample => ("Удалить", "Remove"),
-            Self::HubRemoveConfirm => ("Убрать семпл из проекта? Файл на диске останется.", "Remove the sample from the project? The file on disk stays."),
+            Self::HubRemoveConfirm => (
+                "Убрать семпл из проекта? Файл на диске останется.",
+                "Remove the sample from the project? The file on disk stays.",
+            ),
             Self::HubAddSamples => ("Добавить несколько…", "Add multiple…"),
             Self::HubAccept => ("Принять", "Accept"),
             Self::HubCancel => ("Отмена", "Cancel"),
@@ -678,7 +745,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 157);
+        assert_eq!(Key::ALL.len(), 165);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

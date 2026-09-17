@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -27,7 +28,10 @@ type OpRow = (&'static str, u64, u64, Option<&'static str>, &'static str);
 type OpRowV1 = (&'static str, u64, Option<&'static str>, &'static str);
 const OPS: TableDefinition<u64, OpRow> = TableDefinition::new("ops");
 const OPS_V1: TableDefinition<u64, OpRowV1> = TableDefinition::new("ops");
-const SCHEMA_VERSION: u64 = 2;
+/// image_id → JSON `{bits,base,entry,rows:[{rva,addr,name}]}` — индекс функций, не CFG.
+const FUNCTION_INDEX: TableDefinition<u64, &str> = TableDefinition::new("function_index");
+const SCHEMA_VERSION: u64 = 3;
+const SCHEMA_V2: u64 = 2;
 const SCHEMA_V1: u64 = 1;
 const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
@@ -94,6 +98,24 @@ impl Error {
 }
 
 /// Открытый проект: exclusive lock на файл, пока значение живо.
+
+/// Одна строка сохранённого индекса функций (не CFG).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionIndexRow {
+    pub rva: u64,
+    pub addr: u64,
+    pub name: String,
+}
+
+/// Снимок индекса функций образа в `.vectre`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionIndex {
+    pub bits: u32,
+    pub base: u64,
+    pub entry: Option<u64>,
+    pub rows: Vec<FunctionIndexRow>,
+}
+
 pub struct Project {
     db: Database,
 }
@@ -140,6 +162,7 @@ impl Project {
         txn.open_table(IMAGES).map_err(Error::from_redb)?;
         txn.open_table(OVERLAY).map_err(Error::from_redb)?;
         txn.open_table(OPS).map_err(Error::from_redb)?;
+        txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
         txn.commit().map_err(Error::from_redb)?;
         Ok(Self { db })
     }
@@ -155,8 +178,13 @@ impl Project {
         };
         match version {
             SCHEMA_VERSION => Ok(Self { db }),
+            SCHEMA_V2 => {
+                Self::migrate_v2_to_v3(&db)?;
+                Ok(Self { db })
+            }
             SCHEMA_V1 => {
                 Self::migrate_v1(&db)?;
+                Self::migrate_v2_to_v3(&db)?;
                 Ok(Self { db })
             }
             other => {
@@ -247,6 +275,18 @@ impl Project {
                     .map_err(Error::from_redb)?;
                 }
             }
+            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
+            meta.insert(KEY_SCHEMA, SCHEMA_V2).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Schema 2 → 3: additive `function_index` table; CFG/snapshots still not stored.
+    fn migrate_v2_to_v3(db: &Database) -> Result<(), Error> {
+        let txn = db.begin_write().map_err(Error::from_redb)?;
+        txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+        {
             let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
             meta.insert(KEY_SCHEMA, SCHEMA_VERSION).map_err(Error::from_redb)?;
         }
@@ -358,6 +398,37 @@ impl Project {
     }
 
     /// Overlay имя функции. Одна write-транзакция: append op + overlay.
+
+    /// Сохранить индекс функций образа (после discovery / автоанализа).
+    pub fn set_function_index(&self, image_id: u64, index: &FunctionIndex) -> Result<(), Error> {
+        let json = serde_json::to_string(index)
+            .map_err(|e| Error::NotAVectre(format!("function_index encode: {e}")))?;
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        {
+            let mut table = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+            table.insert(image_id, json.as_str()).map_err(Error::from_redb)?;
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Прочитать индекс функций; `Ok(None)` если ещё не сохраняли.
+    pub fn function_index(&self, image_id: u64) -> Result<Option<FunctionIndex>, Error> {
+        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let table = match txn.open_table(FUNCTION_INDEX) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let Some(guard) = table.get(image_id).map_err(Error::from_redb)? else {
+            return Ok(None);
+        };
+        let raw = guard.value();
+        let index: FunctionIndex = serde_json::from_str(raw)
+            .map_err(|e| Error::NotAVectre(format!("function_index decode: {e}")))?;
+        Ok(Some(index))
+    }
+
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(Error::from_redb)?;
         {

@@ -74,7 +74,10 @@ pub enum ProjectAction {
     RemoveSample(u64),
     /// Activate / unlock this sample (also used after Accept when a sample is focused).
     SelectSample(u64),
-    RenameProject { from: PathBuf, to: PathBuf },
+    RenameProject {
+        from: PathBuf,
+        to: PathBuf,
+    },
     DeleteProject(PathBuf),
     /// Commit focus: open focused project if needed, then optional sample; close hub.
     Accept,
@@ -141,11 +144,7 @@ pub(crate) fn show(
 }
 
 fn merge(a: ProjectAction, b: ProjectAction) -> ProjectAction {
-    if b == ProjectAction::None {
-        a
-    } else {
-        b
-    }
+    if b == ProjectAction::None { a } else { b }
 }
 
 fn show_projects_pane(
@@ -197,9 +196,7 @@ fn show_projects_pane(
                     .desired_width(160.0)
                     .hint_text("project.vectre"),
             );
-            if ui
-                .add_sized([72.0, 22.0], egui::Button::new(locale.t(Key::ProjectCreate)))
-                .clicked()
+            if ui.add_sized([72.0, 22.0], egui::Button::new(locale.t(Key::ProjectCreate))).clicked()
             {
                 let name = ensure_vectre_suffix(state.new_name.trim());
                 if !name.is_empty() {
@@ -235,10 +232,8 @@ fn show_projects_pane(
                             to.set_extension("vectre");
                         }
                         if to != path {
-                            action = ProjectAction::RenameProject {
-                                from: path.clone(),
-                                to: to.clone(),
-                            };
+                            action =
+                                ProjectAction::RenameProject { from: path.clone(), to: to.clone() };
                             state.focused_project = Some(to);
                             state.show_overflow = false;
                         }
@@ -307,8 +302,7 @@ fn show_projects_pane(
                             Sense::click(),
                         );
                         if focused || resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, 4.0, crate::theme::selection());
+                            ui.painter().rect_filled(rect, 4.0, crate::theme::selection());
                         }
                         let title = if is_current {
                             format!("{} · {}", row.label, locale.t(Key::HubCurrentMark))
@@ -384,9 +378,7 @@ fn file_stem_label(path: &Path) -> String {
 }
 
 fn parent_subtitle(path: &Path) -> String {
-    path.parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default()
+    path.parent().map(|p| p.display().to_string()).unwrap_or_default()
 }
 
 fn show_samples_pane(
@@ -400,10 +392,7 @@ fn show_samples_pane(
 ) -> ProjectAction {
     let mut action = ProjectAction::None;
     let focused = state.focused_project.clone();
-    let is_workspace = focused
-        .as_ref()
-        .zip(view.project_path())
-        .is_some_and(|(f, cur)| f == cur);
+    let is_workspace = focused.as_ref().zip(view.project_path()).is_some_and(|(f, cur)| f == cur);
 
     let header = if let Some(path) = focused.as_ref() {
         let n = sample_count(path, view, is_workspace);
@@ -416,21 +405,13 @@ fn show_samples_pane(
     let can_edit = is_workspace;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let add = ui.add_enabled(
-            can_edit,
-            egui::Button::new("+").min_size(egui::vec2(22.0, 22.0)),
-        );
+        let add = ui.add_enabled(can_edit, egui::Button::new("+").min_size(egui::vec2(22.0, 22.0)));
         if add.on_hover_text(locale.t(Key::HubAddSample)).clicked() {
             action = ProjectAction::AddSample;
         }
-        let add_many = ui.add_enabled(
-            can_edit,
-            egui::Button::new("++").min_size(egui::vec2(28.0, 22.0)),
-        );
-        if add_many
-            .on_hover_text(locale.t(Key::HubAddSamples))
-            .clicked()
-        {
+        let add_many =
+            ui.add_enabled(can_edit, egui::Button::new("++").min_size(egui::vec2(28.0, 22.0)));
+        if add_many.on_hover_text(locale.t(Key::HubAddSamples)).clicked() {
             action = ProjectAction::AddSamples;
         }
     });
@@ -479,10 +460,7 @@ fn show_samples_pane(
                             || (is_workspace && view.current_tab() == Some(row.id));
                         let status = if !is_workspace {
                             locale.t(Key::HubSampleIdle)
-                        } else if matches!(
-                            view.functions_of(row.id),
-                            Some(LoadState::Ready(_))
-                        ) {
+                        } else if matches!(view.functions_of(row.id), Some(LoadState::Ready(_))) {
                             locale.t(Key::HubSampleAnalyzed)
                         } else if analysis_unlocked.contains(&row.id) {
                             locale.t(Key::HubSampleUnlocked)
@@ -495,8 +473,7 @@ fn show_samples_pane(
                             Sense::click(),
                         );
                         if on || resp.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, 4.0, crate::theme::selection());
+                            ui.painter().rect_filled(rect, 4.0, crate::theme::selection());
                         }
                         ui.painter().text(
                             egui::pos2(rect.left() + 8.0, rect.top() + 12.0),
@@ -519,10 +496,7 @@ fn show_samples_pane(
                                 egui::vec2(52.0, 22.0),
                             );
                             if ui
-                                .put(
-                                    del,
-                                    egui::Button::new(locale.t(Key::HubRemoveSample)).small(),
-                                )
+                                .put(del, egui::Button::new(locale.t(Key::HubRemoveSample)).small())
                                 .clicked()
                             {
                                 state.pending_remove = Some(row.id);
@@ -598,20 +572,13 @@ fn load_sample_rows(path: &Path, view: &ViewState, is_workspace: bool) -> Vec<Sa
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| r.path.display().to_string());
             let sha = short_sha(&r.sha256);
-            SampleRow {
-                id: r.id,
-                title: format_sample_title(&name, r.kind.as_str(), sha),
-            }
+            SampleRow { id: r.id, title: format_sample_title(&name, r.kind.as_str(), sha) }
         })
         .collect()
 }
 
 fn format_sample_title(name: &str, kind: &str, sha: String) -> String {
-    if sha.is_empty() {
-        format!("{name} · {kind}")
-    } else {
-        format!("{name} · {kind} · {sha}")
-    }
+    if sha.is_empty() { format!("{name} · {kind}") } else { format!("{name} · {kind} · {sha}") }
 }
 
 fn short_sha(sha: &[u8; 32]) -> String {
@@ -628,24 +595,14 @@ fn peek_records(path: &Path) -> Option<Vec<ImageRecord>> {
 
 fn pane_header(ui: &mut Ui, tokens: &Tokens, title: &str) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("−")
-                .size(12.0)
-                .color(tokens.muted.to_color32()),
-        );
-        ui.label(
-            RichText::new(title)
-                .size(12.0)
-                .color(tokens.ink_dim.to_color32())
-                .strong(),
-        );
+        ui.label(RichText::new("−").size(12.0).color(tokens.muted.to_color32()));
+        ui.label(RichText::new(title).size(12.0).color(tokens.ink_dim.to_color32()).strong());
     });
     ui.add_space(6.0);
 }
 
 fn icon_btn(ui: &mut Ui, label: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(label).min_size(egui::vec2(22.0, 22.0)))
-        .on_hover_text(tip)
+    ui.add(egui::Button::new(label).min_size(egui::vec2(22.0, 22.0))).on_hover_text(tip)
 }
 
 fn ensure_vectre_suffix(name: &str) -> String {
@@ -662,9 +619,8 @@ fn ensure_vectre_suffix(name: &str) -> String {
 
 fn pick_vectre(settings: &Settings) -> Option<PathBuf> {
     let start = settings.resolved_projects_dir();
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("VectRE")
-        .add_filter("VectRE project", &["vectre"]);
+    let mut dialog =
+        rfd::FileDialog::new().set_title("VectRE").add_filter("VectRE project", &["vectre"]);
     if start.exists() {
         dialog = dialog.set_directory(start);
     }
@@ -696,15 +652,7 @@ mod tests {
         let unlocked = HashSet::new();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let tokens = vect_theme::NXT_DARK;
-            let _ = show(
-                ui,
-                &tokens,
-                Locale::Ru,
-                &settings,
-                &view,
-                &mut state,
-                &unlocked,
-            );
+            let _ = show(ui, &tokens, Locale::Ru, &settings, &view, &mut state, &unlocked);
         })
         .drop_without_applying_deltas();
     }

@@ -44,11 +44,7 @@ pub struct SampleProbe {
 
 impl SampleProbe {
     pub fn probe(path: &Path) -> Result<Self, String> {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sample")
-            .to_string();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("sample").to_string();
         let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let file_size = meta.len();
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -84,19 +80,12 @@ fn probe_minidump(
         bits: image.bits(),
         base: image.base(),
         entry: image.entry_point(),
-        entry_rva: image
-            .entry_point()
-            .map(|e| e.saturating_sub(image.base()) as u32),
+        entry_rva: image.entry_point().map(|e| e.saturating_sub(image.base()) as u32),
         size_of_image: image.end().saturating_sub(image.base()),
         file_size,
         timestamp: None,
         subsystem: None,
-        sections: image
-            .sections()
-            .iter()
-            .map(|s| s.name.clone())
-            .take(32)
-            .collect(),
+        sections: image.sections().iter().map(|s| s.name.clone()).take(32).collect(),
         pdb,
         version: VersionInfo::default(),
         module_count: Some(modules.len()),
@@ -261,8 +250,8 @@ mod tests {
 
     #[test]
     fn probe_corpus_pe_headers() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../corpus/build/cond-x64-Od.exe");
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/cond-x64-Od.exe");
         if !path.is_file() {
             return;
         }

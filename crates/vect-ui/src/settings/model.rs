@@ -23,7 +23,7 @@ pub struct Settings {
 }
 
 /// `[application]` — general app preferences.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApplicationSettings {
     pub nav_visibility: NavVisibility,
     /// UI language. Default [`Locale::Ru`].
@@ -34,6 +34,24 @@ pub struct ApplicationSettings {
     pub artifacts_dir: String,
     /// Absolute paths to recently opened `.vectre` files (newest first).
     pub recent_projects: Vec<String>,
+    /// Persist function index into `.vectre` when discovery finishes.
+    pub autosave_functions_after_discover: bool,
+    /// Persist function index when autoanalyze queue for an image drains.
+    pub autosave_functions_after_autoanalyze: bool,
+}
+
+impl Default for ApplicationSettings {
+    fn default() -> Self {
+        Self {
+            nav_visibility: NavVisibility::default(),
+            language: Locale::default(),
+            projects_dir: String::new(),
+            artifacts_dir: String::new(),
+            recent_projects: Vec::new(),
+            autosave_functions_after_discover: true,
+            autosave_functions_after_autoanalyze: true,
+        }
+    }
 }
 
 /// `[tiles]` — serialized `egui_tiles` workspace tree.
@@ -134,22 +152,14 @@ impl Settings {
     #[must_use]
     pub fn resolved_projects_dir(&self) -> PathBuf {
         let raw = self.application.projects_dir.trim();
-        if raw.is_empty() {
-            default_projects_dir()
-        } else {
-            PathBuf::from(raw)
-        }
+        if raw.is_empty() { default_projects_dir() } else { PathBuf::from(raw) }
     }
 
     /// Resolved scratch/artifacts directory (config or default).
     #[must_use]
     pub fn resolved_artifacts_dir(&self) -> PathBuf {
         let raw = self.application.artifacts_dir.trim();
-        if raw.is_empty() {
-            default_artifacts_dir()
-        } else {
-            PathBuf::from(raw)
-        }
+        if raw.is_empty() { default_artifacts_dir() } else { PathBuf::from(raw) }
     }
 
     /// Remember a `.vectre` path (dedupe, newest first, cap [`RECENT_PROJECTS_CAP`]).
@@ -177,10 +187,12 @@ impl Settings {
             doc.get_str("application", "language").and_then(Locale::from_code).unwrap_or_default();
         let projects_dir = doc.get_str("application", "projects_dir").unwrap_or("").to_owned();
         let artifacts_dir = doc.get_str("application", "artifacts_dir").unwrap_or("").to_owned();
-        let recent_projects = doc
-            .get_str("application", "recent_projects")
-            .map(parse_recent)
-            .unwrap_or_default();
+        let recent_projects =
+            doc.get_str("application", "recent_projects").map(parse_recent).unwrap_or_default();
+        let autosave_functions_after_discover =
+            doc.get_bool("application", "autosave_functions_after_discover").unwrap_or(true);
+        let autosave_functions_after_autoanalyze =
+            doc.get_bool("application", "autosave_functions_after_autoanalyze").unwrap_or(true);
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         let mcp_enabled = doc.get_bool("mcp", "enabled").unwrap_or(false);
         let mcp_port = doc.get_int("mcp", "port").unwrap_or(7391).clamp(1, 65535) as u16;
@@ -193,6 +205,8 @@ impl Settings {
                 projects_dir,
                 artifacts_dir,
                 recent_projects,
+                autosave_functions_after_discover,
+                autosave_functions_after_autoanalyze,
             },
             tiles: TilesSettings { layout },
             mcp: McpSettings {
@@ -237,6 +251,16 @@ impl Settings {
                 Value::Str(self.application.recent_projects.join("|")),
             );
         }
+        doc.set(
+            "application",
+            "autosave_functions_after_discover",
+            Value::Bool(self.application.autosave_functions_after_discover),
+        );
+        doc.set(
+            "application",
+            "autosave_functions_after_autoanalyze",
+            Value::Bool(self.application.autosave_functions_after_autoanalyze),
+        );
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
@@ -350,7 +374,7 @@ mod tests {
         assert!(!text.contains("[proxy]"));
         assert_eq!(
             text,
-            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\nlanguage = \"ru\"\n"
+            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\n"
         );
     }
 

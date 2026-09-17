@@ -11,7 +11,7 @@ use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
 /// Fixed modal size. Language + nav + two path rows with browse.
-pub(crate) const SIZE: [f32; 2] = [540.0, 640.0];
+pub(crate) const SIZE: [f32; 2] = [540.0, 760.0];
 
 /// Draw the settings form. Returns `true` if any value changed this frame.
 pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
@@ -96,6 +96,46 @@ pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> boo
         }
 
         ui.add_space(20.0);
+
+        ui.add_space(20.0);
+        ui.separator();
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(loc.t(Key::SettingsAutosave))
+                .font(FontId::proportional(13.0))
+                .color(tokens.ink_dim.to_color32()),
+        );
+        ui.add_space(8.0);
+        if ui
+            .checkbox(
+                &mut settings.application.autosave_functions_after_discover,
+                loc.t(Key::SettingsAutosaveDiscover),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label(
+            RichText::new(loc.t(Key::SettingsAutosaveDiscoverHint))
+                .font(FontId::proportional(12.0))
+                .color(tokens.muted.to_color32()),
+        );
+        ui.add_space(8.0);
+        if ui
+            .checkbox(
+                &mut settings.application.autosave_functions_after_autoanalyze,
+                loc.t(Key::SettingsAutosaveAutoanalyze),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label(
+            RichText::new(loc.t(Key::SettingsAutosaveAutoanalyzeHint))
+                .font(FontId::proportional(12.0))
+                .color(tokens.muted.to_color32()),
+        );
+
         ui.separator();
         ui.add_space(12.0);
         ui.label(
@@ -199,18 +239,11 @@ fn path_row(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let edit_w = (ui.available_width() - 72.0).max(120.0);
-        let resp = ui.add(
-            TextEdit::singleline(value)
-                .desired_width(edit_w)
-                .hint_text(hint),
-        );
+        let resp = ui.add(TextEdit::singleline(value).desired_width(edit_w).hint_text(hint));
         if resp.changed() {
             changed = true;
         }
-        if ui
-            .add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse)))
-            .clicked()
-        {
+        if ui.add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse))).clicked() {
             if let Some(dir) = pick_directory(resolved) {
                 *value = dir.to_string_lossy().into_owned();
                 changed = true;
@@ -250,7 +283,7 @@ mod tests {
 
     #[test]
     fn size_is_fixed() {
-        assert_eq!(SIZE, [540.0, 640.0]);
+        assert_eq!(SIZE, [540.0, 760.0]);
     }
 
     #[test]
