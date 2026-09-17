@@ -296,3 +296,70 @@ fn paint_arcs(painter: &egui::Painter, rect: Rect, arcs: &[ArcEdge], _n_rows: us
         );
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::{FunctionSnapshot, ImageTab, ViewState};
+    use std::path::PathBuf;
+    use vect_project::ImageKind;
+
+    #[test]
+    fn listing_with_banners_and_jumps_paints_without_panic() {
+        let mut view = ViewState::new();
+        view.set_scratch(ImageTab {
+            image_id: 1,
+            name: "t.exe".into(),
+            path: PathBuf::from("t.exe"),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base: 0x140000000,
+            sha256: [0u8; 32],
+        });
+        view.set_snapshot(
+            1,
+            0x1000,
+            FunctionSnapshot {
+                listing: String::new(),
+                listing_insns: vec![
+                    ListingInsn {
+                        addr: 0x140001000,
+                        bytes: "74 02".into(),
+                        text: "jz 0x140001004".into(),
+                    },
+                    ListingInsn {
+                        addr: 0x140001002,
+                        bytes: "90".into(),
+                        text: "nop".into(),
+                    },
+                    ListingInsn {
+                        addr: 0x140001004,
+                        bytes: "C3".into(),
+                        text: "ret".into(),
+                    },
+                ],
+                listing_prev: Vec::new(),
+                listing_prev_name: String::new(),
+                listing_next: Vec::new(),
+                listing_next_name: String::new(),
+                light: false,
+                c: String::new(),
+                c_header_lines: 0,
+                spans: Vec::new(),
+                hex_rows: Vec::new(),
+                cfg: Vec::new(),
+                cfg_entry: None,
+                xrefs_from: Vec::new(),
+                xrefs_to: Vec::new(),
+            },
+        );
+        let ctx = egui::Context::default();
+        let mut click = None;
+        let mut scroll = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            listing_pane(ui, &view, crate::i18n::Locale::Ru, &mut click, &mut scroll, true);
+        })
+        .drop_without_applying_deltas();
+    }
+}

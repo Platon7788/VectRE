@@ -165,8 +165,6 @@ pub enum Key {
     ColAddr,
     ColName,
     ColRva,
-    ColBytes,
-    ColText,
     ColHex,
     ColAscii,
     StateComputing,
@@ -364,8 +362,6 @@ impl Key {
         Self::ColAddr,
         Self::ColName,
         Self::ColRva,
-        Self::ColBytes,
-        Self::ColText,
         Self::ColHex,
         Self::ColAscii,
         Self::StateComputing,
@@ -589,8 +585,6 @@ impl Key {
             Self::ColAddr => ("АДРЕС", "ADDR"),
             Self::ColName => ("ИМЯ", "NAME"),
             Self::ColRva => ("RVA", "RVA"),
-            Self::ColBytes => ("БАЙТЫ", "BYTES"),
-            Self::ColText => ("ТЕКСТ", "TEXT"),
             Self::ColHex => ("HEX", "HEX"),
             Self::ColAscii => ("ASCII", "ASCII"),
             Self::StateComputing => ("считается", "computing"),
@@ -843,7 +837,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 193);
+        assert_eq!(Key::ALL.len(), 191);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
