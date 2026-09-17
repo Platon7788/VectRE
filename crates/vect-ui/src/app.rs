@@ -2788,6 +2788,8 @@ fn c_pane(
         Some(LoadState::Ready(snap)) => {
             let header = snap.c_header_lines;
             let on_lines = view.highlighted_c_lines();
+            // Same path as egui CodeExample: egui_extras::syntax_highlighting
+            // (syntect). Keep per-line hit targets so listing ↔ C sync still works.
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 let _ = c_source_lines(ui, snap.c.as_str(), header, on_lines, click);
             });
@@ -3079,30 +3081,41 @@ fn c_source_lines(
     on_lines: &[u32],
     click: &mut Option<u32>,
 ) -> Vec<egui::Rect> {
+    use egui_extras::syntax_highlighting::{CodeTheme, highlight};
+
+    let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
     let mut rects = Vec::new();
     for (i, line) in source.lines().enumerate() {
         let body = displayed_to_body_line(i, header_lines);
         let on = body.is_some_and(|l| on_lines.contains(&l));
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), 18.0), Sense::hover());
-        if on || ui.rect_contains_pointer(rect) {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-        }
-        let resp = ui.put(
-            rect,
-            clickable_label(RichText::new(line).monospace().size(12.0).color(if on {
-                ink()
+        // Per-line highlight (memoized). Language "c" — same stack as egui CodeExample.
+        let display = if line.is_empty() { " " } else { line };
+        let job = highlight(ui.ctx(), ui.style(), &theme, display, "c");
+        let row = Frame::new()
+            .fill(if on {
+                selection()
             } else {
-                ink_dim()
-            }))
-            .truncate(),
-        );
-        if resp.clicked()
-            && let Some(line) = body
-        {
-            *click = Some(line);
+                Color32::TRANSPARENT
+            })
+            .inner_margin(Margin::symmetric(4, 0))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(job)
+                        .sense(Sense::click())
+                        .selectable(false),
+                )
+            });
+        let resp = row.response.union(row.inner);
+        if !on && ui.rect_contains_pointer(resp.rect) {
+            ui.painter()
+                .rect_filled(resp.rect, CornerRadius::ZERO, selection());
         }
-        rects.push(rect);
+        if resp.clicked()
+            && let Some(line_no) = body
+        {
+            *click = Some(line_no);
+        }
+        rects.push(resp.rect);
     }
     rects
 }
