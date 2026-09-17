@@ -16,6 +16,7 @@ use vect_db::SearchMode;
 
 use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmKind, ConfirmState};
+use crate::analysis::AnalysisState;
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
 use crate::nav::{NavItem, NavState};
@@ -58,6 +59,7 @@ pub struct App {
     project_modal: ProjectModalState,
     console_open: bool,
     console_state: ConsoleState,
+    analysis: AnalysisState,
     confirm: ConfirmState,
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
     /// turns it into [`ChromeAction::ConfirmedExit`].
@@ -90,6 +92,7 @@ impl App {
             project_modal: ProjectModalState::default(),
             console_open: false,
             console_state: ConsoleState::default(),
+            analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
             view: ViewState::new(),
@@ -115,7 +118,7 @@ impl App {
     }
 
     pub fn wants_animation(&self) -> bool {
-        matches!(self.phase, Phase::Splash)
+        matches!(self.phase, Phase::Splash) || self.analysis.is_busy()
     }
 
     pub fn take_entered_main(&mut self) -> bool {
@@ -200,13 +203,17 @@ impl App {
         // strip the status bar owns (same order as E-NxT MainShell).
         let status_line = self.status_line();
         let locale = self.locale();
-        StatusBar {
+        let strip_clicked = StatusBar {
             version: status_bar::crate_version(),
             status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
             console_open: &mut self.console_open,
+            analysis: Some(&self.analysis),
             locale,
         }
         .show(ui, tokens);
+        if strip_clicked {
+            self.analysis.hud_open = !self.analysis.hud_open;
+        }
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
@@ -227,6 +234,7 @@ impl App {
         self.show_settings(ui, tokens);
         self.show_project(ui, tokens);
         self.show_console(ui, tokens);
+        self.show_analysis(ui, tokens);
         {
             let ctx = ui.ctx().clone();
             if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm, locale) {
@@ -398,6 +406,36 @@ impl App {
         );
         if !is_open {
             self.console_open = false;
+        }
+    }
+
+    fn show_analysis(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
+        if !ui.ctx().text_edit_focused() && ui.ctx().input(|i| i.key_pressed(egui::Key::F9)) {
+            self.analysis.hud_open = !self.analysis.hud_open;
+        }
+        if !self.analysis.hud_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_analysis_hud",
+            crate::analysis::HUD_POS,
+            crate::analysis::HUD_SIZE,
+            crate::analysis::HUD_MIN,
+            crate::analysis::HUD_MAX,
+            true,
+            |ui| {
+                if crate::modal::paint_modal_title(ui, locale.t(Key::AnalysisHudTitle)) {
+                    is_open = false;
+                }
+                crate::analysis::show_hud(ui, tokens, locale, &self.analysis);
+            },
+        );
+        if !is_open {
+            self.analysis.hud_open = false;
         }
     }
 
@@ -963,7 +1001,15 @@ impl App {
 
     fn handle_msg(&mut self, msg: Msg) {
         match msg {
+            Msg::Progress { task, phase, frac, detail } => {
+                if self.analysis.current.is_some() {
+                    self.analysis.update_phase(phase, frac, detail);
+                } else {
+                    self.analysis.begin(task, phase, detail);
+                }
+            }
             Msg::OpenedProject { path, images, overlay } => {
+                self.analysis.finish();
                 self.settings.remember_project(&path);
                 self.view.set_project(path, images);
                 for ((id, rva), name) in overlay {
@@ -973,43 +1019,54 @@ impl App {
                 self.save_settings();
             }
             Msg::OpenedScratch { image } => {
+                self.analysis.finish();
                 self.view.set_scratch(image);
                 self.invalidate_search();
             }
             Msg::AddedImage { image } => {
+                self.analysis.finish();
                 self.error = None;
                 self.view.push_image(image);
                 self.invalidate_search();
             }
             Msg::RemovedImage { image_id } => {
+                self.analysis.finish();
                 self.error = None;
                 self.view.remove_image_tab(image_id);
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {
+                self.analysis.finish();
                 self.error = Some(err);
                 self.invalidate_search();
             }
             Msg::Functions { image_id, bits, base, rows } => {
+                self.analysis.finish();
                 self.view.set_image_meta(image_id, bits, base);
                 self.view.set_functions(image_id, rows);
             }
             Msg::Snapshot { image_id, rva, snap } => {
+                self.analysis.finish();
                 self.view.set_snapshot(image_id, rva, snap);
             }
             Msg::Search { image_id, seq, hits } => {
+                self.analysis.finish();
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search(hits);
                 }
             }
             Msg::SearchFailed { image_id, seq, err } => {
+                self.analysis.finish();
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search_failed(err);
                 }
             }
-            Msg::Failed { image_id, rva, err } => match rva {
-                Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
-                None => self.view.set_functions_failed(image_id, err),
+            Msg::Failed { image_id, rva, err } => {
+                self.analysis.finish();
+                match rva {
+                    Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
+                    None => self.view.set_functions_failed(image_id, err),
+                }
             },
         }
     }

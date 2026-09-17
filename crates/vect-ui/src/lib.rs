@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+mod analysis;
 mod app;
 mod chrome;
 mod confirm;

@@ -21,6 +21,7 @@ use vect_db::{
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
+use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::view::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn,
     SCRATCH_IMAGE_ID, SearchHit, XrefRow, rva_of,
@@ -79,6 +80,13 @@ pub enum Msg {
     Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
     SearchFailed { image_id: u64, seq: u64, err: String },
     Failed { image_id: u64, rva: Option<u64>, err: String },
+    /// Intermediate phase while a job is still running.
+    Progress {
+        task: AnalysisTask,
+        phase: AnalysisPhase,
+        frac: Option<f32>,
+        detail: String,
+    },
 }
 
 struct Opened {
@@ -112,17 +120,41 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
     let mut opened: BTreeMap<u64, Opened> = BTreeMap::new();
     while let Ok(job) = jobs.recv() {
         let msg = match job {
-            Job::Open { path } => open_path(&path),
-            Job::AddImage { project, path } => match add_image_to_project(&project, &path) {
-                Ok(image) => Msg::AddedImage { image },
-                Err(err) => Msg::OpenFailed { err },
-            },
+            Job::Open { path } => {
+                let _ = emit_progress(
+                    &msgs,
+                    &wake,
+                    AnalysisTask::Open,
+                    AnalysisPhase::Reading,
+                    Some(0.1),
+                    path.display().to_string(),
+                );
+                open_path(&path)
+            }
+            Job::AddImage { project, path } => {
+                let _ = emit_progress(
+                    &msgs,
+                    &wake,
+                    AnalysisTask::Open,
+                    AnalysisPhase::Reading,
+                    Some(0.2),
+                    path.display().to_string(),
+                );
+                match add_image_to_project(&project, &path) {
+                    Ok(image) => Msg::AddedImage { image },
+                    Err(err) => Msg::OpenFailed { err },
+                }
+            }
             Job::RemoveImage { project, image_id } => match remove_image_from_project(&project, image_id) {
                 Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             },
             Job::LoadFunctions { image_id, path, pdb, overlay } => {
-                match load_functions(&path, pdb.as_deref(), &overlay) {
+                let task = AnalysisTask::Functions { image_id };
+                let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
+                    let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
+                };
+                match load_functions(&path, pdb.as_deref(), &overlay, &mut report) {
                     Ok(loaded) => {
                         let msg = Msg::Functions {
                             image_id,
@@ -137,8 +169,12 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                 }
             }
             Job::Snapshot { image_id, addr, rva, names } => {
+                let task = AnalysisTask::Snapshot { image_id };
+                let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
+                    let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
+                };
                 let out = match opened.get(&image_id) {
-                    Some(slot) => snapshot_of(slot, addr, &names),
+                    Some(slot) => snapshot_of(slot, addr, &names, &mut report),
                     None => Err("image is not loaded".into()),
                 };
                 match out {
@@ -147,6 +183,15 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                 }
             }
             Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
+                let task = AnalysisTask::Search { image_id };
+                let _ = emit_progress(
+                    &msgs,
+                    &wake,
+                    task,
+                    AnalysisPhase::Search,
+                    Some(0.3),
+                    query.clone(),
+                );
                 let out = match opened.get(&image_id) {
                     Some(slot) => search_of(slot, mode, &query, addr, &overlay, &names),
                     None => Err("image is not loaded".into()),
@@ -162,6 +207,29 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
         }
         wake();
     }
+}
+
+fn emit_progress(
+    msgs: &Sender<Msg>,
+    wake: &impl Fn(),
+    task: AnalysisTask,
+    phase: AnalysisPhase,
+    frac: Option<f32>,
+    detail: String,
+) -> bool {
+    if msgs
+        .send(Msg::Progress {
+            task,
+            phase,
+            frac,
+            detail,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    wake();
+    true
 }
 
 fn open_path(path: &Path) -> Msg {
@@ -233,25 +301,37 @@ struct Loaded {
     base: u64,
 }
 
-fn load_functions(
+fn load_functions<F>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
-) -> Result<Loaded, String> {
+    report: &mut F,
+) -> Result<Loaded, String>
+where
+    F: FnMut(AnalysisPhase, Option<f32>, String),
+{
     let shown = path.display().to_string();
+    report(AnalysisPhase::Reading, Some(0.08), shown.clone());
     let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
+    report(AnalysisPhase::Parsing, Some(0.18), shown.clone());
     let (db, img) =
         open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
     let parsed = img.parsed(&db);
     let bits = parsed.bits();
     let base = parsed.base();
+    report(AnalysisPhase::Functions, Some(0.40), shown.clone());
     let found = functions_of(&db, img);
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
+    report(
+        AnalysisPhase::Symbols,
+        Some(0.55),
+        format!("{} functions", found.len()),
+    );
     let pdb_names = pdb_names(&db, img);
     let rows: Vec<FunctionRow> = found
         .iter()
@@ -279,17 +359,23 @@ fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
     }
 }
 
-fn snapshot_of(
+fn snapshot_of<F>(
     slot: &Opened,
     addr: u64,
     names: &BTreeMap<u64, String>,
-) -> Result<FunctionSnapshot, String> {
+    report: &mut F,
+) -> Result<FunctionSnapshot, String>
+where
+    F: FnMut(AnalysisPhase, Option<f32>, String),
+{
     let f = Function::new(&slot.db, addr);
+    report(AnalysisPhase::Listing, Some(0.65), format!("0x{addr:X}"));
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
     let listing_insns = listing_insns(listing, &imports, slot.bits);
     let hex_rows = hex_rows(listing);
+    report(AnalysisPhase::Cfg, Some(0.78), format!("0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
     let cfg = graph
@@ -305,6 +391,7 @@ fn snapshot_of(
     for (iat, token) in &imports {
         names.entry(*iat).or_insert_with(|| token.clone());
     }
+    report(AnalysisPhase::Decompile, Some(0.90), format!("0x{addr:X}"));
     let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
     let c = decompile_text(&slot.path, slot.bits, addr, &printed);
     let spans = printed
@@ -314,6 +401,7 @@ fn snapshot_of(
         .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
         .collect();
     let base = slot.img.parsed(&slot.db).base();
+    report(AnalysisPhase::Xrefs, Some(0.96), format!("0x{addr:X}"));
     let graph = call_graph(&slot.db, slot.img);
     let xrefs_from =
         xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
@@ -503,6 +591,9 @@ mod tests {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(msg) = worker.try_recv() {
+                if matches!(msg, Msg::Progress { .. }) {
+                    continue;
+                }
                 return Some(msg);
             }
             if Instant::now() >= deadline {

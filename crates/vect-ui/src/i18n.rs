@@ -228,6 +228,21 @@ pub enum Key {
     HubSamplesEmpty,
     HubRemoveSample,
     HubRemoveConfirm,
+    AnalysisBusy,
+    AnalysisIdle,
+    AnalysisLog,
+    AnalysisHudTitle,
+    AnalysisHudHint,
+    AnalysisPhaseReading,
+    AnalysisPhaseParsing,
+    AnalysisPhaseFunctions,
+    AnalysisPhaseSymbols,
+    AnalysisPhaseCfg,
+    AnalysisPhaseListing,
+    AnalysisPhaseDecompile,
+    AnalysisPhaseXrefs,
+    AnalysisPhaseSearch,
+    AnalysisPhaseDone,
 }
 
 impl Key {
@@ -343,6 +358,21 @@ impl Key {
         Self::HubSamplesEmpty,
         Self::HubRemoveSample,
         Self::HubRemoveConfirm,
+        Self::AnalysisBusy,
+        Self::AnalysisIdle,
+        Self::AnalysisLog,
+        Self::AnalysisHudTitle,
+        Self::AnalysisHudHint,
+        Self::AnalysisPhaseReading,
+        Self::AnalysisPhaseParsing,
+        Self::AnalysisPhaseFunctions,
+        Self::AnalysisPhaseSymbols,
+        Self::AnalysisPhaseCfg,
+        Self::AnalysisPhaseListing,
+        Self::AnalysisPhaseDecompile,
+        Self::AnalysisPhaseXrefs,
+        Self::AnalysisPhaseSearch,
+        Self::AnalysisPhaseDone,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -471,6 +501,21 @@ impl Key {
             Self::HubSamplesEmpty => ("В проекте пока нет образов — добавьте или перетащите файл.", "No images in the project yet — add one or drop a file."),
             Self::HubRemoveSample => ("Удалить", "Remove"),
             Self::HubRemoveConfirm => ("Убрать семпл из проекта? Файл на диске останется.", "Remove the sample from the project? The file on disk stays."),
+            Self::AnalysisBusy => ("Анализ", "Analyzing"),
+            Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
+            Self::AnalysisLog => ("Журнал", "Log"),
+            Self::AnalysisHudTitle => ("Анализ", "Analysis"),
+            Self::AnalysisHudHint => ("F9 — окно прогресса анализа", "F9 — analysis progress HUD"),
+            Self::AnalysisPhaseReading => ("Чтение", "Reading"),
+            Self::AnalysisPhaseParsing => ("Разбор", "Parsing"),
+            Self::AnalysisPhaseFunctions => ("Функции", "Functions"),
+            Self::AnalysisPhaseSymbols => ("Символы", "Symbols"),
+            Self::AnalysisPhaseCfg => ("CFG", "CFG"),
+            Self::AnalysisPhaseListing => ("Листинг", "Listing"),
+            Self::AnalysisPhaseDecompile => ("Декомпиляция", "Decompile"),
+            Self::AnalysisPhaseXrefs => ("Перекрёстки", "Xrefs"),
+            Self::AnalysisPhaseSearch => ("Поиск", "Search"),
+            Self::AnalysisPhaseDone => ("Готово", "Done"),
         }
     }
 
@@ -525,7 +570,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 109);
+        assert_eq!(Key::ALL.len(), 124);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

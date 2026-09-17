@@ -20,6 +20,7 @@ use egui_material_icons::MaterialIcon;
 use egui_material_icons::icons::ICON_MONITOR_HEART;
 use vect_theme::{Rgba8, Tokens};
 
+use crate::analysis::AnalysisState;
 use crate::i18n::{Key, Locale};
 
 const STATUS_HEIGHT: f32 = 26.0;
@@ -56,15 +57,17 @@ pub struct StatusBar<'a> {
     pub version: &'a str,
     /// `None` renders the localized Ready label; `Some` is passed through.
     pub status_text: Option<&'a str>,
-    /// Mutable reference to the shell's console-window open flag. Task 4
-    /// will open the modal; this task only paints the button and flips
-    /// the bool.
+    /// Mutable reference to the shell's console-window open flag.
     pub console_open: &'a mut bool,
+    /// When `Some` and busy, paints an IDA-like progress strip. Click toggles HUD.
+    pub analysis: Option<&'a AnalysisState>,
     pub locale: Locale,
 }
 
 impl StatusBar<'_> {
-    pub fn show(&mut self, ui: &mut Ui, tokens: &Tokens) {
+    /// Returns `true` when the analysis progress strip was clicked.
+    pub fn show(&mut self, ui: &mut Ui, tokens: &Tokens) -> bool {
+        let mut strip_clicked = false;
         Panel::bottom("vect_status")
             .exact_size(STATUS_HEIGHT)
             .frame(
@@ -86,11 +89,32 @@ impl StatusBar<'_> {
                 x += PAD;
                 let ready = self.locale.t(Key::StatusReady);
                 let status = self.status_text.unwrap_or(ready);
-                paint_text(&painter, pos2(x, y), status, tokens.ink_dim);
+                let status_w = paint_text(&painter, pos2(x, y), status, tokens.ink_dim);
+                x += status_w + PAD;
 
                 let xr = rect.right() - PAD;
                 let btn_rect =
                     Rect::from_center_size(pos2(xr - BTN_SIZE / 2.0, y), Vec2::splat(BTN_SIZE));
+
+                if let Some(state) = self.analysis.filter(|s| s.is_busy()) {
+                    let strip_right = btn_rect.left() - PAD;
+                    if strip_right > x + 40.0 {
+                        let strip_rect = Rect::from_min_max(
+                            pos2(x, rect.top()),
+                            pos2(strip_right, rect.bottom()),
+                        );
+                        if crate::analysis::paint_status_strip(
+                            ui,
+                            tokens,
+                            self.locale,
+                            state,
+                            strip_rect,
+                        ) {
+                            strip_clicked = true;
+                        }
+                    }
+                }
+
                 let btn_resp = ui.allocate_rect(btn_rect, Sense::click());
                 paint_console_button(
                     &painter,
@@ -105,6 +129,7 @@ impl StatusBar<'_> {
                 }
                 let _ = btn_resp.on_hover_text(self.locale.t(Key::Console));
             });
+        strip_clicked
     }
 }
 
@@ -183,6 +208,7 @@ mod tests {
                 version: crate_version(),
                 status_text: None,
                 console_open: &mut console_open,
+                analysis: None,
                 locale: Locale::En,
             }
             .show(ui, &vect_theme::NXT_DARK);
