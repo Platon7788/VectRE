@@ -199,9 +199,22 @@ pub(crate) fn paint_ida_nav_bar(
         egui::pos2(rect.right() - pad, rect.bottom() - 3.0),
     );
 
+    // Visible outer frame so the strip reads as a finite bar.
+    {
+        let painter = ui.painter();
+        painter.rect_filled(track, 2.0, tokens.ground.to_color32());
+        painter.rect_stroke(
+            track,
+            2.0,
+            egui::Stroke::new(1.0, tokens.hair.to_color32()),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let inner = track.shrink(1.0);
+
     if let Some(cur) = &state.current {
         // Busy: segmented pipeline (done / current / pending), not a flat fill.
-        paint_busy_pipeline(ui, track, tokens, locale, cur);
+        paint_busy_pipeline(ui, inner, tokens, locale, cur);
         return;
     }
 
@@ -217,11 +230,11 @@ pub(crate) fn paint_ida_nav_bar(
     }
 
     let total: f32 = segs.iter().map(|s| s.weight).sum::<f32>().max(1.0);
-    let mut x = track.left();
+    let mut x = inner.left();
     for seg in segs {
-        let ww = (track.width() * (seg.weight / total)).max(2.0);
+        let ww = (inner.width() * (seg.weight / total)).max(2.0);
         let seg_rect =
-            egui::Rect::from_min_size(egui::pos2(x, track.top()), egui::vec2(ww - 1.0, track.height()));
+            egui::Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(ww - 1.0, inner.height()));
         let is_current = Some(seg.rva) == current_rva;
         let color = map_status_color(tokens, seg.status, is_current);
         ui.painter().rect_filled(seg_rect, 1.0, color);
@@ -245,12 +258,12 @@ pub(crate) fn paint_ida_nav_bar(
         x += ww;
     }
     if let Some(rva) = current_rva {
-        let mut x = track.left();
+        let mut x = inner.left();
         for seg in segs {
-            let ww = (track.width() * (seg.weight / total)).max(2.0);
+            let ww = (inner.width() * (seg.weight / total)).max(2.0);
             if seg.rva == rva {
                 let cx = x + ww * 0.5;
-                let tip = egui::pos2(cx, track.top() - 1.0);
+                let tip = egui::pos2(cx, inner.top() - 1.0);
                 ui.painter().add(egui::Shape::convex_polygon(
                     vec![
                         tip,

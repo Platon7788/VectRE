@@ -1973,19 +1973,18 @@ fn draw_cfg(
         ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::click_and_drag());
     // Middle-mouse pan always; primary drag pans when not starting on a node
     // (nodes use Sense::click below and steal the click, not the drag).
+    // Cursor is applied after node hit-tests so PointingHand on blocks wins.
     let middle_pan = ui.input(|i| {
         i.pointer.button_down(egui::PointerButton::Middle) && i.pointer.delta() != egui::Vec2::ZERO
     });
-    if canvas_resp.dragged_by(egui::PointerButton::Primary)
+    let panning = canvas_resp.dragged_by(egui::PointerButton::Primary)
         || canvas_resp.dragged_by(egui::PointerButton::Middle)
-        || middle_pan
-    {
+        || middle_pan;
+    if panning {
         let delta = ui.input(|i| i.pointer.delta());
         ui.scroll_with_delta(delta);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if canvas_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
+    let mut over_block = false;
     let origin = canvas.min;
     let mut rect_of = BTreeMap::new();
     for node in &layout.nodes {
@@ -2037,7 +2036,7 @@ fn draw_cfg(
             .unwrap_or_default();
         let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
         if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            over_block = true;
         }
         let on = highlighted
             .iter()
@@ -2085,6 +2084,15 @@ fn draw_cfg(
         if resp.clicked() {
             *click = Some(node.start);
         }
+    }
+
+    // Windows-style grab hand on empty CFG canvas; pointing hand on blocks.
+    if over_block {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    } else if panning {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if canvas_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 }
 
