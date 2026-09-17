@@ -1,6 +1,6 @@
 //! Оболочка: сплэш → три колонки (библиотека | Functions | вкладки образов).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
 use vect_project::ImageKind;
 use crate::sample_probe::{self, SampleProbe};
+use sha2::{Digest, Sha256};
 
 use vect_db::SearchMode;
 
@@ -78,6 +79,11 @@ pub struct App {
     hold_functions_load: bool,
     /// Kick autoanalyze for this image once functions finish loading.
     pending_autoanalyze: Option<u64>,
+    /// Project samples stay locked until the user selects them and dismisses
+    /// the open-sample offer (Later or Autoanalyze). Scratch unlocks the same way.
+    analysis_unlocked: HashSet<u64>,
+    /// Last checksum mismatch warning (shown until next successful activate).
+    checksum_warning: Option<String>,
     sample_offer: Option<SampleOffer>,
     /// Light snapshots to fill the status map (image_id, addr, rva).
     autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
@@ -153,6 +159,8 @@ impl App {
             search_open: false,
             hold_functions_load: false,
             pending_autoanalyze: None,
+            analysis_unlocked: HashSet::new(),
+            checksum_warning: None,
             sample_offer: None,
             autoanalyze_queue: std::collections::VecDeque::new(),
             search_in_range: false,
@@ -352,6 +360,7 @@ impl App {
                 &self.settings,
                 &self.view,
                 &mut self.project_modal,
+                &self.analysis_unlocked,
             );
             if next != ProjectAction::None {
                 action = next;
@@ -382,7 +391,17 @@ impl App {
             ProjectAction::AddSample => {
                 if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
                     if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
+                        tracing::info!(path = %path.display(), "hub: add sample");
                         self.queue_add_image(project, path);
+                    }
+                }
+            }
+            ProjectAction::AddSamples => {
+                let paths = pick_sample_files(&self.settings.resolved_artifacts_dir());
+                if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
+                    for path in paths {
+                        tracing::info!(path = %path.display(), "hub: mass-add sample");
+                        self.queue_add_image(project.clone(), path);
                     }
                 }
             }
@@ -392,7 +411,7 @@ impl App {
                 }
             }
             ProjectAction::SelectSample(id) => {
-                let _ = self.view.select_tab(id);
+                self.activate_sample(id);
                 self.nav.selected = NavItem::Workspace;
                 open = false;
             }
@@ -424,6 +443,39 @@ impl App {
                     }
                     Err(e) => self.error = Some(format!("delete: {e}")),
                 }
+            }
+            ProjectAction::Accept => {
+                // Apply pending rename if the stem changed, then close.
+                if let Some(path) = self.view.project_path().map(Path::to_path_buf) {
+                    let name = self.project_modal.rename_to.trim();
+                    if !name.is_empty() {
+                        let mut to = path.with_file_name(name);
+                        if to.extension().and_then(|e| e.to_str()) != Some("vectre") {
+                            to.set_extension("vectre");
+                        }
+                        if to != path {
+                            match std::fs::rename(&path, &to) {
+                                Ok(()) => {
+                                    let old = path.to_string_lossy().into_owned();
+                                    self.settings.application.recent_projects.retain(|p| p != &old);
+                                    self.settings.remember_project(&to);
+                                    self.view.set_project_path_only(to);
+                                    self.save_settings();
+                                    self.project_modal.rename_to.clear();
+                                }
+                                Err(e) => self.error = Some(format!("rename: {e}")),
+                            }
+                        }
+                    }
+                }
+                self.project_modal.pending_remove = None;
+                self.project_modal.pending_delete_project = false;
+                open = false;
+            }
+            ProjectAction::Cancel => {
+                self.project_modal.pending_remove = None;
+                self.project_modal.pending_delete_project = false;
+                open = false;
             }
         }
         self.project_open = open;
@@ -881,6 +933,10 @@ impl App {
         let image_id = self.sample_offer.as_ref().map(|o| o.image_id);
         self.sample_offer = None;
         self.hold_functions_load = false;
+        if let Some(id) = image_id {
+            self.analysis_unlocked.insert(id);
+            tracing::info!(image_id = id, autoanalyze, "sample analysis unlocked");
+        }
         if autoanalyze {
             if let Some(id) = image_id {
                 if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
@@ -888,6 +944,57 @@ impl App {
                 } else {
                     self.pending_autoanalyze = Some(id);
                 }
+            }
+        }
+    }
+
+    /// Select a sample and, if analysis is still locked, run the light probe + offer.
+    fn activate_sample(&mut self, image_id: u64) {
+        if !self.view.select_tab(image_id) {
+            return;
+        }
+        self.verify_sample_checksum(image_id);
+        if self.analysis_unlocked.contains(&image_id) {
+            return;
+        }
+        if self.sample_offer.as_ref().map(|o| o.image_id) == Some(image_id) {
+            return;
+        }
+        let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) else {
+            return;
+        };
+        let path = img.path.clone();
+        tracing::info!(image_id, path = %path.display(), "activating sample — probe before analysis");
+        self.kick_sample_probe(image_id, path);
+    }
+
+    fn verify_sample_checksum(&mut self, image_id: u64) {
+        let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id).cloned() else {
+            return;
+        };
+        if !img.has_stored_hash() {
+            return;
+        }
+        match std::fs::read(&img.path) {
+            Ok(bytes) => {
+                let now: [u8; 32] = Sha256::digest(&bytes).into();
+                if now != img.sha256 {
+                    let msg = format!(
+                        "семпл изменился: {} (sha {} → {})",
+                        img.name,
+                        img.short_sha(),
+                        now[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    );
+                    tracing::warn!(image_id, path = %img.path.display(), "{msg}");
+                    self.checksum_warning = Some(msg);
+                } else {
+                    self.checksum_warning = None;
+                }
+            }
+            Err(e) => {
+                let msg = format!("не удалось прочитать семпл {}: {e}", img.name);
+                tracing::error!(image_id, "{msg}");
+                self.checksum_warning = Some(msg);
             }
         }
     }
@@ -1315,7 +1422,7 @@ impl App {
                     });
                 });
             if resp.response.interact(Sense::click()).clicked() {
-                self.view.select_tab(id);
+                self.activate_sample(id);
             }
         }
     }
@@ -1543,6 +1650,14 @@ impl App {
                     ui.label(RichText::new(err).color(danger()));
                 });
         }
+        if let Some(warn) = &self.checksum_warning {
+            ui.add_space(4.0);
+            Frame::new()
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(warn).color(crate::theme::warn()));
+                });
+        }
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -1688,7 +1803,7 @@ impl App {
                         );
                     }
                     if resp.response.interact(Sense::click()).clicked() {
-                        self.view.select_tab(*id);
+                        self.activate_sample(*id);
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1736,6 +1851,11 @@ impl App {
             Msg::OpenedProject { path, images, overlay } => {
                 self.analysis.finish();
                 self.settings.remember_project(&path);
+                tracing::info!(
+                    path = %path.display(),
+                    samples = images.len(),
+                    "project opened — samples locked until selected"
+                );
                 self.view.set_project(path, images);
                 for ((id, rva), name) in overlay {
                     self.view.set_overlay_name(id, rva, name);
@@ -1743,9 +1863,11 @@ impl App {
                 self.invalidate_search();
                 self.save_settings();
                 self.autoanalyze_queue.clear();
-                if let Some(img) = self.view.images().first() {
-                    self.kick_sample_probe(img.image_id, img.path.clone());
-                }
+                self.analysis_unlocked.clear();
+                self.checksum_warning = None;
+                self.sample_offer = None;
+                self.hold_functions_load = false;
+                self.pending_autoanalyze = None;
             }
             Msg::OpenedScratch { image } => {
                 self.analysis.finish();
@@ -1760,10 +1882,14 @@ impl App {
                 self.analysis.finish();
                 self.error = None;
                 let id = image.image_id;
-                let path = image.path.clone();
-                self.view.push_image(image);
+                tracing::info!(
+                    image_id = id,
+                    name = %image.name,
+                    "sample registered in project UI (no autoanalyze)"
+                );
+                // Do not select / probe / unlock — hub add is metadata only.
+                self.view.push_image_ex(image, false);
                 self.invalidate_search();
-                self.kick_sample_probe(id, path);
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
@@ -1780,6 +1906,11 @@ impl App {
                 self.analysis.finish();
                 match probe {
                     Ok(probe) => {
+                        tracing::info!(
+                            image_id,
+                            kind = ?probe.kind,
+                            "sample probe ok — offering analyze/later"
+                        );
                         self.sample_offer = Some(SampleOffer {
                             image_id,
                             probe,
@@ -1787,7 +1918,8 @@ impl App {
                         });
                     }
                     Err(err) => {
-                        // Still show a minimal offer so the user can dismiss and load.
+                        tracing::error!(image_id, error = %err, "sample probe failed");
+                        // Still unlock so the user can dismiss via error path / select again.
                         self.error = Some(format!("sample probe: {err}"));
                         self.hold_functions_load = false;
                     }
@@ -1848,6 +1980,9 @@ impl App {
         for id in ids {
             if self.hold_functions_load {
                 break;
+            }
+            if !self.analysis_unlocked.contains(&id) {
+                continue;
             }
             if !self.view.needs_functions_load(id) {
                 continue;
@@ -2104,6 +2239,17 @@ fn pick_sample_file(start: &Path) -> Option<PathBuf> {
         dialog = dialog.set_directory(start);
     }
     dialog.pick_file()
+}
+
+fn pick_sample_files(start: &Path) -> Vec<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("VectRE")
+        .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
+        .add_filter("All", &["*"]);
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_files().unwrap_or_default()
 }
 
 /// Drag handle for egui_tiles docking. Grab the title strip to tear off / retile.
@@ -2969,6 +3115,7 @@ mod tests {
             kind: ImageKind::Pe,
             bits: 64,
             base: 0x1400_0000,
+            sha256: [0u8; 32],
         }
     }
 
@@ -3104,6 +3251,7 @@ mod tests {
             kind: ImageKind::Pe,
             bits: 64,
             base,
+            sha256: [0u8; 32],
         });
         view.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)], None);
         view.set_snapshot(

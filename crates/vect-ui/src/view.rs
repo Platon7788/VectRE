@@ -27,12 +27,46 @@ pub struct ImageTab {
     pub kind: ImageKind,
     pub bits: u32,
     pub base: u64,
+    /// SHA-256 of file bytes as stored in `.vectre` (or computed for scratch).
+    pub sha256: [u8; 32],
 }
 
 impl ImageTab {
     pub fn from_path(image_id: u64, path: &Path, kind: ImageKind) -> Self {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Self { image_id, name, path: path.to_path_buf(), kind, bits: 0, base: 0 }
+        Self::from_path_with_hash(image_id, path, kind, [0u8; 32])
+    }
+
+    pub fn from_path_with_hash(
+        image_id: u64,
+        path: &Path,
+        kind: ImageKind,
+        sha256: [u8; 32],
+    ) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            image_id,
+            name,
+            path: path.to_path_buf(),
+            kind,
+            bits: 0,
+            base: 0,
+            sha256,
+        }
+    }
+
+    /// First 8 hex chars of the stored digest (for lists).
+    pub fn short_sha(&self) -> String {
+        self.sha256[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    }
+
+    pub fn has_stored_hash(&self) -> bool {
+        self.sha256 != [0u8; 32]
     }
 }
 
@@ -288,13 +322,21 @@ impl ViewState {
 
     /// Append an image tab (project add). Selects the new tab.
     pub fn push_image(&mut self, image: ImageTab) {
+        self.push_image_ex(image, true);
+    }
+
+    /// Append an image tab. When `select` is false the current tab is left alone
+    /// (project hub mass-add must not jump into analysis).
+    pub fn push_image_ex(&mut self, image: ImageTab, select: bool) {
         let id = image.image_id;
         if let Some(existing) = self.images.iter_mut().find(|img| img.image_id == id) {
             *existing = image;
         } else {
             self.images.push(image);
         }
-        self.current_tab = Some(id);
+        if select {
+            self.current_tab = Some(id);
+        }
         self.search = None;
         self.status = None;
     }

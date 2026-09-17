@@ -19,6 +19,7 @@ use vect_db::{
     listing, open_with_pdb, search as search_db,
 };
 use vect_print::decompile_text;
+use sha2::{Digest, Sha256};
 use vect_project::{ImageKind, Project};
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
@@ -296,15 +297,19 @@ fn open_project_msg(path: &Path) -> Result<Msg, String> {
     let project = Project::open(path).map_err(|e| e.to_string())?;
     let records = project.images().map_err(|e| e.to_string())?;
     let overlay = project.names().map_err(|e| e.to_string())?;
-    let images = records.iter().map(|r| ImageTab::from_path(r.id, &r.path, r.kind)).collect();
+    let images = records
+        .iter()
+        .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
+        .collect();
     Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay })
 }
 
 fn open_scratch(path: &Path) -> Result<ImageTab, String> {
     let shown = path.display().to_string();
-    let mut file = std::fs::File::open(path).map_err(|e| format!("reading {shown}: {e}"))?;
-    let kind = sniff_magic(&mut file).ok_or_else(|| format!("not a PE or minidump: {shown}"))?;
-    Ok(ImageTab::from_path(SCRATCH_IMAGE_ID, path, kind))
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
+    let kind = sniff_kind_bytes(&bytes).ok_or_else(|| format!("not a PE or minidump: {shown}"))?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    Ok(ImageTab::from_path_with_hash(SCRATCH_IMAGE_ID, path, kind, digest))
 }
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.
@@ -323,9 +328,25 @@ fn add_image_to_project(project_path: &Path, image_path: &Path) -> Result<ImageT
         .iter()
         .find(|r| r.id == id)
         .ok_or_else(|| format!("image {id} missing after add"))?;
-    Ok(ImageTab::from_path(id, &rec.path, rec.kind))
+    tracing::info!(
+        image_id = id,
+        path = %rec.path.display(),
+        kind = rec.kind.as_str(),
+        "sample added to project (metadata only; analysis locked)"
+    );
+    Ok(ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256))
 }
 
+
+fn sniff_kind_bytes(bytes: &[u8]) -> Option<ImageKind> {
+    if bytes.starts_with(b"MDMP") {
+        Some(ImageKind::Minidump)
+    } else if bytes.starts_with(b"MZ") {
+        Some(ImageKind::Pe)
+    } else {
+        None
+    }
+}
 
 fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
     let mut magic = [0u8; 4];

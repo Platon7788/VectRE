@@ -223,6 +223,12 @@ pub enum Key {
     HubSamplesEmpty,
     HubRemoveSample,
     HubRemoveConfirm,
+    HubAddSamples,
+    HubAccept,
+    HubCancel,
+    HubSampleIdle,
+    HubSampleUnlocked,
+    HubSampleAnalyzed,
     AnalysisBusy,
     AnalysisIdle,
     AnalysisPhaseReading,
@@ -377,6 +383,12 @@ impl Key {
         Self::HubSamplesEmpty,
         Self::HubRemoveSample,
         Self::HubRemoveConfirm,
+        Self::HubAddSamples,
+        Self::HubAccept,
+        Self::HubCancel,
+        Self::HubSampleIdle,
+        Self::HubSampleUnlocked,
+        Self::HubSampleAnalyzed,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
         Self::AnalysisPhaseReading,
@@ -544,6 +556,12 @@ impl Key {
             Self::HubSamplesEmpty => ("В проекте пока нет образов — добавьте или перетащите файл.", "No images in the project yet — add one or drop a file."),
             Self::HubRemoveSample => ("Удалить", "Remove"),
             Self::HubRemoveConfirm => ("Убрать семпл из проекта? Файл на диске останется.", "Remove the sample from the project? The file on disk stays."),
+            Self::HubAddSamples => ("Добавить несколько…", "Add multiple…"),
+            Self::HubAccept => ("Принять", "Accept"),
+            Self::HubCancel => ("Отмена", "Cancel"),
+            Self::HubSampleIdle => ("не открыт", "idle"),
+            Self::HubSampleUnlocked => ("в работе", "unlocked"),
+            Self::HubSampleAnalyzed => ("анализ есть", "analyzed"),
             Self::AnalysisBusy => ("Анализ", "Analyzing"),
             Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
             Self::AnalysisPhaseReading => ("Чтение", "Reading"),
@@ -645,7 +663,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 148);
+        assert_eq!(Key::ALL.len(), 154);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

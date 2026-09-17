@@ -4,6 +4,7 @@
 //! (add, remove, activate). Destructive actions ask inline confirmation.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use egui::{FontId, Frame, Margin, RichText, Sense, TextEdit, Ui};
@@ -11,7 +12,7 @@ use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
 use crate::settings::model::Settings;
-use crate::view::{ImageTab, ViewState};
+use crate::view::{ImageTab, LoadState, ViewState};
 
 /// Fixed hub size — dual column.
 pub(crate) const SIZE: [f32; 2] = [720.0, 480.0];
@@ -45,10 +46,15 @@ pub enum ProjectAction {
     Create(PathBuf),
     CloseProject,
     AddSample,
+    AddSamples,
     RemoveSample(u64),
     SelectSample(u64),
     RenameProject { from: PathBuf, to: PathBuf },
     DeleteProject(PathBuf),
+    /// Close hub and keep changes already applied.
+    Accept,
+    /// Close hub; clear pending confirmations.
+    Cancel,
 }
 
 /// Draw the Project Hub.
@@ -59,17 +65,43 @@ pub(crate) fn show(
     settings: &Settings,
     view: &ViewState,
     state: &mut ProjectModalState,
+    analysis_unlocked: &HashSet<u64>,
 ) -> ProjectAction {
     let action = Cell::new(ProjectAction::None);
-    Frame::NONE.inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+    Frame::NONE.inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
         let full = ui.available_width();
         let left_w = (full * 0.38).clamp(220.0, 280.0);
         ui.columns(2, |cols| {
             cols[0].set_width(left_w);
             let a = show_projects_column(&mut cols[0], tokens, locale, settings, view, state);
             action.set(merge(action.take(), a));
-            let b = show_samples_column(&mut cols[1], tokens, locale, view, state);
+            let b = show_samples_column(
+                &mut cols[1],
+                tokens,
+                locale,
+                view,
+                state,
+                analysis_unlocked,
+            );
             action.set(merge(action.take(), b));
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui
+                .add_sized([100.0, 24.0], egui::Button::new(locale.t(Key::HubAccept)))
+                .clicked()
+            {
+                action.set(ProjectAction::Accept);
+            }
+            if ui
+                .add_sized([88.0, 24.0], egui::Button::new(locale.t(Key::HubCancel)))
+                .clicked()
+            {
+                action.set(ProjectAction::Cancel);
+            }
         });
     });
     action.into_inner()
@@ -109,11 +141,17 @@ fn show_projects_column(
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui.button(locale.t(Key::HubClose)).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add_sized([88.0, 22.0], egui::Button::new(locale.t(Key::HubClose)))
+                .clicked()
+            {
                 action = ProjectAction::CloseProject;
             }
-            if ui.button(locale.t(Key::HubDelete)).clicked() {
+            if ui
+                .add_sized([88.0, 22.0], egui::Button::new(locale.t(Key::HubDelete)))
+                .clicked()
+            {
                 state.pending_delete_project = true;
             }
         });
@@ -241,6 +279,7 @@ fn show_samples_column(
     locale: Locale,
     view: &ViewState,
     state: &mut ProjectModalState,
+    analysis_unlocked: &HashSet<u64>,
 ) -> ProjectAction {
     let mut action = ProjectAction::None;
     ui.label(
@@ -249,7 +288,7 @@ fn show_samples_column(
             .color(tokens.ink_dim.to_color32())
             .strong(),
     );
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     if view.project_path().is_none() {
         ui.label(
@@ -261,11 +300,21 @@ fn show_samples_column(
     }
 
     ui.horizontal(|ui| {
-        if ui.button(locale.t(Key::HubAddSample)).clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_sized([108.0, 22.0], egui::Button::new(locale.t(Key::HubAddSample)))
+            .clicked()
+        {
             action = ProjectAction::AddSample;
         }
+        if ui
+            .add_sized([128.0, 22.0], egui::Button::new(locale.t(Key::HubAddSamples)))
+            .clicked()
+        {
+            action = ProjectAction::AddSamples;
+        }
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     let current = view.current_tab();
     let images: Vec<&ImageTab> = view.images().iter().collect();
@@ -276,12 +325,35 @@ fn show_samples_column(
                 .color(tokens.muted.to_color32()),
         );
     } else {
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
             for img in images {
                 let on = current == Some(img.image_id);
+                let unlocked = analysis_unlocked.contains(&img.image_id);
+                let analyzed = matches!(
+                    view.functions_of(img.image_id),
+                    Some(LoadState::Ready(_))
+                );
+                let status = if analyzed {
+                    locale.t(Key::HubSampleAnalyzed)
+                } else if unlocked {
+                    locale.t(Key::HubSampleUnlocked)
+                } else {
+                    locale.t(Key::HubSampleIdle)
+                };
+                let sha = if img.has_stored_hash() {
+                    format!(" · {}", img.short_sha())
+                } else {
+                    String::new()
+                };
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let label = format!("{}  ·  {}", img.name, img.kind.as_str());
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let label = format!(
+                        "{}  ·  {}{}  ·  {}",
+                        img.name,
+                        img.kind.as_str(),
+                        sha,
+                        status
+                    );
                     if ui.selectable_label(on, label).clicked() {
                         action = ProjectAction::SelectSample(img.image_id);
                     }
@@ -294,18 +366,25 @@ fn show_samples_column(
     }
 
     if let Some(id) = state.pending_remove {
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.label(
             RichText::new(locale.t(Key::HubRemoveConfirm))
                 .size(11.0)
                 .color(tokens.warn.to_color32()),
         );
         ui.horizontal(|ui| {
-            if ui.button(locale.t(Key::HubConfirmYes)).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add_sized([72.0, 22.0], egui::Button::new(locale.t(Key::HubConfirmYes)))
+                .clicked()
+            {
                 action = ProjectAction::RemoveSample(id);
                 state.pending_remove = None;
             }
-            if ui.button(locale.t(Key::ConfirmCancel)).clicked() {
+            if ui
+                .add_sized([72.0, 22.0], egui::Button::new(locale.t(Key::ConfirmCancel)))
+                .clicked()
+            {
                 state.pending_remove = None;
             }
         });
@@ -360,7 +439,8 @@ mod tests {
         let mut state = ProjectModalState::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let tokens = vect_theme::NXT_DARK;
-            let _ = show(ui, &tokens, Locale::Ru, &settings, &view, &mut state);
+            let unlocked = HashSet::new();
+            let _ = show(ui, &tokens, Locale::Ru, &settings, &view, &mut state, &unlocked);
         })
         .drop_without_applying_deltas();
     }

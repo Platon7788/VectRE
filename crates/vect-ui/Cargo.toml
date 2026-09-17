@@ -39,6 +39,7 @@ vect-image.workspace = true
 rdex.workspace = true
 vect-symbols.workspace = true
 anyhow.workspace     = true
+sha2.workspace       = true
 rfd.workspace        = true
 ico.workspace        = true
 
