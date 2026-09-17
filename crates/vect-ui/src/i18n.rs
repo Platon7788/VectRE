@@ -247,6 +247,25 @@ pub enum Key {
     SampleOfferAuto,
     SampleOfferLater,
     SampleOfferMeta,
+    SampleOfferLabelFile,
+    SampleOfferLabelKind,
+    SampleOfferLabelBits,
+    SampleOfferLabelBase,
+    SampleOfferLabelEntry,
+    SampleOfferLabelEntryRva,
+    SampleOfferLabelFileSize,
+    SampleOfferLabelVirtSize,
+    SampleOfferLabelTimestamp,
+    SampleOfferLabelSubsystem,
+    SampleOfferLabelPdb,
+    SampleOfferLabelSections,
+    SampleOfferLabelModules,
+    SampleOfferLabelFunctions,
+    SampleOfferLabelVerFile,
+    SampleOfferLabelVerProduct,
+    SampleOfferLabelVerCompany,
+    SampleOfferLabelVerDesc,
+    SampleOfferLabelVerOrig,
 }
 
 impl Key {
@@ -381,6 +400,25 @@ impl Key {
         Self::SampleOfferAuto,
         Self::SampleOfferLater,
         Self::SampleOfferMeta,
+        Self::SampleOfferLabelFile,
+        Self::SampleOfferLabelKind,
+        Self::SampleOfferLabelBits,
+        Self::SampleOfferLabelBase,
+        Self::SampleOfferLabelEntry,
+        Self::SampleOfferLabelEntryRva,
+        Self::SampleOfferLabelFileSize,
+        Self::SampleOfferLabelVirtSize,
+        Self::SampleOfferLabelTimestamp,
+        Self::SampleOfferLabelSubsystem,
+        Self::SampleOfferLabelPdb,
+        Self::SampleOfferLabelSections,
+        Self::SampleOfferLabelModules,
+        Self::SampleOfferLabelFunctions,
+        Self::SampleOfferLabelVerFile,
+        Self::SampleOfferLabelVerProduct,
+        Self::SampleOfferLabelVerCompany,
+        Self::SampleOfferLabelVerDesc,
+        Self::SampleOfferLabelVerOrig,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -525,12 +563,31 @@ impl Key {
             Self::SearchMoreResults => ("… и ещё {n}", "… and {n} more"),
             Self::SampleOfferTitle => ("Образ открыт", "Sample opened"),
             Self::SampleOfferBody => (
-                "Определено по семплу. Запустить автоанализ, чтобы заполнить карту статуса?",
-                "Detected for this sample. Run autoanalysis to fill the status map?",
+                "Запустить автоанализ после загрузки функций, чтобы заполнить карту статуса?",
+                "Run autoanalysis after functions load to fill the status map?",
             ),
             Self::SampleOfferAuto => ("Автоанализ", "Autoanalyze"),
             Self::SampleOfferLater => ("Позже", "Later"),
             Self::SampleOfferMeta => ("{kind} · {bits} · base {base} · entry {entry} · функций: {n}", "{kind} · {bits} · base {base} · entry {entry} · functions: {n}"),
+            Self::SampleOfferLabelFile => ("Файл", "File"),
+            Self::SampleOfferLabelKind => ("Тип", "Kind"),
+            Self::SampleOfferLabelBits => ("Разрядность", "Bitness"),
+            Self::SampleOfferLabelBase => ("База образа", "Image base"),
+            Self::SampleOfferLabelEntry => ("Точка входа (VA)", "Entry point (VA)"),
+            Self::SampleOfferLabelEntryRva => ("Точка входа (RVA)", "Entry point (RVA)"),
+            Self::SampleOfferLabelFileSize => ("Размер файла", "File size"),
+            Self::SampleOfferLabelVirtSize => ("Виртуальный размер", "Virtual size"),
+            Self::SampleOfferLabelTimestamp => ("TimeDateStamp", "TimeDateStamp"),
+            Self::SampleOfferLabelSubsystem => ("Подсистема", "Subsystem"),
+            Self::SampleOfferLabelPdb => ("PDB рядом", "Sidecar PDB"),
+            Self::SampleOfferLabelSections => ("Секции", "Sections"),
+            Self::SampleOfferLabelModules => ("Модули", "Modules"),
+            Self::SampleOfferLabelFunctions => ("Функции", "Functions"),
+            Self::SampleOfferLabelVerFile => ("FileVersion", "FileVersion"),
+            Self::SampleOfferLabelVerProduct => ("ProductVersion", "ProductVersion"),
+            Self::SampleOfferLabelVerCompany => ("CompanyName", "CompanyName"),
+            Self::SampleOfferLabelVerDesc => ("FileDescription", "FileDescription"),
+            Self::SampleOfferLabelVerOrig => ("OriginalFilename", "OriginalFilename"),
         }
     }
 
@@ -585,7 +642,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 128);
+        assert_eq!(Key::ALL.len(), 147);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

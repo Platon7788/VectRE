@@ -27,6 +27,7 @@ mod theme;
 mod tiles;
 mod tray;
 pub mod view;
+mod sample_probe;
 mod worker;
 
 use std::path::PathBuf;

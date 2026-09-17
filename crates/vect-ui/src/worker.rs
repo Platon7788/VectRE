@@ -22,6 +22,7 @@ use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
+use crate::sample_probe::SampleProbe;
 use crate::view::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn,
     SCRATCH_IMAGE_ID, SearchHit, XrefRow, rva_of,
@@ -45,6 +46,11 @@ pub enum Job {
     RemoveImage {
         project: PathBuf,
         image_id: u64,
+    },
+    /// Fast PE/minidump header probe — no function discovery.
+    ProbeSample {
+        image_id: u64,
+        path: PathBuf,
     },
     LoadFunctions {
         image_id: u64,
@@ -81,6 +87,10 @@ pub enum Msg {
     AddedImage { image: ImageTab },
     RemovedImage { image_id: u64 },
     Functions { image_id: u64, bits: u32, base: u64, entry: Option<u64>, rows: Vec<FunctionRow> },
+    SampleProbed {
+        image_id: u64,
+        probe: Result<SampleProbe, String>,
+    },
     Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
     Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
     SearchFailed { image_id: u64, seq: u64, err: String },
@@ -154,6 +164,20 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                 Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             },
+            Job::ProbeSample { image_id, path } => {
+                let _ = emit_progress(
+                    &msgs,
+                    &wake,
+                    AnalysisTask::Open,
+                    AnalysisPhase::Parsing,
+                    Some(0.15),
+                    path.display().to_string(),
+                );
+                Msg::SampleProbed {
+                    image_id,
+                    probe: SampleProbe::probe(&path),
+                }
+            }
             Job::LoadFunctions { image_id, path, pdb, overlay } => {
                 let task = AnalysisTask::Functions { image_id };
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {

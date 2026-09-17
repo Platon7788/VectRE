@@ -11,6 +11,7 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
 use vect_project::ImageKind;
+use crate::sample_probe::{self, SampleProbe};
 
 use vect_db::SearchMode;
 
@@ -51,12 +52,9 @@ type SearchKey = (u64, SearchMode, String, Option<u64>);
 #[derive(Debug, Clone)]
 struct SampleOffer {
     image_id: u64,
-    name: String,
-    kind: ImageKind,
-    bits: u32,
-    base: u64,
-    entry: Option<u64>,
-    function_count: usize,
+    probe: SampleProbe,
+    /// Filled once `Msg::Functions` arrives; None while still discovering.
+    function_count: Option<usize>,
 }
 
 pub struct App {
@@ -76,8 +74,10 @@ pub struct App {
     hex_open: bool,
     xrefs_open: bool,
     search_open: bool,
-    /// After open/add image — offer autoanalyze once functions are ready.
-    pending_sample_offer: bool,
+    /// Hold `LoadFunctions` until the open-sample modal is dismissed.
+    hold_functions_load: bool,
+    /// Kick autoanalyze for this image once functions finish loading.
+    pending_autoanalyze: Option<u64>,
     sample_offer: Option<SampleOffer>,
     /// Light snapshots to fill the status map (image_id, addr, rva).
     autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
@@ -97,6 +97,27 @@ pub struct App {
     search_seq: u64,
     last_search: Option<SearchKey>,
     error: Option<String>,
+}
+
+fn format_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MiB ({n})", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KiB ({n})", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn sample_offer_row(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        let w = 160.0;
+        ui.add_sized(
+            [w, 18.0],
+            egui::Label::new(RichText::new(label).size(12.0).color(muted())),
+        );
+        ui.label(RichText::new(value).size(12.0).color(ink()));
+    });
 }
 
 impl App {
@@ -120,7 +141,8 @@ impl App {
             hex_open: false,
             xrefs_open: false,
             search_open: false,
-            pending_sample_offer: false,
+            hold_functions_load: false,
+            pending_autoanalyze: None,
             sample_offer: None,
             autoanalyze_queue: std::collections::VecDeque::new(),
             search_in_range: false,
@@ -671,27 +693,63 @@ impl App {
         let mut open = true;
         let mut auto = false;
         let mut later = false;
-        let kind = match offer.kind {
+        let p = &offer.probe;
+        let kind = match p.kind {
             ImageKind::Pe => "PE",
             ImageKind::Minidump => "MDMP",
         };
-        let bits = if offer.bits == 0 {
+        let bits = if p.bits == 0 {
             "?".into()
         } else {
-            format!("x{}", offer.bits)
+            format!("x{}", p.bits)
         };
-        let entry = offer
+        let entry = p
             .entry
             .map(|e| format!("{e:#x}"))
             .unwrap_or_else(|| "—".into());
-        let meta = locale
-            .t(Key::SampleOfferMeta)
-            .replace("{kind}", kind)
-            .replace("{bits}", &bits)
-            .replace("{base}", &format!("{:#x}", offer.base))
-            .replace("{entry}", &entry)
-            .replace("{n}", &offer.function_count.to_string());
-        crate::modal::show(&ctx, "vect_sample_offer_v1", [460.0, 220.0], |ui| {
+        let entry_rva = p
+            .entry_rva
+            .map(|e| format!("{e:#x}"))
+            .unwrap_or_else(|| "—".into());
+        let virt = if p.kind == ImageKind::Minidump {
+            p.captured_bytes.unwrap_or(p.size_of_image)
+        } else {
+            p.size_of_image
+        };
+        let fn_n = offer
+            .function_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "…".into());
+        let ts = p
+            .timestamp
+            .map(sample_probe::format_timestamp)
+            .unwrap_or_else(|| "—".into());
+        let sub = p
+            .subsystem
+            .map(sample_probe::subsystem_label)
+            .unwrap_or("—");
+        let pdb = p
+            .pdb
+            .as_ref()
+            .map(|x| {
+                x.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("yes")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "—".into());
+        let sections = if p.sections.is_empty() {
+            "—".into()
+        } else {
+            p.sections.join(", ")
+        };
+        let modules = p
+            .module_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "—".into());
+        let v = &p.version;
+
+        crate::modal::show(&ctx, "vect_sample_offer_v1", [560.0, 520.0], |ui| {
             if crate::modal::paint_modal_title(ui, locale.t(Key::SampleOfferTitle)) {
                 open = false;
             }
@@ -699,13 +757,59 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(24, 16))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(&offer.name)
+                        RichText::new(&p.name)
                             .size(14.0)
                             .strong()
                             .color(ink()),
                     );
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(meta).size(12.0).color(muted()));
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelFile), &p.path.display().to_string());
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelKind), kind);
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelBits), &bits);
+                            sample_offer_row(
+                                ui,
+                                locale.t(Key::SampleOfferLabelBase),
+                                &format!("{:#x}", p.base),
+                            );
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntry), &entry);
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntryRva), &entry_rva);
+                            sample_offer_row(
+                                ui,
+                                locale.t(Key::SampleOfferLabelFileSize),
+                                &format_bytes(p.file_size),
+                            );
+                            sample_offer_row(
+                                ui,
+                                locale.t(Key::SampleOfferLabelVirtSize),
+                                &format_bytes(virt),
+                            );
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelTimestamp), &ts);
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelSubsystem), sub);
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelPdb), &pdb);
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelSections), &sections);
+                            if p.kind == ImageKind::Minidump {
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelModules), &modules);
+                            }
+                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelFunctions), &fn_n);
+                            if let Some(s) = &v.file_version {
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerFile), s);
+                            }
+                            if let Some(s) = &v.product_version {
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerProduct), s);
+                            }
+                            if let Some(s) = &v.company {
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerCompany), s);
+                            }
+                            if let Some(s) = &v.description {
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerDesc), s);
+                            }
+                            if let Some(s) = &v.original_filename {
+                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerOrig), s);
+                            }
+                        });
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(locale.t(Key::SampleOfferBody))
@@ -715,13 +819,19 @@ impl App {
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add(egui::Button::new(locale.t(Key::SampleOfferAuto)).min_size([100.0, 32.0].into()))
+                            .add(
+                                egui::Button::new(locale.t(Key::SampleOfferAuto))
+                                    .min_size([100.0, 32.0].into()),
+                            )
                             .clicked()
                         {
                             auto = true;
                         }
                         if ui
-                            .add(egui::Button::new(locale.t(Key::SampleOfferLater)).min_size([88.0, 32.0].into()))
+                            .add(
+                                egui::Button::new(locale.t(Key::SampleOfferLater))
+                                    .min_size([88.0, 32.0].into()),
+                            )
                             .clicked()
                         {
                             later = true;
@@ -730,11 +840,37 @@ impl App {
                 });
         });
         if !open || later {
-            self.sample_offer = None;
+            self.dismiss_sample_offer(false);
         } else if auto {
-            self.sample_offer = None;
-            self.enqueue_autoanalyze(offer.image_id);
+            self.dismiss_sample_offer(true);
         }
+    }
+
+    fn dismiss_sample_offer(&mut self, autoanalyze: bool) {
+        let image_id = self.sample_offer.as_ref().map(|o| o.image_id);
+        self.sample_offer = None;
+        self.hold_functions_load = false;
+        if autoanalyze {
+            if let Some(id) = image_id {
+                if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
+                    self.enqueue_autoanalyze(id);
+                } else {
+                    self.pending_autoanalyze = Some(id);
+                }
+            }
+        }
+    }
+
+    fn kick_sample_probe(&mut self, image_id: u64, path: std::path::PathBuf) {
+        self.hold_functions_load = true;
+        self.pending_autoanalyze = None;
+        self.sample_offer = None;
+        self.analysis.begin(
+            crate::analysis::AnalysisTask::Open,
+            crate::analysis::AnalysisPhase::Parsing,
+            path.display().to_string(),
+        );
+        self.worker.send(Job::ProbeSample { image_id, path });
     }
 
     fn show_search(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
@@ -1575,22 +1711,28 @@ impl App {
                 }
                 self.invalidate_search();
                 self.save_settings();
-                self.pending_sample_offer = true;
                 self.autoanalyze_queue.clear();
+                if let Some(img) = self.view.images().first() {
+                    self.kick_sample_probe(img.image_id, img.path.clone());
+                }
             }
             Msg::OpenedScratch { image } => {
                 self.analysis.finish();
+                let id = image.image_id;
+                let path = image.path.clone();
                 self.view.set_scratch(image);
                 self.invalidate_search();
-                self.pending_sample_offer = true;
                 self.autoanalyze_queue.clear();
+                self.kick_sample_probe(id, path);
             }
             Msg::AddedImage { image } => {
                 self.analysis.finish();
                 self.error = None;
+                let id = image.image_id;
+                let path = image.path.clone();
                 self.view.push_image(image);
                 self.invalidate_search();
-                self.pending_sample_offer = true;
+                self.kick_sample_probe(id, path);
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
@@ -1603,24 +1745,36 @@ impl App {
                 self.error = Some(err);
                 self.invalidate_search();
             }
+            Msg::SampleProbed { image_id, probe } => {
+                self.analysis.finish();
+                match probe {
+                    Ok(probe) => {
+                        self.sample_offer = Some(SampleOffer {
+                            image_id,
+                            probe,
+                            function_count: None,
+                        });
+                    }
+                    Err(err) => {
+                        // Still show a minimal offer so the user can dismiss and load.
+                        self.error = Some(format!("sample probe: {err}"));
+                        self.hold_functions_load = false;
+                    }
+                }
+            }
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.analysis.finish();
                 self.view.set_image_meta(image_id, bits, base);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
-                if self.pending_sample_offer {
-                    self.pending_sample_offer = false;
-                    if let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) {
-                        self.sample_offer = Some(SampleOffer {
-                            image_id,
-                            name: img.name.clone(),
-                            kind: img.kind,
-                            bits,
-                            base,
-                            entry,
-                            function_count: n,
-                        });
+                if let Some(offer) = self.sample_offer.as_mut() {
+                    if offer.image_id == image_id {
+                        offer.function_count = Some(n);
                     }
+                }
+                if self.pending_autoanalyze == Some(image_id) {
+                    self.pending_autoanalyze = None;
+                    self.enqueue_autoanalyze(image_id);
                 }
             }
             Msg::Snapshot { image_id, rva, snap } => {
@@ -1661,6 +1815,9 @@ impl App {
     fn request_missing(&mut self) {
         let ids: Vec<u64> = self.view.images().iter().map(|img| img.image_id).collect();
         for id in ids {
+            if self.hold_functions_load {
+                break;
+            }
             if !self.view.needs_functions_load(id) {
                 continue;
             }
