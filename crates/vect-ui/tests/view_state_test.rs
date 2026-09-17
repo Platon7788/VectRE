@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use vect_project::ImageKind;
 use vect_ui::{
-    CSpan, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, LoadState, ViewState, rva_of,
+    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, LoadState, ViewState,
+    layout_cfg, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -152,6 +153,8 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         c_header_lines: 0,
         spans,
         hex: String::new(),
+        cfg: Vec::new(),
+        cfg_entry: None,
     }
 }
 
@@ -214,4 +217,88 @@ fn selecting_another_function_clears_span_highlight() {
     assert!(view.select_function(0x2000));
     assert!(view.highlighted_listing_addrs().is_empty());
     assert!(view.highlighted_c_lines().is_empty());
+}
+
+fn block(id: u32, start: u64, succs: Vec<u32>) -> CfgBlock {
+    CfgBlock { id, start, end: start + 0x10, succs }
+}
+
+fn snap_with_cfg(entry: Option<u32>, cfg: Vec<CfgBlock>) -> FunctionSnapshot {
+    FunctionSnapshot {
+        listing: "list".into(),
+        listing_insns: cfg
+            .iter()
+            .map(|b| ListingInsn { addr: b.start, bytes: "90".into(), text: "nop".into() })
+            .collect(),
+        c: String::new(),
+        cfg,
+        cfg_entry: entry,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn cfg_snapshot_has_edges() {
+    let snap = snap_with_cfg(
+        Some(0),
+        vec![
+            block(0, 0x1400_1000, vec![1, 2]),
+            block(1, 0x1400_1010, vec![3]),
+            block(2, 0x1400_1020, vec![3]),
+            block(3, 0x1400_1030, vec![]),
+        ],
+    );
+    assert!(snap.cfg.iter().any(|b| !b.succs.is_empty()), "snapshot has edges");
+    let layout = layout_cfg(&snap.cfg, snap.cfg_entry);
+    assert!(!layout.edges.is_empty(), "layout has edges");
+    assert_eq!(layout.nodes.len(), 4);
+}
+
+#[test]
+fn empty_cfg_is_placeholder_not_a_fake_graph() {
+    let layout = layout_cfg(&[], None);
+    assert!(layout.nodes.is_empty());
+    assert!(layout.edges.is_empty());
+}
+
+#[test]
+fn layered_layout_y_is_rpo_x_is_taken_vs_fall() {
+    // succs[0] taken, succs[1] fall. DFS visits taken first.
+    // postorder: 3, 1, 2, 0 → RPO: 0, 2, 1, 3.
+    let cfg = vec![
+        block(0, 0x1000, vec![1, 2]),
+        block(1, 0x1010, vec![3]),
+        block(2, 0x1020, vec![3]),
+        block(3, 0x1030, vec![]),
+    ];
+    let layout = layout_cfg(&cfg, Some(0));
+    let node = |id: u32| layout.nodes.iter().find(|n| n.id == id).expect("node");
+    assert_eq!(node(0).y, 0);
+    assert_eq!(node(2).y, 1);
+    assert_eq!(node(1).y, 2);
+    assert_eq!(node(3).y, 3);
+    assert_eq!(node(1).x, 0, "taken");
+    assert_eq!(node(2).x, 1, "fall");
+    assert!(layout.edges.iter().all(|e| !e.back));
+}
+
+#[test]
+fn back_edge_when_succ_rpo_leq_from_rpo() {
+    let cfg =
+        vec![block(0, 0x1000, vec![1]), block(1, 0x1010, vec![0, 2]), block(2, 0x1020, vec![])];
+    let layout = layout_cfg(&cfg, Some(0));
+    let back = layout.edges.iter().find(|e| e.from == 1 && e.to == 0).expect("back-edge");
+    assert!(back.back);
+    let fall = layout.edges.iter().find(|e| e.from == 1 && e.to == 2).expect("fall");
+    assert!(!fall.back);
+}
+
+#[test]
+fn select_graph_block_sets_listing_highlight_to_block_start() {
+    let mut view = view_with_snap(snap_with_cfg(
+        Some(0),
+        vec![block(0, 0x1400_1000, vec![1]), block(1, 0x1400_1010, vec![])],
+    ));
+    assert!(view.select_graph_block(0x1400_1000).is_empty());
+    assert_eq!(view.highlighted_listing_addrs(), &[0x1400_1000]);
 }

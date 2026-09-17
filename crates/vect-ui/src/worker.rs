@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use vect_db::queries::{Function, functions as functions_of};
+use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{Database, ImageInput, Listing, decompile_with_names, listing, open_with_pdb};
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
-use crate::view::{CSpan, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, SCRATCH_IMAGE_ID};
+use crate::view::{
+    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, SCRATCH_IMAGE_ID,
+};
 
 pub struct Worker {
     jobs: Sender<Job>,
@@ -223,6 +225,17 @@ fn snapshot_of(
     let listing_text = listing_text(addr, listing);
     let listing_insns = listing_insns(listing);
     let hex = hex_text(listing);
+    let graph = cfg_of(&slot.db, slot.img, f);
+    let cfg_entry = graph.entry().map(|id| id.index() as u32);
+    let cfg = graph
+        .blocks()
+        .map(|(id, b)| CfgBlock {
+            id: id.index() as u32,
+            start: b.start,
+            end: b.end,
+            succs: b.succs.iter().map(|s| s.index() as u32).collect(),
+        })
+        .collect();
     let printed = decompile_with_names(&slot.db, slot.img, f, Some(names));
     let c = decompile_text(&slot.path, slot.bits, addr, &printed);
     let spans = printed
@@ -231,7 +244,16 @@ fn snapshot_of(
         .iter()
         .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
         .collect();
-    Ok(FunctionSnapshot { listing: listing_text, listing_insns, c, c_header_lines: 1, spans, hex })
+    Ok(FunctionSnapshot {
+        listing: listing_text,
+        listing_insns,
+        c,
+        c_header_lines: 1,
+        spans,
+        hex,
+        cfg,
+        cfg_entry,
+    })
 }
 
 fn listing_insns(listing: &Listing) -> Vec<ListingInsn> {
@@ -337,5 +359,45 @@ mod tests {
         let mut file = std::fs::File::open(&path).expect("open junk stub");
         assert_eq!(sniff_magic(&mut file), None);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snapshot_from_cfg_query_has_edges() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/cond-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+            overlay: BTreeMap::new(),
+        });
+        let Msg::Functions { rows, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
+        else {
+            panic!("LoadFunctions");
+        };
+        let row =
+            rows.iter().find(|r| r.name == "sign").or_else(|| rows.first()).expect("a function");
+        worker.send(Job::Snapshot {
+            image_id: SCRATCH_IMAGE_ID,
+            addr: row.addr,
+            rva: row.rva,
+            names: BTreeMap::new(),
+        });
+        let Msg::Snapshot { snap, .. } =
+            recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
+        else {
+            panic!("Snapshot");
+        };
+        assert!(
+            snap.cfg.iter().any(|b| !b.succs.is_empty()),
+            "cfg query snapshot has edges: {:?}",
+            snap.cfg
+        );
     }
 }

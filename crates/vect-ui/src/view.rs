@@ -83,9 +83,46 @@ pub struct CSpan {
     pub addrs: Vec<u64>,
 }
 
+/// Блок CFG из запроса `cfg`: `[start, end)` и преемники по id арены.
+/// `succs[0]` — взятая ветвь, `succs[1]` — проваливание, когда их два.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CfgBlock {
+    pub id: u32,
+    pub start: u64,
+    pub end: u64,
+    pub succs: Vec<u32>,
+}
+
+/// Узел слоёной раскладки: Y — индекс reverse-postorder, X — 0/1 у двух
+/// преемников (взятая / fall).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgNode {
+    pub id: u32,
+    pub start: u64,
+    pub end: u64,
+    pub x: u8,
+    pub y: usize,
+}
+
+/// Дуга CFG. `back` — succ.RPO ≤ from.RPO (цикл, не Sugiyama).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgEdge {
+    pub from: u32,
+    pub to: u32,
+    pub back: bool,
+}
+
+/// Слоёная раскладка снимка CFG. Пустой граф — пустые `nodes`/`edges`, не
+/// фиктивный узел.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CfgLayout {
+    pub nodes: Vec<CfgNode>,
+    pub edges: Vec<CfgEdge>,
+}
+
 /// Текстовый снимок текущей функции: listing и C из принтеров, hex — байты
 /// инструкций листинга. Спаны B4 остаются в снимке — `decompile_text` их
-/// отбрасывает. Граф этой задачей не заполняется.
+/// отбрасывает. `cfg` — блоки запроса `cfg`, не листинг.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FunctionSnapshot {
     pub listing: String,
@@ -95,6 +132,8 @@ pub struct FunctionSnapshot {
     pub c_header_lines: u32,
     pub spans: Vec<CSpan>,
     pub hex: String,
+    pub cfg: Vec<CfgBlock>,
+    pub cfg_entry: Option<u32>,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
@@ -319,6 +358,11 @@ impl ViewState {
         self.highlighted_c_lines.clone()
     }
 
+    /// Клик по блоку графа: тот же синхрон, что listing/C — `select_listing(start)`.
+    pub fn select_graph_block(&mut self, start: u64) -> Vec<u32> {
+        self.select_listing(start)
+    }
+
     pub fn highlighted_listing_addrs(&self) -> &[u64] {
         &self.highlighted_listing_addrs
     }
@@ -338,4 +382,84 @@ impl ViewState {
         self.highlighted_listing_addrs.clear();
         self.highlighted_c_lines.clear();
     }
+}
+
+/// Слоёная раскладка: Y = reverse-postorder, X = 0/1 у двух преемников
+/// (taken, затем fall). Пустой вход — пустой результат, не фейковый узел.
+pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
+    if blocks.is_empty() {
+        return CfgLayout::default();
+    }
+    let rpo = reverse_postorder(blocks, entry);
+    let y_of: BTreeMap<u32, usize> =
+        rpo.iter().copied().enumerate().map(|(y, id)| (id, y)).collect();
+    let by_id: BTreeMap<u32, &CfgBlock> = blocks.iter().map(|b| (b.id, b)).collect();
+    let mut x_of: BTreeMap<u32, u8> = rpo.iter().copied().map(|id| (id, 0)).collect();
+    for &id in &rpo {
+        let Some(block) = by_id.get(&id) else {
+            continue;
+        };
+        if let [taken, fall] = block.succs.as_slice() {
+            x_of.insert(*taken, 0);
+            x_of.insert(*fall, 1);
+        }
+    }
+    let nodes = rpo
+        .iter()
+        .filter_map(|id| {
+            let block = by_id.get(id)?;
+            Some(CfgNode {
+                id: block.id,
+                start: block.start,
+                end: block.end,
+                x: x_of.get(&block.id).copied().unwrap_or(0),
+                y: y_of.get(&block.id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for &id in &rpo {
+        let Some(block) = by_id.get(&id) else {
+            continue;
+        };
+        let from_y = y_of.get(&id).copied().unwrap_or(0);
+        for &succ in &block.succs {
+            let Some(&to_y) = y_of.get(&succ) else {
+                continue;
+            };
+            edges.push(CfgEdge { from: id, to: succ, back: to_y <= from_y });
+        }
+    }
+    CfgLayout { nodes, edges }
+}
+
+fn reverse_postorder(blocks: &[CfgBlock], entry: Option<u32>) -> Vec<u32> {
+    let by_id: BTreeMap<u32, &CfgBlock> = blocks.iter().map(|b| (b.id, b)).collect();
+    let mut visited = BTreeSet::new();
+    let mut post = Vec::new();
+    if let Some(id) = entry {
+        dfs_post(id, &by_id, &mut visited, &mut post);
+    }
+    for block in blocks {
+        dfs_post(block.id, &by_id, &mut visited, &mut post);
+    }
+    post.reverse();
+    post
+}
+
+fn dfs_post(
+    id: u32,
+    by_id: &BTreeMap<u32, &CfgBlock>,
+    visited: &mut BTreeSet<u32>,
+    post: &mut Vec<u32>,
+) {
+    if !visited.insert(id) {
+        return;
+    }
+    if let Some(block) = by_id.get(&id) {
+        for &succ in &block.succs {
+            dfs_post(succ, by_id, visited, post);
+        }
+    }
+    post.push(id);
 }

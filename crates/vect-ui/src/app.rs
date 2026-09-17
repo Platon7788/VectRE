@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Align, Color32, CornerRadius, Frame, Label, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, Ui, WidgetText,
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, TileId, Tree, UiResponse};
 use vect_project::ImageKind;
 
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
-use crate::view::{FunctionSnapshot, LoadState, ViewState};
+use crate::view::{FunctionSnapshot, LoadState, ViewState, layout_cfg};
 use crate::worker::{Job, Msg, Worker};
 
 const SPLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
@@ -263,16 +263,24 @@ impl App {
         if let Some(err) = &self.error {
             ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
         }
-        let mut behavior =
-            PaneBehavior { view: &self.view, click_c_line: None, click_listing: None };
+        let mut behavior = PaneBehavior {
+            view: &self.view,
+            click_c_line: None,
+            click_listing: None,
+            click_graph: None,
+        };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
         let click_l = behavior.click_listing;
+        let click_g = behavior.click_graph;
         if let Some(line) = click_c {
             self.view.select_c_line(line);
         }
         if let Some(addr) = click_l {
             self.view.select_listing(addr);
+        }
+        if let Some(start) = click_g {
+            self.view.select_graph_block(start);
         }
     }
 
@@ -412,6 +420,7 @@ struct PaneBehavior<'a> {
     view: &'a ViewState,
     click_c_line: Option<u32>,
     click_listing: Option<u64>,
+    click_graph: Option<u64>,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -428,10 +437,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
         match pane {
             Pane::Listing => listing_pane(ui, self.view, &mut self.click_listing),
             Pane::C => c_pane(ui, self.view, &mut self.click_c_line),
-            Pane::Graph => {
-                ui.label(RichText::new("GRAPH").size(10.0).color(MUTE));
-                ui.label(RichText::new("граф — заглушка").monospace().size(12.0).color(DIM));
-            }
+            Pane::Graph => graph_pane(ui, self.view, &mut self.click_graph),
             Pane::Hex => {
                 ui.label(RichText::new("HEX").size(10.0).color(MUTE));
                 let body = pane_body(&Pane::Hex, self.view.current_snapshot());
@@ -528,6 +534,99 @@ fn c_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u32>) {
     }
 }
 
+const CFG_NODE_W: f32 = 120.0;
+const CFG_NODE_H: f32 = 28.0;
+const CFG_GAP_X: f32 = 36.0;
+const CFG_GAP_Y: f32 = 22.0;
+const CFG_MARGIN: f32 = 8.0;
+
+fn graph_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
+    ui.label(RichText::new("GRAPH").size(10.0).color(MUTE));
+    match view.current_snapshot() {
+        None | Some(LoadState::Loading) => {
+            ui.label(RichText::new("считается").color(MUTE));
+        }
+        Some(LoadState::Failed(err)) => {
+            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+        }
+        Some(LoadState::Ready(snap)) if snap.cfg.is_empty() => {
+            ui.label(RichText::new("считается").color(MUTE));
+        }
+        Some(LoadState::Ready(snap)) => {
+            let layout = layout_cfg(&snap.cfg, snap.cfg_entry);
+            if layout.nodes.is_empty() {
+                ui.label(RichText::new("считается").color(MUTE));
+                return;
+            }
+            let highlighted = view.highlighted_listing_addrs();
+            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                draw_cfg(ui, &layout, highlighted, click);
+            });
+        }
+    }
+}
+
+fn cfg_node_rect(origin: egui::Pos2, x: u8, y: usize) -> egui::Rect {
+    let min = origin
+        + egui::vec2(
+            CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X),
+            CFG_MARGIN + y as f32 * (CFG_NODE_H + CFG_GAP_Y),
+        );
+    egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, CFG_NODE_H))
+}
+
+fn draw_cfg(
+    ui: &mut Ui,
+    layout: &crate::view::CfgLayout,
+    highlighted: &[u64],
+    click: &mut Option<u64>,
+) {
+    let rows = layout.nodes.iter().map(|n| n.y).max().unwrap_or(0).saturating_add(1);
+    let size = egui::vec2(
+        CFG_MARGIN * 2.0 + CFG_NODE_W * 2.0 + CFG_GAP_X,
+        CFG_MARGIN * 2.0 + rows as f32 * (CFG_NODE_H + CFG_GAP_Y) - CFG_GAP_Y,
+    );
+    let (canvas, _) = ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::hover());
+    let origin = canvas.min;
+    let mut rect_of = BTreeMap::new();
+    for node in &layout.nodes {
+        rect_of.insert(node.id, cfg_node_rect(origin, node.x, node.y));
+    }
+    for edge in &layout.edges {
+        let Some(from) = rect_of.get(&edge.from) else {
+            continue;
+        };
+        let Some(to) = rect_of.get(&edge.to) else {
+            continue;
+        };
+        let color = if edge.back { AMBER } else { TEAL };
+        ui.painter().line_segment(
+            [egui::pos2(from.center().x, from.bottom()), egui::pos2(to.center().x, to.top())],
+            Stroke::new(1.0, color),
+        );
+    }
+    for node in &layout.nodes {
+        let Some(&rect) = rect_of.get(&node.id) else {
+            continue;
+        };
+        let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
+        let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
+        let fill = if on || resp.hovered() { SEL } else { TAB };
+        let stroke = if on { Stroke::new(1.0, AMBER) } else { Stroke::new(1.0, LINE) };
+        ui.painter().rect(rect, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("{:#x}", node.start),
+            FontId::monospace(11.0),
+            if on { AMBER } else { DIM },
+        );
+        if resp.clicked() {
+            *click = Some(node.start);
+        }
+    }
+}
+
 /// `Label` поверх строки: `Sense::click`, без `selectable` (egui 0.36.2).
 /// Иначе `selectable_labels` даёт `click_and_drag` и клик не доходит до `select_*`.
 fn clickable_label(text: impl Into<WidgetText>) -> Label {
@@ -582,7 +681,12 @@ fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
 
 fn pane_body(pane: &Pane, snap: Option<&LoadState<FunctionSnapshot>>) -> String {
     match pane {
-        Pane::Graph => "граф — заглушка".into(),
+        Pane::Graph => match snap {
+            None | Some(LoadState::Loading) => "считается".into(),
+            Some(LoadState::Failed(err)) => err.clone(),
+            Some(LoadState::Ready(s)) if s.cfg.is_empty() => "считается".into(),
+            Some(LoadState::Ready(_)) => String::new(),
+        },
         Pane::Listing | Pane::C | Pane::Hex => match snap {
             None | Some(LoadState::Loading) => "считается".into(),
             Some(LoadState::Failed(err)) => err.clone(),
@@ -711,6 +815,8 @@ mod tests {
                 c_header_lines: 0,
                 spans: vec![CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] }],
                 hex: String::new(),
+                cfg: Vec::new(),
+                cfg_entry: None,
             },
         );
         view
