@@ -1,7 +1,7 @@
-//! GUI VectRE: одно окно, библиотека, Functions текущего образа, вкладки.
+//! GUI VectRE: РѕРґРЅРѕ РѕРєРЅРѕ, Р±РёР±Р»РёРѕС‚РµРєР°, Functions С‚РµРєСѓС‰РµРіРѕ РѕР±СЂР°Р·Р°, РІРєР»Р°РґРєРё.
 //!
-//! salsa не на UI-потоке: запросы идут в [`worker`], вид держит снимок.
-//! Overlay ищется по RVA (`addr - image_base`). Не eframe.
+//! salsa РЅРµ РЅР° UI-РїРѕС‚РѕРєРµ: Р·Р°РїСЂРѕСЃС‹ РёРґСѓС‚ РІ [`worker`], РІРёРґ РґРµСЂР¶РёС‚ СЃРЅРёРјРѕРє.
+//! Overlay РёС‰РµС‚СЃСЏ РїРѕ RVA (`addr - image_base`). РќРµ eframe.
 //!
 //! `unsafe` only in `chrome/win32.rs` (DWM FFI) and `event_loop` `WM_CLOSE`.
 //! Not `WM_NCHITTEST`.
@@ -21,6 +21,7 @@ mod nav;
 mod settings;
 mod status_bar;
 mod theme;
+mod tray;
 pub mod view;
 mod worker;
 
@@ -32,9 +33,9 @@ pub use view::{
     parse_import_ref, rva_of,
 };
 
-/// Открыть одно окно. `path` — `.vectre` или PE/minidump; без пути — пустой вид.
+/// РћС‚РєСЂС‹С‚СЊ РѕРґРЅРѕ РѕРєРЅРѕ. `path` вЂ” `.vectre` РёР»Рё PE/minidump; Р±РµР· РїСѓС‚Рё вЂ” РїСѓСЃС‚РѕР№ РІРёРґ.
 ///
-/// Тесты этот вход не зовут: GPU и HWND не нужны для `ViewState`.
+/// РўРµСЃС‚С‹ СЌС‚РѕС‚ РІС…РѕРґ РЅРµ Р·РѕРІСѓС‚: GPU Рё HWND РЅРµ РЅСѓР¶РЅС‹ РґР»СЏ `ViewState`.
 pub fn run(path: Option<PathBuf>) -> anyhow::Result<()> {
     event_loop::run(path)
 }

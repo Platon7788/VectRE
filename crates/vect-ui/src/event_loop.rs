@@ -18,6 +18,11 @@ use crate::chrome::{self, ChromeAction};
 use crate::diag::Diagnostics;
 use crate::gpu::GpuState;
 use crate::logs::{self, LogRing, RING_CAPACITY, RingBufferLayer};
+use crate::tray::{self, Tray, TrayAction};
+
+/// Same `.ico` the Windows resource compiler embeds in the exe.
+const VECTRE_ICO: &[u8] = include_bytes!("../../../app/VectRE.ico");
+const TRAY_POLL: Duration = Duration::from_millis(250);
 
 const MAIN_DEFAULT_WIDTH: f64 = 1200.0;
 const MAIN_DEFAULT_HEIGHT: f64 = 800.0;
@@ -85,6 +90,8 @@ struct ActiveHost {
     /// Lives for the process after the first F11. Dropping it would
     /// close the TCP listener; toggling F11 only gates scope collection.
     puffin_server: Option<puffin_http::Server>,
+    tray: Tray,
+    last_tray_poll: Instant,
     focused: bool,
     redraw_at: Option<Instant>,
     last_paint: Instant,
@@ -143,6 +150,7 @@ impl ActiveHost {
     ) -> Result<Self> {
         let attrs = WindowAttributes::default()
             .with_title("VectRE")
+            .with_window_icon(tray::load_window_icon(VECTRE_ICO))
             .with_inner_size(winit::dpi::LogicalSize::new(SPLASH_WIDTH, SPLASH_HEIGHT))
             .with_decorations(false)
             .with_transparent(false)
@@ -194,6 +202,9 @@ impl ActiveHost {
             diag.set_backend(backend_slug(info.backend), &info.name);
         }
 
+        let mut tray = Tray::new(VECTRE_ICO, "VectRE");
+        tray.show();
+
         Ok(Self {
             window,
             gpu,
@@ -203,6 +214,8 @@ impl ActiveHost {
             app,
             diag,
             puffin_server: None,
+            tray,
+            last_tray_poll: Instant::now(),
             focused: true,
             redraw_at: Some(Instant::now()),
             last_paint: Instant::now() - MIN_FRAME_INTERVAL,
@@ -266,8 +279,9 @@ impl ActiveHost {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_tray(event_loop);
         let now = Instant::now();
-        let wake = if let Some(t) = self.redraw_at {
+        let mut wake = if let Some(t) = self.redraw_at {
             if now >= t {
                 self.redraw_at = None;
                 self.window.request_redraw();
@@ -278,10 +292,39 @@ impl ActiveHost {
         } else {
             None
         };
+        if self.tray.is_shown() {
+            let t = self.last_tray_poll + TRAY_POLL;
+            wake = Some(wake.map_or(t, |e| e.min(t)));
+        }
         event_loop.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
+    }
+
+    fn poll_tray(&mut self, event_loop: &ActiveEventLoop) {
+        if self.last_tray_poll.elapsed() < TRAY_POLL {
+            return;
+        }
+        self.last_tray_poll = Instant::now();
+        let Some(action) = self.tray.poll() else {
+            return;
+        };
+        match action {
+            TrayAction::Restore => {
+                self.window.set_minimized(false);
+                self.window.set_visible(true);
+                self.window.focus_window();
+                self.request_paint();
+            }
+            TrayAction::Quit => match self.app.request_exit() {
+                ExitDecision::Immediate => event_loop.exit(),
+                ExitDecision::PendingConfirmation => {
+                    self.window.set_visible(true);
+                    self.request_paint();
+                }
+            },
+        }
     }
 
     fn on_repaint_request(&mut self, event: &UserEvent) {

@@ -20,10 +20,12 @@ egui-wgpu.workspace  = true
 winit.workspace      = true
 wgpu.workspace       = true
 pollster.workspace   = true
-egui_tiles.workspace = true
+egui_tiles = { workspace = true, features = ["serde"] }
 egui_extras.workspace = true
 egui_material_icons.workspace = true
 raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 vect-theme.workspace = true
 vect-db.workspace    = true
 tracing.workspace    = true
@@ -36,6 +38,11 @@ vect-project.workspace = true
 vect-image.workspace = true
 vect-symbols.workspace = true
 anyhow.workspace     = true
+ico.workspace        = true
+tray-icon.workspace  = true
+
+[build-dependencies]
+embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
