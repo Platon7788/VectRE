@@ -10,10 +10,6 @@ const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xD9, 0xA6, 0x43);
 const BUTTON_TEXT: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xE4, 0xEA);
 
 pub(crate) const SIZE: [f32; 2] = [440.0, 220.0];
-pub(crate) const TITLE: &str = "Exit VectRE?";
-pub(crate) const BODY: &str = "The window will close. Running analysis will stop.";
-pub(crate) const CONFIRM_CTA: &str = "Exit";
-pub(crate) const CANCEL: &str = "Cancel";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
@@ -40,7 +36,11 @@ impl ConfirmState {
 }
 
 /// Render the confirmation modal. `Some(kind)` on the confirm click.
-pub fn show(ctx: &egui::Context, state: &mut ConfirmState) -> Option<ConfirmKind> {
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut ConfirmState,
+    locale: crate::i18n::Locale,
+) -> Option<ConfirmKind> {
     if !state.open {
         return None;
     }
@@ -50,13 +50,17 @@ pub fn show(ctx: &egui::Context, state: &mut ConfirmState) -> Option<ConfirmKind
     let mut is_open = true;
 
     crate::modal::show(ctx, "vect_confirm_dialog", SIZE, |ui| {
-        if crate::modal::paint_modal_title(ui, TITLE) {
+        if crate::modal::paint_modal_title(ui, locale.t(crate::i18n::Key::ConfirmExitTitle)) {
             is_open = false;
         }
 
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(24, 20)).show(ui, |ui| {
             ui.add_space(14.0);
-            ui.label(egui::RichText::new(BODY).size(13.5).color(egui::Color32::from_gray(200)));
+            ui.label(
+                egui::RichText::new(locale.t(crate::i18n::Key::ConfirmExitBody))
+                    .size(13.5)
+                    .color(egui::Color32::from_gray(200)),
+            );
 
             let footer_reserve = 52.0;
             let remaining = ui.available_height();
@@ -65,14 +69,20 @@ pub fn show(ctx: &egui::Context, state: &mut ConfirmState) -> Option<ConfirmKind
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let confirm_btn =
-                    egui::Button::new(egui::RichText::new(CONFIRM_CTA).color(BUTTON_TEXT).strong())
-                        .fill(ORANGE);
+                let confirm_btn = egui::Button::new(
+                    egui::RichText::new(locale.t(crate::i18n::Key::ConfirmExitCta))
+                        .color(BUTTON_TEXT)
+                        .strong(),
+                )
+                .fill(ORANGE);
                 if ui.add(confirm_btn).clicked() {
                     chosen = Some(kind);
                 }
-                let cancel_btn =
-                    egui::Button::new(egui::RichText::new(CANCEL).color(BUTTON_TEXT)).fill(ACCENT);
+                let cancel_btn = egui::Button::new(
+                    egui::RichText::new(locale.t(crate::i18n::Key::ConfirmCancel))
+                        .color(BUTTON_TEXT),
+                )
+                .fill(ACCENT);
                 if ui.add(cancel_btn).clicked() {
                     state.close();
                 }
@@ -95,11 +105,13 @@ mod tests {
 
     #[test]
     fn confirm_constants() {
+        use crate::i18n::{Key, Locale};
         assert_eq!(SIZE, [440.0, 220.0]);
-        assert_eq!(TITLE, "Exit VectRE?");
-        assert!(!BODY.is_empty());
-        assert_eq!(CONFIRM_CTA, "Exit");
-        assert_eq!(CANCEL, "Cancel");
+        assert_eq!(Locale::En.t(Key::ConfirmExitTitle), "Exit VectRE?");
+        assert!(!Locale::En.t(Key::ConfirmExitBody).is_empty());
+        assert_eq!(Locale::En.t(Key::ConfirmExitCta), "Exit");
+        assert_eq!(Locale::En.t(Key::ConfirmCancel), "Cancel");
+        assert_eq!(Locale::Ru.t(Key::ConfirmExitTitle), "Выйти из VectRE?");
         assert_eq!(ORANGE, egui::Color32::from_rgb(0xD9, 0xA6, 0x43));
         assert_eq!(DANGER, egui::Color32::from_rgb(0xE0, 0x60, 0x60));
         assert_eq!(ACCENT, egui::Color32::from_rgb(0x5B, 0x9B, 0xD5));
@@ -127,7 +139,7 @@ mod tests {
     fn closed_show_returns_none() {
         let ctx = egui::Context::default();
         let mut s = ConfirmState::default();
-        assert!(show(&ctx, &mut s).is_none());
+        assert!(show(&ctx, &mut s, crate::i18n::Locale::En).is_none());
     }
 
     #[test]
@@ -136,7 +148,7 @@ mod tests {
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::ExitApp);
         ctx.run_ui(egui::RawInput::default(), |_ui| {
-            assert!(show(&ctx, &mut s).is_none());
+            assert!(show(&ctx, &mut s, crate::i18n::Locale::Ru).is_none());
         })
         .drop_without_applying_deltas();
         assert!(s.open, "paint alone does not confirm");

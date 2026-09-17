@@ -1,7 +1,8 @@
 //! Typed settings model and its mapping to/from the `.app` [`Document`].
-//! Schema 1: `[meta]` + `[application] nav_visibility` + optional `[tiles]`.
-//! No `[proxy]`.
+//! Schema 1: `[meta]` + `[application] nav_visibility` + `language` +
+//! optional `[tiles]`. No `[proxy]`.
 
+use crate::i18n::Locale;
 use crate::nav::NavVisibility;
 use crate::settings::format::{Document, Value};
 
@@ -19,6 +20,8 @@ pub struct Settings {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApplicationSettings {
     pub nav_visibility: NavVisibility,
+    /// UI language. Default [`Locale::Ru`].
+    pub language: Locale,
 }
 
 /// `[tiles]` — serialized `egui_tiles` workspace tree.
@@ -45,9 +48,11 @@ impl Settings {
             .get_str("application", "nav_visibility")
             .and_then(NavVisibility::from_code)
             .unwrap_or_default();
+        let language =
+            doc.get_str("application", "language").and_then(Locale::from_code).unwrap_or_default();
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         Self {
-            application: ApplicationSettings { nav_visibility },
+            application: ApplicationSettings { nav_visibility, language },
             tiles: TilesSettings { layout },
         }
     }
@@ -63,6 +68,7 @@ impl Settings {
             "nav_visibility",
             Value::Str(self.application.nav_visibility.code().to_owned()),
         );
+        doc.set("application", "language", Value::Str(self.application.language.code().to_owned()));
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
@@ -78,17 +84,22 @@ mod tests {
     fn default_is_manual_nav() {
         let s = Settings::default();
         assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert_eq!(s.application.language, Locale::Ru);
         assert!(s.tiles.layout.is_empty());
     }
 
     #[test]
-    fn document_roundtrip_including_nav_visibility() {
+    fn document_roundtrip_including_nav_visibility_and_language() {
         let s = Settings {
-            application: ApplicationSettings { nav_visibility: NavVisibility::AlwaysVisible },
+            application: ApplicationSettings {
+                nav_visibility: NavVisibility::AlwaysVisible,
+                language: Locale::En,
+            },
             ..Default::default()
         };
         let back = Settings::from_document(&s.to_document());
         assert_eq!(back, s);
+        assert_eq!(back.application.language, Locale::En);
     }
 
     #[test]
@@ -109,10 +120,14 @@ mod tests {
         let doc = Settings::default().to_document();
         assert_eq!(doc.get_int("meta", "schema"), Some(SCHEMA));
         assert_eq!(doc.get_str("application", "nav_visibility"), Some("manual"));
+        assert_eq!(doc.get_str("application", "language"), Some("ru"));
         assert!(doc.get_str("tiles", "layout").is_none());
         let text = crate::settings::format::serialize(&doc);
         assert!(!text.contains("[proxy]"));
-        assert_eq!(text, "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\n");
+        assert_eq!(
+            text,
+            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\nlanguage = \"ru\"\n"
+        );
     }
 
     #[test]
@@ -121,12 +136,19 @@ mod tests {
             crate::settings::format::parse("[application]\nnav_visibility = \"bogus\"\n").unwrap();
         let s = Settings::from_document(&doc);
         assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert_eq!(s.application.language, Locale::Ru);
         assert!(s.tiles.layout.is_empty());
 
         let empty = crate::settings::format::parse("[meta]\nschema = 1\n").unwrap();
         let s = Settings::from_document(&empty);
         assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert_eq!(s.application.language, Locale::Ru);
         assert!(s.tiles.layout.is_empty());
+
+        let bogus_lang =
+            crate::settings::format::parse("[application]\nlanguage = \"de\"\n").unwrap();
+        let s = Settings::from_document(&bogus_lang);
+        assert_eq!(s.application.language, Locale::Ru);
     }
 
     #[test]

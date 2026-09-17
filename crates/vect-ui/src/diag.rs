@@ -307,7 +307,7 @@ impl Diagnostics {
     }
 
     /// Draw the window if visible. Call inside the egui pass.
-    pub fn show(&mut self, ctx: &egui::Context, tokens: &Tokens) {
+    pub fn show(&mut self, ctx: &egui::Context, tokens: &Tokens, locale: crate::i18n::Locale) {
         if !self.visible {
             return;
         }
@@ -332,7 +332,8 @@ impl Diagnostics {
             [OVERLAY_W, 1.0],
             false,
             |ui| {
-                if crate::modal::paint_modal_title(ui, "Diagnostics") {
+                if crate::modal::paint_modal_title(ui, locale.t(crate::i18n::Key::DiagnosticsTitle))
+                {
                     still_visible = false;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
@@ -800,7 +801,7 @@ mod tests {
         d.set_ppp(1.25);
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |_ui| {
-            d.show(&ctx, &vect_theme::NXT_DARK);
+            d.show(&ctx, &vect_theme::NXT_DARK, crate::i18n::Locale::En);
         })
         .drop_without_applying_deltas();
         assert!(d.wants_continuous());

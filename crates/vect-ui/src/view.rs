@@ -165,6 +165,13 @@ pub struct FunctionSnapshot {
     pub xrefs_to: Vec<XrefRow>,
 }
 
+/// User-visible analysis status (translated by the shell, not stored as text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewStatus {
+    /// Import click resolved to no image / export in this project.
+    NotInProject,
+}
+
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
 #[derive(Debug, Clone, Default)]
 pub struct ViewState {
@@ -178,8 +185,8 @@ pub struct ViewState {
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
-    /// Статус-строка: «не в проекте» после клика по импорту вне проекта.
-    status: Option<String>,
+    /// Статус-строка: [`ViewStatus::NotInProject`] после клика по импорту вне проекта.
+    status: Option<ViewStatus>,
 }
 
 impl ViewState {
@@ -410,8 +417,8 @@ impl ViewState {
         self.select_listing(hit.addr)
     }
 
-    pub fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+    pub fn status(&self) -> Option<ViewStatus> {
+        self.status
     }
 
     /// Клик по `mod!name` / `mod!OrdN`: вкладка проекта + `select_function`.
@@ -421,7 +428,7 @@ impl ViewState {
             return false;
         };
         let Some((image_id, rva)) = self.resolve_import(&module, &symbol) else {
-            self.status = Some("не в проекте".into());
+            self.status = Some(ViewStatus::NotInProject);
             return false;
         };
         self.select_tab(image_id) && self.select_function(rva)

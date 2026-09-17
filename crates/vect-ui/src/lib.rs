@@ -15,6 +15,7 @@ mod console;
 mod diag;
 mod event_loop;
 mod gpu;
+mod i18n;
 mod logs;
 mod modal;
 mod nav;
@@ -30,8 +31,8 @@ use std::path::PathBuf;
 
 pub use view::{
     CSpan, CfgBlock, CfgEdge, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
-    ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, XrefRow, layout_cfg,
-    parse_import_ref, rva_of,
+    ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, ViewStatus, XrefRow,
+    layout_cfg, parse_import_ref, rva_of,
 };
 
 /// РћС‚РєСЂС‹С‚СЊ РѕРґРЅРѕ РѕРєРЅРѕ. `path` вЂ” `.vectre` РёР»Рё PE/minidump; Р±РµР· РїСѓС‚Рё вЂ” РїСѓСЃС‚РѕР№ РІРёРґ.

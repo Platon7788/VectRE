@@ -11,6 +11,7 @@ use std::time::Duration;
 use egui::{Align, Align2, CornerRadius, FontId, Layout, RichText, ScrollArea, Sense, Ui};
 use vect_theme::Tokens;
 
+use crate::i18n::{Key, Locale};
 use crate::logs::{self, LogEntry, LogLevel};
 
 const ROW_HEIGHT: f32 = 18.0;
@@ -55,13 +56,13 @@ impl LevelFilter {
         }
     }
 
-    fn checkboxes(&mut self) -> [(&'static str, &mut bool); 5] {
+    fn checkboxes(&mut self, locale: Locale) -> [(&'static str, &mut bool); 5] {
         [
-            ("Trace", &mut self.trace),
-            ("Debug", &mut self.debug),
-            ("Info", &mut self.info),
-            ("Warn", &mut self.warn),
-            ("Error", &mut self.error),
+            (locale.t(Key::LevelTrace), &mut self.trace),
+            (locale.t(Key::LevelDebug), &mut self.debug),
+            (locale.t(Key::LevelInfo), &mut self.info),
+            (locale.t(Key::LevelWarn), &mut self.warn),
+            (locale.t(Key::LevelError), &mut self.error),
         ]
     }
 }
@@ -93,25 +94,27 @@ impl ConsoleState {
 }
 
 /// Draw the console body (below the shared title strip).
-pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState) {
+pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Locale) {
     ui.ctx().request_repaint_after(REPAINT_INTERVAL);
 
     let Some(ring) = logs::global_ring() else {
-        empty_placeholder(ui, tokens);
+        empty_placeholder(ui, tokens, locale);
         return;
     };
 
     ui.horizontal(|ui| {
-        for (label, enabled) in state.filter.checkboxes() {
+        for (label, enabled) in state.filter.checkboxes(locale) {
             ui.checkbox(enabled, label);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Clear").clicked() {
+            if ui.button(locale.t(Key::ConsoleClear)).clicked() {
                 ring.clear();
             }
             ui.add_space(8.0);
             let total = ring.len();
-            ui.label(RichText::new(format!("{total} entries")).color(tokens.ink_dim.to_color32()));
+            ui.label(
+                RichText::new(locale.console_entries(total)).color(tokens.ink_dim.to_color32()),
+            );
         });
     });
 
@@ -122,7 +125,7 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState) {
     state.refresh_filter_if_needed(snapshot_changed);
 
     if state.filtered.is_empty() {
-        empty_placeholder(ui, tokens);
+        empty_placeholder(ui, tokens, locale);
         return;
     }
 
@@ -287,11 +290,11 @@ fn format_ts(unix_ms: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
-fn empty_placeholder(ui: &mut Ui, tokens: &Tokens) {
+fn empty_placeholder(ui: &mut Ui, tokens: &Tokens, locale: Locale) {
     ui.with_layout(Layout::top_down(Align::Center), |ui| {
         ui.add_space(ui.available_height() * 0.4);
         ui.label(
-            RichText::new("No log entries yet")
+            RichText::new(locale.t(Key::ConsoleEmpty))
                 .font(FontId::proportional(14.0))
                 .color(tokens.ink_dim.to_color32()),
         );
@@ -406,7 +409,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = ConsoleState::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, &vect_theme::NXT_DARK, &mut state);
+            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En);
         })
         .drop_without_applying_deltas();
         assert!(state.filtered.is_empty());

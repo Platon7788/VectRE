@@ -20,6 +20,8 @@ use egui_material_icons::MaterialIcon;
 use egui_material_icons::icons::ICON_MONITOR_HEART;
 use vect_theme::{Rgba8, Tokens};
 
+use crate::i18n::{Key, Locale};
+
 const STATUS_HEIGHT: f32 = 22.0;
 const FONT_SIZE: f32 = 11.0;
 /// Horizontal gap between adjacent labels / separators.
@@ -52,12 +54,13 @@ pub fn crate_version() -> &'static str {
 
 pub struct StatusBar<'a> {
     pub version: &'a str,
-    /// `None` renders "Ready"; `Some` is passed through untranslated.
+    /// `None` renders the localized Ready label; `Some` is passed through.
     pub status_text: Option<&'a str>,
     /// Mutable reference to the shell's console-window open flag. Task 4
     /// will open the modal; this task only paints the button and flips
     /// the bool.
     pub console_open: &'a mut bool,
+    pub locale: Locale,
 }
 
 impl StatusBar<'_> {
@@ -81,7 +84,8 @@ impl StatusBar<'_> {
                 x += PAD;
                 x += paint_text(&painter, pos2(x, y), "\u{2502}", tokens.hair);
                 x += PAD;
-                let status = self.status_text.unwrap_or("Ready");
+                let ready = self.locale.t(Key::StatusReady);
+                let status = self.status_text.unwrap_or(ready);
                 paint_text(&painter, pos2(x, y), status, tokens.ink_dim);
 
                 let xr = rect.right() - PAD;
@@ -99,7 +103,7 @@ impl StatusBar<'_> {
                 if btn_resp.clicked() {
                     *self.console_open = !*self.console_open;
                 }
-                let _ = btn_resp.on_hover_text("Console");
+                let _ = btn_resp.on_hover_text(self.locale.t(Key::Console));
             });
     }
 }
@@ -179,6 +183,7 @@ mod tests {
                 version: crate_version(),
                 status_text: None,
                 console_open: &mut console_open,
+                locale: Locale::En,
             }
             .show(ui, &vect_theme::NXT_DARK);
         })

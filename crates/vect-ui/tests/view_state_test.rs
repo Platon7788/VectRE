@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use vect_project::ImageKind;
 use vect_ui::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn, LoadState,
-    SearchHit, ViewState, XrefRow, layout_cfg, parse_import_ref, rva_of,
+    SearchHit, ViewState, ViewStatus, XrefRow, layout_cfg, parse_import_ref, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -412,7 +412,7 @@ fn click_import_not_in_project_sets_status_and_does_not_open_system32() {
     view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
     view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))]);
     assert!(!view.click_import("KERNEL32.dll!GetProcAddress"));
-    assert_eq!(view.status(), Some("не в проекте"));
+    assert_eq!(view.status(), Some(ViewStatus::NotInProject));
     assert_eq!(view.current_tab(), Some(1));
     assert_eq!(view.current_rva(), Some(0x1000));
 }
