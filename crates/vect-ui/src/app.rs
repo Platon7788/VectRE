@@ -1851,10 +1851,20 @@ impl App {
                     let va_text =
                         if !has_va { "—".to_owned() } else { format!("{:X}", sec.start) };
                     row.col(|ui| {
-                        ui.label(RichText::new(&sec.name).monospace().size(11.5).color(name_c));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&sec.name).monospace().size(11.5).color(name_c),
+                            )
+                            .selectable(false),
+                        );
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(va_text).monospace().size(11.5).color(va_c));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(va_text).monospace().size(11.5).color(va_c),
+                            )
+                            .selectable(false),
+                        );
                     });
                     let resp = row.response();
                     resp.clone().on_hover_text(jump_hint);
@@ -2026,19 +2036,25 @@ impl App {
                                 let name_color = if on { ink() } else { ink_dim() };
                                 let rva_color = if on { warn() } else { muted() };
                                 row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&fr.name)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(name_color),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&fr.name)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(name_color),
+                                        )
+                                        .selectable(false),
                                     );
                                 });
                                 row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:X}", fr.rva))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(rva_color),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{:X}", fr.rva))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(rva_color),
+                                        )
+                                        .selectable(false),
                                     );
                                 });
                                 if row.response().clicked() {
@@ -2311,7 +2327,11 @@ impl App {
 
     fn image_tabs(&mut self, ui: &mut Ui) {
         let current = self.view.current_tab();
-        let tabs: Vec<(u64, String, &'static str, bool)> = self
+        let project_tip = self
+            .view
+            .project_path()
+            .map(|p| p.display().to_string());
+        let tabs: Vec<(u64, String, &'static str, bool, String)> = self
             .view
             .images()
             .iter()
@@ -2321,7 +2341,13 @@ impl App {
                     ImageKind::Minidump => "dmp",
                 };
                 let unlocked = self.analysis_unlocked.contains(&img.image_id);
-                (img.image_id, img.name.clone(), kind, unlocked)
+                (
+                    img.image_id,
+                    img.name.clone(),
+                    kind,
+                    unlocked,
+                    img.path.display().to_string(),
+                )
             })
             .collect();
         Frame::new()
@@ -2339,7 +2365,7 @@ impl App {
                         );
                     }
                     let mut close_id: Option<u64> = None;
-                    for (id, name, kind, unlocked) in &tabs {
+                    for (id, name, kind, unlocked, sample_path) in &tabs {
                         let on = current == Some(*id);
                         let name_color = if !*unlocked {
                             ink_dim()
@@ -2359,34 +2385,54 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     // Name / kind activate the tab — do NOT put Sense::click on the
                                     // whole Frame (that overlays the × and kills hover + clicks).
-                                    let name_r = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(name).size(12.0).color(name_color),
+                                                                        let title_tip = match project_tip.as_ref() {
+                                        Some(proj) => format!("{proj}\n{sample_path}"),
+                                        None => sample_path.clone(),
+                                    };
+                                    let name_r = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(name).size(12.0).color(name_color),
+                                            )
+                                            .sense(Sense::click())
+                                            .selectable(false),
                                         )
-                                        .sense(Sense::click()),
-                                    );
+                                        .on_hover_text(title_tip);
                                     let kind_r = ui.add(
                                         egui::Label::new(
                                             RichText::new(*kind).size(9.0).color(muted()),
                                         )
-                                        .sense(Sense::click()),
+                                        .sense(Sense::click())
+                                        .selectable(false),
                                     );
                                     if name_r.clicked() || kind_r.clicked() {
                                         activate = true;
                                     }
                                     ui.add_space(3.0);
+                                    let hover_key = egui::Id::new(("vect_tab_close_hover", *id));
+                                    let enlarge = ui.ctx().data(|d| d.get_temp::<bool>(hover_key)).unwrap_or(false);
+                                    let (glyph, hit) = if enlarge {
+                                        (22.0, egui::vec2(28.0, 28.0))
+                                    } else {
+                                        (18.0, egui::vec2(24.0, 24.0))
+                                    };
                                     let close = ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("×").size(18.0).color(danger()),
+                                                RichText::new("×").size(glyph).color(danger()),
                                             )
                                             .frame(false)
-                                            .min_size(egui::vec2(24.0, 24.0)),
+                                            .min_size(hit),
                                         )
                                         .on_hover_text(self.locale().t(Key::CloseTabTitle));
+                                    ui.ctx().data_mut(|d| d.insert_temp(hover_key, close.hovered()));
+                                    if close.hovered() {
+                                        ui.ctx().request_repaint();
+                                    }
                                     if close.clicked() {
                                         close_id = Some(*id);
                                     }
+
                                 });
                             });
                         if on {
@@ -2537,10 +2583,23 @@ impl App {
                 tracing::debug!(image_id, "function index persist ack");
             }
             Msg::Snapshot { image_id, rva, snap } => {
-                self.analysis.finish();
+                let light = snap.light;
                 self.view.set_snapshot(image_id, rva, snap);
-                self.kick_autoanalyze();
-                self.maybe_autosave_after_autoanalyze(image_id);
+                if light {
+                    // Autoanalyze map fill: keep the strip alive until the queue drains.
+                    self.kick_autoanalyze();
+                    if self.autoanalyze_queue.is_empty() {
+                        self.analysis.finish();
+                        self.maybe_autosave_after_autoanalyze(image_id);
+                    }
+                } else {
+                    // Interactive full snapshot: do not restart the global analysis strip.
+                    if self.autoanalyze_queue.is_empty() {
+                        self.analysis.finish();
+                    }
+                    self.kick_autoanalyze();
+                    self.maybe_autosave_after_autoanalyze(image_id);
+                }
             }
             Msg::Search { image_id, seq, hits } => {
                 self.analysis.finish();
@@ -2829,7 +2888,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             }
             Pane::Listing => {
                 Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    listing_pane(
+                    crate::listing_view::listing_pane(
                         ui,
                         self.view,
                         self.locale,
@@ -3057,175 +3116,6 @@ fn hex_pane(
 
 fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
     addrs.iter().any(|a| *a >= row.addr && *a < row.addr + 16)
-}
-
-fn listing_pane(
-    ui: &mut Ui,
-    view: &ViewState,
-    loc: Locale,
-    click: &mut Option<u64>,
-    scroll_to: &mut Option<u64>,
-    analysis_open: bool,
-) {
-    match view.current_snapshot() {
-        None if !analysis_open => {
-            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
-        }
-        None | Some(LoadState::Loading) => {
-            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
-        }
-        Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(danger()));
-        }
-        Some(LoadState::Ready(snap))
-            if snap.listing_insns.is_empty()
-                && snap.listing_prev.is_empty()
-                && snap.listing_next.is_empty() =>
-        {
-            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.monospace(RichText::new(&snap.listing).size(12.0).color(ink_dim()));
-            });
-        }
-        Some(LoadState::Ready(snap)) => {
-            let highlighted = view.highlighted_listing_addrs();
-            // Flat rows: optional prev + current + optional next, with separators.
-            enum Row<'a> {
-                Sep(&'a str),
-                Insn { insn: &'a crate::view::ListingInsn, in_current: bool },
-            }
-            let mut rows: Vec<Row<'_>> = Vec::new();
-            if !snap.listing_prev.is_empty() {
-                let title = if snap.listing_prev_name.is_empty() {
-                    "…"
-                } else {
-                    snap.listing_prev_name.as_str()
-                };
-                rows.push(Row::Sep(title));
-                for insn in &snap.listing_prev {
-                    rows.push(Row::Insn { insn, in_current: false });
-                }
-            }
-            if let Some(cur) = view.current_row() {
-                rows.push(Row::Sep(cur.name.as_str()));
-            }
-            for insn in &snap.listing_insns {
-                rows.push(Row::Insn { insn, in_current: true });
-            }
-            if !snap.listing_next.is_empty() {
-                let title = if snap.listing_next_name.is_empty() {
-                    "…"
-                } else {
-                    snap.listing_next_name.as_str()
-                };
-                rows.push(Row::Sep(title));
-                for insn in &snap.listing_next {
-                    rows.push(Row::Insn { insn, in_current: false });
-                }
-            }
-            if let Some(target) = *scroll_to {
-                let mut best: Option<u64> = None;
-                for row in &rows {
-                    if let Row::Insn { insn, .. } = row {
-                        if insn.addr == target {
-                            best = Some(insn.addr);
-                            break;
-                        }
-                        if insn.addr <= target {
-                            best = Some(insn.addr);
-                        } else if best.is_none() {
-                            best = Some(insn.addr);
-                            break;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if let Some(addr) = best {
-                    *scroll_to = Some(addr);
-                }
-            }
-            TableBuilder::new(ui)
-                .id_salt("listing")
-                .striped(true)
-                .sense(Sense::click())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::auto().at_least(108.0).resizable(true))
-                .column(Column::auto().at_least(72.0).resizable(true))
-                .column(Column::remainder().clip(true))
-                .header(18.0, |mut header| {
-                    header.col(|ui| {
-                        ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
-                    });
-                    header.col(|ui| {
-                        ui.label(RichText::new(loc.t(Key::ColBytes)).size(10.0).color(muted()));
-                    });
-                    header.col(|ui| {
-                        ui.label(RichText::new(loc.t(Key::ColText)).size(10.0).color(muted()));
-                    });
-                })
-                .body(|body| {
-                    body.rows(18.0, rows.len(), |mut row| match rows[row.index()] {
-                        Row::Sep(title) => {
-                            row.col(|ui| {
-                                ui.label(RichText::new(";").size(11.0).monospace().color(muted()));
-                            });
-                            row.col(|_ui| {});
-                            row.col(|ui| {
-                                ui.label(
-                                    RichText::new(format!("── {title} ──"))
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(muted()),
-                                );
-                            });
-                        }
-                        Row::Insn { insn, in_current } => {
-                            let on = highlighted.contains(&insn.addr);
-                            row.set_selected(on);
-                            if *scroll_to == Some(insn.addr) {
-                                row.response().scroll_to_me(Some(egui::Align::Center));
-                                *scroll_to = None;
-                            }
-                            let addr_c = if on {
-                                warn()
-                            } else if in_current {
-                                ink_dim()
-                            } else {
-                                muted()
-                            };
-                            let bytes_c = if on {
-                                ink()
-                            } else if in_current {
-                                muted()
-                            } else {
-                                muted().gamma_multiply(0.7)
-                            };
-                            let text_c = if on {
-                                ink()
-                            } else if in_current {
-                                ink_dim()
-                            } else {
-                                muted()
-                            };
-                            let mut glyph_hit = false;
-                            row.col(|ui| {
-                                glyph_hit |=
-                                    listing_cell(ui, &format!("{:#018x}", insn.addr), addr_c);
-                            });
-                            row.col(|ui| {
-                                glyph_hit |= listing_cell(ui, &insn.bytes, bytes_c);
-                            });
-                            row.col(|ui| {
-                                glyph_hit |= listing_cell(ui, &insn.text, text_c);
-                            });
-                            if glyph_hit || row.response().clicked() {
-                                *click = Some(insn.addr);
-                            }
-                        }
-                    });
-                });
-        }
-    }
 }
 
 fn c_pane(

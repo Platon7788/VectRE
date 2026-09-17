@@ -204,6 +204,32 @@ pub struct MapSeg {
     pub label: String,
 }
 
+
+/// Drop filesystem paths from worker detail — the tab already shows name/path.
+fn display_detail(detail: &str) -> String {
+    let d = detail.trim();
+    if d.is_empty() {
+        return String::new();
+    }
+    if d.starts_with("autoanalyze") || d.starts_with("0x") || d.starts_with("0X") {
+        return d.to_owned();
+    }
+    let bytes = d.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if drive || d.starts_with('/') {
+        return String::new();
+    }
+    // Truncate long paths that slipped through as relative segments.
+    if d.contains("\\") || (d.contains('/') && d.contains('.')) {
+        return String::new();
+    }
+    if d.chars().count() > 40 {
+        let t: String = d.chars().take(39).collect();
+        return format!("{t}…");
+    }
+    d.to_owned()
+}
+
 /// IDA-like strip under sample tabs: analysis progress while busy, else a
 /// coarse function map with the current RVA marked.
 pub(crate) fn paint_ida_nav_bar(
@@ -215,7 +241,7 @@ pub(crate) fn paint_ida_nav_bar(
     current_rva: Option<u64>,
     click_rva: &mut Option<u64>,
 ) {
-    let height = 16.0;
+    let height = 24.0;
     let (rect, _resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     {
@@ -228,10 +254,10 @@ pub(crate) fn paint_ida_nav_bar(
         );
     }
 
-    let pad = 3.0;
+    let pad = 4.0;
     let track = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + pad, rect.top() + 3.0),
-        egui::pos2(rect.right() - pad, rect.bottom() - 3.0),
+        egui::pos2(rect.left() + pad, rect.top() + 4.0),
+        egui::pos2(rect.right() - pad, rect.bottom() - 4.0),
     );
 
     // Visible outer frame so the strip reads as a finite bar.
@@ -344,8 +370,9 @@ fn paint_busy_pipeline(
             painter.rect_filled(filled, 1.0, tokens.ok.to_color32());
         }
         let secs = cur.started.elapsed().as_secs();
+        let shown = display_detail(&cur.detail);
         let detail_bit =
-            if cur.detail.is_empty() { String::new() } else { format!(" · {}", cur.detail) };
+            if shown.is_empty() { String::new() } else { format!(" · {shown}") };
         let label = if secs < 1 {
             format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
         } else {
@@ -364,10 +391,13 @@ fn paint_busy_pipeline(
         );
         let resp = ui.interact(track, ui.id().with("aa_frac"), Sense::hover());
         if resp.hovered() {
-            let tip = if cur.detail.is_empty() {
-                locale.t(cur.phase.key()).to_string()
-            } else {
-                format!("{} · {}", locale.t(cur.phase.key()), cur.detail)
+            let tip = {
+                let shown = display_detail(&cur.detail);
+                if shown.is_empty() {
+                    locale.t(cur.phase.key()).to_string()
+                } else {
+                    format!("{} · {}", locale.t(cur.phase.key()), shown)
+                }
             };
             resp.on_hover_text(tip);
         }
@@ -417,7 +447,7 @@ fn paint_busy_pipeline(
                 if cur.detail.is_empty() {
                     phase_name.to_string()
                 } else {
-                    format!("{phase_name} · {}", cur.detail)
+                    format!("{phase_name} · {}", display_detail(&cur.detail))
                 }
             } else if i < cur_idx {
                 match state.phase_last_detail.get(i).and_then(|d| d.as_ref()) {
@@ -431,16 +461,11 @@ fn paint_busy_pipeline(
         }
     }
     let secs = cur.started.elapsed().as_secs();
-    let detail_bit = if cur.detail.is_empty() {
+    let shown = display_detail(&cur.detail);
+    let detail_bit = if shown.is_empty() {
         String::new()
     } else {
-        let d = if cur.detail.chars().count() > 28 {
-            let t: String = cur.detail.chars().take(27).collect();
-            format!("{t}…")
-        } else {
-            cur.detail.clone()
-        };
-        format!(" · {d}")
+        format!(" · {shown}")
     };
     let label = if secs < 1 {
         format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))

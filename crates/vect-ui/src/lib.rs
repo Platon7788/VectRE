@@ -19,6 +19,7 @@ mod event_loop;
 mod gpu;
 mod i18n;
 mod logs;
+mod listing_view;
 mod modal;
 mod nav;
 mod panic_hook;

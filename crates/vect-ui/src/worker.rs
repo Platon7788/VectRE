@@ -379,8 +379,12 @@ fn handle_job(
             }
             Job::Snapshot { image_id, addr, rva, names, prev_addr, next_addr, light } => {
                 let task = AnalysisTask::Snapshot { image_id };
+                // Interactive (full) snapshots must not drive the IDA progress strip —
+                // that made the bar restart on every address click after autoanalyze.
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
-                    let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
+                    if light {
+                        let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
+                    }
                 };
                 let out = match opened.get(&image_id) {
                     Some(slot) => {
