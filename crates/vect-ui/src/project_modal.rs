@@ -542,25 +542,13 @@ struct SampleRow {
     title: String,
 }
 
-fn sample_count(path: &Path, view: &ViewState, is_workspace: bool) -> usize {
-    if is_workspace {
-        view.images().len()
-    } else {
-        peek_records(path).map(|r| r.len()).unwrap_or(0)
-    }
+/// Hub catalog always comes from `.vectre` — never from workspace tabs.
+/// Tabs are an opt-in working set; the project file is the source of truth.
+fn sample_count(path: &Path, _view: &ViewState, _is_workspace: bool) -> usize {
+    peek_records(path).map(|r| r.len()).unwrap_or(0)
 }
 
-fn load_sample_rows(path: &Path, view: &ViewState, is_workspace: bool) -> Vec<SampleRow> {
-    if is_workspace {
-        return view
-            .images()
-            .iter()
-            .map(|img| SampleRow {
-                id: img.image_id,
-                title: format_sample_title(&img.name, img.kind.as_str(), img.short_sha()),
-            })
-            .collect();
-    }
+fn load_sample_rows(path: &Path, _view: &ViewState, _is_workspace: bool) -> Vec<SampleRow> {
     peek_records(path)
         .unwrap_or_default()
         .into_iter()
