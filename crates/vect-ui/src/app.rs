@@ -2423,9 +2423,6 @@ impl App {
                                         egui::FontId::new(glyph, icon.font_family()),
                                         danger(),
                                     );
-                                    if close.hovered() {
-                                        ui.ctx().request_repaint();
-                                    }
                                     if close.clicked() {
                                         close_id = Some(*id);
                                     }
