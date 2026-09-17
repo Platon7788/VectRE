@@ -230,6 +230,9 @@ pub enum Key {
     HubSampleIdle,
     HubSampleUnlocked,
     HubSampleAnalyzed,
+    HubMore,
+    HubCurrentMark,
+    HubSamplesPreviewHint,
     AnalysisBusy,
     AnalysisIdle,
     AnalysisPhaseReading,
@@ -390,6 +393,9 @@ impl Key {
         Self::HubSampleIdle,
         Self::HubSampleUnlocked,
         Self::HubSampleAnalyzed,
+        Self::HubMore,
+        Self::HubCurrentMark,
+        Self::HubSamplesPreviewHint,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
         Self::AnalysisPhaseReading,
@@ -566,6 +572,12 @@ impl Key {
             Self::HubSampleIdle => ("в проекте", "in project"),
             Self::HubSampleUnlocked => ("анализ открыт", "analysis open"),
             Self::HubSampleAnalyzed => ("функции найдены", "functions ready"),
+            Self::HubMore => ("Ещё…", "More…"),
+            Self::HubCurrentMark => ("текущий", "current"),
+            Self::HubSamplesPreviewHint => (
+                "Превью семплов. Принять откроет этот проект в workspace.",
+                "Sample preview. Accept opens this project in the workspace.",
+            ),
             Self::AnalysisBusy => ("Анализ", "Analyzing"),
             Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
             Self::AnalysisPhaseReading => ("Чтение", "Reading"),
@@ -666,7 +678,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 154);
+        assert_eq!(Key::ALL.len(), 157);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

@@ -84,6 +84,8 @@ pub struct App {
     analysis_unlocked: HashSet<u64>,
     /// Last checksum mismatch warning (shown until next successful activate).
     checksum_warning: Option<String>,
+    /// After Accept opens another project, activate this sample id once.
+    pending_hub_sample: Option<u64>,
     sample_offer: Option<SampleOffer>,
     /// Light snapshots to fill the status map (image_id, addr, rva).
     autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
@@ -161,6 +163,7 @@ impl App {
             pending_autoanalyze: None,
             analysis_unlocked: HashSet::new(),
             checksum_warning: None,
+            pending_hub_sample: None,
             sample_offer: None,
             autoanalyze_queue: std::collections::VecDeque::new(),
             search_in_range: false,
@@ -366,7 +369,9 @@ impl App {
                 action = next;
             }
         });
+                let discard_on_close = matches!(action, ProjectAction::None);
         match action {
+
             ProjectAction::None => {}
             ProjectAction::Open(path) => {
                 self.nav.selected = NavItem::Workspace;
@@ -445,38 +450,35 @@ impl App {
                 }
             }
             ProjectAction::Accept => {
-                // Apply pending rename if the stem changed, then close.
-                if let Some(path) = self.view.project_path().map(Path::to_path_buf) {
-                    let name = self.project_modal.rename_to.trim();
-                    if !name.is_empty() {
-                        let mut to = path.with_file_name(name);
-                        if to.extension().and_then(|e| e.to_str()) != Some("vectre") {
-                            to.set_extension("vectre");
-                        }
-                        if to != path {
-                            match std::fs::rename(&path, &to) {
-                                Ok(()) => {
-                                    let old = path.to_string_lossy().into_owned();
-                                    self.settings.application.recent_projects.retain(|p| p != &old);
-                                    self.settings.remember_project(&to);
-                                    self.view.set_project_path_only(to);
-                                    self.save_settings();
-                                    self.project_modal.rename_to.clear();
-                                }
-                                Err(e) => self.error = Some(format!("rename: {e}")),
-                            }
-                        }
+                let focus = self.project_modal.focused_project.clone();
+                let sample = self.project_modal.focused_sample;
+                self.project_modal.discard_edits();
+                if let Some(path) = focus {
+                    let current = self.view.project_path().map(Path::to_path_buf);
+                    if current.as_ref() != Some(&path) {
+                        self.nav.selected = NavItem::Workspace;
+                        self.pending_hub_sample = sample;
+                        self.queue_open(path);
+                    } else if let Some(id) = sample {
+                        self.activate_sample(id);
+                        self.nav.selected = NavItem::Workspace;
                     }
                 }
-                self.project_modal.pending_remove = None;
-                self.project_modal.pending_delete_project = false;
                 open = false;
             }
             ProjectAction::Cancel => {
-                self.project_modal.pending_remove = None;
-                self.project_modal.pending_delete_project = false;
+                self.project_modal.discard_edits();
+                self.project_modal.focused_project =
+                    self.view.project_path().map(Path::to_path_buf);
+                self.project_modal.focused_sample = None;
                 open = false;
             }
+        }
+                if self.project_open && !open && discard_on_close {
+            self.project_modal.discard_edits();
+            self.project_modal.focused_project =
+                self.view.project_path().map(Path::to_path_buf);
+            self.project_modal.focused_sample = None;
         }
         self.project_open = open;
     }
@@ -1881,6 +1883,11 @@ impl App {
                 self.sample_offer = None;
                 self.hold_functions_load = false;
                 self.pending_autoanalyze = None;
+                if let Some(id) = self.pending_hub_sample.take() {
+                    if self.view.images().iter().any(|img| img.image_id == id) {
+                        self.activate_sample(id);
+                    }
+                }
             }
             Msg::OpenedScratch { image } => {
                 self.analysis.finish();
