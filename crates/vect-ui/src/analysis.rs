@@ -88,18 +88,44 @@ pub struct ActiveAnalysis {
 pub struct AnalysisState {
     pub current: Option<ActiveAnalysis>,
     pub log: VecDeque<String>,
+    /// Last worker detail string per busy-pipeline phase (for live hover tips).
+    phase_last_detail: [Option<String>; PIPELINE_PHASES],
 }
 
 impl Default for AnalysisState {
     fn default() -> Self {
-        Self { current: None, log: VecDeque::new() }
+        Self {
+            current: None,
+            log: VecDeque::new(),
+            phase_last_detail: std::array::from_fn(|_| None),
+        }
     }
+}
+
+const PIPELINE_PHASES: usize = 8;
+
+fn pipeline_phases() -> [AnalysisPhase; PIPELINE_PHASES] {
+    [
+        AnalysisPhase::Reading,
+        AnalysisPhase::Parsing,
+        AnalysisPhase::Functions,
+        AnalysisPhase::Symbols,
+        AnalysisPhase::Cfg,
+        AnalysisPhase::Listing,
+        AnalysisPhase::Decompile,
+        AnalysisPhase::Xrefs,
+    ]
+}
+
+fn pipeline_index(phase: AnalysisPhase) -> Option<usize> {
+    pipeline_phases().iter().position(|&p| p == phase)
 }
 
 impl AnalysisState {
     pub fn begin(&mut self, task: AnalysisTask, phase: AnalysisPhase, detail: impl Into<String>) {
         let detail = detail.into();
         self.push_log(&detail);
+        self.remember_phase_detail(phase, &detail);
         self.current = Some(ActiveAnalysis {
             task,
             phase,
@@ -113,6 +139,7 @@ impl AnalysisState {
     pub fn update_phase(&mut self, phase: AnalysisPhase, frac: Option<f32>, detail: impl Into<String>) {
         let detail = detail.into();
         self.push_log(&detail);
+        self.remember_phase_detail(phase, &detail);
         if let Some(cur) = &mut self.current {
             cur.phase = phase;
             cur.frac = frac.unwrap_or_else(|| phase.hint_frac()).clamp(0.0, 1.0);
@@ -126,6 +153,13 @@ impl AnalysisState {
         if let Some(cur) = self.current.take() {
             let ms = cur.started.elapsed().as_millis();
             self.push_log(&format!("done - {ms} ms"));
+        }
+        self.phase_last_detail = std::array::from_fn(|_| None);
+    }
+
+    fn remember_phase_detail(&mut self, phase: AnalysisPhase, detail: &str) {
+        if let Some(i) = pipeline_index(phase) {
+            self.phase_last_detail[i] = Some(detail.to_string());
         }
     }
 
@@ -214,7 +248,7 @@ pub(crate) fn paint_ida_nav_bar(
 
     if let Some(cur) = &state.current {
         // Busy: segmented pipeline (done / current / pending), not a flat fill.
-        paint_busy_pipeline(ui, inner, tokens, locale, cur);
+        paint_busy_pipeline(ui, inner, tokens, locale, state);
         return;
     }
 
@@ -299,21 +333,15 @@ fn paint_busy_pipeline(
     track: egui::Rect,
     tokens: &Tokens,
     locale: Locale,
-    cur: &ActiveAnalysis,
+    state: &AnalysisState,
 ) {
+    let Some(cur) = state.current.as_ref() else {
+        return;
+    };
     // Keep the strip animating while a long phase (e.g. decompile) holds.
     ui.ctx().request_repaint();
     let painter = ui.painter();
-    let phases = [
-        AnalysisPhase::Reading,
-        AnalysisPhase::Parsing,
-        AnalysisPhase::Functions,
-        AnalysisPhase::Symbols,
-        AnalysisPhase::Cfg,
-        AnalysisPhase::Listing,
-        AnalysisPhase::Decompile,
-        AnalysisPhase::Xrefs,
-    ];
+    let phases = pipeline_phases();
     let cur_idx = phases.iter().position(|&p| p == cur.phase).unwrap_or(0);
     let n = phases.len() as f32;
     let gap = 1.0;
@@ -348,18 +376,47 @@ fn paint_busy_pipeline(
         }
         let resp = ui.interact(cell, ui.id().with(("ida_busy", i)), Sense::hover());
         if resp.hovered() {
-            resp.on_hover_text(locale.t(phase.key()));
+            let phase_name = locale.t(phase.key());
+            let tip = if i == cur_idx {
+                if cur.detail.is_empty() {
+                    phase_name.to_string()
+                } else {
+                    format!("{phase_name} · {}", cur.detail)
+                }
+            } else if i < cur_idx {
+                match state.phase_last_detail.get(i).and_then(|d| d.as_ref()) {
+                    Some(d) if !d.is_empty() => format!("{phase_name} · {d}"),
+                    _ => phase_name.to_string(),
+                }
+            } else {
+                format!("{phase_name} · {}", locale.t(Key::AnalysisPhasePending))
+            };
+            resp.on_hover_text(tip);
         }
     }
     let secs = cur.started.elapsed().as_secs();
+    let detail_bit = if cur.detail.is_empty() {
+        String::new()
+    } else {
+        let d = if cur.detail.chars().count() > 28 {
+            let t: String = cur.detail.chars().take(27).collect();
+            format!("{t}…")
+        } else {
+            cur.detail.clone()
+        };
+        format!(" · {d}")
+    };
     let label = if secs < 1 {
-        format!("{} · {}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
+        format!(
+            "{} · {}{detail_bit}",
+            locale.t(Key::AnalysisBusy),
+            locale.t(cur.phase.key())
+        )
     } else {
         format!(
-            "{} · {} · {}s",
+            "{} · {}{detail_bit} · {secs}s",
             locale.t(Key::AnalysisBusy),
-            locale.t(cur.phase.key()),
-            secs
+            locale.t(cur.phase.key())
         )
     };
     painter.text(

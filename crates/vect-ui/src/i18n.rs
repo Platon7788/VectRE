@@ -235,6 +235,7 @@ pub enum Key {
     AnalysisPhaseXrefs,
     AnalysisPhaseSearch,
     AnalysisPhaseDone,
+    AnalysisPhasePending,
     NavBack,
     NavForward,
     SearchTitle,
@@ -388,6 +389,7 @@ impl Key {
         Self::AnalysisPhaseXrefs,
         Self::AnalysisPhaseSearch,
         Self::AnalysisPhaseDone,
+        Self::AnalysisPhasePending,
         Self::NavBack,
         Self::NavForward,
         Self::SearchTitle,
@@ -554,6 +556,7 @@ impl Key {
             Self::AnalysisPhaseXrefs => ("Перекрёстки", "Xrefs"),
             Self::AnalysisPhaseSearch => ("Поиск", "Search"),
             Self::AnalysisPhaseDone => ("Готово", "Done"),
+            Self::AnalysisPhasePending => ("ожидание", "pending"),
             Self::NavBack => ("Назад", "Back"),
             Self::NavForward => ("Вперёд", "Forward"),
             Self::SearchTitle => ("Поиск", "Search"),
@@ -642,7 +645,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 147);
+        assert_eq!(Key::ALL.len(), 148);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

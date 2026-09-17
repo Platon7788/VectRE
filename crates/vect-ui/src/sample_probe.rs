@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rdex::PeInspect;
 use vect_project::ImageKind;
 
 /// VERSIONINFO strings when the PE resource is present and readable.
@@ -110,78 +111,11 @@ fn probe_pe(
     bytes: &[u8],
     pdb: Option<PathBuf>,
 ) -> Result<SampleProbe, String> {
-    if bytes.len() < 0x40 {
-        return Err("PE too small".into());
-    }
-    let e_lfanew = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
-    if e_lfanew + 24 > bytes.len() {
-        return Err("invalid e_lfanew".into());
-    }
-    if &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
-        return Err("missing PE signature".into());
-    }
-    let coff = e_lfanew + 4;
-    let machine = u16::from_le_bytes(bytes[coff..coff + 2].try_into().unwrap());
-    let n_sections = u16::from_le_bytes(bytes[coff + 2..coff + 4].try_into().unwrap()) as usize;
-    let timestamp = u32::from_le_bytes(bytes[coff + 4..coff + 8].try_into().unwrap());
-    let size_opt = u16::from_le_bytes(bytes[coff + 16..coff + 18].try_into().unwrap()) as usize;
-    let opt = coff + 20;
-    if opt + size_opt > bytes.len() {
-        return Err("optional header truncated".into());
-    }
-    let magic = u16::from_le_bytes(bytes[opt..opt + 2].try_into().unwrap());
-    let (bits, entry_rva, base, size_of_image, subsystem) = match magic {
-        0x10B => {
-            // PE32
-            let entry = u32::from_le_bytes(bytes[opt + 16..opt + 20].try_into().unwrap());
-            let base = u32::from_le_bytes(bytes[opt + 28..opt + 32].try_into().unwrap()) as u64;
-            let soi = u32::from_le_bytes(bytes[opt + 56..opt + 60].try_into().unwrap()) as u64;
-            let sub = u16::from_le_bytes(bytes[opt + 68..opt + 70].try_into().unwrap());
-            (32u32, entry, base, soi, sub)
-        }
-        0x20B => {
-            // PE32+
-            let entry = u32::from_le_bytes(bytes[opt + 16..opt + 20].try_into().unwrap());
-            let base = u64::from_le_bytes(bytes[opt + 24..opt + 32].try_into().unwrap());
-            let soi = u32::from_le_bytes(bytes[opt + 56..opt + 60].try_into().unwrap()) as u64;
-            let sub = u16::from_le_bytes(bytes[opt + 68..opt + 70].try_into().unwrap());
-            (64u32, entry, base, soi, sub)
-        }
-        _ => {
-            let bits = match machine {
-                0x014C => 32,
-                0x8664 => 64,
-                _ => 0,
-            };
-            (bits, 0, 0, 0, 0)
-        }
-    };
-    let bits = if bits == 0 {
-        match machine {
-            0x014C => 32,
-            0x8664 => 64,
-            _ => bits,
-        }
-    } else {
-        bits
-    };
-    let sect_off = opt + size_opt;
-    let mut sections = Vec::new();
-    for i in 0..n_sections {
-        let off = sect_off + i * 40;
-        if off + 40 > bytes.len() {
-            break;
-        }
-        let raw = &bytes[off..off + 8];
-        let name = String::from_utf8_lossy(raw)
-            .trim_end_matches('\0')
-            .trim()
-            .to_string();
-        if !name.is_empty() {
-            sections.push(name);
-        }
-    }
-    let entry = (entry_rva != 0).then_some(base.wrapping_add(u64::from(entry_rva)));
+    let info = PeInspect::from_bytes(bytes).map_err(|e| e.to_string())?;
+    let bits = info.bits();
+    let base = info.preferred_base;
+    let entry_rva = info.entry_point_rva;
+    let entry = info.entry_va();
     let version = extract_version_info(bytes);
     Ok(SampleProbe {
         path: path.to_path_buf(),
@@ -191,11 +125,11 @@ fn probe_pe(
         base,
         entry,
         entry_rva: (entry_rva != 0).then_some(entry_rva),
-        size_of_image,
+        size_of_image: u64::from(info.size_of_image),
         file_size,
-        timestamp: (timestamp != 0).then_some(timestamp),
-        subsystem: (subsystem != 0).then_some(subsystem),
-        sections,
+        timestamp: (info.time_date_stamp != 0).then_some(info.time_date_stamp),
+        subsystem: (info.subsystem != 0).then_some(info.subsystem),
+        sections: info.section_names,
         pdb,
         version,
         module_count: None,

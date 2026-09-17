@@ -420,7 +420,7 @@ where
     F: FnMut(AnalysisPhase, Option<f32>, String),
 {
     let f = Function::new(&slot.db, addr);
-    report(AnalysisPhase::Listing, Some(0.65), format!("0x{addr:X}"));
+    report(AnalysisPhase::Listing, Some(0.65), format!("listing 0x{addr:X}"));
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
@@ -430,7 +430,7 @@ where
     let (listing_next, listing_next_name) =
         neighbor_listing(slot, next_addr, &imports, names);
     let hex_rows = hex_rows(listing);
-    report(AnalysisPhase::Cfg, Some(0.78), format!("0x{addr:X}"));
+    report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
     let cfg = graph
@@ -448,10 +448,10 @@ where
     }
     let base = slot.img.parsed(&slot.db).base();
     let (c, c_header_lines, spans, xrefs_from, xrefs_to) = if light {
-        report(AnalysisPhase::Xrefs, Some(0.96), format!("0x{addr:X}"));
+        report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
         (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
     } else {
-        report(AnalysisPhase::Decompile, Some(0.90), format!("0x{addr:X}"));
+        report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
         let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
         let c = decompile_text(&slot.path, slot.bits, addr, &printed);
         let spans = printed
@@ -460,7 +460,7 @@ where
             .iter()
             .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
             .collect();
-        report(AnalysisPhase::Xrefs, Some(0.96), format!("0x{addr:X}"));
+        report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
         let graph = call_graph(&slot.db, slot.img);
         let xrefs_from =
             xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);

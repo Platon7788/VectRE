@@ -109,15 +109,25 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if n <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1) / 2;
+    let left: String = s.chars().take(keep).collect();
+    let right: String = s.chars().skip(n - keep).collect();
+    format!("{left}…{right}")
+}
+
 fn sample_offer_row(ui: &mut Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        let w = 160.0;
-        ui.add_sized(
-            [w, 18.0],
-            egui::Label::new(RichText::new(label).size(12.0).color(muted())),
-        );
-        ui.label(RichText::new(value).size(12.0).color(ink()));
-    });
+    ui.label(RichText::new(label).size(11.5).color(muted()));
+    ui.add(
+        egui::Label::new(RichText::new(value).size(11.5).color(ink()))
+            .wrap()
+            .selectable(true),
+    );
+    ui.end_row();
 }
 
 impl App {
@@ -720,10 +730,6 @@ impl App {
             .function_count
             .map(|n| n.to_string())
             .unwrap_or_else(|| "…".into());
-        let ts = p
-            .timestamp
-            .map(sample_probe::format_timestamp)
-            .unwrap_or_else(|| "—".into());
         let sub = p
             .subsystem
             .map(sample_probe::subsystem_label)
@@ -749,79 +755,101 @@ impl App {
             .unwrap_or_else(|| "—".into());
         let v = &p.version;
 
-        crate::modal::show(&ctx, "vect_sample_offer_v1", [560.0, 520.0], |ui| {
+        let path_shown = truncate_middle(&p.path.display().to_string(), 64);
+        let ts_shown = match p.timestamp {
+            Some(raw) => format!("{} ({raw:#010x})", sample_probe::format_timestamp(raw)),
+            None => "—".into(),
+        };
+
+        crate::modal::show(&ctx, "vect_sample_offer_v1", [500.0, 400.0], |ui| {
             if crate::modal::paint_modal_title(ui, locale.t(Key::SampleOfferTitle)) {
                 open = false;
             }
             egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(24, 16))
+                .inner_margin(egui::Margin::symmetric(20, 12))
                 .show(ui, |ui| {
+                    ui.set_min_width(460.0);
                     ui.label(
                         RichText::new(&p.name)
-                            .size(14.0)
+                            .size(13.5)
                             .strong()
                             .color(ink()),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     egui::ScrollArea::vertical()
-                        .max_height(320.0)
+                        .max_height(250.0)
+                        .id_salt("sample_offer_scroll")
                         .show(ui, |ui| {
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelFile), &p.path.display().to_string());
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelKind), kind);
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelBits), &bits);
-                            sample_offer_row(
-                                ui,
-                                locale.t(Key::SampleOfferLabelBase),
-                                &format!("{:#x}", p.base),
-                            );
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntry), &entry);
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntryRva), &entry_rva);
-                            sample_offer_row(
-                                ui,
-                                locale.t(Key::SampleOfferLabelFileSize),
-                                &format_bytes(p.file_size),
-                            );
-                            sample_offer_row(
-                                ui,
-                                locale.t(Key::SampleOfferLabelVirtSize),
-                                &format_bytes(virt),
-                            );
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelTimestamp), &ts);
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelSubsystem), sub);
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelPdb), &pdb);
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelSections), &sections);
-                            if p.kind == ImageKind::Minidump {
-                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelModules), &modules);
-                            }
-                            sample_offer_row(ui, locale.t(Key::SampleOfferLabelFunctions), &fn_n);
-                            if let Some(s) = &v.file_version {
-                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerFile), s);
-                            }
-                            if let Some(s) = &v.product_version {
-                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerProduct), s);
-                            }
-                            if let Some(s) = &v.company {
-                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerCompany), s);
-                            }
-                            if let Some(s) = &v.description {
-                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerDesc), s);
-                            }
-                            if let Some(s) = &v.original_filename {
-                                sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerOrig), s);
-                            }
+                            egui::Grid::new("sample_offer_grid")
+                                .num_columns(2)
+                                .spacing([14.0, 3.0])
+                                .min_col_width(118.0)
+                                .striped(false)
+                                .show(ui, |ui| {
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelFile), &path_shown);
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelKind), kind);
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelBits), &bits);
+                                    sample_offer_row(
+                                        ui,
+                                        locale.t(Key::SampleOfferLabelBase),
+                                        &format!("{:#x}", p.base),
+                                    );
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntry), &entry);
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelEntryRva), &entry_rva);
+                                    sample_offer_row(
+                                        ui,
+                                        locale.t(Key::SampleOfferLabelFileSize),
+                                        &format_bytes(p.file_size),
+                                    );
+                                    sample_offer_row(
+                                        ui,
+                                        locale.t(Key::SampleOfferLabelVirtSize),
+                                        &format_bytes(virt),
+                                    );
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelTimestamp), &ts_shown);
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelSubsystem), sub);
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelPdb), &pdb);
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelSections), &sections);
+                                    if p.kind == ImageKind::Minidump {
+                                        sample_offer_row(
+                                            ui,
+                                            locale.t(Key::SampleOfferLabelModules),
+                                            &modules,
+                                        );
+                                    }
+                                    sample_offer_row(ui, locale.t(Key::SampleOfferLabelFunctions), &fn_n);
+                                    if let Some(s) = &v.file_version {
+                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerFile), s);
+                                    }
+                                    if let Some(s) = &v.product_version {
+                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerProduct), s);
+                                    }
+                                    if let Some(s) = &v.company {
+                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerCompany), s);
+                                    }
+                                    if let Some(s) = &v.description {
+                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerDesc), s);
+                                    }
+                                    if let Some(s) = &v.original_filename {
+                                        sample_offer_row(ui, locale.t(Key::SampleOfferLabelVerOrig), s);
+                                    }
+                                });
                         });
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(locale.t(Key::SampleOfferBody))
-                            .size(13.0)
+                            .size(12.0)
                             .color(ink_dim()),
                     );
-                    ui.add_space(16.0);
+                    ui.add_space(8.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if ui
                             .add(
-                                egui::Button::new(locale.t(Key::SampleOfferAuto))
-                                    .min_size([100.0, 32.0].into()),
+                                egui::Button::new(
+                                    RichText::new(locale.t(Key::SampleOfferAuto)).size(12.5),
+                                )
+                                .min_size([84.0, 24.0].into()),
                             )
                             .clicked()
                         {
@@ -829,8 +857,10 @@ impl App {
                         }
                         if ui
                             .add(
-                                egui::Button::new(locale.t(Key::SampleOfferLater))
-                                    .min_size([88.0, 32.0].into()),
+                                egui::Button::new(
+                                    RichText::new(locale.t(Key::SampleOfferLater)).size(12.5),
+                                )
+                                .min_size([72.0, 24.0].into()),
                             )
                             .clicked()
                         {
@@ -839,6 +869,7 @@ impl App {
                     });
                 });
         });
+
         if !open || later {
             self.dismiss_sample_offer(false);
         } else if auto {
