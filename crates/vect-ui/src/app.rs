@@ -1372,6 +1372,19 @@ impl App {
         if let Some(crate::view::ViewStatus::NotInProject) = self.view.status() {
             parts.push(self.locale().t(Key::StatusNotInProject).to_string());
         }
+        if let Some(path) = self.view.project_path() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let n = self.view.images().len();
+            parts.push(format!(
+                "{} {} · {}",
+                self.locale().t(Key::LibraryProject),
+                name,
+                self.locale().library_images(n)
+            ));
+        }
         if let Some(img) = self.view.current_image() {
             parts.push(img.name.clone());
         }
@@ -1383,16 +1396,7 @@ impl App {
 
     fn library(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        ui.label(RichText::new(loc.t(Key::LibraryProject)).size(10.0).color(muted()));
-        if let Some(path) = self.view.project_path() {
-            let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-            let n = self.view.images().len();
-            Frame::new().fill(selection()).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.label(RichText::new(name).color(ink()));
-                ui.label(RichText::new(loc.library_images(n)).size(11.0).color(muted()));
-            });
-        }
-        ui.add_space(8.0);
+        // Project file lives in the hub / status bar — keep this column for samples only.
         ui.label(RichText::new(loc.t(Key::LibrarySamples)).size(10.0).color(muted()));
         let current = self.view.current_tab();
         let tabs: Vec<(u64, String, String)> = self
@@ -1439,10 +1443,10 @@ impl App {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fwd = ui
-                    .add_enabled(self.view.can_nav_forward(), egui::Button::new("→").frame(false))
+                    .add_enabled(self.view.can_nav_forward(), egui::Button::new(">").frame(false))
                     .on_hover_text(loc.t(Key::NavForward));
                 let back = ui
-                    .add_enabled(self.view.can_nav_back(), egui::Button::new("←").frame(false))
+                    .add_enabled(self.view.can_nav_back(), egui::Button::new("<").frame(false))
                     .on_hover_text(loc.t(Key::NavBack));
                 if back.clicked() {
                     let _ = self.view.nav_back();

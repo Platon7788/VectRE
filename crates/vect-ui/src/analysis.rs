@@ -341,6 +341,58 @@ fn paint_busy_pipeline(
     // Keep the strip animating while a long phase (e.g. decompile) holds.
     ui.ctx().request_repaint();
     let painter = ui.painter();
+
+    // Autoanalyze is "N light snapshots", not the open/decompile pipeline.
+    // Drawing phase cells here looked stuck at ~Listing forever even when the
+    // queue was nearly empty — show a real fraction instead.
+    if matches!(cur.task, AnalysisTask::Snapshot { .. }) {
+        let fill = track.width() * cur.frac.clamp(0.0, 1.0);
+        painter.rect_filled(track, 1.0, tokens.hair.to_color32());
+        if fill > 0.0 {
+            let filled = egui::Rect::from_min_size(
+                track.min,
+                egui::vec2(fill, track.height()),
+            );
+            painter.rect_filled(filled, 1.0, tokens.ok.to_color32());
+        }
+        let secs = cur.started.elapsed().as_secs();
+        let detail_bit = if cur.detail.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", cur.detail)
+        };
+        let label = if secs < 1 {
+            format!(
+                "{} · {}{detail_bit}",
+                locale.t(Key::AnalysisBusy),
+                locale.t(cur.phase.key())
+            )
+        } else {
+            format!(
+                "{} · {}{detail_bit} · {secs}s",
+                locale.t(Key::AnalysisBusy),
+                locale.t(cur.phase.key())
+            )
+        };
+        painter.text(
+            egui::pos2(track.left() + 4.0, track.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(9.0),
+            tokens.ink.to_color32(),
+        );
+        let resp = ui.interact(track, ui.id().with("aa_frac"), Sense::hover());
+        if resp.hovered() {
+            let tip = if cur.detail.is_empty() {
+                locale.t(cur.phase.key()).to_string()
+            } else {
+                format!("{} · {}", locale.t(cur.phase.key()), cur.detail)
+            };
+            resp.on_hover_text(tip);
+        }
+        return;
+    }
+
     let phases = pipeline_phases();
     let cur_idx = phases.iter().position(|&p| p == cur.phase).unwrap_or(0);
     let n = phases.len() as f32;
