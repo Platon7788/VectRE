@@ -13,6 +13,7 @@ mod chrome;
 mod event_loop;
 mod gpu;
 mod nav;
+mod settings;
 mod status_bar;
 mod theme;
 pub mod view;

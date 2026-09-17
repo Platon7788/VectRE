@@ -15,7 +15,8 @@ use vect_project::ImageKind;
 use vect_db::SearchMode;
 
 use crate::chrome::{self, ChromeAction};
-use crate::nav::{NavItem, NavState, NavVisibility};
+use crate::nav::{NavItem, NavState};
+use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
@@ -44,6 +45,7 @@ pub struct App {
     entered_main: bool,
     is_maximized: bool,
     nav: NavState,
+    settings: Settings,
     /// Task 4 opens the console modal from this flag; this task only
     /// paints the status-bar button and flips it.
     console_open: bool,
@@ -65,6 +67,7 @@ impl App {
             entered_main: false,
             is_maximized: false,
             nav: NavState::default(),
+            settings: settings::store::load_or_init(),
             console_open: false,
             view: ViewState::new(),
             worker: Worker::spawn(wake),
@@ -151,13 +154,16 @@ impl App {
         }
         .show(ui, tokens);
 
-        let toggle_visible =
-            crate::nav::apply_visibility_mode(&mut self.nav, NavVisibility::Manual, ui);
+        let vis = self.settings.application.nav_visibility;
+        let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
         if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible)
             && clicked != NavItem::Settings
         {
             // Settings is a modal later (task 6); do not switch sections.
             self.nav.selected = clicked;
+        }
+        if self.settings.application.nav_visibility != vis {
+            self.save_settings();
         }
 
         match self.nav.selected {
@@ -200,6 +206,12 @@ impl App {
                     );
                 });
             });
+    }
+
+    fn save_settings(&self) {
+        if let Err(e) = settings::store::save(&self.settings) {
+            tracing::warn!("failed to save VectRE.app: {e}");
+        }
     }
 
     fn status_line(&self) -> String {
@@ -1068,6 +1080,9 @@ mod tests {
         assert_eq!(app.nav.selected, NavItem::Workspace);
         assert!(!app.nav.collapsed);
         assert!(!app.console_open);
+        assert!(
+            crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
+        );
     }
 
     #[test]

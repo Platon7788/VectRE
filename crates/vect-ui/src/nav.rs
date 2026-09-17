@@ -113,20 +113,47 @@ impl NavItem {
 }
 
 /// How the left rail behaves when the user is not interacting with it.
-/// Persisted under `[application] nav_visibility` in task 3; this task
-/// keeps the enum next to the rail and defaults to [`NavVisibility::Manual`].
-/// `AutoHide` / `AlwaysVisible` are constructed from the store then.
+/// Persisted under `[application] nav_visibility` in `VectRE.app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavVisibility {
     /// Rail auto-collapses when the pointer leaves the column.
-    #[allow(dead_code)]
     AutoHide,
     /// Chevron toggles drive collapse. Default.
     #[default]
     Manual,
     /// Rail pinned open; chevrons hidden.
-    #[allow(dead_code)]
     AlwaysVisible,
+}
+
+impl NavVisibility {
+    /// Stable code written to `VectRE.app`. Kebab-case, matching E-NxT.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            NavVisibility::AutoHide => "auto-hide",
+            NavVisibility::Manual => "manual",
+            NavVisibility::AlwaysVisible => "always-visible",
+        }
+    }
+
+    /// Parse a persisted code. Unknown values are `None` so the caller
+    /// can fall back to [`NavVisibility::Manual`].
+    #[must_use]
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "auto-hide" => Some(NavVisibility::AutoHide),
+            "manual" => Some(NavVisibility::Manual),
+            "always-visible" => Some(NavVisibility::AlwaysVisible),
+            _ => None,
+        }
+    }
+
+    /// All variants — drives the settings radio picker (task 6).
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn all() -> &'static [NavVisibility] {
+        &[NavVisibility::AutoHide, NavVisibility::Manual, NavVisibility::AlwaysVisible]
+    }
 }
 
 pub struct NavState {
@@ -382,6 +409,15 @@ mod tests {
         assert_eq!(lerp(0, 100, 0.0), 0);
         assert_eq!(lerp(0, 100, 1.0), 100);
         assert_eq!(lerp(0, 100, 0.5), 50);
+    }
+
+    #[test]
+    fn nav_visibility_codes_roundtrip() {
+        for &v in NavVisibility::all() {
+            assert_eq!(NavVisibility::from_code(v.code()), Some(v));
+        }
+        assert_eq!(NavVisibility::from_code("bogus"), None);
+        assert_eq!(NavVisibility::from_code("").unwrap_or_default(), NavVisibility::Manual);
     }
 
     #[test]
