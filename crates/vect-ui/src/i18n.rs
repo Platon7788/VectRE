@@ -162,6 +162,7 @@ pub enum Key {
     ColAscii,
     StateComputing,
     StateEmpty,
+    SampleLockedHint,
     XrefsHeader,
     XrefsFrom,
     XrefsTo,
@@ -321,6 +322,7 @@ impl Key {
         Self::ColAscii,
         Self::StateComputing,
         Self::StateEmpty,
+        Self::SampleLockedHint,
         Self::XrefsHeader,
         Self::XrefsFrom,
         Self::XrefsTo,
@@ -491,6 +493,10 @@ impl Key {
             Self::ColAscii => ("ASCII", "ASCII"),
             Self::StateComputing => ("считается", "computing"),
             Self::StateEmpty => ("пусто", "empty"),
+            Self::SampleLockedHint => (
+                "Семпл в проекте, но анализ ещё не открыт — кликните вкладку или строку в хабе.",
+                "Sample is in the project but analysis is not open yet — click the tab or a hub row.",
+            ),
             Self::XrefsHeader => ("ПЕРЕКРЁСТКИ", "CODE XREFS"),
             Self::XrefsFrom => ("ИЗ", "FROM"),
             Self::XrefsTo => ("В", "TO"),
@@ -557,9 +563,9 @@ impl Key {
             Self::HubAddSamples => ("Добавить несколько…", "Add multiple…"),
             Self::HubAccept => ("Принять", "Accept"),
             Self::HubCancel => ("Отмена", "Cancel"),
-            Self::HubSampleIdle => ("не открыт", "idle"),
-            Self::HubSampleUnlocked => ("в работе", "unlocked"),
-            Self::HubSampleAnalyzed => ("анализ есть", "analyzed"),
+            Self::HubSampleIdle => ("в проекте", "in project"),
+            Self::HubSampleUnlocked => ("анализ открыт", "analysis open"),
+            Self::HubSampleAnalyzed => ("функции найдены", "functions ready"),
             Self::AnalysisBusy => ("Анализ", "Analyzing"),
             Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
             Self::AnalysisPhaseReading => ("Чтение", "Reading"),
@@ -660,7 +666,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 153);
+        assert_eq!(Key::ALL.len(), 154);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

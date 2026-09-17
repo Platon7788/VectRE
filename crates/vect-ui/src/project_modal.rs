@@ -341,26 +341,55 @@ fn show_samples_column(
                     locale.t(Key::HubSampleIdle)
                 };
                 let sha = if img.has_stored_hash() {
-                    format!(" · {}", img.short_sha())
+                    img.short_sha()
                 } else {
                     String::new()
                 };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let label = format!(
-                        "{}  ·  {}{}  ·  {}",
-                        img.name,
-                        img.kind.as_str(),
-                        sha,
-                        status
-                    );
-                    if ui.selectable_label(on, label).clicked() {
-                        action = ProjectAction::SelectSample(img.image_id);
-                    }
-                    if ui.small_button(locale.t(Key::HubRemoveSample)).clicked() {
-                        state.pending_remove = Some(img.image_id);
-                    }
-                });
+
+                let row_h = 40.0;
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), row_h),
+                    Sense::click(),
+                );
+                if on || resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 4.0, crate::theme::selection());
+                }
+                // Text block leaves room for the delete control on the right.
+                let text_w = (rect.width() - 64.0).max(80.0);
+                let title = if sha.is_empty() {
+                    format!("{} · {}", img.name, img.kind.as_str())
+                } else {
+                    format!("{} · {} · {}", img.name, img.kind.as_str(), sha)
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 8.0, rect.top() + 12.0),
+                    egui::Align2::LEFT_CENTER,
+                    title,
+                    FontId::proportional(12.0),
+                    tokens.ink.to_color32(),
+                );
+                ui.painter().text(
+                    egui::pos2(rect.left() + 8.0, rect.top() + 28.0),
+                    egui::Align2::LEFT_CENTER,
+                    status,
+                    FontId::proportional(10.0),
+                    tokens.muted.to_color32(),
+                );
+                let _ = text_w;
+                if resp.clicked() {
+                    action = ProjectAction::SelectSample(img.image_id);
+                }
+                let del = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - 58.0, rect.center().y - 11.0),
+                    egui::vec2(52.0, 22.0),
+                );
+                if ui
+                    .put(del, egui::Button::new(locale.t(Key::HubRemoveSample)).small())
+                    .clicked()
+                {
+                    state.pending_remove = Some(img.image_id);
+                }
             }
         });
     }

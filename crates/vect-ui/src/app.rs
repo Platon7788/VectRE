@@ -627,7 +627,7 @@ impl App {
                     egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                         let fill = ui.available_size();
                         ui.set_min_size(fill);
-                        graph_pane(ui, &self.view, locale, &mut click);
+                        graph_pane(ui, &self.view, locale, &mut click, self.sample_analysis_open(self.view.current_tab()));
                     });
                 }
             },
@@ -675,7 +675,7 @@ impl App {
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    hex_pane(ui, &self.view, locale, &mut click);
+                    hex_pane(ui, &self.view, locale, &mut click, self.sample_analysis_open(self.view.current_tab()));
                 });
             },
         );
@@ -949,7 +949,12 @@ impl App {
     }
 
     /// Select a sample and, if analysis is still locked, run the light probe + offer.
+    fn sample_analysis_open(&self, image_id: Option<u64>) -> bool {
+        image_id.is_some_and(|id| self.analysis_unlocked.contains(&id))
+    }
+
     fn activate_sample(&mut self, image_id: u64) {
+
         if !self.view.select_tab(image_id) {
             return;
         }
@@ -1562,6 +1567,9 @@ impl App {
             }
         } else {
             match self.view.current_functions() {
+                None if !self.sample_analysis_open(self.view.current_tab()) => {
+                    ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+                }
                 None | Some(LoadState::Loading) => {
                     ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
                 }
@@ -1665,6 +1673,7 @@ impl App {
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
+            analysis_open: self.sample_analysis_open(self.view.current_tab()),
             click_c_line: None,
             click_listing: None,
             click_graph: None,
@@ -2128,6 +2137,7 @@ impl App {
 struct PaneBehavior<'a> {
     view: &'a ViewState,
     locale: Locale,
+    analysis_open: bool,
     click_c_line: Option<u32>,
     click_listing: Option<u64>,
     click_graph: Option<u64>,
@@ -2157,10 +2167,10 @@ impl Behavior<Pane> for PaneBehavior<'_> {
         Frame::new()
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| match pane {
-                Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing),
-                Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line),
-                Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph),
-                Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex),
+                Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing, self.analysis_open),
+                Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open),
+                Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph, self.analysis_open),
+                Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open),
             });
         drag
     }
@@ -2296,8 +2306,17 @@ fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
     }
 }
 
-fn hex_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
+fn hex_pane(
+    ui: &mut Ui,
+    view: &ViewState,
+    loc: Locale,
+    click: &mut Option<u64>,
+    analysis_open: bool,
+) {
     match view.current_snapshot() {
+        None if !analysis_open => {
+            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+        }
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
@@ -2365,8 +2384,17 @@ fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
     addrs.iter().any(|a| *a >= row.addr && *a < row.addr + 16)
 }
 
-fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
+fn listing_pane(
+    ui: &mut Ui,
+    view: &ViewState,
+    loc: Locale,
+    click: &mut Option<u64>,
+    analysis_open: bool,
+) {
     match view.current_snapshot() {
+        None if !analysis_open => {
+            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+        }
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
@@ -2516,8 +2544,17 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u
     }
 }
 
-fn c_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u32>) {
+fn c_pane(
+    ui: &mut Ui,
+    view: &ViewState,
+    loc: Locale,
+    click: &mut Option<u32>,
+    analysis_open: bool,
+) {
     match view.current_snapshot() {
+        None if !analysis_open => {
+            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+        }
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
@@ -2542,8 +2579,17 @@ const CFG_GAP_Y: f32 = 28.0;
 const CFG_MARGIN: f32 = 12.0;
 const CFG_MAX_LINES: usize = 12;
 
-fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
+fn graph_pane(
+    ui: &mut Ui,
+    view: &ViewState,
+    loc: Locale,
+    click: &mut Option<u64>,
+    analysis_open: bool,
+) {
     match view.current_snapshot() {
+        None if !analysis_open => {
+            ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+        }
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
