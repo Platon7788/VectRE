@@ -448,30 +448,32 @@ impl App {
                 self.nav.selected = NavItem::Workspace;
                 open = false;
             }
-            ProjectAction::RenameProject { from, to } => {
-                match std::fs::rename(&from, &to) {
-                    Ok(()) => {
-                        self.settings.remember_project(&to);
-                        // drop old path from recent
-                        let old = from.to_string_lossy().into_owned();
-                        self.settings.application.recent_projects.retain(|p| p != &old);
-                        self.settings.remember_project(&to);
-                        self.view.set_project_path_only(to);
-                        self.save_settings();
-                        self.project_modal.rename_to.clear();
+            ProjectAction::RenameProject { from, to } => match std::fs::rename(&from, &to) {
+                Ok(()) => {
+                    let old = from.to_string_lossy().into_owned();
+                    self.settings.application.recent_projects.retain(|p| p != &old);
+                    self.settings.remember_project(&to);
+                    if self.view.project_path() == Some(from.as_path()) {
+                        self.view.set_project_path_only(to.clone());
                     }
-                    Err(e) => self.error = Some(format!("rename: {e}")),
+                    self.project_modal.focused_project = Some(to);
+                    self.project_modal.rename_to.clear();
+                    self.save_settings();
                 }
-            }
+                Err(e) => self.error = Some(format!("rename: {e}")),
+            },
             ProjectAction::DeleteProject(path) => match std::fs::remove_file(&path) {
                 Ok(()) => {
                     let shown = path.to_string_lossy().into_owned();
                     self.settings.application.recent_projects.retain(|p| p != &shown);
-                    self.view.close_project();
-                    self.invalidate_search();
-                    self.save_settings();
+                    if self.view.project_path() == Some(path.as_path()) {
+                        self.view.close_project();
+                        self.invalidate_search();
+                    }
                     self.project_modal.pending_delete_project = false;
+                    self.project_modal.focused_project = None;
                     self.project_modal.rename_to.clear();
+                    self.save_settings();
                 }
                 Err(e) => self.error = Some(format!("delete: {e}")),
             },

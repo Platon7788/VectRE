@@ -1,6 +1,6 @@
 //! Project Hub — two panes: projects | samples of the focused project.
 //!
-//! Left: recent / current projects (toolbar: new, open, close, ⋯).
+//! Left: recent / current projects (toolbar: new, open, rename, delete, close).
 //! Right: samples of the focused project (toolbar: add, add many).
 //! Footer: Cancel (discard hub edits) / Accept (open focused project, optional sample).
 
@@ -8,7 +8,12 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use egui::{FontId, Frame, Margin, RichText, Sense, TextEdit, Ui};
+use egui::{Align2, FontId, Frame, Margin, RichText, Sense, TextEdit, Ui, Vec2};
+use egui_material_icons::MaterialIcon;
+use egui_material_icons::icons::{
+    ICON_CLOSE, ICON_CREATE_NEW_FOLDER, ICON_DELETE, ICON_EDIT, ICON_FOLDER_OPEN, ICON_LIBRARY_ADD,
+    ICON_NOTE_ADD,
+};
 use vect_project::{ImageRecord, Project};
 use vect_theme::Tokens;
 
@@ -29,7 +34,7 @@ pub struct ProjectModalState {
     pub new_name: String,
     pub rename_to: String,
     pub show_new: bool,
-    pub show_overflow: bool,
+    pub show_rename: bool,
     pub pending_remove: Option<u64>,
     pub pending_delete_project: bool,
 }
@@ -42,7 +47,7 @@ impl Default for ProjectModalState {
             new_name: "project".into(),
             rename_to: String::new(),
             show_new: false,
-            show_overflow: false,
+            show_rename: false,
             pending_remove: None,
             pending_delete_project: false,
         }
@@ -53,7 +58,7 @@ impl ProjectModalState {
     /// Reset ephemeral hub edits (Cancel / ✕).
     pub fn discard_edits(&mut self) {
         self.show_new = false;
-        self.show_overflow = false;
+        self.show_rename = false;
         self.pending_remove = None;
         self.pending_delete_project = false;
         self.rename_to.clear();
@@ -160,31 +165,50 @@ fn show_projects_pane(
     pane_header(ui, tokens, locale.t(Key::HubProjects));
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if icon_btn(ui, "+", locale.t(Key::ProjectCreate)).clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let accent = tokens.accent.to_color32();
+        let warn = tokens.warn.to_color32();
+        let danger = tokens.danger.to_color32();
+        let muted = tokens.muted.to_color32();
+        let has_focus = state.focused_project.is_some();
+        let can_close = view.project_path().is_some();
+
+        if mat_icon_btn(ui, ICON_CREATE_NEW_FOLDER, accent, locale.t(Key::ProjectCreate), true)
+            .clicked()
+        {
             state.show_new = !state.show_new;
-            state.show_overflow = false;
+            state.show_rename = false;
+            state.pending_delete_project = false;
         }
-        if icon_btn(ui, "📂", locale.t(Key::HomeOpenProject)).clicked() {
+        if mat_icon_btn(ui, ICON_FOLDER_OPEN, accent, locale.t(Key::HomeOpenProject), true)
+            .clicked()
+        {
             if let Some(path) = pick_vectre(settings) {
                 state.focused_project = Some(path.clone());
                 state.focused_sample = None;
                 action = ProjectAction::Open(path);
             }
         }
-        let can_close = view.project_path().is_some();
-        if ui
-            .add_enabled(can_close, egui::Button::new("✕").min_size(egui::vec2(22.0, 22.0)))
-            .on_hover_text(locale.t(Key::HubClose))
-            .clicked()
-        {
+        if mat_icon_btn(ui, ICON_EDIT, warn, locale.t(Key::HubRename), has_focus).clicked() {
+            state.show_rename = !state.show_rename;
+            state.show_new = false;
+            state.pending_delete_project = false;
+            if state.show_rename {
+                if let Some(path) = state.focused_project.as_ref() {
+                    state.rename_to =
+                        path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+                }
+            }
+        }
+        if mat_icon_btn(ui, ICON_DELETE, danger, locale.t(Key::HubDelete), has_focus).clicked() {
+            state.pending_delete_project = !state.pending_delete_project;
+            state.show_rename = false;
+            state.show_new = false;
+        }
+        if mat_icon_btn(ui, ICON_CLOSE, muted, locale.t(Key::HubClose), can_close).clicked() {
             action = ProjectAction::CloseProject;
             state.focused_project = None;
             state.focused_sample = None;
-        }
-        if icon_btn(ui, "⋯", locale.t(Key::HubMore)).clicked() {
-            state.show_overflow = !state.show_overflow;
-            state.show_new = false;
         }
     });
 
@@ -208,7 +232,7 @@ fn show_projects_pane(
         });
     }
 
-    if state.show_overflow {
+    if state.show_rename {
         ui.add_space(4.0);
         if let Some(path) = state.focused_project.clone() {
             if state.rename_to.is_empty() {
@@ -223,54 +247,67 @@ fn show_projects_pane(
                         .color(tokens.muted.to_color32()),
                 );
                 ui.add(TextEdit::singleline(&mut state.rename_to).desired_width(120.0));
+                ui.label(RichText::new(".vectre").size(12.0).color(tokens.muted.to_color32()));
                 if ui.small_button(locale.t(Key::HubRenameApply)).clicked() {
                     let name = state.rename_to.trim();
                     if !name.is_empty() {
-                        let mut to = path.with_file_name(name);
-                        if to.extension().and_then(|e| e.to_str()) != Some("vectre") {
-                            to.set_extension("vectre");
-                        }
+                        let file = ensure_vectre_suffix(name);
+                        let to = path.with_file_name(file);
                         if to != path {
                             action =
                                 ProjectAction::RenameProject { from: path.clone(), to: to.clone() };
                             state.focused_project = Some(to);
-                            state.show_overflow = false;
+                            state.show_rename = false;
                         }
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_sized([100.0, 22.0], egui::Button::new(locale.t(Key::HubDelete)))
-                    .clicked()
-                {
-                    state.pending_delete_project = true;
-                }
-            });
-            if state.pending_delete_project {
-                ui.label(
-                    RichText::new(locale.t(Key::HubDeleteConfirm))
-                        .size(11.0)
-                        .color(tokens.warn.to_color32()),
-                );
-                ui.horizontal(|ui| {
-                    if ui.small_button(locale.t(Key::HubConfirmYes)).clicked() {
-                        action = ProjectAction::DeleteProject(path);
-                        state.pending_delete_project = false;
-                        state.show_overflow = false;
-                        state.focused_project = None;
-                    }
-                    if ui.small_button(locale.t(Key::ConfirmCancel)).clicked() {
-                        state.pending_delete_project = false;
-                    }
-                });
-            }
         } else {
             ui.label(
                 RichText::new(locale.t(Key::HubNoProject))
                     .size(11.0)
                     .color(tokens.muted.to_color32()),
             );
+        }
+    }
+
+    if state.pending_delete_project {
+        ui.add_space(4.0);
+        if let Some(path) = state.focused_project.clone() {
+            ui.label(
+                RichText::new(locale.t(Key::HubDeleteConfirm))
+                    .size(11.0)
+                    .color(tokens.warn.to_color32()),
+            );
+            ui.label(
+                RichText::new(path.display().to_string())
+                    .size(11.0)
+                    .color(tokens.danger.to_color32()),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized(
+                        [88.0, 22.0],
+                        egui::Button::new(
+                            RichText::new(locale.t(Key::HubConfirmYes))
+                                .color(tokens.danger.to_color32()),
+                        ),
+                    )
+                    .clicked()
+                {
+                    action = ProjectAction::DeleteProject(path);
+                    state.pending_delete_project = false;
+                    state.focused_project = None;
+                }
+                if ui
+                    .add_sized([88.0, 22.0], egui::Button::new(locale.t(Key::ConfirmCancel)))
+                    .clicked()
+                {
+                    state.pending_delete_project = false;
+                }
+            });
+        } else {
+            state.pending_delete_project = false;
         }
     }
 
@@ -325,7 +362,7 @@ fn show_projects_pane(
                         if resp.clicked() {
                             state.focused_project = Some(row.path.clone());
                             state.focused_sample = None;
-                            state.show_overflow = false;
+                            state.show_rename = false;
                         }
                         if resp.double_clicked() {
                             state.focused_project = Some(row.path.clone());
@@ -403,14 +440,15 @@ fn show_samples_pane(
 
     let can_edit = is_workspace;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let add = ui.add_enabled(can_edit, egui::Button::new("+").min_size(egui::vec2(22.0, 22.0)));
-        if add.on_hover_text(locale.t(Key::HubAddSample)).clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let accent = tokens.accent.to_color32();
+        let ok = tokens.ok.to_color32();
+        if mat_icon_btn(ui, ICON_NOTE_ADD, accent, locale.t(Key::HubAddSample), can_edit).clicked()
+        {
             action = ProjectAction::AddSample;
         }
-        let add_many =
-            ui.add_enabled(can_edit, egui::Button::new("++").min_size(egui::vec2(28.0, 22.0)));
-        if add_many.on_hover_text(locale.t(Key::HubAddSamples)).clicked() {
+        if mat_icon_btn(ui, ICON_LIBRARY_ADD, ok, locale.t(Key::HubAddSamples), can_edit).clicked()
+        {
             action = ProjectAction::AddSamples;
         }
     });
@@ -588,8 +626,40 @@ fn pane_header(ui: &mut Ui, tokens: &Tokens, title: &str) {
     ui.add_space(6.0);
 }
 
-fn icon_btn(ui: &mut Ui, label: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(label).min_size(egui::vec2(22.0, 22.0))).on_hover_text(tip)
+fn mat_icon_btn(
+    ui: &mut Ui,
+    icon: MaterialIcon,
+    color: egui::Color32,
+    tip: &str,
+    enabled: bool,
+) -> egui::Response {
+    let size = Vec2::splat(26.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover = enabled && resp.hovered();
+    let painter = ui.painter_at(rect);
+    if hover {
+        painter.rect_filled(rect.shrink(1.0), 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let tint = if !enabled {
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90)
+    } else if hover {
+        egui::Color32::from_rgb(
+            color.r().saturating_add(40).min(255),
+            color.g().saturating_add(40).min(255),
+            color.b().saturating_add(40).min(255),
+        )
+    } else {
+        color
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon.codepoint,
+        FontId::new(16.0, icon.font_family()),
+        tint,
+    );
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
 }
 
 fn ensure_vectre_suffix(name: &str) -> String {
@@ -633,6 +703,7 @@ mod tests {
     #[test]
     fn paints_without_a_window() {
         let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
         let settings = Settings::default();
         let view = ViewState::new();
         let mut state = ProjectModalState::default();
