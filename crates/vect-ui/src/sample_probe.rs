@@ -18,6 +18,15 @@ pub struct VersionInfo {
     pub original_filename: Option<String>,
 }
 
+/// One PE/minidump section for the left-stack table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionInfo {
+    pub name: String,
+    /// Virtual address (preferred base + RVA).
+    pub start: u64,
+    pub end: u64,
+}
+
 /// Primary facts for the open-sample modal (pre-functions).
 #[derive(Debug, Clone)]
 pub struct SampleProbe {
@@ -34,7 +43,7 @@ pub struct SampleProbe {
     pub timestamp: Option<u32>,
     /// IMAGE_SUBSYSTEM_* value.
     pub subsystem: Option<u16>,
-    pub sections: Vec<String>,
+    pub sections: Vec<SectionInfo>,
     pub pdb: Option<PathBuf>,
     pub version: VersionInfo,
     /// For minidumps: module count when cheap to know; else None.
@@ -85,7 +94,16 @@ fn probe_minidump(
         file_size,
         timestamp: None,
         subsystem: None,
-        sections: image.sections().iter().map(|s| s.name.clone()).take(32).collect(),
+        sections: image
+            .sections()
+            .iter()
+            .take(32)
+            .map(|s| SectionInfo {
+                name: s.name.clone(),
+                start: s.start,
+                end: s.end,
+            })
+            .collect(),
         pdb,
         version: VersionInfo::default(),
         module_count: Some(modules.len()),
@@ -118,7 +136,23 @@ fn probe_pe(
         file_size,
         timestamp: (info.time_date_stamp != 0).then_some(info.time_date_stamp),
         subsystem: (info.subsystem != 0).then_some(info.subsystem),
-        sections: info.section_names,
+        sections: match vect_image::Image::open(bytes) {
+            Ok(image) => image
+                .sections()
+                .iter()
+                .take(32)
+                .map(|s| SectionInfo {
+                    name: s.name.clone(),
+                    start: s.start,
+                    end: s.end,
+                })
+                .collect(),
+            Err(_) => info
+                .section_names
+                .into_iter()
+                .map(|name| SectionInfo { name, start: 0, end: 0 })
+                .collect(),
+        },
         pdb,
         version,
         module_count: None,

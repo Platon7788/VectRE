@@ -115,6 +115,17 @@ pub enum Msg {
         entry: Option<u64>,
         rows: Vec<FunctionRow>,
     },
+    /// Incremental function list while discovery / naming is still running.
+    FunctionsPartial {
+        image_id: u64,
+        #[allow(dead_code)]
+        bits: u32,
+        #[allow(dead_code)]
+        base: u64,
+        #[allow(dead_code)]
+        entry: Option<u64>,
+        rows: Vec<FunctionRow>,
+    },
     SampleProbed {
         image_id: u64,
         probe: Result<SampleProbe, String>,
@@ -255,7 +266,16 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                             }
                         }
                         Ok(None) | Err(_) => {
-                            match load_functions(&path, pdb.as_deref(), &overlay, &mut report) {
+                            match load_functions(&path, pdb.as_deref(), &overlay, &mut report, |partial| {
+                                    let _ = msgs.send(Msg::FunctionsPartial {
+                                        image_id,
+                                        bits: 0,
+                                        base: 0,
+                                        entry: None,
+                                        rows: partial.to_vec(),
+                                    });
+                                    wake();
+                                }) {
                                 Ok(loaded) => {
                                     let msg = Msg::Functions {
                                         image_id,
@@ -272,7 +292,16 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                         }
                     }
                 } else {
-                    match load_functions(&path, pdb.as_deref(), &overlay, &mut report) {
+                    match load_functions(&path, pdb.as_deref(), &overlay, &mut report, |partial| {
+                                    let _ = msgs.send(Msg::FunctionsPartial {
+                                        image_id,
+                                        bits: 0,
+                                        base: 0,
+                                        entry: None,
+                                        rows: partial.to_vec(),
+                                    });
+                                    wake();
+                                }) {
                         Ok(loaded) => {
                             let msg = Msg::Functions {
                                 image_id,
@@ -463,14 +492,16 @@ struct Loaded {
     entry: Option<u64>,
 }
 
-fn load_functions<F>(
+fn load_functions<F, P>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
     report: &mut F,
+    mut on_partial: P,
 ) -> Result<Loaded, String>
 where
     F: FnMut(AnalysisPhase, Option<f32>, String),
+    P: FnMut(&[FunctionRow]),
 {
     let shown = path.display().to_string();
     report(AnalysisPhase::Reading, Some(0.08), shown.clone());
@@ -492,19 +523,27 @@ where
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
     report(AnalysisPhase::Symbols, Some(0.55), format!("{} functions", found.len()));
     let pdb_names = pdb_names(&db, img);
-    let rows: Vec<FunctionRow> = found
-        .iter()
-        .map(|&addr| {
-            let rva = crate::view::rva_of(addr, base);
-            FunctionRow::folded(
-                addr,
-                base,
-                overlay.get(&rva).map(String::as_str),
-                exports.get(&addr).map(String::as_str),
-                pdb_names.get(&addr).map(String::as_str),
-            )
-        })
-        .collect();
+    let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
+    const PARTIAL_EVERY: usize = 128;
+    for (i, &addr) in found.iter().enumerate() {
+        let rva = crate::view::rva_of(addr, base);
+        rows.push(FunctionRow::folded(
+            addr,
+            base,
+            overlay.get(&rva).map(String::as_str),
+            exports.get(&addr).map(String::as_str),
+            pdb_names.get(&addr).map(String::as_str),
+        ));
+        if (i + 1) % PARTIAL_EVERY == 0 {
+            on_partial(&rows);
+            let frac = 0.55 + 0.40 * ((i + 1) as f32 / found.len().max(1) as f32);
+            report(
+                AnalysisPhase::Symbols,
+                Some(frac),
+                format!("{} / {} functions", i + 1, found.len()),
+            );
+        }
+    }
     Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base, entry })
 }
 

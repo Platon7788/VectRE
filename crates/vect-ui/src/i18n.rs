@@ -239,6 +239,16 @@ pub enum Key {
     HubSampleAnalyzed,
     HubCurrentMark,
     HubSamplesPreviewHint,
+    CloseTabTitle,
+    CloseTabBody,
+    CloseTabDirtyBody,
+    CloseTabSave,
+    CloseTabDiscard,
+    CloseTabConfirm,
+    FunctionsFilterHint,
+    FunctionsLoading,
+    ColVa,
+    SectionsJumpHint,
     AnalysisBusy,
     AnalysisIdle,
     AnalysisPhaseReading,
@@ -408,6 +418,16 @@ impl Key {
         Self::HubSampleAnalyzed,
         Self::HubCurrentMark,
         Self::HubSamplesPreviewHint,
+        Self::CloseTabTitle,
+        Self::CloseTabBody,
+        Self::CloseTabDirtyBody,
+        Self::CloseTabSave,
+        Self::CloseTabDiscard,
+        Self::CloseTabConfirm,
+        Self::FunctionsFilterHint,
+        Self::FunctionsLoading,
+        Self::ColVa,
+        Self::SectionsJumpHint,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
         Self::AnalysisPhaseReading,
@@ -500,7 +520,7 @@ impl Key {
             Self::PaneC => ("C", "C"),
             Self::PaneHex => ("Hex", "Hex"),
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
-            Self::SymbolsHeader => ("Символы", "Symbols"),
+            Self::SymbolsHeader => ("Функции", "Functions"),
             Self::SectionsHeader => ("Секции", "Sections"),
             Self::SectionsEmpty => ("Нет секций", "No sections"),
             Self::SettingsAutosave => ("Автосохранение", "Autosave"),
@@ -637,6 +657,16 @@ impl Key {
             Self::HubSampleUnlocked => ("анализ открыт", "analysis open"),
             Self::HubSampleAnalyzed => ("функции найдены", "functions ready"),
             Self::HubCurrentMark => ("текущий", "current"),
+            Self::CloseTabTitle => ("Закрыть вкладку", "Close tab"),
+            Self::CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
+            Self::CloseTabDirtyBody => ("Есть несохранённые данные. Сохранить индекс функций в проект перед закрытием?", "There are unsaved changes. Save the function index to the project before closing?"),
+            Self::CloseTabSave => ("Сохранить", "Save"),
+            Self::CloseTabDiscard => ("Не сохранять", "Don't save"),
+            Self::CloseTabConfirm => ("Закрыть", "Close"),
+            Self::FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
+            Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
+            Self::ColVa => ("VA", "VA"),
+            Self::SectionsJumpHint => ("Перейти к секции", "Go to section"),
             Self::HubSamplesPreviewHint => (
                 "Превью семплов. Принять откроет этот проект в workspace.",
                 "Sample preview. Accept opens this project in the workspace.",
@@ -741,7 +771,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 163);
+        assert_eq!(Key::ALL.len(), 173);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
@@ -752,8 +782,8 @@ mod tests {
 
     #[test]
     fn sample_lookups_are_not_mixed() {
-        assert_eq!(Locale::En.t(Key::SymbolsHeader), "Symbols");
-        assert_eq!(Locale::Ru.t(Key::SymbolsHeader), "Символы");
+        assert_eq!(Locale::En.t(Key::SymbolsHeader), "Functions");
+        assert_eq!(Locale::Ru.t(Key::SymbolsHeader), "Функции");
         assert_eq!(Locale::En.t(Key::LibraryProject), "PROJECT");
         assert_eq!(Locale::Ru.t(Key::LibraryProject), "ПРОЕКТ");
         assert_eq!(Locale::En.t(Key::SearchHint), "search");
