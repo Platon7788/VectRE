@@ -60,6 +60,7 @@ pub struct App {
     console_open: bool,
     console_state: ConsoleState,
     graph_open: bool,
+    graph_minimized: bool,
     hex_open: bool,
     xrefs_open: bool,
     search_open: bool,
@@ -98,6 +99,7 @@ impl App {
             console_open: false,
             console_state: ConsoleState::default(),
             graph_open: false,
+            graph_minimized: false,
             hex_open: false,
             xrefs_open: false,
             search_open: false,
@@ -401,7 +403,16 @@ impl App {
             crate::console::MAX_SIZE,
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(Key::ConsoleTitle)) {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::ConsoleTitle),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_console_v2"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
                     is_open = false;
                 }
                 // Frame shrinks to content by default. Pin the body to the
@@ -433,7 +444,12 @@ impl App {
             )
         });
         if f3 {
-            self.graph_open = !self.graph_open;
+            if self.graph_open && !self.graph_minimized {
+                self.graph_open = false;
+            } else {
+                self.graph_open = true;
+                self.graph_minimized = false;
+            }
         }
         if f4 {
             self.hex_open = !self.hex_open;
@@ -453,31 +469,73 @@ impl App {
         let ctx = ui.ctx().clone();
         let locale = self.locale();
         let mut is_open = true;
+        let mut toggle_min = false;
         let mut click: Option<u64> = None;
+        let title = match self.view.current_row() {
+            Some(row) => {
+                let name = if row.name.is_empty() {
+                    format!("{:#x}", row.addr)
+                } else {
+                    row.name.clone()
+                };
+                format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneGraph))
+            }
+            None => locale.t(Key::PaneGraph).to_owned(),
+        };
+        let area_id = egui::Id::new("vect_graph_v1");
+        let minimized = self.graph_minimized;
+        let min_size = if minimized {
+            [280.0, 28.0]
+        } else {
+            [420.0, 280.0]
+        };
+        let default_size = if minimized {
+            [480.0, 28.0]
+        } else {
+            [720.0, 520.0]
+        };
         crate::modal::show_tool_window(
             &ctx,
             "vect_graph_v1",
             [80.0, 60.0],
-            [720.0, 520.0],
-            [420.0, 280.0],
+            default_size,
+            min_size,
             [1400.0, 900.0],
-            true,
+            !minimized,
             |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(Key::PaneGraph)) {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    &title,
+                    crate::modal::TitleOpts {
+                        area_id,
+                        show_minimize: true,
+                        minimized,
+                    },
+                );
+                if hit.close {
                     is_open = false;
                 }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    let fill = ui.available_size();
-                    ui.set_min_size(fill);
-                    graph_pane(ui, &self.view, locale, &mut click);
-                });
+                if hit.minimize {
+                    toggle_min = true;
+                }
+                if !minimized {
+                    egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                        let fill = ui.available_size();
+                        ui.set_min_size(fill);
+                        graph_pane(ui, &self.view, locale, &mut click);
+                    });
+                }
             },
         );
         if let Some(start) = click {
             self.view.select_graph_block(start);
         }
+        if toggle_min {
+            self.graph_minimized = !self.graph_minimized;
+        }
         if !is_open {
             self.graph_open = false;
+            self.graph_minimized = false;
         }
     }
 
@@ -498,7 +556,16 @@ impl App {
             [1200.0, 800.0],
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(Key::PaneHex)) {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::PaneHex),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_hex_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
                     is_open = false;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
@@ -532,7 +599,16 @@ impl App {
             [900.0, 700.0],
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(Key::XrefsHeader)) {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::XrefsHeader),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_xrefs_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
                     is_open = false;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
@@ -581,7 +657,16 @@ impl App {
             [900.0, 700.0],
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(Key::SearchTitle)) {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::SearchTitle),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_search_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
                     is_open = false;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -1164,18 +1249,49 @@ impl App {
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
         let tokens = &vect_theme::NXT_DARK;
         let locale = self.locale();
-        let spans: Vec<(u64, f32)> = match self.view.current_functions() {
-            Some(LoadState::Ready(rows)) => rows
-                .iter()
-                .map(|r| {
-                    // Weight by gap to next function when known; else unit.
-                    (r.rva, 1.0)
-                })
-                .collect(),
+        let image_id = self.view.current_tab();
+        let mut click_rva: Option<u64> = None;
+        let segs: Vec<crate::analysis::MapSeg> = match (image_id, self.view.current_functions()) {
+            (Some(iid), Some(LoadState::Ready(rows))) => {
+                let n = rows.len();
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let weight = if i + 1 < n {
+                            (rows[i + 1].rva.saturating_sub(r.rva) as f32).max(1.0)
+                        } else {
+                            16.0
+                        };
+                        let status = match self.view.snapshot_of(iid, r.rva) {
+                            None => crate::analysis::MapStatus::Unknown,
+                            Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
+                            Some(LoadState::Ready(_)) => crate::analysis::MapStatus::Ready,
+                            Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
+                        };
+                        crate::analysis::MapSeg {
+                            rva: r.rva,
+                            weight,
+                            status,
+                            label: r.name.clone(),
+                        }
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let current = self.view.current_row().map(|r| r.rva);
-        crate::analysis::paint_ida_nav_bar(ui, tokens, locale, &self.analysis, &spans, current);
+        crate::analysis::paint_ida_nav_bar(
+            ui,
+            tokens,
+            locale,
+            &self.analysis,
+            &segs,
+            current,
+            &mut click_rva,
+        );
+        if let Some(rva) = click_rva {
+            let _ = self.view.select_function(rva);
+        }
     }
 
     fn image_tabs(&mut self, ui: &mut Ui) {
@@ -1754,17 +1870,20 @@ fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64
             }
             let highlighted = view.highlighted_listing_addrs();
             let entry_id = snap.cfg_entry;
-            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                draw_cfg(
-                    ui,
-                    &layout,
-                    &snap.cfg,
-                    &snap.listing_insns,
-                    highlighted,
-                    entry_id,
-                    click,
-                );
-            });
+            // drag_to_scroll: LMB drag pans the CFG (window itself is not movable).
+            ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    draw_cfg(
+                        ui,
+                        &layout,
+                        &snap.cfg,
+                        &snap.listing_insns,
+                        highlighted,
+                        entry_id,
+                        click,
+                    );
+                });
         }
     }
 }
@@ -1850,7 +1969,23 @@ fn draw_cfg(
         CFG_MARGIN * 2.0 + cols as f32 * (CFG_NODE_W + CFG_GAP_X) - CFG_GAP_X,
         total_h.max(1.0),
     );
-    let (canvas, _) = ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::hover());
+    let (canvas, canvas_resp) =
+        ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::click_and_drag());
+    // Middle-mouse pan always; primary drag pans when not starting on a node
+    // (nodes use Sense::click below and steal the click, not the drag).
+    let middle_pan = ui.input(|i| {
+        i.pointer.button_down(egui::PointerButton::Middle) && i.pointer.delta() != egui::Vec2::ZERO
+    });
+    if canvas_resp.dragged_by(egui::PointerButton::Primary)
+        || canvas_resp.dragged_by(egui::PointerButton::Middle)
+        || middle_pan
+    {
+        let delta = ui.input(|i| i.pointer.delta());
+        ui.scroll_with_delta(delta);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if canvas_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
     let origin = canvas.min;
     let mut rect_of = BTreeMap::new();
     for node in &layout.nodes {
@@ -1901,6 +2036,9 @@ fn draw_cfg(
             .map(|b| block_lines(insns, b.start, b.end))
             .unwrap_or_default();
         let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let on = highlighted
             .iter()
             .any(|&addr| (node.start..node.end).contains(&addr));

@@ -146,6 +146,27 @@ impl AnalysisState {
 
 
 
+/// One cell on the idle function status map (under sample tabs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapStatus {
+    /// Never opened / no snapshot yet.
+    Unknown,
+    /// Snapshot job in flight.
+    Loading,
+    /// CFG/listing/C snapshot ready.
+    Ready,
+    /// Last snapshot failed (decomp / cfg / …).
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapSeg {
+    pub rva: u64,
+    pub weight: f32,
+    pub status: MapStatus,
+    pub label: String,
+}
+
 /// IDA-like strip under sample tabs: analysis progress while busy, else a
 /// coarse function map with the current RVA marked.
 pub(crate) fn paint_ida_nav_bar(
@@ -153,53 +174,39 @@ pub(crate) fn paint_ida_nav_bar(
     tokens: &Tokens,
     locale: Locale,
     state: &AnalysisState,
-    function_spans: &[(u64, f32)],
+    segs: &[MapSeg],
     current_rva: Option<u64>,
+    click_rva: &mut Option<u64>,
 ) {
-    let height = 14.0;
+    let height = 16.0;
     let (rect, _resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         Sense::hover(),
     );
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, tokens.chrome.to_color32());
-    painter.hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        egui::Stroke::new(1.0, tokens.hair.to_color32()),
+    {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, tokens.chrome.to_color32());
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            egui::Stroke::new(1.0, tokens.hair.to_color32()),
+        );
+    }
+
+    let pad = 3.0;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + pad, rect.top() + 3.0),
+        egui::pos2(rect.right() - pad, rect.bottom() - 3.0),
     );
 
     if let Some(cur) = &state.current {
-        // Busy: solid track + crest fill + phase label.
-        let pad = 4.0;
-        let track = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + pad, rect.center().y - 3.0),
-            egui::pos2(rect.right() - pad, rect.center().y + 3.0),
-        );
-        painter.rect_filled(track, 2.0, tokens.hair.to_color32());
-        let fw = (track.width() * cur.frac).max(3.0);
-        painter.rect_filled(
-            egui::Rect::from_min_size(track.min, egui::vec2(fw, track.height())),
-            2.0,
-            tokens.hero_crest.to_color32(),
-        );
-        let label = format!(
-            "{} · {}",
-            locale.t(Key::AnalysisBusy),
-            locale.t(cur.phase.key())
-        );
-        painter.text(
-            egui::pos2(track.left() + 6.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(10.0),
-            tokens.ink.to_color32(),
-        );
+        // Busy: segmented pipeline (done / current / pending), not a flat fill.
+        paint_busy_pipeline(ui, track, tokens, locale, cur);
         return;
     }
 
-    if function_spans.is_empty() {
-        painter.text(
+    if segs.is_empty() {
+        ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             locale.t(Key::AnalysisIdle),
@@ -209,30 +216,50 @@ pub(crate) fn paint_ida_nav_bar(
         return;
     }
 
-    let total: f32 = function_spans.iter().map(|(_, w)| *w).sum::<f32>().max(1.0);
-    let mut x = rect.left();
-    for &(rva, w) in function_spans {
-        let ww = (rect.width() * (w / total)).max(1.0);
-        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), egui::vec2(ww, height - 4.0));
-        let color = if Some(rva) == current_rva {
-            tokens.hero_crest.to_color32()
-        } else {
-            tokens.accent.alpha(140).to_color32()
-        };
-        painter.rect_filled(seg, 0.0, color);
+    let total: f32 = segs.iter().map(|s| s.weight).sum::<f32>().max(1.0);
+    let mut x = track.left();
+    for seg in segs {
+        let ww = (track.width() * (seg.weight / total)).max(2.0);
+        let seg_rect =
+            egui::Rect::from_min_size(egui::pos2(x, track.top()), egui::vec2(ww - 1.0, track.height()));
+        let is_current = Some(seg.rva) == current_rva;
+        let color = map_status_color(tokens, seg.status, is_current);
+        ui.painter().rect_filled(seg_rect, 1.0, color);
+        let resp = ui.interact(
+            seg_rect,
+            ui.id().with(("ida_map", seg.rva)),
+            Sense::click(),
+        );
+        if resp.clicked() {
+            *click_rva = Some(seg.rva);
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let tip = if seg.label.is_empty() {
+                format!("{:#x}", seg.rva)
+            } else {
+                format!("{} · {:#x}", seg.label, seg.rva)
+            };
+            resp.on_hover_text(tip);
+        }
         x += ww;
     }
     if let Some(rva) = current_rva {
-        // caret at current function start
-        let mut x = rect.left();
-        for &(frva, w) in function_spans {
-            let ww = (rect.width() * (w / total)).max(1.0);
-            if frva == rva {
+        let mut x = track.left();
+        for seg in segs {
+            let ww = (track.width() * (seg.weight / total)).max(2.0);
+            if seg.rva == rva {
                 let cx = x + ww * 0.5;
-                painter.line_segment(
-                    [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
-                    egui::Stroke::new(1.5, tokens.warn.to_color32()),
-                );
+                let tip = egui::pos2(cx, track.top() - 1.0);
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        tip,
+                        egui::pos2(cx - 4.0, tip.y - 5.0),
+                        egui::pos2(cx + 4.0, tip.y - 5.0),
+                    ],
+                    tokens.warn.to_color32(),
+                    egui::Stroke::NONE,
+                ));
                 break;
             }
             x += ww;
@@ -240,6 +267,67 @@ pub(crate) fn paint_ida_nav_bar(
     }
 }
 
+fn map_status_color(tokens: &Tokens, status: MapStatus, is_current: bool) -> egui::Color32 {
+    let base = match status {
+        MapStatus::Unknown => tokens.hair.to_color32(),
+        MapStatus::Loading => tokens.accent.to_color32(),
+        MapStatus::Ready => tokens.ok.to_color32(),
+        MapStatus::Failed => tokens.warn.to_color32(),
+    };
+    if is_current {
+        tokens.hero_crest.to_color32()
+    } else {
+        base
+    }
+}
+
+fn paint_busy_pipeline(
+    ui: &mut Ui,
+    track: egui::Rect,
+    tokens: &Tokens,
+    locale: Locale,
+    cur: &ActiveAnalysis,
+) {
+    let painter = ui.painter();
+    let phases = [
+        AnalysisPhase::Reading,
+        AnalysisPhase::Parsing,
+        AnalysisPhase::Functions,
+        AnalysisPhase::Symbols,
+        AnalysisPhase::Cfg,
+        AnalysisPhase::Listing,
+        AnalysisPhase::Decompile,
+        AnalysisPhase::Xrefs,
+    ];
+    let cur_idx = phases.iter().position(|&p| p == cur.phase).unwrap_or(0);
+    let n = phases.len() as f32;
+    let gap = 1.0;
+    let cell_w = ((track.width() - gap * (n - 1.0)) / n).max(4.0);
+    for (i, phase) in phases.iter().enumerate() {
+        let x = track.left() + i as f32 * (cell_w + gap);
+        let cell = egui::Rect::from_min_size(egui::pos2(x, track.top()), egui::vec2(cell_w, track.height()));
+        let color = if i < cur_idx {
+            tokens.ok.to_color32()
+        } else if i == cur_idx {
+            tokens.hero_crest.to_color32()
+        } else {
+            tokens.hair.to_color32()
+        };
+        painter.rect_filled(cell, 1.0, color);
+        let resp = ui.interact(cell, ui.id().with(("ida_busy", i)), Sense::hover());
+        if resp.hovered() {
+            resp.on_hover_text(locale.t(phase.key()));
+        }
+    }
+    // Phase label overlaid lightly at the left.
+    painter.text(
+        egui::pos2(track.left() + 4.0, track.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("{} · {}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key())),
+        FontId::proportional(9.0),
+        tokens.ink.to_color32(),
+    );
+}
 
 #[cfg(test)]
 mod tests {
