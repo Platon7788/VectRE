@@ -3,7 +3,8 @@
 //! salsa РЅРµ РЅР° UI-РїРѕС‚РѕРєРµ: Р·Р°РїСЂРѕСЃС‹ РёРґСѓС‚ РІ [`worker`], РІРёРґ РґРµСЂР¶РёС‚ СЃРЅРёРјРѕРє.
 //! Overlay РёС‰РµС‚СЃСЏ РїРѕ RVA (`addr - image_base`). РќРµ eframe.
 //!
-//! `unsafe` only in `chrome/win32.rs` (DWM FFI) and `event_loop` `WM_CLOSE`.
+//! `unsafe` only in `chrome/win32.rs` (DWM FFI), `event_loop` `WM_CLOSE`,
+//! and `panic_hook` (`set_var` for `RUST_BACKTRACE` at process start).
 //! Not `WM_NCHITTEST`.
 
 #![deny(unsafe_code)]
@@ -20,6 +21,7 @@ mod i18n;
 mod logs;
 mod modal;
 mod nav;
+mod panic_hook;
 mod project_modal;
 mod sample_probe;
 mod settings;
@@ -46,5 +48,6 @@ pub use view::{
 ///
 /// РўРµСЃС‚С‹ СЌС‚РѕС‚ РІС…РѕРґ РЅРµ Р·РѕРІСѓС‚: GPU Рё HWND РЅРµ РЅСѓР¶РЅС‹ РґР»СЏ `ViewState`.
 pub fn run(path: Option<PathBuf>) -> anyhow::Result<()> {
+    panic_hook::install();
     event_loop::run(path)
 }

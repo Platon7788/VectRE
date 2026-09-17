@@ -386,34 +386,8 @@ fn timestamped_log_name() -> String {
     // Reuse console clock: HH:MM:SS.mmm — for the filename we need D_M_Y_h_m_s.
     // Convert with a tiny civil-from-unix (UTC). Good enough for log file names.
     let secs = ms / 1000;
-    let (y, mo, d, h, mi, s) = civil_utc(secs);
+    let (y, mo, d, h, mi, s) = logs::civil_utc(secs);
     format!("{d:02}_{mo:02}_{y:04}_{h:02}_{mi:02}_{s:02}.log")
-}
-
-fn civil_utc(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
-    // Algorithm from civil_from_days (Howard Hinnant), UTC.
-    let z = (secs / 86400) as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    let tod = (secs % 86400) as u32;
-    let h = tod / 3600;
-    let mi = (tod % 3600) / 60;
-    let s = tod % 60;
-    (y as i32, m as u32, d as u32, h, mi, s)
-}
-
-fn default_logs_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"))
 }
 
 impl ConsoleState {
@@ -422,7 +396,7 @@ impl ConsoleState {
         if rev == self.autosave_written_rev && self.autosave_path.is_some() {
             return;
         }
-        let dir = default_logs_dir();
+        let dir = logs::default_logs_dir();
         if let Err(err) = std::fs::create_dir_all(&dir) {
             tracing::warn!(error = %err, path = %dir.display(), "cannot create logs dir");
             return;

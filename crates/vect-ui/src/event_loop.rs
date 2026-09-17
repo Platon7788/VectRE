@@ -1,6 +1,7 @@
 //! winit + egui-winit + egui-wgpu. Один HWND: сплэш-размер, потом рост.
 //! Образец — E-NxT `crates/shell/src/event_loop.rs`. Не eframe.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ const UNFOCUSED_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub fn run(path: Option<std::path::PathBuf>) -> Result<()> {
+    crate::panic_hook::install();
     init_tracing();
     let result = run_inner(path);
     if let Err(e) = &result {
@@ -119,6 +121,9 @@ struct ActiveHost {
     focused: bool,
     redraw_at: Option<Instant>,
     last_paint: Instant,
+    /// After a panic inside `App::ui`, skip further paints so we do not
+    /// MessageBox-loop. The hook already wrote `panic-*.log`.
+    ui_poisoned: bool,
 }
 
 impl ApplicationHandler<UserEvent> for AppHost {
@@ -243,6 +248,7 @@ impl ActiveHost {
             focused: true,
             redraw_at: Some(Instant::now()),
             last_paint: Instant::now() - MIN_FRAME_INTERVAL,
+            ui_poisoned: false,
         })
     }
 
@@ -426,17 +432,30 @@ impl ActiveHost {
         self.diag.tick();
         self.diag.maybe_refresh_system();
 
+        if self.ui_poisoned {
+            // Hook already logged + MessageBox. Stay up on the last frame.
+            return Ok(());
+        }
+
         let raw_input = self.egui_state.take_egui_input(&self.window);
-        let app = &mut self.app;
-        let diag = &mut self.diag;
-        let locale = app.locale();
+        let ctx = self.egui_ctx.clone();
+        let locale = self.app.locale();
         let mut chrome_action: Option<ChromeAction> = None;
         let ui_start = Instant::now();
-        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            puffin::profile_scope!("ui");
-            chrome_action = app.ui(ui);
-            diag.show(ui.ctx(), &vect_theme::NXT_DARK, locale);
-        });
+        let mut full_output = match catch_unwind(AssertUnwindSafe(|| {
+            ctx.run_ui(raw_input, |ui| {
+                puffin::profile_scope!("ui");
+                chrome_action = self.app.ui(ui);
+                self.diag.show(ui.ctx(), &vect_theme::NXT_DARK, locale);
+            })
+        })) {
+            Ok(output) => output,
+            Err(_) => {
+                self.ui_poisoned = true;
+                tracing::error!("App::ui panicked; further paints skipped (see panic-*.log)");
+                return Ok(());
+            }
+        };
         let ui_ms = ms(ui_start.elapsed());
         let repaint_after = full_output
             .viewport_output
@@ -698,5 +717,14 @@ mod tests {
     #[test]
     fn ms_converts_a_frame_budget() {
         assert!((ms(Duration::from_micros(16_667)) - 16.667).abs() < 0.01);
+    }
+
+    #[test]
+    fn event_loop_run_path_installs_panic_hook() {
+        crate::panic_hook::install();
+        assert!(
+            crate::panic_hook::is_installed(),
+            "vect_ui::run / event_loop::run install the process-wide hook"
+        );
     }
 }

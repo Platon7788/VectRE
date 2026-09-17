@@ -10,7 +10,7 @@ use egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
-use egui_tiles::{Behavior, TileId, Tree, UiResponse};
+use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
 use sha2::{Digest, Sha256};
 use vect_project::{FunctionIndex, FunctionIndexRow, ImageKind};
 
@@ -191,7 +191,7 @@ impl App {
             graph_minimized: false,
             hex_open: false,
             xrefs_open: false,
-            c_open: true,
+            c_open: false,
             c_minimized: false,
             imports_open: false,
             exports_open: false,
@@ -745,7 +745,10 @@ impl App {
     }
 
     fn show_c(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
-        if !self.c_open {
+        // Empty hub / no sample: never float a lone C window (even if
+        // `c_open` was left true from a previous tab). F6 / toolbar C
+        // already require `current_tab()`.
+        if !self.c_open || self.view.current_tab().is_none() {
             return;
         }
         let ctx = ui.ctx().clone();
@@ -2090,6 +2093,7 @@ impl App {
             click_graph: None,
             click_hex: None,
             scroll_listing_to: self.listing_scroll_to,
+            show_pane_header: !tiles::is_single_leaf(&self.tiles),
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
@@ -2761,9 +2765,29 @@ struct PaneBehavior<'a> {
     click_hex: Option<u64>,
     /// When set, listing scrolls to this VA and clears it.
     scroll_listing_to: Option<u64>,
+    /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
+    show_pane_header: bool,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
+    fn simplification_options(&self) -> SimplificationOptions {
+        // Default already has `all_panes_must_have_tabs: false`. Keep it
+        // explicit so a lone Listing is never wrapped in a tab bar.
+        SimplificationOptions {
+            all_panes_must_have_tabs: false,
+            prune_single_child_tabs: true,
+            ..SimplificationOptions::default()
+        }
+    }
+
+    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+        if self.show_pane_header { 24.0 } else { 0.0 }
+    }
+
+    fn is_tile_draggable(&self, _tiles: &egui_tiles::Tiles<Pane>, _tile_id: TileId) -> bool {
+        self.show_pane_header
+    }
+
     fn tab_title_for_pane(&mut self, pane: &Pane) -> WidgetText {
         self.locale
             .t(match pane {
@@ -2776,13 +2800,17 @@ impl Behavior<Pane> for PaneBehavior<'_> {
     }
 
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut Pane) -> UiResponse {
-        let title = self.locale.t(match *pane {
-            Pane::Listing => Key::PaneListing,
-            Pane::Graph => Key::PaneGraph,
-            Pane::C => Key::PaneC,
-            Pane::Hex => Key::PaneHex,
-        });
-        let drag = pane_drag_header(ui, title);
+        let drag = if self.show_pane_header {
+            let title = self.locale.t(match *pane {
+                Pane::Listing => Key::PaneListing,
+                Pane::Graph => Key::PaneGraph,
+                Pane::C => Key::PaneC,
+                Pane::Hex => Key::PaneHex,
+            });
+            pane_drag_header(ui, title)
+        } else {
+            UiResponse::None
+        };
         match *pane {
             Pane::C => {
                 Frame::new()
@@ -3551,6 +3579,10 @@ fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
 }
 
+/// Maps a 0-based displayed row (when the decompile banner is still
+/// on screen) to a 1-based body line. The production C view is
+/// body-only (`c_body_only` + `displayed + 1`), so this is test-only.
+#[cfg(test)]
 fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
     let displayed = u32::try_from(index).ok()?.saturating_add(1);
     displayed.checked_sub(header_lines).filter(|&line| line >= 1)
@@ -3683,6 +3715,8 @@ mod tests {
         assert!(!app.nav.collapsed);
         assert!(!app.console_open);
         assert!(!app.confirm.open);
+        assert!(!app.c_open);
+        assert!(!app.c_minimized);
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
@@ -3787,6 +3821,48 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(app.imports_open && app.exports_open && app.types_open);
+    }
+
+    fn c_tool_pos_seeded(ctx: &egui::Context) -> bool {
+        let pos_id = egui::Id::new("vect_c_v1").with("tool_pos");
+        ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id).is_some())
+    }
+
+    #[test]
+    fn default_app_does_not_paint_c_without_a_tab() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        assert!(!app.c_open);
+        assert!(!app.c_minimized);
+        assert!(app.view.current_tab().is_none());
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(!app.c_open);
+        assert!(app.view.current_tab().is_none());
+        assert!(!c_tool_pos_seeded(&ctx), "C must not paint on an empty workspace");
+    }
+
+    #[test]
+    fn c_open_does_not_paint_c_without_a_tab() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.c_open = true;
+        assert!(app.view.current_tab().is_none());
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(!c_tool_pos_seeded(&ctx), "C stays hidden while only the project hub is visible");
     }
 
     #[test]
