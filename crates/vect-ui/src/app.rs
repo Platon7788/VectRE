@@ -87,6 +87,10 @@ pub struct App {
     analysis_unlocked: HashSet<u64>,
     /// Section names from the last successful `SampleProbe` per image.
     sample_sections: HashMap<u64, Vec<crate::sample_probe::SectionInfo>>,
+    /// Last section row the user clicked (for row highlight).
+    selected_section_va: Option<u64>,
+    /// Scroll listing to this VA once the matching insn row is painted.
+    listing_scroll_to: Option<u64>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
@@ -174,6 +178,8 @@ impl App {
             pending_autoanalyze: None,
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
+            selected_section_va: None,
+            listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
             autosave_aa_image: None,
@@ -1489,65 +1495,65 @@ impl App {
             ui.label(RichText::new(loc.t(Key::SectionsEmpty)).size(12.0).color(muted()));
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(loc.t(Key::ColName)).size(10.0).color(muted()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(loc.t(Key::ColVa)).size(10.0).color(muted()));
-            });
-        });
-        let row_h = 18.0;
+
+        let selected = self.selected_section_va;
         let mut clicked: Option<u64> = None;
-        ScrollArea::vertical()
-            .id_salt("sections_list")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, sections.len(), |ui, row_range| {
-                for i in row_range {
-                    let sec = &sections[i];
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), row_h),
-                        Sense::click(),
-                    );
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-                    }
-                    let name_resp = ui.put(
-                        egui::Rect::from_min_max(
-                            rect.min + egui::vec2(8.0, 0.0),
-                            egui::pos2(rect.max.x - 96.0, rect.max.y),
-                        ),
-                        clickable_label(
-                            RichText::new(&sec.name).monospace().size(11.5).color(ink_dim()),
-                        )
-                        .truncate(),
-                    );
-                    let va_text = if sec.start == 0 && sec.end == 0 {
+        let jump_hint = loc.t(Key::SectionsJumpHint);
+
+        egui_extras::TableBuilder::new(ui)
+            .id_salt("sections_vtable")
+            .striped(true)
+            .sense(Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(egui_extras::Column::remainder().clip(true))
+            .column(egui_extras::Column::auto().at_least(88.0))
+            .header(18.0, |mut header| {
+                header.col(|ui| {
+                    ui.label(RichText::new(loc.t(Key::ColName)).size(10.0).color(muted()));
+                });
+                header.col(|ui| {
+                    ui.label(RichText::new(loc.t(Key::ColVa)).size(10.0).color(muted()));
+                });
+            })
+            .body(|body| {
+                body.rows(20.0, sections.len(), |mut row| {
+                    let sec = &sections[row.index()];
+                    let has_va = sec.start != 0 || sec.end != 0;
+                    let on = selected == Some(sec.start) && has_va;
+                    row.set_selected(on);
+                    let name_c = if on { ink() } else { ink_dim() };
+                    let va_c = if on { warn() } else { muted() };
+                    let va_text = if !has_va {
                         "—".to_owned()
                     } else {
                         format!("{:X}", sec.start)
                     };
-                    let va_resp = ui.put(
-                        egui::Rect::from_min_max(
-                            egui::pos2(rect.max.x - 92.0, rect.min.y),
-                            rect.max,
-                        ),
-                        clickable_label(
-                            RichText::new(va_text).monospace().size(11.5).color(muted()),
-                        ),
-                    );
-                    resp.clone().on_hover_text(loc.t(Key::SectionsJumpHint));
-                    if resp.clicked() || name_resp.clicked() || va_resp.clicked() {
-                        if sec.start != 0 || sec.end != 0 {
-                            clicked = Some(sec.start);
-                        }
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(&sec.name)
+                                .monospace()
+                                .size(11.5)
+                                .color(name_c),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(va_text).monospace().size(11.5).color(va_c));
+                    });
+                    let resp = row.response();
+                    resp.clone().on_hover_text(jump_hint);
+                    if resp.clicked() && has_va {
+                        clicked = Some(sec.start);
                     }
-                }
+                });
             });
+
         if let Some(addr) = clicked {
+            self.selected_section_va = Some(addr);
             self.jump_to_va(addr);
         }
     }
 
-    /// Jump listing to a VA: nearest function at/before addr, then highlight.
+    /// Jump listing to a VA: nearest function at/before addr, highlight, scroll.
     fn jump_to_va(&mut self, addr: u64) {
         let Some(image_id) = self.view.current_tab() else {
             return;
@@ -1564,7 +1570,13 @@ impl App {
             let _ = self.view.select_function(rva);
         }
         self.view.select_listing(addr);
+        self.listing_scroll_to = Some(addr);
+        // Also surface hex if the VA is outside the current function's code.
+        if best.is_none() {
+            self.hex_open = true;
+        }
     }
+
 
     fn persist_function_index(&mut self, image_id: u64) {
         let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
@@ -1640,8 +1652,6 @@ impl App {
         let filter = self.function_filter.trim().to_lowercase();
         let current_rva = self.view.current_rva();
         let mut clicked = None;
-        let row_h = 18.0;
-
         match self.view.current_functions() {
             None if !self.sample_analysis_open(self.view.current_tab()) => {
                 ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
@@ -1676,64 +1686,44 @@ impl App {
                 if filtered.is_empty() {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 } else {
-                    ScrollArea::vertical().auto_shrink([false, false]).show_rows(
-                        ui,
-                        row_h,
-                        filtered.len(),
-                        |ui, row_range| {
-                            for fi in row_range {
-                                let row = filtered[fi].1;
-                                let on = current_rva == Some(row.rva);
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), row_h),
-                                    Sense::click(),
-                                );
-                                if on {
-                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            rect.min,
-                                            egui::vec2(2.0, rect.height()),
-                                        ),
-                                        CornerRadius::ZERO,
-                                        warn(),
-                                    );
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-                                }
+                    // Own the filtered rows for the table body (no borrow of `rows`).
+                    let filtered_owned: Vec<crate::view::FunctionRow> =
+                        filtered.iter().map(|(_, r)| (*r).clone()).collect();
+                    TableBuilder::new(ui)
+                        .id_salt("functions_vtable")
+                        .striped(true)
+                        .sense(Sense::click())
+                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                        .column(Column::remainder().clip(true))
+                        .column(Column::auto().at_least(72.0))
+                        .body(|body| {
+                            body.rows(20.0, filtered_owned.len(), |mut row| {
+                                let fr = &filtered_owned[row.index()];
+                                let on = current_rva == Some(fr.rva);
+                                row.set_selected(on);
                                 let name_color = if on { ink() } else { ink_dim() };
                                 let rva_color = if on { warn() } else { muted() };
-                                let name_resp = ui.put(
-                                    egui::Rect::from_min_max(
-                                        rect.min + egui::vec2(8.0, 0.0),
-                                        egui::pos2(rect.max.x - 68.0, rect.max.y),
-                                    ),
-                                    clickable_label(
-                                        RichText::new(&row.name)
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(&fr.name)
                                             .monospace()
                                             .size(11.5)
                                             .color(name_color),
-                                    )
-                                    .truncate(),
-                                );
-                                let rva_resp = ui.put(
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(rect.max.x - 64.0, rect.min.y),
-                                        rect.max,
-                                    ),
-                                    clickable_label(
-                                        RichText::new(format!("{:X}", row.rva))
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:X}", fr.rva))
                                             .monospace()
                                             .size(11.5)
                                             .color(rva_color),
-                                    ),
-                                );
-                                if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
-                                    clicked = Some(row.rva);
+                                    );
+                                });
+                                if row.response().clicked() {
+                                    clicked = Some(fr.rva);
                                 }
-                            }
-                        },
-                    );
+                            });
+                        });
                 }
             }
         }
@@ -1791,12 +1781,14 @@ impl App {
             click_listing: None,
             click_graph: None,
             click_hex: None,
+            scroll_listing_to: self.listing_scroll_to,
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
         let click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
+        self.listing_scroll_to = behavior.scroll_listing_to;
         self.note_tiles_change(ui);
         if let Some(line) = click_c
             && !self.view.click_import_in_c_line(line)
@@ -2370,6 +2362,8 @@ struct PaneBehavior<'a> {
     click_listing: Option<u64>,
     click_graph: Option<u64>,
     click_hex: Option<u64>,
+    /// When set, listing scrolls to this VA and clears it.
+    scroll_listing_to: Option<u64>,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -2398,6 +2392,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                 self.view,
                 self.locale,
                 &mut self.click_listing,
+                &mut self.scroll_listing_to,
                 self.analysis_open,
             ),
             Pane::C => {
@@ -2607,6 +2602,7 @@ fn listing_pane(
     view: &ViewState,
     loc: Locale,
     click: &mut Option<u64>,
+    scroll_to: &mut Option<u64>,
     analysis_open: bool,
 ) {
     match view.current_snapshot() {
@@ -2664,6 +2660,28 @@ fn listing_pane(
                     rows.push(Row::Insn { insn, in_current: false });
                 }
             }
+            if let Some(target) = *scroll_to {
+                let mut best: Option<u64> = None;
+                for row in &rows {
+                    if let Row::Insn { insn, .. } = row {
+                        if insn.addr == target {
+                            best = Some(insn.addr);
+                            break;
+                        }
+                        if insn.addr <= target {
+                            best = Some(insn.addr);
+                        } else if best.is_none() {
+                            best = Some(insn.addr);
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let Some(addr) = best {
+                    *scroll_to = Some(addr);
+                }
+            }
             TableBuilder::new(ui)
                 .id_salt("listing")
                 .striped(true)
@@ -2702,6 +2720,10 @@ fn listing_pane(
                         Row::Insn { insn, in_current } => {
                             let on = highlighted.contains(&insn.addr);
                             row.set_selected(on);
+                            if *scroll_to == Some(insn.addr) {
+                                row.response().scroll_to_me(Some(egui::Align::Center));
+                                *scroll_to = None;
+                            }
                             let addr_c = if on {
                                 warn()
                             } else if in_current {
