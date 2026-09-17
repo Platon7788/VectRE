@@ -15,7 +15,7 @@ use crate::i18n::{Key, Locale};
 const LOG_CAP: usize = 24;
 
 /// What the worker is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnalysisTask {
     Open,
     Functions { image_id: u64 },

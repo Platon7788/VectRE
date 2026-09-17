@@ -642,6 +642,13 @@ impl ViewState {
         self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
     }
 
+    /// Drop a Loading slot (stale interactive Snapshot after gen bump).
+    pub fn clear_snapshot_if_loading(&mut self, image_id: u64, rva: u64) {
+        if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Loading)) {
+            self.snapshots.remove(&(image_id, rva));
+        }
+    }
+
     pub fn snapshot_of(&self, image_id: u64, rva: u64) -> Option<&LoadState<FunctionSnapshot>> {
         self.snapshots.get(&(image_id, rva))
     }

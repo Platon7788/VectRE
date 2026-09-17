@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use sha2::{Digest, Sha256};
@@ -32,7 +34,7 @@ use crate::view::{
 };
 
 pub struct Worker {
-    jobs: Sender<Job>,
+    jobs: Arc<JobInbox>,
     msgs: Receiver<Msg>,
 }
 
@@ -79,6 +81,8 @@ pub enum Job {
         next_addr: Option<u64>,
         /// Skip decompile/xrefs — used by autoanalyze map fill.
         light: bool,
+        /// Interactive generation; light/autoanalyze uses 0. Stale Msg dropped in UI.
+        generation: u64,
     },
     Search {
         image_id: u64,
@@ -141,6 +145,7 @@ pub enum Msg {
         image_id: u64,
         rva: u64,
         snap: FunctionSnapshot,
+        generation: u64,
     },
     Search {
         image_id: u64,
@@ -187,19 +192,108 @@ struct Opened {
     bits: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JobPriority {
+    High = 0,
+    Mid = 1,
+    Low = 2,
+}
+
+pub fn job_priority(job: &Job) -> JobPriority {
+    match job {
+        Job::Snapshot { light: true,
+            generation: 0, .. } | Job::PersistFunctionIndex { .. } => JobPriority::Low,
+        Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
+        _ => JobPriority::High,
+    }
+}
+
+struct PriQueues {
+    high: VecDeque<Job>,
+    mid: VecDeque<Job>,
+    low: VecDeque<Job>,
+}
+
+impl PriQueues {
+    fn new() -> Self {
+        Self {
+            high: VecDeque::new(),
+            mid: VecDeque::new(),
+            low: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, job: Job) {
+        match job_priority(&job) {
+            JobPriority::High => self.high.push_back(job),
+            JobPriority::Mid => self.mid.push_back(job),
+            JobPriority::Low => self.low.push_back(job),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        self.high
+            .pop_front()
+            .or_else(|| self.mid.pop_front())
+            .or_else(|| self.low.pop_front())
+    }
+}
+
+/// Shared prioritized inbox (Phase A: 1 consumer; Phase B: N workers).
+struct JobInbox {
+    q: Mutex<PriQueues>,
+    cv: Condvar,
+    closed: Mutex<bool>,
+}
+
+impl JobInbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            q: Mutex::new(PriQueues::new()),
+            cv: Condvar::new(),
+            closed: Mutex::new(false),
+        })
+    }
+
+    fn push(&self, job: Job) {
+        {
+            let mut q = self.q.lock().expect("job inbox");
+            q.push(job);
+        }
+        self.cv.notify_one();
+    }
+
+    fn pop_wait(&self) -> Option<Job> {
+        let mut q = self.q.lock().expect("job inbox");
+        loop {
+            if let Some(job) = q.pop() {
+                return Some(job);
+            }
+            if *self.closed.lock().expect("job closed") {
+                return None;
+            }
+            q = self.cv.wait(q).expect("job wait");
+        }
+    }
+}
+
 impl Worker {
     pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
-        let (job_tx, job_rx) = mpsc::channel();
+        let inbox = JobInbox::new();
         let (msg_tx, msg_rx) = mpsc::channel();
+        let jobs = Arc::clone(&inbox);
         thread::Builder::new()
             .name("vect-ui-worker".into())
-            .spawn(move || run(job_rx, msg_tx, wake))
+            .spawn(move || run_one(jobs, msg_tx, wake))
             .expect("vect-ui worker thread");
-        Self { jobs: job_tx, msgs: msg_rx }
+        Self {
+            jobs: inbox,
+            msgs: msg_rx,
+        }
     }
 
     pub fn send(&self, job: Job) {
-        let _ = self.jobs.send(job);
+        self.jobs.push(job);
     }
 
     pub fn try_recv(&self) -> Option<Msg> {
@@ -207,9 +301,9 @@ impl Worker {
     }
 }
 
-fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
+fn run_one(jobs: Arc<JobInbox>, msgs: Sender<Msg>, wake: impl Fn()) {
     let mut opened: BTreeMap<u64, Opened> = BTreeMap::new();
-    while let Ok(job) = jobs.recv() {
+    while let Some(job) = jobs.pop_wait() {
         let fail = panic_fallback(&job);
         let msg = match catch_unwind(AssertUnwindSafe(|| handle_job(&mut opened, job, &msgs, &wake)))
         {
@@ -377,9 +471,18 @@ fn handle_job(
                 }
                 Msg::FunctionIndexSaved { image_id }
             }
-            Job::Snapshot { image_id, addr, rva, names, prev_addr, next_addr, light } => {
+            Job::Snapshot {
+                image_id,
+                addr,
+                rva,
+                names,
+                prev_addr,
+                next_addr,
+                light,
+                generation,
+            } => {
                 let task = AnalysisTask::Snapshot { image_id };
-                // Interactive (full) snapshots must not drive the IDA progress strip —
+                // Interactive (full) snapshots must not drive the IDA progress strip -
                 // that made the bar restart on every address click after autoanalyze.
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                     if light {
@@ -393,8 +496,17 @@ fn handle_job(
                     None => Err("image is not loaded".into()),
                 };
                 match out {
-                    Ok(snap) => Msg::Snapshot { image_id, rva, snap },
-                    Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
+                    Ok(snap) => Msg::Snapshot {
+                        image_id,
+                        rva,
+                        snap,
+                        generation,
+                    },
+                    Err(err) => Msg::Failed {
+                        image_id,
+                        rva: Some(rva),
+                        err,
+                    },
                 }
             }
             Job::LoadCatalog { image_id, path, pdb } => match load_catalog(&path, pdb.as_deref()) {
@@ -1072,6 +1184,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            generation: 0,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
@@ -1115,6 +1228,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            generation: 0,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
@@ -1187,6 +1301,87 @@ mod tests {
         };
         assert!(hits.iter().any(|h| h.addr == hit.addr), "hex {hits:?} missing {:#x}", hit.addr);
     }
+
+    #[test]
+    fn priority_queue_runs_high_before_low() {
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::Snapshot {
+            image_id: 99,
+            addr: 0,
+            rva: 0,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: true,
+            generation: 0,
+        });
+        worker.send(Job::ProbeSample {
+            image_id: 1,
+            path: PathBuf::from("no-such-probe.bin"),
+        });
+        worker.send(Job::Open {
+            path: PathBuf::from("no-such-open-priority.exe"),
+        });
+        let mut kinds = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while kinds.len() < 3 && Instant::now() < deadline {
+            if let Some(msg) = worker.try_recv() {
+                if matches!(msg, Msg::Progress { .. }) {
+                    continue;
+                }
+                kinds.push(match msg {
+                    Msg::OpenFailed { .. } => "open",
+                    Msg::SampleProbed { .. } => "probe",
+                    Msg::Failed { .. } | Msg::Snapshot { .. } => "snap",
+                    _ => "other",
+                });
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(kinds, vec!["open", "probe", "snap"], "got {kinds:?}");
+    }
+
+    #[test]
+    fn job_priority_mapping() {
+        let low = Job::Snapshot {
+            image_id: 1,
+            addr: 0,
+            rva: 0,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: true,
+            generation: 0,
+        };
+        assert_eq!(job_priority(&low), JobPriority::Low);
+        let mid = Job::Search {
+            image_id: 1,
+            seq: 1,
+            mode: SearchMode::Name,
+            query: "a".into(),
+            addr: None,
+            overlay: BTreeMap::new(),
+            names: BTreeMap::new(),
+        };
+        assert_eq!(job_priority(&mid), JobPriority::Mid);
+        let high = Job::Open {
+            path: PathBuf::from("a.exe"),
+        };
+        assert_eq!(job_priority(&high), JobPriority::High);
+        let high_snap = Job::Snapshot {
+            image_id: 1,
+            addr: 0,
+            rva: 0,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: false,
+            generation: 1,
+        };
+        assert_eq!(job_priority(&high_snap), JobPriority::High);
+    }
+
 
     #[test]
     fn catalog_reads_real_pe_imports_and_exports() {

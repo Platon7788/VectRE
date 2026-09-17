@@ -138,6 +138,8 @@ pub struct App {
     search_mode: SearchMode,
     search_query: String,
     search_seq: u64,
+    /// Bumped on each interactive Snapshot request; stale Msg dropped.
+    snapshot_gen: u64,
     last_search: Option<SearchKey>,
     error: Option<String>,
     toasts: ToastState,
@@ -234,6 +236,7 @@ impl App {
             search_mode: SearchMode::Name,
             search_query: String::new(),
             search_seq: 0,
+            snapshot_gen: 0,
             last_search: None,
             error: None,
             toasts: ToastState::default(),
@@ -2453,7 +2456,49 @@ impl App {
     }
 
     fn poll_worker(&mut self) {
+        // Drain once per frame, coalesce Progress (keep latest per task) and
+        // keep only the newest Snapshot gen per (image_id, rva).
+        let mut batch = Vec::new();
         while let Some(msg) = self.worker.try_recv() {
+            batch.push(msg);
+        }
+        if batch.is_empty() {
+            return;
+        }
+        use std::collections::HashMap;
+        let mut progress: HashMap<crate::analysis::AnalysisTask, usize> = HashMap::new();
+        let mut snaps: HashMap<(u64, u64), usize> = HashMap::new();
+        for (i, msg) in batch.iter().enumerate() {
+            match msg {
+                Msg::Progress { task, .. } => {
+                    progress.insert(*task, i);
+                }
+                Msg::Snapshot { image_id, rva, .. } => {
+                    snaps.insert((*image_id, *rva), i);
+                }
+                _ => {}
+            }
+        }
+        let mut skip = std::collections::HashSet::new();
+        for (i, msg) in batch.iter().enumerate() {
+            match msg {
+                Msg::Progress { task, .. } => {
+                    if progress.get(task).copied() != Some(i) {
+                        skip.insert(i);
+                    }
+                }
+                Msg::Snapshot { image_id, rva, .. } => {
+                    if snaps.get(&(*image_id, *rva)).copied() != Some(i) {
+                        skip.insert(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, msg) in batch.into_iter().enumerate() {
+            if skip.contains(&i) {
+                continue;
+            }
             self.handle_msg(msg);
         }
     }
@@ -2576,8 +2621,14 @@ impl App {
             Msg::FunctionIndexSaved { image_id } => {
                 tracing::debug!(image_id, "function index persist ack");
             }
-            Msg::Snapshot { image_id, rva, snap } => {
+            Msg::Snapshot { image_id, rva, snap, generation } => {
                 let light = snap.light;
+                if !light && generation != self.snapshot_gen {
+                    // Stale interactive result after the user moved on.
+                    self.view.clear_snapshot_if_loading(image_id, rva);
+                    self.kick_autoanalyze();
+                    return;
+                }
                 self.view.set_snapshot(image_id, rva, snap);
                 if light {
                     // Autoanalyze map fill: keep the strip alive until the queue drains.
@@ -2657,6 +2708,8 @@ impl App {
             self.view.set_snapshot_loading(image_id, rva);
             let names = names_va(&self.view, image_id);
             let (prev_addr, next_addr) = self.view.neighbor_function_addrs();
+            self.snapshot_gen = self.snapshot_gen.saturating_add(1);
+            let generation = self.snapshot_gen;
             self.worker.send(Job::Snapshot {
                 image_id,
                 addr,
@@ -2665,6 +2718,7 @@ impl App {
                 prev_addr,
                 next_addr,
                 light: false,
+                generation,
             });
         } else {
             self.kick_autoanalyze();
@@ -2756,6 +2810,7 @@ impl App {
                         prev_addr: None,
                         next_addr: None,
                         light: true,
+                        generation: 0,
                     });
                     return;
                 }
