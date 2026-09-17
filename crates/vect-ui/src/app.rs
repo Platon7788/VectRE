@@ -191,7 +191,7 @@ impl App {
             graph_minimized: false,
             hex_open: false,
             xrefs_open: false,
-            c_open: true,
+            c_open: false,
             c_minimized: false,
             imports_open: false,
             exports_open: false,
@@ -745,7 +745,10 @@ impl App {
     }
 
     fn show_c(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
-        if !self.c_open {
+        // Empty hub / no sample: never float a lone C window (even if
+        // `c_open` was left true from a previous tab). F6 / toolbar C
+        // already require `current_tab()`.
+        if !self.c_open || self.view.current_tab().is_none() {
             return;
         }
         let ctx = ui.ctx().clone();
@@ -3683,6 +3686,8 @@ mod tests {
         assert!(!app.nav.collapsed);
         assert!(!app.console_open);
         assert!(!app.confirm.open);
+        assert!(!app.c_open);
+        assert!(!app.c_minimized);
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
@@ -3787,6 +3792,48 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(app.imports_open && app.exports_open && app.types_open);
+    }
+
+    fn c_tool_pos_seeded(ctx: &egui::Context) -> bool {
+        let pos_id = egui::Id::new("vect_c_v1").with("tool_pos");
+        ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id).is_some())
+    }
+
+    #[test]
+    fn default_app_does_not_paint_c_without_a_tab() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        assert!(!app.c_open);
+        assert!(!app.c_minimized);
+        assert!(app.view.current_tab().is_none());
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(!app.c_open);
+        assert!(app.view.current_tab().is_none());
+        assert!(!c_tool_pos_seeded(&ctx), "C must not paint on an empty workspace");
+    }
+
+    #[test]
+    fn c_open_does_not_paint_c_without_a_tab() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.c_open = true;
+        assert!(app.view.current_tab().is_none());
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(!c_tool_pos_seeded(&ctx), "C stays hidden while only the project hub is visible");
     }
 
     #[test]
