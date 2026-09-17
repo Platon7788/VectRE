@@ -25,13 +25,14 @@ use crate::nav::{NavAction, NavItem, NavState};
 use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
-use crate::toast::ToastState;
 use crate::theme::{
     accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection,
     surface, warn,
 };
 use crate::tiles::{self, Pane};
+use crate::toast::ToastState;
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
+use crate::vtable::SortSpec;
 use crate::worker::{Job, Msg, Worker};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
@@ -80,6 +81,9 @@ pub struct App {
     /// Pseudocode (C) floating tool window — closable / minimizable.
     c_open: bool,
     c_minimized: bool,
+    imports_open: bool,
+    exports_open: bool,
+    types_open: bool,
     search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
     hold_functions_load: bool,
@@ -98,6 +102,17 @@ pub struct App {
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
+    function_sort: SortSpec,
+    import_filter: String,
+    import_sort: SortSpec,
+    import_collapsed: HashMap<u64, HashSet<String>>,
+    selected_import: Option<u64>,
+    export_filter: String,
+    export_sort: SortSpec,
+    selected_export: Option<u64>,
+    type_filter: String,
+    type_sort: SortSpec,
+    selected_type: Option<u32>,
     /// When set, persist function index once autoanalyze queue for that image drains.
     autosave_aa_image: Option<u64>,
     /// Entry VA from last Functions msg per image.
@@ -178,6 +193,9 @@ impl App {
             xrefs_open: false,
             c_open: true,
             c_minimized: false,
+            imports_open: false,
+            exports_open: false,
+            types_open: false,
             search_open: false,
             hold_functions_load: false,
             pending_autoanalyze: None,
@@ -187,6 +205,17 @@ impl App {
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
+            function_sort: SortSpec::new(1, true),
+            import_filter: String::new(),
+            import_sort: SortSpec::new(0, true),
+            import_collapsed: HashMap::new(),
+            selected_import: None,
+            export_filter: String::new(),
+            export_sort: SortSpec::new(0, true),
+            selected_export: None,
+            type_filter: String::new(),
+            type_sort: SortSpec::new(0, true),
+            selected_type: None,
             autosave_aa_image: None,
             image_entry: HashMap::new(),
             checksum_warning: None,
@@ -316,9 +345,7 @@ impl App {
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
-        if let Some(action) =
-            crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale)
-        {
+        if let Some(action) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale) {
             match action {
                 NavAction::Section(NavItem::Settings) => {
                     self.settings_open = !self.settings_open;
@@ -344,6 +371,9 @@ impl App {
         self.show_c(ui, tokens);
         self.show_hex(ui, tokens);
         self.show_xrefs(ui, tokens);
+        self.show_imports(ui, tokens);
+        self.show_exports(ui, tokens);
+        self.show_types(ui, tokens);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         {
@@ -903,6 +933,202 @@ impl App {
         }
     }
 
+    fn show_imports(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.imports_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        let collapsed = self
+            .view
+            .current_tab()
+            .and_then(|id| self.import_collapsed.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        let mut filter = std::mem::take(&mut self.import_filter);
+        let mut sort = self.import_sort;
+        let selected = self.selected_import;
+        let mut out = crate::tools::ImportsOut::default();
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_imports_v1",
+            [80.0, 70.0],
+            [760.0, 460.0],
+            [420.0, 240.0],
+            [1400.0, 900.0],
+            true,
+            |ui| {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::PaneImports),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_imports_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    out = crate::tools::imports_pane(
+                        ui,
+                        locale,
+                        bits,
+                        analysis_open,
+                        self.view.current_imports(),
+                        &mut filter,
+                        &mut sort,
+                        &collapsed,
+                        selected,
+                    );
+                });
+            },
+        );
+        self.import_filter = filter;
+        self.import_sort = sort;
+        if let Some(lib) = out.toggle_lib {
+            if let Some(id) = self.view.current_tab() {
+                let set = self.import_collapsed.entry(id).or_default();
+                if !set.remove(&lib) {
+                    set.insert(lib);
+                }
+            }
+        }
+        if let Some(addr) = out.selected {
+            self.selected_import = Some(addr);
+        }
+        if let Some(addr) = out.jump {
+            self.jump_to_va(addr);
+        }
+        if !is_open {
+            self.imports_open = false;
+        }
+    }
+
+    fn show_exports(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.exports_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        let mut filter = std::mem::take(&mut self.export_filter);
+        let mut sort = self.export_sort;
+        let selected = self.selected_export;
+        let mut out = crate::tools::ExportsOut::default();
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_exports_v1",
+            [100.0, 90.0],
+            [640.0, 420.0],
+            [360.0, 220.0],
+            [1200.0, 800.0],
+            true,
+            |ui| {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::PaneExports),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_exports_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    out = crate::tools::exports_pane(
+                        ui,
+                        locale,
+                        bits,
+                        analysis_open,
+                        self.view.current_exports(),
+                        &mut filter,
+                        &mut sort,
+                        selected,
+                    );
+                });
+            },
+        );
+        self.export_filter = filter;
+        self.export_sort = sort;
+        if let Some(addr) = out.selected {
+            self.selected_export = Some(addr);
+        }
+        if let Some(addr) = out.jump {
+            self.jump_to_va(addr);
+        }
+        if !is_open {
+            self.exports_open = false;
+        }
+    }
+
+    fn show_types(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.types_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        let mut filter = std::mem::take(&mut self.type_filter);
+        let mut sort = self.type_sort;
+        let selected = self.selected_type;
+        let mut out = crate::tools::TypesOut::default();
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_types_v1",
+            [90.0, 60.0],
+            [920.0, 520.0],
+            [480.0, 280.0],
+            [1600.0, 1000.0],
+            true,
+            |ui| {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    locale.t(Key::PaneLocalTypes),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_types_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    out = crate::tools::types_pane(
+                        ui,
+                        locale,
+                        analysis_open,
+                        self.view.current_types(),
+                        &mut filter,
+                        &mut sort,
+                        selected,
+                    );
+                });
+            },
+        );
+        self.type_filter = filter;
+        self.type_sort = sort;
+        if let Some(id) = out.selected {
+            self.selected_type = Some(id);
+        }
+        if !is_open {
+            self.types_open = false;
+        }
+    }
+
     fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         let Some(offer) = self.sample_offer.clone() else {
             return;
@@ -932,7 +1158,11 @@ impl App {
             .as_ref()
             .map(|x| x.file_name().and_then(|s| s.to_str()).unwrap_or("yes").to_string())
             .unwrap_or_else(|| "—".into());
-        let sections = if p.sections.is_empty() { "—".into() } else { p.sections.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ") };
+        let sections = if p.sections.is_empty() {
+            "—".into()
+        } else {
+            p.sections.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        };
         let modules = p.module_count.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
         let v = &p.version;
 
@@ -1170,7 +1400,7 @@ impl App {
                     );
                     tracing::warn!(image_id, path = %img.path.display(), "{msg}");
                     self.toasts.push_warn(msg.clone());
-                self.checksum_warning = Some(msg);
+                    self.checksum_warning = Some(msg);
                 } else {
                     self.checksum_warning = None;
                 }
@@ -1615,18 +1845,10 @@ impl App {
                     row.set_selected(on);
                     let name_c = if on { ink() } else { ink_dim() };
                     let va_c = if on { warn() } else { muted() };
-                    let va_text = if !has_va {
-                        "—".to_owned()
-                    } else {
-                        format!("{:X}", sec.start)
-                    };
+                    let va_text =
+                        if !has_va { "—".to_owned() } else { format!("{:X}", sec.start) };
                     row.col(|ui| {
-                        ui.label(
-                            RichText::new(&sec.name)
-                                .monospace()
-                                .size(11.5)
-                                .color(name_c),
-                        );
+                        ui.label(RichText::new(&sec.name).monospace().size(11.5).color(name_c));
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(va_text).monospace().size(11.5).color(va_c));
@@ -1651,11 +1873,9 @@ impl App {
             return;
         };
         let best = match self.view.functions_of(image_id) {
-            Some(LoadState::Ready(rows)) => rows
-                .iter()
-                .filter(|r| r.addr <= addr)
-                .max_by_key(|r| r.addr)
-                .map(|r| r.rva),
+            Some(LoadState::Ready(rows)) => {
+                rows.iter().filter(|r| r.addr <= addr).max_by_key(|r| r.addr).map(|r| r.rva)
+            }
             _ => None,
         };
         if let Some(rva) = best {
@@ -1668,7 +1888,6 @@ impl App {
             self.hex_open = true;
         }
     }
-
 
     fn persist_function_index(&mut self, image_id: u64) {
         let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
@@ -1728,22 +1947,12 @@ impl App {
                 }
             });
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.function_filter)
-                .hint_text(loc.t(Key::FunctionsFilterHint))
-                .desired_width(ui.available_width()),
-        );
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(loc.t(Key::ColName)).size(10.0).color(muted()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(loc.t(Key::ColRva)).size(10.0).color(muted()));
-            });
-        });
-
-        let filter = self.function_filter.trim().to_lowercase();
+        let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
         let mut clicked = None;
+        let mut shown = 0usize;
+        let mut total = 0usize;
+        let mut sort = self.function_sort;
         match self.view.current_functions() {
             None if !self.sample_analysis_open(self.view.current_tab()) => {
                 ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
@@ -1762,32 +1971,50 @@ impl App {
                 ui.label(RichText::new(err).color(danger()));
             }
             Some(LoadState::Ready(rows)) => {
-                let filtered: Vec<(usize, &crate::view::FunctionRow)> = rows
+                total = rows.len();
+                let mut idxs: Vec<usize> = rows
                     .iter()
                     .enumerate()
                     .filter(|(_, row)| {
-                        if filter.is_empty() {
-                            return true;
-                        }
-                        row.name.to_lowercase().contains(&filter)
-                            || format!("{:x}", row.rva).contains(&filter)
-                            || format!("{:X}", row.rva).contains(&filter)
+                        filter.is_empty()
+                            || crate::vtable::filter_matches(&row.name, &filter)
+                            || crate::vtable::filter_matches(&format!("{:x}", row.rva), &filter)
+                            || crate::vtable::filter_matches(&format!("{:X}", row.rva), &filter)
                     })
-                    .map(|(i, r)| (i, r))
+                    .map(|(i, _)| i)
                     .collect();
-                if filtered.is_empty() {
+                idxs.sort_by(|&a, &b| {
+                    let ord = match sort.col {
+                        0 => rows[a]
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&rows[b].name.to_ascii_lowercase()),
+                        _ => rows[a].rva.cmp(&rows[b].rva),
+                    };
+                    if sort.asc { ord } else { ord.reverse() }
+                });
+                shown = idxs.len();
+                let filtered_owned: Vec<crate::view::FunctionRow> =
+                    idxs.iter().map(|&i| rows[i].clone()).collect();
+                if filtered_owned.is_empty() {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 } else {
-                    // Own the filtered rows for the table body (no borrow of `rows`).
-                    let filtered_owned: Vec<crate::view::FunctionRow> =
-                        filtered.iter().map(|(_, r)| (*r).clone()).collect();
                     TableBuilder::new(ui)
                         .id_salt("functions_vtable")
                         .striped(true)
+                        .resizable(true)
                         .sense(Sense::click())
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .column(Column::remainder().clip(true))
-                        .column(Column::auto().at_least(72.0))
+                        .column(Column::remainder().clip(true).resizable(true))
+                        .column(Column::auto().at_least(72.0).resizable(true))
+                        .header(18.0, |mut header| {
+                            header.col(|ui| {
+                                crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
+                            });
+                            header.col(|ui| {
+                                crate::vtable::sort_header(ui, loc.t(Key::ColRva), &mut sort, 1);
+                            });
+                        })
                         .body(|body| {
                             body.rows(20.0, filtered_owned.len(), |mut row| {
                                 let fr = &filtered_owned[row.index()];
@@ -1819,39 +2046,28 @@ impl App {
                 }
             }
         }
+        self.function_sort = sort;
         if let Some(rva) = clicked {
             self.view.select_function(rva);
         }
 
-        // Subtle modern splitter cue above the meta line.
+        ui.add_space(4.0);
+        crate::vtable::filter_bar(
+            ui,
+            loc.t(Key::FunctionsFilterHint),
+            &mut self.function_filter,
+            shown,
+            total,
+        );
         ui.add_space(4.0);
         let sep = ui.available_rect_before_wrap();
         let y = sep.min.y;
-        ui.painter().hline(
-            sep.x_range(),
-            y,
-            Stroke::new(1.0, hair()),
-        );
+        ui.painter().hline(sep.x_range(), y, Stroke::new(1.0, hair()));
         ui.add_space(6.0);
 
         let meta = match (self.view.current_functions(), self.view.current_image()) {
-            (Some(LoadState::Ready(rows)), Some(img)) => {
-                let shown = if filter.is_empty() {
-                    rows.len()
-                } else {
-                    rows.iter()
-                        .filter(|row| {
-                            row.name.to_lowercase().contains(&filter)
-                                || format!("{:x}", row.rva).contains(&filter)
-                                || format!("{:X}", row.rva).contains(&filter)
-                        })
-                        .count()
-                };
-                if filter.is_empty() {
-                    loc.functions_meta(rows.len(), &bits_label(img.bits))
-                } else {
-                    format!("{shown} / {}", loc.functions_meta(rows.len(), &bits_label(img.bits)))
-                }
+            (Some(LoadState::Ready(_)), Some(img)) if total > 0 => {
+                loc.functions_meta(total, &bits_label(img.bits))
             }
             (Some(LoadState::Loading), _) => loc.t(Key::FunctionsLoading).to_owned(),
             _ => String::new(),
@@ -1984,6 +2200,42 @@ impl App {
                     ) {
                         self.xrefs_open = !self.xrefs_open;
                     }
+                    if tool_strip_btn(
+                        ui,
+                        egui_material_icons::icons::ICON_INPUT,
+                        self.imports_open,
+                        enabled,
+                        tokens.ok.to_color32(),
+                        loc.t(Key::PaneImports),
+                        "",
+                        loc.t(Key::SampleLockedHint),
+                    ) {
+                        self.imports_open = !self.imports_open;
+                    }
+                    if tool_strip_btn(
+                        ui,
+                        egui_material_icons::icons::ICON_OUTPUT,
+                        self.exports_open,
+                        enabled,
+                        tokens.warn.to_color32(),
+                        loc.t(Key::PaneExports),
+                        "",
+                        loc.t(Key::SampleLockedHint),
+                    ) {
+                        self.exports_open = !self.exports_open;
+                    }
+                    if tool_strip_btn(
+                        ui,
+                        egui_material_icons::icons::ICON_LAYERS,
+                        self.types_open,
+                        enabled,
+                        tokens.accent.to_color32(),
+                        loc.t(Key::PaneLocalTypes),
+                        "",
+                        loc.t(Key::SampleLockedHint),
+                    ) {
+                        self.types_open = !self.types_open;
+                    }
                     // Spacer keeps the strip full-width while we add more tools later.
                     ui.allocate_exact_size(
                         egui::vec2(ui.available_width().max(0.0), 26.0),
@@ -1992,7 +2244,6 @@ impl App {
                 });
             });
     }
-
 
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
         let tokens = &vect_theme::NXT_DARK;
@@ -2048,6 +2299,7 @@ impl App {
         self.sample_sections.remove(&id);
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
+        self.import_collapsed.remove(&id);
         if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
             self.sample_offer = None;
         }
@@ -2306,6 +2558,12 @@ impl App {
                 }
                 self.kick_autoanalyze();
             }
+            Msg::Catalog { image_id, imports, exports, types } => {
+                self.view.set_catalog(image_id, imports, exports, types);
+            }
+            Msg::CatalogFailed { image_id, err } => {
+                self.view.set_catalog_failed(image_id, err);
+            }
         }
     }
 
@@ -2355,6 +2613,33 @@ impl App {
             self.kick_autoanalyze();
         }
         self.request_search();
+        self.request_catalog();
+    }
+
+    fn catalog_wanted(&self) -> bool {
+        self.imports_open || self.exports_open || self.types_open
+    }
+
+    fn request_catalog(&mut self) {
+        if !self.catalog_wanted() {
+            return;
+        }
+        let Some(id) = self.view.current_tab() else {
+            return;
+        };
+        if !self.analysis_unlocked.contains(&id) {
+            return;
+        }
+        if !self.view.needs_catalog_load(id) {
+            return;
+        }
+        let Some(img) = self.view.images().iter().find(|i| i.image_id == id) else {
+            return;
+        };
+        let path = img.path.clone();
+        let pdb = sidecar_pdb_path(&img.path);
+        self.view.set_catalog_loading(id);
+        self.worker.send(Job::LoadCatalog { image_id: id, path, pdb });
     }
 
     fn enqueue_autoanalyze(&mut self, image_id: u64) {
@@ -3343,9 +3628,8 @@ fn tool_strip_btn(
     } else {
         Color32::TRANSPARENT
     };
-    let text = RichText::new(icon.codepoint)
-        .font(egui::FontId::new(16.0, icon.font_family()))
-        .color(fg);
+    let text =
+        RichText::new(icon.codepoint).font(egui::FontId::new(16.0, icon.font_family())).color(fg);
     let resp = ui
         .add_enabled(
             enabled,
@@ -3354,21 +3638,27 @@ fn tool_strip_btn(
                 .stroke(Stroke::new(
                     1.0,
                     if on && enabled {
-                        Color32::from_rgba_unmultiplied(on_color.r(), on_color.g(), on_color.b(), 120)
+                        Color32::from_rgba_unmultiplied(
+                            on_color.r(),
+                            on_color.g(),
+                            on_color.b(),
+                            120,
+                        )
                     } else {
                         hair()
                     },
                 ))
                 .min_size(egui::vec2(28.0, 26.0)),
         )
-        .on_hover_text(if enabled {
-            format!("{tip} ({shortcut})")
-        } else {
+        .on_hover_text(if !enabled {
             need_sample.to_owned()
+        } else if shortcut.is_empty() {
+            tip.to_owned()
+        } else {
+            format!("{tip} ({shortcut})")
         });
     enabled && resp.clicked()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -3453,6 +3743,50 @@ mod tests {
         .drop_without_applying_deltas();
         assert!(app.project_open);
         assert_eq!(app.nav.selected, NavItem::Workspace);
+    }
+
+    #[test]
+    fn catalog_tool_windows_paint_without_a_window() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.imports_open = true;
+        app.exports_open = true;
+        app.types_open = true;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
+        app.view.set_catalog(
+            crate::SCRATCH_IMAGE_ID,
+            vec![crate::view::ImportRow {
+                iat_addr: 0x1400_3000,
+                ordinal: None,
+                name: "GetProcAddress".into(),
+                library: "KERNEL32.dll".into(),
+            }],
+            vec![crate::view::ExportRow {
+                name: "DriverEntry".into(),
+                addr: 0x1400_1000,
+                ordinal: 1,
+                is_entry: true,
+            }],
+            Ok(vec![crate::view::TypeRow {
+                id: 1,
+                name: "point".into(),
+                size: 8,
+                kind: crate::view::LocalTypeKind::Struct,
+                definition: "00000000 struct point  // sizeof=0x8\n{\n00000000   int32_t x;\n};\n"
+                    .into(),
+            }]),
+        );
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(app.imports_open && app.exports_open && app.types_open);
     }
 
     #[test]

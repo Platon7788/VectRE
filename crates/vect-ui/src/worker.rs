@@ -26,8 +26,8 @@ use vect_project::{ImageKind, Project};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::sample_probe::SampleProbe;
 use crate::view::{
-    CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn,
-    SCRATCH_IMAGE_ID, SearchHit, XrefRow, rva_of,
+    CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
+    ListingInsn, LocalTypeKind, SCRATCH_IMAGE_ID, SearchHit, TypeRow, XrefRow, rva_of,
 };
 
 pub struct Worker {
@@ -87,6 +87,12 @@ pub enum Job {
         addr: Option<u64>,
         overlay: BTreeMap<u64, String>,
         names: BTreeMap<u64, String>,
+    },
+    /// Imports + exports + Local Types for one image. Independent of salsa.
+    LoadCatalog {
+        image_id: u64,
+        path: PathBuf,
+        pdb: Option<PathBuf>,
     },
 }
 
@@ -160,6 +166,16 @@ pub enum Msg {
     /// `.vectre` function_index write finished (ok or logged failure).
     FunctionIndexSaved {
         image_id: u64,
+    },
+    Catalog {
+        image_id: u64,
+        imports: Vec<ImportRow>,
+        exports: Vec<ExportRow>,
+        types: Result<Vec<TypeRow>, String>,
+    },
+    CatalogFailed {
+        image_id: u64,
+        err: String,
     },
 }
 
@@ -266,7 +282,12 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                             }
                         }
                         Ok(None) | Err(_) => {
-                            match load_functions(&path, pdb.as_deref(), &overlay, &mut report, |partial| {
+                            match load_functions(
+                                &path,
+                                pdb.as_deref(),
+                                &overlay,
+                                &mut report,
+                                |partial| {
                                     let _ = msgs.send(Msg::FunctionsPartial {
                                         image_id,
                                         bits: 0,
@@ -275,7 +296,8 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                                         rows: partial.to_vec(),
                                     });
                                     wake();
-                                }) {
+                                },
+                            ) {
                                 Ok(loaded) => {
                                     let msg = Msg::Functions {
                                         image_id,
@@ -293,15 +315,15 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                     }
                 } else {
                     match load_functions(&path, pdb.as_deref(), &overlay, &mut report, |partial| {
-                                    let _ = msgs.send(Msg::FunctionsPartial {
-                                        image_id,
-                                        bits: 0,
-                                        base: 0,
-                                        entry: None,
-                                        rows: partial.to_vec(),
-                                    });
-                                    wake();
-                                }) {
+                        let _ = msgs.send(Msg::FunctionsPartial {
+                            image_id,
+                            bits: 0,
+                            base: 0,
+                            entry: None,
+                            rows: partial.to_vec(),
+                        });
+                        wake();
+                    }) {
                         Ok(loaded) => {
                             let msg = Msg::Functions {
                                 image_id,
@@ -344,6 +366,15 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                     Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
                 }
             }
+            Job::LoadCatalog { image_id, path, pdb } => match load_catalog(&path, pdb.as_deref()) {
+                Ok(cat) => Msg::Catalog {
+                    image_id,
+                    imports: cat.imports,
+                    exports: cat.exports,
+                    types: cat.types,
+                },
+                Err(err) => Msg::CatalogFailed { image_id, err },
+            },
             Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
                 let task = AnalysisTask::Search { image_id };
                 let _ = emit_progress(
@@ -800,6 +831,62 @@ fn hex_rows(listing: &Listing) -> Vec<HexRow> {
     rows
 }
 
+struct Catalog {
+    imports: Vec<ImportRow>,
+    exports: Vec<ExportRow>,
+    types: Result<Vec<TypeRow>, String>,
+}
+
+fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Catalog, String> {
+    let shown = path.display().to_string();
+    let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
+    let image = vect_image::Image::open(&file).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let imports: Vec<ImportRow> = image
+        .imports()
+        .into_iter()
+        .map(|i| ImportRow {
+            iat_addr: i.iat_addr,
+            ordinal: i.ordinal,
+            name: i.name.unwrap_or_else(|| {
+                i.ordinal.map(|o| format!("ord_{o}")).unwrap_or_else(|| "ord_?".into())
+            }),
+            library: i.dll,
+        })
+        .collect();
+    let entry = image.entry_point();
+    let exports: Vec<ExportRow> = image
+        .exports()
+        .into_iter()
+        .map(|e| ExportRow {
+            name: e.name,
+            addr: e.addr,
+            ordinal: e.ordinal,
+            is_entry: entry == Some(e.addr),
+        })
+        .collect();
+    let pdb_bytes = match pdb {
+        Some(p) if p.is_file() => std::fs::read(p).ok(),
+        _ => vect_db::sidecar_pdb(path),
+    };
+    let types = match pdb_bytes {
+        None => Ok(Vec::new()),
+        Some(bytes) => match vect_types::TypeStore::from_pdb(&bytes) {
+            Ok(store) => Ok(vect_print::local_type_entries(&store)
+                .into_iter()
+                .map(|(id, name, size, definition)| TypeRow {
+                    id: id.0,
+                    name,
+                    size,
+                    kind: LocalTypeKind::Struct,
+                    definition,
+                })
+                .collect()),
+            Err(e) => Err(e.to_string()),
+        },
+    };
+    Ok(Catalog { imports, exports, types })
+}
+
 fn hex_bytes(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 3);
     for (i, b) in bytes.iter().enumerate() {
@@ -1029,5 +1116,41 @@ mod tests {
             panic!("hex Search");
         };
         assert!(hits.iter().any(|h| h.addr == hit.addr), "hex {hits:?} missing {:#x}", hit.addr);
+    }
+
+    #[test]
+    fn catalog_reads_real_pe_imports_and_exports() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadCatalog {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+        });
+        match recv_timeout(&worker, Duration::from_secs(20)).expect("catalog") {
+            Msg::Catalog { imports, exports, types, .. } => {
+                assert!(
+                    !imports.is_empty() || !exports.is_empty(),
+                    "PE catalog should have imports or exports"
+                );
+                assert!(imports.iter().all(|i| !i.library.is_empty()));
+                match types {
+                    Ok(rows) => {
+                        for r in &rows {
+                            assert!(!r.name.is_empty());
+                            assert!(!r.definition.is_empty(), "{}", r.name);
+                        }
+                    }
+                    Err(e) => panic!("sidecar PDB should parse: {e}"),
+                }
+            }
+            Msg::CatalogFailed { err, .. } => panic!("LoadCatalog failed: {err}"),
+            _ => panic!("LoadCatalog: unexpected message"),
+        }
     }
 }

@@ -13,7 +13,6 @@ mod app;
 mod chrome;
 mod confirm;
 mod console;
-mod toast;
 mod diag;
 mod event_loop;
 mod gpu;
@@ -27,16 +26,20 @@ mod settings;
 mod status_bar;
 mod theme;
 mod tiles;
+mod toast;
+mod tools;
 mod tray;
 pub mod view;
+mod vtable;
 mod worker;
 
 use std::path::PathBuf;
 
 pub use view::{
-    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot,
-    HexRow, ImageTab, ListingInsn, LoadState, SCRATCH_IMAGE_ID, SearchHit, ViewState, ViewStatus,
-    XrefRow, layout_cfg, parse_import_ref, rva_of,
+    CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, ExportRow, FunctionRow,
+    FunctionSnapshot, HexRow, ImageTab, ImportRow, ListingInsn, LoadState, LocalTypeKind,
+    SCRATCH_IMAGE_ID, SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, layout_cfg,
+    parse_import_ref, rva_of,
 };
 
 /// РћС‚РєСЂС‹С‚СЊ РѕРґРЅРѕ РѕРєРЅРѕ. `path` вЂ” `.vectre` РёР»Рё PE/minidump; Р±РµР· РїСѓС‚Рё вЂ” РїСѓСЃС‚РѕР№ РІРёРґ.

@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use vect_project::ImageKind;
 use vect_ui::{
-    CSpan, CfgBlock, CfgEdgeKind, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn,
-    LoadState, SearchHit, ViewState, ViewStatus, XrefRow, layout_cfg, parse_import_ref, rva_of,
+    CSpan, CfgBlock, CfgEdgeKind, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab,
+    ImportRow, ListingInsn, LoadState, LocalTypeKind, SearchHit, TypeRow, ViewState, ViewStatus,
+    XrefRow, layout_cfg, parse_import_ref, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -17,6 +18,7 @@ fn tab(id: u64, name: &str, base: u64) -> ImageTab {
         kind: ImageKind::Pe,
         bits: 64,
         base,
+        sha256: [0u8; 32],
     }
 }
 
@@ -490,6 +492,58 @@ fn parse_import_ref_accepts_mod_name_and_ordn_not_c_operators() {
     assert_eq!(parse_import_ref("call bar.dll!Ord4"), Some(("bar.dll".into(), "Ord4".into())));
     assert_eq!(parse_import_ref("if (!flag)"), None);
     assert_eq!(parse_import_ref("a != b"), None);
+}
+
+#[test]
+fn catalog_is_per_image_and_clears_on_scratch_switch() {
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", 0x1400_0000));
+    assert!(view.needs_catalog_load(1));
+    view.set_catalog_loading(1);
+    assert!(!view.needs_catalog_load(1));
+    view.set_catalog(
+        1,
+        vec![ImportRow {
+            iat_addr: 0x1400_3000,
+            ordinal: None,
+            name: "GetProcAddress".into(),
+            library: "KERNEL32.dll".into(),
+        }],
+        vec![ExportRow {
+            name: "DriverEntry".into(),
+            addr: 0x1400_1000,
+            ordinal: 1,
+            is_entry: true,
+        }],
+        Ok(vec![TypeRow {
+            id: 3,
+            name: "point".into(),
+            size: 8,
+            kind: LocalTypeKind::Struct,
+            definition: "struct point".into(),
+        }]),
+    );
+    match view.current_imports() {
+        Some(LoadState::Ready(rows)) => {
+            assert_eq!(rows[0].name, "GetProcAddress");
+            assert_eq!(rows[0].library, "KERNEL32.dll");
+        }
+        other => panic!("{other:?}"),
+    }
+    match view.current_exports() {
+        Some(LoadState::Ready(rows)) => assert!(rows[0].is_entry),
+        other => panic!("{other:?}"),
+    }
+    match view.current_types() {
+        Some(LoadState::Ready(rows)) => assert_eq!(rows[0].name, "point"),
+        other => panic!("{other:?}"),
+    }
+    view.set_catalog(1, vec![], vec![], Err("pdb: truncated".into()));
+    assert!(matches!(view.current_types(), Some(LoadState::Failed(_))));
+    assert!(matches!(view.current_imports(), Some(LoadState::Ready(r)) if r.is_empty()));
+    view.set_scratch(tab(2, "bar.exe", 0x1800_0000));
+    assert!(view.current_imports().is_none());
+    assert!(view.needs_catalog_load(2));
 }
 
 #[test]

@@ -32,6 +32,38 @@ fn types_prints_user_structs_and_skips_crt_names() {
 }
 
 #[test]
+fn type_c_definition_prints_offsets_and_honest_padding() {
+    let mut s = TypeStore::new();
+    let i32 = s.intern(Type::Int { signed: true, size: 4 });
+    let id = s.intern(Type::Struct {
+        name: "gap".to_owned(),
+        size: 12,
+        fields: vec![
+            Field { name: "x".to_owned(), offset: 0, ty: i32 },
+            Field { name: "y".to_owned(), offset: 8, ty: i32 },
+        ],
+    });
+    let text = vect_print::type_c_definition(&s, id).expect("struct");
+    assert!(text.contains("00000000 struct gap  // sizeof=0xc"), "{text}");
+    assert!(text.contains("00000000   int32_t x;"), "{text}");
+    assert!(text.contains("00000004   // padding 4 bytes"), "{text}");
+    assert!(text.contains("00000008   int32_t y;"), "{text}");
+    assert!(!text.contains("XREF"), "no invented xrefs: {text}");
+    let rows = vect_print::local_type_entries(&s);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "gap");
+    assert_eq!(rows[0].2, 12);
+}
+
+#[test]
+fn local_type_entries_skip_unnamed_and_non_structs() {
+    let mut s = TypeStore::new();
+    s.intern(Type::Int { signed: true, size: 4 });
+    s.intern(Type::Struct { name: String::new(), size: 4, fields: Vec::new() });
+    assert!(vect_print::local_type_entries(&s).is_empty());
+}
+
+#[test]
 fn a_refusal_is_partial_and_names_the_reason() {
     let s = Partial::partial(
         TypeStore::new(),
