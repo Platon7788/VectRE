@@ -91,10 +91,6 @@ pub struct App {
     selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
     listing_scroll_to: Option<u64>,
-    /// Mutable buffer for the C CodeEditor (`TextEdit` needs `&mut String`).
-    c_editor_text: String,
-    /// Sync key `(image_id, rva, c.len)` — refresh when the snapshot changes.
-    c_editor_key: Option<(u64, u64, usize)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
@@ -184,8 +180,6 @@ impl App {
             sample_sections: HashMap::new(),
             selected_section_va: None,
             listing_scroll_to: None,
-            c_editor_text: String::new(),
-            c_editor_key: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
             autosave_aa_image: None,
@@ -1560,30 +1554,6 @@ impl App {
     }
 
     /// Jump listing to a VA: nearest function at/before addr, highlight, scroll.
-    fn sync_c_editor_buffer(&mut self) {
-        let Some(image_id) = self.view.current_tab() else {
-            if self.c_editor_key.take().is_some() {
-                self.c_editor_text.clear();
-            }
-            return;
-        };
-        let rva = self.view.current_rva().unwrap_or(0);
-        match self.view.current_snapshot() {
-            Some(LoadState::Ready(snap)) => {
-                let key = (image_id, rva, snap.c.len());
-                if self.c_editor_key != Some(key) {
-                    self.c_editor_text = snap.c.clone();
-                    self.c_editor_key = Some(key);
-                }
-            }
-            _ => {
-                if self.c_editor_key.take().is_some() {
-                    self.c_editor_text.clear();
-                }
-            }
-        }
-    }
-
     fn jump_to_va(&mut self, addr: u64) {
         let Some(image_id) = self.view.current_tab() else {
             return;
@@ -1803,7 +1773,6 @@ impl App {
         self.paint_ida_strip(ui);
         // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
 
-        self.sync_c_editor_buffer();
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -1813,7 +1782,6 @@ impl App {
             click_graph: None,
             click_hex: None,
             scroll_listing_to: self.listing_scroll_to,
-            c_editor_text: &mut self.c_editor_text,
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
@@ -2398,8 +2366,6 @@ struct PaneBehavior<'a> {
     click_hex: Option<u64>,
     /// When set, listing scrolls to this VA and clears it.
     scroll_listing_to: Option<u64>,
-    /// Shared with App — egui CodeEditor buffer for the C pane.
-    c_editor_text: &'a mut String,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -2422,35 +2388,67 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             Pane::Hex => Key::PaneHex,
         });
         let drag = pane_drag_header(ui, title);
-        Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| match pane {
-            Pane::Listing => listing_pane(
-                ui,
-                self.view,
-                self.locale,
-                &mut self.click_listing,
-                &mut self.scroll_listing_to,
-                self.analysis_open,
-            ),
-            Pane::C => c_pane(
-                ui,
-                self.view,
-                self.locale,
-                self.c_editor_text,
-                &mut self.click_c_line,
-                self.analysis_open,
-            ),
+        match *pane {
+            Pane::C => {
+                Frame::new()
+                    .fill(ground())
+                    .stroke(Stroke::new(1.0, hair()))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        c_pane(
+                            ui,
+                            self.view,
+                            self.locale,
+                            &mut self.click_c_line,
+                            self.analysis_open,
+                        )
+                    });
+            }
+            Pane::Listing => {
+                Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    listing_pane(
+                        ui,
+                        self.view,
+                        self.locale,
+                        &mut self.click_listing,
+                        &mut self.scroll_listing_to,
+                        self.analysis_open,
+                    )
+                });
+            }
             Pane::Graph => {
-                graph_pane(ui, self.view, self.locale, &mut self.click_graph, self.analysis_open)
+                Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    graph_pane(
+                        ui,
+                        self.view,
+                        self.locale,
+                        &mut self.click_graph,
+                        self.analysis_open,
+                    )
+                });
             }
             Pane::Hex => {
-                hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open)
+                Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    hex_pane(
+                        ui,
+                        self.view,
+                        self.locale,
+                        &mut self.click_hex,
+                        self.analysis_open,
+                    )
+                });
             }
-        });
+        }
         drag
     }
 
     fn gap_width(&self, _style: &egui::Style) -> f32 {
         2.0
+    }
+
+    fn is_tab_closable(&self, _tiles: &egui_tiles::Tiles<Pane>, _tile_id: TileId) -> bool {
+        // Built-in analysis panes — no tab close ×.
+        false
     }
 }
 
@@ -2811,7 +2809,6 @@ fn c_pane(
     ui: &mut Ui,
     view: &ViewState,
     loc: Locale,
-    code: &mut String,
     click: &mut Option<u32>,
     analysis_open: bool,
 ) {
@@ -2827,42 +2824,40 @@ fn c_pane(
         }
         Some(LoadState::Ready(snap)) => {
             let header = snap.c_header_lines;
-            // egui "Code Editor" demo: multiline TextEdit + syntect layouter.
+            let code = snap.c.as_str();
+            // Read-only (egui code_view_ui): select + copy, never type — TextEdit typing crashed.
             let theme =
                 egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
-            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                let mut layout_job = egui_extras::syntax_highlighting::highlight(
-                    ui.ctx(),
-                    ui.style(),
-                    &theme,
-                    buf.as_str(),
-                    "c",
-                );
-                layout_job.wrap.max_width = wrap_width;
-                ui.fonts_mut(|f| f.layout_job(layout_job))
-            };
-            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                let output = egui::TextEdit::multiline(code)
-                    .id_salt("vect_c_code_editor")
-                    .font(egui::TextStyle::Monospace)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(24)
-                    .layouter(&mut layouter)
-                    .show(ui);
-                if output.response.clicked() || output.response.changed() {
-                    if let Some(range) = output.cursor_range {
-                        let char_idx: usize = range.primary.index.into();
-                        let displayed = code[..char_idx.min(code.len())]
-                            .bytes()
-                            .filter(|&b| b == b'\n')
-                            .count();
-                        if let Some(body) = displayed_to_body_line(displayed, header) {
-                            *click = Some(body);
-                        }
-                    }
-                }
-            });
+            Frame::new()
+                .fill(surface())
+                .stroke(Stroke::new(1.0, hair()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ScrollArea::both()
+                        .id_salt("vect_c_code_view")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let resp = egui_extras::syntax_highlighting::code_view_ui(
+                                ui, &theme, code, "c",
+                            );
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let row_h = ui
+                                        .text_style_height(&egui::TextStyle::Monospace)
+                                        .max(1.0);
+                                    let displayed = ((pos.y - resp.rect.top()) / row_h)
+                                        .floor()
+                                        .max(0.0) as usize;
+                                    if let Some(body) =
+                                        displayed_to_body_line(displayed, header)
+                                    {
+                                        *click = Some(body);
+                                    }
+                                }
+                            }
+                        });
+                });
         }
     }
 }
@@ -3588,33 +3583,17 @@ mod tests {
 
     #[test]
     fn pointer_click_c_line_three_calls_select_c_line() {
-        // CodeEditor cursor maps through displayed_to_body_line (header skipped).
         assert_eq!(displayed_to_body_line(0, 1), None);
         assert_eq!(displayed_to_body_line(1, 1), Some(1));
         assert_eq!(displayed_to_body_line(3, 1), Some(3));
-        let mut code = "uint32_t sub_401000(void) {\n  return 0;\n}\n".to_owned();
+        let code = "uint32_t sub_401000(void) {\n  return 0;\n}\n";
         let ctx = egui::Context::default();
         egui_extras::syntax_highlighting::CodeTheme::dark(12.0).store_in_memory(&ctx);
         run_ui(&ctx, egui::RawInput::default(), |ui| {
             let theme =
                 egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
-            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                let mut job = egui_extras::syntax_highlighting::highlight(
-                    ui.ctx(),
-                    ui.style(),
-                    &theme,
-                    buf.as_str(),
-                    "c",
-                );
-                job.wrap.max_width = wrap_width;
-                ui.fonts_mut(|f| f.layout_job(job))
-            };
-            let output = egui::TextEdit::multiline(&mut code)
-                .code_editor()
-                .desired_width(f32::INFINITY)
-                .layouter(&mut layouter)
-                .show(ui);
-            assert!(output.response.rect.width() > 0.0);
+            let resp = egui_extras::syntax_highlighting::code_view_ui(ui, &theme, code, "c");
+            assert!(resp.rect.width() > 0.0);
         });
     }
 }
