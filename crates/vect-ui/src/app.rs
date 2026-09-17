@@ -610,7 +610,7 @@ impl App {
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
             )
         });
-        if self.view.project_path().is_some() {
+        if self.view.current_tab().is_some() {
             if f3 {
                 if self.graph_open && !self.graph_minimized {
                     self.graph_open = false;
@@ -1817,70 +1817,72 @@ impl App {
 
     /// Compact Graph / Hex / Xrefs toggles above the IDA coverage strip.
     fn paint_tools_strip(&mut self, ui: &mut Ui) {
-        let enabled = self.view.project_path().is_some();
+        // Enable whenever a sample tab is open — not only when a .vectre project
+        // path exists (scratch / single-file sessions still need Graph/Hex/Xrefs).
+        let enabled = self.view.current_tab().is_some();
         let tokens = &vect_theme::NXT_DARK;
         let loc = self.locale();
         Frame::new()
             .fill(chrome_bg())
-            .inner_margin(Margin::symmetric(8, 2))
+            .inner_margin(Margin::symmetric(8, 4))
             .stroke(Stroke::new(1.0, hair()))
             .show(ui, |ui| {
+                // Fill the same horizontal span as the coverage strip below.
+                let w = ui.available_width();
+                ui.set_min_width(w);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let graph_on = self.graph_open && !self.graph_minimized;
-                    if compact_tool_btn(
+                    if tool_strip_btn(
                         ui,
-                        tokens,
                         egui_material_icons::icons::ICON_ACCOUNT_TREE,
                         graph_on,
                         enabled,
                         tokens.accent.to_color32(),
                         loc.t(Key::PaneGraph),
                         "F3",
-                        loc.t(Key::HubSamplesNeedProject),
+                        loc.t(Key::SampleLockedHint),
                     ) {
-                        if enabled {
-                            if graph_on {
-                                self.graph_open = false;
-                            } else {
-                                self.graph_open = true;
-                                self.graph_minimized = false;
-                            }
+                        if graph_on {
+                            self.graph_open = false;
+                        } else {
+                            self.graph_open = true;
+                            self.graph_minimized = false;
                         }
                     }
-                    if compact_tool_btn(
+                    if tool_strip_btn(
                         ui,
-                        tokens,
                         egui_material_icons::icons::ICON_MEMORY,
                         self.hex_open,
                         enabled,
                         tokens.warn.to_color32(),
                         loc.t(Key::PaneHex),
                         "F4",
-                        loc.t(Key::HubSamplesNeedProject),
+                        loc.t(Key::SampleLockedHint),
                     ) {
-                        if enabled {
-                            self.hex_open = !self.hex_open;
-                        }
+                        self.hex_open = !self.hex_open;
                     }
-                    if compact_tool_btn(
+                    if tool_strip_btn(
                         ui,
-                        tokens,
                         egui_material_icons::icons::ICON_ALT_ROUTE,
                         self.xrefs_open,
                         enabled,
                         tokens.ok.to_color32(),
                         loc.t(Key::XrefsHeader),
                         "F5",
-                        loc.t(Key::HubSamplesNeedProject),
+                        loc.t(Key::SampleLockedHint),
                     ) {
-                        if enabled {
-                            self.xrefs_open = !self.xrefs_open;
-                        }
+                        self.xrefs_open = !self.xrefs_open;
                     }
+                    // Spacer keeps the strip full-width while we add more tools later.
+                    ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().max(0.0), 26.0),
+                        Sense::hover(),
+                    );
                 });
             });
     }
+
 
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
         let tokens = &vect_theme::NXT_DARK;
@@ -2010,10 +2012,10 @@ impl App {
                                     let close = ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("×").size(12.0).color(danger()),
+                                                RichText::new("×").size(18.0).color(danger()),
                                             )
                                             .frame(false)
-                                            .min_size(egui::vec2(16.0, 16.0)),
+                                            .min_size(egui::vec2(24.0, 24.0)),
                                         )
                                         .on_hover_text(self.locale().t(Key::CloseTabTitle));
                                     if close.clicked() {
@@ -3162,47 +3164,51 @@ fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
     })
 }
 
-fn compact_tool_btn(
+fn tool_strip_btn(
     ui: &mut Ui,
-    tokens: &vect_theme::Tokens,
     icon: egui_material_icons::MaterialIcon,
     on: bool,
     enabled: bool,
     on_color: Color32,
     tip: &str,
     shortcut: &str,
-    need_project: &str,
+    need_sample: &str,
 ) -> bool {
-    let size = egui::vec2(22.0, 20.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let muted = tokens.muted.to_color32();
     let fg = if !enabled {
-        Color32::from_rgba_unmultiplied(muted.r(), muted.g(), muted.b(), 90)
+        Color32::from_rgba_unmultiplied(muted().r(), muted().g(), muted().b(), 90)
     } else if on {
         on_color
     } else {
-        muted
+        muted()
     };
-    if on && enabled {
-        ui.painter().rect_filled(
-            rect.shrink(1.0),
-            CornerRadius::same(3),
-            Color32::from_rgba_unmultiplied(on_color.r(), on_color.g(), on_color.b(), 40),
-        );
-    }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon.codepoint,
-        egui::FontId::new(13.0, icon.font_family()),
-        fg,
-    );
-    if enabled {
-        resp.clone().on_hover_text(format!("{tip} ({shortcut})"));
+    let fill = if on && enabled {
+        Color32::from_rgba_unmultiplied(on_color.r(), on_color.g(), on_color.b(), 40)
     } else {
-        resp.clone().on_hover_text(need_project.to_owned());
-    }
+        Color32::TRANSPARENT
+    };
+    let text = RichText::new(icon.codepoint)
+        .font(egui::FontId::new(16.0, icon.font_family()))
+        .color(fg);
+    let resp = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(text)
+                .fill(fill)
+                .stroke(Stroke::new(
+                    1.0,
+                    if on && enabled {
+                        Color32::from_rgba_unmultiplied(on_color.r(), on_color.g(), on_color.b(), 120)
+                    } else {
+                        hair()
+                    },
+                ))
+                .min_size(egui::vec2(28.0, 26.0)),
+        )
+        .on_hover_text(if enabled {
+            format!("{tip} ({shortcut})")
+        } else {
+            need_sample.to_owned()
+        });
     enabled && resp.clicked()
 }
 
