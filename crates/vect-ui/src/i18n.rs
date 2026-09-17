@@ -181,6 +181,7 @@ pub enum Key {
     SearchModeHex,
     SearchModePattern,
     SearchModeComment,
+    TabsEmptyHint,
 }
 
 impl Key {
@@ -249,6 +250,7 @@ impl Key {
         Self::SearchModeHex,
         Self::SearchModePattern,
         Self::SearchModeComment,
+        Self::TabsEmptyHint,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -330,6 +332,7 @@ impl Key {
             Self::SearchModeHex => ("hex", "hex"),
             Self::SearchModePattern => ("шаблон", "pattern"),
             Self::SearchModeComment => ("коммент.", "comment"),
+            Self::TabsEmptyHint => ("Нет образов — откройте файл", "No images — open a file"),
         }
     }
 
@@ -384,7 +387,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 62);
+        assert_eq!(Key::ALL.len(), 63);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

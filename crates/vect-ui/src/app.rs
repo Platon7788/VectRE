@@ -622,6 +622,14 @@ impl App {
         Frame::new().fill(chrome_bg()).inner_margin(0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
+                if tabs.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(self.locale().t(Key::TabsEmptyHint))
+                            .size(12.0)
+                            .color(muted()),
+                    );
+                }
                 for (id, name, kind) in &tabs {
                     let on = current == Some(*id);
                     let fill = if on { surface() } else { chrome_bg() };
@@ -835,18 +843,65 @@ impl Behavior<Pane> for PaneBehavior<'_> {
     }
 
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut Pane) -> UiResponse {
+        let title = self.locale.t(match *pane {
+            Pane::Listing => Key::PaneListing,
+            Pane::Graph => Key::PaneGraph,
+            Pane::C => Key::PaneC,
+            Pane::Hex => Key::PaneHex,
+        });
+        let drag = pane_drag_header(ui, title);
         match pane {
             Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing),
             Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line),
             Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph),
             Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex),
         }
+        drag
+    }
+}
+
+/// Drag handle for egui_tiles docking. Grab the title strip to tear off / retile.
+fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
+    let height = 22.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, chrome_bg());
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, hair()),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "⠿",
+        FontId::proportional(14.0),
+        muted(),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(11.0),
+        ink_dim(),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    if response.drag_started() {
+        UiResponse::DragStarted
+    } else {
         UiResponse::None
     }
 }
 
 fn hex_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
-    ui.label(RichText::new(loc.t(Key::PaneHex)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
@@ -916,7 +971,6 @@ fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
 }
 
 fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
-    ui.label(RichText::new(loc.t(Key::PaneListing)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
@@ -982,7 +1036,6 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u
 }
 
 fn c_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u32>) {
-    ui.label(RichText::new(loc.t(Key::PaneC)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
@@ -1007,7 +1060,6 @@ const CFG_GAP_Y: f32 = 22.0;
 const CFG_MARGIN: f32 = 8.0;
 
 fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
-    ui.label(RichText::new(loc.t(Key::PaneGraph)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
