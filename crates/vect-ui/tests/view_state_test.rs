@@ -147,6 +147,10 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
             ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
             ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into() },
         ],
+        listing_prev: Vec::new(),
+        listing_prev_name: String::new(),
+        listing_next: Vec::new(),
+        listing_next_name: String::new(),
         c: "#include\nint sub() {\n    return a0;\n}\n".into(),
         c_header_lines: 0,
         spans,
@@ -320,6 +324,10 @@ fn click_code_xref_selects_that_function_same_image() {
         0x1000,
         FunctionSnapshot {
             listing: "list".into(),
+        listing_prev: Vec::new(),
+        listing_prev_name: String::new(),
+        listing_next: Vec::new(),
+        listing_next_name: String::new(),
             xrefs_to: vec![XrefRow { addr: base + 0x2000, rva: 0x2000, name: "one".into() }],
             ..Default::default()
         },
