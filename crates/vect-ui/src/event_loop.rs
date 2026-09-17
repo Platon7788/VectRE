@@ -13,6 +13,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::app::App;
+use crate::chrome::{self, ChromeAction};
 use crate::gpu::GpuState;
 
 const MAIN_DEFAULT_WIDTH: f64 = 1200.0;
@@ -111,17 +112,19 @@ impl ActiveHost {
         let attrs = WindowAttributes::default()
             .with_title("VectRE")
             .with_inner_size(winit::dpi::LogicalSize::new(SPLASH_WIDTH, SPLASH_HEIGHT))
-            .with_decorations(true)
+            .with_decorations(false)
             .with_transparent(false)
             .with_visible(false)
             .with_resizable(true);
         let window = Arc::new(event_loop.create_window(attrs).context("create_window")?);
+        #[cfg(windows)]
+        chrome::win32::apply(&window);
         center_window(&window, SPLASH_WIDTH, SPLASH_HEIGHT);
         let gpu = GpuState::new(Arc::clone(&window))?;
         window.set_visible(true);
 
         let egui_ctx = egui::Context::default();
-        crate::theme::apply(&egui_ctx);
+        vect_theme::apply(&egui_ctx, &vect_theme::NXT_DARK);
         {
             let proxy = proxy.clone();
             egui_ctx.set_request_repaint_callback(move |info| {
@@ -163,17 +166,20 @@ impl ActiveHost {
     }
 
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if matches!(&event, WindowEvent::Resized(_)) {
+            self.app.set_is_maximized(self.window.is_maximized());
+        }
         let response = self.egui_state.on_window_event(&self.window, &event);
         match &event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.gpu.resize(size.width, size.height);
-                if let Err(e) = self.paint() {
+                if let Err(e) = self.paint(event_loop) {
                     eprintln!("paint on resize failed: {e:#}");
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Err(e) = self.paint() {
+                if let Err(e) = self.paint(event_loop) {
                     eprintln!("paint failed: {e:#}");
                 }
             }
@@ -255,17 +261,21 @@ impl ActiveHost {
         delta.clear();
     }
 
-    fn paint(&mut self) -> Result<()> {
+    fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         self.last_paint = Instant::now();
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let app = &mut self.app;
+        let mut chrome_action: Option<ChromeAction> = None;
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            app.ui(ui);
+            chrome_action = app.ui(ui);
         });
         let repaint_after = full_output
             .viewport_output
             .get(&ViewportId::ROOT)
             .map_or(Duration::MAX, |v| v.repaint_delay);
+        if let Some(action) = chrome_action {
+            apply_chrome_action(&self.window, event_loop, action);
+        }
         if self.app.take_entered_main() {
             self.grow_to_main();
         }
@@ -318,12 +328,7 @@ impl ActiveHost {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.055,
-                            g: 0.067,
-                            b: 0.078,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(ground_clear_color()),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -360,6 +365,79 @@ fn next_paint_deadline(
     if base == Duration::MAX { None } else { Some((now + base).max(last_paint + floor)) }
 }
 
+fn ground_clear_color() -> wgpu::Color {
+    let c = vect_theme::NXT_DARK.ground;
+    wgpu::Color {
+        r: f64::from(c.0) / 255.0,
+        g: f64::from(c.1) / 255.0,
+        b: f64::from(c.2) / 255.0,
+        a: 1.0,
+    }
+}
+
+fn apply_chrome_action(
+    window: &Window,
+    #[cfg_attr(windows, expect(unused_variables))] event_loop: &ActiveEventLoop,
+    action: ChromeAction,
+) {
+    match action {
+        ChromeAction::Minimize => window.set_minimized(true),
+        ChromeAction::ToggleMaximize => window.set_maximized(!window.is_maximized()),
+        ChromeAction::Close => {
+            #[cfg(windows)]
+            close_self_win32(window);
+            #[cfg(not(windows))]
+            event_loop.exit();
+        }
+        ChromeAction::BeginDrag => {
+            if let Err(e) = window.drag_window() {
+                tracing::debug!("drag_window rejected: {e}");
+            }
+        }
+        ChromeAction::BeginResize(dir) => {
+            if let Err(e) = window.drag_resize_window(to_winit_resize(dir)) {
+                tracing::debug!("drag_resize_window rejected: {e}");
+            }
+        }
+    }
+}
+
+/// Map the chrome-local resize direction onto winit's — keeps the chrome layer
+/// free of any `winit` dependency, translation happens only here.
+fn to_winit_resize(dir: chrome::ResizeDir) -> winit::window::ResizeDirection {
+    use chrome::ResizeDir;
+    use winit::window::ResizeDirection as W;
+    match dir {
+        ResizeDir::North => W::North,
+        ResizeDir::South => W::South,
+        ResizeDir::East => W::East,
+        ResizeDir::West => W::West,
+        ResizeDir::NorthEast => W::NorthEast,
+        ResizeDir::NorthWest => W::NorthWest,
+        ResizeDir::SouthEast => W::SouthEast,
+        ResizeDir::SouthWest => W::SouthWest,
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn close_self_win32(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `h.hwnd` is a live HWND borrowed from the window; PostMessageW
+    // has no aliasing requirements and returning early on failure is fine.
+    unsafe {
+        PostMessageW(h.hwnd.get() as _, WM_CLOSE, 0, 0);
+    }
+}
+
 fn center_window(window: &Window, logical_w: f64, logical_h: f64) {
     let Some(monitor) = window.current_monitor() else {
         return;
@@ -389,5 +467,21 @@ mod tests {
     fn deadline_parks_when_egui_is_idle() {
         let t = Instant::now();
         assert_eq!(next_paint_deadline(Duration::MAX, MIN_FRAME_INTERVAL, t, t), None);
+    }
+
+    #[test]
+    fn resize_dir_maps_onto_winit_without_a_window() {
+        use chrome::ResizeDir;
+        use winit::window::ResizeDirection as W;
+        assert_eq!(to_winit_resize(ResizeDir::North), W::North);
+        assert_eq!(to_winit_resize(ResizeDir::SouthEast), W::SouthEast);
+        assert_eq!(to_winit_resize(ResizeDir::West), W::West);
+    }
+
+    #[test]
+    fn ground_clear_is_opaque_nxt_dark() {
+        let c = ground_clear_color();
+        assert_eq!(c.a, 1.0);
+        assert!((c.r - 47.0 / 255.0).abs() < 1e-9);
     }
 }

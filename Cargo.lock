@@ -4634,6 +4634,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vect-theme"
+version = "0.1.0"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "vect-types"
 version = "0.1.0"
 dependencies = [
@@ -4652,12 +4659,16 @@ dependencies = [
  "egui_extras",
  "egui_tiles",
  "pollster",
+ "raw-window-handle",
+ "tracing",
  "vect-db",
  "vect-image",
  "vect-print",
  "vect-project",
  "vect-symbols",
+ "vect-theme",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

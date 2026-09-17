@@ -42,6 +42,7 @@ vect-symbols  = { path = "crates/vect-symbols" }
 vect-types    = { path = "crates/vect-types" }
 vect-project  = { path = "crates/vect-project" }
 vect-ui       = { path = "crates/vect-ui" }
+vect-theme    = { path = "crates/vect-theme" }
 
 # GUI (архитектура §11). Свой цикл winit + egui-wgpu, не eframe.
 egui       = "=0.36.2"
@@ -51,6 +52,9 @@ winit      = "=0.30.13"
 wgpu       = "=30.0.1"
 pollster   = "1.0.1"
 raw-window-handle = "0.6.2"
+# Win32 DWM for borderless chrome (shadow, immersive dark, round corners).
+# Features are selected per crate; nothing here subclasses HWND.
+windows-sys = "0.61"
 egui_tiles = { version = "=0.17.1", default-features = false }
 egui_extras = "=0.36.2"
 

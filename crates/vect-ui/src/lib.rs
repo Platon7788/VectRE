@@ -2,10 +2,14 @@
 //!
 //! salsa не на UI-потоке: запросы идут в [`worker`], вид держит снимок.
 //! Overlay ищется по RVA (`addr - image_base`). Не eframe.
+//!
+//! `unsafe` only in `chrome/win32.rs` (DWM FFI) and `event_loop` `WM_CLOSE`.
+//! Not `WM_NCHITTEST`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod app;
+mod chrome;
 mod event_loop;
 mod gpu;
 mod theme;

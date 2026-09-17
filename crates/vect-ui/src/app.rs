@@ -14,6 +14,7 @@ use vect_project::ImageKind;
 
 use vect_db::SearchMode;
 
+use crate::chrome::{self, ChromeAction};
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
 use crate::worker::{Job, Msg, Worker};
@@ -39,6 +40,7 @@ pub struct App {
     phase: Phase,
     splash_at: Instant,
     entered_main: bool,
+    is_maximized: bool,
     view: ViewState,
     worker: Worker,
     tiles: Tree<Pane>,
@@ -55,6 +57,7 @@ impl App {
             phase: Phase::Splash,
             splash_at: Instant::now(),
             entered_main: false,
+            is_maximized: false,
             view: ViewState::new(),
             worker: Worker::spawn(wake),
             tiles: Tree::new_grid(
@@ -82,11 +85,21 @@ impl App {
         std::mem::take(&mut self.entered_main)
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    pub fn set_is_maximized(&mut self, v: bool) {
+        self.is_maximized = v;
+    }
+
+    /// One egui frame on the root `Ui`. Returns any chrome action the
+    /// titlebar/resize layer raised this frame.
+    #[must_use]
+    pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
         self.poll_worker();
         self.request_missing();
         match self.phase {
-            Phase::Splash => self.splash(ui),
+            Phase::Splash => {
+                self.splash(ui);
+                None
+            }
             Phase::Main => self.main(ui),
         }
     }
@@ -111,7 +124,13 @@ impl App {
         }
     }
 
-    fn main(&mut self, ui: &mut Ui) {
+    fn main(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
+        // Capture the full window rect before any panel shrinks it, so
+        // edge-resize hit zones span the whole window. A border-drag
+        // takes priority over a titlebar action.
+        let window_rect = ui.max_rect();
+        let resize = chrome::show_resize(ui, window_rect, self.is_maximized);
+        let action = chrome::show_titlebar(ui, &vect_theme::NXT_DARK, self.is_maximized);
         self.status_bar(ui);
         self.xrefs_panel(ui);
         if !self.view.library_collapsed() {
@@ -129,6 +148,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG2).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
+        resize.map(ChromeAction::BeginResize).or(action)
     }
 
     fn library(&mut self, ui: &mut Ui) {
