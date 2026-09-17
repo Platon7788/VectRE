@@ -3,8 +3,8 @@
 //! - free-form status text
 //! - (right-anchored) Console toggle button
 //!
-//! Console click can be a no-op until task 4 (the modal is not ported);
-//! the button still paints and toggles [`StatusBar::console_open`].
+//! Console click flips [`StatusBar::console_open`]; `App` attaches the
+//! Console tool window to that flag.
 //!
 //! # Vertical centering
 //!

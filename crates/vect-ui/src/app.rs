@@ -15,6 +15,8 @@ use vect_project::ImageKind;
 use vect_db::SearchMode;
 
 use crate::chrome::{self, ChromeAction};
+use crate::confirm::{self, ConfirmKind, ConfirmState};
+use crate::console::ConsoleState;
 use crate::nav::{NavItem, NavState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
@@ -37,6 +39,13 @@ enum Phase {
     Main,
 }
 
+/// What the event loop should do after [`App::request_exit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitDecision {
+    Immediate,
+    PendingConfirmation,
+}
+
 type SearchKey = (u64, SearchMode, String, Option<u64>);
 
 pub struct App {
@@ -46,9 +55,12 @@ pub struct App {
     is_maximized: bool,
     nav: NavState,
     settings: Settings,
-    /// Task 4 opens the console modal from this flag; this task only
-    /// paints the status-bar button and flips it.
     console_open: bool,
+    console_state: ConsoleState,
+    confirm: ConfirmState,
+    /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
+    /// turns it into [`ChromeAction::ConfirmedExit`].
+    exit_confirmed: bool,
     view: ViewState,
     worker: Worker,
     tiles: Tree<Pane>,
@@ -69,6 +81,9 @@ impl App {
             nav: NavState::default(),
             settings: settings::store::load_or_init(),
             console_open: false,
+            console_state: ConsoleState::default(),
+            confirm: ConfirmState::default(),
+            exit_confirmed: false,
             view: ViewState::new(),
             worker: Worker::spawn(wake),
             tiles: Tree::new_grid(
@@ -98,6 +113,22 @@ impl App {
 
     pub fn set_is_maximized(&mut self, v: bool) {
         self.is_maximized = v;
+    }
+
+    /// CloseRequested (taskbar, Alt+F4, titlebar ✕ via `WM_CLOSE`). Splash
+    /// exits immediately; main opens the confirm dialog.
+    pub(crate) fn request_exit(&mut self) -> ExitDecision {
+        match self.phase {
+            Phase::Splash => ExitDecision::Immediate,
+            Phase::Main => {
+                self.confirm.open(ConfirmKind::ExitApp);
+                ExitDecision::PendingConfirmation
+            }
+        }
+    }
+
+    fn take_confirmed_exit(&mut self) -> bool {
+        std::mem::take(&mut self.exit_confirmed)
     }
 
     /// One egui frame on the root `Ui`. Returns any chrome action the
@@ -170,7 +201,47 @@ impl App {
             NavItem::Workspace | NavItem::Settings => self.analysis_shell(ui),
             item => self.nav_placeholder(ui, item),
         }
+        self.show_console(ui, tokens);
+        {
+            let ctx = ui.ctx().clone();
+            if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm) {
+                self.exit_confirmed = true;
+            }
+        }
+        if self.take_confirmed_exit() {
+            return Some(ChromeAction::ConfirmedExit);
+        }
         resize.map(ChromeAction::BeginResize).or(action)
+    }
+
+    fn show_console(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
+        if !ui.ctx().text_edit_focused() && ui.ctx().input(|i| i.key_pressed(egui::Key::Backtick)) {
+            self.console_open = !self.console_open;
+        }
+        if !self.console_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut is_open = true;
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_console_v1",
+            crate::console::DEFAULT_POS,
+            crate::console::DEFAULT_SIZE,
+            crate::console::MIN_SIZE,
+            true,
+            |ui| {
+                if crate::modal::paint_modal_title(ui, "Console") {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    crate::console::show(ui, tokens, &mut self.console_state);
+                });
+            },
+        );
+        if !is_open {
+            self.console_open = false;
+        }
     }
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
@@ -1080,9 +1151,50 @@ mod tests {
         assert_eq!(app.nav.selected, NavItem::Workspace);
         assert!(!app.nav.collapsed);
         assert!(!app.console_open);
+        assert!(!app.confirm.open);
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
+    }
+
+    #[test]
+    fn request_exit_on_splash_is_immediate() {
+        let mut app = App::new(|| {});
+        assert_eq!(app.request_exit(), ExitDecision::Immediate);
+        assert!(!app.confirm.open);
+    }
+
+    #[test]
+    fn request_exit_on_main_opens_confirm() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        assert_eq!(app.request_exit(), ExitDecision::PendingConfirmation);
+        assert!(app.confirm.open);
+        assert_eq!(app.confirm.kind, Some(ConfirmKind::ExitApp));
+        assert!(!app.take_confirmed_exit());
+    }
+
+    #[test]
+    fn backtick_toggles_console_without_a_window() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Backtick,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(app.console_open);
     }
 
     #[test]

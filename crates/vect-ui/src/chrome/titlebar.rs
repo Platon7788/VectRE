@@ -39,6 +39,9 @@ pub enum ChromeAction {
     Minimize,
     ToggleMaximize,
     Close,
+    /// Exit-confirm (`crate::confirm::ConfirmKind::ExitApp`) was accepted.
+    /// Distinct from `Close`, which posts `WM_CLOSE` and re-opens confirm.
+    ConfirmedExit,
     /// The empty portion of the titlebar was pressed — the shell should
     /// call `Window::drag_window()` to hand the drag over to the OS.
     BeginDrag,
@@ -218,6 +221,7 @@ mod tests {
     fn chrome_action_variants_are_distinct_without_a_window() {
         assert_ne!(ChromeAction::Minimize, ChromeAction::ToggleMaximize);
         assert_ne!(ChromeAction::Close, ChromeAction::BeginDrag);
+        assert_ne!(ChromeAction::Close, ChromeAction::ConfirmedExit);
         assert_eq!(
             ChromeAction::BeginResize(ResizeDir::North),
             ChromeAction::BeginResize(ResizeDir::North)

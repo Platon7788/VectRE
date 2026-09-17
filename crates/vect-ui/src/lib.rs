@@ -10,8 +10,12 @@
 
 mod app;
 mod chrome;
+mod confirm;
+mod console;
 mod event_loop;
 mod gpu;
+mod logs;
+mod modal;
 mod nav;
 mod settings;
 mod status_bar;

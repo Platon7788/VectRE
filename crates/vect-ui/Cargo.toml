@@ -27,6 +27,7 @@ raw-window-handle.workspace = true
 vect-theme.workspace = true
 vect-db.workspace    = true
 tracing.workspace    = true
+tracing-subscriber.workspace = true
 vect-print.workspace = true
 vect-project.workspace = true
 vect-image.workspace = true

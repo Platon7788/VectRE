@@ -12,9 +12,10 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::app::App;
+use crate::app::{App, ExitDecision};
 use crate::chrome::{self, ChromeAction};
 use crate::gpu::GpuState;
+use crate::logs::{self, LogRing, RING_CAPACITY, RingBufferLayer};
 
 const MAIN_DEFAULT_WIDTH: f64 = 1200.0;
 const MAIN_DEFAULT_HEIGHT: f64 = 800.0;
@@ -27,6 +28,8 @@ const UNFOCUSED_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub fn run(path: Option<std::path::PathBuf>) -> Result<()> {
+    init_tracing();
+
     let event_loop =
         EventLoop::<UserEvent>::with_user_event().build().context("EventLoop build")?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -38,6 +41,29 @@ pub fn run(path: Option<std::path::PathBuf>) -> Result<()> {
 #[derive(Debug)]
 enum UserEvent {
     Repaint(Duration),
+}
+
+fn init_tracing() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{EnvFilter, Layer, fmt};
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "info,\
+             wgpu=warn,wgpu_core=warn,wgpu_hal=warn,wgpu_types=warn,\
+             naga=warn,egui_wgpu=warn,egui=warn,egui_winit=warn,\
+             winit=warn,epaint=error,log=off",
+        )
+    });
+    let fmt_layer = fmt::layer().with_filter(filter);
+
+    let ring_filter = EnvFilter::new(logs::RING_ENV_FILTER);
+    let ring = LogRing::new(RING_CAPACITY);
+    logs::install_global_ring(ring.clone());
+    let ring_layer = RingBufferLayer::new(ring).with_filter(ring_filter);
+
+    let _ = tracing_subscriber::registry().with(fmt_layer).with(ring_layer).try_init();
 }
 
 struct AppHost {
@@ -175,7 +201,10 @@ impl ActiveHost {
         }
         let response = self.egui_state.on_window_event(&self.window, &event);
         match &event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => match self.app.request_exit() {
+                ExitDecision::Immediate => event_loop.exit(),
+                ExitDecision::PendingConfirmation => self.request_paint(),
+            },
             WindowEvent::Resized(size) => {
                 self.gpu.resize(size.width, size.height);
                 if let Err(e) = self.paint(event_loop) {
@@ -278,7 +307,18 @@ impl ActiveHost {
             .get(&ViewportId::ROOT)
             .map_or(Duration::MAX, |v| v.repaint_delay);
         if let Some(action) = chrome_action {
-            apply_chrome_action(&self.window, event_loop, action);
+            match action {
+                ChromeAction::Close => {
+                    #[cfg(windows)]
+                    close_self_win32(&self.window);
+                    #[cfg(not(windows))]
+                    match self.app.request_exit() {
+                        ExitDecision::Immediate => event_loop.exit(),
+                        ExitDecision::PendingConfirmation => self.request_paint(),
+                    }
+                }
+                other => apply_chrome_action(&self.window, event_loop, other),
+            }
         }
         if self.app.take_entered_main() {
             self.grow_to_main();
@@ -379,20 +419,12 @@ fn ground_clear_color() -> wgpu::Color {
     }
 }
 
-fn apply_chrome_action(
-    window: &Window,
-    #[cfg_attr(windows, expect(unused_variables))] event_loop: &ActiveEventLoop,
-    action: ChromeAction,
-) {
+fn apply_chrome_action(window: &Window, event_loop: &ActiveEventLoop, action: ChromeAction) {
     match action {
         ChromeAction::Minimize => window.set_minimized(true),
         ChromeAction::ToggleMaximize => window.set_maximized(!window.is_maximized()),
-        ChromeAction::Close => {
-            #[cfg(windows)]
-            close_self_win32(window);
-            #[cfg(not(windows))]
-            event_loop.exit();
-        }
+        ChromeAction::Close => {}
+        ChromeAction::ConfirmedExit => event_loop.exit(),
         ChromeAction::BeginDrag => {
             if let Err(e) = window.drag_window() {
                 tracing::debug!("drag_window rejected: {e}");

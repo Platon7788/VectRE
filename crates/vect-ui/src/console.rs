@@ -1,0 +1,423 @@
+//! Console — scrollable view over the log ring ([`crate::logs`]).
+//!
+//! Filtered at the source (`event_loop::init_tracing`) to `vect_*` crates.
+//! Toggled by `` ` ``. Rendered inside [`crate::modal::show_tool_window`].
+//!
+//! Idle cost is one atomic load. Visible rows only via `ScrollArea::show_rows`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use egui::{Align, Align2, CornerRadius, FontId, Layout, RichText, ScrollArea, Sense, Ui};
+use vect_theme::Tokens;
+
+use crate::logs::{self, LogEntry, LogLevel};
+
+const ROW_HEIGHT: f32 = 18.0;
+const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+
+pub(crate) const DEFAULT_POS: [f32; 2] = [80.0, 60.0];
+pub(crate) const DEFAULT_SIZE: [f32; 2] = [720.0, 420.0];
+pub(crate) const MIN_SIZE: [f32; 2] = [380.0, 180.0];
+
+#[derive(Default)]
+pub struct ConsoleState {
+    filter: LevelFilter,
+    cached: Vec<Arc<LogEntry>>,
+    cached_revision: u64,
+    filtered: Vec<u32>,
+    filtered_for: Option<LevelFilter>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LevelFilter {
+    trace: bool,
+    debug: bool,
+    info: bool,
+    warn: bool,
+    error: bool,
+}
+
+impl Default for LevelFilter {
+    fn default() -> Self {
+        Self { trace: true, debug: true, info: true, warn: true, error: true }
+    }
+}
+
+impl LevelFilter {
+    fn matches(self, level: LogLevel) -> bool {
+        match level {
+            LogLevel::Trace => self.trace,
+            LogLevel::Debug => self.debug,
+            LogLevel::Info => self.info,
+            LogLevel::Warn => self.warn,
+            LogLevel::Error => self.error,
+        }
+    }
+
+    fn checkboxes(&mut self) -> [(&'static str, &mut bool); 5] {
+        [
+            ("Trace", &mut self.trace),
+            ("Debug", &mut self.debug),
+            ("Info", &mut self.info),
+            ("Warn", &mut self.warn),
+            ("Error", &mut self.error),
+        ]
+    }
+}
+
+impl ConsoleState {
+    fn refresh_snapshot_if_needed(&mut self, ring: &logs::LogRing) -> bool {
+        let ring_rev = ring.revision();
+        if ring_rev == self.cached_revision {
+            return false;
+        }
+        self.cached = ring.snapshot();
+        self.cached_revision = ring_rev;
+        true
+    }
+
+    fn refresh_filter_if_needed(&mut self, snapshot_changed: bool) {
+        if !snapshot_changed && self.filtered_for == Some(self.filter) {
+            return;
+        }
+        self.filtered.clear();
+        self.filtered.reserve(self.cached.len());
+        for (i, e) in self.cached.iter().enumerate() {
+            if self.filter.matches(e.level) {
+                self.filtered.push(i as u32);
+            }
+        }
+        self.filtered_for = Some(self.filter);
+    }
+}
+
+/// Draw the console body (below the shared title strip).
+pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState) {
+    ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+
+    let Some(ring) = logs::global_ring() else {
+        empty_placeholder(ui, tokens);
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        for (label, enabled) in state.filter.checkboxes() {
+            ui.checkbox(enabled, label);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Clear").clicked() {
+                ring.clear();
+            }
+            ui.add_space(8.0);
+            let total = ring.len();
+            ui.label(RichText::new(format!("{total} entries")).color(tokens.ink_dim.to_color32()));
+        });
+    });
+
+    ui.add_space(4.0);
+    ui.separator();
+
+    let snapshot_changed = state.refresh_snapshot_if_needed(ring);
+    state.refresh_filter_if_needed(snapshot_changed);
+
+    if state.filtered.is_empty() {
+        empty_placeholder(ui, tokens);
+        return;
+    }
+
+    let total_rows = state.filtered.len();
+    ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(
+        ui,
+        ROW_HEIGHT,
+        total_rows,
+        |ui, range| {
+            for row_idx in range {
+                let snap_idx = state.filtered[row_idx] as usize;
+                let entry = &state.cached[snap_idx];
+                row(ui, tokens, entry, row_idx);
+            }
+        },
+    );
+}
+
+fn row(ui: &mut Ui, tokens: &Tokens, entry: &LogEntry, row_idx: usize) {
+    use egui::{Color32, Label, Layout};
+
+    const COL_TIME: f32 = 96.0;
+    const COL_LEVEL: f32 = 46.0;
+    const COL_TARGET: f32 = 180.0;
+    const CELL_GAP: f32 = 8.0;
+
+    let stripe_bg = if row_idx.is_multiple_of(2) {
+        Color32::TRANSPARENT
+    } else {
+        tokens.hair.alpha(28).to_color32()
+    };
+
+    let row_rect = ui.available_rect_before_wrap();
+    let row_rect =
+        egui::Rect::from_min_size(row_rect.min, egui::Vec2::new(row_rect.width(), ROW_HEIGHT));
+    if stripe_bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(row_rect, 0, stripe_bg);
+    }
+
+    let hover_text = format!("{}\n\n{}", entry.target, entry.message);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = CELL_GAP;
+        ui.add_space(4.0);
+
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(COL_TIME, ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(format_ts(entry.timestamp_unix_ms))
+                        .font(FontId::monospace(11.0))
+                        .color(tokens.ink_dim.to_color32()),
+                );
+            },
+        );
+
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(COL_LEVEL, ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| level_badge(ui, entry.level),
+        );
+
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(COL_TARGET, ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let (name, colour) = short_target(&entry.target, tokens);
+                ui.add(
+                    Label::new(RichText::new(name).font(FontId::monospace(11.0)).color(colour))
+                        .truncate(),
+                );
+            },
+        );
+
+        let msg_response = ui.add(
+            Label::new(
+                RichText::new(&entry.message)
+                    .font(FontId::proportional(12.0))
+                    .color(level_colour(entry.level, tokens)),
+            )
+            .truncate(),
+        );
+        msg_response.on_hover_text(&hover_text);
+    });
+}
+
+fn short_target<'a>(
+    target: &'a str,
+    tokens: &Tokens,
+) -> (std::borrow::Cow<'a, str>, egui::Color32) {
+    let is_ours = target.starts_with("vect_") || target.starts_with("vect-");
+    let colour =
+        if is_ours { tokens.accent.alpha(210).to_color32() } else { tokens.ink_dim.to_color32() };
+    let display = if target.matches("::").count() >= 3 {
+        let mut parts: Vec<&str> = target.rsplit("::").collect();
+        parts.truncate(2);
+        parts.reverse();
+        std::borrow::Cow::Owned(format!("…::{}", parts.join("::")))
+    } else {
+        std::borrow::Cow::Borrowed(target)
+    };
+    (display, colour)
+}
+
+fn level_badge(ui: &mut Ui, level: LogLevel) {
+    let (label, fg, bg) = match level {
+        LogLevel::Trace => (
+            "TRACE",
+            egui::Color32::from_gray(0xa0),
+            egui::Color32::from_rgba_unmultiplied(0x50, 0x50, 0x50, 0x28),
+        ),
+        LogLevel::Debug => (
+            "DEBUG",
+            egui::Color32::from_gray(0xb8),
+            egui::Color32::from_rgba_unmultiplied(0x40, 0x60, 0x80, 0x35),
+        ),
+        LogLevel::Info => (
+            "INFO ",
+            egui::Color32::from_rgb(0xd0, 0xe4, 0xff),
+            egui::Color32::from_rgba_unmultiplied(0x2c, 0x60, 0xa0, 0x50),
+        ),
+        LogLevel::Warn => (
+            "WARN ",
+            egui::Color32::from_rgb(0xff, 0xe6, 0xb0),
+            egui::Color32::from_rgba_unmultiplied(0xa0, 0x70, 0x1c, 0x60),
+        ),
+        LogLevel::Error => (
+            "ERROR",
+            egui::Color32::from_rgb(0xff, 0xd0, 0xd0),
+            egui::Color32::from_rgba_unmultiplied(0xa0, 0x30, 0x30, 0x70),
+        ),
+    };
+    let font = FontId::monospace(10.0);
+    let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), fg);
+    let padding = egui::Vec2::new(6.0, 1.0);
+    let size = galley.size() + padding * 2.0;
+    let (rect, _resp) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(3), bg);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+}
+
+fn level_colour(level: LogLevel, tokens: &Tokens) -> egui::Color32 {
+    match level {
+        LogLevel::Trace => tokens.ink_dim.to_color32(),
+        LogLevel::Debug => tokens.ink_dim.to_color32(),
+        LogLevel::Info => tokens.ink.to_color32(),
+        LogLevel::Warn => egui::Color32::from_rgb(0xff, 0xd4, 0x80),
+        LogLevel::Error => egui::Color32::from_rgb(0xff, 0xa0, 0xa0),
+    }
+}
+
+fn format_ts(unix_ms: u64) -> String {
+    let day_ms = 24 * 60 * 60 * 1000;
+    let of_day = unix_ms % day_ms;
+    let ms = of_day % 1000;
+    let secs = of_day / 1000;
+    let s = secs % 60;
+    let m = (secs / 60) % 60;
+    let h = (secs / 3600) % 24;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+fn empty_placeholder(ui: &mut Ui, tokens: &Tokens) {
+    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+        ui.add_space(ui.available_height() * 0.4);
+        ui.label(
+            RichText::new("No log entries yet")
+                .font(FontId::proportional(14.0))
+                .color(tokens.ink_dim.to_color32()),
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_window_sizes() {
+        assert_eq!(DEFAULT_POS, [80.0, 60.0]);
+        assert_eq!(DEFAULT_SIZE, [720.0, 420.0]);
+        assert_eq!(MIN_SIZE, [380.0, 180.0]);
+        assert_eq!(ROW_HEIGHT, 18.0);
+    }
+
+    #[test]
+    fn level_filter_default_matches_every_level() {
+        let f = LevelFilter::default();
+        for lvl in
+            [LogLevel::Trace, LogLevel::Debug, LogLevel::Info, LogLevel::Warn, LogLevel::Error]
+        {
+            assert!(f.matches(lvl));
+        }
+    }
+
+    #[test]
+    fn level_filter_each_flag_gates_only_its_own_level() {
+        let mut f =
+            LevelFilter { trace: false, debug: false, info: false, warn: false, error: false };
+        assert!(!f.matches(LogLevel::Warn));
+        f.warn = true;
+        assert!(f.matches(LogLevel::Warn));
+        assert!(!f.matches(LogLevel::Error));
+        assert!(!f.matches(LogLevel::Trace));
+    }
+
+    #[test]
+    fn level_filter_combines_independently_selected_levels() {
+        let f = LevelFilter { trace: false, debug: false, info: false, warn: true, error: true };
+        assert!(f.matches(LogLevel::Warn));
+        assert!(f.matches(LogLevel::Error));
+        assert!(!f.matches(LogLevel::Info));
+        assert!(!f.matches(LogLevel::Debug));
+        assert!(!f.matches(LogLevel::Trace));
+    }
+
+    #[test]
+    fn format_ts_zero_is_midnight() {
+        assert_eq!(format_ts(0), "00:00:00.000");
+    }
+
+    #[test]
+    fn format_ts_one_hour() {
+        assert_eq!(format_ts(3_600_000), "01:00:00.000");
+    }
+
+    #[test]
+    fn format_ts_wraps_at_day() {
+        let one_day_plus_1ms = 24 * 60 * 60 * 1000 + 1;
+        assert_eq!(format_ts(one_day_plus_1ms), "00:00:00.001");
+    }
+
+    #[test]
+    fn refresh_snapshot_is_noop_when_revision_unchanged() {
+        let ring = crate::logs::LogRing::new(4);
+        ring.clear();
+        let mut state = ConsoleState::default();
+        assert!(state.refresh_snapshot_if_needed(&ring));
+        assert_eq!(state.cached_revision, ring.revision());
+        assert!(!state.refresh_snapshot_if_needed(&ring));
+    }
+
+    #[test]
+    fn refresh_filter_reruns_on_filter_change() {
+        let mut state = ConsoleState {
+            cached: vec![
+                Arc::new(crate::logs::LogEntry {
+                    timestamp_unix_ms: 1,
+                    level: LogLevel::Info,
+                    target: "t".into(),
+                    message: "info-msg".into(),
+                }),
+                Arc::new(crate::logs::LogEntry {
+                    timestamp_unix_ms: 2,
+                    level: LogLevel::Warn,
+                    target: "t".into(),
+                    message: "warn-msg".into(),
+                }),
+            ],
+            cached_revision: 0,
+            filter: LevelFilter::default(),
+            ..Default::default()
+        };
+        state.refresh_filter_if_needed(true);
+        assert_eq!(state.filtered, vec![0, 1]);
+
+        state.filter =
+            LevelFilter { trace: false, debug: false, info: false, warn: true, error: false };
+        state.refresh_filter_if_needed(false);
+        assert_eq!(state.filtered, vec![1]);
+
+        let before = state.filtered.clone();
+        state.refresh_filter_if_needed(false);
+        assert_eq!(state.filtered, before);
+    }
+
+    #[test]
+    fn paints_empty_without_a_window() {
+        let ctx = egui::Context::default();
+        let mut state = ConsoleState::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(ui, &vect_theme::NXT_DARK, &mut state);
+        })
+        .drop_without_applying_deltas();
+        assert!(state.filtered.is_empty());
+    }
+
+    #[test]
+    fn short_target_keeps_vect_prefix_accented() {
+        let tokens = vect_theme::NXT_DARK;
+        let (name, _) = short_target("vect_ui::app", &tokens);
+        assert_eq!(name, "vect_ui::app");
+        let (deep, _) = short_target("wgpu_core::device::global::something", &tokens);
+        assert_eq!(deep, "…::global::something");
+    }
+}
