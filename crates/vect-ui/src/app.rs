@@ -59,6 +59,7 @@ pub struct App {
     project_modal: ProjectModalState,
     console_open: bool,
     console_state: ConsoleState,
+    graph_open: bool,
     analysis: AnalysisState,
     confirm: ConfirmState,
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
@@ -92,6 +93,7 @@ impl App {
             project_modal: ProjectModalState::default(),
             console_open: false,
             console_state: ConsoleState::default(),
+            graph_open: false,
             analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
@@ -203,17 +205,13 @@ impl App {
         // strip the status bar owns (same order as E-NxT MainShell).
         let status_line = self.status_line();
         let locale = self.locale();
-        let strip_clicked = StatusBar {
+        StatusBar {
             version: status_bar::crate_version(),
             status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
             console_open: &mut self.console_open,
-            analysis: Some(&self.analysis),
             locale,
         }
         .show(ui, tokens);
-        if strip_clicked {
-            self.analysis.hud_open = !self.analysis.hud_open;
-        }
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
@@ -234,7 +232,7 @@ impl App {
         self.show_settings(ui, tokens);
         self.show_project(ui, tokens);
         self.show_console(ui, tokens);
-        self.show_analysis(ui, tokens);
+        self.show_graph(ui, tokens);
         {
             let ctx = ui.ctx().clone();
             if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm, locale) {
@@ -409,33 +407,41 @@ impl App {
         }
     }
 
-    fn show_analysis(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
-        if !ui.ctx().text_edit_focused() && ui.ctx().input(|i| i.key_pressed(egui::Key::F9)) {
-            self.analysis.hud_open = !self.analysis.hud_open;
+    fn show_graph(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !ui.ctx().text_edit_focused() && ui.ctx().input(|i| i.key_pressed(egui::Key::F3)) {
+            self.graph_open = !self.graph_open;
         }
-        if !self.analysis.hud_open {
+        if !self.graph_open {
             return;
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
         let mut is_open = true;
+        let mut click: Option<u64> = None;
         crate::modal::show_tool_window(
             &ctx,
-            "vect_analysis_hud",
-            crate::analysis::HUD_POS,
-            crate::analysis::HUD_SIZE,
-            crate::analysis::HUD_MIN,
-            crate::analysis::HUD_MAX,
+            "vect_graph_v1",
+            [80.0, 60.0],
+            [720.0, 520.0],
+            [420.0, 280.0],
+            [1400.0, 900.0],
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(Key::AnalysisHudTitle)) {
+                if crate::modal::paint_modal_title(ui, locale.t(Key::PaneGraph)) {
                     is_open = false;
                 }
-                crate::analysis::show_hud(ui, tokens, locale, &self.analysis);
+                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    let fill = ui.available_size();
+                    ui.set_min_size(fill);
+                    graph_pane(ui, &self.view, locale, &mut click);
+                });
             },
         );
+        if let Some(start) = click {
+            self.view.select_graph_block(start);
+        }
         if !is_open {
-            self.analysis.hud_open = false;
+            self.graph_open = false;
         }
     }
 
@@ -874,6 +880,7 @@ impl App {
 
     fn workspace(&mut self, ui: &mut Ui) {
         self.image_tabs(ui);
+        self.paint_ida_strip(ui);
         if let Some(err) = &self.error {
             ui.add_space(4.0);
             Frame::new()
@@ -914,6 +921,24 @@ impl App {
         if let Some(addr) = click_h {
             self.view.select_listing(addr);
         }
+    }
+
+
+    fn paint_ida_strip(&mut self, ui: &mut Ui) {
+        let tokens = &vect_theme::NXT_DARK;
+        let locale = self.locale();
+        let spans: Vec<(u64, f32)> = match self.view.current_functions() {
+            Some(LoadState::Ready(rows)) => rows
+                .iter()
+                .map(|r| {
+                    // Weight by gap to next function when known; else unit.
+                    (r.rva, 1.0)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let current = self.view.current_row().map(|r| r.rva);
+        crate::analysis::paint_ida_nav_bar(ui, tokens, locale, &self.analysis, &spans, current);
     }
 
     fn image_tabs(&mut self, ui: &mut Ui) {
@@ -976,6 +1001,18 @@ impl App {
                         self.view.select_tab(*id);
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let open = self.graph_open;
+                    let label = self.locale().t(Key::PaneGraph);
+                    let text = if open { format!("▾ {label}") } else { format!("▸ {label}") };
+                    if ui
+                        .add(egui::Button::new(RichText::new(text).size(12.0)).frame(false))
+                        .on_hover_text("F3")
+                        .clicked()
+                    {
+                        self.graph_open = !self.graph_open;
+                    }
+                });
             });
         });
     }
@@ -1485,11 +1522,13 @@ fn c_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u32>) {
     }
 }
 
-const CFG_NODE_W: f32 = 120.0;
-const CFG_NODE_H: f32 = 28.0;
-const CFG_GAP_X: f32 = 36.0;
-const CFG_GAP_Y: f32 = 22.0;
-const CFG_MARGIN: f32 = 8.0;
+const CFG_NODE_W: f32 = 280.0;
+const CFG_LINE_H: f32 = 14.0;
+const CFG_NODE_PAD: f32 = 6.0;
+const CFG_GAP_X: f32 = 48.0;
+const CFG_GAP_Y: f32 = 28.0;
+const CFG_MARGIN: f32 = 12.0;
+const CFG_MAX_LINES: usize = 12;
 
 fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
     match view.current_snapshot() {
@@ -1511,38 +1550,72 @@ fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64
             let highlighted = view.highlighted_listing_addrs();
             let entry_id = snap.cfg_entry;
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                draw_cfg(ui, &layout, highlighted, entry_id, click);
+                draw_cfg(
+                    ui,
+                    &layout,
+                    &snap.cfg,
+                    &snap.listing_insns,
+                    highlighted,
+                    entry_id,
+                    click,
+                );
             });
         }
     }
 }
 
-fn cfg_node_rect(origin: egui::Pos2, x: u16, y: usize) -> egui::Rect {
+fn cfg_node_size(insn_lines: usize) -> egui::Vec2 {
+    let lines = insn_lines.clamp(1, CFG_MAX_LINES) + 1; // +1 header addr
+    egui::vec2(
+        CFG_NODE_W,
+        CFG_NODE_PAD * 2.0 + lines as f32 * CFG_LINE_H,
+    )
+}
+
+fn cfg_node_rect(origin: egui::Pos2, x: u16, y: usize, heights: &[f32]) -> egui::Rect {
+    let y_off: f32 = heights.iter().take(y).sum::<f32>() + y as f32 * CFG_GAP_Y;
+    let h = heights.get(y).copied().unwrap_or(CFG_LINE_H * 2.0);
     let min = origin
         + egui::vec2(
             CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X),
-            CFG_MARGIN + y as f32 * (CFG_NODE_H + CFG_GAP_Y),
+            CFG_MARGIN + y_off,
         );
-    egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, CFG_NODE_H))
+    egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, h))
 }
 
 fn cfg_edge_color(kind: crate::view::CfgEdgeKind) -> egui::Color32 {
     use crate::view::CfgEdgeKind::*;
     match kind {
         Taken => ok(),
-        Fall => accent(),
-        Uncond => hero_crest(),
+        Fall => danger(),
+        Uncond => accent(),
         Back => warn(),
     }
+}
+
+fn block_lines<'a>(
+    insns: &'a [crate::view::ListingInsn],
+    start: u64,
+    end: u64,
+) -> Vec<&'a crate::view::ListingInsn> {
+    insns
+        .iter()
+        .filter(|i| i.addr >= start && i.addr < end)
+        .take(CFG_MAX_LINES)
+        .collect()
 }
 
 fn draw_cfg(
     ui: &mut Ui,
     layout: &crate::view::CfgLayout,
+    blocks: &[crate::view::CfgBlock],
+    insns: &[crate::view::ListingInsn],
     highlighted: &[u64],
     entry_id: Option<u32>,
     click: &mut Option<u64>,
 ) {
+    let by_id: std::collections::BTreeMap<u32, &crate::view::CfgBlock> =
+        blocks.iter().map(|b| (b.id, b)).collect();
     let rows = layout.nodes.iter().map(|n| n.y).max().unwrap_or(0).saturating_add(1);
     let cols = layout
         .nodes
@@ -1551,15 +1624,32 @@ fn draw_cfg(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
+
+    // Per-layer max node height (variable with insn count).
+    let mut layer_h = vec![CFG_LINE_H * 2.0; rows];
+    for node in &layout.nodes {
+        let lines = by_id
+            .get(&node.id)
+            .map(|b| block_lines(insns, b.start, b.end).len())
+            .unwrap_or(0);
+        let h = cfg_node_size(lines).y;
+        if let Some(slot) = layer_h.get_mut(node.y) {
+            *slot = (*slot).max(h);
+        }
+    }
+
+    let total_h: f32 = layer_h.iter().sum::<f32>()
+        + rows.saturating_sub(1) as f32 * CFG_GAP_Y
+        + CFG_MARGIN * 2.0;
     let size = egui::vec2(
         CFG_MARGIN * 2.0 + cols as f32 * (CFG_NODE_W + CFG_GAP_X) - CFG_GAP_X,
-        CFG_MARGIN * 2.0 + rows as f32 * (CFG_NODE_H + CFG_GAP_Y) - CFG_GAP_Y,
+        total_h.max(1.0),
     );
     let (canvas, _) = ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::hover());
     let origin = canvas.min;
     let mut rect_of = BTreeMap::new();
     for node in &layout.nodes {
-        rect_of.insert(node.id, cfg_node_rect(origin, node.x, node.y));
+        rect_of.insert(node.id, cfg_node_rect(origin, node.x, node.y, &layer_h));
     }
     for (ei, edge) in layout.edges.iter().enumerate() {
         let Some(from) = rect_of.get(&edge.from) else {
@@ -1569,9 +1659,15 @@ fn draw_cfg(
             continue;
         };
         let color = cfg_edge_color(edge.kind);
-        let stroke = Stroke::new(if edge.kind == crate::view::CfgEdgeKind::Back { 1.5 } else { 1.25 }, color);
-        // Orthogonal route: down → sideways → down. Nudge mid-Y per edge to reduce overlaps.
-        let nudge = ((ei % 5) as f32 - 2.0) * 3.0;
+        let stroke = Stroke::new(
+            if matches!(edge.kind, crate::view::CfgEdgeKind::Back) {
+                1.6
+            } else {
+                1.35
+            },
+            color,
+        );
+        let nudge = ((ei % 5) as f32 - 2.0) * 4.0;
         let y1 = from.bottom();
         let y2 = to.top();
         let mid_y = (y1 + y2) * 0.5 + nudge;
@@ -1586,10 +1682,20 @@ fn draw_cfg(
         let Some(&rect) = rect_of.get(&node.id) else {
             continue;
         };
+        let block = by_id.get(&node.id).copied();
+        let lines = block
+            .map(|b| block_lines(insns, b.start, b.end))
+            .unwrap_or_default();
         let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
-        let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
+        let on = highlighted
+            .iter()
+            .any(|&addr| (node.start..node.end).contains(&addr));
         let is_entry = entry_id == Some(node.id);
-        let fill = if on || resp.hovered() { selection() } else { chrome_bg() };
+        let fill = if on || resp.hovered() {
+            selection()
+        } else {
+            chrome_bg()
+        };
         let stroke = if is_entry {
             Stroke::new(2.0, ok())
         } else if on {
@@ -1597,22 +1703,47 @@ fn draw_cfg(
         } else {
             Stroke::new(1.0, hair())
         };
-        ui.painter().rect(rect, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside);
-        let label = if is_entry {
+        ui.painter()
+            .rect(rect, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
+        let mut ty = rect.top() + CFG_NODE_PAD + CFG_LINE_H * 0.5;
+        let header = if is_entry {
             format!("EP {:#x}", node.start)
         } else {
             format!("{:#x}", node.start)
         };
         ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::monospace(if is_entry { 10.0 } else { 11.0 }),
-            if is_entry { ok() } else if on { warn() } else { ink_dim() },
+            egui::pos2(rect.left() + CFG_NODE_PAD, ty),
+            Align2::LEFT_CENTER,
+            header,
+            FontId::monospace(11.0),
+            if is_entry { ok() } else { ink() },
         );
+        ty += CFG_LINE_H;
+        for insn in &lines {
+            let line = format!("{:#x}  {}", insn.addr, insn.text);
+            ui.painter().text(
+                egui::pos2(rect.left() + CFG_NODE_PAD, ty),
+                Align2::LEFT_CENTER,
+                truncate_graph_line(&line, 42),
+                FontId::monospace(10.0),
+                if on { warn() } else { ink_dim() },
+            );
+            ty += CFG_LINE_H;
+        }
         if resp.clicked() {
             *click = Some(node.start);
         }
+    }
+}
+
+fn truncate_graph_line(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
     }
 }
 

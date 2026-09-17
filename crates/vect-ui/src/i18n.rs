@@ -225,9 +225,6 @@ pub enum Key {
     HubRemoveConfirm,
     AnalysisBusy,
     AnalysisIdle,
-    AnalysisLog,
-    AnalysisHudTitle,
-    AnalysisHudHint,
     AnalysisPhaseReading,
     AnalysisPhaseParsing,
     AnalysisPhaseFunctions,
@@ -352,9 +349,6 @@ impl Key {
         Self::HubRemoveConfirm,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
-        Self::AnalysisLog,
-        Self::AnalysisHudTitle,
-        Self::AnalysisHudHint,
         Self::AnalysisPhaseReading,
         Self::AnalysisPhaseParsing,
         Self::AnalysisPhaseFunctions,
@@ -492,9 +486,6 @@ impl Key {
             Self::HubRemoveConfirm => ("Убрать семпл из проекта? Файл на диске останется.", "Remove the sample from the project? The file on disk stays."),
             Self::AnalysisBusy => ("Анализ", "Analyzing"),
             Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
-            Self::AnalysisLog => ("Журнал", "Log"),
-            Self::AnalysisHudTitle => ("Анализ", "Analysis"),
-            Self::AnalysisHudHint => ("F9 — окно прогресса анализа", "F9 — analysis progress HUD"),
             Self::AnalysisPhaseReading => ("Чтение", "Reading"),
             Self::AnalysisPhaseParsing => ("Разбор", "Parsing"),
             Self::AnalysisPhaseFunctions => ("Функции", "Functions"),
@@ -561,7 +552,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 121);
+        assert_eq!(Key::ALL.len(), 118);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

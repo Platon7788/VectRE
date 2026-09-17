@@ -91,14 +91,13 @@ pub struct ActiveAnalysis {
 
 #[derive(Debug)]
 pub struct AnalysisState {
-    pub hud_open: bool,
     pub current: Option<ActiveAnalysis>,
     pub log: VecDeque<String>,
 }
 
 impl Default for AnalysisState {
     fn default() -> Self {
-        Self { hud_open: false, current: None, log: VecDeque::new() }
+        Self { current: None, log: VecDeque::new() }
     }
 }
 
@@ -113,10 +112,7 @@ impl AnalysisState {
             detail,
             started: Instant::now(),
         });
-        // Auto-show HUD for open/functions; Snapshot/Search stay quiet unless F9.
-        if matches!(task, AnalysisTask::Open | AnalysisTask::Functions { .. }) {
-            self.hud_open = true;
-        }
+        // Progress is shown on the IDA-like strip under sample tabs (no HUD).
     }
 
     pub fn update_phase(&mut self, phase: AnalysisPhase, frac: Option<f32>, detail: impl Into<String>) {
@@ -153,132 +149,112 @@ impl AnalysisState {
     }
 }
 
-/// Compact strip for the status bar: bar + phase label. Click toggles HUD.
-/// Returns `true` when the strip was clicked.
-pub(crate) fn paint_status_strip(
+
+
+/// IDA-like strip under sample tabs: analysis progress while busy, else a
+/// coarse function map with the current RVA marked.
+pub(crate) fn paint_ida_nav_bar(
     ui: &mut Ui,
     tokens: &Tokens,
     locale: Locale,
     state: &AnalysisState,
-    bar_rect: egui::Rect,
-) -> bool {
-    let Some(cur) = &state.current else {
-        return false;
-    };
+    function_spans: &[(u64, f32)],
+    current_rva: Option<u64>,
+) {
+    let height = 14.0;
+    let (rect, _resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        Sense::hover(),
+    );
     let painter = ui.painter();
-    let track = egui::Rect::from_min_size(
-        egui::pos2(bar_rect.left(), bar_rect.center().y - 3.0),
-        egui::vec2(bar_rect.width().min(140.0), 6.0),
-    );
-    painter.rect_filled(track, 3.0, tokens.hair.to_color32());
-    let fill_w = (track.width() * cur.frac).max(4.0);
-    let fill = egui::Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
-    painter.rect_filled(fill, 3.0, tokens.hero_crest.to_color32());
-
-    let phase = locale.t(cur.phase.key());
-    let label = if cur.detail.is_empty() {
-        format!("{} · {}", locale.t(Key::AnalysisBusy), phase)
-    } else {
-        let detail = if cur.detail.len() > 28 {
-            format!("{}…", &cur.detail.chars().take(27).collect::<String>())
-        } else {
-            cur.detail.clone()
-        };
-        format!("{} · {} · {}", locale.t(Key::AnalysisBusy), phase, detail)
-    };
-    let text_pos = egui::pos2(track.right() + 8.0, bar_rect.center().y);
-    painter.text(
-        text_pos,
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(11.0),
-        tokens.ink_dim.to_color32(),
+    painter.rect_filled(rect, 0.0, tokens.chrome.to_color32());
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(1.0, tokens.hair.to_color32()),
     );
 
-    let hit = egui::Rect::from_min_max(
-        egui::pos2(track.left(), bar_rect.top()),
-        egui::pos2(bar_rect.right().min(track.right() + 200.0), bar_rect.bottom()),
-    );
-    let resp = ui
-        .interact(hit, ui.id().with("vect_analysis_strip"), Sense::click())
-        .on_hover_text(locale.t(Key::AnalysisHudHint));
-    resp.clicked()
-}
-
-/// Body of the floating Analysis HUD (title painted by caller).
-pub(crate) fn show_hud(ui: &mut Ui, tokens: &Tokens, locale: Locale, state: &AnalysisState) {
-    Frame::NONE.inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-        if let Some(cur) = &state.current {
-            ui.label(
-                RichText::new(locale.t(Key::AnalysisBusy))
-                    .size(12.0)
-                    .color(tokens.ink_dim.to_color32())
-                    .strong(),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(locale.t(cur.phase.key()))
-                    .size(14.0)
-                    .color(tokens.ink.to_color32()),
-            );
-            if !cur.detail.is_empty() {
-                ui.label(
-                    RichText::new(&cur.detail)
-                        .size(11.0)
-                        .color(tokens.muted.to_color32()),
-                );
-            }
-            ui.add_space(8.0);
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 8.0),
-                Sense::hover(),
-            );
-            ui.painter().rect_filled(rect, 4.0, tokens.hair.to_color32());
-            let fw = (rect.width() * cur.frac).max(4.0);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.min, egui::vec2(fw, rect.height())),
-                4.0,
-                tokens.hero_crest.to_color32(),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("{:.0}% - {} ms", cur.frac * 100.0, cur.started.elapsed().as_millis()))
-                    .size(11.0)
-                    .color(tokens.muted.to_color32()),
-            );
-        } else {
-            ui.label(
-                RichText::new(locale.t(Key::AnalysisIdle))
-                    .size(13.0)
-                    .color(tokens.muted.to_color32()),
-            );
-        }
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(locale.t(Key::AnalysisLog))
-                .size(11.0)
-                .color(tokens.muted.to_color32())
-                .strong(),
+    if let Some(cur) = &state.current {
+        // Busy: solid track + crest fill + phase label.
+        let pad = 4.0;
+        let track = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + pad, rect.center().y - 3.0),
+            egui::pos2(rect.right() - pad, rect.center().y + 3.0),
         );
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
-            for line in state.log.iter().rev() {
-                ui.label(RichText::new(line).size(11.0).monospace().color(tokens.ink_dim.to_color32()));
+        painter.rect_filled(track, 2.0, tokens.hair.to_color32());
+        let fw = (track.width() * cur.frac).max(3.0);
+        painter.rect_filled(
+            egui::Rect::from_min_size(track.min, egui::vec2(fw, track.height())),
+            2.0,
+            tokens.hero_crest.to_color32(),
+        );
+        let label = format!(
+            "{} · {}",
+            locale.t(Key::AnalysisBusy),
+            locale.t(cur.phase.key())
+        );
+        painter.text(
+            egui::pos2(track.left() + 6.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.0),
+            tokens.ink.to_color32(),
+        );
+        return;
+    }
+
+    if function_spans.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            locale.t(Key::AnalysisIdle),
+            FontId::proportional(10.0),
+            tokens.muted.to_color32(),
+        );
+        return;
+    }
+
+    let total: f32 = function_spans.iter().map(|(_, w)| *w).sum::<f32>().max(1.0);
+    let mut x = rect.left();
+    for &(rva, w) in function_spans {
+        let ww = (rect.width() * (w / total)).max(1.0);
+        let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), egui::vec2(ww, height - 4.0));
+        let color = if Some(rva) == current_rva {
+            tokens.hero_crest.to_color32()
+        } else {
+            tokens.accent.alpha(140).to_color32()
+        };
+        painter.rect_filled(seg, 0.0, color);
+        x += ww;
+    }
+    if let Some(rva) = current_rva {
+        // caret at current function start
+        let mut x = rect.left();
+        for &(frva, w) in function_spans {
+            let ww = (rect.width() * (w / total)).max(1.0);
+            if frva == rva {
+                let cx = x + ww * 0.5;
+                painter.line_segment(
+                    [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
+                    egui::Stroke::new(1.5, tokens.warn.to_color32()),
+                );
+                break;
             }
-        });
-    });
+            x += ww;
+        }
+    }
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn begin_opens_hud_and_finish_clears() {
+    fn begin_and_finish_clears() {
         let mut s = AnalysisState::default();
         s.begin(AnalysisTask::Open, AnalysisPhase::Reading, "a.exe");
         assert!(s.is_busy());
-        assert!(s.hud_open);
         s.update_phase(AnalysisPhase::Functions, Some(0.4), "funcs");
         assert_eq!(s.current.as_ref().unwrap().frac, 0.4);
         s.finish();
