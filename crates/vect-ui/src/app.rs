@@ -3004,10 +3004,10 @@ mod tests {
     fn switching_language_updates_lookups_without_restart() {
         let mut app = App::new(|| {});
         app.settings.application.language = Locale::En;
-        assert_eq!(app.locale().t(Key::FunctionsHeader), "FUNCTIONS");
+        assert_eq!(app.locale().t(Key::SymbolsHeader), "Symbols");
         assert_eq!(app.locale().t(Key::LibraryProject), "PROJECT");
         app.settings.application.language = Locale::Ru;
-        assert_eq!(app.locale().t(Key::FunctionsHeader), "ФУНКЦИИ");
+        assert_eq!(app.locale().t(Key::SymbolsHeader), "Символы");
         assert_eq!(app.locale().t(Key::LibraryProject), "ПРОЕКТ");
     }
 

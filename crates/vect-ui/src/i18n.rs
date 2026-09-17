@@ -149,8 +149,6 @@ pub enum Key {
     PaneC,
     PaneHex,
     LibraryProject,
-    LibrarySamples,
-    FunctionsHeader,
     SymbolsHeader,
     SectionsHeader,
     SectionsEmpty,
@@ -198,7 +196,6 @@ pub enum Key {
     ProjectTitle,
     ProjectRecent,
     ProjectRecentEmpty,
-    ProjectNew,
     ProjectCreate,
     SettingsBrowse,
     HomeTitle,
@@ -218,7 +215,6 @@ pub enum Key {
     SettingsMcpCopyCmd,
     SettingsMcpHint,
     HubProjects,
-    HubCurrent,
     HubClose,
     HubDelete,
     HubDeleteConfirm,
@@ -320,8 +316,6 @@ impl Key {
         Self::PaneC,
         Self::PaneHex,
         Self::LibraryProject,
-        Self::LibrarySamples,
-        Self::FunctionsHeader,
         Self::SymbolsHeader,
         Self::SectionsHeader,
         Self::SectionsEmpty,
@@ -369,7 +363,6 @@ impl Key {
         Self::ProjectTitle,
         Self::ProjectRecent,
         Self::ProjectRecentEmpty,
-        Self::ProjectNew,
         Self::ProjectCreate,
         Self::SettingsBrowse,
         Self::HomeTitle,
@@ -389,7 +382,6 @@ impl Key {
         Self::SettingsMcpCopyCmd,
         Self::SettingsMcpHint,
         Self::HubProjects,
-        Self::HubCurrent,
         Self::HubClose,
         Self::HubDelete,
         Self::HubDeleteConfirm,
@@ -502,8 +494,6 @@ impl Key {
             Self::PaneC => ("C", "C"),
             Self::PaneHex => ("Hex", "Hex"),
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
-            Self::LibrarySamples => ("СЭМПЛЫ", "SAMPLES"),
-            Self::FunctionsHeader => ("ФУНКЦИИ", "FUNCTIONS"),
             Self::SymbolsHeader => ("Символы", "Symbols"),
             Self::SectionsHeader => ("Секции", "Sections"),
             Self::SectionsEmpty => ("Нет секций", "No sections"),
@@ -572,7 +562,6 @@ impl Key {
             Self::ProjectTitle => ("Проект", "Project"),
             Self::ProjectRecent => ("Недавние", "Recent"),
             Self::ProjectRecentEmpty => ("Пока нет недавних проектов", "No recent projects yet"),
-            Self::ProjectNew => ("Новый проект", "New project"),
             Self::ProjectCreate => ("Создать", "Create"),
             Self::SettingsBrowse => ("Обзор…", "Browse…"),
             Self::HomeTitle => ("Нет открытых образов", "No images open"),
@@ -607,7 +596,6 @@ impl Key {
                 "Server is the separate vectre-mcp process. The GUI does not spawn it yet; copy the URL or mcp.json into Cursor/Claude.",
             ),
             Self::HubProjects => ("Проекты", "Projects"),
-            Self::HubCurrent => ("Текущий", "Current"),
             Self::HubClose => ("Закрыть", "Close"),
             Self::HubDelete => ("Удалить файл…", "Delete file…"),
             Self::HubDeleteConfirm => (
@@ -747,7 +735,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 165);
+        assert_eq!(Key::ALL.len(), 161);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
@@ -758,12 +746,10 @@ mod tests {
 
     #[test]
     fn sample_lookups_are_not_mixed() {
-        assert_eq!(Locale::En.t(Key::FunctionsHeader), "FUNCTIONS");
-        assert_eq!(Locale::Ru.t(Key::FunctionsHeader), "ФУНКЦИИ");
+        assert_eq!(Locale::En.t(Key::SymbolsHeader), "Symbols");
+        assert_eq!(Locale::Ru.t(Key::SymbolsHeader), "Символы");
         assert_eq!(Locale::En.t(Key::LibraryProject), "PROJECT");
         assert_eq!(Locale::Ru.t(Key::LibraryProject), "ПРОЕКТ");
-        assert_eq!(Locale::En.t(Key::LibrarySamples), "SAMPLES");
-        assert_eq!(Locale::Ru.t(Key::LibrarySamples), "СЭМПЛЫ");
         assert_eq!(Locale::En.t(Key::SearchHint), "search");
         assert_eq!(Locale::Ru.t(Key::SearchHint), "поиск");
         assert_eq!(Locale::En.t(Key::StateComputing), "computing");
