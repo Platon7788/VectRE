@@ -5,8 +5,10 @@
 //!
 //! Idle cost is one atomic load. Visible rows only via `ScrollArea::show_rows`.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use egui::{Align, Align2, CornerRadius, FontId, Layout, RichText, ScrollArea, Sense, Ui};
 use vect_theme::Tokens;
@@ -30,6 +32,13 @@ pub struct ConsoleState {
     cached_revision: u64,
     filtered: Vec<u32>,
     filtered_for: Option<LevelFilter>,
+    /// Selected rows by snapshot index into `cached`.
+    selected: BTreeSet<usize>,
+    /// Anchor for shift-click ranges (filtered row index).
+    select_anchor: Option<usize>,
+    /// Session autosave file (created on first write when enabled).
+    autosave_path: Option<PathBuf>,
+    autosave_written_rev: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +105,13 @@ impl ConsoleState {
 }
 
 /// Draw the console body (below the shared title strip).
-pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Locale) {
+pub fn show(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    state: &mut ConsoleState,
+    locale: Locale,
+    autosave_logs: bool,
+) {
     ui.ctx().request_repaint_after(REPAINT_INTERVAL);
 
     let Some(ring) = logs::global_ring() else {
@@ -104,24 +119,46 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Loca
         return;
     };
 
+    // Ctrl+A / Ctrl+C while console focused.
+    let (ctrl_a, ctrl_c) = ui.ctx().input(|i| {
+        (
+            i.key_pressed(egui::Key::A) && i.modifiers.command,
+            i.key_pressed(egui::Key::C) && i.modifiers.command,
+        )
+    });
+
     toolbar(ui, tokens, state, ring, locale);
     ui.add_space(4.0);
     ui.separator();
 
     let snapshot_changed = state.refresh_snapshot_if_needed(ring);
     state.refresh_filter_if_needed(snapshot_changed);
+    if autosave_logs {
+        state.tick_autosave(ring);
+    } else {
+        state.autosave_path = None;
+        state.autosave_written_rev = 0;
+    }
 
-    // Consume the remaining window, not the desired-content height. The
-    // old `add_space(available_height() * 0.4)` spacer treated an
-    // unconstrained max-rect as "huge", shoved the empty label to an
-    // edge, and left the log list as a short strip when the user resized.
+    if ctrl_a && !state.filtered.is_empty() {
+        state.selected.clear();
+        for &snap in &state.filtered {
+            state.selected.insert(snap as usize);
+        }
+    }
+    if ctrl_c {
+        copy_selection(ui.ctx(), state);
+    }
+
     let remaining = ui.available_size().max(egui::vec2(1.0, 1.0));
+    let mut clicked: Option<(usize, usize, bool, bool)> = None; // filtered_idx, snap_idx, ctrl, shift
     ui.allocate_ui_with_layout(remaining, Layout::top_down(Align::Min), |ui| {
         if state.filtered.is_empty() {
             empty_placeholder(ui, tokens, locale);
             return;
         }
         let total_rows = state.filtered.len();
+        let selected = state.selected.clone();
         ScrollArea::vertical()
             .id_salt("vect_console_rows")
             .auto_shrink([false, false])
@@ -130,10 +167,39 @@ pub fn show(ui: &mut Ui, tokens: &Tokens, state: &mut ConsoleState, locale: Loca
                 for row_idx in range {
                     let snap_idx = state.filtered[row_idx] as usize;
                     let entry = &state.cached[snap_idx];
-                    row(ui, tokens, entry, row_idx);
+                    let on = selected.contains(&snap_idx);
+                    let resp = row(ui, tokens, entry, row_idx, on);
+                    if resp.clicked() {
+                        let (ctrl, shift) = ui.ctx().input(|i| (i.modifiers.command, i.modifiers.shift));
+                        clicked = Some((row_idx, snap_idx, ctrl, shift));
+                    }
                 }
             });
     });
+
+    if let Some((row_idx, snap_idx, ctrl, shift)) = clicked {
+        if shift {
+            let anchor = state.select_anchor.unwrap_or(row_idx);
+            let (a, b) = if anchor <= row_idx { (anchor, row_idx) } else { (row_idx, anchor) };
+            if !ctrl {
+                state.selected.clear();
+            }
+            for i in a..=b {
+                if let Some(&snap) = state.filtered.get(i) {
+                    state.selected.insert(snap as usize);
+                }
+            }
+        } else if ctrl {
+            if !state.selected.insert(snap_idx) {
+                state.selected.remove(&snap_idx);
+            }
+            state.select_anchor = Some(row_idx);
+        } else {
+            state.selected.clear();
+            state.selected.insert(snap_idx);
+            state.select_anchor = Some(row_idx);
+        }
+    }
 }
 
 fn toolbar(
@@ -164,16 +230,34 @@ fn toolbar(
             ui.spacing_mut().item_spacing.x = 8.0;
             if ui.button(locale.t(Key::ConsoleClear)).clicked() {
                 ring.clear();
+                state.selected.clear();
+            }
+            if ui
+                .button(locale.t(Key::ConsoleExport))
+                .on_hover_text(locale.t(Key::ConsoleExportHint))
+                .clicked()
+            {
+                export_log(state);
             }
             let total = ring.len();
-            ui.label(
-                RichText::new(locale.console_entries(total)).color(tokens.ink_dim.to_color32()),
-            );
+            let sel_n = state.selected.len();
+            let label = if sel_n == 0 {
+                locale.console_entries(total)
+            } else {
+                format!("{sel_n} / {}", locale.console_entries(total))
+            };
+            ui.label(RichText::new(label).color(tokens.ink_dim.to_color32()));
         });
     });
 }
 
-fn row(ui: &mut Ui, tokens: &Tokens, entry: &LogEntry, row_idx: usize) {
+fn row(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    entry: &LogEntry,
+    row_idx: usize,
+    selected: bool,
+) -> egui::Response {
     use egui::{Color32, Label, Layout};
 
     const COL_TIME: f32 = 96.0;
@@ -181,7 +265,9 @@ fn row(ui: &mut Ui, tokens: &Tokens, entry: &LogEntry, row_idx: usize) {
     const COL_TARGET: f32 = 180.0;
     const CELL_GAP: f32 = 8.0;
 
-    let stripe_bg = if row_idx.is_multiple_of(2) {
+    let stripe_bg = if selected {
+        tokens.accent.alpha(60).to_color32()
+    } else if row_idx.is_multiple_of(2) {
         Color32::TRANSPARENT
     } else {
         tokens.hair.alpha(28).to_color32()
@@ -190,44 +276,44 @@ fn row(ui: &mut Ui, tokens: &Tokens, entry: &LogEntry, row_idx: usize) {
     let row_rect = ui.available_rect_before_wrap();
     let row_rect =
         egui::Rect::from_min_size(row_rect.min, egui::Vec2::new(row_rect.width(), ROW_HEIGHT));
+    let resp = ui.interact(row_rect, ui.id().with(("log_row", row_idx)), Sense::click());
     if stripe_bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(row_rect, 0, stripe_bg);
     }
 
-    let hover_text = format!("{}\n\n{}", entry.target, entry.message);
+    let hover_text = format!("{}
+
+{}", entry.target, entry.message);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = CELL_GAP;
-        ui.add_space(4.0);
+        ui.set_min_height(ROW_HEIGHT);
 
-        ui.allocate_ui_with_layout(
-            egui::Vec2::new(COL_TIME, ROW_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new(format_ts(entry.timestamp_unix_ms))
-                        .font(FontId::monospace(11.0))
-                        .color(tokens.ink_dim.to_color32()),
-                );
-            },
+        ui.add_sized(
+            [COL_TIME, ROW_HEIGHT],
+            Label::new(
+                RichText::new(format_ts(entry.timestamp_unix_ms))
+                    .font(FontId::monospace(11.0))
+                    .color(tokens.muted.to_color32()),
+            )
+            .truncate(),
         );
 
         ui.allocate_ui_with_layout(
-            egui::Vec2::new(COL_LEVEL, ROW_HEIGHT),
+            egui::vec2(COL_LEVEL, ROW_HEIGHT),
             Layout::left_to_right(Align::Center),
             |ui| level_badge(ui, entry.level),
         );
 
-        ui.allocate_ui_with_layout(
-            egui::Vec2::new(COL_TARGET, ROW_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                let (name, colour) = short_target(&entry.target, tokens);
-                ui.add(
-                    Label::new(RichText::new(name).font(FontId::monospace(11.0)).color(colour))
-                        .truncate(),
-                );
-            },
+        let (target_short, target_color) = short_target(&entry.target, tokens);
+        ui.add_sized(
+            [COL_TARGET, ROW_HEIGHT],
+            Label::new(
+                RichText::new(target_short)
+                    .font(FontId::proportional(11.0))
+                    .color(target_color),
+            )
+            .truncate(),
         );
 
         let msg_response = ui.add(
@@ -240,7 +326,127 @@ fn row(ui: &mut Ui, tokens: &Tokens, entry: &LogEntry, row_idx: usize) {
         );
         msg_response.on_hover_text(&hover_text);
     });
+
+    resp.on_hover_text(hover_text)
 }
+
+fn format_entry_line(entry: &LogEntry) -> String {
+    format!(
+        "{} {} {} {}",
+        format_ts(entry.timestamp_unix_ms),
+        level_tag(entry.level),
+        entry.target,
+        entry.message
+    )
+}
+
+fn copy_selection(ctx: &egui::Context, state: &ConsoleState) {
+    let lines: Vec<String> = if state.selected.is_empty() {
+        state
+            .filtered
+            .iter()
+            .filter_map(|&i| state.cached.get(i as usize))
+            .map(|e| format_entry_line(e))
+            .collect()
+    } else {
+        state
+            .selected
+            .iter()
+            .filter_map(|&i| state.cached.get(i))
+            .map(|e| format_entry_line(e))
+            .collect()
+    };
+    if !lines.is_empty() {
+        ctx.copy_text(lines.join("\n"));
+    }
+}
+
+fn export_log(state: &ConsoleState) {
+    let lines: Vec<String> = state.cached.iter().map(|e| format_entry_line(e)).collect();
+    let suggested = timestamped_log_name();
+    if let Some(path) = rfd::FileDialog::new()
+        .set_file_name(&suggested)
+        .add_filter("Log", &["log", "txt"])
+        .save_file()
+    {
+        if let Err(err) = std::fs::write(&path, lines.join("\n")) {
+            tracing::error!(error = %err, path = %path.display(), "log export failed");
+        } else {
+            tracing::info!(path = %path.display(), lines = lines.len(), "log exported");
+        }
+    }
+}
+
+fn timestamped_log_name() -> String {
+    // Local wall clock via Windows-friendly formatting from unix ms.
+    let ms = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // Reuse console clock: HH:MM:SS.mmm — for the filename we need D_M_Y_h_m_s.
+    // Convert with a tiny civil-from-unix (UTC). Good enough for log file names.
+    let secs = ms / 1000;
+    let (y, mo, d, h, mi, s) = civil_utc(secs);
+    format!("{d:02}_{mo:02}_{y:04}_{h:02}_{mi:02}_{s:02}.log")
+}
+
+fn civil_utc(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    // Algorithm from civil_from_days (Howard Hinnant), UTC.
+    let z = (secs / 86400) as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let tod = (secs % 86400) as u32;
+    let h = tod / 3600;
+    let mi = (tod % 3600) / 60;
+    let s = tod % 60;
+    (y as i32, m as u32, d as u32, h, mi, s)
+}
+
+fn default_logs_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("logs")))
+        .unwrap_or_else(|| PathBuf::from("logs"))
+}
+
+impl ConsoleState {
+    fn tick_autosave(&mut self, ring: &logs::LogRing) {
+        let rev = ring.revision();
+        if rev == self.autosave_written_rev && self.autosave_path.is_some() {
+            return;
+        }
+        let dir = default_logs_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %err, path = %dir.display(), "cannot create logs dir");
+            return;
+        }
+        if self.autosave_path.is_none() {
+            self.autosave_path = Some(dir.join(timestamped_log_name()));
+        }
+        let Some(path) = self.autosave_path.clone() else {
+            return;
+        };
+        let body: String = self
+            .cached
+            .iter()
+            .map(|e| format_entry_line(e))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Err(err) = std::fs::write(&path, body) {
+            tracing::warn!(error = %err, path = %path.display(), "log autosave failed");
+            return;
+        }
+        self.autosave_written_rev = rev;
+    }
+}
+
 
 fn short_target<'a>(
     target: &'a str,
@@ -296,6 +502,16 @@ fn level_badge(ui: &mut Ui, level: LogLevel) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(3), bg);
     painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+}
+
+fn level_tag(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => "TRACE",
+        LogLevel::Debug => "DEBUG",
+        LogLevel::Info => "INFO",
+        LogLevel::Warn => "WARN",
+        LogLevel::Error => "ERROR",
+    }
 }
 
 fn level_colour(level: LogLevel, tokens: &Tokens) -> egui::Color32 {
@@ -444,7 +660,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = ConsoleState::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En);
+            show(ui, &vect_theme::NXT_DARK, &mut state, Locale::En, false);
         })
         .drop_without_applying_deltas();
         assert!(state.filtered.is_empty());
@@ -476,7 +692,7 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
-                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru);
+                show(ui, &vect_theme::NXT_DARK, &mut state, Locale::Ru, false);
             })
             .drop_without_applying_deltas();
         }

@@ -38,6 +38,8 @@ pub struct ApplicationSettings {
     pub autosave_functions_after_discover: bool,
     /// Persist function index when autoanalyze queue for an image drains.
     pub autosave_functions_after_autoanalyze: bool,
+    /// Append console ring to `program/logs/DD_MM_YYYY_HH_MM_SS.log`.
+    pub autosave_logs: bool,
 }
 
 impl Default for ApplicationSettings {
@@ -50,6 +52,7 @@ impl Default for ApplicationSettings {
             recent_projects: Vec::new(),
             autosave_functions_after_discover: true,
             autosave_functions_after_autoanalyze: true,
+            autosave_logs: false,
         }
     }
 }
@@ -193,6 +196,8 @@ impl Settings {
             doc.get_bool("application", "autosave_functions_after_discover").unwrap_or(true);
         let autosave_functions_after_autoanalyze =
             doc.get_bool("application", "autosave_functions_after_autoanalyze").unwrap_or(true);
+        let autosave_logs =
+            doc.get_bool("application", "autosave_logs").unwrap_or(false);
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         let mcp_enabled = doc.get_bool("mcp", "enabled").unwrap_or(false);
         let mcp_port = doc.get_int("mcp", "port").unwrap_or(7391).clamp(1, 65535) as u16;
@@ -207,6 +212,7 @@ impl Settings {
                 recent_projects,
                 autosave_functions_after_discover,
                 autosave_functions_after_autoanalyze,
+                autosave_logs,
             },
             tiles: TilesSettings { layout },
             mcp: McpSettings {
@@ -260,6 +266,11 @@ impl Settings {
             "application",
             "autosave_functions_after_autoanalyze",
             Value::Bool(self.application.autosave_functions_after_autoanalyze),
+        );
+        doc.set(
+            "application",
+            "autosave_logs",
+            Value::Bool(self.application.autosave_logs),
         );
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
@@ -374,7 +385,7 @@ mod tests {
         assert!(!text.contains("[proxy]"));
         assert_eq!(
             text,
-            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\n"
+            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\n"
         );
     }
 

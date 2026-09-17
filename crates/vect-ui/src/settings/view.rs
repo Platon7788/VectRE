@@ -166,6 +166,21 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
             .font(FontId::proportional(12.0))
             .color(tokens.muted.to_color32()),
     );
+    ui.add_space(12.0);
+    if ui
+        .checkbox(
+            &mut settings.application.autosave_logs,
+            loc.t(Key::SettingsAutosaveLogs),
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.label(
+        RichText::new(loc.t(Key::SettingsAutosaveLogsHint))
+            .font(FontId::proportional(12.0))
+            .color(tokens.muted.to_color32()),
+    );
     changed
 }
 

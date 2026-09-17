@@ -13,6 +13,7 @@ mod app;
 mod chrome;
 mod confirm;
 mod console;
+mod toast;
 mod diag;
 mod event_loop;
 mod gpu;

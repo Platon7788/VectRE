@@ -25,6 +25,7 @@ use crate::nav::{NavAction, NavItem, NavState, ToolToggles};
 use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
+use crate::toast::ToastState;
 use crate::theme::{
     accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection,
     surface, warn,
@@ -117,6 +118,7 @@ pub struct App {
     search_seq: u64,
     last_search: Option<SearchKey>,
     error: Option<String>,
+    toasts: ToastState,
 }
 
 fn format_bytes(n: u64) -> String {
@@ -194,6 +196,7 @@ impl App {
             search_seq: 0,
             last_search: None,
             error: None,
+            toasts: ToastState::default(),
         }
     }
 
@@ -359,6 +362,7 @@ impl App {
         self.show_sample_offer(ui, tokens);
         {
             let ctx = ui.ctx().clone();
+            self.toasts.show(&ctx, tokens);
             if let Some((kind, choice)) = confirm::show(&ctx, &mut self.confirm, locale) {
                 match (kind, choice) {
                     (ConfirmKind::ExitApp, ConfirmChoice::Confirm) => {
@@ -444,7 +448,7 @@ impl App {
                         self.save_settings();
                         self.queue_open(path);
                     }
-                    Err(err) => self.error = Some(err),
+                    Err(err) => self.toasts.push_error(err),
                 }
             }
             ProjectAction::CloseProject => {
@@ -503,7 +507,7 @@ impl App {
                     self.project_modal.rename_to.clear();
                     self.save_settings();
                 }
-                Err(e) => self.error = Some(format!("rename: {e}")),
+                Err(e) => self.toasts.push_error(format!("rename: {e}")),
             },
             ProjectAction::DeleteProject(path) => match std::fs::remove_file(&path) {
                 Ok(()) => {
@@ -518,7 +522,7 @@ impl App {
                     self.project_modal.rename_to.clear();
                     self.save_settings();
                 }
-                Err(e) => self.error = Some(format!("delete: {e}")),
+                Err(e) => self.toasts.push_error(format!("delete: {e}")),
             },
             ProjectAction::Accept => {
                 let focus = self.project_modal.focused_project.clone();
@@ -599,7 +603,13 @@ impl App {
                 egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                     let fill = ui.available_size();
                     ui.set_min_size(fill);
-                    crate::console::show(ui, tokens, &mut self.console_state, locale);
+                    crate::console::show(
+                        ui,
+                        tokens,
+                        &mut self.console_state,
+                        locale,
+                        self.settings.application.autosave_logs,
+                    );
                 });
             },
         );
@@ -1037,12 +1047,12 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        self.error = Some(err.to_string());
+                        self.toasts.push_error(err.to_string());
                         return;
                     }
                 },
                 Err(err) => {
-                    self.error = Some(err.to_string());
+                    self.toasts.push_error(err.to_string());
                     return;
                 }
             }
@@ -1087,7 +1097,8 @@ impl App {
                         now[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
                     );
                     tracing::warn!(image_id, path = %img.path.display(), "{msg}");
-                    self.checksum_warning = Some(msg);
+                    self.toasts.push_warn(msg.clone());
+                self.checksum_warning = Some(msg);
                 } else {
                     self.checksum_warning = None;
                 }
@@ -1095,6 +1106,7 @@ impl App {
             Err(e) => {
                 let msg = format!("не удалось прочитать семпл {}: {e}", img.name);
                 tracing::error!(image_id, "{msg}");
+                self.toasts.push_warn(msg.clone());
                 self.checksum_warning = Some(msg);
             }
         }
@@ -1794,18 +1806,8 @@ impl App {
     fn workspace(&mut self, ui: &mut Ui) {
         self.image_tabs(ui);
         self.paint_ida_strip(ui);
-        if let Some(err) = &self.error {
-            ui.add_space(4.0);
-            Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                ui.label(RichText::new(err).color(danger()));
-            });
-        }
-        if let Some(warn) = &self.checksum_warning {
-            ui.add_space(4.0);
-            Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                ui.label(RichText::new(warn).color(crate::theme::warn()));
-            });
-        }
+        // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
+
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -2062,7 +2064,9 @@ impl App {
             }
             Msg::OpenFailed { err } => {
                 self.analysis.finish();
-                self.error = Some(err);
+                tracing::error!(%err, "open failed");
+                self.toasts.push_error(err);
+                self.error = None;
                 self.invalidate_search();
             }
             Msg::SampleProbed { image_id, probe } => {
@@ -2081,7 +2085,7 @@ impl App {
                     Err(err) => {
                         tracing::error!(image_id, error = %err, "sample probe failed");
                         // Still unlock so the user can dismiss via error path / select again.
-                        self.error = Some(format!("sample probe: {err}"));
+                        self.toasts.push_error(format!("sample probe: {err}"));
                         self.hold_functions_load = false;
                     }
                 }
@@ -3229,11 +3233,12 @@ mod tests {
         });
         app.queue_open(PathBuf::from("no-such-vect-ui-app-open.exe"));
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && app.error.is_none() {
+        while Instant::now() < deadline && app.toasts.is_empty() {
             app.poll_worker();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(app.error.is_some(), "OpenFailed via worker");
+        assert!(!app.toasts.is_empty(), "OpenFailed surfaces as toast");
+        assert!(app.error.is_none(), "no sticky error banner");
         assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
     }
 

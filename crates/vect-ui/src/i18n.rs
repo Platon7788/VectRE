@@ -159,9 +159,10 @@ pub enum Key {
     SettingsAutosaveDiscoverHint,
     SettingsAutosaveAutoanalyze,
     SettingsAutosaveAutoanalyzeHint,
+    SettingsAutosaveLogs,
+    SettingsAutosaveLogsHint,
     SearchHint,
     ColAddr,
-    ColPreview,
     ColName,
     ColRva,
     ColBytes,
@@ -178,6 +179,8 @@ pub enum Key {
     SplashIdle,
     SplashLoading,
     ConsoleClear,
+    ConsoleExport,
+    ConsoleExportHint,
     ConsoleEmpty,
     LevelTrace,
     LevelDebug,
@@ -338,9 +341,10 @@ impl Key {
         Self::SettingsAutosaveDiscoverHint,
         Self::SettingsAutosaveAutoanalyze,
         Self::SettingsAutosaveAutoanalyzeHint,
+        Self::SettingsAutosaveLogs,
+        Self::SettingsAutosaveLogsHint,
         Self::SearchHint,
         Self::ColAddr,
-        Self::ColPreview,
         Self::ColName,
         Self::ColRva,
         Self::ColBytes,
@@ -357,6 +361,8 @@ impl Key {
         Self::SplashIdle,
         Self::SplashLoading,
         Self::ConsoleClear,
+        Self::ConsoleExport,
+        Self::ConsoleExportHint,
         Self::ConsoleEmpty,
         Self::LevelTrace,
         Self::LevelDebug,
@@ -534,13 +540,17 @@ impl Key {
             Self::SettingsAutosaveAutoanalyze => {
                 ("Индекс функций после автоанализа", "Function index after autoanalyze")
             }
+            Self::SettingsAutosaveLogs => ("Автоматически сохранять логи", "Automatically save logs"),
+            Self::SettingsAutosaveLogsHint => (
+                "Писать кольцо консоли в программа/logs/ДД_ММ_ГГГГ_ЧЧ_ММ_СС.log",
+                "Write the console ring to program/logs/DD_MM_YYYY_HH_MM_SS.log",
+            ),
             Self::SettingsAutosaveAutoanalyzeHint => (
                 "Повторить запись индекса, когда очередь light-snapshot опустела.",
                 "Write the function index again when the light-snapshot queue drains.",
             ),
             Self::SearchHint => ("поиск", "search"),
             Self::ColAddr => ("АДРЕС", "ADDR"),
-            Self::ColPreview => ("ПРОСМОТР", "PREVIEW"),
             Self::ColName => ("ИМЯ", "NAME"),
             Self::ColRva => ("RVA", "RVA"),
             Self::ColBytes => ("БАЙТЫ", "BYTES"),
@@ -561,6 +571,8 @@ impl Key {
             }
             Self::SplashIdle => ("Готово", "Ready"),
             Self::SplashLoading => ("Считается", "Computing"),
+            Self::ConsoleExport => ("Экспорт…", "Export…"),
+            Self::ConsoleExportHint => ("Сохранить лог в файл", "Save log to a file"),
             Self::ConsoleClear => ("Очистить", "Clear"),
             Self::ConsoleEmpty => ("Пока нет записей", "No log entries yet"),
             Self::LevelTrace => ("Трассировка", "Trace"),
@@ -771,7 +783,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 173);
+        assert_eq!(Key::ALL.len(), 176);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
