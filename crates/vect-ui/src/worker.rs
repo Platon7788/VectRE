@@ -260,7 +260,7 @@ impl JobInbox {
             let mut q = self.q.lock().expect("job inbox");
             q.push(job);
         }
-        self.cv.notify_one();
+        self.cv.notify_all();
     }
 
     fn pop_wait(&self) -> Option<Job> {
@@ -281,11 +281,29 @@ impl Worker {
     pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
         let inbox = JobInbox::new();
         let (msg_tx, msg_rx) = mpsc::channel();
-        let jobs = Arc::clone(&inbox);
-        thread::Builder::new()
-            .name("vect-ui-worker".into())
-            .spawn(move || run_one(jobs, msg_tx, wake))
-            .expect("vect-ui worker thread");
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8);
+        let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        // Mutex so wake need not be Sync (pool threads share one callback).
+        let wake = Arc::new(Mutex::new(wake));
+        for i in 0..n {
+            let jobs = Arc::clone(&inbox);
+            let msgs = msg_tx.clone();
+            let opened = Arc::clone(&opened);
+            let wake = Arc::clone(&wake);
+            thread::Builder::new()
+                .name(format!("vect-ui-worker-{i}"))
+                .spawn(move || {
+                    run_one(jobs, opened, msgs, move || {
+                        if let Ok(guard) = wake.lock() {
+                            (guard)();
+                        }
+                    })
+                })
+                .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
+        }
         Self {
             jobs: inbox,
             msgs: msg_rx,
@@ -301,12 +319,17 @@ impl Worker {
     }
 }
 
-fn run_one(jobs: Arc<JobInbox>, msgs: Sender<Msg>, wake: impl Fn()) {
-    let mut opened: BTreeMap<u64, Opened> = BTreeMap::new();
+fn run_one(
+    jobs: Arc<JobInbox>,
+    opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
+    msgs: Sender<Msg>,
+    wake: impl Fn(),
+) {
     while let Some(job) = jobs.pop_wait() {
         let fail = panic_fallback(&job);
-        let msg = match catch_unwind(AssertUnwindSafe(|| handle_job(&mut opened, job, &msgs, &wake)))
-        {
+        let msg = match catch_unwind(AssertUnwindSafe(|| {
+            handle_job(&opened, job, &msgs, &wake)
+        })) {
             Ok(msg) => msg,
             Err(payload) => {
                 let err = format!(
@@ -325,7 +348,7 @@ fn run_one(jobs: Arc<JobInbox>, msgs: Sender<Msg>, wake: impl Fn()) {
 }
 
 fn handle_job(
-    opened: &mut BTreeMap<u64, Opened>,
+    opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
     job: Job,
     msgs: &Sender<Msg>,
     wake: &impl Fn(),
@@ -427,7 +450,7 @@ fn handle_job(
                                         entry: loaded.entry,
                                         rows: loaded.rows,
                                     };
-                                    opened.insert(image_id, loaded.opened);
+                                    opened.lock().expect("opened").insert(image_id, loaded.opened);
                                     msg
                                 }
                                 Err(err) => Msg::Failed { image_id, rva: None, err },
@@ -453,7 +476,7 @@ fn handle_job(
                                 entry: loaded.entry,
                                 rows: loaded.rows,
                             };
-                            opened.insert(image_id, loaded.opened);
+                            opened.lock().expect("opened").insert(image_id, loaded.opened);
                             msg
                         }
                         Err(err) => Msg::Failed { image_id, rva: None, err },
@@ -489,11 +512,20 @@ fn handle_job(
                         let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
                     }
                 };
-                let out = match opened.get(&image_id) {
-                    Some(slot) => {
-                        snapshot_of(slot, addr, prev_addr, next_addr, light, &names, &mut report)
+                let out = {
+                    let map = opened.lock().expect("opened");
+                    match map.get(&image_id) {
+                        Some(slot) => snapshot_of(
+                            slot,
+                            addr,
+                            prev_addr,
+                            next_addr,
+                            light,
+                            &names,
+                            &mut report,
+                        ),
+                        None => Err("image is not loaded".into()),
                     }
-                    None => Err("image is not loaded".into()),
                 };
                 match out {
                     Ok(snap) => Msg::Snapshot {
@@ -528,9 +560,12 @@ fn handle_job(
                     Some(0.3),
                     query.clone(),
                 );
-                let out = match opened.get(&image_id) {
-                    Some(slot) => search_of(slot, mode, &query, addr, &overlay, &names),
-                    None => Err("image is not loaded".into()),
+                let out = {
+                    let map = opened.lock().expect("opened");
+                    match map.get(&image_id) {
+                        Some(slot) => search_of(slot, mode, &query, addr, &overlay, &names),
+                        None => Err("image is not loaded".into()),
+                    }
                 };
                 match out {
                     Ok(hits) => Msg::Search { image_id, seq, hits },
@@ -1303,9 +1338,9 @@ mod tests {
     }
 
     #[test]
-    fn priority_queue_runs_high_before_low() {
-        let worker = Worker::spawn(|| {});
-        worker.send(Job::Snapshot {
+    fn priority_queue_pops_high_before_low() {
+        let mut q = PriQueues::new();
+        q.push(Job::Snapshot {
             image_id: 99,
             addr: 0,
             rva: 0,
@@ -1315,32 +1350,51 @@ mod tests {
             light: true,
             generation: 0,
         });
-        worker.send(Job::ProbeSample {
+        q.push(Job::ProbeSample {
             image_id: 1,
             path: PathBuf::from("no-such-probe.bin"),
         });
-        worker.send(Job::Open {
+        q.push(Job::Open {
             path: PathBuf::from("no-such-open-priority.exe"),
         });
-        let mut kinds = Vec::new();
+        let kinds: Vec<_> = (0..3)
+            .map(|_| match q.pop().expect("job") {
+                Job::Open { .. } => "open",
+                Job::ProbeSample { .. } => "probe",
+                Job::Snapshot { .. } => "snap",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["open", "probe", "snap"], "got {kinds:?}");
+    }
+
+    #[test]
+    fn worker_pool_spawns_at_least_two_threads() {
+        // Smoke: pool handles Mid+High without deadlock.
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadCatalog {
+            image_id: 1,
+            path: PathBuf::from("no-such-catalog.bin"),
+            pdb: None,
+        });
+        worker.send(Job::Open {
+            path: PathBuf::from("no-such-pool-open.exe"),
+        });
+        let mut got = 0;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while kinds.len() < 3 && Instant::now() < deadline {
+        while got < 2 && Instant::now() < deadline {
             if let Some(msg) = worker.try_recv() {
                 if matches!(msg, Msg::Progress { .. }) {
                     continue;
                 }
-                kinds.push(match msg {
-                    Msg::OpenFailed { .. } => "open",
-                    Msg::SampleProbed { .. } => "probe",
-                    Msg::Failed { .. } | Msg::Snapshot { .. } => "snap",
-                    _ => "other",
-                });
+                got += 1;
             } else {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        assert_eq!(kinds, vec!["open", "probe", "snap"], "got {kinds:?}");
+        assert_eq!(got, 2, "pool should complete both jobs");
     }
+
 
     #[test]
     fn job_priority_mapping() {

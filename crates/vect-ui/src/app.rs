@@ -2780,19 +2780,28 @@ impl App {
     }
 
     fn kick_autoanalyze(&mut self) {
-        loop {
-            let Some(&(image_id, addr, rva)) = self.autoanalyze_queue.front() else {
+        // Phase C: feed the worker pool with several Low light snapshots at once.
+        const MAX_INFLIGHT: usize = 4;
+        let mut inflight = 0;
+        let mut i = 0;
+        while i < self.autoanalyze_queue.len() {
+            if inflight >= MAX_INFLIGHT {
                 return;
-            };
+            }
+            let (image_id, addr, rva) = self.autoanalyze_queue[i];
             match self.view.snapshot_state(image_id, rva) {
                 Some(LoadState::Ready(s)) if !s.light => {
-                    self.autoanalyze_queue.pop_front();
+                    self.autoanalyze_queue.remove(i);
                     continue;
                 }
-                Some(LoadState::Loading) => return,
+                Some(LoadState::Loading) => {
+                    inflight += 1;
+                    i += 1;
+                    continue;
+                }
                 Some(LoadState::Ready(_)) | None | Some(LoadState::Failed(_)) => {
-                    // Ready(light) / None / Failed — (re)probe lightly for the map.
-                    self.autoanalyze_queue.pop_front();
+                    // Ready(light) / None / Failed - (re)probe lightly for the map.
+                    self.autoanalyze_queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
                     let names = names_va(&self.view, image_id);
                     let left = self.autoanalyze_queue.len();
@@ -2812,7 +2821,9 @@ impl App {
                         light: true,
                         generation: 0,
                     });
-                    return;
+                    inflight += 1;
+                    // removed at i; do not advance i
+                    continue;
                 }
             }
         }
