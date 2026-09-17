@@ -204,6 +204,30 @@ pub enum Key {
     DropAddToProject,
     DropOpen,
     DropOpenProject,
+    SettingsMcp,
+    SettingsMcpEnabled,
+    SettingsMcpPort,
+    SettingsMcpNoToken,
+    SettingsMcpToken,
+    SettingsMcpCopyUrl,
+    SettingsMcpCopyJson,
+    SettingsMcpCopyCmd,
+    SettingsMcpHint,
+    HubProjects,
+    HubCurrent,
+    HubClose,
+    HubDelete,
+    HubDeleteConfirm,
+    HubConfirmYes,
+    HubRename,
+    HubRenameApply,
+    HubNoProject,
+    HubSamples,
+    HubSamplesNeedProject,
+    HubAddSample,
+    HubSamplesEmpty,
+    HubRemoveSample,
+    HubRemoveConfirm,
 }
 
 impl Key {
@@ -295,6 +319,30 @@ impl Key {
         Self::DropAddToProject,
         Self::DropOpen,
         Self::DropOpenProject,
+        Self::SettingsMcp,
+        Self::SettingsMcpEnabled,
+        Self::SettingsMcpPort,
+        Self::SettingsMcpNoToken,
+        Self::SettingsMcpToken,
+        Self::SettingsMcpCopyUrl,
+        Self::SettingsMcpCopyJson,
+        Self::SettingsMcpCopyCmd,
+        Self::SettingsMcpHint,
+        Self::HubProjects,
+        Self::HubCurrent,
+        Self::HubClose,
+        Self::HubDelete,
+        Self::HubDeleteConfirm,
+        Self::HubConfirmYes,
+        Self::HubRename,
+        Self::HubRenameApply,
+        Self::HubNoProject,
+        Self::HubSamples,
+        Self::HubSamplesNeedProject,
+        Self::HubAddSample,
+        Self::HubSamplesEmpty,
+        Self::HubRemoveSample,
+        Self::HubRemoveConfirm,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -399,6 +447,30 @@ impl Key {
             Self::DropAddToProject => ("Отпустите, чтобы добавить в проект", "Drop to add to the project"),
             Self::DropOpen => ("Отпустите, чтобы открыть", "Drop to open"),
             Self::DropOpenProject => ("Отпустите, чтобы открыть проект", "Drop to open the project"),
+            Self::SettingsMcp => ("MCP", "MCP"),
+            Self::SettingsMcpEnabled => ("Показывать MCP в настройках как предпочтение", "Prefer MCP (saved preference)"),
+            Self::SettingsMcpPort => ("Порт", "Port"),
+            Self::SettingsMcpNoToken => ("Без токена (--no-token)", "No token (--no-token)"),
+            Self::SettingsMcpToken => ("Bearer-токен (пусто — из stderr при старте)", "Bearer token (empty — from stderr on start)"),
+            Self::SettingsMcpCopyUrl => ("Копировать URL", "Copy URL"),
+            Self::SettingsMcpCopyJson => ("Копировать mcp.json", "Copy mcp.json"),
+            Self::SettingsMcpCopyCmd => ("Копировать команду", "Copy command"),
+            Self::SettingsMcpHint => ("Сервер — отдельный процесс vectre-mcp. GUI пока не запускает его; скопируйте URL или mcp.json в Cursor/Claude.", "Server is the separate vectre-mcp process. The GUI does not spawn it yet; copy the URL or mcp.json into Cursor/Claude."),
+            Self::HubProjects => ("Проекты", "Projects"),
+            Self::HubCurrent => ("Текущий", "Current"),
+            Self::HubClose => ("Закрыть", "Close"),
+            Self::HubDelete => ("Удалить файл…", "Delete file…"),
+            Self::HubDeleteConfirm => ("Удалить .vectre с диска? Это необратимо.", "Delete the .vectre from disk? This cannot be undone."),
+            Self::HubConfirmYes => ("Да", "Yes"),
+            Self::HubRename => ("Переименовать", "Rename"),
+            Self::HubRenameApply => ("OK", "OK"),
+            Self::HubNoProject => ("Проект не открыт — выберите недавний или создайте новый.", "No project open — pick a recent one or create new."),
+            Self::HubSamples => ("Семплы", "Samples"),
+            Self::HubSamplesNeedProject => ("Откройте проект, чтобы управлять семплами.", "Open a project to manage samples."),
+            Self::HubAddSample => ("Добавить семпл…", "Add sample…"),
+            Self::HubSamplesEmpty => ("В проекте пока нет образов — добавьте или перетащите файл.", "No images in the project yet — add one or drop a file."),
+            Self::HubRemoveSample => ("Удалить", "Remove"),
+            Self::HubRemoveConfirm => ("Убрать семпл из проекта? Файл на диске останется.", "Remove the sample from the project? The file on disk stays."),
         }
     }
 
@@ -453,7 +525,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 85);
+        assert_eq!(Key::ALL.len(), 109);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

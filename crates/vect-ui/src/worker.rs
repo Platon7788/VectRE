@@ -41,6 +41,10 @@ pub enum Job {
         project: PathBuf,
         path: PathBuf,
     },
+    RemoveImage {
+        project: PathBuf,
+        image_id: u64,
+    },
     LoadFunctions {
         image_id: u64,
         path: PathBuf,
@@ -69,6 +73,7 @@ pub enum Msg {
     OpenedScratch { image: ImageTab },
     OpenFailed { err: String },
     AddedImage { image: ImageTab },
+    RemovedImage { image_id: u64 },
     Functions { image_id: u64, bits: u32, base: u64, rows: Vec<FunctionRow> },
     Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
     Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
@@ -110,6 +115,10 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
             Job::Open { path } => open_path(&path),
             Job::AddImage { project, path } => match add_image_to_project(&project, &path) {
                 Ok(image) => Msg::AddedImage { image },
+                Err(err) => Msg::OpenFailed { err },
+            },
+            Job::RemoveImage { project, image_id } => match remove_image_from_project(&project, image_id) {
+                Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             },
             Job::LoadFunctions { image_id, path, pdb, overlay } => {
@@ -185,6 +194,12 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
 }
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.
+
+
+fn remove_image_from_project(project_path: &Path, image_id: u64) -> Result<(), String> {
+    let project = Project::open(project_path).map_err(|e| e.to_string())?;
+    project.remove_image(image_id).map_err(|e| e.to_string())
+}
 
 fn add_image_to_project(project_path: &Path, image_path: &Path) -> Result<ImageTab, String> {
     let project = Project::open(project_path).map_err(|e| e.to_string())?;

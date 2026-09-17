@@ -235,6 +235,34 @@ impl ViewState {
         self.status = None;
     }
 
+    /// Close project: clear images and path.
+    pub fn close_project(&mut self) {
+        self.project_path = None;
+        self.images.clear();
+        self.current_tab = None;
+        self.clear_sync();
+        self.search = None;
+        self.status = None;
+    }
+
+    /// Drop one image tab; select a neighbour if needed.
+    pub fn remove_image_tab(&mut self, image_id: u64) {
+        self.images.retain(|img| img.image_id != image_id);
+        self.functions.remove(&image_id);
+        self.current_rva.remove(&image_id);
+        self.overlay.retain(|&(id, _), _| id != image_id);
+        self.snapshots.retain(|&(id, _), _| id != image_id);
+        if self.current_tab == Some(image_id) {
+            self.current_tab = self.images.first().map(|img| img.image_id);
+        }
+        self.search = None;
+    }
+
+    /// Retarget the open project path after a rename on disk.
+    pub fn set_project_path_only(&mut self, path: PathBuf) {
+        self.project_path = Some(path);
+    }
+
     /// Append an image tab (project add). Selects the new tab.
     pub fn push_image(&mut self, image: ImageTab) {
         let id = image.image_id;

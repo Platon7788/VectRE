@@ -290,6 +290,46 @@ impl Project {
         Ok(id)
     }
 
+    /// Remove an image and its overlay names. Op log entries are left as history.
+    ///
+    /// Missing `image_id` → [`Error::MissingPath`].
+    pub fn remove_image(&self, image_id: u64) -> Result<(), Error> {
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        {
+            let mut table = match txn.open_table(IMAGES) {
+                Ok(t) => t,
+                Err(TableError::TableDoesNotExist(_)) => {
+                    return Err(Error::MissingPath(format!("image id {image_id}")));
+                }
+                Err(e) => return Err(Error::from_redb(e)),
+            };
+            if table.get(image_id).map_err(Error::from_redb)?.is_none() {
+                return Err(Error::MissingPath(format!("image id {image_id}")));
+            }
+            table.remove(image_id).map_err(Error::from_redb)?;
+        }
+        match txn.open_table(OVERLAY) {
+            Ok(mut overlay) => {
+                let keys: Vec<(u64, u64)> = overlay
+                    .iter()
+                    .map_err(Error::from_redb)?
+                    .filter_map(|entry| {
+                        let (k, _) = entry.ok()?;
+                        let (id, rva) = k.value();
+                        (id == image_id).then_some((id, rva))
+                    })
+                    .collect();
+                for key in keys {
+                    overlay.remove(key).map_err(Error::from_redb)?;
+                }
+            }
+            Err(TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(Error::from_redb(e)),
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
     /// Список образов, как лежит в redb. Потерянный файл на диске не стирает запись.
     pub fn images(&self) -> Result<Vec<ImageRecord>, Error> {
         let txn = self.db.begin_read().map_err(Error::from_redb)?;

@@ -180,6 +180,7 @@ mod tests {
             tiles: crate::settings::model::TilesSettings {
                 layout: crate::tiles::to_json(&crate::tiles::default_tree()).unwrap(),
             },
+            ..Default::default()
         };
         save_to(&p, &s).unwrap();
         let back = load_from(&p);

@@ -268,7 +268,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut open = self.project_open;
         let mut action = ProjectAction::None;
-        crate::modal::show(&ctx, "vect_project_modal_v1", project_modal::SIZE, |ui| {
+        crate::modal::show(&ctx, "vect_project_hub_v1", project_modal::SIZE, |ui| {
             if crate::modal::paint_modal_title(ui, self.locale().t(Key::ProjectTitle)) {
                 open = false;
             }
@@ -277,6 +277,7 @@ impl App {
                 tokens,
                 self.locale(),
                 &self.settings,
+                &self.view,
                 &mut self.project_modal,
             );
             if next != ProjectAction::None {
@@ -286,12 +287,10 @@ impl App {
         match action {
             ProjectAction::None => {}
             ProjectAction::Open(path) => {
-                open = false;
                 self.nav.selected = NavItem::Workspace;
                 self.queue_open(path);
             }
             ProjectAction::Create(path) => {
-                open = false;
                 self.nav.selected = NavItem::Workspace;
                 match self.create_project_file(&path) {
                     Ok(()) => {
@@ -299,10 +298,58 @@ impl App {
                         self.save_settings();
                         self.queue_open(path);
                     }
-                    Err(err) => {
-                        self.error = Some(err);
-                        open = true;
+                    Err(err) => self.error = Some(err),
+                }
+            }
+            ProjectAction::CloseProject => {
+                self.view.close_project();
+                self.invalidate_search();
+                self.project_modal.rename_to.clear();
+            }
+            ProjectAction::AddSample => {
+                if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
+                    if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
+                        self.queue_add_image(project, path);
                     }
+                }
+            }
+            ProjectAction::RemoveSample(id) => {
+                if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
+                    self.worker.send(Job::RemoveImage { project, image_id: id });
+                }
+            }
+            ProjectAction::SelectSample(id) => {
+                let _ = self.view.select_tab(id);
+                self.nav.selected = NavItem::Workspace;
+                open = false;
+            }
+            ProjectAction::RenameProject { from, to } => {
+                match std::fs::rename(&from, &to) {
+                    Ok(()) => {
+                        self.settings.remember_project(&to);
+                        // drop old path from recent
+                        let old = from.to_string_lossy().into_owned();
+                        self.settings.application.recent_projects.retain(|p| p != &old);
+                        self.settings.remember_project(&to);
+                        self.view.set_project_path_only(to);
+                        self.save_settings();
+                        self.project_modal.rename_to.clear();
+                    }
+                    Err(e) => self.error = Some(format!("rename: {e}")),
+                }
+            }
+            ProjectAction::DeleteProject(path) => {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        let shown = path.to_string_lossy().into_owned();
+                        self.settings.application.recent_projects.retain(|p| p != &shown);
+                        self.view.close_project();
+                        self.invalidate_search();
+                        self.save_settings();
+                        self.project_modal.pending_delete_project = false;
+                        self.project_modal.rename_to.clear();
+                    }
+                    Err(e) => self.error = Some(format!("delete: {e}")),
                 }
             }
         }
@@ -932,6 +979,11 @@ impl App {
             Msg::AddedImage { image } => {
                 self.error = None;
                 self.view.push_image(image);
+                self.invalidate_search();
+            }
+            Msg::RemovedImage { image_id } => {
+                self.error = None;
+                self.view.remove_image_tab(image_id);
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {

@@ -11,7 +11,7 @@ use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
 /// Fixed modal size. Language + nav + two path rows with browse.
-pub(crate) const SIZE: [f32; 2] = [520.0, 500.0];
+pub(crate) const SIZE: [f32; 2] = [540.0, 640.0];
 
 /// Draw the settings form. Returns `true` if any value changed this frame.
 pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
@@ -94,6 +94,87 @@ pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> boo
         ) {
             changed = true;
         }
+
+        ui.add_space(20.0);
+        ui.separator();
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(loc.t(Key::SettingsMcp))
+                .font(FontId::proportional(13.0))
+                .color(tokens.ink_dim.to_color32()),
+        );
+        ui.add_space(6.0);
+        let mut enabled = settings.mcp.enabled;
+        if ui.checkbox(&mut enabled, loc.t(Key::SettingsMcpEnabled)).changed() {
+            settings.mcp.enabled = enabled;
+            changed = true;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.t(Key::SettingsMcpPort))
+                    .font(FontId::proportional(12.0))
+                    .color(tokens.muted.to_color32()),
+            );
+            let mut port_str = settings.mcp.port.to_string();
+            let resp = ui.add(TextEdit::singleline(&mut port_str).desired_width(72.0));
+            if resp.changed() {
+                if let Ok(p) = port_str.parse::<u16>() {
+                    if p > 0 {
+                        settings.mcp.port = p;
+                        changed = true;
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let mut no_token = settings.mcp.no_token;
+        if ui.checkbox(&mut no_token, loc.t(Key::SettingsMcpNoToken)).changed() {
+            settings.mcp.no_token = no_token;
+            changed = true;
+        }
+        if !settings.mcp.no_token {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(loc.t(Key::SettingsMcpToken))
+                    .font(FontId::proportional(12.0))
+                    .color(tokens.muted.to_color32()),
+            );
+            let resp = ui.add(
+                TextEdit::singleline(&mut settings.mcp.token)
+                    .desired_width(ui.available_width())
+                    .password(true)
+                    .hint_text("Bearer…"),
+            );
+            if resp.changed() {
+                changed = true;
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(settings.mcp.http_endpoint())
+                .font(FontId::monospace(12.0))
+                .color(tokens.ink.to_color32()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui.button(loc.t(Key::SettingsMcpCopyUrl)).clicked() {
+                ui.ctx().copy_text(settings.mcp.http_endpoint());
+            }
+            if ui.button(loc.t(Key::SettingsMcpCopyJson)).clicked() {
+                ui.ctx().copy_text(settings.mcp.cursor_mcp_json());
+            }
+            if ui.button(loc.t(Key::SettingsMcpCopyCmd)).clicked() {
+                ui.ctx().copy_text(settings.mcp.launch_command());
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(loc.t(Key::SettingsMcpHint))
+                .font(FontId::proportional(11.0))
+                .color(tokens.muted.to_color32()),
+        );
     });
     changed
 }
@@ -169,7 +250,7 @@ mod tests {
 
     #[test]
     fn size_is_fixed() {
-        assert_eq!(SIZE, [520.0, 500.0]);
+        assert_eq!(SIZE, [540.0, 640.0]);
     }
 
     #[test]
