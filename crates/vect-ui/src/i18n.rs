@@ -185,6 +185,7 @@ pub enum Key {
 
 impl Key {
     /// Every key — used to assert both tables are complete and non-empty.
+    #[cfg(test)]
     pub const ALL: &'static [Key] = &[
         Self::NavWorkspace,
         Self::NavProject,

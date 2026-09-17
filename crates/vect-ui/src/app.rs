@@ -189,18 +189,18 @@ impl App {
         // Bottom bar before the left rail, otherwise the rail eats the
         // strip the status bar owns (same order as E-NxT MainShell).
         let status_line = self.status_line();
+        let locale = self.locale();
         StatusBar {
             version: status_bar::crate_version(),
             status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
             console_open: &mut self.console_open,
-            locale: self.locale(),
+            locale,
         }
         .show(ui, tokens);
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
-        let loc = self.locale();
-        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, loc) {
+        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale) {
             if clicked == NavItem::Settings {
                 self.settings_open = !self.settings_open;
             } else {
@@ -216,9 +216,7 @@ impl App {
         self.show_console(ui, tokens);
         {
             let ctx = ui.ctx().clone();
-            if let Some(ConfirmKind::ExitApp) =
-                confirm::show(&ctx, &mut self.confirm, self.locale())
-            {
+            if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm, locale) {
                 self.exit_confirmed = true;
             }
         }
@@ -258,6 +256,7 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
+        let locale = self.locale();
         let mut is_open = true;
         crate::modal::show_tool_window(
             &ctx,
@@ -267,11 +266,11 @@ impl App {
             crate::console::MIN_SIZE,
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, self.locale().t(Key::ConsoleTitle)) {
+                if crate::modal::paint_modal_title(ui, locale.t(Key::ConsoleTitle)) {
                     is_open = false;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    crate::console::show(ui, tokens, &mut self.console_state, self.locale());
+                    crate::console::show(ui, tokens, &mut self.console_state, locale);
                 });
             },
         );
