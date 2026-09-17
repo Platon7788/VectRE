@@ -172,6 +172,8 @@ pub struct FunctionSnapshot {
     /// Disassembly of the next function by VA (MVP neighbor context).
     pub listing_next: Vec<ListingInsn>,
     pub listing_next_name: String,
+    /// Autoanalyze / map probe: listing+CFG only, upgrade on select.
+    pub light: bool,
     pub c: String,
     /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).
     pub c_header_lines: u32,
@@ -533,10 +535,16 @@ impl ViewState {
         let row = self.current_row()?;
         match self.snapshots.get(&(image_id, rva)) {
             None => Some((image_id, row.addr, rva)),
+            // Light autoanalyze probe — upgrade to full decompile when selected.
+            Some(LoadState::Ready(snap)) if snap.light => Some((image_id, row.addr, rva)),
             Some(LoadState::Loading) | Some(LoadState::Ready(_)) | Some(LoadState::Failed(_)) => {
                 None
             }
         }
+    }
+
+    pub fn snapshot_state(&self, image_id: u64, rva: u64) -> Option<&LoadState<FunctionSnapshot>> {
+        self.snapshots.get(&(image_id, rva))
     }
 
     /// Клик по строке C (1-based в `Decompiled.text` / `CSpan.line`).

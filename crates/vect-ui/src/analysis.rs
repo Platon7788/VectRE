@@ -301,6 +301,8 @@ fn paint_busy_pipeline(
     locale: Locale,
     cur: &ActiveAnalysis,
 ) {
+    // Keep the strip animating while a long phase (e.g. decompile) holds.
+    ui.ctx().request_repaint();
     let painter = ui.painter();
     let phases = [
         AnalysisPhase::Reading,
@@ -316,27 +318,54 @@ fn paint_busy_pipeline(
     let n = phases.len() as f32;
     let gap = 1.0;
     let cell_w = ((track.width() - gap * (n - 1.0)) / n).max(4.0);
+    let elapsed = cur.started.elapsed().as_secs_f32();
+    // Soft pulse so a long single phase still feels alive.
+    let pulse = 0.55 + 0.45 * (elapsed * 3.5).sin().abs();
     for (i, phase) in phases.iter().enumerate() {
         let x = track.left() + i as f32 * (cell_w + gap);
         let cell = egui::Rect::from_min_size(egui::pos2(x, track.top()), egui::vec2(cell_w, track.height()));
-        let color = if i < cur_idx {
-            tokens.ok.to_color32()
+        if i < cur_idx {
+            painter.rect_filled(cell, 1.0, tokens.ok.to_color32());
         } else if i == cur_idx {
-            tokens.hero_crest.to_color32()
+            painter.rect_filled(cell, 1.0, tokens.hair.to_color32());
+            // Intra-phase fill from worker frac, with a small time creep so it never looks frozen.
+            let creep = ((elapsed * 0.04) % 0.25) as f32;
+            let fill_t = (cur.frac + creep).clamp(0.08, 0.98);
+            let fill = egui::Rect::from_min_size(
+                cell.min,
+                egui::vec2((cell.width() * fill_t).max(2.0), cell.height()),
+            );
+            let mut color = tokens.hero_crest.to_color32();
+            color = egui::Color32::from_rgba_unmultiplied(
+                color.r(),
+                color.g(),
+                color.b(),
+                (220.0 * pulse) as u8,
+            );
+            painter.rect_filled(fill, 1.0, color);
         } else {
-            tokens.hair.to_color32()
-        };
-        painter.rect_filled(cell, 1.0, color);
+            painter.rect_filled(cell, 1.0, tokens.hair.to_color32());
+        }
         let resp = ui.interact(cell, ui.id().with(("ida_busy", i)), Sense::hover());
         if resp.hovered() {
             resp.on_hover_text(locale.t(phase.key()));
         }
     }
-    // Phase label overlaid lightly at the left.
+    let secs = cur.started.elapsed().as_secs();
+    let label = if secs < 1 {
+        format!("{} · {}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
+    } else {
+        format!(
+            "{} · {} · {}s",
+            locale.t(Key::AnalysisBusy),
+            locale.t(cur.phase.key()),
+            secs
+        )
+    };
     painter.text(
         egui::pos2(track.left() + 4.0, track.center().y),
         egui::Align2::LEFT_CENTER,
-        format!("{} · {}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key())),
+        label,
         FontId::proportional(9.0),
         tokens.ink.to_color32(),
     );

@@ -47,6 +47,18 @@ pub(crate) enum ExitDecision {
 
 type SearchKey = (u64, SearchMode, String, Option<u64>);
 
+/// Detected sample facts shown after open + autoanalyze offer.
+#[derive(Debug, Clone)]
+struct SampleOffer {
+    image_id: u64,
+    name: String,
+    kind: ImageKind,
+    bits: u32,
+    base: u64,
+    entry: Option<u64>,
+    function_count: usize,
+}
+
 pub struct App {
     phase: Phase,
     splash_at: Instant,
@@ -64,6 +76,11 @@ pub struct App {
     hex_open: bool,
     xrefs_open: bool,
     search_open: bool,
+    /// After open/add image — offer autoanalyze once functions are ready.
+    pending_sample_offer: bool,
+    sample_offer: Option<SampleOffer>,
+    /// Light snapshots to fill the status map (image_id, addr, rva).
+    autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
     search_in_range: bool,
     analysis: AnalysisState,
     confirm: ConfirmState,
@@ -103,6 +120,9 @@ impl App {
             hex_open: false,
             xrefs_open: false,
             search_open: false,
+            pending_sample_offer: false,
+            sample_offer: None,
+            autoanalyze_queue: std::collections::VecDeque::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
@@ -247,6 +267,7 @@ impl App {
         self.show_hex(ui, tokens);
         self.show_xrefs(ui, tokens);
         self.show_search(ui, tokens);
+        self.show_sample_offer(ui, tokens);
         {
             let ctx = ui.ctx().clone();
             if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm, locale) {
@@ -640,6 +661,82 @@ impl App {
         }
     }
 
+
+    fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        let Some(offer) = self.sample_offer.clone() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut open = true;
+        let mut auto = false;
+        let mut later = false;
+        let kind = match offer.kind {
+            ImageKind::Pe => "PE",
+            ImageKind::Minidump => "MDMP",
+        };
+        let bits = if offer.bits == 0 {
+            "?".into()
+        } else {
+            format!("x{}", offer.bits)
+        };
+        let entry = offer
+            .entry
+            .map(|e| format!("{e:#x}"))
+            .unwrap_or_else(|| "—".into());
+        let meta = locale
+            .t(Key::SampleOfferMeta)
+            .replace("{kind}", kind)
+            .replace("{bits}", &bits)
+            .replace("{base}", &format!("{:#x}", offer.base))
+            .replace("{entry}", &entry)
+            .replace("{n}", &offer.function_count.to_string());
+        crate::modal::show(&ctx, "vect_sample_offer_v1", [460.0, 220.0], |ui| {
+            if crate::modal::paint_modal_title(ui, locale.t(Key::SampleOfferTitle)) {
+                open = false;
+            }
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(24, 16))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(&offer.name)
+                            .size(14.0)
+                            .strong()
+                            .color(ink()),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(meta).size(12.0).color(muted()));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(locale.t(Key::SampleOfferBody))
+                            .size(13.0)
+                            .color(ink_dim()),
+                    );
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(locale.t(Key::SampleOfferAuto)).min_size([100.0, 32.0].into()))
+                            .clicked()
+                        {
+                            auto = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(locale.t(Key::SampleOfferLater)).min_size([88.0, 32.0].into()))
+                            .clicked()
+                        {
+                            later = true;
+                        }
+                    });
+                });
+        });
+        if !open || later {
+            self.sample_offer = None;
+        } else if auto {
+            self.sample_offer = None;
+            self.enqueue_autoanalyze(offer.image_id);
+        }
+    }
+
     fn show_search(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         if !self.search_open {
             return;
@@ -713,31 +810,63 @@ impl App {
                             }
                             Some(LoadState::Ready(hits)) => {
                                 let range = self.search_range_bounds();
-                                let mut shown = 0usize;
-                                for hit in hits {
-                                    if self.search_in_range {
-                                        if let Some((lo, hi)) = range {
-                                            if hit.addr < lo || hit.addr >= hi {
-                                                continue;
-                                            }
+                                let filtered: Vec<&crate::view::SearchHit> = hits
+                                    .iter()
+                                    .filter(|hit| {
+                                        if !self.search_in_range {
+                                            return true;
                                         }
-                                    }
-                                    shown += 1;
-                                    let label = format!("{:#x}  {}", hit.addr, hit.preview);
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(label).monospace().size(12.0),
+                                        match range {
+                                            Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
+                                            None => true,
+                                        }
+                                    })
+                                    .collect();
+                                if filtered.is_empty() {
+                                    ui.label(
+                                        RichText::new(locale.t(Key::SearchEmpty)).color(muted()),
+                                    );
+                                } else {
+                                    let cap = filtered.len().min(400);
+                                    egui::ScrollArea::vertical().show_rows(
+                                        ui,
+                                        18.0,
+                                        cap,
+                                        |ui, row_range| {
+                                            for i in row_range {
+                                                let hit = filtered[i];
+                                                let label =
+                                                    format!("{:#x}  {}", hit.addr, hit.preview);
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(label)
+                                                                .monospace()
+                                                                .size(12.0),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    clicked_hit = Some((*hit).clone());
+                                                }
+                                            }
+                                        },
+                                    );
+                                    if filtered.len() > cap {
+                                        ui.label(
+                                            RichText::new(
+                                                locale
+                                                    .t(Key::SearchMoreResults)
+                                                    .replace(
+                                                        "{n}",
+                                                        &(filtered.len() - cap).to_string(),
+                                                    ),
                                             )
-                                            .sense(Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        clicked_hit = Some(hit.clone());
+                                            .size(11.0)
+                                            .color(muted()),
+                                        );
                                     }
-                                }
-                                if shown == 0 {
-                                    ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
                                 }
                             }
                         }
@@ -1089,48 +1218,71 @@ impl App {
         let current_rva = self.view.current_rva();
         let mut clicked = None;
         let mut clicked_hit = None;
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if searching {
-                match self.view.search() {
-                    None | Some(LoadState::Loading) => {
-                        ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
-                    }
-                    Some(LoadState::Failed(err)) => {
-                        ui.label(RichText::new(err).color(danger()));
-                    }
-                    Some(LoadState::Ready(hits)) => {
-                        if hits.is_empty() {
-                            ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
-                        }
-                        for hit in hits {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 18.0),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-                            }
-                            let addr_resp = ui.put(
-                                egui::Rect::from_min_max(
-                                    rect.min + egui::vec2(8.0, 0.0),
-                                    egui::pos2(rect.max.x - 8.0, rect.max.y),
-                                ),
-                                clickable_label(
-                                    RichText::new(format!("{:X}  {}", hit.rva, hit.preview))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(ink_dim()),
+        let row_h = 18.0;
+        if searching {
+            match self.view.search() {
+                None | Some(LoadState::Loading) => {
+                    ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
+                }
+                Some(LoadState::Failed(err)) => {
+                    ui.label(RichText::new(err).color(danger()));
+                }
+                Some(LoadState::Ready(hits)) => {
+                    if hits.is_empty() {
+                        ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                    } else {
+                        let total = hits.len().min(500);
+                        ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_h, total, |ui, row_range| {
+                                for i in row_range {
+                                    let hit = &hits[i];
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), row_h),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::ZERO,
+                                            selection(),
+                                        );
+                                    }
+                                    let addr_resp = ui.put(
+                                        egui::Rect::from_min_max(
+                                            rect.min + egui::vec2(8.0, 0.0),
+                                            egui::pos2(rect.max.x - 8.0, rect.max.y),
+                                        ),
+                                        clickable_label(
+                                            RichText::new(format!(
+                                                "{:X}  {}",
+                                                hit.rva, hit.preview
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(ink_dim()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if resp.clicked() || addr_resp.clicked() {
+                                        clicked_hit = Some(hit.clone());
+                                    }
+                                }
+                            });
+                        if hits.len() > total {
+                            ui.label(
+                                RichText::new(
+                                    loc.t(Key::SearchMoreResults)
+                                        .replace("{n}", &(hits.len() - total).to_string()),
                                 )
-                                .truncate(),
+                                .size(11.0)
+                                .color(muted()),
                             );
-                            if resp.clicked() || addr_resp.clicked() {
-                                clicked_hit = Some(hit.clone());
-                            }
                         }
                     }
                 }
-                return;
             }
+        } else {
             match self.view.current_functions() {
                 None | Some(LoadState::Loading) => {
                     ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
@@ -1139,53 +1291,64 @@ impl App {
                     ui.label(RichText::new(err).color(danger()));
                 }
                 Some(LoadState::Ready(rows)) => {
-                    for row in rows {
-                        let on = current_rva == Some(row.rva);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 18.0),
-                            Sense::click(),
-                        );
-                        if on {
-                            ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
-                                CornerRadius::ZERO,
-                                warn(),
-                            );
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
-                        }
-                        let name_color = if on { ink() } else { ink_dim() };
-                        let rva_color = if on { warn() } else { muted() };
-                        let name_resp = ui.put(
-                            egui::Rect::from_min_max(
-                                rect.min + egui::vec2(8.0, 0.0),
-                                egui::pos2(rect.max.x - 68.0, rect.max.y),
-                            ),
-                            clickable_label(
-                                RichText::new(&row.name).monospace().size(11.5).color(name_color),
-                            )
-                            .truncate(),
-                        );
-                        let rva_resp = ui.put(
-                            egui::Rect::from_min_max(
-                                egui::pos2(rect.max.x - 64.0, rect.min.y),
-                                rect.max,
-                            ),
-                            clickable_label(
-                                RichText::new(format!("{:X}", row.rva))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(rva_color),
-                            ),
-                        );
-                        if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
-                            clicked = Some(row.rva);
-                        }
-                    }
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+                            for i in row_range {
+                                let row = &rows[i];
+                                let on = current_rva == Some(row.rva);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), row_h),
+                                    Sense::click(),
+                                );
+                                if on {
+                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            rect.min,
+                                            egui::vec2(2.0, rect.height()),
+                                        ),
+                                        CornerRadius::ZERO,
+                                        warn(),
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
+                                }
+                                let name_color = if on { ink() } else { ink_dim() };
+                                let rva_color = if on { warn() } else { muted() };
+                                let name_resp = ui.put(
+                                    egui::Rect::from_min_max(
+                                        rect.min + egui::vec2(8.0, 0.0),
+                                        egui::pos2(rect.max.x - 68.0, rect.max.y),
+                                    ),
+                                    clickable_label(
+                                        RichText::new(&row.name)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(name_color),
+                                    )
+                                    .truncate(),
+                                );
+                                let rva_resp = ui.put(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(rect.max.x - 64.0, rect.min.y),
+                                        rect.max,
+                                    ),
+                                    clickable_label(
+                                        RichText::new(format!("{:X}", row.rva))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(rva_color),
+                                    ),
+                                );
+                                if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
+                                    clicked = Some(row.rva);
+                                }
+                            }
+                        });
                 }
             }
-        });
+        }
         if let Some(rva) = clicked {
             self.view.select_function(rva);
         }
@@ -1412,17 +1575,22 @@ impl App {
                 }
                 self.invalidate_search();
                 self.save_settings();
+                self.pending_sample_offer = true;
+                self.autoanalyze_queue.clear();
             }
             Msg::OpenedScratch { image } => {
                 self.analysis.finish();
                 self.view.set_scratch(image);
                 self.invalidate_search();
+                self.pending_sample_offer = true;
+                self.autoanalyze_queue.clear();
             }
             Msg::AddedImage { image } => {
                 self.analysis.finish();
                 self.error = None;
                 self.view.push_image(image);
                 self.invalidate_search();
+                self.pending_sample_offer = true;
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
@@ -1438,11 +1606,27 @@ impl App {
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.analysis.finish();
                 self.view.set_image_meta(image_id, bits, base);
+                let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
+                if self.pending_sample_offer {
+                    self.pending_sample_offer = false;
+                    if let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) {
+                        self.sample_offer = Some(SampleOffer {
+                            image_id,
+                            name: img.name.clone(),
+                            kind: img.kind,
+                            bits,
+                            base,
+                            entry,
+                            function_count: n,
+                        });
+                    }
+                }
             }
             Msg::Snapshot { image_id, rva, snap } => {
                 self.analysis.finish();
                 self.view.set_snapshot(image_id, rva, snap);
+                self.kick_autoanalyze();
             }
             Msg::Search { image_id, seq, hits } => {
                 self.analysis.finish();
@@ -1462,6 +1646,7 @@ impl App {
                     Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
                     None => self.view.set_functions_failed(image_id, err),
                 }
+                self.kick_autoanalyze();
             },
         }
     }
@@ -1499,16 +1684,83 @@ impl App {
                 names,
                 prev_addr,
                 next_addr,
+                light: false,
             });
+        } else {
+            self.kick_autoanalyze();
         }
         self.request_search();
+    }
+
+    fn enqueue_autoanalyze(&mut self, image_id: u64) {
+        let Some(LoadState::Ready(rows)) = self.view.functions_of(image_id) else {
+            return;
+        };
+        self.autoanalyze_queue.clear();
+        for row in rows {
+            match self.view.snapshot_state(image_id, row.rva) {
+                Some(LoadState::Ready(s)) if !s.light => {}
+                Some(LoadState::Loading) => {}
+                _ => self.autoanalyze_queue.push_back((image_id, row.addr, row.rva)),
+            }
+        }
+        let total = self.autoanalyze_queue.len();
+        if total > 0 {
+            self.analysis.begin(
+                crate::analysis::AnalysisTask::Snapshot { image_id },
+                crate::analysis::AnalysisPhase::Listing,
+                format!("autoanalyze {total}"),
+            );
+        }
+        self.kick_autoanalyze();
+    }
+
+    fn kick_autoanalyze(&mut self) {
+        loop {
+            let Some(&(image_id, addr, rva)) = self.autoanalyze_queue.front() else {
+                return;
+            };
+            match self.view.snapshot_state(image_id, rva) {
+                Some(LoadState::Ready(s)) if !s.light => {
+                    self.autoanalyze_queue.pop_front();
+                    continue;
+                }
+                Some(LoadState::Loading) => return,
+                Some(LoadState::Ready(_)) | None | Some(LoadState::Failed(_)) => {
+                    // Ready(light) / None / Failed — (re)probe lightly for the map.
+                    self.autoanalyze_queue.pop_front();
+                    self.view.set_snapshot_loading(image_id, rva);
+                    let names = names_va(&self.view, image_id);
+                    let left = self.autoanalyze_queue.len();
+                    let done_frac = 1.0 - (left as f32 / (left as f32 + 1.0).max(1.0));
+                    self.analysis.update_phase(
+                        crate::analysis::AnalysisPhase::Listing,
+                        Some(0.2 + 0.7 * done_frac),
+                        format!("0x{addr:X}"),
+                    );
+                    self.worker.send(Job::Snapshot {
+                        image_id,
+                        addr,
+                        rva,
+                        names,
+                        prev_addr: None,
+                        next_addr: None,
+                        light: true,
+                    });
+                    return;
+                }
+            }
+        }
     }
 
     fn request_search(&mut self) {
         let query = self.search_query.trim().to_string();
         if query.is_empty() {
-            self.view.clear_search();
-            self.last_search = None;
+            // Avoid clearing every frame when already empty (was thrashing UI).
+            if self.view.search().is_some() {
+                self.view.clear_search();
+                self.last_search = None;
+            }
             return;
         }
         let Some(image_id) = self.view.current_tab() else {
@@ -2679,6 +2931,7 @@ mod tests {
                 listing_prev_name: String::new(),
                 listing_next: Vec::new(),
                 listing_next_name: String::new(),
+                light: false,
                 c: "#include\nint sub() {\n    return a0;\n}\n".into(),
                 c_header_lines: 0,
                 spans: vec![CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] }],

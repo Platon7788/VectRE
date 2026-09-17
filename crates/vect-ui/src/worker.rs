@@ -60,6 +60,8 @@ pub enum Job {
         /// Optional neighbor function entry VAs for listing context (MVP).
         prev_addr: Option<u64>,
         next_addr: Option<u64>,
+        /// Skip decompile/xrefs — used by autoanalyze map fill.
+        light: bool,
     },
     Search {
         image_id: u64,
@@ -179,15 +181,22 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
                 names,
                 prev_addr,
                 next_addr,
+                light,
             } => {
                 let task = AnalysisTask::Snapshot { image_id };
                 let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                     let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
                 };
                 let out = match opened.get(&image_id) {
-                    Some(slot) => {
-                        snapshot_of(slot, addr, prev_addr, next_addr, &names, &mut report)
-                    }
+                    Some(slot) => snapshot_of(
+                        slot,
+                        addr,
+                        prev_addr,
+                        next_addr,
+                        light,
+                        &names,
+                        &mut report,
+                    ),
                     None => Err("image is not loaded".into()),
                 };
                 match out {
@@ -379,6 +388,7 @@ fn snapshot_of<F>(
     addr: u64,
     prev_addr: Option<u64>,
     next_addr: Option<u64>,
+    light: bool,
     names: &BTreeMap<u64, String>,
     report: &mut F,
 ) -> Result<FunctionSnapshot, String>
@@ -412,22 +422,28 @@ where
     for (iat, token) in &imports {
         names.entry(*iat).or_insert_with(|| token.clone());
     }
-    report(AnalysisPhase::Decompile, Some(0.90), format!("0x{addr:X}"));
-    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
-    let c = decompile_text(&slot.path, slot.bits, addr, &printed);
-    let spans = printed
-        .value
-        .spans
-        .iter()
-        .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
-        .collect();
     let base = slot.img.parsed(&slot.db).base();
-    report(AnalysisPhase::Xrefs, Some(0.96), format!("0x{addr:X}"));
-    let graph = call_graph(&slot.db, slot.img);
-    let xrefs_from =
-        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
-    let xrefs_to =
-        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+    let (c, c_header_lines, spans, xrefs_from, xrefs_to) = if light {
+        report(AnalysisPhase::Xrefs, Some(0.96), format!("0x{addr:X}"));
+        (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
+    } else {
+        report(AnalysisPhase::Decompile, Some(0.90), format!("0x{addr:X}"));
+        let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
+        let c = decompile_text(&slot.path, slot.bits, addr, &printed);
+        let spans = printed
+            .value
+            .spans
+            .iter()
+            .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
+            .collect();
+        report(AnalysisPhase::Xrefs, Some(0.96), format!("0x{addr:X}"));
+        let graph = call_graph(&slot.db, slot.img);
+        let xrefs_from =
+            xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+        let xrefs_to =
+            xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+        (c, 1, spans, xrefs_from, xrefs_to)
+    };
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,
@@ -435,8 +451,9 @@ where
         listing_prev_name,
         listing_next,
         listing_next_name,
+        light,
         c,
-        c_header_lines: 1,
+        c_header_lines,
         spans,
         hex_rows,
         cfg,
@@ -723,6 +740,7 @@ mod tests {
         worker.send(Job::Snapshot { image_id: SCRATCH_IMAGE_ID, addr: row.addr, rva: row.rva, names: BTreeMap::new(),
             prev_addr: None,
             next_addr: None,
+            light: false,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
@@ -760,6 +778,7 @@ mod tests {
         worker.send(Job::Snapshot { image_id: SCRATCH_IMAGE_ID, addr: busy.addr, rva: busy.rva, names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
             prev_addr: None,
             next_addr: None,
+            light: false,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")

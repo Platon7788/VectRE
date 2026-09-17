@@ -241,6 +241,12 @@ pub enum Key {
     SearchRun,
     SearchEmpty,
     SearchInRange,
+    SearchMoreResults,
+    SampleOfferTitle,
+    SampleOfferBody,
+    SampleOfferAuto,
+    SampleOfferLater,
+    SampleOfferMeta,
 }
 
 impl Key {
@@ -369,6 +375,12 @@ impl Key {
         Self::SearchRun,
         Self::SearchEmpty,
         Self::SearchInRange,
+        Self::SearchMoreResults,
+        Self::SampleOfferTitle,
+        Self::SampleOfferBody,
+        Self::SampleOfferAuto,
+        Self::SampleOfferLater,
+        Self::SampleOfferMeta,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -510,6 +522,15 @@ impl Key {
             Self::SearchRun => ("Искать", "Search"),
             Self::SearchEmpty => ("Нет результатов", "No results"),
             Self::SearchInRange => ("Только в текущей функции", "Current function only"),
+            Self::SearchMoreResults => ("… и ещё {n}", "… and {n} more"),
+            Self::SampleOfferTitle => ("Образ открыт", "Sample opened"),
+            Self::SampleOfferBody => (
+                "Определено по семплу. Запустить автоанализ, чтобы заполнить карту статуса?",
+                "Detected for this sample. Run autoanalysis to fill the status map?",
+            ),
+            Self::SampleOfferAuto => ("Автоанализ", "Autoanalyze"),
+            Self::SampleOfferLater => ("Позже", "Later"),
+            Self::SampleOfferMeta => ("{kind} · {bits} · base {base} · entry {entry} · функций: {n}", "{kind} · {bits} · base {base} · entry {entry} · functions: {n}"),
         }
     }
 
@@ -564,7 +585,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 122);
+        assert_eq!(Key::ALL.len(), 128);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

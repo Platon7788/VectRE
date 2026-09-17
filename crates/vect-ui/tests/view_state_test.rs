@@ -142,6 +142,7 @@ fn scratch_collapses_library() {
 
 fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
     FunctionSnapshot {
+        light: false,
         listing: "list".into(),
         listing_insns: vec![
             ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
