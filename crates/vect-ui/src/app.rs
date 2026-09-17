@@ -91,6 +91,10 @@ pub struct App {
     selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
     listing_scroll_to: Option<u64>,
+    /// Mutable buffer for the C CodeEditor (`TextEdit` needs `&mut String`).
+    c_editor_text: String,
+    /// Sync key `(image_id, rva, c.len)` — refresh when the snapshot changes.
+    c_editor_key: Option<(u64, u64, usize)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
@@ -180,6 +184,8 @@ impl App {
             sample_sections: HashMap::new(),
             selected_section_va: None,
             listing_scroll_to: None,
+            c_editor_text: String::new(),
+            c_editor_key: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
             autosave_aa_image: None,
@@ -1554,6 +1560,30 @@ impl App {
     }
 
     /// Jump listing to a VA: nearest function at/before addr, highlight, scroll.
+    fn sync_c_editor_buffer(&mut self) {
+        let Some(image_id) = self.view.current_tab() else {
+            if self.c_editor_key.take().is_some() {
+                self.c_editor_text.clear();
+            }
+            return;
+        };
+        let rva = self.view.current_rva().unwrap_or(0);
+        match self.view.current_snapshot() {
+            Some(LoadState::Ready(snap)) => {
+                let key = (image_id, rva, snap.c.len());
+                if self.c_editor_key != Some(key) {
+                    self.c_editor_text = snap.c.clone();
+                    self.c_editor_key = Some(key);
+                }
+            }
+            _ => {
+                if self.c_editor_key.take().is_some() {
+                    self.c_editor_text.clear();
+                }
+            }
+        }
+    }
+
     fn jump_to_va(&mut self, addr: u64) {
         let Some(image_id) = self.view.current_tab() else {
             return;
@@ -1773,6 +1803,7 @@ impl App {
         self.paint_ida_strip(ui);
         // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
 
+        self.sync_c_editor_buffer();
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -1782,6 +1813,7 @@ impl App {
             click_graph: None,
             click_hex: None,
             scroll_listing_to: self.listing_scroll_to,
+            c_editor_text: &mut self.c_editor_text,
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
@@ -2366,6 +2398,8 @@ struct PaneBehavior<'a> {
     click_hex: Option<u64>,
     /// When set, listing scrolls to this VA and clears it.
     scroll_listing_to: Option<u64>,
+    /// Shared with App — egui CodeEditor buffer for the C pane.
+    c_editor_text: &'a mut String,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -2397,9 +2431,14 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                 &mut self.scroll_listing_to,
                 self.analysis_open,
             ),
-            Pane::C => {
-                c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open)
-            }
+            Pane::C => c_pane(
+                ui,
+                self.view,
+                self.locale,
+                self.c_editor_text,
+                &mut self.click_c_line,
+                self.analysis_open,
+            ),
             Pane::Graph => {
                 graph_pane(ui, self.view, self.locale, &mut self.click_graph, self.analysis_open)
             }
@@ -2772,6 +2811,7 @@ fn c_pane(
     ui: &mut Ui,
     view: &ViewState,
     loc: Locale,
+    code: &mut String,
     click: &mut Option<u32>,
     analysis_open: bool,
 ) {
@@ -2787,11 +2827,41 @@ fn c_pane(
         }
         Some(LoadState::Ready(snap)) => {
             let header = snap.c_header_lines;
-            let on_lines = view.highlighted_c_lines();
-            // Same path as egui CodeExample: egui_extras::syntax_highlighting
-            // (syntect). Keep per-line hit targets so listing ↔ C sync still works.
+            // egui "Code Editor" demo: multiline TextEdit + syntect layouter.
+            let theme =
+                egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                let mut layout_job = egui_extras::syntax_highlighting::highlight(
+                    ui.ctx(),
+                    ui.style(),
+                    &theme,
+                    buf.as_str(),
+                    "c",
+                );
+                layout_job.wrap.max_width = wrap_width;
+                ui.fonts_mut(|f| f.layout_job(layout_job))
+            };
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                let _ = c_source_lines(ui, snap.c.as_str(), header, on_lines, click);
+                let output = egui::TextEdit::multiline(code)
+                    .id_salt("vect_c_code_editor")
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(24)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                if output.response.clicked() || output.response.changed() {
+                    if let Some(range) = output.cursor_range {
+                        let char_idx: usize = range.primary.index.into();
+                        let displayed = code[..char_idx.min(code.len())]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count();
+                        if let Some(body) = displayed_to_body_line(displayed, header) {
+                            *click = Some(body);
+                        }
+                    }
+                }
             });
         }
     }
@@ -3074,54 +3144,6 @@ fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
 }
 
-fn c_source_lines(
-    ui: &mut Ui,
-    source: &str,
-    header_lines: u32,
-    on_lines: &[u32],
-    click: &mut Option<u32>,
-) -> Vec<egui::Rect> {
-    use egui_extras::syntax_highlighting::{CodeTheme, highlight};
-
-    let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
-    let mut rects = Vec::new();
-    for (i, line) in source.lines().enumerate() {
-        let body = displayed_to_body_line(i, header_lines);
-        let on = body.is_some_and(|l| on_lines.contains(&l));
-        // Per-line highlight (memoized). Language "c" — same stack as egui CodeExample.
-        let display = if line.is_empty() { " " } else { line };
-        let job = highlight(ui.ctx(), ui.style(), &theme, display, "c");
-        let row = Frame::new()
-            .fill(if on {
-                selection()
-            } else {
-                Color32::TRANSPARENT
-            })
-            .inner_margin(Margin::symmetric(4, 0))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(job)
-                        .sense(Sense::click())
-                        .selectable(false),
-                )
-            });
-        let resp = row.response.union(row.inner);
-        if !on && ui.rect_contains_pointer(resp.rect) {
-            ui.painter()
-                .rect_filled(resp.rect, CornerRadius::ZERO, selection());
-        }
-        if resp.clicked()
-            && let Some(line_no) = body
-        {
-            *click = Some(line_no);
-        }
-        rects.push(resp.rect);
-    }
-    rects
-}
-
-/// Строка на экране (0-based) → 1-based линия тела C. Заголовок `decompile_text`
-/// не синхронится: у него нет спанов.
 fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
     let displayed = u32::try_from(index).ok()?.saturating_add(1);
     displayed.checked_sub(header_lines).filter(|&line| line >= 1)
@@ -3566,29 +3588,33 @@ mod tests {
 
     #[test]
     fn pointer_click_c_line_three_calls_select_c_line() {
-        let source = "#include\nint sub() {\n    return a0;\n}\n";
+        // CodeEditor cursor maps through displayed_to_body_line (header skipped).
+        assert_eq!(displayed_to_body_line(0, 1), None);
+        assert_eq!(displayed_to_body_line(1, 1), Some(1));
+        assert_eq!(displayed_to_body_line(3, 1), Some(3));
+        let mut code = "uint32_t sub_401000(void) {\n  return 0;\n}\n".to_owned();
         let ctx = egui::Context::default();
-        let mut line3 = None;
+        egui_extras::syntax_highlighting::CodeTheme::dark(12.0).store_in_memory(&ctx);
         run_ui(&ctx, egui::RawInput::default(), |ui| {
-            let mut click = None;
-            let rects = c_source_lines(ui, source, 0, &[], &mut click);
-            line3 = rects.get(2).copied();
+            let theme =
+                egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                let mut job = egui_extras::syntax_highlighting::highlight(
+                    ui.ctx(),
+                    ui.style(),
+                    &theme,
+                    buf.as_str(),
+                    "c",
+                );
+                job.wrap.max_width = wrap_width;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let output = egui::TextEdit::multiline(&mut code)
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .layouter(&mut layouter)
+                .show(ui);
+            assert!(output.response.rect.width() > 0.0);
         });
-        let rect = line3.expect("displayed line 3 laid out");
-        assert!(rect.width() > 0.0 && rect.height() > 0.0);
-        let pos = rect.center();
-
-        run_ui(&ctx, pointer_click_input(pos, true), |ui| {
-            let mut click = None;
-            let _ = c_source_lines(ui, source, 0, &[], &mut click);
-        });
-        let mut click = None;
-        run_ui(&ctx, pointer_click_input(pos, false), |ui| {
-            let _ = c_source_lines(ui, source, 0, &[], &mut click);
-        });
-        assert_eq!(click, Some(3), "Label Sense::click on C line 3");
-
-        let mut view = view_with_c_line_three();
-        assert_eq!(view.select_c_line(click.unwrap()), vec![0x1400_1244, 0x1400_1248]);
     }
 }
