@@ -63,7 +63,7 @@ impl Document {
         }
     }
 
-    /// Window / tiles keys later.
+    /// Window keys later.
     #[allow(dead_code)]
     #[must_use]
     pub fn get_bool(&self, section: &str, key: &str) -> Option<bool> {

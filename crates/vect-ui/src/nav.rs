@@ -74,7 +74,7 @@ pub enum NavItem {
     Strings,
     /// Types query (placeholder until a later task).
     Types,
-    /// App-wide settings. Click opens a modal later; this task does not
+    /// App-wide settings. Click opens the Settings modal; does not
     /// switch `NavState::selected` to Settings.
     Settings,
 }
@@ -148,11 +148,20 @@ impl NavVisibility {
         }
     }
 
-    /// All variants — drives the settings radio picker (task 6).
-    #[allow(dead_code)]
+    /// All variants — drives the settings dropdown.
     #[must_use]
     pub const fn all() -> &'static [NavVisibility] {
         &[NavVisibility::AutoHide, NavVisibility::Manual, NavVisibility::AlwaysVisible]
+    }
+
+    /// Dropdown / radio label. English for this cut; i18n is later.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            NavVisibility::AutoHide => "Auto-hide",
+            NavVisibility::Manual => "Manual",
+            NavVisibility::AlwaysVisible => "Always visible",
+        }
     }
 }
 
@@ -415,9 +424,13 @@ mod tests {
     fn nav_visibility_codes_roundtrip() {
         for &v in NavVisibility::all() {
             assert_eq!(NavVisibility::from_code(v.code()), Some(v));
+            assert!(!v.label().is_empty());
         }
         assert_eq!(NavVisibility::from_code("bogus"), None);
         assert_eq!(NavVisibility::from_code("").unwrap_or_default(), NavVisibility::Manual);
+        assert_eq!(NavVisibility::Manual.label(), "Manual");
+        assert_eq!(NavVisibility::AutoHide.label(), "Auto-hide");
+        assert_eq!(NavVisibility::AlwaysVisible.label(), "Always visible");
     }
 
     #[test]

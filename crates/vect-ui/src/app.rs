@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
@@ -21,18 +21,12 @@ use crate::nav::{NavItem, NavState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
+use crate::tiles::{self, Pane};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
 use crate::worker::{Job, Msg, Worker};
 
-const SPLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pane {
-    Listing,
-    Graph,
-    C,
-    Hex,
-}
+const SPLASH_HOLD: Duration = Duration::from_millis(400);
+const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 enum Phase {
     Splash,
@@ -55,6 +49,7 @@ pub struct App {
     is_maximized: bool,
     nav: NavState,
     settings: Settings,
+    settings_open: bool,
     console_open: bool,
     console_state: ConsoleState,
     confirm: ConfirmState,
@@ -64,6 +59,8 @@ pub struct App {
     view: ViewState,
     worker: Worker,
     tiles: Tree<Pane>,
+    persisted_tiles: Tree<Pane>,
+    tiles_dirty_at: Option<Instant>,
     search_mode: SearchMode,
     search_query: String,
     search_seq: u64,
@@ -73,23 +70,25 @@ pub struct App {
 
 impl App {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
+        let settings = settings::store::load_or_init();
+        let tiles = tiles::load(&settings.tiles.layout);
         Self {
             phase: Phase::Splash,
             splash_at: Instant::now(),
             entered_main: false,
             is_maximized: false,
             nav: NavState::default(),
-            settings: settings::store::load_or_init(),
+            settings,
+            settings_open: false,
             console_open: false,
             console_state: ConsoleState::default(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
             view: ViewState::new(),
             worker: Worker::spawn(wake),
-            tiles: Tree::new_grid(
-                "vect_panes",
-                vec![Pane::Listing, Pane::Graph, Pane::C, Pane::Hex],
-            ),
+            persisted_tiles: tiles.clone(),
+            tiles,
+            tiles_dirty_at: None,
             search_mode: SearchMode::Name,
             search_query: String::new(),
             search_seq: 0,
@@ -187,20 +186,19 @@ impl App {
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
-        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible)
-            && clicked != NavItem::Settings
-        {
-            // Settings is a modal later (task 6); do not switch sections.
-            self.nav.selected = clicked;
-        }
-        if self.settings.application.nav_visibility != vis {
-            self.save_settings();
+        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible) {
+            if clicked == NavItem::Settings {
+                self.settings_open = !self.settings_open;
+            } else {
+                self.nav.selected = clicked;
+            }
         }
 
         match self.nav.selected {
-            NavItem::Workspace | NavItem::Settings => self.analysis_shell(ui),
+            NavItem::Workspace => self.analysis_shell(ui),
             item => self.nav_placeholder(ui, item),
         }
+        self.show_settings(ui, tokens);
         self.show_console(ui, tokens);
         {
             let ctx = ui.ctx().clone();
@@ -209,9 +207,31 @@ impl App {
             }
         }
         if self.take_confirmed_exit() {
+            self.save_settings();
             return Some(ChromeAction::ConfirmedExit);
         }
         resize.map(ChromeAction::BeginResize).or(action)
+    }
+
+    fn show_settings(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
+        if !self.settings_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut open = self.settings_open;
+        let mut changed = false;
+        crate::modal::show(&ctx, "vect_settings_modal_v1", settings::view::SIZE, |ui| {
+            if crate::modal::paint_modal_title(ui, "Settings") {
+                open = false;
+            }
+            if settings::view::show(ui, tokens, &mut self.settings) {
+                changed = true;
+            }
+        });
+        self.settings_open = open;
+        if changed {
+            self.save_settings();
+        }
     }
 
     fn show_console(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
@@ -279,9 +299,35 @@ impl App {
             });
     }
 
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
+        self.snapshot_tiles();
         if let Err(e) = settings::store::save(&self.settings) {
             tracing::warn!("failed to save VectRE.app: {e}");
+        }
+    }
+
+    fn snapshot_tiles(&mut self) {
+        match tiles::to_json(&self.tiles) {
+            Ok(json) => {
+                self.settings.tiles.layout = json;
+                self.persisted_tiles = self.tiles.clone();
+                self.tiles_dirty_at = None;
+            }
+            Err(e) => tracing::warn!("cannot serialize workspace tiles: {e}"),
+        }
+    }
+
+    fn note_tiles_change(&mut self, ui: &Ui) {
+        if self.tiles == self.persisted_tiles {
+            return;
+        }
+        if self.tiles_dirty_at.is_none() {
+            self.tiles_dirty_at = Some(Instant::now());
+        }
+        let released = ui.input(|i| i.pointer.any_released());
+        let due = self.tiles_dirty_at.is_some_and(|t| t.elapsed() >= TILES_SAVE_DEBOUNCE);
+        if released || due {
+            self.save_settings();
         }
     }
 
@@ -512,6 +558,7 @@ impl App {
         let click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
+        self.note_tiles_change(ui);
         if let Some(line) = click_c
             && !self.view.click_import_in_c_line(line)
         {
@@ -1155,6 +1202,22 @@ mod tests {
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
+        assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn settings_modal_paints_without_a_window() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.settings_open = true;
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(app.settings_open);
+        assert_eq!(app.nav.selected, NavItem::Workspace);
     }
 
     #[test]

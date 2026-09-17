@@ -120,6 +120,7 @@ mod tests {
         let p = temp_path("roundtrip");
         let s = Settings {
             application: ApplicationSettings { nav_visibility: NavVisibility::AlwaysVisible },
+            ..Default::default()
         };
         save_to(&p, &s).unwrap();
         let back = load_from(&p);
@@ -164,13 +165,31 @@ mod tests {
     }
 
     #[test]
+    fn save_then_load_roundtrips_nav_visibility_and_tiles() {
+        let p = temp_path("tiles-roundtrip");
+        let s = Settings {
+            application: ApplicationSettings { nav_visibility: NavVisibility::AutoHide },
+            tiles: crate::settings::model::TilesSettings {
+                layout: crate::tiles::to_json(&crate::tiles::default_tree()).unwrap(),
+            },
+        };
+        save_to(&p, &s).unwrap();
+        let back = load_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(back.application.nav_visibility, NavVisibility::AutoHide);
+        assert_eq!(crate::tiles::load(&back.tiles.layout), crate::tiles::default_tree());
+    }
+
+    #[test]
     fn save_overwrites_existing() {
         let p = temp_path("overwrite");
         let first = Settings {
             application: ApplicationSettings { nav_visibility: NavVisibility::AutoHide },
+            ..Default::default()
         };
         let second = Settings {
             application: ApplicationSettings { nav_visibility: NavVisibility::AlwaysVisible },
+            ..Default::default()
         };
         save_to(&p, &first).unwrap();
         save_to(&p, &second).unwrap();

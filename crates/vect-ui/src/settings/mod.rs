@@ -1,10 +1,12 @@
-//! Settings: the `.app` config format, the typed model, and the file store.
+//! Settings: the `.app` config format, the typed model, the file store,
+//! and the Settings modal body.
 //!
 //! File is [`store::FILE_NAME`] (`VectRE.app`) next to the executable.
-//! No `[proxy]`. Settings UI is a later task.
+//! No `[proxy]`.
 
 pub mod format;
 pub mod model;
 pub mod store;
+pub mod view;
 
 pub use model::Settings;

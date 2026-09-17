@@ -21,6 +21,7 @@ mod nav;
 mod settings;
 mod status_bar;
 mod theme;
+mod tiles;
 mod tray;
 pub mod view;
 mod worker;

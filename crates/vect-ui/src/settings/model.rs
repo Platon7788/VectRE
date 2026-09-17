@@ -1,5 +1,6 @@
 //! Typed settings model and its mapping to/from the `.app` [`Document`].
-//! Schema 1: `[meta]` + `[application] nav_visibility`. No `[proxy]`.
+//! Schema 1: `[meta]` + `[application] nav_visibility` + optional `[tiles]`.
+//! No `[proxy]`.
 
 use crate::nav::NavVisibility;
 use crate::settings::format::{Document, Value};
@@ -11,12 +12,23 @@ pub const SCHEMA: i64 = 1;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
     pub application: ApplicationSettings,
+    pub tiles: TilesSettings,
 }
 
 /// `[application]` — general app preferences.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApplicationSettings {
     pub nav_visibility: NavVisibility,
+}
+
+/// `[tiles]` — serialized `egui_tiles` workspace tree.
+///
+/// Empty `layout` means "use the default listing|graph / C|hex split".
+/// Corrupt JSON is kept here (load of the `.app` file never fails) and
+/// interpreted as default by [`crate::tiles::load`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TilesSettings {
+    pub layout: String,
 }
 
 impl Settings {
@@ -33,10 +45,15 @@ impl Settings {
             .get_str("application", "nav_visibility")
             .and_then(NavVisibility::from_code)
             .unwrap_or_default();
-        Self { application: ApplicationSettings { nav_visibility } }
+        let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
+        Self {
+            application: ApplicationSettings { nav_visibility },
+            tiles: TilesSettings { layout },
+        }
     }
 
-    /// Serialize the known schema: `[meta]` and `[application]`.
+    /// Serialize the known schema: `[meta]`, `[application]`, and `[tiles]`
+    /// when a layout JSON is present.
     #[must_use]
     pub fn to_document(&self) -> Document {
         let mut doc = Document::new();
@@ -46,6 +63,9 @@ impl Settings {
             "nav_visibility",
             Value::Str(self.application.nav_visibility.code().to_owned()),
         );
+        if !self.tiles.layout.is_empty() {
+            doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
+        }
         doc
     }
 }
@@ -58,15 +78,30 @@ mod tests {
     fn default_is_manual_nav() {
         let s = Settings::default();
         assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert!(s.tiles.layout.is_empty());
     }
 
     #[test]
     fn document_roundtrip_including_nav_visibility() {
         let s = Settings {
             application: ApplicationSettings { nav_visibility: NavVisibility::AlwaysVisible },
+            ..Default::default()
         };
         let back = Settings::from_document(&s.to_document());
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn document_roundtrip_including_tiles_json() {
+        let s = Settings {
+            tiles: TilesSettings { layout: r#"{"root":1,"note":"a\"b"}"#.into() },
+            ..Default::default()
+        };
+        let back = Settings::from_document(&s.to_document());
+        assert_eq!(back, s);
+        let text = crate::settings::format::serialize(&s.to_document());
+        assert!(text.contains("[tiles]"));
+        assert!(text.contains("layout = "));
     }
 
     #[test]
@@ -74,6 +109,7 @@ mod tests {
         let doc = Settings::default().to_document();
         assert_eq!(doc.get_int("meta", "schema"), Some(SCHEMA));
         assert_eq!(doc.get_str("application", "nav_visibility"), Some("manual"));
+        assert!(doc.get_str("tiles", "layout").is_none());
         let text = crate::settings::format::serialize(&doc);
         assert!(!text.contains("[proxy]"));
         assert_eq!(text, "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\n");
@@ -85,9 +121,18 @@ mod tests {
             crate::settings::format::parse("[application]\nnav_visibility = \"bogus\"\n").unwrap();
         let s = Settings::from_document(&doc);
         assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert!(s.tiles.layout.is_empty());
 
         let empty = crate::settings::format::parse("[meta]\nschema = 1\n").unwrap();
         let s = Settings::from_document(&empty);
         assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert!(s.tiles.layout.is_empty());
+    }
+
+    #[test]
+    fn corrupt_tiles_layout_is_kept_on_the_model() {
+        let doc = crate::settings::format::parse("[tiles]\nlayout = \"{\"\n").unwrap();
+        let s = Settings::from_document(&doc);
+        assert_eq!(s.tiles.layout, "{");
     }
 }
