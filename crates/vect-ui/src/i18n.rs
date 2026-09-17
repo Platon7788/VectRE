@@ -134,6 +134,8 @@ pub enum Key {
     SettingsNavHintManual,
     SettingsNavHintAlwaysVisible,
     SettingsLanguage,
+    SettingsTabProgram,
+    SettingsTabProjects,
     StatusReady,
     Console,
     StatusNotInProject,
@@ -301,6 +303,8 @@ impl Key {
         Self::SettingsNavHintManual,
         Self::SettingsNavHintAlwaysVisible,
         Self::SettingsLanguage,
+        Self::SettingsTabProgram,
+        Self::SettingsTabProjects,
         Self::StatusReady,
         Self::Console,
         Self::StatusNotInProject,
@@ -476,6 +480,8 @@ impl Key {
                 "Rail stays expanded; chevrons are hidden.",
             ),
             Self::SettingsLanguage => ("Язык", "Language"),
+            Self::SettingsTabProgram => ("Программа", "Program"),
+            Self::SettingsTabProjects => ("Проекты", "Projects"),
             Self::StatusReady => ("Готово", "Ready"),
             Self::Console => ("Консоль", "Console"),
             Self::StatusNotInProject => ("Не в проекте", "Not in project"),
@@ -735,7 +741,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 161);
+        assert_eq!(Key::ALL.len(), 163);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

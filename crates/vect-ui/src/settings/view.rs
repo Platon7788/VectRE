@@ -1,4 +1,4 @@
-//! Settings modal body: language, nav-rail visibility, path dirs.
+//! Settings modal body: tabbed Program / Projects / MCP.
 //! Title strip is painted by the caller via [`crate::modal::paint_modal_title`].
 
 use std::path::{Path, PathBuf};
@@ -10,212 +10,266 @@ use crate::i18n::{Key, Locale};
 use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
-/// Fixed modal size. Language + nav + two path rows with browse.
-pub(crate) const SIZE: [f32; 2] = [540.0, 760.0];
+/// Fixed modal size — one tab of content at a time.
+pub(crate) const SIZE: [f32; 2] = [540.0, 420.0];
+
+/// Which settings page is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Program,
+    Projects,
+    Mcp,
+}
 
 /// Draw the settings form. Returns `true` if any value changed this frame.
-pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+pub(crate) fn show(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    settings: &mut Settings,
+    tab: &mut SettingsTab,
+) -> bool {
     let mut changed = false;
-    Frame::NONE.inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
+    Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
         let loc = settings.application.language;
-
-        ui.label(
-            RichText::new(loc.t(Key::SettingsLanguage))
-                .font(FontId::proportional(13.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-        ui.add_space(6.0);
-        let mut language = settings.application.language;
-        egui::ComboBox::from_id_salt("vect_language")
-            .selected_text(language.native_name())
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                for &mode in Locale::all() {
-                    ui.selectable_value(&mut language, mode, mode.native_name());
-                }
-            });
-        if language != settings.application.language {
-            settings.application.language = language;
-            changed = true;
-        }
-
-        let loc = settings.application.language;
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsNavRail))
-                .font(FontId::proportional(13.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-        ui.add_space(6.0);
-        let mut vis = settings.application.nav_visibility;
-        egui::ComboBox::from_id_salt("vect_nav_visibility")
-            .selected_text(vis.label(loc))
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                for &mode in NavVisibility::all() {
-                    ui.selectable_value(&mut vis, mode, mode.label(loc));
-                }
-            });
-        if vis != settings.application.nav_visibility {
-            settings.application.nav_visibility = vis;
-            changed = true;
-        }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(visibility_hint(loc, settings.application.nav_visibility))
-                .font(FontId::proportional(12.0))
-                .color(tokens.muted.to_color32()),
-        );
-
-        ui.add_space(16.0);
-        let projects_resolved = settings.resolved_projects_dir();
-        if path_row(
-            ui,
-            tokens,
-            loc,
-            Key::SettingsProjectsDir,
-            Key::SettingsProjectsDirHint,
-            &mut settings.application.projects_dir,
-            &projects_resolved,
-        ) {
-            changed = true;
-        }
-
-        ui.add_space(12.0);
-        let artifacts_resolved = settings.resolved_artifacts_dir();
-        if path_row(
-            ui,
-            tokens,
-            loc,
-            Key::SettingsArtifactsDir,
-            Key::SettingsArtifactsDirHint,
-            &mut settings.application.artifacts_dir,
-            &artifacts_resolved,
-        ) {
-            changed = true;
-        }
-
-        ui.add_space(20.0);
-
-        ui.add_space(20.0);
-        ui.separator();
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsAutosave))
-                .font(FontId::proportional(13.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-        ui.add_space(8.0);
-        if ui
-            .checkbox(
-                &mut settings.application.autosave_functions_after_discover,
-                loc.t(Key::SettingsAutosaveDiscover),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-        ui.label(
-            RichText::new(loc.t(Key::SettingsAutosaveDiscoverHint))
-                .font(FontId::proportional(12.0))
-                .color(tokens.muted.to_color32()),
-        );
-        ui.add_space(8.0);
-        if ui
-            .checkbox(
-                &mut settings.application.autosave_functions_after_autoanalyze,
-                loc.t(Key::SettingsAutosaveAutoanalyze),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-        ui.label(
-            RichText::new(loc.t(Key::SettingsAutosaveAutoanalyzeHint))
-                .font(FontId::proportional(12.0))
-                .color(tokens.muted.to_color32()),
-        );
-
-        ui.separator();
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsMcp))
-                .font(FontId::proportional(13.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-        ui.add_space(6.0);
-        let mut enabled = settings.mcp.enabled;
-        if ui.checkbox(&mut enabled, loc.t(Key::SettingsMcpEnabled)).changed() {
-            settings.mcp.enabled = enabled;
-            changed = true;
-        }
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(loc.t(Key::SettingsMcpPort))
-                    .font(FontId::proportional(12.0))
-                    .color(tokens.muted.to_color32()),
-            );
-            let mut port_str = settings.mcp.port.to_string();
-            let resp = ui.add(TextEdit::singleline(&mut port_str).desired_width(72.0));
-            if resp.changed() {
-                if let Ok(p) = port_str.parse::<u16>() {
-                    if p > 0 {
-                        settings.mcp.port = p;
-                        changed = true;
-                    }
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (which, key) in [
+                (SettingsTab::Program, Key::SettingsTabProgram),
+                (SettingsTab::Projects, Key::SettingsTabProjects),
+                (SettingsTab::Mcp, Key::SettingsMcp),
+            ] {
+                let on = *tab == which;
+                let text = RichText::new(loc.t(key)).size(13.0);
+                let resp = ui.selectable_label(on, text);
+                if resp.clicked() {
+                    *tab = which;
                 }
             }
         });
-        ui.add_space(4.0);
-        let mut no_token = settings.mcp.no_token;
-        if ui.checkbox(&mut no_token, loc.t(Key::SettingsMcpNoToken)).changed() {
-            settings.mcp.no_token = no_token;
-            changed = true;
-        }
-        if !settings.mcp.no_token {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(loc.t(Key::SettingsMcpToken))
-                    .font(FontId::proportional(12.0))
-                    .color(tokens.muted.to_color32()),
-            );
-            let resp = ui.add(
-                TextEdit::singleline(&mut settings.mcp.token)
-                    .desired_width(ui.available_width())
-                    .password(true)
-                    .hint_text("Bearer…"),
-            );
-            if resp.changed() {
-                changed = true;
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(12.0);
+
+        match *tab {
+            SettingsTab::Program => {
+                if show_program_tab(ui, tokens, settings) {
+                    changed = true;
+                }
+            }
+            SettingsTab::Projects => {
+                if show_projects_tab(ui, tokens, settings) {
+                    changed = true;
+                }
+            }
+            SettingsTab::Mcp => {
+                if show_mcp_tab(ui, tokens, settings) {
+                    changed = true;
+                }
             }
         }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(settings.mcp.http_endpoint())
-                .font(FontId::monospace(12.0))
-                .color(tokens.ink.to_color32()),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui.button(loc.t(Key::SettingsMcpCopyUrl)).clicked() {
-                ui.ctx().copy_text(settings.mcp.http_endpoint());
-            }
-            if ui.button(loc.t(Key::SettingsMcpCopyJson)).clicked() {
-                ui.ctx().copy_text(settings.mcp.cursor_mcp_json());
-            }
-            if ui.button(loc.t(Key::SettingsMcpCopyCmd)).clicked() {
-                ui.ctx().copy_text(settings.mcp.launch_command());
-            }
-        });
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsMcpHint))
-                .font(FontId::proportional(11.0))
-                .color(tokens.muted.to_color32()),
-        );
     });
+    changed
+}
+
+fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let loc = settings.application.language;
+
+    ui.label(
+        RichText::new(loc.t(Key::SettingsLanguage))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(6.0);
+    let mut language = settings.application.language;
+    egui::ComboBox::from_id_salt("vect_language")
+        .selected_text(language.native_name())
+        .width(220.0)
+        .show_ui(ui, |ui| {
+            for &mode in Locale::all() {
+                ui.selectable_value(&mut language, mode, mode.native_name());
+            }
+        });
+    if language != settings.application.language {
+        settings.application.language = language;
+        changed = true;
+    }
+
+    let loc = settings.application.language;
+    ui.add_space(16.0);
+    ui.label(
+        RichText::new(loc.t(Key::SettingsNavRail))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(6.0);
+    let mut vis = settings.application.nav_visibility;
+    egui::ComboBox::from_id_salt("vect_nav_visibility")
+        .selected_text(vis.label(loc))
+        .width(220.0)
+        .show_ui(ui, |ui| {
+            for &mode in NavVisibility::all() {
+                ui.selectable_value(&mut vis, mode, mode.label(loc));
+            }
+        });
+    if vis != settings.application.nav_visibility {
+        settings.application.nav_visibility = vis;
+        changed = true;
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(visibility_hint(loc, settings.application.nav_visibility))
+            .font(FontId::proportional(12.0))
+            .color(tokens.muted.to_color32()),
+    );
+
+    ui.add_space(20.0);
+    ui.separator();
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new(loc.t(Key::SettingsAutosave))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(8.0);
+    if ui
+        .checkbox(
+            &mut settings.application.autosave_functions_after_discover,
+            loc.t(Key::SettingsAutosaveDiscover),
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.label(
+        RichText::new(loc.t(Key::SettingsAutosaveDiscoverHint))
+            .font(FontId::proportional(12.0))
+            .color(tokens.muted.to_color32()),
+    );
+    ui.add_space(8.0);
+    if ui
+        .checkbox(
+            &mut settings.application.autosave_functions_after_autoanalyze,
+            loc.t(Key::SettingsAutosaveAutoanalyze),
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    ui.label(
+        RichText::new(loc.t(Key::SettingsAutosaveAutoanalyzeHint))
+            .font(FontId::proportional(12.0))
+            .color(tokens.muted.to_color32()),
+    );
+    changed
+}
+
+fn show_projects_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let loc = settings.application.language;
+    let projects_resolved = settings.resolved_projects_dir();
+    if path_row(
+        ui,
+        tokens,
+        loc,
+        Key::SettingsProjectsDir,
+        Key::SettingsProjectsDirHint,
+        &mut settings.application.projects_dir,
+        &projects_resolved,
+    ) {
+        changed = true;
+    }
+    ui.add_space(12.0);
+    let artifacts_resolved = settings.resolved_artifacts_dir();
+    if path_row(
+        ui,
+        tokens,
+        loc,
+        Key::SettingsArtifactsDir,
+        Key::SettingsArtifactsDirHint,
+        &mut settings.application.artifacts_dir,
+        &artifacts_resolved,
+    ) {
+        changed = true;
+    }
+    changed
+}
+
+fn show_mcp_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let loc = settings.application.language;
+    let mut enabled = settings.mcp.enabled;
+    if ui.checkbox(&mut enabled, loc.t(Key::SettingsMcpEnabled)).changed() {
+        settings.mcp.enabled = enabled;
+        changed = true;
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(loc.t(Key::SettingsMcpPort))
+                .font(FontId::proportional(12.0))
+                .color(tokens.muted.to_color32()),
+        );
+        let mut port_str = settings.mcp.port.to_string();
+        let resp = ui.add(TextEdit::singleline(&mut port_str).desired_width(72.0));
+        if resp.changed() {
+            if let Ok(p) = port_str.parse::<u16>() {
+                if p > 0 {
+                    settings.mcp.port = p;
+                    changed = true;
+                }
+            }
+        }
+    });
+    ui.add_space(4.0);
+    let mut no_token = settings.mcp.no_token;
+    if ui.checkbox(&mut no_token, loc.t(Key::SettingsMcpNoToken)).changed() {
+        settings.mcp.no_token = no_token;
+        changed = true;
+    }
+    if !settings.mcp.no_token {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(loc.t(Key::SettingsMcpToken))
+                .font(FontId::proportional(12.0))
+                .color(tokens.muted.to_color32()),
+        );
+        let resp = ui.add(
+            TextEdit::singleline(&mut settings.mcp.token)
+                .desired_width(ui.available_width())
+                .password(true)
+                .hint_text("Bearer…"),
+        );
+        if resp.changed() {
+            changed = true;
+        }
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(settings.mcp.http_endpoint())
+            .font(FontId::monospace(12.0))
+            .color(tokens.ink.to_color32()),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.button(loc.t(Key::SettingsMcpCopyUrl)).clicked() {
+            ui.ctx().copy_text(settings.mcp.http_endpoint());
+        }
+        if ui.button(loc.t(Key::SettingsMcpCopyJson)).clicked() {
+            ui.ctx().copy_text(settings.mcp.cursor_mcp_json());
+        }
+        if ui.button(loc.t(Key::SettingsMcpCopyCmd)).clicked() {
+            ui.ctx().copy_text(settings.mcp.launch_command());
+        }
+    });
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(loc.t(Key::SettingsMcpHint))
+            .font(FontId::proportional(11.0))
+            .color(tokens.muted.to_color32()),
+    );
     changed
 }
 
@@ -283,7 +337,7 @@ mod tests {
 
     #[test]
     fn size_is_fixed() {
-        assert_eq!(SIZE, [540.0, 760.0]);
+        assert_eq!(SIZE, [540.0, 420.0]);
     }
 
     #[test]
@@ -302,7 +356,8 @@ mod tests {
         let mut settings = Settings::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let tokens = vect_theme::NXT_DARK;
-            let _ = show(ui, &tokens, &mut settings);
+            let mut tab = SettingsTab::Program;
+            let _ = show(ui, &tokens, &mut settings, &mut tab);
         })
         .drop_without_applying_deltas();
     }

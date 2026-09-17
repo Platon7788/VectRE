@@ -67,6 +67,7 @@ pub struct App {
     nav: NavState,
     settings: Settings,
     settings_open: bool,
+    settings_tab: settings::SettingsTab,
     project_open: bool,
     project_modal: ProjectModalState,
     console_open: bool,
@@ -153,6 +154,7 @@ impl App {
             nav: NavState::default(),
             settings,
             settings_open: false,
+            settings_tab: settings::SettingsTab::Program,
             project_open: false,
             project_modal: ProjectModalState::default(),
             console_open: false,
@@ -362,7 +364,7 @@ impl App {
             if crate::modal::paint_modal_title(ui, self.locale().t(Key::SettingsTitle)) {
                 open = false;
             }
-            if settings::view::show(ui, tokens, &mut self.settings) {
+            if settings::view::show(ui, tokens, &mut self.settings, &mut self.settings_tab) {
                 changed = true;
             }
         });

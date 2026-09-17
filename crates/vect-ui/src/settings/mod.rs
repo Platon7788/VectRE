@@ -10,3 +10,4 @@ pub mod store;
 pub mod view;
 
 pub use model::Settings;
+pub use view::SettingsTab;
