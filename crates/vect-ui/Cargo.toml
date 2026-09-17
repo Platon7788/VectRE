@@ -38,6 +38,7 @@ vect-project.workspace = true
 vect-image.workspace = true
 vect-symbols.workspace = true
 anyhow.workspace     = true
+rfd.workspace        = true
 ico.workspace        = true
 
 [build-dependencies]

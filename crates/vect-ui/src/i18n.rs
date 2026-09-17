@@ -196,6 +196,11 @@ pub enum Key {
     ProjectPath,
     ProjectPathHint,
     ProjectCreate,
+    SettingsBrowse,
+    HomeTitle,
+    HomeBody,
+    HomeOpenProject,
+    HomeOpenFile,
 }
 
 impl Key {
@@ -279,6 +284,11 @@ impl Key {
         Self::ProjectPath,
         Self::ProjectPathHint,
         Self::ProjectCreate,
+        Self::SettingsBrowse,
+        Self::HomeTitle,
+        Self::HomeBody,
+        Self::HomeOpenProject,
+        Self::HomeOpenFile,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -375,6 +385,11 @@ impl Key {
             Self::ProjectPath => ("Путь", "Path"),
             Self::ProjectPathHint => ("Полный путь к .vectre или PE/dmp", "Full path to .vectre or PE/dmp"),
             Self::ProjectCreate => ("Создать", "Create"),
+            Self::SettingsBrowse => ("Обзор…", "Browse…"),
+            Self::HomeTitle => ("Нет открытых образов", "No images open"),
+            Self::HomeBody => ("Откройте .vectre или PE/minidump — вкладки семплов появятся сверху.", "Open a .vectre or PE/minidump — sample tabs appear on top."),
+            Self::HomeOpenProject => ("Открыть проект…", "Open project…"),
+            Self::HomeOpenFile => ("Открыть файл…", "Open file…"),
         }
     }
 
@@ -429,7 +444,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 77);
+        assert_eq!(Key::ALL.len(), 82);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

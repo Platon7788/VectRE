@@ -1,6 +1,8 @@
 //! Settings modal body: language, nav-rail visibility, path dirs.
 //! Title strip is painted by the caller via [`crate::modal::paint_modal_title`].
 
+use std::path::{Path, PathBuf};
+
 use egui::{FontId, Frame, Margin, RichText, TextEdit, Ui};
 use vect_theme::Tokens;
 
@@ -8,8 +10,8 @@ use crate::i18n::{Key, Locale};
 use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
-/// Fixed modal size. Language + nav + two path rows.
-pub(crate) const SIZE: [f32; 2] = [520.0, 480.0];
+/// Fixed modal size. Language + nav + two path rows with browse.
+pub(crate) const SIZE: [f32; 2] = [520.0, 500.0];
 
 /// Draw the settings form. Returns `true` if any value changed this frame.
 pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
@@ -66,50 +68,91 @@ pub(crate) fn show(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> boo
         );
 
         ui.add_space(16.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsProjectsDir))
-                .font(FontId::proportional(13.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-        ui.add_space(4.0);
-        let hint = settings.resolved_projects_dir().display().to_string();
-        let resp = ui.add(
-            TextEdit::singleline(&mut settings.application.projects_dir)
-                .desired_width(ui.available_width())
-                .hint_text(hint),
-        );
-        if resp.changed() {
+        let projects_resolved = settings.resolved_projects_dir();
+        if path_row(
+            ui,
+            tokens,
+            loc,
+            Key::SettingsProjectsDir,
+            Key::SettingsProjectsDirHint,
+            &mut settings.application.projects_dir,
+            &projects_resolved,
+        ) {
             changed = true;
         }
-        ui.label(
-            RichText::new(loc.t(Key::SettingsProjectsDirHint))
-                .font(FontId::proportional(11.0))
-                .color(tokens.muted.to_color32()),
-        );
 
         ui.add_space(12.0);
-        ui.label(
-            RichText::new(loc.t(Key::SettingsArtifactsDir))
-                .font(FontId::proportional(13.0))
-                .color(tokens.ink_dim.to_color32()),
-        );
-        ui.add_space(4.0);
-        let hint = settings.resolved_artifacts_dir().display().to_string();
+        let artifacts_resolved = settings.resolved_artifacts_dir();
+        if path_row(
+            ui,
+            tokens,
+            loc,
+            Key::SettingsArtifactsDir,
+            Key::SettingsArtifactsDirHint,
+            &mut settings.application.artifacts_dir,
+            &artifacts_resolved,
+        ) {
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn path_row(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    loc: Locale,
+    label: Key,
+    hint_key: Key,
+    value: &mut String,
+    resolved: &Path,
+) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new(loc.t(label))
+            .font(FontId::proportional(13.0))
+            .color(tokens.ink_dim.to_color32()),
+    );
+    ui.add_space(4.0);
+    let hint = resolved.display().to_string();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let edit_w = (ui.available_width() - 72.0).max(120.0);
         let resp = ui.add(
-            TextEdit::singleline(&mut settings.application.artifacts_dir)
-                .desired_width(ui.available_width())
+            TextEdit::singleline(value)
+                .desired_width(edit_w)
                 .hint_text(hint),
         );
         if resp.changed() {
             changed = true;
         }
-        ui.label(
-            RichText::new(loc.t(Key::SettingsArtifactsDirHint))
-                .font(FontId::proportional(11.0))
-                .color(tokens.muted.to_color32()),
-        );
+        if ui
+            .add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse)))
+            .clicked()
+        {
+            if let Some(dir) = pick_directory(resolved) {
+                *value = dir.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
     });
+    ui.label(
+        RichText::new(loc.t(hint_key))
+            .font(FontId::proportional(11.0))
+            .color(tokens.muted.to_color32()),
+    );
     changed
+}
+
+/// Native folder picker. Starts in `start` when it exists.
+fn pick_directory(start: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("VectRE");
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    } else if let Some(parent) = start.parent().filter(|p| p.exists()) {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.pick_folder()
 }
 
 fn visibility_hint(loc: Locale, mode: NavVisibility) -> &'static str {
@@ -126,7 +169,7 @@ mod tests {
 
     #[test]
     fn size_is_fixed() {
-        assert_eq!(SIZE, [520.0, 480.0]);
+        assert_eq!(SIZE, [520.0, 500.0]);
     }
 
     #[test]

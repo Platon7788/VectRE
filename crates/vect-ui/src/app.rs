@@ -351,6 +351,14 @@ impl App {
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
     fn analysis_shell(&mut self, ui: &mut Ui) {
+        // Sample tabs only appear once an image/project is open. Until then
+        // show a quiet home — not empty Listing/Graph/C/Hex with "computing".
+        if self.view.images().is_empty() {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.empty_home(ui));
+            return;
+        }
         if !self.view.library_collapsed() {
             egui::Panel::left("library")
                 .exact_size(220.0)
@@ -377,6 +385,71 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
+    }
+
+
+    fn empty_home(&mut self, ui: &mut Ui) {
+        let loc = self.locale();
+        ui.vertical_centered(|ui| {
+            ui.add_space(96.0);
+            ui.label(RichText::new("VectRE").size(26.0).color(ink()));
+            ui.add_space(8.0);
+            ui.label(RichText::new(loc.t(Key::HomeTitle)).size(15.0).color(ink_dim()));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(loc.t(Key::HomeBody))
+                    .size(12.0)
+                    .color(muted()),
+            );
+            ui.add_space(24.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                // Center the button row roughly.
+                let total = 280.0;
+                ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+                if ui
+                    .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenProject)))
+                    .clicked()
+                {
+                    if let Some(path) = pick_vectre_file(&self.settings.resolved_projects_dir()) {
+                        self.queue_open(path);
+                    }
+                }
+                if ui
+                    .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenFile)))
+                    .clicked()
+                {
+                    if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
+                        self.queue_open(path);
+                    }
+                }
+            });
+
+            let recent = self.settings.application.recent_projects.clone();
+            if !recent.is_empty() {
+                ui.add_space(36.0);
+                ui.label(
+                    RichText::new(loc.t(Key::ProjectRecent))
+                        .size(11.0)
+                        .color(muted())
+                        .strong(),
+                );
+                ui.add_space(8.0);
+                for path in recent.iter().take(5) {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(path).size(12.0).color(ink_dim()),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.queue_open(PathBuf::from(path));
+                    }
+                }
+            }
+        });
     }
 
     fn nav_placeholder(&self, ui: &mut Ui, item: NavItem) {
@@ -963,6 +1036,29 @@ impl Behavior<Pane> for PaneBehavior<'_> {
     fn gap_width(&self, _style: &egui::Style) -> f32 {
         2.0
     }
+}
+
+
+fn pick_vectre_file(start: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("VectRE")
+        .add_filter("VectRE project", &["vectre"]);
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_file()
+}
+
+fn pick_sample_file(start: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("VectRE")
+        .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
+        .add_filter("VectRE project", &["vectre"])
+        .add_filter("All", &["*"]);
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_file()
 }
 
 /// Drag handle for egui_tiles docking. Grab the title strip to tear off / retile.
