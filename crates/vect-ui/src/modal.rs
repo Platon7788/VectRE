@@ -161,6 +161,7 @@ pub(crate) fn show_tool_window<R>(
     default_pos: [f32; 2],
     default_size: [f32; 2],
     min_size: [f32; 2],
+    max_size: [f32; 2],
     resizable: bool,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
@@ -171,6 +172,7 @@ pub(crate) fn show_tool_window<R>(
         .default_pos(default_pos)
         .default_size(default_size)
         .min_size(min_size)
+        .max_size(max_size)
         .resizable(resizable)
         .movable(true)
         .collapsible(false)
@@ -219,7 +221,8 @@ mod tests {
                 "vect_tool_size_test",
                 [80.0, 60.0],
                 [720.0, 420.0],
-                [380.0, 180.0],
+                [620.0, 280.0],
+                [1200.0, 600.0],
                 true,
                 |ui| {
                     let _ = paint_modal_title(ui, "Console");

@@ -330,6 +330,7 @@ impl Diagnostics {
             default_pos,
             [OVERLAY_W, 1.0],
             [OVERLAY_W, 1.0],
+            [OVERLAY_W, 800.0],
             false,
             |ui| {
                 if crate::modal::paint_modal_title(ui, locale.t(crate::i18n::Key::DiagnosticsTitle))

@@ -16,13 +16,12 @@ use crate::logs::{self, LogEntry, LogLevel};
 
 const ROW_HEIGHT: f32 = 18.0;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
-/// Count + gap + Clear — reserve so the action cluster stays on-screen
-/// when the filter row wraps.
-const TOOLBAR_ACTIONS_MIN_WIDTH: f32 = 140.0;
-
 pub(crate) const DEFAULT_POS: [f32; 2] = [80.0, 60.0];
 pub(crate) const DEFAULT_SIZE: [f32; 2] = [720.0, 420.0];
-pub(crate) const MIN_SIZE: [f32; 2] = [380.0, 180.0];
+/// Hard floor — window cannot shrink below this (filters + actions on one row).
+pub(crate) const MIN_SIZE: [f32; 2] = [620.0, 280.0];
+/// Hard ceiling — window cannot grow past this.
+pub(crate) const MAX_SIZE: [f32; 2] = [1200.0, 600.0];
 
 #[derive(Default)]
 pub struct ConsoleState {
@@ -144,26 +143,33 @@ fn toolbar(
     ring: &logs::LogRing,
     locale: Locale,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    // One horizontal row: filters | spacer | count + Clear. Wrapping is forbidden
+    // so MIN_SIZE width must fit all five labels plus the action cluster.
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        for (label, enabled) in state.filter.checkboxes(locale) {
-            ui.checkbox(enabled, label);
-        }
-        let leftover = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(leftover.max(TOOLBAR_ACTIONS_MIN_WIDTH), ui.spacing().interact_size.y),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                if ui.button(locale.t(Key::ConsoleClear)).clicked() {
-                    ring.clear();
-                }
-                ui.add_space(8.0);
-                let total = ring.len();
-                ui.label(
-                    RichText::new(locale.console_entries(total)).color(tokens.ink_dim.to_color32()),
-                );
-            },
-        );
+        // Green check mark stroke (egui paints the tick with widget fg_stroke).
+        ui.scope(|ui| {
+            let green = tokens.ok.to_color32();
+            let tick = egui::Stroke::new(2.0, green);
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.fg_stroke = tick;
+            visuals.widgets.hovered.fg_stroke = tick;
+            visuals.widgets.active.fg_stroke = tick;
+            visuals.widgets.open.fg_stroke = tick;
+            for (label, enabled) in state.filter.checkboxes(locale) {
+                ui.checkbox(enabled, label);
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui.button(locale.t(Key::ConsoleClear)).clicked() {
+                ring.clear();
+            }
+            let total = ring.len();
+            ui.label(
+                RichText::new(locale.console_entries(total)).color(tokens.ink_dim.to_color32()),
+            );
+        });
     });
 }
 
@@ -333,12 +339,13 @@ mod tests {
     fn console_window_sizes() {
         assert_eq!(DEFAULT_POS, [80.0, 60.0]);
         assert_eq!(DEFAULT_SIZE, [720.0, 420.0]);
-        assert_eq!(MIN_SIZE, [380.0, 180.0]);
+        assert_eq!(MIN_SIZE, [620.0, 280.0]);
+        assert_eq!(MAX_SIZE, [1200.0, 600.0]);
         assert_eq!(ROW_HEIGHT, 18.0);
-        assert_eq!(TOOLBAR_ACTIONS_MIN_WIDTH, 140.0);
         assert_eq!(Locale::En.t(Key::ConsoleEmpty), "No log entries yet");
         assert_eq!(Locale::Ru.t(Key::ConsoleEmpty), "Пока нет записей");
-        const { assert!(MIN_SIZE[0] > TOOLBAR_ACTIONS_MIN_WIDTH) };
+        const { assert!(MIN_SIZE[0] <= DEFAULT_SIZE[0] && DEFAULT_SIZE[0] <= MAX_SIZE[0]) };
+        const { assert!(MIN_SIZE[1] <= DEFAULT_SIZE[1] && DEFAULT_SIZE[1] <= MAX_SIZE[1]) };
     }
 
     #[test]
@@ -465,7 +472,7 @@ mod tests {
     fn paints_at_min_and_wide_sizes_without_a_window() {
         let ctx = egui::Context::default();
         let mut state = ConsoleState::default();
-        for size in [egui::vec2(MIN_SIZE[0], MIN_SIZE[1]), egui::vec2(960.0, 240.0)] {
+        for size in [egui::vec2(MIN_SIZE[0], MIN_SIZE[1]), egui::vec2(960.0, MIN_SIZE[1])] {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(size);
                 ui.set_max_size(size);

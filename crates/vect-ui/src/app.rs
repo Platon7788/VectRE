@@ -260,10 +260,11 @@ impl App {
         let mut is_open = true;
         crate::modal::show_tool_window(
             &ctx,
-            "vect_console_v1",
+            "vect_console_v2",
             crate::console::DEFAULT_POS,
             crate::console::DEFAULT_SIZE,
             crate::console::MIN_SIZE,
+            crate::console::MAX_SIZE,
             true,
             |ui| {
                 if crate::modal::paint_modal_title(ui, locale.t(Key::ConsoleTitle)) {
