@@ -1,4 +1,5 @@
-//! Workspace dock tree: default Listing|C. Graph/Hex/Xrefs are tool windows.
+//! Workspace dock tree: default Listing only.
+//! Graph / Hex / Xrefs / C (pseudocode) are floating tool windows.
 //!
 //! The tree is stored as a JSON string under `VectRE.app` `[tiles] layout`.
 //! Missing, empty, or corrupt JSON falls back to [`default_tree`]. Tests
@@ -20,16 +21,14 @@ pub(crate) enum Pane {
     Hex,
 }
 
-/// Default dock: Listing | C only.
+/// Default dock: Listing alone (full width).
 ///
-/// Graph, Hex, and Xrefs are floating tool windows.
+/// Graph, Hex, Xrefs, and C (pseudocode) are floating tool windows.
 #[must_use]
 pub(crate) fn default_tree() -> Tree<Pane> {
     let mut tiles = Tiles::default();
     let listing = tiles.insert_pane(Pane::Listing);
-    let c = tiles.insert_pane(Pane::C);
-    let root = tiles.insert_horizontal_tile(vec![listing, c]);
-    Tree::new(TREE_ID, root, tiles)
+    Tree::new(TREE_ID, listing, tiles)
 }
 
 /// Serialize the live tree to a compact JSON string for `[tiles] layout`.
@@ -48,7 +47,7 @@ pub(crate) fn load(json: &str) -> Tree<Pane> {
     match serde_json::from_str::<Tree<Pane>>(trimmed) {
         Ok(tree) if has_required_panes(&tree) => {
             if should_migrate_tool_panes_out_of_dock(&tree) {
-                tracing::info!("VectRE.app [tiles] migrating docked Graph/Hex → Listing|C");
+                tracing::info!("VectRE.app [tiles] migrating docked tools → Listing-only");
                 default_tree()
             } else {
                 tree
@@ -65,10 +64,15 @@ pub(crate) fn load(json: &str) -> Tree<Pane> {
     }
 }
 
-/// Docked Graph panes migrate to the tool-window layout (Listing|C / Hex).
+/// Docked Graph/Hex/C migrate out — dock is Listing-only now.
 fn should_migrate_tool_panes_out_of_dock(tree: &Tree<Pane>) -> bool {
     use egui_tiles::Tile;
-    tree.tiles.tiles().any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex)))
+    tree.tiles.tiles().any(|tile| {
+        matches!(
+            tile,
+            Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex) | Tile::Pane(Pane::C)
+        )
+    })
 }
 
 fn has_required_panes(tree: &Tree<Pane>) -> bool {
@@ -81,8 +85,8 @@ fn has_required_panes(tree: &Tree<Pane>) -> bool {
             seen[pane_index(*pane)] = true;
         }
     }
-    // Graph/Hex are tool windows. Listing + C are required in the dock.
-    seen[pane_index(Pane::Listing)] && seen[pane_index(Pane::C)]
+    // Only Listing is required in the dock; C/Graph/Hex are tool windows.
+    seen[pane_index(Pane::Listing)]
 }
 
 fn pane_index(pane: Pane) -> usize {
@@ -116,16 +120,17 @@ mod tests {
     }
 
     #[test]
-    fn default_split_is_listing_beside_c() {
+    fn default_dock_is_listing_only() {
         let tree = default_tree();
         let root = tree.root().expect("root");
-        let (dir, panes) = linear_panes(&tree, root).expect("root row");
-        assert_eq!(dir, LinearDir::Horizontal);
-        assert_eq!(panes, vec![Pane::Listing, Pane::C]);
+        match tree.tiles.get(root) {
+            Some(Tile::Pane(Pane::Listing)) => {}
+            other => panic!("expected Listing root, got {other:?}"),
+        }
     }
 
     #[test]
-    fn migrates_docked_graph_hex_to_listing_c() {
+    fn migrates_docked_c_graph_hex_to_listing_only() {
         let mut tiles = Tiles::default();
         let listing = tiles.insert_pane(Pane::Listing);
         let graph = tiles.insert_pane(Pane::Graph);
@@ -138,14 +143,17 @@ mod tests {
         let json = to_json(&legacy).expect("serialize legacy");
         let migrated = load(&json);
         let root = migrated.root().expect("root");
-        let (dir, panes) = linear_panes(&migrated, root).expect("root");
-        assert_eq!(dir, LinearDir::Horizontal);
-        assert_eq!(panes, vec![Pane::Listing, Pane::C]);
+        match migrated.tiles.get(root) {
+            Some(Tile::Pane(Pane::Listing)) => {}
+            other => panic!("expected Listing-only root, got {other:?}"),
+        }
         assert!(
-            !migrated
-                .tiles
-                .tiles()
-                .any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex)))
+            !migrated.tiles.tiles().any(|tile| {
+                matches!(
+                    tile,
+                    Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex) | Tile::Pane(Pane::C)
+                )
+            })
         );
     }
 

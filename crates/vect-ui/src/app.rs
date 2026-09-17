@@ -77,6 +77,9 @@ pub struct App {
     graph_minimized: bool,
     hex_open: bool,
     xrefs_open: bool,
+    /// Pseudocode (C) floating tool window — closable / minimizable.
+    c_open: bool,
+    c_minimized: bool,
     search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
     hold_functions_load: bool,
@@ -173,6 +176,8 @@ impl App {
             graph_minimized: false,
             hex_open: false,
             xrefs_open: false,
+            c_open: true,
+            c_minimized: false,
             search_open: false,
             hold_functions_load: false,
             pending_autoanalyze: None,
@@ -336,6 +341,7 @@ impl App {
         self.show_console(ui, tokens);
         self.consume_tool_hotkeys(ui);
         self.show_graph(ui, tokens);
+        self.show_c(ui, tokens);
         self.show_hex(ui, tokens);
         self.show_xrefs(ui, tokens);
         self.show_search(ui, tokens);
@@ -602,11 +608,12 @@ impl App {
         if ui.ctx().text_edit_focused() {
             return;
         }
-        let (f3, f4, f5, ctrl_f) = ui.ctx().input(|i| {
+        let (f3, f4, f5, f6, ctrl_f) = ui.ctx().input(|i| {
             (
                 i.key_pressed(egui::Key::F3),
                 i.key_pressed(egui::Key::F4),
                 i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F6),
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
             )
         });
@@ -624,6 +631,14 @@ impl App {
             }
             if f5 {
                 self.xrefs_open = !self.xrefs_open;
+            }
+            if f6 {
+                if self.c_open && !self.c_minimized {
+                    self.c_open = false;
+                } else {
+                    self.c_open = true;
+                    self.c_minimized = false;
+                }
             }
         }
         if ctrl_f {
@@ -696,6 +711,83 @@ impl App {
         if !is_open {
             self.graph_open = false;
             self.graph_minimized = false;
+        }
+    }
+
+    fn show_c(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.c_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let mut toggle_min = false;
+        let mut click: Option<u32> = None;
+        let title = match self.view.current_row() {
+            Some(row) => {
+                let name = if row.name.is_empty() {
+                    format!("{:#x}", row.addr)
+                } else {
+                    row.name.clone()
+                };
+                format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneC))
+            }
+            None => locale.t(Key::PaneC).to_owned(),
+        };
+        let area_id = egui::Id::new("vect_c_v1");
+        let minimized = self.c_minimized;
+        let min_size = if minimized { [280.0, 28.0] } else { [420.0, 280.0] };
+        let default_size = if minimized { [480.0, 28.0] } else { [560.0, 640.0] };
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_c_v1",
+            [520.0, 60.0],
+            default_size,
+            min_size,
+            [1200.0, 1000.0],
+            !minimized,
+            |ui| {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    &title,
+                    crate::modal::TitleOpts {
+                        area_id,
+                        show_minimize: true,
+                        minimized,
+                    },
+                );
+                if hit.close {
+                    is_open = false;
+                }
+                if hit.minimize {
+                    toggle_min = true;
+                }
+                if !minimized {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            c_pane(
+                                ui,
+                                &self.view,
+                                locale,
+                                &mut click,
+                                self.sample_analysis_open(self.view.current_tab()),
+                            );
+                        });
+                }
+            },
+        );
+        if let Some(line) = click
+            && !self.view.click_import_in_c_line(line)
+        {
+            self.view.select_c_line(line);
+        }
+        if toggle_min {
+            self.c_minimized = !self.c_minimized;
+        }
+        if !is_open {
+            self.c_open = false;
+            self.c_minimized = false;
         }
     }
 
@@ -1850,6 +1942,24 @@ impl App {
                             self.graph_minimized = false;
                         }
                     }
+                    let c_on = self.c_open && !self.c_minimized;
+                    if tool_strip_btn(
+                        ui,
+                        egui_material_icons::icons::ICON_CODE,
+                        c_on,
+                        enabled,
+                        tokens.hero_crest.to_color32(),
+                        loc.t(Key::PaneC),
+                        "F6",
+                        loc.t(Key::SampleLockedHint),
+                    ) {
+                        if c_on {
+                            self.c_open = false;
+                        } else {
+                            self.c_open = true;
+                            self.c_minimized = false;
+                        }
+                    }
                     if tool_strip_btn(
                         ui,
                         egui_material_icons::icons::ICON_MEMORY,
@@ -2823,9 +2933,9 @@ fn c_pane(
             ui.label(RichText::new(err).color(danger()));
         }
         Some(LoadState::Ready(snap)) => {
-            let header = snap.c_header_lines;
-            let code = snap.c.as_str();
-            // Read-only (egui code_view_ui): select + copy, never type — TextEdit typing crashed.
+            // UI shows body only — drop printer banner like
+            // `path: 32-bit, decompile of 0x… (complete)`.
+            let body = c_body_only(snap.c.as_str(), snap.c_header_lines);
             let theme =
                 egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
             Frame::new()
@@ -2834,12 +2944,20 @@ fn c_pane(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
+                    // Scroll while LMB-dragging a selection (egui otherwise eats the wheel).
+                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                    if primary_down {
+                        let delta = ui.input(|i| i.smooth_scroll_delta);
+                        if delta != egui::Vec2::ZERO {
+                            ui.scroll_with_delta(delta);
+                        }
+                    }
                     ScrollArea::both()
                         .id_salt("vect_c_code_view")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let resp = egui_extras::syntax_highlighting::code_view_ui(
-                                ui, &theme, code, "c",
+                                ui, &theme, body, "c",
                             );
                             if resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
@@ -2849,17 +2967,26 @@ fn c_pane(
                                     let displayed = ((pos.y - resp.rect.top()) / row_h)
                                         .floor()
                                         .max(0.0) as usize;
-                                    if let Some(body) =
-                                        displayed_to_body_line(displayed, header)
-                                    {
-                                        *click = Some(body);
-                                    }
+                                    // Body-only view: display row 0 → body line 1.
+                                    *click = Some(displayed as u32 + 1);
                                 }
                             }
                         });
                 });
         }
     }
+}
+
+/// Skip the vect-print banner lines (`path: N-bit, decompile of …`).
+fn c_body_only(c: &str, header_lines: u32) -> &str {
+    let mut rest = c;
+    for _ in 0..header_lines {
+        match rest.find('\n') {
+            Some(i) => rest = &rest[i + 1..],
+            None => return "",
+        }
+    }
+    rest
 }
 
 const CFG_NODE_W: f32 = 280.0;
@@ -3521,65 +3648,7 @@ mod tests {
         ctx.run_ui(input, add).drop_without_applying_deltas();
     }
 
-    fn pointer_click_input(pos: egui::Pos2, pressed: bool) -> egui::RawInput {
-        egui::RawInput {
-            events: vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::default(),
-                },
-            ],
-            ..Default::default()
-        }
-    }
 
-    fn view_with_c_line_three() -> ViewState {
-        use crate::view::{CSpan, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn};
-        let base = 0x1400_0000;
-        let mut view = ViewState::new();
-        view.set_scratch(ImageTab {
-            image_id: 1,
-            name: "foo.exe".into(),
-            path: PathBuf::from("foo.exe"),
-            kind: ImageKind::Pe,
-            bits: 64,
-            base,
-            sha256: [0u8; 32],
-        });
-        view.set_functions(
-            1,
-            vec![FunctionRow::folded(base + 0x1000, base, Some("one"), None, None)],
-            None,
-        );
-        view.set_snapshot(
-            1,
-            0x1000,
-            FunctionSnapshot {
-                listing: "list".into(),
-                listing_insns: vec![
-                    ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
-                    ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into() },
-                ],
-                listing_prev: Vec::new(),
-                listing_prev_name: String::new(),
-                listing_next: Vec::new(),
-                listing_next_name: String::new(),
-                light: false,
-                c: "#include\nint sub() {\n    return a0;\n}\n".into(),
-                c_header_lines: 0,
-                spans: vec![CSpan { line: 3, addrs: vec![0x1400_1244, 0x1400_1248] }],
-                hex_rows: Vec::new(),
-                cfg: Vec::new(),
-                cfg_entry: None,
-                xrefs_from: Vec::new(),
-                xrefs_to: Vec::new(),
-            },
-        );
-        view
-    }
 
     #[test]
     fn pointer_click_c_line_three_calls_select_c_line() {
