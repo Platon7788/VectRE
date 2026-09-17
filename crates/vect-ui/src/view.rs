@@ -235,6 +235,19 @@ impl ViewState {
         self.status = None;
     }
 
+    /// Append an image tab (project add). Selects the new tab.
+    pub fn push_image(&mut self, image: ImageTab) {
+        let id = image.image_id;
+        if let Some(existing) = self.images.iter_mut().find(|img| img.image_id == id) {
+            *existing = image;
+        } else {
+            self.images.push(image);
+        }
+        self.current_tab = Some(id);
+        self.search = None;
+        self.status = None;
+    }
+
     pub fn select_tab(&mut self, image_id: u64) -> bool {
         if !self.images.iter().any(|img| img.image_id == image_id) {
             return false;

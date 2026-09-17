@@ -110,6 +110,10 @@ impl App {
         self.worker.send(Job::Open { path });
     }
 
+    pub fn queue_add_image(&mut self, project: PathBuf, path: PathBuf) {
+        self.worker.send(Job::AddImage { project, path });
+    }
+
     pub fn wants_animation(&self) -> bool {
         matches!(self.phase, Phase::Splash)
     }
@@ -187,6 +191,7 @@ impl App {
         // edge-resize hit zones span the whole window. A border-drag
         // takes priority over a titlebar action.
         let tokens = &vect_theme::NXT_DARK;
+        self.consume_file_drops(ui);
         let window_rect = ui.max_rect();
         let resize = chrome::show_resize(ui, window_rect, self.is_maximized);
         let action = chrome::show_titlebar(ui, tokens, self.is_maximized);
@@ -387,6 +392,37 @@ impl App {
             .show(ui, |ui| self.workspace(ui));
     }
 
+
+
+    /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
+    /// `hovered_files`. One policy for the whole shell:
+    /// - `.vectre` → open that project
+    /// - image + project open → persist via `AddImage`
+    /// - image otherwise → open as scratch
+    fn consume_file_drops(&mut self, ui: &Ui) {
+        let (hovered, dropped) = ui.ctx().input(|i| {
+            (i.raw.hovered_files.clone(), i.raw.dropped_files.clone())
+        });
+        if !hovered.is_empty() {
+            paint_drop_overlay(ui, self.locale(), self.view.project_path().is_some(), &hovered);
+        }
+        for file in dropped {
+            self.handle_dropped_path(file.path().to_path_buf());
+        }
+    }
+
+    fn handle_dropped_path(&mut self, path: PathBuf) {
+        match classify_drop(&path, self.view.project_path().is_some()) {
+            DropAction::Open => self.queue_open(path),
+            DropAction::AddToProject => {
+                if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
+                    self.queue_add_image(project, path);
+                } else {
+                    self.queue_open(path);
+                }
+            }
+        }
+    }
 
     fn empty_home(&mut self, ui: &mut Ui) {
         let loc = self.locale();
@@ -893,6 +929,11 @@ impl App {
                 self.view.set_scratch(image);
                 self.invalidate_search();
             }
+            Msg::AddedImage { image } => {
+                self.error = None;
+                self.view.push_image(image);
+                self.invalidate_search();
+            }
             Msg::OpenFailed { err } => {
                 self.error = Some(err);
                 self.invalidate_search();
@@ -1038,6 +1079,58 @@ impl Behavior<Pane> for PaneBehavior<'_> {
     }
 }
 
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropAction {
+    Open,
+    AddToProject,
+}
+
+fn is_vectre_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("vectre"))
+        .unwrap_or(false)
+}
+
+fn classify_drop(path: &Path, project_open: bool) -> DropAction {
+    if is_vectre_path(path) {
+        DropAction::Open
+    } else if project_open {
+        DropAction::AddToProject
+    } else {
+        DropAction::Open
+    }
+}
+
+fn paint_drop_overlay(ui: &Ui, locale: Locale, project_open: bool, hovered: &[egui::HoveredFile]) {
+    let hint = if hovered.iter().any(|f| f.path.as_ref().is_some_and(|p| is_vectre_path(p))) {
+        locale.t(Key::DropOpenProject)
+    } else if project_open {
+        locale.t(Key::DropAddToProject)
+    } else {
+        locale.t(Key::DropOpen)
+    };
+    let screen = ui.ctx().viewport_rect();
+    egui::Area::new(egui::Id::new("vect_drop_overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ui.ctx(), |ui| {
+            ui.painter().rect_filled(
+                screen,
+                0.0,
+                Color32::from_rgba_unmultiplied(20, 24, 32, 160),
+            );
+            let galley = ui.painter().layout_no_wrap(
+                hint.to_owned(),
+                FontId::proportional(18.0),
+                ink(),
+            );
+            let pos = screen.center() - galley.size() * 0.5;
+            ui.painter().galley(pos, galley, ink());
+        });
+}
 
 fn pick_vectre_file(start: &Path) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new()
@@ -1528,6 +1621,31 @@ mod tests {
         .drop_without_applying_deltas();
         assert!(app.settings_open);
         assert_eq!(app.nav.selected, NavItem::Workspace);
+    }
+
+
+    #[test]
+    fn classify_drop_vectre_always_opens() {
+        assert_eq!(
+            classify_drop(Path::new("foo.vectre"), true),
+            DropAction::Open
+        );
+        assert_eq!(
+            classify_drop(Path::new("foo.vectre"), false),
+            DropAction::Open
+        );
+    }
+
+    #[test]
+    fn classify_drop_image_adds_only_with_project() {
+        assert_eq!(
+            classify_drop(Path::new("a.exe"), true),
+            DropAction::AddToProject
+        );
+        assert_eq!(
+            classify_drop(Path::new("a.exe"), false),
+            DropAction::Open
+        );
     }
 
     #[test]

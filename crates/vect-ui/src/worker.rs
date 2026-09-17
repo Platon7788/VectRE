@@ -36,6 +36,11 @@ pub enum Job {
     Open {
         path: PathBuf,
     },
+    /// Persist a PE/minidump into an open `.vectre` and return its tab.
+    AddImage {
+        project: PathBuf,
+        path: PathBuf,
+    },
     LoadFunctions {
         image_id: u64,
         path: PathBuf,
@@ -63,6 +68,7 @@ pub enum Msg {
     OpenedProject { path: PathBuf, images: Vec<ImageTab>, overlay: BTreeMap<(u64, u64), String> },
     OpenedScratch { image: ImageTab },
     OpenFailed { err: String },
+    AddedImage { image: ImageTab },
     Functions { image_id: u64, bits: u32, base: u64, rows: Vec<FunctionRow> },
     Snapshot { image_id: u64, rva: u64, snap: FunctionSnapshot },
     Search { image_id: u64, seq: u64, hits: Vec<SearchHit> },
@@ -102,6 +108,10 @@ fn run(jobs: Receiver<Job>, msgs: Sender<Msg>, wake: impl Fn()) {
     while let Ok(job) = jobs.recv() {
         let msg = match job {
             Job::Open { path } => open_path(&path),
+            Job::AddImage { project, path } => match add_image_to_project(&project, &path) {
+                Ok(image) => Msg::AddedImage { image },
+                Err(err) => Msg::OpenFailed { err },
+            },
             Job::LoadFunctions { image_id, path, pdb, overlay } => {
                 match load_functions(&path, pdb.as_deref(), &overlay) {
                     Ok(loaded) => {
@@ -175,6 +185,19 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
 }
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.
+
+fn add_image_to_project(project_path: &Path, image_path: &Path) -> Result<ImageTab, String> {
+    let project = Project::open(project_path).map_err(|e| e.to_string())?;
+    let id = project.add_image(image_path, None).map_err(|e| e.to_string())?;
+    let records = project.images().map_err(|e| e.to_string())?;
+    let rec = records
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| format!("image {id} missing after add"))?;
+    Ok(ImageTab::from_path(id, &rec.path, rec.kind))
+}
+
+
 fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
     let mut magic = [0u8; 4];
     let n = file.read(&mut magic).ok()?;

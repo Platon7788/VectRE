@@ -201,6 +201,9 @@ pub enum Key {
     HomeBody,
     HomeOpenProject,
     HomeOpenFile,
+    DropAddToProject,
+    DropOpen,
+    DropOpenProject,
 }
 
 impl Key {
@@ -289,6 +292,9 @@ impl Key {
         Self::HomeBody,
         Self::HomeOpenProject,
         Self::HomeOpenFile,
+        Self::DropAddToProject,
+        Self::DropOpen,
+        Self::DropOpenProject,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -390,6 +396,9 @@ impl Key {
             Self::HomeBody => ("Откройте .vectre или PE/minidump — вкладки семплов появятся сверху.", "Open a .vectre or PE/minidump — sample tabs appear on top."),
             Self::HomeOpenProject => ("Открыть проект…", "Open project…"),
             Self::HomeOpenFile => ("Открыть файл…", "Open file…"),
+            Self::DropAddToProject => ("Отпустите, чтобы добавить в проект", "Drop to add to the project"),
+            Self::DropOpen => ("Отпустите, чтобы открыть", "Drop to open"),
+            Self::DropOpenProject => ("Отпустите, чтобы открыть проект", "Drop to open the project"),
         }
     }
 
@@ -444,7 +453,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 82);
+        assert_eq!(Key::ALL.len(), 85);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
