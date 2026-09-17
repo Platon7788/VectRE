@@ -7,10 +7,12 @@
 //!
 //! The selected item is **not** filled with an accent tint — instead its
 //! icon is animated up from [`ICON_SIZE_NORMAL`] to [`ICON_SIZE_SELECTED`]
-//! and painted in the foreground `ink` colour. Hover on an unselected
-//! item animates halfway up. Same idiom the borderless title bar uses
-//! for the close / minimise / maximise buttons: no chrome, just a
-//! slightly emphatic glyph that reads as "you are here".
+//! and painted in that item's semantic hue ([`NavItem::icon_tint`]),
+//! lifting slightly toward `ink` so hover/selection stay readable on
+//! `chrome`. Hover on an unselected item animates halfway up. Same
+//! size idiom the borderless title bar uses for the window buttons:
+//! no fill chrome, just a slightly emphatic glyph that reads as
+//! "you are here".
 //!
 //! # Collapse toggle
 //!
@@ -28,7 +30,7 @@ use egui_material_icons::icons::{
     ICON_ABC, ICON_DATA_OBJECT, ICON_FOLDER, ICON_GRID_VIEW, ICON_KEYBOARD_DOUBLE_ARROW_LEFT,
     ICON_KEYBOARD_DOUBLE_ARROW_RIGHT, ICON_SETTINGS,
 };
-use vect_theme::Tokens;
+use vect_theme::{Rgba8, Tokens};
 
 /// Expanded rail width — wide enough for one centred icon, nothing more.
 const RAIL_WIDTH: f32 = 30.0;
@@ -108,6 +110,19 @@ impl NavItem {
             NavItem::Strings => "Strings",
             NavItem::Types => "Types",
             NavItem::Settings => "Settings",
+        }
+    }
+
+    /// Semantic icon hue from the shared token set. Each section keeps a
+    /// distinct colour so the rail is not a column of muted grey glyphs.
+    #[must_use]
+    pub const fn icon_tint(self, tokens: &Tokens) -> Rgba8 {
+        match self {
+            NavItem::Workspace => tokens.accent,
+            NavItem::Project => tokens.warn,
+            NavItem::Strings => tokens.hero_crest,
+            NavItem::Types => tokens.ok,
+            NavItem::Settings => tokens.danger,
         }
     }
 }
@@ -300,9 +315,9 @@ fn chevron_button(ui: &mut Ui, tokens: &Tokens, collapsed_direction: bool) -> Re
 }
 
 /// One icon row in the expanded rail. Selection is signalled by a
-/// slightly larger icon in `ink` — no background fill, no left-side
-/// bar. Hover interpolates half-way toward the selected size so the
-/// affordance reads even before a click.
+/// slightly larger icon in the item's semantic hue — no background
+/// fill, no left-side bar. Hover interpolates half-way toward the
+/// selected size so the affordance reads even before a click.
 fn nav_icon(ui: &mut Ui, tokens: &Tokens, item: NavItem, selected: bool) -> Response {
     let size = Vec2::new(ui.available_width(), ITEM_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -312,9 +327,10 @@ fn nav_icon(ui: &mut Ui, tokens: &Tokens, item: NavItem, selected: bool) -> Resp
     let boost = sel_t.max(hover_t * 0.5);
     let icon_size = ICON_SIZE_NORMAL + (ICON_SIZE_SELECTED - ICON_SIZE_NORMAL) * boost;
 
-    let fg_selected = tokens.ink.to_color32();
-    let fg_dim = tokens.muted.to_color32();
-    let fg = lerp_color(fg_dim, fg_selected, boost);
+    // Keep the semantic hue at all times so the rail stays multicolored.
+    // Selected/hover only grow the glyph and lift a little toward ink.
+    let hue = item.icon_tint(tokens).to_color32();
+    let fg = lerp_color(hue, tokens.ink.to_color32(), boost * 0.35);
 
     let painter = ui.painter_at(rect);
     painter.text(
@@ -353,9 +369,9 @@ fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState) {
 }
 
 /// Linear interpolation between two `Color32` values in the sRGB space.
-/// The rail's own hover/select transition doesn't need perceptual
-/// (Oklab) accuracy — both endpoints are close-neutral greys, so plain
-/// channel-wise lerp reads fine.
+/// The rail's hover/select lift (semantic hue → a little `ink`) does
+/// not need perceptual (Oklab) accuracy — both endpoints are already
+/// bright on `chrome`, so channel-wise lerp reads fine.
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
     let ap = a.to_array();
@@ -384,6 +400,24 @@ mod tests {
         for &item in NavItem::all() {
             assert!(!item.label().is_empty());
         }
+    }
+
+    #[test]
+    fn nav_icon_tints_are_distinct_semantic_tokens() {
+        let tokens = &vect_theme::NXT_DARK;
+        assert_eq!(NavItem::Workspace.icon_tint(tokens), tokens.accent);
+        assert_eq!(NavItem::Project.icon_tint(tokens), tokens.warn);
+        assert_eq!(NavItem::Strings.icon_tint(tokens), tokens.hero_crest);
+        assert_eq!(NavItem::Types.icon_tint(tokens), tokens.ok);
+        assert_eq!(NavItem::Settings.icon_tint(tokens), tokens.danger);
+        let tints: Vec<_> = NavItem::all().iter().map(|item| item.icon_tint(tokens)).collect();
+        for (i, a) in tints.iter().enumerate() {
+            for b in tints.iter().skip(i + 1) {
+                assert_ne!(a, b, "each nav icon must keep its own hue");
+            }
+        }
+        assert_ne!(NavItem::Workspace.icon_tint(tokens), tokens.ink);
+        assert_ne!(NavItem::Workspace.icon_tint(tokens), tokens.muted);
     }
 
     #[test]

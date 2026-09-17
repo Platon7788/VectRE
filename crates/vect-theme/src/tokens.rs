@@ -63,8 +63,9 @@ pub struct Tokens {
 /// Previously this used a much darker, near-black "cool-industrial" ground
 /// inherited from Vectcore `brand-nxt`, which had drifted from the app this
 /// UI is being ported from — confirmed against screenshots of the original
-/// app's actual rendered background, not just its source. The splash screen
-/// keeps its own separate palette for now.
+/// app's actual rendered background, not just its source. Splash and the
+/// analysis workspace now use these same tokens (no second near-black
+/// palette in `vect-ui`).
 /// `ink_dim` has no original counterpart (the original only has two text
 /// tiers, `ink`/`muted`) — kept as E-NxT's own in-between tier.
 pub const NXT_DARK: Tokens = Tokens {
