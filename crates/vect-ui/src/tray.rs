@@ -4,7 +4,11 @@
 //! embedded in the exe (build.rs) and decoded here for winit + tray-icon.
 
 /// Tray menu / click this tick.
+///
+/// Variants are constructed by the Windows tray impl only. Off Windows
+/// the stub never raises them; keep the type so `event_loop` stays shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum TrayAction {
     Restore,
     Quit,
@@ -116,6 +120,7 @@ mod imp {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 mod imp {
     use super::TrayAction;
 
