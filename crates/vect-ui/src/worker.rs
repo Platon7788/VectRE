@@ -249,7 +249,8 @@ fn snapshot_of(
     let f = Function::new(&slot.db, addr);
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
-    let listing_insns = listing_insns(listing);
+    let imports = import_labels(slot);
+    let listing_insns = listing_insns(listing, &imports, slot.bits);
     let hex_rows = hex_rows(listing);
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
@@ -262,7 +263,11 @@ fn snapshot_of(
             succs: b.succs.iter().map(|s| s.index() as u32).collect(),
         })
         .collect();
-    let printed = decompile_with_names(&slot.db, slot.img, f, Some(names));
+    let mut names = names.clone();
+    for (iat, token) in &imports {
+        names.entry(*iat).or_insert_with(|| token.clone());
+    }
+    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
     let c = decompile_text(&slot.path, slot.bits, addr, &printed);
     let spans = printed
         .value
@@ -273,9 +278,9 @@ fn snapshot_of(
     let base = slot.img.parsed(&slot.db).base();
     let graph = call_graph(&slot.db, slot.img);
     let xrefs_from =
-        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, names);
+        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
     let xrefs_to =
-        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, names);
+        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,
@@ -304,18 +309,59 @@ fn xref_rows(addrs: &[u64], base: u64, names: &BTreeMap<u64, String>) -> Vec<Xre
         .collect()
 }
 
-fn listing_insns(listing: &Listing) -> Vec<ListingInsn> {
+fn import_labels(slot: &Opened) -> BTreeMap<u64, String> {
+    slot.img
+        .parsed(&slot.db)
+        .imports()
+        .into_iter()
+        .map(|imp| {
+            let token = match (imp.name.as_deref(), imp.ordinal) {
+                (Some(name), _) => format!("{}!{name}", imp.dll),
+                (_, Some(ord)) => format!("{}!Ord{ord}", imp.dll),
+                _ => format!("{}!?", imp.dll),
+            };
+            (imp.iat_addr, token)
+        })
+        .collect()
+}
+
+fn listing_insns(
+    listing: &Listing,
+    imports: &BTreeMap<u64, String>,
+    bits: u32,
+) -> Vec<ListingInsn> {
     let mut out = Vec::new();
     for b in &listing.blocks {
         for i in &b.insns {
-            out.push(ListingInsn {
-                addr: i.addr,
-                bytes: hex_bytes(&i.bytes),
-                text: i.text.clone(),
-            });
+            let text = match iat_mem_target(i.addr, &i.bytes, bits).and_then(|at| imports.get(&at))
+            {
+                Some(tok) if !i.text.contains(tok) => format!("{}  {tok}", i.text),
+                _ => i.text.clone(),
+            };
+            out.push(ListingInsn { addr: i.addr, bytes: hex_bytes(&i.bytes), text });
         }
     }
     out
+}
+
+/// `call/jmp [IAT]`: x64 RIP-relative `FF 15/25`, x86 абсолютный disp32.
+fn iat_mem_target(addr: u64, bytes: &[u8], bits: u32) -> Option<u64> {
+    let mut i = 0;
+    if bits == 64 && bytes.first().is_some_and(|b| (0x40..=0x4f).contains(b)) {
+        i = 1;
+    }
+    let op = *bytes.get(i)?;
+    let modrm = *bytes.get(i + 1)?;
+    if op != 0xFF || (modrm != 0x15 && modrm != 0x25) {
+        return None;
+    }
+    let disp = bytes.get(i + 2..i + 6)?;
+    let disp = i32::from_le_bytes(disp.try_into().ok()?);
+    if bits == 64 {
+        addr.checked_add((i + 6) as u64)?.checked_add_signed(i64::from(disp))
+    } else {
+        Some(disp as u32 as u64)
+    }
 }
 
 fn listing_text(addr: u64, listing: &Listing) -> String {
@@ -439,6 +485,23 @@ mod tests {
         let msg = recv_timeout(&worker, Duration::from_secs(2)).expect("worker Msg");
         assert!(matches!(msg, Msg::OpenFailed { .. }));
         assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
+    }
+
+    #[test]
+    fn iat_mem_target_rip_relative_call_and_x86_absolute() {
+        let addr = 0x1400_1000;
+        let mut bytes = vec![0xFF, 0x15, 0, 0, 0, 0];
+        let disp = 0x2000i32 - 6;
+        bytes[2..6].copy_from_slice(&disp.to_le_bytes());
+        assert_eq!(iat_mem_target(addr, &bytes, 64), Some(addr + 0x2000));
+        let rex = {
+            let mut b = vec![0x48];
+            b.extend_from_slice(&bytes);
+            b
+        };
+        assert_eq!(iat_mem_target(addr, &rex, 64), Some(addr + 7 + (0x2000 - 6)));
+        let abs = vec![0xFF, 0x15, 0x00, 0x20, 0x40, 0x00];
+        assert_eq!(iat_mem_target(0x401000, &abs, 32), Some(0x402000));
     }
 
     #[test]

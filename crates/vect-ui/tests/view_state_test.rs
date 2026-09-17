@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use vect_project::ImageKind;
 use vect_ui::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ListingInsn, LoadState,
-    SearchHit, ViewState, XrefRow, layout_cfg, rva_of,
+    SearchHit, ViewState, XrefRow, layout_cfg, parse_import_ref, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -356,6 +356,110 @@ fn click_search_hit_selects_containing_function_and_listing() {
     assert_eq!(view.current_rva(), Some(0x2000));
     assert_eq!(view.current_row().unwrap().name, "one");
     assert_eq!(view.highlighted_listing_addrs(), &[base + 0x2010]);
+}
+
+#[test]
+fn click_import_of_sibling_selects_that_tab_and_function() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_project(
+        PathBuf::from("foo.vectre"),
+        vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
+    );
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
+    view.set_functions(
+        2,
+        vec![
+            row(base + 0x1000, base, Some("DllMain")),
+            row(base + 0x2000, base, Some("foo_export")),
+        ],
+    );
+    assert_eq!(view.current_tab(), Some(1));
+    assert!(view.click_import("bar.dll!foo_export"));
+    assert_eq!(view.current_tab(), Some(2));
+    assert_eq!(view.current_rva(), Some(0x2000));
+    assert_eq!(view.current_row().unwrap().name, "foo_export");
+    assert!(view.status().is_none());
+}
+
+#[test]
+fn click_import_ordn_selects_ordinal_export() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_project(
+        PathBuf::from("foo.vectre"),
+        vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
+    );
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
+    view.set_functions(
+        2,
+        vec![FunctionRow::folded(base + 0x4000, base, None, Some("ord_4"), None)],
+    );
+    assert!(view.click_import("bar.dll!Ord4"));
+    assert_eq!(view.current_tab(), Some(2));
+    assert_eq!(view.current_rva(), Some(0x4000));
+    assert_eq!(view.current_row().unwrap().name, "ord_4");
+}
+
+#[test]
+fn click_import_not_in_project_sets_status_and_does_not_open_system32() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_project(
+        PathBuf::from("foo.vectre"),
+        vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
+    );
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
+    view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))]);
+    assert!(!view.click_import("KERNEL32.dll!GetProcAddress"));
+    assert_eq!(view.status(), Some("не в проекте"));
+    assert_eq!(view.current_tab(), Some(1));
+    assert_eq!(view.current_rva(), Some(0x1000));
+}
+
+#[test]
+fn click_import_in_c_line_of_sibling_switches_tab() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_project(
+        PathBuf::from("foo.vectre"),
+        vec![tab(1, "foo.exe", base), tab(2, "bar.dll", base)],
+    );
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("main"))]);
+    view.set_functions(2, vec![row(base + 0x2000, base, Some("foo_export"))]);
+    view.set_snapshot(
+        1,
+        0x1000,
+        FunctionSnapshot {
+            listing: "list".into(),
+            listing_insns: vec![ListingInsn {
+                addr: base + 0x1010,
+                bytes: "FF 15".into(),
+                text: "call qword [rip+..]  bar.dll!foo_export".into(),
+            }],
+            c: "int main() {\n    bar.dll!foo_export();\n}\n".into(),
+            c_header_lines: 0,
+            ..Default::default()
+        },
+    );
+    assert!(view.click_import_in_c_line(2));
+    assert_eq!(view.current_tab(), Some(2));
+    assert_eq!(view.current_row().unwrap().name, "foo_export");
+
+    view.select_tab(1);
+    assert!(view.click_import_in_listing(base + 0x1010));
+    assert_eq!(view.current_tab(), Some(2));
+}
+
+#[test]
+fn parse_import_ref_accepts_mod_name_and_ordn_not_c_operators() {
+    assert_eq!(
+        parse_import_ref("    bar.dll!foo_export();"),
+        Some(("bar.dll".into(), "foo_export".into()))
+    );
+    assert_eq!(parse_import_ref("call bar.dll!Ord4"), Some(("bar.dll".into(), "Ord4".into())));
+    assert_eq!(parse_import_ref("if (!flag)"), None);
+    assert_eq!(parse_import_ref("a != b"), None);
 }
 
 #[test]

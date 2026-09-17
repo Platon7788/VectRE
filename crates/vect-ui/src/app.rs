@@ -344,10 +344,14 @@ impl App {
         let click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
-        if let Some(line) = click_c {
+        if let Some(line) = click_c
+            && !self.view.click_import_in_c_line(line)
+        {
             self.view.select_c_line(line);
         }
-        if let Some(addr) = click_l {
+        if let Some(addr) = click_l
+            && !self.view.click_import_in_listing(addr)
+        {
             self.view.select_listing(addr);
         }
         if let Some(start) = click_g {
@@ -458,6 +462,9 @@ impl App {
             }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if let Some(status) = self.view.status() {
+                        ui.label(RichText::new(status).size(11.0).color(AMBER));
+                    }
                     if let Some(img) = self.view.current_image() {
                         ui.label(RichText::new(&img.name).size(11.0).color(MUTE));
                     }

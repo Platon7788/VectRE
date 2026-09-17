@@ -3,7 +3,8 @@
 //! Не запрос salsa: вход — режим и строка, их нет в базе. `string` читает
 //! [`strings`]; `insn` — [`listing`] **одной** функции, не всех; `hex` /
 //! `pattern` сканируют секции образа. `comment` — только overlay-имена,
-//! комментариев D нет.
+//! комментариев D нет. `name` — функции, overlay и каталог `exports()`
+//! (форвардеры образ уже отбросил).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -127,7 +128,8 @@ fn search_name(
     overlay: &BTreeMap<u64, String>,
 ) -> Vec<SearchHit> {
     let needle = query.to_ascii_lowercase();
-    let base = img.parsed(db).base();
+    let parsed = img.parsed(db);
+    let base = parsed.base();
     let found = functions(db, img);
     let mut hits = Vec::new();
     let mut seen = BTreeSet::new();
@@ -144,7 +146,31 @@ fn search_name(
         let addr = rva.saturating_add(base);
         push_hit(&mut hits, addr, name, Some(addr), &mut seen);
     }
+    let mut starts: Vec<u64> = found.to_vec();
+    starts.sort_unstable();
+    for e in parsed.exports() {
+        let label = export_search_label(&e);
+        let preview = if label.to_ascii_lowercase().contains(&needle) {
+            label
+        } else if e.name.to_ascii_lowercase().contains(&needle) {
+            e.name
+        } else {
+            continue;
+        };
+        let func = containing_in(&starts, parsed, e.addr);
+        push_hit(&mut hits, e.addr, &preview, func, &mut seen);
+    }
     hits
+}
+
+/// Имя для поиска: именованный экспорт как в каталоге, безымянный — `Ord{n}`.
+fn export_search_label(e: &vect_image::ExportedSymbol) -> String {
+    let n = e.ordinal.to_string();
+    if e.name.len() == 4 + n.len() && e.name.starts_with("ord_") && e.name.ends_with(&n) {
+        format!("Ord{}", e.ordinal)
+    } else {
+        e.name.clone()
+    }
 }
 
 fn search_comment(
@@ -252,11 +278,15 @@ fn search_pattern(
 }
 
 fn containing_function(db: &dyn Db, img: ImageInput, addr: u64) -> Option<u64> {
-    if !img.parsed(db).is_executable(addr) {
-        return None;
-    }
     let mut starts: Vec<u64> = functions(db, img).to_vec();
     starts.sort_unstable();
+    containing_in(&starts, img.parsed(db), addr)
+}
+
+fn containing_in(starts: &[u64], image: &vect_image::Image, addr: u64) -> Option<u64> {
+    if !image.is_executable(addr) {
+        return None;
+    }
     let i = starts.partition_point(|&s| s <= addr);
     (i > 0).then(|| starts[i - 1])
 }

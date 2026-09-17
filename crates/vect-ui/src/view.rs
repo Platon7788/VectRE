@@ -178,6 +178,8 @@ pub struct ViewState {
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
+    /// Статус-строка: «не в проекте» после клика по импорту вне проекта.
+    status: Option<String>,
 }
 
 impl ViewState {
@@ -213,6 +215,7 @@ impl ViewState {
         self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
         self.search = None;
+        self.status = None;
     }
 
     pub fn set_scratch(&mut self, image: ImageTab) {
@@ -222,6 +225,7 @@ impl ViewState {
         self.current_tab = Some(id);
         self.clear_sync();
         self.search = None;
+        self.status = None;
     }
 
     pub fn select_tab(&mut self, image_id: u64) -> bool {
@@ -233,6 +237,7 @@ impl ViewState {
             self.search = None;
         }
         self.current_tab = Some(image_id);
+        self.status = None;
         true
     }
 
@@ -303,6 +308,7 @@ impl ViewState {
             self.clear_sync();
         }
         self.current_rva.insert(image_id, rva);
+        self.status = None;
         true
     }
 
@@ -404,6 +410,59 @@ impl ViewState {
         self.select_listing(hit.addr)
     }
 
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// Клик по `mod!name` / `mod!OrdN`: вкладка проекта + `select_function`.
+    /// Нет такого файла/экспорта среди образов вида — «не в проекте», не System32.
+    pub fn click_import(&mut self, token: &str) -> bool {
+        let Some((module, symbol)) = parse_import_ref(token) else {
+            return false;
+        };
+        let Some((image_id, rva)) = self.resolve_import(&module, &symbol) else {
+            self.status = Some("не в проекте".into());
+            return false;
+        };
+        self.select_tab(image_id) && self.select_function(rva)
+    }
+
+    /// Клик по строке C: если в тексте есть `mod!name`, прыжок по импорту.
+    pub fn click_import_in_c_line(&mut self, line: u32) -> bool {
+        let Some(text) = self.c_body_line(line) else {
+            return false;
+        };
+        parse_import_ref(&text).is_some() && self.click_import(&text)
+    }
+
+    /// Клик по инструкции листинга: если в тексте есть `mod!name`, прыжок.
+    pub fn click_import_in_listing(&mut self, addr: u64) -> bool {
+        let Some(text) = self.listing_text_at(addr) else {
+            return false;
+        };
+        parse_import_ref(&text).is_some() && self.click_import(&text)
+    }
+
+    fn c_body_line(&self, line: u32) -> Option<String> {
+        let snap = self.ready_snapshot()?;
+        let skip = snap.c_header_lines.saturating_add(line.saturating_sub(1));
+        snap.c.lines().nth(skip as usize).map(str::to_owned)
+    }
+
+    fn listing_text_at(&self, addr: u64) -> Option<String> {
+        let snap = self.ready_snapshot()?;
+        snap.listing_insns.iter().find(|i| i.addr == addr).map(|i| i.text.clone())
+    }
+
+    /// Только образы вида, не файловая система и не System32.
+    fn resolve_import(&self, module: &str, symbol: &str) -> Option<(u64, u64)> {
+        let image_id = self.images.iter().find(|img| image_file_matches(img, module))?.image_id;
+        let LoadState::Ready(rows) = self.functions.get(&image_id)? else {
+            return None;
+        };
+        rows.iter().find(|row| symbol_matches(&row.name, symbol)).map(|row| (image_id, row.rva))
+    }
+
     pub fn set_search_loading(&mut self) {
         self.search = Some(LoadState::Loading);
     }
@@ -443,6 +502,100 @@ impl ViewState {
         self.highlighted_listing_addrs.clear();
         self.highlighted_c_lines.clear();
     }
+}
+
+/// Первый `mod!name` / `mod!OrdN` в тексте. Модуль — имя файла с точкой
+/// (`bar.dll`), чтобы `if (!x)` и `a != b` не считались импортом.
+pub fn parse_import_ref(text: &str) -> Option<(String, String)> {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'!' {
+            continue;
+        }
+        let Some(module) = module_suffix(&text[..i]) else {
+            continue;
+        };
+        let Some(symbol) = symbol_prefix(&text[i + 1..]) else {
+            continue;
+        };
+        return Some((module, symbol));
+    }
+    None
+}
+
+fn module_suffix(left: &str) -> Option<String> {
+    let start = left
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
+        .last()
+        .map(|(i, _)| i)?;
+    let module = &left[start..];
+    (module.contains('.') && module.len() > 1).then(|| module.to_owned())
+}
+
+fn symbol_prefix(right: &str) -> Option<String> {
+    if let Some(n) = parse_ord_token(right) {
+        return Some(format!("Ord{n}"));
+    }
+    let end = right
+        .char_indices()
+        .take_while(|(_, c)| {
+            c.is_ascii_alphanumeric() || *c == '_' || *c == '?' || *c == '@' || *c == '$'
+        })
+        .last()
+        .map(|(i, c)| i + c.len_utf8())?;
+    let s = &right[..end];
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn parse_ord_token(s: &str) -> Option<u16> {
+    let rest = s
+        .strip_prefix("Ord")
+        .or_else(|| s.strip_prefix("ORD"))
+        .or_else(|| s.strip_prefix("ord"))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    let next_is_id = after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '?' || c == '@' || c == '$');
+    if next_is_id {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn image_file_matches(img: &ImageTab, module: &str) -> bool {
+    if img.name.eq_ignore_ascii_case(module) {
+        return true;
+    }
+    img.path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(module))
+}
+
+fn symbol_matches(name: &str, symbol: &str) -> bool {
+    if name.eq_ignore_ascii_case(symbol) {
+        return true;
+    }
+    match (ord_number(name), ord_number(symbol)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn ord_number(s: &str) -> Option<u16> {
+    let rest = s
+        .strip_prefix("Ord")
+        .or_else(|| s.strip_prefix("ORD"))
+        .or_else(|| s.strip_prefix("ord"))?;
+    let rest = rest.strip_prefix('_').unwrap_or(rest);
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 /// Слоёная раскладка: Y = reverse-postorder, X = 0/1 у двух преемников
