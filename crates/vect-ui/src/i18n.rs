@@ -1,0 +1,443 @@
+//! User-visible Russian/English strings for the VectRE GUI.
+//!
+//! A [`Locale`] plus [`Key`] table — no i18n crate. Default is
+//! [`Locale::Ru`]: the operator-facing language of this tree. Missing or
+//! unknown `[application] language` values fall back to that default.
+//!
+//! Lookups are cheap and happen every frame, so changing the language in
+//! Settings repaints chrome on the next frame without a restart. Tray
+//! menu labels (Windows) are built at process start and need a restart.
+
+use std::fmt;
+
+/// UI language persisted as `[application] language` (`"ru"` / `"en"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Locale {
+    /// Default. Matches the existing Russian analysis chrome.
+    #[default]
+    Ru,
+    En,
+}
+
+impl Locale {
+    /// Stable code written to `VectRE.app`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ru => "ru",
+            Self::En => "en",
+        }
+    }
+
+    /// Parse a persisted code. Unknown values are `None` so the caller
+    /// can fall back to [`Locale::Ru`].
+    #[must_use]
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "ru" => Some(Self::Ru),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Ru, Self::En]
+    }
+
+    /// Native name in the language picker — not translated, so the
+    /// operator can always find their language.
+    #[must_use]
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::Ru => "Русский",
+            Self::En => "English",
+        }
+    }
+
+    #[must_use]
+    pub const fn t(self, key: Key) -> &'static str {
+        match self {
+            Self::Ru => key.ru(),
+            Self::En => key.en(),
+        }
+    }
+
+    /// `{n} image(s) · overlay` / `{n} образ(а|ов) · overlay`.
+    #[must_use]
+    pub fn library_images(self, n: usize) -> String {
+        match self {
+            Self::En => {
+                let word = if n == 1 { "image" } else { "images" };
+                format!("{n} {word} · overlay")
+            }
+            Self::Ru => {
+                let word = ru_plural(n, "образ", "образа", "образов");
+                format!("{n} {word} · overlay")
+            }
+        }
+    }
+
+    /// `{n} function(s) · {bits}` / `{n} функци(я|и|й) · {bits}`.
+    #[must_use]
+    pub fn functions_meta(self, n: usize, bits: &str) -> String {
+        let word = match self {
+            Self::En => {
+                if n == 1 {
+                    "function"
+                } else {
+                    "functions"
+                }
+            }
+            Self::Ru => ru_plural(n, "функция", "функции", "функций"),
+        };
+        format!("{n} {word} · {bits}")
+    }
+
+    /// `{n} entry/entries` / `{n} запис(ь|и|ей)`.
+    #[must_use]
+    pub fn console_entries(self, n: usize) -> String {
+        match self {
+            Self::En => {
+                let word = if n == 1 { "entry" } else { "entries" };
+                format!("{n} {word}")
+            }
+            Self::Ru => {
+                let word = ru_plural(n, "запись", "записи", "записей");
+                format!("{n} {word}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Locale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// One user-visible chrome / analysis string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    NavWorkspace,
+    NavProject,
+    NavStrings,
+    NavTypes,
+    NavSettings,
+    NavExpand,
+    NavCollapse,
+    NavVisAutoHide,
+    NavVisManual,
+    NavVisAlwaysVisible,
+    SettingsNavRail,
+    SettingsNavHintAutoHide,
+    SettingsNavHintManual,
+    SettingsNavHintAlwaysVisible,
+    SettingsLanguage,
+    StatusReady,
+    Console,
+    StatusNotInProject,
+    ConfirmExitTitle,
+    ConfirmExitBody,
+    ConfirmExitCta,
+    ConfirmCancel,
+    SettingsTitle,
+    ConsoleTitle,
+    DiagnosticsTitle,
+    PaneListing,
+    PaneGraph,
+    PaneC,
+    PaneHex,
+    LibraryProject,
+    LibrarySamples,
+    FunctionsHeader,
+    SearchHint,
+    ColAddr,
+    ColPreview,
+    ColName,
+    ColRva,
+    ColBytes,
+    ColText,
+    ColHex,
+    ColAscii,
+    StateComputing,
+    StateEmpty,
+    XrefsHeader,
+    XrefsFrom,
+    XrefsTo,
+    SplashTagline,
+    SplashIdle,
+    SplashLoading,
+    ConsoleClear,
+    ConsoleEmpty,
+    LevelTrace,
+    LevelDebug,
+    LevelInfo,
+    LevelWarn,
+    LevelError,
+    SearchModeName,
+    SearchModeString,
+    SearchModeInsn,
+    SearchModeHex,
+    SearchModePattern,
+    SearchModeComment,
+}
+
+impl Key {
+    /// Every key — used to assert both tables are complete and non-empty.
+    pub const ALL: &'static [Key] = &[
+        Self::NavWorkspace,
+        Self::NavProject,
+        Self::NavStrings,
+        Self::NavTypes,
+        Self::NavSettings,
+        Self::NavExpand,
+        Self::NavCollapse,
+        Self::NavVisAutoHide,
+        Self::NavVisManual,
+        Self::NavVisAlwaysVisible,
+        Self::SettingsNavRail,
+        Self::SettingsNavHintAutoHide,
+        Self::SettingsNavHintManual,
+        Self::SettingsNavHintAlwaysVisible,
+        Self::SettingsLanguage,
+        Self::StatusReady,
+        Self::Console,
+        Self::StatusNotInProject,
+        Self::ConfirmExitTitle,
+        Self::ConfirmExitBody,
+        Self::ConfirmExitCta,
+        Self::ConfirmCancel,
+        Self::SettingsTitle,
+        Self::ConsoleTitle,
+        Self::DiagnosticsTitle,
+        Self::PaneListing,
+        Self::PaneGraph,
+        Self::PaneC,
+        Self::PaneHex,
+        Self::LibraryProject,
+        Self::LibrarySamples,
+        Self::FunctionsHeader,
+        Self::SearchHint,
+        Self::ColAddr,
+        Self::ColPreview,
+        Self::ColName,
+        Self::ColRva,
+        Self::ColBytes,
+        Self::ColText,
+        Self::ColHex,
+        Self::ColAscii,
+        Self::StateComputing,
+        Self::StateEmpty,
+        Self::XrefsHeader,
+        Self::XrefsFrom,
+        Self::XrefsTo,
+        Self::SplashTagline,
+        Self::SplashIdle,
+        Self::SplashLoading,
+        Self::ConsoleClear,
+        Self::ConsoleEmpty,
+        Self::LevelTrace,
+        Self::LevelDebug,
+        Self::LevelInfo,
+        Self::LevelWarn,
+        Self::LevelError,
+        Self::SearchModeName,
+        Self::SearchModeString,
+        Self::SearchModeInsn,
+        Self::SearchModeHex,
+        Self::SearchModePattern,
+        Self::SearchModeComment,
+    ];
+
+    /// `(ru, en)` pair so a missing translation is a compile error.
+    const fn pair(self) -> (&'static str, &'static str) {
+        match self {
+            Self::NavWorkspace => ("Рабочая область", "Workspace"),
+            Self::NavProject => ("Проект", "Project"),
+            Self::NavStrings => ("Строки", "Strings"),
+            Self::NavTypes => ("Типы", "Types"),
+            Self::NavSettings => ("Настройки", "Settings"),
+            Self::NavExpand => ("Развернуть", "Expand"),
+            Self::NavCollapse => ("Свернуть", "Collapse"),
+            Self::NavVisAutoHide => ("Автоскрытие", "Auto-hide"),
+            Self::NavVisManual => ("Вручную", "Manual"),
+            Self::NavVisAlwaysVisible => ("Всегда видна", "Always visible"),
+            Self::SettingsNavRail => ("Панель навигации", "Navigation rail"),
+            Self::SettingsNavHintAutoHide => (
+                "Сворачивается, когда указатель покидает панель.",
+                "Collapses when the pointer leaves the rail.",
+            ),
+            Self::SettingsNavHintManual => (
+                "Кнопки-шевроны сворачивают и разворачивают панель.",
+                "Chevron buttons toggle collapse.",
+            ),
+            Self::SettingsNavHintAlwaysVisible => (
+                "Панель всегда развёрнута; шевроны скрыты.",
+                "Rail stays expanded; chevrons are hidden.",
+            ),
+            Self::SettingsLanguage => ("Язык", "Language"),
+            Self::StatusReady => ("Готово", "Ready"),
+            Self::Console => ("Консоль", "Console"),
+            Self::StatusNotInProject => ("Не в проекте", "Not in project"),
+            Self::ConfirmExitTitle => ("Выйти из VectRE?", "Exit VectRE?"),
+            Self::ConfirmExitBody => (
+                "Окно закроется. Текущий анализ остановится.",
+                "The window will close. Running analysis will stop.",
+            ),
+            Self::ConfirmExitCta => ("Выйти", "Exit"),
+            Self::ConfirmCancel => ("Отмена", "Cancel"),
+            Self::SettingsTitle => ("Настройки", "Settings"),
+            Self::ConsoleTitle => ("Консоль", "Console"),
+            Self::DiagnosticsTitle => ("Диагностика", "Diagnostics"),
+            Self::PaneListing => ("Листинг", "Listing"),
+            Self::PaneGraph => ("Граф", "Graph"),
+            Self::PaneC => ("C", "C"),
+            Self::PaneHex => ("Hex", "Hex"),
+            Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
+            Self::LibrarySamples => ("СЭМПЛЫ", "SAMPLES"),
+            Self::FunctionsHeader => ("ФУНКЦИИ", "FUNCTIONS"),
+            Self::SearchHint => ("поиск", "search"),
+            Self::ColAddr => ("АДРЕС", "ADDR"),
+            Self::ColPreview => ("ПРОСМОТР", "PREVIEW"),
+            Self::ColName => ("ИМЯ", "NAME"),
+            Self::ColRva => ("RVA", "RVA"),
+            Self::ColBytes => ("БАЙТЫ", "BYTES"),
+            Self::ColText => ("ТЕКСТ", "TEXT"),
+            Self::ColHex => ("HEX", "HEX"),
+            Self::ColAscii => ("ASCII", "ASCII"),
+            Self::StateComputing => ("считается", "computing"),
+            Self::StateEmpty => ("пусто", "empty"),
+            Self::XrefsHeader => ("ПЕРЕКРЁСТКИ", "CODE XREFS"),
+            Self::XrefsFrom => ("ИЗ", "FROM"),
+            Self::XrefsTo => ("В", "TO"),
+            Self::SplashTagline => {
+                ("ДИЗАССЕМБЛИРОВАНИЕ / ЭМУЛЯЦИЯ / АНАЛИЗ", "DISASSEMBLY / EMULATION / ANALYSIS")
+            }
+            Self::SplashIdle => ("Готово", "Ready"),
+            Self::SplashLoading => ("Считается", "Computing"),
+            Self::ConsoleClear => ("Очистить", "Clear"),
+            Self::ConsoleEmpty => ("Пока нет записей", "No log entries yet"),
+            Self::LevelTrace => ("Трассировка", "Trace"),
+            Self::LevelDebug => ("Отладка", "Debug"),
+            Self::LevelInfo => ("Инфо", "Info"),
+            Self::LevelWarn => ("Предупр.", "Warn"),
+            Self::LevelError => ("Ошибки", "Error"),
+            Self::SearchModeName => ("имя", "name"),
+            Self::SearchModeString => ("строка", "string"),
+            Self::SearchModeInsn => ("инстр.", "insn"),
+            Self::SearchModeHex => ("hex", "hex"),
+            Self::SearchModePattern => ("шаблон", "pattern"),
+            Self::SearchModeComment => ("коммент.", "comment"),
+        }
+    }
+
+    #[must_use]
+    pub const fn ru(self) -> &'static str {
+        self.pair().0
+    }
+
+    #[must_use]
+    pub const fn en(self) -> &'static str {
+        self.pair().1
+    }
+}
+
+/// Russian plural: 1 / 21 → one; 2–4 / 22–24 → few; else many.
+/// 11–14 are always many.
+fn ru_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let n100 = n % 100;
+    let n10 = n % 10;
+    if (11..=14).contains(&n100) {
+        many
+    } else if n10 == 1 {
+        one
+    } else if (2..=4).contains(&n10) {
+        few
+    } else {
+        many
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_locale_is_russian() {
+        assert_eq!(Locale::default(), Locale::Ru);
+        assert_eq!(Locale::Ru.code(), "ru");
+        assert_eq!(Locale::En.code(), "en");
+    }
+
+    #[test]
+    fn language_codes_roundtrip() {
+        for &loc in Locale::all() {
+            assert_eq!(Locale::from_code(loc.code()), Some(loc));
+            assert!(!loc.native_name().is_empty());
+        }
+        assert_eq!(Locale::from_code("de"), None);
+        assert_eq!(Locale::from_code(""), None);
+        assert_eq!(Locale::from_code("RU"), None);
+    }
+
+    #[test]
+    fn every_key_has_non_empty_ru_and_en() {
+        assert_eq!(Key::ALL.len(), 62);
+        for &key in Key::ALL {
+            assert!(!key.ru().is_empty(), "{key:?} ru");
+            assert!(!key.en().is_empty(), "{key:?} en");
+            assert_eq!(Locale::Ru.t(key), key.ru());
+            assert_eq!(Locale::En.t(key), key.en());
+        }
+    }
+
+    #[test]
+    fn sample_lookups_are_not_mixed() {
+        assert_eq!(Locale::En.t(Key::FunctionsHeader), "FUNCTIONS");
+        assert_eq!(Locale::Ru.t(Key::FunctionsHeader), "ФУНКЦИИ");
+        assert_eq!(Locale::En.t(Key::LibraryProject), "PROJECT");
+        assert_eq!(Locale::Ru.t(Key::LibraryProject), "ПРОЕКТ");
+        assert_eq!(Locale::En.t(Key::LibrarySamples), "SAMPLES");
+        assert_eq!(Locale::Ru.t(Key::LibrarySamples), "СЭМПЛЫ");
+        assert_eq!(Locale::En.t(Key::SearchHint), "search");
+        assert_eq!(Locale::Ru.t(Key::SearchHint), "поиск");
+        assert_eq!(Locale::En.t(Key::StateComputing), "computing");
+        assert_eq!(Locale::Ru.t(Key::StateComputing), "считается");
+        assert_eq!(Locale::En.t(Key::StateEmpty), "empty");
+        assert_eq!(Locale::Ru.t(Key::StateEmpty), "пусто");
+        assert_eq!(Locale::En.t(Key::StatusReady), "Ready");
+        assert_eq!(Locale::Ru.t(Key::StatusReady), "Готово");
+        assert_eq!(Locale::En.t(Key::SettingsTitle), "Settings");
+        assert_eq!(Locale::Ru.t(Key::SettingsTitle), "Настройки");
+        assert_eq!(Locale::En.t(Key::PaneListing), "Listing");
+        assert_eq!(Locale::Ru.t(Key::PaneListing), "Листинг");
+        assert_eq!(Locale::En.t(Key::ConfirmExitTitle), "Exit VectRE?");
+        assert_eq!(Locale::Ru.t(Key::ConfirmExitTitle), "Выйти из VectRE?");
+        assert_eq!(Locale::En.t(Key::SplashTagline), "DISASSEMBLY / EMULATION / ANALYSIS");
+        assert_eq!(Locale::Ru.t(Key::SplashTagline), "ДИЗАССЕМБЛИРОВАНИЕ / ЭМУЛЯЦИЯ / АНАЛИЗ");
+    }
+
+    #[test]
+    fn formatted_strings_pluralize() {
+        assert_eq!(Locale::En.library_images(1), "1 image · overlay");
+        assert_eq!(Locale::En.library_images(2), "2 images · overlay");
+        assert_eq!(Locale::Ru.library_images(1), "1 образ · overlay");
+        assert_eq!(Locale::Ru.library_images(2), "2 образа · overlay");
+        assert_eq!(Locale::Ru.library_images(5), "5 образов · overlay");
+        assert_eq!(Locale::Ru.library_images(21), "21 образ · overlay");
+        assert_eq!(Locale::Ru.library_images(12), "12 образов · overlay");
+
+        assert_eq!(Locale::En.functions_meta(1, "x64"), "1 function · x64");
+        assert_eq!(Locale::En.functions_meta(3, "x64"), "3 functions · x64");
+        assert_eq!(Locale::Ru.functions_meta(1, "x64"), "1 функция · x64");
+        assert_eq!(Locale::Ru.functions_meta(3, "x64"), "3 функции · x64");
+        assert_eq!(Locale::Ru.functions_meta(11, "x64"), "11 функций · x64");
+
+        assert_eq!(Locale::En.console_entries(1), "1 entry");
+        assert_eq!(Locale::En.console_entries(4), "4 entries");
+        assert_eq!(Locale::Ru.console_entries(1), "1 запись");
+        assert_eq!(Locale::Ru.console_entries(3), "3 записи");
+        assert_eq!(Locale::Ru.console_entries(10), "10 записей");
+    }
+}

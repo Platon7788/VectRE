@@ -32,6 +32,8 @@ use egui_material_icons::icons::{
 };
 use vect_theme::{Rgba8, Tokens};
 
+use crate::i18n::{Key, Locale};
+
 /// Expanded rail width — wide enough for one centred icon, nothing more.
 const RAIL_WIDTH: f32 = 30.0;
 /// Collapsed sliver width — a grab strip, clickable to reopen.
@@ -101,16 +103,16 @@ impl NavItem {
         }
     }
 
-    /// Hover tooltip. English for this cut; i18n is out of E3 task 2.
+    /// Hover tooltip / placeholder heading for this section.
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            NavItem::Workspace => "Workspace",
-            NavItem::Project => "Project",
-            NavItem::Strings => "Strings",
-            NavItem::Types => "Types",
-            NavItem::Settings => "Settings",
-        }
+    pub const fn label(self, locale: Locale) -> &'static str {
+        locale.t(match self {
+            NavItem::Workspace => Key::NavWorkspace,
+            NavItem::Project => Key::NavProject,
+            NavItem::Strings => Key::NavStrings,
+            NavItem::Types => Key::NavTypes,
+            NavItem::Settings => Key::NavSettings,
+        })
     }
 
     /// Semantic icon hue from the shared token set. Each section keeps a
@@ -169,14 +171,14 @@ impl NavVisibility {
         &[NavVisibility::AutoHide, NavVisibility::Manual, NavVisibility::AlwaysVisible]
     }
 
-    /// Dropdown / radio label. English for this cut; i18n is later.
+    /// Dropdown / radio label.
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            NavVisibility::AutoHide => "Auto-hide",
-            NavVisibility::Manual => "Manual",
-            NavVisibility::AlwaysVisible => "Always visible",
-        }
+    pub const fn label(self, locale: Locale) -> &'static str {
+        locale.t(match self {
+            NavVisibility::AutoHide => Key::NavVisAutoHide,
+            NavVisibility::Manual => Key::NavVisManual,
+            NavVisibility::AlwaysVisible => Key::NavVisAlwaysVisible,
+        })
     }
 }
 
@@ -241,6 +243,7 @@ pub fn show(
     tokens: &Tokens,
     state: &mut NavState,
     collapse_toggle_visible: bool,
+    locale: Locale,
 ) -> Option<NavItem> {
     let width = if state.collapsed { COLLAPSED_WIDTH } else { RAIL_WIDTH };
 
@@ -256,11 +259,11 @@ pub fn show(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             if state.collapsed {
-                collapsed_strip(ui, tokens, state);
+                collapsed_strip(ui, tokens, state, locale);
                 return;
             }
 
-            if collapse_toggle_visible && chevron_button(ui, tokens, false).clicked() {
+            if collapse_toggle_visible && chevron_button(ui, tokens, false, locale).clicked() {
                 state.collapsed = true;
             }
 
@@ -268,14 +271,14 @@ pub fn show(
 
             for &item in NavItem::all() {
                 let selected = state.selected == item;
-                if nav_icon(ui, tokens, item, selected).clicked() {
+                if nav_icon(ui, tokens, item, selected, locale).clicked() {
                     clicked = Some(item);
                 }
             }
 
             if collapse_toggle_visible {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    if chevron_button(ui, tokens, false).clicked() {
+                    if chevron_button(ui, tokens, false, locale).clicked() {
                         state.collapsed = true;
                     }
                 });
@@ -288,7 +291,12 @@ pub fn show(
 /// a right-facing chevron (visible in the collapsed sliver, where a
 /// click expands the rail); `false` paints the left-facing one used in
 /// the expanded rail's top + bottom rows.
-fn chevron_button(ui: &mut Ui, tokens: &Tokens, collapsed_direction: bool) -> Response {
+fn chevron_button(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    collapsed_direction: bool,
+    locale: Locale,
+) -> Response {
     let size = Vec2::new(ui.available_width(), TOGGLE_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
@@ -310,7 +318,7 @@ fn chevron_button(ui: &mut Ui, tokens: &Tokens, collapsed_direction: bool) -> Re
         icon_font(icon, size_now),
         tokens.muted.to_color32(),
     );
-    let hint = if collapsed_direction { "Expand" } else { "Collapse" };
+    let hint = locale.t(if collapsed_direction { Key::NavExpand } else { Key::NavCollapse });
     resp.on_hover_text(hint)
 }
 
@@ -318,7 +326,13 @@ fn chevron_button(ui: &mut Ui, tokens: &Tokens, collapsed_direction: bool) -> Re
 /// slightly larger icon in the item's semantic hue — no background
 /// fill, no left-side bar. Hover interpolates half-way toward the
 /// selected size so the affordance reads even before a click.
-fn nav_icon(ui: &mut Ui, tokens: &Tokens, item: NavItem, selected: bool) -> Response {
+fn nav_icon(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    item: NavItem,
+    selected: bool,
+    locale: Locale,
+) -> Response {
     let size = Vec2::new(ui.available_width(), ITEM_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
@@ -340,12 +354,12 @@ fn nav_icon(ui: &mut Ui, tokens: &Tokens, item: NavItem, selected: bool) -> Resp
         icon_font(item.icon(), icon_size),
         fg,
     );
-    resp.on_hover_text(item.label())
+    resp.on_hover_text(item.label(locale))
 }
 
 /// The collapsed 14 px sliver: a click target that reopens the rail,
 /// plus a small right-chevron so operators know it's the toggle.
-fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState) {
+fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState, locale: Locale) {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
     let painter = ui.painter_at(rect);
@@ -365,7 +379,7 @@ fn collapsed_strip(ui: &mut Ui, tokens: &Tokens, state: &mut NavState) {
     if resp.clicked() {
         state.collapsed = false;
     }
-    let _ = resp.on_hover_text("Expand");
+    let _ = resp.on_hover_text(locale.t(Key::NavExpand));
 }
 
 /// Linear interpolation between two `Color32` values in the sRGB space.
@@ -398,7 +412,8 @@ mod tests {
     fn all_lists_every_section() {
         assert_eq!(NavItem::all().len(), 5);
         for &item in NavItem::all() {
-            assert!(!item.label().is_empty());
+            assert!(!item.label(Locale::En).is_empty());
+            assert!(!item.label(Locale::Ru).is_empty());
         }
     }
 
@@ -458,13 +473,15 @@ mod tests {
     fn nav_visibility_codes_roundtrip() {
         for &v in NavVisibility::all() {
             assert_eq!(NavVisibility::from_code(v.code()), Some(v));
-            assert!(!v.label().is_empty());
+            assert!(!v.label(Locale::En).is_empty());
+            assert!(!v.label(Locale::Ru).is_empty());
         }
         assert_eq!(NavVisibility::from_code("bogus"), None);
         assert_eq!(NavVisibility::from_code("").unwrap_or_default(), NavVisibility::Manual);
-        assert_eq!(NavVisibility::Manual.label(), "Manual");
-        assert_eq!(NavVisibility::AutoHide.label(), "Auto-hide");
-        assert_eq!(NavVisibility::AlwaysVisible.label(), "Always visible");
+        assert_eq!(NavVisibility::Manual.label(Locale::En), "Manual");
+        assert_eq!(NavVisibility::AutoHide.label(Locale::En), "Auto-hide");
+        assert_eq!(NavVisibility::AlwaysVisible.label(Locale::En), "Always visible");
+        assert_eq!(NavVisibility::Manual.label(Locale::Ru), "Вручную");
     }
 
     #[test]
@@ -495,14 +512,14 @@ mod tests {
         let tokens = &vect_theme::NXT_DARK;
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut state = NavState::default();
-            let clicked = show(ui, tokens, &mut state, true);
+            let clicked = show(ui, tokens, &mut state, true, Locale::En);
             assert!(clicked.is_none());
             assert!(!state.collapsed);
         })
         .drop_without_applying_deltas();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut state = NavState { selected: NavItem::Workspace, collapsed: true };
-            let _ = show(ui, tokens, &mut state, true);
+            let _ = show(ui, tokens, &mut state, true, Locale::Ru);
             assert!(state.collapsed);
         })
         .drop_without_applying_deltas();

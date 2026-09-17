@@ -405,12 +405,13 @@ impl ActiveHost {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let app = &mut self.app;
         let diag = &mut self.diag;
+        let locale = app.locale();
         let mut chrome_action: Option<ChromeAction> = None;
         let ui_start = Instant::now();
         let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             puffin::profile_scope!("ui");
             chrome_action = app.ui(ui);
-            diag.show(ui.ctx(), &vect_theme::NXT_DARK);
+            diag.show(ui.ctx(), &vect_theme::NXT_DARK, locale);
         });
         let ui_ms = ms(ui_start.elapsed());
         let repaint_after = full_output

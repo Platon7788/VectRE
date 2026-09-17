@@ -17,6 +17,7 @@ use vect_db::SearchMode;
 use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
+use crate::i18n::{Key, Locale};
 use crate::nav::{NavItem, NavState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
@@ -132,6 +133,13 @@ impl App {
         std::mem::take(&mut self.exit_confirmed)
     }
 
+    /// Current UI language. Looked up every frame so Settings can switch
+    /// chrome without a restart.
+    #[must_use]
+    pub(crate) fn locale(&self) -> Locale {
+        self.settings.application.language
+    }
+
     /// One egui frame on the root `Ui`. Returns any chrome action the
     /// titlebar/resize layer raised this frame.
     #[must_use]
@@ -151,13 +159,15 @@ impl App {
         Frame::new().fill(ground()).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(120.0);
+                let loc = self.locale();
                 ui.label(RichText::new("VectRE").size(28.0).color(ink()));
-                ui.label(
-                    RichText::new("DISASSEMBLY / EMULATION / ANALYSIS").size(11.0).color(muted()),
-                );
+                ui.label(RichText::new(loc.t(Key::SplashTagline)).size(11.0).color(muted()));
                 ui.add_space(16.0);
-                let status =
-                    if self.view.images().is_empty() { "окно" } else { "считается" };
+                let status = if self.view.images().is_empty() {
+                    loc.t(Key::SplashIdle)
+                } else {
+                    loc.t(Key::SplashLoading)
+                };
                 ui.label(RichText::new(status).color(hero_crest()));
             });
         });
@@ -183,12 +193,14 @@ impl App {
             version: status_bar::crate_version(),
             status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
             console_open: &mut self.console_open,
+            locale: self.locale(),
         }
         .show(ui, tokens);
 
         let vis = self.settings.application.nav_visibility;
         let toggle_visible = crate::nav::apply_visibility_mode(&mut self.nav, vis, ui);
-        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible) {
+        let loc = self.locale();
+        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, loc) {
             if clicked == NavItem::Settings {
                 self.settings_open = !self.settings_open;
             } else {
@@ -204,7 +216,9 @@ impl App {
         self.show_console(ui, tokens);
         {
             let ctx = ui.ctx().clone();
-            if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm) {
+            if let Some(ConfirmKind::ExitApp) =
+                confirm::show(&ctx, &mut self.confirm, self.locale())
+            {
                 self.exit_confirmed = true;
             }
         }
@@ -223,7 +237,7 @@ impl App {
         let mut open = self.settings_open;
         let mut changed = false;
         crate::modal::show(&ctx, "vect_settings_modal_v1", settings::view::SIZE, |ui| {
-            if crate::modal::paint_modal_title(ui, "Settings") {
+            if crate::modal::paint_modal_title(ui, self.locale().t(Key::SettingsTitle)) {
                 open = false;
             }
             if settings::view::show(ui, tokens, &mut self.settings) {
@@ -253,11 +267,11 @@ impl App {
             crate::console::MIN_SIZE,
             true,
             |ui| {
-                if crate::modal::paint_modal_title(ui, "Console") {
+                if crate::modal::paint_modal_title(ui, self.locale().t(Key::ConsoleTitle)) {
                     is_open = false;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    crate::console::show(ui, tokens, &mut self.console_state);
+                    crate::console::show(ui, tokens, &mut self.console_state, self.locale());
                 });
             },
         );
@@ -293,7 +307,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(48.0);
                     ui.label(
-                        RichText::new(item.label())
+                        RichText::new(item.label(self.locale()))
                             .size(16.0)
                             .color(vect_theme::NXT_DARK.ink.to_color32()),
                     );
@@ -335,8 +349,8 @@ impl App {
 
     fn status_line(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(status) = self.view.status() {
-            parts.push(status.to_string());
+        if let Some(crate::view::ViewStatus::NotInProject) = self.view.status() {
+            parts.push(self.locale().t(Key::StatusNotInProject).to_string());
         }
         if let Some(img) = self.view.current_image() {
             parts.push(img.name.clone());
@@ -348,17 +362,18 @@ impl App {
     }
 
     fn library(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("ПРОЕКТ").size(10.0).color(muted()));
+        let loc = self.locale();
+        ui.label(RichText::new(loc.t(Key::LibraryProject)).size(10.0).color(muted()));
         if let Some(path) = self.view.project_path() {
             let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
             let n = self.view.images().len();
             Frame::new().fill(selection()).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.label(RichText::new(name).color(ink()));
-                ui.label(RichText::new(format!("{n} образа · overlay")).size(11.0).color(muted()));
+                ui.label(RichText::new(loc.library_images(n)).size(11.0).color(muted()));
             });
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("СЭМПЛЫ").size(10.0).color(muted()));
+        ui.label(RichText::new(loc.t(Key::LibrarySamples)).size(10.0).color(muted()));
         let current = self.view.current_tab();
         let tabs: Vec<(u64, String, String)> = self
             .view
@@ -393,37 +408,42 @@ impl App {
     }
 
     fn functions(&mut self, ui: &mut Ui) {
+        let loc = self.locale();
         ui.add_space(8.0);
-        ui.label(RichText::new("FUNCTIONS").size(10.0).color(muted()));
+        ui.label(RichText::new(loc.t(Key::FunctionsHeader)).size(10.0).color(muted()));
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("search_mode")
-                .selected_text(self.search_mode.as_str())
-                .width(88.0)
+                .selected_text(search_mode_label(loc, self.search_mode))
+                .width(120.0)
                 .show_ui(ui, |ui| {
                     for mode in SearchMode::ALL {
-                        ui.selectable_value(&mut self.search_mode, mode, mode.as_str());
+                        ui.selectable_value(
+                            &mut self.search_mode,
+                            mode,
+                            search_mode_label(loc, mode),
+                        );
                     }
                 });
         });
         ui.add(
             egui::TextEdit::singleline(&mut self.search_query)
-                .hint_text("поиск")
+                .hint_text(loc.t(Key::SearchHint))
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(4.0);
         let searching = !self.search_query.trim().is_empty();
         if searching {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("ADDR").size(10.0).color(muted()));
+                ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("PREVIEW").size(10.0).color(muted()));
+                    ui.label(RichText::new(loc.t(Key::ColPreview)).size(10.0).color(muted()));
                 });
             });
         } else {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("NAME").size(10.0).color(muted()));
+                ui.label(RichText::new(loc.t(Key::ColName)).size(10.0).color(muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("RVA").size(10.0).color(muted()));
+                    ui.label(RichText::new(loc.t(Key::ColRva)).size(10.0).color(muted()));
                 });
             });
         }
@@ -434,14 +454,14 @@ impl App {
             if searching {
                 match self.view.search() {
                     None | Some(LoadState::Loading) => {
-                        ui.label(RichText::new("считается").color(muted()));
+                        ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
                     }
                     Some(LoadState::Failed(err)) => {
                         ui.label(RichText::new(err).color(danger()));
                     }
                     Some(LoadState::Ready(hits)) => {
                         if hits.is_empty() {
-                            ui.label(RichText::new("пусто").color(muted()));
+                            ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                         }
                         for hit in hits {
                             let (rect, resp) = ui.allocate_exact_size(
@@ -474,7 +494,7 @@ impl App {
             }
             match self.view.current_functions() {
                 None | Some(LoadState::Loading) => {
-                    ui.label(RichText::new("считается").color(muted()));
+                    ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
                 }
                 Some(LoadState::Failed(err)) => {
                     ui.label(RichText::new(err).color(danger()));
@@ -536,7 +556,7 @@ impl App {
         ui.separator();
         let meta = match (self.view.current_functions(), self.view.current_image()) {
             (Some(LoadState::Ready(rows)), Some(img)) => {
-                format!("{} функций · {}", rows.len(), bits_label(img.bits))
+                loc.functions_meta(rows.len(), &bits_label(img.bits))
             }
             _ => String::new(),
         };
@@ -550,6 +570,7 @@ impl App {
         }
         let mut behavior = PaneBehavior {
             view: &self.view,
+            locale: self.locale(),
             click_c_line: None,
             click_listing: None,
             click_graph: None,
@@ -643,11 +664,12 @@ impl App {
                 bottom: 6,
             }))
             .show(ui, |ui| {
-                ui.label(RichText::new("CODE XREFS").size(10.0).color(muted()));
+                let loc = self.locale();
+                ui.label(RichText::new(loc.t(Key::XrefsHeader)).size(10.0).color(muted()));
                 let mut clicked = None;
                 match self.view.current_snapshot() {
                     None | Some(LoadState::Loading) => {
-                        ui.label(RichText::new("считается").color(muted()));
+                        ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
                     }
                     Some(LoadState::Failed(err)) => {
                         ui.label(RichText::new(err).color(danger()));
@@ -656,8 +678,8 @@ impl App {
                         let from = snap.xrefs_from.clone();
                         let to = snap.xrefs_to.clone();
                         ui.columns(2, |cols| {
-                            xref_side(&mut cols[0], "FROM", &from, &mut clicked);
-                            xref_side(&mut cols[1], "TO", &to, &mut clicked);
+                            xref_side(&mut cols[0], loc.t(Key::XrefsFrom), &from, &mut clicked);
+                            xref_side(&mut cols[1], loc.t(Key::XrefsTo), &to, &mut clicked);
                         });
                     }
                 }
@@ -788,6 +810,7 @@ impl App {
 
 struct PaneBehavior<'a> {
     view: &'a ViewState,
+    locale: Locale,
     click_c_line: Option<u32>,
     click_listing: Option<u64>,
     click_graph: Option<u64>,
@@ -796,30 +819,32 @@ struct PaneBehavior<'a> {
 
 impl Behavior<Pane> for PaneBehavior<'_> {
     fn tab_title_for_pane(&mut self, pane: &Pane) -> WidgetText {
-        match pane {
-            Pane::Listing => "Listing".into(),
-            Pane::Graph => "Graph".into(),
-            Pane::C => "C".into(),
-            Pane::Hex => "Hex".into(),
-        }
+        self.locale
+            .t(match pane {
+                Pane::Listing => Key::PaneListing,
+                Pane::Graph => Key::PaneGraph,
+                Pane::C => Key::PaneC,
+                Pane::Hex => Key::PaneHex,
+            })
+            .into()
     }
 
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut Pane) -> UiResponse {
         match pane {
-            Pane::Listing => listing_pane(ui, self.view, &mut self.click_listing),
-            Pane::C => c_pane(ui, self.view, &mut self.click_c_line),
-            Pane::Graph => graph_pane(ui, self.view, &mut self.click_graph),
-            Pane::Hex => hex_pane(ui, self.view, &mut self.click_hex),
+            Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing),
+            Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line),
+            Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph),
+            Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex),
         }
         UiResponse::None
     }
 }
 
-fn hex_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
-    ui.label(RichText::new("HEX").size(10.0).color(muted()));
+fn hex_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
+    ui.label(RichText::new(loc.t(Key::PaneHex)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(muted()));
+            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
@@ -842,13 +867,13 @@ fn hex_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                 .column(Column::remainder().clip(true))
                 .header(18.0, |mut header| {
                     header.col(|ui| {
-                        ui.label(RichText::new("ADDR").size(10.0).color(muted()));
+                        ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("HEX").size(10.0).color(muted()));
+                        ui.label(RichText::new(loc.t(Key::ColHex)).size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("ASCII").size(10.0).color(muted()));
+                        ui.label(RichText::new(loc.t(Key::ColAscii)).size(10.0).color(muted()));
                     });
                 })
                 .body(|body| {
@@ -885,11 +910,11 @@ fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
     addrs.iter().any(|a| *a >= row.addr && *a < row.addr + 16)
 }
 
-fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
-    ui.label(RichText::new("LISTING").size(10.0).color(muted()));
+fn listing_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
+    ui.label(RichText::new(loc.t(Key::PaneListing)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(muted()));
+            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
@@ -912,13 +937,13 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                 .column(Column::remainder().clip(true))
                 .header(18.0, |mut header| {
                     header.col(|ui| {
-                        ui.label(RichText::new("ADDR").size(10.0).color(muted()));
+                        ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("BYTES").size(10.0).color(muted()));
+                        ui.label(RichText::new(loc.t(Key::ColBytes)).size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("TEXT").size(10.0).color(muted()));
+                        ui.label(RichText::new(loc.t(Key::ColText)).size(10.0).color(muted()));
                     });
                 })
                 .body(|body| {
@@ -951,11 +976,11 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
     }
 }
 
-fn c_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u32>) {
-    ui.label(RichText::new("C").size(10.0).color(muted()));
+fn c_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u32>) {
+    ui.label(RichText::new(loc.t(Key::PaneC)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(muted()));
+            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
@@ -976,22 +1001,22 @@ const CFG_GAP_X: f32 = 36.0;
 const CFG_GAP_Y: f32 = 22.0;
 const CFG_MARGIN: f32 = 8.0;
 
-fn graph_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
-    ui.label(RichText::new("GRAPH").size(10.0).color(muted()));
+fn graph_pane(ui: &mut Ui, view: &ViewState, loc: Locale, click: &mut Option<u64>) {
+    ui.label(RichText::new(loc.t(Key::PaneGraph)).size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(muted()));
+            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
         }
         Some(LoadState::Ready(snap)) if snap.cfg.is_empty() => {
-            ui.label(RichText::new("считается").color(muted()));
+            ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
         }
         Some(LoadState::Ready(snap)) => {
             let layout = layout_cfg(&snap.cfg, snap.cfg_entry);
             if layout.nodes.is_empty() {
-                ui.label(RichText::new("считается").color(muted()));
+                ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             }
             let highlighted = view.highlighted_listing_addrs();
@@ -1181,6 +1206,17 @@ fn bits_label(bits: u32) -> String {
     if bits == 0 { String::new() } else { format!("x{bits}") }
 }
 
+fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
+    loc.t(match mode {
+        SearchMode::Name => Key::SearchModeName,
+        SearchMode::String => Key::SearchModeString,
+        SearchMode::Insn => Key::SearchModeInsn,
+        SearchMode::Hex => Key::SearchModeHex,
+        SearchMode::Pattern => Key::SearchModePattern,
+        SearchMode::Comment => Key::SearchModeComment,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,7 +1243,19 @@ mod tests {
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
+        assert!(Locale::all().contains(&app.locale()));
         assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn switching_language_updates_lookups_without_restart() {
+        let mut app = App::new(|| {});
+        app.settings.application.language = Locale::En;
+        assert_eq!(app.locale().t(Key::FunctionsHeader), "FUNCTIONS");
+        assert_eq!(app.locale().t(Key::LibraryProject), "PROJECT");
+        app.settings.application.language = Locale::Ru;
+        assert_eq!(app.locale().t(Key::FunctionsHeader), "ФУНКЦИИ");
+        assert_eq!(app.locale().t(Key::LibraryProject), "ПРОЕКТ");
     }
 
     #[test]
