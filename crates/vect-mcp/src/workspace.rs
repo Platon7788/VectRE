@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
-use vect_project::Project;
+use vect_project::{Project, overlay_rva};
 
 /// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
 /// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
@@ -479,6 +479,33 @@ impl Workspace {
         drop(images);
         self.register_image(path);
         Ok((ImageId::from_number(n), slot))
+    }
+
+    /// Overlay-имя: `addr` как у CLI (часто PDB VA). Ключ в redb — RVA.
+    pub fn rename_overlay(
+        &self,
+        image_id: u64,
+        addr: u64,
+        name: &str,
+    ) -> Result<(), ProjectFailure> {
+        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        let p = g.as_ref().ok_or_else(|| {
+            ProjectFailure::Vectre(vect_project::Error::NotAVectre("no project open".into()))
+        })?;
+        let rec =
+            p.inner.images()?.into_iter().find(|img| img.id == image_id).ok_or_else(|| {
+                ProjectFailure::Vectre(vect_project::Error::NotAVectre(format!(
+                    "no image {image_id}"
+                )))
+            })?;
+        let file = std::fs::read(&rec.path).map_err(|e| {
+            vect_project::Error::MissingPath(format!("{}: {e}", rec.path.display()))
+        })?;
+        let image = Image::open(&file)
+            .map_err(|e| vect_project::Error::NotAnImage(format!("{}: {e}", rec.path.display())))?;
+        let rva = overlay_rva(addr, image.base());
+        p.inner.rename_function(image_id, rva, name)?;
+        Ok(())
     }
 
     /// Overlay одного образа, если проект открыт. Нет совпадения пути — пустая карта.

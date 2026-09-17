@@ -80,6 +80,14 @@ fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     ]);
     assert!(ok, "project rename: {stderr}{stdout}");
 
+    {
+        let image = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
+        let rva = vect_project::overlay_rva(addr, image.base());
+        let stored = vect_project::Project::open(&vectre).unwrap();
+        assert_eq!(stored.name_of(1, rva).unwrap().as_deref(), Some("parse_header"));
+        assert_eq!(stored.name_of(1, addr).unwrap(), None, "overlay key is RVA, not PDB VA");
+    }
+
     let (stdout, stderr, ok) =
         run(&["functions".into(), exe_s.clone(), "--project".into(), proj.clone()]);
     assert!(ok, "functions --project: {stderr}");

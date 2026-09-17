@@ -98,6 +98,11 @@ pub struct Project {
     db: Database,
 }
 
+/// Overlay-ключ: VA минус база, если `addr >= image_base`, иначе адрес уже RVA.
+pub fn overlay_rva(addr: u64, image_base: u64) -> u64 {
+    if addr >= image_base { addr - image_base } else { addr }
+}
+
 impl Project {
     /// Создать пустой `.vectre` по `path`. Файл уже есть — ошибка, не overwrite.
     pub fn create(path: &Path) -> Result<Self, Error> {

@@ -41,6 +41,7 @@ use vect_db::{
     signature as signature_of, structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
+use vect_project::overlay_rva;
 
 use crate::VectServer;
 use crate::tasks::Progress;
@@ -112,21 +113,23 @@ fn fold_names(
     found: &[u64],
     overlay: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, String> {
+    let base = img.parsed(db).base();
     let exports: BTreeMap<u64, String> =
         img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect();
     let pdb = pdb_names(db, img);
     let mut addrs: Vec<u64> = found.to_vec();
-    addrs.extend(overlay.keys().copied());
+    addrs.extend(overlay.keys().copied().map(|rva| rva.saturating_add(base)));
     addrs.sort_unstable();
     addrs.dedup();
     addrs
         .into_iter()
         .map(|addr| {
+            let rva = overlay_rva(addr, base);
             (
                 addr,
                 vect_print::folded_function_name(
                     addr,
-                    overlay.get(&addr).map(String::as_str),
+                    overlay.get(&rva).map(String::as_str),
                     exports.get(&addr).map(String::as_str),
                     pdb.get(&addr).map(String::as_str),
                 ),

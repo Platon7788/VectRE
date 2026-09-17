@@ -63,6 +63,14 @@ fn write_schema1(
 }
 
 #[test]
+fn overlay_rva_subtracts_base_when_addr_is_va() {
+    let base = 0x140000000;
+    assert_eq!(vect_project::overlay_rva(0x140001000, base), 0x1000);
+    assert_eq!(vect_project::overlay_rva(0x1000, base), 0x1000);
+    assert_eq!(vect_project::overlay_rva(base, base), 0);
+}
+
+#[test]
 fn rename_survives_reopen() {
     let path = temp_vectre("rename");
     let _g = Guard(&path);

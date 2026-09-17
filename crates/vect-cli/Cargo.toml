@@ -13,8 +13,8 @@ path = "src/main.rs"
 
 # Бинарь говорит с базой: ядра ему нужны только для печати (`vect-lift` —
 # имена интринсиков, `vect-ir` — текст операций, `vect-analysis` —
-# `CodeSource`). `vect-image` и `vect-disasm` — тестам: они зовут ядра
-# напрямую, чтобы сверить с тем, что отдаёт база.
+# `CodeSource`). `vect-disasm` — тестам: они зовут ядра напрямую, чтобы
+# сверить с тем, что отдаёт база.
 [dependencies]
 vect-analysis.workspace = true
 vect-lift.workspace     = true
@@ -25,11 +25,12 @@ vect-project.workspace  = true
 # Адрес функции по имени из PDB — overlay `functions`/`decompile` и тестам
 # подкоманд: магическая константа протухла бы от пересборки корпуса.
 vect-symbols.workspace  = true
+# База образа: `project rename` переводит PDB VA в RVA overlay-ключа.
+vect-image.workspace    = true
 anyhow.workspace        = true
 clap.workspace          = true
 
 [dev-dependencies]
-vect-image.workspace    = true
 vect-disasm.workspace   = true
 # Состояния оракула 2 — тесту памяти образа (`ssa_real_image_test`).
 vect-vir-interp.workspace = true

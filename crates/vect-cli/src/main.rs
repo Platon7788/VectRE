@@ -24,7 +24,7 @@ use vect_db::{
     structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
-use vect_project::Project;
+use vect_project::{Project, overlay_rva};
 
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
@@ -281,21 +281,23 @@ fn folded_names(
     found: &[u64],
     overlay: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, String> {
+    let base = img.parsed(db).base();
     let exports: BTreeMap<u64, String> =
         img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect();
     let pdb = pdb_names(db, img);
     let mut addrs: Vec<u64> = found.to_vec();
-    addrs.extend(overlay.keys().copied());
+    addrs.extend(overlay.keys().copied().map(|rva| rva.saturating_add(base)));
     addrs.sort_unstable();
     addrs.dedup();
     addrs
         .into_iter()
         .map(|addr| {
+            let rva = overlay_rva(addr, base);
             (
                 addr,
                 vect_print::folded_function_name(
                     addr,
-                    overlay.get(&addr).map(String::as_str),
+                    overlay.get(&rva).map(String::as_str),
                     exports.get(&addr).map(String::as_str),
                     pdb.get(&addr).map(String::as_str),
                 ),
@@ -338,7 +340,17 @@ fn project_add(project: &str, image: &str, pdb: Option<&str>) -> Result<()> {
 
 fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result<()> {
     let p = Project::open(Path::new(project))?;
-    p.rename_function(image_id, addr, name)?;
+    let rec = p
+        .images()?
+        .into_iter()
+        .find(|img| img.id == image_id)
+        .with_context(|| format!("no image {image_id} in {project}"))?;
+    let file =
+        std::fs::read(&rec.path).with_context(|| format!("reading {}", rec.path.display()))?;
+    let image = vect_image::Image::open(&file)
+        .with_context(|| format!("parsing {}", rec.path.display()))?;
+    let rva = overlay_rva(addr, image.base());
+    p.rename_function(image_id, rva, name)?;
     println!("renamed {image_id} {addr:#x} -> {name}");
     Ok(())
 }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{call, open, start, text};
+use vect_mcp::Workspace;
 use vect_project::Project;
 
 fn corpus(name: &str) -> PathBuf {
@@ -51,10 +52,21 @@ async fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     let addr = addr_of(&exe, "sign");
     let vectre = temp_vectre("overlay");
     let _g = Guard(&vectre);
-    {
+    let image_id = {
         let project = Project::create(&vectre).unwrap();
-        let image_id = project.add_image(&exe, Some(&pdb)).unwrap();
-        project.rename_function(image_id, addr, "parse_header").unwrap();
+        project.add_image(&exe, Some(&pdb)).unwrap()
+    };
+    {
+        let ws = Workspace::new();
+        ws.project_open(&vectre).unwrap();
+        ws.rename_overlay(image_id, addr, "parse_header").unwrap();
+    }
+    {
+        let image = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
+        let rva = vect_project::overlay_rva(addr, image.base());
+        let stored = Project::open(&vectre).unwrap();
+        assert_eq!(stored.name_of(image_id, rva).unwrap().as_deref(), Some("parse_header"));
+        assert_eq!(stored.name_of(image_id, addr).unwrap(), None, "overlay key is RVA, not PDB VA");
     }
 
     let live = start().await;
