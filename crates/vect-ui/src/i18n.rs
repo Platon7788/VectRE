@@ -253,7 +253,6 @@ pub enum Key {
     SampleOfferBody,
     SampleOfferAuto,
     SampleOfferLater,
-    SampleOfferMeta,
     SampleOfferLabelFile,
     SampleOfferLabelKind,
     SampleOfferLabelBits,
@@ -413,7 +412,6 @@ impl Key {
         Self::SampleOfferBody,
         Self::SampleOfferAuto,
         Self::SampleOfferLater,
-        Self::SampleOfferMeta,
         Self::SampleOfferLabelFile,
         Self::SampleOfferLabelKind,
         Self::SampleOfferLabelBits,
@@ -589,7 +587,6 @@ impl Key {
             ),
             Self::SampleOfferAuto => ("Автоанализ", "Autoanalyze"),
             Self::SampleOfferLater => ("Позже", "Later"),
-            Self::SampleOfferMeta => ("{kind} · {bits} · base {base} · entry {entry} · функций: {n}", "{kind} · {bits} · base {base} · entry {entry} · functions: {n}"),
             Self::SampleOfferLabelFile => ("Файл", "File"),
             Self::SampleOfferLabelKind => ("Тип", "Kind"),
             Self::SampleOfferLabelBits => ("Разрядность", "Bitness"),
@@ -663,7 +660,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 154);
+        assert_eq!(Key::ALL.len(), 153);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

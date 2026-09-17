@@ -246,7 +246,7 @@ pub(crate) fn paint_ida_nav_bar(
     }
     let inner = track.shrink(1.0);
 
-    if let Some(cur) = &state.current {
+    if state.current.is_some() {
         // Busy: segmented pipeline (done / current / pending), not a flat fill.
         paint_busy_pipeline(ui, inner, tokens, locale, state);
         return;

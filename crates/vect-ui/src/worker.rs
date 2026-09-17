@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+#[cfg(test)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -348,6 +349,7 @@ fn sniff_kind_bytes(bytes: &[u8]) -> Option<ImageKind> {
     }
 }
 
+#[cfg(test)]
 fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
     let mut magic = [0u8; 4];
     let n = file.read(&mut magic).ok()?;
