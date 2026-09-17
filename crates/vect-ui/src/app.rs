@@ -351,18 +351,28 @@ impl App {
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
     fn analysis_shell(&mut self, ui: &mut Ui) {
-        self.xrefs_panel(ui);
         if !self.view.library_collapsed() {
             egui::Panel::left("library")
-                .exact_size(200.0)
+                .exact_size(220.0)
                 .resizable(false)
-                .frame(Frame::new().fill(surface()).inner_margin(Margin::symmetric(0, 8)))
+                .frame(
+                    Frame::new()
+                        .fill(surface())
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .stroke(Stroke::new(1.0, hair())),
+                )
                 .show(ui, |ui| self.library(ui));
         }
         egui::Panel::left("functions")
-            .exact_size(228.0)
-            .resizable(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .exact_size(260.0)
+            .resizable(true)
+            .default_size(260.0)
+            .frame(
+                Frame::new()
+                    .fill(ground())
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .stroke(Stroke::new(1.0, hair())),
+            )
             .show(ui, |ui| self.functions(ui));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
@@ -478,12 +488,18 @@ impl App {
 
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        ui.add_space(8.0);
-        ui.label(RichText::new(loc.t(Key::FunctionsHeader)).size(10.0).color(muted()));
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(
+            RichText::new(loc.t(Key::FunctionsHeader))
+                .size(11.0)
+                .color(muted())
+                .strong(),
+        );
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             egui::ComboBox::from_id_salt("search_mode")
                 .selected_text(search_mode_label(loc, self.search_mode))
-                .width(120.0)
+                .width(88.0)
                 .show_ui(ui, |ui| {
                     for mode in SearchMode::ALL {
                         ui.selectable_value(
@@ -493,13 +509,13 @@ impl App {
                         );
                     }
                 });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text(loc.t(Key::SearchHint))
+                    .desired_width(ui.available_width()),
+            );
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.search_query)
-                .hint_text(loc.t(Key::SearchHint))
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let searching = !self.search_query.trim().is_empty();
         if searching {
             ui.horizontal(|ui| {
@@ -635,8 +651,15 @@ impl App {
     fn workspace(&mut self, ui: &mut Ui) {
         self.image_tabs(ui);
         if let Some(err) = &self.error {
-            ui.label(RichText::new(err).color(danger()));
+            ui.add_space(4.0);
+            Frame::new()
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(err).color(danger()));
+                });
         }
+        // Xrefs sit under the tile grid only (not under Functions).
+        self.xrefs_panel(ui);
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -683,11 +706,14 @@ impl App {
                 (img.image_id, img.name.clone(), kind)
             })
             .collect();
-        Frame::new().fill(chrome_bg()).inner_margin(0).show(ui, |ui| {
+        Frame::new()
+            .fill(chrome_bg())
+            .inner_margin(Margin::symmetric(12, 8))
+            .stroke(Stroke::new(1.0, hair()))
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if tabs.is_empty() {
-                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(self.locale().t(Key::TabsEmptyHint))
                             .size(12.0)
@@ -732,17 +758,24 @@ impl App {
 
     fn xrefs_panel(&mut self, ui: &mut Ui) {
         egui::Panel::bottom("code_xrefs")
-            .exact_size(128.0)
+            .default_size(140.0)
+            .min_size(96.0)
             .resizable(true)
-            .frame(Frame::new().fill(surface()).inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 6,
-                bottom: 6,
-            }))
+            .frame(
+                Frame::new()
+                    .fill(surface())
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .stroke(Stroke::new(1.0, hair())),
+            )
             .show(ui, |ui| {
                 let loc = self.locale();
-                ui.label(RichText::new(loc.t(Key::XrefsHeader)).size(10.0).color(muted()));
+                ui.label(
+                    RichText::new(loc.t(Key::XrefsHeader))
+                        .size(11.0)
+                        .color(muted())
+                        .strong(),
+                );
+                ui.add_space(4.0);
                 let mut clicked = None;
                 match self.view.current_snapshot() {
                     None | Some(LoadState::Loading) => {
@@ -916,19 +949,25 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             Pane::Hex => Key::PaneHex,
         });
         let drag = pane_drag_header(ui, title);
-        match pane {
-            Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing),
-            Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line),
-            Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph),
-            Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex),
-        }
+        Frame::new()
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| match pane {
+                Pane::Listing => listing_pane(ui, self.view, self.locale, &mut self.click_listing),
+                Pane::C => c_pane(ui, self.view, self.locale, &mut self.click_c_line),
+                Pane::Graph => graph_pane(ui, self.view, self.locale, &mut self.click_graph),
+                Pane::Hex => hex_pane(ui, self.view, self.locale, &mut self.click_hex),
+            });
         drag
+    }
+
+    fn gap_width(&self, _style: &egui::Style) -> f32 {
+        2.0
     }
 }
 
 /// Drag handle for egui_tiles docking. Grab the title strip to tear off / retile.
 fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
-    let height = 22.0;
+    let height = 28.0;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         Sense::click_and_drag(),
@@ -940,19 +979,18 @@ fn pane_drag_header(ui: &mut Ui, title: &str) -> UiResponse {
         rect.bottom() - 0.5,
         Stroke::new(1.0, hair()),
     );
+    // Grip: two short vertical ticks (readable, not a checkbox-like glyph).
+    let gx = rect.left() + 12.0;
+    let cy = rect.center().y;
+    let grip = Stroke::new(1.5, muted());
+    painter.line_segment([egui::pos2(gx, cy - 5.0), egui::pos2(gx, cy + 5.0)], grip);
+    painter.line_segment([egui::pos2(gx + 4.0, cy - 5.0), egui::pos2(gx + 4.0, cy + 5.0)], grip);
     painter.text(
-        egui::pos2(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "⠿",
-        FontId::proportional(14.0),
-        muted(),
-    );
-    painter.text(
-        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::pos2(rect.left() + 24.0, rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(11.0),
-        ink_dim(),
+        FontId::proportional(12.0),
+        ink(),
     );
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);

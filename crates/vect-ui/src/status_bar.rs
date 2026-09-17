@@ -22,23 +22,23 @@ use vect_theme::{Rgba8, Tokens};
 
 use crate::i18n::{Key, Locale};
 
-const STATUS_HEIGHT: f32 = 22.0;
+const STATUS_HEIGHT: f32 = 26.0;
 const FONT_SIZE: f32 = 11.0;
 /// Horizontal gap between adjacent labels / separators.
-const PAD: f32 = 8.0;
+const PAD: f32 = 12.0;
 
 /// Vertical nudge applied to every text baseline in the bar.
 ///
 /// `Align2::LEFT_CENTER` anchors the galley's **geometric** centre at
 /// `pos.y`, but the galley includes descender space at the bottom.
-/// For proportional 11-pt Latin text on a 22-pixel bar the ink's
+/// For proportional 11-pt Latin text on a 26-pixel bar the ink's
 /// optical centre sits ~1 px above the galley's geometric centre.
 /// Nudging the anchor up by one pixel puts the ink centre on the
 /// bar's centre pixel.
 const TEXT_Y_NUDGE: f32 = -1.0;
 
 /// Fixed size of the console-toggle button (square, icon-only).
-const BTN_SIZE: f32 = 18.0;
+const BTN_SIZE: f32 = 20.0;
 
 /// `v{CARGO_PKG_VERSION}` as painted on the left of the bar.
 #[must_use]
@@ -169,8 +169,8 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_height_is_22pt() {
-        assert_eq!(STATUS_HEIGHT, 22.0);
+    fn status_bar_height_is_26pt() {
+        assert_eq!(STATUS_HEIGHT, 26.0);
     }
 
     #[test]
