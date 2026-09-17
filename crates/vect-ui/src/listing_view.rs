@@ -10,10 +10,12 @@ use crate::i18n::{Key, Locale};
 use crate::theme::{accent, danger, ink, ink_dim, muted, ok, selection, surface, warn};
 use crate::view::{ListingInsn, LoadState, ViewState};
 
-const ROW_H: f32 = 16.0;
+const ROW_H: f32 = 18.0;
 const GUTTER_W: f32 = 52.0;
-const ADDR_W: f32 = 168.0;
-const BYTES_W: f32 = 88.0;
+const ADDR_W: f32 = 148.0;
+/// Room for up to 15 x86 bytes as "XX XX ..." (~44 chars at mono 12).
+const BYTES_W: f32 = 320.0;
+const TEXT_GAP: f32 = 12.0;
 
 enum Row<'a> {
     Banner { title: &'a str },
@@ -122,6 +124,11 @@ pub(crate) fn listing_pane(
             let font = FontId::monospace(12.0);
             let n = rows.len();
 
+            // egui::show_rows lays out with ROW_H + item_spacing.y — paint with the same stride
+            // or rows stack on top of each other while scrolling (ghosted overlapping text).
+            let spacing_y = ui.spacing().item_spacing.y;
+            let stride = ROW_H + spacing_y;
+
             let sa = ScrollArea::vertical()
                 .id_salt("vect_ida_listing")
                 .auto_shrink([false, false]);
@@ -131,38 +138,39 @@ pub(crate) fn listing_pane(
                 *scroll_to = None;
             }
             sa.show_rows(ui, ROW_H, n, |ui, row_range| {
+                // Viewport is already positioned by show_rows; use its max_rect.
+                let rect = ui.max_rect();
+                let full_w = rect.width().max(GUTTER_W + ADDR_W + BYTES_W + 160.0);
+
                 if let Some(idx) = want_scroll {
-                    let y = ui.min_rect().top()
-                        + (idx.saturating_sub(row_range.start)) as f32 * ROW_H;
+                    let y = rect.top()
+                        + (idx.saturating_sub(row_range.start)) as f32 * stride;
                     ui.scroll_to_rect(
                         Rect::from_min_size(
-                            Pos2::new(ui.min_rect().left(), y),
+                            Pos2::new(rect.left(), y),
                             Vec2::new(1.0, ROW_H),
                         ),
                         Some(egui::Align::Center),
                     );
                 }
 
-                let full_w = ui.available_width().max(GUTTER_W + ADDR_W + BYTES_W + 120.0);
-                let visible = row_range.end.saturating_sub(row_range.start);
-                let height = visible as f32 * ROW_H;
-                let (rect, _resp) =
-                    ui.allocate_exact_size(Vec2::new(full_w, height.max(ROW_H)), Sense::hover());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, surface());
 
-                // Arrows that touch the visible window only.
-                paint_arcs_visible(&painter, rect, &arcs, &row_range);
+                // Arrows that touch the visible window only (stride-aware).
+                paint_arcs_visible(&painter, rect, &arcs, &row_range, stride);
 
                 for (vis_i, row_i) in row_range.clone().enumerate() {
                     let Some(row) = rows.get(row_i) else { continue };
-                    let y = rect.top() + vis_i as f32 * ROW_H;
-                    let row_rect =
-                        Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), ROW_H));
+                    let y = rect.top() + vis_i as f32 * stride;
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(rect.left(), y),
+                        Vec2::new(full_w, ROW_H),
+                    );
                     match row {
                         Row::Banner { title } => {
                             let line = format!(
-                                "; =============== S U B R O U T I N E === {title} ============================"
+                                "; --------------- S U B R O U T I N E --- {title} ---------------"
                             );
                             painter.text(
                                 Pos2::new(rect.left() + GUTTER_W + 4.0, y + 1.0),
@@ -190,15 +198,21 @@ pub(crate) fn listing_pane(
                                 font.clone(),
                                 addr_c,
                             );
-                            painter.text(
-                                Pos2::new(x0 + ADDR_W, y + 1.0),
+                            // Clip bytes so long encodings never spill into the mnemonic column.
+                            let bytes_origin = Pos2::new(x0 + ADDR_W, y + 1.0);
+                            let bytes_clip = Rect::from_min_size(
+                                Pos2::new(x0 + ADDR_W, y),
+                                Vec2::new(BYTES_W - 4.0, ROW_H),
+                            );
+                            painter.with_clip_rect(bytes_clip).text(
+                                bytes_origin,
                                 Align2::LEFT_TOP,
                                 &insn.bytes,
                                 font.clone(),
                                 bytes_c,
                             );
                             painter.text(
-                                Pos2::new(x0 + ADDR_W + BYTES_W, y + 1.0),
+                                Pos2::new(x0 + ADDR_W + BYTES_W + TEXT_GAP, y + 1.0),
                                 Align2::LEFT_TOP,
                                 &insn.text,
                                 font.clone(),
@@ -216,6 +230,9 @@ pub(crate) fn listing_pane(
                         }
                     }
                 }
+
+                // Claim the viewport so egui keeps the scroll height consistent.
+                ui.allocate_rect(rect, Sense::hover());
             });
         }
     }
@@ -297,6 +314,7 @@ fn paint_arcs_visible(
     rect: Rect,
     arcs: &[ArcEdge],
     visible: &Range<usize>,
+    stride: f32,
 ) {
     let start = visible.start;
     for arc in arcs {
@@ -312,8 +330,8 @@ fn paint_arcs_visible(
             ArcKind::Call => ok(),
         };
         let x = rect.left() + 6.0 + arc.lane as f32 * 7.0;
-        let y0 = rect.top() + (arc.from.saturating_sub(start)) as f32 * ROW_H + ROW_H * 0.5;
-        let y1 = rect.top() + (arc.to.saturating_sub(start)) as f32 * ROW_H + ROW_H * 0.5;
+        let y0 = rect.top() + (arc.from.saturating_sub(start)) as f32 * stride + ROW_H * 0.5;
+        let y1 = rect.top() + (arc.to.saturating_sub(start)) as f32 * stride + ROW_H * 0.5;
         // Clamp endpoints that leave the visible band to the edges.
         let top = rect.top();
         let bot = rect.bottom();
