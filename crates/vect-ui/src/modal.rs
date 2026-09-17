@@ -74,7 +74,7 @@ pub(crate) fn paint_modal_title(ui: &mut egui::Ui, title: &str) -> bool {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         title,
-        egui::FontId::proportional(MODAL_TITLE_TEXT_SIZE),
+        egui::FontId::new(MODAL_TITLE_TEXT_SIZE, egui::FontFamily::Name(vect_theme::UI_STRONG.into())),
         egui::Color32::from_gray(220),
     );
 
@@ -205,6 +205,7 @@ mod tests {
     #[test]
     fn frame_and_windows_paint_without_a_window() {
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = frame(Margin::same(0));
             let _ = ui;

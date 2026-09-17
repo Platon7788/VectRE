@@ -188,10 +188,10 @@ impl ActiveHost {
         window.set_visible(true);
 
         let egui_ctx = egui::Context::default();
+        // Noto first (multilingual UI), then theme, then Material icons as a
+        // lowest-priority proportional fallback for nav / console glyphs.
+        vect_theme::install_fonts(&egui_ctx);
         vect_theme::apply(&egui_ctx, &vect_theme::NXT_DARK);
-        // Icon glyphs for the nav rail / Console button. Merges via
-        // `Context::add_font`; no Inter install in this task, so the
-        // default egui faces stay as the proportional family.
         egui_material_icons::initialize(&egui_ctx);
         {
             let proxy = proxy.clone();

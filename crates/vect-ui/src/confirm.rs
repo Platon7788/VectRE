@@ -191,6 +191,7 @@ mod tests {
     #[test]
     fn closed_show_returns_none() {
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         let mut s = ConfirmState::default();
         assert!(show(&ctx, &mut s, Locale::En).is_none());
     }
@@ -198,6 +199,7 @@ mod tests {
     #[test]
     fn paints_open_without_a_window() {
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::ExitApp);
         ctx.run_ui(egui::RawInput::default(), |_ui| {
@@ -211,6 +213,7 @@ mod tests {
     #[test]
     fn escape_cancels_without_confirming() {
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::ExitApp);
         ctx.run_ui(key_input(egui::Key::Escape), |_ui| {
@@ -223,6 +226,7 @@ mod tests {
     #[test]
     fn enter_on_default_cancels() {
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::ExitApp);
         ctx.run_ui(key_input(egui::Key::Enter), |_ui| {

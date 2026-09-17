@@ -801,6 +801,7 @@ mod tests {
         d.set_phases(1.0, 2.0, 3.0);
         d.set_ppp(1.25);
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         ctx.run_ui(egui::RawInput::default(), |_ui| {
             d.show(&ctx, &vect_theme::NXT_DARK, crate::i18n::Locale::En);
         })

@@ -2149,6 +2149,7 @@ mod tests {
         app.phase = Phase::Main;
         app.settings_open = true;
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         egui_material_icons::initialize(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = app.ui(ui);
@@ -2189,6 +2190,7 @@ mod tests {
         app.phase = Phase::Main;
         app.project_open = true;
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         egui_material_icons::initialize(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = app.ui(ui);
@@ -2203,6 +2205,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         egui_material_icons::initialize(&ctx);
         vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -2235,6 +2238,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
         egui_material_icons::initialize(&ctx);
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
