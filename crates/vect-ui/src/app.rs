@@ -33,6 +33,8 @@ enum Phase {
     Main,
 }
 
+type SearchKey = (u64, SearchMode, String, Option<u64>);
+
 pub struct App {
     phase: Phase,
     splash_at: Instant,
@@ -43,7 +45,7 @@ pub struct App {
     search_mode: SearchMode,
     search_query: String,
     search_seq: u64,
-    last_search: Option<(u64, SearchMode, String, Option<u64>)>,
+    last_search: Option<SearchKey>,
     error: Option<String>,
 }
 
@@ -472,42 +474,56 @@ impl App {
 
     fn poll_worker(&mut self) {
         while let Some(msg) = self.worker.try_recv() {
-            match msg {
-                Msg::OpenedProject { path, images, overlay } => {
-                    self.view.set_project(path, images);
-                    for ((id, rva), name) in overlay {
-                        self.view.set_overlay_name(id, rva, name);
-                    }
-                }
-                Msg::OpenedScratch { image } => {
-                    self.view.set_scratch(image);
-                }
-                Msg::OpenFailed { err } => {
-                    self.error = Some(err);
-                }
-                Msg::Functions { image_id, bits, base, rows } => {
-                    self.view.set_image_meta(image_id, bits, base);
-                    self.view.set_functions(image_id, rows);
-                }
-                Msg::Snapshot { image_id, rva, snap } => {
-                    self.view.set_snapshot(image_id, rva, snap);
-                }
-                Msg::Search { image_id, seq, hits } => {
-                    if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
-                        self.view.set_search(hits);
-                    }
-                }
-                Msg::SearchFailed { image_id, seq, err } => {
-                    if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
-                        self.view.set_search_failed(err);
-                    }
-                }
-                Msg::Failed { image_id, rva, err } => match rva {
-                    Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
-                    None => self.view.set_functions_failed(image_id, err),
-                },
-            }
+            self.handle_msg(msg);
         }
+    }
+
+    fn handle_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::OpenedProject { path, images, overlay } => {
+                self.view.set_project(path, images);
+                for ((id, rva), name) in overlay {
+                    self.view.set_overlay_name(id, rva, name);
+                }
+                self.invalidate_search();
+            }
+            Msg::OpenedScratch { image } => {
+                self.view.set_scratch(image);
+                self.invalidate_search();
+            }
+            Msg::OpenFailed { err } => {
+                self.error = Some(err);
+                self.invalidate_search();
+            }
+            Msg::Functions { image_id, bits, base, rows } => {
+                self.view.set_image_meta(image_id, bits, base);
+                self.view.set_functions(image_id, rows);
+            }
+            Msg::Snapshot { image_id, rva, snap } => {
+                self.view.set_snapshot(image_id, rva, snap);
+            }
+            Msg::Search { image_id, seq, hits } => {
+                if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
+                    self.view.set_search(hits);
+                }
+            }
+            Msg::SearchFailed { image_id, seq, err } => {
+                if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
+                    self.view.set_search_failed(err);
+                }
+            }
+            Msg::Failed { image_id, rva, err } => match rva {
+                Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
+                None => self.view.set_functions_failed(image_id, err),
+            },
+        }
+    }
+
+    /// Scratch всегда `image_id=0`: без сброса last/seq тот же query не шлёт Job
+    /// и принимает in-flight находки прошлого файла.
+    fn invalidate_search(&mut self) {
+        self.last_search = None;
+        self.search_seq = self.search_seq.saturating_add(1);
     }
 
     fn request_missing(&mut self) {
@@ -548,10 +564,11 @@ impl App {
         }
         let insn_addr = self.view.current_row().map(|r| r.addr);
         let addr = (self.search_mode == SearchMode::Insn).then_some(insn_addr).flatten();
-        let key = (image_id, self.search_mode, query.clone(), addr);
-        if self.last_search.as_ref() == Some(&key) {
+        if !search_should_send(self.last_search.as_ref(), image_id, self.search_mode, &query, addr)
+        {
             return;
         }
+        let key = (image_id, self.search_mode, query.clone(), addr);
         if self.search_mode == SearchMode::Insn && addr.is_none() {
             self.last_search = Some(key);
             self.view.set_search(Vec::new());
@@ -927,6 +944,26 @@ fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
     displayed.checked_sub(header_lines).filter(|&line| line >= 1)
 }
 
+/// Пустой query не шлём. Тот же (image, mode, query, addr) — нет; last=None после open — да.
+fn search_should_send(
+    last: Option<&SearchKey>,
+    image_id: u64,
+    mode: SearchMode,
+    query: &str,
+    addr: Option<u64>,
+) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return false;
+    }
+    match last {
+        None => true,
+        Some((id, last_mode, last_query, last_addr)) => {
+            *id != image_id || *last_mode != mode || last_query != query || *last_addr != addr
+        }
+    }
+}
+
 fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
@@ -977,6 +1014,110 @@ mod tests {
         }
         assert!(app.error.is_some(), "OpenFailed via worker");
         assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
+    }
+
+    fn scratch_tab(name: &str) -> crate::view::ImageTab {
+        crate::view::ImageTab {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base: 0x1400_0000,
+        }
+    }
+
+    fn main_row() -> crate::view::FunctionRow {
+        crate::view::FunctionRow::folded(0x1400_1000, 0x1400_0000, Some("main"), None, None)
+    }
+
+    fn hit(preview: &str) -> crate::view::SearchHit {
+        crate::view::SearchHit {
+            addr: 0x1400_1000,
+            rva: 0x1000,
+            preview: preview.into(),
+            func_rva: Some(0x1000),
+        }
+    }
+
+    #[test]
+    fn search_should_send_same_scratch_query_after_last_cleared() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let key = (id, SearchMode::String, "hello".into(), None);
+        assert!(!search_should_send(Some(&key), id, SearchMode::String, "hello", None));
+        assert!(search_should_send(None, id, SearchMode::String, "hello", None));
+        assert!(!search_should_send(None, id, SearchMode::String, "  ", None));
+    }
+
+    #[test]
+    fn opening_another_scratch_drops_stale_hits_and_resends_same_query() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = App::new(|| {});
+        app.search_query = "hello".into();
+        app.search_mode = SearchMode::String;
+
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
+        app.view.set_functions(id, vec![main_row()]);
+        app.request_search();
+        let seq_first = app.search_seq;
+        assert!(seq_first > 0);
+        app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
+        match app.view.search() {
+            Some(LoadState::Ready(hits)) => assert_eq!(hits[0].preview, "from a.exe"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!search_should_send(
+            app.last_search.as_ref(),
+            id,
+            SearchMode::String,
+            "hello",
+            None
+        ));
+
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("b.exe") });
+        assert!(app.view.search().is_none(), "hits of a.exe must not remain");
+        assert!(app.last_search.is_none());
+        let seq_after_open = app.search_seq;
+        assert!(seq_after_open > seq_first, "open bumps seq so in-flight a.exe hits are stale");
+
+        app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
+        assert!(app.view.search().is_none(), "stale seq ignored");
+
+        app.view.set_functions(id, vec![main_row()]);
+        assert!(search_should_send(
+            app.last_search.as_ref(),
+            id,
+            SearchMode::String,
+            "hello",
+            None
+        ));
+        app.request_search();
+        assert!(app.search_seq > seq_after_open);
+        assert_eq!(app.last_search, Some((id, SearchMode::String, "hello".into(), None)));
+        match app.view.search() {
+            Some(LoadState::Loading) => {}
+            other => panic!("second open must request search, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_failed_and_opened_project_bump_search_seq() {
+        let mut app = App::new(|| {});
+        app.search_seq = 3;
+        app.last_search = Some((1, SearchMode::Name, "x".into(), None));
+        app.handle_msg(Msg::OpenFailed { err: "nope".into() });
+        assert_eq!(app.search_seq, 4);
+        assert!(app.last_search.is_none());
+
+        app.last_search = Some((1, SearchMode::Name, "x".into(), None));
+        app.handle_msg(Msg::OpenedProject {
+            path: PathBuf::from("foo.vectre"),
+            images: vec![scratch_tab("foo.exe")],
+            overlay: BTreeMap::new(),
+        });
+        assert_eq!(app.search_seq, 5);
+        assert!(app.last_search.is_none());
+        assert!(app.view.search().is_none());
     }
 
     #[test]
