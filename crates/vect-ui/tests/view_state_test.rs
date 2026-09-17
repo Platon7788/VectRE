@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use vect_project::ImageKind;
 use vect_ui::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, LoadState, ViewState,
-    layout_cfg, rva_of,
+    XrefRow, layout_cfg, rva_of,
 };
 
 fn tab(id: u64, name: &str, base: u64) -> ImageTab {
@@ -155,6 +155,8 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         hex: String::new(),
         cfg: Vec::new(),
         cfg_entry: None,
+        xrefs_from: Vec::new(),
+        xrefs_to: Vec::new(),
     }
 }
 
@@ -291,6 +293,37 @@ fn back_edge_when_succ_rpo_leq_from_rpo() {
     assert!(back.back);
     let fall = layout.edges.iter().find(|e| e.from == 1 && e.to == 2).expect("fall");
     assert!(!fall.back);
+}
+
+#[test]
+fn click_code_xref_selects_that_function_same_image() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
+    );
+    view.set_snapshot(
+        1,
+        0x1000,
+        FunctionSnapshot {
+            listing: "list".into(),
+            xrefs_to: vec![XrefRow { addr: base + 0x2000, rva: 0x2000, name: "one".into() }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(view.current_rva(), Some(0x1000));
+    let LoadState::Ready(snap) = view.current_snapshot().unwrap() else {
+        panic!("snap");
+    };
+    let xref = snap.xrefs_to[0].clone();
+    assert_eq!(xref.name, "one");
+    assert_eq!(xref.rva, 0x2000);
+    assert!(view.select_function(xref.rva), "click xref selects the callee");
+    assert_eq!(view.current_rva(), Some(0x2000));
+    assert_eq!(view.current_row().unwrap().name, "one");
+    assert_eq!(view.current_tab(), Some(1));
 }
 
 #[test]

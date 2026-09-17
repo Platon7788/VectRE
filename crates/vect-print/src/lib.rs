@@ -60,6 +60,29 @@ pub fn functions_named(path: &str, bits: u32, base: u64, found: &[(u64, String)]
     s
 }
 
+/// Кодовый xref: адрес функции и свёрнутое имя. Данных (dw в .rdata) нет.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Xref {
+    pub addr: u64,
+    pub name: String,
+}
+
+/// Текст подкоманды `xrefs`: callers (`from`) и callees (`to`) по
+/// `call_graph`. Заголовок честно говорит «code xrefs».
+pub fn xrefs(addr: u64, from: &[Xref], to: &[Xref]) -> String {
+    let mut out = format!("code xrefs of {addr:#x}\n");
+    write_xrefs_side(&mut out, "from", from);
+    write_xrefs_side(&mut out, "to", to);
+    out
+}
+
+fn write_xrefs_side(out: &mut String, side: &str, items: &[Xref]) {
+    let _ = writeln!(out, "  {side} ({}):", items.len());
+    for x in items {
+        let _ = writeln!(out, "    {:#018x}  {}", x.addr, x.name);
+    }
+}
+
 /// Текст подкоманды `cfg`: заголовок с числом блоков, затем по строке на
 /// блок — `*` у входного, диапазон адресов и адреса преемников.
 pub fn cfg(addr: u64, cfg: &Cfg) -> String {

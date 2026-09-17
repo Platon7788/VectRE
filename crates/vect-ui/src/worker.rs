@@ -1,4 +1,4 @@
-//! Рабочий поток: открытие образа и salsa-запросы `functions` / listing / decompile.
+//! Рабочий поток: открытие образа и salsa-запросы `functions` / listing / decompile / `call_graph`.
 //!
 //! UI-поток этот модуль не зовёт синхронно — только шлёт `Job` и забирает
 //! `Msg`. После каждой `Msg` вызывается `wake`, чтобы поднять
@@ -13,12 +13,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
-use vect_db::{Database, ImageInput, Listing, decompile_with_names, listing, open_with_pdb};
+use vect_db::{
+    Database, ImageInput, Listing, call_graph, decompile_with_names, listing, open_with_pdb,
+};
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
 use crate::view::{
     CSpan, CfgBlock, FunctionRow, FunctionSnapshot, ImageTab, ListingInsn, SCRATCH_IMAGE_ID,
+    XrefRow, rva_of,
 };
 
 pub struct Worker {
@@ -244,6 +247,12 @@ fn snapshot_of(
         .iter()
         .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
         .collect();
+    let base = slot.img.parsed(&slot.db).base();
+    let graph = call_graph(&slot.db, slot.img);
+    let xrefs_from =
+        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, names);
+    let xrefs_to =
+        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, names);
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,
@@ -253,7 +262,23 @@ fn snapshot_of(
         hex,
         cfg,
         cfg_entry,
+        xrefs_from,
+        xrefs_to,
     })
+}
+
+fn xref_rows(addrs: &[u64], base: u64, names: &BTreeMap<u64, String>) -> Vec<XrefRow> {
+    addrs
+        .iter()
+        .map(|&addr| XrefRow {
+            addr,
+            rva: rva_of(addr, base),
+            name: names
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+        })
+        .collect()
 }
 
 fn listing_insns(listing: &Listing) -> Vec<ListingInsn> {
@@ -398,6 +423,50 @@ mod tests {
             snap.cfg.iter().any(|b| !b.succs.is_empty()),
             "cfg query snapshot has edges: {:?}",
             snap.cfg
+        );
+    }
+
+    #[test]
+    fn snapshot_of_busy_has_code_xrefs() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+            overlay: BTreeMap::new(),
+        });
+        let Msg::Functions { rows, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
+        else {
+            panic!("LoadFunctions");
+        };
+        let busy = rows.iter().find(|r| r.name == "busy").expect("busy");
+        worker.send(Job::Snapshot {
+            image_id: SCRATCH_IMAGE_ID,
+            addr: busy.addr,
+            rva: busy.rva,
+            names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+        });
+        let Msg::Snapshot { snap, .. } =
+            recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
+        else {
+            panic!("Snapshot");
+        };
+        assert!(
+            snap.xrefs_to.iter().any(|x| x.name == "one"),
+            "busy calls one: {:?}",
+            snap.xrefs_to
+        );
+        assert!(
+            snap.xrefs_from.iter().any(|x| x.name == "main"),
+            "main calls busy: {:?}",
+            snap.xrefs_from
         );
     }
 }

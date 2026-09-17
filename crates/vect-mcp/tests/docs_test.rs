@@ -35,7 +35,7 @@ async fn the_tool_table_in_the_docs_is_list_tools() {
         .iter()
         .map(|t| (t.name.to_string(), row(&t.name, t.description.as_deref().unwrap_or_default())))
         .collect();
-    assert_eq!(expected.len(), 31);
+    assert_eq!(expected.len(), 32);
 
     let doc = std::fs::read_to_string(DOC).unwrap_or_else(|e| panic!("{DOC}: {e}"));
     let table = section(&doc);

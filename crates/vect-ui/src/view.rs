@@ -44,6 +44,14 @@ pub struct FunctionRow {
     pub name: String,
 }
 
+/// Кодовый xref текущей функции: имя + RVA. Данных (dw в .rdata) нет.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XrefRow {
+    pub addr: u64,
+    pub rva: u64,
+    pub name: String,
+}
+
 impl FunctionRow {
     /// Overlay передаётся уже выбранным по `(image_id, rva)`, не по VA.
     pub fn folded(
@@ -122,7 +130,8 @@ pub struct CfgLayout {
 
 /// Текстовый снимок текущей функции: listing и C из принтеров, hex — байты
 /// инструкций листинга. Спаны B4 остаются в снимке — `decompile_text` их
-/// отбрасывает. `cfg` — блоки запроса `cfg`, не листинг.
+/// отбрасывает. `cfg` — блоки запроса `cfg`, не листинг. `xrefs_from` /
+/// `xrefs_to` — code xrefs из `call_graph`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FunctionSnapshot {
     pub listing: String,
@@ -134,6 +143,8 @@ pub struct FunctionSnapshot {
     pub hex: String,
     pub cfg: Vec<CfgBlock>,
     pub cfg_entry: Option<u32>,
+    pub xrefs_from: Vec<XrefRow>,
+    pub xrefs_to: Vec<XrefRow>,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).

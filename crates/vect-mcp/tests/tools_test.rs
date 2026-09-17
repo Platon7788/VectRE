@@ -68,6 +68,7 @@ async fn the_server_lists_its_tools_each_with_an_output_schema() {
             "structure",
             "types",
             "vir",
+            "xrefs",
         ]
     );
     for t in &tools {

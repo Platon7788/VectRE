@@ -278,7 +278,7 @@ async fn a_non_code_address_is_an_error_with_the_cli_text() {
         assert_eq!(vir.is_error, Some(true));
         assert_mirrors(&vir, &["vir", path, &hex(addr)]);
 
-        for tool in ["callers", "callees"] {
+        for tool in ["callers", "callees", "xrefs"] {
             let got = call(&live, tool, args.clone()).await;
             assert_eq!(got.is_error, Some(true), "{path}: {tool}");
             assert_eq!(text(&got), format!("{addr:#x} is not a function in {path}"));
@@ -308,6 +308,27 @@ fn addr_of(exe: &str, name: &str) -> u64 {
         .find(|f| f.name.trim_start_matches('_') == name)
         .unwrap_or_else(|| panic!("{name} is not in the pdb of {exe}"))
         .addr
+}
+
+/// E2 Task 3: `xrefs` на `busy` — callers/callees из `call_graph`, текст = CLI.
+#[tokio::test(flavor = "multi_thread")]
+async fn xrefs_of_busy_mirrors_the_cli_and_lists_callees() {
+    let path = corpus_exe("calls-x64-Od.exe");
+    let busy = addr_of(&path, "busy");
+    let one = addr_of(&path, "one");
+    let live = start().await;
+    let image = open(&live, &path).await;
+    let got = call(&live, "xrefs", serde_json::json!({ "image": image, "addr": busy })).await;
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    assert_mirrors(&got, &["xrefs", &path, &hex(busy)]);
+    let printed = text(&got);
+    assert!(printed.starts_with(&format!("code xrefs of {busy:#x}\n")), "{printed}");
+    assert!(printed.contains(&format!("{one:#018x}")), "to one:\n{printed}");
+    let out = got.structured_content.unwrap();
+    assert_eq!(out["addr"].as_u64().unwrap(), busy);
+    let to: Vec<u64> =
+        out["to"].as_array().unwrap().iter().map(|v| v["addr"].as_u64().unwrap()).collect();
+    assert!(to.contains(&one), "to: {to:?}");
 }
 
 /// G Task 6: `deobf` на `trap_flatten` — `recovered`, текст = CLI.

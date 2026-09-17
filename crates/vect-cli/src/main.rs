@@ -1,7 +1,7 @@
 //! Командная строка VectRE — зеркало запросов (спек A4 §8).
 //!
 //! Каждая команда открывает базу (`vect_db::open`) и зовёт запросы:
-//! `functions`, `cfg`, `ssa`, `census`, `ssa-census` — запросы с теми же
+//! `functions`, `cfg`, `xrefs`, `ssa`, `census`, `ssa-census` — запросы с теми же
 //! именами, `incremental` — оракул кэша. Одно исключение — `vir`: блок он
 //! берёт из `cfg`, а каждую инструкцию декодирует и поднимает сам по байтам
 //! из `PageSource` — печать «инструкция → операции» пословно та же, что была
@@ -47,6 +47,14 @@ enum Command {
     Cfg {
         path: String,
         /// Адрес начала функции, например `0x140001000`.
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+    },
+    /// Кодовые xrefs функции: кто её зовёт и кого зовёт она (прямые `call`
+    /// между найденными функциями). Данных (dw в .rdata) нет.
+    Xrefs {
+        path: String,
+        /// Адрес начала функции.
         #[arg(value_parser = parse_addr)]
         addr: u64,
     },
@@ -206,6 +214,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
+        Command::Xrefs { path, addr } => xrefs(&path, addr),
         Command::Vir { path, addr } => vir(&path, addr),
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Signature { path, addr } => signature(&path, addr),
@@ -392,6 +401,35 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
 
     print!("{}", vect_print::cfg(addr, cfg));
     Ok(())
+}
+
+/// Callers / callees текущей функции из `call_graph`. Цель вне `functions`
+/// в граф не входит — как у запроса.
+fn xrefs(path: &str, addr: u64) -> Result<()> {
+    let (_, db, img) = open(path)?;
+    let found = functions_of(&db, img);
+    if !found.contains(&addr) {
+        bail!("{addr:#x} is not a function in {path}");
+    }
+    let graph = vect_db::call_graph(&db, img);
+    let names = folded_names(&db, img, found, &BTreeMap::new());
+    let from = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
+    let to = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
+    print!("{}", vect_print::xrefs(addr, &xref_items(from, &names), &xref_items(to, &names)));
+    Ok(())
+}
+
+fn xref_items(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::Xref> {
+    addrs
+        .iter()
+        .map(|&addr| vect_print::Xref {
+            addr,
+            name: names
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+        })
+        .collect()
 }
 
 /// Один базовый блок в VIR, инструкция за инструкцией.

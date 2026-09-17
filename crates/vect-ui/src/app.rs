@@ -103,6 +103,7 @@ impl App {
 
     fn main(&mut self, ui: &mut Ui) {
         self.status_bar(ui);
+        self.xrefs_panel(ui);
         if !self.view.library_collapsed() {
             egui::Panel::left("library")
                 .exact_size(200.0)
@@ -335,6 +336,41 @@ impl App {
                 }
             });
         });
+    }
+
+    fn xrefs_panel(&mut self, ui: &mut Ui) {
+        egui::Panel::bottom("code_xrefs")
+            .exact_size(128.0)
+            .resizable(true)
+            .frame(Frame::new().fill(BG2).inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 6,
+                bottom: 6,
+            }))
+            .show(ui, |ui| {
+                ui.label(RichText::new("CODE XREFS").size(10.0).color(MUTE));
+                let mut clicked = None;
+                match self.view.current_snapshot() {
+                    None | Some(LoadState::Loading) => {
+                        ui.label(RichText::new("считается").color(MUTE));
+                    }
+                    Some(LoadState::Failed(err)) => {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+                    }
+                    Some(LoadState::Ready(snap)) => {
+                        let from = snap.xrefs_from.clone();
+                        let to = snap.xrefs_to.clone();
+                        ui.columns(2, |cols| {
+                            xref_side(&mut cols[0], "FROM", &from, &mut clicked);
+                            xref_side(&mut cols[1], "TO", &to, &mut clicked);
+                        });
+                    }
+                }
+                if let Some(rva) = clicked {
+                    self.view.select_function(rva);
+                }
+            });
     }
 
     fn status_bar(&self, ui: &mut Ui) {
@@ -629,6 +665,33 @@ fn draw_cfg(
 
 /// `Label` поверх строки: `Sense::click`, без `selectable` (egui 0.36.2).
 /// Иначе `selectable_labels` даёт `click_and_drag` и клик не доходит до `select_*`.
+fn xref_side(ui: &mut Ui, title: &str, rows: &[crate::view::XrefRow], click: &mut Option<u64>) {
+    ui.label(RichText::new(title).size(10.0).color(MUTE));
+    ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| {
+        for row in rows {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+            }
+            let name_resp = ui.put(
+                egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - 68.0, rect.max.y)),
+                clickable_label(RichText::new(&row.name).monospace().size(11.5).color(DIM))
+                    .truncate(),
+            );
+            let rva_resp = ui.put(
+                egui::Rect::from_min_max(egui::pos2(rect.max.x - 64.0, rect.min.y), rect.max),
+                clickable_label(
+                    RichText::new(format!("{:X}", row.rva)).monospace().size(11.5).color(MUTE),
+                ),
+            );
+            if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
+                *click = Some(row.rva);
+            }
+        }
+    });
+}
+
 fn clickable_label(text: impl Into<WidgetText>) -> Label {
     Label::new(text).sense(Sense::click()).selectable(false)
 }
@@ -817,6 +880,8 @@ mod tests {
                 hex: String::new(),
                 cfg: Vec::new(),
                 cfg_entry: None,
+                xrefs_from: Vec::new(),
+                xrefs_to: Vec::new(),
             },
         );
         view

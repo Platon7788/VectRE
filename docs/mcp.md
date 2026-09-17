@@ -122,6 +122,7 @@ npx @modelcontextprotocol/inspector
 | `ssa_census` | Перепись SSA по всему образу: Low против SSA после проходов на `states` состояниях (по умолчанию 4); минуты на большом образе; текст — как `vectre ssa-census` без строки времени |
 | `strings` | Строки образа (ASCII и UTF-16, все секции) не короче `min_len` (по умолчанию 5), по адресу, страницами |
 | `vir` | VIR-Low входного блока функции, инструкция за инструкцией; текст — как `vectre vir` |
+| `xrefs` | Кодовые xrefs функции: from / to (кто зовёт и кого) по графу прямых `call` между найденными функциями; текст — как `vectre xrefs` |
 
 Ошибки двух родов, как у `vectre` два потока. Неверный аргумент (чужой
 образ, кривой шаблон, устаревший курсор, `limit: 0`, `states: 0`, `len` вне
@@ -152,7 +153,8 @@ npx @modelcontextprotocol/inspector
 
 - Порядок: `open(path)` → `functions(image)` → `disasm(image, addr)` или
   `cfg` → `ssa(image, addr)`. `function` даёт границы, число блоков, кто
-  зовёт и кого; `callers`/`callees` — по графу прямых `call`. `entry`,
+  зовёт и кого; `callers`/`callees` — по графу прямых `call`; `xrefs` —
+  обе стороны сразу (code xrefs, без данных). `entry`,
   `exports`, `imports`, `sections`, `strings`, `find_bytes` — чтобы найти, с
   чего начать.
 - `signature` перед `ssa`: сколько у функции аргументов, где они лежат и что

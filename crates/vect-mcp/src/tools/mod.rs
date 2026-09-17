@@ -55,7 +55,7 @@ use args::{
     ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs,
     ReexecutedOut, RetOut, SectionOut, SectionsOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
     SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut,
-    TypesOut, VirOut,
+    TypesOut, VirOut, XrefOut, XrefsOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -496,6 +496,65 @@ impl VectServer {
             .map_err(read_failed)?;
         finish(answer)
     }
+
+    /// `xrefs`: callers (`from`) и callees (`to`) одной функцией.
+    async fn read_xrefs(
+        &self,
+        image: &str,
+        addr: u64,
+        ct: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(image)?;
+        let path = slot.path.clone();
+        let answer = slot
+            .with_db(ct, move |db, img| -> Answer<XrefsOut> {
+                let found = functions(db, img);
+                if !found.contains(&addr) {
+                    return Err(format!("{addr:#x} is not a function in {path}"));
+                }
+                let graph = vect_db::call_graph(db, img);
+                let names = fold_names(db, img, found, &BTreeMap::new());
+                let from_addrs = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
+                let to_addrs = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
+                let from = xref_out(from_addrs, &names);
+                let to = xref_out(to_addrs, &names);
+                let printed = vect_print::xrefs(
+                    addr,
+                    &xref_print(from_addrs, &names),
+                    &xref_print(to_addrs, &names),
+                );
+                Ok((printed, XrefsOut { addr, from, to }))
+            })
+            .await
+            .map_err(read_failed)?;
+        finish(answer)
+    }
+}
+
+fn xref_print(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::Xref> {
+    addrs
+        .iter()
+        .map(|&addr| vect_print::Xref {
+            addr,
+            name: names
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+        })
+        .collect()
+}
+
+fn xref_out(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<XrefOut> {
+    addrs
+        .iter()
+        .map(|&addr| XrefOut {
+            addr,
+            name: names
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+        })
+        .collect()
 }
 
 /// `[0x1, 0x2]` — как печатает `vectre cfg`.
@@ -961,6 +1020,19 @@ impl VectServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.calls(&image, addr, false, ctx.ct).await
+    }
+
+    #[tool(
+        name = "xrefs",
+        description = "Кодовые xrefs функции: from / to (кто зовёт и кого) по графу прямых `call` между найденными функциями; текст — как `vectre xrefs`",
+        output_schema = schema_for_type::<XrefsOut>()
+    )]
+    async fn xrefs(
+        &self,
+        Parameters(AddrArgs { image, addr }): Parameters<AddrArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.read_xrefs(&image, addr, ctx.ct).await
     }
 
     #[tool(

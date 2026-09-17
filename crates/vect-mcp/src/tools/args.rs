@@ -390,6 +390,21 @@ pub struct CallsOut {
     pub items: Vec<u64>,
 }
 
+/// Одна сторона `xrefs`: адрес и свёрнутое имя.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct XrefOut {
+    pub addr: u64,
+    pub name: String,
+}
+
+/// Ответ `xrefs`: callers (`from`) и callees (`to`). Данных нет.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct XrefsOut {
+    pub addr: u64,
+    pub from: Vec<XrefOut>,
+    pub to: Vec<XrefOut>,
+}
+
 /// Блок CFG.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct CfgBlock {

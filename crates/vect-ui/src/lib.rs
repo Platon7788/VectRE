@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 pub use view::{
     CSpan, CfgBlock, CfgEdge, CfgLayout, CfgNode, FunctionRow, FunctionSnapshot, ImageTab,
-    ListingInsn, LoadState, SCRATCH_IMAGE_ID, ViewState, layout_cfg, rva_of,
+    ListingInsn, LoadState, SCRATCH_IMAGE_ID, ViewState, XrefRow, layout_cfg, rva_of,
 };
 
 /// Открыть одно окно. `path` — `.vectre` или PE/minidump; без пути — пустой вид.
