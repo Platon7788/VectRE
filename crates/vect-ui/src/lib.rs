@@ -12,6 +12,8 @@ mod app;
 mod chrome;
 mod event_loop;
 mod gpu;
+mod nav;
+mod status_bar;
 mod theme;
 pub mod view;
 mod worker;

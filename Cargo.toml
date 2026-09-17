@@ -57,6 +57,9 @@ raw-window-handle = "0.6.2"
 windows-sys = "0.61"
 egui_tiles = { version = "=0.17.1", default-features = false }
 egui_extras = "=0.36.2"
+# Material Symbols glyphs for the nav rail and status-bar Console button.
+# 0.8 targets egui 0.36, same pin as E-NxT. Default feature `filled`.
+egui_material_icons = "0.8"
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.

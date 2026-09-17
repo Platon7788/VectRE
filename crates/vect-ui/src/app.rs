@@ -15,6 +15,8 @@ use vect_project::ImageKind;
 use vect_db::SearchMode;
 
 use crate::chrome::{self, ChromeAction};
+use crate::nav::{NavItem, NavState, NavVisibility};
+use crate::status_bar::{self, StatusBar};
 use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
 use crate::worker::{Job, Msg, Worker};
@@ -41,6 +43,10 @@ pub struct App {
     splash_at: Instant,
     entered_main: bool,
     is_maximized: bool,
+    nav: NavState,
+    /// Task 4 opens the console modal from this flag; this task only
+    /// paints the status-bar button and flips it.
+    console_open: bool,
     view: ViewState,
     worker: Worker,
     tiles: Tree<Pane>,
@@ -58,6 +64,8 @@ impl App {
             splash_at: Instant::now(),
             entered_main: false,
             is_maximized: false,
+            nav: NavState::default(),
+            console_open: false,
             view: ViewState::new(),
             worker: Worker::spawn(wake),
             tiles: Tree::new_grid(
@@ -128,10 +136,39 @@ impl App {
         // Capture the full window rect before any panel shrinks it, so
         // edge-resize hit zones span the whole window. A border-drag
         // takes priority over a titlebar action.
+        let tokens = &vect_theme::NXT_DARK;
         let window_rect = ui.max_rect();
         let resize = chrome::show_resize(ui, window_rect, self.is_maximized);
-        let action = chrome::show_titlebar(ui, &vect_theme::NXT_DARK, self.is_maximized);
-        self.status_bar(ui);
+        let action = chrome::show_titlebar(ui, tokens, self.is_maximized);
+
+        // Bottom bar before the left rail, otherwise the rail eats the
+        // strip the status bar owns (same order as E-NxT MainShell).
+        let status_line = self.status_line();
+        StatusBar {
+            version: status_bar::crate_version(),
+            status_text: (!status_line.is_empty()).then_some(status_line.as_str()),
+            console_open: &mut self.console_open,
+        }
+        .show(ui, tokens);
+
+        let toggle_visible =
+            crate::nav::apply_visibility_mode(&mut self.nav, NavVisibility::Manual, ui);
+        if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible)
+            && clicked != NavItem::Settings
+        {
+            // Settings is a modal later (task 6); do not switch sections.
+            self.nav.selected = clicked;
+        }
+
+        match self.nav.selected {
+            NavItem::Workspace | NavItem::Settings => self.analysis_shell(ui),
+            item => self.nav_placeholder(ui, item),
+        }
+        resize.map(ChromeAction::BeginResize).or(action)
+    }
+
+    /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
+    fn analysis_shell(&mut self, ui: &mut Ui) {
         self.xrefs_panel(ui);
         if !self.view.library_collapsed() {
             egui::Panel::left("library")
@@ -148,7 +185,35 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG2).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
-        resize.map(ChromeAction::BeginResize).or(action)
+    }
+
+    fn nav_placeholder(&self, ui: &mut Ui, item: NavItem) {
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(48.0);
+                    ui.label(
+                        RichText::new(item.label())
+                            .size(16.0)
+                            .color(vect_theme::NXT_DARK.ink.to_color32()),
+                    );
+                });
+            });
+    }
+
+    fn status_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(status) = self.view.status() {
+            parts.push(status.to_string());
+        }
+        if let Some(img) = self.view.current_image() {
+            parts.push(img.name.clone());
+        }
+        if let Some(row) = self.view.current_row() {
+            parts.push(format!("{}  RVA {:X}", row.name, row.rva));
+        }
+        parts.join("  ·  ")
     }
 
     fn library(&mut self, ui: &mut Ui) {
@@ -467,35 +532,6 @@ impl App {
                 if let Some(rva) = clicked {
                     self.view.select_function(rva);
                 }
-            });
-    }
-
-    fn status_bar(&self, ui: &mut Ui) {
-        egui::Panel::bottom("status")
-            .exact_size(26.0)
-            .resizable(false)
-            .frame(Frame::new().fill(Color32::from_rgb(0x0b, 0x0e, 0x10)).inner_margin(Margin {
-                left: 12,
-                right: 12,
-                top: 4,
-                bottom: 4,
-            }))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(status) = self.view.status() {
-                        ui.label(RichText::new(status).size(11.0).color(AMBER));
-                    }
-                    if let Some(img) = self.view.current_image() {
-                        ui.label(RichText::new(&img.name).size(11.0).color(MUTE));
-                    }
-                    if let Some(row) = self.view.current_row() {
-                        ui.label(
-                            RichText::new(format!("{}  RVA {:X}", row.name, row.rva))
-                                .size(11.0)
-                                .color(DIM),
-                        );
-                    }
-                });
             });
     }
 
@@ -1024,6 +1060,14 @@ mod tests {
         app.queue_open(PathBuf::from("no-such-vect-ui-app-open.exe"));
         assert!(app.error.is_none());
         assert!(app.view.images().is_empty());
+    }
+
+    #[test]
+    fn default_nav_is_workspace_expanded() {
+        let app = App::new(|| {});
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+        assert!(!app.nav.collapsed);
+        assert!(!app.console_open);
     }
 
     #[test]

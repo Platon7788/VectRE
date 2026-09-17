@@ -125,6 +125,10 @@ impl ActiveHost {
 
         let egui_ctx = egui::Context::default();
         vect_theme::apply(&egui_ctx, &vect_theme::NXT_DARK);
+        // Icon glyphs for the nav rail / Console button. Merges via
+        // `Context::add_font`; no Inter install in this task, so the
+        // default egui faces stay as the proportional family.
+        egui_material_icons::initialize(&egui_ctx);
         {
             let proxy = proxy.clone();
             egui_ctx.set_request_repaint_callback(move |info| {
