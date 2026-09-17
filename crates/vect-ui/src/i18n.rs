@@ -237,6 +237,10 @@ pub enum Key {
     AnalysisPhaseDone,
     NavBack,
     NavForward,
+    SearchTitle,
+    SearchRun,
+    SearchEmpty,
+    SearchInRange,
 }
 
 impl Key {
@@ -361,6 +365,10 @@ impl Key {
         Self::AnalysisPhaseDone,
         Self::NavBack,
         Self::NavForward,
+        Self::SearchTitle,
+        Self::SearchRun,
+        Self::SearchEmpty,
+        Self::SearchInRange,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -498,6 +506,10 @@ impl Key {
             Self::AnalysisPhaseDone => ("Готово", "Done"),
             Self::NavBack => ("Назад", "Back"),
             Self::NavForward => ("Вперёд", "Forward"),
+            Self::SearchTitle => ("Поиск", "Search"),
+            Self::SearchRun => ("Искать", "Search"),
+            Self::SearchEmpty => ("Нет результатов", "No results"),
+            Self::SearchInRange => ("Только в текущей функции", "Current function only"),
         }
     }
 
@@ -552,7 +564,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 118);
+        assert_eq!(Key::ALL.len(), 122);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

@@ -60,6 +60,10 @@ pub struct App {
     console_open: bool,
     console_state: ConsoleState,
     graph_open: bool,
+    hex_open: bool,
+    xrefs_open: bool,
+    search_open: bool,
+    search_in_range: bool,
     analysis: AnalysisState,
     confirm: ConfirmState,
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
@@ -94,6 +98,10 @@ impl App {
             console_open: false,
             console_state: ConsoleState::default(),
             graph_open: false,
+            hex_open: false,
+            xrefs_open: false,
+            search_open: false,
+            search_in_range: false,
             analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
@@ -232,7 +240,11 @@ impl App {
         self.show_settings(ui, tokens);
         self.show_project(ui, tokens);
         self.show_console(ui, tokens);
+        self.consume_tool_hotkeys(ui);
         self.show_graph(ui, tokens);
+        self.show_hex(ui, tokens);
+        self.show_xrefs(ui, tokens);
+        self.show_search(ui, tokens);
         {
             let ctx = ui.ctx().clone();
             if let Some(ConfirmKind::ExitApp) = confirm::show(&ctx, &mut self.confirm, locale) {
@@ -407,10 +419,34 @@ impl App {
         }
     }
 
-    fn show_graph(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
-        if !ui.ctx().text_edit_focused() && ui.ctx().input(|i| i.key_pressed(egui::Key::F3)) {
+
+    fn consume_tool_hotkeys(&mut self, ui: &Ui) {
+        if ui.ctx().text_edit_focused() {
+            return;
+        }
+        let (f3, f4, f5, ctrl_f) = ui.ctx().input(|i| {
+            (
+                i.key_pressed(egui::Key::F3),
+                i.key_pressed(egui::Key::F4),
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F) && i.modifiers.command,
+            )
+        });
+        if f3 {
             self.graph_open = !self.graph_open;
         }
+        if f4 {
+            self.hex_open = !self.hex_open;
+        }
+        if f5 {
+            self.xrefs_open = !self.xrefs_open;
+        }
+        if ctrl_f {
+            self.search_open = true;
+        }
+    }
+
+    fn show_graph(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         if !self.graph_open {
             return;
         }
@@ -443,6 +479,209 @@ impl App {
         if !is_open {
             self.graph_open = false;
         }
+    }
+
+    fn show_hex(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.hex_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let mut click: Option<u64> = None;
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_hex_v1",
+            [100.0, 80.0],
+            [640.0, 420.0],
+            [360.0, 240.0],
+            [1200.0, 800.0],
+            true,
+            |ui| {
+                if crate::modal::paint_modal_title(ui, locale.t(Key::PaneHex)) {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    hex_pane(ui, &self.view, locale, &mut click);
+                });
+            },
+        );
+        if let Some(addr) = click {
+            self.view.select_listing(addr);
+        }
+        if !is_open {
+            self.hex_open = false;
+        }
+    }
+
+    fn show_xrefs(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.xrefs_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let mut clicked = None;
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_xrefs_v1",
+            [120.0, 100.0],
+            [520.0, 360.0],
+            [320.0, 220.0],
+            [900.0, 700.0],
+            true,
+            |ui| {
+                if crate::modal::paint_modal_title(ui, locale.t(Key::XrefsHeader)) {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    match self.view.current_snapshot() {
+                        None | Some(LoadState::Loading) => {
+                            ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+                        }
+                        Some(LoadState::Failed(err)) => {
+                            ui.label(RichText::new(err).color(danger()));
+                        }
+                        Some(LoadState::Ready(snap)) => {
+                            let from = snap.xrefs_from.clone();
+                            let to = snap.xrefs_to.clone();
+                            ui.columns(2, |cols| {
+                                xref_side(&mut cols[0], locale.t(Key::XrefsFrom), &from, &mut clicked);
+                                xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
+                            });
+                        }
+                    }
+                });
+            },
+        );
+        if let Some(rva) = clicked {
+            let _ = self.view.select_function(rva);
+        }
+        if !is_open {
+            self.xrefs_open = false;
+        }
+    }
+
+    fn show_search(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.search_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let mut is_open = true;
+        let mut run = false;
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_search_v1",
+            [160.0, 120.0],
+            [560.0, 400.0],
+            [400.0, 280.0],
+            [900.0, 700.0],
+            true,
+            |ui| {
+                if crate::modal::paint_modal_title(ui, locale.t(Key::SearchTitle)) {
+                    is_open = false;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("search_modal_mode")
+                            .selected_text(search_mode_label(locale, self.search_mode))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for mode in SearchMode::ALL {
+                                    ui.selectable_value(
+                                        &mut self.search_mode,
+                                        mode,
+                                        search_mode_label(locale, mode),
+                                    );
+                                }
+                            });
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .desired_width(220.0)
+                                .hint_text(locale.t(Key::SearchHint)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            run = true;
+                        }
+                        if ui.button(locale.t(Key::SearchRun)).clicked() {
+                            run = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
+                    ui.add_space(8.0);
+                    let mut clicked_hit: Option<crate::view::SearchHit> = None;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        match self.view.search() {
+                            None => {
+                                ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                            }
+                            Some(LoadState::Loading) => {
+                                ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+                            }
+                            Some(LoadState::Failed(err)) => {
+                                ui.label(RichText::new(err).color(danger()));
+                            }
+                            Some(LoadState::Ready(hits)) => {
+                                let range = self.search_range_bounds();
+                                let mut shown = 0usize;
+                                for hit in hits {
+                                    if self.search_in_range {
+                                        if let Some((lo, hi)) = range {
+                                            if hit.addr < lo || hit.addr >= hi {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    shown += 1;
+                                    let label = format!("{:#x}  {}", hit.addr, hit.preview);
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(label).monospace().size(12.0),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        clicked_hit = Some(hit.clone());
+                                    }
+                                }
+                                if shown == 0 {
+                                    ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                                }
+                            }
+                        }
+                    });
+                    if let Some(hit) = clicked_hit {
+                        let _ = self.view.select_search_hit(&hit);
+                    }
+                });
+            },
+        );
+        if run {
+            self.request_search();
+        }
+        if !is_open {
+            self.search_open = false;
+        }
+    }
+
+    /// Address range of the current function for "search in selection/range".
+    fn search_range_bounds(&self) -> Option<(u64, u64)> {
+        let row = self.view.current_row()?;
+        let image_id = self.view.current_tab()?;
+        let LoadState::Ready(rows) = self.view.functions_of(image_id)? else {
+            return None;
+        };
+        let idx = rows.iter().position(|r| r.rva == row.rva)?;
+        let lo = row.addr;
+        let hi = rows.get(idx + 1).map(|r| r.addr).unwrap_or(lo.saturating_add(0x10000));
+        Some((lo, hi))
     }
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
@@ -889,8 +1128,6 @@ impl App {
                     ui.label(RichText::new(err).color(danger()));
                 });
         }
-        // Xrefs sit under the tile grid only (not under Functions).
-        self.xrefs_panel(ui);
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -1002,63 +1239,31 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let open = self.graph_open;
-                    let label = self.locale().t(Key::PaneGraph);
-                    let text = if open { format!("▾ {label}") } else { format!("▸ {label}") };
-                    if ui
-                        .add(egui::Button::new(RichText::new(text).size(12.0)).frame(false))
-                        .on_hover_text("F3")
-                        .clicked()
-                    {
-                        self.graph_open = !self.graph_open;
+                    let loc = self.locale();
+                    for (open, key, tip, flag) in [
+                        (self.xrefs_open, Key::XrefsHeader, "F5", 0u8),
+                        (self.hex_open, Key::PaneHex, "F4", 1u8),
+                        (self.graph_open, Key::PaneGraph, "F3", 2u8),
+                    ] {
+                        let label = loc.t(key);
+                        let text = if open { format!("▾ {label}") } else { format!("▸ {label}") };
+                        if ui
+                            .add(egui::Button::new(RichText::new(text).size(12.0)).frame(false))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            match flag {
+                                0 => self.xrefs_open = !self.xrefs_open,
+                                1 => self.hex_open = !self.hex_open,
+                                _ => self.graph_open = !self.graph_open,
+                            }
+                        }
                     }
                 });
             });
         });
     }
 
-    fn xrefs_panel(&mut self, ui: &mut Ui) {
-        egui::Panel::bottom("code_xrefs")
-            .default_size(140.0)
-            .min_size(96.0)
-            .resizable(true)
-            .frame(
-                Frame::new()
-                    .fill(surface())
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .stroke(Stroke::new(1.0, hair())),
-            )
-            .show(ui, |ui| {
-                let loc = self.locale();
-                ui.label(
-                    RichText::new(loc.t(Key::XrefsHeader))
-                        .size(11.0)
-                        .color(muted())
-                        .strong(),
-                );
-                ui.add_space(4.0);
-                let mut clicked = None;
-                match self.view.current_snapshot() {
-                    None | Some(LoadState::Loading) => {
-                        ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
-                    }
-                    Some(LoadState::Failed(err)) => {
-                        ui.label(RichText::new(err).color(danger()));
-                    }
-                    Some(LoadState::Ready(snap)) => {
-                        let from = snap.xrefs_from.clone();
-                        let to = snap.xrefs_to.clone();
-                        ui.columns(2, |cols| {
-                            xref_side(&mut cols[0], loc.t(Key::XrefsFrom), &from, &mut clicked);
-                            xref_side(&mut cols[1], loc.t(Key::XrefsTo), &to, &mut clicked);
-                        });
-                    }
-                }
-                if let Some(rva) = clicked {
-                    self.view.select_function(rva);
-                }
-            });
-    }
 
     fn poll_worker(&mut self) {
         while let Some(msg) = self.worker.try_recv() {
@@ -1671,12 +1876,21 @@ fn draw_cfg(
         let y1 = from.bottom();
         let y2 = to.top();
         let mid_y = (y1 + y2) * 0.5 + nudge;
-        let x1 = from.center().x;
-        let x2 = to.center().x;
+        let x1 = match edge.kind {
+            crate::view::CfgEdgeKind::Taken => from.left() + from.width() * 0.28,
+            crate::view::CfgEdgeKind::Fall => from.left() + from.width() * 0.72,
+            _ => from.center().x,
+        };
+        let x2 = match edge.kind {
+            crate::view::CfgEdgeKind::Taken => to.left() + to.width() * 0.28,
+            crate::view::CfgEdgeKind::Fall => to.left() + to.width() * 0.72,
+            _ => to.center().x,
+        };
         let painter = ui.painter();
         painter.line_segment([egui::pos2(x1, y1), egui::pos2(x1, mid_y)], stroke);
         painter.line_segment([egui::pos2(x1, mid_y), egui::pos2(x2, mid_y)], stroke);
         painter.line_segment([egui::pos2(x2, mid_y), egui::pos2(x2, y2)], stroke);
+        paint_arrowhead(painter, egui::pos2(x2, y2), stroke);
     }
     for node in &layout.nodes {
         let Some(&rect) = rect_of.get(&node.id) else {
@@ -1734,6 +1948,18 @@ fn draw_cfg(
             *click = Some(node.start);
         }
     }
+}
+
+fn paint_arrowhead(painter: &egui::Painter, tip: egui::Pos2, stroke: Stroke) {
+    // Arrow pointing down into the node top (IDA-style).
+    let size = 7.0;
+    let left = egui::pos2(tip.x - size * 0.55, tip.y - size);
+    let right = egui::pos2(tip.x + size * 0.55, tip.y - size);
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, left, right],
+        stroke.color,
+        egui::Stroke::NONE,
+    ));
 }
 
 fn truncate_graph_line(s: &str, max_chars: usize) -> String {

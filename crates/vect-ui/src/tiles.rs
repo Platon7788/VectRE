@@ -1,4 +1,4 @@
-//! Workspace dock tree: default listing|C / hex. Graph is a tool window, not a pane.
+//! Workspace dock tree: default Listing|C. Graph/Hex/Xrefs are tool windows.
 //!
 //! The tree is stored as a JSON string under `VectRE.app` `[tiles] layout`.
 //! Missing, empty, or corrupt JSON falls back to [`default_tree`]. Tests
@@ -20,17 +20,15 @@ pub(crate) enum Pane {
     Hex,
 }
 
-/// Default dock: Listing and C side by side, Hex underneath.
+/// Default dock: Listing | C only.
 ///
-/// Graph lives in a floating tool window (IDA-like), not in the dock tree.
+/// Graph, Hex, and Xrefs are floating tool windows.
 #[must_use]
 pub(crate) fn default_tree() -> Tree<Pane> {
     let mut tiles = Tiles::default();
     let listing = tiles.insert_pane(Pane::Listing);
     let c = tiles.insert_pane(Pane::C);
-    let hex = tiles.insert_pane(Pane::Hex);
-    let top = tiles.insert_horizontal_tile(vec![listing, c]);
-    let root = tiles.insert_vertical_tile(vec![top, hex]);
+    let root = tiles.insert_horizontal_tile(vec![listing, c]);
     Tree::new(TREE_ID, root, tiles)
 }
 
@@ -49,8 +47,8 @@ pub(crate) fn load(json: &str) -> Tree<Pane> {
     }
     match serde_json::from_str::<Tree<Pane>>(trimmed) {
         Ok(tree) if has_required_panes(&tree) => {
-            if should_migrate_graph_out_of_dock(&tree) {
-                tracing::info!("VectRE.app [tiles] migrating docked Graph → Listing|C / Hex");
+            if should_migrate_tool_panes_out_of_dock(&tree) {
+                tracing::info!("VectRE.app [tiles] migrating docked Graph/Hex → Listing|C");
                 default_tree()
             } else {
                 tree
@@ -69,9 +67,9 @@ pub(crate) fn load(json: &str) -> Tree<Pane> {
 
 
 /// Docked Graph panes migrate to the tool-window layout (Listing|C / Hex).
-fn should_migrate_graph_out_of_dock(tree: &Tree<Pane>) -> bool {
+fn should_migrate_tool_panes_out_of_dock(tree: &Tree<Pane>) -> bool {
     use egui_tiles::Tile;
-    tree.tiles.tiles().any(|tile| matches!(tile, Tile::Pane(Pane::Graph)))
+    tree.tiles.tiles().any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex)))
 }
 
 
@@ -85,8 +83,8 @@ fn has_required_panes(tree: &Tree<Pane>) -> bool {
             seen[pane_index(*pane)] = true;
         }
     }
-    // Graph is optional (tool window). Listing + C + Hex are required.
-    seen[pane_index(Pane::Listing)] && seen[pane_index(Pane::C)] && seen[pane_index(Pane::Hex)]
+    // Graph/Hex are tool windows. Listing + C are required in the dock.
+    seen[pane_index(Pane::Listing)] && seen[pane_index(Pane::C)]
 }
 
 fn pane_index(pane: Pane) -> usize {
@@ -120,26 +118,16 @@ mod tests {
     }
 
     #[test]
-    fn default_split_is_listing_c_over_hex() {
+    fn default_split_is_listing_beside_c() {
         let tree = default_tree();
         let root = tree.root().expect("root");
-        let Tile::Container(Container::Linear(vertical)) = tree.tiles.get(root).unwrap() else {
-            panic!("root must be a linear container");
-        };
-        assert_eq!(vertical.dir, LinearDir::Vertical);
-        assert_eq!(vertical.children.len(), 2);
-        let (top_dir, top) = linear_panes(&tree, vertical.children[0]).expect("top row");
-        assert_eq!(top_dir, LinearDir::Horizontal);
-        assert_eq!(top, vec![Pane::Listing, Pane::C]);
-        match tree.tiles.get(vertical.children[1]).unwrap() {
-            Tile::Pane(Pane::Hex) => {}
-            other => panic!("bottom must be Hex pane, got {other:?}"),
-        }
+        let (dir, panes) = linear_panes(&tree, root).expect("root row");
+        assert_eq!(dir, LinearDir::Horizontal);
+        assert_eq!(panes, vec![Pane::Listing, Pane::C]);
     }
 
     #[test]
-    #[test]
-    fn migrates_docked_graph_to_listing_c_hex() {
+    fn migrates_docked_graph_hex_to_listing_c() {
         let mut tiles = Tiles::default();
         let listing = tiles.insert_pane(Pane::Listing);
         let graph = tiles.insert_pane(Pane::Graph);
@@ -152,17 +140,15 @@ mod tests {
         let json = to_json(&legacy).expect("serialize legacy");
         let migrated = load(&json);
         let root = migrated.root().expect("root");
-        let Tile::Container(Container::Linear(vertical)) = migrated.tiles.get(root).unwrap() else {
-            panic!("root");
-        };
-        let (_, top) = linear_panes(&migrated, vertical.children[0]).expect("top");
-        assert_eq!(top, vec![Pane::Listing, Pane::C]);
-        assert!(matches!(
-            migrated.tiles.get(vertical.children[1]).unwrap(),
-            Tile::Pane(Pane::Hex)
-        ));
-        assert!(!migrated.tiles.tiles().any(|tile| matches!(tile, Tile::Pane(Pane::Graph))));
+        let (dir, panes) = linear_panes(&migrated, root).expect("root");
+        assert_eq!(dir, LinearDir::Horizontal);
+        assert_eq!(panes, vec![Pane::Listing, Pane::C]);
+        assert!(!migrated
+            .tiles
+            .tiles()
+            .any(|tile| matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex))));
     }
+
 
     fn default_tree_json_roundtrips() {
         let original = default_tree();

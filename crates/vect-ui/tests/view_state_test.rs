@@ -273,9 +273,11 @@ fn layered_layout_y_is_rpo_and_branch_kinds() {
     let layout = layout_cfg(&cfg, Some(0));
     let node = |id: u32| layout.nodes.iter().find(|n| n.id == id).expect("node");
     assert_eq!(node(0).y, 0);
-    assert_eq!(node(2).y, 1);
-    assert_eq!(node(1).y, 2);
-    assert_eq!(node(3).y, 3);
+    // Binary branch: taken+fall share one layer under the parent.
+    assert_eq!(node(1).y, node(2).y);
+    assert_eq!(node(1).y, 1);
+    assert!(node(3).y > node(1).y);
+    assert_ne!(node(1).x, node(2).x, "taken/fall side by side");
     let mut seen = std::collections::BTreeSet::new();
     for n in &layout.nodes {
         assert!(seen.insert((n.y, n.x)), "overlap at layer {} slot {}", n.y, n.x);

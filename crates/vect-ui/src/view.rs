@@ -746,9 +746,9 @@ pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
         return CfgLayout::default();
     }
     let rpo = reverse_postorder(blocks, entry);
-    let y_of: BTreeMap<u32, usize> =
-        rpo.iter().copied().enumerate().map(|(y, id)| (id, y)).collect();
     let by_id: BTreeMap<u32, &CfgBlock> = blocks.iter().map(|b| (b.id, b)).collect();
+    let mut y_of: BTreeMap<u32, usize> =
+        rpo.iter().copied().enumerate().map(|(y, id)| (id, y)).collect();
 
     // Soft X: taken=0, fall=1 from binary branches; later packed per layer.
     let mut soft_x: BTreeMap<u32, f32> = rpo.iter().copied().map(|id| (id, 0.0)).collect();
@@ -759,6 +759,26 @@ pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
         if let [taken, fall] = block.succs.as_slice() {
             soft_x.insert(*taken, 0.0);
             soft_x.insert(*fall, 1.0);
+            // IDA-like: put both forward successors on the same layer under the branch.
+            let from_y = y_of.get(&id).copied().unwrap_or(0);
+            let yt = y_of.get(taken).copied().unwrap_or(0);
+            let yf = y_of.get(fall).copied().unwrap_or(0);
+            if yt > from_y && yf > from_y {
+                let y = from_y + 1;
+                y_of.insert(*taken, y);
+                y_of.insert(*fall, y);
+            }
+        }
+    }
+    // Compact layer ranks to 0..n after sibling merges.
+    {
+        let mut ranks: Vec<usize> = y_of.values().copied().collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        let map: BTreeMap<usize, usize> =
+            ranks.iter().copied().enumerate().map(|(i, y)| (y, i)).collect();
+        for y in y_of.values_mut() {
+            *y = map[y];
         }
     }
 
