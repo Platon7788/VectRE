@@ -79,6 +79,11 @@ pub enum ProjectAction {
     RemoveSample(u64),
     /// Activate / unlock this sample (also used after Accept when a sample is focused).
     SelectSample(u64),
+    /// Open project if needed, then put sample into analysis tabs.
+    OpenAndSelect {
+        path: PathBuf,
+        sample: u64,
+    },
     RenameProject {
         from: PathBuf,
         to: PathBuf,
@@ -543,10 +548,18 @@ fn show_samples_pane(
                         if resp.clicked() {
                             state.focused_sample = Some(row.id);
                         }
-                        if resp.double_clicked() && is_workspace {
+                        if resp.double_clicked() {
                             state.focused_sample = Some(row.id);
-                            action = ProjectAction::SelectSample(row.id);
+                            if is_workspace {
+                                action = ProjectAction::SelectSample(row.id);
+                            } else if let Some(path) = focused.clone() {
+                                action = ProjectAction::OpenAndSelect {
+                                    path,
+                                    sample: row.id,
+                                };
+                            }
                         }
+                        resp.on_hover_text(locale.t(Key::HubSampleDblOpen));
                     }
                 });
         });

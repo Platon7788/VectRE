@@ -98,6 +98,8 @@ pub struct ToolToggles {
     pub graph: bool,
     pub hex: bool,
     pub xrefs: bool,
+    /// Graph / Hex / Xrefs only when a project is open.
+    pub enabled: bool,
 }
 
 impl NavItem {
@@ -314,8 +316,11 @@ pub fn show(
                 tokens,
                 ICON_ACCOUNT_TREE,
                 tools.graph,
+                tools.enabled,
+                tokens.accent.to_color32(),
                 locale.t(crate::i18n::Key::PaneGraph),
                 "F3",
+                locale.t(crate::i18n::Key::HubSamplesNeedProject),
             )
             .clicked()
             {
@@ -326,8 +331,11 @@ pub fn show(
                 tokens,
                 ICON_MEMORY,
                 tools.hex,
+                tools.enabled,
+                tokens.warn.to_color32(),
                 locale.t(crate::i18n::Key::PaneHex),
                 "F4",
+                locale.t(crate::i18n::Key::HubSamplesNeedProject),
             )
             .clicked()
             {
@@ -338,8 +346,11 @@ pub fn show(
                 tokens,
                 ICON_ALT_ROUTE,
                 tools.xrefs,
+                tools.enabled,
+                tokens.ok.to_color32(),
                 locale.t(crate::i18n::Key::XrefsHeader),
                 "F5",
+                locale.t(crate::i18n::Key::HubSamplesNeedProject),
             )
             .clicked()
             {
@@ -401,17 +412,36 @@ fn tool_icon(
     tokens: &Tokens,
     icon: MaterialIcon,
     on: bool,
+    enabled: bool,
+    on_color: egui::Color32,
     tip: &str,
     shortcut: &str,
+    need_project: &str,
 ) -> Response {
     let size = Vec2::new(ui.available_width(), ITEM_HEIGHT);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION);
-    let on_t = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, ANIM_DURATION);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover_t = if enabled {
+        ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), ANIM_DURATION)
+    } else {
+        0.0
+    };
+    let on_t = ui.ctx().animate_bool_with_time(resp.id.with("on"), on && enabled, ANIM_DURATION);
     let boost = on_t.max(hover_t * 0.5);
     let icon_size = ICON_SIZE_NORMAL + (ICON_SIZE_SELECTED - ICON_SIZE_NORMAL) * boost;
-    let hue = if on { tokens.accent.to_color32() } else { tokens.muted.to_color32() };
-    let fg = lerp_color(hue, tokens.ink.to_color32(), boost * 0.35);
+    let muted = tokens.muted.to_color32();
+    let hue = if !enabled {
+        egui::Color32::from_rgba_unmultiplied(muted.r(), muted.g(), muted.b(), 90)
+    } else if on {
+        on_color
+    } else {
+        muted
+    };
+    let fg = if enabled {
+        lerp_color(hue, tokens.ink.to_color32(), boost * 0.35)
+    } else {
+        hue
+    };
     let painter = ui.painter_at(rect);
     painter.text(
         rect.center(),
@@ -420,7 +450,11 @@ fn tool_icon(
         icon_font(icon, icon_size),
         fg,
     );
-    resp.on_hover_text(format!("{tip} ({shortcut})"))
+    if enabled {
+        resp.on_hover_text(format!("{tip} ({shortcut})"))
+    } else {
+        resp.on_hover_text(need_project)
+    }
 }
 
 fn nav_icon(

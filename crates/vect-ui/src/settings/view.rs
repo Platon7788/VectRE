@@ -11,7 +11,7 @@ use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
 /// Fixed modal size — one tab of content at a time.
-pub(crate) const SIZE: [f32; 2] = [540.0, 420.0];
+pub(crate) const SIZE: [f32; 2] = [600.0, 480.0];
 
 /// Which settings page is visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +31,10 @@ pub(crate) fn show(
 ) -> bool {
     let mut changed = false;
     Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+        // Keep tab pages from stretching the fixed modal.
+        let body = egui::vec2(600.0 - 48.0, 480.0 - 56.0);
+        ui.set_min_size(body);
+        ui.set_max_size(body);
         let loc = settings.application.language;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -337,7 +341,7 @@ mod tests {
 
     #[test]
     fn size_is_fixed() {
-        assert_eq!(SIZE, [540.0, 420.0]);
+        assert_eq!(SIZE, [600.0, 480.0]);
     }
 
     #[test]

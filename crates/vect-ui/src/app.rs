@@ -300,6 +300,7 @@ impl App {
             graph: self.graph_open && !self.graph_minimized,
             hex: self.hex_open,
             xrefs: self.xrefs_open,
+            enabled: self.view.project_path().is_some(),
         };
         if let Some(action) =
             crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale, tools)
@@ -315,15 +316,25 @@ impl App {
                     self.nav.selected = item;
                 }
                 NavAction::ToggleGraph => {
-                    if self.graph_open && !self.graph_minimized {
-                        self.graph_open = false;
-                    } else {
-                        self.graph_open = true;
-                        self.graph_minimized = false;
+                    if self.view.project_path().is_some() {
+                        if self.graph_open && !self.graph_minimized {
+                            self.graph_open = false;
+                        } else {
+                            self.graph_open = true;
+                            self.graph_minimized = false;
+                        }
                     }
                 }
-                NavAction::ToggleHex => self.hex_open = !self.hex_open,
-                NavAction::ToggleXrefs => self.xrefs_open = !self.xrefs_open,
+                NavAction::ToggleHex => {
+                    if self.view.project_path().is_some() {
+                        self.hex_open = !self.hex_open;
+                    }
+                }
+                NavAction::ToggleXrefs => {
+                    if self.view.project_path().is_some() {
+                        self.xrefs_open = !self.xrefs_open;
+                    }
+                }
             }
         }
 
@@ -360,7 +371,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut open = self.settings_open;
         let mut changed = false;
-        crate::modal::show(&ctx, "vect_settings_modal_v1", settings::view::SIZE, |ui| {
+        crate::modal::show(&ctx, "vect_settings_modal_v2", settings::view::SIZE, |ui| {
             if crate::modal::paint_modal_title(ui, self.locale().t(Key::SettingsTitle)) {
                 open = false;
             }
@@ -444,8 +455,20 @@ impl App {
                 }
             }
             ProjectAction::SelectSample(id) => {
-                self.activate_sample(id);
+                self.open_project_sample(id);
                 self.nav.selected = NavItem::Workspace;
+                open = false;
+            }
+            ProjectAction::OpenAndSelect { path, sample } => {
+                let current = self.view.project_path().map(Path::to_path_buf);
+                if current.as_ref() == Some(&path) {
+                    self.open_project_sample(sample);
+                    self.nav.selected = NavItem::Workspace;
+                } else {
+                    self.nav.selected = NavItem::Workspace;
+                    self.pending_hub_sample = Some(sample);
+                    self.queue_open(path);
+                }
                 open = false;
             }
             ProjectAction::RenameProject { from, to } => match std::fs::rename(&from, &to) {
@@ -577,19 +600,21 @@ impl App {
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
             )
         });
-        if f3 {
-            if self.graph_open && !self.graph_minimized {
-                self.graph_open = false;
-            } else {
-                self.graph_open = true;
-                self.graph_minimized = false;
+        if self.view.project_path().is_some() {
+            if f3 {
+                if self.graph_open && !self.graph_minimized {
+                    self.graph_open = false;
+                } else {
+                    self.graph_open = true;
+                    self.graph_minimized = false;
+                }
             }
-        }
-        if f4 {
-            self.hex_open = !self.hex_open;
-        }
-        if f5 {
-            self.xrefs_open = !self.xrefs_open;
+            if f4 {
+                self.hex_open = !self.hex_open;
+            }
+            if f5 {
+                self.xrefs_open = !self.xrefs_open;
+            }
         }
         if ctrl_f {
             self.search_open = true;
