@@ -7,15 +7,10 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use egui::{FontId, Frame, Margin, RichText, Sense, Ui};
+use egui::{FontId, Sense, Ui};
 use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
-
-pub(crate) const HUD_SIZE: [f32; 2] = [360.0, 220.0];
-pub(crate) const HUD_POS: [f32; 2] = [40.0, 80.0];
-pub(crate) const HUD_MIN: [f32; 2] = [280.0, 160.0];
-pub(crate) const HUD_MAX: [f32; 2] = [520.0, 400.0];
 
 const LOG_CAP: usize = 24;
 
