@@ -135,7 +135,10 @@ fn paint_console_button(
         let a = (140.0 * hover_t) as u8;
         painter.rect_filled(rect, CornerRadius::same(3), tokens.hair.alpha(a).to_color32());
     }
-    let fg = if open { tokens.ink.to_color32() } else { tokens.ink_dim.to_color32() };
+    // Accent glyph (not ink/muted grey) so the console control matches
+    // the multicolored nav rail. Open = full accent on the wash; closed
+    // keeps the hue at a slightly softer alpha.
+    let fg = if open { tokens.accent.to_color32() } else { tokens.accent.alpha(200).to_color32() };
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,

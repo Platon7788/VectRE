@@ -20,7 +20,9 @@ use crate::console::ConsoleState;
 use crate::nav::{NavItem, NavState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
-use crate::theme::{AMBER, BG, BG2, BG3, DIM, FN, LINE, MUTE, SEL, TAB, TEAL, TEXT};
+use crate::theme::{
+    chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, selection, surface, warn,
+};
 use crate::tiles::{self, Pane};
 use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
 use crate::worker::{Job, Msg, Worker};
@@ -146,17 +148,17 @@ impl App {
     }
 
     fn splash(&mut self, ui: &mut Ui) {
-        Frame::new().fill(BG).show(ui, |ui| {
+        Frame::new().fill(ground()).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(120.0);
-                ui.label(RichText::new("VectRE").size(28.0).color(TEXT));
+                ui.label(RichText::new("VectRE").size(28.0).color(ink()));
                 ui.label(
-                    RichText::new("DISASSEMBLY / EMULATION / ANALYSIS").size(11.0).color(MUTE),
+                    RichText::new("DISASSEMBLY / EMULATION / ANALYSIS").size(11.0).color(muted()),
                 );
                 ui.add_space(16.0);
                 let status =
                     if self.view.images().is_empty() { "окно" } else { "считается" };
-                ui.label(RichText::new(status).color(TEAL));
+                ui.label(RichText::new(status).color(hero_crest()));
             });
         });
         if self.splash_at.elapsed() >= SPLASH_HOLD {
@@ -271,16 +273,16 @@ impl App {
             egui::Panel::left("library")
                 .exact_size(200.0)
                 .resizable(false)
-                .frame(Frame::new().fill(BG3).inner_margin(Margin::symmetric(0, 8)))
+                .frame(Frame::new().fill(surface()).inner_margin(Margin::symmetric(0, 8)))
                 .show(ui, |ui| self.library(ui));
         }
         egui::Panel::left("functions")
             .exact_size(228.0)
             .resizable(false)
-            .frame(Frame::new().fill(Color32::from_rgb(0x14, 0x19, 0x1e)).inner_margin(0))
+            .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.functions(ui));
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG2).inner_margin(0))
+            .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
     }
 
@@ -346,17 +348,17 @@ impl App {
     }
 
     fn library(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("ПРОЕКТ").size(10.0).color(MUTE));
+        ui.label(RichText::new("ПРОЕКТ").size(10.0).color(muted()));
         if let Some(path) = self.view.project_path() {
             let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
             let n = self.view.images().len();
-            Frame::new().fill(SEL).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.label(RichText::new(name).color(TEXT));
-                ui.label(RichText::new(format!("{n} образа · overlay")).size(11.0).color(MUTE));
+            Frame::new().fill(selection()).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.label(RichText::new(name).color(ink()));
+                ui.label(RichText::new(format!("{n} образа · overlay")).size(11.0).color(muted()));
             });
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("СЭМПЛЫ").size(10.0).color(MUTE));
+        ui.label(RichText::new("СЭМПЛЫ").size(10.0).color(muted()));
         let current = self.view.current_tab();
         let tabs: Vec<(u64, String, String)> = self
             .view
@@ -372,16 +374,16 @@ impl App {
             .collect();
         for (id, name, kind) in tabs {
             let on = current == Some(id);
-            let fill = if on { SEL } else { Color32::TRANSPARENT };
+            let fill = if on { selection() } else { Color32::TRANSPARENT };
             let resp =
                 Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&name).monospace().color(if on {
-                            TEAL
+                            hero_crest()
                         } else {
-                            DIM
+                            ink_dim()
                         }));
-                        ui.label(RichText::new(&kind).size(11.0).color(MUTE));
+                        ui.label(RichText::new(&kind).size(11.0).color(muted()));
                     });
                 });
             if resp.response.interact(Sense::click()).clicked() {
@@ -392,7 +394,7 @@ impl App {
 
     fn functions(&mut self, ui: &mut Ui) {
         ui.add_space(8.0);
-        ui.label(RichText::new("FUNCTIONS").size(10.0).color(MUTE));
+        ui.label(RichText::new("FUNCTIONS").size(10.0).color(muted()));
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("search_mode")
                 .selected_text(self.search_mode.as_str())
@@ -412,16 +414,16 @@ impl App {
         let searching = !self.search_query.trim().is_empty();
         if searching {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("ADDR").size(10.0).color(MUTE));
+                ui.label(RichText::new("ADDR").size(10.0).color(muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("PREVIEW").size(10.0).color(MUTE));
+                    ui.label(RichText::new("PREVIEW").size(10.0).color(muted()));
                 });
             });
         } else {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("NAME").size(10.0).color(MUTE));
+                ui.label(RichText::new("NAME").size(10.0).color(muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("RVA").size(10.0).color(MUTE));
+                    ui.label(RichText::new("RVA").size(10.0).color(muted()));
                 });
             });
         }
@@ -432,14 +434,14 @@ impl App {
             if searching {
                 match self.view.search() {
                     None | Some(LoadState::Loading) => {
-                        ui.label(RichText::new("считается").color(MUTE));
+                        ui.label(RichText::new("считается").color(muted()));
                     }
                     Some(LoadState::Failed(err)) => {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+                        ui.label(RichText::new(err).color(danger()));
                     }
                     Some(LoadState::Ready(hits)) => {
                         if hits.is_empty() {
-                            ui.label(RichText::new("пусто").color(MUTE));
+                            ui.label(RichText::new("пусто").color(muted()));
                         }
                         for hit in hits {
                             let (rect, resp) = ui.allocate_exact_size(
@@ -447,7 +449,7 @@ impl App {
                                 Sense::click(),
                             );
                             if resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                                ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
                             }
                             let addr_resp = ui.put(
                                 egui::Rect::from_min_max(
@@ -458,7 +460,7 @@ impl App {
                                     RichText::new(format!("{:X}  {}", hit.rva, hit.preview))
                                         .monospace()
                                         .size(11.5)
-                                        .color(DIM),
+                                        .color(ink_dim()),
                                 )
                                 .truncate(),
                             );
@@ -472,10 +474,10 @@ impl App {
             }
             match self.view.current_functions() {
                 None | Some(LoadState::Loading) => {
-                    ui.label(RichText::new("считается").color(MUTE));
+                    ui.label(RichText::new("считается").color(muted()));
                 }
                 Some(LoadState::Failed(err)) => {
-                    ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+                    ui.label(RichText::new(err).color(danger()));
                 }
                 Some(LoadState::Ready(rows)) => {
                     for row in rows {
@@ -485,17 +487,17 @@ impl App {
                             Sense::click(),
                         );
                         if on {
-                            ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
                             ui.painter().rect_filled(
                                 egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
                                 CornerRadius::ZERO,
-                                AMBER,
+                                warn(),
                             );
                         } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
                         }
-                        let name_color = if on { FN } else { DIM };
-                        let rva_color = if on { AMBER } else { MUTE };
+                        let name_color = if on { ink() } else { ink_dim() };
+                        let rva_color = if on { warn() } else { muted() };
                         let name_resp = ui.put(
                             egui::Rect::from_min_max(
                                 rect.min + egui::vec2(8.0, 0.0),
@@ -538,13 +540,13 @@ impl App {
             }
             _ => String::new(),
         };
-        ui.label(RichText::new(meta).size(11.0).color(MUTE));
+        ui.label(RichText::new(meta).size(11.0).color(muted()));
     }
 
     fn workspace(&mut self, ui: &mut Ui) {
         self.image_tabs(ui);
         if let Some(err) = &self.error {
-            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+            ui.label(RichText::new(err).color(danger()));
         }
         let mut behavior = PaneBehavior {
             view: &self.view,
@@ -591,24 +593,24 @@ impl App {
                 (img.image_id, img.name.clone(), kind)
             })
             .collect();
-        Frame::new().fill(TAB).inner_margin(0).show(ui, |ui| {
+        Frame::new().fill(chrome_bg()).inner_margin(0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (id, name, kind) in &tabs {
                     let on = current == Some(*id);
-                    let fill = if on { BG2 } else { TAB };
+                    let fill = if on { surface() } else { chrome_bg() };
                     let resp = Frame::new()
                         .fill(fill)
-                        .stroke(Stroke::new(1.0, LINE))
+                        .stroke(Stroke::new(1.0, hair()))
                         .inner_margin(Margin::symmetric(14, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(name).size(12.0).color(if on {
-                                    TEXT
+                                    ink()
                                 } else {
-                                    MUTE
+                                    muted()
                                 }));
-                                ui.label(RichText::new(*kind).size(10.0).color(MUTE));
+                                ui.label(RichText::new(*kind).size(10.0).color(muted()));
                             });
                         });
                     if on {
@@ -619,7 +621,7 @@ impl App {
                                 rect.max,
                             ),
                             CornerRadius::ZERO,
-                            AMBER,
+                            warn(),
                         );
                     }
                     if resp.response.interact(Sense::click()).clicked() {
@@ -634,21 +636,21 @@ impl App {
         egui::Panel::bottom("code_xrefs")
             .exact_size(128.0)
             .resizable(true)
-            .frame(Frame::new().fill(BG2).inner_margin(Margin {
+            .frame(Frame::new().fill(surface()).inner_margin(Margin {
                 left: 10,
                 right: 10,
                 top: 6,
                 bottom: 6,
             }))
             .show(ui, |ui| {
-                ui.label(RichText::new("CODE XREFS").size(10.0).color(MUTE));
+                ui.label(RichText::new("CODE XREFS").size(10.0).color(muted()));
                 let mut clicked = None;
                 match self.view.current_snapshot() {
                     None | Some(LoadState::Loading) => {
-                        ui.label(RichText::new("считается").color(MUTE));
+                        ui.label(RichText::new("считается").color(muted()));
                     }
                     Some(LoadState::Failed(err)) => {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+                        ui.label(RichText::new(err).color(danger()));
                     }
                     Some(LoadState::Ready(snap)) => {
                         let from = snap.xrefs_from.clone();
@@ -814,17 +816,17 @@ impl Behavior<Pane> for PaneBehavior<'_> {
 }
 
 fn hex_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
-    ui.label(RichText::new("HEX").size(10.0).color(MUTE));
+    ui.label(RichText::new("HEX").size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(MUTE));
+            ui.label(RichText::new("считается").color(muted()));
         }
         Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+            ui.label(RichText::new(err).color(danger()));
         }
         Some(LoadState::Ready(snap)) if snap.hex_rows.is_empty() => {
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.monospace(RichText::new(&snap.listing).size(12.0).color(DIM));
+                ui.monospace(RichText::new(&snap.listing).size(12.0).color(ink_dim()));
             });
         }
         Some(LoadState::Ready(snap)) => {
@@ -840,13 +842,13 @@ fn hex_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                 .column(Column::remainder().clip(true))
                 .header(18.0, |mut header| {
                     header.col(|ui| {
-                        ui.label(RichText::new("ADDR").size(10.0).color(MUTE));
+                        ui.label(RichText::new("ADDR").size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("HEX").size(10.0).color(MUTE));
+                        ui.label(RichText::new("HEX").size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("ASCII").size(10.0).color(MUTE));
+                        ui.label(RichText::new("ASCII").size(10.0).color(muted()));
                     });
                 })
                 .body(|body| {
@@ -859,14 +861,16 @@ fn hex_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                             glyph_hit |= listing_cell(
                                 ui,
                                 &format!("{:#018x}", hex.addr),
-                                if on { AMBER } else { DIM },
+                                if on { warn() } else { ink_dim() },
                             );
                         });
                         row.col(|ui| {
-                            glyph_hit |= listing_cell(ui, &hex.hex, if on { TEXT } else { MUTE });
+                            glyph_hit |=
+                                listing_cell(ui, &hex.hex, if on { ink() } else { muted() });
                         });
                         row.col(|ui| {
-                            glyph_hit |= listing_cell(ui, &hex.ascii, if on { TEXT } else { DIM });
+                            glyph_hit |=
+                                listing_cell(ui, &hex.ascii, if on { ink() } else { ink_dim() });
                         });
                         if glyph_hit || row.response().clicked() {
                             *click = Some(hex.addr);
@@ -882,17 +886,17 @@ fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
 }
 
 fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
-    ui.label(RichText::new("LISTING").size(10.0).color(MUTE));
+    ui.label(RichText::new("LISTING").size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(MUTE));
+            ui.label(RichText::new("считается").color(muted()));
         }
         Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+            ui.label(RichText::new(err).color(danger()));
         }
         Some(LoadState::Ready(snap)) if snap.listing_insns.is_empty() => {
             ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.monospace(RichText::new(&snap.listing).size(12.0).color(DIM));
+                ui.monospace(RichText::new(&snap.listing).size(12.0).color(ink_dim()));
             });
         }
         Some(LoadState::Ready(snap)) => {
@@ -908,13 +912,13 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                 .column(Column::remainder().clip(true))
                 .header(18.0, |mut header| {
                     header.col(|ui| {
-                        ui.label(RichText::new("ADDR").size(10.0).color(MUTE));
+                        ui.label(RichText::new("ADDR").size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("BYTES").size(10.0).color(MUTE));
+                        ui.label(RichText::new("BYTES").size(10.0).color(muted()));
                     });
                     header.col(|ui| {
-                        ui.label(RichText::new("TEXT").size(10.0).color(MUTE));
+                        ui.label(RichText::new("TEXT").size(10.0).color(muted()));
                     });
                 })
                 .body(|body| {
@@ -927,15 +931,16 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
                             glyph_hit |= listing_cell(
                                 ui,
                                 &format!("{:#018x}", insn.addr),
-                                if on { AMBER } else { DIM },
+                                if on { warn() } else { ink_dim() },
                             );
                         });
                         row.col(|ui| {
                             glyph_hit |=
-                                listing_cell(ui, &insn.bytes, if on { TEXT } else { MUTE });
+                                listing_cell(ui, &insn.bytes, if on { ink() } else { muted() });
                         });
                         row.col(|ui| {
-                            glyph_hit |= listing_cell(ui, &insn.text, if on { TEXT } else { DIM });
+                            glyph_hit |=
+                                listing_cell(ui, &insn.text, if on { ink() } else { ink_dim() });
                         });
                         if glyph_hit || row.response().clicked() {
                             *click = Some(insn.addr);
@@ -947,13 +952,13 @@ fn listing_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
 }
 
 fn c_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u32>) {
-    ui.label(RichText::new("C").size(10.0).color(MUTE));
+    ui.label(RichText::new("C").size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(MUTE));
+            ui.label(RichText::new("считается").color(muted()));
         }
         Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+            ui.label(RichText::new(err).color(danger()));
         }
         Some(LoadState::Ready(snap)) => {
             let header = snap.c_header_lines;
@@ -972,21 +977,21 @@ const CFG_GAP_Y: f32 = 22.0;
 const CFG_MARGIN: f32 = 8.0;
 
 fn graph_pane(ui: &mut Ui, view: &ViewState, click: &mut Option<u64>) {
-    ui.label(RichText::new("GRAPH").size(10.0).color(MUTE));
+    ui.label(RichText::new("GRAPH").size(10.0).color(muted()));
     match view.current_snapshot() {
         None | Some(LoadState::Loading) => {
-            ui.label(RichText::new("считается").color(MUTE));
+            ui.label(RichText::new("считается").color(muted()));
         }
         Some(LoadState::Failed(err)) => {
-            ui.label(RichText::new(err).color(Color32::from_rgb(0xd3, 0x6b, 0x6b)));
+            ui.label(RichText::new(err).color(danger()));
         }
         Some(LoadState::Ready(snap)) if snap.cfg.is_empty() => {
-            ui.label(RichText::new("считается").color(MUTE));
+            ui.label(RichText::new("считается").color(muted()));
         }
         Some(LoadState::Ready(snap)) => {
             let layout = layout_cfg(&snap.cfg, snap.cfg_entry);
             if layout.nodes.is_empty() {
-                ui.label(RichText::new("считается").color(MUTE));
+                ui.label(RichText::new("считается").color(muted()));
                 return;
             }
             let highlighted = view.highlighted_listing_addrs();
@@ -1030,7 +1035,7 @@ fn draw_cfg(
         let Some(to) = rect_of.get(&edge.to) else {
             continue;
         };
-        let color = if edge.back { AMBER } else { TEAL };
+        let color = if edge.back { warn() } else { hero_crest() };
         ui.painter().line_segment(
             [egui::pos2(from.center().x, from.bottom()), egui::pos2(to.center().x, to.top())],
             Stroke::new(1.0, color),
@@ -1042,15 +1047,15 @@ fn draw_cfg(
         };
         let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
         let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
-        let fill = if on || resp.hovered() { SEL } else { TAB };
-        let stroke = if on { Stroke::new(1.0, AMBER) } else { Stroke::new(1.0, LINE) };
+        let fill = if on || resp.hovered() { selection() } else { chrome_bg() };
+        let stroke = if on { Stroke::new(1.0, warn()) } else { Stroke::new(1.0, hair()) };
         ui.painter().rect(rect, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside);
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
             format!("{:#x}", node.start),
             FontId::monospace(11.0),
-            if on { AMBER } else { DIM },
+            if on { warn() } else { ink_dim() },
         );
         if resp.clicked() {
             *click = Some(node.start);
@@ -1061,23 +1066,23 @@ fn draw_cfg(
 /// `Label` поверх строки: `Sense::click`, без `selectable` (egui 0.36.2).
 /// Иначе `selectable_labels` даёт `click_and_drag` и клик не доходит до `select_*`.
 fn xref_side(ui: &mut Ui, title: &str, rows: &[crate::view::XrefRow], click: &mut Option<u64>) {
-    ui.label(RichText::new(title).size(10.0).color(MUTE));
+    ui.label(RichText::new(title).size(10.0).color(muted()));
     ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| {
         for row in rows {
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::click());
             if resp.hovered() {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
             }
             let name_resp = ui.put(
                 egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - 68.0, rect.max.y)),
-                clickable_label(RichText::new(&row.name).monospace().size(11.5).color(DIM))
+                clickable_label(RichText::new(&row.name).monospace().size(11.5).color(ink_dim()))
                     .truncate(),
             );
             let rva_resp = ui.put(
                 egui::Rect::from_min_max(egui::pos2(rect.max.x - 64.0, rect.min.y), rect.max),
                 clickable_label(
-                    RichText::new(format!("{:X}", row.rva)).monospace().size(11.5).color(MUTE),
+                    RichText::new(format!("{:X}", row.rva)).monospace().size(11.5).color(muted()),
                 ),
             );
             if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
@@ -1109,14 +1114,14 @@ fn c_source_lines(
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), 18.0), Sense::hover());
         if on || ui.rect_contains_pointer(rect) {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, SEL);
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
         }
         let resp = ui.put(
             rect,
             clickable_label(RichText::new(line).monospace().size(12.0).color(if on {
-                TEXT
+                ink()
             } else {
-                DIM
+                ink_dim()
             }))
             .truncate(),
         );
@@ -1218,6 +1223,21 @@ mod tests {
         .drop_without_applying_deltas();
         assert!(app.settings_open);
         assert_eq!(app.nav.selected, NavItem::Workspace);
+    }
+
+    #[test]
+    fn workspace_paints_on_nxt_dark_without_a_window() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+        assert_eq!(ctx.global_style().visuals.panel_fill, vect_theme::NXT_DARK.ground.to_color32());
     }
 
     #[test]
