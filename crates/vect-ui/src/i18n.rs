@@ -182,6 +182,20 @@ pub enum Key {
     SearchModePattern,
     SearchModeComment,
     TabsEmptyHint,
+    SettingsProjectsDir,
+    SettingsArtifactsDir,
+    SettingsProjectsDirHint,
+    SettingsArtifactsDirHint,
+    ProjectTitle,
+    ProjectRecent,
+    ProjectRecentEmpty,
+    ProjectNew,
+    ProjectOpen,
+    ProjectOpenFile,
+    ProjectName,
+    ProjectPath,
+    ProjectPathHint,
+    ProjectCreate,
 }
 
 impl Key {
@@ -251,6 +265,20 @@ impl Key {
         Self::SearchModePattern,
         Self::SearchModeComment,
         Self::TabsEmptyHint,
+        Self::SettingsProjectsDir,
+        Self::SettingsArtifactsDir,
+        Self::SettingsProjectsDirHint,
+        Self::SettingsArtifactsDirHint,
+        Self::ProjectTitle,
+        Self::ProjectRecent,
+        Self::ProjectRecentEmpty,
+        Self::ProjectNew,
+        Self::ProjectOpen,
+        Self::ProjectOpenFile,
+        Self::ProjectName,
+        Self::ProjectPath,
+        Self::ProjectPathHint,
+        Self::ProjectCreate,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -333,6 +361,20 @@ impl Key {
             Self::SearchModePattern => ("шаблон", "pattern"),
             Self::SearchModeComment => ("коммент.", "comment"),
             Self::TabsEmptyHint => ("Нет образов — откройте файл", "No images — open a file"),
+            Self::SettingsProjectsDir => ("Каталог проектов", "Projects directory"),
+            Self::SettingsArtifactsDir => ("Каталог артефактов", "Artifacts directory"),
+            Self::SettingsProjectsDirHint => ("Пусто — Documents/VectRE/Projects", "Empty — Documents/VectRE/Projects"),
+            Self::SettingsArtifactsDirHint => ("Пусто — LocalAppData/VectRE/scratch", "Empty — LocalAppData/VectRE/scratch"),
+            Self::ProjectTitle => ("Проект", "Project"),
+            Self::ProjectRecent => ("Недавние", "Recent"),
+            Self::ProjectRecentEmpty => ("Пока нет недавних проектов", "No recent projects yet"),
+            Self::ProjectNew => ("Новый проект", "New project"),
+            Self::ProjectOpen => ("Открыть проект", "Open project"),
+            Self::ProjectOpenFile => ("Открыть файл", "Open file"),
+            Self::ProjectName => ("Имя", "Name"),
+            Self::ProjectPath => ("Путь", "Path"),
+            Self::ProjectPathHint => ("Полный путь к .vectre или PE/dmp", "Full path to .vectre or PE/dmp"),
+            Self::ProjectCreate => ("Создать", "Create"),
         }
     }
 
@@ -387,7 +429,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 63);
+        assert_eq!(Key::ALL.len(), 77);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

@@ -19,6 +19,7 @@ use crate::confirm::{self, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
 use crate::nav::{NavItem, NavState};
+use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
@@ -53,6 +54,8 @@ pub struct App {
     nav: NavState,
     settings: Settings,
     settings_open: bool,
+    project_open: bool,
+    project_modal: ProjectModalState,
     console_open: bool,
     console_state: ConsoleState,
     confirm: ConfirmState,
@@ -83,6 +86,8 @@ impl App {
             nav: NavState::default(),
             settings,
             settings_open: false,
+            project_open: false,
+            project_modal: ProjectModalState::default(),
             console_open: false,
             console_state: ConsoleState::default(),
             confirm: ConfirmState::default(),
@@ -203,6 +208,8 @@ impl App {
         if let Some(clicked) = crate::nav::show(ui, tokens, &mut self.nav, toggle_visible, locale) {
             if clicked == NavItem::Settings {
                 self.settings_open = !self.settings_open;
+            } else if clicked == NavItem::Project {
+                self.project_open = !self.project_open;
             } else {
                 self.nav.selected = clicked;
             }
@@ -213,6 +220,7 @@ impl App {
             item => self.nav_placeholder(ui, item),
         }
         self.show_settings(ui, tokens);
+        self.show_project(ui, tokens);
         self.show_console(ui, tokens);
         {
             let ctx = ui.ctx().clone();
@@ -246,6 +254,62 @@ impl App {
         if changed {
             self.save_settings();
         }
+    }
+
+    fn show_project(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
+        if !self.project_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut open = self.project_open;
+        let mut action = ProjectAction::None;
+        crate::modal::show(&ctx, "vect_project_modal_v1", project_modal::SIZE, |ui| {
+            if crate::modal::paint_modal_title(ui, self.locale().t(Key::ProjectTitle)) {
+                open = false;
+            }
+            let next = project_modal::show(
+                ui,
+                tokens,
+                self.locale(),
+                &self.settings,
+                &mut self.project_modal,
+            );
+            if next != ProjectAction::None {
+                action = next;
+            }
+        });
+        match action {
+            ProjectAction::None => {}
+            ProjectAction::Open(path) => {
+                open = false;
+                self.nav.selected = NavItem::Workspace;
+                self.queue_open(path);
+            }
+            ProjectAction::Create(path) => {
+                open = false;
+                self.nav.selected = NavItem::Workspace;
+                match self.create_project_file(&path) {
+                    Ok(()) => {
+                        self.settings.remember_project(&path);
+                        self.save_settings();
+                        self.queue_open(path);
+                    }
+                    Err(err) => {
+                        self.error = Some(err);
+                        open = true;
+                    }
+                }
+            }
+        }
+        self.project_open = open;
+    }
+
+    fn create_project_file(&self, path: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+        }
+        vect_project::Project::create(path).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn show_console(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
@@ -711,11 +775,13 @@ impl App {
     fn handle_msg(&mut self, msg: Msg) {
         match msg {
             Msg::OpenedProject { path, images, overlay } => {
+                self.settings.remember_project(&path);
                 self.view.set_project(path, images);
                 for ((id, rva), name) in overlay {
                     self.view.set_overlay_name(id, rva, name);
                 }
                 self.invalidate_search();
+                self.save_settings();
             }
             Msg::OpenedScratch { image } => {
                 self.view.set_scratch(image);
@@ -1327,6 +1393,21 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(app.settings_open);
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+    }
+
+    #[test]
+    fn project_modal_paints_without_a_window() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.project_open = true;
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        assert!(app.project_open);
         assert_eq!(app.nav.selected, NavItem::Workspace);
     }
 

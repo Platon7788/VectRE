@@ -122,6 +122,7 @@ mod tests {
             application: ApplicationSettings {
                 nav_visibility: NavVisibility::AlwaysVisible,
                 language: crate::i18n::Locale::En,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -174,6 +175,7 @@ mod tests {
             application: ApplicationSettings {
                 nav_visibility: NavVisibility::AutoHide,
                 language: crate::i18n::Locale::En,
+                ..Default::default()
             },
             tiles: crate::settings::model::TilesSettings {
                 layout: crate::tiles::to_json(&crate::tiles::default_tree()).unwrap(),
@@ -194,6 +196,7 @@ mod tests {
             application: ApplicationSettings {
                 nav_visibility: NavVisibility::AutoHide,
                 language: crate::i18n::Locale::Ru,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -201,6 +204,7 @@ mod tests {
             application: ApplicationSettings {
                 nav_visibility: NavVisibility::AlwaysVisible,
                 language: crate::i18n::Locale::En,
+                ..Default::default()
             },
             ..Default::default()
         };

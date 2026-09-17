@@ -19,6 +19,7 @@ mod i18n;
 mod logs;
 mod modal;
 mod nav;
+mod project_modal;
 mod settings;
 mod status_bar;
 mod theme;
