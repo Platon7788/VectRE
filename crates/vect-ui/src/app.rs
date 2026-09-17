@@ -269,7 +269,12 @@ impl App {
                 if crate::modal::paint_modal_title(ui, locale.t(Key::ConsoleTitle)) {
                     is_open = false;
                 }
+                // Frame shrinks to content by default. Pin the body to the
+                // remaining window so resize grows the log/empty area, not
+                // a dead strip of modal chrome under a short pane.
                 egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    let fill = ui.available_size();
+                    ui.set_min_size(fill);
                     crate::console::show(ui, tokens, &mut self.console_state, locale);
                 });
             },
