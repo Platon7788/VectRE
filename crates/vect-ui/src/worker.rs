@@ -82,7 +82,9 @@ pub enum Job {
         next_addr: Option<u64>,
         /// Skip decompile/xrefs — used by autoanalyze map fill.
         light: bool,
-        /// Interactive generation; light/autoanalyze uses 0. Stale Msg dropped in UI.
+        /// Interactive generation; light/autoanalyze uses 0. An older full job
+        /// still queued when a newer one arrives is purged and reported as
+        /// `Msg::Superseded`; a completed result is always applied.
         generation: u64,
     },
     Search {
@@ -146,7 +148,14 @@ pub enum Msg {
         image_id: u64,
         rva: u64,
         snap: FunctionSnapshot,
-        generation: u64,
+    },
+    /// Full `Job::Snapshot` for this function was dropped before or during
+    /// work because a newer interactive generation arrived. The UI must
+    /// clear `Loading` / `full_upgrade_pending` for `(image_id, rva)`, or
+    /// `needs_snapshot()` never asks again when the user comes back.
+    Superseded {
+        image_id: u64,
+        rva: u64,
     },
     Search {
         image_id: u64,
@@ -241,15 +250,18 @@ struct JobInbox {
     closed: Mutex<bool>,
     /// Highest interactive (full) Snapshot generation enqueued; older ones skip.
     latest_interactive_gen: AtomicU64,
+    /// Purged jobs are reported here so the UI can drop their `Loading` slot.
+    msgs: Sender<Msg>,
 }
 
 impl JobInbox {
-    fn new() -> Arc<Self> {
+    fn new(msgs: Sender<Msg>) -> Arc<Self> {
         Arc::new(Self {
             q: Mutex::new(PriQueues::new()),
             cv: Condvar::new(),
             closed: Mutex::new(false),
             latest_interactive_gen: AtomicU64::new(0),
+            msgs,
         })
     }
 
@@ -258,12 +270,21 @@ impl JobInbox {
             let mut q = self.q.lock().expect("job inbox");
             if let Job::Snapshot { light: false, generation, .. } = &job {
                 self.latest_interactive_gen.store(*generation, Ordering::Relaxed);
-                // Drop older full Snapshot jobs still waiting in High — they would
-                // only burn CPU and then be discarded by the UI generation check.
+                // Older full Snapshot jobs still waiting in High would only burn
+                // CPU; drop them, but tell the UI which slots just lost their job.
+                let mut purged = Vec::new();
                 q.high.retain(|j| match j {
-                    Job::Snapshot { light: false, generation: g, .. } => *g >= *generation,
+                    Job::Snapshot { light: false, generation: g, image_id, rva, .. }
+                        if *g < *generation =>
+                    {
+                        purged.push((*image_id, *rva));
+                        false
+                    }
                     _ => true,
                 });
+                for (image_id, rva) in purged {
+                    let _ = self.msgs.send(Msg::Superseded { image_id, rva });
+                }
             }
             q.push(job);
         }
@@ -286,8 +307,8 @@ impl JobInbox {
 
 impl Worker {
     pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
-        let inbox = JobInbox::new();
         let (msg_tx, msg_rx) = mpsc::channel();
+        let inbox = JobInbox::new(msg_tx.clone());
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
         let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
         // Mutex so wake need not be Sync (pool threads share one callback).
@@ -495,11 +516,8 @@ fn handle_job(
             Msg::FunctionIndexSaved { image_id }
         }
         Job::Snapshot { image_id, addr, rva, names, prev_addr, next_addr, light, generation } => {
-            if !light {
-                let latest = jobs.latest_interactive_gen.load(Ordering::Relaxed);
-                if generation < latest {
-                    return Msg::Failed { image_id, rva: Some(rva), err: "__superseded__".into() };
-                }
+            if !light && generation < jobs.latest_interactive_gen.load(Ordering::Relaxed) {
+                return Msg::Superseded { image_id, rva };
             }
             let task = AnalysisTask::Snapshot { image_id };
             // Interactive (full) snapshots must not drive the IDA progress strip -
@@ -519,7 +537,7 @@ fn handle_job(
                 }
             };
             match out {
-                Ok(snap) => Msg::Snapshot { image_id, rva, snap, generation },
+                Ok(snap) => Msg::Snapshot { image_id, rva, snap },
                 Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
             }
         }
@@ -1096,6 +1114,51 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    fn full_snapshot(rva: u64, generation: u64) -> Job {
+        Job::Snapshot {
+            image_id: 1,
+            addr: 0x1400_0000 + rva,
+            rva,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: false,
+            generation,
+        }
+    }
+
+    #[test]
+    fn a_newer_full_snapshot_reports_the_older_queued_one_as_superseded() {
+        let (tx, rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        inbox.push(full_snapshot(0x10, 1));
+        inbox.push(full_snapshot(0x20, 2));
+        assert!(
+            matches!(rx.try_recv(), Ok(Msg::Superseded { image_id: 1, rva: 0x10 })),
+            "the purged gen-1 job must be reported, not dropped silently"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one Superseded");
+        let mut q = inbox.q.lock().expect("inbox");
+        assert!(matches!(q.pop(), Some(Job::Snapshot { generation: 2, rva: 0x20, .. })));
+        assert!(q.pop().is_none(), "gen 1 is gone from the queue");
+    }
+
+    #[test]
+    fn a_light_snapshot_never_purges_or_gets_purged() {
+        let (tx, rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        let mut light = full_snapshot(0x30, 0);
+        if let Job::Snapshot { light: l, .. } = &mut light {
+            *l = true;
+        }
+        inbox.push(light);
+        inbox.push(full_snapshot(0x40, 5));
+        assert!(rx.try_recv().is_err(), "light jobs are not part of the generation race");
+        let mut q = inbox.q.lock().expect("inbox");
+        assert!(matches!(q.pop(), Some(Job::Snapshot { generation: 5, .. })), "High first");
+        assert!(matches!(q.pop(), Some(Job::Snapshot { light: true, .. })), "then Low");
+    }
 
     fn recv_timeout(worker: &Worker, timeout: Duration) -> Option<Msg> {
         let deadline = Instant::now() + timeout;

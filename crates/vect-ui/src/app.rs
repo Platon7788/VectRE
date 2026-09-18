@@ -2463,8 +2463,9 @@ impl App {
     }
 
     fn poll_worker(&mut self) {
-        // Drain once per frame, coalesce Progress (keep latest per task) and
-        // keep only the newest Snapshot gen per (image_id, rva).
+        // Drain once per frame and coalesce Progress (keep the latest per task).
+        // Snapshots are not coalesced: a light and a full result for the same
+        // rva may share a batch, and the full one must never lose to the light.
         let mut batch = Vec::new();
         while let Some(msg) = self.worker.try_recv() {
             batch.push(msg);
@@ -2474,32 +2475,17 @@ impl App {
         }
         use std::collections::HashMap;
         let mut progress: HashMap<crate::analysis::AnalysisTask, usize> = HashMap::new();
-        let mut snaps: HashMap<(u64, u64), usize> = HashMap::new();
         for (i, msg) in batch.iter().enumerate() {
-            match msg {
-                Msg::Progress { task, .. } => {
-                    progress.insert(*task, i);
-                }
-                Msg::Snapshot { image_id, rva, .. } => {
-                    snaps.insert((*image_id, *rva), i);
-                }
-                _ => {}
+            if let Msg::Progress { task, .. } = msg {
+                progress.insert(*task, i);
             }
         }
         let mut skip = std::collections::HashSet::new();
         for (i, msg) in batch.iter().enumerate() {
-            match msg {
-                Msg::Progress { task, .. } => {
-                    if progress.get(task).copied() != Some(i) {
-                        skip.insert(i);
-                    }
-                }
-                Msg::Snapshot { image_id, rva, .. }
-                    if snaps.get(&(*image_id, *rva)).copied() != Some(i) =>
-                {
-                    skip.insert(i);
-                }
-                _ => {}
+            if let Msg::Progress { task, .. } = msg
+                && progress.get(task).copied() != Some(i)
+            {
+                skip.insert(i);
             }
         }
         for (i, msg) in batch.into_iter().enumerate() {
@@ -2628,15 +2614,10 @@ impl App {
             Msg::FunctionIndexSaved { image_id } => {
                 tracing::debug!(image_id, "function index persist ack");
             }
-            Msg::Snapshot { image_id, rva, snap, generation } => {
+            Msg::Snapshot { image_id, rva, snap } => {
+                // A finished snapshot is valid for its (image_id, rva) whoever asked
+                // for it; dropping it by generation only threw away work (b507de0).
                 let light = snap.light;
-                if !light && generation != self.snapshot_gen {
-                    // Stale interactive result after the user moved on.
-                    self.view.clear_snapshot_if_loading(image_id, rva);
-                    self.view.clear_full_upgrade_pending(image_id, rva);
-                    self.kick_autoanalyze();
-                    return;
-                }
                 self.view.set_snapshot(image_id, rva, snap);
                 if light {
                     // Autoanalyze map fill: keep the strip alive until the queue drains.
@@ -2670,12 +2651,14 @@ impl App {
                     self.view.set_search_failed(err);
                 }
             }
+            Msg::Superseded { image_id, rva } => {
+                // The job behind this slot is gone; forget the slot so the next
+                // visit asks again (F7 in docs/superpowers/plans/2026-09-18-stage-cleanup.md).
+                self.view.clear_snapshot_if_loading(image_id, rva);
+                self.view.clear_full_upgrade_pending(image_id, rva);
+                self.kick_autoanalyze();
+            }
             Msg::Failed { image_id, rva, err } => {
-                if err == "__superseded__" {
-                    // Older interactive Snapshot dropped — keep current view.
-                    self.kick_autoanalyze();
-                    return;
-                }
                 match rva {
                     Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
                     None => self.view.set_functions_failed(image_id, err),
@@ -3753,6 +3736,59 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_snapshot_is_requested_again_when_the_user_returns() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let a = main_row();
+        let b =
+            crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone(), b.clone()], None);
+
+        assert!(app.view.select_function(a.rva));
+        app.request_missing();
+        assert!(matches!(
+            app.view.snapshot_of(crate::SCRATCH_IMAGE_ID, a.rva),
+            Some(LoadState::Loading)
+        ));
+
+        assert!(app.view.select_function(b.rva));
+        app.request_missing();
+        // The worker reports A's job as superseded by B's newer generation.
+        app.handle_msg(Msg::Superseded { image_id: crate::SCRATCH_IMAGE_ID, rva: a.rva });
+
+        assert!(app.view.select_function(a.rva));
+        assert_eq!(
+            app.view.needs_snapshot().map(|(_, _, rva)| rva),
+            Some(a.rva),
+            "A must be asked for again, not stuck in Loading"
+        );
+    }
+
+    #[test]
+    fn a_superseded_light_upgrade_is_requested_again() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let a = main_row();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone()], None);
+        app.view.set_snapshot(crate::SCRATCH_IMAGE_ID, a.rva, light_snapshot());
+
+        assert!(app.view.select_function(a.rva));
+        app.request_missing(); // marks full_upgrade_pending, sends gen 1
+        assert_eq!(app.view.needs_snapshot(), None, "pending upgrade is not re-asked");
+
+        app.handle_msg(Msg::Superseded { image_id: crate::SCRATCH_IMAGE_ID, rva: a.rva });
+        assert_eq!(
+            app.view.needs_snapshot().map(|(_, _, rva)| rva),
+            Some(a.rva),
+            "after Superseded the light slot must ask for its upgrade again"
+        );
+    }
+
+    #[test]
     fn catalog_tool_windows_paint_without_a_window() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
@@ -3927,6 +3963,14 @@ mod tests {
 
     fn main_row() -> crate::view::FunctionRow {
         crate::view::FunctionRow::folded(0x1400_1000, 0x1400_0000, Some("main"), None, None)
+    }
+
+    fn light_snapshot() -> crate::view::FunctionSnapshot {
+        crate::view::FunctionSnapshot {
+            light: true,
+            listing: "light list".into(),
+            ..Default::default()
+        }
     }
 
     fn hit(preview: &str) -> crate::view::SearchHit {
