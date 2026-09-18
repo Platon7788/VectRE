@@ -78,22 +78,6 @@ impl Locale {
         }
     }
 
-    /// `{n} function(s) · {bits}` / `{n} функци(я|и|й) · {bits}`.
-    #[must_use]
-    pub fn functions_meta(self, n: usize, bits: &str) -> String {
-        let word = match self {
-            Self::En => {
-                if n == 1 {
-                    "function"
-                } else {
-                    "functions"
-                }
-            }
-            Self::Ru => ru_plural(n, "функция", "функции", "функций"),
-        };
-        format!("{n} {word} · {bits}")
-    }
-
     /// `{n} entry/entries` / `{n} запис(ь|и|ей)`.
     #[must_use]
     pub fn console_entries(self, n: usize) -> String {
@@ -247,7 +231,6 @@ pub enum Key {
     CloseTabConfirm,
     FunctionsFilterHint,
     FunctionsLoading,
-    ColSegment,
     ColStart,
     ColLength,
     SectionsJumpHint,
@@ -454,7 +437,6 @@ impl Key {
         Self::CloseTabConfirm,
         Self::FunctionsFilterHint,
         Self::FunctionsLoading,
-        Self::ColSegment,
         Self::ColStart,
         Self::ColLength,
         Self::SectionsJumpHint,
@@ -731,7 +713,6 @@ impl Key {
             Self::CloseTabConfirm => ("Закрыть", "Close"),
             Self::FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
             Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
-            Self::ColSegment => ("Сегмент", "Segment"),
             Self::ColStart => ("Старт", "Start"),
             Self::ColLength => ("Длина", "Length"),
             Self::SectionsJumpHint => ("Перейти к сегменту", "Go to segment"),
@@ -872,7 +853,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 201);
+        assert_eq!(Key::ALL.len(), 200);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
@@ -914,12 +895,6 @@ mod tests {
         assert_eq!(Locale::Ru.library_images(5), "5 образов · overlay");
         assert_eq!(Locale::Ru.library_images(21), "21 образ · overlay");
         assert_eq!(Locale::Ru.library_images(12), "12 образов · overlay");
-
-        assert_eq!(Locale::En.functions_meta(1, "x64"), "1 function · x64");
-        assert_eq!(Locale::En.functions_meta(3, "x64"), "3 functions · x64");
-        assert_eq!(Locale::Ru.functions_meta(1, "x64"), "1 функция · x64");
-        assert_eq!(Locale::Ru.functions_meta(3, "x64"), "3 функции · x64");
-        assert_eq!(Locale::Ru.functions_meta(11, "x64"), "11 функций · x64");
 
         assert_eq!(Locale::En.console_entries(1), "1 entry");
         assert_eq!(Locale::En.console_entries(4), "4 entries");

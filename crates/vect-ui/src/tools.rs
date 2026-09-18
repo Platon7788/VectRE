@@ -10,8 +10,8 @@ use crate::i18n::{Key, Locale};
 use crate::theme::{danger, ink, ink_dim, muted, warn};
 use crate::view::{ExportRow, ImportRow, LoadState, TypeRow};
 use crate::vtable::{
-    ImportVis, SortSpec, filter_bar, filter_sort_exports, filter_sort_types, flatten_imports,
-    sort_header,
+    ImportVis, SortSpec, filter_bar_counted, filter_sort_exports, filter_sort_types,
+    flatten_imports, sort_header,
 };
 
 pub(crate) fn fmt_va(addr: u64, bits: u32) -> String {
@@ -165,7 +165,7 @@ pub(crate) fn imports_pane(
                     });
             }
             ui.add_space(4.0);
-            filter_bar(ui, locale.t(Key::TableFilterHint), filter, shown, total);
+            filter_bar_counted(ui, locale.t(Key::TableFilterHint), filter, shown, total);
         }
     }
     out
@@ -270,7 +270,7 @@ pub(crate) fn exports_pane(
                     });
             }
             ui.add_space(4.0);
-            filter_bar(ui, locale.t(Key::TableFilterHint), filter, shown, total);
+            filter_bar_counted(ui, locale.t(Key::TableFilterHint), filter, shown, total);
         }
     }
     out
@@ -412,7 +412,7 @@ pub(crate) fn types_pane(
                 });
             }
             ui.add_space(4.0);
-            filter_bar(ui, locale.t(Key::TableFilterHint), filter, shown, total);
+            filter_bar_counted(ui, locale.t(Key::TableFilterHint), filter, shown, total);
         }
     }
     out

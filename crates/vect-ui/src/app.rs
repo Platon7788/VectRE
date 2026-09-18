@@ -39,6 +39,14 @@ use crate::worker::{Job, Msg, Worker};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Внешний отступ левой колонки от её граней (слева/справа/сверху/снизу).
+const LEFT_PAD: i8 = 6;
+/// Зазор между блоками Сегменты и Функции и между колонкой и контентом; в
+/// нём — грип «• • •» / «⋮», за него тянется сплиттер.
+const LEFT_GAP: f32 = 10.0;
+/// Радиус захвата рёбер сплиттеров — не меньше половины `LEFT_GAP`.
+const SPLIT_GRAB_RADIUS: f32 = 8.0;
+const _: () = assert!(SPLIT_GRAB_RADIUS >= LEFT_GAP / 2.0);
 
 enum Phase {
     Splash,
@@ -61,9 +69,10 @@ type SearchKey = (u64, SearchMode, String, Option<u64>);
 struct FunctionsIndex {
     image_id: u64,
     rows_version: u64,
-    /// `ViewState::len_version` при `sort.col == 3`, иначе `0`: снимки
-    /// x86-образа заполняют длины по одной, и без этой оговорки каждый кадр
-    /// автоанализа пересортировывал бы всю таблицу.
+    /// `ViewState::len_version` при сортировке по длине
+    /// (`vtable::FN_COL_LENGTH`), иначе `0`: снимки x86-образа заполняют
+    /// длины по одной, и без этой оговорки каждый кадр автоанализа
+    /// пересортировывал бы всю таблицу.
     len_version: u64,
     /// Уже нормализованный фильтр (`vtable::normalize_filter`).
     filter: String,
@@ -89,7 +98,7 @@ fn functions_index_for<'a>(
     filter: &str,
     sort: SortSpec,
 ) -> &'a [usize] {
-    let len_version = if sort.col == 3 { len_version } else { 0 };
+    let len_version = if sort.col == crate::vtable::FN_COL_LENGTH { len_version } else { 0 };
     let hit = slot.as_ref().is_some_and(|c| {
         c.image_id == image_id
             && c.rows_version == rows_version
@@ -184,6 +193,10 @@ pub struct App {
     function_sort: SortSpec,
     /// Отфильтрованные/отсортированные индексы Функций по ключу кадра.
     functions_index: Option<FunctionsIndex>,
+    /// Прямоугольники левой колонки (без зазора) и контента за последний
+    /// кадр — тестам сплиттера; в кадре не участвуют.
+    #[cfg(test)]
+    split_rects: Option<(egui::Rect, egui::Rect)>,
     import_filter: String,
     import_sort: SortSpec,
     import_collapsed: HashMap<u64, HashSet<String>>,
@@ -306,9 +319,11 @@ impl App {
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
-            // По умолчанию — по старту, как и раньше по RVA (колонка 2 из четырёх).
-            function_sort: SortSpec::new(2, true),
+            // По умолчанию — по старту (колонка 1 из трёх: Имя | Старт | Длина).
+            function_sort: SortSpec::new(1, true),
             functions_index: None,
+            #[cfg(test)]
+            split_rects: None,
             import_filter: String::new(),
             import_sort: SortSpec::new(0, true),
             import_collapsed: HashMap::new(),
@@ -1743,9 +1758,11 @@ impl App {
         // Раскладка по макету владельца (2026-09-18): верхние ряды — вкладки,
         // навигатор, чипы инструментов — идут ДО левой колонки, поэтому
         // занимают всю ширину; колонка Секции/Функции начинается под ними.
+        // Радиус захвата ребра сплиттера не меньше половины зазора `LEFT_GAP`:
+        // ребро лежит у дальнего края зазора, и захват покрывает его.
         {
             let style = ui.style_mut();
-            style.interaction.resize_grab_radius_side = 8.0;
+            style.interaction.resize_grab_radius_side = SPLIT_GRAB_RADIUS;
             style.interaction.resize_grab_radius_corner = 10.0;
         }
         egui::Panel::top("tabs_row")
@@ -1761,39 +1778,83 @@ impl App {
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.paint_tools_strip(ui));
 
-        // Без `Frame::stroke`: каждую грань колонки уже рисует сосед — рейл
-        // слева, линия ряда чипов сверху, разделитель панели справа, статус-бар
-        // снизу; рамка удваивала их в «толстые» линии.
+        // Колонка без собственной рамки и без линии-разделителя: рамки — у
+        // двух её блоков (Сегменты, Функции), а от контента её отделяет зазор
+        // `LEFT_GAP` во внешнем поле панели — такой же, как между блоками, с
+        // вертикальным грипом «⋮» по центру высоты. Зазор входит в панель,
+        // поэтому ребро сплиттера (и радиус захвата, см. выше) лежит в нём.
+        // 400 px по умолчанию и не уже 320: три колонки Функций с именем.
         let left = egui::Panel::left("left_stack")
             .resizable(true)
-            .default_size(260.0)
-            .min_size(160.0)
-            .show_separator_line(true)
-            .frame(Frame::new().fill(ground()).inner_margin(Margin::symmetric(8, 6)))
+            .default_size(400.0)
+            .min_size(320.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(ground())
+                    .inner_margin(Margin::symmetric(LEFT_PAD, LEFT_PAD))
+                    .outer_margin(Margin { right: LEFT_GAP as i8, ..Margin::ZERO }),
+            )
             .show(ui, |ui| self.left_stack(ui));
-        // Вертикальный грип «• • •» на разделителе колонка │ контент.
+        // `rect` панели включает внешнее поле — зазор; грип по его центру.
         let r = left.response.rect;
-        crate::shell::grip_dots(ui, egui::pos2(r.right(), r.center().y), false);
+        crate::shell::grip_dots(ui, egui::pos2(r.right() - LEFT_GAP / 2.0, r.center().y), false);
 
-        egui::CentralPanel::default()
+        let content = egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
+        #[cfg(test)]
+        {
+            let column =
+                egui::Rect::from_min_max(r.min, egui::pos2(r.right() - LEFT_GAP, r.bottom()));
+            self.split_rects = Some((column, content.response.rect));
+        }
+        #[cfg(not(test))]
+        drop(content);
     }
 
-    /// Левая колонка по макету: Сегменты над Функциями, горизонтальный грип
-    /// «• • •» между ними. Обе панели всегда открыты.
+    /// Левая колонка по макету: два обрамлённых блока — Сегменты над
+    /// Функциями — и зазор `LEFT_GAP` между ними с горизонтальным грипом
+    /// «• • •»; за зазор тянется сплиттер. Блок Сегментов — верхняя панель с
+    /// зазором в нижнем поле, блок Функций — весь остаток. Оба всегда открыты.
     fn left_stack(&mut self, ui: &mut Ui) {
         let header_h = crate::shell::PANEL_HEADER_H;
         let top = egui::Panel::top("segments")
             .resizable(true)
-            .default_size(180.0)
-            .min_size(header_h + 3.0 * crate::vtable::ROW_H)
-            .show_separator_line(true)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
-            .show(ui, |ui| self.sections_pane(ui));
+            .default_size(200.0)
+            .min_size(header_h + 3.0 * crate::vtable::ROW_H + LEFT_GAP)
+            .show_separator_line(false)
+            .frame(Frame::NONE.inner_margin(Margin { bottom: LEFT_GAP as i8, ..Margin::ZERO }))
+            .show(ui, |ui| self.segments_box(ui));
         let r = top.response.rect;
-        crate::shell::grip_dots(ui, egui::pos2(r.center().x, r.bottom()), true);
-        self.functions(ui);
+        crate::shell::grip_dots(ui, egui::pos2(r.center().x, r.bottom() - LEFT_GAP / 2.0), true);
+        self.functions_box(ui);
+    }
+
+    /// Блок «Сегменты»: заголовок по центру, таблица Имя | Старт.
+    fn segments_box(&mut self, ui: &mut Ui) {
+        let title = self.locale().t(Key::SectionsHeader);
+        crate::shell::pane_box(
+            ui,
+            |ui| crate::shell::pane_header(ui, title),
+            |ui| self.sections_pane(ui),
+        );
+    }
+
+    /// Блок «Функции»: заголовок «Функции    [всего/проанализировано]», поиск
+    /// и таблица до низа блока; стрелки навигации — в чипах.
+    fn functions_box(&mut self, ui: &mut Ui) {
+        let title = self.locale().t(Key::SymbolsHeader);
+        let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
+            (Some(id), Some(LoadState::Ready(rows))) => (rows.len(), self.analyzed_count(id)),
+            _ => (0, 0),
+        };
+        let count = crate::shell::functions_count_text(total, analyzed);
+        crate::shell::pane_box(
+            ui,
+            |ui| crate::shell::pane_header_split(ui, title, &count),
+            |ui| self.functions(ui),
+        );
     }
 
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
@@ -1961,10 +2022,10 @@ impl App {
         parts.join("  ·  ")
     }
 
+    /// Тело блока «Сегменты» (заголовок рисует блок): таблица Имя | Старт до
+    /// низа блока или «Нет сегментов».
     fn sections_pane(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        ui.spacing_mut().item_spacing.y = 6.0;
-        crate::shell::panel_header(ui, loc.t(Key::SectionsHeader));
         let sections = self
             .view
             .current_tab()
@@ -1972,7 +2033,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         if sections.is_empty() {
-            ui.label(RichText::new(loc.t(Key::SectionsEmpty)).size(12.0).color(muted()));
+            pane_state_line(ui, loc.t(Key::SectionsEmpty), muted());
             return;
         }
 
@@ -1989,8 +2050,10 @@ impl App {
             .striped(false)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .column(egui_extras::Column::remainder().clip(true))
-            .column(egui_extras::Column::auto().at_least(if bits == 32 { 72.0 } else { 128.0 }))
+            .column(egui_extras::Column::auto().at_least(start_col_min(bits)))
             .header(crate::vtable::HEADER_H, |mut header| {
                 header.col(|ui| {
                     crate::vtable::plain_header(ui, loc.t(Key::ColName));
@@ -2293,17 +2356,6 @@ impl App {
         }
     }
 
-    /// «Функции [всего/проанализировано]»; стрелки навигации — в чипах.
-    fn functions_header(&mut self, ui: &mut Ui) {
-        let loc = self.locale();
-        let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
-            (Some(id), Some(LoadState::Ready(rows))) => (rows.len(), self.analyzed_count(id)),
-            _ => (0, 0),
-        };
-        let title = crate::shell::functions_header_text(loc.t(Key::SymbolsHeader), total, analyzed);
-        crate::shell::panel_header(ui, &title);
-    }
-
     /// Сколько функций образа имеют снимок Ready (light или full). Считается
     /// один раз на версию карты снимков — не на каждый кадр.
     fn analyzed_count(&mut self, image_id: u64) -> usize {
@@ -2327,39 +2379,40 @@ impl App {
         n
     }
 
+    /// Тело блока «Функции» (заголовок рисует блок): состояние одной строкой
+    /// — или поиск и таблица Имя | Старт | Длина до низа блока.
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        ui.spacing_mut().item_spacing.y = 8.0;
-        self.functions_header(ui);
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
         // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
         let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
         let mut clicked = None;
         let mut double_clicked = None;
-        let mut total = 0usize;
         let mut sort = self.function_sort;
         // Строки идут вместе с id вкладки: карта хранит их на каждый образ, а
         // ключ кэша — по образу текущей вкладки.
         match self.view.current_functions_with_id() {
             None if !self.sample_analysis_open(self.view.current_tab()) => {
-                ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+                pane_state_line(ui, loc.t(Key::SampleLockedHint), muted());
             }
             None | Some((_, LoadState::Loading)) => {
+                // Воркер шлёт полный путь образа — в одну строку влезает
+                // только имя файла.
                 let detail = self
                     .analysis
                     .current
                     .as_ref()
-                    .map(|c| c.detail.clone())
+                    .map(|c| loading_line(&c.detail).to_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| loc.t(Key::FunctionsLoading).to_owned());
-                ui.label(RichText::new(detail).color(muted()));
+                pane_state_line(ui, detail, muted());
             }
             Some((_, LoadState::Failed(err))) => {
-                ui.label(RichText::new(err).color(danger()));
+                pane_state_line(ui, err, danger());
             }
             Some((image_id, LoadState::Ready(rows))) => {
-                total = rows.len();
+                let total = rows.len();
                 // Кадр не сортирует: индексы — из кэша по ключу (образ, версия
                 // строк, версия длин при сортировке по длине, фильтр, сортировка).
                 let idxs = functions_index_for(
@@ -2372,51 +2425,48 @@ impl App {
                     sort,
                 );
                 let shown = idxs.len();
-                // Фильтр — над таблицей: таблица забирает всю высоту панели, и
-                // всё, что рисуется после неё, оказывается за краем.
-                crate::vtable::filter_bar(
+                // Поиск — над таблицей: таблица забирает всю высоту блока.
+                // `shown / total` — только подсказкой поля при активном фильтре.
+                let field = crate::vtable::filter_bar(
                     ui,
                     loc.t(Key::FunctionsFilterHint),
                     &mut self.function_filter,
-                    shown,
-                    total,
                 );
-                ui.add_space(4.0);
+                if !filter.is_empty() {
+                    field.on_hover_text(format!("{shown} / {total}"));
+                }
                 if idxs.is_empty() {
-                    ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                    pane_state_line(ui, loc.t(Key::StateEmpty), muted());
                 } else {
                     crate::vtable::table_style(ui);
+                    // Имя | Старт | Длина (сегмента в таблице нет — решение
+                    // владельца). «Имя» — остаток, но не уже 140 px: правые
+                    // колонки в узкой панели схлопывали её в ноль.
                     TableBuilder::new(ui)
                         .id_salt("functions_vtable")
                         .striped(false)
                         .resizable(true)
                         .sense(Sense::click())
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .column(Column::remainder().clip(true).resizable(true))
-                        .column(Column::auto().at_least(56.0).resizable(true))
-                        .column(
-                            Column::auto()
-                                .at_least(if bits == 32 { 72.0 } else { 128.0 })
-                                .resizable(true),
-                        )
-                        .column(Column::auto().at_least(64.0))
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(0.0)
+                        .column(Column::remainder().at_least(140.0).clip(true).resizable(true))
+                        .column(Column::auto().at_least(start_col_min(bits)).resizable(true))
+                        .column(Column::auto().at_least(44.0))
                         .header(crate::vtable::HEADER_H, |mut header| {
                             header.col(|ui| {
                                 crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
                             });
                             header.col(|ui| {
+                                crate::vtable::sort_header(ui, loc.t(Key::ColStart), &mut sort, 1);
+                            });
+                            header.col(|ui| {
                                 crate::vtable::sort_header(
                                     ui,
-                                    loc.t(Key::ColSegment),
+                                    loc.t(Key::ColLength),
                                     &mut sort,
-                                    1,
+                                    crate::vtable::FN_COL_LENGTH,
                                 );
-                            });
-                            header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColStart), &mut sort, 2);
-                            });
-                            header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColLength), &mut sort, 3);
                             });
                         })
                         .body(|body| {
@@ -2428,9 +2478,6 @@ impl App {
                                 let num_color = if on { warn() } else { muted() };
                                 row.col(|ui| {
                                     ui.add(mono_cell(&fr.name, name_color));
-                                });
-                                row.col(|ui| {
-                                    ui.add(mono_cell(&fr.segment, ink_dim()));
                                 });
                                 row.col(|ui| {
                                     ui.add(mono_cell(
@@ -2466,15 +2513,6 @@ impl App {
             self.view.select_function(rva);
             self.focus_current_function();
         }
-
-        let meta = match (self.view.current_functions(), self.view.current_image()) {
-            (Some(LoadState::Ready(_)), Some(img)) if total > 0 => {
-                loc.functions_meta(total, &bits_label(img.bits))
-            }
-            (Some(LoadState::Loading), _) => loc.t(Key::FunctionsLoading).to_owned(),
-            _ => String::new(),
-        };
-        ui.label(RichText::new(meta).size(11.0).color(muted()));
     }
 
     fn workspace(&mut self, ui: &mut Ui) {
@@ -3987,6 +4025,34 @@ fn mono_cell(text: impl Into<String>, color: Color32) -> Label {
     Label::new(RichText::new(text).monospace().size(11.5).color(color)).selectable(false)
 }
 
+/// Строка состояния внутри блока («поиск функций…», имя файла, ошибка,
+/// «пусто»): одна строка с отступом от рамки, длинное — обрезается, не
+/// переносится.
+fn pane_state_line(ui: &mut Ui, text: impl Into<String>, color: Color32) {
+    Frame::NONE.inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
+        ui.add(Label::new(RichText::new(text).size(12.0).color(color)).truncate());
+    });
+}
+
+/// Минимум колонки «Старт» по разрядности: 8 hex-цифр у x86, 16 у x64.
+fn start_col_min(bits: u32) -> f32 {
+    if bits == 32 { 68.0 } else { 122.0 }
+}
+
+/// Что показать в блоке Функций, пока список ищется: worker шлёт детали
+/// вида `D:\…\lua-x64-O2.exe` — от пути остаётся имя файла; прочие детали
+/// («12 functions», «autoanalyze 0 / 3») — как есть.
+fn loading_line(detail: &str) -> &str {
+    let path = Path::new(detail);
+    let looks_like_path = path.is_absolute()
+        || detail.contains('\\')
+        || (detail.contains('/') && path.extension().is_some());
+    if looks_like_path && let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        return name;
+    }
+    detail
+}
+
 /// Maps a 0-based displayed row (when the decompile banner is still
 /// on screen) to a 1-based body line. The production C view is
 /// body-only (`c_body_only` + `displayed + 1`), so this is test-only.
@@ -4034,10 +4100,6 @@ fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
 fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     let pdb = image.with_extension("pdb");
     pdb.is_file().then_some(pdb)
-}
-
-fn bits_label(bits: u32) -> String {
-    if bits == 0 { String::new() } else { format!("x{bits}") }
 }
 
 fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
@@ -4114,6 +4176,17 @@ mod tests {
     fn classify_drop_vectre_always_opens() {
         assert_eq!(classify_drop(Path::new("foo.vectre"), true), DropAction::Open);
         assert_eq!(classify_drop(Path::new("foo.vectre"), false), DropAction::Open);
+    }
+
+    #[test]
+    fn loading_line_keeps_only_the_file_name_of_a_path() {
+        // Владелец: состояние загрузки печатало полный путь в две строки.
+        assert_eq!(loading_line(r"D:\GitHub\corpus\build\lua-x64-O2.exe"), "lua-x64-O2.exe");
+        assert_eq!(loading_line("/home/u/bin/lua.exe"), "lua.exe");
+        assert_eq!(loading_line("corpus/build/lua.exe"), "lua.exe");
+        assert_eq!(loading_line("12 functions"), "12 functions");
+        assert_eq!(loading_line("autoanalyze 0 / 3"), "autoanalyze 0 / 3");
+        assert_eq!(loading_line(""), "");
     }
 
     #[test]
@@ -4231,7 +4304,7 @@ mod tests {
             Some(LoadState::Ready(rows)) => rows.clone(),
             other => panic!("expected Ready rows, got {other:?}"),
         };
-        let by_start = SortSpec::new(2, true);
+        let by_start = SortSpec::new(1, true);
         let mut slot: Option<FunctionsIndex> = None;
         let rebuilds = |slot: &Option<FunctionsIndex>| slot.as_ref().map_or(0, |c| c.rebuilds);
 
@@ -4291,8 +4364,8 @@ mod tests {
         };
         let mut slot: Option<FunctionsIndex> = None;
         let rebuilds = |slot: &Option<FunctionsIndex>| slot.as_ref().map_or(0, |c| c.rebuilds);
-        let by_start = SortSpec::new(2, true);
-        let by_len = SortSpec::new(3, true);
+        let by_start = SortSpec::new(1, true);
+        let by_len = SortSpec::new(crate::vtable::FN_COL_LENGTH, true);
         let rows_v = view.functions_version(id);
 
         let rows = ready(&view);
@@ -4348,7 +4421,7 @@ mod tests {
     }
 
     #[test]
-    fn the_functions_table_paints_four_columns_from_the_cached_index() {
+    fn the_functions_table_paints_its_columns_from_the_cached_index() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
@@ -4379,6 +4452,126 @@ mod tests {
         assert_eq!(cached.filter, "a", "the key holds the normalized filter");
         assert_eq!(cached.sort, app.function_sort);
         assert_eq!(cached.idxs, vec![1], "'A' matches only the row named 'a'");
+    }
+
+    #[test]
+    fn the_functions_name_column_never_collapses_in_the_default_left_column() {
+        // Владелец: в панели 260 px три правые колонки съедали всю ширину, и
+        // «Имя» схлопывалась в ноль — имён не видно. Теперь колонка по
+        // умолчанию 400 px, а «Имя» не уже 140 px: имя первой строки рисуется
+        // целиком внутри своей ячейки.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(
+            crate::SCRATCH_IMAGE_ID,
+            vec![main_row().with_place(".text", Some(0x40))],
+            None,
+        );
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // Первый кадр — sizing pass таблицы; смотрим на второй, как владелец.
+        run_ui(&ctx, input(), |ui| {
+            let _ = app.ui(ui);
+        });
+        let out = ctx.run_ui(input(), |ui| {
+            let _ = app.ui(ui);
+        });
+        let names: Vec<(egui::Rect, egui::Rect, bool, String)> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "main" => {
+                    let painted: String = t.galley.rows.iter().map(|r| r.text()).collect();
+                    Some((s.shape.visual_bounding_rect(), s.clip_rect, t.galley.elided, painted))
+                }
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        assert!(
+            names.iter().any(|(bounds, clip, elided, painted)| {
+                !elided && painted == "main" && clip.contains_rect(*bounds) && clip.width() >= 140.0
+            }),
+            "the name 'main' is painted whole inside a Name cell at least 140 px wide: {names:?}"
+        );
+    }
+
+    #[test]
+    fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_grip_inside() {
+        // Владелец: вертикальный сплиттер — такой же, как горизонтальный
+        // между блоками: зазор `LEFT_GAP` без линии, в нём по центру высоты
+        // грип «⋮»; колонка и контент не пересекаются.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = app.ui(ui);
+            },
+        );
+        let circles: Vec<(egui::Pos2, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) => Some((c.center, s.shape.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        // Линия-разделитель лежала бы целиком в зазоре; линии соседей (низ
+        // ряда чипов, верх статус-бара) лишь касаются его границ.
+        let lines_in = |gap: egui::Rect| {
+            out.shapes
+                .iter()
+                .filter(|s| {
+                    matches!(s.shape, egui::Shape::LineSegment { .. })
+                        && gap.contains_rect(s.shape.visual_bounding_rect())
+                })
+                .count()
+        };
+        let (left, content) = app.split_rects.expect("the analysis shell painted");
+        let gap = egui::Rect::from_min_max(
+            egui::pos2(left.right(), left.top()),
+            egui::pos2(content.left(), left.bottom()),
+        );
+        let stray_lines = lines_in(gap);
+        out.drop_without_applying_deltas();
+
+        assert!(!left.intersects(content), "column {left:?} overlaps content {content:?}");
+        assert_eq!(content.left() - left.right(), LEFT_GAP, "{left:?} | {content:?}");
+        assert_eq!(stray_lines, 0, "no separator line in the gap");
+        let mut dots: Vec<(egui::Pos2, egui::Rect)> =
+            circles.into_iter().filter(|(_, r)| gap.contains_rect(*r)).collect();
+        assert_eq!(dots.len(), 3, "three grip dots inside the gap {gap:?}: {dots:?}");
+        dots.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let x = gap.center().x;
+        assert!(dots.iter().all(|(c, _)| (c.x - x).abs() <= 0.5), "vertical, centred: {dots:?}");
+        assert!((dots[1].0.y - gap.center().y).abs() <= 0.5, "mid-height: {dots:?}");
+        assert_eq!(dots[1].0.y - dots[0].0.y, crate::shell::GRIP_STEP);
+        assert_eq!(dots[2].0.y - dots[1].0.y, crate::shell::GRIP_STEP);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! then paints only visible rows via `body.rows`. Never push one widget per
 //! symbol.
 
-use egui::{Align, Color32, Layout, RichText, Sense, Ui};
+use egui::{Align, Color32, Layout, Margin, RichText, Sense, Ui};
 use egui_material_icons::icons::{ICON_ARROW_DROP_DOWN, ICON_ARROW_DROP_UP, ICON_SEARCH};
 
 use crate::theme::muted;
@@ -114,8 +114,15 @@ pub fn plain_header(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).size(10.5).color(muted()).strong());
 }
 
-/// IDA-style bottom filter: magnifying glass + live field + `shown / total`.
-pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String, shown: usize, total: usize) {
+/// IDA-style bottom filter of the floating tool windows (Imports / Exports /
+/// Types): magnifying glass + live field + `shown / total`.
+pub fn filter_bar_counted(
+    ui: &mut Ui,
+    hint: &str,
+    filter: &mut String,
+    shown: usize,
+    total: usize,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
@@ -131,6 +138,38 @@ pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String, shown: usize, to
             ui.label(RichText::new(count).size(11.0).color(muted()));
         });
     });
+}
+
+/// Отступ поля фильтра от рамки блока.
+const FILTER_PAD: i8 = 4;
+/// Место под лупу справа внутри поля: текст под неё не заходит.
+const FILTER_ICON_W: i8 = 20;
+
+/// Поле фильтра по макету: на всю ширину блока, лупа — справа **внутри**
+/// поля (поверх `TextEdit`, по правому краю его rect). Счётчика в строке нет —
+/// он в заголовке блока; `shown / total` вызывающий вешает подсказкой на
+/// возвращённый ответ, когда фильтр активен.
+pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Response {
+    egui::Frame::NONE
+        .inner_margin(Margin::same(FILTER_PAD))
+        .show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width())
+                    .margin(Margin { left: 4, right: FILTER_ICON_W, top: 2, bottom: 2 }),
+            );
+            let rect = resp.rect;
+            ui.painter_at(rect).text(
+                egui::pos2(rect.right() - 5.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                ICON_SEARCH.codepoint,
+                egui::FontId::new(13.0, ICON_SEARCH.font_family()),
+                muted(),
+            );
+            resp
+        })
+        .inner
 }
 
 /// Visible row in a grouped Imports table.
@@ -209,8 +248,14 @@ fn cmp_import(a: &ImportRow, b: &ImportRow, sort: SortSpec) -> std::cmp::Orderin
     if sort.asc { ord } else { ord.reverse() }
 }
 
-/// Отфильтрованные и отсортированные индексы функций: 0 — имя, 1 — сегмент,
-/// 2 — старт, 3 — длина (`None` — в конец при любом направлении).
+/// Колонка «Длина» таблицы Функций — единственная, чей порядок зависит от
+/// снимков (длины заполняются по одной).
+pub const FN_COL_LENGTH: u8 = 2;
+
+/// Отфильтрованные и отсортированные индексы функций: 0 — имя, 1 — старт,
+/// 2 — длина (`None` — в конец при любом направлении). Сегмент в строке есть
+/// (нужен листингу), но в таблице не показывается — по нему не ищут и не
+/// сортируют.
 #[must_use]
 pub fn filter_sort_functions(rows: &[FunctionRow], filter: &str, sort: SortSpec) -> Vec<usize> {
     let needle = normalize_filter(filter);
@@ -220,7 +265,6 @@ pub fn filter_sort_functions(rows: &[FunctionRow], filter: &str, sort: SortSpec)
         .filter(|(_, r)| {
             needle.is_empty()
                 || filter_matches(&r.name, &needle)
-                || filter_matches(&r.segment, &needle)
                 || filter_matches(&format!("{:x}", r.rva), &needle)
                 || filter_matches(&format!("{:X}", r.rva), &needle)
         })
@@ -230,8 +274,7 @@ pub fn filter_sort_functions(rows: &[FunctionRow], filter: &str, sort: SortSpec)
         let (ra, rb) = (&rows[a], &rows[b]);
         match sort.col {
             0 => cmp_str(&ra.name, &rb.name, sort.asc),
-            1 => cmp_str(&ra.segment, &rb.segment, sort.asc).then(ra.addr.cmp(&rb.addr)),
-            3 => match (ra.len, rb.len) {
+            FN_COL_LENGTH => match (ra.len, rb.len) {
                 (Some(x), Some(y)) => cmp_ord(&x, &y, sort.asc).then(ra.addr.cmp(&rb.addr)),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -331,17 +374,60 @@ mod tests {
     }
 
     #[test]
-    fn functions_sort_by_segment_then_start_and_unknown_length_goes_last() {
+    fn functions_sort_by_name_start_or_length_and_unknown_length_goes_last() {
+        // Колонки Функций: 0 — имя, 1 — старт, 2 — длина. Сегмента в таблице
+        // нет (решение владельца): по нему не сортируют и не ищут.
         let rows = vec![
             frow("b", ".text", 0x2000, Some(0x40)),
             frow("a", ".text", 0x1000, None),
             frow("c", ".aaz2", 0x9000, Some(0x10)),
         ];
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(1, true)), vec![2, 1, 0]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(2, false)), vec![2, 0, 1]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(3, true)), vec![2, 0, 1]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(3, false)), vec![0, 2, 1]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(0, true)), vec![1, 0, 2]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(1, true)), vec![1, 0, 2]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(1, false)), vec![2, 0, 1]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(2, true)), vec![2, 0, 1]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(2, false)), vec![0, 2, 1]);
         assert_eq!(filter_sort_functions(&rows, "9000", SortSpec::new(0, true)), vec![2]);
+        assert!(filter_sort_functions(&rows, "aaz2", SortSpec::new(0, true)).is_empty());
+    }
+
+    #[test]
+    fn filter_bar_spans_the_block_and_paints_the_magnifier_inside_the_field_on_the_right() {
+        // Макет: `[ Search 🔍 ]` — поле на всю ширину блока, лупа справа
+        // внутри поля; счётчика в строке нет — он в заголовке блока.
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let mut filter = String::new();
+        let mut field = egui::Rect::NOTHING;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(300.0);
+            field = filter_bar(ui, "name or RVA…", &mut filter).rect;
+        });
+        let icons: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == ICON_SEARCH.codepoint => {
+                    Some(s.shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect();
+        let counts = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains('/')))
+            .count();
+        out.drop_without_applying_deltas();
+        assert!(field.width() >= 280.0, "the field takes the block width: {field:?}");
+        assert_eq!(icons.len(), 1, "one magnifier: {icons:?}");
+        assert!(field.contains_rect(icons[0]), "inside the field {field:?}: {:?}", icons[0]);
+        assert!(
+            icons[0].center().x > field.center().x + 100.0,
+            "at the right edge: {:?}",
+            icons[0]
+        );
+        assert_eq!(counts, 0, "no `shown / total` in the bar");
     }
 
     #[test]
