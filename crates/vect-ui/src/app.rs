@@ -135,6 +135,9 @@ pub struct App {
     /// Честный прогресс: сколько было в очереди при старте и сколько вернулось.
     autoanalyze_total: usize,
     autoanalyze_done: usize,
+    /// Пауза автоанализа: очередь и полоса на месте, новые задания не уходят;
+    /// уже отправленные (≤ MAX_INFLIGHT) дорабатывают.
+    autoanalyze_paused: bool,
     search_in_range: bool,
     analysis: AnalysisState,
     confirm: ConfirmState,
@@ -239,6 +242,7 @@ impl App {
             autoanalyze_inflight: std::collections::HashSet::new(),
             autoanalyze_total: 0,
             autoanalyze_done: 0,
+            autoanalyze_paused: false,
             search_in_range: false,
             analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
@@ -2261,6 +2265,28 @@ impl App {
                     ) {
                         self.types_open = !self.types_open;
                     }
+                    // Пауза/продолжить автоанализ — только пока он идёт: очередь
+                    // или in-flight не пусты.
+                    let aa_active =
+                        !self.autoanalyze_queue.is_empty() || !self.autoanalyze_inflight.is_empty();
+                    let (icon, tip) = if self.autoanalyze_paused {
+                        (egui_material_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
+                    } else {
+                        (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
+                    };
+                    if tool_strip_btn(
+                        ui,
+                        icon,
+                        self.autoanalyze_paused,
+                        enabled && aa_active,
+                        tokens.warn.to_color32(),
+                        tip,
+                        "",
+                        loc.t(Key::SampleLockedHint),
+                    ) {
+                        let paused = !self.autoanalyze_paused;
+                        self.set_autoanalyze_paused(paused);
+                    }
                     // Spacer keeps the strip full-width while we add more tools later.
                     ui.allocate_exact_size(
                         egui::vec2(ui.available_width().max(0.0), 26.0),
@@ -2779,6 +2805,9 @@ impl App {
     fn kick_autoanalyze(&mut self) {
         // Phase C: feed the worker pool with several Low light snapshots at once.
         const MAX_INFLIGHT: usize = 4;
+        if self.autoanalyze_paused {
+            return;
+        }
         let mut i = 0;
         while i < self.autoanalyze_queue.len() {
             if self.autoanalyze_inflight.len() >= MAX_INFLIGHT {
@@ -2828,6 +2857,15 @@ impl App {
         }
         self.kick_autoanalyze();
         self.autoanalyze_settle();
+    }
+
+    /// Пауза не завершает автоанализ: полоса и очередь остаются, а
+    /// продолжение сразу заполняет окно in-flight.
+    fn set_autoanalyze_paused(&mut self, paused: bool) {
+        self.autoanalyze_paused = paused;
+        if !paused {
+            self.kick_autoanalyze();
+        }
     }
 
     fn report_autoanalyze_progress(&mut self) {
@@ -3838,6 +3876,40 @@ mod tests {
             snap: light_snapshot(),
         });
         assert!(app.analysis.current.is_none(), "all three done → strip finished");
+    }
+
+    #[test]
+    fn paused_autoanalyze_sends_nothing_until_resumed() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (1..=6u64)
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+
+        app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
+        assert_eq!(app.autoanalyze_inflight.len(), 4, "MAX_INFLIGHT jobs go out at once");
+        assert_eq!(app.autoanalyze_queue.len(), 2);
+
+        app.set_autoanalyze_paused(true);
+        app.handle_msg(Msg::Snapshot {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: 0x1000,
+            snap: light_snapshot(),
+        });
+        assert_eq!(app.autoanalyze_inflight.len(), 3, "the reply is counted…");
+        assert_eq!(app.autoanalyze_queue.len(), 2, "…but nothing new is sent while paused");
+        assert!(
+            app.analysis.current.is_some(),
+            "the strip stays: work is not finished, only paused"
+        );
+
+        app.set_autoanalyze_paused(false);
+        assert_eq!(app.autoanalyze_inflight.len(), 4, "resume refills the in-flight window");
+        assert_eq!(app.autoanalyze_queue.len(), 1);
     }
 
     #[test]
