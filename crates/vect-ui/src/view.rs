@@ -708,6 +708,12 @@ impl ViewState {
         self.snapshot_of(image_id, *rva)
     }
 
+    /// Список функций получен целиком (не частичный live-fill): образ открыт у воркера.
+    pub fn functions_final(&self, image_id: u64) -> bool {
+        matches!(self.functions.get(&image_id), Some(LoadState::Ready(_)))
+            && !self.functions_partial.contains(&image_id)
+    }
+
     pub fn needs_functions_load(&self, image_id: u64) -> bool {
         !self.functions.contains_key(&image_id)
             && self.images.iter().any(|img| img.image_id == image_id)

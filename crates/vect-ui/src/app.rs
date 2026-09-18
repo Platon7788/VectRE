@@ -2069,7 +2069,9 @@ impl App {
 
     /// Запросить у воркера чанки, которых нет и которые ещё не просили.
     fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
-        if !self.analysis_unlocked.contains(&image_id) {
+        // Воркер держит образ только после финального `Functions`; раньше
+        // каждый чанк вернулся бы «image is not loaded».
+        if !self.analysis_unlocked.contains(&image_id) || !self.view.functions_final(image_id) {
             return;
         }
         let names = names_va(&self.view, image_id);
@@ -2882,6 +2884,10 @@ impl App {
             }
             Msg::ListingChunk { image_id, key, lines } => {
                 self.on_listing_chunk(image_id, key, lines);
+            }
+            Msg::ListingChunkFailed { image_id, key, err } => {
+                tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
+                self.doc_requested.remove(&(image_id, key));
             }
         }
     }

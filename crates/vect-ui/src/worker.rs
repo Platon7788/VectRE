@@ -207,6 +207,13 @@ pub enum Msg {
         key: u64,
         lines: Vec<Line>,
     },
+    /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
+    /// забывает, что просил, и переспрашивает, когда снова понадобится.
+    ListingChunkFailed {
+        image_id: u64,
+        key: u64,
+        err: String,
+    },
 }
 
 struct Opened {
@@ -440,6 +447,15 @@ fn handle_job(
             if let Some(project_path) = project.as_ref() {
                 match try_load_function_index(project_path, image_id) {
                     Ok(Some(cached)) => {
+                        // Кэш экономит discovery, но не открытие: без `Opened`
+                        // у воркера каждый снимок/чанк/поиск отвечал бы
+                        // «image is not loaded» (8a9bb21).
+                        match open_slot(&path, pdb.as_deref()) {
+                            Ok(slot) => {
+                                opened.lock().expect("opened").insert(image_id, slot);
+                            }
+                            Err(err) => return Msg::Failed { image_id, rva: None, err },
+                        }
                         let _ = emit_progress(
                             msgs,
                             &wake,
@@ -571,7 +587,9 @@ fn handle_job(
                 Some(slot) => {
                     Msg::ListingChunk { image_id, key, lines: build_chunk(slot, key, &names) }
                 }
-                None => Msg::Failed { image_id, rva: None, err: "image is not loaded".into() },
+                None => {
+                    Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
+                }
             }
         }
         Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
@@ -594,6 +612,7 @@ fn handle_job(
 }
 
 enum PanicFallback {
+    ListingChunkFailed { image_id: u64, key: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -808,8 +827,8 @@ fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::SearchFailed { image_id: *image_id, seq: *seq }
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
-        Job::ListingChunk { image_id, .. } => {
-            PanicFallback::Failed { image_id: *image_id, rva: None }
+        Job::ListingChunk { image_id, key, .. } => {
+            PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
     }
 }
@@ -817,6 +836,9 @@ fn panic_fallback(job: &Job) -> PanicFallback {
 impl PanicFallback {
     fn into_msg(self, err: String) -> Msg {
         match self {
+            Self::ListingChunkFailed { image_id, key } => {
+                Msg::ListingChunkFailed { image_id, key, err }
+            }
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
@@ -1000,6 +1022,20 @@ where
         }
     }
     Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base, entry })
+}
+
+/// Открыть образ базой без discovery — для пути с кэшированным индексом.
+fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Opened, String> {
+    let shown = path.display().to_string();
+    let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
+    let pdb_bytes = match pdb {
+        Some(p) => std::fs::read(p).ok(),
+        None => vect_db::sidecar_pdb(path),
+    };
+    let (db, img) =
+        open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let bits = img.parsed(&db).bits();
+    Ok(Opened { db, img, path: shown, bits })
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
@@ -1503,6 +1539,82 @@ mod tests {
             "unknown address stays"
         );
         assert_eq!(name_targets("lea rax,[0000000140001280h]", &names), "lea rax,[busy]");
+    }
+
+    #[test]
+    fn a_chunk_for_an_image_the_worker_has_not_opened_is_refused_by_name_not_as_functions() {
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::ListingChunk { image_id: 77, key: 0x1000, names: BTreeMap::new() });
+        let msg = recv_timeout(&worker, Duration::from_secs(5)).expect("reply");
+        assert!(
+            matches!(msg, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, .. }),
+            "a chunk failure must not masquerade as a functions failure"
+        );
+    }
+
+    #[test]
+    fn a_cached_function_index_still_opens_the_image_at_the_worker() {
+        // 8a9bb21: the cached branch answered Functions from .vectre and never
+        // opened the database — every snapshot/search/chunk then failed with
+        // «image is not loaded». Snapshot after a cached load must succeed.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vect-ui-cached-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let project = dir.join("cached.vectre");
+        let _ = std::fs::remove_file(&project);
+        let p = vect_project::Project::create(&project).expect("create project");
+        let image_id = p.add_image(&path, None).expect("add image");
+        p.set_function_index(
+            image_id,
+            &vect_project::FunctionIndex {
+                bits: 64,
+                base: 0x1_4000_0000,
+                entry: None,
+                rows: vec![vect_project::FunctionIndexRow {
+                    rva: 0x1000,
+                    addr: 0x1_4000_1000,
+                    name: "busy".into(),
+                }],
+            },
+        )
+        .expect("save index");
+        drop(p);
+
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: Some(project.clone()),
+        });
+        let Msg::Functions { rows, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
+        else {
+            panic!("LoadFunctions");
+        };
+        assert_eq!(rows.len(), 1, "served from the cache");
+        worker.send(Job::Snapshot {
+            image_id,
+            addr: 0x1_4000_1000,
+            rva: 0x1000,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: true,
+            generation: 0,
+        });
+        let msg = recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot reply");
+        assert!(
+            matches!(msg, Msg::Snapshot { .. }),
+            "the image must be open at the worker after a cached load"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
