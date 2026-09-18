@@ -558,3 +558,39 @@ fn hex_row_covers_function_bytes() {
     assert!(row.ascii.chars().any(|c| c == 'H'));
     assert!(row.hex.contains("48"));
 }
+
+#[test]
+fn snapshots_version_bumps_on_every_map_change_and_not_on_selection() {
+    // Навигатор кэширует статусы колонок по этой версии: любое изменение
+    // карты снимков или списка функций обязано её поднять, выбор функции — нет.
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    let v0 = view.snapshots_version();
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+        None,
+    );
+    let v1 = view.snapshots_version();
+    assert!(v1 > v0, "functions list is part of the map");
+
+    view.select_function(0x2000);
+    assert_eq!(view.snapshots_version(), v1, "selection does not touch the map");
+
+    view.set_snapshot_loading(1, 0x1000);
+    let v2 = view.snapshots_version();
+    assert!(v2 > v1);
+    view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "l".into(), ..Default::default() });
+    let v3 = view.snapshots_version();
+    assert!(v3 > v2);
+    view.set_snapshot_failed(1, 0x2000, "nope");
+    let v4 = view.snapshots_version();
+    assert!(v4 > v3);
+    view.set_snapshot_loading(1, 0x2000);
+    view.clear_snapshot_if_loading(1, 0x2000);
+    let v5 = view.snapshots_version();
+    assert!(v5 > v4);
+    view.remove_image_tab(1);
+    assert!(view.snapshots_version() > v5);
+}

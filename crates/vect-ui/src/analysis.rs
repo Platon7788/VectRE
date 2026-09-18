@@ -11,6 +11,7 @@ use egui::{FontId, Sense, Ui};
 use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
+use crate::navmap::NavEntry;
 
 const LOG_CAP: usize = 24;
 
@@ -194,14 +195,8 @@ pub enum MapStatus {
     Ready,
     /// Last snapshot failed (decomp / cfg / …).
     Failed,
-}
-
-#[derive(Debug, Clone)]
-pub struct MapSeg {
-    pub rva: u64,
-    pub weight: f32,
-    pub status: MapStatus,
-    pub label: String,
+    /// No function starts in this column at all (navigator only).
+    Empty,
 }
 
 /// Drop filesystem paths from worker detail — the tab already shows name/path.
@@ -229,16 +224,26 @@ fn display_detail(detail: &str) -> String {
     d.to_owned()
 }
 
-/// IDA-like strip under sample tabs: analysis progress while busy, else a
-/// coarse function map with the current RVA marked.
+/// Ширина рабочей полосы навигатора при данной доступной ширине: внешний
+/// отступ [`NAV_PAD`] с двух сторон и рамка в 1 px. Одна формула для
+/// кэша (`App`) и для отрисовки, иначе они разъедутся на пиксель.
+pub(crate) fn nav_inner_width(available: f32) -> u32 {
+    (available - 2.0 * NAV_PAD - 2.0).max(0.0) as u32
+}
+
+const NAV_PAD: f32 = 4.0;
+
+/// IDA-like strip under sample tabs: analysis progress while busy, else the
+/// navigator — address space by section, one pixel column per address range,
+/// the current function marked.
 pub(crate) fn paint_ida_nav_bar(
     ui: &mut Ui,
     tokens: &Tokens,
     locale: Locale,
     state: &AnalysisState,
-    segs: &[MapSeg],
-    current_rva: Option<u64>,
-    click_rva: &mut Option<u64>,
+    nav: Option<&NavEntry>,
+    current_addr: Option<u64>,
+    click_addr: &mut Option<u64>,
 ) {
     let height = 24.0;
     let (rect, _resp) =
@@ -253,10 +258,9 @@ pub(crate) fn paint_ida_nav_bar(
         );
     }
 
-    let pad = 4.0;
     let track = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + pad, rect.top() + 4.0),
-        egui::pos2(rect.right() - pad, rect.bottom() - 4.0),
+        egui::pos2(rect.left() + NAV_PAD, rect.top() + 4.0),
+        egui::pos2(rect.right() - NAV_PAD, rect.bottom() - 4.0),
     );
 
     // Visible outer frame so the strip reads as a finite bar.
@@ -278,7 +282,7 @@ pub(crate) fn paint_ida_nav_bar(
         return;
     }
 
-    if segs.is_empty() {
+    let Some(nav) = nav.filter(|n| !n.map.bands().is_empty()) else {
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -287,50 +291,71 @@ pub(crate) fn paint_ida_nav_bar(
             tokens.muted.to_color32(),
         );
         return;
+    };
+
+    // Одна колонка = один пиксель `inner`; прогоны одного статуса — одним
+    // прямоугольником. Полосы секций разделены «делениями» цвета рамки.
+    let col_x = |x: u32| inner.left() + x as f32;
+    let painter = ui.painter();
+    for band in nav.map.bands() {
+        let mut run_start = band.x0;
+        let mut run_status =
+            nav.statuses.get(band.x0 as usize).copied().unwrap_or(MapStatus::Empty);
+        for x in band.x0..=band.x1 {
+            let status = if x < band.x1 {
+                nav.statuses.get(x as usize).copied().unwrap_or(MapStatus::Empty)
+            } else {
+                run_status // sentinel: flush below
+            };
+            if x == band.x1 || status != run_status {
+                if run_status != MapStatus::Empty {
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(col_x(run_start), inner.top()),
+                        egui::pos2(col_x(x), inner.bottom()),
+                    );
+                    painter.rect_filled(r, 0.0, map_status_color(tokens, run_status, false));
+                }
+                run_start = x;
+                run_status = status;
+            }
+        }
+        if band.x1 < nav.map.width() {
+            painter.vline(
+                col_x(band.x1) + 0.5,
+                inner.y_range(),
+                egui::Stroke::new(1.0, tokens.hair.to_color32()),
+            );
+        }
     }
 
-    let total: f32 = segs.iter().map(|s| s.weight).sum::<f32>().max(1.0);
-    let mut x = inner.left();
-    for seg in segs {
-        let ww = (inner.width() * (seg.weight / total)).max(2.0);
-        let seg_rect = egui::Rect::from_min_size(
-            egui::pos2(x, inner.top()),
-            egui::vec2(ww - 1.0, inner.height()),
-        );
-        let is_current = Some(seg.rva) == current_rva;
-        let color = map_status_color(tokens, seg.status, is_current);
-        ui.painter().rect_filled(seg_rect, 1.0, color);
-        let resp = ui.interact(seg_rect, ui.id().with(("ida_map", seg.rva)), Sense::click());
-        if resp.clicked() {
-            *click_rva = Some(seg.rva);
-        }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let tip = if seg.label.is_empty() {
-                format!("{:#x}", seg.rva)
-            } else {
-                format!("{} · {:#x}", seg.label, seg.rva)
-            };
-            resp.on_hover_text(tip);
-        }
-        x += ww;
+    let resp = ui.interact(inner, ui.id().with("ida_nav_map"), Sense::click());
+    let column_at = |pos: egui::Pos2| -> Option<u32> {
+        let x = pos.x - inner.left();
+        (x >= 0.0).then_some(x as u32)
+    };
+    if let Some(pos) = resp.hover_pos()
+        && let Some((name, addr)) = column_at(pos).and_then(|x| nav.map.addr_at(x))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let tip =
+            if name.is_empty() { format!("{addr:#x}") } else { format!("{name} · {addr:#x}") };
+        resp.clone().on_hover_text(tip);
     }
-    if let Some(rva) = current_rva {
-        let mut x = inner.left();
-        for seg in segs {
-            let ww = (inner.width() * (seg.weight / total)).max(2.0);
-            if seg.rva == rva {
-                let cx = x + ww * 0.5;
-                let tip = egui::pos2(cx, inner.top() - 1.0);
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![tip, egui::pos2(cx - 4.0, tip.y - 5.0), egui::pos2(cx + 4.0, tip.y - 5.0)],
-                    tokens.warn.to_color32(),
-                    egui::Stroke::NONE,
-                ));
-                break;
-            }
-            x += ww;
-        }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some((_, addr)) = column_at(pos).and_then(|x| nav.map.addr_at(x))
+    {
+        *click_addr = Some(addr);
+    }
+
+    if let Some(x) = current_addr.and_then(|a| nav.map.column_of(a)) {
+        let cx = col_x(x) + 0.5;
+        let tip = egui::pos2(cx, inner.top() - 1.0);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![tip, egui::pos2(cx - 4.0, tip.y - 5.0), egui::pos2(cx + 4.0, tip.y - 5.0)],
+            tokens.warn.to_color32(),
+            egui::Stroke::NONE,
+        ));
     }
 }
 
@@ -340,6 +365,7 @@ fn map_status_color(tokens: &Tokens, status: MapStatus, is_current: bool) -> egu
         MapStatus::Loading => tokens.accent.to_color32(),
         MapStatus::Ready => tokens.ok.to_color32(),
         MapStatus::Failed => tokens.warn.to_color32(),
+        MapStatus::Empty => tokens.ground.to_color32(),
     };
     if is_current { tokens.hero_crest.to_color32() } else { base }
 }

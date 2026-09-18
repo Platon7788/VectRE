@@ -22,6 +22,7 @@ use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
 use crate::nav::{NavAction, NavItem, NavState};
+use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
@@ -94,6 +95,9 @@ pub struct App {
     analysis_unlocked: HashSet<u64>,
     /// Section names from the last successful `SampleProbe` per image.
     sample_sections: HashMap<u64, Vec<crate::sample_probe::SectionInfo>>,
+    /// Навигатор текущего образа: статусы колонок считаются заново только по
+    /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
+    nav_cache: NavCache,
     /// Last section row the user clicked (for row highlight).
     selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
@@ -203,6 +207,7 @@ impl App {
             pending_autoanalyze: None,
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
+            nav_cache: NavCache::default(),
             selected_section_va: None,
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
@@ -2258,75 +2263,52 @@ impl App {
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
         let tokens = &vect_theme::NXT_DARK;
         let locale = self.locale();
-        let image_id = self.view.current_tab();
-        let mut click_rva: Option<u64> = None;
-        // Cap cells so a 50k-function driver does not allocate 50k egui hits
-        // and clone 50k names on every paint (was a major idle-CPU source).
-        const MAX_SEGS: usize = 512;
-        let segs: Vec<crate::analysis::MapSeg> = match (image_id, self.view.current_functions()) {
-            (Some(iid), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
-                let n = rows.len();
-                let step = n.div_ceil(MAX_SEGS).max(1);
-                let mut out = Vec::with_capacity((n / step) + 1);
-                let mut i = 0;
-                while i < n {
-                    let r = &rows[i];
-                    let end = (i + step).min(n);
-                    let weight = if end < n {
-                        (rows[end].rva.saturating_sub(r.rva) as f32).max(1.0)
-                    } else if i + 1 < n {
-                        (rows[n - 1].rva.saturating_sub(r.rva) as f32).max(1.0)
-                    } else {
-                        16.0
-                    };
-                    // Worst status in the bucket wins (Loading > Failed > Unknown > Ready).
-                    let mut status = crate::analysis::MapStatus::Ready;
-                    for row in &rows[i..end] {
-                        let s = match self.view.snapshot_of(iid, row.rva) {
+        let mut click_addr: Option<u64> = None;
+        let width = crate::analysis::nav_inner_width(ui.available_width());
+        let current = self.view.current_row().map(|r| r.addr);
+        let nav = match (self.view.current_tab(), self.view.current_functions()) {
+            (Some(image_id), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
+                // Секции — из пробы образа; без неё одна полоса по диапазону функций.
+                let sections: Vec<NavSection> = match self.sample_sections.get(&image_id) {
+                    Some(list) if !list.is_empty() => list
+                        .iter()
+                        .map(|s| NavSection { name: s.name.clone(), start: s.start, end: s.end })
+                        .collect(),
+                    _ => {
+                        let lo = rows.iter().map(|r| r.addr).min().unwrap_or(0);
+                        let hi = rows.iter().map(|r| r.addr).max().unwrap_or(0).saturating_add(16);
+                        vec![NavSection { name: String::new(), start: lo, end: hi }]
+                    }
+                };
+                let key = NavKey { image_id, width, version: self.view.snapshots_version() };
+                let view = &self.view;
+                let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
+                    map.column_statuses(rows.iter().map(|r| {
+                        let status = match view.snapshot_of(image_id, r.rva) {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
                             Some(LoadState::Ready(_)) => crate::analysis::MapStatus::Ready,
                             Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
                         };
-                        status = match (status, s) {
-                            (_, crate::analysis::MapStatus::Loading)
-                            | (crate::analysis::MapStatus::Loading, _) => {
-                                crate::analysis::MapStatus::Loading
-                            }
-                            (_, crate::analysis::MapStatus::Failed)
-                            | (crate::analysis::MapStatus::Failed, _) => {
-                                crate::analysis::MapStatus::Failed
-                            }
-                            (_, crate::analysis::MapStatus::Unknown)
-                            | (crate::analysis::MapStatus::Unknown, _) => {
-                                crate::analysis::MapStatus::Unknown
-                            }
-                            _ => crate::analysis::MapStatus::Ready,
-                        };
-                    }
-                    out.push(crate::analysis::MapSeg {
-                        rva: r.rva,
-                        weight,
-                        status,
-                        label: String::new(),
-                    });
-                    i = end;
-                }
-                out
+                        (r.addr, status)
+                    }))
+                });
+                Some(entry)
             }
-            _ => Vec::new(),
+            _ => None,
         };
-        let current = self.view.current_row().map(|r| r.rva);
         crate::analysis::paint_ida_nav_bar(
             ui,
             tokens,
             locale,
             &self.analysis,
-            &segs,
+            nav,
             current,
-            &mut click_rva,
+            &mut click_addr,
         );
-        if let Some(rva) = click_rva {
+        if let Some(addr) = click_addr
+            && let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva)
+        {
             let _ = self.view.select_function(rva);
         }
     }
