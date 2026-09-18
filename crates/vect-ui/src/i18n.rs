@@ -248,11 +248,8 @@ pub enum Key {
     CloseTabConfirm,
     FunctionsFilterHint,
     FunctionsLoading,
-    // `ColVa` освободился, когда Сегменты перешли на «Старт»; `ColSegment` и
-    // `ColLength` — интерфейс следующих задач ida-parity. `ALL` живёт только в
-    // тестах, поэтому непотреблённый ключ для lib — dead code.
-    #[allow(dead_code)]
-    ColVa,
+    // `ColSegment` и `ColLength` — интерфейс следующей задачи ida-parity. `ALL`
+    // живёт только в тестах, поэтому непотреблённый ключ для lib — dead code.
     #[allow(dead_code)]
     ColSegment,
     ColStart,
@@ -463,7 +460,6 @@ impl Key {
         Self::CloseTabConfirm,
         Self::FunctionsFilterHint,
         Self::FunctionsLoading,
-        Self::ColVa,
         Self::ColSegment,
         Self::ColStart,
         Self::ColLength,
@@ -588,7 +584,7 @@ impl Key {
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
             Self::SymbolsHeader => ("Функции", "Functions"),
             Self::SectionsHeader => ("Сегменты", "Segments"),
-            Self::SectionsEmpty => ("Нет секций", "No sections"),
+            Self::SectionsEmpty => ("Нет сегментов", "No segments"),
             Self::SettingsAutosave => ("Автосохранение", "Autosave"),
             Self::SettingsAutosaveDiscover => {
                 ("Индекс функций после discovery", "Function index after discovery")
@@ -742,11 +738,10 @@ impl Key {
             Self::CloseTabConfirm => ("Закрыть", "Close"),
             Self::FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
             Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
-            Self::ColVa => ("VA", "VA"),
             Self::ColSegment => ("Сегмент", "Segment"),
             Self::ColStart => ("Старт", "Start"),
             Self::ColLength => ("Длина", "Length"),
-            Self::SectionsJumpHint => ("Перейти к секции", "Go to section"),
+            Self::SectionsJumpHint => ("Перейти к сегменту", "Go to segment"),
             Self::HubSamplesPreviewHint => (
                 "Превью семплов. Принять откроет этот проект в workspace.",
                 "Sample preview. Accept opens this project in the workspace.",
@@ -884,7 +879,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 203);
+        assert_eq!(Key::ALL.len(), 202);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
