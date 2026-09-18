@@ -22,6 +22,7 @@ mod listing_view;
 mod logs;
 mod modal;
 mod nav;
+mod navmap;
 mod panic_hook;
 mod project_modal;
 mod sample_probe;

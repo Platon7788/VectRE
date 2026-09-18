@@ -261,6 +261,9 @@ pub struct ViewState {
     /// Full decompile requested for a light Ready slot — keep showing light.
     full_upgrade_pending: HashSet<(u64, u64)>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
+    /// Растёт при любом изменении карты снимков или списков функций —
+    /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
+    snapshots_version: u64,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
@@ -274,6 +277,15 @@ pub struct ViewState {
 impl ViewState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Версия карты снимков и списков функций (см. поле).
+    pub fn snapshots_version(&self) -> u64 {
+        self.snapshots_version
+    }
+
+    fn touch_map(&mut self) {
+        self.snapshots_version = self.snapshots_version.wrapping_add(1);
     }
 
     /// Без проекта — один файл, колонка библиотеки свёрнута.
@@ -337,6 +349,7 @@ impl ViewState {
         self.current_rva.remove(&image_id);
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
+        self.touch_map();
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
@@ -414,6 +427,7 @@ impl ViewState {
 
     pub fn set_functions_loading(&mut self, image_id: u64) {
         self.functions.insert(image_id, LoadState::Loading);
+        self.touch_map();
     }
 
     pub fn set_functions(
@@ -440,10 +454,12 @@ impl ViewState {
             }
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
+        self.touch_map();
     }
 
     pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.functions.insert(image_id, LoadState::Failed(err.into()));
+        self.touch_map();
     }
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
@@ -634,6 +650,7 @@ impl ViewState {
 
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {
         self.snapshots.insert((image_id, rva), LoadState::Loading);
+        self.touch_map();
     }
 
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
@@ -641,17 +658,20 @@ impl ViewState {
             self.full_upgrade_pending.remove(&(image_id, rva));
         }
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
+        self.touch_map();
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
+        self.touch_map();
     }
 
     /// Drop a Loading slot (stale interactive Snapshot after gen bump).
     pub fn clear_snapshot_if_loading(&mut self, image_id: u64, rva: u64) {
         if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Loading)) {
             self.snapshots.remove(&(image_id, rva));
+            self.touch_map();
         }
     }
 

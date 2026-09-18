@@ -1,0 +1,309 @@
+//! Модель навигатора (IDA-like map): адресное пространство образа, разложенное
+//! по секциям на пиксельные полосы, и статус каждой пиксельной колонки.
+//!
+//! Чистые функции без egui: раскладку и агрегацию можно проверить без окна.
+//! Инвариант раскладки — **ничего не выходит за `width`**: полоса, уехавшая
+//! за край формы, была багом, который этот модуль закрывает.
+
+use crate::analysis::MapStatus;
+
+/// Секция, как её видит навигатор: имя и `[start, end)` в адресах образа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavSection {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Полоса одной секции: пиксельные колонки `[x0, x1)` внутри навигатора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Band {
+    /// Индекс в исходном срезе секций.
+    pub section: usize,
+    pub x0: u32,
+    pub x1: u32,
+}
+
+/// Меньше этого секция не бывает, пока хватает ширины: иначе `.text` рядом
+/// с гигантской упакованной секцией схлопнулся бы в ноль.
+pub const MIN_BAND_PX: u32 = 24;
+/// Разделитель между полосами — «деление» навигатора.
+pub const DIVIDER_PX: u32 = 1;
+
+/// Разложить секции по `width` пикселям: по возрастанию адреса, ширина ∝
+/// размеру, но не меньше [`MIN_BAND_PX`], между полосами [`DIVIDER_PX`].
+/// Пустые секции (`end <= start`) выбрасываются. Последняя полоса кончается
+/// не позже `width` — всегда.
+pub fn layout_bands(sections: &[NavSection], width: u32) -> Vec<Band> {
+    let mut order: Vec<usize> =
+        (0..sections.len()).filter(|&i| sections[i].end > sections[i].start).collect();
+    order.sort_by_key(|&i| sections[i].start);
+    let n = order.len() as u32;
+    if n == 0 {
+        return Vec::new();
+    }
+    let dividers = DIVIDER_PX * (n - 1);
+    let available = width.saturating_sub(dividers);
+    let total: f64 = order.iter().map(|&i| (sections[i].end - sections[i].start) as f64).sum();
+    // Пока ширины хватает на минимумы — минимум каждому, остаток по размеру;
+    // иначе — поровну тем, что есть, и минимумы не обещаются.
+    let floor =
+        if available >= MIN_BAND_PX * n { MIN_BAND_PX as f64 } else { available as f64 / n as f64 };
+    let spare = (available as f64 - floor * n as f64).max(0.0);
+
+    let mut bands = Vec::with_capacity(order.len());
+    let mut cum = 0.0f64;
+    let mut x0 = 0u32;
+    for (k, &i) in order.iter().enumerate() {
+        let size = (sections[i].end - sections[i].start) as f64;
+        cum += floor + if total > 0.0 { spare * size / total } else { 0.0 };
+        // Конец полосы — от накопленной суммы, не от округлённой ширины: так
+        // ошибки округления не копятся, и последняя полоса кончается ровно на
+        // `available` (+ разделители).
+        let x1 = (cum.round() as u32).min(available) + DIVIDER_PX * k as u32;
+        let x1 = x1.max(x0).min(width);
+        bands.push(Band { section: i, x0, x1 });
+        x0 = (x1 + DIVIDER_PX).min(width);
+    }
+    bands
+}
+
+/// Навигатор фиксированной ширины: полосы секций и отображение
+/// колонка ↔ адрес. Пересчитывается только при смене ширины или секций.
+#[derive(Debug, Clone)]
+pub struct NavMap {
+    sections: Vec<NavSection>,
+    bands: Vec<Band>,
+    width: u32,
+}
+
+impl NavMap {
+    pub fn new(sections: Vec<NavSection>, width: u32) -> Self {
+        let bands = layout_bands(&sections, width);
+        Self { sections, bands, width }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn bands(&self) -> &[Band] {
+        &self.bands
+    }
+
+    /// Колонка, в которую попадает адрес, или `None` вне всех секций.
+    pub fn column_of(&self, addr: u64) -> Option<u32> {
+        let band = self.bands.iter().find(|b| {
+            let s = &self.sections[b.section];
+            (s.start..s.end).contains(&addr)
+        })?;
+        let s = &self.sections[band.section];
+        let px = (band.x1 - band.x0).max(1) as u128;
+        let off = (addr - s.start) as u128;
+        let len = (s.end - s.start) as u128;
+        let col = band.x0 as u128 + off * px / len;
+        Some((col as u32).min(band.x1.saturating_sub(1)).max(band.x0))
+    }
+
+    /// Имя секции и первый адрес диапазона колонки `x`, или `None`, если
+    /// колонка — разделитель или за последней полосой.
+    pub fn addr_at(&self, x: u32) -> Option<(&str, u64)> {
+        let band = self.bands.iter().find(|b| (b.x0..b.x1).contains(&x))?;
+        let s = &self.sections[band.section];
+        let px = (band.x1 - band.x0).max(1) as u128;
+        let len = (s.end - s.start) as u128;
+        let addr = s.start as u128 + (x - band.x0) as u128 * len / px;
+        Some((s.name.as_str(), addr as u64))
+    }
+
+    /// Статус каждой колонки: худший среди функций, начинающихся в ней
+    /// (`Loading` > `Failed` > `Unknown` > `Ready`); без функций — `Empty`.
+    pub fn column_statuses(
+        &self,
+        functions: impl Iterator<Item = (u64, MapStatus)>,
+    ) -> Vec<MapStatus> {
+        let mut out = vec![MapStatus::Empty; self.width as usize];
+        for (addr, status) in functions {
+            let Some(col) = self.column_of(addr) else { continue };
+            let slot = &mut out[col as usize];
+            *slot = worst(*slot, status);
+        }
+        out
+    }
+}
+
+/// По какому ключу навигатор считается заново: другой образ, другая ширина
+/// или изменившаяся карта снимков (`ViewState::snapshots_version`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavKey {
+    pub image_id: u64,
+    pub width: u32,
+    pub version: u64,
+}
+
+/// Готовый навигатор: раскладка и статус каждой колонки.
+#[derive(Debug, Clone)]
+pub struct NavEntry {
+    pub map: NavMap,
+    pub statuses: Vec<MapStatus>,
+}
+
+/// Кэш на один текущий образ. Раньше статусы 50k функций пересчитывались
+/// на каждый кадр — это и была «нагрузка от мыши».
+#[derive(Debug, Default)]
+pub struct NavCache {
+    key: Option<NavKey>,
+    entry: Option<NavEntry>,
+}
+
+impl NavCache {
+    /// Вернуть кэш по ключу или собрать заново: `build` получает раскладку и
+    /// отдаёт статусы колонок (`NavMap::column_statuses`).
+    pub fn get_or_build(
+        &mut self,
+        key: NavKey,
+        sections: &[NavSection],
+        build: &mut dyn FnMut(&NavMap) -> Vec<MapStatus>,
+    ) -> &NavEntry {
+        if self.key != Some(key) || self.entry.is_none() {
+            let map = NavMap::new(sections.to_vec(), key.width);
+            let statuses = build(&map);
+            self.entry = Some(NavEntry { map, statuses });
+            self.key = Some(key);
+        }
+        self.entry.as_ref().expect("entry was just built")
+    }
+}
+
+fn worst(a: MapStatus, b: MapStatus) -> MapStatus {
+    fn rank(s: MapStatus) -> u8 {
+        match s {
+            MapStatus::Loading => 4,
+            MapStatus::Failed => 3,
+            MapStatus::Unknown => 2,
+            MapStatus::Ready => 1,
+            MapStatus::Empty => 0,
+        }
+    }
+    if rank(b) > rank(a) { b } else { a }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::MapStatus;
+
+    fn sec(name: &str, start: u64, end: u64) -> NavSection {
+        NavSection { name: name.into(), start, end }
+    }
+
+    #[test]
+    fn bands_never_run_past_the_width_however_lopsided_the_sections() {
+        // .text маленький, .aaz1 гигантский и далеко — раньше это уезжало за край.
+        let sections = vec![
+            sec(".text", 0x1_0000_1000, 0x1_0010_2000),
+            sec(".rdata", 0x1_0010_2000, 0x1_0013_F000),
+            sec(".aaz1", 0x1_13C4_0000, 0x1_1F81_0000),
+        ];
+        let width = 1580;
+        let bands = layout_bands(&sections, width);
+        assert_eq!(bands.len(), 3);
+        for w in bands.windows(2) {
+            assert!(w[0].x1 + DIVIDER_PX <= w[1].x0, "bands overlap or touch: {w:?}");
+        }
+        assert!(bands.last().unwrap().x1 <= width, "{bands:?}");
+        assert!(bands.iter().all(|b| b.x1 - b.x0 >= MIN_BAND_PX), "{bands:?}");
+        // Гигантская секция шире маленькой, но не забирает всё.
+        assert!(bands[2].x1 - bands[2].x0 > bands[0].x1 - bands[0].x0);
+        assert!(bands[0].x1 - bands[0].x0 > MIN_BAND_PX);
+    }
+
+    #[test]
+    fn bands_are_ordered_by_address_not_by_input_order() {
+        let sections = vec![sec("b", 0x3000, 0x4000), sec("a", 0x1000, 0x2000)];
+        let bands = layout_bands(&sections, 200);
+        assert_eq!(bands[0].section, 1, "section `a` (lower address) comes first");
+        assert_eq!(bands[1].section, 0);
+        assert!(bands[0].x1 <= bands[1].x0);
+    }
+
+    #[test]
+    fn a_width_too_small_for_minimums_still_fits() {
+        let sections: Vec<NavSection> =
+            (0..10).map(|i| sec("s", i * 0x1000, (i + 1) * 0x1000)).collect();
+        let bands = layout_bands(&sections, 50);
+        assert_eq!(bands.len(), 10);
+        assert!(bands.last().unwrap().x1 <= 50, "{bands:?}");
+        assert!(bands.iter().all(|b| b.x1 >= b.x0), "{bands:?}");
+    }
+
+    #[test]
+    fn no_sections_means_no_bands() {
+        assert!(layout_bands(&[], 500).is_empty());
+        assert!(
+            layout_bands(&[sec("x", 0x1000, 0x1000)], 500).is_empty(),
+            "empty section is dropped"
+        );
+    }
+
+    #[test]
+    fn a_column_maps_to_an_address_inside_its_band_and_back() {
+        let sections = vec![sec(".text", 0x1000, 0x3000), sec(".data", 0x3000, 0x5000)];
+        let map = NavMap::new(sections, 400);
+        let x = map.column_of(0x2000).expect("inside .text");
+        let (name, addr) = map.addr_at(x).expect("column is on a band");
+        assert_eq!(name, ".text");
+        assert!((0x1000..0x3000).contains(&addr), "{addr:#x}");
+        assert!(map.column_of(0x9000).is_none(), "outside every section");
+        assert!(map.addr_at(map.width()).is_none(), "past the last column");
+    }
+
+    #[test]
+    fn the_cache_rebuilds_only_when_image_width_or_version_change() {
+        let mut cache = NavCache::default();
+        let builds = std::cell::Cell::new(0);
+        let mut build = |_: &NavMap| {
+            builds.set(builds.get() + 1);
+            vec![MapStatus::Empty; 10]
+        };
+        let sections = vec![sec(".text", 0x1000, 0x2000)];
+        cache.get_or_build(NavKey { image_id: 1, width: 10, version: 7 }, &sections, &mut build);
+        cache.get_or_build(NavKey { image_id: 1, width: 10, version: 7 }, &sections, &mut build);
+        assert_eq!(builds.get(), 1, "same key → cached");
+        cache.get_or_build(NavKey { image_id: 1, width: 10, version: 8 }, &sections, &mut build);
+        assert_eq!(builds.get(), 2, "map changed → rebuilt");
+        cache.get_or_build(NavKey { image_id: 1, width: 12, version: 8 }, &sections, &mut build);
+        assert_eq!(builds.get(), 3, "width changed → rebuilt");
+        cache.get_or_build(NavKey { image_id: 2, width: 12, version: 8 }, &sections, &mut build);
+        assert_eq!(builds.get(), 4, "another image → rebuilt");
+        let entry = cache.get_or_build(
+            NavKey { image_id: 2, width: 12, version: 8 },
+            &sections,
+            &mut build,
+        );
+        assert_eq!(entry.statuses.len(), 10);
+        assert_eq!(entry.map.width(), 12);
+    }
+
+    #[test]
+    fn column_status_is_the_worst_function_that_starts_there() {
+        let sections = vec![sec(".text", 0x1000, 0x1000 + 100)];
+        let map = NavMap::new(sections, 100); // 1 px ↔ 1 byte
+        let statuses = map.column_statuses(
+            [
+                (0x1000 + 10, MapStatus::Ready),
+                (0x1000 + 10, MapStatus::Failed),
+                (0x1000 + 20, MapStatus::Ready),
+                (0x1000 + 30, MapStatus::Loading),
+                (0x1000 + 30, MapStatus::Failed),
+            ]
+            .into_iter(),
+        );
+        let col = |addr: u64| map.column_of(addr).unwrap() as usize;
+        assert_eq!(statuses[col(0x1000 + 10)], MapStatus::Failed);
+        assert_eq!(statuses[col(0x1000 + 20)], MapStatus::Ready);
+        assert_eq!(statuses[col(0x1000 + 30)], MapStatus::Loading);
+        assert_eq!(statuses[col(0x1000 + 50)], MapStatus::Empty, "no function starts here");
+        assert_eq!(statuses.len(), map.width() as usize);
+    }
+}
