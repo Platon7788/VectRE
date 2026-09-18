@@ -356,7 +356,7 @@ fn handle_job(
     match job {
         Job::Open { path } => {
             let _ = emit_progress(
-                &msgs,
+                msgs,
                 &wake,
                 AnalysisTask::Open,
                 AnalysisPhase::Reading,
@@ -367,7 +367,7 @@ fn handle_job(
         }
         Job::AddImage { project, path } => {
             let _ = emit_progress(
-                &msgs,
+                msgs,
                 &wake,
                 AnalysisTask::Open,
                 AnalysisPhase::Reading,
@@ -387,7 +387,7 @@ fn handle_job(
         }
         Job::ProbeSample { image_id, path } => {
             let _ = emit_progress(
-                &msgs,
+                msgs,
                 &wake,
                 AnalysisTask::Open,
                 AnalysisPhase::Parsing,
@@ -399,13 +399,13 @@ fn handle_job(
         Job::LoadFunctions { image_id, path, pdb, overlay, project } => {
             let task = AnalysisTask::Functions { image_id };
             let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
-                let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
+                let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
             };
             if let Some(project_path) = project.as_ref() {
                 match try_load_function_index(project_path, image_id) {
                     Ok(Some(cached)) => {
                         let _ = emit_progress(
-                            &msgs,
+                            msgs,
                             &wake,
                             task,
                             AnalysisPhase::Symbols,
@@ -506,7 +506,7 @@ fn handle_job(
             // that made the bar restart on every address click after autoanalyze.
             let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                 if light {
-                    let _ = emit_progress(&msgs, &wake, task, phase, frac, detail);
+                    let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
                 }
             };
             let out = {
@@ -535,7 +535,7 @@ fn handle_job(
         Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
             let task = AnalysisTask::Search { image_id };
             let _ =
-                emit_progress(&msgs, &wake, task, AnalysisPhase::Search, Some(0.3), query.clone());
+                emit_progress(msgs, &wake, task, AnalysisPhase::Search, Some(0.3), query.clone());
             let out = {
                 let map = opened.lock().expect("opened");
                 match map.get(&image_id) {
@@ -660,8 +660,6 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
     Ok(ImageTab::from_path_with_hash(SCRATCH_IMAGE_ID, path, kind, digest))
 }
 
-/// Только magic (до 4 байт). Не `std::fs::read` всего файла.
-
 fn remove_image_from_project(project_path: &Path, image_id: u64) -> Result<(), String> {
     let project = Project::open(project_path).map_err(|e| e.to_string())?;
     project.remove_image(image_id).map_err(|e| e.to_string())
@@ -694,6 +692,7 @@ fn sniff_kind_bytes(bytes: &[u8]) -> Option<ImageKind> {
     }
 }
 
+/// Только magic (до 4 байт). Не `std::fs::read` всего файла.
 #[cfg(test)]
 fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
     let mut magic = [0u8; 4];

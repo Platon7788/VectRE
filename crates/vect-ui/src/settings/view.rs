@@ -229,13 +229,12 @@ fn show_mcp_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bool {
         );
         let mut port_str = settings.mcp.port.to_string();
         let resp = ui.add(TextEdit::singleline(&mut port_str).desired_width(72.0));
-        if resp.changed() {
-            if let Ok(p) = port_str.parse::<u16>() {
-                if p > 0 {
-                    settings.mcp.port = p;
-                    changed = true;
-                }
-            }
+        if resp.changed()
+            && let Ok(p) = port_str.parse::<u16>()
+            && p > 0
+        {
+            settings.mcp.port = p;
+            changed = true;
         }
     });
     ui.add_space(4.0);
@@ -313,11 +312,11 @@ fn path_row(
         if resp.changed() {
             changed = true;
         }
-        if ui.add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse))).clicked() {
-            if let Some(dir) = pick_directory(resolved) {
-                *value = dir.to_string_lossy().into_owned();
-                changed = true;
-            }
+        if ui.add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse))).clicked()
+            && let Some(dir) = pick_directory(resolved)
+        {
+            *value = dir.to_string_lossy().into_owned();
+            changed = true;
         }
     });
     ui.label(

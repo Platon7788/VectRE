@@ -91,7 +91,9 @@ fn hwnd_from_window(window: &Window) -> Option<HWND> {
 
 /// Last-resort error UI when the process has no console (release
 /// `windows_subsystem = "windows"`). Debug builds keep a console and
-/// skip this — `eprintln!` / tracing stay visible there.
+/// skip this — `eprintln!` / tracing stay visible there. Gated like both
+/// callers (`event_loop::report_fatal`, `panic_hook::show_windows_box`).
+#[cfg(not(debug_assertions))]
 pub(crate) fn fatal_message_box(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TASKMODAL, MB_TOPMOST, MessageBoxW,

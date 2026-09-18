@@ -104,23 +104,7 @@ fn pane_index(pane: Pane) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_tiles::{Container, LinearDir, Tile};
-
-    fn linear_panes(tree: &Tree<Pane>, id: egui_tiles::TileId) -> Option<(LinearDir, Vec<Pane>)> {
-        match tree.tiles.get(id)? {
-            Tile::Container(Container::Linear(linear)) => {
-                let mut panes = Vec::new();
-                for &child in &linear.children {
-                    match tree.tiles.get(child)? {
-                        Tile::Pane(pane) => panes.push(*pane),
-                        _ => return None,
-                    }
-                }
-                Some((linear.dir, panes))
-            }
-            _ => None,
-        }
-    }
+    use egui_tiles::Tile;
 
     #[test]
     fn default_dock_is_listing_only() {
@@ -166,6 +150,7 @@ mod tests {
         }));
     }
 
+    #[test]
     fn default_tree_json_roundtrips() {
         let original = default_tree();
         let json = to_json(&original).expect("serialize");

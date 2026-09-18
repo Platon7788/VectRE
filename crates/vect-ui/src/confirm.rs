@@ -209,10 +209,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn confirm_constants() {
-        assert!(SIZE[0] > 0.0 && SIZE[1] > 0.0);
-    }
+    const _: () = assert!(SIZE[0] > 0.0 && SIZE[1] > 0.0, "confirm window has positive size");
 
     #[test]
     fn only_kind_is_exit_app_or_close_tab() {

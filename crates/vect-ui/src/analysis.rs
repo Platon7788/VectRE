@@ -421,7 +421,7 @@ fn paint_busy_pipeline(
         } else if i == cur_idx {
             painter.rect_filled(cell, 1.0, tokens.hair.to_color32());
             // Intra-phase fill from worker frac, with a small time creep so it never looks frozen.
-            let creep = ((elapsed * 0.04) % 0.25) as f32;
+            let creep = elapsed * 0.04 % 0.25;
             let fill_t = (cur.frac + creep).clamp(0.08, 0.98);
             let fill = egui::Rect::from_min_size(
                 cell.min,

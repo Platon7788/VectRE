@@ -476,11 +476,11 @@ impl App {
                 self.project_modal.rename_to.clear();
             }
             ProjectAction::AddSample => {
-                if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
-                    if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
-                        tracing::info!(path = %path.display(), "hub: add sample");
-                        self.queue_add_image(project, path);
-                    }
+                if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir())
+                    && let Some(project) = self.view.project_path().map(Path::to_path_buf)
+                {
+                    tracing::info!(path = %path.display(), "hub: add sample");
+                    self.queue_add_image(project, path);
                 }
             }
             ProjectAction::AddSamples => {
@@ -988,12 +988,12 @@ impl App {
         );
         self.import_filter = filter;
         self.import_sort = sort;
-        if let Some(lib) = out.toggle_lib {
-            if let Some(id) = self.view.current_tab() {
-                let set = self.import_collapsed.entry(id).or_default();
-                if !set.remove(&lib) {
-                    set.insert(lib);
-                }
+        if let Some(lib) = out.toggle_lib
+            && let Some(id) = self.view.current_tab()
+        {
+            let set = self.import_collapsed.entry(id).or_default();
+            if !set.remove(&lib) {
+                set.insert(lib);
             }
         }
         if let Some(addr) = out.selected {
@@ -1310,13 +1310,11 @@ impl App {
             self.analysis_unlocked.insert(id);
             tracing::info!(image_id = id, autoanalyze, "sample analysis unlocked");
         }
-        if autoanalyze {
-            if let Some(id) = image_id {
-                if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
-                    self.enqueue_autoanalyze(id);
-                } else {
-                    self.pending_autoanalyze = Some(id);
-                }
+        if autoanalyze && let Some(id) = image_id {
+            if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
+                self.enqueue_autoanalyze(id);
+            } else {
+                self.pending_autoanalyze = Some(id);
             }
         }
     }
@@ -1689,18 +1687,16 @@ impl App {
                 if ui
                     .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenProject)))
                     .clicked()
+                    && let Some(path) = pick_vectre_file(&self.settings.resolved_projects_dir())
                 {
-                    if let Some(path) = pick_vectre_file(&self.settings.resolved_projects_dir()) {
-                        self.queue_open(path);
-                    }
+                    self.queue_open(path);
                 }
                 if ui
                     .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenFile)))
                     .clicked()
+                    && let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir())
                 {
-                    if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
-                        self.queue_open(path);
-                    }
+                    self.queue_open(path);
                 }
             });
 
@@ -2498,10 +2494,10 @@ impl App {
                         skip.insert(i);
                     }
                 }
-                Msg::Snapshot { image_id, rva, .. } => {
-                    if snaps.get(&(*image_id, *rva)).copied() != Some(i) {
-                        skip.insert(i);
-                    }
+                Msg::Snapshot { image_id, rva, .. }
+                    if snaps.get(&(*image_id, *rva)).copied() != Some(i) =>
+                {
+                    skip.insert(i);
                 }
                 _ => {}
             }
@@ -2544,11 +2540,11 @@ impl App {
                 self.sample_offer = None;
                 self.hold_functions_load = false;
                 self.pending_autoanalyze = None;
-                if let Some(id) = self.pending_hub_sample.take() {
-                    if let Some(img) = images.into_iter().find(|img| img.image_id == id) {
-                        self.view.push_image_ex(img, true);
-                        self.activate_sample(id);
-                    }
+                if let Some(id) = self.pending_hub_sample.take()
+                    && let Some(img) = images.into_iter().find(|img| img.image_id == id)
+                {
+                    self.view.push_image_ex(img, true);
+                    self.activate_sample(id);
                 }
             }
             Msg::OpenedScratch { image } => {
@@ -2614,10 +2610,10 @@ impl App {
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
-                if let Some(offer) = self.sample_offer.as_mut() {
-                    if offer.image_id == image_id {
-                        offer.function_count = Some(n);
-                    }
+                if let Some(offer) = self.sample_offer.as_mut()
+                    && offer.image_id == image_id
+                {
+                    offer.function_count = Some(n);
                 }
                 if self.settings.application.autosave_functions_after_discover {
                     self.persist_function_index(image_id);
@@ -3248,16 +3244,15 @@ fn c_pane(
                             let resp = egui_extras::syntax_highlighting::code_view_ui(
                                 ui, &theme, body, "c",
                             );
-                            if resp.clicked() {
-                                if let Some(pos) = resp.interact_pointer_pos() {
-                                    let row_h =
-                                        ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
-                                    let displayed =
-                                        ((pos.y - resp.rect.top()) / row_h).floor().max(0.0)
-                                            as usize;
-                                    // Body-only view: display row 0 → body line 1.
-                                    *click = Some(displayed as u32 + 1);
-                                }
+                            if resp.clicked()
+                                && let Some(pos) = resp.interact_pointer_pos()
+                            {
+                                let row_h =
+                                    ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+                                let displayed =
+                                    ((pos.y - resp.rect.top()) / row_h).floor().max(0.0) as usize;
+                                // Body-only view: display row 0 → body line 1.
+                                *click = Some(displayed as u32 + 1);
                             }
                         });
                 });
@@ -3344,11 +3339,11 @@ fn cfg_edge_color(kind: crate::view::CfgEdgeKind) -> egui::Color32 {
     }
 }
 
-fn block_lines<'a>(
-    insns: &'a [crate::view::ListingInsn],
+fn block_lines(
+    insns: &[crate::view::ListingInsn],
     start: u64,
     end: u64,
-) -> Vec<&'a crate::view::ListingInsn> {
+) -> Vec<&crate::view::ListingInsn> {
     insns.iter().filter(|i| i.addr >= start && i.addr < end).take(CFG_MAX_LINES).collect()
 }
 
@@ -3613,6 +3608,9 @@ fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
     })
 }
 
+// Долг cleanup 2026-09-18: параметры кнопки надо свернуть в структуру,
+// это отдельная правка.
+#[allow(clippy::too_many_arguments)]
 fn tool_strip_btn(
     ui: &mut Ui,
     icon: egui_material_icons::MaterialIcon,

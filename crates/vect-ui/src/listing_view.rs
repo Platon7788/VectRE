@@ -273,10 +273,11 @@ fn parse_flow(text: &str) -> Option<(ArcKind, u64)> {
     let mut last = None;
     for part in t.split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X') {
         let p = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")).unwrap_or(part);
-        if p.len() >= 4 && p.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Ok(v) = u64::from_str_radix(p, 16) {
-                last = Some(v);
-            }
+        if p.len() >= 4
+            && p.chars().all(|c| c.is_ascii_hexdigit())
+            && let Ok(v) = u64::from_str_radix(p, 16)
+        {
+            last = Some(v);
         }
     }
     last.map(|t| (kind, t))
