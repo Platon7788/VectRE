@@ -170,7 +170,8 @@ pub fn show(
                     let on = selected.contains(&snap_idx);
                     let resp = row(ui, tokens, entry, row_idx, on);
                     if resp.clicked() {
-                        let (ctrl, shift) = ui.ctx().input(|i| (i.modifiers.command, i.modifiers.shift));
+                        let (ctrl, shift) =
+                            ui.ctx().input(|i| (i.modifiers.command, i.modifiers.shift));
                         clicked = Some((row_idx, snap_idx, ctrl, shift));
                     }
                 }
@@ -281,9 +282,12 @@ fn row(
         ui.painter().rect_filled(row_rect, 0, stripe_bg);
     }
 
-    let hover_text = format!("{}
+    let hover_text = format!(
+        "{}
 
-{}", entry.target, entry.message);
+{}",
+        entry.target, entry.message
+    );
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = CELL_GAP;
@@ -309,9 +313,7 @@ fn row(
         ui.add_sized(
             [COL_TARGET, ROW_HEIGHT],
             Label::new(
-                RichText::new(target_short)
-                    .font(FontId::proportional(11.0))
-                    .color(target_color),
+                RichText::new(target_short).font(FontId::proportional(11.0)).color(target_color),
             )
             .truncate(),
         );
@@ -407,12 +409,8 @@ impl ConsoleState {
         let Some(path) = self.autosave_path.clone() else {
             return;
         };
-        let body: String = self
-            .cached
-            .iter()
-            .map(|e| format_entry_line(e))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let body: String =
+            self.cached.iter().map(|e| format_entry_line(e)).collect::<Vec<_>>().join("\n");
         if let Err(err) = std::fs::write(&path, body) {
             tracing::warn!(error = %err, path = %path.display(), "log autosave failed");
             return;
@@ -420,7 +418,6 @@ impl ConsoleState {
         self.autosave_written_rev = rev;
     }
 }
-
 
 fn short_target<'a>(
     target: &'a str,

@@ -98,11 +98,7 @@ fn probe_minidump(
             .sections()
             .iter()
             .take(32)
-            .map(|s| SectionInfo {
-                name: s.name.clone(),
-                start: s.start,
-                end: s.end,
-            })
+            .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
             .collect(),
         pdb,
         version: VersionInfo::default(),
@@ -141,11 +137,7 @@ fn probe_pe(
                 .sections()
                 .iter()
                 .take(32)
-                .map(|s| SectionInfo {
-                    name: s.name.clone(),
-                    start: s.start,
-                    end: s.end,
-                })
+                .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
                 .collect(),
             Err(_) => info
                 .section_names

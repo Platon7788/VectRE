@@ -168,10 +168,7 @@ fn show_program_tab(ui: &mut Ui, tokens: &Tokens, settings: &mut Settings) -> bo
     );
     ui.add_space(12.0);
     if ui
-        .checkbox(
-            &mut settings.application.autosave_logs,
-            loc.t(Key::SettingsAutosaveLogs),
-        )
+        .checkbox(&mut settings.application.autosave_logs, loc.t(Key::SettingsAutosaveLogs))
         .changed()
     {
         changed = true;

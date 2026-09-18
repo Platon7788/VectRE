@@ -761,11 +761,8 @@ impl App {
         let mut click: Option<u32> = None;
         let title = match self.view.current_row() {
             Some(row) => {
-                let name = if row.name.is_empty() {
-                    format!("{:#x}", row.addr)
-                } else {
-                    row.name.clone()
-                };
+                let name =
+                    if row.name.is_empty() { format!("{:#x}", row.addr) } else { row.name.clone() };
                 format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneC))
             }
             None => locale.t(Key::PaneC).to_owned(),
@@ -786,11 +783,7 @@ impl App {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     &title,
-                    crate::modal::TitleOpts {
-                        area_id,
-                        show_minimize: true,
-                        minimized,
-                    },
+                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
                 );
                 if hit.close {
                     is_open = false;
@@ -799,17 +792,15 @@ impl App {
                     toggle_min = true;
                 }
                 if !minimized {
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            c_pane(
-                                ui,
-                                &self.view,
-                                locale,
-                                &mut click,
-                                self.sample_analysis_open(self.view.current_tab()),
-                            );
-                        });
+                    Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                        c_pane(
+                            ui,
+                            &self.view,
+                            locale,
+                            &mut click,
+                            self.sample_analysis_open(self.view.current_tab()),
+                        );
+                    });
                 }
             },
         );
@@ -2358,10 +2349,7 @@ impl App {
 
     fn image_tabs(&mut self, ui: &mut Ui) {
         let current = self.view.current_tab();
-        let project_tip = self
-            .view
-            .project_path()
-            .map(|p| p.display().to_string());
+        let project_tip = self.view.project_path().map(|p| p.display().to_string());
         let tabs: Vec<(u64, String, &'static str, bool, String)> = self
             .view
             .images()
@@ -2372,13 +2360,7 @@ impl App {
                     ImageKind::Minidump => "dmp",
                 };
                 let unlocked = self.analysis_unlocked.contains(&img.image_id);
-                (
-                    img.image_id,
-                    img.name.clone(),
-                    kind,
-                    unlocked,
-                    img.path.display().to_string(),
-                )
+                (img.image_id, img.name.clone(), kind, unlocked, img.path.display().to_string())
             })
             .collect();
         Frame::new()
@@ -2416,7 +2398,7 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     // Name / kind activate the tab — do NOT put Sense::click on the
                                     // whole Frame (that overlays the × and kills hover + clicks).
-                                                                        let title_tip = match project_tip.as_ref() {
+                                    let title_tip = match project_tip.as_ref() {
                                         Some(proj) => format!("{proj}\n{sample_path}"),
                                         None => sample_path.clone(),
                                     };
@@ -2443,8 +2425,10 @@ impl App {
                                     // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
                                     // chrome does not reflow.
                                     let close_size = egui::vec2(24.0, 24.0);
-                                    let (close_rect, close) = ui.allocate_exact_size(close_size, Sense::click());
-                                    let close = close.on_hover_text(self.locale().t(Key::CloseTabTitle));
+                                    let (close_rect, close) =
+                                        ui.allocate_exact_size(close_size, Sense::click());
+                                    let close =
+                                        close.on_hover_text(self.locale().t(Key::CloseTabTitle));
                                     let glyph = if close.hovered() { 20.0 } else { 16.0 };
                                     let icon = egui_material_icons::icons::ICON_CLOSE;
                                     ui.painter().text(
@@ -2457,7 +2441,6 @@ impl App {
                                     if close.clicked() {
                                         close_id = Some(*id);
                                     }
-
                                 });
                             });
                         if on {
@@ -3020,13 +3003,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             }
             Pane::Hex => {
                 Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    hex_pane(
-                        ui,
-                        self.view,
-                        self.locale,
-                        &mut self.click_hex,
-                        self.analysis_open,
-                    )
+                    hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open)
                 });
             }
         }
@@ -3273,12 +3250,11 @@ fn c_pane(
                             );
                             if resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
-                                    let row_h = ui
-                                        .text_style_height(&egui::TextStyle::Monospace)
-                                        .max(1.0);
-                                    let displayed = ((pos.y - resp.rect.top()) / row_h)
-                                        .floor()
-                                        .max(0.0) as usize;
+                                    let row_h =
+                                        ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+                                    let displayed =
+                                        ((pos.y - resp.rect.top()) / row_h).floor().max(0.0)
+                                            as usize;
                                     // Body-only view: display row 0 → body line 1.
                                     *click = Some(displayed as u32 + 1);
                                 }
@@ -4056,8 +4032,6 @@ mod tests {
     fn run_ui(ctx: &egui::Context, input: egui::RawInput, add: impl FnMut(&mut Ui)) {
         ctx.run_ui(input, add).drop_without_applying_deltas();
     }
-
-
 
     #[test]
     fn pointer_click_c_line_three_calls_select_c_line() {

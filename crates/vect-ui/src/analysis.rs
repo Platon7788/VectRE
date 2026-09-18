@@ -204,7 +204,6 @@ pub struct MapSeg {
     pub label: String,
 }
 
-
 /// Drop filesystem paths from worker detail — the tab already shows name/path.
 fn display_detail(detail: &str) -> String {
     let d = detail.trim();
@@ -371,8 +370,7 @@ fn paint_busy_pipeline(
         }
         let secs = cur.started.elapsed().as_secs();
         let shown = display_detail(&cur.detail);
-        let detail_bit =
-            if shown.is_empty() { String::new() } else { format!(" · {shown}") };
+        let detail_bit = if shown.is_empty() { String::new() } else { format!(" · {shown}") };
         let label = if secs < 1 {
             format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
         } else {
@@ -462,11 +460,7 @@ fn paint_busy_pipeline(
     }
     let secs = cur.started.elapsed().as_secs();
     let shown = display_detail(&cur.detail);
-    let detail_bit = if shown.is_empty() {
-        String::new()
-    } else {
-        format!(" · {shown}")
-    };
+    let detail_bit = if shown.is_empty() { String::new() } else { format!(" · {shown}") };
     let label = if secs < 1 {
         format!("{} · {}{detail_bit}", locale.t(Key::AnalysisBusy), locale.t(cur.phase.key()))
     } else {

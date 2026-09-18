@@ -68,10 +68,7 @@ pub(crate) fn load(json: &str) -> Tree<Pane> {
 fn should_migrate_tool_panes_out_of_dock(tree: &Tree<Pane>) -> bool {
     use egui_tiles::Tile;
     tree.tiles.tiles().any(|tile| {
-        matches!(
-            tile,
-            Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex) | Tile::Pane(Pane::C)
-        )
+        matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex) | Tile::Pane(Pane::C))
     })
 }
 
@@ -164,14 +161,9 @@ mod tests {
             Some(Tile::Pane(Pane::Listing)) => {}
             other => panic!("expected Listing-only root, got {other:?}"),
         }
-        assert!(
-            !migrated.tiles.tiles().any(|tile| {
-                matches!(
-                    tile,
-                    Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex) | Tile::Pane(Pane::C)
-                )
-            })
-        );
+        assert!(!migrated.tiles.tiles().any(|tile| {
+            matches!(tile, Tile::Pane(Pane::Graph) | Tile::Pane(Pane::Hex) | Tile::Pane(Pane::C))
+        }));
     }
 
     fn default_tree_json_roundtrips() {

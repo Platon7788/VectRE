@@ -553,10 +553,7 @@ fn show_samples_pane(
                             if is_workspace {
                                 action = ProjectAction::SelectSample(row.id);
                             } else if let Some(path) = focused.clone() {
-                                action = ProjectAction::OpenAndSelect {
-                                    path,
-                                    sample: row.id,
-                                };
+                                action = ProjectAction::OpenAndSelect { path, sample: row.id };
                             }
                         }
                         resp.on_hover_text(locale.t(Key::HubSampleDblOpen));
