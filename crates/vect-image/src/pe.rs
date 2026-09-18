@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rdex::pe_image::PeImage;
 
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
@@ -68,23 +70,48 @@ impl Image {
     /// Предпочитаемая база — намеренно: аналитик смотрит на адреса из образа, и
     /// молча переехавший образ печатал бы адреса, не совпадающие ни с чем.
     ///
-    /// Сигнатура `MDMP` идёт в rdex [`MinidumpLoader`](rdex::MinidumpLoader);
-    /// всё остальное — PE, включая `.sys` (подсистема Native).
+    /// Байты, не путь: PE, включая `.sys` (подсистема Native). Сигнатура
+    /// `MDMP` — отказ по имени: дамп открывается через
+    /// [`open_path`](Self::open_path).
     pub fn open(file: &[u8]) -> Result<Self, ImageError> {
         Self::open_bytes(file)
     }
 
-    /// То же, что [`open`](Self::open): байты, не путь.
-    pub fn open_bytes(file: &[u8]) -> Result<Self, ImageError> {
-        if file.starts_with(MINIDUMP_MAGIC) {
-            Self::open_minidump(file)
-        } else {
-            Self::open_pe(file)
+    /// Основной вход. `MDMP` → rdex `MinidumpLoader::load(path)`: файл
+    /// отображается, не копируется. Иначе — PE: файл читается целиком и
+    /// разбирается `PeImage::load`, как из байтов.
+    pub fn open_path(path: &Path) -> Result<Self, ImageError> {
+        let mut magic = [0u8; 4];
+        let sniff = std::fs::File::open(path).and_then(|mut f| {
+            use std::io::Read as _;
+            f.read_exact(&mut magic)
+        });
+        if let Err(e) = sniff {
+            return Err(ImageError::NotAPe(format!("reading {}: {e}", path.display())));
         }
+        if &magic == MINIDUMP_MAGIC {
+            return Self::open_minidump_path(path);
+        }
+        let file = std::fs::read(path)
+            .map_err(|e| ImageError::NotAPe(format!("reading {}: {e}", path.display())))?;
+        Self::open_pe(&file)
     }
 
-    fn open_minidump(file: &[u8]) -> Result<Self, ImageError> {
-        let (dump, sections, modules) = minidump::open(file)?;
+    /// То же, что [`open`](Self::open): байты, не путь. Дамп из байтов не
+    /// открывается — rdex отображает файл, а копировать дамп в память ради
+    /// разбора значило бы ровно то, от чего эта стадия ушла.
+    pub fn open_bytes(file: &[u8]) -> Result<Self, ImageError> {
+        if file.starts_with(MINIDUMP_MAGIC) {
+            return Err(ImageError::NotAMinidump(
+                "a minidump is opened by path (Image::open_path): rdex maps the file, it does not copy it"
+                    .into(),
+            ));
+        }
+        Self::open_pe(file)
+    }
+
+    fn open_minidump_path(path: &Path) -> Result<Self, ImageError> {
+        let (dump, sections, modules) = minidump::open_path(path)?;
         let mut image = Self {
             inner: Inner::Dump(dump),
             sections,
@@ -94,8 +121,31 @@ impl Image {
             diagnostics: Vec::new(),
         };
         image.exports = image.dump_exports();
-        // задача 4: .pdata модулей — rdex по памяти дампа
+        let (bounds, diagnostics) = image.dump_bounds();
+        image.bounds = bounds;
+        image.diagnostics = diagnostics;
         Ok(image)
+    }
+
+    /// `.pdata` каждого модуля дампа, у которого захвачена заголовочная
+    /// страница. Модуль без неё пропускается молча: `MiniDumpNormal` страниц
+    /// модулей не пишет вовсе, и сотня «does not begin with MZ» была бы
+    /// шумом. В диагностику попадает только таблица, которая есть и отвергнута.
+    fn dump_bounds(&self) -> (Vec<FunctionBounds>, Vec<String>) {
+        let Inner::Dump(dump) = &self.inner else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut bounds = Vec::new();
+        let mut diagnostics = Vec::new();
+        for m in &self.modules {
+            if self.bytes_at(m.base, 2) != Some(b"MZ") {
+                continue;
+            }
+            let read = directories::bounds_of_dump_module(dump.memory(), &m.name, m.base);
+            bounds.extend(read.items);
+            diagnostics.extend(read.refused);
+        }
+        (bounds, diagnostics)
     }
 
     /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`

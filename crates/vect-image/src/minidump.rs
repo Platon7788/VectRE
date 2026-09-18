@@ -1,40 +1,31 @@
 //! Minidump как read-only [`Image`](crate::Image) через публичный загрузчик rdex.
 //!
-//! `MinidumpLoader` открывает файл. [`Image::open`](crate::Image::open)
-//! принимает байты, поэтому дамп пишется во временный файл на время разбора,
-//! захваченные диапазоны копируются, файл не переживает `open`. Страницы,
-//! которых в дампе нет, в диапазонах отсутствуют: [`bytes_at`](crate::Image::bytes_at)
-//! возвращает `None`, не выдумывает нули и не виснет.
+//! `MinidumpLoader::load(path)` отображает файл (mmap) и отдаёт `VmMemory` —
+//! `Arc<dyn MemoryTrait + Send + Sync + 'static>`, — которая держит отображение
+//! живым дольше загрузчика. Байты не копируются: каждый диапазон — срез в
+//! файл. Страницы, которых в дампе нет, в диапазонах отсутствуют:
+//! [`bytes_at`](crate::Image::bytes_at) возвращает `None`, не выдумывает
+//! нули и не виснет. Пересечение диапазонов отвергает сам загрузчик.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use rdex::minidump_loader::MinidumpLoader;
-use rdex::minidump_memory::MinidumpMemory;
-use rdex::process_trait::{ProcessArchitecture, ProcessTrait};
+use rdex::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
 use remu64::Permission;
+use remu64::memory::MemoryTrait;
 
 use crate::pe::{ImageError, Module, Section};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Captured dump memory, sparse: one range per minidump memory descriptor.
+/// Память дампа как её отдал rdex, плюс то, что образу нужно знать о ней.
 pub(crate) struct DumpImage {
-    ranges: Vec<MappedRange>,
+    memory: VmMemory,
     bits: u32,
     base: u64,
     end: u64,
     entry_point: Option<u64>,
-}
-
-struct MappedRange {
-    start: u64,
-    bytes: Vec<u8>,
-}
-
-impl MappedRange {
-    fn end(&self) -> Option<u64> {
-        self.start.checked_add(self.bytes.len() as u64)
-    }
+    /// Сумма длин захваченных диапазонов — потолок для reader'а экспортов
+    /// модулей (`PeView::cap`).
+    captured_len: usize,
 }
 
 impl DumpImage {
@@ -55,46 +46,34 @@ impl DumpImage {
     }
 
     pub(crate) fn captured_len(&self) -> usize {
-        self.ranges.iter().map(|r| r.bytes.len()).sum()
+        self.captured_len
     }
 
+    /// Память для читателей rdex по адресу (`.pdata` модуля).
+    pub(crate) fn memory(&self) -> &dyn MemoryTrait {
+        &*self.memory
+    }
+
+    /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
+    /// захваченного диапазона. Регион `MinidumpMemory` — это один диапазон
+    /// дампа, так что дырка между страницами — `None`.
     pub(crate) fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
         let end = addr.checked_add(len as u64)?;
-        let range = self.range_containing(addr)?;
-        let range_end = range.end()?;
-        if end > range_end {
+        let region = self.memory.find_region(addr)?;
+        let region_end = region.address.checked_add(region.data.len() as u64)?;
+        if end > region_end {
             return None;
         }
-        let off = usize::try_from(addr - range.start).ok()?;
-        Some(&range.bytes[off..off + len])
-    }
-
-    fn range_containing(&self, addr: u64) -> Option<&MappedRange> {
-        let i = self.ranges.partition_point(|r| r.start <= addr);
-        let i = i.checked_sub(1)?;
-        let range = self.ranges.get(i)?;
-        let range_end = range.end()?;
-        (addr < range_end).then_some(range)
+        let off = usize::try_from(addr - region.address).ok()?;
+        region.data.get(off..off.checked_add(len)?)
     }
 }
 
-/// Parse a minidump through [`MinidumpLoader`], then copy mapped bytes out.
-pub(crate) fn open(bytes: &[u8]) -> Result<(DumpImage, Vec<Section>, Vec<Module>), ImageError> {
-    let path = write_temp(bytes)?;
-    let loaded = (|| {
-        let loader =
-            MinidumpLoader::load(&path).map_err(|e| ImageError::NotAMinidump(e.to_string()))?;
-        from_loader(&loader)
-    })();
-    let _ = std::fs::remove_file(&path);
-    loaded
-}
-
-fn write_temp(bytes: &[u8]) -> Result<std::path::PathBuf, ImageError> {
-    let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("vect-image-{}-{n}.dmp", std::process::id()));
-    std::fs::write(&path, bytes).map_err(|e| ImageError::NotAMinidump(e.to_string()))?;
-    Ok(path)
+/// Открыть дамп по пути через [`MinidumpLoader`].
+pub(crate) fn open_path(path: &Path) -> Result<(DumpImage, Vec<Section>, Vec<Module>), ImageError> {
+    let loader = MinidumpLoader::load(path)
+        .map_err(|e| ImageError::NotAMinidump(format!("{}: {e:#}", path.display())))?;
+    from_loader(&loader)
 }
 
 fn from_loader(
@@ -108,53 +87,42 @@ fn from_loader(
         }
     };
 
+    // `list_modules`, не `find_module_for_address`: у последнего третий
+    // элемент — offset, не size (handoff §1.1).
     let modules: Vec<Module> = loader
         .list_modules()
         .into_iter()
         .map(|(name, base, size)| Module { name, base, size })
         .collect();
 
-    let memory = MinidumpMemory::new(loader.get_dump());
-    let mut ranges: Vec<MappedRange> = Vec::new();
-    let mut sections: Vec<Section> = Vec::new();
-    for region in memory.regions() {
-        if region.data.is_empty() {
+    let memory: VmMemory = loader
+        .create_memory()
+        .map_err(|e| ImageError::NotAMinidump(format!("mapping the dump's memory: {e:#}")))?;
+
+    let mut ranges = loader.captured_ranges();
+    ranges.sort_unstable();
+    let mut sections: Vec<Section> = Vec::with_capacity(ranges.len());
+    let mut captured_len = 0usize;
+    for &(start, end) in &ranges {
+        if end <= start {
             continue;
         }
-        let start = region.address;
-        let end = start.checked_add(region.data.len() as u64).ok_or_else(|| {
-            ImageError::NotAMinidump("captured range ends past the address space".into())
-        })?;
-        let executable = region.permissions.contains(Permission::EXEC);
+        let executable =
+            memory.permissions(start).map(|p| p.contains(Permission::EXEC)).unwrap_or(false);
         let name = modules
             .iter()
             .find(|m| m.size != 0 && start >= m.base && start < m.base.saturating_add(m.size))
             .map(|m| file_name_of(&m.name).to_string())
             .unwrap_or_default();
         sections.push(Section { name, start, end, executable });
-        ranges.push(MappedRange { start, bytes: region.data.to_vec() });
-    }
-    ranges.sort_by_key(|r| r.start);
-    sections.sort_by_key(|s| s.start);
-
-    // Overlap would make `bytes_at` and the page map lie; refuse rather than
-    // pick a winner. Adjacent ranges are fine — they stay separate.
-    for pair in ranges.windows(2) {
-        let Some(first_end) = pair[0].end() else {
-            return Err(ImageError::NotAMinidump(
-                "captured range ends past the address space".into(),
-            ));
-        };
-        if pair[1].start < first_end {
-            return Err(ImageError::NotAMinidump("captured ranges overlap".into()));
-        }
+        captured_len =
+            captured_len.saturating_add(usize::try_from(end - start).unwrap_or(usize::MAX));
     }
 
-    let base =
-        modules.first().map(|m| m.base).or_else(|| ranges.first().map(|r| r.start)).unwrap_or(0);
-    let end = ranges.iter().filter_map(MappedRange::end).max().unwrap_or(base);
+    let base = modules.first().map(|m| m.base).or_else(|| ranges.first().map(|r| r.0)).unwrap_or(0);
+    let end = ranges.iter().map(|r| r.1).max().unwrap_or(base);
 
-    let mut dump = DumpImage { ranges, bits, base, end, entry_point: None };
+    let mut dump = DumpImage { memory, bits, base, end, entry_point: None, captured_len };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules))
 }
@@ -181,6 +149,7 @@ impl DumpImage {
         (rva != 0 || size != 0).then_some((rva, size))
     }
 
+    /// Временно — до `mapped_data_directory` в rdex (spec §7).
     fn mapped_headers(&self, base: u64) -> Option<MappedHeaders> {
         let dos = self.bytes_at(base, 0x40)?;
         if dos[0] != b'M' || dos[1] != b'Z' {

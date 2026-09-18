@@ -5,9 +5,12 @@
 //! него за каждой директорией стоит host-оракул, у копии парсера здесь его
 //! не было бы (handoff §2).
 
-use rdex::pe_exception::{PeRuntimeFunction, read_pe_exception_directory};
+use rdex::pe_exception::{
+    PeRuntimeFunction, read_pe_exception_directory, read_pe_exception_directory_from_memory,
+};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
+use remu64::memory::MemoryTrait;
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
 /// записи нет), адрес и ординал (`Base` + индекс в AddressOfFunctions).
@@ -74,6 +77,20 @@ pub(crate) fn bounds_of_pe(pe: &PeImage) -> Read<FunctionBounds> {
     match read_pe_exception_directory(pe) {
         Ok(table) => Read { items: bounds_from_table(pe.base(), &table), refused: None },
         Err(e) => Read::refused(format!("exception directory: {e:#}")),
+    }
+}
+
+/// `.pdata` модуля, отображённого в памяти дампа. Вызывать только для модуля,
+/// у которого захвачена заголовочная страница: для остальных отказ rdex —
+/// шум, не диагностика.
+pub(crate) fn bounds_of_dump_module(
+    memory: &dyn MemoryTrait,
+    name: &str,
+    base: u64,
+) -> Read<FunctionBounds> {
+    match read_pe_exception_directory_from_memory(memory, base) {
+        Ok(table) => Read { items: bounds_from_table(base, &table), refused: None },
+        Err(e) => Read::refused(format!("exception directory of {name} at {base:#x}: {e:#}")),
     }
 }
 
