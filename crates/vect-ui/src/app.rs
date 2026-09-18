@@ -1942,23 +1942,25 @@ impl App {
         let mut clicked: Option<u64> = None;
         let jump_hint = loc.t(Key::SectionsJumpHint);
 
+        crate::vtable::table_style(ui);
+
         egui_extras::TableBuilder::new(ui)
             .id_salt("sections_vtable")
-            .striped(true)
+            .striped(false)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(egui_extras::Column::remainder().clip(true))
             .column(egui_extras::Column::auto().at_least(88.0))
-            .header(18.0, |mut header| {
+            .header(crate::vtable::HEADER_H, |mut header| {
                 header.col(|ui| {
-                    ui.label(RichText::new(loc.t(Key::ColName)).size(10.0).color(muted()));
+                    crate::vtable::plain_header(ui, loc.t(Key::ColName));
                 });
                 header.col(|ui| {
-                    ui.label(RichText::new(loc.t(Key::ColVa)).size(10.0).color(muted()));
+                    crate::vtable::plain_header(ui, loc.t(Key::ColVa));
                 });
             })
             .body(|body| {
-                body.rows(20.0, sections.len(), |mut row| {
+                body.rows(crate::vtable::ROW_H, sections.len(), |mut row| {
                     let sec = &sections[row.index()];
                     let has_va = sec.start != 0 || sec.end != 0;
                     let on = selected == Some(sec.start) && has_va;
@@ -2351,15 +2353,16 @@ impl App {
                 if filtered_owned.is_empty() {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 } else {
+                    crate::vtable::table_style(ui);
                     TableBuilder::new(ui)
                         .id_salt("functions_vtable")
-                        .striped(true)
+                        .striped(false)
                         .resizable(true)
                         .sense(Sense::click())
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                         .column(Column::remainder().clip(true).resizable(true))
                         .column(Column::auto().at_least(72.0).resizable(true))
-                        .header(18.0, |mut header| {
+                        .header(crate::vtable::HEADER_H, |mut header| {
                             header.col(|ui| {
                                 crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
                             });
@@ -2368,7 +2371,7 @@ impl App {
                             });
                         })
                         .body(|body| {
-                            body.rows(20.0, filtered_owned.len(), |mut row| {
+                            body.rows(crate::vtable::ROW_H, filtered_owned.len(), |mut row| {
                                 let fr = &filtered_owned[row.index()];
                                 let on = current_rva == Some(fr.rva);
                                 row.set_selected(on);
@@ -3553,15 +3556,16 @@ fn hex_pane(
         Some(LoadState::Ready(snap)) => {
             let highlighted = view.highlighted_listing_addrs();
             let rows = &snap.hex_rows;
+            crate::vtable::table_style(ui);
             TableBuilder::new(ui)
                 .id_salt("hex")
-                .striped(true)
+                .striped(false)
                 .sense(Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::auto().at_least(108.0).resizable(true))
                 .column(Column::auto().at_least(220.0).resizable(true))
                 .column(Column::remainder().clip(true))
-                .header(18.0, |mut header| {
+                .header(crate::vtable::HEADER_H, |mut header| {
                     header.col(|ui| {
                         ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
                     });
@@ -3573,7 +3577,7 @@ fn hex_pane(
                     });
                 })
                 .body(|body| {
-                    body.rows(18.0, rows.len(), |mut row| {
+                    body.rows(crate::vtable::ROW_H, rows.len(), |mut row| {
                         let hex = &rows[row.index()];
                         let on = hex_row_on(hex, highlighted);
                         row.set_selected(on);
