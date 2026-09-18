@@ -39,7 +39,7 @@ const INTERESTING_U64: &[u64] = &[
 fn mutated_pe() -> impl Strategy<Value = Vec<u8>> {
     let original = pe_fixture::x64()
         .with_pdata(vec![pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
-        .with_exports(vec![pe_fixture::Export { name: "f", rva: 0x1000 }])
+        .with_exports(vec![pe_fixture::Export::code("f", 0x1000)])
         .build();
     let len = original.len();
 
@@ -106,6 +106,35 @@ proptest! {
                 break;
             };
             addr = next;
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// `MDMP` и мусор за ним: по байтам — отказ по имени, по пути — rdex
+    /// разбирает и отказывает, но не паникует. Файл на диске, потому что
+    /// загрузчик отображает его, а не читает байты.
+    #[test]
+    fn no_minidump_garbage_makes_the_loader_panic(tail in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut file = b"MDMP".to_vec();
+        file.extend_from_slice(&tail);
+        prop_assert!(Image::open(&file).is_err(), "bytes of a dump have no path to map");
+
+        let path = std::env::temp_dir().join(format!(
+            "vect-image-test-{}-{}.dmp",
+            std::process::id(),
+            tail.iter().fold(0u64, |h, &b| h.wrapping_mul(31).wrapping_add(u64::from(b)))
+        ));
+        std::fs::write(&path, &file).expect("write dump fixture");
+        let opened = Image::open_path(&path);
+        let _ = std::fs::remove_file(&path);
+        if let Ok(image) = opened {
+            let _ = image.function_bounds();
+            let _ = image.exports();
+            let _ = image.sections();
+            let _ = image.bytes_at(image.base(), 16);
         }
     }
 }

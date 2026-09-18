@@ -282,7 +282,26 @@ pub fn open(file: &[u8]) -> Result<(Database, ImageInput), OpenError> {
 /// Открыть образ и, если даны, положить байты PDB во вход. Разбор TPI —
 /// в [`types`], не здесь: битый файл станет диагностикой, не `OpenError`.
 pub fn open_with_pdb(file: &[u8], pdb: Option<&[u8]>) -> Result<(Database, ImageInput), OpenError> {
-    let image = Arc::new(Image::open(file)?);
+    build_database(Arc::new(Image::open(file)?), pdb)
+}
+
+/// То же по пути. Дампу путь необходим: rdex отображает файл, а не читает
+/// байты (`Image::open_path`); PE через путь — `fs::read` внутри.
+pub fn open_path(path: &Path) -> Result<(Database, ImageInput), OpenError> {
+    open_path_with_pdb(path, None)
+}
+
+pub fn open_path_with_pdb(
+    path: &Path,
+    pdb: Option<&[u8]>,
+) -> Result<(Database, ImageInput), OpenError> {
+    build_database(Arc::new(Image::open_path(path)?), pdb)
+}
+
+fn build_database(
+    image: Arc<Image>,
+    pdb: Option<&[u8]>,
+) -> Result<(Database, ImageInput), OpenError> {
     let executed: Arc<Mutex<Vec<String>>> = Default::default();
     let iterations: Arc<Mutex<Vec<(String, u32)>>> = Default::default();
     let storage = salsa::Storage::new(Some(Box::new({

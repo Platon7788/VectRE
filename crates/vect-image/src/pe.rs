@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use rdex::pe_image::PeImage;
 
+use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
 
 /// Почему открытие образа может не состояться.
@@ -47,8 +50,12 @@ pub struct Image {
     inner: Inner,
     sections: Vec<Section>,
     modules: Vec<Module>,
-    /// Что пришлось обойти при открытии — по строке на причину, текст
-    /// загрузчика как есть. Пусто — образ разобран как лежит.
+    /// Прочитано при открытии: экспорты (PE — rdex; дамп — reader по
+    /// mapped-заголовкам, см. `exports.rs`), границы `.pdata`, и что
+    /// пришлось обойти или что rdex отказался читать — по строке на причину,
+    /// текст загрузчика как есть. `Arc<Image>` в salsa — неизменяемые данные.
+    exports: Vec<ExportedSymbol>,
+    bounds: Vec<FunctionBounds>,
     diagnostics: Vec<String>,
 }
 
@@ -63,29 +70,102 @@ impl Image {
     /// Предпочитаемая база — намеренно: аналитик смотрит на адреса из образа, и
     /// молча переехавший образ печатал бы адреса, не совпадающие ни с чем.
     ///
-    /// Сигнатура `MDMP` идёт в rdex [`MinidumpLoader`](rdex::MinidumpLoader);
-    /// всё остальное — PE, включая `.sys` (подсистема Native).
+    /// Байты, не путь: PE, включая `.sys` (подсистема Native). Сигнатура
+    /// `MDMP` — отказ по имени: дамп открывается через
+    /// [`open_path`](Self::open_path).
     pub fn open(file: &[u8]) -> Result<Self, ImageError> {
         Self::open_bytes(file)
     }
 
-    /// То же, что [`open`](Self::open): байты, не путь.
+    /// Основной вход. `MDMP` → rdex `MinidumpLoader::load(path)`: файл
+    /// отображается, не копируется. Иначе — PE: файл читается целиком и
+    /// разбирается `PeImage::load`, как из байтов.
+    pub fn open_path(path: &Path) -> Result<Self, ImageError> {
+        let mut magic = [0u8; 4];
+        let sniff = std::fs::File::open(path).and_then(|mut f| {
+            use std::io::Read as _;
+            f.read_exact(&mut magic)
+        });
+        if let Err(e) = sniff {
+            return Err(ImageError::NotAPe(format!("reading {}: {e}", path.display())));
+        }
+        if &magic == MINIDUMP_MAGIC {
+            return Self::open_minidump_path(path);
+        }
+        let file = std::fs::read(path)
+            .map_err(|e| ImageError::NotAPe(format!("reading {}: {e}", path.display())))?;
+        Self::open_pe(&file)
+    }
+
+    /// То же, что [`open`](Self::open): байты, не путь. Дамп из байтов не
+    /// открывается — rdex отображает файл, а копировать дамп в память ради
+    /// разбора значило бы ровно то, от чего эта стадия ушла.
     pub fn open_bytes(file: &[u8]) -> Result<Self, ImageError> {
         if file.starts_with(MINIDUMP_MAGIC) {
-            Self::open_minidump(file)
-        } else {
-            Self::open_pe(file)
+            return Err(ImageError::NotAMinidump(
+                "a minidump is opened by path (Image::open_path): rdex maps the file, it does not copy it"
+                    .into(),
+            ));
         }
+        Self::open_pe(file)
     }
 
-    fn open_minidump(file: &[u8]) -> Result<Self, ImageError> {
-        let (dump, sections, modules) = minidump::open(file)?;
-        Ok(Self { inner: Inner::Dump(dump), sections, modules, diagnostics: Vec::new() })
+    fn open_minidump_path(path: &Path) -> Result<Self, ImageError> {
+        let (dump, sections, modules) = minidump::open_path(path)?;
+        let mut image = Self {
+            inner: Inner::Dump(dump),
+            sections,
+            modules,
+            exports: Vec::new(),
+            bounds: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        image.exports = image.dump_exports();
+        let (bounds, diagnostics) = image.dump_bounds();
+        image.bounds = bounds;
+        image.diagnostics = diagnostics;
+        Ok(image)
     }
 
-    /// Что загрузчик отказался читать, но без чего образ разбирается: пока —
-    /// битая цепочка релокаций (анализ идёт по предпочитаемой базе, они не
-    /// нужны). Не ошибка открытия и не молчание.
+    /// `.pdata` каждого модуля дампа, у которого захвачена заголовочная
+    /// страница. Модуль без неё пропускается молча: `MiniDumpNormal` страниц
+    /// модулей не пишет вовсе, и сотня «does not begin with MZ» была бы
+    /// шумом. В диагностику попадает только таблица, которая есть и отвергнута.
+    fn dump_bounds(&self) -> (Vec<FunctionBounds>, Vec<String>) {
+        let Inner::Dump(dump) = &self.inner else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut bounds = Vec::new();
+        let mut diagnostics = Vec::new();
+        for m in &self.modules {
+            if self.bytes_at(m.base, 2) != Some(b"MZ") {
+                continue;
+            }
+            let read = directories::bounds_of_dump_module(dump.memory(), &m.name, m.base);
+            bounds.extend(read.items);
+            diagnostics.extend(read.refused);
+        }
+        (bounds, diagnostics)
+    }
+
+    /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`
+    /// (форвардеры пропущены, слот с RVA 0 — дыра); модули дампа — по их
+    /// отображённым заголовкам. Отказ rdex — в [`diagnostics`](Self::diagnostics).
+    pub fn exports(&self) -> Vec<ExportedSymbol> {
+        self.exports.clone()
+    }
+
+    /// Границы функций из директории исключений (x64 `.pdata`); у x86 пусто.
+    pub fn function_bounds(&self) -> Vec<FunctionBounds> {
+        self.bounds.clone()
+    }
+
+    /// Что загрузчик обошёл или отказался читать, но без чего образ
+    /// разбирается: битая цепочка релокаций (анализ идёт по предпочитаемой
+    /// базе, они не нужны), директория экспортов или `.pdata`, которую rdex
+    /// отверг, — по строке на причину, текст rdex как есть. Пусто — всё
+    /// прочитано. Не ошибка открытия: директория, которая коду не нужна, не
+    /// закрывает образ; но и молчать о ней нельзя.
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
     }
@@ -144,7 +224,18 @@ impl Image {
 
         let size = pe.image().len() as u64;
         let modules = vec![Module { name: String::new(), base, size }];
-        Ok(Self { inner: Inner::Pe(pe), sections, modules, diagnostics })
+        let exports = directories::exports_of_pe(&pe);
+        let bounds = directories::bounds_of_pe(&pe);
+        diagnostics.extend(exports.refused);
+        diagnostics.extend(bounds.refused);
+        Ok(Self {
+            inner: Inner::Pe(pe),
+            sections,
+            modules,
+            exports: exports.items,
+            bounds: bounds.items,
+            diagnostics,
+        })
     }
 
     pub fn base(&self) -> u64 {
@@ -236,42 +327,31 @@ impl Image {
         }
     }
 
-    /// Каждый PE, с которого можно читать директории: сам образ или модули
-    /// дампа, у которых заголовочные страницы есть.
+    /// Модули дампа, с которых свой reader читает директории по отображённым
+    /// заголовкам. У PE-файла пусто: его директории читает rdex
+    /// (`directories`).
     pub(crate) fn pe_views(&self) -> Vec<PeView> {
         match &self.inner {
-            Inner::Pe(pe) => vec![PeView {
-                base: pe.base(),
-                cap: pe.image().len(),
-                bits: if pe.is_64_bit() { 64 } else { 32 },
-            }],
+            Inner::Pe(_) => Vec::new(),
             Inner::Dump(d) => {
                 let cap = d.captured_len();
-                self.modules
-                    .iter()
-                    .map(|m| PeView {
-                        base: m.base,
-                        cap,
-                        bits: d.mapped_pe_bits(m.base).unwrap_or(d.bits()),
-                    })
-                    .collect()
+                self.modules.iter().map(|m| PeView { base: m.base, cap }).collect()
             }
         }
     }
 
     pub(crate) fn data_directory(&self, view: &PeView, index: usize) -> Option<(u32, u32)> {
         match &self.inner {
-            Inner::Pe(pe) => pe.data_directory(index),
+            Inner::Pe(_) => None,
             Inner::Dump(d) => d.mapped_data_directory(view.base, index),
         }
     }
 }
 
-/// Один PE внутри образа: сам файл или модуль дампа.
+/// Один модуль дампа как PE: база и потолок на объявленные директорией числа.
 pub(crate) struct PeView {
     pub base: u64,
     pub cap: usize,
-    pub bits: u32,
 }
 
 /// Образ как источник кода для анализов.

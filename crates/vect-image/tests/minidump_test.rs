@@ -1,10 +1,52 @@
 //! Minidump as a read-only [`Image`]: sniff `MDMP`, load through rdex, never panic.
 //!
 //! The dump bytes are a compact header+streams fixture — not a copy of rdex's
-//! thousand-line CONTEXT builder. Opening goes through [`Image::open`], which
-//! must call rdex's public loader rather than reimplement it.
+//! thousand-line CONTEXT builder. Opening goes through [`Image::open_path`]: rdex
+//! maps the file, so a dump has to live on disk — bytes are refused by name.
+
+mod pe_fixture;
+
+use std::path::PathBuf;
 
 use vect_image::Image;
+
+/// Фикстура дампа на диске: rdex отображает файл (mmap), а не читает байты —
+/// поэтому путь. Файл удаляется при drop.
+struct DumpFile(PathBuf);
+
+impl DumpFile {
+    fn write(bytes: &[u8]) -> Self {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("vect-image-test-{}-{n}.dmp", std::process::id()));
+        std::fs::write(&path, bytes).expect("write dump fixture");
+        DumpFile(path)
+    }
+}
+
+impl Drop for DumpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn library_temp_files() -> usize {
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.starts_with("vect-image-")
+                        && !name.starts_with("vect-image-test-")
+                        && name.ends_with(".dmp")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
 
 const MDMP: u32 = 0x504d_444d;
 const MDMP_VERSION: u32 = 42899;
@@ -45,13 +87,21 @@ fn a_truncated_minidump_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn a_minidump_fixture_yields_mapped_bytes() {
+fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
     let dump =
         minidump_with_mapped_bytes(PAYLOAD_ADDR, PAYLOAD, MODULE_BASE, MODULE_SIZE, MODULE_NAME);
-    let image = Image::open(&dump).expect("rdex must accept this dump");
+    let file = DumpFile::write(&dump);
+    let before = library_temp_files();
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    assert_eq!(library_temp_files(), before, "the library must not spill the dump into temp_dir()");
 
     assert_eq!(image.bytes_at(PAYLOAD_ADDR, PAYLOAD.len()), Some(PAYLOAD));
     assert_eq!(image.bytes_at(PAYLOAD_ADDR + PAYLOAD.len() as u64, 1), None);
+    assert_eq!(
+        image.bytes_at(PAYLOAD_ADDR + 1, PAYLOAD.len()),
+        None,
+        "a read past the region end is None, not a shorter slice"
+    );
     assert_eq!(image.bytes_at(0, 1), None);
 
     let modules = image.modules();
@@ -66,12 +116,93 @@ fn a_minidump_fixture_yields_mapped_bytes() {
         image.sections()
     );
     assert_eq!(image.bits(), 64);
+    assert!(
+        image.diagnostics().is_empty(),
+        "no module header is captured, so nothing to diagnose: {:?}",
+        image.diagnostics()
+    );
+}
+
+#[test]
+fn minidump_bytes_are_refused_by_name_open_by_path_instead() {
+    let dump =
+        minidump_with_mapped_bytes(PAYLOAD_ADDR, PAYLOAD, MODULE_BASE, MODULE_SIZE, MODULE_NAME);
+    let err = match Image::open(&dump) {
+        Ok(_) => panic!("a dump is mapped by rdex, not copied: bytes have no path to map"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("minidump"), "{err}");
+    assert!(err.contains("Image::open_path"), "{err}");
+}
+
+#[test]
+fn overlapping_captured_ranges_are_refused_by_the_loader() {
+    // Два дескриптора памяти, описывающие один байт двумя способами. Раньше
+    // отказывал vect-image; теперь — rdex, и текст его.
+    let dump = minidump_with_two_ranges(PAYLOAD_ADDR, PAYLOAD, PAYLOAD_ADDR + 4, PAYLOAD);
+    let file = DumpFile::write(&dump);
+    let err = match Image::open_path(&file.0) {
+        Ok(_) => panic!("overlapping ranges cannot be one address space"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("overlaps"), "{err}");
+}
+
+#[test]
+fn a_module_with_captured_headers_gets_its_pdata_from_memory() {
+    // Отображённый (не файловый) образ: rdex сам раскладывает фикстуру по
+    // RVA — берём `PeImage::image()` и кладём его в дамп одним диапазоном по
+    // базе модуля. Тогда заголовки, директории и `.pdata` лежат там, где их
+    // ждёт загрузчик.
+    let pe_file = pe_fixture::x64()
+        .with_pdata(vec![
+            pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 },
+            pe_fixture::RuntimeFunction { begin_rva: 0x1020, end_rva: 0x1080 },
+        ])
+        .build();
+    let mapped = rdex::pe_image::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let dump = minidump_with_mapped_bytes(
+        base,
+        &mapped,
+        base,
+        pe_fixture::SIZE_OF_IMAGE,
+        r"C:\mapped.exe",
+    );
+    let file = DumpFile::write(&dump);
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let bounds: Vec<(u64, u64)> =
+        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+    assert_eq!(bounds, vec![(base + 0x1000, base + 0x1020), (base + 0x1020, base + 0x1080)]);
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+    assert_eq!(image.entry_point(), Some(base + 0x1000));
 }
 
 /// Compact minidump: SystemInfo + MemoryList + ModuleList. Not rdex's CONTEXT builder.
 fn minidump_with_mapped_bytes(
     addr: u64,
     payload: &[u8],
+    module_base: u64,
+    module_size: u32,
+    module_name: &str,
+) -> Vec<u8> {
+    minidump_with_ranges(&[(addr, payload)], module_base, module_size, module_name)
+}
+
+fn minidump_with_two_ranges(addr_a: u64, bytes_a: &[u8], addr_b: u64, bytes_b: &[u8]) -> Vec<u8> {
+    minidump_with_ranges(
+        &[(addr_a, bytes_a), (addr_b, bytes_b)],
+        MODULE_BASE,
+        MODULE_SIZE,
+        MODULE_NAME,
+    )
+}
+
+/// Один `MINIDUMP_MEMORY_DESCRIPTOR` на диапазон: StartOfMemoryRange (u64),
+/// DataSize (u32), Rva (u32) — 16 байт; данные всех диапазонов лежат подряд
+/// сразу за каталогом потоков.
+fn minidump_with_ranges(
+    ranges: &[(u64, &[u8])],
     module_base: u64,
     module_size: u32,
     module_name: &str,
@@ -88,10 +219,11 @@ fn minidump_with_mapped_bytes(
     let body_rva = dir_rva + stream_count * 12;
 
     let payload_rva = body_rva;
-    let sys_rva = payload_rva + payload.len() as u32;
+    let payload_len: usize = ranges.iter().map(|(_, b)| b.len()).sum();
+    let sys_rva = payload_rva + payload_len as u32;
     let sys_size = 56u32;
     let mem_rva = sys_rva + sys_size;
-    let mem_size = 4 + 16;
+    let mem_size = 4 + 16 * ranges.len() as u32;
     let mod_rva = mem_rva + mem_size;
     let mod_size = 4 + 108;
     let name_rva = mod_rva + mod_size;
@@ -114,7 +246,16 @@ fn minidump_with_mapped_bytes(
     put32(&mut f, dir_rva as usize + 28, mod_size);
     put32(&mut f, dir_rva as usize + 32, mod_rva);
 
-    f[payload_rva as usize..payload_rva as usize + payload.len()].copy_from_slice(payload);
+    put32(&mut f, mem_rva as usize, ranges.len() as u32);
+    let mut at = payload_rva as usize;
+    for (i, (addr, bytes)) in ranges.iter().enumerate() {
+        f[at..at + bytes.len()].copy_from_slice(bytes);
+        let d = mem_rva as usize + 4 + i * 16;
+        put64(&mut f, d, *addr);
+        put32(&mut f, d + 8, bytes.len() as u32);
+        put32(&mut f, d + 12, at as u32);
+        at += bytes.len();
+    }
 
     put16(&mut f, sys_rva as usize, ARCH_AMD64);
     put16(&mut f, sys_rva as usize + 2, 6);
@@ -123,11 +264,6 @@ fn minidump_with_mapped_bytes(
     put32(&mut f, sys_rva as usize + 8, 10);
     put32(&mut f, sys_rva as usize + 16, 22631);
     put32(&mut f, sys_rva as usize + 20, 2);
-
-    put32(&mut f, mem_rva as usize, 1);
-    put64(&mut f, mem_rva as usize + 4, addr);
-    put32(&mut f, mem_rva as usize + 12, payload.len() as u32);
-    put32(&mut f, mem_rva as usize + 16, payload_rva);
 
     put32(&mut f, mod_rva as usize, 1);
     let m = mod_rva as usize + 4;

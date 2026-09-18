@@ -1,13 +1,13 @@
-use crate::Image;
+//! Reader экспортов **модулей дампа** по их отображённым заголовкам.
+//!
+//! Временно: rdex читает экспорты модуля из памяти только внутри
+//! `PeSymbolizer` (приватно). Запрошено у remu64:
+//! `read_pe_exports_from_memory(&dyn MemoryTrait, base)` — после этого этот
+//! reader удаляется вместе с `mapped_headers`/`mapped_data_directory`.
+//! Экспорты PE-файла читает rdex (`directories`).
 
-/// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
-/// записи нет), адрес и ординал (`Base` + индекс в AddressOfFunctions).
-#[derive(Debug, Clone)]
-pub struct ExportedSymbol {
-    pub name: String,
-    pub addr: u64,
-    pub ordinal: u16,
-}
+use crate::Image;
+use crate::directories::ExportedSymbol;
 
 /// `IMAGE_DIRECTORY_ENTRY_EXPORT`.
 const DIR_EXPORT: usize = 0;
@@ -15,18 +15,20 @@ const DIR_EXPORT: usize = 0;
 const MAX_NAME: usize = 512;
 
 impl Image {
-    /// Экспорты — вторая после `.pdata` группа затравок для поиска функций,
-    /// и единственная на x86: и по имени, и только по ординалу.
+    /// Экспорты модулей дампа по их отображённым заголовкам, по возрастанию
+    /// ординала. Вызывается только из `open_minidump`: у PE-файла
+    /// `pe_views()` для этого reader'а не предназначен.
     ///
     /// Форвардеры (запись, чей адрес указывает внутрь самой директории
     /// экспортов) пропускаются: это не код, а строка `"OTHER.dll.Name"`.
     /// Слот AddressOfFunctions без имени в Name Pointer Table остаётся
     /// затравкой: имя тогда `ord_{ordinal}`.
-    pub fn exports(&self) -> Vec<ExportedSymbol> {
+    pub(crate) fn dump_exports(&self) -> Vec<ExportedSymbol> {
         let mut out = Vec::new();
         for view in self.pe_views() {
             out.extend(self.exports_of(&view));
         }
+        out.sort_by_key(|s| s.ordinal);
         out
     }
 

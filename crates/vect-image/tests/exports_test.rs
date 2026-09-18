@@ -7,8 +7,8 @@ use vect_image::Image;
 fn reads_named_exports_with_their_addresses() {
     let file = pe_fixture::x64()
         .with_exports(vec![
-            Export { name: "parse_header", rva: 0x1000 },
-            Export { name: "free_header", rva: 0x1040 },
+            Export::code("parse_header", 0x1000),
+            Export::code("free_header", 0x1040),
         ])
         .build();
     let image = Image::open(&file).expect("valid fixture");
@@ -22,6 +22,7 @@ fn reads_named_exports_with_their_addresses() {
     assert_eq!(exports[1].name, "free_header");
     assert_eq!(exports[1].addr, base + 0x1040);
     assert_eq!(exports[1].ordinal, 2);
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
 }
 
 #[test]
@@ -29,4 +30,63 @@ fn an_image_without_an_export_directory_yields_nothing() {
     let file = pe_fixture::x64().build();
     let image = Image::open(&file).expect("valid fixture");
     assert!(image.exports().is_empty());
+    assert!(image.diagnostics().is_empty());
+}
+
+#[test]
+fn an_ordinal_only_slot_is_named_ord_n_and_exports_are_sorted_by_ordinal() {
+    // Слот 0 без имени → `ord_1`; именованный слот 1 → ординал 2. Порядок —
+    // по ординалу, не «именованные сначала».
+    let file = pe_fixture::x64()
+        .with_exports(vec![Export::code("", 0x1000), Export::code("named", 0x1040)])
+        .build();
+    let image = Image::open(&file).expect("valid fixture");
+    let names: Vec<(String, u16)> =
+        image.exports().iter().map(|e| (e.name.clone(), e.ordinal)).collect();
+    assert_eq!(names, vec![("ord_1".to_string(), 1), ("named".to_string(), 2)]);
+}
+
+#[test]
+fn a_forwarder_is_skipped_and_the_rest_are_kept() {
+    let file = pe_fixture::x64()
+        .with_exports(vec![
+            Export::code("real", 0x1000),
+            Export::forward("Forwarded", "OTHER.dll.Target"),
+            Export::code("also_real", 0x1040),
+        ])
+        .build();
+    let image = Image::open(&file).expect("valid fixture");
+    let base = image.base();
+    let got: Vec<(String, u64, u16)> =
+        image.exports().iter().map(|e| (e.name.clone(), e.addr, e.ordinal)).collect();
+    assert_eq!(
+        got,
+        vec![("real".to_string(), base + 0x1000, 1), ("also_real".to_string(), base + 0x1040, 3)],
+        "forwarder (ordinal 2) is not code and must not become a seed"
+    );
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+}
+
+#[test]
+fn a_zero_address_slot_is_a_hole_not_an_export() {
+    let file = pe_fixture::x64()
+        .with_exports(vec![Export::code("real", 0x1000), Export::code("hole", 0)])
+        .build();
+    let image = Image::open(&file).expect("valid fixture");
+    let names: Vec<String> = image.exports().iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, vec!["real".to_string()]);
+}
+
+#[test]
+fn an_export_directory_too_small_to_be_one_is_named_in_diagnostics_not_fatal() {
+    let mut file = pe_fixture::x64().with_exports(vec![Export::code("real", 0x1000)]).build();
+    let at = pe_fixture::export_directory_size_offset();
+    file[at..at + 4].copy_from_slice(&16u32.to_le_bytes());
+    let image =
+        Image::open(&file).expect("a directory the code does not need must not close the image");
+    assert!(image.exports().is_empty());
+    let diag = image.diagnostics();
+    assert_eq!(diag.len(), 1, "{diag:?}");
+    assert!(diag[0].starts_with("export directory: "), "{diag:?}");
+    assert!(diag[0].contains("smaller than IMAGE_EXPORT_DIRECTORY"), "{diag:?}");
 }
