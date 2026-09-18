@@ -77,6 +77,9 @@ pub struct App {
     console_state: ConsoleState,
     graph_open: bool,
     graph_minimized: bool,
+    /// Импорты / Экспорты: свёрнуты до заголовка (размер фиксирован, см. `modal::CATALOG_WINDOW`).
+    imports_minimized: bool,
+    exports_minimized: bool,
     hex_open: bool,
     xrefs_open: bool,
     /// Pseudocode (C) floating tool window — closable / minimizable.
@@ -210,6 +213,8 @@ impl App {
             console_state: ConsoleState::default(),
             graph_open: false,
             graph_minimized: false,
+            imports_minimized: false,
+            exports_minimized: false,
             hex_open: false,
             xrefs_open: false,
             c_open: false,
@@ -976,26 +981,39 @@ impl App {
         let mut sort = self.import_sort;
         let selected = self.selected_import;
         let mut out = crate::tools::ImportsOut::default();
+        let mut toggle_min = false;
+        let minimized = self.imports_minimized;
+        let size = if minimized {
+            crate::modal::CATALOG_WINDOW_MINIMIZED
+        } else {
+            crate::modal::CATALOG_WINDOW
+        };
         crate::modal::show_tool_window(
             &ctx,
             "vect_imports_v1",
             [80.0, 70.0],
-            [760.0, 460.0],
-            [420.0, 240.0],
-            [1400.0, 900.0],
-            true,
+            size,
+            size,
+            size,
+            false,
             |ui| {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     locale.t(Key::PaneImports),
                     crate::modal::TitleOpts {
                         area_id: egui::Id::new("vect_imports_v1"),
-                        show_minimize: false,
-                        minimized: false,
+                        show_minimize: true,
+                        minimized,
                     },
                 );
                 if hit.close {
                     is_open = false;
+                }
+                if hit.minimize {
+                    toggle_min = true;
+                }
+                if minimized {
+                    return;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -1029,8 +1047,12 @@ impl App {
         if let Some(addr) = out.jump {
             self.jump_to_va(addr);
         }
+        if toggle_min {
+            self.imports_minimized = !self.imports_minimized;
+        }
         if !is_open {
             self.imports_open = false;
+            self.imports_minimized = false;
         }
     }
 
@@ -1047,26 +1069,39 @@ impl App {
         let mut sort = self.export_sort;
         let selected = self.selected_export;
         let mut out = crate::tools::ExportsOut::default();
+        let mut toggle_min = false;
+        let minimized = self.exports_minimized;
+        let size = if minimized {
+            crate::modal::CATALOG_WINDOW_MINIMIZED
+        } else {
+            crate::modal::CATALOG_WINDOW
+        };
         crate::modal::show_tool_window(
             &ctx,
             "vect_exports_v1",
             [100.0, 90.0],
-            [640.0, 420.0],
-            [360.0, 220.0],
-            [1200.0, 800.0],
-            true,
+            size,
+            size,
+            size,
+            false,
             |ui| {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     locale.t(Key::PaneExports),
                     crate::modal::TitleOpts {
                         area_id: egui::Id::new("vect_exports_v1"),
-                        show_minimize: false,
-                        minimized: false,
+                        show_minimize: true,
+                        minimized,
                     },
                 );
                 if hit.close {
                     is_open = false;
+                }
+                if hit.minimize {
+                    toggle_min = true;
+                }
+                if minimized {
+                    return;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -1091,8 +1126,12 @@ impl App {
         if let Some(addr) = out.jump {
             self.jump_to_va(addr);
         }
+        if toggle_min {
+            self.exports_minimized = !self.exports_minimized;
+        }
         if !is_open {
             self.exports_open = false;
+            self.exports_minimized = false;
         }
     }
 
@@ -2315,23 +2354,17 @@ impl App {
                     ) {
                         self.xrefs_open = !self.xrefs_open;
                     }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::PaneImports),
-                        self.imports_open,
-                        enabled,
-                        "",
-                    ) {
-                        self.imports_open = !self.imports_open;
+                    let imports_on = self.imports_open && !self.imports_minimized;
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneImports), imports_on, enabled, "")
+                    {
+                        self.imports_open = !imports_on;
+                        self.imports_minimized = false;
                     }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::PaneExports),
-                        self.exports_open,
-                        enabled,
-                        "",
-                    ) {
-                        self.exports_open = !self.exports_open;
+                    let exports_on = self.exports_open && !self.exports_minimized;
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneExports), exports_on, enabled, "")
+                    {
+                        self.exports_open = !exports_on;
+                        self.exports_minimized = false;
                     }
                     if crate::shell::tool_chip(
                         ui,
