@@ -102,9 +102,6 @@ pub struct App {
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
-    /// Панели левой колонки по макету: «−» сворачивает до заголовка.
-    sections_collapsed: bool,
-    functions_collapsed: bool,
     /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
     analyzed_cache: Option<(u64, u64, usize)>,
     /// Открытый диалог переименования функции.
@@ -236,8 +233,6 @@ impl App {
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
             nav_cache: NavCache::default(),
-            sections_collapsed: false,
-            functions_collapsed: false,
             analyzed_cache: None,
             rename: None,
             docs: HashMap::new(),
@@ -1721,37 +1716,19 @@ impl App {
             .show(ui, |ui| self.workspace(ui));
     }
 
-    /// Левая колонка: Секции над Функциями, горизонтальный грип между ними.
-    /// Свёрнутая панель — только заголовок; вторая забирает всю высоту.
+    /// Левая колонка по макету: Сегменты над Функциями, горизонтальный грип
+    /// «• • •» между ними. Обе панели всегда открыты.
     fn left_stack(&mut self, ui: &mut Ui) {
         let header_h = crate::shell::PANEL_HEADER_H;
-        if self.functions_collapsed {
-            // Функции свёрнуты — их заголовок внизу, Секции получают всё.
-            egui::Panel::bottom("functions_collapsed")
-                .exact_size(header_h)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.functions_header(ui));
-            self.sections_pane(ui);
-            return;
-        }
-        if self.sections_collapsed {
-            egui::Panel::top("sections_collapsed")
-                .exact_size(header_h)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.sections_pane(ui));
-        } else {
-            let top = egui::Panel::top("sections")
-                .resizable(true)
-                .default_size(180.0)
-                .min_size(header_h + 40.0)
-                .show_separator_line(true)
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.sections_pane(ui));
-            let r = top.response.rect;
-            crate::shell::grip_dots(ui.painter(), egui::pos2(r.center().x, r.bottom()), true);
-        }
+        let top = egui::Panel::top("segments")
+            .resizable(true)
+            .default_size(180.0)
+            .min_size(header_h + 3.0 * crate::vtable::ROW_H)
+            .show_separator_line(true)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.sections_pane(ui));
+        let r = top.response.rect;
+        crate::shell::grip_dots(ui.painter(), egui::pos2(r.center().x, r.bottom()), true);
         self.functions(ui);
     }
 
@@ -1923,10 +1900,7 @@ impl App {
     fn sections_pane(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 6.0;
-        crate::shell::panel_header(ui, loc.t(Key::SectionsHeader), &mut self.sections_collapsed);
-        if self.sections_collapsed {
-            return;
-        }
+        crate::shell::panel_header(ui, loc.t(Key::SectionsHeader));
         let sections = self
             .view
             .current_tab()
@@ -2250,7 +2224,7 @@ impl App {
         }
     }
 
-    /// «Функции [всего/проанализировано]» с «−»; стрелки навигации — в чипах.
+    /// «Функции [всего/проанализировано]»; стрелки навигации — в чипах.
     fn functions_header(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
@@ -2258,7 +2232,7 @@ impl App {
             _ => (0, 0),
         };
         let title = crate::shell::functions_header_text(loc.t(Key::SymbolsHeader), total, analyzed);
-        crate::shell::panel_header(ui, &title, &mut self.functions_collapsed);
+        crate::shell::panel_header(ui, &title);
     }
 
     /// Сколько функций образа имеют снимок Ready (light или full). Считается
@@ -2288,9 +2262,6 @@ impl App {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 8.0;
         self.functions_header(ui);
-        if self.functions_collapsed {
-            return;
-        }
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
         let mut clicked = None;

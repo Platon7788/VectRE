@@ -2,7 +2,7 @@
 //! всю ширину → навигатор на всю ширину → чипы инструментов → [Секции над
 //! Функциями, «• • •» между ними] «• • •» контент; статус-бар внизу.
 //!
-//! Здесь — детали каркаса, которых нет в egui: заголовок панели с «−» и
+//! Здесь — детали каркаса, которых нет в egui: заголовок панели с
 //! центрированным названием, грип-точки на разделителях, текстовый чип
 //! инструмента и подпись «Функции [всего/проанализировано]».
 
@@ -10,7 +10,7 @@ use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted};
 
-/// Высота заголовка панели («−  Секции»).
+/// Высота заголовка панели («Секции»).
 pub const PANEL_HEADER_H: f32 = 22.0;
 /// Высота чипа инструмента.
 pub const CHIP_H: f32 = 20.0;
@@ -21,46 +21,14 @@ pub fn functions_header_text(title: &str, total: usize, analyzed: usize) -> Stri
     format!("{title} [{total}/{}]", analyzed.min(total))
 }
 
-pub fn toggle_collapsed(collapsed: &mut bool) {
-    *collapsed = !*collapsed;
-}
-
-/// Что сделал пользователь с заголовком панели за этот кадр.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PanelHeaderHit {
-    pub toggled: bool,
-}
-
-/// Заголовок панели по макету: квадрат «−» (или «+», когда свёрнута) слева,
-/// название по центру, рамка снизу. Клик по квадрату или по заголовку
-/// переключает `collapsed`.
-pub(crate) fn panel_header(ui: &mut Ui, title: &str, collapsed: &mut bool) -> PanelHeaderHit {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), PANEL_HEADER_H), Sense::click());
-    let painter = ui.painter();
+/// Заголовок панели по макету: название по центру, рамка снизу. Сворачивания
+/// нет — панели «Сегменты» и «Функции» всегда открыты (решение владельца).
+pub(crate) fn panel_header(ui: &mut Ui, title: &str) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), PANEL_HEADER_H), Sense::hover());
+    let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, chrome_bg());
     painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, hair()));
-
-    // Квадрат-переключатель слева.
-    let sq = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 12.0, rect.center().y),
-        egui::vec2(12.0, 12.0),
-    );
-    painter.rect_stroke(
-        sq,
-        CornerRadius::same(2),
-        Stroke::new(1.0, ink_dim()),
-        egui::StrokeKind::Inside,
-    );
-    let glyph = if *collapsed { "+" } else { "−" };
-    painter.text(
-        sq.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        egui::FontId::proportional(11.0),
-        ink(),
-    );
-
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -68,16 +36,6 @@ pub(crate) fn panel_header(ui: &mut Ui, title: &str, collapsed: &mut bool) -> Pa
         egui::FontId::proportional(12.0),
         ink(),
     );
-
-    let mut hit = PanelHeaderHit::default();
-    if resp.clicked() {
-        toggle_collapsed(collapsed);
-        hit.toggled = true;
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    hit
 }
 
 /// Три точки на разделителе — грип, как на макете. `horizontal` — точки в
@@ -172,21 +130,23 @@ mod tests {
     }
 
     #[test]
-    fn panel_header_toggles_collapse_on_click_and_paints_without_a_window() {
+    fn panel_header_paints_title_only_no_toggle_square() {
+        // Макет: заголовок — рамка и название по центру. Квадрата «−» нет,
+        // кликать не по чему: сворачивание убрано по просьбе владельца.
         let ctx = egui::Context::default();
-        let mut collapsed = false;
-        // Первый кадр: заголовок отрисован, ничего не нажато.
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let hit = panel_header(ui, "Секции", &mut collapsed);
-            assert!(!hit.toggled);
-        })
-        .drop_without_applying_deltas();
-        assert!(!collapsed);
-        // Программный переключатель: та же функция, что нажимает кнопка.
-        toggle_collapsed(&mut collapsed);
-        assert!(collapsed);
-        toggle_collapsed(&mut collapsed);
-        assert!(!collapsed);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            panel_header(ui, "Сегменты");
+        });
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(rects.iter().all(|r| r.width() > 40.0), "no 12×12 toggle square: {rects:?}");
+        out.drop_without_applying_deltas();
     }
 
     #[test]
