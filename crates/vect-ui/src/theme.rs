@@ -80,10 +80,6 @@ pub fn selection() -> Color32 {
 /// моноширинным 12 (как листинг), подписи — пропорциональным 12 (как
 /// заголовки блоков).
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "первый потребитель — таблицы Сегментов/Функций (A8)")
-)]
 pub fn table_theme() -> egui_vtable::TableTheme {
     egui_vtable::TableTheme {
         bg: surface(),

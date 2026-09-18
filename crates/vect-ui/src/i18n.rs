@@ -233,7 +233,6 @@ pub enum Key {
     FunctionsLoading,
     ColStart,
     ColLength,
-    SectionsJumpHint,
     AnalysisBusy,
     AnalysisIdle,
     AnalysisPhaseReading,
@@ -440,7 +439,6 @@ impl Key {
         Self::FunctionsLoading,
         Self::ColStart,
         Self::ColLength,
-        Self::SectionsJumpHint,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
         Self::AnalysisPhaseReading,
@@ -716,7 +714,6 @@ impl Key {
             Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
             Self::ColStart => ("Старт", "Start"),
             Self::ColLength => ("Длина", "Length"),
-            Self::SectionsJumpHint => ("Перейти к сегменту", "Go to segment"),
             Self::HubSamplesPreviewHint => (
                 "Превью семплов. Принять откроет этот проект в workspace.",
                 "Sample preview. Accept opens this project in the workspace.",
@@ -852,7 +849,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 200);
+        assert_eq!(Key::ALL.len(), 199);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

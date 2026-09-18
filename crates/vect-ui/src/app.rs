@@ -34,8 +34,9 @@ use crate::theme::{
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::view::{HexRow, LoadState, ViewState, is_scratch, layout_cfg};
-use crate::vtable::SortSpec;
+use crate::vtable::{ImageTables, SegmentRow, SortSpec, section_has_va};
 use crate::worker::{Job, Msg, Worker};
+use egui_vtable::{TableEvents, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -65,69 +66,6 @@ pub(crate) enum ExitDecision {
 }
 
 type SearchKey = (u64, SearchMode, String, Option<u64>);
-
-/// Индексы строк Функций после фильтра и сортировки, с ключом, по которому
-/// они считались. Кадр не сортирует и не клонирует строки: пересчёт — только
-/// когда сменился образ, версия строк, фильтр, сортировка — или версия длин,
-/// но та входит в ключ только при сортировке по длине.
-struct FunctionsIndex {
-    image_id: u64,
-    rows_version: u64,
-    /// `ViewState::len_version` при сортировке по длине
-    /// (`vtable::FN_COL_LENGTH`), иначе `0`: снимки x86-образа заполняют
-    /// длины по одной, и без этой оговорки каждый кадр автоанализа
-    /// пересортировывал бы всю таблицу.
-    len_version: u64,
-    /// Уже нормализованный фильтр (`vtable::normalize_filter`).
-    filter: String,
-    sort: SortSpec,
-    idxs: Vec<usize>,
-    /// Сколько раз индекс считался заново — детерминированный признак
-    /// промаха для тестов (адрес `Vec` аллокатор может и повторить).
-    #[cfg(test)]
-    rebuilds: u32,
-}
-
-/// Индексы для ключа `(image_id, rows_version, len_version?, filter, sort)`:
-/// из кэша, если ключ совпал, иначе [`crate::vtable::filter_sort_functions`]
-/// и запись. `len_version` учитывается только при сортировке по длине.
-/// Свободная функция над слотом, а не метод `App`: строки живут в `view`,
-/// кэш — в соседнем поле, и оба заняты, пока таблица рисуется.
-fn functions_index_for<'a>(
-    slot: &'a mut Option<FunctionsIndex>,
-    rows: &[crate::view::FunctionRow],
-    image_id: u64,
-    rows_version: u64,
-    len_version: u64,
-    filter: &str,
-    sort: SortSpec,
-) -> &'a [usize] {
-    let len_version = if sort.col == crate::vtable::FN_COL_LENGTH { len_version } else { 0 };
-    let hit = slot.as_ref().is_some_and(|c| {
-        c.image_id == image_id
-            && c.rows_version == rows_version
-            && c.len_version == len_version
-            && c.sort == sort
-            && c.filter == filter
-    });
-    #[cfg(test)]
-    let rebuilds = slot.as_ref().map_or(0, |c| c.rebuilds) + u32::from(!hit);
-    if !hit {
-        *slot = None;
-    }
-    &slot
-        .get_or_insert_with(|| FunctionsIndex {
-            image_id,
-            rows_version,
-            len_version,
-            filter: filter.to_owned(),
-            sort,
-            idxs: crate::vtable::filter_sort_functions(rows, filter, sort),
-            #[cfg(test)]
-            rebuilds,
-        })
-        .idxs
-}
 
 /// Autoanalyze of one image: the queue of light snapshots, an honest
 /// counter for its strip and the tab dot, and its own pause. Jobs sent to
@@ -205,17 +143,15 @@ pub struct App {
     docs: HashMap<u64, ListingDoc>,
     doc_top: HashMap<u64, Pos>,
     doc_requested: HashSet<(u64, u64)>,
-    /// Last section row the user clicked (for row highlight).
-    selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
     listing_scroll_to: Option<u64>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
-    function_sort: SortSpec,
-    /// Отфильтрованные/отсортированные индексы Функций по ключу кадра.
-    functions_index: Option<FunctionsIndex>,
+    /// Состояние таблиц Сегментов и Функций на образ (сортировка, прокрутка,
+    /// выделение): вкладки его не делят; закрытие вкладки его отпускает.
+    tables: HashMap<u64, ImageTables>,
     import_filter: String,
     import_sort: SortSpec,
     import_collapsed: HashMap<u64, HashSet<String>>,
@@ -332,13 +268,10 @@ impl App {
             docs: HashMap::new(),
             doc_top: HashMap::new(),
             doc_requested: HashSet::new(),
-            selected_section_va: None,
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
-            // По умолчанию — по старту (колонка 1 из трёх: Имя | Старт | Длина).
-            function_sort: SortSpec::new(1, true),
-            functions_index: None,
+            tables: HashMap::new(),
             import_filter: String::new(),
             import_sort: SortSpec::new(0, true),
             import_collapsed: HashMap::new(),
@@ -1864,6 +1797,8 @@ impl App {
         let top = egui::Panel::top("segments")
             .resizable(true)
             .default_size(200.0)
+            // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
+            // `virtual_table` — той же высоты, что строка).
             .min_size(header_h + 3.0 * crate::vtable::ROW_H + gap)
             .show_separator_line(false)
             .frame(Frame::NONE.inner_margin(Margin { bottom: LEFT_GAP, ..Margin::ZERO }))
@@ -2062,95 +1997,79 @@ impl App {
     }
 
     /// Тело блока «Сегменты» (заголовок рисует блок): таблица Имя | Старт до
-    /// низа блока или «Нет сегментов».
+    /// низа блока или «Нет сегментов». Выделена строка сегмента, в котором
+    /// стоит листинг.
     fn sections_pane(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        let sections = self
-            .view
-            .current_tab()
-            .and_then(|id| self.sample_sections.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        if sections.is_empty() {
-            pane_state_line(ui, loc.t(Key::SectionsEmpty), muted());
-            return;
-        }
-
-        let selected = self.selected_section_va;
-        let mut clicked: Option<u64> = None;
-        let jump_hint = loc.t(Key::SectionsJumpHint);
         // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
         let bits = self.va_bits();
+        let pos = self.listing_position();
+        let Some((image_id, sections)) = self
+            .view
+            .current_tab()
+            .and_then(|id| Some((id, self.sample_sections.get(&id)?)))
+            .filter(|(_, s)| !s.is_empty())
+        else {
+            pane_state_line(ui, loc.t(Key::SectionsEmpty), muted());
+            return;
+        };
 
-        crate::vtable::table_style(ui);
-
-        egui_extras::TableBuilder::new(ui)
-            .id_salt("sections_vtable")
-            .striped(false)
-            .sense(Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .auto_shrink([false, false])
-            .min_scrolled_height(0.0)
-            // Колонки прижаты влево и держат ширину при изменении ширины
-            // панели (как в IDA): Имя — начальная 160, Старт — по содержимому,
-            // остаток забирает пустой наполнитель — иначе «Старт» уезжал к
-            // правому краю широкой панели.
-            .column(egui_extras::Column::initial(160.0).at_least(60.0).clip(true).resizable(true))
-            .column(egui_extras::Column::auto())
-            .column(egui_extras::Column::remainder())
-            .header(crate::vtable::HEADER_H, |mut header| {
-                header.col(|ui| {
-                    crate::vtable::plain_header(ui, loc.t(Key::ColName));
-                });
-                header.col(|ui| {
-                    crate::vtable::plain_header(ui, loc.t(Key::ColStart));
-                });
-                header.col(|_| {});
-            })
-            .body(|body| {
-                body.rows(crate::vtable::ROW_H, sections.len(), |mut row| {
-                    let sec = &sections[row.index()];
-                    let has_va = sec.start != 0 || sec.end != 0;
-                    let on = selected == Some(sec.start) && has_va;
-                    row.set_selected(on);
-                    let name_c = if on { ink() } else { ink_dim() };
-                    let va_c = if on { warn() } else { muted() };
-                    let va_text = if !has_va {
-                        "—".to_owned()
-                    } else {
-                        crate::shell::format_va(sec.start, bits)
-                    };
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&sec.name).monospace().size(11.5).color(name_c),
-                            )
-                            .selectable(false),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(va_text).monospace().size(11.5).color(va_c),
-                            )
-                            .selectable(false),
-                        );
-                    });
-                    // Наполнитель — часть строки: клик по нему тоже выбирает её.
-                    row.col(|_| {});
-                    let resp = row.response();
-                    resp.clone().on_hover_text(jump_hint);
-                    if resp.clicked() && has_va {
-                        clicked = Some(sec.start);
-                    }
-                });
+        let tables = self.tables.entry(image_id).or_default();
+        if tables.synced_pos != pos {
+            let inside = pos.and_then(|p| {
+                sections.iter().position(|s| section_has_va(s) && s.start <= p && p < s.end)
             });
-
-        if let Some(start) = clicked {
-            self.selected_section_va = Some(start);
-            let end = sections.iter().find(|s| s.start == start).map(|s| s.end).unwrap_or(start);
-            self.jump_to_section(start, end);
+            match inside {
+                Some(idx) => tables.segments.replace_selection([idx]),
+                None => tables.segments.clear_selection(),
+            }
+            tables.synced_pos = pos;
         }
+
+        let rows: Vec<SegmentRow<'_>> =
+            sections.iter().map(|section| SegmentRow { section, bits }).collect();
+        let theme = crate::theme::table_theme();
+        let cols = crate::vtable::segment_columns(ui, &theme, loc, bits);
+        // Ни фильтра, ни сортировки — индекс тождественный, версии строк не нужно.
+        let events = virtual_table(
+            ui,
+            egui::Id::new(("segments", image_id)),
+            &rows,
+            0,
+            &cols,
+            &crate::vtable::table_config(),
+            &theme,
+            &mut tables.segments,
+        );
+        self.handle_segment_events(image_id, &events);
+    }
+
+    /// Позиция листинга для выделения в Сегментах: подсвеченный адрес, а без
+    /// него — старт текущей функции.
+    fn listing_position(&self) -> Option<u64> {
+        self.view
+            .highlighted_listing_addrs()
+            .first()
+            .copied()
+            .or_else(|| self.view.current_row().map(|r| r.addr))
+    }
+
+    /// Клик или Enter по строке Сегментов — переход в начало сегмента
+    /// ([`Self::jump_to_section`]); строка без VA переходить некуда.
+    fn handle_segment_events(&mut self, image_id: u64, events: &TableEvents) {
+        let Some(idx) = events.clicked.or(events.activated) else {
+            return;
+        };
+        let Some((start, end)) = self
+            .sample_sections
+            .get(&image_id)
+            .and_then(|s| s.get(idx))
+            .filter(|s| section_has_va(s))
+            .map(|s| (s.start, s.end))
+        else {
+            return;
+        };
+        self.jump_to_section(start, end);
     }
 
     /// Клик по секции — переход, не Hex: первая функция, начинающаяся внутри
@@ -2458,11 +2377,9 @@ impl App {
         let current_rva = self.view.current_rva();
         // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
         let bits = self.va_bits();
-        let mut clicked = None;
-        let mut double_clicked = None;
-        let mut sort = self.function_sort;
+        let mut events = None;
         // Строки идут вместе с id вкладки: карта хранит их на каждый образ, а
-        // ключ кэша — по образу текущей вкладки.
+        // состояние таблицы — по образу текущей вкладки.
         match self.view.current_functions_with_id() {
             None if !self.sample_analysis_open(self.view.current_tab()) => {
                 pane_state_line(ui, loc.t(Key::SampleLockedHint), muted());
@@ -2485,18 +2402,12 @@ impl App {
             }
             Some((image_id, LoadState::Ready(rows))) => {
                 let total = rows.len();
-                // Кадр не сортирует: индексы — из кэша по ключу (образ, версия
-                // строк, версия длин при сортировке по длине, фильтр, сортировка).
-                let idxs = functions_index_for(
-                    &mut self.functions_index,
-                    rows,
-                    image_id,
-                    self.view.functions_version(image_id),
-                    self.view.len_version(image_id),
-                    &filter,
-                    sort,
-                );
-                let shown = idxs.len();
+                let rows_version = self.view.functions_version(image_id);
+                let tables = self.tables.entry(image_id).or_default();
+                // Фильтр — виджету; индекс он пересобирает только по смене
+                // ключа (длина, версия строк, фильтр, сортировка).
+                tables.functions.set_filter(&filter);
+                let shown = tables.shown_count(rows, rows_version, &filter);
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
                 let field = crate::vtable::filter_bar(
@@ -2507,91 +2418,81 @@ impl App {
                 if !filter.is_empty() {
                     field.on_hover_text(format!("{shown} / {total}"));
                 }
-                if idxs.is_empty() {
+                // Выделение таблицы — за выбранной функцией (листинг,
+                // навигатор, поиск): подводится при смене, не каждый кадр.
+                if tables.synced_rva != current_rva {
+                    if let Some(idx) =
+                        current_rva.and_then(|rva| rows.iter().position(|r| r.rva == rva))
+                    {
+                        tables.functions.replace_selection([idx]);
+                        tables.functions.scroll_to_row(idx);
+                    }
+                    tables.synced_rva = current_rva;
+                }
+                if shown == 0 {
                     pane_state_line(ui, loc.t(Key::StateEmpty), muted());
                 } else {
-                    crate::vtable::table_style(ui);
                     // Имя | Старт | Длина (сегмента в таблице нет — решение
-                    // владельца). Колонки прижаты влево и держат ширину при
-                    // изменении ширины панели (как в IDA): Имя — начальная
-                    // 200 и не уже 140 (в узкой панели она схлопывалась в
-                    // ноль), Старт и Длина — по содержимому, остаток забирает
-                    // пустой наполнитель.
-                    TableBuilder::new(ui)
-                        .id_salt("functions_vtable")
-                        .striped(false)
-                        .resizable(true)
-                        .sense(Sense::click())
-                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .auto_shrink([false, false])
-                        .min_scrolled_height(0.0)
-                        .column(Column::initial(200.0).at_least(140.0).clip(true).resizable(true))
-                        .column(Column::auto())
-                        .column(Column::auto())
-                        .column(Column::remainder())
-                        .header(crate::vtable::HEADER_H, |mut header| {
-                            header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
-                            });
-                            header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColStart), &mut sort, 1);
-                            });
-                            header.col(|ui| {
-                                crate::vtable::sort_header(
-                                    ui,
-                                    loc.t(Key::ColLength),
-                                    &mut sort,
-                                    crate::vtable::FN_COL_LENGTH,
-                                );
-                            });
-                            header.col(|_| {});
-                        })
-                        .body(|body| {
-                            body.rows(crate::vtable::ROW_H, idxs.len(), |mut row| {
-                                let fr = &rows[idxs[row.index()]];
-                                let on = current_rva == Some(fr.rva);
-                                row.set_selected(on);
-                                let name_color = if on { ink() } else { ink_dim() };
-                                let num_color = if on { warn() } else { muted() };
-                                row.col(|ui| {
-                                    ui.add(mono_cell(&fr.name, name_color));
-                                });
-                                row.col(|ui| {
-                                    ui.add(mono_cell(
-                                        crate::shell::format_va(fr.addr, bits),
-                                        num_color,
-                                    ));
-                                });
-                                row.col(|ui| {
-                                    let t = fr
-                                        .len
-                                        .map(|l| format!("{l:X}"))
-                                        .unwrap_or_else(|| "—".into());
-                                    ui.add(mono_cell(t, muted()));
-                                });
-                                // Наполнитель — часть строки: клик по нему
-                                // тоже выбирает её.
-                                row.col(|_| {});
-                                let resp = row.response();
-                                if resp.clicked() {
-                                    clicked = Some(fr.rva);
-                                }
-                                if resp.double_clicked() {
-                                    double_clicked = Some(fr.rva);
-                                }
-                            });
-                        });
+                    // владельца). Заполнение длин снимками пересортировывает
+                    // только сортировку по Длине (A3).
+                    let rows_version = crate::vtable::functions_rows_version(
+                        rows_version,
+                        self.view.len_version(image_id),
+                        tables.functions.sort(),
+                    );
+                    let theme = crate::theme::table_theme();
+                    let cols = crate::vtable::function_columns(ui, &theme, loc, bits);
+                    events = Some((
+                        image_id,
+                        virtual_table(
+                            ui,
+                            egui::Id::new(("functions", image_id)),
+                            rows,
+                            rows_version,
+                            &cols,
+                            &crate::vtable::table_config(),
+                            &theme,
+                            &mut tables.functions,
+                        ),
+                    ));
                 }
             }
         }
-        self.function_sort = sort;
-        if let Some(rva) = double_clicked {
-            self.view.select_function(rva);
-            self.begin_rename();
+        if let Some((image_id, events)) = events {
+            self.handle_function_events(image_id, &events);
         }
+    }
+
+    /// RVA строки `idx` (исходный порядок) списка функций образа.
+    fn function_rva_at(&self, image_id: u64, idx: usize) -> Option<u64> {
+        match self.view.functions_of(image_id)? {
+            LoadState::Ready(rows) => rows.get(idx).map(|r| r.rva),
+            _ => None,
+        }
+    }
+
+    /// Клик или Enter по строке Функций — выбор и переход листинга к ней;
+    /// двойной клик — ещё и переименование. Виджет строку уже выделил:
+    /// отмечаем выбор подведённым, чтобы кадр не прокручивал таблицу к ней.
+    fn handle_function_events(&mut self, image_id: u64, events: &TableEvents) {
+        let clicked =
+            events.clicked.or(events.activated).and_then(|i| self.function_rva_at(image_id, i));
+        let double_clicked = events.double_clicked.and_then(|i| self.function_rva_at(image_id, i));
         if let Some(rva) = clicked {
             self.view.select_function(rva);
+            self.mark_function_synced(image_id, rva);
             self.focus_current_function();
+        }
+        if let Some(rva) = double_clicked {
+            self.view.select_function(rva);
+            self.mark_function_synced(image_id, rva);
+            self.begin_rename();
+        }
+    }
+
+    fn mark_function_synced(&mut self, image_id: u64, rva: u64) {
+        if let Some(tables) = self.tables.get_mut(&image_id) {
+            tables.synced_rva = Some(rva);
         }
     }
 
@@ -2837,6 +2738,7 @@ impl App {
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
         self.import_collapsed.remove(&id);
+        self.tables.remove(&id);
         if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
             self.sample_offer = None;
             self.hold_functions_load = false;
@@ -4261,11 +4163,6 @@ fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
 }
 
-/// Ячейка таблицы Функций: моноширинный текст, клик ловит строка, не ячейка.
-fn mono_cell(text: impl Into<String>, color: Color32) -> Label {
-    Label::new(RichText::new(text).monospace().size(11.5).color(color)).selectable(false)
-}
-
 /// Строка состояния внутри блока («поиск функций…», имя файла, ошибка,
 /// «пусто»): одна строка с отступом от рамки, длинное — обрезается, не
 /// переносится.
@@ -4853,64 +4750,33 @@ mod tests {
         assert_eq!(app.view.images().len(), 1);
     }
 
-    #[test]
-    fn functions_index_is_reused_for_the_same_key_and_rebuilt_when_the_key_changes() {
-        let id = crate::SCRATCH_IMAGE_ID;
-        let base = 0x1400_0000;
-        let mut view = ViewState::new();
-        view.add_scratch(scratch_tab("foo.exe"));
-        view.set_functions(
-            id,
-            vec![
-                crate::view::FunctionRow::folded(base + 0x2000, base, Some("beta"), None, None),
-                crate::view::FunctionRow::folded(base + 0x1000, base, Some("alpha"), None, None),
-            ],
-            None,
-        );
-        let ready = |view: &ViewState| match view.functions_of(id) {
-            Some(LoadState::Ready(rows)) => rows.clone(),
-            other => panic!("expected Ready rows, got {other:?}"),
-        };
-        let by_start = SortSpec::new(1, true);
-        let mut slot: Option<FunctionsIndex> = None;
-        let rebuilds = |slot: &Option<FunctionsIndex>| slot.as_ref().map_or(0, |c| c.rebuilds);
+    /// Тексты всех `Shape::Text` кадра.
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
 
-        let rows = ready(&view);
-        let version = view.functions_version(id);
-        let lens = view.len_version(id);
-        let first = functions_index_for(&mut slot, &rows, id, version, lens, "", by_start);
-        assert_eq!(first, &[1, 0], "sorted by start: alpha (0x1000) before beta (0x2000)");
-        assert_eq!(rebuilds(&slot), 1);
-        let again = functions_index_for(&mut slot, &rows, id, version, lens, "", by_start);
-        assert_eq!(again, &[1, 0]);
-        assert_eq!(rebuilds(&slot), 1, "same key → served from the cache, no rebuild");
+    /// Один кадр каркаса; фигуры — для проверок.
+    fn frame(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape> {
+        shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }))
+    }
 
-        let filtered = functions_index_for(&mut slot, &rows, id, version, lens, "bet", by_start);
-        assert_eq!(filtered, &[0], "a new filter recomputes");
-        assert_eq!(rebuilds(&slot), 2);
-
-        let by_name = SortSpec::new(0, true);
-        assert_eq!(functions_index_for(&mut slot, &rows, id, version, lens, "", by_name), &[1, 0]);
-        assert_eq!(rebuilds(&slot), 3, "a new sort recomputes");
-
-        // The rows changed (rename): the same filter/sort key must not serve
-        // the stale order.
-        assert!(view.rename_function(id, 0x2000, "aaa"));
-        let rows = ready(&view);
-        let version2 = view.functions_version(id);
-        assert!(version2 > version);
-        assert_eq!(
-            functions_index_for(&mut slot, &rows, id, version2, lens, "", by_name),
-            &[0, 1],
-            "after the rename 'aaa' sorts before 'alpha'"
-        );
-        assert_eq!(rebuilds(&slot), 4, "a new rows version recomputes");
+    fn functions_table(app: &App) -> &egui_vtable::TableState {
+        &app.tables.get(&crate::SCRATCH_IMAGE_ID).expect("per-image table state").functions
     }
 
     #[test]
-    fn a_length_fill_invalidates_the_index_only_when_sorting_by_length() {
+    fn a_length_fill_re_sorts_the_functions_table_only_when_sorting_by_length() {
         // x86 autoanalyze: no .pdata, so every light snapshot fills one row's
-        // length. The table must keep its cached order unless Length is the
+        // length. `egui-vtable` rebuilds its index only when the rows version
+        // we hand it changes, so that key must stay put unless Length is the
         // sort column — otherwise a 28k-row image re-sorts on every frame.
         let id = crate::SCRATCH_IMAGE_ID;
         let base = 0x1400_0000;
@@ -4925,22 +4791,16 @@ mod tests {
             ],
             None,
         );
-        let ready = |view: &ViewState| match view.functions_of(id) {
-            Some(LoadState::Ready(rows)) => rows.clone(),
-            other => panic!("expected Ready rows, got {other:?}"),
+        let key = |view: &ViewState, sort| {
+            crate::vtable::functions_rows_version(
+                view.functions_version(id),
+                view.len_version(id),
+                sort,
+            )
         };
-        let mut slot: Option<FunctionsIndex> = None;
-        let rebuilds = |slot: &Option<FunctionsIndex>| slot.as_ref().map_or(0, |c| c.rebuilds);
-        let by_start = SortSpec::new(1, true);
-        let by_len = SortSpec::new(crate::vtable::FN_COL_LENGTH, true);
-        let rows_v = view.functions_version(id);
-
-        let rows = ready(&view);
-        assert_eq!(
-            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_start),
-            &[0, 1, 2]
-        );
-        assert_eq!(rebuilds(&slot), 1);
+        let by_start = Some((crate::vtable::FN_COL_START, true));
+        let by_len = Some((crate::vtable::FN_COL_LENGTH, true));
+        let (start0, len0) = (key(&view, by_start), key(&view, by_len));
 
         // A snapshot fills row 'c' (0x3000): len_version moves, rows version does not.
         view.set_snapshot(
@@ -4949,46 +4809,16 @@ mod tests {
             crate::view::FunctionSnapshot { end: base + 0x3010, ..Default::default() },
         );
         assert_eq!(view.len_version(id), 1);
-        assert_eq!(view.functions_version(id), rows_v);
-        let rows = ready(&view);
-        assert_eq!(rows[2].len, Some(0x10));
-        assert_eq!(
-            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_start),
-            &[0, 1, 2]
-        );
-        assert_eq!(rebuilds(&slot), 1, "sorted by Start: the fill does not invalidate the index");
+        assert_eq!(key(&view, by_start), start0, "sorted by Start: the fill keeps the index");
+        assert_ne!(key(&view, by_len), len0, "sorted by Length: the fill re-sorts");
 
-        // Sorting by Length: known lengths first, unknown last (by address).
-        assert_eq!(
-            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_len),
-            &[2, 0, 1]
-        );
-        assert_eq!(rebuilds(&slot), 2, "sort change recomputes");
-
-        // Another fill while sorted by Length must re-sort: 'a' (0x08) now
-        // goes before 'c' (0x10), and 'b' stays last as still unknown.
-        view.set_snapshot(
-            id,
-            0x1000,
-            crate::view::FunctionSnapshot { end: base + 0x1008, ..Default::default() },
-        );
-        assert_eq!(view.len_version(id), 2);
-        let rows = ready(&view);
-        assert_eq!(rows[0].len, Some(0x08));
-        assert_eq!(
-            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_len),
-            &[0, 2, 1]
-        );
-        assert_eq!(rebuilds(&slot), 3, "sorted by Length: the fill invalidates the index");
-        assert_eq!(
-            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_len),
-            &[0, 2, 1]
-        );
-        assert_eq!(rebuilds(&slot), 3, "…and the new key is then served from the cache");
+        // The rows changed (rename): every sort must see a new key.
+        assert!(view.rename_function(id, 0x2000, "aaa"));
+        assert_ne!(key(&view, by_start), start0, "a new rows version recomputes");
     }
 
     #[test]
-    fn the_functions_table_paints_its_columns_from_the_cached_index() {
+    fn the_functions_table_takes_its_filter_and_sort_from_the_per_image_state() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
@@ -5005,20 +4835,143 @@ mod tests {
             None,
         );
         app.function_filter = "  A ".into();
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        let cached = app.functions_index.as_ref().expect("the table built its index");
-        assert_eq!(cached.image_id, crate::SCRATCH_IMAGE_ID);
-        assert_eq!(cached.rows_version, app.view.functions_version(crate::SCRATCH_IMAGE_ID));
-        assert_eq!(cached.filter, "a", "the key holds the normalized filter");
-        assert_eq!(cached.sort, app.function_sort);
-        assert_eq!(cached.idxs, vec![1], "'A' matches only the row named 'a'");
+        let ctx = shell_ctx();
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        let table = functions_table(&app);
+        assert_eq!(table.filter(), "a", "the widget gets the normalized filter");
+        assert_eq!(table.sort(), Some((crate::vtable::FN_COL_START, true)), "by Start by default");
+        assert!(texts.iter().any(|t| t == "a"), "'A' matches the row named 'a': {texts:?}");
+        assert!(!texts.iter().any(|t| t == "b"), "…and hides 'b': {texts:?}");
+        // Разрядность — вкладки (64), не догадка по адресам ниже 4 GiB.
+        assert!(texts.iter().any(|t| t == "0000000014001000"), "16-digit VA: {texts:?}");
+        assert!(texts.iter().any(|t| t == "—"), "unknown length: {texts:?}");
+    }
+
+    #[test]
+    fn changing_the_sort_does_not_bump_the_functions_version() {
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let version = app.view.functions_version(crate::SCRATCH_IMAGE_ID);
+        let sort = Some((crate::vtable::FN_COL_NAME, false));
+        app.tables.get_mut(&crate::SCRATCH_IMAGE_ID).unwrap().functions.set_sort(sort);
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(app.view.functions_version(crate::SCRATCH_IMAGE_ID), version);
+        assert_eq!(functions_table(&app).sort(), sort, "the sort lives in the table state");
+    }
+
+    #[test]
+    fn the_table_selection_follows_select_function_and_a_row_click_selects_the_function() {
+        let mut app = shell_app();
+        let a = main_row();
+        let b =
+            crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone(), b.clone()], None);
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(app.view.current_rva(), Some(a.rva));
+        assert_eq!(functions_table(&app).selected().collect::<Vec<_>>(), vec![0]);
+
+        // Selection from outside the table (listing, navigator, search).
+        assert!(app.view.select_function(b.rva));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(functions_table(&app).selected().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(app.tables[&crate::SCRATCH_IMAGE_ID].synced_rva, Some(b.rva));
+
+        // A click through the events path: the function is selected and the
+        // listing goes to it; the sync mark moves with it (no scroll jump).
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.handle_function_events(id, &TableEvents { clicked: Some(0), ..Default::default() });
+        assert_eq!(app.view.current_rva(), Some(a.rva));
+        assert_eq!(app.listing_scroll_to, Some(a.addr));
+        assert_eq!(app.tables[&id].synced_rva, Some(a.rva));
+        assert!(app.rename.is_none());
+
+        // Enter does the same as a click.
+        app.handle_function_events(id, &TableEvents { activated: Some(1), ..Default::default() });
+        assert_eq!(app.view.current_rva(), Some(b.rva));
+        assert_eq!(app.listing_scroll_to, Some(b.addr));
+
+        // A double click opens the rename dialog on that function.
+        app.handle_function_events(
+            id,
+            &TableEvents { double_clicked: Some(0), ..Default::default() },
+        );
+        let r = app.rename.as_ref().expect("rename dialog");
+        assert_eq!((r.rva, r.text.as_str()), (a.rva, "main"));
+    }
+
+    #[test]
+    fn the_functions_table_stays_put_while_lengths_fill_in() {
+        // x86 autoanalyze fills lengths one snapshot at a time; the table
+        // must neither re-sort (A3) nor drift: the selected first function
+        // stays painted at the top frame after frame, without any input.
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (0..200u64)
+            .map(|i| {
+                crate::view::FunctionRow::folded(
+                    base + 0x1000 + i * 0x40,
+                    base,
+                    Some(&format!("f_{i:03}")),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        app.view.set_functions(id, rows, None);
+        assert_eq!(app.view.current_rva(), Some(0x1000));
+        let ctx = shell_ctx();
+        for step in 0..6u64 {
+            let texts = painted_texts(&frame(&mut app, &ctx));
+            assert!(
+                texts.iter().any(|t| t == "f_000"),
+                "frame {step}: first row visible: {texts:?}"
+            );
+            assert!(!texts.iter().any(|t| t == "f_199"), "frame {step}: last row not visible");
+            for i in step * 10..step * 10 + 10 {
+                let rva = 0x1000 + i * 0x40;
+                app.view.set_snapshot(
+                    id,
+                    rva,
+                    crate::view::FunctionSnapshot { end: base + rva + 0x20, ..Default::default() },
+                );
+            }
+        }
+        assert_eq!(app.view.len_version(id), 60);
+    }
+
+    #[test]
+    fn a_segment_row_click_through_the_table_events_moves_the_listing() {
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.sample_sections.insert(
+            id,
+            vec![
+                section(".text", 0x1400_1000, 0x1400_2000),
+                section(".rdata", 0x1400_5000, 0x1400_6000),
+            ],
+        );
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let segments = |app: &App| app.tables[&id].segments.selected().collect::<Vec<_>>();
+        assert_eq!(segments(&app), vec![0], "the current function is in .text");
+
+        // Click on `.rdata` (no functions): the listing goes to its start,
+        // the selected row follows the listing position on the next frame.
+        app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
+        assert_eq!(app.listing_scroll_to, Some(0x1400_5000));
+        assert_eq!(app.view.highlighted_listing_addrs(), &[0x1400_5000]);
+        assert!(!app.hex_open);
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![1]);
+
+        // Enter on `.text`: back to its first function.
+        app.handle_segment_events(id, &TableEvents { activated: Some(0), ..Default::default() });
+        assert_eq!(app.listing_scroll_to, Some(0x1400_1000));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![0]);
     }
 
     #[test]
@@ -5026,31 +4979,23 @@ mod tests {
         // Владелец: в панели 260 px три правые колонки съедали всю ширину, и
         // «Имя» схлопывалась в ноль — имён не видно. Теперь колонка по
         // умолчанию 400 px, а «Имя» не уже 140 px: имя первой строки рисуется
-        // целиком внутри своей ячейки.
+        // целиком (без «…») левее колонки «Старт».
         let mut app = shell_app();
         let ctx = shell_ctx();
-        // Первый кадр — sizing pass таблицы; смотрим на второй, как владелец.
-        run_ui(&ctx, screen_input(), |ui| {
-            let _ = app.ui(ui);
-        });
-        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
-            let _ = app.ui(ui);
-        }));
-        let names: Vec<(egui::Rect, egui::Rect, bool, String)> = shapes
+        let shapes = frame(&mut app, &ctx);
+        let start_x = header_x(&shapes, app.locale().t(Key::ColStart));
+        let names: Vec<egui::Rect> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == "main" => {
-                    let painted: String = t.galley.rows.iter().map(|r| r.text()).collect();
-                    Some((s.shape.visual_bounding_rect(), s.clip_rect, t.galley.elided, painted))
+                    Some(s.shape.visual_bounding_rect())
                 }
                 _ => None,
             })
             .collect();
         assert!(
-            names.iter().any(|(bounds, clip, elided, painted)| {
-                !elided && painted == "main" && clip.contains_rect(*bounds) && clip.width() >= 140.0
-            }),
-            "the name 'main' is painted whole inside a Name cell at least 140 px wide: {names:?}"
+            names.iter().any(|r| r.width() > 0.0 && r.right() < start_x),
+            "the name 'main' is painted whole in the Name column, left of Start at {start_x}: {names:?}"
         );
     }
 
@@ -5228,32 +5173,43 @@ mod tests {
     }
 
     #[test]
-    fn table_columns_pack_left_and_keep_their_width_when_the_box_widens() {
-        // Владелец: в широкой колонке «Старт» Сегментов уезжал к правому краю
-        // (auto после remainder), а в Функциях Имя-remainder держала первую
-        // ширину и справа от «Длины» зияла пустота. Теперь колонки прижаты
-        // влево, остаток забирает пустая колонка-наполнитель.
+    fn the_name_column_stretches_and_the_numbers_sit_at_the_right_edge() {
+        // Спецификация: Имя тянется на остаток, Старт (и Длина) — по
+        // содержимому у правого края, текст выровнен вправо моноширинным —
+        // в обеих таблицах и с первого кадра (ширины считает painter, а не
+        // sizing pass).
+        // Вкладка 64-битная: 16 hex-цифр в обеих таблицах.
         let mut app = shell_app();
         app.sample_sections
-            .insert(crate::SCRATCH_IMAGE_ID, vec![section(".text", 0x1_4000_1000, 0x1_4003_0000)]);
+            .insert(crate::SCRATCH_IMAGE_ID, vec![section(".text", 0x1400_1000, 0x1400_3000)]);
         let ctx = shell_ctx();
         let loc = app.locale();
         let (name, start) = (loc.t(Key::ColName), loc.t(Key::ColStart));
         for pane in [0, 1] {
-            // Первый кадр — sizing pass таблицы; смотрим на второй.
-            for _ in 0..2 {
-                let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
-                    ui.set_max_width(540.0);
-                    if pane == 0 { app.sections_pane(ui) } else { app.functions(ui) }
-                }));
-                let (name_x, start_x) = (header_x(&shapes, name), header_x(&shapes, start));
-                let limit = if pane == 0 { 160.0 } else { 200.0 } + 8.0;
-                assert!(
-                    start_x - name_x <= limit && start_x > name_x,
-                    "pane {pane}: Start header at {start_x} right after Name at {name_x} (≤ {limit})"
-                );
-                assert!(start_x < 300.0, "pane {pane}: not at the far edge of a 540 px box");
-            }
+            let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+                ui.set_max_width(540.0);
+                if pane == 0 { app.sections_pane(ui) } else { app.functions(ui) }
+            }));
+            let (name_x, start_x) = (header_x(&shapes, name), header_x(&shapes, start));
+            let va: Vec<(egui::Rect, egui::FontId)> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "0000000014001000" => Some((
+                        s.shape.visual_bounding_rect(),
+                        t.galley.job.sections[0].format.font_id.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert!(name_x < 20.0, "pane {pane}: Name header at the left edge: {name_x}");
+            assert!(
+                start_x > 300.0 && start_x < 540.0,
+                "pane {pane}: Start header in the right part of a 540 px box: {start_x}"
+            );
+            assert_eq!(va.len(), 1, "pane {pane}: one VA cell: {va:?}");
+            let (cell, font) = &va[0];
+            assert_eq!(font.family, egui::FontFamily::Monospace, "pane {pane}");
+            assert!(cell.right() > 400.0, "pane {pane}: VA right-aligned near the edge: {cell:?}");
         }
     }
 
@@ -5308,7 +5264,9 @@ mod tests {
         assert!((250.0..=350.0).contains(&functions.height()), "a ~300 px box: {functions:?}");
         assert!(body.len() >= 10, "body rows painted: {}", body.len());
         let inner_right = functions.right() - 1.0;
-        let bar = crate::vtable::TABLE_BAR_W + crate::vtable::TABLE_BAR_INNER;
+        // Полоса `egui-vtable` — своя колонка 10 px справа (`SCROLLBAR_W`,
+        // у крейта приватная).
+        let bar = 10.0;
         for (text, clip) in &body {
             assert!(text.right() <= inner_right - bar + 0.5, "text {text:?} under the bar");
             assert!(

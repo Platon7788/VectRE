@@ -85,6 +85,13 @@ pub struct FunctionRow {
     /// Длина в байтах: из `.pdata` при загрузке списка, из CFG снимка после
     /// анализа; `None` — ещё неизвестна («—» в таблице).
     pub len: Option<u64>,
+    /// Разрядность образа (32 / 64) — ширина VA в колонке «Старт»: строка
+    /// печатает свои ячейки сама (`egui_vtable::TableRow::cell` контекста
+    /// таблицы не получает). Воркер ставит её из заголовков образа
+    /// ([`Self::with_bits`]), [`ViewState`] держит её равной разрядности
+    /// вкладки (та же, что у листинга и Сегментов); без образа
+    /// [`Self::folded`] судит по адресам.
+    pub bits: u32,
 }
 
 /// One PE import: IAT VA, optional ordinal, resolved name, source DLL.
@@ -157,12 +164,16 @@ impl FunctionRow {
         pdb: Option<&str>,
     ) -> Self {
         let rva = rva_of(addr, image_base);
+        // Без образа — по адресам, как `App::va_bits` без пробы: за
+        // `u32::MAX` только 64-битный образ.
+        let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
         Self {
             addr,
             rva,
             name: folded_function_name(addr, overlay, export, pdb),
             segment: String::new(),
             len: None,
+            bits,
         }
     }
 
@@ -171,6 +182,13 @@ impl FunctionRow {
     pub fn with_place(mut self, segment: &str, len: Option<u64>) -> Self {
         self.segment = segment.to_owned();
         self.len = len;
+        self
+    }
+
+    /// Разрядность образа из его заголовков (см. поле `bits`).
+    #[must_use]
+    pub fn with_bits(mut self, bits: u32) -> Self {
+        self.bits = bits;
         self
     }
 }
@@ -491,11 +509,30 @@ impl ViewState {
         true
     }
 
+    /// Разрядность и база образа — от пробы или списка функций. Строки
+    /// Функций следуют за вкладкой (см. [`FunctionRow::bits`]): ширина VA
+    /// в таблице та же, что у листинга и Сегментов.
     pub fn set_image_meta(&mut self, image_id: u64, bits: u32, base: u64) {
         if let Some(img) = self.images.iter_mut().find(|img| img.image_id == image_id) {
             img.bits = bits;
             img.base = base;
         }
+        if matches!(bits, 32 | 64)
+            && let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id)
+        {
+            for row in rows {
+                row.bits = bits;
+            }
+        }
+    }
+
+    /// Разрядность вкладки, когда она известна (32 / 64).
+    fn tab_bits(&self, image_id: u64) -> Option<u32> {
+        self.images
+            .iter()
+            .find(|img| img.image_id == image_id)
+            .map(|img| img.bits)
+            .filter(|b| matches!(b, 32 | 64))
     }
 
     /// Overlay: ключ `(image_id, rva)`. Имя — value.
@@ -554,9 +591,14 @@ impl ViewState {
     pub fn set_functions(
         &mut self,
         image_id: u64,
-        rows: Vec<FunctionRow>,
+        mut rows: Vec<FunctionRow>,
         prefer_entry: Option<u64>,
     ) {
+        if let Some(bits) = self.tab_bits(image_id) {
+            for row in &mut rows {
+                row.bits = bits;
+            }
+        }
         if self.functions_partial.remove(&image_id) {
             // Отказы, полученные пока образ ещё не был открыт у воркера, — не
             // приговор функции: слот освобождается и будет запрошен заново.
@@ -1307,6 +1349,35 @@ mod tests {
         v.set_snapshot(1, 0x1000, s);
         let rows = ready_rows(&v, 1);
         assert_eq!(rows[0].len, Some(0x40));
+    }
+
+    #[test]
+    fn function_rows_take_the_bitness_of_their_tab_when_it_is_known() {
+        // Строки печатают VA сами: их разрядность — разрядность вкладки, а
+        // не догадка по адресам (образ x86 весь ниже 4 GiB и наоборот).
+        let mut v = ViewState::default();
+        let base = 0x40_0000;
+        let row = FunctionRow::folded(base + 0x1000, base, None, None, None);
+        assert_eq!(row.bits, 32, "below 4 GiB the guess is 32");
+        assert_eq!(row.clone().with_bits(64).bits, 64);
+
+        // Вкладка с известной разрядностью правит строки при их приходе…
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
+        v.set_functions(1, vec![row.clone()], None);
+        assert_eq!(ready_rows(&v, 1)[0].bits, 64, "the tab says 64");
+
+        // …а разрядность, пришедшая позже строк (проба после частичного
+        // списка), правит уже лежащие строки. Неизвестная (0) — нет.
+        let mut v = ViewState::default();
+        let mut unknown = tab(2, base);
+        unknown.bits = 0;
+        v.set_project(PathBuf::from("foo.vectre"), vec![unknown]);
+        v.set_functions_partial(2, vec![row]);
+        assert_eq!(ready_rows(&v, 2)[0].bits, 32, "no tab bitness → the guess stays");
+        v.set_image_meta(2, 0, base);
+        assert_eq!(ready_rows(&v, 2)[0].bits, 32);
+        v.set_image_meta(2, 64, base);
+        assert_eq!(ready_rows(&v, 2)[0].bits, 64, "meta after rows restamps them");
     }
 
     #[test]

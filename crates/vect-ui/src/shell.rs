@@ -41,10 +41,15 @@ pub fn functions_count_text(total: usize, analyzed: usize) -> String {
     format!("[{total}/{}]", analyzed.min(total))
 }
 
-/// VA по разрядности образа: 8 hex-цифр у x86, 16 у x64 — как в IDA, одна
-/// функция для таблиц и листинга.
+/// Сколько hex-цифр в VA образа: 8 у x86, 16 у x64 — как в IDA.
+pub(crate) fn va_digits(bits: u32) -> usize {
+    if bits == 32 { 8 } else { 16 }
+}
+
+/// VA по разрядности образа ([`va_digits`]) — одна функция для таблиц и
+/// листинга.
 pub(crate) fn format_va(addr: u64, bits: u32) -> String {
-    if bits == 32 { format!("{addr:08X}") } else { format!("{addr:016X}") }
+    format!("{addr:0width$X}", width = va_digits(bits))
 }
 
 /// Блок панели по макету: рамка 1 px hair, заголовок внутри, содержимое

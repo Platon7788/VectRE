@@ -545,7 +545,14 @@ fn handle_job(
                             .into_iter()
                             .map(|r| {
                                 let (segment, len) = place.place(r.addr);
-                                FunctionRow { addr: r.addr, rva: r.rva, name: r.name, segment, len }
+                                FunctionRow {
+                                    addr: r.addr,
+                                    rva: r.rva,
+                                    name: r.name,
+                                    segment,
+                                    len,
+                                    bits: cached.bits,
+                                }
                             })
                             .collect();
                         Msg::Functions {
@@ -1150,7 +1157,8 @@ where
                 exports.get(&addr).map(String::as_str),
                 pdb_names.get(&addr).map(String::as_str),
             )
-            .with_place(&segment, len),
+            .with_place(&segment, len)
+            .with_bits(bits),
         );
         if (i + 1) % PARTIAL_EVERY == 0 {
             on_partial(&rows);

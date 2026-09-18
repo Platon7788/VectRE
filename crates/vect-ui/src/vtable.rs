@@ -1,12 +1,20 @@
-//! Shared virtual-table helpers for Functions / Imports / Exports / Local Types.
-//!
-//! Filter and sort build an index list; [`egui_extras::TableBuilder::body`]
-//! then paints only visible rows via `body.rows`. Never push one widget per
-//! symbol.
+//! Таблицы: Сегменты и Функции — на [`egui_vtable::virtual_table`] (строки
+//! отдают ячейки через [`TableRow`], индекс фильтра/сортировки кэширует сам
+//! виджет); Импорты / Экспорты / Типы / Hex — пока на
+//! [`egui_extras::TableBuilder`] с индексами из `filter_sort_*` (A8b).
+//! Никогда — по виджету на символ.
+
+use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 use egui::{Align, Color32, Layout, Margin, RichText, Sense, Ui};
 use egui_material_icons::icons::{ICON_ARROW_DROP_DOWN, ICON_ARROW_DROP_UP, ICON_SEARCH};
+use egui_vtable::{
+    Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState, TableTheme,
+};
 
+use crate::i18n::{Key, Locale};
+use crate::sample_probe::SectionInfo;
 use crate::theme::muted;
 use crate::view::{ExportRow, FunctionRow, ImportRow, TypeRow};
 
@@ -49,8 +57,10 @@ pub fn normalize_filter(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Высота строки и заголовка во всех таблицах — один ритм.
-pub const ROW_H: f32 = 22.0;
+/// Высота строки во всех таблицах — один ритм; 20 — умолчание `egui-vtable`
+/// (как в демо владельца). Заголовок `virtual_table` той же высоты.
+pub const ROW_H: f32 = 20.0;
+/// Заголовок оставшихся `TableBuilder`-таблиц (Импорты / Экспорты / Типы / Hex).
 pub const HEADER_H: f32 = 22.0;
 /// Ширина полосы прокрутки таблиц и её отступ от содержимого.
 pub const TABLE_BAR_W: f32 = 8.0;
@@ -125,9 +135,243 @@ pub fn sort_header(ui: &mut Ui, label: &str, spec: &mut SortSpec, col: u8) {
     }
 }
 
-/// Простой заголовок колонки без сортировки, тем же шрифтом.
-pub fn plain_header(ui: &mut Ui, label: &str) {
-    ui.label(RichText::new(label).size(10.5).color(muted()).strong());
+/// Колонки Функций: Имя | Старт | Длина.
+pub const FN_COL_NAME: usize = 0;
+pub const FN_COL_START: usize = 1;
+pub const FN_COL_LENGTH: usize = 2;
+/// Колонки Сегментов: Имя | Старт.
+pub const SEG_COL_NAME: usize = 0;
+pub const SEG_COL_START: usize = 1;
+
+/// Отступ текста ячейки и место под стрелку сортировки в заголовке — как у
+/// `egui-vtable` (`CELL_PAD_X`, `arrow_w`; в крейте они приватные).
+const CELL_PAD_X: f32 = 6.0;
+const SORT_ARROW_W: f32 = 12.0;
+
+/// Ширина колонки под `digits` hex-цифр моноширинным шрифтом темы. `Auto` у
+/// `egui-vtable` меряет только подпись заголовка, а VA шире неё — колонка
+/// получает эту ширину как минимум.
+fn hex_column_width(ui: &Ui, theme: &TableTheme, digits: usize) -> f32 {
+    let glyph = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font_mono, '0'));
+    glyph * digits as f32 + 2.0 * CELL_PAD_X + SORT_ARROW_W
+}
+
+/// Колонка VA/чисел: моноширинная, вправо, не уже `digits` цифр.
+fn hex_column(ui: &Ui, theme: &TableTheme, name: &str, digits: usize) -> ColumnDef {
+    ColumnDef::new(name)
+        .align(egui_vtable::Align::Right)
+        .mono(true)
+        .min(hex_column_width(ui, theme, digits))
+        .hideable(false)
+}
+
+/// Колонки Сегментов: Имя тянется, Старт — по разрядности образа. Порядок
+/// секций — порядок в образе: заголовки без сортировки.
+pub fn segment_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 2] {
+    [
+        ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(80.0).sortable(false).hideable(false),
+        hex_column(ui, theme, loc.t(Key::ColStart), crate::shell::va_digits(bits)).sortable(false),
+    ]
+}
+
+/// Колонки Функций: Имя тянется (не уже 140 — в узкой панели она
+/// схлопывалась в ноль), Старт — по разрядности образа, Длина — до шести
+/// hex-цифр; сортировка по любой.
+pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 3] {
+    [
+        ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(140.0).hideable(false),
+        hex_column(ui, theme, loc.t(Key::ColStart), crate::shell::va_digits(bits)),
+        hex_column(ui, theme, loc.t(Key::ColLength), 6),
+    ]
+}
+
+/// Конфиг таблиц Сегментов и Функций: без внешней рамки (она у `pane_box`),
+/// линии между строками, одиночное выделение, клавиатура и Ctrl+C.
+#[must_use]
+pub fn table_config() -> TableConfig {
+    TableConfig {
+        row_h: ROW_H,
+        header: true,
+        borders: Borders { outer: false, inner_h: true, inner_v: false },
+        row_bg: false,
+        selection: Selection::Single,
+        resizable: true,
+        hover: true,
+        keyboard_nav: true,
+        copy_to_clipboard: true,
+        text_editable: false,
+    }
+}
+
+/// Ключ версии строк Функций для `virtual_table`: версия списка, а при
+/// сортировке по Длине — ещё и версия длин (снимки заполняют их по одной);
+/// в других сортировках заполнение длин индекс не трогает — иначе автоанализ
+/// x86-образа пересортировывал бы таблицу каждый кадр (A3).
+#[must_use]
+pub fn functions_rows_version(
+    functions_version: u64,
+    len_version: u64,
+    sort: Option<(usize, bool)>,
+) -> u64 {
+    match sort {
+        Some((FN_COL_LENGTH, _)) => functions_version ^ (len_version << 32),
+        _ => functions_version,
+    }
+}
+
+/// Порядок строк без учёта регистра ASCII — без аллокаций на сравнение.
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// Ячейки чисел — приглушённые, имя — цветом темы.
+fn dim_cell() -> Option<CellStyle> {
+    Some(CellStyle { bg: None, fg: Some(muted()) })
+}
+
+impl TableRow for FunctionRow {
+    fn cell(&self, col: usize, out: &mut String) {
+        out.clear();
+        match col {
+            FN_COL_NAME => out.push_str(&self.name),
+            FN_COL_START => {
+                let _ = write!(out, "{:0w$X}", self.addr, w = crate::shell::va_digits(self.bits));
+            }
+            FN_COL_LENGTH => match self.len {
+                Some(len) => {
+                    let _ = write!(out, "{len:X}");
+                }
+                None => out.push('—'),
+            },
+            _ => {}
+        }
+    }
+
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        if col == FN_COL_NAME { None } else { dim_cell() }
+    }
+
+    /// Ничьи — по адресу, чтобы порядок не зависел от того, как пришёл список.
+    fn compare(&self, other: &Self, col: usize) -> Ordering {
+        let by_addr = self.addr.cmp(&other.addr);
+        match col {
+            FN_COL_NAME => cmp_ignore_ascii_case(&self.name, &other.name).then(by_addr),
+            FN_COL_LENGTH => match (self.len, other.len) {
+                (Some(a), Some(b)) => a.cmp(&b).then(by_addr),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => by_addr,
+            },
+            _ => by_addr,
+        }
+    }
+
+    /// `needle` — уже [`normalize_filter`]. Имя, hex VA или hex RVA; сегмент
+    /// в таблице не показывается — по нему не ищут.
+    fn matches(&self, needle: &str) -> bool {
+        filter_matches(&self.name, needle)
+            || filter_matches(&format!("{:x}", self.addr), needle)
+            || filter_matches(&format!("{:x}", self.rva), needle)
+    }
+}
+
+/// Строка таблицы Сегментов: секция пробы и разрядность образа для VA.
+/// Секций мало — строки собираются на кадр из ссылок.
+pub struct SegmentRow<'a> {
+    pub section: &'a SectionInfo,
+    pub bits: u32,
+}
+
+/// Есть ли у секции адреса: заголовочные «секции» дампа их не имеют — у
+/// такой строки нет VA и перехода.
+#[must_use]
+pub fn section_has_va(section: &SectionInfo) -> bool {
+    section.start != 0 || section.end != 0
+}
+
+impl TableRow for SegmentRow<'_> {
+    fn cell(&self, col: usize, out: &mut String) {
+        out.clear();
+        match col {
+            SEG_COL_NAME => out.push_str(&self.section.name),
+            SEG_COL_START if section_has_va(self.section) => {
+                let _ = write!(
+                    out,
+                    "{:0w$X}",
+                    self.section.start,
+                    w = crate::shell::va_digits(self.bits)
+                );
+            }
+            SEG_COL_START => out.push('—'),
+            _ => {}
+        }
+    }
+
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        if col == SEG_COL_NAME { None } else { dim_cell() }
+    }
+
+    fn compare(&self, other: &Self, col: usize) -> Ordering {
+        match col {
+            SEG_COL_NAME => cmp_ignore_ascii_case(&self.section.name, &other.section.name),
+            _ => self.section.start.cmp(&other.section.start),
+        }
+    }
+
+    fn matches(&self, needle: &str) -> bool {
+        filter_matches(&self.section.name, needle)
+    }
+}
+
+/// Таблицы левой колонки одного образа: сортировка, прокрутка, выделение и
+/// ширины колонок — свои у каждой вкладки; закрытие вкладки их отпускает.
+pub struct ImageTables {
+    pub segments: TableState,
+    pub functions: TableState,
+    /// Позиция листинга, под которую уже подведено выделение Сегментов —
+    /// подводится при смене, не каждый кадр (иначе стрелки в таблице не
+    /// работали бы).
+    pub synced_pos: Option<u64>,
+    /// Функция, под которую уже подведено выделение Функций
+    /// (`replace_selection` + `scroll_to_row` — только при смене выбора).
+    pub synced_rva: Option<u64>,
+    /// `(версия строк, фильтр) → сколько строк прошло фильтр` — подсказка
+    /// `shown / total`; виджет свой индекс наружу не отдаёт.
+    shown: Option<(u64, String, usize)>,
+}
+
+impl Default for ImageTables {
+    fn default() -> Self {
+        let mut functions = TableState::new();
+        // По умолчанию — по старту, как до A8.
+        functions.set_sort(Some((FN_COL_START, true)));
+        Self {
+            segments: TableState::new(),
+            functions,
+            synced_pos: None,
+            synced_rva: None,
+            shown: None,
+        }
+    }
+}
+
+impl ImageTables {
+    /// Сколько строк Функций проходит `filter` (уже нормализованный): без
+    /// фильтра — все; иначе считается один раз на `(rows_version, filter)`.
+    pub fn shown_count(&mut self, rows: &[FunctionRow], rows_version: u64, filter: &str) -> usize {
+        if filter.is_empty() {
+            return rows.len();
+        }
+        if let Some((version, cached, n)) = &self.shown
+            && *version == rows_version
+            && cached == filter
+        {
+            return *n;
+        }
+        let n = rows.iter().filter(|r| r.matches(filter)).count();
+        self.shown = Some((rows_version, filter.to_owned(), n));
+        n
+    }
 }
 
 /// IDA-style bottom filter of the floating tool windows (Imports / Exports /
@@ -264,44 +508,6 @@ fn cmp_import(a: &ImportRow, b: &ImportRow, sort: SortSpec) -> std::cmp::Orderin
     if sort.asc { ord } else { ord.reverse() }
 }
 
-/// Колонка «Длина» таблицы Функций — единственная, чей порядок зависит от
-/// снимков (длины заполняются по одной).
-pub const FN_COL_LENGTH: u8 = 2;
-
-/// Отфильтрованные и отсортированные индексы функций: 0 — имя, 1 — старт,
-/// 2 — длина (`None` — в конец при любом направлении). Сегмент в строке есть
-/// (нужен листингу), но в таблице не показывается — по нему не ищут и не
-/// сортируют.
-#[must_use]
-pub fn filter_sort_functions(rows: &[FunctionRow], filter: &str, sort: SortSpec) -> Vec<usize> {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&format!("{:x}", r.rva), &needle)
-                || filter_matches(&format!("{:X}", r.rva), &needle)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    idxs.sort_by(|&a, &b| {
-        let (ra, rb) = (&rows[a], &rows[b]);
-        match sort.col {
-            0 => cmp_str(&ra.name, &rb.name, sort.asc),
-            FN_COL_LENGTH => match (ra.len, rb.len) {
-                (Some(x), Some(y)) => cmp_ord(&x, &y, sort.asc).then(ra.addr.cmp(&rb.addr)),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => ra.addr.cmp(&rb.addr),
-            },
-            _ => cmp_ord(&ra.addr, &rb.addr, sort.asc),
-        }
-    });
-    idxs
-}
-
 /// Filtered + sorted export indices.
 #[must_use]
 pub fn filter_sort_exports(rows: &[ExportRow], filter: &str, sort: SortSpec) -> Vec<usize> {
@@ -389,22 +595,113 @@ mod tests {
             .with_place(seg, len)
     }
 
+    /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
+    /// `egui-vtable` строит индекс (по возрастанию, ничьи — по исходному
+    /// номеру).
+    fn order_by<R: TableRow>(rows: &[R], col: usize) -> Vec<usize> {
+        let mut idxs: Vec<usize> = (0..rows.len()).collect();
+        idxs.sort_by(|&a, &b| rows[a].compare(&rows[b], col).then(a.cmp(&b)));
+        idxs
+    }
+
     #[test]
-    fn functions_sort_by_name_start_or_length_and_unknown_length_goes_last() {
-        // Колонки Функций: 0 — имя, 1 — старт, 2 — длина. Сегмента в таблице
-        // нет (решение владельца): по нему не сортируют и не ищут.
+    fn function_rows_sort_by_length_with_unknown_last() {
+        // Колонки Функций: Имя (без регистра) | Старт (по адресу) | Длина —
+        // известные по возрастанию, `None` в конце. Направление задаёт
+        // виджет, переворачивая порядок целиком.
         let rows = vec![
             frow("b", ".text", 0x2000, Some(0x40)),
-            frow("a", ".text", 0x1000, None),
+            frow("A", ".text", 0x1000, None),
             frow("c", ".aaz2", 0x9000, Some(0x10)),
+            frow("d", ".text", 0x0800, None),
         ];
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(0, true)), vec![1, 0, 2]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(1, true)), vec![1, 0, 2]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(1, false)), vec![2, 0, 1]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(2, true)), vec![2, 0, 1]);
-        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(2, false)), vec![0, 2, 1]);
-        assert_eq!(filter_sort_functions(&rows, "9000", SortSpec::new(0, true)), vec![2]);
-        assert!(filter_sort_functions(&rows, "aaz2", SortSpec::new(0, true)).is_empty());
+        assert_eq!(order_by(&rows, FN_COL_NAME), vec![1, 0, 2, 3], "name, case-insensitive");
+        assert_eq!(order_by(&rows, FN_COL_START), vec![3, 1, 0, 2], "start by address");
+        assert_eq!(order_by(&rows, FN_COL_LENGTH), vec![2, 0, 3, 1], "known first, unknown last");
+    }
+
+    #[test]
+    fn function_rows_match_name_or_hex() {
+        // Фильтр уже нормализован (`normalize_filter`): имя, hex VA или hex
+        // RVA без регистра; сегмент в таблице не ищется.
+        let row = frow("Parse_Header", ".aaz2", 0x9000, None);
+        assert!(row.matches("parse_"));
+        assert!(row.matches("9000"), "rva");
+        assert!(row.matches("140009000"), "va");
+        assert!(row.matches(""), "empty filter matches everything");
+        assert!(!row.matches("aaz2"), "segment is not searched");
+        assert!(!row.matches("zzz"));
+    }
+
+    #[test]
+    fn function_cells_print_the_va_by_image_bits_and_the_length_in_hex() {
+        let mut out = String::from("stale");
+        let x64 = frow("main", ".text", 0x1000, Some(0x2A));
+        x64.cell(FN_COL_NAME, &mut out);
+        assert_eq!(out, "main");
+        x64.cell(FN_COL_START, &mut out);
+        assert_eq!(out, "0000000140001000", "16 hex digits for a 64-bit image");
+        x64.cell(FN_COL_LENGTH, &mut out);
+        assert_eq!(out, "2A");
+
+        let x86 = crate::view::FunctionRow::folded(0x40_1000, 0x40_0000, Some("f"), None, None)
+            .with_bits(32);
+        x86.cell(FN_COL_START, &mut out);
+        assert_eq!(out, "00401000", "8 hex digits for a 32-bit image");
+        x86.cell(FN_COL_LENGTH, &mut out);
+        assert_eq!(out, "—", "unknown length");
+    }
+
+    #[test]
+    fn segment_rows_print_the_start_by_image_bits_and_dash_without_a_va() {
+        let text = crate::sample_probe::SectionInfo {
+            name: ".text".into(),
+            start: 0x40_1000,
+            end: 0x41_0000,
+        };
+        let no_va = crate::sample_probe::SectionInfo { name: "hdr".into(), start: 0, end: 0 };
+        let rows =
+            [SegmentRow { section: &text, bits: 32 }, SegmentRow { section: &no_va, bits: 32 }];
+        let mut out = String::new();
+        rows[0].cell(SEG_COL_NAME, &mut out);
+        assert_eq!(out, ".text");
+        rows[0].cell(SEG_COL_START, &mut out);
+        assert_eq!(out, "00401000");
+        rows[1].cell(SEG_COL_START, &mut out);
+        assert_eq!(out, "—");
+        assert_eq!(order_by(&rows, SEG_COL_START), vec![1, 0], "by start");
+    }
+
+    #[test]
+    fn functions_rows_version_tracks_lengths_only_when_sorting_by_length() {
+        // A3-инвариант: снимки x86-образа заполняют длины по одной, и без
+        // этой оговорки автоанализ пересортировывал бы таблицу каждый кадр.
+        let by_start = Some((FN_COL_START, true));
+        let by_len = Some((FN_COL_LENGTH, false));
+        assert_eq!(functions_rows_version(7, 0, by_start), functions_rows_version(7, 5, by_start));
+        assert_eq!(functions_rows_version(7, 0, None), functions_rows_version(7, 5, None));
+        assert_ne!(functions_rows_version(7, 0, by_len), functions_rows_version(7, 5, by_len));
+        assert_ne!(functions_rows_version(7, 5, by_start), functions_rows_version(8, 5, by_start));
+        assert_ne!(functions_rows_version(7, 5, by_len), functions_rows_version(8, 5, by_len));
+    }
+
+    #[test]
+    fn image_tables_count_shown_rows_once_per_key_and_default_to_sort_by_start() {
+        let rows = vec![
+            frow("alpha", ".text", 0x2000, None),
+            frow("beta", ".text", 0x1000, None),
+            frow("gamma", ".text", 0x3000, None),
+        ];
+        let mut t = ImageTables::default();
+        assert_eq!(t.functions.sort(), Some((FN_COL_START, true)), "как до A8: по старту");
+        assert_eq!(t.shown_count(&rows, 1, ""), 3, "no filter → total, nothing cached");
+        assert_eq!(t.shown_count(&rows, 1, "a"), 3);
+        assert_eq!(t.shown_count(&rows, 1, "bet"), 1);
+        // Тот же ключ — из кэша: строки могут измениться под ним только
+        // вместе с версией, поэтому подмена без версии не пересчитывается.
+        let other = vec![frow("x", ".text", 0x1000, None)];
+        assert_eq!(t.shown_count(&other, 1, "bet"), 1, "same (version, filter) → cached count");
+        assert_eq!(t.shown_count(&other, 2, "bet"), 0, "new version → recounted");
     }
 
     #[test]
