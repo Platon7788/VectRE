@@ -28,8 +28,9 @@ C — `vect-analysis::discovery` (обход таблиц, проход по д�
 
 - Ветка `stage-ida-parity` от `master` после merge `stage-handoff-rdex`. Sibling-worktree не создавать.
 - `../remu64` не редактировать; перед воротами C и финальными — `git -C ../remu64 pull --ff-only`.
-- Перед каждым коммитом: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings`
-  зелёные; тесты крейта задачи зелёные (`-p vect-ui` / `-p vect-analysis` / `-p vect-image` / `-p vect-db`).
+- Перед каждым коммитом: `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
+  зелёные (**никогда `cargo fmt --all`**: `--all` форматирует и локальные path-зависимости — `../remu64`,
+  `../egui-custom-mods` — чужие репозитории); тесты крейта задачи зелёные (`-p vect-ui` / `-p vect-analysis` / `-p vect-image` / `-p vect-db`).
 - `vect-image`: `#![forbid(unsafe_code)]`; арифметика адресов из файла — `checked_*`; индексация — `get`.
 - Никаких директорий PE своими парсерами: только структуры rdex; обход массивов по ним — можно.
 - Инвариант листинга: каждый байт чанка ровно в одной строке (`Insn`/`Data`/`Str`/`Pointer`/`Struct`/`Gap`).
@@ -162,7 +163,7 @@ pub(crate) fn panel_header(ui: &mut Ui, title: &str) {
 
 - [ ] **Step 5: Зелёный**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`
+Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`
 Expected: 0 FAILED. Clippy назовёт неиспользуемое (`ink_dim` в shell, ключи i18n `*Collapse*` если были) — удалить.
 
 - [ ] **Step 6: Commit**
@@ -218,7 +219,7 @@ pub(crate) fn format_va(addr: u64, bits: u32) -> String {
 `crate::shell::format_va(sec.start, bits)`, где `bits = self.view.current_image().map(|i| i.bits).unwrap_or(64)`
 (взять до `TableBuilder`). Колонка «Старт»: `Column::auto().at_least(if bits == 32 { 72.0 } else { 128.0 })`.
 
-- [ ] **Step 4: Зелёный** — Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED.
+- [ ] **Step 4: Зелёный** — Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED.
 
 - [ ] **Step 5: Commit**
 
@@ -461,7 +462,7 @@ struct FunctionsIndex {
 Тест (`app.rs`): два вызова `functions_index_for(…)` с одним ключом → одна и та же `Vec`
 (сравнить `as_ptr()` или счётчик пересчётов `#[cfg(test)]`), смена фильтра → пересчёт.
 
-- [ ] **Step 7: Зелёный** — Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED (тесты `app.rs`, зовущие `FunctionRow::folded`, компилируются без изменений).
+- [ ] **Step 7: Зелёный** — Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED (тесты `app.rs`, зовущие `FunctionRow::folded`, компилируются без изменений).
 
 - [ ] **Step 8: Commit**
 
@@ -551,7 +552,7 @@ EOF
 сдвинуть `track.top()` на `rect.top() + 6.0`). Всё найденное в шаге 1 вне навигатора — исправить по
 причине и добавить аналогичный тест границ для того painter'а.
 
-- [ ] **Step 5: Зелёный** — Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED. Повторить снимки шага 1 — линий нет.
+- [ ] **Step 5: Зелёный** — Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED. Повторить снимки шага 1 — линий нет.
 
 - [ ] **Step 6: Commit**
 
@@ -589,7 +590,7 @@ pub fn table_frame<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 - [ ] **Step 2: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
+Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
 ```bash
 git add crates/vect-ui
 git commit -q -F - <<'EOF'
@@ -746,7 +747,7 @@ TableEvents { clicked, double_clicked, activated /*Enter*/, context: Option<(usi
   сетка строк, заголовок с сортировкой, полоса прокрутки в своей колонке, имена не схлопнуты, `Старт` выровнен вправо
   моноширинным; затем `corpus/build/lua-x86-O2.exe` (8 цифр). Синтетический ввод (SendInput) **не использовать** —
   клики проверяются headless-тестами. Убить только свой PID. Пути PNG — в отчёт.
-- [ ] **Step 5: Зелёный + commit** — `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings &&
+- [ ] **Step 5: Зелёный + commit** — `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings &&
   cargo test -p vect-ui`; сообщение через файл:
   `feat(ui): Segments and Functions on egui-vtable — dense grid, sortable header, scrollbar strip, cached index`
   + trailer `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
@@ -811,7 +812,7 @@ WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bo
   по одному окну с прогоном → **Step 4: Визуально (обязательно)** — release-сборка, `lua-x64-O2.exe`, открыть консоль
   (`Ctrl+\``/кнопка), Импорты, Экспорты, Типы, Поиск; снимок только своего окна (`shot_window.ps1`), PNG в отчёт: заголовок с
   иконкой, крестик, стрелка сворачивания у каталогов, ресайз-угол; без синтетического ввода → **Step 5:** ворота
-  `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui`; commit через файл:
+  `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui`; commit через файл:
   `feat(ui): tool windows on egui-window — icon title bar, collapse, resize handles; modal::show_tool_window removed`
   + trailer `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
 
@@ -900,7 +901,7 @@ fn slot_of(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64) -> Option<
 
 - [ ] **Step 5: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
+Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
 ```bash
 git add crates/vect-ui
 git commit -q -F - <<'EOF'
@@ -1030,7 +1031,7 @@ pub(crate) fn pointer_table(
 }
 ```
 
-- [ ] **Step 4: Зелёный** — Run: `cargo fmt --all && cargo clippy -p vect-analysis --all-targets -- -D warnings && cargo test -p vect-analysis 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED. Также `cargo test -p vect-db --test corpus_gate 2>&1 | grep -E "^test result|FAILED"` — ok (числа функций по бинарям — в журнал; падение полноты = стоп).
+- [ ] **Step 4: Зелёный** — Run: `cargo fmt && cargo clippy -p vect-analysis --all-targets -- -D warnings && cargo test -p vect-analysis 2>&1 | grep -E "^test result|FAILED"`. Expected: 0 FAILED. Также `cargo test -p vect-db --test corpus_gate 2>&1 | grep -E "^test result|FAILED"` — ok (числа функций по бинарям — в журнал; падение полноты = стоп).
 
 - [ ] **Step 5: Commit**
 
@@ -1146,7 +1147,7 @@ Run: `cargo test -p vect-db --test corpus_gate 2>&1 | grep -E "^test result|FAIL
 (thunk) или одиночный `ret`; всё остальное — падение с адресами. Числа `found` по бинарям до/после —
 в журнал.
 
-- [ ] **Step 5: Зелёный** — Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-analysis -p vect-image 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED; `cargo test -p vect-db --test corpus_gate` — ok.
+- [ ] **Step 5: Зелёный** — Run: `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-analysis -p vect-image 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED; `cargo test -p vect-db --test corpus_gate` — ok.
 Run: `cargo run -p vect-cli --release -- functions target/release/vectre.exe | head -1` — ожидается `≥ 14600 functions` (перед этим `cargo build --release -p vect-cli`; сравнивать с копией `vectre_sample.exe` из scratchpad, не с самим собой — файл исполняемого процесса).
 
 - [ ] **Step 6: Commit**
@@ -1336,7 +1337,7 @@ pub(crate) fn seeds_of_pe(pe: &PeImage) -> (Vec<SeedEntry>, Vec<String>) {
 ```
 `queries.rs::functions`: `seeds.extend(image.seed_entries().iter().map(|s| s.addr));`.
 
-- [ ] **Step 5: Зелёный** — Run: `cargo fmt --all && cargo clippy -p vect-image -p vect-db --all-targets -- -D warnings && cargo test -p vect-image 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED (все тесты фикстуры с новой секцией и `SIZE_OF_IMAGE`; `never_panics` покрывает новые директории мутациями). `cargo test -p vect-db --test corpus_gate` — ok, числа в журнал.
+- [ ] **Step 5: Зелёный** — Run: `cargo fmt && cargo clippy -p vect-image -p vect-db --all-targets -- -D warnings && cargo test -p vect-image 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED (все тесты фикстуры с новой секцией и `SIZE_OF_IMAGE`; `never_panics` покрывает новые директории мутациями). `cargo test -p vect-db --test corpus_gate` — ok, числа в журнал.
 
 - [ ] **Step 6: Commit**
 
@@ -1413,7 +1414,7 @@ fn a_chained_entry_names_its_parent_and_is_not_a_function_of_its_own() {
 `seeds.extend(bounds без parent)`, а в `discover_functions` цикл `for &addr in seeds.iter().chain(bounds…)`
 заменить на `seeds` только; `bounds` остаются для `limit`/`Owner`).
 
-- [ ] **Step 5: Зелёный** — Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-image -p vect-analysis -p vect-db 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED; `corpus_gate` числа в журнал (полнота против PDB не должна упасть: фрагмент не начало функции в PDB).
+- [ ] **Step 5: Зелёный** — Run: `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-image -p vect-analysis -p vect-db 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED; `corpus_gate` числа в журнал (полнота против PDB не должна упасть: фрагмент не начало функции в PDB).
 
 - [ ] **Step 6: Commit**
 
@@ -1519,7 +1520,7 @@ fn format_seg_addr(doc: &ListingDoc, addr: u64, bits: u32) -> String {
 
 - [ ] **Step 4: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
+Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
 ```bash
 git add crates/vect-ui
 git commit -q -F - <<'EOF'
@@ -1609,7 +1610,7 @@ fn autoanalysis_completion_plays_the_cue_once_per_image() {
   (74 функции, автоанализ секунды), дождаться `[74/74]` — звук должен прозвучать один раз; переключить язык
   в настройках на English, открыть другой образец — английский сигнал. В отчёт: что слышали.
 
-- [ ] **Step 5: Зелёный + commit** — `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui`.
+- [ ] **Step 5: Зелёный + commit** — `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui`.
   Сообщение через файл (`git commit -F <file>`):
   ```
   feat(ui): sound cue when autoanalysis of an image completes — RU/EN mp3 embedded, device opened lazily
@@ -1750,7 +1751,7 @@ pub(crate) fn function_header_lines(slot: &Opened, addr: u64, names: &BTreeMap<u
 перестроятся с шапкой. `Job::ListingChunk` получает `headers: Arc<BTreeMap<u64, HeaderBlock>>` из
 `ViewState::header_blocks(image_id)` (кэш по `snapshots_version`).
 
-- [ ] **Step 5: Зелёный** — Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED. Ручной прогон lua-x64-O2.exe: клик по функции → «analysis pending» → через секунду шапка с сигнатурой; PgDn по `.text` без роста CPU (диспетчер задач, 10 с в простое).
+- [ ] **Step 5: Зелёный** — Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"` — 0 FAILED. Ручной прогон lua-x64-O2.exe: клик по функции → «analysis pending» → через секунду шапка с сигнатурой; PgDn по `.text` без роста CPU (диспетчер задач, 10 с в простое).
 
 - [ ] **Step 6: Commit**
 
@@ -1853,7 +1854,7 @@ EOF
 
 - [ ] **Step 4: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
+Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
 ```bash
 git add crates/vect-ui
 git commit -q -F - <<'EOF'
@@ -1938,7 +1939,7 @@ EOF
 
 - [ ] **Step 4: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui -p vect-image --all-targets -- -D warnings && cargo test -p vect-ui -p vect-image 2>&1 | grep -E "^test result|FAILED"`.
+Run: `cargo fmt && cargo clippy -p vect-ui -p vect-image --all-targets -- -D warnings && cargo test -p vect-ui -p vect-image 2>&1 | grep -E "^test result|FAILED"`.
 ```bash
 git add crates/vect-ui crates/vect-image
 git commit -q -F - <<'EOF'
@@ -2114,7 +2115,7 @@ EOF
 
 - [ ] **Step 4: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Ручной прогон: выделить 30 строк Shift+↓, Ctrl+C → вставить в блокнот; правая кнопка → меню; `N` → диалог; `G` → адрес → переход.
+Run: `cargo fmt && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`. Ручной прогон: выделить 30 строк Shift+↓, Ctrl+C → вставить в блокнот; правая кнопка → меню; `N` → диалог; `G` → адрес → переход.
 ```bash
 git add crates/vect-ui
 git commit -q -F - <<'EOF'
@@ -2176,7 +2177,7 @@ fn a_user_seed_becomes_a_function_and_only_functions_recomputes() {
 
 - [ ] **Step 4: Зелёный + commit**
 
-Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-project -p vect-db --test user_seeds_test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
+Run: `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-project -p vect-db --test user_seeds_test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
 ```bash
 git add crates/vect-project crates/vect-db crates/vect-ui
 git commit -q -F - <<'EOF'
@@ -2208,7 +2209,7 @@ EOF
 ### Task F: Полные ворота, журнал, merge
 
 - [ ] **Step 1:** `git -C /d/GitHub/Rust_Projects/remu64 pull --ff-only`; `cargo check --workspace --all-targets`.
-- [ ] **Step 2:** `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --no-fail-fast > <scratchpad>/ida_parity_gate.log 2>&1; echo exit=$?` — `failed=0`; числа passed/ignored и бинарники — в журнал.
+- [ ] **Step 2:** `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --no-fail-fast > <scratchpad>/ida_parity_gate.log 2>&1; echo exit=$?` — `failed=0`; числа passed/ignored и бинарники — в журнал.
 - [ ] **Step 3:** Снимки: lua-x64-O2.exe, clmods.dll, vectre.exe — панели, шапка функции, `.rdata` строки, `.pdata` структуры; сверка с макетом покомпонентно (список в спеке D.1).
 - [ ] **Step 4:** Журнал `docs/superpowers/journals/2026-09-18-ida-parity-journal.md`: зачем, что сделано по A/D/C/B, ворота (числа, `functions-audit` до/после, `corpus_gate` дельты по бинарям, автоанализ lua до/после D1, `frame_ms` до/после A3+D2), не сделано (B7 если перенесён; всё из rdex-requests; MCP для комментариев/user functions), roadmap-абзац.
 - [ ] **Step 5:**
@@ -2222,6 +2223,6 @@ EOF
 git switch master && git merge --no-ff stage-ida-parity -m "Merge stage-ida-parity: panels per mockup, listing details, pointer seeds
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
-cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui -p vect-analysis -p vect-image 2>&1 | grep -E "^test result" | grep -v "ok\."; echo "(nothing above = green)"
+cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui -p vect-analysis -p vect-image 2>&1 | grep -E "^test result" | grep -v "ok\."; echo "(nothing above = green)"
 git push origin master && git branch -d stage-ida-parity
 ```
