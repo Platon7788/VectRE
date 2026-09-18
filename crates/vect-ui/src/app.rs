@@ -1799,7 +1799,7 @@ impl App {
             .default_size(200.0)
             // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
             // `virtual_table` — той же высоты, что строка).
-            .min_size(header_h + 3.0 * crate::vtable::ROW_H + gap)
+            .min_size(header_h + 3.0 * crate::vtable::VT_ROW_H + gap)
             .show_separator_line(false)
             .frame(Frame::NONE.inner_margin(Margin { bottom: LEFT_GAP, ..Margin::ZERO }))
             .show(ui, |ui| self.segments_box(ui));
@@ -2405,8 +2405,14 @@ impl App {
                 let rows_version = self.view.functions_version(image_id);
                 let tables = self.tables.entry(image_id).or_default();
                 // Фильтр — виджету; индекс он пересобирает только по смене
-                // ключа (длина, версия строк, фильтр, сортировка).
-                tables.functions.set_filter(&filter);
+                // ключа (длина, версия строк, фильтр, сортировка). Смена
+                // фильтра снимает отметку синхронизации: отфильтрованную
+                // функцию `scroll_to_row` не находит, и после снятия фильтра
+                // таблица должна снова подъехать к ней.
+                if tables.functions.filter() != filter {
+                    tables.functions.set_filter(&filter);
+                    tables.synced_rva = None;
+                }
                 let shown = tables.shown_count(rows, rows_version, &filter);
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
@@ -2463,36 +2469,35 @@ impl App {
         }
     }
 
-    /// RVA строки `idx` (исходный порядок) списка функций образа.
-    fn function_rva_at(&self, image_id: u64, idx: usize) -> Option<u64> {
+    /// `(rva, addr)` строки `idx` (исходный порядок) списка функций образа.
+    fn function_at(&self, image_id: u64, idx: usize) -> Option<(u64, u64)> {
         match self.view.functions_of(image_id)? {
-            LoadState::Ready(rows) => rows.get(idx).map(|r| r.rva),
+            LoadState::Ready(rows) => rows.get(idx).map(|r| (r.rva, r.addr)),
             _ => None,
         }
     }
 
-    /// Клик или Enter по строке Функций — выбор и переход листинга к ней;
-    /// двойной клик — ещё и переименование. Виджет строку уже выделил:
-    /// отмечаем выбор подведённым, чтобы кадр не прокручивал таблицу к ней.
+    /// Клик, Enter или двойной клик по строке Функций: функция выбирается,
+    /// позиция листинга встаёт на её старт (как в [`Self::jump_to_section`] —
+    /// иначе после клика по сегменту данных и повторного клика по той же
+    /// функции Сегменты показывали бы старый сегмент); двойной клик —
+    /// переименование, остальное — переход листинга. Виджет строку уже
+    /// выделил: отмечаем выбор подведённым, чтобы кадр не прокручивал
+    /// таблицу к ней.
     fn handle_function_events(&mut self, image_id: u64, events: &TableEvents) {
-        let clicked =
-            events.clicked.or(events.activated).and_then(|i| self.function_rva_at(image_id, i));
-        let double_clicked = events.double_clicked.and_then(|i| self.function_rva_at(image_id, i));
-        if let Some(rva) = clicked {
-            self.view.select_function(rva);
-            self.mark_function_synced(image_id, rva);
-            self.focus_current_function();
-        }
-        if let Some(rva) = double_clicked {
-            self.view.select_function(rva);
-            self.mark_function_synced(image_id, rva);
-            self.begin_rename();
-        }
-    }
-
-    fn mark_function_synced(&mut self, image_id: u64, rva: u64) {
+        let row = events.double_clicked.or(events.clicked).or(events.activated);
+        let Some((rva, addr)) = row.and_then(|i| self.function_at(image_id, i)) else {
+            return;
+        };
+        self.view.select_function(rva);
+        self.view.select_listing(addr);
         if let Some(tables) = self.tables.get_mut(&image_id) {
             tables.synced_rva = Some(rva);
+        }
+        if events.double_clicked.is_some() {
+            self.begin_rename();
+        } else {
+            self.focus_current_function();
         }
     }
 
@@ -4972,6 +4977,79 @@ mod tests {
         assert_eq!(app.listing_scroll_to, Some(0x1400_1000));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![0]);
+    }
+
+    #[test]
+    fn clicking_the_current_function_brings_the_segments_selection_back_to_its_segment() {
+        // После клика по сегменту данных функция осталась текущей; клик (или
+        // Enter) по ней в Функциях ставит позицию листинга на её старт — как
+        // `jump_to_section` — и Сегменты снова показывают `.text`.
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.sample_sections.insert(
+            id,
+            vec![
+                section(".text", 0x1400_1000, 0x1400_2000),
+                section(".rdata", 0x1400_5000, 0x1400_6000),
+            ],
+        );
+        let ctx = shell_ctx();
+        let segments = |app: &App| app.tables[&id].segments.selected().collect::<Vec<_>>();
+        let _ = frame(&mut app, &ctx);
+        app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![1]);
+        assert_eq!(app.view.current_rva(), Some(main_row().rva), "still the current function");
+
+        app.handle_function_events(id, &TableEvents { clicked: Some(0), ..Default::default() });
+        assert_eq!(app.view.highlighted_listing_addrs(), &[main_row().addr]);
+        assert_eq!(app.listing_scroll_to, Some(main_row().addr));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![0], "the listing position is back in .text");
+
+        app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
+        app.handle_function_events(id, &TableEvents { activated: Some(0), ..Default::default() });
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![0], "Enter does the same");
+    }
+
+    #[test]
+    fn clearing_the_filter_scrolls_the_table_back_to_the_selected_function() {
+        // Выбранная функция отфильтрована — `scroll_to_row` уходит впустую;
+        // после снятия фильтра таблица должна снова подъехать к ней, а не
+        // остаться на нулевой прокрутке, куда её прижал короткий список.
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (0..200u64)
+            .map(|i| {
+                crate::view::FunctionRow::folded(
+                    base + 0x1000 + i * 0x40,
+                    base,
+                    Some(&format!("f_{i:03}")),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        app.view.set_functions(id, rows, None);
+        assert!(app.view.select_function(0x1000 + 150 * 0x40));
+        let ctx = shell_ctx();
+        let visible = |texts: &[String], name: &str| texts.iter().any(|t| t == name);
+
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        assert!(visible(&texts, "f_150") && !visible(&texts, "f_000"), "centred on f_150");
+
+        app.function_filter = "f_00".into();
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        assert!(visible(&texts, "f_000") && !visible(&texts, "f_150"), "f_150 filtered out");
+
+        app.function_filter.clear();
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        assert!(
+            visible(&texts, "f_150") && !visible(&texts, "f_000"),
+            "back at the selected function after the filter is cleared: {texts:?}"
+        );
     }
 
     #[test]

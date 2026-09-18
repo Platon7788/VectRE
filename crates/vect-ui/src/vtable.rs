@@ -57,10 +57,12 @@ pub fn normalize_filter(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Высота строки во всех таблицах — один ритм; 20 — умолчание `egui-vtable`
-/// (как в демо владельца). Заголовок `virtual_table` той же высоты.
-pub const ROW_H: f32 = 20.0;
-/// Заголовок оставшихся `TableBuilder`-таблиц (Импорты / Экспорты / Типы / Hex).
+/// Высота строки таблиц на `virtual_table` (Сегменты / Функции): умолчание
+/// `egui-vtable`, как в демо владельца; шапка виджета той же высоты.
+pub const VT_ROW_H: f32 = 20.0;
+/// Высота строки и заголовка оставшихся `TableBuilder`-таблиц (Импорты /
+/// Экспорты / Типы / Hex) — прежний ритм до их переезда (A8b).
+pub const ROW_H: f32 = 22.0;
 pub const HEADER_H: f32 = 22.0;
 /// Ширина полосы прокрутки таблиц и её отступ от содержимого.
 pub const TABLE_BAR_W: f32 = 8.0;
@@ -193,7 +195,7 @@ pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> 
 #[must_use]
 pub fn table_config() -> TableConfig {
     TableConfig {
-        row_h: ROW_H,
+        row_h: VT_ROW_H,
         borders: Borders { outer: false, inner_h: true, inner_v: false },
         selection: Selection::Single,
         auto_scroll_on_append: false,
@@ -252,6 +254,11 @@ impl TableRow for FunctionRow {
     }
 
     /// Ничьи — по адресу, чтобы порядок не зависел от того, как пришёл список.
+    /// Длина: неизвестные (`None`) — после известных; направление
+    /// `compare` не знает, и по убыванию виджет переворачивает порядок
+    /// целиком — неизвестные оказываются первыми. Принятое отклонение, пока
+    /// крейт не даст `compare` с направлением / `nulls_last`
+    /// (`../egui-custom-mods/docs/VECTRE-FEEDBACK.md`).
     fn compare(&self, other: &Self, col: usize) -> Ordering {
         let by_addr = self.addr.cmp(&other.addr);
         match col {
@@ -683,6 +690,17 @@ mod tests {
         assert_ne!(functions_rows_version(7, 0, by_len), functions_rows_version(7, 5, by_len));
         assert_ne!(functions_rows_version(7, 5, by_start), functions_rows_version(8, 5, by_start));
         assert_ne!(functions_rows_version(7, 5, by_len), functions_rows_version(8, 5, by_len));
+    }
+
+    #[test]
+    fn virtual_tables_have_their_own_row_height_and_table_builder_keeps_its_rhythm() {
+        // Сегменты/Функции — 20 px (умолчание `egui-vtable`); оставшиеся
+        // `TableBuilder`-таблицы (Импорты / Экспорты / Типы / Hex) до A8b —
+        // прежние 22 px под заголовком той же высоты.
+        assert_eq!(table_config().row_h, VT_ROW_H);
+        assert_eq!(VT_ROW_H, 20.0);
+        assert_eq!(ROW_H, 22.0);
+        assert_eq!(HEADER_H, ROW_H);
     }
 
     #[test]
