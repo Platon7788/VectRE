@@ -1,5 +1,5 @@
 //! Каркас рабочей области по макету владельца (2026-09-18): рейл │ вкладки на
-//! всю ширину → навигатор на всю ширину → чипы инструментов → [Секции над
+//! всю ширину → навигатор на всю ширину → чипы инструментов → [Сегменты над
 //! Функциями, «• • •» между ними] «• • •» контент; статус-бар внизу.
 //!
 //! Здесь — детали каркаса, которых нет в egui: заголовок панели с
@@ -10,7 +10,7 @@ use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted};
 
-/// Высота заголовка панели («Секции»).
+/// Высота заголовка панели («Сегменты»).
 pub const PANEL_HEADER_H: f32 = 22.0;
 /// Высота чипа инструмента.
 pub const CHIP_H: f32 = 20.0;
@@ -19,6 +19,12 @@ pub const CHIP_H: f32 = 20.0;
 /// всего: снимки переживают перезагрузку списка функций, заголовок — нет.
 pub fn functions_header_text(title: &str, total: usize, analyzed: usize) -> String {
     format!("{title} [{total}/{}]", analyzed.min(total))
+}
+
+/// VA по разрядности образа: 8 hex-цифр у x86, 16 у x64 — как в IDA, одна
+/// функция для таблиц и листинга.
+pub(crate) fn format_va(addr: u64, bits: u32) -> String {
+    if bits == 32 { format!("{addr:08X}") } else { format!("{addr:016X}") }
 }
 
 /// Заголовок панели по макету: название по центру, рамка снизу. Сворачивания
@@ -39,7 +45,7 @@ pub(crate) fn panel_header(ui: &mut Ui, title: &str) {
 }
 
 /// Три точки на разделителе — грип, как на макете. `horizontal` — точки в
-/// ряд (разделитель между Секциями и Функциями), иначе столбиком (между
+/// ряд (разделитель между Сегментами и Функциями), иначе столбиком (между
 /// левой колонкой и контентом).
 pub(crate) fn grip_dots(painter: &egui::Painter, center: egui::Pos2, horizontal: bool) {
     let step = 6.0;
@@ -130,6 +136,12 @@ mod tests {
     }
 
     #[test]
+    fn format_va_is_eight_hex_digits_on_x86_and_sixteen_on_x64() {
+        assert_eq!(format_va(0x0040_1000, 32), "00401000");
+        assert_eq!(format_va(0x1_4000_1000, 64), "0000000140001000");
+    }
+
+    #[test]
     fn panel_header_paints_title_only_no_toggle_square() {
         // Макет: заголовок — рамка и название по центру. Квадрата «−» нет,
         // кликать не по чему: сворачивание убрано по просьбе владельца.
@@ -137,6 +149,9 @@ mod tests {
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             panel_header(ui, "Сегменты");
         });
+        // Сначала забрать из `out` владеемые значения и отпустить его: красный
+        // assert при живом `out` уронил бы debug_assert в Drop `TexturesDelta`
+        // и убил бы весь тестовый бинарник.
         let rects: Vec<egui::Rect> = out
             .shapes
             .iter()
@@ -145,8 +160,17 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(rects.iter().all(|r| r.width() > 40.0), "no 12×12 toggle square: {rects:?}");
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
         out.drop_without_applying_deltas();
+        assert!(rects.iter().all(|r| r.width() > 40.0), "no 12×12 toggle square: {rects:?}");
+        assert!(texts.iter().any(|t| t == "Сегменты"), "title painted as text: {texts:?}");
     }
 
     #[test]

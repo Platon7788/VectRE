@@ -1915,6 +1915,8 @@ impl App {
         let selected = self.selected_section_va;
         let mut clicked: Option<u64> = None;
         let jump_hint = loc.t(Key::SectionsJumpHint);
+        // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
+        let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
 
         crate::vtable::table_style(ui);
 
@@ -1924,13 +1926,13 @@ impl App {
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(egui_extras::Column::remainder().clip(true))
-            .column(egui_extras::Column::auto().at_least(88.0))
+            .column(egui_extras::Column::auto().at_least(if bits == 32 { 72.0 } else { 128.0 }))
             .header(crate::vtable::HEADER_H, |mut header| {
                 header.col(|ui| {
                     crate::vtable::plain_header(ui, loc.t(Key::ColName));
                 });
                 header.col(|ui| {
-                    crate::vtable::plain_header(ui, loc.t(Key::ColVa));
+                    crate::vtable::plain_header(ui, loc.t(Key::ColStart));
                 });
             })
             .body(|body| {
@@ -1941,8 +1943,11 @@ impl App {
                     row.set_selected(on);
                     let name_c = if on { ink() } else { ink_dim() };
                     let va_c = if on { warn() } else { muted() };
-                    let va_text =
-                        if !has_va { "—".to_owned() } else { format!("{:X}", sec.start) };
+                    let va_text = if !has_va {
+                        "—".to_owned()
+                    } else {
+                        crate::shell::format_va(sec.start, bits)
+                    };
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(

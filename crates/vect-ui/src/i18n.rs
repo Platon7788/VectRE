@@ -248,7 +248,16 @@ pub enum Key {
     CloseTabConfirm,
     FunctionsFilterHint,
     FunctionsLoading,
+    // `ColVa` освободился, когда Сегменты перешли на «Старт»; `ColSegment` и
+    // `ColLength` — интерфейс следующих задач ida-parity. `ALL` живёт только в
+    // тестах, поэтому непотреблённый ключ для lib — dead code.
+    #[allow(dead_code)]
     ColVa,
+    #[allow(dead_code)]
+    ColSegment,
+    ColStart,
+    #[allow(dead_code)]
+    ColLength,
     SectionsJumpHint,
     AnalysisBusy,
     AnalysisIdle,
@@ -455,6 +464,9 @@ impl Key {
         Self::FunctionsFilterHint,
         Self::FunctionsLoading,
         Self::ColVa,
+        Self::ColSegment,
+        Self::ColStart,
+        Self::ColLength,
         Self::SectionsJumpHint,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
@@ -575,7 +587,7 @@ impl Key {
             Self::PaneHex => ("Hex", "Hex"),
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
             Self::SymbolsHeader => ("Функции", "Functions"),
-            Self::SectionsHeader => ("Секции", "Sections"),
+            Self::SectionsHeader => ("Сегменты", "Segments"),
             Self::SectionsEmpty => ("Нет секций", "No sections"),
             Self::SettingsAutosave => ("Автосохранение", "Autosave"),
             Self::SettingsAutosaveDiscover => {
@@ -731,6 +743,9 @@ impl Key {
             Self::FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
             Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
             Self::ColVa => ("VA", "VA"),
+            Self::ColSegment => ("Сегмент", "Segment"),
+            Self::ColStart => ("Старт", "Start"),
+            Self::ColLength => ("Длина", "Length"),
             Self::SectionsJumpHint => ("Перейти к секции", "Go to section"),
             Self::HubSamplesPreviewHint => (
                 "Превью семплов. Принять откроет этот проект в workspace.",
@@ -869,7 +884,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 200);
+        assert_eq!(Key::ALL.len(), 203);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
