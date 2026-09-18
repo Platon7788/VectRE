@@ -28,6 +28,7 @@ use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
+use crate::listing_doc::{DocSection, Line, ListingDoc};
 use crate::sample_probe::SampleProbe;
 use crate::view::{
     CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
@@ -101,6 +102,20 @@ pub enum Job {
         image_id: u64,
         path: PathBuf,
         pdb: Option<PathBuf>,
+    },
+    /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
+    RenameFunction {
+        project: PathBuf,
+        image_id: u64,
+        rva: u64,
+        name: String,
+    },
+    /// Чанк непрерывного листинга: строки для адресов чанка `key`
+    /// (spec `2026-09-18-continuous-listing-design.md` §2).
+    ListingChunk {
+        image_id: u64,
+        key: u64,
+        names: BTreeMap<u64, String>,
     },
 }
 
@@ -193,6 +208,25 @@ pub enum Msg {
         image_id: u64,
         err: String,
     },
+    /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
+    ListingChunk {
+        image_id: u64,
+        key: u64,
+        lines: Vec<Line>,
+    },
+    /// Имя записано в `.vectre` — или не записано, с причиной.
+    Renamed {
+        image_id: u64,
+        rva: u64,
+        result: Result<(), String>,
+    },
+    /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
+    /// забывает, что просил, и переспрашивает, когда снова понадобится.
+    ListingChunkFailed {
+        image_id: u64,
+        key: u64,
+        err: String,
+    },
 }
 
 struct Opened {
@@ -215,6 +249,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
             JobPriority::Low
         }
         Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
+        Job::ListingChunk { .. } | Job::RenameFunction { .. } => JobPriority::High,
         _ => JobPriority::High,
     }
 }
@@ -425,6 +460,15 @@ fn handle_job(
             if let Some(project_path) = project.as_ref() {
                 match try_load_function_index(project_path, image_id) {
                     Ok(Some(cached)) => {
+                        // Кэш экономит discovery, но не открытие: без `Opened`
+                        // у воркера каждый снимок/чанк/поиск отвечал бы
+                        // «image is not loaded» (8a9bb21).
+                        match open_slot(&path, pdb.as_deref()) {
+                            Ok(slot) => {
+                                opened.lock().expect("opened").insert(image_id, slot);
+                            }
+                            Err(err) => return Msg::Failed { image_id, rva: None, err },
+                        }
                         let _ = emit_progress(
                             msgs,
                             &wake,
@@ -550,6 +594,23 @@ fn handle_job(
             },
             Err(err) => Msg::CatalogFailed { image_id, err },
         },
+        Job::RenameFunction { project, image_id, rva, name } => {
+            let result = Project::open(&project)
+                .and_then(|p| p.rename_function(image_id, rva, &name))
+                .map_err(|e| e.to_string());
+            Msg::Renamed { image_id, rva, result }
+        }
+        Job::ListingChunk { image_id, key, names } => {
+            let map = opened.lock().expect("opened");
+            match map.get(&image_id) {
+                Some(slot) => {
+                    Msg::ListingChunk { image_id, key, lines: build_chunk(slot, key, &names) }
+                }
+                None => {
+                    Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
+                }
+            }
+        }
         Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
             let task = AnalysisTask::Search { image_id };
             let _ =
@@ -570,12 +631,201 @@ fn handle_job(
 }
 
 enum PanicFallback {
+    ListingChunkFailed { image_id: u64, key: u64 },
+    Renamed { image_id: u64, rva: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
     SearchFailed { image_id: u64, seq: u64 },
     CatalogFailed { image_id: u64 },
     FunctionIndexSaved { image_id: u64 },
+}
+
+/// Секции образа как их видит непрерывный листинг.
+pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
+    image
+        .sections()
+        .iter()
+        .map(|s| DocSection {
+            name: s.name.clone(),
+            start: s.start,
+            end: s.end,
+            executable: s.executable,
+        })
+        .collect()
+}
+
+/// Строки чанка `key` (spec §2): инструкции функций, начинающихся в чанке
+/// (и последней перед ним — она может заходить внутрь), линейная развёртка
+/// непокрытого кода, `db`-строки данных, разделители секций, точка входа,
+/// заголовки функций; страниц нет — `Gap`. Каждый байт `[start, end)`
+/// принадлежит ровно одной строке `Insn`/`Data`/`Gap`.
+fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Line> {
+    let parsed = slot.img.parsed(&slot.db);
+    let sections = doc_sections(parsed);
+    let doc = ListingDoc::new(sections.clone());
+    let Some((start, end)) = doc.chunk_range(key) else {
+        return Vec::new();
+    };
+    let entry = parsed.entry_point();
+    let dis = vect_db::queries::disassembler(slot.bits);
+
+    let mut funcs = functions_of(&slot.db, slot.img).clone();
+    funcs.sort_unstable();
+    let first = funcs.partition_point(|&a| a < start);
+    let mut consider: Vec<u64> = Vec::new();
+    if first > 0 {
+        consider.push(funcs[first - 1]);
+    }
+    consider.extend(funcs[first..].iter().take_while(|&&a| a < end).copied());
+
+    // Инструкции известных функций в диапазоне чанка, по адресу.
+    let mut owned: Vec<(u64, Vec<u8>, String)> = Vec::new();
+    for &f in &consider {
+        let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+        for b in &l.blocks {
+            for i in &b.insns {
+                if i.addr >= start && i.addr < end {
+                    owned.push((i.addr, i.bytes.clone(), i.text.clone()));
+                }
+            }
+        }
+    }
+    owned.sort_by_key(|o| o.0);
+    owned.dedup_by_key(|o| o.0);
+
+    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
+    let func_name =
+        |addr: u64| names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
+
+    let mut lines = Vec::new();
+    let mut at = start;
+    let mut oi = 0usize;
+    let mut fi = first;
+    while at < end {
+        // Метки, стоящие ровно на `at`: секция, точка входа, функция.
+        for s in &sections {
+            if s.start == at {
+                lines.push(Line::Section {
+                    name: s.name.clone(),
+                    start: s.start,
+                    end: s.end,
+                    executable: s.executable,
+                });
+            }
+        }
+        if entry == Some(at) {
+            lines.push(Line::Entry { addr: at });
+        }
+        while fi < funcs.len() && funcs[fi] < at {
+            fi += 1;
+        }
+        if fi < funcs.len() && funcs[fi] == at {
+            lines.push(Line::Function { addr: at, name: func_name(at) });
+        }
+
+        while oi < owned.len() && owned[oi].0 < at {
+            oi += 1;
+        }
+        if oi < owned.len() && owned[oi].0 == at {
+            let (_, bytes, text) = &owned[oi];
+            let len = (bytes.len() as u64).max(1);
+            lines.push(Line::Insn {
+                addr: at,
+                bytes: hex_bytes(bytes),
+                text: name_targets(text, names),
+                owned: true,
+            });
+            at = at.saturating_add(len).min(end);
+            oi += 1;
+            continue;
+        }
+
+        // Промежуток до ближайшей границы: следующая известная инструкция,
+        // начало секции, точка входа, начало функции или конец чанка.
+        let mut stop = end.min(owned.get(oi).map(|o| o.0).unwrap_or(end));
+        if let Some(s) = sections.iter().map(|s| s.start).filter(|&x| x > at).min() {
+            stop = stop.min(s);
+        }
+        if let Some(e) = entry.filter(|&e| e > at) {
+            stop = stop.min(e);
+        }
+        if fi < funcs.len() && funcs[fi] > at {
+            stop = stop.min(funcs[fi]);
+        }
+        let executable = section_of(at).is_some_and(|s| s.executable);
+        let want = usize::try_from(stop - at).unwrap_or(usize::MAX);
+        if executable {
+            let Some(bytes) = parsed
+                .bytes_at(at, want.min(dis.max_insn_len()))
+                .or_else(|| parsed.bytes_at(at, 1))
+            else {
+                lines.push(Line::Gap { start: at, end: stop });
+                at = stop;
+                continue;
+            };
+            let d = dis.decode_at(bytes, at);
+            let len = usize::from(d.len).clamp(1, bytes.len());
+            if at.saturating_add(len as u64) > stop {
+                // Инструкция вылезла за границу — это не инструкция, а байты.
+                lines.push(Line::Data { addr: at, bytes: bytes[..want.min(bytes.len())].to_vec() });
+                at = stop;
+            } else {
+                lines.push(Line::Insn {
+                    addr: at,
+                    bytes: hex_bytes(&bytes[..len]),
+                    text: name_targets(&d.text, names),
+                    owned: false,
+                });
+                at = at.saturating_add(len as u64);
+            }
+        } else {
+            let n = want.min(16);
+            match parsed.bytes_at(at, n) {
+                Some(bytes) => {
+                    lines.push(Line::Data { addr: at, bytes: bytes.to_vec() });
+                    at = at.saturating_add(n as u64);
+                }
+                None => {
+                    lines.push(Line::Gap { start: at, end: stop });
+                    at = stop;
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// `call 0000000140001280h` → `call busy`: hex-адрес с суффиксом `h`,
+/// совпадающий с началом известной функции, заменяется её именем. Только
+/// целые токены, только точные совпадения — `[rsp+50h]` не трогается.
+pub(crate) fn name_targets(text: &str, names: &BTreeMap<u64, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let len = tail.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+        let token = &tail[..len];
+        let after = &tail[len..];
+        let is_addr = after.starts_with('h')
+            && len >= 8
+            && !after[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && (pos == 0
+                || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+        if is_addr
+            && let Ok(addr) = u64::from_str_radix(token, 16)
+            && let Some(name) = names.get(&addr)
+        {
+            out.push_str(name);
+            rest = &after[1..];
+        } else {
+            out.push_str(token);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn panic_fallback(job: &Job) -> PanicFallback {
@@ -597,12 +847,22 @@ fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::SearchFailed { image_id: *image_id, seq: *seq }
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
+        Job::ListingChunk { image_id, key, .. } => {
+            PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
+        }
+        Job::RenameFunction { image_id, rva, .. } => {
+            PanicFallback::Renamed { image_id: *image_id, rva: *rva }
+        }
     }
 }
 
 impl PanicFallback {
     fn into_msg(self, err: String) -> Msg {
         match self {
+            Self::ListingChunkFailed { image_id, key } => {
+                Msg::ListingChunkFailed { image_id, key, err }
+            }
+            Self::Renamed { image_id, rva } => Msg::Renamed { image_id, rva, result: Err(err) },
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
@@ -755,6 +1015,10 @@ where
     let (db, img) =
         open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
     let parsed = img.parsed(&db);
+    for d in parsed.diagnostics() {
+        // Тост + консоль: образ открыт, но не как лежит — аналитик должен это видеть.
+        tracing::warn!(image = %shown, "{d}");
+    }
     let bits = parsed.bits();
     let base = parsed.base();
     let entry = parsed.entry_point();
@@ -786,6 +1050,20 @@ where
         }
     }
     Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base, entry })
+}
+
+/// Открыть образ базой без discovery — для пути с кэшированным индексом.
+fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Opened, String> {
+    let shown = path.display().to_string();
+    let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
+    let pdb_bytes = match pdb {
+        Some(p) => std::fs::read(p).ok(),
+        None => vect_db::sidecar_pdb(path),
+    };
+    let (db, img) =
+        open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let bits = img.parsed(&db).bits();
+    Ok(Opened { db, img, path: shown, bits })
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
@@ -1174,6 +1452,197 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Сколько байт занимает строка: `Insn` — по hex-байтам, `Data` — по
+    /// байтам, `Gap` — по диапазону; метки — 0.
+    fn line_bytes(l: &Line) -> u64 {
+        match l {
+            Line::Insn { bytes, .. } => bytes.split(' ').filter(|b| !b.is_empty()).count() as u64,
+            Line::Data { bytes, .. } => bytes.len() as u64,
+            Line::Gap { start, end } | Line::Pending { start, end } => end - start,
+            Line::Section { .. } | Line::Entry { .. } | Line::Function { .. } => 0,
+        }
+    }
+
+    #[test]
+    fn a_text_chunk_covers_every_byte_exactly_once_with_function_headers_and_entry() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let file = std::fs::read(&path).expect("read exe");
+        let image = vect_image::Image::open(&file).expect("valid PE");
+        let entry = image.entry_point().expect("exe has an entry point");
+        let text = image.sections().iter().find(|s| s.name == ".text").expect(".text");
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        let Msg::Functions { rows, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
+        else {
+            panic!("LoadFunctions");
+        };
+        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+
+        // Чанк с точкой входа: каждый байт — ровно в одной строке, адреса
+        // растут, перед первой инструкцией функции стоит её заголовок.
+        let key = ListingDoc::chunk_key(entry);
+        worker.send(Job::ListingChunk { image_id: SCRATCH_IMAGE_ID, key, names: names.clone() });
+        let Msg::ListingChunk { lines, key: got, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
+        else {
+            panic!("ListingChunk");
+        };
+        assert_eq!(got, key);
+        let doc = ListingDoc::new(doc_sections(&image));
+        let (start, end) = doc.chunk_range(key).expect("entry chunk is inside a section");
+        let covered: u64 = lines.iter().map(line_bytes).sum();
+        assert_eq!(covered, end - start, "every byte of the chunk belongs to exactly one line");
+        let mut at = start;
+        for l in &lines {
+            assert!(l.addr() >= at, "addresses must not go back: {l:?} after {at:#x}");
+            at = l.addr().max(at);
+        }
+        assert!(lines.iter().any(|l| matches!(l, Line::Entry { addr } if *addr == entry)));
+        let entry_fn = names.get(&entry).cloned().expect("entry is a function");
+        let pos = lines
+            .iter()
+            .position(|l| matches!(l, Line::Function { addr, name } if *addr == entry && *name == entry_fn))
+            .expect("function header for the entry function");
+        assert!(
+            matches!(&lines[pos + 1], Line::Insn { addr, owned: true, .. } if *addr == entry),
+            "the header is followed by the function's first owned instruction: {:?}",
+            lines.get(pos + 1)
+        );
+        if text.start == start {
+            assert!(matches!(&lines[0], Line::Section { name, .. } if name == ".text"));
+        }
+
+        // Чанк `.rdata`: только данные по 16 байт (кроме последней строки) и разделитель.
+        let rdata = image.sections().iter().find(|s| s.name == ".rdata").expect(".rdata");
+        let key = ListingDoc::chunk_key(rdata.start);
+        worker.send(Job::ListingChunk { image_id: SCRATCH_IMAGE_ID, key, names });
+        let Msg::ListingChunk { lines, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
+        else {
+            panic!("ListingChunk");
+        };
+        let (start, end) = doc.chunk_range(key).unwrap();
+        assert_eq!(lines.iter().map(line_bytes).sum::<u64>(), end - start);
+        let data: Vec<&Line> = lines.iter().filter(|l| matches!(l, Line::Data { .. })).collect();
+        assert!(!data.is_empty());
+        for l in &data[..data.len() - 1] {
+            assert_eq!(line_bytes(l), 16, "{l:?}");
+        }
+        assert!(
+            lines.iter().all(|l| matches!(
+                l,
+                Line::Data { .. } | Line::Section { .. } | Line::Entry { .. }
+            )),
+            "no code in .rdata: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn call_targets_are_named_only_for_whole_known_addresses() {
+        let names: BTreeMap<u64, String> = [(0x1_4000_1280u64, "busy".to_string())].into();
+        assert_eq!(name_targets("call 0000000140001280h", &names), "call busy");
+        assert_eq!(name_targets("jmp 0000000140001280h  ; tail", &names), "jmp busy  ; tail");
+        assert_eq!(
+            name_targets("mov [rsp+50h],edx", &names),
+            "mov [rsp+50h],edx",
+            "short hex is not an address"
+        );
+        assert_eq!(
+            name_targets("call 0000000140001284h", &names),
+            "call 0000000140001284h",
+            "unknown address stays"
+        );
+        assert_eq!(name_targets("lea rax,[0000000140001280h]", &names), "lea rax,[busy]");
+    }
+
+    #[test]
+    fn a_chunk_for_an_image_the_worker_has_not_opened_is_refused_by_name_not_as_functions() {
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::ListingChunk { image_id: 77, key: 0x1000, names: BTreeMap::new() });
+        let msg = recv_timeout(&worker, Duration::from_secs(5)).expect("reply");
+        assert!(
+            matches!(msg, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, .. }),
+            "a chunk failure must not masquerade as a functions failure"
+        );
+    }
+
+    #[test]
+    fn a_cached_function_index_still_opens_the_image_at_the_worker() {
+        // 8a9bb21: the cached branch answered Functions from .vectre and never
+        // opened the database — every snapshot/search/chunk then failed with
+        // «image is not loaded». Snapshot after a cached load must succeed.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vect-ui-cached-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let project = dir.join("cached.vectre");
+        let _ = std::fs::remove_file(&project);
+        let p = vect_project::Project::create(&project).expect("create project");
+        let image_id = p.add_image(&path, None).expect("add image");
+        p.set_function_index(
+            image_id,
+            &vect_project::FunctionIndex {
+                bits: 64,
+                base: 0x1_4000_0000,
+                entry: None,
+                rows: vec![vect_project::FunctionIndexRow {
+                    rva: 0x1000,
+                    addr: 0x1_4000_1000,
+                    name: "busy".into(),
+                }],
+            },
+        )
+        .expect("save index");
+        drop(p);
+
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: Some(project.clone()),
+        });
+        let Msg::Functions { rows, .. } =
+            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
+        else {
+            panic!("LoadFunctions");
+        };
+        assert_eq!(rows.len(), 1, "served from the cache");
+        worker.send(Job::Snapshot {
+            image_id,
+            addr: 0x1_4000_1000,
+            rva: 0x1000,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: true,
+            generation: 0,
+        });
+        let msg = recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot reply");
+        assert!(
+            matches!(msg, Msg::Snapshot { .. }),
+            "the image must be open at the worker after a cached load"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

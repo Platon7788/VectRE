@@ -298,6 +298,13 @@ pub enum Key {
     PaneLocalTypes,
     AutoanalyzePause,
     AutoanalyzeResume,
+    StatusSample,
+    StatusNoFunctionsInSection,
+    StatusRenameSessionOnly,
+    RenameTitle,
+    RenameHint,
+    RenameApply,
+    RenameCancel,
     ColOrdinal,
     ColLibrary,
     ColSize,
@@ -497,6 +504,13 @@ impl Key {
         Self::PaneLocalTypes,
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
+        Self::StatusSample,
+        Self::StatusNoFunctionsInSection,
+        Self::StatusRenameSessionOnly,
+        Self::RenameTitle,
+        Self::RenameHint,
+        Self::RenameApply,
+        Self::RenameCancel,
         Self::ColOrdinal,
         Self::ColLibrary,
         Self::ColSize,
@@ -773,6 +787,18 @@ impl Key {
             Self::PaneLocalTypes => ("Локальные типы", "Local Types"),
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
+            Self::StatusSample => ("образец:", "cur.sample:"),
+            Self::StatusNoFunctionsInSection => {
+                ("В секции нет функций", "No functions in this section")
+            }
+            Self::StatusRenameSessionOnly => (
+                "Имя действует до закрытия: проект не открыт",
+                "Name lives until close: no project open",
+            ),
+            Self::RenameTitle => ("Имя функции", "Function name"),
+            Self::RenameHint => ("F2 / двойной клик — переименовать", "F2 / double-click — rename"),
+            Self::RenameApply => ("Применить", "Apply"),
+            Self::RenameCancel => ("Отмена", "Cancel"),
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
             Self::ColLibrary => ("БИБЛИОТЕКА", "LIBRARY"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
@@ -843,7 +869,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 193);
+        assert_eq!(Key::ALL.len(), 200);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

@@ -141,10 +141,11 @@ impl NavItem {
 pub enum NavVisibility {
     /// Rail auto-collapses when the pointer leaves the column.
     AutoHide,
-    /// Chevron toggles drive collapse. Default.
-    #[default]
+    /// Chevron toggles drive collapse.
     Manual,
-    /// Rail pinned open; chevrons hidden.
+    /// Rail pinned open; chevrons hidden. Default — the owner's mockup shows
+    /// four icons and nothing else on the rail.
+    #[default]
     AlwaysVisible,
 }
 
@@ -497,7 +498,7 @@ mod tests {
             assert!(!v.label(Locale::Ru).is_empty());
         }
         assert_eq!(NavVisibility::from_code("bogus"), None);
-        assert_eq!(NavVisibility::from_code("").unwrap_or_default(), NavVisibility::Manual);
+        assert_eq!(NavVisibility::from_code("").unwrap_or_default(), NavVisibility::AlwaysVisible);
         assert_eq!(NavVisibility::Manual.label(Locale::En), "Manual");
         assert_eq!(NavVisibility::AutoHide.label(Locale::En), "Auto-hide");
         assert_eq!(NavVisibility::AlwaysVisible.label(Locale::En), "Always visible");

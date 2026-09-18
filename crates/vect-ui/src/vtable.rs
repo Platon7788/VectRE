@@ -4,8 +4,8 @@
 //! then paints only visible rows via `body.rows`. Never push one widget per
 //! symbol.
 
-use egui::{Align, Layout, RichText, Sense, Ui};
-use egui_material_icons::icons::ICON_SEARCH;
+use egui::{Align, Color32, Layout, RichText, Sense, Ui};
+use egui_material_icons::icons::{ICON_ARROW_DROP_DOWN, ICON_ARROW_DROP_UP, ICON_SEARCH};
 
 use crate::theme::muted;
 use crate::view::{ExportRow, ImportRow, TypeRow};
@@ -31,14 +31,6 @@ impl SortSpec {
             self.asc = true;
         }
     }
-
-    #[must_use]
-    pub fn arrow(self, col: u8) -> &'static str {
-        if self.col != col {
-            return "";
-        }
-        if self.asc { " ▴" } else { " ▾" }
-    }
 }
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
@@ -57,19 +49,69 @@ pub fn normalize_filter(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Sortable header label. `spec` is updated when the header is clicked.
-pub fn sort_header(ui: &mut Ui, label: &str, spec: &mut SortSpec, col: u8) {
-    let text = format!("{label}{}", spec.arrow(col));
-    let resp = ui.add(
-        egui::Label::new(RichText::new(text).size(10.0).color(muted()).strong())
-            .sense(Sense::click()),
+/// Высота строки и заголовка во всех таблицах — один ритм.
+pub const ROW_H: f32 = 22.0;
+pub const HEADER_H: f32 = 22.0;
+
+/// Общий стиль таблиц (Секции / Функции / Импорты / Экспорты / Типы):
+/// без зебры, выбранная строка — акцентная заливка, hover — мягкая,
+/// тонкий скроллбар, строки без вертикальных зазоров.
+pub fn table_style(ui: &mut Ui) {
+    let v = ui.visuals_mut();
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(
+        crate::theme::accent().r(),
+        crate::theme::accent().g(),
+        crate::theme::accent().b(),
+        70,
     );
+    v.selection.stroke = egui::Stroke::NONE;
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    v.widgets.active.bg_stroke = egui::Stroke::NONE;
+    let sp = ui.spacing_mut();
+    sp.item_spacing.y = 0.0;
+    sp.scroll.bar_width = 6.0;
+    sp.scroll.bar_inner_margin = 2.0;
+    sp.scroll.bar_outer_margin = 0.0;
+}
+
+/// Sortable header label: капитель, приглушённо; стрелка сортировки —
+/// иконка, не символ. `spec` is updated when the header is clicked.
+pub fn sort_header(ui: &mut Ui, label: &str, spec: &mut SortSpec, col: u8) {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let text = ui.add(
+                egui::Label::new(RichText::new(label).size(10.5).color(muted()).strong())
+                    .sense(Sense::click()),
+            );
+            let mut resp = text;
+            if spec.col == col {
+                let icon = if spec.asc { ICON_ARROW_DROP_UP } else { ICON_ARROW_DROP_DOWN };
+                let arrow = ui.add(
+                    egui::Label::new(
+                        RichText::new(icon.codepoint)
+                            .font(egui::FontId::new(14.0, icon.font_family()))
+                            .color(muted()),
+                    )
+                    .sense(Sense::click()),
+                );
+                resp = resp.union(arrow);
+            }
+            resp
+        })
+        .inner;
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if resp.clicked() {
         spec.toggle(col);
     }
+}
+
+/// Простой заголовок колонки без сортировки, тем же шрифтом.
+pub fn plain_header(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).size(10.5).color(muted()).strong());
 }
 
 /// IDA-style bottom filter: magnifying glass + live field + `shown / total`.
@@ -256,8 +298,6 @@ mod tests {
         assert_eq!(s, SortSpec { col: 0, asc: false });
         s.toggle(1);
         assert_eq!(s, SortSpec { col: 1, asc: true });
-        assert_eq!(s.arrow(1), " ▴");
-        assert_eq!(s.arrow(0), "");
     }
 
     #[test]

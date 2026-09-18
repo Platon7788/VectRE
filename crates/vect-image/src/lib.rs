@@ -10,6 +10,7 @@ mod imports;
 mod minidump;
 mod pdata;
 mod pe;
+mod relocs;
 
 pub use exports::ExportedSymbol;
 pub use imports::Import;

@@ -28,6 +28,7 @@ const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 
 pub const DIR_EXPORT: usize = 0;
 pub const DIR_EXCEPTION: usize = 3;
+pub const DIR_BASERELOC: usize = 5;
 
 /// Одна запись `RUNTIME_FUNCTION` (x64): начало, конец, ссылка на unwind-данные.
 #[derive(Clone, Copy)]
@@ -53,6 +54,9 @@ pub struct Fixture {
     /// `IMAGE_OPTIONAL_HEADER.Subsystem`. Native (1) is a `.sys`, not a
     /// different format — [`Image::open`] must not refuse it.
     subsystem: u16,
+    /// Директория релокаций `(rva, size)`; байты по `rva` — как есть в
+    /// образе (нули → «Invalid PE reloc block size» у загрузчика).
+    reloc_dir: Option<(u32, u32)>,
 }
 
 /// 64-битная фикстура: точка входа `ret`, ничего лишнего.
@@ -64,6 +68,7 @@ pub fn x64() -> Fixture {
         pdata: Vec::new(),
         exports: Vec::new(),
         subsystem: 3, // IMAGE_SUBSYSTEM_WINDOWS_CUI
+        reloc_dir: None,
     }
 }
 
@@ -77,6 +82,7 @@ pub fn x86() -> Fixture {
         pdata: Vec::new(),
         exports: Vec::new(),
         subsystem: 3,
+        reloc_dir: None,
     }
 }
 
@@ -109,6 +115,14 @@ impl Fixture {
     /// `IMAGE_SUBSYSTEM_*`. Native (1) — то, что у `.sys`.
     pub fn with_subsystem(mut self, subsystem: u16) -> Self {
         self.subsystem = subsystem;
+        self
+    }
+
+    /// Директория релокаций, указывающая на `rva` внутри образа. Байты там
+    /// остаются нулями — первый же блок объявляет размер 0, и загрузчик
+    /// называет цепочку битой.
+    pub fn with_reloc_dir(mut self, rva: u32, size: u32) -> Self {
+        self.reloc_dir = Some((rva, size));
         self
     }
 
@@ -191,6 +205,10 @@ impl Fixture {
         if !self.exports.is_empty() {
             write32(&mut f, dirs + DIR_EXPORT * 8, EDATA_RVA);
             write32(&mut f, dirs + DIR_EXPORT * 8 + 4, FILE_ALIGNMENT);
+        }
+        if let Some((rva, size)) = self.reloc_dir {
+            write32(&mut f, dirs + DIR_BASERELOC * 8, rva);
+            write32(&mut f, dirs + DIR_BASERELOC * 8 + 4, size);
         }
 
         // ── Таблица секций ───────────────────────────────────────────────────
