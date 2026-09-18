@@ -292,10 +292,16 @@ pub struct ViewState {
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,
     /// Версия строк функций на образ: растёт, когда меняется сам список
-    /// (загрузка, частичный список, переименование, длина из снимка).
+    /// (загрузка, частичный список, переименование, закрытие вкладки).
     /// Таблица Функций пересчитывает фильтр и сортировку только по ней —
     /// снимки меняются независимо от строк, поэтому счётчик отдельный.
     functions_version: BTreeMap<u64, u64>,
+    /// Версия длин на образ: растёт только когда снимок заполнил `len`
+    /// строки. Отдельно от `functions_version`, чтобы автоанализ x86-образа
+    /// (без `.pdata` — длина приходит с каждым снимком) не ронял кэш
+    /// индексов Функций на каждом кадре; таблица учитывает её только при
+    /// сортировке по длине.
+    len_version: BTreeMap<u64, u64>,
     /// Образы, чей список функций ещё частичный (discovery идёт): снимков для
     /// них не просим — образ ещё не открыт у воркера, и ответ был бы
     /// «image is not loaded» навсегда.
@@ -331,6 +337,16 @@ impl ViewState {
 
     fn touch_functions(&mut self, image_id: u64) {
         let v = self.functions_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
+    }
+
+    /// Версия длин строк образа (см. поле). `0`, пока снимки ничего не заполнили.
+    pub fn len_version(&self, image_id: u64) -> u64 {
+        self.len_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    fn touch_len(&mut self, image_id: u64) {
+        let v = self.len_version.entry(image_id).or_insert(0);
         *v = v.wrapping_add(1);
     }
 
@@ -617,6 +633,13 @@ impl ViewState {
         self.functions_of(self.current_tab?)
     }
 
+    /// То же вместе с id вкладки — для ключей кэша по образу: строки без
+    /// текущей вкладки не бывают, и подставного id не нужно.
+    pub fn current_functions_with_id(&self) -> Option<(u64, &LoadState<Vec<FunctionRow>>)> {
+        let image_id = self.current_tab?;
+        Some((image_id, self.functions_of(image_id)?))
+    }
+
     pub fn select_function(&mut self, rva: u64) -> bool {
         self.select_function_ex(rva, true)
     }
@@ -750,7 +773,7 @@ impl ViewState {
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
         self.touch_map();
         if self.fill_len_from_snapshot(image_id, rva, end) {
-            self.touch_functions(image_id);
+            self.touch_len(image_id);
         }
     }
 
@@ -1264,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_never_overwrites_a_pdata_length_and_bumps_the_rows_version_only_on_fill() {
+    fn a_snapshot_never_overwrites_a_pdata_length_and_bumps_len_version_only_on_fill() {
         let mut v = ViewState::default();
         let base = 0x1_4000_0000;
         v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
@@ -1278,25 +1301,46 @@ mod tests {
             ],
             None,
         );
-        let after_load = v.functions_version(1);
-        assert!(after_load > 0, "set_functions bumps the rows version");
+        let rows_v = v.functions_version(1);
+        assert!(rows_v > 0, "set_functions bumps the rows version");
+        assert_eq!(v.len_version(1), 0, "nothing filled yet");
 
         // Known from .pdata: the snapshot does not override it, nothing changed.
         v.set_snapshot(1, 0x2000, FunctionSnapshot { end: base + 0x2010, ..Default::default() });
         assert_eq!(ready_rows(&v, 1)[1].len, Some(0x80));
-        assert_eq!(v.functions_version(1), after_load, "no fill → no bump");
+        assert_eq!(v.len_version(1), 0, "no fill → no bump");
+        assert_eq!(v.functions_version(1), rows_v);
 
         // An end at or before the start is not a length; the row stays unknown.
         v.set_snapshot(1, 0x1000, FunctionSnapshot { end: base + 0x1000, ..Default::default() });
         assert_eq!(ready_rows(&v, 1)[0].len, None);
-        assert_eq!(v.functions_version(1), after_load);
+        assert_eq!(v.len_version(1), 0);
+        assert_eq!(v.functions_version(1), rows_v);
 
+        // A real fill bumps the length version only: the rows version is what
+        // the Functions index keys on, and an x86 autoanalyze fills one row per
+        // snapshot — it must not re-sort the table on every frame.
         v.set_snapshot(1, 0x1000, FunctionSnapshot { end: base + 0x1030, ..Default::default() });
         assert_eq!(ready_rows(&v, 1)[0].len, Some(0x30));
-        assert!(v.functions_version(1) > after_load, "a fill bumps the rows version");
+        assert_eq!(v.len_version(1), 1, "a fill bumps the length version");
+        assert_eq!(v.functions_version(1), rows_v, "…and leaves the rows version alone");
 
-        let before_rename = v.functions_version(1);
         assert!(v.rename_function(1, 0x1000, "parse"));
-        assert!(v.functions_version(1) > before_rename, "rename bumps the rows version");
+        assert!(v.functions_version(1) > rows_v, "rename bumps the rows version");
+        assert_eq!(v.len_version(1), 1, "rename does not touch lengths");
+    }
+
+    #[test]
+    fn current_functions_with_id_pairs_the_rows_with_the_current_tab() {
+        let mut v = ViewState::default();
+        assert!(v.current_functions_with_id().is_none(), "no tab → nothing");
+        let base = 0x1_4000_0000;
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
+        v.set_functions(2, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
+        assert!(v.current_functions_with_id().is_none(), "tab 1 has no rows yet");
+        assert!(v.select_tab(2));
+        let (id, state) = v.current_functions_with_id().expect("tab 2 rows");
+        assert_eq!(id, 2);
+        assert!(matches!(state, LoadState::Ready(rows) if rows.len() == 1));
     }
 }

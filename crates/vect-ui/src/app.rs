@@ -56,18 +56,28 @@ type SearchKey = (u64, SearchMode, String, Option<u64>);
 
 /// Индексы строк Функций после фильтра и сортировки, с ключом, по которому
 /// они считались. Кадр не сортирует и не клонирует строки: пересчёт — только
-/// когда сменился образ, версия строк, фильтр или сортировка.
+/// когда сменился образ, версия строк, фильтр, сортировка — или версия длин,
+/// но та входит в ключ только при сортировке по длине.
 struct FunctionsIndex {
     image_id: u64,
     rows_version: u64,
+    /// `ViewState::len_version` при `sort.col == 3`, иначе `0`: снимки
+    /// x86-образа заполняют длины по одной, и без этой оговорки каждый кадр
+    /// автоанализа пересортировывал бы всю таблицу.
+    len_version: u64,
     /// Уже нормализованный фильтр (`vtable::normalize_filter`).
     filter: String,
     sort: SortSpec,
     idxs: Vec<usize>,
+    /// Сколько раз индекс считался заново — детерминированный признак
+    /// промаха для тестов (адрес `Vec` аллокатор может и повторить).
+    #[cfg(test)]
+    rebuilds: u32,
 }
 
-/// Индексы для ключа `(image_id, rows_version, filter, sort)`: из кэша, если
-/// ключ совпал, иначе [`crate::vtable::filter_sort_functions`] и запись.
+/// Индексы для ключа `(image_id, rows_version, len_version?, filter, sort)`:
+/// из кэша, если ключ совпал, иначе [`crate::vtable::filter_sort_functions`]
+/// и запись. `len_version` учитывается только при сортировке по длине.
 /// Свободная функция над слотом, а не метод `App`: строки живут в `view`,
 /// кэш — в соседнем поле, и оба заняты, пока таблица рисуется.
 fn functions_index_for<'a>(
@@ -75,15 +85,20 @@ fn functions_index_for<'a>(
     rows: &[crate::view::FunctionRow],
     image_id: u64,
     rows_version: u64,
+    len_version: u64,
     filter: &str,
     sort: SortSpec,
 ) -> &'a [usize] {
+    let len_version = if sort.col == 3 { len_version } else { 0 };
     let hit = slot.as_ref().is_some_and(|c| {
         c.image_id == image_id
             && c.rows_version == rows_version
+            && c.len_version == len_version
             && c.sort == sort
             && c.filter == filter
     });
+    #[cfg(test)]
+    let rebuilds = slot.as_ref().map_or(0, |c| c.rebuilds) + u32::from(!hit);
     if !hit {
         *slot = None;
     }
@@ -91,9 +106,12 @@ fn functions_index_for<'a>(
         .get_or_insert_with(|| FunctionsIndex {
             image_id,
             rows_version,
+            len_version,
             filter: filter.to_owned(),
             sort,
             idxs: crate::vtable::filter_sort_functions(rows, filter, sort),
+            #[cfg(test)]
+            rebuilds,
         })
         .idxs
 }
@@ -2317,20 +2335,19 @@ impl App {
         self.functions_header(ui);
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
-        // Ready-строки бывают только у текущей вкладки; без неё ключ не нужен.
-        let image_id = self.view.current_tab().unwrap_or(crate::SCRATCH_IMAGE_ID);
-        let rows_version = self.view.functions_version(image_id);
         // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
         let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
         let mut clicked = None;
         let mut double_clicked = None;
         let mut total = 0usize;
         let mut sort = self.function_sort;
-        match self.view.current_functions() {
+        // Строки идут вместе с id вкладки: карта хранит их на каждый образ, а
+        // ключ кэша — по образу текущей вкладки.
+        match self.view.current_functions_with_id() {
             None if !self.sample_analysis_open(self.view.current_tab()) => {
                 ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
             }
-            None | Some(LoadState::Loading) => {
+            None | Some((_, LoadState::Loading)) => {
                 let detail = self
                     .analysis
                     .current
@@ -2340,18 +2357,19 @@ impl App {
                     .unwrap_or_else(|| loc.t(Key::FunctionsLoading).to_owned());
                 ui.label(RichText::new(detail).color(muted()));
             }
-            Some(LoadState::Failed(err)) => {
+            Some((_, LoadState::Failed(err))) => {
                 ui.label(RichText::new(err).color(danger()));
             }
-            Some(LoadState::Ready(rows)) => {
+            Some((image_id, LoadState::Ready(rows))) => {
                 total = rows.len();
-                // Кадр не сортирует: индексы — из кэша по ключу
-                // (образ, версия строк, фильтр, сортировка).
+                // Кадр не сортирует: индексы — из кэша по ключу (образ, версия
+                // строк, версия длин при сортировке по длине, фильтр, сортировка).
                 let idxs = functions_index_for(
                     &mut self.functions_index,
                     rows,
                     image_id,
-                    rows_version,
+                    self.view.functions_version(image_id),
+                    self.view.len_version(image_id),
                     &filter,
                     sort,
                 );
@@ -4240,20 +4258,25 @@ mod tests {
         };
         let by_start = SortSpec::new(2, true);
         let mut slot: Option<FunctionsIndex> = None;
+        let rebuilds = |slot: &Option<FunctionsIndex>| slot.as_ref().map_or(0, |c| c.rebuilds);
 
         let rows = ready(&view);
         let version = view.functions_version(id);
-        let first = functions_index_for(&mut slot, &rows, id, version, "", by_start);
+        let lens = view.len_version(id);
+        let first = functions_index_for(&mut slot, &rows, id, version, lens, "", by_start);
         assert_eq!(first, &[1, 0], "sorted by start: alpha (0x1000) before beta (0x2000)");
-        let first_ptr = first.as_ptr();
-        let again = functions_index_for(&mut slot, &rows, id, version, "", by_start);
-        assert_eq!(again.as_ptr(), first_ptr, "same key → the cached Vec, no rebuild");
+        assert_eq!(rebuilds(&slot), 1);
+        let again = functions_index_for(&mut slot, &rows, id, version, lens, "", by_start);
+        assert_eq!(again, &[1, 0]);
+        assert_eq!(rebuilds(&slot), 1, "same key → served from the cache, no rebuild");
 
-        let filtered = functions_index_for(&mut slot, &rows, id, version, "bet", by_start);
+        let filtered = functions_index_for(&mut slot, &rows, id, version, lens, "bet", by_start);
         assert_eq!(filtered, &[0], "a new filter recomputes");
+        assert_eq!(rebuilds(&slot), 2);
 
         let by_name = SortSpec::new(0, true);
-        assert_eq!(functions_index_for(&mut slot, &rows, id, version, "", by_name), &[1, 0]);
+        assert_eq!(functions_index_for(&mut slot, &rows, id, version, lens, "", by_name), &[1, 0]);
+        assert_eq!(rebuilds(&slot), 3, "a new sort recomputes");
 
         // The rows changed (rename): the same filter/sort key must not serve
         // the stale order.
@@ -4262,10 +4285,91 @@ mod tests {
         let version2 = view.functions_version(id);
         assert!(version2 > version);
         assert_eq!(
-            functions_index_for(&mut slot, &rows, id, version2, "", by_name),
+            functions_index_for(&mut slot, &rows, id, version2, lens, "", by_name),
             &[0, 1],
             "after the rename 'aaa' sorts before 'alpha'"
         );
+        assert_eq!(rebuilds(&slot), 4, "a new rows version recomputes");
+    }
+
+    #[test]
+    fn a_length_fill_invalidates_the_index_only_when_sorting_by_length() {
+        // x86 autoanalyze: no .pdata, so every light snapshot fills one row's
+        // length. The table must keep its cached order unless Length is the
+        // sort column — otherwise a 28k-row image re-sorts on every frame.
+        let id = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000;
+        let mut view = ViewState::new();
+        view.set_scratch(scratch_tab("foo.exe"));
+        view.set_functions(
+            id,
+            vec![
+                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None),
+                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None),
+                crate::view::FunctionRow::folded(base + 0x3000, base, Some("c"), None, None),
+            ],
+            None,
+        );
+        let ready = |view: &ViewState| match view.functions_of(id) {
+            Some(LoadState::Ready(rows)) => rows.clone(),
+            other => panic!("expected Ready rows, got {other:?}"),
+        };
+        let mut slot: Option<FunctionsIndex> = None;
+        let rebuilds = |slot: &Option<FunctionsIndex>| slot.as_ref().map_or(0, |c| c.rebuilds);
+        let by_start = SortSpec::new(2, true);
+        let by_len = SortSpec::new(3, true);
+        let rows_v = view.functions_version(id);
+
+        let rows = ready(&view);
+        assert_eq!(
+            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_start),
+            &[0, 1, 2]
+        );
+        assert_eq!(rebuilds(&slot), 1);
+
+        // A snapshot fills row 'c' (0x3000): len_version moves, rows version does not.
+        view.set_snapshot(
+            id,
+            0x3000,
+            crate::view::FunctionSnapshot { end: base + 0x3010, ..Default::default() },
+        );
+        assert_eq!(view.len_version(id), 1);
+        assert_eq!(view.functions_version(id), rows_v);
+        let rows = ready(&view);
+        assert_eq!(rows[2].len, Some(0x10));
+        assert_eq!(
+            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_start),
+            &[0, 1, 2]
+        );
+        assert_eq!(rebuilds(&slot), 1, "sorted by Start: the fill does not invalidate the index");
+
+        // Sorting by Length: known lengths first, unknown last (by address).
+        assert_eq!(
+            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_len),
+            &[2, 0, 1]
+        );
+        assert_eq!(rebuilds(&slot), 2, "sort change recomputes");
+
+        // Another fill while sorted by Length must re-sort: 'a' (0x08) now
+        // goes before 'c' (0x10), and 'b' stays last as still unknown.
+        view.set_snapshot(
+            id,
+            0x1000,
+            crate::view::FunctionSnapshot { end: base + 0x1008, ..Default::default() },
+        );
+        assert_eq!(view.len_version(id), 2);
+        let rows = ready(&view);
+        assert_eq!(rows[0].len, Some(0x08));
+        assert_eq!(
+            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_len),
+            &[0, 2, 1]
+        );
+        assert_eq!(rebuilds(&slot), 3, "sorted by Length: the fill invalidates the index");
+        assert_eq!(
+            functions_index_for(&mut slot, &rows, id, rows_v, view.len_version(id), "", by_len),
+            &[0, 2, 1]
+        );
+        assert_eq!(rebuilds(&slot), 3, "…and the new key is then served from the cache");
     }
 
     #[test]
