@@ -187,19 +187,19 @@ pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> 
 
 /// Конфиг таблиц Сегментов и Функций: без внешней рамки (она у `pane_box`),
 /// линии между строками, одиночное выделение, клавиатура и Ctrl+C.
+/// Follow-newest выключен: список функций растёт во время discovery, и
+/// таблица не должна уезжать к последней строке. Крейт живой — новые поля
+/// берём из `Default`, а не ломаем сборку.
 #[must_use]
 pub fn table_config() -> TableConfig {
     TableConfig {
         row_h: ROW_H,
-        header: true,
         borders: Borders { outer: false, inner_h: true, inner_v: false },
-        row_bg: false,
         selection: Selection::Single,
-        resizable: true,
-        hover: true,
-        keyboard_nav: true,
-        copy_to_clipboard: true,
-        text_editable: false,
+        auto_scroll_on_append: false,
+        // header, resizable, hover, keyboard_nav, copy_to_clipboard = true;
+        // row_bg, text_editable = false — как в `Default`.
+        ..TableConfig::default()
     }
 }
 
