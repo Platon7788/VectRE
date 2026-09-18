@@ -169,10 +169,6 @@ impl DumpImage {
         (headers.entry_rva != 0).then(|| base.checked_add(u64::from(headers.entry_rva)))?
     }
 
-    pub(crate) fn mapped_pe_bits(&self, base: u64) -> Option<u32> {
-        Some(self.mapped_headers(base)?.bits)
-    }
-
     pub(crate) fn mapped_data_directory(&self, base: u64, index: usize) -> Option<(u32, u32)> {
         let headers = self.mapped_headers(base)?;
         if index >= headers.n_dirs as usize {
@@ -199,9 +195,9 @@ impl DumpImage {
         let opt_at = nt_at.checked_add(24)?;
         let magic_raw = self.bytes_at(opt_at, 2)?;
         let magic = u16::from_le_bytes(magic_raw.try_into().ok()?);
-        let (bits, n_dirs_off, dirs_off) = match magic {
-            0x010B => (32, 0x5C, 0x60),
-            0x020B => (64, 0x6C, 0x70),
+        let (n_dirs_off, dirs_off) = match magic {
+            0x010B => (0x5C, 0x60),
+            0x020B => (0x6C, 0x70),
             _ => return None,
         };
         let entry_raw = self.bytes_at(opt_at.checked_add(0x10)?, 4)?;
@@ -209,12 +205,11 @@ impl DumpImage {
         let n_raw = self.bytes_at(opt_at.checked_add(n_dirs_off)?, 4)?;
         let n_dirs = u32::from_le_bytes(n_raw.try_into().ok()?);
         let dir_at = opt_at.checked_add(dirs_off)?;
-        Some(MappedHeaders { bits, entry_rva, n_dirs, dir_at })
+        Some(MappedHeaders { entry_rva, n_dirs, dir_at })
     }
 }
 
 struct MappedHeaders {
-    bits: u32,
     entry_rva: u32,
     n_dirs: u32,
     dir_at: u64,

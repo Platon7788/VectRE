@@ -1,8 +1,7 @@
 use rdex::pe_image::PeImage;
 
-use crate::directories::{self, ExportedSymbol};
+use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
-use crate::pdata::FunctionBounds;
 
 /// Почему открытие образа может не состояться.
 ///
@@ -95,7 +94,7 @@ impl Image {
             diagnostics: Vec::new(),
         };
         image.exports = image.dump_exports();
-        image.bounds = image.pdata_bounds(); // задача 4 заменит на rdex по памяти
+        // задача 4: .pdata модулей — rdex по памяти дампа
         Ok(image)
     }
 
@@ -176,17 +175,17 @@ impl Image {
         let size = pe.image().len() as u64;
         let modules = vec![Module { name: String::new(), base, size }];
         let exports = directories::exports_of_pe(&pe);
+        let bounds = directories::bounds_of_pe(&pe);
         diagnostics.extend(exports.refused);
-        let mut image = Self {
+        diagnostics.extend(bounds.refused);
+        Ok(Self {
             inner: Inner::Pe(pe),
             sections,
             modules,
             exports: exports.items,
-            bounds: Vec::new(),
+            bounds: bounds.items,
             diagnostics,
-        };
-        image.bounds = image.pdata_bounds(); // задача 3 заменит на directories::bounds_of_pe
-        Ok(image)
+        })
     }
 
     pub fn base(&self) -> u64 {
@@ -278,43 +277,31 @@ impl Image {
         }
     }
 
-    /// Каждый PE, с которого свой reader читает директории: сам образ (пока
-    /// `.pdata` читает `pdata.rs`; задача 3 переводит его на rdex) или модули
-    /// дампа, у которых заголовочные страницы есть.
+    /// Модули дампа, с которых свой reader читает директории по отображённым
+    /// заголовкам. У PE-файла пусто: его директории читает rdex
+    /// (`directories`).
     pub(crate) fn pe_views(&self) -> Vec<PeView> {
         match &self.inner {
-            Inner::Pe(pe) => vec![PeView {
-                base: pe.base(),
-                cap: pe.image().len(),
-                bits: if pe.is_64_bit() { 64 } else { 32 },
-            }],
+            Inner::Pe(_) => Vec::new(),
             Inner::Dump(d) => {
                 let cap = d.captured_len();
-                self.modules
-                    .iter()
-                    .map(|m| PeView {
-                        base: m.base,
-                        cap,
-                        bits: d.mapped_pe_bits(m.base).unwrap_or(d.bits()),
-                    })
-                    .collect()
+                self.modules.iter().map(|m| PeView { base: m.base, cap }).collect()
             }
         }
     }
 
     pub(crate) fn data_directory(&self, view: &PeView, index: usize) -> Option<(u32, u32)> {
         match &self.inner {
-            Inner::Pe(pe) => pe.data_directory(index),
+            Inner::Pe(_) => None,
             Inner::Dump(d) => d.mapped_data_directory(view.base, index),
         }
     }
 }
 
-/// Один PE внутри образа: сам файл или модуль дампа.
+/// Один модуль дампа как PE: база и потолок на объявленные директорией числа.
 pub(crate) struct PeView {
     pub base: u64,
     pub cap: usize,
-    pub bits: u32,
 }
 
 /// Образ как источник кода для анализов.

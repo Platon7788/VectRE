@@ -5,6 +5,7 @@
 //! него за каждой директорией стоит host-оракул, у копии парсера здесь его
 //! не было бы (handoff §2).
 
+use rdex::pe_exception::{PeRuntimeFunction, read_pe_exception_directory};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
 
@@ -57,4 +58,38 @@ pub(crate) fn exports_of_pe(pe: &PeImage) -> Read<ExportedSymbol> {
         .collect();
     items.sort_by_key(|s| s.ordinal);
     Read { items, refused: None }
+}
+
+/// Границы функции, как их объявил компилятор (`RUNTIME_FUNCTION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionBounds {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// `.pdata` PE-файла. rdex гарантирует кратность 12 и сортировку по `begin`,
+/// но не `end > begin` — этот фильтр наш. У x86 rdex отдаёт пусто: `.pdata`
+/// есть только там, где его требует x64 ABI.
+pub(crate) fn bounds_of_pe(pe: &PeImage) -> Read<FunctionBounds> {
+    match read_pe_exception_directory(pe) {
+        Ok(table) => Read { items: bounds_from_table(pe.base(), &table), refused: None },
+        Err(e) => Read::refused(format!("exception directory: {e:#}")),
+    }
+}
+
+fn bounds_from_table(base: u64, table: &[PeRuntimeFunction]) -> Vec<FunctionBounds> {
+    table
+        .iter()
+        .filter_map(|f| {
+            if f.end <= f.begin {
+                return None;
+            }
+            // Запись, указывающая за край адресного пространства, — не
+            // функция; следующая запись может быть в порядке.
+            Some(FunctionBounds {
+                start: base.checked_add(u64::from(f.begin))?,
+                end: base.checked_add(u64::from(f.end))?,
+            })
+        })
+        .collect()
 }
