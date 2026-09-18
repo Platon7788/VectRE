@@ -238,6 +238,21 @@ mod tests {
     }
 
     #[test]
+    fn bands_never_exceed_the_width_even_when_sections_outnumber_pixels() {
+        // 40 секций в 60 px: минимум в 24 px невозможен — он ужимается, а
+        // последняя полоса кончается ровно на `width`, не за ним.
+        let secs: Vec<NavSection> =
+            (0..40u64).map(|i| sec(&format!("s{i}"), i * 0x100, i * 0x100 + 0x80)).collect();
+        let bands = layout_bands(&secs, 60);
+        assert_eq!(bands.len(), 40);
+        assert!(bands.iter().all(|b| b.x0 <= b.x1 && b.x1 <= 60), "{bands:?}");
+        for w in bands.windows(2) {
+            assert!(w[0].x1 <= w[1].x0, "bands overlap: {w:?}");
+        }
+        assert_eq!(bands.last().map(|b| b.x1), Some(60));
+    }
+
+    #[test]
     fn no_sections_means_no_bands() {
         assert!(layout_bands(&[], 500).is_empty());
         assert!(

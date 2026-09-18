@@ -231,10 +231,21 @@ pub(crate) fn nav_inner_width(available: f32) -> u32 {
 }
 
 const NAV_PAD: f32 = 4.0;
+/// Высота полосы навигатора.
+const NAV_H: f32 = 24.0;
+/// Зазор над рабочей полосой: в него целиком помещается маркер текущего
+/// адреса (треугольник в 5 px над рамкой) — раньше его основание лежало
+/// на пиксель выше полосы, в соседнем ряду.
+const NAV_TOP: f32 = 6.0;
+/// Высота маркера текущего адреса.
+const MARKER_H: f32 = 5.0;
 
 /// IDA-like strip under sample tabs: analysis progress while busy, else the
 /// navigator — address space by section, one pixel column per address range,
 /// the current function marked.
+///
+/// Всё рисуется через `painter_at(rect)`: подпись шире узкой полосы режется
+/// по её краю, а не уезжает в соседний ряд.
 pub(crate) fn paint_ida_nav_bar(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -244,45 +255,39 @@ pub(crate) fn paint_ida_nav_bar(
     current_addr: Option<u64>,
     click_addr: &mut Option<u64>,
 ) {
-    let height = 24.0;
     let (rect, _resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-    {
-        let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, tokens.chrome.to_color32());
-        painter.hline(
-            rect.x_range(),
-            rect.bottom() - 0.5,
-            egui::Stroke::new(1.0, tokens.hair.to_color32()),
-        );
-    }
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), NAV_H), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, tokens.chrome.to_color32());
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(1.0, tokens.hair.to_color32()),
+    );
 
     let track = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + NAV_PAD, rect.top() + 4.0),
-        egui::pos2(rect.right() - NAV_PAD, rect.bottom() - 4.0),
+        egui::pos2(rect.left() + NAV_PAD, rect.top() + NAV_TOP),
+        egui::pos2(rect.right() - NAV_PAD, rect.bottom() - NAV_PAD),
     );
 
     // Visible outer frame so the strip reads as a finite bar.
-    {
-        let painter = ui.painter();
-        painter.rect_filled(track, 2.0, tokens.ground.to_color32());
-        painter.rect_stroke(
-            track,
-            2.0,
-            egui::Stroke::new(1.0, tokens.hair.to_color32()),
-            egui::StrokeKind::Outside,
-        );
-    }
+    painter.rect_filled(track, 2.0, tokens.ground.to_color32());
+    painter.rect_stroke(
+        track,
+        2.0,
+        egui::Stroke::new(1.0, tokens.hair.to_color32()),
+        egui::StrokeKind::Outside,
+    );
     let inner = track.shrink(1.0);
 
     if state.current.is_some() {
         // Busy: segmented pipeline (done / current / pending), not a flat fill.
-        paint_busy_pipeline(ui, inner, tokens, locale, state);
+        paint_busy_pipeline(ui, &painter, inner, tokens, locale, state);
         return;
     }
 
     let Some(nav) = nav.filter(|n| !n.map.bands().is_empty()) else {
-        ui.painter().text(
+        painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             locale.t(Key::AnalysisIdle),
@@ -295,7 +300,6 @@ pub(crate) fn paint_ida_nav_bar(
     // Одна колонка = один пиксель `inner`; прогоны одного статуса — одним
     // прямоугольником. Полосы секций разделены «делениями» цвета рамки.
     let col_x = |x: u32| inner.left() + x as f32;
-    let painter = ui.painter();
     for band in nav.map.bands() {
         let mut run_start = band.x0;
         let mut run_status =
@@ -348,10 +352,12 @@ pub(crate) fn paint_ida_nav_bar(
     }
 
     if let Some(x) = current_addr.and_then(|a| nav.map.column_of(a)) {
+        // Треугольник остриём на рамку, основанием в зазоре `NAV_TOP`.
         let cx = col_x(x) + 0.5;
-        let tip = egui::pos2(cx, inner.top() - 1.0);
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![tip, egui::pos2(cx - 4.0, tip.y - 5.0), egui::pos2(cx + 4.0, tip.y - 5.0)],
+        let tip = egui::pos2(cx, track.top());
+        let base_y = tip.y - MARKER_H;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, egui::pos2(cx - 4.0, base_y), egui::pos2(cx + 4.0, base_y)],
             tokens.warn.to_color32(),
             egui::Stroke::NONE,
         ));
@@ -369,8 +375,11 @@ fn map_status_color(tokens: &Tokens, status: MapStatus, is_current: bool) -> egu
     if is_current { tokens.hero_crest.to_color32() } else { base }
 }
 
+/// Занятая полоса. `painter` — клип полосы (`painter_at`): подпись длиннее
+/// узкой полосы обрезается по её краю.
 fn paint_busy_pipeline(
     ui: &mut Ui,
+    painter: &egui::Painter,
     track: egui::Rect,
     tokens: &Tokens,
     locale: Locale,
@@ -381,7 +390,6 @@ fn paint_busy_pipeline(
     };
     // Pulse at ~10 Hz — unrestricted request_repaint() held ~30 FPS for the whole AA run.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    let painter = ui.painter();
 
     // Autoanalyze is "N light snapshots", not the open/decompile pipeline.
     // Drawing phase cells here looked stuck at ~Listing forever even when the
@@ -437,10 +445,16 @@ fn paint_busy_pipeline(
     let pulse = 0.55 + 0.45 * (elapsed * 3.5).sin().abs();
     for (i, phase) in phases.iter().enumerate() {
         let x = track.left() + i as f32 * (cell_w + gap);
+        // Минимум в 4 px на ячейку может не влезть в совсем узкую полосу —
+        // ячейка режется по полосе, а не выходит за неё.
         let cell = egui::Rect::from_min_size(
             egui::pos2(x, track.top()),
             egui::vec2(cell_w, track.height()),
-        );
+        )
+        .intersect(track);
+        if !cell.is_positive() {
+            break;
+        }
         if i < cur_idx {
             painter.rect_filled(cell, 1.0, tokens.ok.to_color32());
         } else if i == cur_idx {
@@ -451,7 +465,8 @@ fn paint_busy_pipeline(
             let fill = egui::Rect::from_min_size(
                 cell.min,
                 egui::vec2((cell.width() * fill_t).max(2.0), cell.height()),
-            );
+            )
+            .intersect(cell);
             let mut color = tokens.hero_crest.to_color32();
             color = egui::Color32::from_rgba_unmultiplied(
                 color.r(),
@@ -507,6 +522,109 @@ fn paint_busy_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::navmap::{NavMap, NavSection};
+
+    /// Нарисовать полосу в корневом `Ui` ширины `width` с `n_sections`
+    /// секциями (0 — навигатора нет, полоса пишет «нет анализа»). Возвращает
+    /// прямоугольник полосы и все фигуры кадра.
+    fn paint_bar(
+        width: f32,
+        n_sections: usize,
+        state: &AnalysisState,
+        current: Option<u64>,
+    ) -> (egui::Rect, Vec<egui::epaint::ClippedShape>) {
+        let sections: Vec<NavSection> = (0..n_sections as u64)
+            .map(|i| NavSection {
+                name: format!(".s{i}"),
+                start: i * 0x1_0000,
+                end: i * 0x1_0000 + 0x800 * (i + 1),
+            })
+            .collect();
+        let nav = (n_sections > 0).then(|| {
+            let map = NavMap::new(sections, nav_inner_width(width));
+            let statuses = map.column_statuses(
+                (0..n_sections as u64).map(|i| (i * 0x1_0000 + 0x10, MapStatus::Ready)),
+            );
+            NavEntry { map, statuses }
+        });
+        let ctx = egui::Context::default();
+        let mut bar = egui::Rect::NOTHING;
+        let mut click = None;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(width);
+            paint_ida_nav_bar(
+                ui,
+                &vect_theme::NXT_DARK,
+                Locale::Ru,
+                state,
+                nav.as_ref(),
+                current,
+                &mut click,
+            );
+            // Полоса — единственное, что занято в корневом `Ui`.
+            bar = ui.min_rect();
+        });
+        let shapes = out.shapes.clone();
+        out.drop_without_applying_deltas();
+        (bar, shapes)
+    }
+
+    /// Ни одна фигура полосы не выходит за её прямоугольник: геометрия — а не
+    /// только клип — внутри (штрих в 1 px даёт bbox на полпикселя шире своих
+    /// концов, отсюда допуск 0.5). Текст шире полосы (узкие окна) режется
+    /// клипом — у текста проверяется обрезанная часть; клип каждой фигуры —
+    /// сама полоса, т.е. рисует `painter_at(rect)`.
+    fn assert_inside(bar: egui::Rect, shapes: &[egui::epaint::ClippedShape], what: &str) {
+        assert_eq!(bar.height(), 24.0, "{what}: bar {bar:?}");
+        let tolerant = bar.expand(0.5);
+        for s in shapes {
+            let r = s.shape.visual_bounding_rect();
+            if !r.is_positive() {
+                continue;
+            }
+            let is_text = matches!(s.shape, egui::Shape::Text(_));
+            let checked = if is_text { r.intersect(s.clip_rect) } else { r };
+            assert!(
+                tolerant.contains_rect(checked),
+                "{what}: shape {:?} at {r:?} escapes {bar:?}",
+                std::mem::discriminant(&s.shape)
+            );
+            assert!(
+                tolerant.contains_rect(s.clip_rect),
+                "{what}: clip {:?} is wider than the bar {bar:?}",
+                s.clip_rect
+            );
+        }
+    }
+
+    const WIDTHS: [f32; 4] = [80.0, 120.0, 300.0, 1100.0];
+
+    #[test]
+    fn navigator_never_paints_outside_its_rect() {
+        for &width in &WIDTHS {
+            for &n in &[0usize, 1, 5, 12] {
+                // Текущий адрес — в первой секции: маркер рисуется всегда.
+                let (bar, shapes) = paint_bar(width, n, &AnalysisState::default(), Some(0x10));
+                assert!(!shapes.is_empty());
+                assert_inside(bar, &shapes, &format!("width {width}, {n} sections"));
+            }
+        }
+    }
+
+    #[test]
+    fn busy_pipeline_never_paints_outside_its_rect() {
+        let mut open = AnalysisState::default();
+        open.begin(AnalysisTask::Open, AnalysisPhase::Functions, "autoanalyze 12/300");
+        let mut snapshot = AnalysisState::default();
+        snapshot.begin(AnalysisTask::Snapshot { image_id: 1 }, AnalysisPhase::Listing, "0x1000");
+        for &width in &WIDTHS {
+            for (state, what) in [(&open, "open"), (&snapshot, "snapshot")] {
+                let (bar, shapes) = paint_bar(width, 5, state, Some(0x10));
+                assert!(!shapes.is_empty());
+                assert_inside(bar, &shapes, &format!("{what} at width {width}"));
+            }
+        }
+    }
 
     #[test]
     fn begin_and_finish_clears() {

@@ -1761,21 +1761,19 @@ impl App {
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.paint_tools_strip(ui));
 
+        // Без `Frame::stroke`: каждую грань колонки уже рисует сосед — рейл
+        // слева, линия ряда чипов сверху, разделитель панели справа, статус-бар
+        // снизу; рамка удваивала их в «толстые» линии.
         let left = egui::Panel::left("left_stack")
             .resizable(true)
             .default_size(260.0)
             .min_size(160.0)
             .show_separator_line(true)
-            .frame(
-                Frame::new()
-                    .fill(ground())
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .stroke(Stroke::new(1.0, hair())),
-            )
+            .frame(Frame::new().fill(ground()).inner_margin(Margin::symmetric(8, 6)))
             .show(ui, |ui| self.left_stack(ui));
         // Вертикальный грип «• • •» на разделителе колонка │ контент.
         let r = left.response.rect;
-        crate::shell::grip_dots(ui.painter(), egui::pos2(r.right(), r.center().y), false);
+        crate::shell::grip_dots(ui, egui::pos2(r.right(), r.center().y), false);
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
@@ -1794,7 +1792,7 @@ impl App {
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.sections_pane(ui));
         let r = top.response.rect;
-        crate::shell::grip_dots(ui.painter(), egui::pos2(r.center().x, r.bottom()), true);
+        crate::shell::grip_dots(ui, egui::pos2(r.center().x, r.bottom()), true);
         self.functions(ui);
     }
 
@@ -2553,120 +2551,103 @@ impl App {
         // path exists (scratch / single-file sessions still need Graph/Hex/Xrefs).
         let enabled = self.view.current_tab().is_some();
         let loc = self.locale();
-        Frame::new()
-            .fill(chrome_bg())
-            .inner_margin(Margin::symmetric(8, 4))
-            .stroke(Stroke::new(1.0, hair()))
-            .show(ui, |ui| {
-                let w = ui.available_width();
-                ui.set_min_width(w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+        crate::shell::chrome_row(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if crate::shell::tool_chip_icon(
+                    ui,
+                    egui_material_icons::icons::ICON_ARROW_BACK,
+                    false,
+                    enabled && self.view.can_nav_back(),
+                    &format!("{} (Alt+←)", loc.t(Key::NavBack)),
+                ) && self.view.nav_back()
+                {
+                    self.focus_current_function();
+                }
+                if crate::shell::tool_chip_icon(
+                    ui,
+                    egui_material_icons::icons::ICON_ARROW_FORWARD,
+                    false,
+                    enabled && self.view.can_nav_forward(),
+                    &format!("{} (Alt+→)", loc.t(Key::NavForward)),
+                ) && self.view.nav_forward()
+                {
+                    self.focus_current_function();
+                }
+                ui.add_space(6.0);
+
+                let graph_on = self.graph_open && !self.graph_minimized;
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneGraph), graph_on, enabled, "F3") {
+                    if graph_on {
+                        self.graph_open = false;
+                    } else {
+                        self.graph_open = true;
+                        self.graph_minimized = false;
+                    }
+                }
+                let c_on = self.c_open && !self.c_minimized;
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneC), c_on, enabled, "F6") {
+                    if c_on {
+                        self.c_open = false;
+                    } else {
+                        self.c_open = true;
+                        self.c_minimized = false;
+                    }
+                }
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneHex), self.hex_open, enabled, "F4") {
+                    self.hex_open = !self.hex_open;
+                }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::AnalysisPhaseXrefs),
+                    self.xrefs_open,
+                    enabled,
+                    "F5",
+                ) {
+                    self.xrefs_open = !self.xrefs_open;
+                }
+                let imports_on = self.imports_open && !self.imports_minimized;
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneImports), imports_on, enabled, "") {
+                    self.imports_open = !imports_on;
+                    self.imports_minimized = false;
+                }
+                let exports_on = self.exports_open && !self.exports_minimized;
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneExports), exports_on, enabled, "") {
+                    self.exports_open = !exports_on;
+                    self.exports_minimized = false;
+                }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneLocalTypes),
+                    self.types_open,
+                    enabled,
+                    "",
+                ) {
+                    self.types_open = !self.types_open;
+                }
+
+                // Пауза/продолжить автоанализ — справа, только пока он идёт.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let aa_active =
+                        !self.autoanalyze_queue.is_empty() || !self.autoanalyze_inflight.is_empty();
+                    let (icon, tip) = if self.autoanalyze_paused {
+                        (egui_material_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
+                    } else {
+                        (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
+                    };
                     if crate::shell::tool_chip_icon(
                         ui,
-                        egui_material_icons::icons::ICON_ARROW_BACK,
-                        false,
-                        enabled && self.view.can_nav_back(),
-                        &format!("{} (Alt+←)", loc.t(Key::NavBack)),
-                    ) && self.view.nav_back()
-                    {
-                        self.focus_current_function();
-                    }
-                    if crate::shell::tool_chip_icon(
-                        ui,
-                        egui_material_icons::icons::ICON_ARROW_FORWARD,
-                        false,
-                        enabled && self.view.can_nav_forward(),
-                        &format!("{} (Alt+→)", loc.t(Key::NavForward)),
-                    ) && self.view.nav_forward()
-                    {
-                        self.focus_current_function();
-                    }
-                    ui.add_space(6.0);
-
-                    let graph_on = self.graph_open && !self.graph_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneGraph), graph_on, enabled, "F3") {
-                        if graph_on {
-                            self.graph_open = false;
-                        } else {
-                            self.graph_open = true;
-                            self.graph_minimized = false;
-                        }
-                    }
-                    let c_on = self.c_open && !self.c_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneC), c_on, enabled, "F6") {
-                        if c_on {
-                            self.c_open = false;
-                        } else {
-                            self.c_open = true;
-                            self.c_minimized = false;
-                        }
-                    }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::PaneHex),
-                        self.hex_open,
-                        enabled,
-                        "F4",
+                        icon,
+                        self.autoanalyze_paused,
+                        enabled && aa_active,
+                        tip,
                     ) {
-                        self.hex_open = !self.hex_open;
+                        let paused = !self.autoanalyze_paused;
+                        self.set_autoanalyze_paused(paused);
                     }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::AnalysisPhaseXrefs),
-                        self.xrefs_open,
-                        enabled,
-                        "F5",
-                    ) {
-                        self.xrefs_open = !self.xrefs_open;
-                    }
-                    let imports_on = self.imports_open && !self.imports_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneImports), imports_on, enabled, "")
-                    {
-                        self.imports_open = !imports_on;
-                        self.imports_minimized = false;
-                    }
-                    let exports_on = self.exports_open && !self.exports_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneExports), exports_on, enabled, "")
-                    {
-                        self.exports_open = !exports_on;
-                        self.exports_minimized = false;
-                    }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::PaneLocalTypes),
-                        self.types_open,
-                        enabled,
-                        "",
-                    ) {
-                        self.types_open = !self.types_open;
-                    }
-
-                    // Пауза/продолжить автоанализ — справа, только пока он идёт.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let aa_active = !self.autoanalyze_queue.is_empty()
-                            || !self.autoanalyze_inflight.is_empty();
-                        let (icon, tip) = if self.autoanalyze_paused {
-                            (
-                                egui_material_icons::icons::ICON_PLAY_ARROW,
-                                loc.t(Key::AutoanalyzeResume),
-                            )
-                        } else {
-                            (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
-                        };
-                        if crate::shell::tool_chip_icon(
-                            ui,
-                            icon,
-                            self.autoanalyze_paused,
-                            enabled && aa_active,
-                            tip,
-                        ) {
-                            let paused = !self.autoanalyze_paused;
-                            self.set_autoanalyze_paused(paused);
-                        }
-                    });
                 });
             });
+        });
     }
 
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
@@ -2754,107 +2735,101 @@ impl App {
                 (img.image_id, img.name.clone(), kind, unlocked, img.path.display().to_string())
             })
             .collect();
-        Frame::new()
-            .fill(chrome_bg())
-            .inner_margin(Margin::symmetric(8, 4))
-            .stroke(Stroke::new(1.0, hair()))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if tabs.is_empty() {
-                        ui.label(
-                            RichText::new(self.locale().t(Key::TabsEmptyHint))
-                                .size(11.0)
-                                .color(muted()),
-                        );
-                    }
-                    let mut close_id: Option<u64> = None;
-                    for (id, name, kind, unlocked, sample_path) in &tabs {
-                        let on = current == Some(*id);
-                        let name_color = if !*unlocked {
-                            ink_dim()
-                        } else if on {
-                            ink()
-                        } else {
-                            muted()
-                        };
-                        let fill = if on { surface() } else { Color32::TRANSPARENT };
-                        let mut activate = false;
-                        let resp = Frame::new()
-                            .fill(fill)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    // Name / kind activate the tab — do NOT put Sense::click on the
-                                    // whole Frame (that overlays the × and kills hover + clicks).
-                                    let title_tip = match project_tip.as_ref() {
-                                        Some(proj) => format!("{proj}\n{sample_path}"),
-                                        None => sample_path.clone(),
-                                    };
-                                    let name_r = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(name).size(12.0).color(name_color),
-                                            )
-                                            .sense(Sense::click())
-                                            .selectable(false),
-                                        )
-                                        .on_hover_text(title_tip);
-                                    let kind_r = ui.add(
+        crate::shell::chrome_row(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if tabs.is_empty() {
+                    ui.label(
+                        RichText::new(self.locale().t(Key::TabsEmptyHint))
+                            .size(11.0)
+                            .color(muted()),
+                    );
+                }
+                let mut close_id: Option<u64> = None;
+                for (id, name, kind, unlocked, sample_path) in &tabs {
+                    let on = current == Some(*id);
+                    let name_color = if !*unlocked {
+                        ink_dim()
+                    } else if on {
+                        ink()
+                    } else {
+                        muted()
+                    };
+                    let fill = if on { surface() } else { Color32::TRANSPARENT };
+                    let mut activate = false;
+                    let resp = Frame::new()
+                        .fill(fill)
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                // Name / kind activate the tab — do NOT put Sense::click on the
+                                // whole Frame (that overlays the × and kills hover + clicks).
+                                let title_tip = match project_tip.as_ref() {
+                                    Some(proj) => format!("{proj}\n{sample_path}"),
+                                    None => sample_path.clone(),
+                                };
+                                let name_r = ui
+                                    .add(
                                         egui::Label::new(
-                                            RichText::new(*kind).size(9.0).color(muted()),
+                                            RichText::new(name).size(12.0).color(name_color),
                                         )
                                         .sense(Sense::click())
                                         .selectable(false),
-                                    );
-                                    if name_r.clicked() || kind_r.clicked() {
-                                        activate = true;
-                                    }
-                                    ui.add_space(3.0);
-                                    // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
-                                    // chrome does not reflow.
-                                    let close_size = egui::vec2(24.0, 24.0);
-                                    let (close_rect, close) =
-                                        ui.allocate_exact_size(close_size, Sense::click());
-                                    let close =
-                                        close.on_hover_text(self.locale().t(Key::CloseTabTitle));
-                                    let glyph = if close.hovered() { 20.0 } else { 16.0 };
-                                    let icon = egui_material_icons::icons::ICON_CLOSE;
-                                    ui.painter().text(
-                                        close_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        icon.codepoint,
-                                        egui::FontId::new(glyph, icon.font_family()),
-                                        danger(),
-                                    );
-                                    if close.clicked() {
-                                        close_id = Some(*id);
-                                    }
-                                });
+                                    )
+                                    .on_hover_text(title_tip);
+                                let kind_r = ui.add(
+                                    egui::Label::new(RichText::new(*kind).size(9.0).color(muted()))
+                                        .sense(Sense::click())
+                                        .selectable(false),
+                                );
+                                if name_r.clicked() || kind_r.clicked() {
+                                    activate = true;
+                                }
+                                ui.add_space(3.0);
+                                // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
+                                // chrome does not reflow.
+                                let close_size = egui::vec2(24.0, 24.0);
+                                let (close_rect, close) =
+                                    ui.allocate_exact_size(close_size, Sense::click());
+                                let close =
+                                    close.on_hover_text(self.locale().t(Key::CloseTabTitle));
+                                let glyph = if close.hovered() { 20.0 } else { 16.0 };
+                                let icon = egui_material_icons::icons::ICON_CLOSE;
+                                ui.painter_at(close_rect).text(
+                                    close_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    icon.codepoint,
+                                    egui::FontId::new(glyph, icon.font_family()),
+                                    danger(),
+                                );
+                                if close.clicked() {
+                                    close_id = Some(*id);
+                                }
                             });
-                        if on {
-                            let rect = resp.response.rect;
-                            ui.painter().hline(
-                                rect.x_range(),
-                                rect.max.y - 1.5,
-                                Stroke::new(2.0, warn()),
-                            );
-                        }
-                        if activate {
-                            self.activate_sample(*id);
-                        }
+                        });
+                    if on {
+                        let rect = resp.response.rect;
+                        ui.painter_at(rect).hline(
+                            rect.x_range(),
+                            rect.max.y - 1.5,
+                            Stroke::new(2.0, warn()),
+                        );
                     }
-                    if let Some(id) = close_id {
-                        if self.dirty_tabs.contains(&id) {
-                            self.confirm.open(ConfirmKind::CloseTabDirty { image_id: id });
-                        } else {
-                            self.confirm.open(ConfirmKind::CloseTab { image_id: id });
-                        }
+                    if activate {
+                        self.activate_sample(*id);
                     }
-                });
+                }
+                if let Some(id) = close_id {
+                    if self.dirty_tabs.contains(&id) {
+                        self.confirm.open(ConfirmKind::CloseTabDirty { image_id: id });
+                    } else {
+                        self.confirm.open(ConfirmKind::CloseTab { image_id: id });
+                    }
+                }
             });
+        });
     }
 
     fn poll_worker(&mut self) {

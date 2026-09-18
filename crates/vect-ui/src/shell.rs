@@ -6,7 +6,7 @@
 //! центрированным названием, грип-точки на разделителях, текстовый чип
 //! инструмента и подпись «Функции [всего/проанализировано]».
 
-use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Ui};
+use egui::{Color32, CornerRadius, InnerResponse, Margin, RichText, Sense, Stroke, Ui};
 
 use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted};
 
@@ -14,6 +14,22 @@ use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted};
 pub const PANEL_HEADER_H: f32 = 22.0;
 /// Высота чипа инструмента.
 pub const CHIP_H: f32 = 20.0;
+
+/// Ряд каркаса (вкладки, чипы инструментов): полоса цвета chrome на всю
+/// ширину и одна волосяная линия снизу. Рамка `Frame::stroke` по размеру
+/// содержимого давала «короткую вертикальную линию» после последней вкладки
+/// и удваивала линию на стыке с соседним рядом — рамки нет, ряд владеет
+/// только своей нижней линией; всё рисуется в его прямоугольнике.
+pub(crate) fn chrome_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+    let resp =
+        egui::Frame::new().fill(chrome_bg()).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui)
+        });
+    let rect = resp.response.rect;
+    ui.painter_at(rect).hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, hair()));
+    resp
+}
 
 /// «Функции [всего/проанализировано]». Проанализировано не может превышать
 /// всего: снимки переживают перезагрузку списка функций, заголовок — нет.
@@ -44,18 +60,32 @@ pub(crate) fn panel_header(ui: &mut Ui, title: &str) {
     );
 }
 
+/// Шаг между точками грипа.
+pub(crate) const GRIP_STEP: f32 = 6.0;
+/// Радиус точки грипа.
+const GRIP_DOT_R: f32 = 1.5;
+
+/// Прямоугольник грипа с центром `center`: три точки плюс пиксель на
+/// сглаживание с каждой стороны — всё, что грип имеет право закрасить.
+pub(crate) fn grip_rect(center: egui::Pos2, horizontal: bool) -> egui::Rect {
+    let along = 2.0 * GRIP_STEP + 2.0 * GRIP_DOT_R + 2.0;
+    let across = 2.0 * GRIP_DOT_R + 2.0;
+    let size = if horizontal { egui::vec2(along, across) } else { egui::vec2(across, along) };
+    egui::Rect::from_center_size(center, size)
+}
+
 /// Три точки на разделителе — грип, как на макете. `horizontal` — точки в
 /// ряд (разделитель между Сегментами и Функциями), иначе столбиком (между
-/// левой колонкой и контентом).
-pub(crate) fn grip_dots(painter: &egui::Painter, center: egui::Pos2, horizontal: bool) {
-    let step = 6.0;
+/// левой колонкой и контентом). Рисует только внутри [`grip_rect`].
+pub(crate) fn grip_dots(ui: &Ui, center: egui::Pos2, horizontal: bool) {
+    let painter = ui.painter_at(grip_rect(center, horizontal));
     for k in -1..=1 {
         let c = if horizontal {
-            egui::pos2(center.x + k as f32 * step, center.y)
+            egui::pos2(center.x + k as f32 * GRIP_STEP, center.y)
         } else {
-            egui::pos2(center.x, center.y + k as f32 * step)
+            egui::pos2(center.x, center.y + k as f32 * GRIP_STEP)
         };
-        painter.circle_filled(c, 1.5, muted());
+        painter.circle_filled(c, GRIP_DOT_R, muted());
     }
 }
 
@@ -171,6 +201,94 @@ mod tests {
         out.drop_without_applying_deltas();
         assert!(rects.iter().all(|r| r.width() > 40.0), "no 12×12 toggle square: {rects:?}");
         assert!(texts.iter().any(|t| t == "Сегменты"), "title painted as text: {texts:?}");
+    }
+
+    #[test]
+    fn a_chrome_row_spans_the_full_width_and_keeps_every_line_inside_itself() {
+        // Ряд вкладок был рамкой по размеру содержимого: её правый штрих —
+        // та самая «короткая вертикальная линия» после последней вкладки.
+        let ctx = egui::Context::default();
+        let mut row = egui::Rect::NOTHING;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(400.0);
+            row = chrome_row(ui, |ui| {
+                ui.label("one tab");
+            })
+            .response
+            .rect;
+        });
+        let shapes = out.shapes.clone();
+        out.drop_without_applying_deltas();
+        assert_eq!(row.left(), 0.0, "{row:?}");
+        assert_eq!(row.width(), 400.0, "the band is the whole row, not its content: {row:?}");
+        let tolerant = row.expand(0.5);
+        for s in &shapes {
+            let r = s.shape.visual_bounding_rect();
+            if !r.is_positive() {
+                continue;
+            }
+            assert!(tolerant.contains_rect(r), "shape at {r:?} escapes the row {row:?}");
+            // Свои линии ряд рисует через `painter_at(rect)`; заливка `Frame`
+            // и текст — фигуры egui с его клипом.
+            if matches!(s.shape, egui::Shape::LineSegment { .. }) {
+                assert!(
+                    tolerant.contains_rect(s.clip_rect),
+                    "clip {:?} wider than {row:?}",
+                    s.clip_rect
+                );
+            }
+        }
+        // Ни одной рамки вокруг содержимого — только волосяная линия снизу.
+        let boxed = shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+            .count();
+        assert_eq!(boxed, 0, "no stroked box inside the row");
+        let bottom_lines = shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    points[0].y == points[1].y
+                        && (points[0].y - (row.bottom() - 0.5)).abs() < 0.01
+                        && points[0].x.min(points[1].x) == row.left()
+                        && points[0].x.max(points[1].x) == row.right()
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(bottom_lines, 1, "exactly one full-width hairline at the bottom");
+    }
+
+    #[test]
+    fn grip_dots_stay_inside_their_own_rect_in_both_orientations() {
+        let ctx = egui::Context::default();
+        for horizontal in [true, false] {
+            let center = egui::pos2(100.0, 50.0);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                grip_dots(ui, center, horizontal);
+            });
+            let shapes = out.shapes.clone();
+            out.drop_without_applying_deltas();
+            let grip = grip_rect(center, horizontal);
+            let dots: Vec<egui::Rect> = shapes
+                .iter()
+                .filter_map(|s| {
+                    let r = s.shape.visual_bounding_rect();
+                    r.is_positive().then_some((r, s.clip_rect))
+                })
+                .map(|(r, clip)| {
+                    assert!(grip.contains_rect(r), "dot at {r:?} escapes {grip:?}");
+                    assert_eq!(clip, grip, "grip paints through painter_at(grip)");
+                    r
+                })
+                .collect();
+            assert_eq!(dots.len(), 3, "three dots, horizontal={horizontal}");
+            let along = |r: egui::Rect| if horizontal { r.center().x } else { r.center().y };
+            let mut xs: Vec<f32> = dots.iter().map(|&r| along(r)).collect();
+            xs.sort_by(f32::total_cmp);
+            assert_eq!(xs[1] - xs[0], GRIP_STEP);
+            assert_eq!(xs[2] - xs[1], GRIP_STEP);
+        }
     }
 
     #[test]
