@@ -11,7 +11,7 @@
 
 **Architecture:** четыре части одной ветки `stage-ida-parity`, порядок A → D → C → B. D — воркер
 берёт клон `Opened` (salsa-хэндл `Database: Clone`) и отпускает мьютекс до запросов; кадр UI не
-сортирует и не клонирует. A — только
+сортирует и не клонирует; листинг строится линейной развёрткой, пока discovery ещё идёт (D3). A — только
 `vect-ui` (`shell.rs`, `vtable.rs`, `app.rs`, `view.rs`, `worker.rs`, `i18n.rs`, `navmap.rs`).
 C — `vect-analysis::discovery` (обход таблиц, проход по данным), `vect-image` (`seed_entries`,
 `FunctionBounds.parent`), `vect-db::queries::functions`, `xtask functions-audit`. B — `vect-ui`:
@@ -601,6 +601,34 @@ EOF
 
 ---
 
+### Task A6: Несколько образцов одновременно — в проекте и без
+
+**Files:**
+- Modify: `crates/vect-ui/src/lib.rs` (`SCRATCH_IMAGE_ID` → `SCRATCH_ID_BASE: u64 = 1 << 63`, `scratch_image_id(digest: &[u8; 32]) -> u64`), `crates/vect-ui/src/worker.rs` (`open_scratch` — id от SHA-256), `crates/vect-ui/src/view.rs` (`set_scratch` → `add_scratch(image)`; `set_project` не выкидывает scratch-вкладки; `is_scratch(id)`), `crates/vect-ui/src/app.rs` (`Msg::OpenedScratch` → `add_scratch`; `analysis_unlocked`, автоанализ и `AnalysisState` — на образ; вкладка показывает ход анализа своего образа), тесты
+- Test: `crates/vect-ui/src/view.rs`, `crates/vect-ui/src/app.rs`
+
+**Почему:** владелец 2026-09-18: drag-and-drop второго модуля без проекта **заменял** первый (`set_scratch` = `images = vec![image]`, единый `SCRATCH_IMAGE_ID`), и его анализ пропадал. Программа обязана анализировать несколько модулей одновременно — из любого проекта или вовсе без проекта.
+
+**Interfaces:**
+- `scratch_image_id(digest) = SCRATCH_ID_BASE | (u64::from_le_bytes(digest[..8]) >> 1)` — старший бит отличает scratch от id проекта (redb — малые числа); тот же файл, брошенный дважды, — та же вкладка (выбрать её, не открывать вторую).
+- `ViewState::add_scratch(image: ImageTab)`: `project_path` не трогает; если вкладка с таким id есть — только `current_tab`; иначе `push` + `current_tab`. `set_project(path, images)`: scratch-вкладки (`id & SCRATCH_ID_BASE != 0`) остаются в конце списка. `remove_image_tab` — как есть (закрытие вкладки — ×).
+- Автоанализ: `autoanalyze_total/done/inflight/paused` становятся `HashMap<u64, AutoanalyzeState>` по образу (`inflight` уже `(image_id, rva)`); `kick_autoanalyze` обслуживает **все** открытые образы (по очереди, High-приоритет у текущей вкладки — `JobInbox` уже умеет приоритеты: снимки текущей вкладки — `High`, остальных — `Mid`); пауза — на образ.
+- Навигатор/прогресс: полоса показывает состояние **текущей** вкладки (`AnalysisState` → `HashMap<u64, AnalysisState>` или `current: HashMap<u64, ActiveAnalysis>`); у неактивной вкладки с идущим анализом — точка-индикатор после имени (`•` цветом `accent`) и подсказка «autoanalyze N / M».
+- Worker: `opened` уже по `image_id` — без изменений; `Job::LoadFunctions` для второго образа встаёт в очередь, первый не прерывается (никаких `Superseded` для чужого образа).
+- Drop с открытым проектом — по-прежнему `AddToProject` (сохраняется в `.vectre`); без проекта — `add_scratch`. `Ctrl+O`/кнопка «Открыть файл» — то же.
+
+**Steps**
+- [ ] Failing tests: `view.rs` — `a_second_scratch_image_is_added_not_substituted` (две `add_scratch` → две вкладки, current = вторая, функции первой на месте), `the_same_file_dropped_twice_selects_its_tab` (одинаковый digest → одна вкладка), `opening_a_project_keeps_scratch_tabs`; `app.rs` — `autoanalyze_of_the_first_image_survives_a_second_open` (после `OpenedScratch` второго образа `autoanalyze_inflight` первого не очищен и его снимки принимаются).
+- [ ] Реализация; `cargo test -p vect-ui`; ручной прогон: lua-x64-O2.exe, затем drop calls-x64-Od.exe — две вкладки, обе с `Функции [N/N]`, переключение сохраняет листинг и позицию каждой.
+- [ ] Commit:
+```bash
+git commit -q -F - <<'EOF'
+feat(ui): several samples at once — scratch tabs add up, each image keeps its own analysis
+EOF
+```
+
+---
+
 # Часть D — пул и кадр
 
 ### Task D1: Воркеры считают параллельно — клон слота вместо удержания мьютекса
@@ -701,6 +729,23 @@ git commit -q -F - <<'EOF'
 perf(ui): visible listing lines are borrowed, not cloned; frame_ms probe
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+EOF
+```
+
+---
+
+### Task D3: Листинг живёт во время discovery — линейная развёртка до финального списка функций
+
+**Files:**
+- Modify: `crates/vect-ui/src/worker.rs` (`Opened { functions_final: Arc<AtomicBool> }`; слот кладётся в `opened` **сразу после `open_slot`**, до `functions_of`; `build_chunk` при `!functions_final` не зовёт `functions_of`/`listing` — только секции, точка входа, линейная развёртка и данные; `Msg::Opened { image_id }` после вставки слота), `crates/vect-ui/src/app.rs` (`request_chunks` — снять ворота `functions_final`, оставить `analysis_unlocked` + «слот открыт»; на финальный `Functions` — `doc.clear_chunks()` + повторный запрос видимого), `crates/vect-ui/src/view.rs` (`slot_open: HashSet<u64>`)
+- Test: `crates/vect-ui/src/worker.rs` — `build_chunk` на `calls-x64-Od.exe` с `functions_final=false` возвращает `Insn{owned:false}`/`Data` без единого `Function`-заголовка и не зовёт `functions_of` (счётчик `#[cfg(test)]`); с `true` — заголовки есть.
+
+**Почему:** на `r_clmods.dll` (28k функций, VMProtect) discovery идёт минуты; чанки просились только после финального `Functions`, и всё это время документ показывал `computing` на каждом чанке (скриншот владельца 2026-09-18). Пока discovery считается в одном воркере, остальные (после D1) строят чанки линейной развёрткой; когда список приходит — чанки перестраиваются с заголовками функций. Внимание: `functions_of` на клоне хэндла **заблокируется** salsa до конца discovery в другом потоке — поэтому флаг обязателен, а не «попробовать».
+
+- [ ] Failing test → реализация → `cargo test -p vect-ui` → ручной прогон на `r_clmods.dll`: листинг виден через ~1 с после открытия, заголовки функций появляются после «Функции [N/N]» → commit
+```bash
+git commit -q -F - <<'EOF'
+feat(ui): listing shows code while discovery runs — linear sweep first, function headers when the list lands
 EOF
 ```
 
