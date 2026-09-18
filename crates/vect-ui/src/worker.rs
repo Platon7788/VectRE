@@ -30,9 +30,11 @@ use vect_project::{ImageKind, Project};
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::listing_doc::{DocSection, Line, ListingDoc};
 use crate::sample_probe::SampleProbe;
+#[cfg(test)]
+use crate::view::SCRATCH_IMAGE_ID;
 use crate::view::{
     CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
-    ListingInsn, LocalTypeKind, SCRATCH_IMAGE_ID, SearchHit, TypeRow, XrefRow, rva_of,
+    ListingInsn, LocalTypeKind, SearchHit, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
 
 pub struct Worker {
@@ -241,40 +243,61 @@ pub enum JobPriority {
     High = 0,
     Mid = 1,
     Low = 2,
+    /// Autoanalyze of a tab the user is not looking at: after everything
+    /// else, so the foreground tab's map fills first.
+    Background = 3,
 }
 
-pub fn job_priority(job: &Job) -> JobPriority {
+/// `foreground` — образ текущей вкладки: его светлые снимки (автоанализ)
+/// идут раньше снимков остальных вкладок, но по-прежнему после
+/// интерактивной работы (High) и поиска / каталога (Mid).
+pub fn job_priority(job: &Job, foreground: Option<u64>) -> JobPriority {
     match job {
-        Job::Snapshot { light: true, generation: 0, .. } | Job::PersistFunctionIndex { .. } => {
-            JobPriority::Low
+        Job::Snapshot { light: true, generation: 0, image_id, .. } => {
+            if Some(*image_id) == foreground { JobPriority::Low } else { JobPriority::Background }
         }
+        Job::PersistFunctionIndex { .. } => JobPriority::Low,
         Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
         Job::ListingChunk { .. } | Job::RenameFunction { .. } => JobPriority::High,
         _ => JobPriority::High,
     }
 }
 
+/// `foreground` value meaning «no tab».
+const NO_IMAGE: u64 = u64::MAX;
+
 struct PriQueues {
     high: VecDeque<Job>,
     mid: VecDeque<Job>,
     low: VecDeque<Job>,
+    background: VecDeque<Job>,
 }
 
 impl PriQueues {
     fn new() -> Self {
-        Self { high: VecDeque::new(), mid: VecDeque::new(), low: VecDeque::new() }
+        Self {
+            high: VecDeque::new(),
+            mid: VecDeque::new(),
+            low: VecDeque::new(),
+            background: VecDeque::new(),
+        }
     }
 
-    fn push(&mut self, job: Job) {
-        match job_priority(&job) {
+    fn push(&mut self, job: Job, foreground: Option<u64>) {
+        match job_priority(&job, foreground) {
             JobPriority::High => self.high.push_back(job),
             JobPriority::Mid => self.mid.push_back(job),
             JobPriority::Low => self.low.push_back(job),
+            JobPriority::Background => self.background.push_back(job),
         }
     }
 
     fn pop(&mut self) -> Option<Job> {
-        self.high.pop_front().or_else(|| self.mid.pop_front()).or_else(|| self.low.pop_front())
+        self.high
+            .pop_front()
+            .or_else(|| self.mid.pop_front())
+            .or_else(|| self.low.pop_front())
+            .or_else(|| self.background.pop_front())
     }
 }
 
@@ -285,6 +308,9 @@ struct JobInbox {
     closed: Mutex<bool>,
     /// Highest interactive (full) Snapshot generation enqueued; older ones skip.
     latest_interactive_gen: AtomicU64,
+    /// Image of the current tab ([`NO_IMAGE`] when none): decides where a
+    /// light snapshot lands when it is pushed (see [`job_priority`]).
+    foreground: AtomicU64,
     /// Purged jobs are reported here so the UI can drop their `Loading` slot.
     msgs: Sender<Msg>,
 }
@@ -296,8 +322,20 @@ impl JobInbox {
             cv: Condvar::new(),
             closed: Mutex::new(false),
             latest_interactive_gen: AtomicU64::new(0),
+            foreground: AtomicU64::new(NO_IMAGE),
             msgs,
         })
+    }
+
+    fn set_foreground(&self, image_id: Option<u64>) {
+        self.foreground.store(image_id.unwrap_or(NO_IMAGE), Ordering::Relaxed);
+    }
+
+    fn foreground(&self) -> Option<u64> {
+        match self.foreground.load(Ordering::Relaxed) {
+            NO_IMAGE => None,
+            id => Some(id),
+        }
     }
 
     fn push(&self, job: Job) {
@@ -321,7 +359,7 @@ impl JobInbox {
                     let _ = self.msgs.send(Msg::Superseded { image_id, rva });
                 }
             }
-            q.push(job);
+            q.push(job, self.foreground());
         }
         self.cv.notify_all();
     }
@@ -369,6 +407,11 @@ impl Worker {
 
     pub fn send(&self, job: Job) {
         self.jobs.push(job);
+    }
+
+    /// Образ текущей вкладки — его автоанализ идёт раньше остальных вкладок.
+    pub fn set_foreground(&self, image_id: Option<u64>) {
+        self.jobs.set_foreground(image_id);
     }
 
     pub fn try_recv(&self) -> Option<Msg> {
@@ -942,7 +985,8 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
     let kind = sniff_kind_bytes(&bytes).ok_or_else(|| format!("not a PE or minidump: {shown}"))?;
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    Ok(ImageTab::from_path_with_hash(SCRATCH_IMAGE_ID, path, kind, digest))
+    // Id по содержимому: тот же файл — та же вкладка, другой — своя.
+    Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, kind, digest))
 }
 
 fn remove_image_from_project(project_path: &Path, image_id: u64) -> Result<(), String> {
@@ -1888,18 +1932,24 @@ mod tests {
     #[test]
     fn priority_queue_pops_high_before_low() {
         let mut q = PriQueues::new();
-        q.push(Job::Snapshot {
-            image_id: 99,
-            addr: 0,
-            rva: 0,
-            names: BTreeMap::new(),
-            prev_addr: None,
-            next_addr: None,
-            light: true,
-            generation: 0,
-        });
-        q.push(Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") });
-        q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") });
+        q.push(
+            Job::Snapshot {
+                image_id: 99,
+                addr: 0,
+                rva: 0,
+                names: BTreeMap::new(),
+                prev_addr: None,
+                next_addr: None,
+                light: true,
+                generation: 0,
+            },
+            Some(99),
+        );
+        q.push(
+            Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") },
+            Some(99),
+        );
+        q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") }, Some(99));
         let kinds: Vec<_> = (0..3)
             .map(|_| match q.pop().expect("job") {
                 Job::Open { .. } => "open",
@@ -1948,7 +1998,7 @@ mod tests {
             light: true,
             generation: 0,
         };
-        assert_eq!(job_priority(&low), JobPriority::Low);
+        assert_eq!(job_priority(&low, Some(1)), JobPriority::Low);
         let mid = Job::Search {
             image_id: 1,
             seq: 1,
@@ -1958,9 +2008,14 @@ mod tests {
             overlay: BTreeMap::new(),
             names: BTreeMap::new(),
         };
-        assert_eq!(job_priority(&mid), JobPriority::Mid);
+        assert_eq!(job_priority(&mid, Some(1)), JobPriority::Mid);
+        assert_eq!(
+            job_priority(&mid, Some(2)),
+            JobPriority::Mid,
+            "only light snapshots rank by tab"
+        );
         let high = Job::Open { path: PathBuf::from("a.exe") };
-        assert_eq!(job_priority(&high), JobPriority::High);
+        assert_eq!(job_priority(&high, None), JobPriority::High);
         let high_snap = Job::Snapshot {
             image_id: 1,
             addr: 0,
@@ -1971,7 +2026,58 @@ mod tests {
             light: false,
             generation: 1,
         };
-        assert_eq!(job_priority(&high_snap), JobPriority::High);
+        assert_eq!(job_priority(&high_snap, Some(2)), JobPriority::High);
+    }
+
+    fn light_snapshot_of(image_id: u64, rva: u64) -> Job {
+        Job::Snapshot {
+            image_id,
+            addr: 0x1400_0000 + rva,
+            rva,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: true,
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn light_snapshots_of_the_foreground_image_go_before_other_images() {
+        // Several samples at once: the tab the user looks at fills its map
+        // first; other tabs' autoanalyze runs after it — and never ahead of
+        // interactive work (High) or user-initiated search/catalog (Mid).
+        assert_eq!(job_priority(&light_snapshot_of(1, 0x10), Some(1)), JobPriority::Low);
+        assert_eq!(job_priority(&light_snapshot_of(2, 0x10), Some(1)), JobPriority::Background);
+        assert_eq!(job_priority(&light_snapshot_of(2, 0x10), None), JobPriority::Background);
+        assert!(JobPriority::Low < JobPriority::Background, "Background is the last queue");
+
+        let (tx, _rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        inbox.set_foreground(Some(2));
+        inbox.push(light_snapshot_of(1, 0x10));
+        inbox.push(light_snapshot_of(2, 0x20));
+        inbox.push(Job::PersistFunctionIndex {
+            project: PathBuf::from("p.vectre"),
+            image_id: 1,
+            index: vect_project::FunctionIndex { bits: 64, base: 0, entry: None, rows: vec![] },
+        });
+        inbox.push(full_snapshot(0x30, 7));
+        let mut q = inbox.q.lock().expect("inbox");
+        let order: Vec<String> = std::iter::from_fn(|| q.pop())
+            .map(|j| match j {
+                Job::Snapshot { image_id, rva, light, .. } => {
+                    format!("{}snap {image_id}:{rva:#x}", if light { "light " } else { "" })
+                }
+                Job::PersistFunctionIndex { .. } => "persist".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec!["snap 1:0x30", "light snap 2:0x20", "persist", "light snap 1:0x10"],
+            "interactive first, then the foreground tab's map, then the rest"
+        );
     }
 
     #[test]

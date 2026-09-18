@@ -9,9 +9,27 @@ use std::path::{Path, PathBuf};
 use vect_print::folded_function_name;
 use vect_project::ImageKind;
 
-/// Идентификатор единственного файла без `.vectre`. Id образов проекта
-/// начинаются с 1.
-pub const SCRATCH_IMAGE_ID: u64 = 0;
+/// Старший бит id образа, открытого без `.vectre` («scratch»). Id образов
+/// проекта — малые числа redb (с 1), так что scratch-вкладка никогда не
+/// совпадает с образом проекта и переживает его открытие.
+pub const SCRATCH_ID_BASE: u64 = 1 << 63;
+
+/// Id scratch-вкладки — по SHA-256 файла: тот же файл, брошенный дважды, —
+/// та же вкладка, а два разных файла — две вкладки, каждая со своим анализом.
+pub fn scratch_image_id(digest: &[u8; 32]) -> u64 {
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    SCRATCH_ID_BASE | (u64::from_le_bytes(head) >> 1)
+}
+
+/// Вкладка без проекта — см. [`SCRATCH_ID_BASE`].
+pub fn is_scratch(image_id: u64) -> bool {
+    image_id & SCRATCH_ID_BASE != 0
+}
+
+/// Фиксированный scratch-id для тестов (в работе id идёт от digest).
+#[cfg(test)]
+pub const SCRATCH_IMAGE_ID: u64 = SCRATCH_ID_BASE | 1;
 
 /// RVA = виртуальный адрес минус база образа. Overlay ищется по RVA, не по VA.
 pub fn rva_of(addr: u64, image_base: u64) -> u64 {
@@ -372,34 +390,47 @@ impl ViewState {
         self.images.iter().find(|img| img.image_id == id)
     }
 
+    /// Открыть проект: его образы — вкладки; scratch-вкладки сессии остаются
+    /// в конце списка со всем своим анализом. Текущая — первый образ
+    /// проекта, а без них — первая (оставшаяся) scratch-вкладка.
     pub fn set_project(&mut self, path: PathBuf, images: Vec<ImageTab>) {
         self.project_path = Some(path);
-        self.images = images;
-        self.current_tab = self.images.first().map(|img| img.image_id);
-        self.clear_sync();
-        self.clear_catalog();
-        self.search = None;
-        self.status = None;
+        self.replace_project_tabs(images);
     }
 
-    pub fn set_scratch(&mut self, image: ImageTab) {
-        self.project_path = None;
+    /// Добавить образ без проекта. `project_path` не трогает: scratch живёт
+    /// и рядом с открытым проектом. Вкладка с таким id уже есть (тот же файл
+    /// брошен второй раз) — только выбирается, ничего не открывается заново.
+    pub fn add_scratch(&mut self, image: ImageTab) {
         let id = image.image_id;
-        self.images = vec![image];
+        if !self.images.iter().any(|img| img.image_id == id) {
+            self.images.push(image);
+        }
+        if self.current_tab != Some(id) {
+            self.clear_sync();
+        }
         self.current_tab = Some(id);
-        self.clear_sync();
-        self.clear_catalog();
         self.search = None;
         self.status = None;
     }
 
-    /// Close project: clear images and path.
+    /// Close project: drop its path and tabs; scratch tabs stay.
     pub fn close_project(&mut self) {
         self.project_path = None;
-        self.images.clear();
-        self.current_tab = None;
+        self.replace_project_tabs(Vec::new());
+    }
+
+    fn replace_project_tabs(&mut self, images: Vec<ImageTab>) {
+        let scratch: Vec<ImageTab> =
+            self.images.drain(..).filter(|img| is_scratch(img.image_id)).collect();
+        let scratch_ids: HashSet<u64> = scratch.iter().map(|img| img.image_id).collect();
+        self.images = images;
+        self.images.extend(scratch);
+        self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
-        self.clear_catalog();
+        self.imports.retain(|id, _| scratch_ids.contains(id));
+        self.exports.retain(|id, _| scratch_ids.contains(id));
+        self.types.retain(|id, _| scratch_ids.contains(id));
         self.search = None;
         self.status = None;
     }
@@ -1011,12 +1042,6 @@ impl ViewState {
         self.highlighted_listing_addrs.clear();
         self.highlighted_c_lines.clear();
     }
-
-    fn clear_catalog(&mut self) {
-        self.imports.clear();
-        self.exports.clear();
-        self.types.clear();
-    }
 }
 
 /// Первый `mod!name` / `mod!OrdN` в тексте. Модуль — имя файла с точкой
@@ -1328,6 +1353,123 @@ mod tests {
         assert!(v.rename_function(1, 0x1000, "parse"));
         assert!(v.functions_version(1) > rows_v, "rename bumps the rows version");
         assert_eq!(v.len_version(1), 1, "rename does not touch lengths");
+    }
+
+    fn scratch(digest_byte: u8, name: &str) -> ImageTab {
+        let digest = [digest_byte; 32];
+        ImageTab {
+            image_id: scratch_image_id(&digest),
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base: 0x1_4000_0000,
+            sha256: digest,
+        }
+    }
+
+    #[test]
+    fn scratch_ids_come_from_the_digest_and_carry_the_scratch_bit() {
+        let a = scratch_image_id(&[0x11; 32]);
+        let b = scratch_image_id(&[0x22; 32]);
+        assert_eq!(a, scratch_image_id(&[0x11; 32]), "same digest → same id");
+        assert_ne!(a, b);
+        assert!(is_scratch(a) && is_scratch(b));
+        assert!(!is_scratch(1) && !is_scratch(0), "project ids are small redb numbers");
+        assert_eq!(a & SCRATCH_ID_BASE, SCRATCH_ID_BASE);
+        assert_eq!(scratch_image_id(&[0xff; 32]), SCRATCH_ID_BASE | (u64::MAX >> 1));
+    }
+
+    #[test]
+    fn a_second_scratch_image_is_added_not_substituted() {
+        // Владелец 2026-09-18: второй брошенный модуль без проекта заменял
+        // первый, и его анализ пропадал.
+        let base = 0x1_4000_0000;
+        let mut v = ViewState::default();
+        let a = scratch(0xaa, "a.exe");
+        let b = scratch(0xbb, "b.exe");
+        v.add_scratch(a.clone());
+        v.set_functions(
+            a.image_id,
+            vec![FunctionRow::folded(base + 0x1000, base, Some("alpha"), None, None)],
+            None,
+        );
+        v.set_snapshot(
+            a.image_id,
+            0x1000,
+            FunctionSnapshot { end: base + 0x1040, ..Default::default() },
+        );
+
+        v.add_scratch(b.clone());
+        assert_eq!(v.images().len(), 2, "both samples are open");
+        assert_eq!(v.images()[0].image_id, a.image_id);
+        assert_eq!(v.images()[1].image_id, b.image_id);
+        assert_eq!(v.current_tab(), Some(b.image_id), "the new sample is selected");
+        assert!(v.library_collapsed(), "still no project");
+        assert_eq!(
+            ready_rows(&v, a.image_id)[0].name,
+            "alpha",
+            "the first sample keeps its functions"
+        );
+        assert!(
+            matches!(v.snapshot_of(a.image_id, 0x1000), Some(LoadState::Ready(_))),
+            "…and its analysis"
+        );
+        assert!(v.select_tab(a.image_id));
+        assert_eq!(v.current_rva(), Some(0x1000), "each tab keeps its own position");
+    }
+
+    #[test]
+    fn the_same_file_dropped_twice_selects_its_tab() {
+        let mut v = ViewState::default();
+        let a = scratch(0xaa, "a.exe");
+        let b = scratch(0xbb, "b.exe");
+        v.add_scratch(a.clone());
+        v.add_scratch(b.clone());
+        assert_eq!(v.current_tab(), Some(b.image_id));
+        // Same digest, dropped from another path: no second tab, just select.
+        let mut again = a.clone();
+        again.path = PathBuf::from("copy/a.exe");
+        v.add_scratch(again);
+        assert_eq!(v.images().len(), 2, "no duplicate tab");
+        assert_eq!(v.current_tab(), Some(a.image_id), "its existing tab is selected");
+        assert_eq!(v.images()[0].path, PathBuf::from("a.exe"), "the open tab is left as is");
+    }
+
+    #[test]
+    fn opening_a_project_keeps_scratch_tabs() {
+        let base = 0x1_4000_0000;
+        let mut v = ViewState::default();
+        let s = scratch(0xcc, "solo.exe");
+        v.add_scratch(s.clone());
+        v.set_functions(
+            s.image_id,
+            vec![FunctionRow::folded(base + 0x1000, base, Some("solo"), None, None)],
+            None,
+        );
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
+        let ids: Vec<u64> = v.images().iter().map(|i| i.image_id).collect();
+        assert_eq!(ids, vec![1, 2, s.image_id], "scratch tabs trail the project's images");
+        assert_eq!(v.current_tab(), Some(1));
+        assert!(!v.library_collapsed());
+        assert_eq!(ready_rows(&v, s.image_id)[0].name, "solo", "the scratch analysis is kept");
+
+        // A project with no working tabs yet (how the app opens one): the
+        // scratch tab stays current instead of the workspace going empty.
+        let mut v = ViewState::default();
+        v.add_scratch(s.clone());
+        v.set_project(PathBuf::from("foo.vectre"), Vec::new());
+        assert_eq!(v.current_tab(), Some(s.image_id));
+        assert_eq!(v.images().len(), 1);
+
+        // Closing the project drops its tabs, not the session's scratch tabs.
+        v.push_image(tab(1, base));
+        assert_eq!(v.current_tab(), Some(1));
+        v.close_project();
+        let ids: Vec<u64> = v.images().iter().map(|i| i.image_id).collect();
+        assert_eq!(ids, vec![s.image_id]);
+        assert_eq!(v.current_tab(), Some(s.image_id));
+        assert!(v.library_collapsed());
     }
 
     #[test]

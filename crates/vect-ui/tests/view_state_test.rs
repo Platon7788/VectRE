@@ -68,7 +68,7 @@ fn two_images_two_tabs_functions_scoped_to_current() {
 fn click_changes_current_rva() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, None), row(base + 0x2A00, base, None)],
@@ -120,7 +120,7 @@ fn overlay_names_are_per_image_id_and_rva_not_va() {
 fn snapshot_follows_current_function() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
@@ -144,7 +144,7 @@ fn snapshot_follows_current_function() {
 #[test]
 fn scratch_collapses_library() {
     let mut view = ViewState::new();
-    view.set_scratch(tab(0, "solo.exe", 0x400000));
+    view.add_scratch(tab(0, "solo.exe", 0x400000));
     assert!(view.library_collapsed());
     assert_eq!(view.images().len(), 1);
     assert_eq!(view.current_tab(), Some(0));
@@ -177,7 +177,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
 fn view_with_snap(snap: FunctionSnapshot) -> ViewState {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
     view.set_snapshot(1, 0x1000, snap);
     view
@@ -324,7 +324,7 @@ fn back_edge_when_succ_rpo_leq_from_rpo() {
 fn click_code_xref_selects_that_function_same_image() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
@@ -370,7 +370,7 @@ fn select_graph_block_sets_listing_highlight_to_block_start() {
 fn click_search_hit_selects_containing_function_and_listing() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
@@ -498,7 +498,7 @@ fn parse_import_ref_accepts_mod_name_and_ordn_not_c_operators() {
 #[test]
 fn catalog_is_per_image_and_clears_on_scratch_switch() {
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", 0x1400_0000));
+    view.add_scratch(tab(1, "foo.exe", 0x1400_0000));
     assert!(view.needs_catalog_load(1));
     view.set_catalog_loading(1);
     assert!(!view.needs_catalog_load(1));
@@ -542,7 +542,7 @@ fn catalog_is_per_image_and_clears_on_scratch_switch() {
     view.set_catalog(1, vec![], vec![], Err("pdb: truncated".into()));
     assert!(matches!(view.current_types(), Some(LoadState::Failed(_))));
     assert!(matches!(view.current_imports(), Some(LoadState::Ready(r)) if r.is_empty()));
-    view.set_scratch(tab(2, "bar.exe", 0x1800_0000));
+    view.add_scratch(tab(2, "bar.exe", 0x1800_0000));
     assert!(view.current_imports().is_none());
     assert!(view.needs_catalog_load(2));
 }
@@ -566,7 +566,7 @@ fn snapshots_version_bumps_on_every_map_change_and_not_on_selection() {
     // карты снимков или списка функций обязано её поднять, выбор функции — нет.
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     let v0 = view.snapshots_version();
     view.set_functions(
         1,
@@ -604,7 +604,7 @@ fn no_snapshot_is_asked_while_the_function_list_is_still_partial() {
     // снимков не просим; финальный список снимает запрет.
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
     assert_eq!(view.current_rva(), Some(0x1000), "the live fill still selects a function");
     assert_eq!(view.needs_snapshot(), None, "…but does not ask for its snapshot yet");
@@ -621,7 +621,7 @@ fn no_snapshot_is_asked_while_the_function_list_is_still_partial() {
 fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
     view.set_snapshot_failed(1, 0x1000, "image is not loaded");
     view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
@@ -636,7 +636,7 @@ fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
 fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(1, vec![row(base + 0x1000, base, None)], None);
     view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "old".into(), ..Default::default() });
     assert_eq!(view.current_row().unwrap().name, "sub_14001000");

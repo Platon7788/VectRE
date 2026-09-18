@@ -1,6 +1,6 @@
 //! Оболочка: сплэш → колонки (библиотека | Секции+Символы | вкладки образов).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ use crate::theme::{
 };
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
-use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
+use crate::view::{HexRow, LoadState, ViewState, is_scratch, layout_cfg};
 use crate::vtable::SortSpec;
 use crate::worker::{Job, Msg, Worker};
 
@@ -129,6 +129,25 @@ fn functions_index_for<'a>(
         .idxs
 }
 
+/// Autoanalyze of one image: the queue of light snapshots, an honest
+/// counter for its strip and the tab dot, and its own pause. Jobs sent to
+/// the worker and not yet back live in `App::autoanalyze_inflight` — keyed
+/// by `(image_id, rva)`, shared by all images under one in-flight cap.
+#[derive(Debug, Default)]
+struct AutoanalyzeState {
+    /// `(addr, rva)` still to send.
+    queue: VecDeque<(u64, u64)>,
+    /// How many were queued at start and how many came back (snapshot,
+    /// failure or superseded) — the fraction on the strip.
+    total: usize,
+    done: usize,
+    /// Пауза: очередь и полоса на месте, новые задания не уходят; уже
+    /// отправленные дорабатывают.
+    paused: bool,
+    /// Persist the function index into the project when this run drains.
+    autosave: bool,
+}
+
 /// Detected sample facts shown after open + autoanalyze offer.
 #[derive(Debug, Clone)]
 struct SampleOffer {
@@ -167,8 +186,8 @@ pub struct App {
     search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
     hold_functions_load: bool,
-    /// Kick autoanalyze for this image once functions finish loading.
-    pending_autoanalyze: Option<u64>,
+    /// Kick autoanalyze for these images once their functions finish loading.
+    pending_autoanalyze: HashSet<u64>,
     /// Project samples stay locked until the user selects them and dismisses
     /// the open-sample offer (Later or Autoanalyze). Scratch unlocks the same way.
     analysis_unlocked: HashSet<u64>,
@@ -207,8 +226,6 @@ pub struct App {
     type_filter: String,
     type_sort: SortSpec,
     selected_type: Option<u32>,
-    /// When set, persist function index once autoanalyze queue for that image drains.
-    autosave_aa_image: Option<u64>,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
@@ -216,20 +233,20 @@ pub struct App {
     /// After Accept opens another project, activate this sample id once.
     pending_hub_sample: Option<u64>,
     sample_offer: Option<SampleOffer>,
-    /// Light snapshots to fill the status map (image_id, addr, rva).
-    autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Автоанализ на образ: несколько образцов анализируются одновременно,
+    /// каждый со своей очередью, счётчиком и паузой.
+    autoanalyze: HashMap<u64, AutoanalyzeState>,
     /// Задания автоанализа, отправленные воркеру и ещё не вернувшиеся
-    /// (Snapshot / Failed / Superseded). Полоса гаснет, когда пусты и
-    /// очередь, и это множество — не на первом же ответе после последней отправки.
-    autoanalyze_inflight: std::collections::HashSet<(u64, u64)>,
-    /// Честный прогресс: сколько было в очереди при старте и сколько вернулось.
-    autoanalyze_total: usize,
-    autoanalyze_done: usize,
-    /// Пауза автоанализа: очередь и полоса на месте, новые задания не уходят;
-    /// уже отправленные (≤ MAX_INFLIGHT) дорабатывают.
-    autoanalyze_paused: bool,
+    /// (Snapshot / Failed / Superseded), по всем образам. Полоса образа
+    /// гаснет, когда пусты и его очередь, и его часть этого множества — не
+    /// на первом же ответе после последней отправки.
+    autoanalyze_inflight: HashSet<(u64, u64)>,
     search_in_range: bool,
+    /// Global activity — project open, sample probe — not tied to a tab.
     analysis: AnalysisState,
+    /// Activity per image: functions discovery, autoanalyze, search. The
+    /// strip shows the current tab's; a busy background tab shows a dot.
+    image_analysis: HashMap<u64, AnalysisState>,
     confirm: ConfirmState,
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
     /// turns it into [`ChromeAction::ConfirmedExit`].
@@ -306,7 +323,7 @@ impl App {
             types_open: false,
             search_open: false,
             hold_functions_load: false,
-            pending_autoanalyze: None,
+            pending_autoanalyze: HashSet::new(),
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
             nav_cache: NavCache::default(),
@@ -332,18 +349,15 @@ impl App {
             type_filter: String::new(),
             type_sort: SortSpec::new(0, true),
             selected_type: None,
-            autosave_aa_image: None,
             image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
             sample_offer: None,
-            autoanalyze_queue: std::collections::VecDeque::new(),
-            autoanalyze_inflight: std::collections::HashSet::new(),
-            autoanalyze_total: 0,
-            autoanalyze_done: 0,
-            autoanalyze_paused: false,
+            autoanalyze: HashMap::new(),
+            autoanalyze_inflight: HashSet::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
+            image_analysis: HashMap::new(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
             view: ViewState::new(),
@@ -371,7 +385,9 @@ impl App {
     }
 
     pub fn wants_animation(&self) -> bool {
-        matches!(self.phase, Phase::Splash) || self.analysis.is_busy()
+        matches!(self.phase, Phase::Splash)
+            || self.analysis.is_busy()
+            || self.image_analysis.values().any(AnalysisState::is_busy)
     }
 
     pub fn take_entered_main(&mut self) -> bool {
@@ -591,6 +607,7 @@ impl App {
             }
             ProjectAction::CloseProject => {
                 self.view.close_project();
+                self.forget_project_state();
                 self.invalidate_search();
                 self.project_modal.rename_to.clear();
             }
@@ -653,6 +670,7 @@ impl App {
                     self.settings.application.recent_projects.retain(|p| p != &shown);
                     if self.view.project_path() == Some(path.as_path()) {
                         self.view.close_project();
+                        self.forget_project_state();
                         self.invalidate_search();
                     }
                     self.project_modal.pending_delete_project = false;
@@ -1471,7 +1489,7 @@ impl App {
             if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
                 self.enqueue_autoanalyze(id);
             } else {
-                self.pending_autoanalyze = Some(id);
+                self.pending_autoanalyze.insert(id);
             }
         }
     }
@@ -1568,7 +1586,7 @@ impl App {
 
     fn kick_sample_probe(&mut self, image_id: u64, path: std::path::PathBuf) {
         self.hold_functions_load = true;
-        self.pending_autoanalyze = None;
+        self.pending_autoanalyze.remove(&image_id);
         self.sample_offer = None;
         self.analysis.begin(
             crate::analysis::AnalysisTask::Open,
@@ -2362,13 +2380,13 @@ impl App {
     }
 
     fn maybe_autosave_after_autoanalyze(&mut self, image_id: u64) {
-        if self.autosave_aa_image != Some(image_id) {
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else {
+            return;
+        };
+        if !state.autosave || !state.queue.is_empty() {
             return;
         }
-        if !self.autoanalyze_queue.is_empty() {
-            return;
-        }
-        self.autosave_aa_image = None;
+        state.autosave = false;
         if self.settings.application.autosave_functions_after_autoanalyze {
             self.persist_function_index(image_id);
         }
@@ -2438,11 +2456,12 @@ impl App {
             }
             None | Some((_, LoadState::Loading)) => {
                 // Воркер шлёт полный путь образа — в одну строку влезает
-                // только имя файла.
+                // только имя файла. Ход загрузки — у состояния этого образа.
                 let detail = self
-                    .analysis
-                    .current
-                    .as_ref()
+                    .view
+                    .current_tab()
+                    .and_then(|id| self.image_analysis.get(&id))
+                    .and_then(|s| s.current.as_ref())
                     .map(|c| loading_line(&c.detail).to_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| loc.t(Key::FunctionsLoading).to_owned());
@@ -2712,24 +2731,22 @@ impl App {
                     self.types_open = !self.types_open;
                 }
 
-                // Пауза/продолжить автоанализ — справа, только пока он идёт.
+                // Пауза/продолжить автоанализ текущей вкладки — справа,
+                // только пока он идёт; у других вкладок — своя пауза.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let aa_active =
-                        !self.autoanalyze_queue.is_empty() || !self.autoanalyze_inflight.is_empty();
-                    let (icon, tip) = if self.autoanalyze_paused {
+                    let current = self.view.current_tab();
+                    let aa_active = current.is_some_and(|id| self.aa_active(id));
+                    let paused =
+                        current.and_then(|id| self.autoanalyze.get(&id)).is_some_and(|s| s.paused);
+                    let (icon, tip) = if paused {
                         (egui_material_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
                     } else {
                         (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
                     };
-                    if crate::shell::tool_chip_icon(
-                        ui,
-                        icon,
-                        self.autoanalyze_paused,
-                        enabled && aa_active,
-                        tip,
-                    ) {
-                        let paused = !self.autoanalyze_paused;
-                        self.set_autoanalyze_paused(paused);
+                    if crate::shell::tool_chip_icon(ui, icon, paused, enabled && aa_active, tip)
+                        && let Some(id) = current
+                    {
+                        self.set_autoanalyze_paused(id, !paused);
                     }
                 });
             });
@@ -2773,11 +2790,15 @@ impl App {
             }
             _ => None,
         };
+        // Полоса — про текущую вкладку; `nav` держит `nav_cache`, поэтому
+        // состояние берём по полям, не через `&self`.
+        let strip =
+            strip_analysis_of(&self.analysis, &self.image_analysis, self.view.current_tab());
         crate::analysis::paint_ida_nav_bar(
             ui,
             tokens,
             locale,
-            &self.analysis,
+            strip,
             nav,
             current,
             &mut click_addr,
@@ -2792,6 +2813,7 @@ impl App {
 
     fn close_sample_tab(&mut self, id: u64) {
         self.view.remove_image_tab(id);
+        self.forget_image_state(id);
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
         self.docs.remove(&id);
@@ -2808,17 +2830,24 @@ impl App {
     fn image_tabs(&mut self, ui: &mut Ui) {
         let current = self.view.current_tab();
         let project_tip = self.view.project_path().map(|p| p.display().to_string());
-        let tabs: Vec<(u64, String, &'static str, bool, String)> = self
+        let tabs: Vec<TabRow> = self
             .view
             .images()
             .iter()
-            .map(|img| {
-                let kind = match img.kind {
+            .map(|img| TabRow {
+                id: img.image_id,
+                name: img.name.clone(),
+                kind: match img.kind {
                     ImageKind::Pe => "pe",
                     ImageKind::Minidump => "dmp",
-                };
-                let unlocked = self.analysis_unlocked.contains(&img.image_id);
-                (img.image_id, img.name.clone(), kind, unlocked, img.path.display().to_string())
+                },
+                unlocked: self.analysis_unlocked.contains(&img.image_id),
+                sample_path: img.path.display().to_string(),
+                // Автоанализ фоновой вкладки — точка после имени; у текущей
+                // его показывает полоса навигатора.
+                busy: (current != Some(img.image_id))
+                    .then(|| self.aa_progress(img.image_id))
+                    .flatten(),
             })
             .collect();
         crate::shell::chrome_row(ui, |ui| {
@@ -2832,7 +2861,7 @@ impl App {
                     );
                 }
                 let mut close_id: Option<u64> = None;
-                for (id, name, kind, unlocked, sample_path) in &tabs {
+                for TabRow { id, name, kind, unlocked, sample_path, busy } in &tabs {
                     let on = current == Some(*id);
                     let name_color = if !*unlocked {
                         ink_dim()
@@ -2865,6 +2894,21 @@ impl App {
                                         .selectable(false),
                                     )
                                     .on_hover_text(title_tip);
+                                // Автоанализ фоновой вкладки идёт: точка после
+                                // имени, подсказка — «автоанализ N / M».
+                                if let Some((done, total)) = busy {
+                                    let tip = format!(
+                                        "{} {done} / {total}",
+                                        self.locale().t(Key::TabAutoanalyzeTip)
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("•").size(12.0).color(accent()),
+                                        )
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(tip);
+                                }
                                 let kind_r = ui.add(
                                     egui::Label::new(RichText::new(*kind).size(9.0).color(muted()))
                                         .sense(Sense::click())
@@ -2955,10 +2999,17 @@ impl App {
     fn handle_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Progress { task, phase, frac, detail } => {
-                if self.analysis.current.is_some() {
-                    self.analysis.update_phase(phase, frac, detail);
+                // A closed tab's last jobs still report: nothing to show for them.
+                if let Some(id) = task.image_id()
+                    && !self.view.images().iter().any(|img| img.image_id == id)
+                {
+                    return;
+                }
+                let state = self.analysis_for(task);
+                if state.current.is_some() {
+                    state.update_phase(phase, frac, detail);
                 } else {
-                    self.analysis.begin(task, phase, detail);
+                    state.begin(task, phase, detail);
                 }
             }
             Msg::OpenedProject { path, images, overlay } => {
@@ -2976,12 +3027,11 @@ impl App {
                 }
                 self.invalidate_search();
                 self.save_settings();
-                self.autoanalyze_queue.clear();
-                self.analysis_unlocked.clear();
+                // The old project's tabs are gone; scratch tabs keep running.
+                self.forget_project_state();
                 self.checksum_warning = None;
                 self.sample_offer = None;
                 self.hold_functions_load = false;
-                self.pending_autoanalyze = None;
                 if let Some(id) = self.pending_hub_sample.take()
                     && let Some(img) = images.into_iter().find(|img| img.image_id == id)
                 {
@@ -2993,10 +3043,17 @@ impl App {
                 self.analysis.finish();
                 let id = image.image_id;
                 let path = image.path.clone();
-                self.view.set_scratch(image);
+                let already_open = self.view.images().iter().any(|img| img.image_id == id);
+                // Adds a tab: the samples already open keep their analysis.
+                self.view.add_scratch(image);
                 self.invalidate_search();
-                self.autoanalyze_queue.clear();
-                self.kick_sample_probe(id, path);
+                if already_open {
+                    // Тот же файл брошен второй раз: его вкладка выбрана;
+                    // проба и предложение анализа — только если он ещё заперт.
+                    self.activate_sample(id);
+                } else {
+                    self.kick_sample_probe(id, path);
+                }
             }
             Msg::AddedImage { image } => {
                 self.analysis.finish();
@@ -3012,6 +3069,7 @@ impl App {
                 self.analysis.finish();
                 self.error = None;
                 self.view.remove_image_tab(image_id);
+                self.forget_image_state(image_id);
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {
@@ -3051,7 +3109,7 @@ impl App {
                 self.view.set_functions_partial(image_id, rows);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
-                self.analysis.finish();
+                self.image_analysis(image_id).finish();
                 self.view.set_image_meta(image_id, bits, base);
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
@@ -3066,8 +3124,7 @@ impl App {
                 } else if self.view.project_path().is_some() {
                     self.dirty_tabs.insert(image_id);
                 }
-                if self.pending_autoanalyze == Some(image_id) {
-                    self.pending_autoanalyze = None;
+                if self.pending_autoanalyze.remove(&image_id) {
                     self.enqueue_autoanalyze(image_id);
                 }
             }
@@ -3085,17 +3142,17 @@ impl App {
                 } else {
                     // Interactive full snapshot: it does not drive the strip.
                     self.kick_autoanalyze();
-                    self.autoanalyze_settle();
+                    self.autoanalyze_settle(image_id);
                 }
             }
             Msg::Search { image_id, seq, hits } => {
-                self.finish_if_search();
+                self.finish_if_search(image_id);
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search(hits);
                 }
             }
             Msg::SearchFailed { image_id, seq, err } => {
-                self.finish_if_search();
+                self.finish_if_search(image_id);
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search_failed(err);
                 }
@@ -3116,8 +3173,9 @@ impl App {
                     }
                     None => {
                         self.view.set_functions_failed(image_id, err);
+                        self.image_analysis(image_id).finish();
                         self.kick_autoanalyze();
-                        self.autoanalyze_settle();
+                        self.autoanalyze_settle(image_id);
                     }
                 }
             }
@@ -3142,14 +3200,16 @@ impl App {
         }
     }
 
-    /// Scratch всегда `image_id=0`: без сброса last/seq тот же query не шлёт Job
-    /// и принимает in-flight находки прошлого файла.
+    /// Открытие файла / проекта меняет текущую вкладку: без сброса last/seq
+    /// тот же query не шлёт Job и принимает in-flight находки прошлого файла.
     fn invalidate_search(&mut self) {
         self.last_search = None;
         self.search_seq = self.search_seq.saturating_add(1);
     }
 
     fn request_missing(&mut self) {
+        // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок.
+        self.worker.set_foreground(self.view.current_tab());
         let ids: Vec<u64> = self.view.images().iter().map(|img| img.image_id).collect();
         for id in ids {
             if self.hold_functions_load {
@@ -3226,51 +3286,130 @@ impl App {
         self.worker.send(Job::LoadCatalog { image_id: id, path, pdb });
     }
 
+    /// Progress state of one image (functions discovery, autoanalyze, search).
+    fn image_analysis(&mut self, image_id: u64) -> &mut AnalysisState {
+        self.image_analysis.entry(image_id).or_default()
+    }
+
+    /// Where a worker task reports: global for open / probe, per image otherwise.
+    fn analysis_for(&mut self, task: crate::analysis::AnalysisTask) -> &mut AnalysisState {
+        use crate::analysis::AnalysisTask;
+        match task {
+            AnalysisTask::Open => &mut self.analysis,
+            AnalysisTask::Functions { image_id }
+            | AnalysisTask::Snapshot { image_id }
+            | AnalysisTask::Search { image_id } => self.image_analysis(image_id),
+        }
+    }
+
+    /// What the navigator strip shows: the current tab's activity, else the
+    /// global one (project open, probe).
+    #[cfg(test)]
+    fn strip_analysis(&self) -> &AnalysisState {
+        strip_analysis_of(&self.analysis, &self.image_analysis, self.view.current_tab())
+    }
+
+    /// Autoanalyze of `image_id` still has work queued or in flight.
+    fn aa_active(&self, image_id: u64) -> bool {
+        self.autoanalyze.get(&image_id).is_some_and(|s| !s.queue.is_empty())
+            || self.autoanalyze_inflight.iter().any(|(img, _)| *img == image_id)
+    }
+
+    /// `(done, total)` of a running autoanalyze — the tab dot's tip.
+    fn aa_progress(&self, image_id: u64) -> Option<(usize, usize)> {
+        if !self.aa_active(image_id) {
+            return None;
+        }
+        self.autoanalyze.get(&image_id).map(|s| (s.done, s.total))
+    }
+
+    /// Drop everything the app keeps for one image's analysis run.
+    fn forget_image_state(&mut self, image_id: u64) {
+        self.autoanalyze.remove(&image_id);
+        self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
+        self.image_analysis.remove(&image_id);
+        self.pending_autoanalyze.remove(&image_id);
+    }
+
+    /// A project was (re)opened or closed: its tabs are gone, scratch tabs
+    /// keep their runs.
+    fn forget_project_state(&mut self) {
+        self.autoanalyze.retain(|id, _| is_scratch(*id));
+        self.autoanalyze_inflight.retain(|(img, _)| is_scratch(*img));
+        self.image_analysis.retain(|id, _| is_scratch(*id));
+        self.pending_autoanalyze.retain(|id| is_scratch(*id));
+        self.analysis_unlocked.retain(|id| is_scratch(*id));
+    }
+
     fn enqueue_autoanalyze(&mut self, image_id: u64) {
         let Some(LoadState::Ready(rows)) = self.view.functions_of(image_id) else {
             return;
         };
-        self.autoanalyze_queue.clear();
+        let mut queue = VecDeque::new();
         for row in rows {
             match self.view.snapshot_state(image_id, row.rva) {
                 Some(LoadState::Ready(s)) if !s.light => {}
                 Some(LoadState::Loading) => {}
-                _ => self.autoanalyze_queue.push_back((image_id, row.addr, row.rva)),
+                _ => queue.push_back((row.addr, row.rva)),
             }
         }
-        let total = self.autoanalyze_queue.len();
-        self.autoanalyze_inflight.clear();
-        self.autoanalyze_total = total;
-        self.autoanalyze_done = 0;
+        let total = queue.len();
+        // A fresh run for this image only: other images' jobs stay in flight.
+        self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
+        self.autoanalyze.insert(
+            image_id,
+            AutoanalyzeState { queue, total, done: 0, paused: false, autosave: total > 0 },
+        );
         if total > 0 {
-            self.autosave_aa_image = Some(image_id);
-            self.analysis.begin(
+            self.image_analysis(image_id).begin(
                 crate::analysis::AnalysisTask::Snapshot { image_id },
                 crate::analysis::AnalysisPhase::Listing,
                 autoanalyze_detail(0, total),
             );
-            self.report_autoanalyze_progress();
+            self.report_autoanalyze_progress(image_id);
         } else if self.settings.application.autosave_functions_after_autoanalyze {
             self.persist_function_index(image_id);
         }
         self.kick_autoanalyze();
     }
 
+    /// Feed the worker pool with light snapshots of every open image under
+    /// one in-flight cap: the current tab first, then the other tabs in
+    /// order; a paused image sends nothing.
     fn kick_autoanalyze(&mut self) {
         // Phase C: feed the worker pool with several Low light snapshots at once.
         const MAX_INFLIGHT: usize = 4;
-        if self.autoanalyze_paused {
-            return;
-        }
-        let mut i = 0;
-        while i < self.autoanalyze_queue.len() {
+        let current = self.view.current_tab();
+        let order: Vec<u64> = current
+            .into_iter()
+            .chain(
+                self.view.images().iter().map(|img| img.image_id).filter(|id| Some(*id) != current),
+            )
+            .collect();
+        for image_id in order {
             if self.autoanalyze_inflight.len() >= MAX_INFLIGHT {
                 return;
             }
-            let (image_id, addr, rva) = self.autoanalyze_queue[i];
+            self.kick_autoanalyze_of(image_id, MAX_INFLIGHT);
+        }
+    }
+
+    fn kick_autoanalyze_of(&mut self, image_id: u64, max_inflight: usize) {
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else {
+            return;
+        };
+        if state.paused {
+            return;
+        }
+        let mut i = 0;
+        while i < state.queue.len() {
+            if self.autoanalyze_inflight.len() >= max_inflight {
+                return;
+            }
+            let (addr, rva) = state.queue[i];
             match self.view.snapshot_state(image_id, rva) {
                 Some(LoadState::Ready(s)) if !s.light => {
-                    self.autoanalyze_queue.remove(i);
+                    state.queue.remove(i);
                     continue;
                 }
                 Some(LoadState::Loading) => {
@@ -3280,7 +3419,7 @@ impl App {
                 }
                 Some(LoadState::Ready(_)) | None | Some(LoadState::Failed(_)) => {
                     // Ready(light) / None / Failed - (re)probe lightly for the map.
-                    self.autoanalyze_queue.remove(i);
+                    state.queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
                     self.autoanalyze_inflight.insert((image_id, rva));
                     let names = names_va(&self.view, image_id);
@@ -3302,58 +3441,63 @@ impl App {
     }
 
     /// Ответ воркера на задание автоанализа (снимок, отказ или обгон):
-    /// снять с in-flight, продвинуть честный счётчик, подать следующее,
-    /// погасить полосу, когда работы не осталось.
+    /// снять с in-flight, продвинуть честный счётчик образа, подать
+    /// следующее, погасить полосу образа, когда работы не осталось.
     fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64) {
-        if self.autoanalyze_inflight.remove(&(image_id, rva)) {
-            self.autoanalyze_done = (self.autoanalyze_done + 1).min(self.autoanalyze_total);
-            self.report_autoanalyze_progress();
+        if self.autoanalyze_inflight.remove(&(image_id, rva))
+            && let Some(state) = self.autoanalyze.get_mut(&image_id)
+        {
+            state.done = (state.done + 1).min(state.total);
+            self.report_autoanalyze_progress(image_id);
         }
         self.kick_autoanalyze();
-        self.autoanalyze_settle();
+        self.autoanalyze_settle(image_id);
     }
 
-    /// Пауза не завершает автоанализ: полоса и очередь остаются, а
-    /// продолжение сразу заполняет окно in-flight.
-    fn set_autoanalyze_paused(&mut self, paused: bool) {
-        self.autoanalyze_paused = paused;
+    /// Пауза одного образа не завершает его автоанализ: полоса и очередь
+    /// остаются, а продолжение сразу заполняет окно in-flight.
+    fn set_autoanalyze_paused(&mut self, image_id: u64, paused: bool) {
+        if let Some(state) = self.autoanalyze.get_mut(&image_id) {
+            state.paused = paused;
+        }
         if !paused {
             self.kick_autoanalyze();
         }
     }
 
-    fn report_autoanalyze_progress(&mut self) {
-        let (done, total) = (self.autoanalyze_done, self.autoanalyze_total);
+    fn report_autoanalyze_progress(&mut self, image_id: u64) {
+        let Some((done, total)) = self.autoanalyze.get(&image_id).map(|s| (s.done, s.total)) else {
+            return;
+        };
         let frac = if total == 0 { 1.0 } else { done as f32 / total as f32 };
-        self.analysis.update_phase(
+        self.image_analysis(image_id).update_phase(
             crate::analysis::AnalysisPhase::Listing,
             Some(frac),
             autoanalyze_detail(done, total),
         );
     }
 
-    /// Полоса автоанализа гаснет только когда пусты и очередь, и in-flight —
-    /// и только если полоса сейчас про автоанализ, а не про открытие/поиск.
-    fn autoanalyze_settle(&mut self) {
+    /// Полоса автоанализа образа гаснет только когда пусты и его очередь, и
+    /// его задания в полёте — и только если полоса сейчас про автоанализ, а
+    /// не про загрузку функций или поиск.
+    fn autoanalyze_settle(&mut self, image_id: u64) {
         let aa_running = matches!(
-            self.analysis.current.as_ref().map(|c| c.task),
+            self.image_analysis.get(&image_id).and_then(|s| s.current.as_ref()).map(|c| c.task),
             Some(crate::analysis::AnalysisTask::Snapshot { .. })
         );
-        if aa_running && self.autoanalyze_queue.is_empty() && self.autoanalyze_inflight.is_empty() {
-            self.analysis.finish();
-            if let Some(id) = self.autosave_aa_image {
-                self.maybe_autosave_after_autoanalyze(id);
-            }
+        if aa_running && !self.aa_active(image_id) {
+            self.image_analysis(image_id).finish();
+            self.maybe_autosave_after_autoanalyze(image_id);
         }
     }
 
-    /// Поиск закончился: гасить полосу только если она была про поиск.
-    fn finish_if_search(&mut self) {
+    /// Поиск закончился: гасить полосу образа только если она была про поиск.
+    fn finish_if_search(&mut self, image_id: u64) {
         if matches!(
-            self.analysis.current.as_ref().map(|c| c.task),
+            self.image_analysis.get(&image_id).and_then(|s| s.current.as_ref()).map(|c| c.task),
             Some(crate::analysis::AnalysisTask::Search { .. })
         ) {
-            self.analysis.finish();
+            self.image_analysis(image_id).finish();
         }
     }
 
@@ -3400,6 +3544,17 @@ impl App {
             names,
         });
     }
+}
+
+/// Одна вкладка образа в ряду вкладок — снимок для отрисовки кадра.
+struct TabRow {
+    id: u64,
+    name: String,
+    kind: &'static str,
+    unlocked: bool,
+    sample_path: String,
+    /// `(done, total)` автоанализа фоновой вкладки — точка после имени.
+    busy: Option<(usize, usize)>,
 }
 
 /// Диалог переименования: какая функция и что набрано.
@@ -4120,6 +4275,19 @@ fn search_should_send(
     }
 }
 
+/// Полоса навигатора: занятость текущей вкладки, иначе — общая (открытие
+/// проекта, проба образца). Фоновые вкладки на полосу не попадают.
+fn strip_analysis_of<'a>(
+    global: &'a AnalysisState,
+    per_image: &'a HashMap<u64, AnalysisState>,
+    current: Option<u64>,
+) -> &'a AnalysisState {
+    match current.and_then(|id| per_image.get(&id)) {
+        Some(state) if state.is_busy() => state,
+        _ => global,
+    }
+}
+
 /// Текст полосы автоанализа: «autoanalyze done / total» — только реальные числа.
 fn autoanalyze_detail(done: usize, total: usize) -> String {
     format!("autoanalyze {done} / {total}")
@@ -4254,7 +4422,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let a = main_row();
         let b =
             crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
@@ -4286,7 +4454,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x3000]
             .iter()
@@ -4295,7 +4463,7 @@ mod tests {
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
 
         app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
-        let cur = app.analysis.current.as_ref().expect("autoanalyze is running");
+        let cur = app.strip_analysis().current.as_ref().expect("autoanalyze is running");
         assert_eq!(cur.detail, "autoanalyze 0 / 3");
         assert_eq!(cur.frac, 0.0);
 
@@ -4304,7 +4472,7 @@ mod tests {
             rva: 0x1000,
             snap: light_snapshot(),
         });
-        let cur = app.analysis.current.as_ref().expect("still running");
+        let cur = app.strip_analysis().current.as_ref().expect("still running");
         assert_eq!(cur.detail, "autoanalyze 1 / 3");
         assert!((cur.frac - 1.0 / 3.0).abs() < 1e-6, "{}", cur.frac);
 
@@ -4313,7 +4481,7 @@ mod tests {
             rva: Some(0x2000),
             err: "x".into(),
         });
-        let cur = app.analysis.current.as_ref().expect("still running");
+        let cur = app.strip_analysis().current.as_ref().expect("still running");
         assert_eq!(cur.detail, "autoanalyze 2 / 3", "a failure is finished work too");
 
         app.handle_msg(Msg::Snapshot {
@@ -4321,7 +4489,247 @@ mod tests {
             rva: 0x3000,
             snap: light_snapshot(),
         });
-        assert!(app.analysis.current.is_none(), "all three done → strip finished");
+        assert!(app.strip_analysis().current.is_none(), "all three done → strip finished");
+        assert!(!app.wants_animation());
+    }
+
+    fn six_rows() -> Vec<crate::view::FunctionRow> {
+        let base = 0x1400_0000;
+        (1..=6u64)
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
+            .collect()
+    }
+
+    fn inflight_of(app: &App, image_id: u64) -> usize {
+        app.autoanalyze_inflight.iter().filter(|(img, _)| *img == image_id).count()
+    }
+
+    fn queued_of(app: &App, image_id: u64) -> usize {
+        app.autoanalyze.get(&image_id).map_or(0, |s| s.queue.len())
+    }
+
+    #[test]
+    fn autoanalyze_of_the_first_image_survives_a_second_open() {
+        // Владелец 2026-09-18: второй модуль, брошенный без проекта, заменял
+        // первый, и его анализ пропадал.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(a);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.set_functions(a, six_rows(), None);
+        app.enqueue_autoanalyze(a);
+        assert_eq!(inflight_of(&app, a), 4);
+        assert_eq!(queued_of(&app, a), 2);
+
+        let b = scratch_tab_id("b.exe", crate::SCRATCH_ID_BASE | 2);
+        app.handle_msg(Msg::OpenedScratch { image: b.clone() });
+        assert_eq!(app.view.images().len(), 2, "two tabs");
+        assert_eq!(app.view.current_tab(), Some(b.image_id), "the new sample is selected");
+        assert_eq!(inflight_of(&app, a), 4, "A's in-flight jobs are not forgotten");
+        assert_eq!(queued_of(&app, a), 2, "A's queue is not cleared");
+        assert!(app.image_analysis[&a].is_busy(), "A's progress state is still running");
+
+        // A's snapshots keep landing, are counted and refill the window.
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(matches!(app.view.snapshot_of(a, 0x1000), Some(LoadState::Ready(_))));
+        assert_eq!(app.autoanalyze[&a].done, 1);
+        assert_eq!(app.image_analysis[&a].current.as_ref().unwrap().detail, "autoanalyze 1 / 6");
+        assert_eq!(inflight_of(&app, a), 4);
+        assert_eq!(queued_of(&app, a), 1);
+        assert_eq!(app.aa_progress(a), Some((1, 6)), "the tab dot tip of the background tab");
+        assert_eq!(app.aa_progress(b.image_id), None);
+
+        // The same file dropped again: its tab is selected, nothing restarts.
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
+        assert_eq!(app.view.images().len(), 2, "no duplicate tab");
+        assert_eq!(app.view.current_tab(), Some(a));
+        assert_eq!(inflight_of(&app, a), 4);
+        assert_eq!(queued_of(&app, a), 1);
+        assert_eq!(app.autoanalyze[&a].done, 1);
+    }
+
+    #[test]
+    fn kick_autoanalyze_serves_the_current_tab_first_and_pauses_per_image() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.analysis_unlocked.extend([a, b]);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.set_functions(a, six_rows(), None);
+        app.view.set_functions(b, six_rows()[..3].to_vec(), None);
+        assert_eq!(app.view.current_tab(), Some(b));
+
+        app.enqueue_autoanalyze(a);
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (4, 2), "A fills the window");
+        app.enqueue_autoanalyze(b);
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 3), "no slot free for B");
+
+        // A slot frees: the current tab (B) is served before A's remaining queue.
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2));
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 2));
+
+        // Pause is per image: B paused, A keeps flowing even while B is current.
+        app.set_autoanalyze_paused(b, true);
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "B sends nothing");
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 1), "A took the slot");
+        assert!(app.autoanalyze[&b].paused && !app.autoanalyze[&a].paused);
+
+        // Resume B: it refills the window first again.
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x3000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 0));
+        app.set_autoanalyze_paused(b, false);
+        assert_eq!(app.autoanalyze_inflight.len(), 4, "the window is full again");
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "…but B had no free slot");
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x4000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (2, 1));
+
+        // Switching to A does not change which jobs are already out.
+        assert!(app.view.select_tab(a));
+        for rva in [0x5000u64, 0x6000] {
+            app.handle_msg(Msg::Snapshot { image_id: a, rva, snap: light_snapshot() });
+        }
+        assert_eq!(inflight_of(&app, a), 0);
+        assert!(!app.image_analysis[&a].is_busy(), "A is done → its strip finished");
+        assert!(app.image_analysis[&b].is_busy(), "B still runs");
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (3, 0));
+    }
+
+    #[test]
+    fn the_strip_shows_the_current_tabs_analysis_and_a_dot_marks_the_busy_background_tab() {
+        let mut app = shell_app();
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.analysis_unlocked.insert(b);
+        app.view.set_functions(a, six_rows(), None);
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.set_functions(b, vec![main_row()], None);
+        app.enqueue_autoanalyze(a);
+        // Frames below poll the real worker, which fails the unknown image's
+        // jobs at once; pausing A keeps its queue (and the dot) in place.
+        app.set_autoanalyze_paused(a, true);
+        assert_eq!(app.view.current_tab(), Some(b));
+        assert!(!app.strip_analysis().is_busy(), "B is idle: the strip shows B's navigator");
+        assert!(app.wants_animation(), "…but the app still animates A's progress");
+
+        let ctx = shell_ctx();
+        let dots = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "•"))
+                .count()
+        };
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }));
+        assert_eq!(dots(&shapes), 1, "A's tab carries the busy dot while B is current");
+
+        assert!(app.view.select_tab(a));
+        assert!(app.strip_analysis().is_busy(), "A is current: its autoanalyze is on the strip");
+        let detail = app.strip_analysis().current.as_ref().unwrap().detail.clone();
+        assert!(
+            detail.starts_with("autoanalyze ") && detail.ends_with(" / 6"),
+            "the strip shows A's own counter: {detail}"
+        );
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }));
+        assert_eq!(dots(&shapes), 0, "the current tab shows its progress on the strip, no dot");
+    }
+
+    #[test]
+    fn closing_a_tab_forgets_its_autoanalyze_and_opening_a_project_keeps_scratch_runs() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(a);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.set_functions(a, six_rows(), None);
+        app.enqueue_autoanalyze(a);
+        assert_eq!(inflight_of(&app, a), 4);
+
+        app.handle_msg(Msg::OpenedProject {
+            path: PathBuf::from("foo.vectre"),
+            images: Vec::new(),
+            overlay: BTreeMap::new(),
+        });
+        assert_eq!(app.view.project_path(), Some(Path::new("foo.vectre")));
+        assert_eq!(app.view.images().len(), 1, "the scratch tab survives the project open");
+        assert!(app.analysis_unlocked.contains(&a));
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (4, 2));
+
+        app.close_sample_tab(a);
+        assert!(app.view.images().is_empty());
+        assert!(!app.autoanalyze.contains_key(&a));
+        assert_eq!(app.autoanalyze_inflight.len(), 0);
+        assert!(!app.image_analysis.contains_key(&a));
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(!app.wants_animation(), "a late reply for a closed tab starts nothing");
+        app.handle_msg(Msg::Progress {
+            task: crate::analysis::AnalysisTask::Snapshot { image_id: a },
+            phase: crate::analysis::AnalysisPhase::Cfg,
+            frac: Some(0.5),
+            detail: "cfg 0x140001000".into(),
+        });
+        assert!(!app.wants_animation(), "…and neither does a late progress report");
+        assert!(!app.image_analysis.contains_key(&a));
+    }
+
+    /// Two real samples, opened one after the other without a project, both
+    /// end with every function analyzed — the headless twin of the manual
+    /// «open lua, then drop calls» check.
+    #[test]
+    fn two_real_samples_analyze_side_by_side_without_a_project() {
+        let build = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
+        let first = build.join("calls-x64-Od.exe");
+        let second = build.join("cond-x64-Od.exe");
+        if !first.is_file() || !second.is_file() {
+            eprintln!("skipping: corpus not built");
+            return;
+        }
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let pump = |app: &mut App, until: &dyn Fn(&App) -> bool| {
+            while !until(app) {
+                assert!(Instant::now() < deadline, "timed out waiting for the worker");
+                app.poll_worker();
+                app.request_missing();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let open = |app: &mut App, path: &Path| -> u64 {
+            let before: Vec<u64> = app.view.images().iter().map(|i| i.image_id).collect();
+            app.queue_open(path.to_path_buf());
+            pump(app, &|app| app.sample_offer.is_some());
+            let id = app.view.current_tab().expect("the new tab is current");
+            assert!(!before.contains(&id));
+            assert!(crate::view::is_scratch(id));
+            app.dismiss_sample_offer(true);
+            pump(app, &|app| app.view.functions_final(id) && app.autoanalyze.contains_key(&id));
+            id
+        };
+        let a = open(&mut app, &first);
+        let b = open(&mut app, &second);
+        assert_ne!(a, b);
+        assert_eq!(app.view.images().len(), 2, "both samples stay open");
+        pump(&mut app, &|app| !app.aa_active(a) && !app.aa_active(b));
+        for id in [a, b] {
+            let LoadState::Ready(rows) = app.view.functions_of(id).cloned().unwrap() else {
+                panic!("functions of {id:#x}");
+            };
+            assert!(!rows.is_empty());
+            assert_eq!(app.analyzed_count(id), rows.len(), "Functions [N/N] for {id:#x}");
+            assert!(!app.image_analysis.get(&id).is_some_and(AnalysisState::is_busy));
+        }
+        assert!(app.view.select_tab(a));
+        assert!(app.view.current_rva().is_some(), "each tab keeps its own position");
+        assert!(app.view.select_tab(b));
+        assert!(app.view.current_rva().is_some());
     }
 
     #[test]
@@ -4329,7 +4737,7 @@ mod tests {
         let id = crate::SCRATCH_IMAGE_ID;
         let base = 0x1400_0000;
         let mut view = ViewState::new();
-        view.set_scratch(scratch_tab("foo.exe"));
+        view.add_scratch(scratch_tab("foo.exe"));
         view.set_functions(
             id,
             vec![
@@ -4386,7 +4794,7 @@ mod tests {
         let id = crate::SCRATCH_IMAGE_ID;
         let base = 0x1400_0000;
         let mut view = ViewState::new();
-        view.set_scratch(scratch_tab("foo.exe"));
+        view.add_scratch(scratch_tab("foo.exe"));
         view.set_functions(
             id,
             vec![
@@ -4463,7 +4871,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         app.view.set_functions(
             crate::SCRATCH_IMAGE_ID,
@@ -4531,7 +4939,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
         app
     }
@@ -4796,7 +5204,7 @@ mod tests {
         // пока её нет — по самому дальнему концу сегмента.
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         app.view.set_image_meta(crate::SCRATCH_IMAGE_ID, 0, 0);
         app.sample_sections
             .insert(crate::SCRATCH_IMAGE_ID, vec![section(".text", 0x40_1000, 0x41_0000)]);
@@ -4840,7 +5248,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x2800]
             .iter()
@@ -4866,7 +5274,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
         let rva = main_row().rva;
         app.sample_sections.insert(
@@ -4908,33 +5316,30 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = (1..=6u64)
             .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
 
-        app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.enqueue_autoanalyze(id);
         assert_eq!(app.autoanalyze_inflight.len(), 4, "MAX_INFLIGHT jobs go out at once");
-        assert_eq!(app.autoanalyze_queue.len(), 2);
+        assert_eq!(queued_of(&app, id), 2);
 
-        app.set_autoanalyze_paused(true);
-        app.handle_msg(Msg::Snapshot {
-            image_id: crate::SCRATCH_IMAGE_ID,
-            rva: 0x1000,
-            snap: light_snapshot(),
-        });
+        app.set_autoanalyze_paused(id, true);
+        app.handle_msg(Msg::Snapshot { image_id: id, rva: 0x1000, snap: light_snapshot() });
         assert_eq!(app.autoanalyze_inflight.len(), 3, "the reply is counted…");
-        assert_eq!(app.autoanalyze_queue.len(), 2, "…but nothing new is sent while paused");
+        assert_eq!(queued_of(&app, id), 2, "…but nothing new is sent while paused");
         assert!(
-            app.analysis.current.is_some(),
+            app.strip_analysis().current.is_some(),
             "the strip stays: work is not finished, only paused"
         );
 
-        app.set_autoanalyze_paused(false);
+        app.set_autoanalyze_paused(id, false);
         assert_eq!(app.autoanalyze_inflight.len(), 4, "resume refills the in-flight window");
-        assert_eq!(app.autoanalyze_queue.len(), 1);
+        assert_eq!(queued_of(&app, id), 1);
     }
 
     #[test]
@@ -4942,7 +5347,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let a = main_row();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone()], None);
         app.view.set_snapshot(crate::SCRATCH_IMAGE_ID, a.rva, light_snapshot());
@@ -4967,7 +5372,7 @@ mod tests {
         app.exports_open = true;
         app.types_open = true;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
         app.view.set_catalog(
             crate::SCRATCH_IMAGE_ID,
@@ -5121,8 +5526,12 @@ mod tests {
     }
 
     fn scratch_tab(name: &str) -> crate::view::ImageTab {
+        scratch_tab_id(name, crate::SCRATCH_IMAGE_ID)
+    }
+
+    fn scratch_tab_id(name: &str, image_id: u64) -> crate::view::ImageTab {
         crate::view::ImageTab {
-            image_id: crate::SCRATCH_IMAGE_ID,
+            image_id,
             name: name.into(),
             path: PathBuf::from(name),
             kind: ImageKind::Pe,
@@ -5187,7 +5596,10 @@ mod tests {
             None
         ));
 
-        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("b.exe") });
+        // A second sample opens as its own tab; the search box now targets it.
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab_id("b.exe", b) });
+        assert_eq!(app.view.current_tab(), Some(b));
         assert!(app.view.search().is_none(), "hits of a.exe must not remain");
         assert!(app.last_search.is_none());
         let seq_after_open = app.search_seq;
@@ -5196,21 +5608,20 @@ mod tests {
         app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
         assert!(app.view.search().is_none(), "stale seq ignored");
 
-        app.view.set_functions(id, vec![main_row()], None);
-        assert!(search_should_send(
-            app.last_search.as_ref(),
-            id,
-            SearchMode::String,
-            "hello",
-            None
-        ));
+        app.view.set_functions(b, vec![main_row()], None);
+        assert!(search_should_send(app.last_search.as_ref(), b, SearchMode::String, "hello", None));
         app.request_search();
         assert!(app.search_seq > seq_after_open);
-        assert_eq!(app.last_search, Some((id, SearchMode::String, "hello".into(), None)));
+        assert_eq!(app.last_search, Some((b, SearchMode::String, "hello".into(), None)));
         match app.view.search() {
             Some(LoadState::Loading) => {}
             other => panic!("second open must request search, got {other:?}"),
         }
+
+        // Back on a.exe the same query is asked again for that tab.
+        assert!(app.view.select_tab(id));
+        app.request_search();
+        assert_eq!(app.last_search, Some((id, SearchMode::String, "hello".into(), None)));
     }
 
     #[test]

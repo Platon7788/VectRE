@@ -24,6 +24,19 @@ pub enum AnalysisTask {
     Search { image_id: u64 },
 }
 
+impl AnalysisTask {
+    /// The image a task belongs to; `None` for a project open / sample probe.
+    #[must_use]
+    pub fn image_id(self) -> Option<u64> {
+        match self {
+            Self::Open => None,
+            Self::Functions { image_id }
+            | Self::Snapshot { image_id }
+            | Self::Search { image_id } => Some(image_id),
+        }
+    }
+}
+
 /// Coarse phases inside a task (progress messages from the worker).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisPhase {
