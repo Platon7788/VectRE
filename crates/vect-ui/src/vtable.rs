@@ -62,7 +62,16 @@ pub const TABLE_BAR_INNER: f32 = 2.0;
 /// свою полосу справа (`ScrollStyle::floating = false`), а не ложится поверх
 /// последней колонки; `TableBuilder` вычитает её ширину из доступной всегда,
 /// так что без полосы справа остаётся пустая полоска той же ширины.
+///
+/// Радиус захвата рёбер — обратно к умолчанию egui: каркас ставит его в
+/// ширину зазора сплиттеров (10), а `egui_extras` тем же полем расширяет
+/// ручки колонок (`table.rs`: `line_rect.expand(resize_grab_radius_side)`) —
+/// 20 px мёртвой полосы на каждой границе колонок съедали клик по строке.
+/// Стиль у `Ui` copy-on-write: панели-сплиттеры читают стиль родителя и
+/// остаются при своих 10.
 pub fn table_style(ui: &mut Ui) {
+    ui.style_mut().interaction.resize_grab_radius_side =
+        egui::style::Interaction::default().resize_grab_radius_side;
     let v = ui.visuals_mut();
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(
         crate::theme::accent().r(),
@@ -435,6 +444,23 @@ mod tests {
             icons[0]
         );
         assert_eq!(counts, 0, "no `shown / total` in the bar");
+    }
+
+    #[test]
+    fn table_style_puts_the_column_handle_grab_radius_back_to_the_egui_default() {
+        // Каркас держит 10 для сплиттеров; ручкам колонок — умолчание egui,
+        // и только в этом `Ui` (стиль copy-on-write), не у родителя.
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.style_mut().interaction.resize_grab_radius_side = 10.0;
+            let radius = ui.scope(|ui| {
+                table_style(ui);
+                ui.style().interaction.resize_grab_radius_side
+            });
+            assert_eq!(radius.inner, egui::style::Interaction::default().resize_grab_radius_side);
+            assert_eq!(ui.style().interaction.resize_grab_radius_side, 10.0, "parent keeps 10");
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

@@ -3471,19 +3471,11 @@ impl Behavior<Pane> for PaneBehavior<'_> {
         };
         match *pane {
             Pane::C => {
-                Frame::new()
-                    .fill(ground())
-                    .stroke(Stroke::new(1.0, hair()))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        c_pane(
-                            ui,
-                            self.view,
-                            self.locale,
-                            &mut self.click_c_line,
-                            self.analysis_open,
-                        )
-                    });
+                // Без своей обводки: внутри рамки блока контента она удваивала
+                // бы линию на каждом общем ребре (Листинг/Граф/Hex её не рисуют).
+                Frame::new().fill(ground()).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                    c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open)
+                });
             }
             Pane::Listing => {
                 Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| match self.doc {
@@ -4512,11 +4504,10 @@ mod tests {
         run_ui(&ctx, screen_input(), |ui| {
             let _ = app.ui(ui);
         });
-        let out = ctx.run_ui(screen_input(), |ui| {
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
             let _ = app.ui(ui);
-        });
-        let names: Vec<(egui::Rect, egui::Rect, bool, String)> = out
-            .shapes
+        }));
+        let names: Vec<(egui::Rect, egui::Rect, bool, String)> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == "main" => {
@@ -4526,7 +4517,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        out.drop_without_applying_deltas();
         assert!(
             names.iter().any(|(bounds, clip, elided, painted)| {
                 !elided && painted == "main" && clip.contains_rect(*bounds) && clip.width() >= 140.0
@@ -4561,6 +4551,15 @@ mod tests {
         egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() }
     }
 
+    /// Фигуры кадра — и сразу отпустить `FullOutput`: красный assert при
+    /// живом `out` уронил бы debug_assert в Drop `TexturesDelta` и убил бы
+    /// весь тестовый бинарник, а не один тест.
+    fn shapes_of(mut out: egui::FullOutput) -> Vec<egui::epaint::ClippedShape> {
+        let shapes = std::mem::take(&mut out.shapes);
+        out.drop_without_applying_deltas();
+        shapes
+    }
+
     /// Рамки блоков — Сегменты, Функции, контент, в этом порядке: высокие
     /// прямоугольники с обводкой правее рейла (чипы и поле поиска — по
     /// 20 px, рейл — у самого левого края окна).
@@ -4593,10 +4592,10 @@ mod tests {
         // нарисованным фигурам, не по геометрии панели.
         let mut app = shell_app();
         let ctx = shell_ctx();
-        let out = ctx.run_ui(screen_input(), |ui| {
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
             let _ = app.ui(ui);
-        });
-        let (segments, functions, content) = painted_boxes(&out.shapes);
+        }));
+        let (segments, functions, content) = painted_boxes(&shapes);
         let gap = f32::from(LEFT_GAP);
         let column_right = segments.right().max(functions.right());
         let gap_rect = egui::Rect::from_min_max(
@@ -4606,16 +4605,14 @@ mod tests {
         // Внутренность зазора — без его собственных рёбер, на которых
         // лежат рамки блоков и заливки панелей.
         let interior = gap_rect.shrink2(egui::vec2(0.5, 0.0));
-        let intruders: Vec<egui::Rect> = out
-            .shapes
+        let intruders: Vec<egui::Rect> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect.intersects(interior) => Some(r.rect),
                 _ => None,
             })
             .collect();
-        let mut dots: Vec<egui::Pos2> = out
-            .shapes
+        let mut dots: Vec<egui::Pos2> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Circle(c)
@@ -4626,7 +4623,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        out.drop_without_applying_deltas();
 
         assert!(
             (content.left() - column_right - gap).abs() <= 0.5,
@@ -4649,12 +4645,11 @@ mod tests {
         // 6 px до правого края окна; линии на рёбрах рамки не двоятся.
         let mut app = shell_app();
         let ctx = shell_ctx();
-        let out = ctx.run_ui(screen_input(), |ui| {
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
             let _ = app.ui(ui);
-        });
-        let (segments, functions, content) = painted_boxes(&out.shapes);
-        let tall_vlines: Vec<f32> = out
-            .shapes
+        }));
+        let (segments, functions, content) = painted_boxes(&shapes);
+        let tall_vlines: Vec<f32> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::LineSegment { points, .. }
@@ -4665,7 +4660,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        out.drop_without_applying_deltas();
 
         assert!(
             (content.top() - segments.top()).abs() <= 0.5,
@@ -4719,12 +4713,11 @@ mod tests {
         for pane in [0, 1] {
             // Первый кадр — sizing pass таблицы; смотрим на второй.
             for _ in 0..2 {
-                let out = ctx.run_ui(screen_input(), |ui| {
+                let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
                     ui.set_max_width(540.0);
                     if pane == 0 { app.sections_pane(ui) } else { app.functions(ui) }
-                });
-                let (name_x, start_x) = (header_x(&out.shapes, name), header_x(&out.shapes, start));
-                out.drop_without_applying_deltas();
+                }));
+                let (name_x, start_x) = (header_x(&shapes, name), header_x(&shapes, start));
                 let limit = if pane == 0 { 160.0 } else { 200.0 } + 8.0;
                 assert!(
                     start_x - name_x <= limit && start_x > name_x,
@@ -4765,13 +4758,12 @@ mod tests {
                 let _ = app.ui(ui);
             });
         }
-        let out = ctx.run_ui(input(2.0), |ui| {
+        let shapes = shapes_of(ctx.run_ui(input(2.0), |ui| {
             let _ = app.ui(ui);
-        });
-        let (_, functions, _) = painted_boxes(&out.shapes);
+        }));
+        let (_, functions, _) = painted_boxes(&shapes);
         let body_top = functions.top() + crate::shell::PANEL_HEADER_H + 80.0;
-        let body: Vec<(egui::Rect, egui::Rect)> = out
-            .shapes
+        let body: Vec<(egui::Rect, egui::Rect)> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Text(t)
@@ -4784,7 +4776,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        out.drop_without_applying_deltas();
         assert!((250.0..=350.0).contains(&functions.height()), "a ~300 px box: {functions:?}");
         assert!(body.len() >= 10, "body rows painted: {}", body.len());
         let inner_right = functions.right() - 1.0;
