@@ -59,6 +59,12 @@ impl Image {
 }
 ```
 
+Ошибки ввода-вывода `open_path` не заводят нового варианта: сигнатура файла читается первой
+(4 байта; нет файла / короче 4 байт → `NotAPe("reading {path}: {io}")`), дальше `MDMP` →
+текст rdex в `NotAMinidump`, иначе `fs::read` целиком → `NotAPe("reading {path}: {io}")`
+или текст `PeImage::load`. Путь в тексте — всегда: вызывающий (UI/MCP) показывает строку
+как есть.
+
 `DumpImage` становится:
 
 ```rust
@@ -118,7 +124,8 @@ pub fn diagnostics(&self) -> &[String];
 
 | rdex | VectRE |
 |---|---|
-| `target: Address { rva }` | `addr = base + rva` (checked; переполнение → пропуск записи) |
+| `target: Address { rva }`, `rva != 0` | `addr = base + rva` (checked; переполнение → пропуск записи) |
+| `target: Address { rva: 0 }` | пропускается: дыра в `AddressOfFunctions`, не функция (как сегодня `func_rva == 0`); фильтруем сами, на `object` не полагаемся |
 | `name: Some(n)` | `name = n` |
 | `name: None` | `name = format!("ord_{ordinal}")` (как сегодня; `search_name_test` ждёт `ord_1`) |
 | `ordinal` | `ordinal` |
@@ -145,11 +152,14 @@ rdex → VectRE (`exports_of_pe`, `bounds_of_pe`, `bounds_of_dump_module`); `pda
 
 ## 5. Модули внутри дампа
 
-- `.pdata`: для каждого `Module` — `read_pe_exception_directory_from_memory(&*memory, m.base)`;
-  `Ok(table)` → `FunctionBounds` с базой модуля; `Err(e)` → `diagnostics.push(format!(
-  "exception directory of {name} at {base:#x}: {e:#}"))`. Модуль без заголовочных страниц —
-  это `Err` у rdex (`does not begin with MZ` / unmapped) — попадает в diagnostics, не
-  отказ. (Сегодня мы молча возвращали пусто — стало честнее.)
+- `.pdata`: для каждого `Module`, у которого **захвачена заголовочная страница**
+  (`bytes_at(m.base, 2) == Some(b"MZ")` — иначе модуль пропускается молча: `MiniDumpNormal`
+  страниц модулей не пишет вовсе, и сотня строк «does not begin with MZ» была бы шумом, а
+  не диагностикой) — `read_pe_exception_directory_from_memory(&*memory, m.base)`;
+  `Ok(table)` → `FunctionBounds` с базой модуля (фильтр `end <= begin` — как для файла);
+  `Err(e)` → `diagnostics.push(format!("exception directory of {name} at {base:#x}: {e:#}"))`.
+  Так в diagnostics попадает только таблица, которая *есть* и отвергнута (не кратна 12,
+  не отсортирована, уходит на незахваченные страницы) — это и есть сигнал.
 - Экспорты: **временно** наш существующий mapped-reader (`exports_of(view)` по
   `mapped_data_directory`). Помечается в коде:
   `// Временно: rdex читает экспорты модуля из памяти только внутри PeSymbolizer (приватно).`
