@@ -764,6 +764,69 @@ TableEvents { clicked, double_clicked, activated /*Enter*/, context: Option<(usi
 
 ---
 
+### Task A9: Все инструментальные окна — на `egui_window::WindowPanel`
+
+Добавлено 2026-09-19 00:50 (владелец: «в egui-custom-mods теперь есть `egui-window` — качественное окно для
+встраивания: иконки, опционально изменяемое по размеру, сворачивание; изучи и интегрируй»).
+
+**Крейт:** `D:/GitHub/Rust_Projects/egui-custom-mods/egui-window` (lib-тесты 6 зелёных, проверено контроллером 00:48;
+README — `egui-window/README.md`, исходник — `src/lib.rs`, 779 строк; **не редактировать**). API:
+```rust
+WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bool).draggable(bool).resizable(bool)
+    .collapsible(bool).closable(bool).default_size([w,h]).default_pos([x,y]).min_size([w,h]).max_size([w,h]).shadow(bool)
+    .show(ctx, |ui| R) -> WindowResponse<R> { still_open, collapsed, rect, dragged, resized, inner: Option<R> }
+```
+Цвета берёт из `ui.visuals()` (`window_fill`, `bg_stroke`, `text_color`) — наш стиль из `vect-theme` уже стоит в
+`Context`, проверить визуально, что заголовок/рамка совпадают с нашей палитрой; если нет — правка только на нашей стороне
+(визуалы контекста), не в крейте. Позиция/размер/свёрнутость — в `ctx.data` по id (как наш `tool_pos`).
+
+**Files:**
+- Modify: `Cargo.toml` (workspace) — `egui-window = { path = "../egui-custom-mods/egui-window" }` (живой path-dep);
+  `crates/vect-ui/Cargo.toml`; `crates/vect-ui/src/app.rs` — все вызовы `crate::modal::show_tool_window` (console `vect_console_v2`,
+  graph `vect_graph_v1`, C `vect_c_v1`, hex `vect_hex_v1`, xrefs `vect_xrefs_v1`, imports `vect_imports_v1`, exports
+  `vect_exports_v1`, types `vect_types_v1`, search `vect_search_v1`, rename `vect_rename_v1`) и `crates/vect-ui/src/diag.rs:327`;
+  `crates/vect-ui/src/modal.rs` — удалить `show_tool_window`, `paint_tool_title`, `TitleOpts`, `TitleBarResult`, `snap_pos`,
+  `lerp_close_color` и константы, которые жили только для них (`grep` по каждому имени); `modal::show` (модалки: настройки,
+  project hub, sample offer, confirm) в этой задаче **не трогать** — они уйдут на `egui-modal` отдельной задачей A10.
+- Test: `crates/vect-ui/src/app.rs` (headless: окно открыто → в фигурах есть `Shape::Text` заголовка; `still_open == false`
+  после закрытия сбрасывает наш флаг `*_open`), `modal.rs` (удалённые тесты убрать).
+
+**Соответствие параметров:** `default_pos/default_size/min_size/max_size/resizable` — как сейчас у каждого окна
+(константы `DEFAULT_POS/DEFAULT_SIZE/MIN_SIZE/MAX_SIZE` модулей); `TitleOpts.show_minimize` → `.collapsible(true)`
+(Импорты/Экспорты/Типы), остальные `.collapsible(false)`; наш флаг `minimized` и `CATALOG_WINDOW` — удалить (состояние
+свёрнутости теперь в окне); `.closable(true)` везде, закрытие через `open(&mut self.<x>_open)` **или** `still_open` —
+одинаково во всех вызовах (выбрать `open(&mut flag)`); `.draggable(true)` везде (сейчас `movable(false)` — окна двигались за
+наш заголовок; теперь за заголовок крейта); иконки — Material glyph через `egui_material_icons::icons::*` (уже зависимость):
+консоль `ICON_TERMINAL`, граф `ICON_ACCOUNT_TREE`, C `ICON_CODE`, hex `ICON_DATA_OBJECT`/`ICON_HEXAGON`, xrefs `ICON_ALT_ROUTE`,
+импорты `ICON_DOWNLOAD`, экспорты `ICON_UPLOAD`, типы `ICON_CATEGORY`, поиск `ICON_SEARCH`, переименование `ICON_EDIT`, диагностика
+`ICON_BUG_REPORT` — точные имена констант взять из `~/.cargo/registry/src/index.crates.io-*/egui_material_icons-0.8.0/src/icons.rs`
+(`grep -n "pub const ICON_"`), а не по памяти; шрифт иконок уже зарегистрирован (проверить `egui_material_icons::initialize`
+в `app.rs`/`main.rs`). Заголовки — `Key::*Title` как сейчас. Тело окна — как сейчас (`Frame::NONE.inner_margin(10)` +
+`set_min_size(available)`), содержимое не меняется.
+- Переименование (`vect_rename_v1`): `.resizable(false).collapsible(false)`, размер как сейчас.
+- После задачи: `grep -n "show_tool_window\|paint_tool_title\|egui::Window::new" crates/vect-ui/src` — только `modal::show`
+  (4 модалки). Никаких `#[allow(dead_code)]`; i18n через `Key`; `Key::ALL.len()` актуален.
+
+- [ ] **Step 1: Failing tests** (см. Test выше) → **Step 2: Красно** (`E0433 egui_window`) → **Step 3:** path-dep, миграция
+  по одному окну с прогоном → **Step 4: Визуально (обязательно)** — release-сборка, `lua-x64-O2.exe`, открыть консоль
+  (`Ctrl+\``/кнопка), Импорты, Экспорты, Типы, Поиск; снимок только своего окна (`shot_window.ps1`), PNG в отчёт: заголовок с
+  иконкой, крестик, стрелка сворачивания у каталогов, ресайз-угол; без синтетического ввода → **Step 5:** ворота
+  `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui`; commit через файл:
+  `feat(ui): tool windows on egui-window — icon title bar, collapse, resize handles; modal::show_tool_window removed`
+  + trailer `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
+
+### Task A10: Модальные окна — на `egui_modal` (настройки, project hub, sample offer, confirm)
+
+`crates/vect-ui/src/modal.rs::show` + `paint_backdrop` + `paint_modal_title` → `egui_modal::Modal` из
+`D:/GitHub/Rust_Projects/egui-custom-mods/egui-modal` (API: `Modal::new(id).open(&mut bool).title(..).icon(ModalIcon)
+.width(..).max_width(..).close_on_backdrop(bool).show(ctx, |ui, mediator| ..)`; кнопки через `ModalMediator::button(..)
+.primary()/.cancel()/.plain()`; `ModalOutcome`). Читать `egui-modal/src/lib.rs` перед кодом; крейт не редактировать.
+После задачи `modal.rs` удалён целиком, `egui::Window::new` в `vect-ui` не встречается. Тесты и визуальная проверка — по
+образцу A9. Commit: `feat(ui): modal dialogs on egui-modal — settings, project hub, sample offer, confirm; modal.rs removed`
++ trailer.
+
+---
+
 # Часть D — пул и кадр
 
 ### Task D1: Воркеры считают параллельно — клон слота вместо удержания мьютекса
