@@ -299,6 +299,7 @@ pub enum Key {
     AutoanalyzePause,
     AutoanalyzeResume,
     StatusSample,
+    StatusNoFunctionsInSection,
     ColOrdinal,
     ColLibrary,
     ColSize,
@@ -499,6 +500,7 @@ impl Key {
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
         Self::StatusSample,
+        Self::StatusNoFunctionsInSection,
         Self::ColOrdinal,
         Self::ColLibrary,
         Self::ColSize,
@@ -776,6 +778,9 @@ impl Key {
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
             Self::StatusSample => ("образец:", "cur.sample:"),
+            Self::StatusNoFunctionsInSection => {
+                ("В секции нет функций", "No functions in this section")
+            }
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
             Self::ColLibrary => ("БИБЛИОТЕКА", "LIBRARY"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
@@ -846,7 +851,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 194);
+        assert_eq!(Key::ALL.len(), 195);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

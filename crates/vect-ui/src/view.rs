@@ -244,6 +244,8 @@ pub struct FunctionSnapshot {
 pub enum ViewStatus {
     /// Import click resolved to no image / export in this project.
     NotInProject,
+    /// A section was clicked and no function starts inside it.
+    NoFunctionsInSection,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
@@ -792,6 +794,10 @@ impl ViewState {
             let _ = self.select_function(rva);
         }
         self.select_listing(hit.addr)
+    }
+
+    pub fn set_status(&mut self, status: Option<ViewStatus>) {
+        self.status = status;
     }
 
     pub fn status(&self) -> Option<ViewStatus> {

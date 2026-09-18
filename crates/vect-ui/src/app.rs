@@ -1831,8 +1831,14 @@ impl App {
 
     fn status_line(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(crate::view::ViewStatus::NotInProject) = self.view.status() {
-            parts.push(self.locale().t(Key::StatusNotInProject).to_string());
+        match self.view.status() {
+            Some(crate::view::ViewStatus::NotInProject) => {
+                parts.push(self.locale().t(Key::StatusNotInProject).to_string());
+            }
+            Some(crate::view::ViewStatus::NoFunctionsInSection) => {
+                parts.push(self.locale().t(Key::StatusNoFunctionsInSection).to_string());
+            }
+            None => {}
         }
         if let Some(path) = self.view.project_path() {
             let name = path
@@ -1927,9 +1933,36 @@ impl App {
                 });
             });
 
-        if let Some(addr) = clicked {
-            self.selected_section_va = Some(addr);
-            self.jump_to_va(addr);
+        if let Some(start) = clicked {
+            self.selected_section_va = Some(start);
+            let end = sections.iter().find(|s| s.start == start).map(|s| s.end).unwrap_or(start);
+            self.jump_to_section(start, end);
+        }
+    }
+
+    /// Клик по секции — переход, не Hex: первая функция, начинающаяся внутри
+    /// `[start, end)`. Функций в секции нет — статус называет это, выбор не
+    /// меняется. (Раньше искалась функция *до* адреса, и для секции перед
+    /// первой функцией открывался Hex.)
+    fn jump_to_section(&mut self, start: u64, end: u64) {
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        let first_inside = match self.view.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => rows
+                .iter()
+                .filter(|r| r.addr >= start && r.addr < end)
+                .min_by_key(|r| r.addr)
+                .map(|r| (r.rva, r.addr)),
+            _ => None,
+        };
+        match first_inside {
+            Some((rva, addr)) => {
+                let _ = self.view.select_function(rva);
+                self.view.select_listing(addr);
+                self.listing_scroll_to = Some(addr);
+            }
+            None => self.view.set_status(Some(crate::view::ViewStatus::NoFunctionsInSection)),
         }
     }
 
@@ -3861,6 +3894,32 @@ mod tests {
             snap: light_snapshot(),
         });
         assert!(app.analysis.current.is_none(), "all three done → strip finished");
+    }
+
+    #[test]
+    fn a_section_click_goes_to_its_first_function_and_never_opens_hex() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x2800]
+            .iter()
+            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+        assert_eq!(app.view.current_rva(), Some(0x1000));
+
+        // Секция начинается между функциями: идём к первой функции внутри неё.
+        app.jump_to_section(base + 0x1800, base + 0x3000);
+        assert_eq!(app.view.current_rva(), Some(0x2000));
+        assert!(!app.hex_open, "a section jump never opens Hex");
+
+        // Секция без функций: выбор не меняется, статус называет причину, Hex закрыт.
+        app.jump_to_section(base + 0x5000, base + 0x6000);
+        assert_eq!(app.view.current_rva(), Some(0x2000));
+        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::NoFunctionsInSection));
+        assert!(!app.hex_open);
     }
 
     #[test]
