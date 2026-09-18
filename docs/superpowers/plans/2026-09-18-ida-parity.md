@@ -629,6 +629,99 @@ EOF
 
 ---
 
+### Task A7: `VirtualTable` — свой табличный компонент уровня imgui `virtual_table`
+
+**Files (решение владельца 2026-09-18: переиспользуемые egui-компоненты живут в отдельном репозитории,
+как `Dear-imgui-custom-mod`; задание агенту компонентов — `D:/GitHub/Rust_Projects/egui-custom-mods/docs/PORTING-PLAN.md`):**
+- Create repo: `D:/GitHub/Rust_Projects/egui-custom-mods` — cargo workspace; первый крейт `egui-vtable`
+  (`egui-custom-mods/egui-vtable/src/{lib.rs, row.rs, column.rs, config.rs, state.rs, render.rs, input.rs, sort.rs}`,
+  ≤ 500 строк на файл; `examples/demo.rs` — окно со 100 000 строк для визуальной проверки без VectRE;
+  `tests/` — headless на фигуры). `git init`, первый коммит; remote — по указанию владельца.
+- Правила крейта: зависимости только `egui = "=0.36.2"` (+ `egui_material_icons` для стрелок сортировки,
+  если нужно); **никаких `vect-*`**; цвета/шрифты — через `pub struct TableTheme { bg, fg, fg_dim, hair,
+  selection, hover, header_bg, accent, font_mono: FontId, font_ui: FontId }` (VectRE заполняет из `vect-theme`);
+  `#![forbid(unsafe_code)]`, `-D warnings`, rustfmt как в VectRE (`newline_style = "Unix"`).
+- Modify (VectRE): `Cargo.toml` workspace — `egui-vtable = { path = "../egui-custom-mods/egui-vtable" }` (живой
+  path-dep, как `remu64`, не пинить); `crates/vect-ui/Cargo.toml` — зависимость; `crates/vect-ui/src/theme.rs`
+  — `pub fn table_theme() -> egui_vtable::TableTheme`.
+- Reference (владельца, только читать): `D:/GitHub/Rust_Projects/Dear-imgui-custom-mod/crate/src/virtual_table/{row.rs, column.rs, config.rs, render.rs, row_render.rs, input.rs, sort.rs}` — API и набор возможностей повторить, реализацию — painter'ом egui, как `listing_doc_view.rs`.
+
+**Почему:** таблицы на `egui_extras::TableBuilder` «дырявые»: виджет `Label` в каждой ячейке с интервалами egui, нет линий сетки, ширины «первого кадра», скроллбар поверх текста, иконки в строках. Владелец показал `virtual_table` (Dear ImGui) как планку: плотные строки, линии, заливки, заголовок, выделение. На egui это достижимо только собственным компонентом.
+
+**Interfaces:**
+```rust
+pub trait TableRow {
+    fn cell(&self, col: usize, out: &mut String);          // текст ячейки (без аллокаций на кадр: буфер)
+    fn row_style(&self) -> Option<RowStyle> { None }        // bg / fg / курсив
+    fn cell_style(&self, col: usize) -> Option<CellStyle> { None }
+    fn compare(&self, other: &Self, col: usize) -> Ordering;
+    fn matches(&self, needle: &str) -> bool;                 // фильтр
+}
+pub struct ColumnDef { name: String, sizing: Sizing /* Fixed(px) | Stretch(weight) | Auto */, align: Align /* Left|Right|Center */, min: f32, sortable: bool, mono: bool, hideable: bool }
+pub struct TableConfig { row_h: f32 /* 18 по умолчанию */, header: bool, borders: Borders /* outer, inner_h, inner_v */, row_bg: bool, selection: Selection /* None|Single|Multi */, resizable: bool, hover: bool }
+pub struct TableState { sort: Option<(usize, bool)>, widths: Vec<f32>, hidden: BitSet, selected: BTreeSet<usize>, anchor: Option<usize>, scroll_row: f32, filter: String, index: IndexCache }
+pub struct TableEvents { clicked: Option<usize>, double_clicked: Option<usize>, activated: Option<usize> /* Enter */, context: Option<(usize, Pos2)>, sort_changed: bool, selection_changed: bool }
+pub fn virtual_table<R: TableRow>(ui: &mut Ui, id: Id, rows: &[R], cols: &[ColumnDef], cfg: &TableConfig, state: &mut TableState) -> TableEvents
+```
+- Виртуализация: единый `row_h`; рисуются только строки в `[first_visible, last_visible]`; прокрутка — своя (колесо, перетаскивание полосы, ↑↓ PgUp PgDn Home End), полоса **в отдельной колонке справа**, никогда поверх текста; `scroll_to_row(idx)`.
+- Заголовок: подписи с выравниванием колонки, клик — сортировка (стрелка Material), перетаскивание разделителя — ресайз (`min`), ПКМ по заголовку — меню скрытия колонок (`hideable`).
+- Сетка: `borders.outer` — рамка 1 px hair; `inner_h` — линия под каждой строкой (`hair` с альфой 60); `inner_v` — линии между колонками; `row_bg` — чередование (по умолчанию off — как решено ранее); hover — мягкая заливка; выделение — `selection()` заливка на всю строку; фокус — клавиатура работает, когда таблица кликнута.
+- Ячейки: `painter.text` с `Align`, обрезка по ширине колонки с `…` и подсказка полным текстом при hover обрезанной ячейки; `mono` — моноширинный шрифт; `RowStyle.fg`/`bg` перекрывают дефолт.
+- Индекс: фильтр + сортировка кэшируются в `state.index` по `(rows_len, rows_version: u64, filter, sort)` — `rows_version` передаёт вызывающий (как `functions_version`); на кадр — ни одной сортировки и ни одного клона строки.
+- Копирование: `Ctrl+C` — выделенные строки как TSV; `Ctrl+A` — все (при `Multi`).
+- Тесты (headless, `ctx.run_ui`, все фигуры из `FullOutput` после `drop_without_applying_deltas`): только видимые строки рисуются (10 000 строк, 300 px → ≤ 20 `Shape::Text` на колонку); ни одна фигура вне rect таблицы; полоса прокрутки не пересекает текст; клик по заголовку меняет сортировку и порядок; Shift+↓ расширяет выделение; обрезанная ячейка получает `…`; ресайз не опускает ширину ниже `min`; индекс не пересчитывается без смены ключа (счётчик `#[cfg(test)]`).
+
+- [ ] TDD по списку тестов в `egui-custom-mods` (`cargo test -p egui-vtable`, `cargo run -p egui-vtable --example demo` —
+  снимок окна демо в отчёт) → коммит в `egui-custom-mods`:
+```bash
+git -C D:/GitHub/Rust_Projects/egui-custom-mods commit -q -F - <<'EOF'
+feat(egui-vtable): painter-drawn virtual table — grid, sort, resize, hide, selection, keyboard, scrollbar strip, cached index
+EOF
+```
+  затем в VectRE — подключение path-dep + `table_theme()` + `cargo check -p vect-ui` → коммит:
+```bash
+git commit -q -F - <<'EOF'
+chore(ui): egui-vtable from ../egui-custom-mods as a live path dependency; TableTheme from vect-theme
+EOF
+```
+
+#### egui-custom-mods — дорожная карта портирования (решение владельца 2026-09-18)
+
+Источник идей — `D:/GitHub/Rust_Projects/Dear-imgui-custom-mod/crate/src` (Dear ImGui). Портируются
+модель и дизайн, не код (DrawList ↔ `Painter`, ListClipper ↔ видимый диапазон по единому шагу):
+
+| Порядок | Ваш модуль | Крейт `egui-custom-mods` | Потребитель VectRE | Заимствовать |
+|---|---|---|---|---|
+| 1 (A7) | `virtual_table` | `egui-vtable` | все таблицы | Row-trait, ColumnDef, TableConfig, кэш индекса, клиппер, TSV |
+| 2 (часть B) | `disasm_view` | в наш листинг | листинг | 5 колонок, стрелки с вложенностью, подкраска блоков, классы цветов, операнды, клавиши, выделение/копия, история |
+| 3 | `tab_control` | `egui-tabs` | вкладки образцов | drag-reorder, overflow, бейдж состояния, подтверждение закрытия |
+| 4 | `hex_viewer` | `egui-hex` | панель Hex | offset/hex/ascii, регионы-оверлеи, data inspector, goto, поиск, правка с undo → `patch` |
+| 5 | `virtual_tree` | `egui-vtree` | Импорты по DLL, Типы, Перекрёстки | арена, плоский кэш, общий ColumnDef |
+| 6 | `code_editor` (read-only) | `egui-code` | панель C | токены, выделение, поиск, фолдинг, спаны→адреса |
+| 7 | `node_graph`/`force_graph` (инфраструктура) | `egui-graph` | панель Graph | pan/zoom/select/миникарта/DOT; раскладка — слоистая (Sugiyama), не силовая |
+| 8 | `property_inspector` | `egui-props` | свойства функции | позже |
+| — | `notifications`, `status_bar`, `nav_panel`, `confirm_dialog`, `file_manager`, `timeline`, `diff_viewer` | — | свои есть / не нужно | только идеи |
+
+Фундамент: `egui-mods-core` (в репозитории `egui-custom-mods`) — тема-токены, клиппер, кэш галлей, модель выделения, карта клавиш,
+экспорт, `Id`-состояние (аналог ваших `utils`/`input`/`theme`).
+
+### Task A8: Все таблицы — на `VirtualTable`
+
+**Files:**
+- Modify: `crates/vect-ui/src/app.rs` (Сегменты, Функции), `crates/vect-ui/src/modal.rs`/окна Импорты, Экспорты, Локальные типы; `crates/vect-ui/src/vtable.rs` — удалить всё, что заменено (`filter_bar_counted`, `sort_header`, `plain_header`, `table_style`, `flatten_imports` остаётся как группировка → строки-группы `RowStyle` жирные), `egui_extras` — оставить только если ещё где-то нужен (проверить `grep egui_extras`)
+- Test: существующие headless-тесты таблиц переписать на `TableEvents`
+
+**Требования:** плотность 18 px; Сегменты `Имя | Старт` (Старт `Right`, mono); Функции `Имя | Старт | Длина` (mono, `Right` для чисел); Импорты — группы по DLL (строка-группа: имя библиотеки жирным, счётчик справа, раскрытие по клику/Enter), колонки `IAT | Ординал | Имя`; Экспорты `Имя | Адрес | Ординал` без иконок в строках; Типы `Имя | Размер`; фильтр — поле **над** таблицей (как в Функциях), счётчик `shown / total` — подсказкой; клик — переход/выбор как сейчас; двойной клик по функции — переименование. Ни одного `TableBuilder` в крейте после задачи.
+
+- [ ] Перевод по одной таблице с прогоном тестов → снимки трёх окон → commit
+```bash
+git commit -q -F - <<'EOF'
+feat(ui): Segments, Functions, Imports, Exports, Types on VirtualTable — dense grid, no widget-per-cell
+EOF
+```
+
+---
+
 # Часть D — пул и кадр
 
 ### Task D1: Воркеры считают параллельно — клон слота вместо удержания мьютекса
