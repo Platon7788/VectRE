@@ -52,10 +52,16 @@ pub fn normalize_filter(raw: &str) -> String {
 /// Высота строки и заголовка во всех таблицах — один ритм.
 pub const ROW_H: f32 = 22.0;
 pub const HEADER_H: f32 = 22.0;
+/// Ширина полосы прокрутки таблиц и её отступ от содержимого.
+pub const TABLE_BAR_W: f32 = 8.0;
+pub const TABLE_BAR_INNER: f32 = 2.0;
 
 /// Общий стиль таблиц (Секции / Функции / Импорты / Экспорты / Типы):
-/// без зебры, выбранная строка — акцентная заливка, hover — мягкая,
-/// тонкий скроллбар, строки без вертикальных зазоров.
+/// без зебры, выбранная строка — акцентная заливка, hover — мягкая, строки
+/// без вертикальных зазоров. Полоса прокрутки — не плавающая: она забирает
+/// свою полосу справа (`ScrollStyle::floating = false`), а не ложится поверх
+/// последней колонки; `TableBuilder` вычитает её ширину из доступной всегда,
+/// так что без полосы справа остаётся пустая полоска той же ширины.
 pub fn table_style(ui: &mut Ui) {
     let v = ui.visuals_mut();
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(
@@ -70,8 +76,9 @@ pub fn table_style(ui: &mut Ui) {
     v.widgets.active.bg_stroke = egui::Stroke::NONE;
     let sp = ui.spacing_mut();
     sp.item_spacing.y = 0.0;
-    sp.scroll.bar_width = 6.0;
-    sp.scroll.bar_inner_margin = 2.0;
+    sp.scroll.floating = false;
+    sp.scroll.bar_width = TABLE_BAR_W;
+    sp.scroll.bar_inner_margin = TABLE_BAR_INNER;
     sp.scroll.bar_outer_margin = 0.0;
 }
 
