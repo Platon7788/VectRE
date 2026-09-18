@@ -1533,10 +1533,24 @@ impl App {
     }
 
     fn activate_sample(&mut self, image_id: u64) {
+        self.activate_sample_with(image_id, None);
+    }
+
+    /// `fresh_digest` — SHA-256 the worker just computed for this file (a
+    /// re-drop): equal to the tab's, it proves the content, and the UI thread
+    /// does not read and hash the file a second time.
+    fn activate_sample_with(&mut self, image_id: u64, fresh_digest: Option<[u8; 32]>) {
         if !self.view.select_tab(image_id) {
             return;
         }
-        self.verify_sample_checksum(image_id);
+        let proven = fresh_digest.is_some_and(|digest| {
+            self.view.images().iter().any(|i| i.image_id == image_id && i.sha256 == digest)
+        });
+        if proven {
+            self.checksum_warning = None;
+        } else {
+            self.verify_sample_checksum(image_id);
+        }
         if self.analysis_unlocked.contains(&image_id) {
             return;
         }
@@ -2814,6 +2828,7 @@ impl App {
     fn close_sample_tab(&mut self, id: u64) {
         self.view.remove_image_tab(id);
         self.forget_image_state(id);
+        self.worker.send(Job::CloseImage { image_id: id });
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
         self.docs.remove(&id);
@@ -2824,6 +2839,7 @@ impl App {
         self.import_collapsed.remove(&id);
         if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
             self.sample_offer = None;
+            self.hold_functions_load = false;
         }
     }
 
@@ -2997,14 +3013,22 @@ impl App {
     }
 
     fn handle_msg(&mut self, msg: Msg) {
+        // Ответы для закрытой вкладки: ни строк, ни снимков, ни полосы. Список
+        // функций значит, что воркер только что открыл образ, — закрыть и его;
+        // проба — снять задержку загрузки, которую ставила эта вкладка.
+        if let Some(image_id) = msg_image(&msg)
+            && !self.tab_open(image_id)
+        {
+            match msg {
+                Msg::Functions { .. } => self.worker.send(Job::CloseImage { image_id }),
+                Msg::SampleProbed { .. } => self.hold_functions_load = false,
+                _ => {}
+            }
+            tracing::debug!(image_id, "late worker reply for a closed tab dropped");
+            return;
+        }
         match msg {
             Msg::Progress { task, phase, frac, detail } => {
-                // A closed tab's last jobs still report: nothing to show for them.
-                if let Some(id) = task.image_id()
-                    && !self.view.images().iter().any(|img| img.image_id == id)
-                {
-                    return;
-                }
                 let state = self.analysis_for(task);
                 if state.current.is_some() {
                     state.update_phase(phase, frac, detail);
@@ -3043,14 +3067,15 @@ impl App {
                 self.analysis.finish();
                 let id = image.image_id;
                 let path = image.path.clone();
-                let already_open = self.view.images().iter().any(|img| img.image_id == id);
+                let digest = image.sha256;
+                let already_open = self.tab_open(id);
                 // Adds a tab: the samples already open keep their analysis.
                 self.view.add_scratch(image);
                 self.invalidate_search();
                 if already_open {
                     // Тот же файл брошен второй раз: его вкладка выбрана;
                     // проба и предложение анализа — только если он ещё заперт.
-                    self.activate_sample(id);
+                    self.activate_sample_with(id, Some(digest));
                 } else {
                     self.kick_sample_probe(id, path);
                 }
@@ -3070,6 +3095,7 @@ impl App {
                 self.error = None;
                 self.view.remove_image_tab(image_id);
                 self.forget_image_state(image_id);
+                self.worker.send(Job::CloseImage { image_id });
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {
@@ -3109,7 +3135,7 @@ impl App {
                 self.view.set_functions_partial(image_id, rows);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
-                self.image_analysis(image_id).finish();
+                self.image_state_mut(image_id).finish();
                 self.view.set_image_meta(image_id, bits, base);
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
@@ -3130,6 +3156,9 @@ impl App {
             }
             Msg::FunctionIndexSaved { image_id } => {
                 tracing::debug!(image_id, "function index persist ack");
+            }
+            Msg::ImageClosed { image_id } => {
+                tracing::debug!(image_id, "worker released the image");
             }
             Msg::Snapshot { image_id, rva, snap } => {
                 // A finished snapshot is valid for its (image_id, rva) whoever asked
@@ -3173,7 +3202,7 @@ impl App {
                     }
                     None => {
                         self.view.set_functions_failed(image_id, err);
-                        self.image_analysis(image_id).finish();
+                        self.image_state_mut(image_id).finish();
                         self.kick_autoanalyze();
                         self.autoanalyze_settle(image_id);
                     }
@@ -3208,8 +3237,6 @@ impl App {
     }
 
     fn request_missing(&mut self) {
-        // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок.
-        self.worker.set_foreground(self.view.current_tab());
         let ids: Vec<u64> = self.view.images().iter().map(|img| img.image_id).collect();
         for id in ids {
             if self.hold_functions_load {
@@ -3251,6 +3278,7 @@ impl App {
                 prev_addr,
                 next_addr,
                 light: false,
+                background: false,
                 generation,
             });
         } else {
@@ -3287,19 +3315,21 @@ impl App {
     }
 
     /// Progress state of one image (functions discovery, autoanalyze, search).
-    fn image_analysis(&mut self, image_id: u64) -> &mut AnalysisState {
+    fn image_state_mut(&mut self, image_id: u64) -> &mut AnalysisState {
         self.image_analysis.entry(image_id).or_default()
     }
 
     /// Where a worker task reports: global for open / probe, per image otherwise.
     fn analysis_for(&mut self, task: crate::analysis::AnalysisTask) -> &mut AnalysisState {
-        use crate::analysis::AnalysisTask;
-        match task {
-            AnalysisTask::Open => &mut self.analysis,
-            AnalysisTask::Functions { image_id }
-            | AnalysisTask::Snapshot { image_id }
-            | AnalysisTask::Search { image_id } => self.image_analysis(image_id),
+        match task.image_id() {
+            None => &mut self.analysis,
+            Some(image_id) => self.image_state_mut(image_id),
         }
+    }
+
+    /// The image still has a tab: worker replies for it are worth keeping.
+    fn tab_open(&self, image_id: u64) -> bool {
+        self.view.images().iter().any(|img| img.image_id == image_id)
     }
 
     /// What the navigator strip shows: the current tab's activity, else the
@@ -3332,8 +3362,14 @@ impl App {
     }
 
     /// A project was (re)opened or closed: its tabs are gone, scratch tabs
-    /// keep their runs.
+    /// keep their runs. The worker releases the project's images too — an
+    /// unlocked sample is exactly one whose `LoadFunctions` opened it there.
     fn forget_project_state(&mut self) {
+        let closing: Vec<u64> =
+            self.analysis_unlocked.iter().copied().filter(|id| !is_scratch(*id)).collect();
+        for image_id in closing {
+            self.worker.send(Job::CloseImage { image_id });
+        }
         self.autoanalyze.retain(|id, _| is_scratch(*id));
         self.autoanalyze_inflight.retain(|(img, _)| is_scratch(*img));
         self.image_analysis.retain(|id, _| is_scratch(*id));
@@ -3361,7 +3397,7 @@ impl App {
             AutoanalyzeState { queue, total, done: 0, paused: false, autosave: total > 0 },
         );
         if total > 0 {
-            self.image_analysis(image_id).begin(
+            self.image_state_mut(image_id).begin(
                 crate::analysis::AnalysisTask::Snapshot { image_id },
                 crate::analysis::AnalysisPhase::Listing,
                 autoanalyze_detail(0, total),
@@ -3395,6 +3431,9 @@ impl App {
     }
 
     fn kick_autoanalyze_of(&mut self, image_id: u64, max_inflight: usize) {
+        // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок:
+        // задание само говорит, фоновое оно или нет.
+        let background = self.view.current_tab() != Some(image_id);
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
             return;
         };
@@ -3431,6 +3470,7 @@ impl App {
                         prev_addr: None,
                         next_addr: None,
                         light: true,
+                        background,
                         generation: 0,
                     });
                     // removed at i; do not advance i
@@ -3470,7 +3510,7 @@ impl App {
             return;
         };
         let frac = if total == 0 { 1.0 } else { done as f32 / total as f32 };
-        self.image_analysis(image_id).update_phase(
+        self.image_state_mut(image_id).update_phase(
             crate::analysis::AnalysisPhase::Listing,
             Some(frac),
             autoanalyze_detail(done, total),
@@ -3486,7 +3526,7 @@ impl App {
             Some(crate::analysis::AnalysisTask::Snapshot { .. })
         );
         if aa_running && !self.aa_active(image_id) {
-            self.image_analysis(image_id).finish();
+            self.image_state_mut(image_id).finish();
             self.maybe_autosave_after_autoanalyze(image_id);
         }
     }
@@ -3497,7 +3537,7 @@ impl App {
             self.image_analysis.get(&image_id).and_then(|s| s.current.as_ref()).map(|c| c.task),
             Some(crate::analysis::AnalysisTask::Search { .. })
         ) {
-            self.image_analysis(image_id).finish();
+            self.image_state_mut(image_id).finish();
         }
     }
 
@@ -4275,6 +4315,35 @@ fn search_should_send(
     }
 }
 
+/// Образ, о котором сообщение воркера, — для сообщений, создающих или
+/// меняющих состояние образа. `None` для общих: открытие, добавление /
+/// удаление в проекте, закрытие у воркера.
+fn msg_image(msg: &Msg) -> Option<u64> {
+    match msg {
+        Msg::Progress { task, .. } => task.image_id(),
+        Msg::SampleProbed { image_id, .. }
+        | Msg::FunctionsPartial { image_id, .. }
+        | Msg::Functions { image_id, .. }
+        | Msg::Snapshot { image_id, .. }
+        | Msg::Superseded { image_id, .. }
+        | Msg::Search { image_id, .. }
+        | Msg::SearchFailed { image_id, .. }
+        | Msg::Failed { image_id, .. }
+        | Msg::FunctionIndexSaved { image_id }
+        | Msg::Catalog { image_id, .. }
+        | Msg::CatalogFailed { image_id, .. }
+        | Msg::ListingChunk { image_id, .. }
+        | Msg::Renamed { image_id, .. }
+        | Msg::ListingChunkFailed { image_id, .. } => Some(*image_id),
+        Msg::OpenedProject { .. }
+        | Msg::OpenedScratch { .. }
+        | Msg::OpenFailed { .. }
+        | Msg::AddedImage { .. }
+        | Msg::RemovedImage { .. }
+        | Msg::ImageClosed { .. } => None,
+    }
+}
+
 /// Полоса навигатора: занятость текущей вкладки, иначе — общая (открытие
 /// проекта, проба образца). Фоновые вкладки на полосу не попадают.
 fn strip_analysis_of<'a>(
@@ -4667,6 +4736,11 @@ mod tests {
         assert!(!app.autoanalyze.contains_key(&a));
         assert_eq!(app.autoanalyze_inflight.len(), 0);
         assert!(!app.image_analysis.contains_key(&a));
+        assert!(!app.image_entry.contains_key(&a));
+
+        // The closed tab's last jobs still answer: none of them may create
+        // state for it — no rows, no snapshot slot, no strip entry.
+        let version = app.view.snapshots_version();
         app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
         assert!(!app.wants_animation(), "a late reply for a closed tab starts nothing");
         app.handle_msg(Msg::Progress {
@@ -4676,7 +4750,44 @@ mod tests {
             detail: "cfg 0x140001000".into(),
         });
         assert!(!app.wants_animation(), "…and neither does a late progress report");
+        app.handle_msg(Msg::Functions {
+            image_id: a,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            rows: six_rows(),
+        });
+        app.handle_msg(Msg::Failed { image_id: a, rva: None, err: "late".into() });
+        app.handle_msg(Msg::Failed { image_id: a, rva: Some(0x2000), err: "late".into() });
+        assert!(app.view.functions_of(a).is_none(), "a late function list creates no rows");
+        assert!(app.view.snapshot_of(a, 0x1000).is_none(), "a late snapshot is dropped");
+        assert!(app.view.snapshot_of(a, 0x2000).is_none(), "a late failure is dropped");
+        assert_eq!(app.view.snapshots_version(), version, "the map version is untouched");
         assert!(!app.image_analysis.contains_key(&a));
+        assert!(!app.image_entry.contains_key(&a));
+        assert!(!app.wants_animation());
+    }
+
+    #[test]
+    fn re_dropping_an_open_file_does_not_hash_it_again() {
+        // The worker just hashed the file to make its id: that digest proves
+        // the tab, so the UI thread must not read and SHA-256 it once more
+        // (here the path does not even exist — a re-read would warn).
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let digest = [0xabu8; 32];
+        let a = crate::view::scratch_image_id(&digest);
+        let mut tab = scratch_tab_id("no-such-a.exe", a);
+        tab.sha256 = digest;
+        app.analysis_unlocked.insert(a);
+        app.view.add_scratch(tab.clone());
+        app.view.add_scratch(scratch_tab_id("b.exe", crate::SCRATCH_ID_BASE | 2));
+
+        app.handle_msg(Msg::OpenedScratch { image: tab });
+        assert_eq!(app.view.current_tab(), Some(a), "its tab is selected");
+        assert_eq!(app.view.images().len(), 2);
+        assert!(app.checksum_warning.is_none(), "the fresh digest proves the file: no re-read");
+        assert!(app.toasts.is_empty(), "…so no «could not read» warning either");
     }
 
     /// Two real samples, opened one after the other without a project, both
@@ -4730,6 +4841,13 @@ mod tests {
         assert!(app.view.current_rva().is_some(), "each tab keeps its own position");
         assert!(app.view.select_tab(b));
         assert!(app.view.current_rva().is_some());
+
+        // Closing a tab releases the worker's slot for it; the other stays.
+        assert!(app.worker.is_open(a) && app.worker.is_open(b));
+        app.close_sample_tab(a);
+        pump(&mut app, &|app| !app.worker.is_open(a));
+        assert!(app.worker.is_open(b), "the open tab keeps its database");
+        assert_eq!(app.view.images().len(), 1);
     }
 
     #[test]

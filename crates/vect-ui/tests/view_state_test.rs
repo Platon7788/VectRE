@@ -496,7 +496,7 @@ fn parse_import_ref_accepts_mod_name_and_ordn_not_c_operators() {
 }
 
 #[test]
-fn catalog_is_per_image_and_clears_on_scratch_switch() {
+fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
     let mut view = ViewState::new();
     view.add_scratch(tab(1, "foo.exe", 0x1400_0000));
     assert!(view.needs_catalog_load(1));

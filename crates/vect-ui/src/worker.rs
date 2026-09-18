@@ -40,6 +40,10 @@ use crate::view::{
 pub struct Worker {
     jobs: Arc<JobInbox>,
     msgs: Receiver<Msg>,
+    /// Images the pool holds open (`LoadFunctions` … `CloseImage`) — tests
+    /// check that a closed tab's slot is really gone.
+    #[cfg(test)]
+    opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
 }
 
 pub enum Job {
@@ -54,6 +58,12 @@ pub enum Job {
     },
     RemoveImage {
         project: PathBuf,
+        image_id: u64,
+    },
+    /// Вкладка закрыта: забыть образ (salsa `Database` + `ImageInput`).
+    /// Id теперь на файл, и без этого каждый когда-либо открытый образец
+    /// сидел бы в памяти до конца сессии; `LoadFunctions` открывает заново.
+    CloseImage {
         image_id: u64,
     },
     /// Fast PE/minidump header probe — no function discovery.
@@ -85,6 +95,10 @@ pub enum Job {
         next_addr: Option<u64>,
         /// Skip decompile/xrefs — used by autoanalyze map fill.
         light: bool,
+        /// Light snapshot of a tab the user is not looking at: served after
+        /// everything else (see [`job_priority`]). The job carries this
+        /// itself, so no shared «current tab» state can lag behind the UI.
+        background: bool,
         /// Interactive generation; light/autoanalyze uses 0. An older full job
         /// still queued when a newer one arrives is purged and reported as
         /// `Msg::Superseded`; a completed result is always applied.
@@ -137,6 +151,10 @@ pub enum Msg {
         image: ImageTab,
     },
     RemovedImage {
+        image_id: u64,
+    },
+    /// `Job::CloseImage` done: the worker no longer holds the image.
+    ImageClosed {
         image_id: u64,
     },
     Functions {
@@ -248,13 +266,17 @@ pub enum JobPriority {
     Background = 3,
 }
 
-/// `foreground` — образ текущей вкладки: его светлые снимки (автоанализ)
-/// идут раньше снимков остальных вкладок, но по-прежнему после
-/// интерактивной работы (High) и поиска / каталога (Mid).
-pub fn job_priority(job: &Job, foreground: Option<u64>) -> JobPriority {
+/// Светлые снимки (автоанализ) текущей вкладки идут раньше снимков
+/// остальных вкладок (`background`), но по-прежнему после интерактивной
+/// работы (High) и поиска / каталога (Mid).
+pub fn job_priority(job: &Job) -> JobPriority {
     match job {
-        Job::Snapshot { light: true, generation: 0, image_id, .. } => {
-            if Some(*image_id) == foreground { JobPriority::Low } else { JobPriority::Background }
+        Job::Snapshot { light: true, generation: 0, background, .. } => {
+            if *background {
+                JobPriority::Background
+            } else {
+                JobPriority::Low
+            }
         }
         Job::PersistFunctionIndex { .. } => JobPriority::Low,
         Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
@@ -262,9 +284,6 @@ pub fn job_priority(job: &Job, foreground: Option<u64>) -> JobPriority {
         _ => JobPriority::High,
     }
 }
-
-/// `foreground` value meaning «no tab».
-const NO_IMAGE: u64 = u64::MAX;
 
 struct PriQueues {
     high: VecDeque<Job>,
@@ -283,8 +302,8 @@ impl PriQueues {
         }
     }
 
-    fn push(&mut self, job: Job, foreground: Option<u64>) {
-        match job_priority(&job, foreground) {
+    fn push(&mut self, job: Job) {
+        match job_priority(&job) {
             JobPriority::High => self.high.push_back(job),
             JobPriority::Mid => self.mid.push_back(job),
             JobPriority::Low => self.low.push_back(job),
@@ -308,9 +327,6 @@ struct JobInbox {
     closed: Mutex<bool>,
     /// Highest interactive (full) Snapshot generation enqueued; older ones skip.
     latest_interactive_gen: AtomicU64,
-    /// Image of the current tab ([`NO_IMAGE`] when none): decides where a
-    /// light snapshot lands when it is pushed (see [`job_priority`]).
-    foreground: AtomicU64,
     /// Purged jobs are reported here so the UI can drop their `Loading` slot.
     msgs: Sender<Msg>,
 }
@@ -322,20 +338,8 @@ impl JobInbox {
             cv: Condvar::new(),
             closed: Mutex::new(false),
             latest_interactive_gen: AtomicU64::new(0),
-            foreground: AtomicU64::new(NO_IMAGE),
             msgs,
         })
-    }
-
-    fn set_foreground(&self, image_id: Option<u64>) {
-        self.foreground.store(image_id.unwrap_or(NO_IMAGE), Ordering::Relaxed);
-    }
-
-    fn foreground(&self) -> Option<u64> {
-        match self.foreground.load(Ordering::Relaxed) {
-            NO_IMAGE => None,
-            id => Some(id),
-        }
     }
 
     fn push(&self, job: Job) {
@@ -359,7 +363,7 @@ impl JobInbox {
                     let _ = self.msgs.send(Msg::Superseded { image_id, rva });
                 }
             }
-            q.push(job, self.foreground());
+            q.push(job);
         }
         self.cv.notify_all();
     }
@@ -402,16 +406,22 @@ impl Worker {
                 })
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
         }
-        Self { jobs: inbox, msgs: msg_rx }
+        Self {
+            jobs: inbox,
+            msgs: msg_rx,
+            #[cfg(test)]
+            opened,
+        }
     }
 
     pub fn send(&self, job: Job) {
         self.jobs.push(job);
     }
 
-    /// Образ текущей вкладки — его автоанализ идёт раньше остальных вкладок.
-    pub fn set_foreground(&self, image_id: Option<u64>) {
-        self.jobs.set_foreground(image_id);
+    /// The pool still holds this image (its database answers snapshots / chunks).
+    #[cfg(test)]
+    pub fn is_open(&self, image_id: u64) -> bool {
+        self.opened.lock().expect("opened").contains_key(&image_id)
     }
 
     pub fn try_recv(&self) -> Option<Msg> {
@@ -483,6 +493,12 @@ fn handle_job(
                 Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             }
+        }
+        Job::CloseImage { image_id } => {
+            // Drop outside the lock: the database may be large.
+            let slot = opened.lock().expect("opened").remove(&image_id);
+            drop(slot);
+            Msg::ImageClosed { image_id }
         }
         Job::ProbeSample { image_id, path } => {
             let _ = emit_progress(
@@ -609,7 +625,17 @@ fn handle_job(
             }
             Msg::FunctionIndexSaved { image_id }
         }
-        Job::Snapshot { image_id, addr, rva, names, prev_addr, next_addr, light, generation } => {
+        Job::Snapshot {
+            image_id,
+            addr,
+            rva,
+            names,
+            prev_addr,
+            next_addr,
+            light,
+            background: _,
+            generation,
+        } => {
             if !light && generation < jobs.latest_interactive_gen.load(Ordering::Relaxed) {
                 return Msg::Superseded { image_id, rva };
             }
@@ -681,6 +707,7 @@ fn handle_job(
 }
 
 enum PanicFallback {
+    ImageClosed { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
     Renamed { image_id: u64, rva: u64 },
     OpenFailed,
@@ -883,6 +910,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::Open { .. } | Job::AddImage { .. } | Job::RemoveImage { .. } => {
             PanicFallback::OpenFailed
         }
+        Job::CloseImage { image_id } => PanicFallback::ImageClosed { image_id: *image_id },
         Job::ProbeSample { image_id, .. } => PanicFallback::SampleProbed(*image_id),
         Job::LoadFunctions { image_id, .. } => {
             PanicFallback::Failed { image_id: *image_id, rva: None }
@@ -909,6 +937,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
 impl PanicFallback {
     fn into_msg(self, err: String) -> Msg {
         match self {
+            Self::ImageClosed { image_id } => Msg::ImageClosed { image_id },
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }
@@ -1487,8 +1516,59 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: false,
             generation,
         }
+    }
+
+    /// First message that is not `Progress` and satisfies `want`.
+    fn recv_until(worker: &Worker, timeout: Duration, want: impl Fn(&Msg) -> bool) -> Option<Msg> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match recv_timeout(worker, deadline.saturating_duration_since(Instant::now())) {
+                Some(msg) if want(&msg) => return Some(msg),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn closing_an_image_releases_the_workers_slot() {
+        // Ids are per digest now: without a close, every sample ever opened
+        // would keep its salsa database resident for the whole session.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        let id = SCRATCH_IMAGE_ID;
+        worker.send(Job::LoadFunctions {
+            image_id: id,
+            path,
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        recv_until(&worker, Duration::from_secs(30), |m| matches!(m, Msg::Functions { .. }))
+            .expect("functions");
+        assert!(worker.is_open(id), "LoadFunctions keeps the image open for snapshots and chunks");
+
+        worker.send(Job::CloseImage { image_id: id });
+        let closed =
+            recv_until(&worker, Duration::from_secs(10), |m| matches!(m, Msg::ImageClosed { .. }))
+                .expect("ImageClosed");
+        assert!(matches!(closed, Msg::ImageClosed { image_id } if image_id == id));
+        assert!(!worker.is_open(id), "the slot (salsa db + image) is released");
+
+        worker.send(Job::ListingChunk { image_id: id, key: 0, names: BTreeMap::new() });
+        let reply = recv_timeout(&worker, Duration::from_secs(10)).expect("chunk reply");
+        assert!(
+            matches!(&reply, Msg::ListingChunkFailed { err, .. } if err == "image is not loaded"),
+            "a closed image answers like one never opened"
+        );
     }
 
     #[test]
@@ -1720,6 +1800,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: true,
+            background: false,
             generation: 0,
         });
         let msg = recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot reply");
@@ -1811,6 +1892,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: false,
             generation: 0,
         });
         let Msg::Snapshot { snap, .. } =
@@ -1855,6 +1937,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: false,
             generation: 0,
         });
         let Msg::Snapshot { snap, .. } =
@@ -1932,24 +2015,9 @@ mod tests {
     #[test]
     fn priority_queue_pops_high_before_low() {
         let mut q = PriQueues::new();
-        q.push(
-            Job::Snapshot {
-                image_id: 99,
-                addr: 0,
-                rva: 0,
-                names: BTreeMap::new(),
-                prev_addr: None,
-                next_addr: None,
-                light: true,
-                generation: 0,
-            },
-            Some(99),
-        );
-        q.push(
-            Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") },
-            Some(99),
-        );
-        q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") }, Some(99));
+        q.push(light_snapshot_of(99, 0, false));
+        q.push(Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") });
+        q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") });
         let kinds: Vec<_> = (0..3)
             .map(|_| match q.pop().expect("job") {
                 Job::Open { .. } => "open",
@@ -1988,17 +2056,8 @@ mod tests {
 
     #[test]
     fn job_priority_mapping() {
-        let low = Job::Snapshot {
-            image_id: 1,
-            addr: 0,
-            rva: 0,
-            names: BTreeMap::new(),
-            prev_addr: None,
-            next_addr: None,
-            light: true,
-            generation: 0,
-        };
-        assert_eq!(job_priority(&low, Some(1)), JobPriority::Low);
+        let low = light_snapshot_of(1, 0, false);
+        assert_eq!(job_priority(&low), JobPriority::Low);
         let mid = Job::Search {
             image_id: 1,
             seq: 1,
@@ -2008,14 +2067,9 @@ mod tests {
             overlay: BTreeMap::new(),
             names: BTreeMap::new(),
         };
-        assert_eq!(job_priority(&mid, Some(1)), JobPriority::Mid);
-        assert_eq!(
-            job_priority(&mid, Some(2)),
-            JobPriority::Mid,
-            "only light snapshots rank by tab"
-        );
+        assert_eq!(job_priority(&mid), JobPriority::Mid);
         let high = Job::Open { path: PathBuf::from("a.exe") };
-        assert_eq!(job_priority(&high, None), JobPriority::High);
+        assert_eq!(job_priority(&high), JobPriority::High);
         let high_snap = Job::Snapshot {
             image_id: 1,
             addr: 0,
@@ -2024,12 +2078,14 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: true,
             generation: 1,
         };
-        assert_eq!(job_priority(&high_snap, Some(2)), JobPriority::High);
+        assert_eq!(job_priority(&high_snap), JobPriority::High, "only light jobs rank by tab");
+        assert_eq!(job_priority(&Job::CloseImage { image_id: 1 }), JobPriority::High);
     }
 
-    fn light_snapshot_of(image_id: u64, rva: u64) -> Job {
+    fn light_snapshot_of(image_id: u64, rva: u64, background: bool) -> Job {
         Job::Snapshot {
             image_id,
             addr: 0x1400_0000 + rva,
@@ -2038,25 +2094,26 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: true,
+            background,
             generation: 0,
         }
     }
 
     #[test]
-    fn light_snapshots_of_the_foreground_image_go_before_other_images() {
+    fn background_light_snapshots_go_after_the_foreground_ones() {
         // Several samples at once: the tab the user looks at fills its map
         // first; other tabs' autoanalyze runs after it — and never ahead of
         // interactive work (High) or user-initiated search/catalog (Mid).
-        assert_eq!(job_priority(&light_snapshot_of(1, 0x10), Some(1)), JobPriority::Low);
-        assert_eq!(job_priority(&light_snapshot_of(2, 0x10), Some(1)), JobPriority::Background);
-        assert_eq!(job_priority(&light_snapshot_of(2, 0x10), None), JobPriority::Background);
+        // The job itself says which it is: no shared «current tab» state
+        // that could lag a frame behind the UI.
+        assert_eq!(job_priority(&light_snapshot_of(1, 0x10, false)), JobPriority::Low);
+        assert_eq!(job_priority(&light_snapshot_of(2, 0x10, true)), JobPriority::Background);
         assert!(JobPriority::Low < JobPriority::Background, "Background is the last queue");
 
         let (tx, _rx) = mpsc::channel();
         let inbox = JobInbox::new(tx);
-        inbox.set_foreground(Some(2));
-        inbox.push(light_snapshot_of(1, 0x10));
-        inbox.push(light_snapshot_of(2, 0x20));
+        inbox.push(light_snapshot_of(1, 0x10, true));
+        inbox.push(light_snapshot_of(2, 0x20, false));
         inbox.push(Job::PersistFunctionIndex {
             project: PathBuf::from("p.vectre"),
             image_id: 1,
