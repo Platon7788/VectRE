@@ -98,6 +98,11 @@ pub struct App {
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
+    /// Панели левой колонки по макету: «−» сворачивает до заголовка.
+    sections_collapsed: bool,
+    functions_collapsed: bool,
+    /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
+    analyzed_cache: Option<(u64, u64, usize)>,
     /// Last section row the user clicked (for row highlight).
     selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
@@ -218,6 +223,9 @@ impl App {
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
             nav_cache: NavCache::default(),
+            sections_collapsed: false,
+            functions_collapsed: false,
+            analyzed_cache: None,
             selected_section_va: None,
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
@@ -1616,47 +1624,80 @@ impl App {
                 .show(ui, |ui| self.empty_home(ui));
             return;
         }
-        // Sample catalog lives in the project hub modal only — no sidebar list.
-        // Clearer resize hit targets so splitters read as handles, not hairlines.
+        // Раскладка по макету владельца (2026-09-18): верхние ряды — вкладки,
+        // навигатор, чипы инструментов — идут ДО левой колонки, поэтому
+        // занимают всю ширину; колонка Секции/Функции начинается под ними.
         {
             let style = ui.style_mut();
             style.interaction.resize_grab_radius_side = 8.0;
             style.interaction.resize_grab_radius_corner = 10.0;
         }
-        egui::Panel::left("left_stack")
-            .exact_size(260.0)
+        egui::Panel::top("tabs_row")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.image_tabs(ui));
+        egui::Panel::top("nav_row")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.paint_ida_strip(ui));
+        egui::Panel::top("tools_row")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.paint_tools_strip(ui));
+
+        let left = egui::Panel::left("left_stack")
             .resizable(true)
             .default_size(260.0)
+            .min_size(160.0)
             .show_separator_line(true)
             .frame(
                 Frame::new()
                     .fill(ground())
-                    .inner_margin(Margin::symmetric(12, 10))
+                    .inner_margin(Margin::symmetric(8, 6))
                     .stroke(Stroke::new(1.0, hair())),
             )
-            .show(ui, |ui| {
-                egui::Panel::top("sections")
-                    .resizable(true)
-                    .default_size(150.0)
-                    .min_size(80.0)
-                    .show_separator_line(true)
-                    .frame(Frame::new().fill(ground()).inner_margin(Margin::symmetric(0, 0)))
-                    .show(ui, |ui| self.sections_pane(ui));
-                // Grip cue under the sections/functions split.
-                let full = ui.max_rect();
-                let y = ui.min_rect().min.y;
-                ui.painter().hline(full.x_range(), y + 1.0, Stroke::new(2.0, hair()));
-                let mid = full.center().x;
-                ui.painter().rect_filled(
-                    egui::Rect::from_center_size(egui::pos2(mid, y + 1.0), egui::vec2(28.0, 3.0)),
-                    CornerRadius::same(2),
-                    muted(),
-                );
-                self.functions(ui);
-            });
+            .show(ui, |ui| self.left_stack(ui));
+        // Вертикальный грип «• • •» на разделителе колонка │ контент.
+        let r = left.response.rect;
+        crate::shell::grip_dots(ui.painter(), egui::pos2(r.right(), r.center().y), false);
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
+    }
+
+    /// Левая колонка: Секции над Функциями, горизонтальный грип между ними.
+    /// Свёрнутая панель — только заголовок; вторая забирает всю высоту.
+    fn left_stack(&mut self, ui: &mut Ui) {
+        let header_h = crate::shell::PANEL_HEADER_H;
+        if self.functions_collapsed {
+            // Функции свёрнуты — их заголовок внизу, Секции получают всё.
+            egui::Panel::bottom("functions_collapsed")
+                .exact_size(header_h)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.functions_header(ui));
+            self.sections_pane(ui);
+            return;
+        }
+        if self.sections_collapsed {
+            egui::Panel::top("sections_collapsed")
+                .exact_size(header_h)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.sections_pane(ui));
+        } else {
+            let top = egui::Panel::top("sections")
+                .resizable(true)
+                .default_size(180.0)
+                .min_size(header_h + 40.0)
+                .show_separator_line(true)
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.sections_pane(ui));
+            let r = top.response.rect;
+            crate::shell::grip_dots(ui.painter(), egui::pos2(r.center().x, r.bottom()), true);
+        }
+        self.functions(ui);
     }
 
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
@@ -1807,7 +1848,7 @@ impl App {
             ));
         }
         if let Some(img) = self.view.current_image() {
-            parts.push(img.name.clone());
+            parts.push(format!("{} {}", self.locale().t(Key::StatusSample), img.name));
         }
         if let Some(row) = self.view.current_row() {
             parts.push(format!("{}  RVA {:X}", row.name, row.rva));
@@ -1818,7 +1859,10 @@ impl App {
     fn sections_pane(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.label(RichText::new(loc.t(Key::SectionsHeader)).size(11.0).color(muted()).strong());
+        crate::shell::panel_header(ui, loc.t(Key::SectionsHeader), &mut self.sections_collapsed);
+        if self.sections_collapsed {
+            return;
+        }
         let sections = self
             .view
             .current_tab()
@@ -1949,30 +1993,50 @@ impl App {
         }
     }
 
+    /// «Функции [всего/проанализировано]» с «−»; стрелки навигации — в чипах.
+    fn functions_header(&mut self, ui: &mut Ui) {
+        let loc = self.locale();
+        let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
+            (Some(id), Some(LoadState::Ready(rows))) => (rows.len(), self.analyzed_count(id)),
+            _ => (0, 0),
+        };
+        let title = crate::shell::functions_header_text(loc.t(Key::SymbolsHeader), total, analyzed);
+        crate::shell::panel_header(ui, &title, &mut self.functions_collapsed);
+    }
+
+    /// Сколько функций образа имеют снимок Ready (light или full). Считается
+    /// один раз на версию карты снимков — не на каждый кадр.
+    fn analyzed_count(&mut self, image_id: u64) -> usize {
+        let version = self.view.snapshots_version();
+        if let Some((id, v, n)) = self.analyzed_cache
+            && id == image_id
+            && v == version
+        {
+            return n;
+        }
+        let n = match self.view.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => rows
+                .iter()
+                .filter(|r| {
+                    matches!(self.view.snapshot_of(image_id, r.rva), Some(LoadState::Ready(_)))
+                })
+                .count(),
+            _ => 0,
+        };
+        self.analyzed_cache = Some((image_id, version, n));
+        n
+    }
+
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(loc.t(Key::SymbolsHeader)).size(11.0).color(muted()).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fwd = ui
-                    .add_enabled(self.view.can_nav_forward(), egui::Button::new(">").frame(false))
-                    .on_hover_text(loc.t(Key::NavForward));
-                let back = ui
-                    .add_enabled(self.view.can_nav_back(), egui::Button::new("<").frame(false))
-                    .on_hover_text(loc.t(Key::NavBack));
-                if back.clicked() {
-                    let _ = self.view.nav_back();
-                }
-                if fwd.clicked() {
-                    let _ = self.view.nav_forward();
-                }
-            });
-        });
+        self.functions_header(ui);
+        if self.functions_collapsed {
+            return;
+        }
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
         let mut clicked = None;
-        let mut shown = 0usize;
         let mut total = 0usize;
         let mut sort = self.function_sort;
         match self.view.current_functions() {
@@ -2015,9 +2079,19 @@ impl App {
                     };
                     if sort.asc { ord } else { ord.reverse() }
                 });
-                shown = idxs.len();
+                let shown = idxs.len();
                 let filtered_owned: Vec<crate::view::FunctionRow> =
                     idxs.iter().map(|&i| rows[i].clone()).collect();
+                // Фильтр — над таблицей: таблица забирает всю высоту панели, и
+                // всё, что рисуется после неё, оказывается за краем.
+                crate::vtable::filter_bar(
+                    ui,
+                    loc.t(Key::FunctionsFilterHint),
+                    &mut self.function_filter,
+                    shown,
+                    total,
+                );
+                ui.add_space(4.0);
                 if filtered_owned.is_empty() {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 } else {
@@ -2079,20 +2153,6 @@ impl App {
             self.view.select_function(rva);
         }
 
-        ui.add_space(4.0);
-        crate::vtable::filter_bar(
-            ui,
-            loc.t(Key::FunctionsFilterHint),
-            &mut self.function_filter,
-            shown,
-            total,
-        );
-        ui.add_space(4.0);
-        let sep = ui.available_rect_before_wrap();
-        let y = sep.min.y;
-        ui.painter().hline(sep.x_range(), y, Stroke::new(1.0, hair()));
-        ui.add_space(6.0);
-
         let meta = match (self.view.current_functions(), self.view.current_image()) {
             (Some(LoadState::Ready(_)), Some(img)) if total > 0 => {
                 loc.functions_meta(total, &bits_label(img.bits))
@@ -2104,9 +2164,7 @@ impl App {
     }
 
     fn workspace(&mut self, ui: &mut Ui) {
-        self.image_tabs(ui);
-        self.paint_tools_strip(ui);
-        self.paint_ida_strip(ui);
+        // Вкладки, навигатор и чипы — в `analysis_shell`, на всю ширину.
         // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
 
         let mut behavior = PaneBehavior {
@@ -2152,34 +2210,44 @@ impl App {
         }
     }
 
-    /// Compact Graph / Hex / Xrefs toggles above the IDA coverage strip.
+    /// Полоска инструментов по макету: под навигатором, на всю ширину,
+    /// текстовые чипы. Сначала стрелки навигации, в конце — пауза автоанализа.
     fn paint_tools_strip(&mut self, ui: &mut Ui) {
         // Enable whenever a sample tab is open — not only when a .vectre project
         // path exists (scratch / single-file sessions still need Graph/Hex/Xrefs).
         let enabled = self.view.current_tab().is_some();
-        let tokens = &vect_theme::NXT_DARK;
         let loc = self.locale();
         Frame::new()
             .fill(chrome_bg())
             .inner_margin(Margin::symmetric(8, 4))
             .stroke(Stroke::new(1.0, hair()))
             .show(ui, |ui| {
-                // Fill the same horizontal span as the coverage strip below.
                 let w = ui.available_width();
                 ui.set_min_width(w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let graph_on = self.graph_open && !self.graph_minimized;
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip_icon(
                         ui,
-                        egui_material_icons::icons::ICON_ACCOUNT_TREE,
-                        graph_on,
-                        enabled,
-                        tokens.accent.to_color32(),
-                        loc.t(Key::PaneGraph),
-                        "F3",
-                        loc.t(Key::SampleLockedHint),
+                        egui_material_icons::icons::ICON_ARROW_BACK,
+                        false,
+                        enabled && self.view.can_nav_back(),
+                        &format!("{} (Alt+←)", loc.t(Key::NavBack)),
                     ) {
+                        let _ = self.view.nav_back();
+                    }
+                    if crate::shell::tool_chip_icon(
+                        ui,
+                        egui_material_icons::icons::ICON_ARROW_FORWARD,
+                        false,
+                        enabled && self.view.can_nav_forward(),
+                        &format!("{} (Alt+→)", loc.t(Key::NavForward)),
+                    ) {
+                        let _ = self.view.nav_forward();
+                    }
+                    ui.add_space(6.0);
+
+                    let graph_on = self.graph_open && !self.graph_minimized;
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneGraph), graph_on, enabled, "F3") {
                         if graph_on {
                             self.graph_open = false;
                         } else {
@@ -2188,16 +2256,7 @@ impl App {
                         }
                     }
                     let c_on = self.c_open && !self.c_minimized;
-                    if tool_strip_btn(
-                        ui,
-                        egui_material_icons::icons::ICON_CODE,
-                        c_on,
-                        enabled,
-                        tokens.hero_crest.to_color32(),
-                        loc.t(Key::PaneC),
-                        "F6",
-                        loc.t(Key::SampleLockedHint),
-                    ) {
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneC), c_on, enabled, "F6") {
                         if c_on {
                             self.c_open = false;
                         } else {
@@ -2205,93 +2264,75 @@ impl App {
                             self.c_minimized = false;
                         }
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_MEMORY,
+                        loc.t(Key::PaneHex),
                         self.hex_open,
                         enabled,
-                        tokens.warn.to_color32(),
-                        loc.t(Key::PaneHex),
                         "F4",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.hex_open = !self.hex_open;
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_ALT_ROUTE,
+                        loc.t(Key::AnalysisPhaseXrefs),
                         self.xrefs_open,
                         enabled,
-                        tokens.ok.to_color32(),
-                        loc.t(Key::XrefsHeader),
                         "F5",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.xrefs_open = !self.xrefs_open;
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_INPUT,
+                        loc.t(Key::PaneImports),
                         self.imports_open,
                         enabled,
-                        tokens.ok.to_color32(),
-                        loc.t(Key::PaneImports),
                         "",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.imports_open = !self.imports_open;
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_OUTPUT,
+                        loc.t(Key::PaneExports),
                         self.exports_open,
                         enabled,
-                        tokens.warn.to_color32(),
-                        loc.t(Key::PaneExports),
                         "",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.exports_open = !self.exports_open;
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_LAYERS,
+                        loc.t(Key::PaneLocalTypes),
                         self.types_open,
                         enabled,
-                        tokens.accent.to_color32(),
-                        loc.t(Key::PaneLocalTypes),
                         "",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.types_open = !self.types_open;
                     }
-                    // Пауза/продолжить автоанализ — только пока он идёт: очередь
-                    // или in-flight не пусты.
-                    let aa_active =
-                        !self.autoanalyze_queue.is_empty() || !self.autoanalyze_inflight.is_empty();
-                    let (icon, tip) = if self.autoanalyze_paused {
-                        (egui_material_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
-                    } else {
-                        (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
-                    };
-                    if tool_strip_btn(
-                        ui,
-                        icon,
-                        self.autoanalyze_paused,
-                        enabled && aa_active,
-                        tokens.warn.to_color32(),
-                        tip,
-                        "",
-                        loc.t(Key::SampleLockedHint),
-                    ) {
-                        let paused = !self.autoanalyze_paused;
-                        self.set_autoanalyze_paused(paused);
-                    }
-                    // Spacer keeps the strip full-width while we add more tools later.
-                    ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().max(0.0), 26.0),
-                        Sense::hover(),
-                    );
+
+                    // Пауза/продолжить автоанализ — справа, только пока он идёт.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let aa_active = !self.autoanalyze_queue.is_empty()
+                            || !self.autoanalyze_inflight.is_empty();
+                        let (icon, tip) = if self.autoanalyze_paused {
+                            (
+                                egui_material_icons::icons::ICON_PLAY_ARROW,
+                                loc.t(Key::AutoanalyzeResume),
+                            )
+                        } else {
+                            (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
+                        };
+                        if crate::shell::tool_chip_icon(
+                            ui,
+                            icon,
+                            self.autoanalyze_paused,
+                            enabled && aa_active,
+                            tip,
+                        ) {
+                            let paused = !self.autoanalyze_paused;
+                            self.set_autoanalyze_paused(paused);
+                        }
+                    });
                 });
             });
     }
@@ -2605,8 +2646,9 @@ impl App {
                 }
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
-                // Live fill while discovery is still naming functions.
-                self.view.set_functions(image_id, rows, None);
+                // Live fill while discovery is still naming functions. The image
+                // is not in the worker's `opened` yet: no snapshots until `Functions`.
+                self.view.set_functions_partial(image_id, rows);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.analysis.finish();
@@ -3657,63 +3699,6 @@ fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
         SearchMode::Pattern => Key::SearchModePattern,
         SearchMode::Comment => Key::SearchModeComment,
     })
-}
-
-// Долг cleanup 2026-09-18: параметры кнопки надо свернуть в структуру,
-// это отдельная правка.
-#[allow(clippy::too_many_arguments)]
-fn tool_strip_btn(
-    ui: &mut Ui,
-    icon: egui_material_icons::MaterialIcon,
-    on: bool,
-    enabled: bool,
-    on_color: Color32,
-    tip: &str,
-    shortcut: &str,
-    need_sample: &str,
-) -> bool {
-    let fg = if !enabled {
-        Color32::from_rgba_unmultiplied(muted().r(), muted().g(), muted().b(), 90)
-    } else if on {
-        on_color
-    } else {
-        muted()
-    };
-    let fill = if on && enabled {
-        Color32::from_rgba_unmultiplied(on_color.r(), on_color.g(), on_color.b(), 40)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let text =
-        RichText::new(icon.codepoint).font(egui::FontId::new(16.0, icon.font_family())).color(fg);
-    let resp = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(text)
-                .fill(fill)
-                .stroke(Stroke::new(
-                    1.0,
-                    if on && enabled {
-                        Color32::from_rgba_unmultiplied(
-                            on_color.r(),
-                            on_color.g(),
-                            on_color.b(),
-                            120,
-                        )
-                    } else {
-                        hair()
-                    },
-                ))
-                .min_size(egui::vec2(28.0, 26.0)),
-        )
-        .on_hover_text(if !enabled {
-            need_sample.to_owned()
-        } else if shortcut.is_empty() {
-            tip.to_owned()
-        } else {
-            format!("{tip} ({shortcut})")
-        });
-    enabled && resp.clicked()
 }
 
 #[cfg(test)]

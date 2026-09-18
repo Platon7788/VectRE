@@ -264,6 +264,10 @@ pub struct ViewState {
     /// Растёт при любом изменении карты снимков или списков функций —
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,
+    /// Образы, чей список функций ещё частичный (discovery идёт): снимков для
+    /// них не просим — образ ещё не открыт у воркера, и ответ был бы
+    /// «image is not loaded» навсегда.
+    functions_partial: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
@@ -349,6 +353,7 @@ impl ViewState {
         self.current_rva.remove(&image_id);
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
+        self.functions_partial.remove(&image_id);
         self.touch_map();
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
@@ -430,12 +435,28 @@ impl ViewState {
         self.touch_map();
     }
 
+    /// Частичный список (discovery ещё идёт): строки показываются, функция
+    /// выбирается, но снимки не запрашиваются до [`set_functions`](Self::set_functions).
+    pub fn set_functions_partial(&mut self, image_id: u64, rows: Vec<FunctionRow>) {
+        self.functions_partial.insert(image_id);
+        self.set_functions(image_id, rows, None);
+        self.functions_partial.insert(image_id);
+    }
+
     pub fn set_functions(
         &mut self,
         image_id: u64,
         rows: Vec<FunctionRow>,
         prefer_entry: Option<u64>,
     ) {
+        if self.functions_partial.remove(&image_id) {
+            // Отказы, полученные пока образ ещё не был открыт у воркера, — не
+            // приговор функции: слот освобождается и будет запрошен заново.
+            self.snapshots.retain(|&(id, _), state| {
+                !(id == image_id
+                    && matches!(state, LoadState::Failed(e) if e == "image is not loaded"))
+            });
+        }
         if let std::collections::btree_map::Entry::Vacant(e) = self.current_rva.entry(image_id) {
             let rva = prefer_entry
                 .and_then(|entry| rows.iter().find(|r| r.addr == entry).map(|r| r.rva))
@@ -692,6 +713,9 @@ impl ViewState {
 
     pub fn needs_snapshot(&self) -> Option<(u64, u64, u64)> {
         let image_id = self.current_tab?;
+        if self.functions_partial.contains(&image_id) {
+            return None;
+        }
         let rva = *self.current_rva.get(&image_id)?;
         let row = self.current_row()?;
         match self.snapshots.get(&(image_id, rva)) {

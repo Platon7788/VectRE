@@ -594,3 +594,39 @@ fn snapshots_version_bumps_on_every_map_change_and_not_on_selection() {
     view.remove_image_tab(1);
     assert!(view.snapshots_version() > v5);
 }
+
+#[test]
+fn no_snapshot_is_asked_while_the_function_list_is_still_partial() {
+    // Гонка пула: discovery ещё идёт на одном потоке воркера, образ ещё не в
+    // `opened`, а UI уже выбрал первую функцию из частичного списка и просил
+    // снимок → «image is not loaded» навсегда. Пока список частичный —
+    // снимков не просим; финальный список снимает запрет.
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
+    assert_eq!(view.current_rva(), Some(0x1000), "the live fill still selects a function");
+    assert_eq!(view.needs_snapshot(), None, "…but does not ask for its snapshot yet");
+
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+        None,
+    );
+    assert_eq!(view.needs_snapshot().map(|(_, _, rva)| rva), Some(0x1000));
+}
+
+#[test]
+fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
+    view.set_snapshot_failed(1, 0x1000, "image is not loaded");
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
+    assert_eq!(
+        view.needs_snapshot().map(|(_, _, rva)| rva),
+        Some(0x1000),
+        "a failure caused by the race is not terminal"
+    );
+}

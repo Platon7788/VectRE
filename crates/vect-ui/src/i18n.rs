@@ -298,6 +298,7 @@ pub enum Key {
     PaneLocalTypes,
     AutoanalyzePause,
     AutoanalyzeResume,
+    StatusSample,
     ColOrdinal,
     ColLibrary,
     ColSize,
@@ -497,6 +498,7 @@ impl Key {
         Self::PaneLocalTypes,
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
+        Self::StatusSample,
         Self::ColOrdinal,
         Self::ColLibrary,
         Self::ColSize,
@@ -773,6 +775,7 @@ impl Key {
             Self::PaneLocalTypes => ("Локальные типы", "Local Types"),
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
+            Self::StatusSample => ("образец:", "cur.sample:"),
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
             Self::ColLibrary => ("БИБЛИОТЕКА", "LIBRARY"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
@@ -843,7 +846,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 193);
+        assert_eq!(Key::ALL.len(), 194);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

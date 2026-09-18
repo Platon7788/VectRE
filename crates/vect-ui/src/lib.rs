@@ -27,6 +27,7 @@ mod panic_hook;
 mod project_modal;
 mod sample_probe;
 mod settings;
+mod shell;
 mod status_bar;
 mod theme;
 mod tiles;
