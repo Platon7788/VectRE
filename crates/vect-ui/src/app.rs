@@ -476,11 +476,11 @@ impl App {
                 self.project_modal.rename_to.clear();
             }
             ProjectAction::AddSample => {
-                if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
-                    if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
-                        tracing::info!(path = %path.display(), "hub: add sample");
-                        self.queue_add_image(project, path);
-                    }
+                if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir())
+                    && let Some(project) = self.view.project_path().map(Path::to_path_buf)
+                {
+                    tracing::info!(path = %path.display(), "hub: add sample");
+                    self.queue_add_image(project, path);
                 }
             }
             ProjectAction::AddSamples => {
@@ -761,11 +761,8 @@ impl App {
         let mut click: Option<u32> = None;
         let title = match self.view.current_row() {
             Some(row) => {
-                let name = if row.name.is_empty() {
-                    format!("{:#x}", row.addr)
-                } else {
-                    row.name.clone()
-                };
+                let name =
+                    if row.name.is_empty() { format!("{:#x}", row.addr) } else { row.name.clone() };
                 format!("{}:{:#x} - {}", name, row.addr, locale.t(Key::PaneC))
             }
             None => locale.t(Key::PaneC).to_owned(),
@@ -786,11 +783,7 @@ impl App {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     &title,
-                    crate::modal::TitleOpts {
-                        area_id,
-                        show_minimize: true,
-                        minimized,
-                    },
+                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
                 );
                 if hit.close {
                     is_open = false;
@@ -799,17 +792,15 @@ impl App {
                     toggle_min = true;
                 }
                 if !minimized {
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            c_pane(
-                                ui,
-                                &self.view,
-                                locale,
-                                &mut click,
-                                self.sample_analysis_open(self.view.current_tab()),
-                            );
-                        });
+                    Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                        c_pane(
+                            ui,
+                            &self.view,
+                            locale,
+                            &mut click,
+                            self.sample_analysis_open(self.view.current_tab()),
+                        );
+                    });
                 }
             },
         );
@@ -997,12 +988,12 @@ impl App {
         );
         self.import_filter = filter;
         self.import_sort = sort;
-        if let Some(lib) = out.toggle_lib {
-            if let Some(id) = self.view.current_tab() {
-                let set = self.import_collapsed.entry(id).or_default();
-                if !set.remove(&lib) {
-                    set.insert(lib);
-                }
+        if let Some(lib) = out.toggle_lib
+            && let Some(id) = self.view.current_tab()
+        {
+            let set = self.import_collapsed.entry(id).or_default();
+            if !set.remove(&lib) {
+                set.insert(lib);
             }
         }
         if let Some(addr) = out.selected {
@@ -1319,13 +1310,11 @@ impl App {
             self.analysis_unlocked.insert(id);
             tracing::info!(image_id = id, autoanalyze, "sample analysis unlocked");
         }
-        if autoanalyze {
-            if let Some(id) = image_id {
-                if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
-                    self.enqueue_autoanalyze(id);
-                } else {
-                    self.pending_autoanalyze = Some(id);
-                }
+        if autoanalyze && let Some(id) = image_id {
+            if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
+                self.enqueue_autoanalyze(id);
+            } else {
+                self.pending_autoanalyze = Some(id);
             }
         }
     }
@@ -1698,18 +1687,16 @@ impl App {
                 if ui
                     .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenProject)))
                     .clicked()
+                    && let Some(path) = pick_vectre_file(&self.settings.resolved_projects_dir())
                 {
-                    if let Some(path) = pick_vectre_file(&self.settings.resolved_projects_dir()) {
-                        self.queue_open(path);
-                    }
+                    self.queue_open(path);
                 }
                 if ui
                     .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenFile)))
                     .clicked()
+                    && let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir())
                 {
-                    if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir()) {
-                        self.queue_open(path);
-                    }
+                    self.queue_open(path);
                 }
             });
 
@@ -2358,10 +2345,7 @@ impl App {
 
     fn image_tabs(&mut self, ui: &mut Ui) {
         let current = self.view.current_tab();
-        let project_tip = self
-            .view
-            .project_path()
-            .map(|p| p.display().to_string());
+        let project_tip = self.view.project_path().map(|p| p.display().to_string());
         let tabs: Vec<(u64, String, &'static str, bool, String)> = self
             .view
             .images()
@@ -2372,13 +2356,7 @@ impl App {
                     ImageKind::Minidump => "dmp",
                 };
                 let unlocked = self.analysis_unlocked.contains(&img.image_id);
-                (
-                    img.image_id,
-                    img.name.clone(),
-                    kind,
-                    unlocked,
-                    img.path.display().to_string(),
-                )
+                (img.image_id, img.name.clone(), kind, unlocked, img.path.display().to_string())
             })
             .collect();
         Frame::new()
@@ -2416,7 +2394,7 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     // Name / kind activate the tab — do NOT put Sense::click on the
                                     // whole Frame (that overlays the × and kills hover + clicks).
-                                                                        let title_tip = match project_tip.as_ref() {
+                                    let title_tip = match project_tip.as_ref() {
                                         Some(proj) => format!("{proj}\n{sample_path}"),
                                         None => sample_path.clone(),
                                     };
@@ -2443,8 +2421,10 @@ impl App {
                                     // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
                                     // chrome does not reflow.
                                     let close_size = egui::vec2(24.0, 24.0);
-                                    let (close_rect, close) = ui.allocate_exact_size(close_size, Sense::click());
-                                    let close = close.on_hover_text(self.locale().t(Key::CloseTabTitle));
+                                    let (close_rect, close) =
+                                        ui.allocate_exact_size(close_size, Sense::click());
+                                    let close =
+                                        close.on_hover_text(self.locale().t(Key::CloseTabTitle));
                                     let glyph = if close.hovered() { 20.0 } else { 16.0 };
                                     let icon = egui_material_icons::icons::ICON_CLOSE;
                                     ui.painter().text(
@@ -2457,7 +2437,6 @@ impl App {
                                     if close.clicked() {
                                         close_id = Some(*id);
                                     }
-
                                 });
                             });
                         if on {
@@ -2484,8 +2463,9 @@ impl App {
     }
 
     fn poll_worker(&mut self) {
-        // Drain once per frame, coalesce Progress (keep latest per task) and
-        // keep only the newest Snapshot gen per (image_id, rva).
+        // Drain once per frame and coalesce Progress (keep the latest per task).
+        // Snapshots are not coalesced: a light and a full result for the same
+        // rva may share a batch, and the full one must never lose to the light.
         let mut batch = Vec::new();
         while let Some(msg) = self.worker.try_recv() {
             batch.push(msg);
@@ -2495,32 +2475,17 @@ impl App {
         }
         use std::collections::HashMap;
         let mut progress: HashMap<crate::analysis::AnalysisTask, usize> = HashMap::new();
-        let mut snaps: HashMap<(u64, u64), usize> = HashMap::new();
         for (i, msg) in batch.iter().enumerate() {
-            match msg {
-                Msg::Progress { task, .. } => {
-                    progress.insert(*task, i);
-                }
-                Msg::Snapshot { image_id, rva, .. } => {
-                    snaps.insert((*image_id, *rva), i);
-                }
-                _ => {}
+            if let Msg::Progress { task, .. } = msg {
+                progress.insert(*task, i);
             }
         }
         let mut skip = std::collections::HashSet::new();
         for (i, msg) in batch.iter().enumerate() {
-            match msg {
-                Msg::Progress { task, .. } => {
-                    if progress.get(task).copied() != Some(i) {
-                        skip.insert(i);
-                    }
-                }
-                Msg::Snapshot { image_id, rva, .. } => {
-                    if snaps.get(&(*image_id, *rva)).copied() != Some(i) {
-                        skip.insert(i);
-                    }
-                }
-                _ => {}
+            if let Msg::Progress { task, .. } = msg
+                && progress.get(task).copied() != Some(i)
+            {
+                skip.insert(i);
             }
         }
         for (i, msg) in batch.into_iter().enumerate() {
@@ -2561,11 +2526,11 @@ impl App {
                 self.sample_offer = None;
                 self.hold_functions_load = false;
                 self.pending_autoanalyze = None;
-                if let Some(id) = self.pending_hub_sample.take() {
-                    if let Some(img) = images.into_iter().find(|img| img.image_id == id) {
-                        self.view.push_image_ex(img, true);
-                        self.activate_sample(id);
-                    }
+                if let Some(id) = self.pending_hub_sample.take()
+                    && let Some(img) = images.into_iter().find(|img| img.image_id == id)
+                {
+                    self.view.push_image_ex(img, true);
+                    self.activate_sample(id);
                 }
             }
             Msg::OpenedScratch { image } => {
@@ -2631,10 +2596,10 @@ impl App {
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
-                if let Some(offer) = self.sample_offer.as_mut() {
-                    if offer.image_id == image_id {
-                        offer.function_count = Some(n);
-                    }
+                if let Some(offer) = self.sample_offer.as_mut()
+                    && offer.image_id == image_id
+                {
+                    offer.function_count = Some(n);
                 }
                 if self.settings.application.autosave_functions_after_discover {
                     self.persist_function_index(image_id);
@@ -2649,15 +2614,10 @@ impl App {
             Msg::FunctionIndexSaved { image_id } => {
                 tracing::debug!(image_id, "function index persist ack");
             }
-            Msg::Snapshot { image_id, rva, snap, generation } => {
+            Msg::Snapshot { image_id, rva, snap } => {
+                // A finished snapshot is valid for its (image_id, rva) whoever asked
+                // for it; dropping it by generation only threw away work (b507de0).
                 let light = snap.light;
-                if !light && generation != self.snapshot_gen {
-                    // Stale interactive result after the user moved on.
-                    self.view.clear_snapshot_if_loading(image_id, rva);
-                    self.view.clear_full_upgrade_pending(image_id, rva);
-                    self.kick_autoanalyze();
-                    return;
-                }
                 self.view.set_snapshot(image_id, rva, snap);
                 if light {
                     // Autoanalyze map fill: keep the strip alive until the queue drains.
@@ -2691,12 +2651,14 @@ impl App {
                     self.view.set_search_failed(err);
                 }
             }
+            Msg::Superseded { image_id, rva } => {
+                // The job behind this slot is gone; forget the slot so the next
+                // visit asks again (F7 in docs/superpowers/plans/2026-09-18-stage-cleanup.md).
+                self.view.clear_snapshot_if_loading(image_id, rva);
+                self.view.clear_full_upgrade_pending(image_id, rva);
+                self.kick_autoanalyze();
+            }
             Msg::Failed { image_id, rva, err } => {
-                if err == "__superseded__" {
-                    // Older interactive Snapshot dropped — keep current view.
-                    self.kick_autoanalyze();
-                    return;
-                }
                 match rva {
                     Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
                     None => self.view.set_functions_failed(image_id, err),
@@ -3020,13 +2982,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             }
             Pane::Hex => {
                 Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    hex_pane(
-                        ui,
-                        self.view,
-                        self.locale,
-                        &mut self.click_hex,
-                        self.analysis_open,
-                    )
+                    hex_pane(ui, self.view, self.locale, &mut self.click_hex, self.analysis_open)
                 });
             }
         }
@@ -3271,17 +3227,15 @@ fn c_pane(
                             let resp = egui_extras::syntax_highlighting::code_view_ui(
                                 ui, &theme, body, "c",
                             );
-                            if resp.clicked() {
-                                if let Some(pos) = resp.interact_pointer_pos() {
-                                    let row_h = ui
-                                        .text_style_height(&egui::TextStyle::Monospace)
-                                        .max(1.0);
-                                    let displayed = ((pos.y - resp.rect.top()) / row_h)
-                                        .floor()
-                                        .max(0.0) as usize;
-                                    // Body-only view: display row 0 → body line 1.
-                                    *click = Some(displayed as u32 + 1);
-                                }
+                            if resp.clicked()
+                                && let Some(pos) = resp.interact_pointer_pos()
+                            {
+                                let row_h =
+                                    ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+                                let displayed =
+                                    ((pos.y - resp.rect.top()) / row_h).floor().max(0.0) as usize;
+                                // Body-only view: display row 0 → body line 1.
+                                *click = Some(displayed as u32 + 1);
                             }
                         });
                 });
@@ -3368,11 +3322,11 @@ fn cfg_edge_color(kind: crate::view::CfgEdgeKind) -> egui::Color32 {
     }
 }
 
-fn block_lines<'a>(
-    insns: &'a [crate::view::ListingInsn],
+fn block_lines(
+    insns: &[crate::view::ListingInsn],
     start: u64,
     end: u64,
-) -> Vec<&'a crate::view::ListingInsn> {
+) -> Vec<&crate::view::ListingInsn> {
     insns.iter().filter(|i| i.addr >= start && i.addr < end).take(CFG_MAX_LINES).collect()
 }
 
@@ -3637,6 +3591,9 @@ fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
     })
 }
 
+// Долг cleanup 2026-09-18: параметры кнопки надо свернуть в структуру,
+// это отдельная правка.
+#[allow(clippy::too_many_arguments)]
 fn tool_strip_btn(
     ui: &mut Ui,
     icon: egui_material_icons::MaterialIcon,
@@ -3776,6 +3733,59 @@ mod tests {
         .drop_without_applying_deltas();
         assert!(app.project_open);
         assert_eq!(app.nav.selected, NavItem::Workspace);
+    }
+
+    #[test]
+    fn a_superseded_snapshot_is_requested_again_when_the_user_returns() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let a = main_row();
+        let b =
+            crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone(), b.clone()], None);
+
+        assert!(app.view.select_function(a.rva));
+        app.request_missing();
+        assert!(matches!(
+            app.view.snapshot_of(crate::SCRATCH_IMAGE_ID, a.rva),
+            Some(LoadState::Loading)
+        ));
+
+        assert!(app.view.select_function(b.rva));
+        app.request_missing();
+        // The worker reports A's job as superseded by B's newer generation.
+        app.handle_msg(Msg::Superseded { image_id: crate::SCRATCH_IMAGE_ID, rva: a.rva });
+
+        assert!(app.view.select_function(a.rva));
+        assert_eq!(
+            app.view.needs_snapshot().map(|(_, _, rva)| rva),
+            Some(a.rva),
+            "A must be asked for again, not stuck in Loading"
+        );
+    }
+
+    #[test]
+    fn a_superseded_light_upgrade_is_requested_again() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let a = main_row();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone()], None);
+        app.view.set_snapshot(crate::SCRATCH_IMAGE_ID, a.rva, light_snapshot());
+
+        assert!(app.view.select_function(a.rva));
+        app.request_missing(); // marks full_upgrade_pending, sends gen 1
+        assert_eq!(app.view.needs_snapshot(), None, "pending upgrade is not re-asked");
+
+        app.handle_msg(Msg::Superseded { image_id: crate::SCRATCH_IMAGE_ID, rva: a.rva });
+        assert_eq!(
+            app.view.needs_snapshot().map(|(_, _, rva)| rva),
+            Some(a.rva),
+            "after Superseded the light slot must ask for its upgrade again"
+        );
     }
 
     #[test]
@@ -3955,6 +3965,14 @@ mod tests {
         crate::view::FunctionRow::folded(0x1400_1000, 0x1400_0000, Some("main"), None, None)
     }
 
+    fn light_snapshot() -> crate::view::FunctionSnapshot {
+        crate::view::FunctionSnapshot {
+            light: true,
+            listing: "light list".into(),
+            ..Default::default()
+        }
+    }
+
     fn hit(preview: &str) -> crate::view::SearchHit {
         crate::view::SearchHit {
             addr: 0x1400_1000,
@@ -4056,8 +4074,6 @@ mod tests {
     fn run_ui(ctx: &egui::Context, input: egui::RawInput, add: impl FnMut(&mut Ui)) {
         ctx.run_ui(input, add).drop_without_applying_deltas();
     }
-
-
 
     #[test]
     fn pointer_click_c_line_three_calls_select_c_line() {

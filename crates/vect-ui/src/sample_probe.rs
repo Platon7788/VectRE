@@ -98,11 +98,7 @@ fn probe_minidump(
             .sections()
             .iter()
             .take(32)
-            .map(|s| SectionInfo {
-                name: s.name.clone(),
-                start: s.start,
-                end: s.end,
-            })
+            .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
             .collect(),
         pdb,
         version: VersionInfo::default(),
@@ -141,11 +137,7 @@ fn probe_pe(
                 .sections()
                 .iter()
                 .take(32)
-                .map(|s| SectionInfo {
-                    name: s.name.clone(),
-                    start: s.start,
-                    end: s.end,
-                })
+                .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
                 .collect(),
             Err(_) => info
                 .section_names
@@ -162,13 +154,13 @@ fn probe_pe(
 
 /// Best-effort UTF-16LE StringFileInfo keys inside the file.
 fn extract_version_info(bytes: &[u8]) -> VersionInfo {
-    let mut info = VersionInfo::default();
-    info.file_version = utf16_value_after(bytes, "FileVersion");
-    info.product_version = utf16_value_after(bytes, "ProductVersion");
-    info.company = utf16_value_after(bytes, "CompanyName");
-    info.description = utf16_value_after(bytes, "FileDescription");
-    info.original_filename = utf16_value_after(bytes, "OriginalFilename");
-    info
+    VersionInfo {
+        file_version: utf16_value_after(bytes, "FileVersion"),
+        product_version: utf16_value_after(bytes, "ProductVersion"),
+        company: utf16_value_after(bytes, "CompanyName"),
+        description: utf16_value_after(bytes, "FileDescription"),
+        original_filename: utf16_value_after(bytes, "OriginalFilename"),
+    }
 }
 
 fn utf16_value_after(hay: &[u8], key: &str) -> Option<String> {

@@ -422,7 +422,7 @@ impl ViewState {
         rows: Vec<FunctionRow>,
         prefer_entry: Option<u64>,
     ) {
-        if !self.current_rva.contains_key(&image_id) {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.current_rva.entry(image_id) {
             let rva = prefer_entry
                 .and_then(|entry| rows.iter().find(|r| r.addr == entry).map(|r| r.rva))
                 .or_else(|| {
@@ -435,7 +435,7 @@ impl ViewState {
                 })
                 .or_else(|| rows.first().map(|r| r.rva));
             if let Some(rva) = rva {
-                self.current_rva.insert(image_id, rva);
+                e.insert(rva);
                 self.push_nav(image_id, rva);
             }
         }
@@ -994,7 +994,7 @@ pub fn layout_cfg(blocks: &[CfgBlock], entry: Option<u32>) -> CfgLayout {
         by_layer.entry(y).or_default().push(id);
     }
     let mut x_of: BTreeMap<u32, u16> = BTreeMap::new();
-    for (_y, ids) in &mut by_layer {
+    for ids in by_layer.values_mut() {
         ids.sort_by(|a, b| {
             soft_x
                 .get(a)

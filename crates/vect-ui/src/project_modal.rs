@@ -187,22 +187,21 @@ fn show_projects_pane(
         }
         if mat_icon_btn(ui, ICON_FOLDER_OPEN, accent, locale.t(Key::HomeOpenProject), true)
             .clicked()
+            && let Some(path) = pick_vectre(settings)
         {
-            if let Some(path) = pick_vectre(settings) {
-                state.focused_project = Some(path.clone());
-                state.focused_sample = None;
-                action = ProjectAction::Open(path);
-            }
+            state.focused_project = Some(path.clone());
+            state.focused_sample = None;
+            action = ProjectAction::Open(path);
         }
         if mat_icon_btn(ui, ICON_EDIT, warn, locale.t(Key::HubRename), has_focus).clicked() {
             state.show_rename = !state.show_rename;
             state.show_new = false;
             state.pending_delete_project = false;
-            if state.show_rename {
-                if let Some(path) = state.focused_project.as_ref() {
-                    state.rename_to =
-                        path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
-                }
+            if state.show_rename
+                && let Some(path) = state.focused_project.as_ref()
+            {
+                state.rename_to =
+                    path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
             }
         }
         if mat_icon_btn(ui, ICON_DELETE, danger, locale.t(Key::HubDelete), has_focus).clicked() {
@@ -240,10 +239,10 @@ fn show_projects_pane(
     if state.show_rename {
         ui.add_space(4.0);
         if let Some(path) = state.focused_project.clone() {
-            if state.rename_to.is_empty() {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    state.rename_to = stem.to_owned();
-                }
+            if state.rename_to.is_empty()
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                state.rename_to = stem.to_owned();
             }
             ui.horizontal(|ui| {
                 ui.label(
@@ -553,10 +552,7 @@ fn show_samples_pane(
                             if is_workspace {
                                 action = ProjectAction::SelectSample(row.id);
                             } else if let Some(path) = focused.clone() {
-                                action = ProjectAction::OpenAndSelect {
-                                    path,
-                                    sample: row.id,
-                                };
+                                action = ProjectAction::OpenAndSelect { path, sample: row.id };
                             }
                         }
                         resp.on_hover_text(locale.t(Key::HubSampleDblOpen));
@@ -658,9 +654,9 @@ fn mat_icon_btn(
         egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90)
     } else if hover {
         egui::Color32::from_rgb(
-            color.r().saturating_add(40).min(255),
-            color.g().saturating_add(40).min(255),
-            color.b().saturating_add(40).min(255),
+            color.r().saturating_add(40),
+            color.g().saturating_add(40),
+            color.b().saturating_add(40),
         )
     } else {
         color

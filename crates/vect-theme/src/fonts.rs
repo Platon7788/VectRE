@@ -28,30 +28,21 @@ pub const UI_STRONG: &str = "ui-strong";
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    fonts.font_data.insert(
-        "NotoSans".to_owned(),
-        Arc::new(FontData::from_static(NOTO_SANS)),
-    );
-    fonts.font_data.insert(
-        "NotoSansSemiBold".to_owned(),
-        Arc::new(FontData::from_static(NOTO_SANS_SEMIBOLD)),
-    );
-    fonts.font_data.insert(
-        "NotoSansArabic".to_owned(),
-        Arc::new(FontData::from_static(NOTO_SANS_ARABIC)),
-    );
-    fonts.font_data.insert(
-        "NotoSansMono".to_owned(),
-        Arc::new(FontData::from_static(NOTO_SANS_MONO)),
-    );
+    fonts.font_data.insert("NotoSans".to_owned(), Arc::new(FontData::from_static(NOTO_SANS)));
+    fonts
+        .font_data
+        .insert("NotoSansSemiBold".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_SEMIBOLD)));
+    fonts
+        .font_data
+        .insert("NotoSansArabic".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_ARABIC)));
+    fonts
+        .font_data
+        .insert("NotoSansMono".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_MONO)));
 
     // Try Noto Sans first; Arabic file covers scripts the LGC cut lacks;
     // stock Ubuntu / emoji remain as further fallbacks.
     {
-        let prop = fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default();
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
         prop.insert(0, "NotoSansArabic".to_owned());
         prop.insert(0, "NotoSans".to_owned());
     }
@@ -62,11 +53,7 @@ pub fn install(ctx: &egui::Context) {
 
     fonts.families.insert(
         FontFamily::Name(UI_STRONG.into()),
-        vec![
-            "NotoSansSemiBold".to_owned(),
-            "NotoSans".to_owned(),
-            "NotoSansArabic".to_owned(),
-        ],
+        vec!["NotoSansSemiBold".to_owned(), "NotoSans".to_owned(), "NotoSansArabic".to_owned()],
     );
 
     ctx.set_fonts(fonts);
@@ -78,22 +65,14 @@ mod tests {
 
     fn definitions_with_noto() -> FontDefinitions {
         let mut fonts = FontDefinitions::default();
-        fonts.font_data.insert(
-            "NotoSans".to_owned(),
-            Arc::new(FontData::from_static(NOTO_SANS)),
-        );
-        fonts.font_data.insert(
-            "NotoSansArabic".to_owned(),
-            Arc::new(FontData::from_static(NOTO_SANS_ARABIC)),
-        );
-        fonts.font_data.insert(
-            "NotoSansMono".to_owned(),
-            Arc::new(FontData::from_static(NOTO_SANS_MONO)),
-        );
-        let prop = fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default();
+        fonts.font_data.insert("NotoSans".to_owned(), Arc::new(FontData::from_static(NOTO_SANS)));
+        fonts
+            .font_data
+            .insert("NotoSansArabic".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_ARABIC)));
+        fonts
+            .font_data
+            .insert("NotoSansMono".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_MONO)));
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
         prop.insert(0, "NotoSansArabic".to_owned());
         prop.insert(0, "NotoSans".to_owned());
         let mono = fonts.families.entry(FontFamily::Monospace).or_default();

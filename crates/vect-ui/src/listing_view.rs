@@ -61,22 +61,14 @@ pub(crate) fn listing_pane(
                 };
                 rows.push(Row::Banner { title });
                 for insn in &snap.listing_prev {
-                    rows.push(Row::Insn {
-                        insn,
-                        in_current: false,
-                    });
+                    rows.push(Row::Insn { insn, in_current: false });
                 }
             }
             if let Some(cur) = view.current_row() {
-                rows.push(Row::Banner {
-                    title: cur.name.as_str(),
-                });
+                rows.push(Row::Banner { title: cur.name.as_str() });
             }
             for insn in &snap.listing_insns {
-                rows.push(Row::Insn {
-                    insn,
-                    in_current: true,
-                });
+                rows.push(Row::Insn { insn, in_current: true });
             }
             if !snap.listing_next.is_empty() {
                 let title = if snap.listing_next_name.is_empty() {
@@ -86,10 +78,7 @@ pub(crate) fn listing_pane(
                 };
                 rows.push(Row::Banner { title });
                 for insn in &snap.listing_next {
-                    rows.push(Row::Insn {
-                        insn,
-                        in_current: false,
-                    });
+                    rows.push(Row::Insn { insn, in_current: false });
                 }
             }
 
@@ -129,9 +118,7 @@ pub(crate) fn listing_pane(
             let spacing_y = ui.spacing().item_spacing.y;
             let stride = ROW_H + spacing_y;
 
-            let sa = ScrollArea::vertical()
-                .id_salt("vect_ida_listing")
-                .auto_shrink([false, false]);
+            let sa = ScrollArea::vertical().id_salt("vect_ida_listing").auto_shrink([false, false]);
             // One-shot scroll: consume the request so we do not fight the user every frame.
             let want_scroll = scroll_row.take();
             if want_scroll.is_some() {
@@ -143,13 +130,9 @@ pub(crate) fn listing_pane(
                 let full_w = rect.width().max(GUTTER_W + ADDR_W + BYTES_W + 160.0);
 
                 if let Some(idx) = want_scroll {
-                    let y = rect.top()
-                        + (idx.saturating_sub(row_range.start)) as f32 * stride;
+                    let y = rect.top() + (idx.saturating_sub(row_range.start)) as f32 * stride;
                     ui.scroll_to_rect(
-                        Rect::from_min_size(
-                            Pos2::new(rect.left(), y),
-                            Vec2::new(1.0, ROW_H),
-                        ),
+                        Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(1.0, ROW_H)),
                         Some(egui::Align::Center),
                     );
                 }
@@ -163,10 +146,8 @@ pub(crate) fn listing_pane(
                 for (vis_i, row_i) in row_range.clone().enumerate() {
                     let Some(row) = rows.get(row_i) else { continue };
                     let y = rect.top() + vis_i as f32 * stride;
-                    let row_rect = Rect::from_min_size(
-                        Pos2::new(rect.left(), y),
-                        Vec2::new(full_w, ROW_H),
-                    );
+                    let row_rect =
+                        Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(full_w, ROW_H));
                     match row {
                         Row::Banner { title } => {
                             let line = format!(
@@ -271,12 +252,7 @@ fn collect_arcs(rows: &[Row<'_>], addr_row: &[(u64, usize)]) -> Vec<ArcEdge> {
         if to == i {
             continue;
         }
-        out.push(ArcEdge {
-            from: i,
-            to,
-            kind,
-            lane,
-        });
+        out.push(ArcEdge { from: i, to, kind, lane });
         lane = lane.wrapping_add(1) % 6;
     }
     out
@@ -296,14 +272,12 @@ fn parse_flow(text: &str) -> Option<(ArcKind, u64)> {
     };
     let mut last = None;
     for part in t.split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X') {
-        let p = part
-            .strip_prefix("0x")
-            .or_else(|| part.strip_prefix("0X"))
-            .unwrap_or(part);
-        if p.len() >= 4 && p.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Ok(v) = u64::from_str_radix(p, 16) {
-                last = Some(v);
-            }
+        let p = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")).unwrap_or(part);
+        if p.len() >= 4
+            && p.chars().all(|c| c.is_ascii_hexdigit())
+            && let Ok(v) = u64::from_str_radix(p, 16)
+        {
+            last = Some(v);
         }
     }
     last.map(|t| (kind, t))
@@ -388,16 +362,8 @@ mod tests {
                         bytes: "74 02".into(),
                         text: "jz 0x140001004".into(),
                     },
-                    ListingInsn {
-                        addr: 0x140001002,
-                        bytes: "90".into(),
-                        text: "nop".into(),
-                    },
-                    ListingInsn {
-                        addr: 0x140001004,
-                        bytes: "C3".into(),
-                        text: "ret".into(),
-                    },
+                    ListingInsn { addr: 0x140001002, bytes: "90".into(), text: "nop".into() },
+                    ListingInsn { addr: 0x140001004, bytes: "C3".into(), text: "ret".into() },
                 ],
                 listing_prev: Vec::new(),
                 listing_prev_name: String::new(),
@@ -418,14 +384,7 @@ mod tests {
         let mut click = None;
         let mut scroll = None;
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            listing_pane(
-                ui,
-                &view,
-                crate::i18n::Locale::Ru,
-                &mut click,
-                &mut scroll,
-                true,
-            );
+            listing_pane(ui, &view, crate::i18n::Locale::Ru, &mut click, &mut scroll, true);
         })
         .drop_without_applying_deltas();
     }

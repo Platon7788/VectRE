@@ -81,94 +81,87 @@ pub fn show(
             is_open = false;
         }
 
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(24, 18))
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(body)
-                        .size(13.5)
-                        .color(tokens.ink_dim.to_color32()),
-                );
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(24, 18)).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(body).size(13.5).color(tokens.ink_dim.to_color32()));
 
-                let remaining = ui.available_height();
-                if remaining > FOOTER_RESERVE {
-                    ui.add_space(remaining - FOOTER_RESERVE);
-                }
+            let remaining = ui.available_height();
+            if remaining > FOOTER_RESERVE {
+                ui.add_space(remaining - FOOTER_RESERVE);
+            }
 
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = BUTTON_GAP;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = BUTTON_GAP;
 
-                        match kind {
-                            ConfirmKind::ExitApp => {
-                                let exit = primary_btn(
-                                    ui,
-                                    tokens,
-                                    locale.t(Key::ConfirmExitCta),
-                                    tokens.warn.to_color32(),
-                                );
-                                let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
-                                if state.focus_cancel {
-                                    cancel.request_focus();
-                                    state.focus_cancel = false;
-                                }
-                                if exit.clicked() || (enter && !cancel.has_focus()) {
-                                    chosen = Some((kind, ConfirmChoice::Confirm));
-                                    is_open = false;
-                                } else if cancel.clicked() || (enter && cancel.has_focus()) {
-                                    is_open = false;
-                                }
+                    match kind {
+                        ConfirmKind::ExitApp => {
+                            let exit = primary_btn(
+                                ui,
+                                tokens,
+                                locale.t(Key::ConfirmExitCta),
+                                tokens.warn.to_color32(),
+                            );
+                            let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
+                            if state.focus_cancel {
+                                cancel.request_focus();
+                                state.focus_cancel = false;
                             }
-                            ConfirmKind::CloseTab { .. } => {
-                                let close = primary_btn(
-                                    ui,
-                                    tokens,
-                                    locale.t(Key::CloseTabConfirm),
-                                    tokens.warn.to_color32(),
-                                );
-                                let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
-                                if state.focus_cancel {
-                                    cancel.request_focus();
-                                    state.focus_cancel = false;
-                                }
-                                if close.clicked() || (enter && !cancel.has_focus()) {
-                                    chosen = Some((kind, ConfirmChoice::Confirm));
-                                    is_open = false;
-                                } else if cancel.clicked() || (enter && cancel.has_focus()) {
-                                    is_open = false;
-                                }
-                            }
-                            ConfirmKind::CloseTabDirty { .. } => {
-                                let save = primary_btn(
-                                    ui,
-                                    tokens,
-                                    locale.t(Key::CloseTabSave),
-                                    tokens.ok.to_color32(),
-                                );
-                                let discard =
-                                    outline_btn(ui, tokens, locale.t(Key::CloseTabDiscard));
-                                let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
-                                if state.focus_cancel {
-                                    cancel.request_focus();
-                                    state.focus_cancel = false;
-                                }
-                                if save.clicked() {
-                                    chosen = Some((kind, ConfirmChoice::Confirm));
-                                    is_open = false;
-                                }
-                                if discard.clicked() {
-                                    chosen = Some((kind, ConfirmChoice::Discard));
-                                    is_open = false;
-                                }
-                                if cancel.clicked() {
-                                    is_open = false;
-                                }
+                            if exit.clicked() || (enter && !cancel.has_focus()) {
+                                chosen = Some((kind, ConfirmChoice::Confirm));
+                                is_open = false;
+                            } else if cancel.clicked() || (enter && cancel.has_focus()) {
+                                is_open = false;
                             }
                         }
-                    });
+                        ConfirmKind::CloseTab { .. } => {
+                            let close = primary_btn(
+                                ui,
+                                tokens,
+                                locale.t(Key::CloseTabConfirm),
+                                tokens.warn.to_color32(),
+                            );
+                            let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
+                            if state.focus_cancel {
+                                cancel.request_focus();
+                                state.focus_cancel = false;
+                            }
+                            if close.clicked() || (enter && !cancel.has_focus()) {
+                                chosen = Some((kind, ConfirmChoice::Confirm));
+                                is_open = false;
+                            } else if cancel.clicked() || (enter && cancel.has_focus()) {
+                                is_open = false;
+                            }
+                        }
+                        ConfirmKind::CloseTabDirty { .. } => {
+                            let save = primary_btn(
+                                ui,
+                                tokens,
+                                locale.t(Key::CloseTabSave),
+                                tokens.ok.to_color32(),
+                            );
+                            let discard = outline_btn(ui, tokens, locale.t(Key::CloseTabDiscard));
+                            let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
+                            if state.focus_cancel {
+                                cancel.request_focus();
+                                state.focus_cancel = false;
+                            }
+                            if save.clicked() {
+                                chosen = Some((kind, ConfirmChoice::Confirm));
+                                is_open = false;
+                            }
+                            if discard.clicked() {
+                                chosen = Some((kind, ConfirmChoice::Discard));
+                                is_open = false;
+                            }
+                            if cancel.clicked() {
+                                is_open = false;
+                            }
+                        }
+                    }
                 });
             });
+        });
     });
 
     if !is_open {
@@ -216,10 +209,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn confirm_constants() {
-        assert!(SIZE[0] > 0.0 && SIZE[1] > 0.0);
-    }
+    const _: () = assert!(SIZE[0] > 0.0 && SIZE[1] > 0.0, "confirm window has positive size");
 
     #[test]
     fn only_kind_is_exit_app_or_close_tab() {

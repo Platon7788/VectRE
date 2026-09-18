@@ -163,7 +163,7 @@ pub(crate) fn civil_utc(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
     let h = tod / 3600;
     let mi = (tod % 3600) / 60;
     let s = tod % 60;
-    (y as i32, m as u32, d as u32, h, mi, s)
+    (y as i32, m as u32, d, h, mi, s)
 }
 
 /// `tracing` layer that writes every interested event into the ring.

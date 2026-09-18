@@ -30,6 +30,10 @@ pub(crate) struct ImportsOut {
     pub selected: Option<u64>,
 }
 
+// Долг cleanup 2026-09-18: параметры панели надо свернуть в структуру
+// (locale/bits/selected повторяются в imports_pane и exports_pane),
+// это отдельная правка.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn imports_pane(
     ui: &mut Ui,
     locale: Locale,
@@ -164,6 +168,8 @@ pub(crate) struct ExportsOut {
     pub selected: Option<u64>,
 }
 
+// Долг cleanup 2026-09-18: см. imports_pane.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exports_pane(
     ui: &mut Ui,
     locale: Locale,

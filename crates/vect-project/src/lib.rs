@@ -97,8 +97,6 @@ impl Error {
     }
 }
 
-/// Открытый проект: exclusive lock на файл, пока значение живо.
-
 /// Одна строка сохранённого индекса функций (не CFG).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionIndexRow {
@@ -116,6 +114,7 @@ pub struct FunctionIndex {
     pub rows: Vec<FunctionIndexRow>,
 }
 
+/// Открытый проект: exclusive lock на файл, пока значение живо.
 pub struct Project {
     db: Database,
 }
@@ -397,8 +396,6 @@ impl Project {
         Ok(out)
     }
 
-    /// Overlay имя функции. Одна write-транзакция: append op + overlay.
-
     /// Сохранить индекс функций образа (после discovery / автоанализа).
     pub fn set_function_index(&self, image_id: u64, index: &FunctionIndex) -> Result<(), Error> {
         let json = serde_json::to_string(index)
@@ -429,6 +426,7 @@ impl Project {
         Ok(Some(index))
     }
 
+    /// Overlay имя функции. Одна write-транзакция: append op + overlay.
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(Error::from_redb)?;
         {

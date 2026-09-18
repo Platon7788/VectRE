@@ -196,8 +196,7 @@ impl Settings {
             doc.get_bool("application", "autosave_functions_after_discover").unwrap_or(true);
         let autosave_functions_after_autoanalyze =
             doc.get_bool("application", "autosave_functions_after_autoanalyze").unwrap_or(true);
-        let autosave_logs =
-            doc.get_bool("application", "autosave_logs").unwrap_or(false);
+        let autosave_logs = doc.get_bool("application", "autosave_logs").unwrap_or(false);
         let layout = doc.get_str("tiles", "layout").unwrap_or("").to_owned();
         let mcp_enabled = doc.get_bool("mcp", "enabled").unwrap_or(false);
         let mcp_port = doc.get_int("mcp", "port").unwrap_or(7391).clamp(1, 65535) as u16;
@@ -267,11 +266,7 @@ impl Settings {
             "autosave_functions_after_autoanalyze",
             Value::Bool(self.application.autosave_functions_after_autoanalyze),
         );
-        doc.set(
-            "application",
-            "autosave_logs",
-            Value::Bool(self.application.autosave_logs),
-        );
+        doc.set("application", "autosave_logs", Value::Bool(self.application.autosave_logs));
         if !self.tiles.layout.is_empty() {
             doc.set("tiles", "layout", Value::Str(self.tiles.layout.clone()));
         }
