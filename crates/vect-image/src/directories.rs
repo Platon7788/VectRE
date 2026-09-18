@@ -1,0 +1,60 @@
+//! Директории PE, которые читает rdex: экспорты и `.pdata`.
+//!
+//! Здесь только отображение `rdex → vect-image` и текст отказа для
+//! [`Image::diagnostics`](crate::Image::diagnostics). Сам разбор — в rdex: у
+//! него за каждой директорией стоит host-оракул, у копии парсера здесь его
+//! не было бы (handoff §2).
+
+use rdex::pe_exports::{PeExportTarget, read_pe_exports};
+use rdex::pe_image::PeImage;
+
+/// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
+/// записи нет), адрес и ординал (`Base` + индекс в AddressOfFunctions).
+#[derive(Debug, Clone)]
+pub struct ExportedSymbol {
+    pub name: String,
+    pub addr: u64,
+    pub ordinal: u16,
+}
+
+/// Что rdex прочитал — и одна строка, если отказал. Отказ не закрывает
+/// образ: директория, которая коду не нужна, не должна этого делать; но и
+/// молчать о ней нельзя.
+pub(crate) struct Read<T> {
+    pub items: Vec<T>,
+    pub refused: Option<String>,
+}
+
+impl<T> Read<T> {
+    fn refused(text: String) -> Self {
+        Read { items: Vec::new(), refused: Some(text) }
+    }
+}
+
+/// Экспорты PE-файла. Форвардеры — не код, пропускаются (отдельный список
+/// — roadmap «позже»). Слот с RVA 0 — дыра в AddressOfFunctions, не функция;
+/// фильтруем сами, на `object` не полагаемся. Порядок — по ординалу.
+pub(crate) fn exports_of_pe(pe: &PeImage) -> Read<ExportedSymbol> {
+    let base = pe.base();
+    let raw = match read_pe_exports(pe) {
+        Ok(raw) => raw,
+        Err(e) => return Read::refused(format!("export directory: {e:#}")),
+    };
+    let mut items: Vec<ExportedSymbol> = raw
+        .into_iter()
+        .filter_map(|e| {
+            let PeExportTarget::Address { rva } = e.target else {
+                return None;
+            };
+            if rva == 0 {
+                return None;
+            }
+            // checked: база — из файла и ничем не ограничена.
+            let addr = base.checked_add(u64::from(rva))?;
+            let name = e.name.unwrap_or_else(|| format!("ord_{}", e.ordinal));
+            Some(ExportedSymbol { name, addr, ordinal: e.ordinal })
+        })
+        .collect();
+    items.sort_by_key(|s| s.ordinal);
+    Read { items, refused: None }
+}

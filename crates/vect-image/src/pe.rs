@@ -1,6 +1,8 @@
 use rdex::pe_image::PeImage;
 
+use crate::directories::{self, ExportedSymbol};
 use crate::minidump::{self, DumpImage};
+use crate::pdata::FunctionBounds;
 
 /// Почему открытие образа может не состояться.
 ///
@@ -47,8 +49,12 @@ pub struct Image {
     inner: Inner,
     sections: Vec<Section>,
     modules: Vec<Module>,
-    /// Что пришлось обойти при открытии — по строке на причину, текст
-    /// загрузчика как есть. Пусто — образ разобран как лежит.
+    /// Прочитано при открытии: экспорты (PE — rdex; дамп — reader по
+    /// mapped-заголовкам, см. `exports.rs`), границы `.pdata`, и что
+    /// пришлось обойти или что rdex отказался читать — по строке на причину,
+    /// текст загрузчика как есть. `Arc<Image>` в salsa — неизменяемые данные.
+    exports: Vec<ExportedSymbol>,
+    bounds: Vec<FunctionBounds>,
     diagnostics: Vec<String>,
 }
 
@@ -80,12 +86,37 @@ impl Image {
 
     fn open_minidump(file: &[u8]) -> Result<Self, ImageError> {
         let (dump, sections, modules) = minidump::open(file)?;
-        Ok(Self { inner: Inner::Dump(dump), sections, modules, diagnostics: Vec::new() })
+        let mut image = Self {
+            inner: Inner::Dump(dump),
+            sections,
+            modules,
+            exports: Vec::new(),
+            bounds: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        image.exports = image.dump_exports();
+        image.bounds = image.pdata_bounds(); // задача 4 заменит на rdex по памяти
+        Ok(image)
     }
 
-    /// Что загрузчик отказался читать, но без чего образ разбирается: пока —
-    /// битая цепочка релокаций (анализ идёт по предпочитаемой базе, они не
-    /// нужны). Не ошибка открытия и не молчание.
+    /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`
+    /// (форвардеры пропущены, слот с RVA 0 — дыра); модули дампа — по их
+    /// отображённым заголовкам. Отказ rdex — в [`diagnostics`](Self::diagnostics).
+    pub fn exports(&self) -> Vec<ExportedSymbol> {
+        self.exports.clone()
+    }
+
+    /// Границы функций из директории исключений (x64 `.pdata`); у x86 пусто.
+    pub fn function_bounds(&self) -> Vec<FunctionBounds> {
+        self.bounds.clone()
+    }
+
+    /// Что загрузчик обошёл или отказался читать, но без чего образ
+    /// разбирается: битая цепочка релокаций (анализ идёт по предпочитаемой
+    /// базе, они не нужны), директория экспортов или `.pdata`, которую rdex
+    /// отверг, — по строке на причину, текст rdex как есть. Пусто — всё
+    /// прочитано. Не ошибка открытия: директория, которая коду не нужна, не
+    /// закрывает образ; но и молчать о ней нельзя.
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
     }
@@ -144,7 +175,18 @@ impl Image {
 
         let size = pe.image().len() as u64;
         let modules = vec![Module { name: String::new(), base, size }];
-        Ok(Self { inner: Inner::Pe(pe), sections, modules, diagnostics })
+        let exports = directories::exports_of_pe(&pe);
+        diagnostics.extend(exports.refused);
+        let mut image = Self {
+            inner: Inner::Pe(pe),
+            sections,
+            modules,
+            exports: exports.items,
+            bounds: Vec::new(),
+            diagnostics,
+        };
+        image.bounds = image.pdata_bounds(); // задача 3 заменит на directories::bounds_of_pe
+        Ok(image)
     }
 
     pub fn base(&self) -> u64 {
@@ -236,7 +278,8 @@ impl Image {
         }
     }
 
-    /// Каждый PE, с которого можно читать директории: сам образ или модули
+    /// Каждый PE, с которого свой reader читает директории: сам образ (пока
+    /// `.pdata` читает `pdata.rs`; задача 3 переводит его на rdex) или модули
     /// дампа, у которых заголовочные страницы есть.
     pub(crate) fn pe_views(&self) -> Vec<PeView> {
         match &self.inner {

@@ -38,11 +38,24 @@ pub struct RuntimeFunction {
 }
 
 /// Один экспорт. Пустое `name` — только ординал: слот в AddressOfFunctions
-/// без записи в Name Pointer Table.
+/// без записи в Name Pointer Table. `forward = Some("OTHER.dll.Name")` —
+/// форвардер: слот указывает на эту строку внутри директории, `rva`
+/// тогда не используется.
 #[derive(Clone)]
 pub struct Export {
     pub name: &'static str,
     pub rva: u32,
+    pub forward: Option<&'static str>,
+}
+
+impl Export {
+    pub fn code(name: &'static str, rva: u32) -> Self {
+        Export { name, rva, forward: None }
+    }
+
+    pub fn forward(name: &'static str, target: &'static str) -> Self {
+        Export { name, rva: 0, forward: Some(target) }
+    }
 }
 
 pub struct Fixture {
@@ -275,6 +288,8 @@ impl Fixture {
         write32(f, at + 32, names_rva);
         write32(f, at + 36, ordinals_rva);
 
+        // Адреса кода — сразу; форвардеры получат адрес своей строки ниже,
+        // когда та будет записана вслед за именами.
         for (i, export) in self.exports.iter().enumerate() {
             let off = at + (addr_rva - EDATA_RVA) as usize + i * 4;
             write32(f, off, export.rva);
@@ -298,6 +313,21 @@ impl Fixture {
             string_at += bytes.len() as u32 + 1;
             name_i += 1;
         }
+
+        // Строки форвардеров лежат внутри директории (`[EDATA_RVA, EDATA_RVA +
+        // FILE_ALIGNMENT)`): именно по этому признаку загрузчик отличает
+        // форвардер от кода.
+        for (i, export) in self.exports.iter().enumerate() {
+            let Some(target) = export.forward else {
+                continue;
+            };
+            let off = at + (addr_rva - EDATA_RVA) as usize + i * 4;
+            write32(f, off, string_at);
+            let bytes = target.as_bytes();
+            let dst = at + (string_at - EDATA_RVA) as usize;
+            f[dst..dst + bytes.len()].copy_from_slice(bytes);
+            string_at += bytes.len() as u32 + 1;
+        }
     }
 }
 
@@ -311,6 +341,15 @@ pub fn exception_directory_size_offset() -> usize {
     let oh = nt + 4 + 20;
     let dirs = oh + 0x70; // PE32+: DataDirectory
     dirs + DIR_EXCEPTION * 8 + 4 // +4 — поле Size, после Rva
+}
+
+/// Файловое смещение поля `Size` у директории экспорта в 64-битной фикстуре.
+/// Та же раскладка, что у `exception_directory_size_offset`.
+pub fn export_directory_size_offset() -> usize {
+    let nt = 0x80usize;
+    let oh = nt + 4 + 20;
+    let dirs = oh + 0x70;
+    dirs + DIR_EXPORT * 8 + 4
 }
 
 fn put_section(f: &mut [u8], at: usize, name: &[u8], rva: u32, raw: u32, characteristics: u32) {

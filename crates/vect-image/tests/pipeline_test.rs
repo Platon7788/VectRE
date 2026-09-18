@@ -67,10 +67,7 @@ fn a_32_bit_image_yields_its_exact_call_graph() {
     let third_rva = (third - PREFERRED_BASE_32) as u32;
     let file = pe_fixture::x86()
         .with_text(text)
-        .with_exports(vec![
-            Export { name: "entry", rva: entry_rva },
-            Export { name: "third", rva: third_rva },
-        ])
+        .with_exports(vec![Export::code("entry", entry_rva), Export::code("third", third_rva)])
         .build();
 
     let image = Image::open(&file).expect("valid fixture");
@@ -119,10 +116,8 @@ fn an_ordinal_only_export_is_a_function_seed() {
     let text = vec![0xC3, 0x31, 0xC0, 0xC3]; // entry: ret; orphan: xor eax,eax; ret
     let orphan = ORIGIN + 1;
     let orphan_rva = (orphan - PREFERRED_BASE_32) as u32;
-    let file = pe_fixture::x86()
-        .with_text(text)
-        .with_exports(vec![Export { name: "", rva: orphan_rva }])
-        .build();
+    let file =
+        pe_fixture::x86().with_text(text).with_exports(vec![Export::code("", orphan_rva)]).build();
 
     let image = Image::open(&file).expect("valid fixture");
     let exports = image.exports();

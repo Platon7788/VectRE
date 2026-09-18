@@ -22,7 +22,7 @@ impl Image {
     /// Записи разбираются недоверчиво: файл может быть враждебным, а таблица —
     /// подделанной. Запись, у которой конец не строго больше начала, молча
     /// выбрасывается, потому что доверять ей было бы хуже, чем не иметь её.
-    pub fn function_bounds(&self) -> Vec<FunctionBounds> {
+    pub(crate) fn pdata_bounds(&self) -> Vec<FunctionBounds> {
         let mut out = Vec::new();
         for view in self.pe_views() {
             out.extend(self.bounds_of(&view));

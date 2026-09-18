@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod directories;
 mod exports;
 mod imports;
 mod minidump;
@@ -12,7 +13,7 @@ mod pdata;
 mod pe;
 mod relocs;
 
-pub use exports::ExportedSymbol;
+pub use directories::ExportedSymbol;
 pub use imports::Import;
 pub use pdata::FunctionBounds;
 pub use pe::{Image, ImageError, Module, Section};

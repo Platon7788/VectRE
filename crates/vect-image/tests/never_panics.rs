@@ -39,7 +39,7 @@ const INTERESTING_U64: &[u64] = &[
 fn mutated_pe() -> impl Strategy<Value = Vec<u8>> {
     let original = pe_fixture::x64()
         .with_pdata(vec![pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
-        .with_exports(vec![pe_fixture::Export { name: "f", rva: 0x1000 }])
+        .with_exports(vec![pe_fixture::Export::code("f", 0x1000)])
         .build();
     let len = original.len();
 
