@@ -20,7 +20,7 @@ use vect_db::queries::{
 };
 use vect_db::{
     Database, ImageInput, PageSource, abi_of, decompile as decompile_of, decompile_with_names,
-    frame as frame_of, high as high_of, open_with_pdb, sidecar_pdb, signature as signature_of,
+    frame as frame_of, high as high_of, open_path_with_pdb, sidecar_pdb, signature as signature_of,
     structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
@@ -258,14 +258,10 @@ fn main() -> Result<()> {
     }
 }
 
-/// Открыть образ базой. Байты файла возвращаются тоже: оракулу кэша они
-/// нужны, чтобы открыть свежую базу.
-fn open(path: &str) -> Result<(Vec<u8>, Database, ImageInput)> {
-    let file = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+/// Открыть образ базой по пути: дамп rdex отображает, PE читает сам.
+fn open(path: &str) -> Result<(Database, ImageInput)> {
     let pdb = sidecar_pdb(Path::new(path));
-    let (db, img) =
-        open_with_pdb(&file, pdb.as_deref()).with_context(|| format!("parsing {path}"))?;
-    Ok((file, db, img))
+    open_path_with_pdb(Path::new(path), pdb.as_deref()).with_context(|| format!("parsing {path}"))
 }
 
 fn image_paths_match(stored: &Path, given: &Path) -> bool {
@@ -371,9 +367,7 @@ fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result
         .into_iter()
         .find(|img| img.id == image_id)
         .with_context(|| format!("no image {image_id} in {project}"))?;
-    let file =
-        std::fs::read(&rec.path).with_context(|| format!("reading {}", rec.path.display()))?;
-    let image = vect_image::Image::open(&file)
+    let image = vect_image::Image::open_path(&rec.path)
         .with_context(|| format!("parsing {}", rec.path.display()))?;
     let rva = overlay_rva(addr, image.base());
     p.rename_function(image_id, rva, name)?;
@@ -390,7 +384,7 @@ fn project_undo(project: &str) -> Result<()> {
 
 fn functions(path: &str, project: Option<&str>) -> Result<()> {
     let overlay = load_overlay(project, path)?;
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let image = img.parsed(&db);
     let found = functions_of(&db, img);
 
@@ -409,7 +403,7 @@ fn functions(path: &str, project: Option<&str>) -> Result<()> {
 }
 
 fn cfg(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let cfg = cfg_of(&db, img, Function::new(&db, addr));
 
     if cfg.is_empty() {
@@ -423,7 +417,7 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
 /// Callers / callees текущей функции из `call_graph`. Цель вне `functions`
 /// в граф не входит — как у запроса.
 fn xrefs(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let found = functions_of(&db, img);
     if !found.contains(&addr) {
         bail!("{addr:#x} is not a function in {path}");
@@ -437,7 +431,7 @@ fn xrefs(path: &str, addr: u64) -> Result<()> {
 }
 
 fn search(path: &str, mode: vect_db::SearchMode, query: &str, addr: Option<u64>) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let found = functions_of(&db, img);
     let names = folded_names(&db, img, found, &BTreeMap::new());
     let q = vect_db::SearchQuery {
@@ -477,7 +471,7 @@ fn xref_items(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::X
 /// потому что в этом виде расхождение видно глазом: список операций сам по
 /// себе не с чем сравнить.
 fn vir(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let cfg = cfg_of(&db, img, Function::new(&db, addr));
 
     let entry = cfg.entry().context("не код")?;
@@ -500,7 +494,7 @@ fn vir(path: &str, addr: u64) -> Result<()> {
 /// лгала бы о том, какая версия куда доходит (`SsaBuildError::Incomplete`),
 /// и вместо неё печатаются сами отказы — адрес и причина.
 fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -540,7 +534,7 @@ fn ssa(path: &str, addr: u64, raw: bool) -> Result<()> {
 /// диагностиках. Ошибкой остаётся одно — адрес, который не код: там
 /// отвечать не о чем.
 fn signature(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -553,7 +547,7 @@ fn signature(path: &str, addr: u64) -> Result<()> {
 
 /// Кадр стека функции — то же правило тотальности, что у `signature`.
 fn frame(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -566,7 +560,7 @@ fn frame(path: &str, addr: u64) -> Result<()> {
 
 /// VIR-High функции — то же правило тотальности, что у `signature`.
 fn high(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -578,7 +572,7 @@ fn high(path: &str, addr: u64) -> Result<()> {
 
 /// Дерево регионов функции — то же правило тотальности, что у `high`.
 fn structure(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -593,7 +587,7 @@ fn structure(path: &str, addr: u64) -> Result<()> {
 /// ошибка, иначе текст даже при `done == false`.
 fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
     let overlay = load_overlay(project, path)?;
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -614,7 +608,7 @@ fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
 /// Диагностики recovered и краткий C — то же правило тотальности, что у
 /// `decompile`: не-код — ошибка, иначе текст даже при `done == false`.
 fn deobf(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -627,7 +621,7 @@ fn deobf(path: &str, addr: u64) -> Result<()> {
 /// Типы функции — то же правило тотальности, что у `high`: не-код —
 /// ошибка, иначе текст даже при `done == false`. Нет PDB — не ошибка.
 fn types(path: &str, addr: u64) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
@@ -640,7 +634,7 @@ fn types(path: &str, addr: u64) -> Result<()> {
 /// Перепись покрытия лифтера: не впечатление от пары примеров, а число по
 /// всем блокам всех найденных функций образа.
 fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let c = vect_db::census(&db, img);
 
     print!("{}", vect_print::census(path, img.parsed(&db).bits(), c, top, intrinsics));
@@ -651,7 +645,7 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
 /// согласны с Low на всех состояниях, сколько — по отказу, сколько
 /// разошлись (обязано быть ноль), и что стало с флагами.
 fn ssa_census(path: &str, states: usize) -> Result<()> {
-    let (_, db, img) = open(path)?;
+    let (db, img) = open(path)?;
     let started = std::time::Instant::now();
     let c = vect_db::ssa_census(&db, img, states);
     let elapsed = started.elapsed();
@@ -666,7 +660,13 @@ fn ssa_census(path: &str, states: usize) -> Result<()> {
 /// сошлись ли переписи — их свежая база считает с нуля, и сверяются они на
 /// последнем шаге (рулинг R5), на остальных — «не проверялась».
 fn incremental(path: &str, patches: usize) -> Result<()> {
-    let (file, mut db, img) = open(path)?;
+    let (mut db, img) = open(path)?;
+    // `step` открывает свежую базу из байтов: оракул кэша — про PE. Дамп
+    // отображается, не копируется, и патч дампа этот оракул не поддерживает.
+    let file = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+    if file.starts_with(b"MDMP") {
+        bail!("{path}: оракул кэша работает по байтам PE; minidump отображается, не копируется");
+    }
     let started = std::time::Instant::now();
     let total = warm(&mut db, img);
     let plan = plan_patches(&db, img, patches, SEED);

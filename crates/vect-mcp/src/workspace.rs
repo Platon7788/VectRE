@@ -189,10 +189,8 @@ impl fmt::Debug for ImageSlot {
 impl ImageSlot {
     fn open(path: &Path, key: PathBuf) -> Result<Self, OpenFailure> {
         let shown = path.to_string_lossy().into_owned();
-        let file = std::fs::read(path)
-            .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
         let pdb = vect_db::sidecar_pdb(path);
-        let (db, img) = vect_db::open_with_pdb(&file, pdb.as_deref())
+        let (db, img) = vect_db::open_path_with_pdb(path, pdb.as_deref())
             .map_err(|source| OpenFailure::Parse { path: shown.clone(), source })?;
         let image = img.parsed(&db).clone();
         Ok(ImageSlot {
@@ -498,10 +496,7 @@ impl Workspace {
                     "no image {image_id}"
                 )))
             })?;
-        let file = std::fs::read(&rec.path).map_err(|e| {
-            vect_project::Error::MissingPath(format!("{}: {e}", rec.path.display()))
-        })?;
-        let image = Image::open(&file)
+        let image = Image::open_path(&rec.path)
             .map_err(|e| vect_project::Error::NotAnImage(format!("{}: {e}", rec.path.display())))?;
         let rva = overlay_rva(addr, image.base());
         p.inner.rename_function(image_id, rva, name)?;

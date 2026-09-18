@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     Database, ImageInput, Listing, SearchMode, SearchQuery, call_graph, decompile_with_names,
-    listing, open_with_pdb, search as search_db,
+    listing, open_path_with_pdb, search as search_db,
 };
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
@@ -1006,14 +1006,13 @@ where
 {
     let shown = path.display().to_string();
     report(AnalysisPhase::Reading, Some(0.08), shown.clone());
-    let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
     report(AnalysisPhase::Parsing, Some(0.18), shown.clone());
-    let (db, img) =
-        open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
+        .map_err(|e| format!("parsing {shown}: {e}"))?;
     let parsed = img.parsed(&db);
     for d in parsed.diagnostics() {
         // Тост + консоль: образ открыт, но не как лежит — аналитик должен это видеть.
@@ -1055,13 +1054,12 @@ where
 /// Открыть образ базой без discovery — для пути с кэшированным индексом.
 fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Opened, String> {
     let shown = path.display().to_string();
-    let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
-    let (db, img) =
-        open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
+        .map_err(|e| format!("parsing {shown}: {e}"))?;
     let bits = img.parsed(&db).bits();
     Ok(Opened { db, img, path: shown, bits })
 }
@@ -1327,8 +1325,7 @@ struct Catalog {
 
 fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Catalog, String> {
     let shown = path.display().to_string();
-    let file = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
-    let image = vect_image::Image::open(&file).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let image = vect_image::Image::open_path(path).map_err(|e| format!("parsing {shown}: {e}"))?;
     let imports: Vec<ImportRow> = image
         .imports()
         .into_iter()
