@@ -517,7 +517,7 @@ EOF
 
 - [ ] **Step 1: Failing tests**
 
-`crates/vect-image/tests/pdata_test.rs` целиком (первые два теста — как сегодня, проверить по файлу и оставить; остальные заменить/добавить):
+`crates/vect-image/tests/pdata_test.rs` целиком (заменяет файл):
 
 ```rust
 mod pe_fixture;
