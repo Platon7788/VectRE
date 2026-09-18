@@ -47,6 +47,9 @@ pub struct Image {
     inner: Inner,
     sections: Vec<Section>,
     modules: Vec<Module>,
+    /// Что пришлось обойти при открытии — по строке на причину, текст
+    /// загрузчика как есть. Пусто — образ разобран как лежит.
+    diagnostics: Vec<String>,
 }
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -77,11 +80,33 @@ impl Image {
 
     fn open_minidump(file: &[u8]) -> Result<Self, ImageError> {
         let (dump, sections, modules) = minidump::open(file)?;
-        Ok(Self { inner: Inner::Dump(dump), sections, modules })
+        Ok(Self { inner: Inner::Dump(dump), sections, modules, diagnostics: Vec::new() })
+    }
+
+    /// Что загрузчик отказался читать, но без чего образ разбирается: пока —
+    /// битая цепочка релокаций (анализ идёт по предпочитаемой базе, они не
+    /// нужны). Не ошибка открытия и не молчание.
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 
     fn open_pe(file: &[u8]) -> Result<Self, ImageError> {
-        let pe = PeImage::load(file).map_err(|e| ImageError::NotAPe(e.to_string()))?;
+        let mut diagnostics = Vec::new();
+        let pe = match PeImage::load(file) {
+            Ok(pe) => pe,
+            Err(e) if e.to_string().contains("base relocation table is malformed") => {
+                // Дамп, сохранённый как PE: релокации уже применены и цепочка
+                // битая. По предпочитаемой базе они не нужны — открываем без них.
+                let stripped = crate::relocs::without_relocation_directory(file)
+                    .ok_or_else(|| ImageError::NotAPe(e.to_string()))?;
+                let pe = PeImage::load(&stripped).map_err(|e2| {
+                    ImageError::NotAPe(format!("{e2} (after ignoring the relocation table: {e})"))
+                })?;
+                diagnostics.push(format!("relocation table ignored: {e}"));
+                pe
+            }
+            Err(e) => return Err(ImageError::NotAPe(e.to_string())),
+        };
         let base = pe.base();
 
         // Арифметика адресов секций — checked, и это не педантизм.
@@ -119,7 +144,7 @@ impl Image {
 
         let size = pe.image().len() as u64;
         let modules = vec![Module { name: String::new(), base, size }];
-        Ok(Self { inner: Inner::Pe(pe), sections, modules })
+        Ok(Self { inner: Inner::Pe(pe), sections, modules, diagnostics })
     }
 
     pub fn base(&self) -> u64 {

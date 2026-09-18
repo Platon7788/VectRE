@@ -991,6 +991,10 @@ where
     let (db, img) =
         open_with_pdb(&file, pdb_bytes.as_deref()).map_err(|e| format!("parsing {shown}: {e}"))?;
     let parsed = img.parsed(&db);
+    for d in parsed.diagnostics() {
+        // Тост + консоль: образ открыт, но не как лежит — аналитик должен это видеть.
+        tracing::warn!(image = %shown, "{d}");
+    }
     let bits = parsed.bits();
     let base = parsed.base();
     let entry = parsed.entry_point();
