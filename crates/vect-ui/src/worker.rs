@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -244,6 +245,8 @@ struct JobInbox {
     q: Mutex<PriQueues>,
     cv: Condvar,
     closed: Mutex<bool>,
+    /// Highest interactive (full) Snapshot generation enqueued; older ones skip.
+    latest_interactive_gen: AtomicU64,
 }
 
 impl JobInbox {
@@ -252,12 +255,32 @@ impl JobInbox {
             q: Mutex::new(PriQueues::new()),
             cv: Condvar::new(),
             closed: Mutex::new(false),
+            latest_interactive_gen: AtomicU64::new(0),
         })
     }
 
     fn push(&self, job: Job) {
         {
             let mut q = self.q.lock().expect("job inbox");
+            if let Job::Snapshot {
+                light: false,
+                generation,
+                ..
+            } = &job
+            {
+                self.latest_interactive_gen
+                    .store(*generation, Ordering::Relaxed);
+                // Drop older full Snapshot jobs still waiting in High — they would
+                // only burn CPU and then be discarded by the UI generation check.
+                q.high.retain(|j| match j {
+                    Job::Snapshot {
+                        light: false,
+                        generation: g,
+                        ..
+                    } => *g >= *generation,
+                    _ => true,
+                });
+            }
             q.push(job);
         }
         self.cv.notify_all();
@@ -328,7 +351,7 @@ fn run_one(
     while let Some(job) = jobs.pop_wait() {
         let fail = panic_fallback(&job);
         let msg = match catch_unwind(AssertUnwindSafe(|| {
-            handle_job(&opened, job, &msgs, &wake)
+            handle_job(&opened, &jobs, job, &msgs, &wake)
         })) {
             Ok(msg) => msg,
             Err(payload) => {
@@ -349,6 +372,7 @@ fn run_one(
 
 fn handle_job(
     opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
+    jobs: &JobInbox,
     job: Job,
     msgs: &Sender<Msg>,
     wake: &impl Fn(),
@@ -504,6 +528,18 @@ fn handle_job(
                 light,
                 generation,
             } => {
+                if !light {
+                    let latest = jobs
+                        .latest_interactive_gen
+                        .load(Ordering::Relaxed);
+                    if generation < latest {
+                        return Msg::Failed {
+                            image_id,
+                            rva: Some(rva),
+                            err: "__superseded__".into(),
+                        };
+                    }
+                }
                 let task = AnalysisTask::Snapshot { image_id };
                 // Interactive (full) snapshots must not drive the IDA progress strip -
                 // that made the bar restart on every address click after autoanalyze.

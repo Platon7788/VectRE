@@ -2654,6 +2654,7 @@ impl App {
                 if !light && generation != self.snapshot_gen {
                     // Stale interactive result after the user moved on.
                     self.view.clear_snapshot_if_loading(image_id, rva);
+                    self.view.clear_full_upgrade_pending(image_id, rva);
                     self.kick_autoanalyze();
                     return;
                 }
@@ -2691,6 +2692,11 @@ impl App {
                 }
             }
             Msg::Failed { image_id, rva, err } => {
+                if err == "__superseded__" {
+                    // Older interactive Snapshot dropped — keep current view.
+                    self.kick_autoanalyze();
+                    return;
+                }
                 match rva {
                     Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
                     None => self.view.set_functions_failed(image_id, err),
@@ -2742,7 +2748,13 @@ impl App {
             self.worker.send(Job::LoadFunctions { image_id: id, path, pdb, overlay, project });
         }
         if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
-            self.view.set_snapshot_loading(image_id, rva);
+            // Keep a displayable (light) listing on screen while the full
+            // decompile runs — wiping to Loading made map clicks feel like hangs.
+            if self.view.has_displayable_snapshot(image_id, rva) {
+                self.view.mark_full_upgrade_pending(image_id, rva);
+            } else {
+                self.view.set_snapshot_loading(image_id, rva);
+            }
             let names = names_va(&self.view, image_id);
             let (prev_addr, next_addr) = self.view.neighbor_function_addrs();
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);

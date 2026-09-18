@@ -5378,6 +5378,7 @@ dependencies = [
  "vect-project",
  "vect-symbols",
  "vect-theme",
+ "vect-types",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",

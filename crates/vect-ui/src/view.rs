@@ -3,7 +3,7 @@
 //! Без окна и GPU: тесты гоняют это напрямую. salsa сюда не входит — только
 //! уже свёрнутые строки и RVA.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use vect_print::folded_function_name;
@@ -258,6 +258,8 @@ pub struct ViewState {
     nav_stack: Vec<(u64, u64)>,
     nav_index: usize,
     overlay: BTreeMap<(u64, u64), String>,
+    /// Full decompile requested for a light Ready slot — keep showing light.
+    full_upgrade_pending: HashSet<(u64, u64)>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
@@ -635,10 +637,14 @@ impl ViewState {
     }
 
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
+        if !snap.light {
+            self.full_upgrade_pending.remove(&(image_id, rva));
+        }
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
+        self.full_upgrade_pending.remove(&(image_id, rva));
         self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
     }
 
@@ -670,12 +676,28 @@ impl ViewState {
         let row = self.current_row()?;
         match self.snapshots.get(&(image_id, rva)) {
             None => Some((image_id, row.addr, rva)),
-            // Light autoanalyze probe — upgrade to full decompile when selected.
-            Some(LoadState::Ready(snap)) if snap.light => Some((image_id, row.addr, rva)),
+            // Light AA probe: upgrade once; keep showing light until full arrives.
+            Some(LoadState::Ready(snap))
+                if snap.light && !self.full_upgrade_pending.contains(&(image_id, rva)) =>
+            {
+                Some((image_id, row.addr, rva))
+            }
             Some(LoadState::Loading) | Some(LoadState::Ready(_)) | Some(LoadState::Failed(_)) => {
                 None
             }
         }
+    }
+
+    pub fn mark_full_upgrade_pending(&mut self, image_id: u64, rva: u64) {
+        self.full_upgrade_pending.insert((image_id, rva));
+    }
+
+    pub fn clear_full_upgrade_pending(&mut self, image_id: u64, rva: u64) {
+        self.full_upgrade_pending.remove(&(image_id, rva));
+    }
+
+    pub fn has_displayable_snapshot(&self, image_id: u64, rva: u64) -> bool {
+        matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Ready(_)))
     }
 
     pub fn snapshot_state(&self, image_id: u64, rva: u64) -> Option<&LoadState<FunctionSnapshot>> {
