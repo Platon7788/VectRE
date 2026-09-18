@@ -284,8 +284,6 @@ pub struct FunctionSnapshot {
 pub enum ViewStatus {
     /// Import click resolved to no image / export in this project.
     NotInProject,
-    /// A section was clicked and no function starts inside it.
-    NoFunctionsInSection,
     /// A function was renamed with no project open: the name lives only in
     /// this session.
     RenameSessionOnly,

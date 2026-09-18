@@ -12,7 +12,9 @@ use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted, ok, selection, 
 
 pub const ROW_H: f32 = 18.0;
 const GUTTER_W: f32 = 14.0;
-const ADDR_W: f32 = 148.0;
+/// Отступ после адресной колонки; её ширина — по самому длинному
+/// `сегмент:VA` документа, см. [`addr_col_width`].
+const ADDR_PAD: f32 = 12.0;
 const BYTES_W: f32 = 320.0;
 const TEXT_GAP: f32 = 12.0;
 const BAR_W: f32 = 10.0;
@@ -65,21 +67,39 @@ pub fn apply_scroll(
     pos
 }
 
-fn format_addr(addr: u64) -> String {
-    format!("{addr:016X}")
+/// Адрес строки как в IDA: `сегмент:VA`, VA по разрядности образа (8 или 16
+/// hex-цифр). Вне всех секций — голый VA.
+fn format_seg_addr(doc: &ListingDoc, addr: u64, bits: u32) -> String {
+    let va = crate::shell::format_va(addr, bits);
+    match doc.sections().iter().find(|s| (s.start..s.end).contains(&addr)) {
+        Some(s) if !s.name.is_empty() => format!("{}:{va}", s.name),
+        _ => va,
+    }
+}
+
+/// Ширина адресной колонки: самое длинное имя секции + `:` + hex-цифры VA,
+/// в ширинах «0» моноширинного шрифта, плюс [`ADDR_PAD`] — ничего не
+/// обрезается ни у x86, ни у x64.
+fn addr_col_width(ui: &Ui, doc: &ListingDoc, bits: u32, font: &FontId) -> f32 {
+    let name_len = doc.sections().iter().map(|s| s.name.chars().count()).max().unwrap_or(0);
+    let hex_digits = crate::shell::format_va(0, bits).len();
+    let char_w = ui.fonts_mut(|f| f.glyph_width(font, '0'));
+    (name_len + 1 + hex_digits) as f32 * char_w + ADDR_PAD
 }
 
 fn ascii_of(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
 }
 
-/// Рисует документ; `scroll_to` потребляется (переход к адресу).
+/// Рисует документ; `scroll_to` потребляется (переход к адресу); `bits` —
+/// разрядность образа для ширины VA в адресной колонке.
 pub(crate) fn doc_pane(
     ui: &mut Ui,
     doc: &ListingDoc,
     top: Option<Pos>,
     selected: Option<u64>,
     scroll_to: &mut Option<u64>,
+    bits: u32,
 ) -> DocEvents {
     let mut ev = DocEvents::default();
     let Some(first) = doc.first_key() else {
@@ -152,6 +172,7 @@ pub(crate) fn doc_pane(
     }
 
     let font = FontId::monospace(12.0);
+    let addr_w = addr_col_width(ui, doc, bits, &font);
     let lines = doc.lines_from(top, rows);
     let mut pending: HashSet<u64> = HashSet::new();
     let mut clicked_row: Option<usize> = None;
@@ -210,21 +231,21 @@ pub(crate) fn doc_pane(
                 painter.text(
                     Pos2::new(x0, y + 1.0),
                     Align2::LEFT_TOP,
-                    format_addr(*addr),
+                    format_seg_addr(doc, *addr, bits),
                     font.clone(),
                     ac,
                 );
                 let clip =
-                    Rect::from_min_size(Pos2::new(x0 + ADDR_W, y), Vec2::new(BYTES_W - 4.0, ROW_H));
+                    Rect::from_min_size(Pos2::new(x0 + addr_w, y), Vec2::new(BYTES_W - 4.0, ROW_H));
                 painter.with_clip_rect(clip).text(
-                    Pos2::new(x0 + ADDR_W, y + 1.0),
+                    Pos2::new(x0 + addr_w, y + 1.0),
                     Align2::LEFT_TOP,
                     bytes,
                     font.clone(),
                     bc,
                 );
                 painter.text(
-                    Pos2::new(x0 + ADDR_W + BYTES_W + TEXT_GAP, y + 1.0),
+                    Pos2::new(x0 + addr_w + BYTES_W + TEXT_GAP, y + 1.0),
                     Align2::LEFT_TOP,
                     text,
                     font.clone(),
@@ -235,23 +256,23 @@ pub(crate) fn doc_pane(
                 painter.text(
                     Pos2::new(x0, y + 1.0),
                     Align2::LEFT_TOP,
-                    format_addr(*addr),
+                    format_seg_addr(doc, *addr, bits),
                     font.clone(),
                     Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 160),
                 );
                 let hex: String =
                     bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
                 let clip =
-                    Rect::from_min_size(Pos2::new(x0 + ADDR_W, y), Vec2::new(BYTES_W - 4.0, ROW_H));
+                    Rect::from_min_size(Pos2::new(x0 + addr_w, y), Vec2::new(BYTES_W - 4.0, ROW_H));
                 painter.with_clip_rect(clip).text(
-                    Pos2::new(x0 + ADDR_W, y + 1.0),
+                    Pos2::new(x0 + addr_w, y + 1.0),
                     Align2::LEFT_TOP,
                     hex,
                     font.clone(),
                     ink_dim(),
                 );
                 painter.text(
-                    Pos2::new(x0 + ADDR_W + BYTES_W + TEXT_GAP, y + 1.0),
+                    Pos2::new(x0 + addr_w + BYTES_W + TEXT_GAP, y + 1.0),
                     Align2::LEFT_TOP,
                     format!("db  ; {}", ascii_of(bytes)),
                     font.clone(),
@@ -347,13 +368,94 @@ mod tests {
     }
 
     #[test]
+    fn address_column_is_segment_colon_va_by_width() {
+        let doc = ListingDoc::new(vec![DocSection {
+            name: ".text".into(),
+            start: 0x1_4000_1000,
+            end: 0x1_4000_2000,
+            executable: true,
+        }]);
+        assert_eq!(format_seg_addr(&doc, 0x1_4000_1090, 64), ".text:0000000140001090");
+        let doc32 = ListingDoc::new(vec![DocSection {
+            name: ".aaz2".into(),
+            start: 0x1000_1000,
+            end: 0x1000_2000,
+            executable: true,
+        }]);
+        assert_eq!(format_seg_addr(&doc32, 0x1000_1058, 32), ".aaz2:10001058");
+        assert_eq!(
+            format_seg_addr(&doc32, 0x2000_0000, 32),
+            "20000000",
+            "outside every section: bare VA"
+        );
+    }
+
+    /// Левый край байтов и правый край адреса в первой строке `Insn` кадра.
+    fn addr_and_bytes_x(section: &str, bits: u32) -> (f32, f32) {
+        let mut d = ListingDoc::new(vec![DocSection {
+            name: section.into(),
+            start: 0x1_4000_1000,
+            end: 0x1_4000_3000,
+            executable: true,
+        }]);
+        d.insert_chunk(
+            0x1_4000_1000,
+            vec![Line::Insn {
+                addr: 0x1_4000_1000,
+                bytes: "90".into(),
+                text: "nop".into(),
+                owned: true,
+            }],
+        );
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            doc_pane(ui, &d, None, None, &mut None, bits);
+        });
+        let shapes = std::mem::take(&mut out.shapes);
+        out.drop_without_applying_deltas();
+        let text = |pred: &dyn Fn(&str) -> bool| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if pred(t.galley.text()) => {
+                        Some(s.shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .expect("text painted")
+        };
+        let addr = text(&|t| t.starts_with(section) && t.contains(':'));
+        let bytes = text(&|t| t == "90");
+        (addr.right(), bytes.left())
+    }
+
+    #[test]
+    fn address_column_width_follows_the_longest_segment_name_and_the_va_width() {
+        // Длинное имя секции + 16 цифр: байты никогда не наезжают на адрес,
+        // и колонка не шире текста плюс отступ.
+        let (addr_right, bytes_left) = addr_and_bytes_x(".verylongsectionname", 64);
+        assert!(
+            bytes_left >= addr_right + 4.0,
+            "bytes start right of the address: addr right {addr_right}, bytes left {bytes_left}"
+        );
+        assert!(
+            bytes_left <= addr_right + 24.0,
+            "the column tracks the text: addr right {addr_right}, bytes left {bytes_left}"
+        );
+        // x86 — 8 цифр: колонка уже, чем у x64 с тем же именем.
+        let (_, x86) = addr_and_bytes_x(".text", 32);
+        let (_, x64) = addr_and_bytes_x(".text", 64);
+        assert!(x86 < x64, "8 digits narrower than 16: {x86} vs {x64}");
+    }
+
+    #[test]
     fn the_pane_paints_and_asks_for_missing_chunks_without_a_window() {
         let d = doc();
         let ctx = egui::Context::default();
         let mut scroll_to = Some(0x1004u64);
         let mut events = DocEvents::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            events = doc_pane(ui, &d, None, Some(0x1004), &mut scroll_to);
+            events = doc_pane(ui, &d, None, Some(0x1004), &mut scroll_to, 64);
         })
         .drop_without_applying_deltas();
         assert_eq!(scroll_to, None, "scroll_to is consumed");

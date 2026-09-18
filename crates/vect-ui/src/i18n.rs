@@ -285,7 +285,6 @@ pub enum Key {
     /// Tab dot tip: `<this> N / M` for a background tab still analyzing.
     TabAutoanalyzeTip,
     StatusSample,
-    StatusNoFunctionsInSection,
     StatusRenameSessionOnly,
     RenameTitle,
     RenameHint,
@@ -492,7 +491,6 @@ impl Key {
         Self::AutoanalyzeResume,
         Self::TabAutoanalyzeTip,
         Self::StatusSample,
-        Self::StatusNoFunctionsInSection,
         Self::StatusRenameSessionOnly,
         Self::RenameTitle,
         Self::RenameHint,
@@ -776,9 +774,6 @@ impl Key {
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
             Self::TabAutoanalyzeTip => ("автоанализ", "autoanalyze"),
             Self::StatusSample => ("образец:", "cur.sample:"),
-            Self::StatusNoFunctionsInSection => {
-                ("В секции нет функций", "No functions in this section")
-            }
             Self::StatusRenameSessionOnly => (
                 "Имя действует до закрытия: проект не открыт",
                 "Name lives until close: no project open",
@@ -857,7 +852,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 201);
+        assert_eq!(Key::ALL.len(), 200);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

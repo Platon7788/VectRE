@@ -2034,9 +2034,6 @@ impl App {
             Some(crate::view::ViewStatus::NotInProject) => {
                 parts.push(self.locale().t(Key::StatusNotInProject).to_string());
             }
-            Some(crate::view::ViewStatus::NoFunctionsInSection) => {
-                parts.push(self.locale().t(Key::StatusNoFunctionsInSection).to_string());
-            }
             Some(crate::view::ViewStatus::RenameSessionOnly) => {
                 parts.push(self.locale().t(Key::StatusRenameSessionOnly).to_string());
             }
@@ -2157,9 +2154,10 @@ impl App {
     }
 
     /// Клик по секции — переход, не Hex: первая функция, начинающаяся внутри
-    /// `[start, end)`. Функций в секции нет — статус называет это, выбор не
-    /// меняется. (Раньше искалась функция *до* адреса, и для секции перед
-    /// первой функцией открывался Hex.)
+    /// `[start, end)`, а без функций (`.rdata`, `.pdata`) — начало секции:
+    /// документ листинга покрывает все секции, данные там есть; выбор
+    /// функции не меняется. (Раньше искалась функция *до* адреса, и для
+    /// секции перед первой функцией открывался Hex.)
     fn jump_to_section(&mut self, start: u64, end: u64) {
         let Some(image_id) = self.view.current_tab() else {
             return;
@@ -2172,14 +2170,15 @@ impl App {
                 .map(|r| (r.rva, r.addr)),
             _ => None,
         };
-        match first_inside {
+        let addr = match first_inside {
             Some((rva, addr)) => {
                 let _ = self.view.select_function(rva);
-                self.view.select_listing(addr);
-                self.listing_scroll_to = Some(addr);
+                addr
             }
-            None => self.view.set_status(Some(crate::view::ViewStatus::NoFunctionsInSection)),
-        }
+            None => start,
+        };
+        self.view.select_listing(addr);
+        self.listing_scroll_to = Some(addr);
     }
 
     /// Jump listing to a VA: nearest function at/before addr, highlight, scroll.
@@ -2617,6 +2616,7 @@ impl App {
             doc: image_id.and_then(|id| self.docs.get(&id)),
             doc_top: image_id.and_then(|id| self.doc_top.get(&id).copied()),
             doc_events: Default::default(),
+            va_bits: self.va_bits(),
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
@@ -3620,6 +3620,8 @@ struct PaneBehavior<'a> {
     doc: Option<&'a ListingDoc>,
     doc_top: Option<Pos>,
     doc_events: crate::listing_doc_view::DocEvents,
+    /// Разрядность образа — ширина VA в адресной колонке листинга.
+    va_bits: u32,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -3682,6 +3684,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                             self.doc_top,
                             selected,
                             &mut self.scroll_listing_to,
+                            self.va_bits,
                         );
                     }
                     None => {
@@ -5362,7 +5365,7 @@ mod tests {
     }
 
     #[test]
-    fn a_section_click_goes_to_its_first_function_and_never_opens_hex() {
+    fn a_section_click_goes_to_its_first_function_or_to_its_start_and_never_opens_hex() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
@@ -5378,12 +5381,17 @@ mod tests {
         // Секция начинается между функциями: идём к первой функции внутри неё.
         app.jump_to_section(base + 0x1800, base + 0x3000);
         assert_eq!(app.view.current_rva(), Some(0x2000));
+        assert_eq!(app.listing_scroll_to, Some(base + 0x2000));
         assert!(!app.hex_open, "a section jump never opens Hex");
 
-        // Секция без функций: выбор не меняется, статус называет причину, Hex закрыт.
+        // Секция без функций (`.rdata`, `.pdata`): листинг всё равно
+        // переходит к её началу — данные там есть; выбор функции не
+        // меняется, статуса нет, Hex закрыт.
         app.jump_to_section(base + 0x5000, base + 0x6000);
         assert_eq!(app.view.current_rva(), Some(0x2000));
-        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::NoFunctionsInSection));
+        assert_eq!(app.view.highlighted_listing_addrs(), &[base + 0x5000]);
+        assert_eq!(app.listing_scroll_to, Some(base + 0x5000));
+        assert_eq!(app.view.status(), None);
         assert!(!app.hex_open);
     }
 
