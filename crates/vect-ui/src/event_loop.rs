@@ -371,10 +371,21 @@ impl ActiveHost {
     }
 
     fn schedule_next(&mut self, repaint_after: Duration) {
-        let continuous = self.app.wants_animation() || self.diag.wants_continuous();
-        let base = if continuous { Duration::ZERO } else { repaint_after };
-        self.redraw_at =
-            next_paint_deadline(base, self.frame_floor(), Instant::now(), self.last_paint);
+        // Animations used to force delay=0 + 16ms floor (~60 FPS attempts). With a
+        // heavy UI that meant ~30ms frames forever (AA strip / F12) ≈ several % CPU.
+        let floor = if self.diag.wants_continuous() {
+            Duration::from_millis(200) // HUD sparklines; 5 Hz is enough
+        } else if self.app.wants_animation() {
+            Duration::from_millis(100) // analysis pulse; 10 Hz
+        } else {
+            self.frame_floor()
+        };
+        let base = if self.app.wants_animation() || self.diag.wants_continuous() {
+            Duration::ZERO
+        } else {
+            repaint_after
+        };
+        self.redraw_at = next_paint_deadline(base, floor, Instant::now(), self.last_paint);
     }
 
     /// Bind `puffin_http` on first F11. Later toggles only gate scopes.

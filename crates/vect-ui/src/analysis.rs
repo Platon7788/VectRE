@@ -355,8 +355,8 @@ fn paint_busy_pipeline(
     let Some(cur) = state.current.as_ref() else {
         return;
     };
-    // Keep the strip animating while a long phase (e.g. decompile) holds.
-    ui.ctx().request_repaint();
+    // Pulse at ~10 Hz — unrestricted request_repaint() held ~30 FPS for the whole AA run.
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     let painter = ui.painter();
 
     // Autoanalyze is "N light snapshots", not the open/decompile pipeline.

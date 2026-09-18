@@ -2273,31 +2273,59 @@ impl App {
         let locale = self.locale();
         let image_id = self.view.current_tab();
         let mut click_rva: Option<u64> = None;
+        // Cap cells so a 50k-function driver does not allocate 50k egui hits
+        // and clone 50k names on every paint (was a major idle-CPU source).
+        const MAX_SEGS: usize = 512;
         let segs: Vec<crate::analysis::MapSeg> = match (image_id, self.view.current_functions()) {
-            (Some(iid), Some(LoadState::Ready(rows))) => {
+            (Some(iid), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
                 let n = rows.len();
-                rows.iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        let weight = if i + 1 < n {
-                            (rows[i + 1].rva.saturating_sub(r.rva) as f32).max(1.0)
-                        } else {
-                            16.0
-                        };
-                        let status = match self.view.snapshot_of(iid, r.rva) {
+                let step = n.div_ceil(MAX_SEGS).max(1);
+                let mut out = Vec::with_capacity((n / step) + 1);
+                let mut i = 0;
+                while i < n {
+                    let r = &rows[i];
+                    let end = (i + step).min(n);
+                    let weight = if end < n {
+                        (rows[end].rva.saturating_sub(r.rva) as f32).max(1.0)
+                    } else if i + 1 < n {
+                        (rows[n - 1].rva.saturating_sub(r.rva) as f32).max(1.0)
+                    } else {
+                        16.0
+                    };
+                    // Worst status in the bucket wins (Loading > Failed > Unknown > Ready).
+                    let mut status = crate::analysis::MapStatus::Ready;
+                    for row in &rows[i..end] {
+                        let s = match self.view.snapshot_of(iid, row.rva) {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
                             Some(LoadState::Ready(_)) => crate::analysis::MapStatus::Ready,
                             Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
                         };
-                        crate::analysis::MapSeg {
-                            rva: r.rva,
-                            weight,
-                            status,
-                            label: r.name.clone(),
-                        }
-                    })
-                    .collect()
+                        status = match (status, s) {
+                            (_, crate::analysis::MapStatus::Loading)
+                            | (crate::analysis::MapStatus::Loading, _) => {
+                                crate::analysis::MapStatus::Loading
+                            }
+                            (_, crate::analysis::MapStatus::Failed)
+                            | (crate::analysis::MapStatus::Failed, _) => {
+                                crate::analysis::MapStatus::Failed
+                            }
+                            (_, crate::analysis::MapStatus::Unknown)
+                            | (crate::analysis::MapStatus::Unknown, _) => {
+                                crate::analysis::MapStatus::Unknown
+                            }
+                            _ => crate::analysis::MapStatus::Ready,
+                        };
+                    }
+                    out.push(crate::analysis::MapSeg {
+                        rva: r.rva,
+                        weight,
+                        status,
+                        label: String::new(),
+                    });
+                    i = end;
+                }
+                out
             }
             _ => Vec::new(),
         };
@@ -2647,22 +2675,31 @@ impl App {
                 }
             }
             Msg::Search { image_id, seq, hits } => {
-                self.analysis.finish();
+                if self.autoanalyze_queue.is_empty() {
+                    self.analysis.finish();
+                }
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search(hits);
                 }
             }
             Msg::SearchFailed { image_id, seq, err } => {
-                self.analysis.finish();
+                if self.autoanalyze_queue.is_empty() {
+                    self.analysis.finish();
+                }
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search_failed(err);
                 }
             }
             Msg::Failed { image_id, rva, err } => {
-                self.analysis.finish();
                 match rva {
                     Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
                     None => self.view.set_functions_failed(image_id, err),
+                }
+                // Keep the AA strip/busy flag alive while the queue still has work;
+                // finishing here dropped wants_animation and every worker Msg then
+                // forced a full UI paint (expensive IDA map) without coalescing.
+                if self.autoanalyze_queue.is_empty() {
+                    self.analysis.finish();
                 }
                 self.kick_autoanalyze();
             }
