@@ -1394,6 +1394,24 @@ fn format_seg_addr(doc: &ListingDoc, addr: u64, bits: u32) -> String {
 ширина «0» моноширинным шрифтом (`ui.fonts(|f| f.glyph_width(&font, '0'))`). Все `format_addr(*addr)`
 → `format_seg_addr(doc, *addr, bits)`.
 
+- [ ] **Step 3b: Клик по сегменту всегда переносит листинг в начало сегмента** (добавлено 2026-09-18 23:20 после
+  жалобы владельца: клик по `.pdata`/`.rdata` ничего не делает и пишет «В секции нет функций»).
+
+  Сейчас `App::section_clicked` (`app.rs`, ≈2150) ищет первую функцию внутри секции и, не найдя, ставит
+  `ViewStatus::NoFunctionsInSection`. Документ листинга (`worker::doc_sections` + `build_chunk`) уже
+  покрывает **все** секции — данные рендерятся как `Line::Data` по 16 байт — поэтому переход возможен всегда.
+
+  Failing test (`app.rs`, рядом с существующим тестом на `NoFunctionsInSection`, ≈5268): секция без функций
+  → после клика `view.selected_listing() == Some(start)` и `listing_scroll_to == Some(start)`, статус **не**
+  `NoFunctionsInSection`. Реализация: если функция в секции есть — как сейчас (выделить её и перейти);
+  если нет — `self.view.select_listing(start); self.listing_scroll_to = Some(start);` (выделение функции
+  не трогать). `ViewStatus::NoFunctionsInSection` и `Key::StatusNoFunctionsInSection` удалить
+  (`Key::ALL.len()` −1; RU/EN строки убрать), старый тест переписать на новое поведение.
+
+  Проверка вручную (обязательно): `target/release/vect-ui.exe corpus/build/lua-x64-O2.exe`, клик по `.rdata`
+  и `.pdata` в «Сегменты» — листинг показывает `.pdata:0000000140xxxxxx` и байты `db …`; скрин через
+  `shot_window.ps1` в отчёт.
+
 - [ ] **Step 4: Зелёный + commit**
 
 Run: `cargo fmt --all && cargo clippy -p vect-ui --all-targets -- -D warnings && cargo test -p vect-ui 2>&1 | grep -E "^test result|FAILED"`.
@@ -1405,6 +1423,94 @@ feat(ui): listing address column is segment:VA, hex width by image bits
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 EOF
 ```
+
+---
+
+### Task S1: Звуковой сигнал о завершении автоанализа
+
+Добавлено 2026-09-18 23:20 по требованию владельца: «встроить звуковое оповещение о завершении
+автоанализа: `app/en_rex_autoanalysis_complete.mp3` для английской версии, `app/vectre_autoanalysis_ru.mp3`
+для русской».
+
+**Files:**
+- Create: `crates/vect-ui/src/sound.rs` — `Cue`, `Sound`
+- Modify: `Cargo.toml` (`[workspace.dependencies] rodio = { version = "<актуальная>", default-features = false, features = ["symphonia-mp3"] }` — точное имя фичи проверить в `Cargo.toml` крейта rodio из реестра после `cargo add`; если у текущей версии mp3-декодер называется иначе (`mp3`, `symphonia`), взять то, что есть), `crates/vect-ui/Cargo.toml` (`rodio.workspace = true`), `crates/vect-ui/src/lib.rs` (`mod sound;`), `crates/vect-ui/src/app.rs` (поле `sound: Sound`; вызов в `autoanalyze_settle` рядом с `maybe_autosave_after_autoanalyze`)
+- Test: `crates/vect-ui/src/sound.rs`, `crates/vect-ui/src/app.rs`
+
+**Interfaces:**
+```rust
+/// Событие, у которого есть звук. Файлы вшиты в бинарник (`include_bytes!`) —
+/// `vect-ui.exe` не зависит от папки `app/` рядом с собой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cue { AutoanalysisComplete }
+
+impl Cue {
+    /// Байты mp3 для локали: RU — `app/vectre_autoanalysis_ru.mp3`, EN — `app/en_rex_autoanalysis_complete.mp3`.
+    pub(crate) fn bytes(self, locale: Locale) -> &'static [u8];
+}
+
+/// Проигрыватель: устройство открывается лениво при первом сигнале и живёт до конца
+/// сессии; воспроизведение не блокирует UI-поток; без устройства (нет звука, CI) —
+/// молча ничего, один `tracing::warn!` на сессию.
+pub(crate) struct Sound { /* Option<(OutputStream, OutputStreamHandle)> + флаг «уже предупреждали» */ }
+
+impl Sound {
+    pub(crate) fn new() -> Self;
+    pub(crate) fn play(&mut self, cue: Cue, locale: Locale);
+}
+```
+
+- [ ] **Step 1: Failing tests**
+
+```rust
+// sound.rs
+#[test]
+fn every_cue_has_a_decodable_mp3_for_both_locales() {
+    for locale in [Locale::Ru, Locale::En] {
+        let bytes = Cue::AutoanalysisComplete.bytes(locale);
+        assert!(bytes.len() > 10_000, "{locale:?}: embedded file is empty");
+        let dec = rodio::Decoder::new(std::io::Cursor::new(bytes)).expect("mp3 decodes");
+        assert!(dec.total_duration().map_or(true, |d| d.as_millis() > 200));
+    }
+}
+
+#[test]
+fn ru_and_en_cues_are_different_files() {
+    assert_ne!(Cue::AutoanalysisComplete.bytes(Locale::Ru), Cue::AutoanalysisComplete.bytes(Locale::En));
+}
+
+// app.rs — по образцу kick_autoanalyze_serves_the_current_tab_first_and_pauses_per_image
+#[test]
+fn autoanalysis_completion_plays_the_cue_once_per_image() {
+    // очередь из 2 RVA → два Msg::Snapshot → settle → ровно один Cue::AutoanalysisComplete;
+    // пауза/возобновление сигнал не даёт; второй образ — свой сигнал.
+    // Для теста Sound хранит `played: Vec<(Cue, Locale)>` за cfg(test) или сигнал идёт через
+    // метод `App::on_autoanalysis_complete(image_id)`, который тест проверяет по счётчику.
+}
+```
+
+- [ ] **Step 2: Красно** — Run: `cargo test -p vect-ui sound:: 2>&1 | grep -E "^error"`. Expected: `E0432 sound`.
+
+- [ ] **Step 3: Реализация**
+
+`Cue::bytes`: `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../app/vectre_autoanalysis_ru.mp3"))` и
+`…/app/en_rex_autoanalysis_complete.mp3`. `Sound::play`: при первом вызове `rodio::OutputStream::try_default()`
+(точную сигнатуру — из исходников rodio в реестре, она менялась между версиями); `Decoder::new(Cursor::new(bytes))`
+→ `handle.play_raw(dec.convert_samples())` или `Sink`; ошибки — `tracing::warn!` один раз. Вызов: в
+`autoanalyze_settle` после `finish()` — `self.sound.play(Cue::AutoanalysisComplete, self.locale())`, но только если
+у образа `total > 0` (пустая очередь — не «завершение»). Сигнал — один на образ на прогон; пауза не считается.
+
+- [ ] **Step 4: Ручная проверка** — `cargo build --release -p vect-ui`, открыть `corpus/build/calls-x64-Od.exe`
+  (74 функции, автоанализ секунды), дождаться `[74/74]` — звук должен прозвучать один раз; переключить язык
+  в настройках на English, открыть другой образец — английский сигнал. В отчёт: что слышали.
+
+- [ ] **Step 5: Зелёный + commit** — `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-ui`.
+  Сообщение через файл (`git commit -F <file>`):
+  ```
+  feat(ui): sound cue when autoanalysis of an image completes — RU/EN mp3 embedded, device opened lazily
+
+  Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+  ```
 
 ---
 
