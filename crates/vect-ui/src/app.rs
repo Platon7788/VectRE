@@ -21,6 +21,7 @@ use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
+use crate::listing_doc::{DocSection, Line, ListingDoc, Pos};
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_modal::{self, ProjectAction, ProjectModalState};
@@ -106,6 +107,11 @@ pub struct App {
     functions_collapsed: bool,
     /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
     analyzed_cache: Option<(u64, u64, usize)>,
+    /// Непрерывный листинг: документ на образ, верхняя позиция и чанки,
+    /// уже запрошенные у воркера (чтобы не просить дважды).
+    docs: HashMap<u64, ListingDoc>,
+    doc_top: HashMap<u64, Pos>,
+    doc_requested: HashSet<(u64, u64)>,
     /// Last section row the user clicked (for row highlight).
     selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
@@ -231,6 +237,9 @@ impl App {
             sections_collapsed: false,
             functions_collapsed: false,
             analyzed_cache: None,
+            docs: HashMap::new(),
+            doc_top: HashMap::new(),
+            doc_requested: HashSet::new(),
             selected_section_va: None,
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
@@ -1649,10 +1658,9 @@ impl App {
                     alt && i.key_pressed(egui::Key::ArrowRight),
                 )
             });
-            if back {
-                let _ = self.view.nav_back();
-            } else if forward {
-                let _ = self.view.nav_forward();
+            let moved = (back && self.view.nav_back()) || (forward && self.view.nav_forward());
+            if moved {
+                self.focus_current_function();
             }
         }
         // Sample tabs only appear once an image/project is open. Until then
@@ -2027,6 +2035,58 @@ impl App {
         }
     }
 
+    /// Чанк непрерывного листинга от воркера.
+    fn on_listing_chunk(&mut self, image_id: u64, key: u64, lines: Vec<Line>) {
+        self.doc_requested.remove(&(image_id, key));
+        if let Some(doc) = self.docs.get_mut(&image_id) {
+            doc.insert_chunk(key, lines);
+        }
+    }
+
+    /// Документ листинга образа — по секциям из пробы. Пока секций нет,
+    /// документа нет (панель показывает «считается»).
+    fn ensure_doc(&mut self, image_id: u64) {
+        if self.docs.contains_key(&image_id) {
+            return;
+        }
+        let Some(list) = self.sample_sections.get(&image_id) else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        let sections = list
+            .iter()
+            .map(|s| DocSection {
+                name: s.name.clone(),
+                start: s.start,
+                end: s.end,
+                executable: false,
+            })
+            .collect();
+        self.docs.insert(image_id, ListingDoc::new(sections));
+    }
+
+    /// Запросить у воркера чанки, которых нет и которые ещё не просили.
+    fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
+        if !self.analysis_unlocked.contains(&image_id) {
+            return;
+        }
+        let names = names_va(&self.view, image_id);
+        for &key in keys {
+            if self.doc_requested.insert((image_id, key)) {
+                self.worker.send(Job::ListingChunk { image_id, key, names: names.clone() });
+            }
+        }
+    }
+
+    /// Листинг едет к текущей функции (клик в «Функциях», история ◀ ▶).
+    fn focus_current_function(&mut self) {
+        if let Some(row) = self.view.current_row() {
+            self.listing_scroll_to = Some(row.addr);
+        }
+    }
+
     fn persist_function_index(&mut self, image_id: u64) {
         let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
             return;
@@ -2223,6 +2283,7 @@ impl App {
         self.function_sort = sort;
         if let Some(rva) = clicked {
             self.view.select_function(rva);
+            self.focus_current_function();
         }
 
         let meta = match (self.view.current_functions(), self.view.current_image()) {
@@ -2239,6 +2300,10 @@ impl App {
         // Вкладки, навигатор и чипы — в `analysis_shell`, на всю ширину.
         // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
 
+        let image_id = self.view.current_tab();
+        if let Some(id) = image_id {
+            self.ensure_doc(id);
+        }
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -2249,13 +2314,29 @@ impl App {
             click_hex: None,
             scroll_listing_to: self.listing_scroll_to,
             show_pane_header: !tiles::is_single_leaf(&self.tiles),
+            doc: image_id.and_then(|id| self.docs.get(&id)),
+            doc_top: image_id.and_then(|id| self.doc_top.get(&id).copied()),
+            doc_events: Default::default(),
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
-        let click_l = behavior.click_listing;
+        let mut click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
         self.listing_scroll_to = behavior.scroll_listing_to;
+        let doc_events = std::mem::take(&mut behavior.doc_events);
+        drop(behavior);
+        if let Some(id) = image_id {
+            if let Some(top) = doc_events.top {
+                self.doc_top.insert(id, top);
+            }
+            if !doc_events.want_chunks.is_empty() {
+                self.request_chunks(id, &doc_events.want_chunks);
+            }
+            if doc_events.click_addr.is_some() {
+                click_l = doc_events.click_addr;
+            }
+        }
         self.note_tiles_change(ui);
         if let Some(line) = click_c
             && !self.view.click_import_in_c_line(line)
@@ -2304,8 +2385,9 @@ impl App {
                         false,
                         enabled && self.view.can_nav_back(),
                         &format!("{} (Alt+←)", loc.t(Key::NavBack)),
-                    ) {
-                        let _ = self.view.nav_back();
+                    ) && self.view.nav_back()
+                    {
+                        self.focus_current_function();
                     }
                     if crate::shell::tool_chip_icon(
                         ui,
@@ -2313,8 +2395,9 @@ impl App {
                         false,
                         enabled && self.view.can_nav_forward(),
                         &format!("{} (Alt+→)", loc.t(Key::NavForward)),
-                    ) {
-                        let _ = self.view.nav_forward();
+                    ) && self.view.nav_forward()
+                    {
+                        self.focus_current_function();
                     }
                     ui.add_space(6.0);
 
@@ -2449,10 +2532,11 @@ impl App {
             current,
             &mut click_addr,
         );
-        if let Some(addr) = click_addr
-            && let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva)
-        {
-            let _ = self.view.select_function(rva);
+        if let Some(addr) = click_addr {
+            if let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva) {
+                let _ = self.view.select_function(rva);
+            }
+            self.listing_scroll_to = Some(addr);
         }
     }
 
@@ -2460,6 +2544,9 @@ impl App {
         self.view.remove_image_tab(id);
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
+        self.docs.remove(&id);
+        self.doc_top.remove(&id);
+        self.doc_requested.retain(|(img, _)| *img != id);
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
         self.import_collapsed.remove(&id);
@@ -2793,6 +2880,9 @@ impl App {
             Msg::CatalogFailed { image_id, err } => {
                 self.view.set_catalog_failed(image_id, err);
             }
+            Msg::ListingChunk { image_id, key, lines } => {
+                self.on_listing_chunk(image_id, key, lines);
+            }
         }
     }
 
@@ -3068,6 +3158,10 @@ struct PaneBehavior<'a> {
     scroll_listing_to: Option<u64>,
     /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
     show_pane_header: bool,
+    /// Непрерывный листинг текущего образа и его верхняя позиция.
+    doc: Option<&'a ListingDoc>,
+    doc_top: Option<Pos>,
+    doc_events: crate::listing_doc_view::DocEvents,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -3129,15 +3223,25 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                     });
             }
             Pane::Listing => {
-                Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    crate::listing_view::listing_pane(
-                        ui,
-                        self.view,
-                        self.locale,
-                        &mut self.click_listing,
-                        &mut self.scroll_listing_to,
-                        self.analysis_open,
-                    )
+                Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| match self.doc {
+                    Some(doc) => {
+                        let selected = self.view.highlighted_listing_addrs().first().copied();
+                        self.doc_events = crate::listing_doc_view::doc_pane(
+                            ui,
+                            doc,
+                            self.doc_top,
+                            selected,
+                            &mut self.scroll_listing_to,
+                        );
+                    }
+                    None => {
+                        let key = if self.analysis_open {
+                            Key::StateComputing
+                        } else {
+                            Key::SampleLockedHint
+                        };
+                        ui.label(RichText::new(self.locale.t(key)).color(muted()));
+                    }
                 });
             }
             Pane::Graph => {
