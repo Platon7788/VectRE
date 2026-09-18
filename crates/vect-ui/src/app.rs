@@ -1800,9 +1800,20 @@ impl App {
         let r = left.response.rect;
         crate::shell::grip_dots(ui, egui::pos2(r.right() - LEFT_GAP / 2.0, r.center().y), false);
 
+        // Контент — такой же блок в рамке, как два левых: те же 6 px до ряда
+        // чипов, статус-бара и правого края окна (слева — зазор), верх вровень
+        // с «Сегментами», низ — с «Функциями». Блок без заголовка: рамка
+        // заполняет весь остаток, плитки рисуются внутри неё и клипуются ею;
+        // сами плитки внешней обводки не рисуют (egui_tiles — только превью
+        // перетаскивания, Листинг — рамка без штриха), линии не двоятся.
         let content = egui::CentralPanel::default()
-            .frame(Frame::new().fill(ground()).inner_margin(0))
-            .show(ui, |ui| self.workspace(ui));
+            .frame(Frame::new().fill(ground()).inner_margin(Margin {
+                left: 0,
+                right: LEFT_PAD,
+                top: LEFT_PAD,
+                bottom: LEFT_PAD,
+            }))
+            .show(ui, |ui| crate::shell::pane_box(ui, |_| {}, |ui| self.workspace(ui)));
         #[cfg(test)]
         {
             let column =
@@ -4176,6 +4187,78 @@ mod tests {
     fn classify_drop_vectre_always_opens() {
         assert_eq!(classify_drop(Path::new("foo.vectre"), true), DropAction::Open);
         assert_eq!(classify_drop(Path::new("foo.vectre"), false), DropAction::Open);
+    }
+
+    #[test]
+    fn the_content_box_is_framed_level_with_the_left_boxes() {
+        // Макет: контент — такой же блок в рамке 1 px, верх вровень с верхом
+        // «Сегментов», низ — с низом «Функций», от колонки — зазор с грипом,
+        // 6 px до ряда чипов, статус-бара и правого края окна; линии не двоятся.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let out =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let _ = app.ui(ui);
+            });
+        // Рамки блоков — единственные высокие прямоугольники с обводкой
+        // (чипы и поле поиска — по 20 px).
+        let mut boxes: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.rect.height() >= 100.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let tall_vlines: Vec<f32> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if points[0].x == points[1].x && (points[0].y - points[1].y).abs() > 100.0 =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        let (column, _) = app.split_rects.expect("the analysis shell painted");
+
+        // Рейл слева от колонки — тоже высокий прямоугольник с обводкой.
+        boxes.retain(|r| r.left() >= column.left());
+        boxes.sort_by(|a, b| a.left().total_cmp(&b.left()).then(a.top().total_cmp(&b.top())));
+        assert_eq!(boxes.len(), 3, "Segments, Functions and the content box: {boxes:?}");
+        let (segments, functions, content) = (boxes[0], boxes[1], boxes[2]);
+        assert!((segments.left() - functions.left()).abs() <= 0.5, "{boxes:?}");
+        assert!(segments.top() < functions.top(), "{boxes:?}");
+        assert!((content.top() - segments.top()).abs() <= 0.5, "level tops: {boxes:?}");
+        assert!((content.bottom() - functions.bottom()).abs() <= 0.5, "level bottoms: {boxes:?}");
+        assert!(
+            (content.left() - (column.right() + LEFT_GAP)).abs() <= 0.5,
+            "{content:?} {column:?}"
+        );
+        assert!(
+            (content.right() - (screen.right() - f32::from(LEFT_PAD))).abs() <= 0.5,
+            "{content:?}"
+        );
+        // Ни одной высокой вертикальной линии на рёбрах рамки контента.
+        for x in tall_vlines {
+            assert!(
+                (x - content.left()).abs() > 1.5 && (x - content.right()).abs() > 1.5,
+                "a line at x={x} doubles the content frame {content:?}"
+            );
+        }
     }
 
     #[test]
