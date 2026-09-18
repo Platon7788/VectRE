@@ -74,6 +74,31 @@ pub fn selection() -> Color32 {
     NXT_DARK.accent.alpha(60).to_color32()
 }
 
+/// Тема таблиц `egui-vtable` из тех же токенов: фон — `surface`, текст —
+/// `ink` / `ink_dim`, сетка — `hair`, выделение — как у строк листинга,
+/// hover — тот же акцент слабее, шапка — полоса `chrome`. Числа и адреса —
+/// моноширинным 12 (как листинг), подписи — пропорциональным 12 (как
+/// заголовки блоков).
+#[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "первый потребитель — таблицы Сегментов/Функций (A8)")
+)]
+pub fn table_theme() -> egui_vtable::TableTheme {
+    egui_vtable::TableTheme {
+        bg: surface(),
+        fg: ink(),
+        fg_dim: ink_dim(),
+        hair: hair(),
+        selection: selection(),
+        hover: NXT_DARK.accent.alpha(28).to_color32(),
+        header_bg: chrome_bg(),
+        accent: accent(),
+        font_mono: egui::FontId::monospace(12.0),
+        font_ui: egui::FontId::proportional(12.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +128,23 @@ mod tests {
         assert_ne!(chrome_bg(), old_tab);
         assert_eq!(ground(), Color32::from_rgb(0x2F, 0x34, 0x3E));
         assert_eq!(surface(), Color32::from_rgb(0x31, 0x35, 0x3D));
+    }
+
+    #[test]
+    fn table_theme_uses_the_app_palette() {
+        // `egui-vtable` не изобретает цвета: таблицы красятся теми же
+        // токенами, что и остальной каркас, шрифт чисел — моноширинный
+        // листинга (12), заголовок — шрифт блоков (12).
+        let t = table_theme();
+        assert_eq!(t.bg, surface());
+        assert_eq!(t.fg, ink());
+        assert_eq!(t.fg_dim, ink_dim());
+        assert_eq!(t.hair, hair());
+        assert_eq!(t.selection, selection());
+        assert_eq!(t.header_bg, chrome_bg());
+        assert_eq!(t.accent, accent());
+        assert_eq!(t.hover, NXT_DARK.accent.alpha(28).to_color32());
+        assert_eq!(t.font_mono, egui::FontId::monospace(12.0));
+        assert_eq!(t.font_ui, egui::FontId::proportional(12.0));
     }
 }

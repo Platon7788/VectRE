@@ -26,6 +26,10 @@ remu64 = { path = "../remu64/remu64" }
 # `default-features = false` убирает из графа его git-зависимость `pdb`.
 # Типы из PDB придут через `pdb2` на стадии C.
 rdex   = { path = "../remu64/rdex", default-features = false }
+# Компоненты egui владельца (`../egui-custom-mods`): живой path-dep, как
+# `remu64` — не пинить ревизией и не править здесь. Их `egui = "0.36"`
+# сливается с нашим `=0.36.2` в один экземпляр.
+egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
 
 # Внутренние крейты.
 vect-image    = { path = "crates/vect-image" }

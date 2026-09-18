@@ -1167,6 +1167,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-mods-core"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "emath",
+ "epaint",
+]
+
+[[package]]
+name = "egui-vtable"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+ "emath",
+ "epaint",
+ "foldhash 0.2.0",
+]
+
+[[package]]
 name = "egui-wgpu"
 version = "0.36.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5352,6 +5372,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "egui",
+ "egui-vtable",
  "egui-wgpu",
  "egui-winit",
  "egui_extras",
