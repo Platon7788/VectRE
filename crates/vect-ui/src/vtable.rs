@@ -8,7 +8,7 @@ use egui::{Align, Color32, Layout, RichText, Sense, Ui};
 use egui_material_icons::icons::{ICON_ARROW_DROP_DOWN, ICON_ARROW_DROP_UP, ICON_SEARCH};
 
 use crate::theme::muted;
-use crate::view::{ExportRow, ImportRow, TypeRow};
+use crate::view::{ExportRow, FunctionRow, ImportRow, TypeRow};
 
 /// Column index + direction. Clicking the same column flips direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +209,40 @@ fn cmp_import(a: &ImportRow, b: &ImportRow, sort: SortSpec) -> std::cmp::Orderin
     if sort.asc { ord } else { ord.reverse() }
 }
 
+/// Отфильтрованные и отсортированные индексы функций: 0 — имя, 1 — сегмент,
+/// 2 — старт, 3 — длина (`None` — в конец при любом направлении).
+#[must_use]
+pub fn filter_sort_functions(rows: &[FunctionRow], filter: &str, sort: SortSpec) -> Vec<usize> {
+    let needle = normalize_filter(filter);
+    let mut idxs: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            needle.is_empty()
+                || filter_matches(&r.name, &needle)
+                || filter_matches(&r.segment, &needle)
+                || filter_matches(&format!("{:x}", r.rva), &needle)
+                || filter_matches(&format!("{:X}", r.rva), &needle)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by(|&a, &b| {
+        let (ra, rb) = (&rows[a], &rows[b]);
+        match sort.col {
+            0 => cmp_str(&ra.name, &rb.name, sort.asc),
+            1 => cmp_str(&ra.segment, &rb.segment, sort.asc).then(ra.addr.cmp(&rb.addr)),
+            3 => match (ra.len, rb.len) {
+                (Some(x), Some(y)) => cmp_ord(&x, &y, sort.asc).then(ra.addr.cmp(&rb.addr)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => ra.addr.cmp(&rb.addr),
+            },
+            _ => cmp_ord(&ra.addr, &rb.addr, sort.asc),
+        }
+    });
+    idxs
+}
+
 /// Filtered + sorted export indices.
 #[must_use]
 pub fn filter_sort_exports(rows: &[ExportRow], filter: &str, sort: SortSpec) -> Vec<usize> {
@@ -289,6 +323,25 @@ mod tests {
 
     fn exp(name: &str, addr: u64, ordinal: u16, is_entry: bool) -> ExportRow {
         ExportRow { name: name.into(), addr, ordinal, is_entry }
+    }
+
+    fn frow(name: &str, seg: &str, rva: u64, len: Option<u64>) -> crate::view::FunctionRow {
+        crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)
+            .with_place(seg, len)
+    }
+
+    #[test]
+    fn functions_sort_by_segment_then_start_and_unknown_length_goes_last() {
+        let rows = vec![
+            frow("b", ".text", 0x2000, Some(0x40)),
+            frow("a", ".text", 0x1000, None),
+            frow("c", ".aaz2", 0x9000, Some(0x10)),
+        ];
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(1, true)), vec![2, 1, 0]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(2, false)), vec![2, 0, 1]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(3, true)), vec![2, 0, 1]);
+        assert_eq!(filter_sort_functions(&rows, "", SortSpec::new(3, false)), vec![0, 2, 1]);
+        assert_eq!(filter_sort_functions(&rows, "9000", SortSpec::new(0, true)), vec![2]);
     }
 
     #[test]

@@ -463,12 +463,16 @@ fn handle_job(
                         // Кэш экономит discovery, но не открытие: без `Opened`
                         // у воркера каждый снимок/чанк/поиск отвечал бы
                         // «image is not loaded» (8a9bb21).
-                        match open_slot(&path, pdb.as_deref()) {
+                        // Индекс хранит имя и адрес; сегмент и длина — из
+                        // заголовков открытого образа, как и при discovery.
+                        let place = match open_slot(&path, pdb.as_deref()) {
                             Ok(slot) => {
+                                let place = Place::of(slot.img.parsed(&slot.db));
                                 opened.lock().expect("opened").insert(image_id, slot);
+                                place
                             }
                             Err(err) => return Msg::Failed { image_id, rva: None, err },
-                        }
+                        };
                         let _ = emit_progress(
                             msgs,
                             &wake,
@@ -480,7 +484,10 @@ fn handle_job(
                         let rows: Vec<FunctionRow> = cached
                             .rows
                             .into_iter()
-                            .map(|r| FunctionRow { addr: r.addr, rva: r.rva, name: r.name })
+                            .map(|r| {
+                                let (segment, len) = place.place(r.addr);
+                                FunctionRow { addr: r.addr, rva: r.rva, name: r.name, segment, len }
+                            })
                             .collect();
                         Msg::Functions {
                             image_id,
@@ -993,6 +1000,35 @@ struct Loaded {
     entry: Option<u64>,
 }
 
+/// Сегмент и длина строки Функций из заголовков образа: секции по VA и
+/// границы `.pdata`. Один на образ — и для discovery, и для кэшированного
+/// индекса `.vectre`, где строки собираются без salsa.
+struct Place {
+    sections: Vec<(u64, u64, String)>,
+    bounds: BTreeMap<u64, u64>,
+}
+
+impl Place {
+    fn of(image: &vect_image::Image) -> Self {
+        let sections = image.sections().iter().map(|s| (s.start, s.end, s.name.clone())).collect();
+        let bounds = image.function_bounds().into_iter().map(|b| (b.start, b.end)).collect();
+        Self { sections, bounds }
+    }
+
+    /// Секция, содержащая `addr` (пусто вне секций), и длина из `.pdata`
+    /// (`None`, когда границ нет или они пусты).
+    fn place(&self, addr: u64) -> (String, Option<u64>) {
+        let seg = self
+            .sections
+            .iter()
+            .find(|(s, e, _)| (*s..*e).contains(&addr))
+            .map(|(_, _, n)| n.clone())
+            .unwrap_or_default();
+        let len = self.bounds.get(&addr).and_then(|&e| e.checked_sub(addr)).filter(|&l| l > 0);
+        (seg, len)
+    }
+}
+
 fn load_functions<F, P>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
@@ -1027,17 +1063,22 @@ where
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
     report(AnalysisPhase::Symbols, Some(0.55), format!("{} functions", found.len()));
     let pdb_names = pdb_names(&db, img);
+    let place = Place::of(parsed);
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
     const PARTIAL_EVERY: usize = 128;
     for (i, &addr) in found.iter().enumerate() {
         let rva = crate::view::rva_of(addr, base);
-        rows.push(FunctionRow::folded(
-            addr,
-            base,
-            overlay.get(&rva).map(String::as_str),
-            exports.get(&addr).map(String::as_str),
-            pdb_names.get(&addr).map(String::as_str),
-        ));
+        let (segment, len) = place.place(addr);
+        rows.push(
+            FunctionRow::folded(
+                addr,
+                base,
+                overlay.get(&rva).map(String::as_str),
+                exports.get(&addr).map(String::as_str),
+                pdb_names.get(&addr).map(String::as_str),
+            )
+            .with_place(&segment, len),
+        );
         if (i + 1) % PARTIAL_EVERY == 0 {
             on_partial(&rows);
             let frac = 0.55 + 0.40 * ((i + 1) as f32 / found.len().max(1) as f32);
@@ -1098,7 +1139,7 @@ where
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
-    let cfg = graph
+    let cfg: Vec<CfgBlock> = graph
         .blocks()
         .map(|(id, b)| CfgBlock {
             id: id.index() as u32,
@@ -1107,6 +1148,8 @@ where
             succs: b.succs.iter().map(|s| s.index() as u32).collect(),
         })
         .collect();
+    // Длина функции для таблицы, когда `.pdata` её не дал: конец последнего блока.
+    let end = cfg.iter().map(|b| b.end).max().unwrap_or(addr);
     let mut names = names.clone();
     for (iat, token) in &imports {
         names.entry(*iat).or_insert_with(|| token.clone());
@@ -1147,6 +1190,7 @@ where
         hex_rows,
         cfg,
         cfg_entry,
+        end,
         xrefs_from,
         xrefs_to,
     })

@@ -56,12 +56,17 @@ impl ImageTab {
     }
 }
 
-/// Строка колонки Functions: имя и RVA текущего образа.
+/// Строка таблицы Функций: имя, сегмент, старт и длина текущего образа.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionRow {
     pub addr: u64,
     pub rva: u64,
     pub name: String,
+    /// Секция, содержащая `addr`; пусто вне секций (дамп без заголовков).
+    pub segment: String,
+    /// Длина в байтах: из `.pdata` при загрузке списка, из CFG снимка после
+    /// анализа; `None` — ещё неизвестна («—» в таблице).
+    pub len: Option<u64>,
 }
 
 /// One PE import: IAT VA, optional ordinal, resolved name, source DLL.
@@ -134,7 +139,21 @@ impl FunctionRow {
         pdb: Option<&str>,
     ) -> Self {
         let rva = rva_of(addr, image_base);
-        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb) }
+        Self {
+            addr,
+            rva,
+            name: folded_function_name(addr, overlay, export, pdb),
+            segment: String::new(),
+            len: None,
+        }
+    }
+
+    /// Секция и длина строки — воркер знает их из заголовков образа и `.pdata`.
+    #[must_use]
+    pub fn with_place(mut self, segment: &str, len: Option<u64>) -> Self {
+        self.segment = segment.to_owned();
+        self.len = len;
+        self
     }
 }
 
@@ -235,6 +254,9 @@ pub struct FunctionSnapshot {
     pub hex_rows: Vec<HexRow>,
     pub cfg: Vec<CfgBlock>,
     pub cfg_entry: Option<u32>,
+    /// Конец последнего блока CFG (VA, исключительно): длина функции для
+    /// строки таблицы, когда `.pdata` её не дал. Равен старту, если блоков нет.
+    pub end: u64,
     pub xrefs_from: Vec<XrefRow>,
     pub xrefs_to: Vec<XrefRow>,
 }
@@ -269,6 +291,11 @@ pub struct ViewState {
     /// Растёт при любом изменении карты снимков или списков функций —
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,
+    /// Версия строк функций на образ: растёт, когда меняется сам список
+    /// (загрузка, частичный список, переименование, длина из снимка).
+    /// Таблица Функций пересчитывает фильтр и сортировку только по ней —
+    /// снимки меняются независимо от строк, поэтому счётчик отдельный.
+    functions_version: BTreeMap<u64, u64>,
     /// Образы, чей список функций ещё частичный (discovery идёт): снимков для
     /// них не просим — образ ещё не открыт у воркера, и ответ был бы
     /// «image is not loaded» навсегда.
@@ -295,6 +322,16 @@ impl ViewState {
 
     fn touch_map(&mut self) {
         self.snapshots_version = self.snapshots_version.wrapping_add(1);
+    }
+
+    /// Версия строк функций образа (см. поле). `0`, пока строк не было.
+    pub fn functions_version(&self, image_id: u64) -> u64 {
+        self.functions_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    fn touch_functions(&mut self, image_id: u64) {
+        let v = self.functions_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
     }
 
     /// Без проекта — один файл, колонка библиотеки свёрнута.
@@ -360,6 +397,7 @@ impl ViewState {
         self.snapshots.retain(|&(id, _), _| id != image_id);
         self.functions_partial.remove(&image_id);
         self.touch_map();
+        self.touch_functions(image_id);
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
@@ -435,6 +473,7 @@ impl ViewState {
         self.snapshots.remove(&(image_id, rva));
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.touch_map();
+        self.touch_functions(image_id);
         true
     }
 
@@ -456,6 +495,7 @@ impl ViewState {
     pub fn set_functions_loading(&mut self, image_id: u64) {
         self.functions.insert(image_id, LoadState::Loading);
         self.touch_map();
+        self.touch_functions(image_id);
     }
 
     /// Частичный список (discovery ещё идёт): строки показываются, функция
@@ -499,11 +539,13 @@ impl ViewState {
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
         self.touch_map();
+        self.touch_functions(image_id);
     }
 
     pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.functions.insert(image_id, LoadState::Failed(err.into()));
         self.touch_map();
+        self.touch_functions(image_id);
     }
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
@@ -697,12 +739,39 @@ impl ViewState {
         self.touch_map();
     }
 
+    /// Снимок функции. Заодно — длина строки таблицы: если `.pdata` её не
+    /// дал (`len == None`), берём конец последнего блока CFG. Известную длину
+    /// снимок не трогает — компилятор знает границы лучше, чем обход CFG.
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
         if !snap.light {
             self.full_upgrade_pending.remove(&(image_id, rva));
         }
+        let end = snap.end;
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
         self.touch_map();
+        if self.fill_len_from_snapshot(image_id, rva, end) {
+            self.touch_functions(image_id);
+        }
+    }
+
+    /// `true`, если строка `rva` получила длину из `end` (была `None`, а
+    /// `end > addr`). Список отсортирован по `rva` — ищем бинарно.
+    fn fill_len_from_snapshot(&mut self, image_id: u64, rva: u64, end: u64) -> bool {
+        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
+            return false;
+        };
+        let Ok(i) = rows.binary_search_by_key(&rva, |r| r.rva) else {
+            return false;
+        };
+        let row = &mut rows[i];
+        if row.len.is_some() {
+            return false;
+        }
+        let Some(len) = end.checked_sub(row.addr).filter(|&l| l > 0) else {
+            return false;
+        };
+        row.len = Some(len);
+        true
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
@@ -1157,4 +1226,77 @@ fn dfs_post(
         }
     }
     post.push(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(id: u64, base: u64) -> ImageTab {
+        ImageTab {
+            image_id: id,
+            name: "foo.exe".into(),
+            path: PathBuf::from("foo.exe"),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base,
+            sha256: [0u8; 32],
+        }
+    }
+
+    fn ready_rows(v: &ViewState, image_id: u64) -> &[FunctionRow] {
+        match v.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => rows,
+            other => panic!("expected Ready rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_fills_in_the_length_of_a_row_that_had_none() {
+        let mut v = ViewState::default();
+        let base = 0x1_4000_0000;
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
+        v.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
+        let s = FunctionSnapshot { end: base + 0x1040, ..Default::default() };
+        v.set_snapshot(1, 0x1000, s);
+        let rows = ready_rows(&v, 1);
+        assert_eq!(rows[0].len, Some(0x40));
+    }
+
+    #[test]
+    fn a_snapshot_never_overwrites_a_pdata_length_and_bumps_the_rows_version_only_on_fill() {
+        let mut v = ViewState::default();
+        let base = 0x1_4000_0000;
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
+        v.set_functions(
+            1,
+            vec![
+                FunctionRow::folded(base + 0x1000, base, None, None, None)
+                    .with_place(".text", None),
+                FunctionRow::folded(base + 0x2000, base, None, None, None)
+                    .with_place(".text", Some(0x80)),
+            ],
+            None,
+        );
+        let after_load = v.functions_version(1);
+        assert!(after_load > 0, "set_functions bumps the rows version");
+
+        // Known from .pdata: the snapshot does not override it, nothing changed.
+        v.set_snapshot(1, 0x2000, FunctionSnapshot { end: base + 0x2010, ..Default::default() });
+        assert_eq!(ready_rows(&v, 1)[1].len, Some(0x80));
+        assert_eq!(v.functions_version(1), after_load, "no fill → no bump");
+
+        // An end at or before the start is not a length; the row stays unknown.
+        v.set_snapshot(1, 0x1000, FunctionSnapshot { end: base + 0x1000, ..Default::default() });
+        assert_eq!(ready_rows(&v, 1)[0].len, None);
+        assert_eq!(v.functions_version(1), after_load);
+
+        v.set_snapshot(1, 0x1000, FunctionSnapshot { end: base + 0x1030, ..Default::default() });
+        assert_eq!(ready_rows(&v, 1)[0].len, Some(0x30));
+        assert!(v.functions_version(1) > after_load, "a fill bumps the rows version");
+
+        let before_rename = v.functions_version(1);
+        assert!(v.rename_function(1, 0x1000, "parse"));
+        assert!(v.functions_version(1) > before_rename, "rename bumps the rows version");
+    }
 }

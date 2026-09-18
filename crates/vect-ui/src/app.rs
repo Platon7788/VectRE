@@ -54,6 +54,50 @@ pub(crate) enum ExitDecision {
 
 type SearchKey = (u64, SearchMode, String, Option<u64>);
 
+/// Индексы строк Функций после фильтра и сортировки, с ключом, по которому
+/// они считались. Кадр не сортирует и не клонирует строки: пересчёт — только
+/// когда сменился образ, версия строк, фильтр или сортировка.
+struct FunctionsIndex {
+    image_id: u64,
+    rows_version: u64,
+    /// Уже нормализованный фильтр (`vtable::normalize_filter`).
+    filter: String,
+    sort: SortSpec,
+    idxs: Vec<usize>,
+}
+
+/// Индексы для ключа `(image_id, rows_version, filter, sort)`: из кэша, если
+/// ключ совпал, иначе [`crate::vtable::filter_sort_functions`] и запись.
+/// Свободная функция над слотом, а не метод `App`: строки живут в `view`,
+/// кэш — в соседнем поле, и оба заняты, пока таблица рисуется.
+fn functions_index_for<'a>(
+    slot: &'a mut Option<FunctionsIndex>,
+    rows: &[crate::view::FunctionRow],
+    image_id: u64,
+    rows_version: u64,
+    filter: &str,
+    sort: SortSpec,
+) -> &'a [usize] {
+    let hit = slot.as_ref().is_some_and(|c| {
+        c.image_id == image_id
+            && c.rows_version == rows_version
+            && c.sort == sort
+            && c.filter == filter
+    });
+    if !hit {
+        *slot = None;
+    }
+    &slot
+        .get_or_insert_with(|| FunctionsIndex {
+            image_id,
+            rows_version,
+            filter: filter.to_owned(),
+            sort,
+            idxs: crate::vtable::filter_sort_functions(rows, filter, sort),
+        })
+        .idxs
+}
+
 /// Detected sample facts shown after open + autoanalyze offer.
 #[derive(Debug, Clone)]
 struct SampleOffer {
@@ -117,9 +161,11 @@ pub struct App {
     listing_scroll_to: Option<u64>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
-    /// Local filter for the Functions virtual table (name or RVA).
+    /// Local filter for the Functions virtual table (name, segment or RVA).
     function_filter: String,
     function_sort: SortSpec,
+    /// Отфильтрованные/отсортированные индексы Функций по ключу кадра.
+    functions_index: Option<FunctionsIndex>,
     import_filter: String,
     import_sort: SortSpec,
     import_collapsed: HashMap<u64, HashSet<String>>,
@@ -242,7 +288,9 @@ impl App {
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
-            function_sort: SortSpec::new(1, true),
+            // По умолчанию — по старту, как и раньше по RVA (колонка 2 из четырёх).
+            function_sort: SortSpec::new(2, true),
+            functions_index: None,
             import_filter: String::new(),
             import_sort: SortSpec::new(0, true),
             import_collapsed: HashMap::new(),
@@ -2269,6 +2317,11 @@ impl App {
         self.functions_header(ui);
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
+        // Ready-строки бывают только у текущей вкладки; без неё ключ не нужен.
+        let image_id = self.view.current_tab().unwrap_or(crate::SCRATCH_IMAGE_ID);
+        let rows_version = self.view.functions_version(image_id);
+        // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
+        let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
         let mut clicked = None;
         let mut double_clicked = None;
         let mut total = 0usize;
@@ -2292,30 +2345,17 @@ impl App {
             }
             Some(LoadState::Ready(rows)) => {
                 total = rows.len();
-                let mut idxs: Vec<usize> = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| {
-                        filter.is_empty()
-                            || crate::vtable::filter_matches(&row.name, &filter)
-                            || crate::vtable::filter_matches(&format!("{:x}", row.rva), &filter)
-                            || crate::vtable::filter_matches(&format!("{:X}", row.rva), &filter)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                idxs.sort_by(|&a, &b| {
-                    let ord = match sort.col {
-                        0 => rows[a]
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&rows[b].name.to_ascii_lowercase()),
-                        _ => rows[a].rva.cmp(&rows[b].rva),
-                    };
-                    if sort.asc { ord } else { ord.reverse() }
-                });
+                // Кадр не сортирует: индексы — из кэша по ключу
+                // (образ, версия строк, фильтр, сортировка).
+                let idxs = functions_index_for(
+                    &mut self.functions_index,
+                    rows,
+                    image_id,
+                    rows_version,
+                    &filter,
+                    sort,
+                );
                 let shown = idxs.len();
-                let filtered_owned: Vec<crate::view::FunctionRow> =
-                    idxs.iter().map(|&i| rows[i].clone()).collect();
                 // Фильтр — над таблицей: таблица забирает всю высоту панели, и
                 // всё, что рисуется после неё, оказывается за краем.
                 crate::vtable::filter_bar(
@@ -2326,7 +2366,7 @@ impl App {
                     total,
                 );
                 ui.add_space(4.0);
-                if filtered_owned.is_empty() {
+                if idxs.is_empty() {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 } else {
                     crate::vtable::table_style(ui);
@@ -2337,43 +2377,57 @@ impl App {
                         .sense(Sense::click())
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                         .column(Column::remainder().clip(true).resizable(true))
-                        .column(Column::auto().at_least(72.0).resizable(true))
+                        .column(Column::auto().at_least(56.0).resizable(true))
+                        .column(
+                            Column::auto()
+                                .at_least(if bits == 32 { 72.0 } else { 128.0 })
+                                .resizable(true),
+                        )
+                        .column(Column::auto().at_least(64.0))
                         .header(crate::vtable::HEADER_H, |mut header| {
                             header.col(|ui| {
                                 crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
                             });
                             header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColRva), &mut sort, 1);
+                                crate::vtable::sort_header(
+                                    ui,
+                                    loc.t(Key::ColSegment),
+                                    &mut sort,
+                                    1,
+                                );
+                            });
+                            header.col(|ui| {
+                                crate::vtable::sort_header(ui, loc.t(Key::ColStart), &mut sort, 2);
+                            });
+                            header.col(|ui| {
+                                crate::vtable::sort_header(ui, loc.t(Key::ColLength), &mut sort, 3);
                             });
                         })
                         .body(|body| {
-                            body.rows(crate::vtable::ROW_H, filtered_owned.len(), |mut row| {
-                                let fr = &filtered_owned[row.index()];
+                            body.rows(crate::vtable::ROW_H, idxs.len(), |mut row| {
+                                let fr = &rows[idxs[row.index()]];
                                 let on = current_rva == Some(fr.rva);
                                 row.set_selected(on);
                                 let name_color = if on { ink() } else { ink_dim() };
-                                let rva_color = if on { warn() } else { muted() };
+                                let num_color = if on { warn() } else { muted() };
                                 row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&fr.name)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(name_color),
-                                        )
-                                        .selectable(false),
-                                    );
+                                    ui.add(mono_cell(&fr.name, name_color));
                                 });
                                 row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{:X}", fr.rva))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(rva_color),
-                                        )
-                                        .selectable(false),
-                                    );
+                                    ui.add(mono_cell(&fr.segment, ink_dim()));
+                                });
+                                row.col(|ui| {
+                                    ui.add(mono_cell(
+                                        crate::shell::format_va(fr.addr, bits),
+                                        num_color,
+                                    ));
+                                });
+                                row.col(|ui| {
+                                    let t = fr
+                                        .len
+                                        .map(|l| format!("{l:X}"))
+                                        .unwrap_or_else(|| "—".into());
+                                    ui.add(mono_cell(t, muted()));
                                 });
                                 let resp = row.response();
                                 if resp.clicked() {
@@ -3935,6 +3989,11 @@ fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
 }
 
+/// Ячейка таблицы Функций: моноширинный текст, клик ловит строка, не ячейка.
+fn mono_cell(text: impl Into<String>, color: Color32) -> Label {
+    Label::new(RichText::new(text).monospace().size(11.5).color(color)).selectable(false)
+}
+
 /// Maps a 0-based displayed row (when the decompile banner is still
 /// on screen) to a 1-based body line. The production C view is
 /// body-only (`c_body_only` + `displayed + 1`), so this is test-only.
@@ -4159,6 +4218,88 @@ mod tests {
             snap: light_snapshot(),
         });
         assert!(app.analysis.current.is_none(), "all three done → strip finished");
+    }
+
+    #[test]
+    fn functions_index_is_reused_for_the_same_key_and_rebuilt_when_the_key_changes() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000;
+        let mut view = ViewState::new();
+        view.set_scratch(scratch_tab("foo.exe"));
+        view.set_functions(
+            id,
+            vec![
+                crate::view::FunctionRow::folded(base + 0x2000, base, Some("beta"), None, None),
+                crate::view::FunctionRow::folded(base + 0x1000, base, Some("alpha"), None, None),
+            ],
+            None,
+        );
+        let ready = |view: &ViewState| match view.functions_of(id) {
+            Some(LoadState::Ready(rows)) => rows.clone(),
+            other => panic!("expected Ready rows, got {other:?}"),
+        };
+        let by_start = SortSpec::new(2, true);
+        let mut slot: Option<FunctionsIndex> = None;
+
+        let rows = ready(&view);
+        let version = view.functions_version(id);
+        let first = functions_index_for(&mut slot, &rows, id, version, "", by_start);
+        assert_eq!(first, &[1, 0], "sorted by start: alpha (0x1000) before beta (0x2000)");
+        let first_ptr = first.as_ptr();
+        let again = functions_index_for(&mut slot, &rows, id, version, "", by_start);
+        assert_eq!(again.as_ptr(), first_ptr, "same key → the cached Vec, no rebuild");
+
+        let filtered = functions_index_for(&mut slot, &rows, id, version, "bet", by_start);
+        assert_eq!(filtered, &[0], "a new filter recomputes");
+
+        let by_name = SortSpec::new(0, true);
+        assert_eq!(functions_index_for(&mut slot, &rows, id, version, "", by_name), &[1, 0]);
+
+        // The rows changed (rename): the same filter/sort key must not serve
+        // the stale order.
+        assert!(view.rename_function(id, 0x2000, "aaa"));
+        let rows = ready(&view);
+        let version2 = view.functions_version(id);
+        assert!(version2 > version);
+        assert_eq!(
+            functions_index_for(&mut slot, &rows, id, version2, "", by_name),
+            &[0, 1],
+            "after the rename 'aaa' sorts before 'alpha'"
+        );
+    }
+
+    #[test]
+    fn the_functions_table_paints_four_columns_from_the_cached_index() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        app.view.set_functions(
+            crate::SCRATCH_IMAGE_ID,
+            vec![
+                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None)
+                    .with_place(".text", Some(0x40)),
+                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None)
+                    .with_place(".text", None),
+            ],
+            None,
+        );
+        app.function_filter = "  A ".into();
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+        let cached = app.functions_index.as_ref().expect("the table built its index");
+        assert_eq!(cached.image_id, crate::SCRATCH_IMAGE_ID);
+        assert_eq!(cached.rows_version, app.view.functions_version(crate::SCRATCH_IMAGE_ID));
+        assert_eq!(cached.filter, "a", "the key holds the normalized filter");
+        assert_eq!(cached.sort, app.function_sort);
+        assert_eq!(cached.idxs, vec![1], "'A' matches only the row named 'a'");
     }
 
     #[test]

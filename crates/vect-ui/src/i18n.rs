@@ -164,7 +164,6 @@ pub enum Key {
     SearchHint,
     ColAddr,
     ColName,
-    ColRva,
     ColHex,
     ColAscii,
     StateComputing,
@@ -248,12 +247,8 @@ pub enum Key {
     CloseTabConfirm,
     FunctionsFilterHint,
     FunctionsLoading,
-    // `ColSegment` и `ColLength` — интерфейс следующей задачи ida-parity. `ALL`
-    // живёт только в тестах, поэтому непотреблённый ключ для lib — dead code.
-    #[allow(dead_code)]
     ColSegment,
     ColStart,
-    #[allow(dead_code)]
     ColLength,
     SectionsJumpHint,
     AnalysisBusy,
@@ -376,7 +371,6 @@ impl Key {
         Self::SearchHint,
         Self::ColAddr,
         Self::ColName,
-        Self::ColRva,
         Self::ColHex,
         Self::ColAscii,
         Self::StateComputing,
@@ -610,7 +604,6 @@ impl Key {
             Self::SearchHint => ("поиск", "search"),
             Self::ColAddr => ("АДРЕС", "ADDR"),
             Self::ColName => ("ИМЯ", "NAME"),
-            Self::ColRva => ("RVA", "RVA"),
             Self::ColHex => ("HEX", "HEX"),
             Self::ColAscii => ("ASCII", "ASCII"),
             Self::StateComputing => ("считается", "computing"),
@@ -879,7 +872,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 202);
+        assert_eq!(Key::ALL.len(), 201);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
