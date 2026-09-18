@@ -128,6 +128,13 @@ pub struct App {
     sample_offer: Option<SampleOffer>,
     /// Light snapshots to fill the status map (image_id, addr, rva).
     autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Задания автоанализа, отправленные воркеру и ещё не вернувшиеся
+    /// (Snapshot / Failed / Superseded). Полоса гаснет, когда пусты и
+    /// очередь, и это множество — не на первом же ответе после последней отправки.
+    autoanalyze_inflight: std::collections::HashSet<(u64, u64)>,
+    /// Честный прогресс: сколько было в очереди при старте и сколько вернулось.
+    autoanalyze_total: usize,
+    autoanalyze_done: usize,
     search_in_range: bool,
     analysis: AnalysisState,
     confirm: ConfirmState,
@@ -229,6 +236,9 @@ impl App {
             pending_hub_sample: None,
             sample_offer: None,
             autoanalyze_queue: std::collections::VecDeque::new(),
+            autoanalyze_inflight: std::collections::HashSet::new(),
+            autoanalyze_total: 0,
+            autoanalyze_done: 0,
             search_in_range: false,
             analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
@@ -2602,33 +2612,22 @@ impl App {
                 let light = snap.light;
                 self.view.set_snapshot(image_id, rva, snap);
                 if light {
-                    // Autoanalyze map fill: keep the strip alive until the queue drains.
-                    self.kick_autoanalyze();
-                    if self.autoanalyze_queue.is_empty() {
-                        self.analysis.finish();
-                        self.maybe_autosave_after_autoanalyze(image_id);
-                    }
+                    // Autoanalyze map fill.
+                    self.autoanalyze_job_returned(image_id, rva);
                 } else {
-                    // Interactive full snapshot: do not restart the global analysis strip.
-                    if self.autoanalyze_queue.is_empty() {
-                        self.analysis.finish();
-                    }
+                    // Interactive full snapshot: it does not drive the strip.
                     self.kick_autoanalyze();
-                    self.maybe_autosave_after_autoanalyze(image_id);
+                    self.autoanalyze_settle();
                 }
             }
             Msg::Search { image_id, seq, hits } => {
-                if self.autoanalyze_queue.is_empty() {
-                    self.analysis.finish();
-                }
+                self.finish_if_search();
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search(hits);
                 }
             }
             Msg::SearchFailed { image_id, seq, err } => {
-                if self.autoanalyze_queue.is_empty() {
-                    self.analysis.finish();
-                }
+                self.finish_if_search();
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search_failed(err);
                 }
@@ -2638,20 +2637,21 @@ impl App {
                 // visit asks again (F7 in docs/superpowers/plans/2026-09-18-stage-cleanup.md).
                 self.view.clear_snapshot_if_loading(image_id, rva);
                 self.view.clear_full_upgrade_pending(image_id, rva);
-                self.kick_autoanalyze();
+                self.autoanalyze_job_returned(image_id, rva);
             }
             Msg::Failed { image_id, rva, err } => {
                 match rva {
-                    Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
-                    None => self.view.set_functions_failed(image_id, err),
+                    Some(rva) => {
+                        self.view.set_snapshot_failed(image_id, rva, err);
+                        // A failure is finished work for the map too.
+                        self.autoanalyze_job_returned(image_id, rva);
+                    }
+                    None => {
+                        self.view.set_functions_failed(image_id, err);
+                        self.kick_autoanalyze();
+                        self.autoanalyze_settle();
+                    }
                 }
-                // Keep the AA strip/busy flag alive while the queue still has work;
-                // finishing here dropped wants_animation and every worker Msg then
-                // forced a full UI paint (expensive IDA map) without coalescing.
-                if self.autoanalyze_queue.is_empty() {
-                    self.analysis.finish();
-                }
-                self.kick_autoanalyze();
             }
             Msg::Catalog { image_id, imports, exports, types } => {
                 self.view.set_catalog(image_id, imports, exports, types);
@@ -2759,13 +2759,17 @@ impl App {
             }
         }
         let total = self.autoanalyze_queue.len();
+        self.autoanalyze_inflight.clear();
+        self.autoanalyze_total = total;
+        self.autoanalyze_done = 0;
         if total > 0 {
             self.autosave_aa_image = Some(image_id);
             self.analysis.begin(
                 crate::analysis::AnalysisTask::Snapshot { image_id },
                 crate::analysis::AnalysisPhase::Listing,
-                format!("autoanalyze {total}"),
+                autoanalyze_detail(0, total),
             );
+            self.report_autoanalyze_progress();
         } else if self.settings.application.autosave_functions_after_autoanalyze {
             self.persist_function_index(image_id);
         }
@@ -2775,10 +2779,9 @@ impl App {
     fn kick_autoanalyze(&mut self) {
         // Phase C: feed the worker pool with several Low light snapshots at once.
         const MAX_INFLIGHT: usize = 4;
-        let mut inflight = 0;
         let mut i = 0;
         while i < self.autoanalyze_queue.len() {
-            if inflight >= MAX_INFLIGHT {
+            if self.autoanalyze_inflight.len() >= MAX_INFLIGHT {
                 return;
             }
             let (image_id, addr, rva) = self.autoanalyze_queue[i];
@@ -2788,7 +2791,7 @@ impl App {
                     continue;
                 }
                 Some(LoadState::Loading) => {
-                    inflight += 1;
+                    // Someone else (an interactive click) is already computing it.
                     i += 1;
                     continue;
                 }
@@ -2796,14 +2799,8 @@ impl App {
                     // Ready(light) / None / Failed - (re)probe lightly for the map.
                     self.autoanalyze_queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
+                    self.autoanalyze_inflight.insert((image_id, rva));
                     let names = names_va(&self.view, image_id);
-                    let left = self.autoanalyze_queue.len();
-                    let done_frac = 1.0 - (left as f32 / (left as f32 + 1.0).max(1.0));
-                    self.analysis.update_phase(
-                        crate::analysis::AnalysisPhase::Listing,
-                        Some(0.2 + 0.7 * done_frac),
-                        format!("0x{addr:X}"),
-                    );
                     self.worker.send(Job::Snapshot {
                         image_id,
                         addr,
@@ -2814,11 +2811,57 @@ impl App {
                         light: true,
                         generation: 0,
                     });
-                    inflight += 1;
                     // removed at i; do not advance i
                     continue;
                 }
             }
+        }
+    }
+
+    /// Ответ воркера на задание автоанализа (снимок, отказ или обгон):
+    /// снять с in-flight, продвинуть честный счётчик, подать следующее,
+    /// погасить полосу, когда работы не осталось.
+    fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64) {
+        if self.autoanalyze_inflight.remove(&(image_id, rva)) {
+            self.autoanalyze_done = (self.autoanalyze_done + 1).min(self.autoanalyze_total);
+            self.report_autoanalyze_progress();
+        }
+        self.kick_autoanalyze();
+        self.autoanalyze_settle();
+    }
+
+    fn report_autoanalyze_progress(&mut self) {
+        let (done, total) = (self.autoanalyze_done, self.autoanalyze_total);
+        let frac = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+        self.analysis.update_phase(
+            crate::analysis::AnalysisPhase::Listing,
+            Some(frac),
+            autoanalyze_detail(done, total),
+        );
+    }
+
+    /// Полоса автоанализа гаснет только когда пусты и очередь, и in-flight —
+    /// и только если полоса сейчас про автоанализ, а не про открытие/поиск.
+    fn autoanalyze_settle(&mut self) {
+        let aa_running = matches!(
+            self.analysis.current.as_ref().map(|c| c.task),
+            Some(crate::analysis::AnalysisTask::Snapshot { .. })
+        );
+        if aa_running && self.autoanalyze_queue.is_empty() && self.autoanalyze_inflight.is_empty() {
+            self.analysis.finish();
+            if let Some(id) = self.autosave_aa_image {
+                self.maybe_autosave_after_autoanalyze(id);
+            }
+        }
+    }
+
+    /// Поиск закончился: гасить полосу только если она была про поиск.
+    fn finish_if_search(&mut self) {
+        if matches!(
+            self.analysis.current.as_ref().map(|c| c.task),
+            Some(crate::analysis::AnalysisTask::Search { .. })
+        ) {
+            self.analysis.finish();
         }
     }
 
@@ -3543,6 +3586,11 @@ fn search_should_send(
     }
 }
 
+/// Текст полосы автоанализа: «autoanalyze done / total» — только реальные числа.
+fn autoanalyze_detail(done: usize, total: usize) -> String {
+    format!("autoanalyze {done} / {total}")
+}
+
 fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
@@ -3746,6 +3794,50 @@ mod tests {
             Some(a.rva),
             "A must be asked for again, not stuck in Loading"
         );
+    }
+
+    #[test]
+    fn autoanalyze_progress_counts_finished_snapshots_out_of_the_total() {
+        // Раньше доля была `1 − left/(left+1)` — не зависела от total и врала.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x3000]
+            .iter()
+            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+
+        app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
+        let cur = app.analysis.current.as_ref().expect("autoanalyze is running");
+        assert_eq!(cur.detail, "autoanalyze 0 / 3");
+        assert_eq!(cur.frac, 0.0);
+
+        app.handle_msg(Msg::Snapshot {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: 0x1000,
+            snap: light_snapshot(),
+        });
+        let cur = app.analysis.current.as_ref().expect("still running");
+        assert_eq!(cur.detail, "autoanalyze 1 / 3");
+        assert!((cur.frac - 1.0 / 3.0).abs() < 1e-6, "{}", cur.frac);
+
+        app.handle_msg(Msg::Failed {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: Some(0x2000),
+            err: "x".into(),
+        });
+        let cur = app.analysis.current.as_ref().expect("still running");
+        assert_eq!(cur.detail, "autoanalyze 2 / 3", "a failure is finished work too");
+
+        app.handle_msg(Msg::Snapshot {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: 0x3000,
+            snap: light_snapshot(),
+        });
+        assert!(app.analysis.current.is_none(), "all three done → strip finished");
     }
 
     #[test]

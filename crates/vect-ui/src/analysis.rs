@@ -77,7 +77,6 @@ impl AnalysisPhase {
 
 #[derive(Debug, Clone)]
 pub struct ActiveAnalysis {
-    #[allow(dead_code)] // kept for future HUD task chip
     pub task: AnalysisTask,
     pub phase: AnalysisPhase,
     pub frac: f32,
@@ -446,9 +445,9 @@ fn paint_busy_pipeline(
             painter.rect_filled(cell, 1.0, tokens.ok.to_color32());
         } else if i == cur_idx {
             painter.rect_filled(cell, 1.0, tokens.hair.to_color32());
-            // Intra-phase fill from worker frac, with a small time creep so it never looks frozen.
-            let creep = elapsed * 0.04 % 0.25;
-            let fill_t = (cur.frac + creep).clamp(0.08, 0.98);
+            // Intra-phase fill is the worker's own fraction — no time creep:
+            // a bar that moves by the clock lies about the work.
+            let fill_t = cur.frac.clamp(0.0, 1.0);
             let fill = egui::Rect::from_min_size(
                 cell.min,
                 egui::vec2((cell.width() * fill_t).max(2.0), cell.height()),
