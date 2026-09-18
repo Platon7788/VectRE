@@ -107,6 +107,8 @@ pub struct App {
     functions_collapsed: bool,
     /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
     analyzed_cache: Option<(u64, u64, usize)>,
+    /// Открытый диалог переименования функции.
+    rename: Option<RenameState>,
     /// Непрерывный листинг: документ на образ, верхняя позиция и чанки,
     /// уже запрошенные у воркера (чтобы не просить дважды).
     docs: HashMap<u64, ListingDoc>,
@@ -237,6 +239,7 @@ impl App {
             sections_collapsed: false,
             functions_collapsed: false,
             analyzed_cache: None,
+            rename: None,
             docs: HashMap::new(),
             doc_top: HashMap::new(),
             doc_requested: HashSet::new(),
@@ -420,6 +423,7 @@ impl App {
         self.show_types(ui, tokens);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
+        self.show_rename(ui);
         {
             let ctx = ui.ctx().clone();
             self.toasts.show(&ctx, tokens);
@@ -682,8 +686,9 @@ impl App {
         if ui.ctx().text_edit_focused() {
             return;
         }
-        let (f3, f4, f5, f6, ctrl_f) = ui.ctx().input(|i| {
+        let (f2, f3, f4, f5, f6, ctrl_f) = ui.ctx().input(|i| {
             (
+                i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::F3),
                 i.key_pressed(egui::Key::F4),
                 i.key_pressed(egui::Key::F5),
@@ -692,6 +697,9 @@ impl App {
             )
         });
         if self.view.current_tab().is_some() {
+            if f2 {
+                self.begin_rename();
+            }
             if f3 {
                 if self.graph_open && !self.graph_minimized {
                     self.graph_open = false;
@@ -1885,6 +1893,9 @@ impl App {
             Some(crate::view::ViewStatus::NoFunctionsInSection) => {
                 parts.push(self.locale().t(Key::StatusNoFunctionsInSection).to_string());
             }
+            Some(crate::view::ViewStatus::RenameSessionOnly) => {
+                parts.push(self.locale().t(Key::StatusRenameSessionOnly).to_string());
+            }
             None => {}
         }
         if let Some(path) = self.view.project_path() {
@@ -2082,6 +2093,116 @@ impl App {
         }
     }
 
+    /// Открыть диалог имени для текущей функции.
+    fn begin_rename(&mut self) {
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        let Some(row) = self.view.current_row() else {
+            return;
+        };
+        self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
+    }
+
+    /// Применить имя из диалога: строка, overlay, снимок и чанки листинга
+    /// заново; при открытом проекте — в `.vectre` через воркер.
+    fn commit_rename(&mut self) {
+        let Some(state) = self.rename.take() else {
+            return;
+        };
+        let name = state.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if !self.view.rename_function(state.image_id, state.rva, &name) {
+            return;
+        }
+        if let Some(doc) = self.docs.get_mut(&state.image_id) {
+            doc.clear_chunks();
+        }
+        self.doc_requested.retain(|(img, _)| *img != state.image_id);
+        match self.view.project_path().map(Path::to_path_buf) {
+            Some(project) => self.worker.send(Job::RenameFunction {
+                project,
+                image_id: state.image_id,
+                rva: state.rva,
+                name,
+            }),
+            None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
+        }
+    }
+
+    fn show_rename(&mut self, ui: &mut Ui) {
+        if self.rename.is_none() {
+            return;
+        }
+        let loc = self.locale();
+        let ctx = ui.ctx().clone();
+        let Some(state) = self.rename.as_mut() else {
+            return;
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        let (enter, esc) =
+            ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_rename_v1",
+            [320.0, 220.0],
+            [380.0, 112.0],
+            [380.0, 112.0],
+            [380.0, 112.0],
+            false,
+            |ui| {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    loc.t(Key::RenameTitle),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_rename_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
+                    cancel = true;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut state.text)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(loc.t(Key::RenameApply)).clicked() {
+                                apply = true;
+                            }
+                            if ui.button(loc.t(Key::RenameCancel)).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+            },
+        );
+        if enter {
+            apply = true;
+        }
+        if esc {
+            cancel = true;
+        }
+        if apply {
+            self.commit_rename();
+        } else if cancel {
+            self.rename = None;
+        }
+    }
+
     /// Листинг едет к текущей функции (клик в «Функциях», история ◀ ▶).
     fn focus_current_function(&mut self) {
         if let Some(row) = self.view.current_row() {
@@ -2171,6 +2292,7 @@ impl App {
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
         let mut clicked = None;
+        let mut double_clicked = None;
         let mut total = 0usize;
         let mut sort = self.function_sort;
         match self.view.current_functions() {
@@ -2274,8 +2396,12 @@ impl App {
                                         .selectable(false),
                                     );
                                 });
-                                if row.response().clicked() {
+                                let resp = row.response();
+                                if resp.clicked() {
                                     clicked = Some(fr.rva);
+                                }
+                                if resp.double_clicked() {
+                                    double_clicked = Some(fr.rva);
                                 }
                             });
                         });
@@ -2283,6 +2409,10 @@ impl App {
             }
         }
         self.function_sort = sort;
+        if let Some(rva) = double_clicked {
+            self.view.select_function(rva);
+            self.begin_rename();
+        }
         if let Some(rva) = clicked {
             self.view.select_function(rva);
             self.focus_current_function();
@@ -2885,6 +3015,11 @@ impl App {
             Msg::ListingChunk { image_id, key, lines } => {
                 self.on_listing_chunk(image_id, key, lines);
             }
+            Msg::Renamed { image_id, rva, result } => {
+                if let Err(err) = result {
+                    tracing::warn!(image_id, rva, %err, "rename not saved to the project");
+                }
+            }
             Msg::ListingChunkFailed { image_id, key, err } => {
                 tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
                 self.doc_requested.remove(&(image_id, key));
@@ -3150,6 +3285,13 @@ impl App {
             names,
         });
     }
+}
+
+/// Диалог переименования: какая функция и что набрано.
+struct RenameState {
+    image_id: u64,
+    rva: u64,
+    text: String,
 }
 
 struct PaneBehavior<'a> {
@@ -4063,6 +4205,48 @@ mod tests {
         assert_eq!(app.view.current_rva(), Some(0x2000));
         assert_eq!(app.view.status(), Some(crate::view::ViewStatus::NoFunctionsInSection));
         assert!(!app.hex_open);
+    }
+
+    #[test]
+    fn rename_flow_begins_on_the_current_function_and_commits_the_new_name() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
+        let rva = main_row().rva;
+        app.sample_sections.insert(
+            crate::SCRATCH_IMAGE_ID,
+            vec![crate::sample_probe::SectionInfo {
+                name: ".text".into(),
+                start: 0x1400_1000,
+                end: 0x1400_2000,
+            }],
+        );
+        app.ensure_doc(crate::SCRATCH_IMAGE_ID);
+        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![]);
+        assert!(app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000));
+
+        assert!(app.rename.is_none());
+        app.begin_rename();
+        let r = app.rename.as_ref().expect("rename dialog for the current function");
+        assert_eq!((r.image_id, r.rva), (crate::SCRATCH_IMAGE_ID, rva));
+        assert_eq!(r.text, "main", "prefilled with the current name");
+
+        app.rename.as_mut().unwrap().text = "  parse_header ".into();
+        app.commit_rename();
+        assert!(app.rename.is_none());
+        assert_eq!(app.view.current_row().unwrap().name, "parse_header", "trimmed and applied");
+        assert!(
+            !app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000),
+            "listing chunks carried the old name and are recomputed"
+        );
+        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::RenameSessionOnly));
+
+        app.begin_rename();
+        app.rename.as_mut().unwrap().text = "   ".into();
+        app.commit_rename();
+        assert_eq!(app.view.current_row().unwrap().name, "parse_header", "empty name is a no-op");
     }
 
     #[test]

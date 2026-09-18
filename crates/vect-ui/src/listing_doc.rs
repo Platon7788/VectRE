@@ -132,6 +132,12 @@ impl ListingDoc {
         self.chunks.contains_key(&key)
     }
 
+    /// Забыть все чанки — строки несли имена, которые изменились.
+    pub fn clear_chunks(&mut self) {
+        self.chunks.clear();
+        self.lru.clear();
+    }
+
     /// Положить чанк; старейшие сверх [`CHUNK_CACHE`] выбрасываются.
     pub fn insert_chunk(&mut self, key: u64, lines: Vec<Line>) {
         self.chunks.insert(key, Arc::new(lines));

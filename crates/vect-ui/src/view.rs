@@ -246,6 +246,9 @@ pub enum ViewStatus {
     NotInProject,
     /// A section was clicked and no function starts inside it.
     NoFunctionsInSection,
+    /// A function was renamed with no project open: the name lives only in
+    /// this session.
+    RenameSessionOnly,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
@@ -415,6 +418,24 @@ impl ViewState {
     /// Overlay: ключ `(image_id, rva)`. Имя — value.
     pub fn set_overlay_name(&mut self, image_id: u64, rva: u64, name: impl Into<String>) {
         self.overlay.insert((image_id, rva), name.into());
+    }
+
+    /// Переименовать функцию: строка списка, overlay `(image_id, rva)`, и
+    /// снимок функции забывается — его листинг/C несли старое имя. `false`,
+    /// если такой функции нет.
+    pub fn rename_function(&mut self, image_id: u64, rva: u64, name: &str) -> bool {
+        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
+            return false;
+        };
+        let Some(row) = rows.iter_mut().find(|r| r.rva == rva) else {
+            return false;
+        };
+        row.name = name.to_string();
+        self.overlay.insert((image_id, rva), name.to_string());
+        self.snapshots.remove(&(image_id, rva));
+        self.full_upgrade_pending.remove(&(image_id, rva));
+        self.touch_map();
+        true
     }
 
     pub fn overlay_name(&self, image_id: u64, rva: u64) -> Option<&str> {

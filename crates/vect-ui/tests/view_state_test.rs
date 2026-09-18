@@ -630,3 +630,22 @@ fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
         "a failure caused by the race is not terminal"
     );
 }
+
+#[test]
+fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions(1, vec![row(base + 0x1000, base, None)], None);
+    view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "old".into(), ..Default::default() });
+    assert_eq!(view.current_row().unwrap().name, "sub_14001000");
+
+    assert!(view.rename_function(1, 0x1000, "parse_header"));
+    assert_eq!(view.current_row().unwrap().name, "parse_header");
+    assert_eq!(view.overlay_name(1, 0x1000), Some("parse_header"));
+    assert!(
+        view.snapshot_of(1, 0x1000).is_none(),
+        "the snapshot carried the old name; it is re-asked"
+    );
+    assert!(!view.rename_function(1, 0x9999, "nope"), "unknown rva is refused");
+}

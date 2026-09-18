@@ -103,6 +103,13 @@ pub enum Job {
         path: PathBuf,
         pdb: Option<PathBuf>,
     },
+    /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
+    RenameFunction {
+        project: PathBuf,
+        image_id: u64,
+        rva: u64,
+        name: String,
+    },
     /// Чанк непрерывного листинга: строки для адресов чанка `key`
     /// (spec `2026-09-18-continuous-listing-design.md` §2).
     ListingChunk {
@@ -207,6 +214,12 @@ pub enum Msg {
         key: u64,
         lines: Vec<Line>,
     },
+    /// Имя записано в `.vectre` — или не записано, с причиной.
+    Renamed {
+        image_id: u64,
+        rva: u64,
+        result: Result<(), String>,
+    },
     /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
     /// забывает, что просил, и переспрашивает, когда снова понадобится.
     ListingChunkFailed {
@@ -236,7 +249,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
             JobPriority::Low
         }
         Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
-        Job::ListingChunk { .. } => JobPriority::High,
+        Job::ListingChunk { .. } | Job::RenameFunction { .. } => JobPriority::High,
         _ => JobPriority::High,
     }
 }
@@ -581,6 +594,12 @@ fn handle_job(
             },
             Err(err) => Msg::CatalogFailed { image_id, err },
         },
+        Job::RenameFunction { project, image_id, rva, name } => {
+            let result = Project::open(&project)
+                .and_then(|p| p.rename_function(image_id, rva, &name))
+                .map_err(|e| e.to_string());
+            Msg::Renamed { image_id, rva, result }
+        }
         Job::ListingChunk { image_id, key, names } => {
             let map = opened.lock().expect("opened");
             match map.get(&image_id) {
@@ -613,6 +632,7 @@ fn handle_job(
 
 enum PanicFallback {
     ListingChunkFailed { image_id: u64, key: u64 },
+    Renamed { image_id: u64, rva: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -830,6 +850,9 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
+        Job::RenameFunction { image_id, rva, .. } => {
+            PanicFallback::Renamed { image_id: *image_id, rva: *rva }
+        }
     }
 }
 
@@ -839,6 +862,7 @@ impl PanicFallback {
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }
+            Self::Renamed { image_id, rva } => Msg::Renamed { image_id, rva, result: Err(err) },
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
