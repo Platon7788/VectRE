@@ -21,7 +21,9 @@ use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
+use crate::listing_doc::{DocSection, Line, ListingDoc, Pos};
 use crate::nav::{NavAction, NavItem, NavState};
+use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_modal::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
@@ -76,6 +78,9 @@ pub struct App {
     console_state: ConsoleState,
     graph_open: bool,
     graph_minimized: bool,
+    /// Импорты / Экспорты: свёрнуты до заголовка (размер фиксирован, см. `modal::CATALOG_WINDOW`).
+    imports_minimized: bool,
+    exports_minimized: bool,
     hex_open: bool,
     xrefs_open: bool,
     /// Pseudocode (C) floating tool window — closable / minimizable.
@@ -94,6 +99,21 @@ pub struct App {
     analysis_unlocked: HashSet<u64>,
     /// Section names from the last successful `SampleProbe` per image.
     sample_sections: HashMap<u64, Vec<crate::sample_probe::SectionInfo>>,
+    /// Навигатор текущего образа: статусы колонок считаются заново только по
+    /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
+    nav_cache: NavCache,
+    /// Панели левой колонки по макету: «−» сворачивает до заголовка.
+    sections_collapsed: bool,
+    functions_collapsed: bool,
+    /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
+    analyzed_cache: Option<(u64, u64, usize)>,
+    /// Открытый диалог переименования функции.
+    rename: Option<RenameState>,
+    /// Непрерывный листинг: документ на образ, верхняя позиция и чанки,
+    /// уже запрошенные у воркера (чтобы не просить дважды).
+    docs: HashMap<u64, ListingDoc>,
+    doc_top: HashMap<u64, Pos>,
+    doc_requested: HashSet<(u64, u64)>,
     /// Last section row the user clicked (for row highlight).
     selected_section_va: Option<u64>,
     /// Scroll listing to this VA once the matching insn row is painted.
@@ -124,6 +144,16 @@ pub struct App {
     sample_offer: Option<SampleOffer>,
     /// Light snapshots to fill the status map (image_id, addr, rva).
     autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Задания автоанализа, отправленные воркеру и ещё не вернувшиеся
+    /// (Snapshot / Failed / Superseded). Полоса гаснет, когда пусты и
+    /// очередь, и это множество — не на первом же ответе после последней отправки.
+    autoanalyze_inflight: std::collections::HashSet<(u64, u64)>,
+    /// Честный прогресс: сколько было в очереди при старте и сколько вернулось.
+    autoanalyze_total: usize,
+    autoanalyze_done: usize,
+    /// Пауза автоанализа: очередь и полоса на месте, новые задания не уходят;
+    /// уже отправленные (≤ MAX_INFLIGHT) дорабатывают.
+    autoanalyze_paused: bool,
     search_in_range: bool,
     analysis: AnalysisState,
     confirm: ConfirmState,
@@ -191,6 +221,8 @@ impl App {
             console_state: ConsoleState::default(),
             graph_open: false,
             graph_minimized: false,
+            imports_minimized: false,
+            exports_minimized: false,
             hex_open: false,
             xrefs_open: false,
             c_open: false,
@@ -203,6 +235,14 @@ impl App {
             pending_autoanalyze: None,
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
+            nav_cache: NavCache::default(),
+            sections_collapsed: false,
+            functions_collapsed: false,
+            analyzed_cache: None,
+            rename: None,
+            docs: HashMap::new(),
+            doc_top: HashMap::new(),
+            doc_requested: HashSet::new(),
             selected_section_va: None,
             listing_scroll_to: None,
             dirty_tabs: HashSet::new(),
@@ -224,6 +264,10 @@ impl App {
             pending_hub_sample: None,
             sample_offer: None,
             autoanalyze_queue: std::collections::VecDeque::new(),
+            autoanalyze_inflight: std::collections::HashSet::new(),
+            autoanalyze_total: 0,
+            autoanalyze_done: 0,
+            autoanalyze_paused: false,
             search_in_range: false,
             analysis: AnalysisState::default(),
             confirm: ConfirmState::default(),
@@ -379,6 +423,7 @@ impl App {
         self.show_types(ui, tokens);
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
+        self.show_rename(ui);
         {
             let ctx = ui.ctx().clone();
             self.toasts.show(&ctx, tokens);
@@ -641,8 +686,9 @@ impl App {
         if ui.ctx().text_edit_focused() {
             return;
         }
-        let (f3, f4, f5, f6, ctrl_f) = ui.ctx().input(|i| {
+        let (f2, f3, f4, f5, f6, ctrl_f) = ui.ctx().input(|i| {
             (
+                i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::F3),
                 i.key_pressed(egui::Key::F4),
                 i.key_pressed(egui::Key::F5),
@@ -651,6 +697,9 @@ impl App {
             )
         });
         if self.view.current_tab().is_some() {
+            if f2 {
+                self.begin_rename();
+            }
             if f3 {
                 if self.graph_open && !self.graph_minimized {
                     self.graph_open = false;
@@ -949,26 +998,39 @@ impl App {
         let mut sort = self.import_sort;
         let selected = self.selected_import;
         let mut out = crate::tools::ImportsOut::default();
+        let mut toggle_min = false;
+        let minimized = self.imports_minimized;
+        let size = if minimized {
+            crate::modal::CATALOG_WINDOW_MINIMIZED
+        } else {
+            crate::modal::CATALOG_WINDOW
+        };
         crate::modal::show_tool_window(
             &ctx,
             "vect_imports_v1",
             [80.0, 70.0],
-            [760.0, 460.0],
-            [420.0, 240.0],
-            [1400.0, 900.0],
-            true,
+            size,
+            size,
+            size,
+            false,
             |ui| {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     locale.t(Key::PaneImports),
                     crate::modal::TitleOpts {
                         area_id: egui::Id::new("vect_imports_v1"),
-                        show_minimize: false,
-                        minimized: false,
+                        show_minimize: true,
+                        minimized,
                     },
                 );
                 if hit.close {
                     is_open = false;
+                }
+                if hit.minimize {
+                    toggle_min = true;
+                }
+                if minimized {
+                    return;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -1002,8 +1064,12 @@ impl App {
         if let Some(addr) = out.jump {
             self.jump_to_va(addr);
         }
+        if toggle_min {
+            self.imports_minimized = !self.imports_minimized;
+        }
         if !is_open {
             self.imports_open = false;
+            self.imports_minimized = false;
         }
     }
 
@@ -1020,26 +1086,39 @@ impl App {
         let mut sort = self.export_sort;
         let selected = self.selected_export;
         let mut out = crate::tools::ExportsOut::default();
+        let mut toggle_min = false;
+        let minimized = self.exports_minimized;
+        let size = if minimized {
+            crate::modal::CATALOG_WINDOW_MINIMIZED
+        } else {
+            crate::modal::CATALOG_WINDOW
+        };
         crate::modal::show_tool_window(
             &ctx,
             "vect_exports_v1",
             [100.0, 90.0],
-            [640.0, 420.0],
-            [360.0, 220.0],
-            [1200.0, 800.0],
-            true,
+            size,
+            size,
+            size,
+            false,
             |ui| {
                 let hit = crate::modal::paint_tool_title(
                     ui,
                     locale.t(Key::PaneExports),
                     crate::modal::TitleOpts {
                         area_id: egui::Id::new("vect_exports_v1"),
-                        show_minimize: false,
-                        minimized: false,
+                        show_minimize: true,
+                        minimized,
                     },
                 );
                 if hit.close {
                     is_open = false;
+                }
+                if hit.minimize {
+                    toggle_min = true;
+                }
+                if minimized {
+                    return;
                 }
                 egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -1064,8 +1143,12 @@ impl App {
         if let Some(addr) = out.jump {
             self.jump_to_va(addr);
         }
+        if toggle_min {
+            self.exports_minimized = !self.exports_minimized;
+        }
         if !is_open {
             self.exports_open = false;
+            self.exports_minimized = false;
         }
     }
 
@@ -1583,10 +1666,9 @@ impl App {
                     alt && i.key_pressed(egui::Key::ArrowRight),
                 )
             });
-            if back {
-                let _ = self.view.nav_back();
-            } else if forward {
-                let _ = self.view.nav_forward();
+            let moved = (back && self.view.nav_back()) || (forward && self.view.nav_forward());
+            if moved {
+                self.focus_current_function();
             }
         }
         // Sample tabs only appear once an image/project is open. Until then
@@ -1597,47 +1679,80 @@ impl App {
                 .show(ui, |ui| self.empty_home(ui));
             return;
         }
-        // Sample catalog lives in the project hub modal only — no sidebar list.
-        // Clearer resize hit targets so splitters read as handles, not hairlines.
+        // Раскладка по макету владельца (2026-09-18): верхние ряды — вкладки,
+        // навигатор, чипы инструментов — идут ДО левой колонки, поэтому
+        // занимают всю ширину; колонка Секции/Функции начинается под ними.
         {
             let style = ui.style_mut();
             style.interaction.resize_grab_radius_side = 8.0;
             style.interaction.resize_grab_radius_corner = 10.0;
         }
-        egui::Panel::left("left_stack")
-            .exact_size(260.0)
+        egui::Panel::top("tabs_row")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.image_tabs(ui));
+        egui::Panel::top("nav_row")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.paint_ida_strip(ui));
+        egui::Panel::top("tools_row")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .show(ui, |ui| self.paint_tools_strip(ui));
+
+        let left = egui::Panel::left("left_stack")
             .resizable(true)
             .default_size(260.0)
+            .min_size(160.0)
             .show_separator_line(true)
             .frame(
                 Frame::new()
                     .fill(ground())
-                    .inner_margin(Margin::symmetric(12, 10))
+                    .inner_margin(Margin::symmetric(8, 6))
                     .stroke(Stroke::new(1.0, hair())),
             )
-            .show(ui, |ui| {
-                egui::Panel::top("sections")
-                    .resizable(true)
-                    .default_size(150.0)
-                    .min_size(80.0)
-                    .show_separator_line(true)
-                    .frame(Frame::new().fill(ground()).inner_margin(Margin::symmetric(0, 0)))
-                    .show(ui, |ui| self.sections_pane(ui));
-                // Grip cue under the sections/functions split.
-                let full = ui.max_rect();
-                let y = ui.min_rect().min.y;
-                ui.painter().hline(full.x_range(), y + 1.0, Stroke::new(2.0, hair()));
-                let mid = full.center().x;
-                ui.painter().rect_filled(
-                    egui::Rect::from_center_size(egui::pos2(mid, y + 1.0), egui::vec2(28.0, 3.0)),
-                    CornerRadius::same(2),
-                    muted(),
-                );
-                self.functions(ui);
-            });
+            .show(ui, |ui| self.left_stack(ui));
+        // Вертикальный грип «• • •» на разделителе колонка │ контент.
+        let r = left.response.rect;
+        crate::shell::grip_dots(ui.painter(), egui::pos2(r.right(), r.center().y), false);
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(ground()).inner_margin(0))
             .show(ui, |ui| self.workspace(ui));
+    }
+
+    /// Левая колонка: Секции над Функциями, горизонтальный грип между ними.
+    /// Свёрнутая панель — только заголовок; вторая забирает всю высоту.
+    fn left_stack(&mut self, ui: &mut Ui) {
+        let header_h = crate::shell::PANEL_HEADER_H;
+        if self.functions_collapsed {
+            // Функции свёрнуты — их заголовок внизу, Секции получают всё.
+            egui::Panel::bottom("functions_collapsed")
+                .exact_size(header_h)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.functions_header(ui));
+            self.sections_pane(ui);
+            return;
+        }
+        if self.sections_collapsed {
+            egui::Panel::top("sections_collapsed")
+                .exact_size(header_h)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.sections_pane(ui));
+        } else {
+            let top = egui::Panel::top("sections")
+                .resizable(true)
+                .default_size(180.0)
+                .min_size(header_h + 40.0)
+                .show_separator_line(true)
+                .frame(Frame::new().fill(ground()).inner_margin(0))
+                .show(ui, |ui| self.sections_pane(ui));
+            let r = top.response.rect;
+            crate::shell::grip_dots(ui.painter(), egui::pos2(r.center().x, r.bottom()), true);
+        }
+        self.functions(ui);
     }
 
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
@@ -1771,8 +1886,17 @@ impl App {
 
     fn status_line(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(crate::view::ViewStatus::NotInProject) = self.view.status() {
-            parts.push(self.locale().t(Key::StatusNotInProject).to_string());
+        match self.view.status() {
+            Some(crate::view::ViewStatus::NotInProject) => {
+                parts.push(self.locale().t(Key::StatusNotInProject).to_string());
+            }
+            Some(crate::view::ViewStatus::NoFunctionsInSection) => {
+                parts.push(self.locale().t(Key::StatusNoFunctionsInSection).to_string());
+            }
+            Some(crate::view::ViewStatus::RenameSessionOnly) => {
+                parts.push(self.locale().t(Key::StatusRenameSessionOnly).to_string());
+            }
+            None => {}
         }
         if let Some(path) = self.view.project_path() {
             let name = path
@@ -1788,7 +1912,7 @@ impl App {
             ));
         }
         if let Some(img) = self.view.current_image() {
-            parts.push(img.name.clone());
+            parts.push(format!("{} {}", self.locale().t(Key::StatusSample), img.name));
         }
         if let Some(row) = self.view.current_row() {
             parts.push(format!("{}  RVA {:X}", row.name, row.rva));
@@ -1799,7 +1923,10 @@ impl App {
     fn sections_pane(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.label(RichText::new(loc.t(Key::SectionsHeader)).size(11.0).color(muted()).strong());
+        crate::shell::panel_header(ui, loc.t(Key::SectionsHeader), &mut self.sections_collapsed);
+        if self.sections_collapsed {
+            return;
+        }
         let sections = self
             .view
             .current_tab()
@@ -1815,23 +1942,25 @@ impl App {
         let mut clicked: Option<u64> = None;
         let jump_hint = loc.t(Key::SectionsJumpHint);
 
+        crate::vtable::table_style(ui);
+
         egui_extras::TableBuilder::new(ui)
             .id_salt("sections_vtable")
-            .striped(true)
+            .striped(false)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(egui_extras::Column::remainder().clip(true))
             .column(egui_extras::Column::auto().at_least(88.0))
-            .header(18.0, |mut header| {
+            .header(crate::vtable::HEADER_H, |mut header| {
                 header.col(|ui| {
-                    ui.label(RichText::new(loc.t(Key::ColName)).size(10.0).color(muted()));
+                    crate::vtable::plain_header(ui, loc.t(Key::ColName));
                 });
                 header.col(|ui| {
-                    ui.label(RichText::new(loc.t(Key::ColVa)).size(10.0).color(muted()));
+                    crate::vtable::plain_header(ui, loc.t(Key::ColVa));
                 });
             })
             .body(|body| {
-                body.rows(20.0, sections.len(), |mut row| {
+                body.rows(crate::vtable::ROW_H, sections.len(), |mut row| {
                     let sec = &sections[row.index()];
                     let has_va = sec.start != 0 || sec.end != 0;
                     let on = selected == Some(sec.start) && has_va;
@@ -1864,9 +1993,36 @@ impl App {
                 });
             });
 
-        if let Some(addr) = clicked {
-            self.selected_section_va = Some(addr);
-            self.jump_to_va(addr);
+        if let Some(start) = clicked {
+            self.selected_section_va = Some(start);
+            let end = sections.iter().find(|s| s.start == start).map(|s| s.end).unwrap_or(start);
+            self.jump_to_section(start, end);
+        }
+    }
+
+    /// Клик по секции — переход, не Hex: первая функция, начинающаяся внутри
+    /// `[start, end)`. Функций в секции нет — статус называет это, выбор не
+    /// меняется. (Раньше искалась функция *до* адреса, и для секции перед
+    /// первой функцией открывался Hex.)
+    fn jump_to_section(&mut self, start: u64, end: u64) {
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        let first_inside = match self.view.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => rows
+                .iter()
+                .filter(|r| r.addr >= start && r.addr < end)
+                .min_by_key(|r| r.addr)
+                .map(|r| (r.rva, r.addr)),
+            _ => None,
+        };
+        match first_inside {
+            Some((rva, addr)) => {
+                let _ = self.view.select_function(rva);
+                self.view.select_listing(addr);
+                self.listing_scroll_to = Some(addr);
+            }
+            None => self.view.set_status(Some(crate::view::ViewStatus::NoFunctionsInSection)),
         }
     }
 
@@ -1889,6 +2045,170 @@ impl App {
         // Also surface hex if the VA is outside the current function's code.
         if best.is_none() {
             self.hex_open = true;
+        }
+    }
+
+    /// Чанк непрерывного листинга от воркера.
+    fn on_listing_chunk(&mut self, image_id: u64, key: u64, lines: Vec<Line>) {
+        self.doc_requested.remove(&(image_id, key));
+        if let Some(doc) = self.docs.get_mut(&image_id) {
+            doc.insert_chunk(key, lines);
+        }
+    }
+
+    /// Документ листинга образа — по секциям из пробы. Пока секций нет,
+    /// документа нет (панель показывает «считается»).
+    fn ensure_doc(&mut self, image_id: u64) {
+        if self.docs.contains_key(&image_id) {
+            return;
+        }
+        let Some(list) = self.sample_sections.get(&image_id) else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        let sections = list
+            .iter()
+            .map(|s| DocSection {
+                name: s.name.clone(),
+                start: s.start,
+                end: s.end,
+                executable: false,
+            })
+            .collect();
+        self.docs.insert(image_id, ListingDoc::new(sections));
+    }
+
+    /// Запросить у воркера чанки, которых нет и которые ещё не просили.
+    fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
+        // Воркер держит образ только после финального `Functions`; раньше
+        // каждый чанк вернулся бы «image is not loaded».
+        if !self.analysis_unlocked.contains(&image_id) || !self.view.functions_final(image_id) {
+            return;
+        }
+        let names = names_va(&self.view, image_id);
+        for &key in keys {
+            if self.doc_requested.insert((image_id, key)) {
+                self.worker.send(Job::ListingChunk { image_id, key, names: names.clone() });
+            }
+        }
+    }
+
+    /// Открыть диалог имени для текущей функции.
+    fn begin_rename(&mut self) {
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        let Some(row) = self.view.current_row() else {
+            return;
+        };
+        self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
+    }
+
+    /// Применить имя из диалога: строка, overlay, снимок и чанки листинга
+    /// заново; при открытом проекте — в `.vectre` через воркер.
+    fn commit_rename(&mut self) {
+        let Some(state) = self.rename.take() else {
+            return;
+        };
+        let name = state.text.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if !self.view.rename_function(state.image_id, state.rva, &name) {
+            return;
+        }
+        if let Some(doc) = self.docs.get_mut(&state.image_id) {
+            doc.clear_chunks();
+        }
+        self.doc_requested.retain(|(img, _)| *img != state.image_id);
+        match self.view.project_path().map(Path::to_path_buf) {
+            Some(project) => self.worker.send(Job::RenameFunction {
+                project,
+                image_id: state.image_id,
+                rva: state.rva,
+                name,
+            }),
+            None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
+        }
+    }
+
+    fn show_rename(&mut self, ui: &mut Ui) {
+        if self.rename.is_none() {
+            return;
+        }
+        let loc = self.locale();
+        let ctx = ui.ctx().clone();
+        let Some(state) = self.rename.as_mut() else {
+            return;
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        let (enter, esc) =
+            ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        crate::modal::show_tool_window(
+            &ctx,
+            "vect_rename_v1",
+            [320.0, 220.0],
+            [380.0, 112.0],
+            [380.0, 112.0],
+            [380.0, 112.0],
+            false,
+            |ui| {
+                let hit = crate::modal::paint_tool_title(
+                    ui,
+                    loc.t(Key::RenameTitle),
+                    crate::modal::TitleOpts {
+                        area_id: egui::Id::new("vect_rename_v1"),
+                        show_minimize: false,
+                        minimized: false,
+                    },
+                );
+                if hit.close {
+                    cancel = true;
+                }
+                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut state.text)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(loc.t(Key::RenameApply)).clicked() {
+                                apply = true;
+                            }
+                            if ui.button(loc.t(Key::RenameCancel)).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+            },
+        );
+        if enter {
+            apply = true;
+        }
+        if esc {
+            cancel = true;
+        }
+        if apply {
+            self.commit_rename();
+        } else if cancel {
+            self.rename = None;
+        }
+    }
+
+    /// Листинг едет к текущей функции (клик в «Функциях», история ◀ ▶).
+    fn focus_current_function(&mut self) {
+        if let Some(row) = self.view.current_row() {
+            self.listing_scroll_to = Some(row.addr);
         }
     }
 
@@ -1930,30 +2250,51 @@ impl App {
         }
     }
 
+    /// «Функции [всего/проанализировано]» с «−»; стрелки навигации — в чипах.
+    fn functions_header(&mut self, ui: &mut Ui) {
+        let loc = self.locale();
+        let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
+            (Some(id), Some(LoadState::Ready(rows))) => (rows.len(), self.analyzed_count(id)),
+            _ => (0, 0),
+        };
+        let title = crate::shell::functions_header_text(loc.t(Key::SymbolsHeader), total, analyzed);
+        crate::shell::panel_header(ui, &title, &mut self.functions_collapsed);
+    }
+
+    /// Сколько функций образа имеют снимок Ready (light или full). Считается
+    /// один раз на версию карты снимков — не на каждый кадр.
+    fn analyzed_count(&mut self, image_id: u64) -> usize {
+        let version = self.view.snapshots_version();
+        if let Some((id, v, n)) = self.analyzed_cache
+            && id == image_id
+            && v == version
+        {
+            return n;
+        }
+        let n = match self.view.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => rows
+                .iter()
+                .filter(|r| {
+                    matches!(self.view.snapshot_of(image_id, r.rva), Some(LoadState::Ready(_)))
+                })
+                .count(),
+            _ => 0,
+        };
+        self.analyzed_cache = Some((image_id, version, n));
+        n
+    }
+
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(loc.t(Key::SymbolsHeader)).size(11.0).color(muted()).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fwd = ui
-                    .add_enabled(self.view.can_nav_forward(), egui::Button::new(">").frame(false))
-                    .on_hover_text(loc.t(Key::NavForward));
-                let back = ui
-                    .add_enabled(self.view.can_nav_back(), egui::Button::new("<").frame(false))
-                    .on_hover_text(loc.t(Key::NavBack));
-                if back.clicked() {
-                    let _ = self.view.nav_back();
-                }
-                if fwd.clicked() {
-                    let _ = self.view.nav_forward();
-                }
-            });
-        });
+        self.functions_header(ui);
+        if self.functions_collapsed {
+            return;
+        }
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
         let mut clicked = None;
-        let mut shown = 0usize;
+        let mut double_clicked = None;
         let mut total = 0usize;
         let mut sort = self.function_sort;
         match self.view.current_functions() {
@@ -1996,21 +2337,32 @@ impl App {
                     };
                     if sort.asc { ord } else { ord.reverse() }
                 });
-                shown = idxs.len();
+                let shown = idxs.len();
                 let filtered_owned: Vec<crate::view::FunctionRow> =
                     idxs.iter().map(|&i| rows[i].clone()).collect();
+                // Фильтр — над таблицей: таблица забирает всю высоту панели, и
+                // всё, что рисуется после неё, оказывается за краем.
+                crate::vtable::filter_bar(
+                    ui,
+                    loc.t(Key::FunctionsFilterHint),
+                    &mut self.function_filter,
+                    shown,
+                    total,
+                );
+                ui.add_space(4.0);
                 if filtered_owned.is_empty() {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 } else {
+                    crate::vtable::table_style(ui);
                     TableBuilder::new(ui)
                         .id_salt("functions_vtable")
-                        .striped(true)
+                        .striped(false)
                         .resizable(true)
                         .sense(Sense::click())
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                         .column(Column::remainder().clip(true).resizable(true))
                         .column(Column::auto().at_least(72.0).resizable(true))
-                        .header(18.0, |mut header| {
+                        .header(crate::vtable::HEADER_H, |mut header| {
                             header.col(|ui| {
                                 crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
                             });
@@ -2019,7 +2371,7 @@ impl App {
                             });
                         })
                         .body(|body| {
-                            body.rows(20.0, filtered_owned.len(), |mut row| {
+                            body.rows(crate::vtable::ROW_H, filtered_owned.len(), |mut row| {
                                 let fr = &filtered_owned[row.index()];
                                 let on = current_rva == Some(fr.rva);
                                 row.set_selected(on);
@@ -2047,8 +2399,12 @@ impl App {
                                         .selectable(false),
                                     );
                                 });
-                                if row.response().clicked() {
+                                let resp = row.response();
+                                if resp.clicked() {
                                     clicked = Some(fr.rva);
+                                }
+                                if resp.double_clicked() {
+                                    double_clicked = Some(fr.rva);
                                 }
                             });
                         });
@@ -2056,23 +2412,14 @@ impl App {
             }
         }
         self.function_sort = sort;
+        if let Some(rva) = double_clicked {
+            self.view.select_function(rva);
+            self.begin_rename();
+        }
         if let Some(rva) = clicked {
             self.view.select_function(rva);
+            self.focus_current_function();
         }
-
-        ui.add_space(4.0);
-        crate::vtable::filter_bar(
-            ui,
-            loc.t(Key::FunctionsFilterHint),
-            &mut self.function_filter,
-            shown,
-            total,
-        );
-        ui.add_space(4.0);
-        let sep = ui.available_rect_before_wrap();
-        let y = sep.min.y;
-        ui.painter().hline(sep.x_range(), y, Stroke::new(1.0, hair()));
-        ui.add_space(6.0);
 
         let meta = match (self.view.current_functions(), self.view.current_image()) {
             (Some(LoadState::Ready(_)), Some(img)) if total > 0 => {
@@ -2085,11 +2432,13 @@ impl App {
     }
 
     fn workspace(&mut self, ui: &mut Ui) {
-        self.image_tabs(ui);
-        self.paint_tools_strip(ui);
-        self.paint_ida_strip(ui);
+        // Вкладки, навигатор и чипы — в `analysis_shell`, на всю ширину.
         // Errors/warnings surface as 5s toasts + Console, not a sticky banner.
 
+        let image_id = self.view.current_tab();
+        if let Some(id) = image_id {
+            self.ensure_doc(id);
+        }
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale: self.locale(),
@@ -2100,13 +2449,29 @@ impl App {
             click_hex: None,
             scroll_listing_to: self.listing_scroll_to,
             show_pane_header: !tiles::is_single_leaf(&self.tiles),
+            doc: image_id.and_then(|id| self.docs.get(&id)),
+            doc_top: image_id.and_then(|id| self.doc_top.get(&id).copied()),
+            doc_events: Default::default(),
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
-        let click_l = behavior.click_listing;
+        let mut click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
         self.listing_scroll_to = behavior.scroll_listing_to;
+        let doc_events = std::mem::take(&mut behavior.doc_events);
+        drop(behavior);
+        if let Some(id) = image_id {
+            if let Some(top) = doc_events.top {
+                self.doc_top.insert(id, top);
+            }
+            if !doc_events.want_chunks.is_empty() {
+                self.request_chunks(id, &doc_events.want_chunks);
+            }
+            if doc_events.click_addr.is_some() {
+                click_l = doc_events.click_addr;
+            }
+        }
         self.note_tiles_change(ui);
         if let Some(line) = click_c
             && !self.view.click_import_in_c_line(line)
@@ -2133,34 +2498,46 @@ impl App {
         }
     }
 
-    /// Compact Graph / Hex / Xrefs toggles above the IDA coverage strip.
+    /// Полоска инструментов по макету: под навигатором, на всю ширину,
+    /// текстовые чипы. Сначала стрелки навигации, в конце — пауза автоанализа.
     fn paint_tools_strip(&mut self, ui: &mut Ui) {
         // Enable whenever a sample tab is open — not only when a .vectre project
         // path exists (scratch / single-file sessions still need Graph/Hex/Xrefs).
         let enabled = self.view.current_tab().is_some();
-        let tokens = &vect_theme::NXT_DARK;
         let loc = self.locale();
         Frame::new()
             .fill(chrome_bg())
             .inner_margin(Margin::symmetric(8, 4))
             .stroke(Stroke::new(1.0, hair()))
             .show(ui, |ui| {
-                // Fill the same horizontal span as the coverage strip below.
                 let w = ui.available_width();
                 ui.set_min_width(w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let graph_on = self.graph_open && !self.graph_minimized;
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip_icon(
                         ui,
-                        egui_material_icons::icons::ICON_ACCOUNT_TREE,
-                        graph_on,
-                        enabled,
-                        tokens.accent.to_color32(),
-                        loc.t(Key::PaneGraph),
-                        "F3",
-                        loc.t(Key::SampleLockedHint),
-                    ) {
+                        egui_material_icons::icons::ICON_ARROW_BACK,
+                        false,
+                        enabled && self.view.can_nav_back(),
+                        &format!("{} (Alt+←)", loc.t(Key::NavBack)),
+                    ) && self.view.nav_back()
+                    {
+                        self.focus_current_function();
+                    }
+                    if crate::shell::tool_chip_icon(
+                        ui,
+                        egui_material_icons::icons::ICON_ARROW_FORWARD,
+                        false,
+                        enabled && self.view.can_nav_forward(),
+                        &format!("{} (Alt+→)", loc.t(Key::NavForward)),
+                    ) && self.view.nav_forward()
+                    {
+                        self.focus_current_function();
+                    }
+                    ui.add_space(6.0);
+
+                    let graph_on = self.graph_open && !self.graph_minimized;
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneGraph), graph_on, enabled, "F3") {
                         if graph_on {
                             self.graph_open = false;
                         } else {
@@ -2169,16 +2546,7 @@ impl App {
                         }
                     }
                     let c_on = self.c_open && !self.c_minimized;
-                    if tool_strip_btn(
-                        ui,
-                        egui_material_icons::icons::ICON_CODE,
-                        c_on,
-                        enabled,
-                        tokens.hero_crest.to_color32(),
-                        loc.t(Key::PaneC),
-                        "F6",
-                        loc.t(Key::SampleLockedHint),
-                    ) {
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneC), c_on, enabled, "F6") {
                         if c_on {
                             self.c_open = false;
                         } else {
@@ -2186,71 +2554,69 @@ impl App {
                             self.c_minimized = false;
                         }
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_MEMORY,
+                        loc.t(Key::PaneHex),
                         self.hex_open,
                         enabled,
-                        tokens.warn.to_color32(),
-                        loc.t(Key::PaneHex),
                         "F4",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.hex_open = !self.hex_open;
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_ALT_ROUTE,
+                        loc.t(Key::AnalysisPhaseXrefs),
                         self.xrefs_open,
                         enabled,
-                        tokens.ok.to_color32(),
-                        loc.t(Key::XrefsHeader),
                         "F5",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.xrefs_open = !self.xrefs_open;
                     }
-                    if tool_strip_btn(
-                        ui,
-                        egui_material_icons::icons::ICON_INPUT,
-                        self.imports_open,
-                        enabled,
-                        tokens.ok.to_color32(),
-                        loc.t(Key::PaneImports),
-                        "",
-                        loc.t(Key::SampleLockedHint),
-                    ) {
-                        self.imports_open = !self.imports_open;
+                    let imports_on = self.imports_open && !self.imports_minimized;
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneImports), imports_on, enabled, "")
+                    {
+                        self.imports_open = !imports_on;
+                        self.imports_minimized = false;
                     }
-                    if tool_strip_btn(
-                        ui,
-                        egui_material_icons::icons::ICON_OUTPUT,
-                        self.exports_open,
-                        enabled,
-                        tokens.warn.to_color32(),
-                        loc.t(Key::PaneExports),
-                        "",
-                        loc.t(Key::SampleLockedHint),
-                    ) {
-                        self.exports_open = !self.exports_open;
+                    let exports_on = self.exports_open && !self.exports_minimized;
+                    if crate::shell::tool_chip(ui, loc.t(Key::PaneExports), exports_on, enabled, "")
+                    {
+                        self.exports_open = !exports_on;
+                        self.exports_minimized = false;
                     }
-                    if tool_strip_btn(
+                    if crate::shell::tool_chip(
                         ui,
-                        egui_material_icons::icons::ICON_LAYERS,
+                        loc.t(Key::PaneLocalTypes),
                         self.types_open,
                         enabled,
-                        tokens.accent.to_color32(),
-                        loc.t(Key::PaneLocalTypes),
                         "",
-                        loc.t(Key::SampleLockedHint),
                     ) {
                         self.types_open = !self.types_open;
                     }
-                    // Spacer keeps the strip full-width while we add more tools later.
-                    ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().max(0.0), 26.0),
-                        Sense::hover(),
-                    );
+
+                    // Пауза/продолжить автоанализ — справа, только пока он идёт.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let aa_active = !self.autoanalyze_queue.is_empty()
+                            || !self.autoanalyze_inflight.is_empty();
+                        let (icon, tip) = if self.autoanalyze_paused {
+                            (
+                                egui_material_icons::icons::ICON_PLAY_ARROW,
+                                loc.t(Key::AutoanalyzeResume),
+                            )
+                        } else {
+                            (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
+                        };
+                        if crate::shell::tool_chip_icon(
+                            ui,
+                            icon,
+                            self.autoanalyze_paused,
+                            enabled && aa_active,
+                            tip,
+                        ) {
+                            let paused = !self.autoanalyze_paused;
+                            self.set_autoanalyze_paused(paused);
+                        }
+                    });
                 });
             });
     }
@@ -2258,76 +2624,54 @@ impl App {
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
         let tokens = &vect_theme::NXT_DARK;
         let locale = self.locale();
-        let image_id = self.view.current_tab();
-        let mut click_rva: Option<u64> = None;
-        // Cap cells so a 50k-function driver does not allocate 50k egui hits
-        // and clone 50k names on every paint (was a major idle-CPU source).
-        const MAX_SEGS: usize = 512;
-        let segs: Vec<crate::analysis::MapSeg> = match (image_id, self.view.current_functions()) {
-            (Some(iid), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
-                let n = rows.len();
-                let step = n.div_ceil(MAX_SEGS).max(1);
-                let mut out = Vec::with_capacity((n / step) + 1);
-                let mut i = 0;
-                while i < n {
-                    let r = &rows[i];
-                    let end = (i + step).min(n);
-                    let weight = if end < n {
-                        (rows[end].rva.saturating_sub(r.rva) as f32).max(1.0)
-                    } else if i + 1 < n {
-                        (rows[n - 1].rva.saturating_sub(r.rva) as f32).max(1.0)
-                    } else {
-                        16.0
-                    };
-                    // Worst status in the bucket wins (Loading > Failed > Unknown > Ready).
-                    let mut status = crate::analysis::MapStatus::Ready;
-                    for row in &rows[i..end] {
-                        let s = match self.view.snapshot_of(iid, row.rva) {
+        let mut click_addr: Option<u64> = None;
+        let width = crate::analysis::nav_inner_width(ui.available_width());
+        let current = self.view.current_row().map(|r| r.addr);
+        let nav = match (self.view.current_tab(), self.view.current_functions()) {
+            (Some(image_id), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
+                // Секции — из пробы образа; без неё одна полоса по диапазону функций.
+                let sections: Vec<NavSection> = match self.sample_sections.get(&image_id) {
+                    Some(list) if !list.is_empty() => list
+                        .iter()
+                        .map(|s| NavSection { name: s.name.clone(), start: s.start, end: s.end })
+                        .collect(),
+                    _ => {
+                        let lo = rows.iter().map(|r| r.addr).min().unwrap_or(0);
+                        let hi = rows.iter().map(|r| r.addr).max().unwrap_or(0).saturating_add(16);
+                        vec![NavSection { name: String::new(), start: lo, end: hi }]
+                    }
+                };
+                let key = NavKey { image_id, width, version: self.view.snapshots_version() };
+                let view = &self.view;
+                let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
+                    map.column_statuses(rows.iter().map(|r| {
+                        let status = match view.snapshot_of(image_id, r.rva) {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
                             Some(LoadState::Ready(_)) => crate::analysis::MapStatus::Ready,
                             Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
                         };
-                        status = match (status, s) {
-                            (_, crate::analysis::MapStatus::Loading)
-                            | (crate::analysis::MapStatus::Loading, _) => {
-                                crate::analysis::MapStatus::Loading
-                            }
-                            (_, crate::analysis::MapStatus::Failed)
-                            | (crate::analysis::MapStatus::Failed, _) => {
-                                crate::analysis::MapStatus::Failed
-                            }
-                            (_, crate::analysis::MapStatus::Unknown)
-                            | (crate::analysis::MapStatus::Unknown, _) => {
-                                crate::analysis::MapStatus::Unknown
-                            }
-                            _ => crate::analysis::MapStatus::Ready,
-                        };
-                    }
-                    out.push(crate::analysis::MapSeg {
-                        rva: r.rva,
-                        weight,
-                        status,
-                        label: String::new(),
-                    });
-                    i = end;
-                }
-                out
+                        (r.addr, status)
+                    }))
+                });
+                Some(entry)
             }
-            _ => Vec::new(),
+            _ => None,
         };
-        let current = self.view.current_row().map(|r| r.rva);
         crate::analysis::paint_ida_nav_bar(
             ui,
             tokens,
             locale,
             &self.analysis,
-            &segs,
+            nav,
             current,
-            &mut click_rva,
+            &mut click_addr,
         );
-        if let Some(rva) = click_rva {
-            let _ = self.view.select_function(rva);
+        if let Some(addr) = click_addr {
+            if let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva) {
+                let _ = self.view.select_function(rva);
+            }
+            self.listing_scroll_to = Some(addr);
         }
     }
 
@@ -2335,6 +2679,9 @@ impl App {
         self.view.remove_image_tab(id);
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
+        self.docs.remove(&id);
+        self.doc_top.remove(&id);
+        self.doc_requested.retain(|(img, _)| *img != id);
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
         self.import_collapsed.remove(&id);
@@ -2587,8 +2934,9 @@ impl App {
                 }
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
-                // Live fill while discovery is still naming functions.
-                self.view.set_functions(image_id, rows, None);
+                // Live fill while discovery is still naming functions. The image
+                // is not in the worker's `opened` yet: no snapshots until `Functions`.
+                self.view.set_functions_partial(image_id, rows);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.analysis.finish();
@@ -2620,33 +2968,22 @@ impl App {
                 let light = snap.light;
                 self.view.set_snapshot(image_id, rva, snap);
                 if light {
-                    // Autoanalyze map fill: keep the strip alive until the queue drains.
-                    self.kick_autoanalyze();
-                    if self.autoanalyze_queue.is_empty() {
-                        self.analysis.finish();
-                        self.maybe_autosave_after_autoanalyze(image_id);
-                    }
+                    // Autoanalyze map fill.
+                    self.autoanalyze_job_returned(image_id, rva);
                 } else {
-                    // Interactive full snapshot: do not restart the global analysis strip.
-                    if self.autoanalyze_queue.is_empty() {
-                        self.analysis.finish();
-                    }
+                    // Interactive full snapshot: it does not drive the strip.
                     self.kick_autoanalyze();
-                    self.maybe_autosave_after_autoanalyze(image_id);
+                    self.autoanalyze_settle();
                 }
             }
             Msg::Search { image_id, seq, hits } => {
-                if self.autoanalyze_queue.is_empty() {
-                    self.analysis.finish();
-                }
+                self.finish_if_search();
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search(hits);
                 }
             }
             Msg::SearchFailed { image_id, seq, err } => {
-                if self.autoanalyze_queue.is_empty() {
-                    self.analysis.finish();
-                }
+                self.finish_if_search();
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search_failed(err);
                 }
@@ -2656,26 +2993,39 @@ impl App {
                 // visit asks again (F7 in docs/superpowers/plans/2026-09-18-stage-cleanup.md).
                 self.view.clear_snapshot_if_loading(image_id, rva);
                 self.view.clear_full_upgrade_pending(image_id, rva);
-                self.kick_autoanalyze();
+                self.autoanalyze_job_returned(image_id, rva);
             }
             Msg::Failed { image_id, rva, err } => {
                 match rva {
-                    Some(rva) => self.view.set_snapshot_failed(image_id, rva, err),
-                    None => self.view.set_functions_failed(image_id, err),
+                    Some(rva) => {
+                        self.view.set_snapshot_failed(image_id, rva, err);
+                        // A failure is finished work for the map too.
+                        self.autoanalyze_job_returned(image_id, rva);
+                    }
+                    None => {
+                        self.view.set_functions_failed(image_id, err);
+                        self.kick_autoanalyze();
+                        self.autoanalyze_settle();
+                    }
                 }
-                // Keep the AA strip/busy flag alive while the queue still has work;
-                // finishing here dropped wants_animation and every worker Msg then
-                // forced a full UI paint (expensive IDA map) without coalescing.
-                if self.autoanalyze_queue.is_empty() {
-                    self.analysis.finish();
-                }
-                self.kick_autoanalyze();
             }
             Msg::Catalog { image_id, imports, exports, types } => {
                 self.view.set_catalog(image_id, imports, exports, types);
             }
             Msg::CatalogFailed { image_id, err } => {
                 self.view.set_catalog_failed(image_id, err);
+            }
+            Msg::ListingChunk { image_id, key, lines } => {
+                self.on_listing_chunk(image_id, key, lines);
+            }
+            Msg::Renamed { image_id, rva, result } => {
+                if let Err(err) = result {
+                    tracing::warn!(image_id, rva, %err, "rename not saved to the project");
+                }
+            }
+            Msg::ListingChunkFailed { image_id, key, err } => {
+                tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
+                self.doc_requested.remove(&(image_id, key));
             }
         }
     }
@@ -2777,13 +3127,17 @@ impl App {
             }
         }
         let total = self.autoanalyze_queue.len();
+        self.autoanalyze_inflight.clear();
+        self.autoanalyze_total = total;
+        self.autoanalyze_done = 0;
         if total > 0 {
             self.autosave_aa_image = Some(image_id);
             self.analysis.begin(
                 crate::analysis::AnalysisTask::Snapshot { image_id },
                 crate::analysis::AnalysisPhase::Listing,
-                format!("autoanalyze {total}"),
+                autoanalyze_detail(0, total),
             );
+            self.report_autoanalyze_progress();
         } else if self.settings.application.autosave_functions_after_autoanalyze {
             self.persist_function_index(image_id);
         }
@@ -2793,10 +3147,12 @@ impl App {
     fn kick_autoanalyze(&mut self) {
         // Phase C: feed the worker pool with several Low light snapshots at once.
         const MAX_INFLIGHT: usize = 4;
-        let mut inflight = 0;
+        if self.autoanalyze_paused {
+            return;
+        }
         let mut i = 0;
         while i < self.autoanalyze_queue.len() {
-            if inflight >= MAX_INFLIGHT {
+            if self.autoanalyze_inflight.len() >= MAX_INFLIGHT {
                 return;
             }
             let (image_id, addr, rva) = self.autoanalyze_queue[i];
@@ -2806,7 +3162,7 @@ impl App {
                     continue;
                 }
                 Some(LoadState::Loading) => {
-                    inflight += 1;
+                    // Someone else (an interactive click) is already computing it.
                     i += 1;
                     continue;
                 }
@@ -2814,14 +3170,8 @@ impl App {
                     // Ready(light) / None / Failed - (re)probe lightly for the map.
                     self.autoanalyze_queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
+                    self.autoanalyze_inflight.insert((image_id, rva));
                     let names = names_va(&self.view, image_id);
-                    let left = self.autoanalyze_queue.len();
-                    let done_frac = 1.0 - (left as f32 / (left as f32 + 1.0).max(1.0));
-                    self.analysis.update_phase(
-                        crate::analysis::AnalysisPhase::Listing,
-                        Some(0.2 + 0.7 * done_frac),
-                        format!("0x{addr:X}"),
-                    );
                     self.worker.send(Job::Snapshot {
                         image_id,
                         addr,
@@ -2832,11 +3182,66 @@ impl App {
                         light: true,
                         generation: 0,
                     });
-                    inflight += 1;
                     // removed at i; do not advance i
                     continue;
                 }
             }
+        }
+    }
+
+    /// Ответ воркера на задание автоанализа (снимок, отказ или обгон):
+    /// снять с in-flight, продвинуть честный счётчик, подать следующее,
+    /// погасить полосу, когда работы не осталось.
+    fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64) {
+        if self.autoanalyze_inflight.remove(&(image_id, rva)) {
+            self.autoanalyze_done = (self.autoanalyze_done + 1).min(self.autoanalyze_total);
+            self.report_autoanalyze_progress();
+        }
+        self.kick_autoanalyze();
+        self.autoanalyze_settle();
+    }
+
+    /// Пауза не завершает автоанализ: полоса и очередь остаются, а
+    /// продолжение сразу заполняет окно in-flight.
+    fn set_autoanalyze_paused(&mut self, paused: bool) {
+        self.autoanalyze_paused = paused;
+        if !paused {
+            self.kick_autoanalyze();
+        }
+    }
+
+    fn report_autoanalyze_progress(&mut self) {
+        let (done, total) = (self.autoanalyze_done, self.autoanalyze_total);
+        let frac = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+        self.analysis.update_phase(
+            crate::analysis::AnalysisPhase::Listing,
+            Some(frac),
+            autoanalyze_detail(done, total),
+        );
+    }
+
+    /// Полоса автоанализа гаснет только когда пусты и очередь, и in-flight —
+    /// и только если полоса сейчас про автоанализ, а не про открытие/поиск.
+    fn autoanalyze_settle(&mut self) {
+        let aa_running = matches!(
+            self.analysis.current.as_ref().map(|c| c.task),
+            Some(crate::analysis::AnalysisTask::Snapshot { .. })
+        );
+        if aa_running && self.autoanalyze_queue.is_empty() && self.autoanalyze_inflight.is_empty() {
+            self.analysis.finish();
+            if let Some(id) = self.autosave_aa_image {
+                self.maybe_autosave_after_autoanalyze(id);
+            }
+        }
+    }
+
+    /// Поиск закончился: гасить полосу только если она была про поиск.
+    fn finish_if_search(&mut self) {
+        if matches!(
+            self.analysis.current.as_ref().map(|c| c.task),
+            Some(crate::analysis::AnalysisTask::Search { .. })
+        ) {
+            self.analysis.finish();
         }
     }
 
@@ -2885,6 +3290,13 @@ impl App {
     }
 }
 
+/// Диалог переименования: какая функция и что набрано.
+struct RenameState {
+    image_id: u64,
+    rva: u64,
+    text: String,
+}
+
 struct PaneBehavior<'a> {
     view: &'a ViewState,
     locale: Locale,
@@ -2897,6 +3309,10 @@ struct PaneBehavior<'a> {
     scroll_listing_to: Option<u64>,
     /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
     show_pane_header: bool,
+    /// Непрерывный листинг текущего образа и его верхняя позиция.
+    doc: Option<&'a ListingDoc>,
+    doc_top: Option<Pos>,
+    doc_events: crate::listing_doc_view::DocEvents,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -2958,15 +3374,25 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                     });
             }
             Pane::Listing => {
-                Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    crate::listing_view::listing_pane(
-                        ui,
-                        self.view,
-                        self.locale,
-                        &mut self.click_listing,
-                        &mut self.scroll_listing_to,
-                        self.analysis_open,
-                    )
+                Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| match self.doc {
+                    Some(doc) => {
+                        let selected = self.view.highlighted_listing_addrs().first().copied();
+                        self.doc_events = crate::listing_doc_view::doc_pane(
+                            ui,
+                            doc,
+                            self.doc_top,
+                            selected,
+                            &mut self.scroll_listing_to,
+                        );
+                    }
+                    None => {
+                        let key = if self.analysis_open {
+                            Key::StateComputing
+                        } else {
+                            Key::SampleLockedHint
+                        };
+                        ui.label(RichText::new(self.locale.t(key)).color(muted()));
+                    }
                 });
             }
             Pane::Graph => {
@@ -3130,15 +3556,16 @@ fn hex_pane(
         Some(LoadState::Ready(snap)) => {
             let highlighted = view.highlighted_listing_addrs();
             let rows = &snap.hex_rows;
+            crate::vtable::table_style(ui);
             TableBuilder::new(ui)
                 .id_salt("hex")
-                .striped(true)
+                .striped(false)
                 .sense(Sense::click())
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::auto().at_least(108.0).resizable(true))
                 .column(Column::auto().at_least(220.0).resizable(true))
                 .column(Column::remainder().clip(true))
-                .header(18.0, |mut header| {
+                .header(crate::vtable::HEADER_H, |mut header| {
                     header.col(|ui| {
                         ui.label(RichText::new(loc.t(Key::ColAddr)).size(10.0).color(muted()));
                     });
@@ -3150,7 +3577,7 @@ fn hex_pane(
                     });
                 })
                 .body(|body| {
-                    body.rows(18.0, rows.len(), |mut row| {
+                    body.rows(crate::vtable::ROW_H, rows.len(), |mut row| {
                         let hex = &rows[row.index()];
                         let on = hex_row_on(hex, highlighted);
                         row.set_selected(on);
@@ -3561,6 +3988,11 @@ fn search_should_send(
     }
 }
 
+/// Текст полосы автоанализа: «autoanalyze done / total» — только реальные числа.
+fn autoanalyze_detail(done: usize, total: usize) -> String {
+    format!("autoanalyze {done} / {total}")
+}
+
 fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
@@ -3589,63 +4021,6 @@ fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
         SearchMode::Pattern => Key::SearchModePattern,
         SearchMode::Comment => Key::SearchModeComment,
     })
-}
-
-// Долг cleanup 2026-09-18: параметры кнопки надо свернуть в структуру,
-// это отдельная правка.
-#[allow(clippy::too_many_arguments)]
-fn tool_strip_btn(
-    ui: &mut Ui,
-    icon: egui_material_icons::MaterialIcon,
-    on: bool,
-    enabled: bool,
-    on_color: Color32,
-    tip: &str,
-    shortcut: &str,
-    need_sample: &str,
-) -> bool {
-    let fg = if !enabled {
-        Color32::from_rgba_unmultiplied(muted().r(), muted().g(), muted().b(), 90)
-    } else if on {
-        on_color
-    } else {
-        muted()
-    };
-    let fill = if on && enabled {
-        Color32::from_rgba_unmultiplied(on_color.r(), on_color.g(), on_color.b(), 40)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let text =
-        RichText::new(icon.codepoint).font(egui::FontId::new(16.0, icon.font_family())).color(fg);
-    let resp = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(text)
-                .fill(fill)
-                .stroke(Stroke::new(
-                    1.0,
-                    if on && enabled {
-                        Color32::from_rgba_unmultiplied(
-                            on_color.r(),
-                            on_color.g(),
-                            on_color.b(),
-                            120,
-                        )
-                    } else {
-                        hair()
-                    },
-                ))
-                .min_size(egui::vec2(28.0, 26.0)),
-        )
-        .on_hover_text(if !enabled {
-            need_sample.to_owned()
-        } else if shortcut.is_empty() {
-            tip.to_owned()
-        } else {
-            format!("{tip} ({shortcut})")
-        });
-    enabled && resp.clicked()
 }
 
 #[cfg(test)]
@@ -3764,6 +4139,152 @@ mod tests {
             Some(a.rva),
             "A must be asked for again, not stuck in Loading"
         );
+    }
+
+    #[test]
+    fn autoanalyze_progress_counts_finished_snapshots_out_of_the_total() {
+        // Раньше доля была `1 − left/(left+1)` — не зависела от total и врала.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x3000]
+            .iter()
+            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+
+        app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
+        let cur = app.analysis.current.as_ref().expect("autoanalyze is running");
+        assert_eq!(cur.detail, "autoanalyze 0 / 3");
+        assert_eq!(cur.frac, 0.0);
+
+        app.handle_msg(Msg::Snapshot {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: 0x1000,
+            snap: light_snapshot(),
+        });
+        let cur = app.analysis.current.as_ref().expect("still running");
+        assert_eq!(cur.detail, "autoanalyze 1 / 3");
+        assert!((cur.frac - 1.0 / 3.0).abs() < 1e-6, "{}", cur.frac);
+
+        app.handle_msg(Msg::Failed {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: Some(0x2000),
+            err: "x".into(),
+        });
+        let cur = app.analysis.current.as_ref().expect("still running");
+        assert_eq!(cur.detail, "autoanalyze 2 / 3", "a failure is finished work too");
+
+        app.handle_msg(Msg::Snapshot {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: 0x3000,
+            snap: light_snapshot(),
+        });
+        assert!(app.analysis.current.is_none(), "all three done → strip finished");
+    }
+
+    #[test]
+    fn a_section_click_goes_to_its_first_function_and_never_opens_hex() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x2800]
+            .iter()
+            .map(|rva| crate::view::FunctionRow::folded(base + rva, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+        assert_eq!(app.view.current_rva(), Some(0x1000));
+
+        // Секция начинается между функциями: идём к первой функции внутри неё.
+        app.jump_to_section(base + 0x1800, base + 0x3000);
+        assert_eq!(app.view.current_rva(), Some(0x2000));
+        assert!(!app.hex_open, "a section jump never opens Hex");
+
+        // Секция без функций: выбор не меняется, статус называет причину, Hex закрыт.
+        app.jump_to_section(base + 0x5000, base + 0x6000);
+        assert_eq!(app.view.current_rva(), Some(0x2000));
+        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::NoFunctionsInSection));
+        assert!(!app.hex_open);
+    }
+
+    #[test]
+    fn rename_flow_begins_on_the_current_function_and_commits_the_new_name() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
+        let rva = main_row().rva;
+        app.sample_sections.insert(
+            crate::SCRATCH_IMAGE_ID,
+            vec![crate::sample_probe::SectionInfo {
+                name: ".text".into(),
+                start: 0x1400_1000,
+                end: 0x1400_2000,
+            }],
+        );
+        app.ensure_doc(crate::SCRATCH_IMAGE_ID);
+        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![]);
+        assert!(app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000));
+
+        assert!(app.rename.is_none());
+        app.begin_rename();
+        let r = app.rename.as_ref().expect("rename dialog for the current function");
+        assert_eq!((r.image_id, r.rva), (crate::SCRATCH_IMAGE_ID, rva));
+        assert_eq!(r.text, "main", "prefilled with the current name");
+
+        app.rename.as_mut().unwrap().text = "  parse_header ".into();
+        app.commit_rename();
+        assert!(app.rename.is_none());
+        assert_eq!(app.view.current_row().unwrap().name, "parse_header", "trimmed and applied");
+        assert!(
+            !app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000),
+            "listing chunks carried the old name and are recomputed"
+        );
+        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::RenameSessionOnly));
+
+        app.begin_rename();
+        app.rename.as_mut().unwrap().text = "   ".into();
+        app.commit_rename();
+        assert_eq!(app.view.current_row().unwrap().name, "parse_header", "empty name is a no-op");
+    }
+
+    #[test]
+    fn paused_autoanalyze_sends_nothing_until_resumed() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.set_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (1..=6u64)
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+
+        app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
+        assert_eq!(app.autoanalyze_inflight.len(), 4, "MAX_INFLIGHT jobs go out at once");
+        assert_eq!(app.autoanalyze_queue.len(), 2);
+
+        app.set_autoanalyze_paused(true);
+        app.handle_msg(Msg::Snapshot {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: 0x1000,
+            snap: light_snapshot(),
+        });
+        assert_eq!(app.autoanalyze_inflight.len(), 3, "the reply is counted…");
+        assert_eq!(app.autoanalyze_queue.len(), 2, "…but nothing new is sent while paused");
+        assert!(
+            app.analysis.current.is_some(),
+            "the strip stays: work is not finished, only paused"
+        );
+
+        app.set_autoanalyze_paused(false);
+        assert_eq!(app.autoanalyze_inflight.len(), 4, "resume refills the in-flight window");
+        assert_eq!(app.autoanalyze_queue.len(), 1);
     }
 
     #[test]

@@ -244,6 +244,11 @@ pub struct FunctionSnapshot {
 pub enum ViewStatus {
     /// Import click resolved to no image / export in this project.
     NotInProject,
+    /// A section was clicked and no function starts inside it.
+    NoFunctionsInSection,
+    /// A function was renamed with no project open: the name lives only in
+    /// this session.
+    RenameSessionOnly,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
@@ -261,6 +266,13 @@ pub struct ViewState {
     /// Full decompile requested for a light Ready slot — keep showing light.
     full_upgrade_pending: HashSet<(u64, u64)>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
+    /// Растёт при любом изменении карты снимков или списков функций —
+    /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
+    snapshots_version: u64,
+    /// Образы, чей список функций ещё частичный (discovery идёт): снимков для
+    /// них не просим — образ ещё не открыт у воркера, и ответ был бы
+    /// «image is not loaded» навсегда.
+    functions_partial: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
@@ -274,6 +286,15 @@ pub struct ViewState {
 impl ViewState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Версия карты снимков и списков функций (см. поле).
+    pub fn snapshots_version(&self) -> u64 {
+        self.snapshots_version
+    }
+
+    fn touch_map(&mut self) {
+        self.snapshots_version = self.snapshots_version.wrapping_add(1);
     }
 
     /// Без проекта — один файл, колонка библиотеки свёрнута.
@@ -337,6 +358,8 @@ impl ViewState {
         self.current_rva.remove(&image_id);
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
+        self.functions_partial.remove(&image_id);
+        self.touch_map();
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
@@ -397,6 +420,24 @@ impl ViewState {
         self.overlay.insert((image_id, rva), name.into());
     }
 
+    /// Переименовать функцию: строка списка, overlay `(image_id, rva)`, и
+    /// снимок функции забывается — его листинг/C несли старое имя. `false`,
+    /// если такой функции нет.
+    pub fn rename_function(&mut self, image_id: u64, rva: u64, name: &str) -> bool {
+        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
+            return false;
+        };
+        let Some(row) = rows.iter_mut().find(|r| r.rva == rva) else {
+            return false;
+        };
+        row.name = name.to_string();
+        self.overlay.insert((image_id, rva), name.to_string());
+        self.snapshots.remove(&(image_id, rva));
+        self.full_upgrade_pending.remove(&(image_id, rva));
+        self.touch_map();
+        true
+    }
+
     pub fn overlay_name(&self, image_id: u64, rva: u64) -> Option<&str> {
         self.overlay.get(&(image_id, rva)).map(String::as_str)
     }
@@ -414,6 +455,15 @@ impl ViewState {
 
     pub fn set_functions_loading(&mut self, image_id: u64) {
         self.functions.insert(image_id, LoadState::Loading);
+        self.touch_map();
+    }
+
+    /// Частичный список (discovery ещё идёт): строки показываются, функция
+    /// выбирается, но снимки не запрашиваются до [`set_functions`](Self::set_functions).
+    pub fn set_functions_partial(&mut self, image_id: u64, rows: Vec<FunctionRow>) {
+        self.functions_partial.insert(image_id);
+        self.set_functions(image_id, rows, None);
+        self.functions_partial.insert(image_id);
     }
 
     pub fn set_functions(
@@ -422,6 +472,14 @@ impl ViewState {
         rows: Vec<FunctionRow>,
         prefer_entry: Option<u64>,
     ) {
+        if self.functions_partial.remove(&image_id) {
+            // Отказы, полученные пока образ ещё не был открыт у воркера, — не
+            // приговор функции: слот освобождается и будет запрошен заново.
+            self.snapshots.retain(|&(id, _), state| {
+                !(id == image_id
+                    && matches!(state, LoadState::Failed(e) if e == "image is not loaded"))
+            });
+        }
         if let std::collections::btree_map::Entry::Vacant(e) = self.current_rva.entry(image_id) {
             let rva = prefer_entry
                 .and_then(|entry| rows.iter().find(|r| r.addr == entry).map(|r| r.rva))
@@ -440,10 +498,12 @@ impl ViewState {
             }
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
+        self.touch_map();
     }
 
     pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.functions.insert(image_id, LoadState::Failed(err.into()));
+        self.touch_map();
     }
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
@@ -634,6 +694,7 @@ impl ViewState {
 
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {
         self.snapshots.insert((image_id, rva), LoadState::Loading);
+        self.touch_map();
     }
 
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
@@ -641,17 +702,20 @@ impl ViewState {
             self.full_upgrade_pending.remove(&(image_id, rva));
         }
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
+        self.touch_map();
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
+        self.touch_map();
     }
 
     /// Drop a Loading slot (stale interactive Snapshot after gen bump).
     pub fn clear_snapshot_if_loading(&mut self, image_id: u64, rva: u64) {
         if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Loading)) {
             self.snapshots.remove(&(image_id, rva));
+            self.touch_map();
         }
     }
 
@@ -665,6 +729,12 @@ impl ViewState {
         self.snapshot_of(image_id, *rva)
     }
 
+    /// Список функций получен целиком (не частичный live-fill): образ открыт у воркера.
+    pub fn functions_final(&self, image_id: u64) -> bool {
+        matches!(self.functions.get(&image_id), Some(LoadState::Ready(_)))
+            && !self.functions_partial.contains(&image_id)
+    }
+
     pub fn needs_functions_load(&self, image_id: u64) -> bool {
         !self.functions.contains_key(&image_id)
             && self.images.iter().any(|img| img.image_id == image_id)
@@ -672,6 +742,9 @@ impl ViewState {
 
     pub fn needs_snapshot(&self) -> Option<(u64, u64, u64)> {
         let image_id = self.current_tab?;
+        if self.functions_partial.contains(&image_id) {
+            return None;
+        }
         let rva = *self.current_rva.get(&image_id)?;
         let row = self.current_row()?;
         match self.snapshots.get(&(image_id, rva)) {
@@ -748,6 +821,10 @@ impl ViewState {
             let _ = self.select_function(rva);
         }
         self.select_listing(hit.addr)
+    }
+
+    pub fn set_status(&mut self, status: Option<ViewStatus>) {
+        self.status = status;
     }
 
     pub fn status(&self) -> Option<ViewStatus> {

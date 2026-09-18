@@ -300,9 +300,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_manual_nav() {
+    fn default_is_always_visible_nav() {
+        // Макет владельца (2026-09-18): на рейле четыре иконки и ничего больше.
         let s = Settings::default();
-        assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert_eq!(s.application.nav_visibility, NavVisibility::AlwaysVisible);
         assert_eq!(s.application.language, Locale::Ru);
         assert!(s.application.projects_dir.is_empty());
         assert!(s.application.artifacts_dir.is_empty());
@@ -373,14 +374,14 @@ mod tests {
     fn to_document_has_meta_schema_and_no_proxy() {
         let doc = Settings::default().to_document();
         assert_eq!(doc.get_int("meta", "schema"), Some(SCHEMA));
-        assert_eq!(doc.get_str("application", "nav_visibility"), Some("manual"));
+        assert_eq!(doc.get_str("application", "nav_visibility"), Some("always-visible"));
         assert_eq!(doc.get_str("application", "language"), Some("ru"));
         assert!(doc.get_str("tiles", "layout").is_none());
         let text = crate::settings::format::serialize(&doc);
         assert!(!text.contains("[proxy]"));
         assert_eq!(
             text,
-            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"manual\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\n"
+            "[meta]\nschema = 1\n\n[application]\nnav_visibility = \"always-visible\"\nlanguage = \"ru\"\nautosave_functions_after_discover = true\nautosave_functions_after_autoanalyze = true\nautosave_logs = false\n"
         );
     }
 
@@ -389,13 +390,13 @@ mod tests {
         let doc =
             crate::settings::format::parse("[application]\nnav_visibility = \"bogus\"\n").unwrap();
         let s = Settings::from_document(&doc);
-        assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert_eq!(s.application.nav_visibility, NavVisibility::AlwaysVisible);
         assert_eq!(s.application.language, Locale::Ru);
         assert!(s.tiles.layout.is_empty());
 
         let empty = crate::settings::format::parse("[meta]\nschema = 1\n").unwrap();
         let s = Settings::from_document(&empty);
-        assert_eq!(s.application.nav_visibility, NavVisibility::Manual);
+        assert_eq!(s.application.nav_visibility, NavVisibility::AlwaysVisible);
         assert_eq!(s.application.language, Locale::Ru);
         assert!(s.tiles.layout.is_empty());
 

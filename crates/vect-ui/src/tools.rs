@@ -63,9 +63,10 @@ pub(crate) fn imports_pane(
                 ui.label(RichText::new(locale.t(Key::ImportsEmpty)).color(muted()));
             } else {
                 let jump_hint = locale.t(Key::ImportsJumpHint);
+                crate::vtable::table_style(ui);
                 TableBuilder::new(ui)
                     .id_salt("imports_vtable")
-                    .striped(true)
+                    .striped(false)
                     .resizable(true)
                     .sense(Sense::click())
                     .cell_layout(Layout::left_to_right(Align::Center))
@@ -73,83 +74,91 @@ pub(crate) fn imports_pane(
                     .column(Column::auto().at_least(72.0).resizable(true))
                     .column(Column::remainder().at_least(120.0).clip(true).resizable(true))
                     .column(Column::auto().at_least(88.0).clip(true).resizable(true))
-                    .header(20.0, |mut header| {
+                    .header(crate::vtable::HEADER_H, |mut header| {
                         header.col(|ui| sort_header(ui, locale.t(Key::ColAddr), sort, 0));
                         header.col(|ui| sort_header(ui, locale.t(Key::ColOrdinal), sort, 1));
                         header.col(|ui| sort_header(ui, locale.t(Key::ColName), sort, 2));
                         header.col(|ui| sort_header(ui, locale.t(Key::ColLibrary), sort, 3));
                     })
                     .body(|body| {
-                        body.rows(20.0, vis.len(), |mut row| match &vis[row.index()] {
-                            ImportVis::Group { library, count } => {
-                                row.set_selected(false);
-                                let label = format!("{library}  ({count})");
-                                row.col(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(
-                                        RichText::new(ICON_FOLDER.codepoint)
-                                            .font(egui::FontId::new(
-                                                13.0,
-                                                ICON_FOLDER.font_family(),
-                                            ))
-                                            .color(warn()),
-                                    );
-                                    ui.label(RichText::new(label).size(11.5).color(ink()).strong());
-                                });
-                                row.col(|_ui| {});
-                                row.col(|_ui| {});
-                                row.col(|_ui| {});
-                                if row.response().clicked() {
-                                    out.toggle_lib = Some(library.clone());
+                        body.rows(crate::vtable::ROW_H, vis.len(), |mut row| {
+                            match &vis[row.index()] {
+                                ImportVis::Group { library, count } => {
+                                    row.set_selected(false);
+                                    let label = format!("{library}  ({count})");
+                                    row.col(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(ICON_FOLDER.codepoint)
+                                                .font(egui::FontId::new(
+                                                    13.0,
+                                                    ICON_FOLDER.font_family(),
+                                                ))
+                                                .color(warn()),
+                                        );
+                                        ui.label(
+                                            RichText::new(label).size(11.5).color(ink()).strong(),
+                                        );
+                                    });
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+                                    if row.response().clicked() {
+                                        out.toggle_lib = Some(library.clone());
+                                    }
                                 }
-                            }
-                            ImportVis::Item(idx) => {
-                                let item = &rows[*idx];
-                                let on = selected == Some(item.iat_addr);
-                                row.set_selected(on);
-                                let name_c = if on { ink() } else { ink_dim() };
-                                let addr_c = if on { warn() } else { muted() };
-                                row.col(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(
-                                        RichText::new(ICON_INPUT.codepoint)
-                                            .font(egui::FontId::new(13.0, ICON_INPUT.font_family()))
-                                            .color(if on { ink() } else { muted() }),
-                                    );
-                                    ui.label(
-                                        RichText::new(fmt_va(item.iat_addr, bits))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(addr_c),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    let t = item.ordinal.map(|o| o.to_string()).unwrap_or_default();
-                                    ui.label(
-                                        RichText::new(t).monospace().size(11.5).color(muted()),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&item.name)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(name_c),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&item.library)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(muted()),
-                                    );
-                                });
-                                let resp = row.response();
-                                resp.clone().on_hover_text(jump_hint);
-                                if resp.clicked() || resp.double_clicked() {
-                                    out.selected = Some(item.iat_addr);
-                                    out.jump = Some(item.iat_addr);
+                                ImportVis::Item(idx) => {
+                                    let item = &rows[*idx];
+                                    let on = selected == Some(item.iat_addr);
+                                    row.set_selected(on);
+                                    let name_c = if on { ink() } else { ink_dim() };
+                                    let addr_c = if on { warn() } else { muted() };
+                                    row.col(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(ICON_INPUT.codepoint)
+                                                .font(egui::FontId::new(
+                                                    13.0,
+                                                    ICON_INPUT.font_family(),
+                                                ))
+                                                .color(if on { ink() } else { muted() }),
+                                        );
+                                        ui.label(
+                                            RichText::new(fmt_va(item.iat_addr, bits))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(addr_c),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        let t =
+                                            item.ordinal.map(|o| o.to_string()).unwrap_or_default();
+                                        ui.label(
+                                            RichText::new(t).monospace().size(11.5).color(muted()),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(&item.name)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(name_c),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(&item.library)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(muted()),
+                                        );
+                                    });
+                                    let resp = row.response();
+                                    resp.clone().on_hover_text(jump_hint);
+                                    if resp.clicked() || resp.double_clicked() {
+                                        out.selected = Some(item.iat_addr);
+                                        out.jump = Some(item.iat_addr);
+                                    }
                                 }
                             }
                         });
@@ -202,22 +211,23 @@ pub(crate) fn exports_pane(
             } else {
                 let jump_hint = locale.t(Key::ExportsJumpHint);
                 let main_entry = locale.t(Key::MainEntry);
+                crate::vtable::table_style(ui);
                 TableBuilder::new(ui)
                     .id_salt("exports_vtable")
-                    .striped(true)
+                    .striped(false)
                     .resizable(true)
                     .sense(Sense::click())
                     .cell_layout(Layout::left_to_right(Align::Center))
                     .column(Column::remainder().at_least(120.0).clip(true).resizable(true))
                     .column(Column::auto().at_least(148.0).clip(true).resizable(true))
                     .column(Column::auto().at_least(96.0).resizable(true))
-                    .header(20.0, |mut header| {
+                    .header(crate::vtable::HEADER_H, |mut header| {
                         header.col(|ui| sort_header(ui, locale.t(Key::ColName), sort, 0));
                         header.col(|ui| sort_header(ui, locale.t(Key::ColAddr), sort, 1));
                         header.col(|ui| sort_header(ui, locale.t(Key::ColOrdinal), sort, 2));
                     })
                     .body(|body| {
-                        body.rows(20.0, idxs.len(), |mut row| {
+                        body.rows(crate::vtable::ROW_H, idxs.len(), |mut row| {
                             let item = &rows[idxs[row.index()]];
                             let on = selected == Some(item.addr);
                             row.set_selected(on);
@@ -318,22 +328,23 @@ pub(crate) fn types_pane(
                                 ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
                                 return;
                             }
+                            crate::vtable::table_style(ui);
                             TableBuilder::new(ui)
                                 .id_salt("types_vtable")
-                                .striped(true)
+                                .striped(false)
                                 .resizable(true)
                                 .sense(Sense::click())
                                 .cell_layout(Layout::left_to_right(Align::Center))
                                 .column(Column::remainder().clip(true).resizable(true))
                                 .column(Column::auto().at_least(72.0).resizable(true))
-                                .header(20.0, |mut header| {
+                                .header(crate::vtable::HEADER_H, |mut header| {
                                     header
                                         .col(|ui| sort_header(ui, locale.t(Key::ColName), sort, 0));
                                     header
                                         .col(|ui| sort_header(ui, locale.t(Key::ColSize), sort, 1));
                                 })
                                 .body(|body| {
-                                    body.rows(20.0, idxs.len(), |mut row| {
+                                    body.rows(crate::vtable::ROW_H, idxs.len(), |mut row| {
                                         let item = &rows[idxs[row.index()]];
                                         let on = selected == Some(item.id);
                                         row.set_selected(on);

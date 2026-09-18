@@ -301,9 +301,21 @@ pub(crate) fn show_tool_window<R>(
         .and_then(|inner| inner.inner)
 }
 
+/// Окна Импорты / Экспорты: ровно 640 × 700, без изменения размера; только
+/// свернуть до заголовка или закрыть — так просил владелец.
+pub(crate) const CATALOG_WINDOW: [f32; 2] = [640.0, 700.0];
+/// Свёрнутое окно каталога — одна полоска заголовка.
+pub(crate) const CATALOG_WINDOW_MINIMIZED: [f32; 2] = [640.0, MODAL_TITLE_HEIGHT];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_windows_are_640_by_700_and_collapse_to_the_title_strip() {
+        assert_eq!(CATALOG_WINDOW, [640.0, 700.0]);
+        assert_eq!(CATALOG_WINDOW_MINIMIZED, [640.0, MODAL_TITLE_HEIGHT]);
+    }
 
     #[test]
     fn title_strip_is_28pt() {

@@ -558,3 +558,94 @@ fn hex_row_covers_function_bytes() {
     assert!(row.ascii.chars().any(|c| c == 'H'));
     assert!(row.hex.contains("48"));
 }
+
+#[test]
+fn snapshots_version_bumps_on_every_map_change_and_not_on_selection() {
+    // Навигатор кэширует статусы колонок по этой версии: любое изменение
+    // карты снимков или списка функций обязано её поднять, выбор функции — нет.
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    let v0 = view.snapshots_version();
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+        None,
+    );
+    let v1 = view.snapshots_version();
+    assert!(v1 > v0, "functions list is part of the map");
+
+    view.select_function(0x2000);
+    assert_eq!(view.snapshots_version(), v1, "selection does not touch the map");
+
+    view.set_snapshot_loading(1, 0x1000);
+    let v2 = view.snapshots_version();
+    assert!(v2 > v1);
+    view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "l".into(), ..Default::default() });
+    let v3 = view.snapshots_version();
+    assert!(v3 > v2);
+    view.set_snapshot_failed(1, 0x2000, "nope");
+    let v4 = view.snapshots_version();
+    assert!(v4 > v3);
+    view.set_snapshot_loading(1, 0x2000);
+    view.clear_snapshot_if_loading(1, 0x2000);
+    let v5 = view.snapshots_version();
+    assert!(v5 > v4);
+    view.remove_image_tab(1);
+    assert!(view.snapshots_version() > v5);
+}
+
+#[test]
+fn no_snapshot_is_asked_while_the_function_list_is_still_partial() {
+    // Гонка пула: discovery ещё идёт на одном потоке воркера, образ ещё не в
+    // `opened`, а UI уже выбрал первую функцию из частичного списка и просил
+    // снимок → «image is not loaded» навсегда. Пока список частичный —
+    // снимков не просим; финальный список снимает запрет.
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
+    assert_eq!(view.current_rva(), Some(0x1000), "the live fill still selects a function");
+    assert_eq!(view.needs_snapshot(), None, "…but does not ask for its snapshot yet");
+
+    view.set_functions(
+        1,
+        vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
+        None,
+    );
+    assert_eq!(view.needs_snapshot().map(|(_, _, rva)| rva), Some(0x1000));
+}
+
+#[test]
+fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
+    view.set_snapshot_failed(1, 0x1000, "image is not loaded");
+    view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
+    assert_eq!(
+        view.needs_snapshot().map(|(_, _, rva)| rva),
+        Some(0x1000),
+        "a failure caused by the race is not terminal"
+    );
+}
+
+#[test]
+fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.set_scratch(tab(1, "foo.exe", base));
+    view.set_functions(1, vec![row(base + 0x1000, base, None)], None);
+    view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "old".into(), ..Default::default() });
+    assert_eq!(view.current_row().unwrap().name, "sub_14001000");
+
+    assert!(view.rename_function(1, 0x1000, "parse_header"));
+    assert_eq!(view.current_row().unwrap().name, "parse_header");
+    assert_eq!(view.overlay_name(1, 0x1000), Some("parse_header"));
+    assert!(
+        view.snapshot_of(1, 0x1000).is_none(),
+        "the snapshot carried the old name; it is re-asked"
+    );
+    assert!(!view.rename_function(1, 0x9999, "nope"), "unknown rva is refused");
+}
