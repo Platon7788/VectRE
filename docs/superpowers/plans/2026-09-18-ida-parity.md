@@ -816,7 +816,39 @@ WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bo
   `feat(ui): tool windows on egui-window — icon title bar, collapse, resize handles; modal::show_tool_window removed`
   + trailer `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
 
+### Task A11: Таблица «Функции» — без колонки «Длина»
+
+Добавлено 2026-09-19 01:55 (владелец: «колонку Длина всё-таки нужно убрать — от неё особо толку нет»). Отменяет часть
+решений A3/A8: колонки Функций — `Имя | Старт`.
+
+**Files:**
+- Modify: `crates/vect-ui/src/vtable.rs` — `function_columns` → `[ColumnDef; 2]`; удалить `FN_COL_LENGTH`, ветку
+  `Длина` в `FunctionRow::cell/compare` и `functions_rows_version` (ключ = `functions_version`, аргумент `len_version`
+  и `sort` больше не нужны — упростить сигнатуру и вызов в `app.rs`); тест `function_rows_sort_by_length_with_unknown_last`
+  удалить, `virtual_tables_have_their_own_row_height` и остальные — оставить.
+- Modify: `crates/vect-ui/src/i18n.rs` — `Key::ColLength` удалить (RU/EN, `ALL`; `Key::ALL.len()` −1), если её не
+  использует ничто другое (`grep ColLength`).
+- Modify: `crates/vect-ui/src/view.rs`, `worker.rs` — `FunctionRow.len` и `ViewState::len_version` жили только ради
+  колонки (A3): удалить оба **если** `grep -n "\.len_version\|len: Some\|row.len\b"` не находит других потребителей
+  (навигатор/статус-бар); если находит — оставить поле, убрать только колонку и версию.
+- Test: `crates/vect-ui/src/vtable.rs`, `app.rs` — `function_columns(..).len() == 2`; заголовок таблицы не содержит
+  текста `Длина`/`Length` (headless, `shapes_of`); сортировка по Старт/Имя работает как прежде.
+
+- [ ] **Step 1: Failing test** (`function_columns_are_name_and_start`) → **Step 2: Красно** → **Step 3:** реализация и
+  удаления → **Step 4:** ворота `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test
+  -p vect-ui`; снимок release-сборки (`lua-x64-O2.exe`) — две колонки; commit через файл:
+  `feat(ui): Functions table is Name | Start — the Length column and its version plumbing removed`
+  + trailer `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
+
 ### Task A10: Модальные окна — на `egui_modal` (настройки, project hub, sample offer, confirm)
+
+Подтверждено владельцем 2026-09-19 01:55 (скриншот старого окна «Проект»): «в проекте везде, где использовались старые
+модальные окна, нужно полностью всё заменить на новые возможности — `egui-window` или `egui-modal`, где что требуется».
+Инструментальные окна уже на `egui-window` (A9); здесь — четыре модалки. API `egui-modal` на 01:50: `Modal::new(id)
+.open(&mut bool).title(..).icon(ModalIcon).width(..).max_width(..).close_on_backdrop(bool).show(ctx, |ui, m| ..)`;
+кнопки `m.button(ui, label, ButtonKind).primary()/.cancel()/.plain()` и `m.footer(..)` с `FooterSide`; результат
+`ModalOutcome { clicked_primary, clicked_cancel, .. }`; Enter — primary, Esc — cancel, focus trap, подложка. Перед кодом
+перечитать `egui-modal/src/lib.rs` (554 строки) и `examples/demo.rs`.
 
 `crates/vect-ui/src/modal.rs::show` + `paint_backdrop` + `paint_modal_title` → `egui_modal::Modal` из
 `D:/GitHub/Rust_Projects/egui-custom-mods/egui-modal` (API: `Modal::new(id).open(&mut bool).title(..).icon(ModalIcon)
@@ -1460,6 +1492,46 @@ EOF
 ```
 
 ---
+
+# Часть L — листинг на `egui-listing` (крейт владельца; «скоро будет доработан», 2026-09-19)
+
+Крейт `D:/GitHub/Rust_Projects/egui-custom-mods/egui-listing` (≈5 600 строк: `source.rs`, `types.rs`, `builder.rs`,
+`widget.rs`, `arrows.rs`, `xref.rs`, `history.rs`, `bookmarks.rs`, `keymap.rs`, `popups.rs`, `edit.rs`, `clipboard.rs`,
+`theme.rs`) задаёт контракт, который наш листинг должен реализовать:
+```rust
+pub trait ListingSource {
+    fn line_count(&self) -> usize;                                   // обязательно
+    fn build_line(&self, index: usize, out: &mut LineBuilder<'_>);   // обязательно; ≈50–100 вызовов/кадр
+    fn find_by_address(&self, addr: u64) -> Option<usize>;           // обязательно; O(log n)
+    fn version(&self) -> u64;                                        // обязательно; меняется при любом сдвиге индексов
+    fn resolve_symbol(&self, name: &str) -> Option<u64> { None }     // Ctrl+G по имени
+    fn xrefs_to(&self, addr, out: &mut Vec<Xref>) {}  fn xrefs_from(..) {}
+    fn line_arrows(&self, visible: Range<usize>, out: &mut Vec<JumpArrow>) {}
+    fn function_header_line(&self, line: usize) -> Option<usize> { None }   // sticky header
+    fn analysis_progress(&self) -> Option<(u64, u64)> { None }
+    fn line_mark(&self, index: usize) -> Option<LineMark> { None }
+}
+Line { kind: LineKind::{Instruction,Data,FunctionHeader,BlockLabel,Comment,Separator,Blank}, address: Option<u64>,
+       segment: SmolStr, bytes: SmallVec<[u8;16]>, mnemonic: Option<Token>, operands: SmallVec<[Token;12]>,
+       comment: Option<Token>, block_start: bool }
+Token { text, class: TokenClass::{Mnemonic,Register,Immediate,Address,Symbol,Label,String,Keyword,Punct,Comment,Plain},
+        symbol: Option<SymbolId>, link: Option<LinkTarget>, editable: Option<EditableRole>, highlight_key }
+```
+**Решение контроллера (2026-09-19):** задачи B2 (шапка функции), B3 (токены), B4 (данные по типу), B5 (шапка документа),
+B7 (стрелки), B8 (курсор/выделение/копирование/клавиши — всё это в виджете) и B9 (комментарии/«создать функцию» — через
+`EditableRole`/события виджета) выполняются **как реализация `ListingSource`**, а не под временный `listing_doc_view.rs`:
+воркер строит строки сразу в терминах `Token`/`LineKind` (токены — не подстановка строк, B3), документ хранит их по
+чанкам и отдаёт по глобальному индексу (префиксные суммы длин чанков; несчитанный чанк = одна строка `Pending`,
+`version` бампается при приходе чанка — виджет переносит курсор и прокрутку по адресу). `listing_doc_view.rs` удаляется
+в L1. До готовности крейта — не начинать; порядок: A8b → A11 → A10 → S1 → C1–C5 → D1–D3 → L1 → B-контент.
+
+### Task L1: `ListingSource` над `ListingDoc`; `listing_doc_view.rs` → `egui_listing`
+
+Заполняется, когда владелец объявит `egui-listing` готовым (API перечитать из исходников на тот момент). Ожидаемый
+объём: `listing_doc.rs` — глобальный индекс строк + `version`; `worker.rs::build_chunk` — `Line`/`Token` крейта вместо
+`Line::Insn { text }` (B3 внутри); `app.rs` — `egui_listing` виджет вместо `doc_pane`, события (переход по ссылке,
+Ctrl+G, xref-popup, правка имени/комментария → `.vectre`); `listing_doc_view.rs` удалён; тесты — headless по образцу
+A8/A9 плюс контрактные тесты `ListingSource` (индекс ↔ адрес, версия при приходе чанка).
 
 # Часть B — детали листинга
 
