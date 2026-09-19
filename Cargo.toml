@@ -32,6 +32,7 @@ rdex   = { path = "../remu64/rdex", default-features = false }
 egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
 egui-modal  = { path = "../egui-custom-mods/egui-modal" }
+egui-listing = { path = "../egui-custom-mods/egui-listing" }
 
 # Внутренние крейты.
 vect-image    = { path = "crates/vect-image" }

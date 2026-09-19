@@ -1289,6 +1289,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-listing"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+ "emath",
+ "epaint",
+ "foldhash 0.2.0",
+ "smallvec",
+ "smol_str 0.3.6",
+]
+
+[[package]]
 name = "egui-modal"
 version = "0.1.0"
 dependencies = [
@@ -1304,6 +1317,7 @@ dependencies = [
  "egui",
  "emath",
  "epaint",
+ "smol_str 0.3.6",
 ]
 
 [[package]]
@@ -4799,6 +4813,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "smol_str"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa7368fcf4852a4c2dd92df0cace6a71f2091ca0a23391ce7f3a31833f1523"
+dependencies = [
+ "borsh",
+ "serde_core",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5736,6 +5760,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "egui",
+ "egui-listing",
  "egui-modal",
  "egui-vtable",
  "egui-wgpu",
@@ -5761,6 +5786,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "vect-db",
+ "vect-disasm",
  "vect-image",
  "vect-print",
  "vect-project",
@@ -6792,7 +6818,7 @@ dependencies = [
  "rustix 0.38.44",
  "sctk-adwaita",
  "smithay-client-toolkit 0.19.2",
- "smol_str",
+ "smol_str 0.2.2",
  "tracing",
  "unicode-segmentation",
  "wasm-bindgen",

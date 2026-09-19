@@ -31,11 +31,17 @@ egui-window.workspace = true
 # Блокирующие диалоги («Проект», «Образ открыт», подтверждения): карточка с
 # подложкой, Enter — primary, Esc — cancel.
 egui-modal.workspace = true
+# Листинг: виртуализированный виджет владельца; документ (`listing_doc.rs`)
+# хранит его `Line` по чанкам и отдаёт их через `ListingSource`
+# (`listing_source.rs`).
+egui-listing.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vect-theme.workspace = true
 vect-db.workspace    = true
+# Токены декодера (`Decoded::tokens`) → токены строк листинга (`line_build.rs`).
+vect-disasm.workspace = true
 tracing.workspace    = true
 tracing-subscriber.workspace = true
 sysinfo.workspace    = true

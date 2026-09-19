@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Ui, Vec2};
+use egui_listing::{Line, LineKind};
 
-use crate::listing_doc::{Line, ListingDoc, Pos};
-use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted, ok, selection, surface, warn};
+use crate::listing_doc::{ListingDoc, Pos};
+use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted, selection, surface, warn};
 
 pub const ROW_H: f32 = 18.0;
 const GUTTER_W: f32 = 14.0;
@@ -87,8 +88,30 @@ fn addr_col_width(ui: &Ui, doc: &ListingDoc, bits: u32, font: &FontId) -> f32 {
     (name_len + 1 + hex_digits) as f32 * char_w + ADDR_PAD
 }
 
-fn ascii_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
+/// Код-часть строки: мнемоника, операнды подряд, `; комментарий` — как её
+/// собрал воркер (текст токенов без раскраски; раскраска — задача виджета).
+fn code_text(line: &Line) -> String {
+    let mut s = line.mnemonic_str().to_owned();
+    if !line.operands.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        for t in &line.operands {
+            s.push_str(&t.text);
+        }
+    }
+    if let Some(c) = &line.comment {
+        if !s.is_empty() {
+            s.push_str("  ");
+        }
+        s.push_str("; ");
+        s.push_str(&c.text);
+    }
+    s
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
 }
 
 /// Рисует документ; `scroll_to` потребляется (переход к адресу); `bits` —
@@ -182,56 +205,67 @@ pub(crate) fn doc_pane(
     {
         clicked_row = Some(((p.y - rect.top()) / ROW_H) as usize);
     }
-    for (i, (_pos, line)) in lines.iter().enumerate() {
+    for (i, (pos, line)) in lines.iter().enumerate() {
         let y = rect.top() + i as f32 * ROW_H;
         let row_rect =
             Rect::from_min_size(Pos2::new(content.left(), y), Vec2::new(content.width(), ROW_H));
         let x0 = content.left() + GUTTER_W;
-        let is_selected = selected.is_some_and(|a| a == line.addr())
-            && matches!(line, Line::Insn { .. } | Line::Data { .. });
+        let addr = line.address.unwrap_or(pos.chunk);
+        let is_selected = selected.is_some_and(|a| a == addr)
+            && matches!(line.kind, LineKind::Instruction | LineKind::Data);
         if is_selected {
             painter.rect_filled(row_rect, 0.0, selection());
         }
-        match line {
-            Line::Section { name, start, end, executable } => {
+        if !doc.has_chunk(pos.chunk) {
+            pending.insert(pos.chunk);
+        }
+        match line.kind {
+            LineKind::Separator => {
                 painter.rect_filled(row_rect, 0.0, chrome_bg());
                 painter.rect_filled(
                     Rect::from_min_size(row_rect.min, Vec2::new(3.0, ROW_H)),
                     0.0,
                     accent(),
                 );
-                let kind = if *executable { "code" } else { "data" };
-                let text =
-                    format!("; ═══════════  {name}  {start:016X}–{end:016X}  {kind}  ═══════════");
+            }
+            LineKind::Blank => {}
+            LineKind::Comment => {
                 painter.text(
                     Pos2::new(x0, y + 1.0),
                     Align2::LEFT_TOP,
-                    text,
+                    code_text(line),
                     font.clone(),
-                    accent(),
+                    muted(),
                 );
             }
-            Line::Entry { .. } => {
+            LineKind::FunctionHeader | LineKind::BlockLabel => {
                 painter.text(
                     Pos2::new(x0, y + 1.0),
                     Align2::LEFT_TOP,
-                    "; ▶ entry point",
+                    code_text(line),
                     font.clone(),
-                    ok(),
+                    warn(),
                 );
             }
-            Line::Function { name, .. } => {
-                let text =
-                    format!("; --------------- S U B R O U T I N E --- {name} ---------------");
-                painter.text(Pos2::new(x0, y + 1.0), Align2::LEFT_TOP, text, font.clone(), warn());
-            }
-            Line::Insn { addr, bytes, text, owned } => {
-                let (ac, bc, tc) =
-                    if *owned { (accent(), ink_dim(), ink()) } else { (muted(), muted(), muted()) };
+            LineKind::Instruction | LineKind::Data => {
+                let (ac, bc, tc) = if line.kind == LineKind::Instruction {
+                    (accent(), ink_dim(), ink())
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(
+                            accent().r(),
+                            accent().g(),
+                            accent().b(),
+                            160,
+                        ),
+                        ink_dim(),
+                        muted(),
+                    )
+                };
                 painter.text(
                     Pos2::new(x0, y + 1.0),
                     Align2::LEFT_TOP,
-                    format_seg_addr(doc, *addr, bits),
+                    format_seg_addr(doc, addr, bits),
                     font.clone(),
                     ac,
                 );
@@ -240,72 +274,26 @@ pub(crate) fn doc_pane(
                 painter.with_clip_rect(clip).text(
                     Pos2::new(x0 + addr_w, y + 1.0),
                     Align2::LEFT_TOP,
-                    bytes,
+                    hex_bytes(&line.bytes),
                     font.clone(),
                     bc,
                 );
                 painter.text(
                     Pos2::new(x0 + addr_w + BYTES_W + TEXT_GAP, y + 1.0),
                     Align2::LEFT_TOP,
-                    text,
+                    code_text(line),
                     font.clone(),
                     tc,
-                );
-            }
-            Line::Data { addr, bytes } => {
-                painter.text(
-                    Pos2::new(x0, y + 1.0),
-                    Align2::LEFT_TOP,
-                    format_seg_addr(doc, *addr, bits),
-                    font.clone(),
-                    Color32::from_rgba_unmultiplied(accent().r(), accent().g(), accent().b(), 160),
-                );
-                let hex: String =
-                    bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
-                let clip =
-                    Rect::from_min_size(Pos2::new(x0 + addr_w, y), Vec2::new(BYTES_W - 4.0, ROW_H));
-                painter.with_clip_rect(clip).text(
-                    Pos2::new(x0 + addr_w, y + 1.0),
-                    Align2::LEFT_TOP,
-                    hex,
-                    font.clone(),
-                    ink_dim(),
-                );
-                painter.text(
-                    Pos2::new(x0 + addr_w + BYTES_W + TEXT_GAP, y + 1.0),
-                    Align2::LEFT_TOP,
-                    format!("db  ; {}", ascii_of(bytes)),
-                    font.clone(),
-                    muted(),
-                );
-            }
-            Line::Gap { start, end } => {
-                painter.text(
-                    Pos2::new(x0, y + 1.0),
-                    Align2::LEFT_TOP,
-                    format!("; … {start:016X}–{end:016X} not captured"),
-                    font.clone(),
-                    muted(),
-                );
-            }
-            Line::Pending { start, end } => {
-                pending.insert(ListingDoc::chunk_key(*start));
-                painter.text(
-                    Pos2::new(x0, y + 1.0),
-                    Align2::LEFT_TOP,
-                    format!("; … {start:016X}–{end:016X} computing"),
-                    font.clone(),
-                    muted(),
                 );
             }
         }
         if clicked_row == Some(i)
             && matches!(
-                line,
-                Line::Insn { .. } | Line::Data { .. } | Line::Function { .. } | Line::Entry { .. }
+                line.kind,
+                LineKind::Instruction | LineKind::Data | LineKind::FunctionHeader
             )
         {
-            ev.click_addr = Some(line.addr());
+            ev.click_addr = Some(addr);
         }
     }
     painter.vline(content.right() + 0.5, rect.y_range(), egui::Stroke::new(1.0, hair()));
@@ -324,24 +312,23 @@ mod tests {
     use super::*;
     use crate::listing_doc::DocSection;
 
+    fn nop(addr: u64) -> Line {
+        let mut l = Line::default();
+        egui_listing::LineBuilder::new(&mut l)
+            .kind(LineKind::Instruction)
+            .address(addr)
+            .segment(".text")
+            .bytes(&[0x90])
+            .mnemonic("nop");
+        l
+    }
+
     fn doc() -> ListingDoc {
-        let mut d = ListingDoc::new(vec![DocSection {
-            name: ".text".into(),
-            start: 0x1000,
-            end: 0x3000,
-            executable: true,
-        }]);
-        d.insert_chunk(
-            0x1000,
-            (0..8u64)
-                .map(|i| Line::Insn {
-                    addr: 0x1000 + i * 2,
-                    bytes: "90".into(),
-                    text: "nop".into(),
-                    owned: true,
-                })
-                .collect(),
+        let mut d = ListingDoc::new(
+            vec![DocSection { name: ".text".into(), start: 0x1000, end: 0x3000, executable: true }],
+            "computing".into(),
         );
+        d.insert_chunk(0x1000, (0..8u64).map(|i| nop(0x1000 + i * 2)).collect(), vec![]);
         d
     }
 
@@ -369,19 +356,25 @@ mod tests {
 
     #[test]
     fn address_column_is_segment_colon_va_by_width() {
-        let doc = ListingDoc::new(vec![DocSection {
-            name: ".text".into(),
-            start: 0x1_4000_1000,
-            end: 0x1_4000_2000,
-            executable: true,
-        }]);
+        let doc = ListingDoc::new(
+            vec![DocSection {
+                name: ".text".into(),
+                start: 0x1_4000_1000,
+                end: 0x1_4000_2000,
+                executable: true,
+            }],
+            String::new(),
+        );
         assert_eq!(format_seg_addr(&doc, 0x1_4000_1090, 64), ".text:0000000140001090");
-        let doc32 = ListingDoc::new(vec![DocSection {
-            name: ".aaz2".into(),
-            start: 0x1000_1000,
-            end: 0x1000_2000,
-            executable: true,
-        }]);
+        let doc32 = ListingDoc::new(
+            vec![DocSection {
+                name: ".aaz2".into(),
+                start: 0x1000_1000,
+                end: 0x1000_2000,
+                executable: true,
+            }],
+            String::new(),
+        );
         assert_eq!(format_seg_addr(&doc32, 0x1000_1058, 32), ".aaz2:10001058");
         assert_eq!(
             format_seg_addr(&doc32, 0x2000_0000, 32),
@@ -392,21 +385,16 @@ mod tests {
 
     /// Левый край байтов и правый край адреса в первой строке `Insn` кадра.
     fn addr_and_bytes_x(section: &str, bits: u32) -> (f32, f32) {
-        let mut d = ListingDoc::new(vec![DocSection {
-            name: section.into(),
-            start: 0x1_4000_1000,
-            end: 0x1_4000_3000,
-            executable: true,
-        }]);
-        d.insert_chunk(
-            0x1_4000_1000,
-            vec![Line::Insn {
-                addr: 0x1_4000_1000,
-                bytes: "90".into(),
-                text: "nop".into(),
-                owned: true,
+        let mut d = ListingDoc::new(
+            vec![DocSection {
+                name: section.into(),
+                start: 0x1_4000_1000,
+                end: 0x1_4000_3000,
+                executable: true,
             }],
+            String::new(),
         );
+        d.insert_chunk(0x1_4000_1000, vec![nop(0x1_4000_1000)], vec![]);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             doc_pane(ui, &d, None, None, &mut None, bits);

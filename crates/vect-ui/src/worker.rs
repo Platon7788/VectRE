@@ -27,8 +27,11 @@ use vect_db::{
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
+use egui_listing::{Line, LineKind};
+
 use crate::analysis::{AnalysisPhase, AnalysisTask};
-use crate::listing_doc::{DocSection, Line, ListingDoc};
+use crate::line_build::{self, NameCtx};
+use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 use crate::sample_probe::SampleProbe;
 #[cfg(test)]
 use crate::view::SCRATCH_IMAGE_ID;
@@ -229,10 +232,13 @@ pub enum Msg {
         err: String,
     },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
+    /// `arrows` — переходы инструкций чанка парами адресов; в номера строк
+    /// их переводит документ.
     ListingChunk {
         image_id: u64,
         key: u64,
         lines: Vec<Line>,
+        arrows: Vec<ChunkArrow>,
     },
     /// Имя записано в `.vectre` — или не записано, с причиной.
     Renamed {
@@ -678,7 +684,8 @@ fn handle_job(
             let map = opened.lock().expect("opened");
             match map.get(&image_id) {
                 Some(slot) => {
-                    Msg::ListingChunk { image_id, key, lines: build_chunk(slot, key, &names) }
+                    let (lines, arrows) = build_chunk(slot, key, &names);
+                    Msg::ListingChunk { image_id, key, lines, arrows }
                 }
                 None => {
                     Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
@@ -733,14 +740,23 @@ pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
 /// Строки чанка `key` (spec §2): инструкции функций, начинающихся в чанке
 /// (и последней перед ним — она может заходить внутрь), линейная развёртка
 /// непокрытого кода, `db`-строки данных, разделители секций, точка входа,
-/// заголовки функций; страниц нет — `Gap`. Каждый байт `[start, end)`
-/// принадлежит ровно одной строке `Insn`/`Data`/`Gap`.
-fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Line> {
+/// заголовки функций; страниц нет — строка-комментарий о дыре. Каждый байт
+/// `[start, end)` принадлежит ровно одной строке `Instruction`/`Data`/дыры.
+/// Вторым — переходы инструкций чанка (стрелки), парами адресов.
+///
+/// Инструкции известных функций декодируются заново по байтам из запроса
+/// `listing` (тот же декодер, те же байты — тот же текст): запросу нужны
+/// токены и цель перехода, а не только текст.
+fn build_chunk(
+    slot: &Opened,
+    key: u64,
+    names: &BTreeMap<u64, String>,
+) -> (Vec<Line>, Vec<ChunkArrow>) {
     let parsed = slot.img.parsed(&slot.db);
     let sections = doc_sections(parsed);
-    let doc = ListingDoc::new(sections.clone());
+    let doc = ListingDoc::new(sections.clone(), String::new());
     let Some((start, end)) = doc.chunk_range(key) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let entry = parsed.entry_point();
     let dis = vect_db::queries::disassembler(slot.bits);
@@ -755,13 +771,13 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
     consider.extend(funcs[first..].iter().take_while(|&&a| a < end).copied());
 
     // Инструкции известных функций в диапазоне чанка, по адресу.
-    let mut owned: Vec<(u64, Vec<u8>, String)> = Vec::new();
+    let mut owned: Vec<(u64, Vec<u8>)> = Vec::new();
     for &f in &consider {
         let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
         for b in &l.blocks {
             for i in &b.insns {
                 if i.addr >= start && i.addr < end {
-                    owned.push((i.addr, i.bytes.clone(), i.text.clone()));
+                    owned.push((i.addr, i.bytes.clone()));
                 }
             }
         }
@@ -770,10 +786,24 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
     owned.dedup_by_key(|o| o.0);
 
     let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
+    let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
     let func_name =
         |addr: u64| names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
+    // Функция, в которой стоит адрес: от её начала до начала следующей или
+    // конца секции; функция из другой секции адресом не владеет.
+    let function_of = |addr: u64| -> Option<std::ops::Range<u64>> {
+        let i = funcs.partition_point(|&a| a <= addr).checked_sub(1)?;
+        let f_start = funcs[i];
+        let sec = section_of(f_start)?;
+        if !(sec.start..sec.end).contains(&addr) {
+            return None;
+        }
+        let f_end = funcs.get(i + 1).copied().unwrap_or(sec.end).min(sec.end);
+        Some(f_start..f_end)
+    };
 
     let mut lines = Vec::new();
+    let mut arrows = Vec::new();
     let mut at = start;
     let mut oi = 0usize;
     let mut fi = first;
@@ -781,37 +811,29 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
         // Метки, стоящие ровно на `at`: секция, точка входа, функция.
         for s in &sections {
             if s.start == at {
-                lines.push(Line::Section {
-                    name: s.name.clone(),
-                    start: s.start,
-                    end: s.end,
-                    executable: s.executable,
-                });
+                lines.extend(line_build::section_banner(s));
             }
-        }
-        if entry == Some(at) {
-            lines.push(Line::Entry { addr: at });
         }
         while fi < funcs.len() && funcs[fi] < at {
             fi += 1;
         }
+        let is_entry = entry == Some(at);
         if fi < funcs.len() && funcs[fi] == at {
-            lines.push(Line::Function { addr: at, name: func_name(at) });
+            lines.push(line_build::function_header(at, &func_name(at), segment_of(at), is_entry));
+        } else if is_entry {
+            lines.push(line_build::function_header(at, "start", segment_of(at), true));
         }
 
         while oi < owned.len() && owned[oi].0 < at {
             oi += 1;
         }
         if oi < owned.len() && owned[oi].0 == at {
-            let (_, bytes, text) = &owned[oi];
-            let len = (bytes.len() as u64).max(1);
-            lines.push(Line::Insn {
-                addr: at,
-                bytes: hex_bytes(bytes),
-                text: name_targets(text, names),
-                owned: true,
-            });
-            at = at.saturating_add(len).min(end);
+            let (_, bytes) = &owned[oi];
+            let d = dis.decode_at(bytes, at);
+            let ctx = NameCtx { names, function: function_of(at) };
+            lines.push(line_build::instruction(&d, bytes, segment_of(at), &ctx));
+            arrows.extend(line_build::arrow_of(&d));
+            at = at.saturating_add((bytes.len() as u64).max(1)).min(end);
             oi += 1;
             continue;
         }
@@ -835,7 +857,7 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
                 .bytes_at(at, want.min(dis.max_insn_len()))
                 .or_else(|| parsed.bytes_at(at, 1))
             else {
-                lines.push(Line::Gap { start: at, end: stop });
+                lines.push(line_build::gap(at, stop, segment_of(at)));
                 at = stop;
                 continue;
             };
@@ -843,64 +865,37 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
             let len = usize::from(d.len).clamp(1, bytes.len());
             if at.saturating_add(len as u64) > stop {
                 // Инструкция вылезла за границу — это не инструкция, а байты.
-                lines.push(Line::Data { addr: at, bytes: bytes[..want.min(bytes.len())].to_vec() });
+                let n = want.min(bytes.len());
+                lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
                 at = stop;
             } else {
-                lines.push(Line::Insn {
-                    addr: at,
-                    bytes: hex_bytes(&bytes[..len]),
-                    text: name_targets(&d.text, names),
-                    owned: false,
-                });
+                let ctx = NameCtx { names, function: function_of(at) };
+                lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
+                arrows.extend(line_build::arrow_of(&d));
                 at = at.saturating_add(len as u64);
             }
         } else {
             let n = want.min(16);
             match parsed.bytes_at(at, n) {
                 Some(bytes) => {
-                    lines.push(Line::Data { addr: at, bytes: bytes.to_vec() });
+                    lines.push(line_build::data_row(at, bytes, segment_of(at)));
                     at = at.saturating_add(n as u64);
                 }
                 None => {
-                    lines.push(Line::Gap { start: at, end: stop });
+                    lines.push(line_build::gap(at, stop, segment_of(at)));
                     at = stop;
                 }
             }
         }
     }
-    lines
-}
-
-/// `call 0000000140001280h` → `call busy`: hex-адрес с суффиксом `h`,
-/// совпадающий с началом известной функции, заменяется её именем. Только
-/// целые токены, только точные совпадения — `[rsp+50h]` не трогается.
-pub(crate) fn name_targets(text: &str, names: &BTreeMap<u64, String>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(|c: char| c.is_ascii_hexdigit()) {
-        out.push_str(&rest[..pos]);
-        let tail = &rest[pos..];
-        let len = tail.chars().take_while(|c| c.is_ascii_hexdigit()).count();
-        let token = &tail[..len];
-        let after = &tail[len..];
-        let is_addr = after.starts_with('h')
-            && len >= 8
-            && !after[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && (pos == 0
-                || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
-        if is_addr
-            && let Ok(addr) = u64::from_str_radix(token, 16)
-            && let Some(name) = names.get(&addr)
-        {
-            out.push_str(name);
-            rest = &after[1..];
-        } else {
-            out.push_str(token);
-            rest = after;
+    // Цели переходов внутри чанка открывают базовые блоки (striping).
+    let targets: std::collections::BTreeSet<u64> = arrows.iter().map(|a| a.to).collect();
+    for l in &mut lines {
+        if l.kind == LineKind::Instruction && l.address.is_some_and(|a| targets.contains(&a)) {
+            l.block_start = true;
         }
     }
-    out.push_str(rest);
-    out
+    (lines, arrows)
 }
 
 fn panic_fallback(job: &Job) -> PanicFallback {
@@ -1467,6 +1462,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_listing::{LinkTarget, SymbolId, TokenClass};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -1583,15 +1579,69 @@ mod tests {
         }
     }
 
-    /// Сколько байт занимает строка: `Insn` — по hex-байтам, `Data` — по
-    /// байтам, `Gap` — по диапазону; метки — 0.
+    /// Сколько байт занимает строка: инструкция и данные — по байтам, дыра —
+    /// по числу в комментарии («… N bytes not mapped»); метки, баннеры и
+    /// разделители — 0.
     fn line_bytes(l: &Line) -> u64 {
-        match l {
-            Line::Insn { bytes, .. } => bytes.split(' ').filter(|b| !b.is_empty()).count() as u64,
-            Line::Data { bytes, .. } => bytes.len() as u64,
-            Line::Gap { start, end } | Line::Pending { start, end } => end - start,
-            Line::Section { .. } | Line::Entry { .. } | Line::Function { .. } => 0,
+        match l.kind {
+            LineKind::Instruction | LineKind::Data => l.bytes.len() as u64,
+            LineKind::Comment => l
+                .comment
+                .as_ref()
+                .and_then(|c| c.text.strip_prefix("… "))
+                .and_then(|t| t.strip_suffix(" bytes not mapped"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
+            _ => 0,
         }
+    }
+
+    fn code_text(l: &Line) -> String {
+        let mut s = l.mnemonic_str().to_owned();
+        if !l.operands.is_empty() {
+            s.push(' ');
+        }
+        for t in &l.operands {
+            s.push_str(&t.text);
+        }
+        s
+    }
+
+    fn label_text(l: &Line) -> Option<&str> {
+        l.label_token().map(|t| t.text.as_str())
+    }
+
+    /// `call 0000000140001280h` → `call busy`: старое правило подстановки
+    /// имён в текст — оракул для токенного пути. Целый hex-токен из ≥ 8 цифр
+    /// с суффиксом `h`, совпадающий с началом известной функции, заменяется
+    /// её именем; `[rsp+50h]` не трогается.
+    fn name_targets(text: &str, names: &BTreeMap<u64, String>) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(pos) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+            out.push_str(&rest[..pos]);
+            let tail = &rest[pos..];
+            let len = tail.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+            let token = &tail[..len];
+            let after = &tail[len..];
+            let is_addr = after.starts_with('h')
+                && len >= 8
+                && !after[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && (pos == 0
+                    || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+            if is_addr
+                && let Ok(addr) = u64::from_str_radix(token, 16)
+                && let Some(name) = names.get(&addr)
+            {
+                out.push_str(name);
+                rest = &after[1..];
+            } else {
+                out.push_str(token);
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     #[test]
@@ -1631,71 +1681,206 @@ mod tests {
             panic!("ListingChunk");
         };
         assert_eq!(got, key);
-        let doc = ListingDoc::new(doc_sections(&image));
+        let doc = ListingDoc::new(doc_sections(&image), String::new());
         let (start, end) = doc.chunk_range(key).expect("entry chunk is inside a section");
         let covered: u64 = lines.iter().map(line_bytes).sum();
         assert_eq!(covered, end - start, "every byte of the chunk belongs to exactly one line");
         let mut at = start;
         for l in &lines {
-            assert!(l.addr() >= at, "addresses must not go back: {l:?} after {at:#x}");
-            at = l.addr().max(at);
+            let a = l.address.expect("every line carries an address");
+            assert!(a >= at, "addresses must not go back: {l:?} after {at:#x}");
+            assert_eq!(l.segment, ".text", "segment of {l:?}");
+            at = a.max(at);
         }
-        assert!(lines.iter().any(|l| matches!(l, Line::Entry { addr } if *addr == entry)));
         let entry_fn = names.get(&entry).cloned().expect("entry is a function");
         let pos = lines
             .iter()
-            .position(|l| matches!(l, Line::Function { addr, name } if *addr == entry && *name == entry_fn))
+            .position(|l| {
+                l.kind == LineKind::FunctionHeader
+                    && l.address == Some(entry)
+                    && label_text(l) == Some(entry_fn.as_str())
+            })
             .expect("function header for the entry function");
+        assert_eq!(
+            lines[pos].comment.as_ref().map(|c| c.text.as_str()),
+            Some("entry point"),
+            "the entry function's header says so"
+        );
+        assert_eq!(lines[pos].label_token().unwrap().symbol, Some(SymbolId(entry)));
         assert!(
-            matches!(&lines[pos + 1], Line::Insn { addr, owned: true, .. } if *addr == entry),
-            "the header is followed by the function's first owned instruction: {:?}",
+            lines[pos + 1].kind == LineKind::Instruction && lines[pos + 1].address == Some(entry),
+            "the header is followed by the function's first instruction: {:?}",
             lines.get(pos + 1)
         );
         if text.start == start {
-            assert!(matches!(&lines[0], Line::Section { name, .. } if name == ".text"));
+            assert_eq!(lines[0].kind, LineKind::Separator);
+            assert!(
+                lines[1].kind == LineKind::Comment
+                    && lines[1].comment.as_ref().is_some_and(|c| c.text.contains(".text")),
+                "section banner: {:?}",
+                lines[1]
+            );
         }
 
         // Чанк `.rdata`: только данные по 16 байт (кроме последней строки) и разделитель.
         let rdata = image.sections().iter().find(|s| s.name == ".rdata").expect(".rdata");
         let key = ListingDoc::chunk_key(rdata.start);
         worker.send(Job::ListingChunk { image_id: SCRATCH_IMAGE_ID, key, names });
-        let Msg::ListingChunk { lines, .. } =
+        let Msg::ListingChunk { lines, arrows, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
         else {
             panic!("ListingChunk");
         };
         let (start, end) = doc.chunk_range(key).unwrap();
         assert_eq!(lines.iter().map(line_bytes).sum::<u64>(), end - start);
-        let data: Vec<&Line> = lines.iter().filter(|l| matches!(l, Line::Data { .. })).collect();
+        assert!(arrows.is_empty(), "no jumps in data");
+        let data: Vec<&Line> = lines.iter().filter(|l| l.kind == LineKind::Data).collect();
         assert!(!data.is_empty());
         for l in &data[..data.len() - 1] {
             assert_eq!(line_bytes(l), 16, "{l:?}");
+            assert_eq!(l.mnemonic_str(), "db");
         }
         assert!(
             lines.iter().all(|l| matches!(
-                l,
-                Line::Data { .. } | Line::Section { .. } | Line::Entry { .. }
+                l.kind,
+                LineKind::Data | LineKind::Separator | LineKind::Comment
             )),
             "no code in .rdata: {lines:?}"
         );
     }
 
     #[test]
+    fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
+        // lua-x64-O2: `main` вызывает именованные функции и прыгает внутри себя.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-O2.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        // lua-x64 has hundreds of functions: `FunctionsPartial` comes first.
+        let Some(Msg::Functions { rows, .. }) =
+            recv_until(&worker, Duration::from_secs(120), |m| matches!(m, Msg::Functions { .. }))
+        else {
+            panic!("LoadFunctions");
+        };
+        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        let main = rows.iter().find(|r| r.name == "main").expect("lua has main");
+        let key = ListingDoc::chunk_key(main.addr);
+        worker.send(Job::ListingChunk { image_id: SCRATCH_IMAGE_ID, key, names: names.clone() });
+        let Msg::ListingChunk { lines, arrows, .. } =
+            recv_timeout(&worker, Duration::from_secs(60)).expect("chunk")
+        else {
+            panic!("ListingChunk");
+        };
+
+        // Заголовок: `main proc near` с меткой, несущей SymbolId(addr).
+        let hdr = lines
+            .iter()
+            .position(|l| l.kind == LineKind::FunctionHeader && l.address == Some(main.addr))
+            .expect("header of main");
+        let label = lines[hdr].label_token().expect("label token");
+        assert_eq!(label.text, "main");
+        assert_eq!(label.symbol, Some(SymbolId(main.addr)));
+        assert_eq!(label.link, Some(LinkTarget::XrefList(main.addr)));
+        assert!(lines[hdr].block_start);
+        let body_end = lines[hdr + 1..]
+            .iter()
+            .position(|l| l.kind == LineKind::FunctionHeader)
+            .map_or(lines.len(), |i| hdr + 1 + i);
+        let body = &lines[hdr + 1..body_end];
+        assert!(body.iter().all(|l| l.kind == LineKind::Instruction), "main is all code");
+
+        // `call` на известную функцию — symbol_ref с адресом и символом.
+        let call = body
+            .iter()
+            .find(|l| l.mnemonic_str() == "call" && l.operands[0].class == TokenClass::Symbol)
+            .expect("main calls a named function");
+        let sym = &call.operands[0];
+        let target = match sym.link {
+            Some(LinkTarget::Address(a)) => a,
+            other => panic!("symbol ref links by address: {other:?}"),
+        };
+        assert_eq!(sym.symbol, Some(SymbolId(target)));
+        assert_eq!(names.get(&target).map(String::as_str), Some(sym.text.as_str()));
+
+        // `jcc short` внутрь функции — label_ref, и целевая строка открывает блок.
+        let mut checked = 0;
+        for l in body {
+            let Some(lbl) = l.operands.iter().find(|t| t.class == TokenClass::Label) else {
+                continue;
+            };
+            let Some(LinkTarget::Address(t)) = lbl.link else {
+                panic!("label links by address: {lbl:?}");
+            };
+            assert_eq!(lbl.text, format!("loc_{t:X}"));
+            assert!(lbl.symbol == Some(SymbolId(t)));
+            assert!(
+                l.operands.iter().any(|o| o.class == TokenClass::Keyword && o.text == "short")
+                    || l.operands
+                        .iter()
+                        .any(|o| o.class == TokenClass::Keyword && o.text == "near"),
+                "{}",
+                code_text(l)
+            );
+            if let Some(dst) = lines.iter().find(|d| d.address == Some(t)) {
+                assert!(dst.block_start, "jump target opens a block: {}", code_text(dst));
+                assert!(
+                    arrows.iter().any(|a| a.from == l.address.unwrap() && a.to == t),
+                    "an arrow for {}",
+                    code_text(l)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "at least one intra-function jump lands in the chunk");
+
+        // Байты — ровно длина инструкции; текст без меток совпадает с
+        // текстом декодера после подстановки имён.
+        let dis = vect_db::queries::disassembler(64);
+        for l in body {
+            let addr = l.address.unwrap();
+            let d = dis.decode_at(&l.bytes, addr);
+            assert_eq!(usize::from(d.len), l.bytes.len(), "{}", code_text(l));
+            if l.operands.iter().all(|t| t.class != TokenClass::Label) {
+                assert_eq!(code_text(l), name_targets(&d.text, &names), "at {addr:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn call_targets_are_named_only_for_whole_known_addresses() {
+        let dis = vect_db::queries::disassembler(64);
         let names: BTreeMap<u64, String> = [(0x1_4000_1280u64, "busy".to_string())].into();
-        assert_eq!(name_targets("call 0000000140001280h", &names), "call busy");
-        assert_eq!(name_targets("jmp 0000000140001280h  ; tail", &names), "jmp busy  ; tail");
-        assert_eq!(
-            name_targets("mov [rsp+50h],edx", &names),
-            "mov [rsp+50h],edx",
-            "short hex is not an address"
-        );
-        assert_eq!(
-            name_targets("call 0000000140001284h", &names),
-            "call 0000000140001284h",
-            "unknown address stays"
-        );
-        assert_eq!(name_targets("lea rax,[0000000140001280h]", &names), "lea rax,[busy]");
+        let line = |bytes: &[u8], addr: u64| {
+            let d = dis.decode_at(bytes, addr);
+            let ctx = NameCtx { names: &names, function: None };
+            let l = line_build::instruction(&d, &bytes[..usize::from(d.len)], ".text", &ctx);
+            (d.text, code_text(&l))
+        };
+        // call rel32 → 0x140001280 от 0x140001000 (5 байт): disp = 0x27B.
+        let (text, got) = line(&[0xE8, 0x7B, 0x02, 0x00, 0x00], 0x1_4000_1000);
+        assert_eq!(text, "call 0000000140001280h");
+        assert_eq!(got, "call busy");
+        assert_eq!(got, name_targets(&text, &names));
+        let (text, got) = line(&[0x89, 0x54, 0x24, 0x50], 0x1_4000_1000);
+        assert_eq!(got, "mov [rsp+50h],edx", "short hex is not an address");
+        assert_eq!(got, name_targets(&text, &names));
+        let (text, got) = line(&[0xE8, 0x7F, 0x02, 0x00, 0x00], 0x1_4000_1000);
+        assert_eq!(got, "call 0000000140001284h", "unknown address stays");
+        assert_eq!(got, name_targets(&text, &names));
+        // lea rax,[rel 140001280h]: 7 байт от 0x140001000 → disp = 0x279.
+        let (text, got) = line(&[0x48, 0x8D, 0x05, 0x79, 0x02, 0x00, 0x00], 0x1_4000_1000);
+        assert_eq!(got, "lea rax,[rel busy]");
+        assert_eq!(got, name_targets(&text, &names));
     }
 
     #[test]

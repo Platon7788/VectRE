@@ -1,0 +1,232 @@
+//! [`DocSource`] — `egui_listing::ListingSource` над [`ListingDoc`]: виджет
+//! спрашивает строки по глобальному индексу, документ отдаёт сохранённые
+//! (без повторной токенизации), адрес ↔ строка, версию, заголовок функции,
+//! стрелки и прогресс. Имена для `Ctrl+G` — из таблицы функций вкладки.
+//! `xrefs_to`/`xrefs_from` — задача L1b.
+
+use std::ops::Range;
+
+use egui_listing::{JumpArrow, LineBuilder, ListingSource};
+
+use crate::listing_doc::ListingDoc;
+use crate::view::FunctionRow;
+
+/// Источник строк листинга одного образа на один кадр.
+pub struct DocSource<'a> {
+    pub doc: &'a ListingDoc,
+    /// Функции вкладки — для `resolve_symbol` (`main`, `main+0x10`).
+    pub functions: &'a [FunctionRow],
+    /// Ход автоанализа `(сделано, всего)` — полоска внизу виджета.
+    pub progress: Option<(u64, u64)>,
+}
+
+impl DocSource<'_> {
+    /// Адрес, если он лежит внутри какой-нибудь секции документа.
+    fn in_sections(&self, addr: u64) -> Option<u64> {
+        self.doc.sections().iter().any(|s| (s.start..s.end).contains(&addr)).then_some(addr)
+    }
+
+    /// Имя функции (точно, с учётом регистра) или `sub_XXXX`/`loc_XXXX` по
+    /// адресу внутри секций.
+    fn symbol_addr(&self, name: &str) -> Option<u64> {
+        if let Some(row) = self.functions.iter().find(|r| r.name == name) {
+            return Some(row.addr);
+        }
+        let hex = name.strip_prefix("sub_").or_else(|| name.strip_prefix("loc_"))?;
+        u64::from_str_radix(hex, 16).ok().and_then(|a| self.in_sections(a))
+    }
+}
+
+/// Число из строки `Ctrl+G`: `0x…`, `…h`, голый hex.
+fn parse_hex(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let digits = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .or_else(|| t.strip_suffix('h'))
+        .or_else(|| t.strip_suffix('H'))
+        .unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+impl ListingSource for DocSource<'_> {
+    fn line_count(&self) -> usize {
+        self.doc.line_count()
+    }
+
+    fn build_line(&self, index: usize, out: &mut LineBuilder<'_>) {
+        if let Some(line) = self.doc.line(index) {
+            out.line_mut().clone_from(&line);
+        }
+    }
+
+    fn find_by_address(&self, addr: u64) -> Option<usize> {
+        self.doc.line_of_addr(addr)
+    }
+
+    fn version(&self) -> u64 {
+        self.doc.version()
+    }
+
+    /// `main`, `main+0x10`, `main+10` (hex), `0x140001000`, `140001000h`,
+    /// `140001000`, `sub_140001000`. Имена — точные, с регистром.
+    fn resolve_symbol(&self, name: &str) -> Option<u64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some((base, off)) = name.split_once('+') {
+            let base = self.symbol_addr(base.trim())?;
+            let off = parse_hex(off)?;
+            return self.in_sections(base.checked_add(off)?);
+        }
+        if let Some(a) = self.symbol_addr(name) {
+            return Some(a);
+        }
+        parse_hex(name).and_then(|a| self.in_sections(a))
+    }
+
+    fn line_arrows(&self, visible: Range<usize>, out: &mut Vec<JumpArrow>) {
+        out.extend(self.doc.arrows_in(visible));
+    }
+
+    fn function_header_line(&self, line: usize) -> Option<usize> {
+        self.doc.function_header_before(line)
+    }
+
+    fn analysis_progress(&self) -> Option<(u64, u64)> {
+        self.progress
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing_doc::{ChunkArrow, DocSection};
+    use egui_listing::{ArrowKind, Line, LineKind, SymbolId};
+
+    fn sec(name: &str, start: u64, end: u64) -> DocSection {
+        DocSection { name: name.into(), start, end, executable: true }
+    }
+
+    fn row(name: &str, addr: u64) -> FunctionRow {
+        FunctionRow { addr, rva: addr - 0x1_4000_0000, name: name.into(), bits: 64 }
+    }
+
+    fn rich_line() -> Line {
+        let mut l = Line::default();
+        LineBuilder::new(&mut l)
+            .kind(LineKind::Instruction)
+            .address(0x1_4000_1000)
+            .segment(".text")
+            .bytes(&[0xE8, 0x17, 0, 0, 0])
+            .block_start()
+            .mnemonic("call")
+            .symbol_ref("busy", SymbolId(0x1_4000_101C), Some(0x1_4000_101C))
+            .punct(", ")
+            .keyword("short ")
+            .label_ref("loc_140001010", SymbolId(0x1_4000_1010), 0x1_4000_1010)
+            .comment("init");
+        l
+    }
+
+    fn doc() -> ListingDoc {
+        let mut d = ListingDoc::new(
+            vec![
+                sec(".text", 0x1_4000_1000, 0x1_4000_3000),
+                sec(".data", 0x1_4000_3000, 0x1_4000_4000),
+            ],
+            "computing".into(),
+        );
+        let mut hdr = Line::default();
+        LineBuilder::new(&mut hdr)
+            .kind(LineKind::FunctionHeader)
+            .address(0x1_4000_1000)
+            .segment(".text")
+            .label("main", SymbolId(0x1_4000_1000))
+            .keyword(" proc near");
+        let mut second = Line::default();
+        LineBuilder::new(&mut second)
+            .kind(LineKind::Instruction)
+            .address(0x1_4000_1005)
+            .segment(".text")
+            .bytes(&[0x90])
+            .mnemonic("nop");
+        d.insert_chunk(
+            0x1_4000_1000,
+            vec![hdr, rich_line(), second],
+            vec![ChunkArrow { from: 0x1_4000_1000, to: 0x1_4000_1005, kind: ArrowKind::Direct }],
+        );
+        d
+    }
+
+    #[test]
+    fn build_line_reproduces_the_stored_line_field_for_field() {
+        let d = doc();
+        let src = DocSource { doc: &d, functions: &[], progress: None };
+        let mut out = Line::default();
+        // Мусор в скретче: builder чистит его сам.
+        LineBuilder::new(&mut out).mnemonic("junk").register("rax");
+        {
+            let mut b = LineBuilder::new(&mut out);
+            src.build_line(1, &mut b);
+        }
+        assert_eq!(out, rich_line());
+        // Заглушка несчитанного чанка — с адресом начала чанка.
+        let mut out = Line::default();
+        {
+            let mut b = LineBuilder::new(&mut out);
+            src.build_line(3, &mut b);
+        }
+        assert_eq!(out.kind, LineKind::Comment);
+        assert_eq!(out.address, Some(0x1_4000_2000));
+        assert_eq!(out.comment.as_ref().map(|c| c.text.as_str()), Some("computing"));
+        // За концом — строка остаётся пустой, без паники.
+        let mut out = Line::default();
+        {
+            let mut b = LineBuilder::new(&mut out);
+            src.build_line(99, &mut b);
+        }
+        assert_eq!(out, Line::default());
+    }
+
+    #[test]
+    fn the_source_delegates_count_version_lookup_header_arrows_and_progress() {
+        let d = doc();
+        let src = DocSource { doc: &d, functions: &[], progress: Some((3, 10)) };
+        assert_eq!(src.line_count(), 3 + 1 + 1);
+        assert_eq!(src.version(), d.version());
+        assert_eq!(src.find_by_address(0x1_4000_1002), Some(1), "inside the call");
+        assert_eq!(src.find_by_address(0x1_4000_5000), None);
+        assert_eq!(src.function_header_line(2), Some(0));
+        assert_eq!(src.function_header_line(4), None, "pending .data chunk");
+        assert_eq!(src.analysis_progress(), Some((3, 10)));
+        let mut arrows = Vec::new();
+        src.line_arrows(0..5, &mut arrows);
+        assert_eq!(arrows, vec![JumpArrow { from_line: 1, to_line: 2, kind: ArrowKind::Direct }]);
+    }
+
+    #[test]
+    fn resolve_symbol_knows_names_offsets_and_addresses() {
+        let d = doc();
+        let functions = [row("main", 0x1_4000_1000), row("sub_140001040", 0x1_4000_1040)];
+        let src = DocSource { doc: &d, functions: &functions, progress: None };
+        assert_eq!(src.resolve_symbol("main"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("main+0x10"), Some(0x1_4000_1010));
+        assert_eq!(src.resolve_symbol("main+10"), Some(0x1_4000_1010), "offset is hex");
+        assert_eq!(src.resolve_symbol("main + 10h"), Some(0x1_4000_1010));
+        assert_eq!(src.resolve_symbol("sub_140001040"), Some(0x1_4000_1040));
+        assert_eq!(src.resolve_symbol("sub_140001050"), Some(0x1_4000_1050), "sub_ by address");
+        assert_eq!(src.resolve_symbol("0x140001000"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("140001000h"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("140002000"), Some(0x1_4000_2000), "bare hex");
+        assert_eq!(src.resolve_symbol("0x140009000"), None, "outside every section");
+        assert_eq!(src.resolve_symbol("Main"), None, "case-sensitive");
+        assert_eq!(src.resolve_symbol("nope"), None);
+        assert_eq!(src.resolve_symbol("main+zz"), None);
+        assert_eq!(src.resolve_symbol(""), None);
+    }
+}

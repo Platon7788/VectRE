@@ -21,7 +21,7 @@ use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
-use crate::listing_doc::{DocSection, Line, ListingDoc, Pos};
+use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc, Pos};
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_hub::{self, ProjectAction, ProjectModalState};
@@ -1828,10 +1828,16 @@ impl App {
     }
 
     /// Чанк непрерывного листинга от воркера.
-    fn on_listing_chunk(&mut self, image_id: u64, key: u64, lines: Vec<Line>) {
+    fn on_listing_chunk(
+        &mut self,
+        image_id: u64,
+        key: u64,
+        lines: Vec<egui_listing::Line>,
+        arrows: Vec<ChunkArrow>,
+    ) {
         self.doc_requested.remove(&(image_id, key));
         if let Some(doc) = self.docs.get_mut(&image_id) {
-            doc.insert_chunk(key, lines);
+            doc.insert_chunk(key, lines, arrows);
         }
     }
 
@@ -1856,7 +1862,10 @@ impl App {
                 executable: false,
             })
             .collect();
-        self.docs.insert(image_id, ListingDoc::new(sections));
+        // Заглушка несчитанного чанка — на языке интерфейса; виджет сам
+        // ставит перед ней `; `.
+        let pending = format!("… {}", self.locale().t(Key::StateComputing));
+        self.docs.insert(image_id, ListingDoc::new(sections, pending));
     }
 
     /// Запросить у воркера чанки, которых нет и которые ещё не просили.
@@ -2803,8 +2812,8 @@ impl App {
             Msg::CatalogFailed { image_id, err } => {
                 self.view.set_catalog_failed(image_id, err);
             }
-            Msg::ListingChunk { image_id, key, lines } => {
-                self.on_listing_chunk(image_id, key, lines);
+            Msg::ListingChunk { image_id, key, lines, arrows } => {
+                self.on_listing_chunk(image_id, key, lines, arrows);
             }
             Msg::Renamed { image_id, rva, result } => {
                 if let Err(err) = result {
@@ -5165,7 +5174,7 @@ mod tests {
             }],
         );
         app.ensure_doc(crate::SCRATCH_IMAGE_ID);
-        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![]);
+        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![], vec![]);
         assert!(app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000));
 
         assert!(app.rename.is_none());
