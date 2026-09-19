@@ -207,15 +207,16 @@ fn export_row_activated(rows: &[ExportRow], events: &TableEvents) -> Option<u64>
 }
 
 /// Тело окна Локальных типов: слева таблица Имя | Размер, справа определение
-/// выбранного типа. Без выбора выбрана верхняя строка таблицы; выделение
-/// таблицы следует за `selected` (подводится при смене, не каждый кадр).
+/// выбранного типа (`ImageTables::selected_type` — свой у вкладки). Без
+/// выбора выбрана верхняя строка таблицы; выделение таблицы следует за
+/// выбором (подводится при смене, не каждый кадр), а выбор — за курсором
+/// клавиатуры, кликом и Enter.
 pub(crate) fn types_pane(
     ui: &mut Ui,
     cx: &CatalogCtx,
     view: &ViewState,
     filter: &mut String,
     tables: &mut HashMap<u64, ImageTables>,
-    selected: &mut Option<u32>,
 ) {
     let loc = cx.locale;
     let Some((id, version, rows)) = catalog(ui, cx, view, ViewState::types_of, Key::TypesLoading)
@@ -227,12 +228,13 @@ pub(crate) fn types_pane(
         return;
     }
     let tables = tables.entry(id).or_default();
-    if selected.is_none() {
+    if tables.selected_type.is_none() {
         // Верхняя строка таблицы, как она нарисована — не первая в арене.
         let needle = normalize_filter(filter);
-        *selected = first_displayed(rows, &needle, tables.types.sort()).map(|r| r.id);
+        tables.selected_type = first_displayed(rows, &needle, tables.types.sort()).map(|r| r.id);
     }
-    if tables.synced_type != *selected {
+    let selected = tables.selected_type;
+    if tables.synced_type != selected {
         match selected.and_then(|id| rows.iter().position(|r| r.id == id)) {
             Some(idx) => {
                 tables.types.replace_selection([idx]);
@@ -240,7 +242,7 @@ pub(crate) fn types_pane(
             }
             None => tables.types.clear_selection(),
         }
-        tables.synced_type = *selected;
+        tables.synced_type = selected;
     }
     let def =
         selected.and_then(|id| rows.iter().find(|r| r.id == id)).map(|r| r.definition.as_str());
@@ -286,15 +288,22 @@ pub(crate) fn types_pane(
             },
         );
     });
-    if let Some(id) = events.as_ref().and_then(|events| type_row_activated(rows, events)) {
-        *selected = Some(id);
+    if let Some(id) =
+        events.as_ref().and_then(|events| type_row_chosen(rows, events, &tables.types))
+    {
+        tables.selected_type = Some(id);
         tables.synced_type = Some(id);
     }
 }
 
-/// Клик, Enter или двойной клик по строке Типов — id типа.
-fn type_row_activated(rows: &[TypeRow], events: &TableEvents) -> Option<u32> {
-    rows.get(activated_row(events)?).map(|r| r.id)
+/// Строка Типов, чьё определение показывать: клик, Enter или двойной клик —
+/// как у остальных таблиц; иначе — курсор клавиатуры: стрелки / PgUp / PgDn /
+/// Home / End меняют выделение без Enter (`selection_changed`), и
+/// определение идёт за ним. Без выделения (строк стало меньше) — ничего.
+fn type_row_chosen(rows: &[TypeRow], events: &TableEvents, state: &TableState) -> Option<u32> {
+    let row = activated_row(events)
+        .or_else(|| events.selection_changed.then(|| state.selected().next()).flatten())?;
+    rows.get(row).map(|r| r.id)
 }
 
 /// Верхняя строка таблицы под фильтром `needle` и ключом `sort` — тем же
@@ -520,29 +529,99 @@ mod tests {
         let view = view();
         let mut tables = HashMap::new();
         let mut filter = String::new();
-        let mut selected = None;
-        let (texts, ()) = paint(&ctx, |ui| {
-            types_pane(ui, &cx(), &view, &mut filter, &mut tables, &mut selected);
-        });
+        let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
         for t in ["NAME", "SIZE", "point", "00000008", "rect", "00000010", "struct point"] {
             assert!(has(&texts, t), "{t:?} painted: {texts:?}");
         }
-        assert_eq!(selected, Some(7), "the top row as displayed (by name), not the arena's first");
-        assert_eq!(tables[&IMG].types.selected().collect::<Vec<_>>(), vec![1]);
+        let t = &tables[&IMG];
+        assert_eq!(t.selected_type, Some(7), "the top row as displayed (by name), not the arena's");
+        assert_eq!(t.types.selected().collect::<Vec<_>>(), vec![1]);
 
         let rows = match view.current_types() {
             Some(crate::view::LoadState::Ready(rows)) => rows,
             other => panic!("{other:?}"),
         };
         let click = TableEvents { clicked: Some(0), ..Default::default() };
-        assert_eq!(type_row_activated(rows, &click), Some(9));
-        selected = Some(9);
-        let (texts, ()) = paint(&ctx, |ui| {
-            types_pane(ui, &cx(), &view, &mut filter, &mut tables, &mut selected);
-        });
+        assert_eq!(type_row_chosen(rows, &click, &t.types), Some(9));
+        tables.get_mut(&IMG).expect("per-image table state").selected_type = Some(9);
+        let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
         assert!(has(&texts, "struct rect"), "the definition follows the selection: {texts:?}");
         assert!(!has(&texts, "struct point"), "{texts:?}");
         assert_eq!(tables[&IMG].types.selected().collect::<Vec<_>>(), vec![0], "synced");
+    }
+
+    fn ty(id: u32, name: &str, definition: &str) -> TypeRow {
+        TypeRow {
+            id,
+            name: name.into(),
+            size: 4,
+            kind: LocalTypeKind::Struct,
+            definition: definition.into(),
+        }
+    }
+
+    #[test]
+    fn the_selected_type_lives_with_its_image_and_does_not_leak_into_another_tab() {
+        // A8b review: `selected_type` was App-global while its sync mark had
+        // moved into the per-image tables — switching tabs showed the other
+        // image's type id (no row selected, or a coincidental one). Two
+        // images: a type chosen in A; B shows its own top row, not A's id;
+        // back in A the choice is still there.
+        let ctx = ctx();
+        let mut view = view();
+        let b = crate::SCRATCH_ID_BASE | 2;
+        view.add_scratch(ImageTab {
+            image_id: b,
+            name: "b.exe".into(),
+            path: PathBuf::from("b.exe"),
+            kind: vect_project::ImageKind::Pe,
+            bits: 64,
+            base: 0x1400_0000,
+            sha256: [1u8; 32],
+        });
+        view.set_catalog(b, vec![], vec![], Ok(vec![ty(3, "zeta", "struct zeta")]));
+        let mut tables = HashMap::new();
+        let mut filter = String::new();
+
+        assert!(view.select_tab(IMG));
+        let (_, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
+        tables.get_mut(&IMG).expect("A's tables").selected_type = Some(9);
+        let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
+        assert!(has(&texts, "struct rect"), "{texts:?}");
+
+        assert!(view.select_tab(b));
+        let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
+        assert_eq!(tables[&b].selected_type, Some(3), "B selects its own top row, not A's 9");
+        assert_eq!(tables[&b].types.selected().collect::<Vec<_>>(), vec![0]);
+        assert!(has(&texts, "struct zeta"), "{texts:?}");
+        assert!(!has(&texts, "struct rect"), "A's definition does not leak: {texts:?}");
+        assert_eq!(tables[&IMG].selected_type, Some(9), "A's choice is untouched");
+
+        assert!(view.select_tab(IMG));
+        let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
+        assert!(has(&texts, "struct rect"), "back in A: {texts:?}");
+        assert_eq!(tables[&IMG].types.selected().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn a_keyboard_selection_change_chooses_the_type_under_the_cursor() {
+        // A8b review: Up/Down move the Types selection, but the definition
+        // followed only Enter or a click. `selection_changed` plus the
+        // table's own selection now choose the row too.
+        let rows = [ty(9, "rect", ""), ty(7, "point", ""), ty(3, "zeta", "")];
+        let mut state = TableState::new();
+        state.replace_selection([2]);
+        let moved = TableEvents { selection_changed: true, ..Default::default() };
+        assert_eq!(type_row_chosen(&rows, &moved, &state), Some(3));
+        // No event — nothing chosen; a click wins over the cursor.
+        assert_eq!(type_row_chosen(&rows, &TableEvents::default(), &state), None);
+        let click = TableEvents { clicked: Some(0), selection_changed: true, ..Default::default() };
+        assert_eq!(type_row_chosen(&rows, &click, &state), Some(9));
+        let enter = TableEvents { activated: Some(1), ..Default::default() };
+        assert_eq!(type_row_chosen(&rows, &enter, &state), Some(7));
+        // The rows shrank under the selection (`retain_below`): no row, no choice.
+        state.clear_selection();
+        assert_eq!(type_row_chosen(&rows, &moved, &state), None);
     }
 
     #[test]
@@ -572,10 +651,7 @@ mod tests {
         view.set_catalog(IMG, vec![], vec![], Err("pdb: truncated".into()));
         let (texts, _) = paint(&ctx, |ui| imports_pane(ui, &cx(), &view, &mut filter, &mut tables));
         assert!(has(&texts, Locale::En.t(Key::ImportsEmpty)), "{texts:?}");
-        let mut selected = None;
-        let (texts, ()) = paint(&ctx, |ui| {
-            types_pane(ui, &cx(), &view, &mut filter, &mut tables, &mut selected);
-        });
+        let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
         assert!(has(&texts, "pdb: truncated"), "{texts:?}");
     }
 }

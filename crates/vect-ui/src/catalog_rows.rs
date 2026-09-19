@@ -234,6 +234,23 @@ struct ImportsKey {
     bits: u32,
 }
 
+impl ImportsKey {
+    /// Тот же ключ — сравнение по полям: ключ (с копией `needle`)
+    /// собирается только при промахе, не на каждый кадр.
+    fn matches(
+        &self,
+        catalog_version: u64,
+        needle: &str,
+        sort: Option<(usize, bool)>,
+        bits: u32,
+    ) -> bool {
+        self.catalog_version == catalog_version
+            && self.needle == needle
+            && self.sort == sort
+            && self.bits == bits
+    }
+}
+
 /// Плоский список Импортов одного образа и его свёрнутые группы. Собирается
 /// заново по смене ключа — версии каталога, фильтра, сортировки,
 /// разрядности — или свёрнутых групп; не на кадр. Выделение виджет держит
@@ -263,8 +280,9 @@ impl ImportsList {
         bits: u32,
         state: &mut TableState,
     ) {
-        let key = ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits };
-        if !self.stale && self.key.as_ref() == Some(&key) {
+        if !self.stale
+            && self.key.as_ref().is_some_and(|k| k.matches(catalog_version, needle, sort, bits))
+        {
             return;
         }
         // В новом каталоге номер импорта — уже другой импорт; DLL остаётся собой.
@@ -276,7 +294,7 @@ impl ImportsList {
             .filter(|r| same_catalog || matches!(r, ImportFlatRow::Group { .. }))
             .cloned();
         (self.rows, self.shown) = flatten_imports(src, needle, sort, &self.collapsed, bits);
-        self.key = Some(key);
+        self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits });
         self.stale = false;
         self.version = self.version.wrapping_add(1);
         match selected.and_then(|sel| self.rows.iter().position(|r| r.same_as(&sel))) {
@@ -619,6 +637,19 @@ mod tests {
             flatten_imports(&rows, "", None, &empty, 64).0,
             flatten_imports(&rows, "", Some((IMP_COL_IAT, true)), &empty, 64).0
         );
+    }
+
+    #[test]
+    fn imports_key_matches_by_fields_so_a_hit_builds_no_key() {
+        // A8b review: the key (with its owned `needle`) was built every frame
+        // just to compare; a hit now compares fields and allocates nothing.
+        let sort = Some((IMP_COL_NAME, true));
+        let key = ImportsKey { catalog_version: 3, needle: "abc".into(), sort, bits: 64 };
+        assert!(key.matches(3, "abc", sort, 64));
+        assert!(!key.matches(4, "abc", sort, 64), "catalog version");
+        assert!(!key.matches(3, "ab", sort, 64), "needle");
+        assert!(!key.matches(3, "abc", None, 64), "sort");
+        assert!(!key.matches(3, "abc", sort, 32), "bits");
     }
 
     #[test]

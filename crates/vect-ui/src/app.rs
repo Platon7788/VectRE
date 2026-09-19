@@ -179,14 +179,12 @@ pub struct App {
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
     /// Состояние таблиц образа — Сегменты, Функции, Импорты (со свёрнутыми
-    /// DLL), Экспорты, Типы: сортировка, прокрутка, выделение. Вкладки его
-    /// не делят; закрытие вкладки его отпускает.
+    /// DLL), Экспорты, Типы (с выбранным типом): сортировка, прокрутка,
+    /// выделение. Вкладки его не делят; закрытие вкладки его отпускает.
     tables: HashMap<u64, ImageTables>,
     import_filter: String,
     export_filter: String,
     type_filter: String,
-    /// Тип, чьё определение показывает окно Типов.
-    selected_type: Option<u32>,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
@@ -296,7 +294,6 @@ impl App {
             import_filter: String::new(),
             export_filter: String::new(),
             type_filter: String::new(),
-            selected_type: None,
             image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
@@ -919,14 +916,7 @@ impl App {
             TYPES_WINDOW,
         )
         .show(&ctx, |ui| {
-            crate::tools::types_pane(
-                ui,
-                &cx,
-                &self.view,
-                &mut self.type_filter,
-                &mut self.tables,
-                &mut self.selected_type,
-            );
+            crate::tools::types_pane(ui, &cx, &self.view, &mut self.type_filter, &mut self.tables);
         });
     }
 
@@ -2022,7 +2012,7 @@ impl App {
     }
 
     /// Тело блока «Функции» (заголовок рисует блок): состояние одной строкой
-    /// — или поиск и таблица Имя | Старт | Длина до низа блока.
+    /// — или поиск и таблица Имя | Старт до низа блока.
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
         let filter = crate::vtable::normalize_filter(&self.function_filter);
@@ -2057,7 +2047,7 @@ impl App {
                 let rows_version = self.view.functions_version(image_id);
                 let tables = self.tables.entry(image_id).or_default();
                 // Фильтр — виджету; индекс он пересобирает только по смене
-                // ключа (длина, версия строк, фильтр, сортировка). Смена
+                // ключа (версия строк, фильтр, сортировка). Смена
                 // фильтра снимает отметку синхронизации: отфильтрованную
                 // функцию `scroll_to_row` не находит, и после снятия фильтра
                 // таблица должна снова подъехать к ней.
@@ -2090,14 +2080,9 @@ impl App {
                 if shown == 0 {
                     pane_state_line(ui, loc.t(Key::StateEmpty), muted());
                 } else {
-                    // Имя | Старт | Длина (сегмента в таблице нет — решение
-                    // владельца). Заполнение длин снимками пересортировывает
-                    // только сортировку по Длине (A3).
-                    let rows_version = crate::vtable::functions_rows_version(
-                        rows_version,
-                        self.view.len_version(image_id),
-                        tables.functions.sort(),
-                    );
+                    // Имя | Старт (ни сегмента, ни длины — решения владельца,
+                    // A8 и A11). Ключ индекса — версия списка: снимки её не
+                    // трогают, и автоанализ таблицу не пересортировывает.
                     let theme = crate::theme::table_theme();
                     let cols = crate::vtable::function_columns(ui, &theme, loc, bits);
                     events = Some((
@@ -4430,11 +4415,11 @@ mod tests {
     }
 
     #[test]
-    fn a_length_fill_re_sorts_the_functions_table_only_when_sorting_by_length() {
-        // x86 autoanalyze: no .pdata, so every light snapshot fills one row's
-        // length. `egui-vtable` rebuilds its index only when the rows version
-        // we hand it changes, so that key must stay put unless Length is the
-        // sort column — otherwise a 28k-row image re-sorts on every frame.
+    fn a_snapshot_keeps_the_functions_rows_version_the_table_is_keyed_on() {
+        // Autoanalyze lands one light snapshot after another. `egui-vtable`
+        // rebuilds its index only when the rows version we hand it changes,
+        // so that key — `functions_version` alone since A11 — must stay put
+        // across snapshots; otherwise a 28k-row image re-sorts on every frame.
         let id = crate::SCRATCH_IMAGE_ID;
         let base = 0x1400_0000;
         let mut view = ViewState::new();
@@ -4448,30 +4433,13 @@ mod tests {
             ],
             None,
         );
-        let key = |view: &ViewState, sort| {
-            crate::vtable::functions_rows_version(
-                view.functions_version(id),
-                view.len_version(id),
-                sort,
-            )
-        };
-        let by_start = Some((crate::vtable::FN_COL_START, true));
-        let by_len = Some((crate::vtable::FN_COL_LENGTH, true));
-        let (start0, len0) = (key(&view, by_start), key(&view, by_len));
+        let key0 = view.functions_version(id);
+        view.set_snapshot(id, 0x3000, light_snapshot());
+        assert_eq!(view.functions_version(id), key0, "a snapshot keeps the index key");
 
-        // A snapshot fills row 'c' (0x3000): len_version moves, rows version does not.
-        view.set_snapshot(
-            id,
-            0x3000,
-            crate::view::FunctionSnapshot { end: base + 0x3010, ..Default::default() },
-        );
-        assert_eq!(view.len_version(id), 1);
-        assert_eq!(key(&view, by_start), start0, "sorted by Start: the fill keeps the index");
-        assert_ne!(key(&view, by_len), len0, "sorted by Length: the fill re-sorts");
-
-        // The rows changed (rename): every sort must see a new key.
+        // The rows changed (rename): the table must see a new key.
         assert!(view.rename_function(id, 0x2000, "aaa"));
-        assert_ne!(key(&view, by_start), start0, "a new rows version recomputes");
+        assert_ne!(view.functions_version(id), key0, "a new rows version recomputes");
     }
 
     #[test]
@@ -4485,9 +4453,9 @@ mod tests {
             crate::SCRATCH_IMAGE_ID,
             vec![
                 crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None)
-                    .with_place(".text", Some(0x40)),
+                    .with_segment(".text"),
                 crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None)
-                    .with_place(".text", None),
+                    .with_segment(".text"),
             ],
             None,
         );
@@ -4501,7 +4469,6 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "b"), "…and hides 'b': {texts:?}");
         // Разрядность — вкладки (64), не догадка по адресам ниже 4 GiB.
         assert!(texts.iter().any(|t| t == "0000000014001000"), "16-digit VA: {texts:?}");
-        assert!(texts.iter().any(|t| t == "—"), "unknown length: {texts:?}");
     }
 
     #[test]
@@ -4559,10 +4526,10 @@ mod tests {
     }
 
     #[test]
-    fn the_functions_table_stays_put_while_lengths_fill_in() {
-        // x86 autoanalyze fills lengths one snapshot at a time; the table
-        // must neither re-sort (A3) nor drift: the selected first function
-        // stays painted at the top frame after frame, without any input.
+    fn the_functions_table_stays_put_while_snapshots_arrive() {
+        // Autoanalyze lands one snapshot at a time; the table must neither
+        // re-sort nor drift: the selected first function stays painted at
+        // the top frame after frame, without any input.
         let mut app = shell_app();
         let id = crate::SCRATCH_IMAGE_ID;
         let base = 0x1400_0000;
@@ -4579,6 +4546,7 @@ mod tests {
             .collect();
         app.view.set_functions(id, rows, None);
         assert_eq!(app.view.current_rva(), Some(0x1000));
+        let version = app.view.functions_version(id);
         let ctx = shell_ctx();
         for step in 0..6u64 {
             let texts = painted_texts(&frame(&mut app, &ctx));
@@ -4588,15 +4556,10 @@ mod tests {
             );
             assert!(!texts.iter().any(|t| t == "f_199"), "frame {step}: last row not visible");
             for i in step * 10..step * 10 + 10 {
-                let rva = 0x1000 + i * 0x40;
-                app.view.set_snapshot(
-                    id,
-                    rva,
-                    crate::view::FunctionSnapshot { end: base + rva + 0x20, ..Default::default() },
-                );
+                app.view.set_snapshot(id, 0x1000 + i * 0x40, light_snapshot());
             }
         }
-        assert_eq!(app.view.len_version(id), 60);
+        assert_eq!(app.view.functions_version(id), version, "no snapshot bumped the key");
     }
 
     #[test]
@@ -4903,9 +4866,30 @@ mod tests {
     }
 
     #[test]
+    fn the_functions_header_is_name_and_start_without_a_length_column() {
+        // A11 (владелец: «от Длины особо толку нет»): в блоке Функций —
+        // заголовки Имя и Старт, ни «Длина» / «Length», ни «—» неизвестной
+        // длины; сортировка по умолчанию по-прежнему по Старту.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let loc = app.locale();
+        let texts = painted_texts(&shapes_of(ctx.run_ui(screen_input(), |ui| {
+            ui.set_max_width(540.0);
+            app.functions(ui);
+        })));
+        assert!(texts.iter().any(|t| t == loc.t(Key::ColName)), "Name header: {texts:?}");
+        assert!(texts.iter().any(|t| t == loc.t(Key::ColStart)), "Start header: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Длина" || t == "Length"), "no Length: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "—"), "no unknown-length dash: {texts:?}");
+        assert!(texts.iter().any(|t| t == "main"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "0000000014001000"), "{texts:?}");
+        assert_eq!(functions_table(&app).sort(), Some((crate::vtable::FN_COL_START, true)));
+    }
+
+    #[test]
     fn the_name_column_stretches_and_the_numbers_sit_at_the_right_edge() {
-        // Спецификация: Имя тянется на остаток, Старт (и Длина) — по
-        // содержимому у правого края, текст выровнен вправо моноширинным —
+        // Спецификация: Имя тянется на остаток, Старт — по содержимому у
+        // правого края, текст выровнен вправо моноширинным —
         // в обеих таблицах и с первого кадра (ширины считает painter, а не
         // sizing pass).
         // Вкладка 64-битная: 16 hex-цифр в обеих таблицах.
@@ -4952,7 +4936,7 @@ mod tests {
         let rows: Vec<crate::view::FunctionRow> = (1..=200u64)
             .map(|i| {
                 crate::view::FunctionRow::folded(base + i * 0x40, base, None, None, None)
-                    .with_place(".text", Some(0x40))
+                    .with_segment(".text")
             })
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
@@ -5316,7 +5300,7 @@ mod tests {
         let tables = &app.tables[&crate::SCRATCH_IMAGE_ID];
         assert_eq!(tables.imports.sort(), Some((crate::catalog_rows::IMP_COL_IAT, true)));
         assert_eq!(tables.imports.filter(), "", "the Imports widget never filters");
-        assert_eq!(app.selected_type, Some(1), "the first type is selected");
+        assert_eq!(tables.selected_type, Some(1), "the first type is selected, per image");
         assert_eq!(tables.types.selected().collect::<Vec<_>>(), vec![0]);
     }
 

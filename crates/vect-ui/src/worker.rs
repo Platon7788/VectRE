@@ -522,8 +522,8 @@ fn handle_job(
                         // Кэш экономит discovery, но не открытие: без `Opened`
                         // у воркера каждый снимок/чанк/поиск отвечал бы
                         // «image is not loaded» (8a9bb21).
-                        // Индекс хранит имя и адрес; сегмент и длина — из
-                        // заголовков открытого образа, как и при discovery.
+                        // Индекс хранит имя и адрес; сегмент — из заголовков
+                        // открытого образа, как и при discovery.
                         let place = match open_slot(&path, pdb.as_deref()) {
                             Ok(slot) => {
                                 let place = Place::of(slot.img.parsed(&slot.db));
@@ -543,16 +543,12 @@ fn handle_job(
                         let rows: Vec<FunctionRow> = cached
                             .rows
                             .into_iter()
-                            .map(|r| {
-                                let (segment, len) = place.place(r.addr);
-                                FunctionRow {
-                                    addr: r.addr,
-                                    rva: r.rva,
-                                    name: r.name,
-                                    segment,
-                                    len,
-                                    bits: cached.bits,
-                                }
+                            .map(|r| FunctionRow {
+                                addr: r.addr,
+                                rva: r.rva,
+                                name: r.name,
+                                segment: place.segment(r.addr),
+                                bits: cached.bits,
                             })
                             .collect();
                         Msg::Functions {
@@ -1080,32 +1076,26 @@ struct Loaded {
     entry: Option<u64>,
 }
 
-/// Сегмент и длина строки Функций из заголовков образа: секции по VA и
-/// границы `.pdata`. Один на образ — и для discovery, и для кэшированного
-/// индекса `.vectre`, где строки собираются без salsa.
+/// Сегмент строки Функций из заголовков образа: секции по VA. Один на образ
+/// — и для discovery, и для кэшированного индекса `.vectre`, где строки
+/// собираются без salsa.
 struct Place {
     sections: Vec<(u64, u64, String)>,
-    bounds: BTreeMap<u64, u64>,
 }
 
 impl Place {
     fn of(image: &vect_image::Image) -> Self {
         let sections = image.sections().iter().map(|s| (s.start, s.end, s.name.clone())).collect();
-        let bounds = image.function_bounds().into_iter().map(|b| (b.start, b.end)).collect();
-        Self { sections, bounds }
+        Self { sections }
     }
 
-    /// Секция, содержащая `addr` (пусто вне секций), и длина из `.pdata`
-    /// (`None`, когда границ нет или они пусты).
-    fn place(&self, addr: u64) -> (String, Option<u64>) {
-        let seg = self
-            .sections
+    /// Секция, содержащая `addr` (пусто вне секций).
+    fn segment(&self, addr: u64) -> String {
+        self.sections
             .iter()
             .find(|(s, e, _)| (*s..*e).contains(&addr))
             .map(|(_, _, n)| n.clone())
-            .unwrap_or_default();
-        let len = self.bounds.get(&addr).and_then(|&e| e.checked_sub(addr)).filter(|&l| l > 0);
-        (seg, len)
+            .unwrap_or_default()
     }
 }
 
@@ -1148,7 +1138,6 @@ where
     const PARTIAL_EVERY: usize = 128;
     for (i, &addr) in found.iter().enumerate() {
         let rva = crate::view::rva_of(addr, base);
-        let (segment, len) = place.place(addr);
         rows.push(
             FunctionRow::folded(
                 addr,
@@ -1157,7 +1146,7 @@ where
                 exports.get(&addr).map(String::as_str),
                 pdb_names.get(&addr).map(String::as_str),
             )
-            .with_place(&segment, len)
+            .with_segment(&place.segment(addr))
             .with_bits(bits),
         );
         if (i + 1) % PARTIAL_EVERY == 0 {
@@ -1229,8 +1218,6 @@ where
             succs: b.succs.iter().map(|s| s.index() as u32).collect(),
         })
         .collect();
-    // Длина функции для таблицы, когда `.pdata` её не дал: конец последнего блока.
-    let end = cfg.iter().map(|b| b.end).max().unwrap_or(addr);
     let mut names = names.clone();
     for (iat, token) in &imports {
         names.entry(*iat).or_insert_with(|| token.clone());
@@ -1271,7 +1258,6 @@ where
         hex_rows,
         cfg,
         cfg_entry,
-        end,
         xrefs_from,
         xrefs_to,
     })

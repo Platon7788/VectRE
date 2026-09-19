@@ -74,7 +74,9 @@ impl ImageTab {
     }
 }
 
-/// Строка таблицы Функций: имя, сегмент, старт и длина текущего образа.
+/// Строка таблицы Функций: имя, сегмент и старт текущего образа. Длины нет
+/// с A11 (владелец: «от неё особо толку нет») — вместе с ней ушли заполнение
+/// из `.pdata` / снимков и отдельная версия длин.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionRow {
     pub addr: u64,
@@ -82,9 +84,6 @@ pub struct FunctionRow {
     pub name: String,
     /// Секция, содержащая `addr`; пусто вне секций (дамп без заголовков).
     pub segment: String,
-    /// Длина в байтах: из `.pdata` при загрузке списка, из CFG снимка после
-    /// анализа; `None` — ещё неизвестна («—» в таблице).
-    pub len: Option<u64>,
     /// Разрядность образа (32 / 64) — ширина VA в колонке «Старт»: строка
     /// печатает свои ячейки сама (`egui_vtable::TableRow::cell` контекста
     /// таблицы не получает). Воркер ставит её из заголовков образа
@@ -172,16 +171,14 @@ impl FunctionRow {
             rva,
             name: folded_function_name(addr, overlay, export, pdb),
             segment: String::new(),
-            len: None,
             bits,
         }
     }
 
-    /// Секция и длина строки — воркер знает их из заголовков образа и `.pdata`.
+    /// Секция строки — воркер знает её из заголовков образа.
     #[must_use]
-    pub fn with_place(mut self, segment: &str, len: Option<u64>) -> Self {
+    pub fn with_segment(mut self, segment: &str) -> Self {
         self.segment = segment.to_owned();
-        self.len = len;
         self
     }
 
@@ -290,9 +287,6 @@ pub struct FunctionSnapshot {
     pub hex_rows: Vec<HexRow>,
     pub cfg: Vec<CfgBlock>,
     pub cfg_entry: Option<u32>,
-    /// Конец последнего блока CFG (VA, исключительно): длина функции для
-    /// строки таблицы, когда `.pdata` её не дал. Равен старту, если блоков нет.
-    pub end: u64,
     pub xrefs_from: Vec<XrefRow>,
     pub xrefs_to: Vec<XrefRow>,
 }
@@ -328,14 +322,9 @@ pub struct ViewState {
     /// Версия строк функций на образ: растёт, когда меняется сам список
     /// (загрузка, частичный список, переименование, закрытие вкладки).
     /// Таблица Функций пересчитывает фильтр и сортировку только по ней —
-    /// снимки меняются независимо от строк, поэтому счётчик отдельный.
+    /// снимки меняются независимо от строк, поэтому счётчик отдельный, и
+    /// автоанализ (снимок за снимком) не пересортировывает таблицу.
     functions_version: BTreeMap<u64, u64>,
-    /// Версия длин на образ: растёт только когда снимок заполнил `len`
-    /// строки. Отдельно от `functions_version`, чтобы автоанализ x86-образа
-    /// (без `.pdata` — длина приходит с каждым снимком) не ронял кэш
-    /// индексов Функций на каждом кадре; таблица учитывает её только при
-    /// сортировке по длине.
-    len_version: BTreeMap<u64, u64>,
     /// Образы, чей список функций ещё частичный (discovery идёт): снимков для
     /// них не просим — образ ещё не открыт у воркера, и ответ был бы
     /// «image is not loaded» навсегда.
@@ -375,16 +364,6 @@ impl ViewState {
 
     fn touch_functions(&mut self, image_id: u64) {
         let v = self.functions_version.entry(image_id).or_insert(0);
-        *v = v.wrapping_add(1);
-    }
-
-    /// Версия длин строк образа (см. поле). `0`, пока снимки ничего не заполнили.
-    pub fn len_version(&self, image_id: u64) -> u64 {
-        self.len_version.get(&image_id).copied().unwrap_or(0)
-    }
-
-    fn touch_len(&mut self, image_id: u64) {
-        let v = self.len_version.entry(image_id).or_insert(0);
         *v = v.wrapping_add(1);
     }
 
@@ -850,39 +829,14 @@ impl ViewState {
         self.touch_map();
     }
 
-    /// Снимок функции. Заодно — длина строки таблицы: если `.pdata` её не
-    /// дал (`len == None`), берём конец последнего блока CFG. Известную длину
-    /// снимок не трогает — компилятор знает границы лучше, чем обход CFG.
+    /// Снимок функции: карту снимков трогает, строки Функций — нет (их
+    /// версия — только за списком, см. `functions_version`).
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
         if !snap.light {
             self.full_upgrade_pending.remove(&(image_id, rva));
         }
-        let end = snap.end;
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
         self.touch_map();
-        if self.fill_len_from_snapshot(image_id, rva, end) {
-            self.touch_len(image_id);
-        }
-    }
-
-    /// `true`, если строка `rva` получила длину из `end` (была `None`, а
-    /// `end > addr`). Список отсортирован по `rva` — ищем бинарно.
-    fn fill_len_from_snapshot(&mut self, image_id: u64, rva: u64, end: u64) -> bool {
-        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
-            return false;
-        };
-        let Ok(i) = rows.binary_search_by_key(&rva, |r| r.rva) else {
-            return false;
-        };
-        let row = &mut rows[i];
-        if row.len.is_some() {
-            return false;
-        }
-        let Some(len) = end.checked_sub(row.addr).filter(|&l| l > 0) else {
-            return false;
-        };
-        row.len = Some(len);
-        true
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
@@ -1357,18 +1311,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_fills_in_the_length_of_a_row_that_had_none() {
-        let mut v = ViewState::default();
-        let base = 0x1_4000_0000;
-        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
-        v.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
-        let s = FunctionSnapshot { end: base + 0x1040, ..Default::default() };
-        v.set_snapshot(1, 0x1000, s);
-        let rows = ready_rows(&v, 1);
-        assert_eq!(rows[0].len, Some(0x40));
-    }
-
-    #[test]
     fn function_rows_take_the_bitness_of_their_tab_when_it_is_known() {
         // Строки печатают VA сами: их разрядность — разрядность вкладки, а
         // не догадка по адресам (образ x86 весь ниже 4 GiB и наоборот).
@@ -1398,47 +1340,30 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_never_overwrites_a_pdata_length_and_bumps_len_version_only_on_fill() {
+    fn a_snapshot_leaves_the_functions_rows_and_their_version_alone_and_a_rename_bumps_it() {
+        // The rows version is what the Functions index keys on; an autoanalyze
+        // lands one snapshot after another and must not re-sort the table on
+        // every frame. Only the list itself (rename, reload) bumps it.
         let mut v = ViewState::default();
         let base = 0x1_4000_0000;
         v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
-        v.set_functions(
-            1,
-            vec![
-                FunctionRow::folded(base + 0x1000, base, None, None, None)
-                    .with_place(".text", None),
-                FunctionRow::folded(base + 0x2000, base, None, None, None)
-                    .with_place(".text", Some(0x80)),
-            ],
-            None,
-        );
+        let rows = vec![
+            FunctionRow::folded(base + 0x1000, base, None, None, None).with_segment(".text"),
+            FunctionRow::folded(base + 0x2000, base, None, None, None).with_segment(".text"),
+        ];
+        v.set_functions(1, rows.clone(), None);
         let rows_v = v.functions_version(1);
         assert!(rows_v > 0, "set_functions bumps the rows version");
-        assert_eq!(v.len_version(1), 0, "nothing filled yet");
+        let map_v = v.snapshots_version();
 
-        // Known from .pdata: the snapshot does not override it, nothing changed.
-        v.set_snapshot(1, 0x2000, FunctionSnapshot { end: base + 0x2010, ..Default::default() });
-        assert_eq!(ready_rows(&v, 1)[1].len, Some(0x80));
-        assert_eq!(v.len_version(1), 0, "no fill → no bump");
-        assert_eq!(v.functions_version(1), rows_v);
-
-        // An end at or before the start is not a length; the row stays unknown.
-        v.set_snapshot(1, 0x1000, FunctionSnapshot { end: base + 0x1000, ..Default::default() });
-        assert_eq!(ready_rows(&v, 1)[0].len, None);
-        assert_eq!(v.len_version(1), 0);
-        assert_eq!(v.functions_version(1), rows_v);
-
-        // A real fill bumps the length version only: the rows version is what
-        // the Functions index keys on, and an x86 autoanalyze fills one row per
-        // snapshot — it must not re-sort the table on every frame.
-        v.set_snapshot(1, 0x1000, FunctionSnapshot { end: base + 0x1030, ..Default::default() });
-        assert_eq!(ready_rows(&v, 1)[0].len, Some(0x30));
-        assert_eq!(v.len_version(1), 1, "a fill bumps the length version");
-        assert_eq!(v.functions_version(1), rows_v, "…and leaves the rows version alone");
+        v.set_snapshot(1, 0x2000, FunctionSnapshot { listing: "l".into(), ..Default::default() });
+        assert_eq!(ready_rows(&v, 1), rows.as_slice(), "the rows are untouched");
+        assert_eq!(v.functions_version(1), rows_v, "…and so is their version");
+        assert_ne!(v.snapshots_version(), map_v, "the snapshot map moved");
 
         assert!(v.rename_function(1, 0x1000, "parse"));
         assert!(v.functions_version(1) > rows_v, "rename bumps the rows version");
-        assert_eq!(v.len_version(1), 1, "rename does not touch lengths");
+        assert_eq!(ready_rows(&v, 1)[0].segment, ".text", "the segment survives a rename");
     }
 
     fn scratch(digest_byte: u8, name: &str) -> ImageTab {
@@ -1483,7 +1408,7 @@ mod tests {
         v.set_snapshot(
             a.image_id,
             0x1000,
-            FunctionSnapshot { end: base + 0x1040, ..Default::default() },
+            FunctionSnapshot { listing: "alpha list".into(), ..Default::default() },
         );
 
         v.add_scratch(b.clone());

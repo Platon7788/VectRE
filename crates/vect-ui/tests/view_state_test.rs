@@ -168,7 +168,6 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         hex_rows: Vec::new(),
         cfg: Vec::new(),
         cfg_entry: None,
-        end: 0,
         xrefs_from: Vec::new(),
         xrefs_to: Vec::new(),
     }

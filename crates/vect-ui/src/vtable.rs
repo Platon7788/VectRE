@@ -83,10 +83,10 @@ pub fn table_style(ui: &mut Ui) {
     sp.scroll.bar_outer_margin = 0.0;
 }
 
-/// Колонки Функций: Имя | Старт | Длина.
+/// Колонки Функций: Имя | Старт (Длина снята владельцем в A11 — «от неё
+/// особо толку нет»; сегмента в таблице нет с A8).
 pub const FN_COL_NAME: usize = 0;
 pub const FN_COL_START: usize = 1;
-pub const FN_COL_LENGTH: usize = 2;
 /// Колонки Сегментов: Имя | Старт.
 pub const SEG_COL_NAME: usize = 0;
 pub const SEG_COL_START: usize = 1;
@@ -123,13 +123,11 @@ pub fn segment_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [
 }
 
 /// Колонки Функций: Имя тянется (не уже 140 — в узкой панели она
-/// схлопывалась в ноль), Старт — по разрядности образа, Длина — до шести
-/// hex-цифр; сортировка по любой.
-pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 3] {
+/// схлопывалась в ноль), Старт — по разрядности образа; сортировка по любой.
+pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 2] {
     [
         ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(140.0).hideable(false),
         hex_column(ui, theme, loc.t(Key::ColStart), crate::shell::va_digits(bits)),
-        hex_column(ui, theme, loc.t(Key::ColLength), 6),
     ]
 }
 
@@ -152,22 +150,6 @@ pub fn table_config() -> TableConfig {
     }
 }
 
-/// Ключ версии строк Функций для `virtual_table`: версия списка, а при
-/// сортировке по Длине — ещё и версия длин (снимки заполняют их по одной);
-/// в других сортировках заполнение длин индекс не трогает — иначе автоанализ
-/// x86-образа пересортировывал бы таблицу каждый кадр (A3).
-#[must_use]
-pub fn functions_rows_version(
-    functions_version: u64,
-    len_version: u64,
-    sort: Option<(usize, bool)>,
-) -> u64 {
-    match sort {
-        Some((FN_COL_LENGTH, _)) => functions_version ^ (len_version << 32),
-        _ => functions_version,
-    }
-}
-
 /// Порядок строк без учёта регистра ASCII — без аллокаций на сравнение.
 pub(crate) fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
     a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
@@ -186,12 +168,6 @@ impl TableRow for FunctionRow {
             FN_COL_START => {
                 let _ = write!(out, "{:0w$X}", self.addr, w = crate::shell::va_digits(self.bits));
             }
-            FN_COL_LENGTH => match self.len {
-                Some(len) => {
-                    let _ = write!(out, "{len:X}");
-                }
-                None => out.push('—'),
-            },
             _ => {}
         }
     }
@@ -201,21 +177,10 @@ impl TableRow for FunctionRow {
     }
 
     /// Ничьи — по адресу, чтобы порядок не зависел от того, как пришёл список.
-    /// Длина: неизвестные (`None`) — после известных; направление
-    /// `compare` не знает, и по убыванию виджет переворачивает порядок
-    /// целиком — неизвестные оказываются первыми. Принятое отклонение, пока
-    /// крейт не даст `compare` с направлением / `nulls_last`
-    /// (`../egui-custom-mods/docs/VECTRE-FEEDBACK.md`).
     fn compare(&self, other: &Self, col: usize) -> Ordering {
         let by_addr = self.addr.cmp(&other.addr);
         match col {
             FN_COL_NAME => cmp_ignore_ascii_case(&self.name, &other.name).then(by_addr),
-            FN_COL_LENGTH => match (self.len, other.len) {
-                (Some(a), Some(b)) => a.cmp(&b).then(by_addr),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => by_addr,
-            },
             _ => by_addr,
         }
     }
@@ -319,6 +284,10 @@ pub struct ImageTables {
     /// Функция, под которую уже подведено выделение Функций
     /// (`replace_selection` + `scroll_to_row` — только при смене выбора).
     pub synced_rva: Option<u64>,
+    /// Тип, чьё определение показывает окно Типов. Свой у каждой вкладки,
+    /// как и его отметка ниже: id типов — арена образа, и общий на все
+    /// вкладки выбор показывал бы на другой вкладке чужой (или никакой) тип.
+    pub selected_type: Option<u32>,
     /// Тип, под который уже подведено выделение Типов.
     pub synced_type: Option<u32>,
     pub functions_shown: ShownCount,
@@ -343,6 +312,7 @@ impl Default for ImageTables {
             imports_list: ImportsList::default(),
             synced_pos: None,
             synced_rva: None,
+            selected_type: None,
             synced_type: None,
             functions_shown: ShownCount::default(),
             exports_shown: ShownCount::default(),
@@ -387,9 +357,9 @@ pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Respons
 mod tests {
     use super::*;
 
-    fn frow(name: &str, seg: &str, rva: u64, len: Option<u64>) -> crate::view::FunctionRow {
+    fn frow(name: &str, seg: &str, rva: u64) -> crate::view::FunctionRow {
         crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)
-            .with_place(seg, len)
+            .with_segment(seg)
     }
 
     /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
@@ -402,26 +372,55 @@ mod tests {
     }
 
     #[test]
-    fn function_rows_sort_by_length_with_unknown_last() {
-        // Колонки Функций: Имя (без регистра) | Старт (по адресу) | Длина —
-        // известные по возрастанию, `None` в конце. Направление задаёт
-        // виджет, переворачивая порядок целиком.
+    fn function_rows_sort_by_name_ignoring_case_and_by_start() {
+        // Колонки Функций: Имя (без регистра, ничьи — по адресу) | Старт (по
+        // адресу). Направление задаёт виджет, переворачивая порядок целиком.
         let rows = vec![
-            frow("b", ".text", 0x2000, Some(0x40)),
-            frow("A", ".text", 0x1000, None),
-            frow("c", ".aaz2", 0x9000, Some(0x10)),
-            frow("d", ".text", 0x0800, None),
+            frow("b", ".text", 0x2000),
+            frow("A", ".text", 0x1000),
+            frow("c", ".aaz2", 0x9000),
+            frow("d", ".text", 0x0800),
+            frow("B", ".text", 0x0400),
         ];
-        assert_eq!(order_by(&rows, FN_COL_NAME), vec![1, 0, 2, 3], "name, case-insensitive");
-        assert_eq!(order_by(&rows, FN_COL_START), vec![3, 1, 0, 2], "start by address");
-        assert_eq!(order_by(&rows, FN_COL_LENGTH), vec![2, 0, 3, 1], "known first, unknown last");
+        assert_eq!(order_by(&rows, FN_COL_NAME), vec![1, 4, 0, 2, 3], "name, case-insensitive");
+        assert_eq!(order_by(&rows, FN_COL_START), vec![4, 3, 1, 0, 2], "start by address");
+    }
+
+    #[test]
+    fn function_columns_are_name_and_start() {
+        // Владелец (A11): «от Длины особо толку нет» — Имя | Старт. Имя
+        // тянется и не уже 140 (в узкой панели схлопывалась в ноль), Старт —
+        // моно, вправо, не уже VA образа; обе сортируемые, ни одной скрываемой.
+        let ctx = egui::Context::default();
+        let theme = crate::theme::table_theme();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let cols = function_columns(ui, &theme, Locale::Ru, 64);
+            let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, [Locale::Ru.t(Key::ColName), Locale::Ru.t(Key::ColStart)]);
+            assert!(!names.iter().any(|n| *n == "Длина" || *n == "Length"), "{names:?}");
+            for c in &cols {
+                assert!(c.sortable, "{}: the header is the sort control", c.name);
+                assert!(!c.hideable, "{}: no column menu", c.name);
+            }
+            assert!(matches!(cols[FN_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
+            assert_eq!(cols[FN_COL_NAME].min, 140.0);
+            assert!(
+                cols[FN_COL_START].mono && cols[FN_COL_START].align == egui_vtable::Align::Right
+            );
+            let glyph = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font_mono, '0'));
+            assert!(cols[FN_COL_START].min >= glyph * 16.0, "16 hex digits on x64");
+            let x86 = function_columns(ui, &theme, Locale::En, 32);
+            assert!(x86[FN_COL_START].min < cols[FN_COL_START].min, "8 digits on x86");
+            assert_eq!(x86[FN_COL_START].name, "Start");
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
     fn function_rows_match_name_or_hex() {
         // Фильтр уже нормализован (`normalize_filter`): имя, hex VA или hex
         // RVA без регистра; сегмент в таблице не ищется.
-        let row = frow("Parse_Header", ".aaz2", 0x9000, None);
+        let row = frow("Parse_Header", ".aaz2", 0x9000);
         assert!(row.matches("parse_"));
         assert!(row.matches("9000"), "rva");
         assert!(row.matches("140009000"), "va");
@@ -431,22 +430,23 @@ mod tests {
     }
 
     #[test]
-    fn function_cells_print_the_va_by_image_bits_and_the_length_in_hex() {
+    fn function_cells_print_the_name_and_the_va_by_image_bits() {
         let mut out = String::from("stale");
-        let x64 = frow("main", ".text", 0x1000, Some(0x2A));
+        let x64 = frow("main", ".text", 0x1000);
         x64.cell(FN_COL_NAME, &mut out);
         assert_eq!(out, "main");
         x64.cell(FN_COL_START, &mut out);
         assert_eq!(out, "0000000140001000", "16 hex digits for a 64-bit image");
-        x64.cell(FN_COL_LENGTH, &mut out);
-        assert_eq!(out, "2A");
+        assert!(x64.cell_style(FN_COL_NAME).is_none(), "the name keeps the theme colour");
+        assert!(x64.cell_style(FN_COL_START).is_some_and(|s| s.fg.is_some()), "VA dimmed");
+        // Колонки, которых нет (бывшая Длина), — пустая ячейка, не паника.
+        x64.cell(2, &mut out);
+        assert_eq!(out, "");
 
         let x86 = crate::view::FunctionRow::folded(0x40_1000, 0x40_0000, Some("f"), None, None)
             .with_bits(32);
         x86.cell(FN_COL_START, &mut out);
         assert_eq!(out, "00401000", "8 hex digits for a 32-bit image");
-        x86.cell(FN_COL_LENGTH, &mut out);
-        assert_eq!(out, "—", "unknown length");
     }
 
     #[test]
@@ -470,19 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn functions_rows_version_tracks_lengths_only_when_sorting_by_length() {
-        // A3-инвариант: снимки x86-образа заполняют длины по одной, и без
-        // этой оговорки автоанализ пересортировывал бы таблицу каждый кадр.
-        let by_start = Some((FN_COL_START, true));
-        let by_len = Some((FN_COL_LENGTH, false));
-        assert_eq!(functions_rows_version(7, 0, by_start), functions_rows_version(7, 5, by_start));
-        assert_eq!(functions_rows_version(7, 0, None), functions_rows_version(7, 5, None));
-        assert_ne!(functions_rows_version(7, 0, by_len), functions_rows_version(7, 5, by_len));
-        assert_ne!(functions_rows_version(7, 5, by_start), functions_rows_version(8, 5, by_start));
-        assert_ne!(functions_rows_version(7, 5, by_len), functions_rows_version(8, 5, by_len));
-    }
-
-    #[test]
     fn virtual_tables_have_their_own_row_height_and_the_hex_pane_keeps_its_rhythm() {
         // Все таблицы на `virtual_table` — 20 px (умолчание `egui-vtable`);
         // Hex до `egui-hex` — прежние 22 px под заголовком той же высоты.
@@ -495,9 +482,9 @@ mod tests {
     #[test]
     fn shown_count_is_cached_per_key_and_image_tables_default_to_the_old_sorts() {
         let rows = vec![
-            frow("alpha", ".text", 0x2000, None),
-            frow("beta", ".text", 0x1000, None),
-            frow("gamma", ".text", 0x3000, None),
+            frow("alpha", ".text", 0x2000),
+            frow("beta", ".text", 0x1000),
+            frow("gamma", ".text", 0x3000),
         ];
         let t = ImageTables::default();
         assert_eq!(t.functions.sort(), Some((FN_COL_START, true)), "как до A8: по старту");
@@ -511,7 +498,7 @@ mod tests {
         assert_eq!(shown.get(&rows, 1, "bet"), 1);
         // Тот же ключ — из кэша: строки могут измениться под ним только
         // вместе с версией, поэтому подмена без версии не пересчитывается.
-        let other = vec![frow("x", ".text", 0x1000, None)];
+        let other = vec![frow("x", ".text", 0x1000)];
         assert_eq!(shown.get(&other, 1, "bet"), 1, "same (version, filter) → cached count");
         assert_eq!(shown.get(&other, 2, "bet"), 0, "new version → recounted");
     }
