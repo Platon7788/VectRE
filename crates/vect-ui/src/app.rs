@@ -33,9 +33,10 @@ use crate::theme::{
 };
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
+use crate::tools::CatalogCtx;
 use crate::view::{HexRow, LoadState, ViewState, is_scratch, layout_cfg};
-use crate::vtable::{ImageTables, SegmentRow, SortSpec, section_has_va};
-use crate::windows::{WindowSpec, fill_body, tool_window};
+use crate::vtable::{ImageTables, SegmentRow, section_has_va};
+use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, Worker};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
@@ -177,18 +178,14 @@ pub struct App {
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
-    /// Состояние таблиц Сегментов и Функций на образ (сортировка, прокрутка,
-    /// выделение): вкладки его не делят; закрытие вкладки его отпускает.
+    /// Состояние таблиц образа — Сегменты, Функции, Импорты (со свёрнутыми
+    /// DLL), Экспорты, Типы: сортировка, прокрутка, выделение. Вкладки его
+    /// не делят; закрытие вкладки его отпускает.
     tables: HashMap<u64, ImageTables>,
     import_filter: String,
-    import_sort: SortSpec,
-    import_collapsed: HashMap<u64, HashSet<String>>,
-    selected_import: Option<u64>,
     export_filter: String,
-    export_sort: SortSpec,
-    selected_export: Option<u64>,
     type_filter: String,
-    type_sort: SortSpec,
+    /// Тип, чьё определение показывает окно Типов.
     selected_type: Option<u32>,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
@@ -297,14 +294,8 @@ impl App {
             function_filter: String::new(),
             tables: HashMap::new(),
             import_filter: String::new(),
-            import_sort: SortSpec::new(0, true),
-            import_collapsed: HashMap::new(),
-            selected_import: None,
             export_filter: String::new(),
-            export_sort: SortSpec::new(0, true),
-            selected_export: None,
             type_filter: String::new(),
-            type_sort: SortSpec::new(0, true),
             selected_type: None,
             image_entry: HashMap::new(),
             checksum_warning: None,
@@ -697,9 +688,6 @@ impl App {
             CONSOLE_WINDOW,
         )
         .show(&ctx, |ui| {
-            // Pin the body to the remaining window so resize grows the
-            // log/empty area, not a dead strip of chrome under a short pane.
-            fill_body(ui);
             crate::console::show(ui, tokens, &mut self.console_state, locale, autosave_logs);
         });
     }
@@ -758,7 +746,6 @@ impl App {
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
         tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
             .show(&ctx, |ui| {
-                fill_body(ui);
                 graph_pane(ui, &self.view, locale, &mut click, analysis_open);
             });
         if let Some(start) = click {
@@ -786,7 +773,6 @@ impl App {
         };
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
         tool_window("vect_c_v1", &title, ICON_CODE, &mut self.c_open, C_WINDOW).show(&ctx, |ui| {
-            fill_body(ui);
             c_pane(ui, &self.view, locale, &mut click, analysis_open);
         });
         if let Some(line) = click
@@ -812,7 +798,6 @@ impl App {
             HEX_WINDOW,
         )
         .show(&ctx, |ui| {
-            fill_body(ui);
             hex_pane(ui, &self.view, locale, &mut click, analysis_open);
         });
         if let Some(addr) = click {
@@ -834,27 +819,33 @@ impl App {
             &mut self.xrefs_open,
             XREFS_WINDOW,
         )
-        .show(&ctx, |ui| {
-            fill_body(ui);
-            match self.view.current_snapshot() {
-                None | Some(LoadState::Loading) => {
-                    ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                }
-                Some(LoadState::Failed(err)) => {
-                    ui.label(RichText::new(err).color(danger()));
-                }
-                Some(LoadState::Ready(snap)) => {
-                    let from = snap.xrefs_from.clone();
-                    let to = snap.xrefs_to.clone();
-                    ui.columns(2, |cols| {
-                        xref_side(&mut cols[0], locale.t(Key::XrefsFrom), &from, &mut clicked);
-                        xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
-                    });
-                }
+        .show(&ctx, |ui| match self.view.current_snapshot() {
+            None | Some(LoadState::Loading) => {
+                ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+            }
+            Some(LoadState::Failed(err)) => {
+                ui.label(RichText::new(err).color(danger()));
+            }
+            Some(LoadState::Ready(snap)) => {
+                let from = snap.xrefs_from.clone();
+                let to = snap.xrefs_to.clone();
+                ui.columns(2, |cols| {
+                    xref_side(&mut cols[0], locale.t(Key::XrefsFrom), &from, &mut clicked);
+                    xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
+                });
             }
         });
         if let Some(rva) = clicked {
             let _ = self.view.select_function(rva);
+        }
+    }
+
+    /// Общее для трёх каталожных окон за кадр.
+    fn catalog_ctx(&self) -> CatalogCtx {
+        CatalogCtx {
+            locale: self.locale(),
+            bits: self.va_bits(),
+            analysis_open: self.sample_analysis_open(self.view.current_tab()),
         }
     }
 
@@ -863,54 +854,25 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let bits = self.va_bits();
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        let collapsed = self
-            .view
-            .current_tab()
-            .and_then(|id| self.import_collapsed.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        let mut filter = std::mem::take(&mut self.import_filter);
-        let mut sort = self.import_sort;
-        let selected = self.selected_import;
-        let mut out = crate::tools::ImportsOut::default();
+        let cx = self.catalog_ctx();
+        let mut jump = None;
         tool_window(
             "vect_imports_v1",
-            locale.t(Key::PaneImports),
+            cx.locale.t(Key::PaneImports),
             ICON_DOWNLOAD,
             &mut self.imports_open,
             IMPORTS_WINDOW,
         )
         .show(&ctx, |ui| {
-            fill_body(ui);
-            out = crate::tools::imports_pane(
+            jump = crate::tools::imports_pane(
                 ui,
-                locale,
-                bits,
-                analysis_open,
-                self.view.current_imports(),
-                &mut filter,
-                &mut sort,
-                &collapsed,
-                selected,
+                &cx,
+                &self.view,
+                &mut self.import_filter,
+                &mut self.tables,
             );
         });
-        self.import_filter = filter;
-        self.import_sort = sort;
-        if let Some(lib) = out.toggle_lib
-            && let Some(id) = self.view.current_tab()
-        {
-            let set = self.import_collapsed.entry(id).or_default();
-            if !set.remove(&lib) {
-                set.insert(lib);
-            }
-        }
-        if let Some(addr) = out.selected {
-            self.selected_import = Some(addr);
-        }
-        if let Some(addr) = out.jump {
+        if let Some(addr) = jump {
             self.jump_to_va(addr);
         }
     }
@@ -920,39 +882,25 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let bits = self.va_bits();
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        let mut filter = std::mem::take(&mut self.export_filter);
-        let mut sort = self.export_sort;
-        let selected = self.selected_export;
-        let mut out = crate::tools::ExportsOut::default();
+        let cx = self.catalog_ctx();
+        let mut jump = None;
         tool_window(
             "vect_exports_v1",
-            locale.t(Key::PaneExports),
+            cx.locale.t(Key::PaneExports),
             ICON_UPLOAD,
             &mut self.exports_open,
             EXPORTS_WINDOW,
         )
         .show(&ctx, |ui| {
-            fill_body(ui);
-            out = crate::tools::exports_pane(
+            jump = crate::tools::exports_pane(
                 ui,
-                locale,
-                bits,
-                analysis_open,
-                self.view.current_exports(),
-                &mut filter,
-                &mut sort,
-                selected,
+                &cx,
+                &self.view,
+                &mut self.export_filter,
+                &mut self.tables,
             );
         });
-        self.export_filter = filter;
-        self.export_sort = sort;
-        if let Some(addr) = out.selected {
-            self.selected_export = Some(addr);
-        }
-        if let Some(addr) = out.jump {
+        if let Some(addr) = jump {
             self.jump_to_va(addr);
         }
     }
@@ -962,36 +910,24 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        let mut filter = std::mem::take(&mut self.type_filter);
-        let mut sort = self.type_sort;
-        let selected = self.selected_type;
-        let mut out = crate::tools::TypesOut::default();
+        let cx = self.catalog_ctx();
         tool_window(
             "vect_types_v1",
-            locale.t(Key::PaneLocalTypes),
+            cx.locale.t(Key::PaneLocalTypes),
             ICON_DATA_OBJECT,
             &mut self.types_open,
             TYPES_WINDOW,
         )
         .show(&ctx, |ui| {
-            fill_body(ui);
-            out = crate::tools::types_pane(
+            crate::tools::types_pane(
                 ui,
-                locale,
-                analysis_open,
-                self.view.current_types(),
-                &mut filter,
-                &mut sort,
-                selected,
+                &cx,
+                &self.view,
+                &mut self.type_filter,
+                &mut self.tables,
+                &mut self.selected_type,
             );
         });
-        self.type_filter = filter;
-        self.type_sort = sort;
-        if let Some(id) = out.selected {
-            self.selected_type = Some(id);
-        }
     }
 
     fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
@@ -1321,7 +1257,6 @@ impl App {
             SEARCH_WINDOW,
         )
         .show(&ctx, |ui| {
-            fill_body(ui);
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("search_modal_mode")
                     .selected_text(search_mode_label(locale, self.search_mode))
@@ -1962,7 +1897,6 @@ impl App {
         let mut open = true;
         tool_window("vect_rename_v1", loc.t(Key::RenameTitle), ICON_EDIT, &mut open, RENAME_WINDOW)
             .show(&ctx, |ui| {
-                fill_body(ui);
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut state.text)
                         .desired_width(f32::INFINITY)
@@ -2131,7 +2065,7 @@ impl App {
                     tables.functions.set_filter(&filter);
                     tables.synced_rva = None;
                 }
-                let shown = tables.shown_count(rows, rows_version, &filter);
+                let shown = tables.functions_shown.get(rows, rows_version, &filter);
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
                 let field = crate::vtable::filter_bar(
@@ -2462,7 +2396,6 @@ impl App {
         self.doc_requested.retain(|(img, _)| *img != id);
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
-        self.import_collapsed.remove(&id);
         self.tables.remove(&id);
         if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
             self.sample_offer = None;
@@ -5361,15 +5294,30 @@ mod tests {
                     .into(),
             }]),
         );
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
+        let ctx = shell_ctx();
+        // Первый кадр новой `Area` — sizing pass с невидимым painter'ом.
+        let _ = frame(&mut app, &ctx);
+        let texts = painted_texts(&frame(&mut app, &ctx));
         assert!(app.imports_open && app.exports_open && app.types_open);
+        // Три таблицы на `virtual_table` рисуют строки через каркас: группа
+        // DLL со счётчиком и её член с отступом, экспорт с подписью входа,
+        // тип с размером и его определение.
+        for t in [
+            "KERNEL32.dll  (1)",
+            "  GetProcAddress",
+            "DriverEntry",
+            "[main entry]",
+            "point",
+            "00000008",
+            "00000000 struct point  // sizeof=0x8",
+        ] {
+            assert!(texts.iter().any(|s| s == t), "{t:?} painted: {texts:?}");
+        }
+        let tables = &app.tables[&crate::SCRATCH_IMAGE_ID];
+        assert_eq!(tables.imports.sort(), Some((crate::catalog_rows::IMP_COL_IAT, true)));
+        assert_eq!(tables.imports.filter(), "", "the Imports widget never filters");
+        assert_eq!(app.selected_type, Some(1), "the first type is selected");
+        assert_eq!(tables.types.selected().collect::<Vec<_>>(), vec![0]);
     }
 
     /// Глиф заголовка окна C в кадре — окно нарисовано.

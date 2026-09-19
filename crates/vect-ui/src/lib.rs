@@ -11,6 +11,7 @@
 
 mod analysis;
 mod app;
+mod catalog_rows;
 mod chrome;
 mod confirm;
 mod console;

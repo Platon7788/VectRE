@@ -9,7 +9,7 @@
 
 use egui::{FontFamily, FontId, Ui};
 use egui_material_icons::MaterialIcon;
-use egui_window::WindowPanel;
+use egui_window::{WindowPanel, WindowResponse};
 
 /// Размер шрифта заголовка — как у модалок (`modal::MODAL_TITLE_TEXT_SIZE`),
 /// чтобы окна и диалоги читались одним семейством.
@@ -66,30 +66,54 @@ pub(crate) fn tool_window<'a>(
     icon: MaterialIcon,
     open: &'a mut bool,
     spec: WindowSpec,
-) -> WindowPanel<'a> {
-    WindowPanel::new(id)
-        .title(title)
-        // Глиф Material: шрифт иконок стоит младшим fallback семейства
-        // `Proportional` (`egui_material_icons::initialize`), которым
-        // крейт и рисует иконку.
-        .icon(icon.codepoint)
-        .title_font(FontId::new(TITLE_TEXT_SIZE, FontFamily::Name(vect_theme::UI_STRONG.into())))
-        .open(open)
-        .draggable(true)
-        .closable(true)
-        .resizable(spec.resizable)
-        .collapsible(spec.collapsible)
-        .default_pos(spec.default_pos)
-        .default_size(spec.default_size)
-        .min_size(spec.min_size)
-        .max_size(spec.max_size)
+) -> ToolWindow<'a> {
+    ToolWindow(
+        WindowPanel::new(id)
+            .title(title)
+            // Глиф Material: шрифт иконок стоит младшим fallback семейства
+            // `Proportional` (`egui_material_icons::initialize`), которым
+            // крейт и рисует иконку.
+            .icon(icon.codepoint)
+            .title_font(FontId::new(
+                TITLE_TEXT_SIZE,
+                FontFamily::Name(vect_theme::UI_STRONG.into()),
+            ))
+            .open(open)
+            .draggable(true)
+            .closable(true)
+            .resizable(spec.resizable)
+            .collapsible(spec.collapsible)
+            .default_pos(spec.default_pos)
+            .default_size(spec.default_size)
+            .min_size(spec.min_size)
+            .max_size(spec.max_size),
+    )
+}
+
+/// Рама окна вместе с прелюдией тела: единственный путь показать окно —
+/// [`Self::show`], и прелюдия ([`fill_body`]) не может быть забыта на одном
+/// из окон (забытая тихо вернула бы рисование поверх листинга).
+pub(crate) struct ToolWindow<'a>(WindowPanel<'a>);
+
+impl ToolWindow<'_> {
+    /// Нарисовать окно; `body` — его содержимое после прелюдии.
+    pub(crate) fn show<R>(
+        self,
+        ctx: &egui::Context,
+        body: impl FnOnce(&mut Ui) -> R,
+    ) -> WindowResponse<R> {
+        self.0.show(ctx, |ui| {
+            fill_body(ui);
+            body(ui)
+        })
+    }
 }
 
 /// Начало тела окна. Содержимое режется по телу — крейт своего clip не
 /// ставит, и таблица шире окна рисовалась бы поверх листинга (`egui::Window`
 /// резал через `Resize`). И занимает всё тело, чтобы ресайз растил панель, а
 /// не оставлял мёртвую полосу под коротким содержимым.
-pub(crate) fn fill_body(ui: &mut Ui) {
+fn fill_body(ui: &mut Ui) {
     ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
     ui.set_min_size(ui.available_size());
 }
@@ -129,10 +153,10 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
+            // Прелюдию тела (clip + min size) ставит сама обёртка.
             tool_window("vect_window_test", "Console", ICON_TERMINAL, open, SPEC).show(
                 ui.ctx(),
                 |ui| {
-                    fill_body(ui);
                     ui.label("body");
                     // Шире окна (400): без clip рисовалось бы поверх соседей.
                     let (rect, _) =
@@ -198,17 +222,31 @@ mod tests {
         let mut open = true;
         let _ = frame(&ctx, &mut open, vec![], 0.0);
         let shapes = frame(&ctx, &mut open, vec![], 1.0);
-        // Крестик крейта — два красных отрезка; кликают в середину первого.
-        let red = egui::Color32::from_rgb(220, 90, 90);
-        let cross = shapes
+        // Крестик — отрезки в правых 40 px заголовка (цвет и размер — дело
+        // крейта; окно не сворачиваемое, других отрезков там нет); кликают
+        // в их общий центр.
+        let window = egui::Rect::from_min_size(SPEC.default_pos.into(), SPEC.default_size.into());
+        let corner = egui::Rect::from_min_max(
+            egui::pos2(window.right() - 40.0, window.top()),
+            egui::pos2(window.right(), window.top() + 30.0),
+        );
+        let points: Vec<egui::Pos2> = shapes
             .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::LineSegment { points, stroke } if stroke.color == red => {
-                    Some(points[0].lerp(points[1], 0.5))
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if points.iter().all(|p| corner.contains(*p)) =>
+                {
+                    Some(points)
                 }
                 _ => None,
             })
-            .expect("the red close cross is painted");
+            .flatten()
+            .copied()
+            .collect();
+        assert!(points.len() >= 4, "two segments of the close cross: {points:?}");
+        let cross =
+            points.iter().fold(egui::Vec2::ZERO, |acc, p| acc + p.to_vec2()) / points.len() as f32;
+        let cross = egui::Pos2::ZERO + cross;
         let modifiers = egui::Modifiers::default();
         let press = egui::Event::PointerButton {
             pos: cross,

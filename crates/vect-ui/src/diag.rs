@@ -31,7 +31,7 @@ use egui_material_icons::icons::ICON_BUG_REPORT;
 use sysinfo::{Pid, ProcessesToUpdate, System, get_current_pid};
 use vect_theme::{Rgba8, Tokens};
 
-use crate::windows::{WindowSpec, fill_body, tool_window};
+use crate::windows::{WindowSpec, tool_window};
 
 /// How many frame samples the graph keeps (~4 s at 60 fps).
 const FRAME_HISTORY: usize = 240;
@@ -343,7 +343,6 @@ impl Diagnostics {
             spec,
         )
         .show(ctx, |ui| {
-            fill_body(ui);
             ui.set_width(OVERLAY_W - 20.0);
             self.header_row(ui, tokens);
             ui.add_space(4.0);

@@ -346,6 +346,10 @@ pub struct ViewState {
     imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
     exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
     types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
+    /// Версия каталога образа (импорты, экспорты, типы): растёт на каждую
+    /// загрузку, готовность и ошибку — таблицы каталожных окон пересобирают
+    /// свой индекс только по ней.
+    catalog_version: BTreeMap<u64, u64>,
     /// Статус-строка: [`ViewStatus::NotInProject`] после клика по импорту вне проекта.
     status: Option<ViewStatus>,
 }
@@ -639,10 +643,21 @@ impl ViewState {
         self.functions.get(&image_id)
     }
 
+    /// Версия каталога образа (см. поле). `0`, пока каталог не запрашивали.
+    pub fn catalog_version(&self, image_id: u64) -> u64 {
+        self.catalog_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    fn touch_catalog(&mut self, image_id: u64) {
+        let v = self.catalog_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
+    }
+
     pub fn set_catalog_loading(&mut self, image_id: u64) {
         self.imports.insert(image_id, LoadState::Loading);
         self.exports.insert(image_id, LoadState::Loading);
         self.types.insert(image_id, LoadState::Loading);
+        self.touch_catalog(image_id);
     }
 
     pub fn set_catalog(
@@ -661,6 +676,7 @@ impl ViewState {
                 Err(err) => LoadState::Failed(err),
             },
         );
+        self.touch_catalog(image_id);
     }
 
     pub fn set_catalog_failed(&mut self, image_id: u64, err: impl Into<String>) {
@@ -668,6 +684,7 @@ impl ViewState {
         self.imports.insert(image_id, LoadState::Failed(err.clone()));
         self.exports.insert(image_id, LoadState::Failed(err.clone()));
         self.types.insert(image_id, LoadState::Failed(err));
+        self.touch_catalog(image_id);
     }
 
     pub fn imports_of(&self, image_id: u64) -> Option<&LoadState<Vec<ImportRow>>> {

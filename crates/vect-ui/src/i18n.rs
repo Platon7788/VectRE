@@ -289,8 +289,8 @@ pub enum Key {
     RenameHint,
     RenameApply,
     RenameCancel,
+    ColIat,
     ColOrdinal,
-    ColLibrary,
     ColSize,
     TableFilterHint,
     ImportsEmpty,
@@ -300,8 +300,6 @@ pub enum Key {
     ExportsLoading,
     TypesLoading,
     MainEntry,
-    ImportsJumpHint,
-    ExportsJumpHint,
     TypesDefEmpty,
 }
 
@@ -494,8 +492,8 @@ impl Key {
         Self::RenameHint,
         Self::RenameApply,
         Self::RenameCancel,
+        Self::ColIat,
         Self::ColOrdinal,
-        Self::ColLibrary,
         Self::ColSize,
         Self::TableFilterHint,
         Self::ImportsEmpty,
@@ -505,8 +503,6 @@ impl Key {
         Self::ExportsLoading,
         Self::TypesLoading,
         Self::MainEntry,
-        Self::ImportsJumpHint,
-        Self::ExportsJumpHint,
         Self::TypesDefEmpty,
     ];
 
@@ -779,8 +775,8 @@ impl Key {
             Self::RenameHint => ("F2 / двойной клик — переименовать", "F2 / double-click — rename"),
             Self::RenameApply => ("Применить", "Apply"),
             Self::RenameCancel => ("Отмена", "Cancel"),
+            Self::ColIat => ("IAT", "IAT"),
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
-            Self::ColLibrary => ("БИБЛИОТЕКА", "LIBRARY"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
             Self::TableFilterHint => ("фильтр…", "Filter"),
             Self::ImportsEmpty => ("Нет импортов", "No imports"),
@@ -792,8 +788,6 @@ impl Key {
             Self::ExportsLoading => ("чтение экспортов…", "reading exports…"),
             Self::TypesLoading => ("чтение типов…", "reading types…"),
             Self::MainEntry => ("[main entry]", "[main entry]"),
-            Self::ImportsJumpHint => ("Перейти к ячейке IAT", "Go to IAT slot"),
-            Self::ExportsJumpHint => ("Перейти к экспорту", "Go to export"),
             Self::TypesDefEmpty => ("Выберите тип", "Select a type"),
         }
     }
@@ -849,7 +843,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 199);
+        assert_eq!(Key::ALL.len(), 197);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

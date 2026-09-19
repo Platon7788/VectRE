@@ -500,8 +500,10 @@ fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
     let mut view = ViewState::new();
     view.add_scratch(tab(1, "foo.exe", 0x1400_0000));
     assert!(view.needs_catalog_load(1));
+    assert_eq!(view.catalog_version(1), 0, "never requested");
     view.set_catalog_loading(1);
     assert!(!view.needs_catalog_load(1));
+    assert_eq!(view.catalog_version(1), 1, "every catalog state bumps the version");
     view.set_catalog(
         1,
         vec![ImportRow {
@@ -539,12 +541,17 @@ fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
         Some(LoadState::Ready(rows)) => assert_eq!(rows[0].name, "point"),
         other => panic!("{other:?}"),
     }
+    assert_eq!(view.catalog_version(1), 2);
     view.set_catalog(1, vec![], vec![], Err("pdb: truncated".into()));
     assert!(matches!(view.current_types(), Some(LoadState::Failed(_))));
     assert!(matches!(view.current_imports(), Some(LoadState::Ready(r)) if r.is_empty()));
+    assert_eq!(view.catalog_version(1), 3);
+    view.set_catalog_failed(1, "boom");
+    assert_eq!(view.catalog_version(1), 4);
     view.add_scratch(tab(2, "bar.exe", 0x1800_0000));
     assert!(view.current_imports().is_none());
     assert!(view.needs_catalog_load(2));
+    assert_eq!(view.catalog_version(2), 0, "per image");
 }
 
 #[test]

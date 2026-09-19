@@ -1,45 +1,24 @@
-//! Таблицы: Сегменты и Функции — на [`egui_vtable::virtual_table`] (строки
-//! отдают ячейки через [`TableRow`], индекс фильтра/сортировки кэширует сам
-//! виджет); Импорты / Экспорты / Типы / Hex — пока на
-//! [`egui_extras::TableBuilder`] с индексами из `filter_sort_*` (A8b).
-//! Никогда — по виджету на символ.
+//! Таблицы на [`egui_vtable::virtual_table`]: Сегменты и Функции — здесь
+//! (строки отдают ячейки через [`TableRow`], индекс фильтра/сортировки
+//! кэширует сам виджет), Импорты / Экспорты / Типы — в
+//! [`crate::catalog_rows`]; общие для всех конфиг, поле фильтра и состояние
+//! таблиц образа — здесь. Hex — пока на [`egui_extras::TableBuilder`] до
+//! `egui-hex` владельца. Никогда — по виджету на символ.
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-use egui::{Align, Color32, Layout, Margin, RichText, Sense, Ui};
-use egui_material_icons::icons::{ICON_ARROW_DROP_DOWN, ICON_ARROW_DROP_UP, ICON_SEARCH};
+use egui::{Color32, Margin, Ui};
+use egui_material_icons::icons::ICON_SEARCH;
 use egui_vtable::{
     Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState, TableTheme,
 };
 
+use crate::catalog_rows::{EXP_COL_NAME, IMP_COL_IAT, ImportsList, TYPE_COL_NAME};
 use crate::i18n::{Key, Locale};
 use crate::sample_probe::SectionInfo;
 use crate::theme::muted;
-use crate::view::{ExportRow, FunctionRow, ImportRow, TypeRow};
-
-/// Column index + direction. Clicking the same column flips direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SortSpec {
-    pub col: u8,
-    pub asc: bool,
-}
-
-impl SortSpec {
-    #[must_use]
-    pub const fn new(col: u8, asc: bool) -> Self {
-        Self { col, asc }
-    }
-
-    pub fn toggle(&mut self, col: u8) {
-        if self.col == col {
-            self.asc = !self.asc;
-        } else {
-            self.col = col;
-            self.asc = true;
-        }
-    }
-}
+use crate::view::FunctionRow;
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
 /// the needle).
@@ -57,23 +36,24 @@ pub fn normalize_filter(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Высота строки таблиц на `virtual_table` (Сегменты / Функции): умолчание
-/// `egui-vtable`, как в демо владельца; шапка виджета той же высоты.
+/// Высота строки таблиц на `virtual_table`: умолчание `egui-vtable`, как в
+/// демо владельца; шапка виджета той же высоты.
 pub const VT_ROW_H: f32 = 20.0;
-/// Высота строки и заголовка оставшихся `TableBuilder`-таблиц (Импорты /
-/// Экспорты / Типы / Hex) — прежний ритм до их переезда (A8b).
+/// Высота строки и заголовка Hex-панели — единственной таблицы ещё на
+/// `TableBuilder` (до `egui-hex` владельца): её прежний ритм.
 pub const ROW_H: f32 = 22.0;
 pub const HEADER_H: f32 = 22.0;
-/// Ширина полосы прокрутки таблиц и её отступ от содержимого.
+/// Ширина полосы прокрутки Hex-панели и её отступ от содержимого.
 pub const TABLE_BAR_W: f32 = 8.0;
 pub const TABLE_BAR_INNER: f32 = 2.0;
 
-/// Общий стиль таблиц (Секции / Функции / Импорты / Экспорты / Типы):
-/// без зебры, выбранная строка — акцентная заливка, hover — мягкая, строки
-/// без вертикальных зазоров. Полоса прокрутки — не плавающая: она забирает
-/// свою полосу справа (`ScrollStyle::floating = false`), а не ложится поверх
-/// последней колонки; `TableBuilder` вычитает её ширину из доступной всегда,
-/// так что без полосы справа остаётся пустая полоска той же ширины.
+/// Стиль Hex-панели — единственной таблицы ещё на `TableBuilder` (до
+/// `egui-hex` владельца): без зебры, выбранная строка — акцентная заливка,
+/// hover — мягкая, строки без вертикальных зазоров. Полоса прокрутки — не
+/// плавающая: она забирает свою полосу справа (`ScrollStyle::floating =
+/// false`), а не ложится поверх последней колонки; `TableBuilder` вычитает
+/// её ширину из доступной всегда, так что без полосы справа остаётся пустая
+/// полоска той же ширины.
 ///
 /// Радиус захвата рёбер — обратно к умолчанию egui: каркас ставит его в
 /// ширину зазора сплиттеров (10), а `egui_extras` тем же полем расширяет
@@ -103,40 +83,6 @@ pub fn table_style(ui: &mut Ui) {
     sp.scroll.bar_outer_margin = 0.0;
 }
 
-/// Sortable header label: капитель, приглушённо; стрелка сортировки —
-/// иконка, не символ. `spec` is updated when the header is clicked.
-pub fn sort_header(ui: &mut Ui, label: &str, spec: &mut SortSpec, col: u8) {
-    let resp = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let text = ui.add(
-                egui::Label::new(RichText::new(label).size(10.5).color(muted()).strong())
-                    .sense(Sense::click()),
-            );
-            let mut resp = text;
-            if spec.col == col {
-                let icon = if spec.asc { ICON_ARROW_DROP_UP } else { ICON_ARROW_DROP_DOWN };
-                let arrow = ui.add(
-                    egui::Label::new(
-                        RichText::new(icon.codepoint)
-                            .font(egui::FontId::new(14.0, icon.font_family()))
-                            .color(muted()),
-                    )
-                    .sense(Sense::click()),
-                );
-                resp = resp.union(arrow);
-            }
-            resp
-        })
-        .inner;
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if resp.clicked() {
-        spec.toggle(col);
-    }
-}
-
 /// Колонки Функций: Имя | Старт | Длина.
 pub const FN_COL_NAME: usize = 0;
 pub const FN_COL_START: usize = 1;
@@ -159,7 +105,7 @@ fn hex_column_width(ui: &Ui, theme: &TableTheme, digits: usize) -> f32 {
 }
 
 /// Колонка VA/чисел: моноширинная, вправо, не уже `digits` цифр.
-fn hex_column(ui: &Ui, theme: &TableTheme, name: &str, digits: usize) -> ColumnDef {
+pub(crate) fn hex_column(ui: &Ui, theme: &TableTheme, name: &str, digits: usize) -> ColumnDef {
     ColumnDef::new(name)
         .align(egui_vtable::Align::Right)
         .mono(true)
@@ -187,8 +133,9 @@ pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> 
     ]
 }
 
-/// Конфиг таблиц Сегментов и Функций: без внешней рамки (она у `pane_box`),
-/// линии между строками, одиночное выделение, клавиатура и Ctrl+C.
+/// Конфиг всех таблиц на `virtual_table`: без внешней рамки (она у
+/// `pane_box` или у рамы окна), линии между строками, одиночное выделение,
+/// клавиатура и Ctrl+C.
 /// Follow-newest выключен: список функций растёт во время discovery, и
 /// таблица не должна уезжать к последней строке. Крейт живой — новые поля
 /// берём из `Default`, а не ломаем сборку.
@@ -222,12 +169,12 @@ pub fn functions_rows_version(
 }
 
 /// Порядок строк без учёта регистра ASCII — без аллокаций на сравнение.
-fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
+pub(crate) fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
     a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 /// Ячейки чисел — приглушённые, имя — цветом темы.
-fn dim_cell() -> Option<CellStyle> {
+pub(crate) fn dim_cell() -> Option<CellStyle> {
     Some(CellStyle { bg: None, fg: Some(muted()) })
 }
 
@@ -330,11 +277,41 @@ impl TableRow for SegmentRow<'_> {
     }
 }
 
-/// Таблицы левой колонки одного образа: сортировка, прокрутка, выделение и
-/// ширины колонок — свои у каждой вкладки; закрытие вкладки их отпускает.
+/// `(версия строк, фильтр) → сколько строк прошло фильтр` — подсказка
+/// `shown / total` поля фильтра; виджет свой индекс наружу не отдаёт.
+#[derive(Debug, Default)]
+pub struct ShownCount(Option<(u64, String, usize)>);
+
+impl ShownCount {
+    /// Сколько строк проходит `filter` (уже нормализованный): без фильтра —
+    /// все; иначе считается один раз на `(rows_version, filter)`.
+    pub fn get<R: TableRow>(&mut self, rows: &[R], rows_version: u64, filter: &str) -> usize {
+        if filter.is_empty() {
+            return rows.len();
+        }
+        if let Some((version, cached, n)) = &self.0
+            && *version == rows_version
+            && cached == filter
+        {
+            return *n;
+        }
+        let n = rows.iter().filter(|r| r.matches(filter)).count();
+        self.0 = Some((rows_version, filter.to_owned(), n));
+        n
+    }
+}
+
+/// Таблицы одного образа — Сегменты, Функции и три каталожных окна:
+/// сортировка, прокрутка, выделение и ширины колонок — свои у каждой
+/// вкладки; закрытие вкладки их отпускает.
 pub struct ImageTables {
     pub segments: TableState,
     pub functions: TableState,
+    pub imports: TableState,
+    pub exports: TableState,
+    pub types: TableState,
+    /// Плоский список Импортов с группами по DLL и свёрнутыми группами.
+    pub imports_list: ImportsList,
     /// Позиция листинга, под которую уже подведено выделение Сегментов —
     /// подводится при смене, не каждый кадр (иначе стрелки в таблице не
     /// работали бы).
@@ -342,69 +319,36 @@ pub struct ImageTables {
     /// Функция, под которую уже подведено выделение Функций
     /// (`replace_selection` + `scroll_to_row` — только при смене выбора).
     pub synced_rva: Option<u64>,
-    /// `(версия строк, фильтр) → сколько строк прошло фильтр` — подсказка
-    /// `shown / total`; виджет свой индекс наружу не отдаёт.
-    shown: Option<(u64, String, usize)>,
+    /// Тип, под который уже подведено выделение Типов.
+    pub synced_type: Option<u32>,
+    pub functions_shown: ShownCount,
+    pub exports_shown: ShownCount,
+    pub types_shown: ShownCount,
 }
 
 impl Default for ImageTables {
     fn default() -> Self {
-        let mut functions = TableState::new();
-        // По умолчанию — по старту, как до A8.
-        functions.set_sort(Some((FN_COL_START, true)));
+        let sorted_by = |col: usize| {
+            let mut state = TableState::new();
+            state.set_sort(Some((col, true)));
+            state
+        };
         Self {
             segments: TableState::new(),
-            functions,
+            // По умолчанию — по старту, как до A8; каталоги — как до A8b.
+            functions: sorted_by(FN_COL_START),
+            imports: sorted_by(IMP_COL_IAT),
+            exports: sorted_by(EXP_COL_NAME),
+            types: sorted_by(TYPE_COL_NAME),
+            imports_list: ImportsList::default(),
             synced_pos: None,
             synced_rva: None,
-            shown: None,
+            synced_type: None,
+            functions_shown: ShownCount::default(),
+            exports_shown: ShownCount::default(),
+            types_shown: ShownCount::default(),
         }
     }
-}
-
-impl ImageTables {
-    /// Сколько строк Функций проходит `filter` (уже нормализованный): без
-    /// фильтра — все; иначе считается один раз на `(rows_version, filter)`.
-    pub fn shown_count(&mut self, rows: &[FunctionRow], rows_version: u64, filter: &str) -> usize {
-        if filter.is_empty() {
-            return rows.len();
-        }
-        if let Some((version, cached, n)) = &self.shown
-            && *version == rows_version
-            && cached == filter
-        {
-            return *n;
-        }
-        let n = rows.iter().filter(|r| r.matches(filter)).count();
-        self.shown = Some((rows_version, filter.to_owned(), n));
-        n
-    }
-}
-
-/// IDA-style bottom filter of the floating tool windows (Imports / Exports /
-/// Types): magnifying glass + live field + `shown / total`.
-pub fn filter_bar_counted(
-    ui: &mut Ui,
-    hint: &str,
-    filter: &mut String,
-    shown: usize,
-    total: usize,
-) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(ICON_SEARCH.codepoint)
-                .font(egui::FontId::new(14.0, ICON_SEARCH.font_family()))
-                .color(muted()),
-        );
-        let count = format!("{shown} / {total}");
-        let count_w = 72.0;
-        let edit_w = (ui.available_width() - count_w).max(72.0);
-        ui.add(egui::TextEdit::singleline(filter).hint_text(hint).desired_width(edit_w));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(count).size(11.0).color(muted()));
-        });
-    });
 }
 
 /// Отступ поля фильтра от рамки блока.
@@ -439,163 +383,9 @@ pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Respons
         .inner
 }
 
-/// Visible row in a grouped Imports table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImportVis {
-    Group { library: String, count: usize },
-    Item(usize),
-}
-
-/// Filter + sort + group imports. `shown` is the number of matching **items**.
-#[must_use]
-pub fn flatten_imports(
-    rows: &[ImportRow],
-    filter: &str,
-    sort: SortSpec,
-    collapsed: &std::collections::HashSet<String>,
-) -> (Vec<ImportVis>, usize) {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&r.library, &needle)
-                || filter_matches(&format!("{:x}", r.iat_addr), &needle)
-                || filter_matches(&format!("{:X}", r.iat_addr), &needle)
-                || r.ordinal.is_some_and(|o| o.to_string().contains(&needle))
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    idxs.sort_by(|&a, &b| cmp_import(&rows[a], &rows[b], sort));
-
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for i in idxs {
-        let lib = rows[i].library.clone();
-        match groups.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(&lib)) {
-            Some((_, items)) => items.push(i),
-            None => groups.push((lib, vec![i])),
-        }
-    }
-    groups.sort_by(|(a, ai), (b, bi)| match sort.col {
-        3 => cmp_str(a, b, sort.asc),
-        0 => {
-            let aa = ai.first().map(|&i| rows[i].iat_addr).unwrap_or(0);
-            let bb = bi.first().map(|&i| rows[i].iat_addr).unwrap_or(0);
-            cmp_ord(&aa, &bb, sort.asc)
-        }
-        _ => cmp_str(a, b, true),
-    });
-
-    let shown = groups.iter().map(|(_, items)| items.len()).sum();
-    let mut out = Vec::with_capacity(shown + groups.len());
-    for (lib, items) in groups {
-        let count = items.len();
-        let expanded = !collapsed.contains(&lib) || !needle.is_empty();
-        out.push(ImportVis::Group { library: lib, count });
-        if expanded {
-            for i in items {
-                out.push(ImportVis::Item(i));
-            }
-        }
-    }
-    (out, shown)
-}
-
-fn cmp_import(a: &ImportRow, b: &ImportRow, sort: SortSpec) -> std::cmp::Ordering {
-    let ord = match sort.col {
-        0 => a.iat_addr.cmp(&b.iat_addr),
-        1 => a.ordinal.unwrap_or(u16::MAX).cmp(&b.ordinal.unwrap_or(u16::MAX)),
-        2 => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
-        3 => a.library.to_ascii_lowercase().cmp(&b.library.to_ascii_lowercase()),
-        _ => a.iat_addr.cmp(&b.iat_addr),
-    };
-    if sort.asc { ord } else { ord.reverse() }
-}
-
-/// Filtered + sorted export indices.
-#[must_use]
-pub fn filter_sort_exports(rows: &[ExportRow], filter: &str, sort: SortSpec) -> Vec<usize> {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&format!("{:x}", r.addr), &needle)
-                || filter_matches(&format!("{:X}", r.addr), &needle)
-                || r.ordinal.to_string().contains(&needle)
-                || (r.is_entry && filter_matches("main entry", &needle))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    idxs.sort_by(|&a, &b| {
-        let ord = match sort.col {
-            0 => rows[a].name.to_ascii_lowercase().cmp(&rows[b].name.to_ascii_lowercase()),
-            1 => rows[a].addr.cmp(&rows[b].addr),
-            2 => {
-                let ka = if rows[a].is_entry { (0, 0) } else { (1, rows[a].ordinal) };
-                let kb = if rows[b].is_entry { (0, 0) } else { (1, rows[b].ordinal) };
-                ka.cmp(&kb)
-            }
-            _ => rows[a].addr.cmp(&rows[b].addr),
-        };
-        if sort.asc { ord } else { ord.reverse() }
-    });
-    idxs
-}
-
-/// Filtered + sorted local-type indices (Name / Size).
-#[must_use]
-pub fn filter_sort_types(rows: &[TypeRow], filter: &str, sort: SortSpec) -> Vec<usize> {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&format!("{:x}", r.size), &needle)
-                || filter_matches(&format!("{:X}", r.size), &needle)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    idxs.sort_by(|&a, &b| {
-        let ord = match sort.col {
-            0 => rows[a].name.to_ascii_lowercase().cmp(&rows[b].name.to_ascii_lowercase()),
-            1 => rows[a].size.cmp(&rows[b].size),
-            _ => rows[a].name.cmp(&rows[b].name),
-        };
-        if sort.asc { ord } else { ord.reverse() }
-    });
-    idxs
-}
-
-fn cmp_str(a: &str, b: &str, asc: bool) -> std::cmp::Ordering {
-    let ord = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
-    if asc { ord } else { ord.reverse() }
-}
-
-fn cmp_ord<T: Ord>(a: &T, b: &T, asc: bool) -> std::cmp::Ordering {
-    let ord = a.cmp(b);
-    if asc { ord } else { ord.reverse() }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::LocalTypeKind;
-
-    fn imp(addr: u64, name: &str, lib: &str, ord: Option<u16>) -> ImportRow {
-        ImportRow { iat_addr: addr, ordinal: ord, name: name.into(), library: lib.into() }
-    }
-
-    fn exp(name: &str, addr: u64, ordinal: u16, is_entry: bool) -> ExportRow {
-        ExportRow { name: name.into(), addr, ordinal, is_entry }
-    }
 
     fn frow(name: &str, seg: &str, rva: u64, len: Option<u64>) -> crate::view::FunctionRow {
         crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)
@@ -693,10 +483,9 @@ mod tests {
     }
 
     #[test]
-    fn virtual_tables_have_their_own_row_height_and_table_builder_keeps_its_rhythm() {
-        // Сегменты/Функции — 20 px (умолчание `egui-vtable`); оставшиеся
-        // `TableBuilder`-таблицы (Импорты / Экспорты / Типы / Hex) до A8b —
-        // прежние 22 px под заголовком той же высоты.
+    fn virtual_tables_have_their_own_row_height_and_the_hex_pane_keeps_its_rhythm() {
+        // Все таблицы на `virtual_table` — 20 px (умолчание `egui-vtable`);
+        // Hex до `egui-hex` — прежние 22 px под заголовком той же высоты.
         assert_eq!(table_config().row_h, VT_ROW_H);
         assert_eq!(VT_ROW_H, 20.0);
         assert_eq!(ROW_H, 22.0);
@@ -704,22 +493,27 @@ mod tests {
     }
 
     #[test]
-    fn image_tables_count_shown_rows_once_per_key_and_default_to_sort_by_start() {
+    fn shown_count_is_cached_per_key_and_image_tables_default_to_the_old_sorts() {
         let rows = vec![
             frow("alpha", ".text", 0x2000, None),
             frow("beta", ".text", 0x1000, None),
             frow("gamma", ".text", 0x3000, None),
         ];
-        let mut t = ImageTables::default();
+        let t = ImageTables::default();
         assert_eq!(t.functions.sort(), Some((FN_COL_START, true)), "как до A8: по старту");
-        assert_eq!(t.shown_count(&rows, 1, ""), 3, "no filter → total, nothing cached");
-        assert_eq!(t.shown_count(&rows, 1, "a"), 3);
-        assert_eq!(t.shown_count(&rows, 1, "bet"), 1);
+        assert_eq!(t.imports.sort(), Some((IMP_COL_IAT, true)), "как до A8b: по IAT");
+        assert_eq!(t.exports.sort(), Some((EXP_COL_NAME, true)), "по имени");
+        assert_eq!(t.types.sort(), Some((TYPE_COL_NAME, true)), "по имени");
+        assert_eq!(t.segments.sort(), None, "порядок образа");
+        let mut shown = ShownCount::default();
+        assert_eq!(shown.get(&rows, 1, ""), 3, "no filter → total, nothing cached");
+        assert_eq!(shown.get(&rows, 1, "a"), 3);
+        assert_eq!(shown.get(&rows, 1, "bet"), 1);
         // Тот же ключ — из кэша: строки могут измениться под ним только
         // вместе с версией, поэтому подмена без версии не пересчитывается.
         let other = vec![frow("x", ".text", 0x1000, None)];
-        assert_eq!(t.shown_count(&other, 1, "bet"), 1, "same (version, filter) → cached count");
-        assert_eq!(t.shown_count(&other, 2, "bet"), 0, "new version → recounted");
+        assert_eq!(shown.get(&other, 1, "bet"), 1, "same (version, filter) → cached count");
+        assert_eq!(shown.get(&other, 2, "bet"), 0, "new version → recounted");
     }
 
     #[test]
@@ -779,109 +573,9 @@ mod tests {
     }
 
     #[test]
-    fn sort_spec_toggles_same_column_and_resets_on_other() {
-        let mut s = SortSpec::new(0, true);
-        s.toggle(0);
-        assert_eq!(s, SortSpec { col: 0, asc: false });
-        s.toggle(1);
-        assert_eq!(s, SortSpec { col: 1, asc: true });
-    }
-
-    #[test]
     fn filter_is_case_insensitive() {
         assert!(filter_matches("ExAllocatePool", "exalloc"));
         assert!(filter_matches("ntdll.dll", "NTDLL"));
         assert!(!filter_matches("ntdll.dll", "kernel"));
-    }
-
-    #[test]
-    fn flatten_groups_by_library_and_hides_collapsed_children() {
-        let rows = vec![
-            imp(0x10, "A", "ntdll.dll", None),
-            imp(0x20, "B", "KERNEL32.dll", None),
-            imp(0x30, "C", "ntdll.dll", None),
-        ];
-        let empty = std::collections::HashSet::new();
-        let (vis, shown) = flatten_imports(&rows, "", SortSpec::new(3, true), &empty);
-        assert_eq!(shown, 3);
-        let groups: Vec<_> = vis
-            .iter()
-            .filter_map(|v| match v {
-                ImportVis::Group { library, count } => Some((library.as_str(), *count)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(groups, vec![("KERNEL32.dll", 1), ("ntdll.dll", 2)]);
-
-        let collapsed = std::collections::HashSet::from(["ntdll.dll".into()]);
-        let (vis, shown) = flatten_imports(&rows, "", SortSpec::new(3, true), &collapsed);
-        assert_eq!(shown, 3);
-        assert!(
-            vis.iter()
-                .any(|v| matches!(v, ImportVis::Group { library, .. } if library == "ntdll.dll"))
-        );
-        let ntdll_items = vis
-            .iter()
-            .filter(|v| matches!(v, ImportVis::Item(i) if rows[*i].library == "ntdll.dll"))
-            .count();
-        assert_eq!(ntdll_items, 0);
-    }
-
-    #[test]
-    fn flatten_filter_keeps_matching_items_and_expands() {
-        let rows = vec![
-            imp(0x10, "ExAllocatePool", "ntdll.dll", None),
-            imp(0x20, "CreateFileW", "KERNEL32.dll", None),
-        ];
-        let collapsed = std::collections::HashSet::from(["ntdll.dll".into()]);
-        let (vis, shown) = flatten_imports(&rows, "exalloc", SortSpec::new(2, true), &collapsed);
-        assert_eq!(shown, 1);
-        assert!(vis.iter().any(|v| matches!(v, ImportVis::Item(0))));
-        assert!(
-            vis.iter()
-                .any(|v| matches!(v, ImportVis::Group { library, .. } if library == "ntdll.dll"))
-        );
-        assert!(
-            !vis.iter().any(
-                |v| matches!(v, ImportVis::Group { library, .. } if library == "KERNEL32.dll")
-            )
-        );
-    }
-
-    #[test]
-    fn export_filter_and_main_entry_sort_first_on_ordinal() {
-        let rows = vec![
-            exp("zzz", 0x2000, 2, false),
-            exp("DriverEntry", 0x1000, 1, true),
-            exp("aaa", 0x3000, 3, false),
-        ];
-        let idxs = filter_sort_exports(&rows, "", SortSpec::new(2, true));
-        assert_eq!(idxs, vec![1, 0, 2]);
-        let idxs = filter_sort_exports(&rows, "main", SortSpec::new(0, true));
-        assert_eq!(idxs, vec![1]);
-    }
-
-    #[test]
-    fn type_filter_sorts_by_size() {
-        let rows = vec![
-            TypeRow {
-                id: 1,
-                name: "big".into(),
-                size: 0x30,
-                kind: LocalTypeKind::Struct,
-                definition: String::new(),
-            },
-            TypeRow {
-                id: 2,
-                name: "tiny".into(),
-                size: 0x8,
-                kind: LocalTypeKind::Struct,
-                definition: String::new(),
-            },
-        ];
-        let idxs = filter_sort_types(&rows, "", SortSpec::new(1, true));
-        assert_eq!(idxs, vec![1, 0]);
-        let idxs = filter_sort_types(&rows, "TIN", SortSpec::new(0, true));
-        assert_eq!(idxs, vec![1]);
     }
 }
