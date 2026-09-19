@@ -76,6 +76,9 @@ sysinfo = { version = "0.36.1", default-features = false, features = ["system"] 
 # crate's crates.io releases pin egui 0.33 and would pull a second copy).
 puffin = "0.20"
 puffin_http = "0.17"
+# Звуковые сигналы UI (`sound.rs`): только вывод (cpal/WASAPI) и декодер
+# mp3 — ни записи, ни остальных кодеков, ни dither. Файлы вшиты в бинарник.
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-mp3"] }
 
 # Тот же декодер, что в remu64. Расхождение версий превратило бы «другая
 # инструкция» в «другая семантика» в оракуле стадии A2.

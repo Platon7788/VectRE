@@ -26,6 +26,7 @@ use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_hub::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
+use crate::sound::{Cue, Sound};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
     accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection,
@@ -135,6 +136,10 @@ struct AutoanalyzeState {
     paused: bool,
     /// Persist the function index into the project when this run drains.
     autosave: bool,
+    /// Play [`Cue::AutoanalysisComplete`] when this run drains — once per
+    /// run: a later settle of the same image (an interactive snapshot after
+    /// the run) must not replay it.
+    cue: bool,
 }
 
 /// Detected sample facts shown after open + autoanalyze offer.
@@ -240,6 +245,8 @@ pub struct App {
     last_search: Option<SearchKey>,
     error: Option<String>,
     toasts: ToastState,
+    /// Звуковые сигналы; устройство открывается при первом из них.
+    sound: Sound,
 }
 
 fn format_bytes(n: u64) -> String {
@@ -334,6 +341,7 @@ impl App {
             last_search: None,
             error: None,
             toasts: ToastState::default(),
+            sound: Sound::new(),
         }
     }
 
@@ -2973,9 +2981,17 @@ impl App {
         let total = queue.len();
         // A fresh run for this image only: other images' jobs stay in flight.
         self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
+        // An empty queue is not a run: nothing to save, nothing to announce.
         self.autoanalyze.insert(
             image_id,
-            AutoanalyzeState { queue, total, done: 0, paused: false, autosave: total > 0 },
+            AutoanalyzeState {
+                queue,
+                total,
+                done: 0,
+                paused: false,
+                autosave: total > 0,
+                cue: total > 0,
+            },
         );
         if total > 0 {
             self.image_state_mut(image_id).begin(
@@ -3109,7 +3125,24 @@ impl App {
         if aa_running && !self.aa_active(image_id) {
             self.image_state_mut(image_id).finish();
             self.maybe_autosave_after_autoanalyze(image_id);
+            self.maybe_cue_autoanalysis_complete(image_id);
         }
+    }
+
+    /// Сигнал о завершении прогона — один на образ на прогон, и только у
+    /// прогона, в котором что-то было (пустая очередь — не «завершение»).
+    /// Пауза сюда не доходит: с работой в очереди образ ещё активен; закрытая
+    /// вкладка — тоже, её состояние снял [`Self::forget_image_state`].
+    fn maybe_cue_autoanalysis_complete(&mut self, image_id: u64) {
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else {
+            return;
+        };
+        if !state.cue || !state.queue.is_empty() {
+            return;
+        }
+        state.cue = false;
+        let locale = self.locale();
+        self.sound.play(Cue::AutoanalysisComplete, locale);
     }
 
     /// Поиск закончился: гасить полосу образа только если она была про поиск.
@@ -4212,6 +4245,83 @@ mod tests {
         assert!(!app.image_analysis[&a].is_busy(), "A is done → its strip finished");
         assert!(app.image_analysis[&b].is_busy(), "B still runs");
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (3, 0));
+    }
+
+    #[test]
+    fn autoanalysis_completion_plays_the_cue_once_per_image() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        let c = crate::SCRATCH_ID_BASE | 3;
+        app.analysis_unlocked.extend([a, b, c]);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.add_scratch(scratch_tab_id("c.exe", c));
+        app.view.set_functions(a, six_rows()[..2].to_vec(), None);
+        app.view.set_functions(b, six_rows(), None);
+        app.view.set_functions(c, Vec::new(), None);
+        let played = |app: &App| app.sound.played.clone();
+
+        // A: two light snapshots drain the run → exactly one cue, in the UI language.
+        app.enqueue_autoanalyze(a);
+        assert!(played(&app).is_empty(), "enqueue alone is not a completion");
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(played(&app).is_empty(), "1 / 2 is not a completion");
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        assert_eq!(played(&app), vec![(Cue::AutoanalysisComplete, Locale::Ru)]);
+
+        // An interactive snapshot of A after the run settles the strip again
+        // (Progress begins a Snapshot task) — the cue of that run is spent.
+        app.handle_msg(Msg::Progress {
+            task: crate::analysis::AnalysisTask::Snapshot { image_id: a },
+            phase: crate::analysis::AnalysisPhase::Cfg,
+            frac: Some(0.5),
+            detail: "cfg 0x140001000".into(),
+        });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(!app.image_analysis[&a].is_busy(), "the interactive strip settled");
+        assert_eq!(played(&app).len(), 1, "a settle after the run does not replay the cue");
+
+        // B: pause with work still queued is not a completion; the resumed
+        // run drains → B's own cue, in the language of that moment.
+        app.settings.application.language = Locale::En;
+        app.enqueue_autoanalyze(b);
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (4, 2));
+        app.set_autoanalyze_paused(b, true);
+        for rva in [0x1000u64, 0x2000, 0x3000, 0x4000] {
+            app.handle_msg(Msg::Snapshot { image_id: b, rva, snap: light_snapshot() });
+        }
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 2), "paused: nothing sent");
+        assert!(app.image_analysis[&b].is_busy(), "B's strip stays up while paused");
+        assert_eq!(played(&app).len(), 1, "a pause is not a completion");
+        app.set_autoanalyze_paused(b, false);
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x5000, snap: light_snapshot() });
+        assert_eq!(played(&app).len(), 1, "5 / 6 is not a completion");
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x6000, snap: light_snapshot() });
+        assert_eq!(
+            played(&app),
+            vec![(Cue::AutoanalysisComplete, Locale::Ru), (Cue::AutoanalysisComplete, Locale::En)]
+        );
+
+        // C: nothing to analyze → no run → no cue, even when an interactive
+        // snapshot later settles its strip.
+        app.enqueue_autoanalyze(c);
+        app.handle_msg(Msg::Progress {
+            task: crate::analysis::AnalysisTask::Snapshot { image_id: c },
+            phase: crate::analysis::AnalysisPhase::Cfg,
+            frac: None,
+            detail: "cfg 0x140001000".into(),
+        });
+        app.handle_msg(Msg::Snapshot { image_id: c, rva: 0x1000, snap: light_snapshot() });
+        assert!(!app.image_analysis[&c].is_busy());
+        assert_eq!(played(&app).len(), 2, "an empty queue is not a completion");
+
+        // A second run of A is a new completion.
+        app.enqueue_autoanalyze(a);
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        assert_eq!(played(&app).len(), 3, "each run of an image cues once");
     }
 
     #[test]

@@ -29,6 +29,7 @@ mod project_hub;
 mod sample_probe;
 mod settings;
 mod shell;
+mod sound;
 mod status_bar;
 mod theme;
 mod tiles;
