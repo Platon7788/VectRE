@@ -24,7 +24,7 @@ use crate::i18n::{Key, Locale};
 use crate::listing_doc::{DocSection, Line, ListingDoc, Pos};
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
-use crate::project_modal::{self, ProjectAction, ProjectModalState};
+use crate::project_hub::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
@@ -40,8 +40,9 @@ use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, Worker};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
-    ICON_SEARCH, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
+    ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
+use egui_modal::{ButtonKind, Modal, ModalIcon};
 use egui_vtable::{TableEvents, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
@@ -86,6 +87,22 @@ const TYPES_WINDOW: WindowSpec =
 const SEARCH_WINDOW: WindowSpec =
     WindowSpec::sized([160.0, 120.0], [560.0, 400.0], [400.0, 280.0], [900.0, 700.0]);
 const RENAME_WINDOW: WindowSpec = WindowSpec::fixed([320.0, 220.0], [380.0, 112.0]);
+/// Карточка «Образ открыт» (`egui-modal`); высота — по фактам образа.
+const SAMPLE_OFFER_WIDTH: f32 = 500.0;
+
+/// «Настройки»: при первом открытии — по центру `viewport` (позиция
+/// нужна крейту только пока окно не показывали), размер — в пределах
+/// `settings::view::{MIN_SIZE, MAX_SIZE}`.
+fn settings_window(viewport: egui::Rect) -> WindowSpec {
+    let size = settings::view::SIZE;
+    let centre = viewport.center();
+    WindowSpec::sized(
+        [centre.x - size[0] / 2.0, centre.y - size[1] / 2.0],
+        size,
+        settings::view::MIN_SIZE,
+        settings::view::MAX_SIZE,
+    )
+}
 
 enum Phase {
     Splash,
@@ -487,51 +504,83 @@ impl App {
         resize.map(ChromeAction::BeginResize).or(action)
     }
 
+    /// «Настройки» — инструментальное окно (`egui-window`), не модалка:
+    /// шестерёнка в заголовке, крестик, ресайз; при первом открытии — по
+    /// центру, дальше окно помнит, где его оставили.
     fn show_settings(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
         if !self.settings_open {
             return;
         }
         let ctx = ui.ctx().clone();
-        let mut open = self.settings_open;
+        let title = self.locale().t(Key::SettingsTitle);
+        let spec = settings_window(ctx.viewport_rect());
         let mut changed = false;
-        crate::modal::show(&ctx, "vect_settings_modal_v2", settings::view::SIZE, |ui| {
-            if crate::modal::paint_modal_title(ui, self.locale().t(Key::SettingsTitle)) {
-                open = false;
-            }
-            if settings::view::show(ui, tokens, &mut self.settings, &mut self.settings_tab) {
-                changed = true;
-            }
-        });
-        self.settings_open = open;
+        tool_window("vect_settings_window_v1", title, ICON_SETTINGS, &mut self.settings_open, spec)
+            .show(&ctx, |ui| {
+                changed =
+                    settings::view::show(ui, tokens, &mut self.settings, &mut self.settings_tab);
+            });
         if changed {
             self.save_settings();
         }
     }
 
+    /// «Проект» — `egui_modal::Modal`: Отмена / Принять в футере крейта, Esc
+    /// — Отмена, Enter — Принять; клик по подложке хаб не закрывает.
     fn show_project(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
         if !self.project_open {
             return;
         }
         let ctx = ui.ctx().clone();
+        let locale = self.locale();
         let mut open = self.project_open;
         let mut action = ProjectAction::None;
-        crate::modal::show(&ctx, "vect_project_hub_v1", project_modal::SIZE, |ui| {
-            if crate::modal::paint_modal_title(ui, self.locale().t(Key::ProjectTitle)) {
-                open = false;
+        // Enter, пока курсор в поле имени (создать / переименовать),
+        // принадлежит полю, а не «Принять»: та — только кликом.
+        let typing = ctx.egui_wants_keyboard_input();
+        let mut accepted = false;
+        let out = Modal::new("vect_project_hub_v1")
+            .title(locale.t(Key::ProjectTitle))
+            .width(project_hub::WIDTH)
+            .max_width(project_hub::WIDTH)
+            .close_on_backdrop(false)
+            .open(&mut open)
+            .show(&ctx, |ui, m| {
+                let next = project_hub::show(
+                    ui,
+                    tokens,
+                    locale,
+                    &self.settings,
+                    &self.view,
+                    &mut self.project_modal,
+                    &self.analysis_unlocked,
+                );
+                if next != ProjectAction::None {
+                    action = next;
+                }
+                m.footer(
+                    ui,
+                    |ui, s| {
+                        let _ =
+                            s.button(ui, locale.t(Key::HubCancel), ButtonKind::Default).cancel();
+                    },
+                    |ui, s| {
+                        let accept = s.button(ui, locale.t(Key::HubAccept), ButtonKind::Primary);
+                        if typing {
+                            accepted = accept.plain().clicked();
+                        } else {
+                            let _ = accept.primary();
+                        }
+                    },
+                );
+            });
+        if action == ProjectAction::None {
+            if out.clicked_primary || accepted {
+                action = ProjectAction::Accept;
+            } else if out.clicked_cancel {
+                action = ProjectAction::Cancel;
             }
-            let next = project_modal::show(
-                ui,
-                tokens,
-                self.locale(),
-                &self.settings,
-                &self.view,
-                &mut self.project_modal,
-                &self.analysis_unlocked,
-            );
-            if next != ProjectAction::None {
-                action = next;
-            }
-        });
+        }
         let discard_on_close = matches!(action, ProjectAction::None);
         match action {
             ProjectAction::None => {}
@@ -920,6 +969,8 @@ impl App {
         });
     }
 
+    /// «Образ открыт» — `egui_modal::Modal` с иконкой Info: факты образа и
+    /// футер Позже / Автоанализ; Enter — Автоанализ, Esc и подложка — Позже.
     fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         let Some(offer) = self.sample_offer.clone() else {
             return;
@@ -927,8 +978,6 @@ impl App {
         let ctx = ui.ctx().clone();
         let locale = self.locale();
         let mut open = true;
-        let mut auto = false;
-        let mut later = false;
         let p = &offer.probe;
         let kind = match p.kind {
             ImageKind::Pe => "PE",
@@ -963,12 +1012,12 @@ impl App {
             None => "—".into(),
         };
 
-        crate::modal::show(&ctx, "vect_sample_offer_v1", [500.0, 400.0], |ui| {
-            if crate::modal::paint_modal_title(ui, locale.t(Key::SampleOfferTitle)) {
-                open = false;
-            }
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
-                ui.set_min_width(460.0);
+        let out = Modal::new("vect_sample_offer_v1")
+            .title(locale.t(Key::SampleOfferTitle))
+            .icon(ModalIcon::Info)
+            .width(SAMPLE_OFFER_WIDTH)
+            .open(&mut open)
+            .show(&ctx, |ui, m| {
                 ui.label(RichText::new(&p.name).size(13.5).strong().color(ink()));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(250.0).id_salt("sample_offer_scroll").show(
@@ -1060,39 +1109,26 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.label(RichText::new(locale.t(Key::SampleOfferBody)).size(12.0).color(ink_dim()));
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(locale.t(Key::SampleOfferAuto)).size(12.5),
-                            )
-                            .min_size([84.0, 24.0].into()),
-                        )
-                        .clicked()
-                    {
-                        auto = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(locale.t(Key::SampleOfferLater)).size(12.5),
-                            )
-                            .min_size([72.0, 24.0].into()),
-                        )
-                        .clicked()
-                    {
-                        later = true;
-                    }
-                });
+                ui.add_space(4.0);
+                m.footer(
+                    ui,
+                    |ui, s| {
+                        let _ = s
+                            .button(ui, locale.t(Key::SampleOfferLater), ButtonKind::Default)
+                            .cancel();
+                    },
+                    |ui, s| {
+                        let _ = s
+                            .button(ui, locale.t(Key::SampleOfferAuto), ButtonKind::Primary)
+                            .primary();
+                    },
+                );
             });
-        });
 
-        if !open || later {
-            self.dismiss_sample_offer(false);
-        } else if auto {
+        if out.clicked_primary {
             self.dismiss_sample_offer(true);
+        } else if !open {
+            self.dismiss_sample_offer(false);
         }
     }
 
@@ -3974,22 +4010,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_paints_without_a_window() {
-        let mut app = App::new(|| {});
-        app.phase = Phase::Main;
-        app.settings_open = true;
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        assert!(app.settings_open);
-        assert_eq!(app.nav.selected, NavItem::Workspace);
-    }
-
-    #[test]
     fn classify_drop_vectre_always_opens() {
         assert_eq!(classify_drop(Path::new("foo.vectre"), true), DropAction::Open);
         assert_eq!(classify_drop(Path::new("foo.vectre"), false), DropAction::Open);
@@ -4010,22 +4030,6 @@ mod tests {
     fn classify_drop_image_adds_only_with_project() {
         assert_eq!(classify_drop(Path::new("a.exe"), true), DropAction::AddToProject);
         assert_eq!(classify_drop(Path::new("a.exe"), false), DropAction::Open);
-    }
-
-    #[test]
-    fn project_modal_paints_without_a_window() {
-        let mut app = App::new(|| {});
-        app.phase = Phase::Main;
-        app.project_open = true;
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        assert!(app.project_open);
-        assert_eq!(app.nav.selected, NavItem::Workspace);
     }
 
     #[test]
@@ -4415,34 +4419,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_keeps_the_functions_rows_version_the_table_is_keyed_on() {
-        // Autoanalyze lands one light snapshot after another. `egui-vtable`
-        // rebuilds its index only when the rows version we hand it changes,
-        // so that key — `functions_version` alone since A11 — must stay put
-        // across snapshots; otherwise a 28k-row image re-sorts on every frame.
-        let id = crate::SCRATCH_IMAGE_ID;
-        let base = 0x1400_0000;
-        let mut view = ViewState::new();
-        view.add_scratch(scratch_tab("foo.exe"));
-        view.set_functions(
-            id,
-            vec![
-                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None),
-                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None),
-                crate::view::FunctionRow::folded(base + 0x3000, base, Some("c"), None, None),
-            ],
-            None,
-        );
-        let key0 = view.functions_version(id);
-        view.set_snapshot(id, 0x3000, light_snapshot());
-        assert_eq!(view.functions_version(id), key0, "a snapshot keeps the index key");
-
-        // The rows changed (rename): the table must see a new key.
-        assert!(view.rename_function(id, 0x2000, "aaa"));
-        assert_ne!(view.functions_version(id), key0, "a new rows version recomputes");
-    }
-
-    #[test]
     fn the_functions_table_takes_its_filter_and_sort_from_the_per_image_state() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
@@ -4452,10 +4428,8 @@ mod tests {
         app.view.set_functions(
             crate::SCRATCH_IMAGE_ID,
             vec![
-                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None)
-                    .with_segment(".text"),
-                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None)
-                    .with_segment(".text"),
+                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None),
+                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None),
             ],
             None,
         );
@@ -4934,10 +4908,7 @@ mod tests {
         let mut app = shell_app();
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = (1..=200u64)
-            .map(|i| {
-                crate::view::FunctionRow::folded(base + i * 0x40, base, None, None, None)
-                    .with_segment(".text")
-            })
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x40, base, None, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
         let ctx = shell_ctx();
@@ -5186,10 +5157,12 @@ mod tests {
             (loc.t(Key::PaneLocalTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
             (loc.t(Key::SearchTitle).to_owned(), ICON_SEARCH.codepoint),
             (loc.t(Key::RenameTitle).to_owned(), ICON_EDIT.codepoint),
+            (loc.t(Key::SettingsTitle).to_owned(), ICON_SETTINGS.codepoint),
         ]
     }
 
     fn set_all_tool_windows(app: &mut App, open: bool) {
+        app.settings_open = open;
         app.console_open = open;
         app.graph_open = open;
         app.c_open = open;
@@ -5235,7 +5208,7 @@ mod tests {
         }
         assert!(app.console_open && app.graph_open && app.c_open && app.hex_open);
         assert!(app.xrefs_open && app.imports_open && app.exports_open && app.types_open);
-        assert!(app.search_open && app.rename.is_some());
+        assert!(app.search_open && app.rename.is_some() && app.settings_open);
 
         set_all_tool_windows(&mut app, false);
         let closed_again = frame(&mut app, &ctx);
@@ -5243,6 +5216,215 @@ mod tests {
             assert_eq!(text_count(&closed_again, title), text_count(&closed, title), "{title:?}");
             assert_eq!(text_count(&closed_again, icon), text_count(&closed, icon), "{title:?}");
         }
+    }
+
+    /// Кадр с клавишей `key` (без модификаторов).
+    fn key_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        key: egui::Key,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(SCREEN),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        shapes_of(ctx.run_ui(input, |ui| {
+            let _ = app.ui(ui);
+        }))
+    }
+
+    #[test]
+    fn settings_window_paints_its_tabs_and_closes_via_the_flag() {
+        // «Настройки» — окно на `egui_window` (иконка ICON_SETTINGS, заголовок
+        // `Key::SettingsTitle`), не модалка: вкладки Программа / Проекты / MCP
+        // внутри, опущенный флаг убирает окно, Esc его не трогает.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let ctx = shell_ctx();
+        let closed = frame(&mut app, &ctx);
+        app.settings_open = true;
+        let _ = frame(&mut app, &ctx);
+        let open = frame(&mut app, &ctx);
+        let loc = app.locale();
+        let title = loc.t(Key::SettingsTitle);
+        assert_eq!(text_count(&open, title), text_count(&closed, title) + 1);
+        let icon = ICON_SETTINGS.codepoint;
+        assert_eq!(text_count(&open, icon), text_count(&closed, icon) + 1, "icon in the title bar");
+        for key in [Key::SettingsTabProgram, Key::SettingsTabProjects, Key::SettingsMcp] {
+            let tab = loc.t(key);
+            assert_eq!(text_count(&open, tab), text_count(&closed, tab) + 1, "tab {tab:?}");
+        }
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.settings_open, "a window, not a modal: Esc leaves it open");
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+
+        app.settings_open = false;
+        let again = frame(&mut app, &ctx);
+        assert_eq!(text_count(&again, title), text_count(&closed, title));
+        assert_eq!(text_count(&again, icon), text_count(&closed, icon));
+    }
+
+    #[test]
+    fn project_hub_paints_its_footer_and_escape_cancels_it() {
+        // «Проект» — `egui_modal::Modal`: заголовок `Key::ProjectTitle`, в
+        // футере Отмена / Принять; Esc — это Отмена (правки хаба сброшены).
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.project_open = true;
+        app.project_modal.show_new = true;
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let open = painted_texts(&frame(&mut app, &ctx));
+        let loc = app.locale();
+        for key in [Key::ProjectTitle, Key::HubProjects, Key::HubAccept, Key::HubCancel] {
+            let t = loc.t(key);
+            assert!(open.iter().any(|p| p == t), "{t:?} painted: {open:?}");
+        }
+        assert!(app.project_open);
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(!app.project_open, "Esc closes the hub");
+        assert!(!app.project_modal.show_new, "…as Cancel: the pending edit is discarded");
+    }
+
+    #[test]
+    fn enter_accepts_the_project_hub_unless_a_field_is_being_edited() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.project_open = true;
+        app.project_modal.show_new = true;
+        let ctx = shell_ctx();
+        // Первый кадр — sizing pass, якорь по центру ставит карточку по
+        // размеру прошлого кадра — с третьего она стоит на месте (списки
+        // панелей — ровно `LIST_H`, см. `project_hub::list_box`), и
+        // позиции фигур годятся для клика.
+        let _ = frame(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx);
+        let settled = frame(&mut app, &ctx);
+        let field_of = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "project" => {
+                        Some(t.pos + t.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .expect("the new-project name field is painted")
+        };
+        let field = field_of(&settled);
+        assert_eq!(field_of(&frame(&mut app, &ctx)), field, "the card does not drift");
+
+        // Клик в поле имени нового проекта («project» — его текст) даёт ему
+        // фокус; Enter теперь принадлежит полю, а не «Принять».
+        let modifiers = egui::Modifiers::default();
+        let button = egui::PointerButton::Primary;
+        let pointer = |events: Vec<egui::Event>, t: f64| egui::RawInput {
+            screen_rect: Some(SCREEN),
+            events,
+            time: Some(t),
+            ..Default::default()
+        };
+        run_ui(&ctx, pointer(vec![egui::Event::PointerMoved(field)], 2.0), |ui| {
+            let _ = app.ui(ui);
+        });
+        let press = egui::Event::PointerButton { pos: field, button, pressed: true, modifiers };
+        run_ui(&ctx, pointer(vec![press], 2.1), |ui| {
+            let _ = app.ui(ui);
+        });
+        let release = egui::Event::PointerButton { pos: field, button, pressed: false, modifiers };
+        run_ui(&ctx, pointer(vec![release], 2.2), |ui| {
+            let _ = app.ui(ui);
+        });
+        assert!(ctx.text_edit_focused(), "the click focused the name field");
+        let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(app.project_open, "Enter while editing does not accept the hub");
+
+        // Без фокуса в поле Enter — «Принять».
+        ctx.memory_mut(|m| m.stop_text_input());
+        let _ = frame(&mut app, &ctx);
+        assert!(!ctx.egui_wants_keyboard_input());
+        let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.project_open, "Enter accepts the hub");
+    }
+
+    fn offer_for_test() -> SampleOffer {
+        SampleOffer {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            probe: SampleProbe {
+                path: PathBuf::from("foo.exe"),
+                name: "foo.exe".into(),
+                kind: ImageKind::Pe,
+                bits: 64,
+                base: 0x1_4000_0000,
+                entry: Some(0x1_4000_1000),
+                entry_rva: Some(0x1000),
+                size_of_image: 0x5000,
+                file_size: 4096,
+                timestamp: None,
+                subsystem: None,
+                sections: vec![],
+                pdb: None,
+                version: Default::default(),
+                module_count: None,
+                captured_bytes: None,
+            },
+            function_count: None,
+        }
+    }
+
+    #[test]
+    fn sample_offer_paints_the_facts_and_enter_starts_autoanalyze() {
+        // «Образ открыт» — `egui_modal::Modal` с иконкой Info: имя образа и
+        // факты в теле, в футере Позже / Автоанализ; Enter — Автоанализ.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.sample_offer = Some(offer_for_test());
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let open = painted_texts(&frame(&mut app, &ctx));
+        let loc = app.locale();
+        for t in [
+            loc.t(Key::SampleOfferTitle),
+            loc.t(Key::SampleOfferAuto),
+            loc.t(Key::SampleOfferLater),
+            loc.t(Key::SampleOfferLabelEntry),
+            "0x140001000",
+        ] {
+            assert!(open.iter().any(|p| p == t), "{t:?} painted: {open:?}");
+        }
+        assert!(app.sample_offer.is_some());
+
+        let id = crate::SCRATCH_IMAGE_ID;
+        let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(app.sample_offer.is_none(), "Enter dismisses the offer");
+        assert!(app.analysis_unlocked.contains(&id));
+        assert!(app.pending_autoanalyze.contains(&id), "…with autoanalyze queued");
+    }
+
+    #[test]
+    fn escape_defers_the_sample_offer_without_autoanalyze() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.sample_offer = Some(offer_for_test());
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx);
+        let id = crate::SCRATCH_IMAGE_ID;
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.sample_offer.is_none(), "Esc is «Позже»");
+        assert!(app.analysis_unlocked.contains(&id), "the sample is unlocked either way");
+        assert!(!app.pending_autoanalyze.contains(&id), "…but nothing is queued");
     }
 
     #[test]

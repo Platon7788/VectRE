@@ -1,15 +1,17 @@
-//! Confirmation dialogs: app exit and sample-tab close.
+//! Подтверждения — выход из приложения и закрытие вкладки образа — на
+//! [`egui_modal::Modal`]: карточка с подложкой, иконка «?», Esc — Отмена.
+//!
+//! Выход и закрытие вкладки — [`ButtonKind::Danger`]: только явный клик,
+//! Enter их не жмёт. У «грязной» вкладки основное действие — «Сохранить»
+//! (его Enter и жмёт), «Не сохранять» — красная, тоже только кликом.
 
-use vect_theme::Tokens;
+use egui::RichText;
+use egui_modal::{ButtonKind, Modal, ModalIcon};
 
 use crate::i18n::{Key, Locale};
 
-pub(crate) const SIZE: [f32; 2] = [440.0, 200.0];
-
-const BUTTON_MIN_WIDTH: f32 = 88.0;
-const BUTTON_HEIGHT: f32 = 32.0;
-const BUTTON_GAP: f32 = 10.0;
-const FOOTER_RESERVE: f32 = BUTTON_HEIGHT + 8.0;
+/// Ширина карточки; высота — по содержимому.
+const WIDTH: f32 = 440.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
@@ -33,24 +35,21 @@ pub enum ConfirmChoice {
 pub struct ConfirmState {
     pub open: bool,
     pub kind: Option<ConfirmKind>,
-    focus_cancel: bool,
 }
 
 impl ConfirmState {
     pub fn open(&mut self, kind: ConfirmKind) {
         self.open = true;
         self.kind = Some(kind);
-        self.focus_cancel = true;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.kind = None;
-        self.focus_cancel = false;
     }
 }
 
-/// Render the confirmation modal. Returns `(kind, choice)` on an action click.
+/// Render the confirmation modal. Returns `(kind, choice)` on an action.
 pub fn show(
     ctx: &egui::Context,
     state: &mut ConfirmState,
@@ -61,13 +60,6 @@ pub fn show(
     }
     let kind = state.kind?;
 
-    let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-
-    let mut chosen: Option<(ConfirmKind, ConfirmChoice)> = None;
-    let mut is_open = !escape;
-    let tokens = &vect_theme::NXT_DARK;
-
     let (title, body) = match kind {
         ConfirmKind::ExitApp => (locale.t(Key::ConfirmExitTitle), locale.t(Key::ConfirmExitBody)),
         ConfirmKind::CloseTab { .. } => (locale.t(Key::CloseTabTitle), locale.t(Key::CloseTabBody)),
@@ -76,140 +68,148 @@ pub fn show(
         }
     };
 
-    crate::modal::show(ctx, "vect_confirm_dialog", SIZE, |ui| {
-        if crate::modal::paint_modal_title(ui, title) {
-            is_open = false;
-        }
-
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(24, 18)).show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(body).size(13.5).color(tokens.ink_dim.to_color32()));
-
-            let remaining = ui.available_height();
-            if remaining > FOOTER_RESERVE {
-                ui.add_space(remaining - FOOTER_RESERVE);
-            }
-
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = BUTTON_GAP;
-
-                    match kind {
-                        ConfirmKind::ExitApp => {
-                            let exit = primary_btn(
-                                ui,
-                                tokens,
-                                locale.t(Key::ConfirmExitCta),
-                                tokens.warn.to_color32(),
-                            );
-                            let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
-                            if state.focus_cancel {
-                                cancel.request_focus();
-                                state.focus_cancel = false;
-                            }
-                            if exit.clicked() || (enter && !cancel.has_focus()) {
-                                chosen = Some((kind, ConfirmChoice::Confirm));
-                                is_open = false;
-                            } else if cancel.clicked() || (enter && cancel.has_focus()) {
-                                is_open = false;
-                            }
-                        }
-                        ConfirmKind::CloseTab { .. } => {
-                            let close = primary_btn(
-                                ui,
-                                tokens,
-                                locale.t(Key::CloseTabConfirm),
-                                tokens.warn.to_color32(),
-                            );
-                            let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
-                            if state.focus_cancel {
-                                cancel.request_focus();
-                                state.focus_cancel = false;
-                            }
-                            if close.clicked() || (enter && !cancel.has_focus()) {
-                                chosen = Some((kind, ConfirmChoice::Confirm));
-                                is_open = false;
-                            } else if cancel.clicked() || (enter && cancel.has_focus()) {
-                                is_open = false;
-                            }
-                        }
-                        ConfirmKind::CloseTabDirty { .. } => {
-                            let save = primary_btn(
-                                ui,
-                                tokens,
-                                locale.t(Key::CloseTabSave),
-                                tokens.ok.to_color32(),
-                            );
-                            let discard = outline_btn(ui, tokens, locale.t(Key::CloseTabDiscard));
-                            let cancel = outline_btn(ui, tokens, locale.t(Key::ConfirmCancel));
-                            if state.focus_cancel {
-                                cancel.request_focus();
-                                state.focus_cancel = false;
-                            }
-                            if save.clicked() {
-                                chosen = Some((kind, ConfirmChoice::Confirm));
-                                is_open = false;
-                            }
-                            if discard.clicked() {
-                                chosen = Some((kind, ConfirmChoice::Discard));
-                                is_open = false;
-                            }
-                            if cancel.clicked() {
-                                is_open = false;
-                            }
-                        }
+    // Значение замыкания — «Не сохранять» нажата: она `.plain()`, крейт сам
+    // модалку по ней не закрывает.
+    let out = Modal::new("vect_confirm_dialog")
+        .title(title)
+        .icon(ModalIcon::Question)
+        .width(WIDTH)
+        .open(&mut state.open)
+        .show(ctx, |ui, m| {
+            ui.label(RichText::new(body).size(13.5).color(crate::theme::ink_dim()));
+            ui.add_space(8.0);
+            let mut discard = false;
+            m.footer(
+                ui,
+                |ui, s| {
+                    let _ =
+                        s.button(ui, locale.t(Key::ConfirmCancel), ButtonKind::Default).cancel();
+                },
+                |ui, s| match kind {
+                    ConfirmKind::ExitApp => {
+                        let _ = s
+                            .button(ui, locale.t(Key::ConfirmExitCta), ButtonKind::Danger)
+                            .primary();
                     }
-                });
-            });
+                    ConfirmKind::CloseTab { .. } => {
+                        let _ = s
+                            .button(ui, locale.t(Key::CloseTabConfirm), ButtonKind::Danger)
+                            .primary();
+                    }
+                    ConfirmKind::CloseTabDirty { .. } => {
+                        // Правая сторона футера кладёт справа налево:
+                        // «Сохранить» у края, «Не сохранять» левее.
+                        let _ = s
+                            .button(ui, locale.t(Key::CloseTabSave), ButtonKind::Primary)
+                            .primary();
+                        discard = s
+                            .button(ui, locale.t(Key::CloseTabDiscard), ButtonKind::Danger)
+                            .plain()
+                            .clicked();
+                    }
+                },
+            );
+            discard
         });
-    });
 
-    if !is_open {
+    let chosen = if out.clicked_primary {
+        Some((kind, ConfirmChoice::Confirm))
+    } else if out.value == Some(true) {
+        state.open = false;
+        Some((kind, ConfirmChoice::Discard))
+    } else {
+        None
+    };
+    if !state.open {
         state.close();
     }
     chosen
-}
-
-fn primary_btn(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    label: &str,
-    fill: egui::Color32,
-) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(tokens.ink.to_color32()))
-            .fill(fill)
-            .min_size(egui::vec2(BUTTON_MIN_WIDTH, BUTTON_HEIGHT)),
-    )
-}
-
-fn outline_btn(ui: &mut egui::Ui, tokens: &Tokens, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(tokens.ink_dim.to_color32()))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::new(1.0, tokens.hair.to_color32()))
-            .min_size(egui::vec2(BUTTON_MIN_WIDTH, BUTTON_HEIGHT)),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn key_input(key: egui::Key) -> egui::RawInput {
-        egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::default(),
-            }],
-            ..Default::default()
+    const SCREEN: egui::Rect =
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1200.0, 800.0));
+
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
         }
     }
 
-    const _: () = assert!(SIZE[0] > 0.0 && SIZE[1] > 0.0, "confirm window has positive size");
+    type Chosen = Option<(ConfirmKind, ConfirmChoice)>;
+
+    /// Один кадр диалога с `events` в момент `time` (с): выбор и фигуры
+    /// кадра; `FullOutput` отпущен сразу (см. `app.rs::shapes_of`).
+    fn frame(
+        ctx: &egui::Context,
+        state: &mut ConfirmState,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> (Chosen, Vec<egui::epaint::ClippedShape>) {
+        let input = egui::RawInput {
+            screen_rect: Some(SCREEN),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut chosen = None;
+        let mut out = ctx.run_ui(input, |_ui| {
+            chosen = show(ctx, state, Locale::Ru);
+        });
+        let shapes = std::mem::take(&mut out.shapes);
+        out.drop_without_applying_deltas();
+        (chosen, shapes)
+    }
+
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Центр надписи `text` в кадре — куда кликать по её кнопке.
+    fn centre_of(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{text:?} is painted: {:?}", texts(shapes)))
+    }
+
+    /// Клик по `pos`: наведение, нажатие, отпускание — по кадру на каждое,
+    /// как у `windows.rs`; возвращает выбор кадра с отпусканием.
+    fn click(ctx: &egui::Context, state: &mut ConfirmState, pos: egui::Pos2, t: f64) -> Chosen {
+        let modifiers = egui::Modifiers::default();
+        let button = egui::PointerButton::Primary;
+        let _ = frame(ctx, state, vec![egui::Event::PointerMoved(pos)], t);
+        let press = egui::Event::PointerButton { pos, button, pressed: true, modifiers };
+        let (chosen, _) = frame(ctx, state, vec![press], t + 0.1);
+        assert!(chosen.is_none() && state.open, "nothing fires on press");
+        let release = egui::Event::PointerButton { pos, button, pressed: false, modifiers };
+        frame(ctx, state, vec![release], t + 0.2).0
+    }
 
     #[test]
     fn only_kind_is_exit_app_or_close_tab() {
@@ -225,6 +225,7 @@ mod tests {
         assert!(s.open);
         s.close();
         assert!(!s.open);
+        assert!(s.kind.is_none());
     }
 
     #[test]
@@ -235,49 +236,90 @@ mod tests {
     }
 
     #[test]
-    fn paints_open_without_a_window() {
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
+    fn the_dirty_dialog_paints_its_title_body_and_three_buttons() {
+        // Заголовок и кнопки — крейта `egui-modal`; первый кадр новой `Area`
+        // — sizing pass с невидимым painter'ом, фигуры берут со второго.
+        let ctx = ctx();
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::CloseTabDirty { image_id: 7 });
-        ctx.run_ui(egui::RawInput::default(), |_ui| {
-            assert!(show(&ctx, &mut s, Locale::Ru).is_none());
-        })
-        .drop_without_applying_deltas();
-        assert!(s.open, "paint alone does not confirm");
-        assert!(!s.focus_cancel, "first paint claims default focus");
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (chosen, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+        let painted = texts(&shapes);
+        for key in [
+            Key::CloseTabTitle,
+            Key::CloseTabDirtyBody,
+            Key::CloseTabSave,
+            Key::CloseTabDiscard,
+            Key::ConfirmCancel,
+        ] {
+            let t = Locale::Ru.t(key);
+            assert!(painted.iter().any(|p| p == t), "{t:?} painted: {painted:?}");
+        }
+        assert!(chosen.is_none() && s.open, "paint alone does not confirm");
     }
 
     #[test]
     fn escape_cancels_without_confirming() {
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
+        let ctx = ctx();
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::ExitApp);
-        ctx.run_ui(key_input(egui::Key::Escape), |_ui| {
-            assert!(show(&ctx, &mut s, Locale::En).is_none());
-        })
-        .drop_without_applying_deltas();
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Escape)], 1.0);
+        assert!(chosen.is_none());
+        assert!(!s.open && s.kind.is_none());
+    }
+
+    #[test]
+    fn enter_neither_exits_nor_closes_a_tab() {
+        // Выход и закрытие вкладки — `ButtonKind::Danger`: только явный клик,
+        // Enter их не жмёт, и диалог остаётся открытым.
+        for kind in [ConfirmKind::ExitApp, ConfirmKind::CloseTab { image_id: 3 }] {
+            let ctx = ctx();
+            let mut s = ConfirmState::default();
+            s.open(kind);
+            let _ = frame(&ctx, &mut s, vec![], 0.0);
+            let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 1.0);
+            assert!(chosen.is_none(), "{kind:?}");
+            assert!(s.open, "{kind:?}: still open after Enter");
+        }
+    }
+
+    #[test]
+    fn enter_saves_and_closes_a_dirty_tab() {
+        // «Сохранить» — безопасное основное действие, его Enter и жмёт.
+        let ctx = ctx();
+        let mut s = ConfirmState::default();
+        let kind = ConfirmKind::CloseTabDirty { image_id: 7 };
+        s.open(kind);
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 1.0);
+        assert_eq!(chosen, Some((kind, ConfirmChoice::Confirm)));
         assert!(!s.open);
     }
 
     #[test]
-    fn enter_on_default_cancels() {
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
+    fn clicking_discard_closes_without_saving() {
+        let ctx = ctx();
+        let mut s = ConfirmState::default();
+        let kind = ConfirmKind::CloseTabDirty { image_id: 7 };
+        s.open(kind);
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+        let discard = centre_of(&shapes, Locale::Ru.t(Key::CloseTabDiscard));
+        assert_eq!(click(&ctx, &mut s, discard, 2.0), Some((kind, ConfirmChoice::Discard)));
+        assert!(!s.open);
+    }
+
+    #[test]
+    fn clicking_exit_confirms() {
+        let ctx = ctx();
         let mut s = ConfirmState::default();
         s.open(ConfirmKind::ExitApp);
-        // First frame: claim focus on Cancel.
-        ctx.run_ui(egui::RawInput::default(), |_ui| {
-            let _ = show(&ctx, &mut s, Locale::En);
-        })
-        .drop_without_applying_deltas();
-        assert!(s.open);
-        // Enter with Cancel focused closes without confirming.
-        ctx.run_ui(key_input(egui::Key::Enter), |_ui| {
-            assert!(show(&ctx, &mut s, Locale::En).is_none());
-        })
-        .drop_without_applying_deltas();
+        let _ = frame(&ctx, &mut s, vec![], 0.0);
+        let (_, shapes) = frame(&ctx, &mut s, vec![], 1.0);
+        let exit = centre_of(&shapes, Locale::Ru.t(Key::ConfirmExitCta));
+        let chosen = click(&ctx, &mut s, exit, 2.0);
+        assert_eq!(chosen, Some((ConfirmKind::ExitApp, ConfirmChoice::Confirm)));
         assert!(!s.open);
     }
 }

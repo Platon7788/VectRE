@@ -31,6 +31,7 @@ rdex   = { path = "../remu64/rdex", default-features = false }
 # сливается с нашим `=0.36.2` в один экземпляр.
 egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
+egui-modal  = { path = "../egui-custom-mods/egui-modal" }
 
 # Внутренние крейты.
 vect-image    = { path = "crates/vect-image" }

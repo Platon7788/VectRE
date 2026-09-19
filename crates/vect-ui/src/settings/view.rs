@@ -1,5 +1,6 @@
-//! Settings modal body: tabbed Program / Projects / MCP.
-//! Title strip is painted by the caller via [`crate::modal::paint_modal_title`].
+//! Settings window body: tabbed Program / Projects / MCP. The frame — title
+//! bar with the gear, close cross, resize handles — is the `egui-window`
+//! tool window the caller wraps it in (`app.rs::show_settings`).
 
 use std::path::{Path, PathBuf};
 
@@ -10,8 +11,13 @@ use crate::i18n::{Key, Locale};
 use crate::nav::NavVisibility;
 use crate::settings::model::Settings;
 
-/// Fixed modal size — one tab of content at a time.
+/// Window size on first open — one tab of content at a time; the user may
+/// resize it within `MIN_SIZE..=MAX_SIZE`, and the window remembers that.
 pub(crate) const SIZE: [f32; 2] = [600.0, 480.0];
+pub(crate) const MIN_SIZE: [f32; 2] = [420.0, 320.0];
+pub(crate) const MAX_SIZE: [f32; 2] = [1000.0, 900.0];
+const _: () = assert!(MIN_SIZE[0] <= SIZE[0] && SIZE[0] <= MAX_SIZE[0]);
+const _: () = assert!(MIN_SIZE[1] <= SIZE[1] && SIZE[1] <= MAX_SIZE[1]);
 
 /// Which settings page is visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,10 +37,6 @@ pub(crate) fn show(
 ) -> bool {
     let mut changed = false;
     Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
-        // Keep tab pages from stretching the fixed modal.
-        let body = egui::vec2(600.0 - 48.0, 480.0 - 56.0);
-        ui.set_min_size(body);
-        ui.set_max_size(body);
         let loc = settings.application.language;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -349,11 +351,6 @@ fn visibility_hint(loc: Locale, mode: NavVisibility) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn size_is_fixed() {
-        assert_eq!(SIZE, [600.0, 480.0]);
-    }
 
     #[test]
     fn hints_cover_every_mode_in_both_locales() {

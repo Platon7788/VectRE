@@ -74,16 +74,15 @@ impl ImageTab {
     }
 }
 
-/// Строка таблицы Функций: имя, сегмент и старт текущего образа. Длины нет
-/// с A11 (владелец: «от неё особо толку нет») — вместе с ней ушли заполнение
-/// из `.pdata` / снимков и отдельная версия длин.
+/// Строка таблицы Функций: имя и старт текущего образа. Длины нет с A11
+/// (владелец: «от неё особо толку нет») — вместе с ней ушли заполнение из
+/// `.pdata` / снимков и отдельная версия длин; сегмента нет с A8 — он
+/// виден в колонке адреса листинга, таблица его не показывала.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionRow {
     pub addr: u64,
     pub rva: u64,
     pub name: String,
-    /// Секция, содержащая `addr`; пусто вне секций (дамп без заголовков).
-    pub segment: String,
     /// Разрядность образа (32 / 64) — ширина VA в колонке «Старт»: строка
     /// печатает свои ячейки сама (`egui_vtable::TableRow::cell` контекста
     /// таблицы не получает). Воркер ставит её из заголовков образа
@@ -166,20 +165,7 @@ impl FunctionRow {
         // Без образа — по адресам, как `App::va_bits` без пробы: за
         // `u32::MAX` только 64-битный образ.
         let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
-        Self {
-            addr,
-            rva,
-            name: folded_function_name(addr, overlay, export, pdb),
-            segment: String::new(),
-            bits,
-        }
-    }
-
-    /// Секция строки — воркер знает её из заголовков образа.
-    #[must_use]
-    pub fn with_segment(mut self, segment: &str) -> Self {
-        self.segment = segment.to_owned();
-        self
+        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb), bits }
     }
 
     /// Разрядность образа из его заголовков (см. поле `bits`).
@@ -1348,8 +1334,8 @@ mod tests {
         let base = 0x1_4000_0000;
         v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
         let rows = vec![
-            FunctionRow::folded(base + 0x1000, base, None, None, None).with_segment(".text"),
-            FunctionRow::folded(base + 0x2000, base, None, None, None).with_segment(".text"),
+            FunctionRow::folded(base + 0x1000, base, None, None, None),
+            FunctionRow::folded(base + 0x2000, base, None, None, None),
         ];
         v.set_functions(1, rows.clone(), None);
         let rows_v = v.functions_version(1);
@@ -1363,7 +1349,8 @@ mod tests {
 
         assert!(v.rename_function(1, 0x1000, "parse"));
         assert!(v.functions_version(1) > rows_v, "rename bumps the rows version");
-        assert_eq!(ready_rows(&v, 1)[0].segment, ".text", "the segment survives a rename");
+        assert_eq!(ready_rows(&v, 1)[0].name, "parse");
+        assert_eq!(ready_rows(&v, 1)[0].bits, 64, "the bits survive a rename");
     }
 
     fn scratch(digest_byte: u8, name: &str) -> ImageTab {

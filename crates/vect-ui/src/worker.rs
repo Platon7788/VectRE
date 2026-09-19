@@ -522,16 +522,12 @@ fn handle_job(
                         // Кэш экономит discovery, но не открытие: без `Opened`
                         // у воркера каждый снимок/чанк/поиск отвечал бы
                         // «image is not loaded» (8a9bb21).
-                        // Индекс хранит имя и адрес; сегмент — из заголовков
-                        // открытого образа, как и при discovery.
-                        let place = match open_slot(&path, pdb.as_deref()) {
+                        match open_slot(&path, pdb.as_deref()) {
                             Ok(slot) => {
-                                let place = Place::of(slot.img.parsed(&slot.db));
                                 opened.lock().expect("opened").insert(image_id, slot);
-                                place
                             }
                             Err(err) => return Msg::Failed { image_id, rva: None, err },
-                        };
+                        }
                         let _ = emit_progress(
                             msgs,
                             &wake,
@@ -547,7 +543,6 @@ fn handle_job(
                                 addr: r.addr,
                                 rva: r.rva,
                                 name: r.name,
-                                segment: place.segment(r.addr),
                                 bits: cached.bits,
                             })
                             .collect();
@@ -1076,29 +1071,6 @@ struct Loaded {
     entry: Option<u64>,
 }
 
-/// Сегмент строки Функций из заголовков образа: секции по VA. Один на образ
-/// — и для discovery, и для кэшированного индекса `.vectre`, где строки
-/// собираются без salsa.
-struct Place {
-    sections: Vec<(u64, u64, String)>,
-}
-
-impl Place {
-    fn of(image: &vect_image::Image) -> Self {
-        let sections = image.sections().iter().map(|s| (s.start, s.end, s.name.clone())).collect();
-        Self { sections }
-    }
-
-    /// Секция, содержащая `addr` (пусто вне секций).
-    fn segment(&self, addr: u64) -> String {
-        self.sections
-            .iter()
-            .find(|(s, e, _)| (*s..*e).contains(&addr))
-            .map(|(_, _, n)| n.clone())
-            .unwrap_or_default()
-    }
-}
-
 fn load_functions<F, P>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
@@ -1133,7 +1105,6 @@ where
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
     report(AnalysisPhase::Symbols, Some(0.55), format!("{} functions", found.len()));
     let pdb_names = pdb_names(&db, img);
-    let place = Place::of(parsed);
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
     const PARTIAL_EVERY: usize = 128;
     for (i, &addr) in found.iter().enumerate() {
@@ -1146,7 +1117,6 @@ where
                 exports.get(&addr).map(String::as_str),
                 pdb_names.get(&addr).map(String::as_str),
             )
-            .with_segment(&place.segment(addr))
             .with_bits(bits),
         );
         if (i + 1) % PARTIAL_EVERY == 0 {

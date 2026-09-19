@@ -25,9 +25,12 @@ egui_extras.workspace = true
 egui_material_icons.workspace = true
 # Таблицы Сегментов / Функций: виртуальная таблица, рисуемая painter'ом.
 egui-vtable.workspace = true
-# Инструментальные окна (консоль, граф, C, hex, …): рама с иконкой,
-# крестиком, сворачиванием и ресайз-хэндлами.
+# Инструментальные окна (консоль, граф, C, hex, …) и «Настройки»: рама с
+# иконкой, крестиком, сворачиванием и ресайз-хэндлами.
 egui-window.workspace = true
+# Блокирующие диалоги («Проект», «Образ открыт», подтверждения): карточка с
+# подложкой, Enter — primary, Esc — cancel.
+egui-modal.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true

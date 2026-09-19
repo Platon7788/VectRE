@@ -357,9 +357,8 @@ pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Respons
 mod tests {
     use super::*;
 
-    fn frow(name: &str, seg: &str, rva: u64) -> crate::view::FunctionRow {
+    fn frow(name: &str, rva: u64) -> crate::view::FunctionRow {
         crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)
-            .with_segment(seg)
     }
 
     /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
@@ -376,11 +375,11 @@ mod tests {
         // Колонки Функций: Имя (без регистра, ничьи — по адресу) | Старт (по
         // адресу). Направление задаёт виджет, переворачивая порядок целиком.
         let rows = vec![
-            frow("b", ".text", 0x2000),
-            frow("A", ".text", 0x1000),
-            frow("c", ".aaz2", 0x9000),
-            frow("d", ".text", 0x0800),
-            frow("B", ".text", 0x0400),
+            frow("b", 0x2000),
+            frow("A", 0x1000),
+            frow("c", 0x9000),
+            frow("d", 0x0800),
+            frow("B", 0x0400),
         ];
         assert_eq!(order_by(&rows, FN_COL_NAME), vec![1, 4, 0, 2, 3], "name, case-insensitive");
         assert_eq!(order_by(&rows, FN_COL_START), vec![4, 3, 1, 0, 2], "start by address");
@@ -419,20 +418,19 @@ mod tests {
     #[test]
     fn function_rows_match_name_or_hex() {
         // Фильтр уже нормализован (`normalize_filter`): имя, hex VA или hex
-        // RVA без регистра; сегмент в таблице не ищется.
-        let row = frow("Parse_Header", ".aaz2", 0x9000);
+        // RVA без регистра.
+        let row = frow("Parse_Header", 0x9000);
         assert!(row.matches("parse_"));
         assert!(row.matches("9000"), "rva");
         assert!(row.matches("140009000"), "va");
         assert!(row.matches(""), "empty filter matches everything");
-        assert!(!row.matches("aaz2"), "segment is not searched");
         assert!(!row.matches("zzz"));
     }
 
     #[test]
     fn function_cells_print_the_name_and_the_va_by_image_bits() {
         let mut out = String::from("stale");
-        let x64 = frow("main", ".text", 0x1000);
+        let x64 = frow("main", 0x1000);
         x64.cell(FN_COL_NAME, &mut out);
         assert_eq!(out, "main");
         x64.cell(FN_COL_START, &mut out);
@@ -481,11 +479,7 @@ mod tests {
 
     #[test]
     fn shown_count_is_cached_per_key_and_image_tables_default_to_the_old_sorts() {
-        let rows = vec![
-            frow("alpha", ".text", 0x2000),
-            frow("beta", ".text", 0x1000),
-            frow("gamma", ".text", 0x3000),
-        ];
+        let rows = vec![frow("alpha", 0x2000), frow("beta", 0x1000), frow("gamma", 0x3000)];
         let t = ImageTables::default();
         assert_eq!(t.functions.sort(), Some((FN_COL_START, true)), "как до A8: по старту");
         assert_eq!(t.imports.sort(), Some((IMP_COL_IAT, true)), "как до A8b: по IAT");
@@ -498,7 +492,7 @@ mod tests {
         assert_eq!(shown.get(&rows, 1, "bet"), 1);
         // Тот же ключ — из кэша: строки могут измениться под ним только
         // вместе с версией, поэтому подмена без версии не пересчитывается.
-        let other = vec![frow("x", ".text", 0x1000)];
+        let other = vec![frow("x", 0x1000)];
         assert_eq!(shown.get(&other, 1, "bet"), 1, "same (version, filter) → cached count");
         assert_eq!(shown.get(&other, 2, "bet"), 0, "new version → recounted");
     }
