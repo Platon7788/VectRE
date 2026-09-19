@@ -840,11 +840,19 @@ WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bo
   `feat(ui): Functions table is Name | Start — the Length column and its version plumbing removed`
   + trailer `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
 
-### Task A10: Модальные окна — на `egui_modal` (настройки, project hub, sample offer, confirm)
+### Task A10: Модальные окна — на `egui_modal`; «Настройки» — на `egui_window` (уточнение владельца 2026-09-19 02:45)
 
 Подтверждено владельцем 2026-09-19 01:55 (скриншот старого окна «Проект»): «в проекте везде, где использовались старые
 модальные окна, нужно полностью всё заменить на новые возможности — `egui-window` или `egui-modal`, где что требуется».
-Инструментальные окна уже на `egui-window` (A9); здесь — четыре модалки. API `egui-modal` на 01:50: `Modal::new(id)
+Инструментальные окна уже на `egui-window` (A9). Здесь: **«Настройки»** (`vect_settings_modal_v2`, вкладки Программа /
+Проекты / MCP) — на `egui_window::WindowPanel` (владелец: «в настройках заменить на egui-window»): `WindowSpec` как у A9,
+`.resizable(true).collapsible(false)`, иконка `ICON_SETTINGS`, `open(&mut self.settings_open)`; вкладки внутри — как
+сейчас (после A13 — на `egui-tabs`). **«Проект»** (`vect_project_hub_v1`, кнопки Отмена/Принять), **«Образ открыт»**
+(`vect_sample_offer_v1`, кнопки Позже/Автоанализ) и **confirm** (`confirm.rs`) — на `egui_modal::Modal`: заголовок,
+`ModalIcon` (Question для confirm, Info для offer), `close_on_backdrop(false)` у «Проект», кнопки через
+`m.footer(ui, left, right)` / `m.button(..).primary()/.cancel()`; высота содержимого — `ui.set_min_height(h)` внутри
+`show` (крейт задаёт только ширину). После задачи `modal.rs` удалён (включая `paint_modal_title`, `paint_backdrop`,
+`snap_pos`, `lerp_close_color`), `egui::Window::new` в `vect-ui` не встречается. API `egui-modal` на 01:50: `Modal::new(id)
 .open(&mut bool).title(..).icon(ModalIcon).width(..).max_width(..).close_on_backdrop(bool).show(ctx, |ui, m| ..)`;
 кнопки `m.button(ui, label, ButtonKind).primary()/.cancel()/.plain()` и `m.footer(..)` с `FooterSide`; результат
 `ModalOutcome { clicked_primary, clicked_cancel, .. }`; Enter — primary, Esc — cancel, focus trap, подложка. Перед кодом
@@ -859,6 +867,49 @@ WindowPanel::new(id_salt).title(&str).icon(&str).title_font(FontId).open(&mut bo
 + trailer.
 
 ---
+
+### Task A12: «Импорты» — дерево DLL → функции на `egui_vtree`
+
+Владелец 2026-09-19 02:45: «для Импортов не логично ли использовать `egui-vtree`, чтобы группировать по родителям?» — да.
+Экспорты остаются плоской таблицей на `egui-vtable` (иерархии нет); Типы — пока таблица (дерево «структура → поля» —
+когда появится модель полей).
+
+**Крейт:** `D:/GitHub/Rust_Projects/egui-custom-mods/egui-vtree` (≈1 700 строк; `arena.rs`: `TreeNode` trait, `TreeArena<T>`
+с `add_root/add_child/remove/toggle_expand/set_expanded/version`, `NodeId`; `state.rs`: `TreeState` — `select/scroll_to/
+toggle_selection/selected/is_selected/clear_selection`, колонки, инлайн-правка; `widget.rs`: `TreeEvents`). API перечитать из
+исходников и `examples/`; крейт не редактировать.
+
+**Files:** `crates/vect-ui/src/catalog_rows.rs` (`ImportsList` → `ImportsTree { arena: TreeArena<ImportNode>, .. }`,
+`impl TreeNode for ImportNode` — узел-DLL (имя, счётчик) и узел-функция (`IAT | Ординал | Имя`)), `tools.rs::imports_pane`,
+`vtable.rs` (общий конфиг/тема — `tree_theme()` из `table_theme()`), `Cargo.toml` (path-dep `egui-vtree`).
+**Требования:** та же навигация (клик по функции → `jump_to_va(iat)`), раскрытие/сворачивание DLL кликом по узлу и
+стрелкой, Enter = клик, фильтр над деревом (совпавшие функции показываются с раскрытым родителем), состояние дерева — на
+образ, сбрасывается с вкладкой; удалить сплющивание `flatten_imports`/`ImportsList`. Тесты — headless по образцу A8b
+(дерево рисует DLL-узлы, раскрытие по событию, клик по функции даёт IAT). Commit:
+`feat(ui): Imports as a DLL → function tree on egui-vtree` + trailer.
+
+### Task A13: Вкладки образцов — на `egui_tabs::TabControl`
+
+Владелец 2026-09-19 02:45: «теперь можем заменить нашу реализацию таб-контрола на `egui-tabs`».
+
+**Крейт:** `D:/GitHub/Rust_Projects/egui-custom-mods/egui-tabs` (≈1 150 строк; `types.rs`: `TabItem` trait, `TabStatus`, `Badge::
+count/label`, `CloseGlyph`, `TabAction`, `TabControlConfig`; `widget.rs`: `TabControl<T: TabItem>::new/with_config/add/remove/
+set_active/active/iter/get/get_mut/render(ui) -> Option<TabAction>`; `theme.rs`: `TabTheme`). Перечитать из исходников.
+
+**Files:** `crates/vect-ui/src/app.rs` — полоса вкладок образцов (A4: `layout_bands`, «•» фонового автоанализа, крестик,
+перетаскивание нет), `view.rs` (`ImageTab`), `Cargo.toml`.
+**Требования:** вкладка = образ (`TabItem` над `ImageTab`: заголовок — имя файла, бейдж — `Badge::count(done, ..)` пока
+идёт автоанализ фоновой вкладки вместо «•», статус — `TabStatus` для ошибки загрузки), закрытие — как сейчас
+(`close_sample_tab`, с подтверждением, если есть несохранённое), активная — `current_tab()`, drag-reorder — если крейт даёт,
+порядок хранить в `ViewState`; overflow — по крейту. Полоса остаётся в той же «ленте» (A4), навигатор под ней не
+трогать. Тесты — headless (две вкладки, активная, бейдж фоновой, закрытие через `TabAction`). Commit:
+`feat(ui): sample tabs on egui-tabs — badges for background autoanalysis, close glyph, overflow` + trailer.
+
+### Task A14: Консоль — на `egui_vtable` со стримингом (`auto_scroll_on_append`)
+
+Низкий приоритет (после C/D). `console.rs` рисует кольцо строк своим painter'ом; `virtual_table` с
+`auto_scroll_on_append: true`, колонки `Время | Уровень | Сообщение`, `RowStyle.fg` по уровню, Ctrl+C — TSV. Commit:
+`feat(ui): console on egui-vtable with follow-tail` + trailer.
 
 # Часть D — пул и кадр
 
@@ -1523,15 +1574,85 @@ B7 (стрелки), B8 (курсор/выделение/копирование/
 воркер строит строки сразу в терминах `Token`/`LineKind` (токены — не подстановка строк, B3), документ хранит их по
 чанкам и отдаёт по глобальному индексу (префиксные суммы длин чанков; несчитанный чанк = одна строка `Pending`,
 `version` бампается при приходе чанка — виджет переносит курсор и прокрутку по адресу). `listing_doc_view.rs` удаляется
-в L1. До готовности крейта — не начинать; порядок: A8b → A11 → A10 → S1 → C1–C5 → D1–D3 → L1 → B-контент.
+в L1. Крейт готов (владелец, 02:45). Порядок: A11 → A10 → S1 → L1a → L1b → A12 → A13 → C1–C5 → D1–D3 → B-контент (B2 шапка из снимка, B4 данные по типу, B6 «Строки», B9 сохранение комментариев) → A14.
 
-### Task L1: `ListingSource` над `ListingDoc`; `listing_doc_view.rs` → `egui_listing`
+### Task L1a: Токены из декодера; `ListingDoc` с глобальным индексом строк; `ListingSource` над ним
 
-Заполняется, когда владелец объявит `egui-listing` готовым (API перечитать из исходников на тот момент). Ожидаемый
-объём: `listing_doc.rs` — глобальный индекс строк + `version`; `worker.rs::build_chunk` — `Line`/`Token` крейта вместо
-`Line::Insn { text }` (B3 внутри); `app.rs` — `egui_listing` виджет вместо `doc_pane`, события (переход по ссылке,
-Ctrl+G, xref-popup, правка имени/комментария → `.vectre`); `listing_doc_view.rs` удалён; тесты — headless по образцу
-A8/A9 плюс контрактные тесты `ListingSource` (индекс ↔ адрес, версия при приходе чанка).
+Владелец 2026-09-19 02:45: «`egui-listing` полностью готов и актуализирован — обязательно ознакомься и правильно
+интегрируй». Крейт: `D:/GitHub/Rust_Projects/egui-custom-mods/egui-listing` (≈6 800 строк; `README.md` — обязательное чтение;
+`src/source.rs` — `ListingSource`; `builder.rs` — `LineBuilder::{kind,address,segment,bytes,block_start,mnemonic,register,
+immediate,address_ref,symbol_ref,label_ref,string_ref,punct,keyword,plain,label,block_label,comment,token,line_mut}`;
+`types.rs` — `Line`, `LineKind`, `Token`, `TokenClass`, `SymbolId(u64)`, `LinkTarget`, `JumpArrow`, `ArrowKind`, `Xref`,
+`XrefKind`, `LineMark`, `AddrFormat`; `state.rs` — `ListingState::{new,cursor_line,cursor_address,scroll_to_line,goto_address,
+visible_range,visible_line,..}`; `widget.rs::listing(ui, id, &src, &cfg, &theme, &keymap, &mut state) -> ListingEvents`;
+`events.rs`; `config.rs::ListingConfig`; `theme.rs::ListingTheme::{dark,light,ida}`; `examples/demo.rs`; `tests/basic.rs`).
+Крейт **не редактировать**; нестыковки — в `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
+
+**Files:**
+- Modify: `crates/vect-disasm/src/lib.rs` — `Decoded` получает `tokens: Vec<Tok>`; `pub struct Tok { pub kind: TokKind, pub text:
+  String }`, `pub enum TokKind { Mnemonic, Prefix, Register, Number, LabelAddress, FunctionAddress, Keyword, Operator, Punct,
+  Directive, Data, Text }` — проекция `iced_x86::FormatterTextKind` через свой `FormatterOutput` (`write(&mut self, text, kind)`),
+  `text` остаётся конкатенацией (старые потребители не меняются). Тест: `mov rcx,[rsi+8]` → `[Mnemonic "mov", Text " ",
+  Register "rcx", Punct ",", Punct "[", Register "rsi", Operator "+", Number "8", Punct "]"]` (точные kind'ы — по тому, что
+  реально отдаёт iced 1.21; зафиксировать снимком).
+- Modify: `crates/vect-ui/src/listing_doc.rs` — строки чанка хранятся как `egui_listing::Line` (не наш enum): `Section`-баннер
+  → `LineKind::Comment` (`; ═══ .text 140001000–140458000 code ═══`) + `Separator`; `Entry`/`Function` → `LineKind::
+  FunctionHeader` (`name proc near`: `label(name, SymbolId(addr))` + `keyword("proc near")`); `Insn` → `Instruction` с mnemonic/
+  operands-токенами; `Data` → `LineKind::Data` (`db 48h, 83h, …`); `Gap` → `Comment` («; … bytes not mapped»); несчитанный чанк →
+  одна строка `Comment` («; computing …», текст передаётся при создании документа — i18n через `Key`). Глобальный индекс:
+  `chunk_index: Vec<ChunkSpan { key, first_line, lines }>` в порядке адресов по всем секциям (несчитанный = 1 строка);
+  `pub fn line_count()`, `pub fn line(global) -> Option<&Line>`, `pub fn line_of_addr(addr) -> Option<usize>` (чанк по
+  `chunk_key`, внутри — `partition_point` по адресам строк; адрес внутри инструкции → её строка), `pub fn version() -> u64`
+  (инкремент на `insert_chunk`/вытеснение/`clear_chunks`), `pub fn function_header_before(global) -> Option<usize>`,
+  `pub fn arrows_in(range) -> Vec<JumpArrow>` (из `ChunkArrows` — воркер отдаёт переходы как пары адресов, документ переводит
+  в индексы строк на запрос). `CHUNK_CACHE` остаётся 64. Старые `Pos`/`lines_from`/`step_*`/`missing_around` — удалить в L1b,
+  здесь — оставить компилирующимися (навигатор `navmap.rs` читает `fraction_of/addr_at_fraction` — они остаются).
+- Modify: `crates/vect-ui/src/worker.rs::build_chunk` — строит `egui_listing::Line` через `LineBuilder`: `symbol_ref(name,
+  SymbolId(target), Some(target))` для целей `call`/`jmp` с известным именем (карта `names` + `sub_XXXX` для найденных
+  функций), `label_ref("loc_XXXX", ..)` для внутрифункциональных переходов, `address_ref` для прочих адресов, `immediate`/
+  `register`/`punct`/`keyword` по `TokKind`; `block_start` на целях переходов внутри чанка; `Msg::ListingChunk` несёт
+  `Vec<Line>` + `Vec<(u64 from, u64 to, ArrowKind)>`.
+- Create: `crates/vect-ui/src/listing_source.rs` — `pub struct DocSource<'a> { doc: &'a ListingDoc, functions: &'a [FunctionRow],
+  progress: Option<(u64,u64)> }` + `impl ListingSource for DocSource<'_>`: `line_count`, `build_line` (копия сохранённой
+  строки в `out.line_mut()`), `find_by_address`, `version`, `resolve_symbol` (`name`, `name+0x30`, `0x…`/`…h` — по
+  `functions`), `function_header_line`, `analysis_progress`, `line_arrows`; `xrefs_to/from` — L1b.
+- Test: `crates/vect-disasm` (токены), `listing_doc.rs` (индекс с несчитанными чанками; `line_of_addr` внутри инструкции;
+  `version` растёт на insert/evict; `function_header_before`), `listing_source.rs` (контракт: `line_count == Σ`, `build_line`
+  воспроизводит сохранённую строку, `resolve_symbol("main+0x10")`), `worker.rs` (чанк lua-x64: первая строка функции —
+  `FunctionHeader`, `call` → `symbol_ref` с `SymbolId`, `jmp short` внутрь функции → `label_ref` + `block_start` на цели).
+
+- [ ] TDD по списку → `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p vect-disasm
+  -p vect-ui` → commit через файл: `feat(listing): decoder tokens, ListingDoc with a global line index, ListingSource over
+  the document` + trailer. `listing_doc_view.rs` в этой задаче ещё рисует старый вид — адаптировать минимально (строки из
+  `egui_listing::Line`: текст = mnemonic + operands), чтобы приложение работало между L1a и L1b.
+
+### Task L1b: Виджет `egui_listing` в приложении; события; `listing_doc_view.rs` удалён
+
+**Files:**
+- Modify: `Cargo.toml` (path-dep `egui-listing`), `crates/vect-ui/Cargo.toml`, `crates/vect-ui/src/theme.rs` (`listing_theme()
+  -> ListingTheme` из палитры: фон/текст/классы токенов/выделение/стрелки), `app.rs` (`workspace`/`PaneBehavior`: вместо
+  `doc_pane` — `egui_listing::listing(ui, Id::new(("listing", image_id)), &DocSource{..}, &cfg, &theme, &keymap, &mut state)`;
+  `ListingState` — на образ в `ImageTables`; `ListingConfig { addr_format: AddrFormat::Segment /* .text:0000000140001000 */,
+  bytes_max: 8, mnemonic_width: 8, comment_column: 40, selection: Multi, editable: true, auto_scroll_on_append: false,
+  sticky_header: true, block_striping: true, context_menu: true, keyboard_nav: true, ..Default }`, `KeyMap::default()`),
+  `view.rs`, `navmap.rs` (навигатор → `state.goto_address`), `worker.rs` (запрос недостающих чанков по `state.visible_range()`
+  ± запас вместо `missing_around`; `Job::Xrefs { addr }` → `Msg::Xrefs` → кэш `BTreeMap<u64, Vec<Xref>>` на образ для
+  `xrefs_to`; `xrefs_from` — по ссылкам строки, дефолт крейта), `i18n.rs` (ключи старого вида убрать, новые — статусы).
+- Delete: `crates/vect-ui/src/listing_doc_view.rs`, `doc_events`, `Pos`/`lines_from`/`step_*`/`missing_around` в `listing_doc.rs`.
+- События (`ListingEvents`): `cursor_moved` → статус-бар `seg:addr` + функция; `navigated(addr)` → `select_function` функции,
+  содержащей адрес, синхронизация Функций/Сегментов (A8-механизм `synced_rva`); `symbol_renamed` → `rename_function`
+  (существующий путь → карта имён → перестроение чанков); `comment_edited` → комментарии на образ `BTreeMap<u64, String>` в
+  `ViewState` + перестроение строки (сохранение в `.vectre` — B9); `follow_failed` → статус; `find_requested` → открыть окно
+  «Поиск»; `xrefs_shown(addr)` → `Job::Xrefs`; `hovered_token` — ничего (B4 добавит строки); `context` — меню крейта.
+  Внешние переходы (Функции/Сегменты/навигатор/goto из окон) → `state.goto_address(addr)`; `listing_scroll_to` удалить.
+- Test: headless — рисует `.text:0000000140001000` и mnemonic-токен первой строки; `navigated` синхронизирует выделение
+  Функций; приход чанка (`version` бамп) сохраняет адрес курсора; `symbol_renamed` переименовывает; `comment_edited`
+  показывает `; текст` на следующем кадре; `Ctrl+G` (через `KeyMap`) — открывается popup крейта (проверка по фигурам).
+- Визуально (обязательно): release, `lua-x64-O2.exe` и `lua-x86-O2.exe`, снимки только своего окна: адрес `сегмент:VA`, байты,
+  мнемоника/операнды в цветах, sticky-шапка функции, стрелки переходов на функции с циклом, статус-бар.
+
+- [ ] TDD → ворота → commit через файл: `feat(ui): listing on egui-listing — tokens, arrows, sticky header, IDA keys; listing_doc_view
+  removed` + trailer.
 
 # Часть B — детали листинга
 
