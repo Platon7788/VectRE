@@ -1,7 +1,9 @@
-//! Shared modal chrome — one visual system for every dialog and tool window.
+//! Shared modal chrome — one visual system for every blocking dialog
+//! (settings, project hub, sample offer, confirm).
 //!
-//! Callers use [`frame`], [`paint_backdrop`], [`paint_modal_title`], [`show`],
-//! and [`show_tool_window`] instead of copying an `egui::Window` recipe.
+//! Callers use [`frame`], [`paint_backdrop`], [`paint_modal_title`] and
+//! [`show`] instead of copying an `egui::Window` recipe. Floating tool
+//! windows live in [`crate::windows`] on `egui-window`.
 
 use egui::Margin;
 
@@ -18,14 +20,11 @@ pub(crate) const MODAL_TITLE_TEXT_SIZE: f32 = 13.0;
 
 const MODAL_CLOSE_ICON_RADIUS: f32 = 4.2;
 const MODAL_CLOSE_BTN_WIDTH: f32 = 36.0;
-const MODAL_MIN_BTN_WIDTH: f32 = 36.0;
 const MODAL_CLOSE_HOVER_FADE: f32 = 0.08;
 const MODAL_CLOSE_HOVER_ZOOM: f32 = 1.20;
 /// Close ✕ is always red (IDA/Windows convention); hover brightens it.
 const MODAL_CLOSE_BASE: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x55, 0x55);
 const MODAL_CLOSE_HOT: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x6B, 0x6B);
-const MODAL_MIN_BASE: egui::Color32 = egui::Color32::from_rgb(0xB0, 0xB6, 0xC0);
-const MODAL_MIN_HOT: egui::Color32 = egui::Color32::from_rgb(0xE8, 0xEC, 0xF2);
 
 /// Outer corner radius. Children that share an edge with this border must
 /// round only those shared corners — egui does not clip child shapes to a
@@ -59,39 +58,9 @@ pub(crate) fn paint_backdrop(ctx: &egui::Context, id_tag: &str) {
     );
 }
 
-/// Options for [`paint_tool_title`] (graph / hex / console chrome).
-#[derive(Clone, Copy)]
-pub(crate) struct TitleOpts {
-    /// Must match `Window::id` so title-drag can move the area next frame.
-    pub area_id: egui::Id,
-    pub show_minimize: bool,
-    /// When true, draw the restore glyph (□) instead of minimize (—).
-    pub minimized: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TitleBarResult {
-    pub close: bool,
-    pub minimize: bool,
-}
-
-/// 28 px custom title strip. Returns `true` when ✕ was clicked.
-/// Dialogs that do not need minimize / title-drag can keep using this.
+/// 28 px custom title strip with an always-red ✕. Returns `true` when ✕
+/// was clicked.
 pub(crate) fn paint_modal_title(ui: &mut egui::Ui, title: &str) -> bool {
-    paint_tool_title(
-        ui,
-        title,
-        TitleOpts { area_id: ui.id(), show_minimize: false, minimized: false },
-    )
-    .close
-}
-
-/// Tool-window title: always-red ✕, optional minimize, title-bar-only drag.
-///
-/// egui forces `WindowDrag::Anywhere` when `title_bar(false)`, so we keep the
-/// window `movable(false)` and move it ourselves from this strip (same
-/// `pivot_pos` trick egui uses for built-in title bars).
-pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) -> TitleBarResult {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), MODAL_TITLE_HEIGHT),
         egui::Sense::hover(),
@@ -104,35 +73,7 @@ pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) 
     );
     ui.painter().hline(rect.x_range(), rect.max.y, egui::Stroke::new(1.0, SEPARATOR));
 
-    let btn_w = if opts.show_minimize {
-        MODAL_CLOSE_BTN_WIDTH + MODAL_MIN_BTN_WIDTH
-    } else {
-        MODAL_CLOSE_BTN_WIDTH
-    };
-    let title_drag_rect =
-        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - btn_w, rect.max.y));
-    // Id must be stable across frames and tied to the Window area id.
-    let drag_resp = ui.interact(
-        title_drag_rect,
-        opts.area_id.with("tool_title_drag"),
-        egui::Sense::click_and_drag(),
-    );
-    if drag_resp.hovered() || drag_resp.dragged() {
-        ui.ctx().set_cursor_icon(if drag_resp.dragged() {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        });
-    }
-    let delta = drag_resp.drag_delta();
-    if delta != egui::Vec2::ZERO {
-        let fallback = title_drag_rect.min;
-        ui.ctx().data_mut(|d| {
-            *d.get_temp_mut_or(opts.area_id.with("tool_pos"), fallback) += delta;
-        });
-    }
-
-    // Left-aligned title so long `name:addr - Graph` strings stay readable.
+    // Left-aligned title so long strings stay readable.
     let text_pos = egui::pos2(rect.min.x + 12.0, rect.center().y);
     ui.painter().text(
         text_pos,
@@ -145,51 +86,10 @@ pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) 
         egui::Color32::from_gray(220),
     );
 
-    let mut result = TitleBarResult::default();
-
     let close_rect = egui::Rect::from_min_max(
         egui::pos2(rect.max.x - MODAL_CLOSE_BTN_WIDTH, rect.min.y),
         rect.max,
     );
-    if opts.show_minimize {
-        let min_rect = egui::Rect::from_min_max(
-            egui::pos2(close_rect.min.x - MODAL_MIN_BTN_WIDTH, rect.min.y),
-            egui::pos2(close_rect.min.x, rect.max.y),
-        );
-        let min_resp = ui.interact(min_rect, ui.id().with("modal_min"), egui::Sense::click());
-        let hover_t = ui.ctx().animate_bool_with_time(
-            min_resp.id,
-            min_resp.hovered(),
-            MODAL_CLOSE_HOVER_FADE,
-        );
-        let col = lerp_close_color(MODAL_MIN_BASE, MODAL_MIN_HOT, hover_t);
-        let painter = ui.painter_at(min_rect);
-        let c = snap_pos(min_rect.center(), painter.pixels_per_point());
-        if opts.minimized {
-            // Restore: small hollow square.
-            let s = 4.5;
-            painter.rect_stroke(
-                egui::Rect::from_center_size(c, egui::vec2(s * 2.0, s * 2.0)),
-                0.0,
-                egui::Stroke::new(1.5, col),
-                egui::StrokeKind::Outside,
-            );
-        } else {
-            // Minimize: horizontal bar.
-            let s = 5.5;
-            painter.line_segment(
-                [egui::pos2(c.x - s, c.y), egui::pos2(c.x + s, c.y)],
-                egui::Stroke::new(1.8, col),
-            );
-        }
-        if min_resp.clicked() {
-            result.minimize = true;
-        }
-        if min_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-    }
-
     let close_resp = ui.interact(close_rect, ui.id().with("modal_close_x"), egui::Sense::click());
     let hover_t = ui.ctx().animate_bool_with_time(
         close_resp.id,
@@ -214,8 +114,7 @@ pub(crate) fn paint_tool_title(ui: &mut egui::Ui, title: &str, opts: TitleOpts) 
     if close_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    result.close = close_resp.clicked();
-    result
+    close_resp.clicked()
 }
 
 fn snap_pos(p: egui::Pos2, ppp: f32) -> egui::Pos2 {
@@ -261,61 +160,9 @@ pub(crate) fn show<R>(
         .and_then(|inner| inner.inner)
 }
 
-/// Tool window (Console): no dimmed backdrop, resizable + movable.
-/// Geometry is persisted by egui `Memory` after the first resize.
-/// The caller must fill the remaining rect after the title strip —
-/// `Frame` shrinks to content, so a short body leaves a dead chrome
-/// band when the user grows the window.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn show_tool_window<R>(
-    ctx: &egui::Context,
-    id: &str,
-    default_pos: [f32; 2],
-    default_size: [f32; 2],
-    min_size: [f32; 2],
-    max_size: [f32; 2],
-    resizable: bool,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> Option<R> {
-    let area_id = egui::Id::new(id);
-    let pos_id = area_id.with("tool_pos");
-    // Seed / keep window position in Context data so title-drag can update it
-    // without touching private AreaState APIs (egui 0.36).
-    ctx.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(pos_id, || egui::pos2(default_pos[0], default_pos[1]));
-    });
-    let pos = ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id).expect("tool_pos seeded"));
-    egui::Window::new(id)
-        .id(area_id)
-        .frame(frame(Margin::same(0)))
-        .title_bar(false)
-        .current_pos(pos)
-        .default_size(default_size)
-        .min_size(min_size)
-        .max_size(max_size)
-        .resizable(resizable)
-        // Content pans itself; only the custom title strip moves the window.
-        .movable(false)
-        .collapsible(false)
-        .show(ctx, add_contents)
-        .and_then(|inner| inner.inner)
-}
-
-/// Окна Импорты / Экспорты: ровно 640 × 700, без изменения размера; только
-/// свернуть до заголовка или закрыть — так просил владелец.
-pub(crate) const CATALOG_WINDOW: [f32; 2] = [640.0, 700.0];
-/// Свёрнутое окно каталога — одна полоска заголовка.
-pub(crate) const CATALOG_WINDOW_MINIMIZED: [f32; 2] = [640.0, MODAL_TITLE_HEIGHT];
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn catalog_windows_are_640_by_700_and_collapse_to_the_title_strip() {
-        assert_eq!(CATALOG_WINDOW, [640.0, 700.0]);
-        assert_eq!(CATALOG_WINDOW_MINIMIZED, [640.0, MODAL_TITLE_HEIGHT]);
-    }
 
     #[test]
     fn title_strip_is_28pt() {
@@ -336,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_and_windows_paint_without_a_window() {
+    fn frame_and_modal_paint_without_a_window() {
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -350,18 +197,6 @@ mod tests {
                 let closed = paint_modal_title(ui, "Test");
                 assert!(!closed);
             });
-            show_tool_window(
-                &ctx,
-                "vect_tool_size_test",
-                [80.0, 60.0],
-                [720.0, 420.0],
-                [620.0, 280.0],
-                [1200.0, 600.0],
-                true,
-                |ui| {
-                    let _ = paint_modal_title(ui, "Console");
-                },
-            );
         })
         .drop_without_applying_deltas();
     }

@@ -27,8 +27,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, CornerRadius, FontId, Pos2, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
+use egui_material_icons::icons::ICON_BUG_REPORT;
 use sysinfo::{Pid, ProcessesToUpdate, System, get_current_pid};
 use vect_theme::{Rgba8, Tokens};
+
+use crate::windows::{WindowSpec, fill_body, tool_window};
 
 /// How many frame samples the graph keeps (~4 s at 60 fps).
 const FRAME_HISTORY: usize = 240;
@@ -57,6 +60,12 @@ const LOGS_WARN_PER_SEC: f32 = 50.0;
 const LOGS_BAD_PER_SEC: f32 = 500.0;
 /// Overlay layout.
 const OVERLAY_W: f32 = 210.0;
+/// Высота окна HUD по умолчанию: `egui-window` не подгоняет окно под
+/// содержимое, поэтому берём высоту всех трёх секций с графиками; тянется
+/// только по вертикали (ширина зажата `OVERLAY_W`).
+const OVERLAY_H: f32 = 470.0;
+const OVERLAY_MIN_H: f32 = 120.0;
+const OVERLAY_MAX_H: f32 = 800.0;
 /// Frame-graph dimensions.
 const GRAPH_W: f32 = OVERLAY_W - 20.0;
 const GRAPH_H: f32 = 46.0;
@@ -118,10 +127,6 @@ pub struct Diagnostics {
     /// Whether F11 has armed the puffin_http stream. The event loop
     /// reads this to start the server and to gate `puffin::set_scopes_on`.
     profiler_open: bool,
-    /// Body collapsed to just the title strip — toggled by the chevron
-    /// next to the "F12" hint. Independent of `visible` (F12 still
-    /// closes the window outright).
-    collapsed: bool,
     /// Frame durations in ms, newest at the back.
     frames: VecDeque<f32>,
     last_frame: Instant,
@@ -173,7 +178,6 @@ impl Diagnostics {
         Self {
             visible: false,
             profiler_open: false,
-            collapsed: false,
             frames: VecDeque::with_capacity(FRAME_HISTORY + 1),
             last_frame: now,
             focused: true,
@@ -311,70 +315,53 @@ impl Diagnostics {
         if !self.visible {
             return;
         }
-        let mut still_visible = true;
-        let collapsed = self.collapsed;
         // Default spot mirrors the old `Align2::RIGHT_TOP` anchor this
         // replaced — computed from the live content rect (not a
         // hardcoded window size) so it still lands sensibly on a
         // resized or differently-sized-monitor window. Only matters for
-        // the very first frame the HUD is ever shown; `movable(true)`
-        // means egui remembers wherever the operator drags it to after
-        // that.
+        // the very first frame the HUD is ever shown; the window remembers
+        // wherever the operator drags it to after that.
         let default_pos = {
             let right = ctx.content_rect().right();
             [(right - OVERLAY_W - 10.0).max(10.0), 44.0]
         };
-        crate::modal::show_tool_window(
-            ctx,
-            "vect_diag_hud",
+        let spec = WindowSpec::sized(
             default_pos,
-            [OVERLAY_W, 1.0],
-            [OVERLAY_W, 1.0],
-            [OVERLAY_W, 800.0],
-            false,
-            |ui| {
-                if crate::modal::paint_modal_title(ui, locale.t(crate::i18n::Key::DiagnosticsTitle))
-                {
-                    still_visible = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(OVERLAY_W - 20.0);
-                    self.header_row(ui, tokens);
-                    if !collapsed {
-                        ui.add_space(4.0);
-                        self.contents(ui, tokens);
-                    }
-                });
-            },
-        );
-        if !still_visible {
+            [OVERLAY_W, OVERLAY_H],
+            [OVERLAY_W, OVERLAY_MIN_H],
+            [OVERLAY_W, OVERLAY_MAX_H],
+        )
+        .collapsible();
+        // Тело зовёт методы `self`, поэтому флаг окна — локальный: крестик
+        // опускает его, и HUD гаснет так же, как по F12.
+        let mut open = true;
+        tool_window(
+            "vect_diag_hud",
+            locale.t(crate::i18n::Key::DiagnosticsTitle),
+            ICON_BUG_REPORT,
+            &mut open,
+            spec,
+        )
+        .show(ctx, |ui| {
+            fill_body(ui);
+            ui.set_width(OVERLAY_W - 20.0);
+            self.header_row(ui, tokens);
+            ui.add_space(4.0);
+            self.contents(ui, tokens);
+        });
+        if !open {
             self.visible = false;
         }
     }
 
-    /// "F12 to toggle · collapse chevron · uptime" — always visible,
-    /// even collapsed, so the chevron stays reachable to expand again.
-    fn header_row(&mut self, ui: &mut Ui, tokens: &Tokens) {
+    /// "F12 to toggle · uptime".
+    fn header_row(&self, ui: &mut Ui, tokens: &Tokens) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("F12")
                     .font(FontId::proportional(10.0))
                     .color(tokens.muted.to_color32()),
             );
-            let chevron = if self.collapsed { "▶" } else { "▼" };
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(chevron)
-                            .font(FontId::proportional(9.0))
-                            .color(tokens.ink_dim.to_color32()),
-                    )
-                    .frame(false),
-                )
-                .clicked()
-            {
-                self.collapsed = !self.collapsed;
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format_uptime(self.session_started.elapsed()))
@@ -793,8 +780,30 @@ mod tests {
         assert!(d.wants_continuous());
     }
 
+    /// Тексты одного кадра HUD — и сразу отпустить `FullOutput` (см.
+    /// `app.rs::shapes_of`).
+    fn hud_texts(
+        d: &mut Diagnostics,
+        ctx: &egui::Context,
+        locale: crate::i18n::Locale,
+    ) -> Vec<String> {
+        let out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            d.show(ctx, &vect_theme::NXT_DARK, locale);
+        });
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        texts
+    }
+
     #[test]
-    fn hud_paints_without_a_window() {
+    fn hud_paints_title_with_icon_while_visible_and_nothing_when_hidden() {
         let mut d = Diagnostics::new();
         d.toggle();
         d.set_backend("dx12", "test-gpu");
@@ -802,10 +811,20 @@ mod tests {
         d.set_ppp(1.25);
         let ctx = egui::Context::default();
         vect_theme::install_fonts(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |_ui| {
-            d.show(&ctx, &vect_theme::NXT_DARK, crate::i18n::Locale::En);
-        })
-        .drop_without_applying_deltas();
+        egui_material_icons::initialize(&ctx);
+        let locale = crate::i18n::Locale::En;
+        let title = locale.t(crate::i18n::Key::DiagnosticsTitle);
+        let icon = egui_material_icons::icons::ICON_BUG_REPORT.codepoint;
+        // Первый кадр новой `Area` — sizing pass с невидимым painter'ом.
+        let _ = hud_texts(&mut d, &ctx, locale);
+        let texts = hud_texts(&mut d, &ctx, locale);
         assert!(d.wants_continuous());
+        assert!(texts.iter().any(|t| t == title), "HUD title painted: {texts:?}");
+        assert!(texts.iter().any(|t| t == icon), "HUD title icon painted: {texts:?}");
+        assert!(texts.iter().any(|t| t == "F12"), "HUD body painted: {texts:?}");
+
+        d.toggle();
+        let texts = hud_texts(&mut d, &ctx, locale);
+        assert!(texts.is_empty(), "hidden HUD paints nothing: {texts:?}");
     }
 }

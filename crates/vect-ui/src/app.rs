@@ -35,7 +35,12 @@ use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::view::{HexRow, LoadState, ViewState, is_scratch, layout_cfg};
 use crate::vtable::{ImageTables, SegmentRow, SortSpec, section_has_va};
+use crate::windows::{WindowSpec, fill_body, tool_window};
 use crate::worker::{Job, Msg, Worker};
+use egui_material_icons::icons::{
+    ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
+    ICON_SEARCH, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
+};
 use egui_vtable::{TableEvents, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
@@ -52,6 +57,34 @@ const LEFT_GAP: i8 = 10;
 /// ребро ± радиус; чтобы тянуть за весь зазор, радиус не меньше зазора.
 const SPLIT_GRAB_RADIUS: f32 = LEFT_GAP as f32;
 const _: () = assert!(SPLIT_GRAB_RADIUS >= LEFT_GAP as f32);
+
+// Геометрия инструментальных окон (`windows::tool_window`): где появляются
+// и в каких пределах тянутся. Позицию и размер после этого помнит окно.
+const CONSOLE_WINDOW: WindowSpec = WindowSpec::sized(
+    crate::console::DEFAULT_POS,
+    crate::console::DEFAULT_SIZE,
+    crate::console::MIN_SIZE,
+    crate::console::MAX_SIZE,
+);
+const GRAPH_WINDOW: WindowSpec =
+    WindowSpec::sized([80.0, 60.0], [720.0, 520.0], [420.0, 280.0], [1400.0, 900.0]).collapsible();
+const C_WINDOW: WindowSpec =
+    WindowSpec::sized([520.0, 60.0], [560.0, 640.0], [420.0, 280.0], [1200.0, 1000.0])
+        .collapsible();
+const HEX_WINDOW: WindowSpec =
+    WindowSpec::sized([100.0, 80.0], [640.0, 420.0], [360.0, 240.0], [1200.0, 800.0]);
+const XREFS_WINDOW: WindowSpec =
+    WindowSpec::sized([120.0, 100.0], [520.0, 360.0], [320.0, 220.0], [900.0, 700.0]);
+/// Импорты / Экспорты: ровно 640 × 700 без ресайза — только свернуть до
+/// заголовка или закрыть, так просил владелец.
+const CATALOG_SIZE: [f32; 2] = [640.0, 700.0];
+const IMPORTS_WINDOW: WindowSpec = WindowSpec::fixed([80.0, 70.0], CATALOG_SIZE).collapsible();
+const EXPORTS_WINDOW: WindowSpec = WindowSpec::fixed([100.0, 90.0], CATALOG_SIZE).collapsible();
+const TYPES_WINDOW: WindowSpec =
+    WindowSpec::sized([90.0, 60.0], [920.0, 520.0], [480.0, 280.0], [1600.0, 1000.0]).collapsible();
+const SEARCH_WINDOW: WindowSpec =
+    WindowSpec::sized([160.0, 120.0], [560.0, 400.0], [400.0, 280.0], [900.0, 700.0]);
+const RENAME_WINDOW: WindowSpec = WindowSpec::fixed([320.0, 220.0], [380.0, 112.0]);
 
 enum Phase {
     Splash,
@@ -109,15 +142,10 @@ pub struct App {
     console_open: bool,
     console_state: ConsoleState,
     graph_open: bool,
-    graph_minimized: bool,
-    /// Импорты / Экспорты: свёрнуты до заголовка (размер фиксирован, см. `modal::CATALOG_WINDOW`).
-    imports_minimized: bool,
-    exports_minimized: bool,
     hex_open: bool,
     xrefs_open: bool,
-    /// Pseudocode (C) floating tool window — closable / minimizable.
+    /// Pseudocode (C) floating tool window.
     c_open: bool,
-    c_minimized: bool,
     imports_open: bool,
     exports_open: bool,
     types_open: bool,
@@ -247,13 +275,9 @@ impl App {
             console_open: false,
             console_state: ConsoleState::default(),
             graph_open: false,
-            graph_minimized: false,
-            imports_minimized: false,
-            exports_minimized: false,
             hex_open: false,
             xrefs_open: false,
             c_open: false,
-            c_minimized: false,
             imports_open: false,
             exports_open: false,
             types_open: false,
@@ -664,47 +688,20 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        crate::modal::show_tool_window(
-            &ctx,
+        let autosave_logs = self.settings.application.autosave_logs;
+        tool_window(
             "vect_console_v2",
-            crate::console::DEFAULT_POS,
-            crate::console::DEFAULT_SIZE,
-            crate::console::MIN_SIZE,
-            crate::console::MAX_SIZE,
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::ConsoleTitle),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_console_v2"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                // Frame shrinks to content by default. Pin the body to the
-                // remaining window so resize grows the log/empty area, not
-                // a dead strip of modal chrome under a short pane.
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    let fill = ui.available_size();
-                    ui.set_min_size(fill);
-                    crate::console::show(
-                        ui,
-                        tokens,
-                        &mut self.console_state,
-                        locale,
-                        self.settings.application.autosave_logs,
-                    );
-                });
-            },
-        );
-        if !is_open {
-            self.console_open = false;
-        }
+            locale.t(Key::ConsoleTitle),
+            ICON_TERMINAL,
+            &mut self.console_open,
+            CONSOLE_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            // Pin the body to the remaining window so resize grows the
+            // log/empty area, not a dead strip of chrome under a short pane.
+            fill_body(ui);
+            crate::console::show(ui, tokens, &mut self.console_state, locale, autosave_logs);
+        });
     }
 
     fn consume_tool_hotkeys(&mut self, ui: &Ui) {
@@ -726,12 +723,7 @@ impl App {
                 self.begin_rename();
             }
             if f3 {
-                if self.graph_open && !self.graph_minimized {
-                    self.graph_open = false;
-                } else {
-                    self.graph_open = true;
-                    self.graph_minimized = false;
-                }
+                self.graph_open = !self.graph_open;
             }
             if f4 {
                 self.hex_open = !self.hex_open;
@@ -740,12 +732,7 @@ impl App {
                 self.xrefs_open = !self.xrefs_open;
             }
             if f6 {
-                if self.c_open && !self.c_minimized {
-                    self.c_open = false;
-                } else {
-                    self.c_open = true;
-                    self.c_minimized = false;
-                }
+                self.c_open = !self.c_open;
             }
         }
         if ctrl_f {
@@ -759,8 +746,6 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        let mut toggle_min = false;
         let mut click: Option<u64> = None;
         let title = match self.view.current_row() {
             Some(row) => {
@@ -770,54 +755,14 @@ impl App {
             }
             None => locale.t(Key::PaneGraph).to_owned(),
         };
-        let area_id = egui::Id::new("vect_graph_v1");
-        let minimized = self.graph_minimized;
-        let min_size = if minimized { [280.0, 28.0] } else { [420.0, 280.0] };
-        let default_size = if minimized { [480.0, 28.0] } else { [720.0, 520.0] };
-        crate::modal::show_tool_window(
-            &ctx,
-            "vect_graph_v1",
-            [80.0, 60.0],
-            default_size,
-            min_size,
-            [1400.0, 900.0],
-            !minimized,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    &title,
-                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if !minimized {
-                    egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                        let fill = ui.available_size();
-                        ui.set_min_size(fill);
-                        graph_pane(
-                            ui,
-                            &self.view,
-                            locale,
-                            &mut click,
-                            self.sample_analysis_open(self.view.current_tab()),
-                        );
-                    });
-                }
-            },
-        );
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
+            .show(&ctx, |ui| {
+                fill_body(ui);
+                graph_pane(ui, &self.view, locale, &mut click, analysis_open);
+            });
         if let Some(start) = click {
             self.view.select_graph_block(start);
-        }
-        if toggle_min {
-            self.graph_minimized = !self.graph_minimized;
-        }
-        if !is_open {
-            self.graph_open = false;
-            self.graph_minimized = false;
         }
     }
 
@@ -830,8 +775,6 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        let mut toggle_min = false;
         let mut click: Option<u32> = None;
         let title = match self.view.current_row() {
             Some(row) => {
@@ -841,54 +784,15 @@ impl App {
             }
             None => locale.t(Key::PaneC).to_owned(),
         };
-        let area_id = egui::Id::new("vect_c_v1");
-        let minimized = self.c_minimized;
-        let min_size = if minimized { [280.0, 28.0] } else { [420.0, 280.0] };
-        let default_size = if minimized { [480.0, 28.0] } else { [560.0, 640.0] };
-        crate::modal::show_tool_window(
-            &ctx,
-            "vect_c_v1",
-            [520.0, 60.0],
-            default_size,
-            min_size,
-            [1200.0, 1000.0],
-            !minimized,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    &title,
-                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if !minimized {
-                    Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-                        c_pane(
-                            ui,
-                            &self.view,
-                            locale,
-                            &mut click,
-                            self.sample_analysis_open(self.view.current_tab()),
-                        );
-                    });
-                }
-            },
-        );
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        tool_window("vect_c_v1", &title, ICON_CODE, &mut self.c_open, C_WINDOW).show(&ctx, |ui| {
+            fill_body(ui);
+            c_pane(ui, &self.view, locale, &mut click, analysis_open);
+        });
         if let Some(line) = click
             && !self.view.click_import_in_c_line(line)
         {
             self.view.select_c_line(line);
-        }
-        if toggle_min {
-            self.c_minimized = !self.c_minimized;
-        }
-        if !is_open {
-            self.c_open = false;
-            self.c_minimized = false;
         }
     }
 
@@ -898,46 +802,21 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let mut click: Option<u64> = None;
-        crate::modal::show_tool_window(
-            &ctx,
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        tool_window(
             "vect_hex_v1",
-            [100.0, 80.0],
-            [640.0, 420.0],
-            [360.0, 240.0],
-            [1200.0, 800.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneHex),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_hex_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    hex_pane(
-                        ui,
-                        &self.view,
-                        locale,
-                        &mut click,
-                        self.sample_analysis_open(self.view.current_tab()),
-                    );
-                });
-            },
-        );
+            locale.t(Key::PaneHex),
+            ICON_TAG,
+            &mut self.hex_open,
+            HEX_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            fill_body(ui);
+            hex_pane(ui, &self.view, locale, &mut click, analysis_open);
+        });
         if let Some(addr) = click {
             self.view.select_listing(addr);
-        }
-        if !is_open {
-            self.hex_open = false;
         }
     }
 
@@ -947,60 +826,35 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let mut clicked = None;
-        crate::modal::show_tool_window(
-            &ctx,
+        tool_window(
             "vect_xrefs_v1",
-            [120.0, 100.0],
-            [520.0, 360.0],
-            [320.0, 220.0],
-            [900.0, 700.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::XrefsHeader),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_xrefs_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
+            locale.t(Key::XrefsHeader),
+            ICON_ALT_ROUTE,
+            &mut self.xrefs_open,
+            XREFS_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            fill_body(ui);
+            match self.view.current_snapshot() {
+                None | Some(LoadState::Loading) => {
+                    ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
                 }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    match self.view.current_snapshot() {
-                        None | Some(LoadState::Loading) => {
-                            ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                        }
-                        Some(LoadState::Failed(err)) => {
-                            ui.label(RichText::new(err).color(danger()));
-                        }
-                        Some(LoadState::Ready(snap)) => {
-                            let from = snap.xrefs_from.clone();
-                            let to = snap.xrefs_to.clone();
-                            ui.columns(2, |cols| {
-                                xref_side(
-                                    &mut cols[0],
-                                    locale.t(Key::XrefsFrom),
-                                    &from,
-                                    &mut clicked,
-                                );
-                                xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
-                            });
-                        }
-                    }
-                });
-            },
-        );
+                Some(LoadState::Failed(err)) => {
+                    ui.label(RichText::new(err).color(danger()));
+                }
+                Some(LoadState::Ready(snap)) => {
+                    let from = snap.xrefs_from.clone();
+                    let to = snap.xrefs_to.clone();
+                    ui.columns(2, |cols| {
+                        xref_side(&mut cols[0], locale.t(Key::XrefsFrom), &from, &mut clicked);
+                        xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
+                    });
+                }
+            }
+        });
         if let Some(rva) = clicked {
             let _ = self.view.select_function(rva);
-        }
-        if !is_open {
-            self.xrefs_open = false;
         }
     }
 
@@ -1010,7 +864,6 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let bits = self.va_bits();
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
         let collapsed = self
@@ -1023,56 +876,27 @@ impl App {
         let mut sort = self.import_sort;
         let selected = self.selected_import;
         let mut out = crate::tools::ImportsOut::default();
-        let mut toggle_min = false;
-        let minimized = self.imports_minimized;
-        let size = if minimized {
-            crate::modal::CATALOG_WINDOW_MINIMIZED
-        } else {
-            crate::modal::CATALOG_WINDOW
-        };
-        crate::modal::show_tool_window(
-            &ctx,
+        tool_window(
             "vect_imports_v1",
-            [80.0, 70.0],
-            size,
-            size,
-            size,
-            false,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneImports),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_imports_v1"),
-                        show_minimize: true,
-                        minimized,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if minimized {
-                    return;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    out = crate::tools::imports_pane(
-                        ui,
-                        locale,
-                        bits,
-                        analysis_open,
-                        self.view.current_imports(),
-                        &mut filter,
-                        &mut sort,
-                        &collapsed,
-                        selected,
-                    );
-                });
-            },
-        );
+            locale.t(Key::PaneImports),
+            ICON_DOWNLOAD,
+            &mut self.imports_open,
+            IMPORTS_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            fill_body(ui);
+            out = crate::tools::imports_pane(
+                ui,
+                locale,
+                bits,
+                analysis_open,
+                self.view.current_imports(),
+                &mut filter,
+                &mut sort,
+                &collapsed,
+                selected,
+            );
+        });
         self.import_filter = filter;
         self.import_sort = sort;
         if let Some(lib) = out.toggle_lib
@@ -1089,13 +913,6 @@ impl App {
         if let Some(addr) = out.jump {
             self.jump_to_va(addr);
         }
-        if toggle_min {
-            self.imports_minimized = !self.imports_minimized;
-        }
-        if !is_open {
-            self.imports_open = false;
-            self.imports_minimized = false;
-        }
     }
 
     fn show_exports(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
@@ -1104,62 +921,32 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let bits = self.va_bits();
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
         let mut filter = std::mem::take(&mut self.export_filter);
         let mut sort = self.export_sort;
         let selected = self.selected_export;
         let mut out = crate::tools::ExportsOut::default();
-        let mut toggle_min = false;
-        let minimized = self.exports_minimized;
-        let size = if minimized {
-            crate::modal::CATALOG_WINDOW_MINIMIZED
-        } else {
-            crate::modal::CATALOG_WINDOW
-        };
-        crate::modal::show_tool_window(
-            &ctx,
+        tool_window(
             "vect_exports_v1",
-            [100.0, 90.0],
-            size,
-            size,
-            size,
-            false,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneExports),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_exports_v1"),
-                        show_minimize: true,
-                        minimized,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if minimized {
-                    return;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    out = crate::tools::exports_pane(
-                        ui,
-                        locale,
-                        bits,
-                        analysis_open,
-                        self.view.current_exports(),
-                        &mut filter,
-                        &mut sort,
-                        selected,
-                    );
-                });
-            },
-        );
+            locale.t(Key::PaneExports),
+            ICON_UPLOAD,
+            &mut self.exports_open,
+            EXPORTS_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            fill_body(ui);
+            out = crate::tools::exports_pane(
+                ui,
+                locale,
+                bits,
+                analysis_open,
+                self.view.current_exports(),
+                &mut filter,
+                &mut sort,
+                selected,
+            );
+        });
         self.export_filter = filter;
         self.export_sort = sort;
         if let Some(addr) = out.selected {
@@ -1167,13 +954,6 @@ impl App {
         }
         if let Some(addr) = out.jump {
             self.jump_to_va(addr);
-        }
-        if toggle_min {
-            self.exports_minimized = !self.exports_minimized;
-        }
-        if !is_open {
-            self.exports_open = false;
-            self.exports_minimized = false;
         }
     }
 
@@ -1183,54 +963,34 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
         let mut filter = std::mem::take(&mut self.type_filter);
         let mut sort = self.type_sort;
         let selected = self.selected_type;
         let mut out = crate::tools::TypesOut::default();
-        crate::modal::show_tool_window(
-            &ctx,
+        tool_window(
             "vect_types_v1",
-            [90.0, 60.0],
-            [920.0, 520.0],
-            [480.0, 280.0],
-            [1600.0, 1000.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneLocalTypes),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_types_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    out = crate::tools::types_pane(
-                        ui,
-                        locale,
-                        analysis_open,
-                        self.view.current_types(),
-                        &mut filter,
-                        &mut sort,
-                        selected,
-                    );
-                });
-            },
-        );
+            locale.t(Key::PaneLocalTypes),
+            ICON_DATA_OBJECT,
+            &mut self.types_open,
+            TYPES_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            fill_body(ui);
+            out = crate::tools::types_pane(
+                ui,
+                locale,
+                analysis_open,
+                self.view.current_types(),
+                &mut filter,
+                &mut sort,
+                selected,
+            );
+        });
         self.type_filter = filter;
         self.type_sort = sort;
         if let Some(id) = out.selected {
             self.selected_type = Some(id);
-        }
-        if !is_open {
-            self.types_open = false;
         }
     }
 
@@ -1549,136 +1309,112 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let mut run = false;
-        crate::modal::show_tool_window(
-            &ctx,
+        // Границы текущей функции — до окна: замыкание держит `&mut
+        // self.search_open` и поля `self` по отдельности, метод не позвать.
+        let range = self.search_range_bounds();
+        tool_window(
             "vect_search_v1",
-            [160.0, 120.0],
-            [560.0, 400.0],
-            [400.0, 280.0],
-            [900.0, 700.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::SearchTitle),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_search_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("search_modal_mode")
-                            .selected_text(search_mode_label(locale, self.search_mode))
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                for mode in SearchMode::ALL {
-                                    ui.selectable_value(
-                                        &mut self.search_mode,
-                                        mode,
-                                        search_mode_label(locale, mode),
-                                    );
-                                }
-                            });
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .desired_width(220.0)
-                                .hint_text(locale.t(Key::SearchHint)),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            run = true;
-                        }
-                        if ui.button(locale.t(Key::SearchRun)).clicked() {
-                            run = true;
+            locale.t(Key::SearchTitle),
+            ICON_SEARCH,
+            &mut self.search_open,
+            SEARCH_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            fill_body(ui);
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("search_modal_mode")
+                    .selected_text(search_mode_label(locale, self.search_mode))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for mode in SearchMode::ALL {
+                            ui.selectable_value(
+                                &mut self.search_mode,
+                                mode,
+                                search_mode_label(locale, mode),
+                            );
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
-                    ui.add_space(8.0);
-                    let mut clicked_hit: Option<crate::view::SearchHit> = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| match self.view.search() {
-                        None => {
-                            ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                        }
-                        Some(LoadState::Loading) => {
-                            ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                        }
-                        Some(LoadState::Failed(err)) => {
-                            ui.label(RichText::new(err).color(danger()));
-                        }
-                        Some(LoadState::Ready(hits)) => {
-                            let range = self.search_range_bounds();
-                            let filtered: Vec<&crate::view::SearchHit> = hits
-                                .iter()
-                                .filter(|hit| {
-                                    if !self.search_in_range {
-                                        return true;
-                                    }
-                                    match range {
-                                        Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
-                                        None => true,
-                                    }
-                                })
-                                .collect();
-                            if filtered.is_empty() {
-                                ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                            } else {
-                                let cap = filtered.len().min(400);
-                                egui::ScrollArea::vertical().show_rows(
-                                    ui,
-                                    18.0,
-                                    cap,
-                                    |ui, row_range| {
-                                        for i in row_range {
-                                            let hit = filtered[i];
-                                            let label = format!("{:#x}  {}", hit.addr, hit.preview);
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new(label).monospace().size(12.0),
-                                                    )
-                                                    .sense(Sense::click()),
-                                                )
-                                                .clicked()
-                                            {
-                                                clicked_hit = Some((*hit).clone());
-                                            }
-                                        }
-                                    },
-                                );
-                                if filtered.len() > cap {
-                                    ui.label(
-                                        RichText::new(
-                                            locale.t(Key::SearchMoreResults).replace(
-                                                "{n}",
-                                                &(filtered.len() - cap).to_string(),
-                                            ),
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .desired_width(220.0)
+                        .hint_text(locale.t(Key::SearchHint)),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run = true;
+                }
+                if ui.button(locale.t(Key::SearchRun)).clicked() {
+                    run = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
+            ui.add_space(8.0);
+            let mut clicked_hit: Option<crate::view::SearchHit> = None;
+            egui::ScrollArea::vertical().show(ui, |ui| match self.view.search() {
+                None => {
+                    ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                }
+                Some(LoadState::Loading) => {
+                    ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+                }
+                Some(LoadState::Failed(err)) => {
+                    ui.label(RichText::new(err).color(danger()));
+                }
+                Some(LoadState::Ready(hits)) => {
+                    let filtered: Vec<&crate::view::SearchHit> = hits
+                        .iter()
+                        .filter(|hit| {
+                            if !self.search_in_range {
+                                return true;
+                            }
+                            match range {
+                                Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
+                                None => true,
+                            }
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                    } else {
+                        let cap = filtered.len().min(400);
+                        egui::ScrollArea::vertical().show_rows(ui, 18.0, cap, |ui, row_range| {
+                            for i in row_range {
+                                let hit = filtered[i];
+                                let label = format!("{:#x}  {}", hit.addr, hit.preview);
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(label).monospace().size(12.0),
                                         )
-                                        .size(11.0)
-                                        .color(muted()),
-                                    );
+                                        .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_hit = Some((*hit).clone());
                                 }
                             }
+                        });
+                        if filtered.len() > cap {
+                            ui.label(
+                                RichText::new(
+                                    locale
+                                        .t(Key::SearchMoreResults)
+                                        .replace("{n}", &(filtered.len() - cap).to_string()),
+                                )
+                                .size(11.0)
+                                .color(muted()),
+                            );
                         }
-                    });
-                    if let Some(hit) = clicked_hit {
-                        let _ = self.view.select_search_hit(&hit);
                     }
-                });
-            },
-        );
+                }
+            });
+            if let Some(hit) = clicked_hit {
+                let _ = self.view.select_search_hit(&hit);
+            }
+        });
         if run {
             self.request_search();
-        }
-        if !is_open {
-            self.search_open = false;
         }
     }
 
@@ -2221,55 +1957,37 @@ impl App {
         let mut cancel = false;
         let (enter, esc) =
             ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-        crate::modal::show_tool_window(
-            &ctx,
-            "vect_rename_v1",
-            [320.0, 220.0],
-            [380.0, 112.0],
-            [380.0, 112.0],
-            [380.0, 112.0],
-            false,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    loc.t(Key::RenameTitle),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_rename_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
+        // Диалог живёт в `Option<RenameState>`, флага нет: крестик окна
+        // опускает локальный `open`, и это — отмена.
+        let mut open = true;
+        tool_window("vect_rename_v1", loc.t(Key::RenameTitle), ICON_EDIT, &mut open, RENAME_WINDOW)
+            .show(&ctx, |ui| {
+                fill_body(ui);
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.text)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
                 );
-                if hit.close {
-                    cancel = true;
+                if !edit.has_focus() && !edit.lost_focus() {
+                    edit.request_focus();
                 }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut state.text)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if !edit.has_focus() && !edit.lost_focus() {
-                        edit.request_focus();
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(loc.t(Key::RenameApply)).clicked() {
-                                apply = true;
-                            }
-                            if ui.button(loc.t(Key::RenameCancel)).clicked() {
-                                cancel = true;
-                            }
-                        });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(loc.t(Key::RenameApply)).clicked() {
+                            apply = true;
+                        }
+                        if ui.button(loc.t(Key::RenameCancel)).clicked() {
+                            cancel = true;
+                        }
                     });
                 });
-            },
-        );
+            });
         if enter {
             apply = true;
         }
-        if esc {
+        if esc || !open {
             cancel = true;
         }
         if apply {
@@ -2601,23 +2319,17 @@ impl App {
                 }
                 ui.add_space(6.0);
 
-                let graph_on = self.graph_open && !self.graph_minimized;
-                if crate::shell::tool_chip(ui, loc.t(Key::PaneGraph), graph_on, enabled, "F3") {
-                    if graph_on {
-                        self.graph_open = false;
-                    } else {
-                        self.graph_open = true;
-                        self.graph_minimized = false;
-                    }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneGraph),
+                    self.graph_open,
+                    enabled,
+                    "F3",
+                ) {
+                    self.graph_open = !self.graph_open;
                 }
-                let c_on = self.c_open && !self.c_minimized;
-                if crate::shell::tool_chip(ui, loc.t(Key::PaneC), c_on, enabled, "F6") {
-                    if c_on {
-                        self.c_open = false;
-                    } else {
-                        self.c_open = true;
-                        self.c_minimized = false;
-                    }
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneC), self.c_open, enabled, "F6") {
+                    self.c_open = !self.c_open;
                 }
                 if crate::shell::tool_chip(ui, loc.t(Key::PaneHex), self.hex_open, enabled, "F4") {
                     self.hex_open = !self.hex_open;
@@ -2631,15 +2343,23 @@ impl App {
                 ) {
                     self.xrefs_open = !self.xrefs_open;
                 }
-                let imports_on = self.imports_open && !self.imports_minimized;
-                if crate::shell::tool_chip(ui, loc.t(Key::PaneImports), imports_on, enabled, "") {
-                    self.imports_open = !imports_on;
-                    self.imports_minimized = false;
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneImports),
+                    self.imports_open,
+                    enabled,
+                    "",
+                ) {
+                    self.imports_open = !self.imports_open;
                 }
-                let exports_on = self.exports_open && !self.exports_minimized;
-                if crate::shell::tool_chip(ui, loc.t(Key::PaneExports), exports_on, enabled, "") {
-                    self.exports_open = !exports_on;
-                    self.exports_minimized = false;
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneExports),
+                    self.exports_open,
+                    enabled,
+                    "",
+                ) {
+                    self.exports_open = !self.exports_open;
                 }
                 if crate::shell::tool_chip(
                     ui,
@@ -4317,7 +4037,6 @@ mod tests {
         assert!(!app.console_open);
         assert!(!app.confirm.open);
         assert!(!app.c_open);
-        assert!(!app.c_minimized);
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
@@ -5526,6 +5245,89 @@ mod tests {
         );
     }
 
+    /// Сколько раз кадр рисует `text`. Заголовок окна считается рядом с
+    /// одноимённым чипом полосы инструментов, поэтому сравнивают с кадром,
+    /// где окно закрыто, а не с нулём.
+    fn text_count(shapes: &[egui::epaint::ClippedShape], text: &str) -> usize {
+        painted_texts(shapes).iter().filter(|t| t.as_str() == text).count()
+    }
+
+    /// Все окна `App` с иконкой заголовка: `(заголовок, глиф)`. Граф и C
+    /// носят в заголовке текущую функцию (`shell_app` выбирает `main`).
+    fn tool_window_titles(app: &App) -> Vec<(String, &'static str)> {
+        let loc = app.locale();
+        let row = app.view.current_row().expect("shell_app selects main");
+        let of_function = |pane: &str| format!("{}:{:#x} - {}", row.name, row.addr, pane);
+        vec![
+            (loc.t(Key::ConsoleTitle).to_owned(), ICON_TERMINAL.codepoint),
+            (of_function(loc.t(Key::PaneGraph)), ICON_ACCOUNT_TREE.codepoint),
+            (of_function(loc.t(Key::PaneC)), ICON_CODE.codepoint),
+            (loc.t(Key::PaneHex).to_owned(), ICON_TAG.codepoint),
+            (loc.t(Key::XrefsHeader).to_owned(), ICON_ALT_ROUTE.codepoint),
+            (loc.t(Key::PaneImports).to_owned(), ICON_DOWNLOAD.codepoint),
+            (loc.t(Key::PaneExports).to_owned(), ICON_UPLOAD.codepoint),
+            (loc.t(Key::PaneLocalTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
+            (loc.t(Key::SearchTitle).to_owned(), ICON_SEARCH.codepoint),
+            (loc.t(Key::RenameTitle).to_owned(), ICON_EDIT.codepoint),
+        ]
+    }
+
+    fn set_all_tool_windows(app: &mut App, open: bool) {
+        app.console_open = open;
+        app.graph_open = open;
+        app.c_open = open;
+        app.hex_open = open;
+        app.xrefs_open = open;
+        app.imports_open = open;
+        app.exports_open = open;
+        app.types_open = open;
+        app.search_open = open;
+        app.rename = open.then(|| RenameState {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: main_row().rva,
+            text: "main".into(),
+        });
+    }
+
+    #[test]
+    fn tool_windows_paint_icon_and_title_only_while_open() {
+        // Каждое окно — на `egui_window::WindowPanel`: в заголовке глиф
+        // Material и текст `Key::*Title`; с опущенным флагом окно не
+        // рисуется вовсе, и флаг после кадра не трогается.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let closed = frame(&mut app, &ctx);
+        set_all_tool_windows(&mut app, true);
+        // Первый кадр новой `Area` у egui — sizing pass с невидимым
+        // painter'ом (`area.rs`: `sizing_pass = state.is_none()`); фигуры
+        // берут со второго.
+        let _ = frame(&mut app, &ctx);
+        let open = frame(&mut app, &ctx);
+        let titles = tool_window_titles(&app);
+        for (title, icon) in &titles {
+            assert_eq!(
+                text_count(&open, title),
+                text_count(&closed, title) + 1,
+                "title {title:?} is painted once more while the window is open"
+            );
+            assert_eq!(
+                text_count(&open, icon),
+                text_count(&closed, icon) + 1,
+                "the icon of {title:?} is painted in its title bar"
+            );
+        }
+        assert!(app.console_open && app.graph_open && app.c_open && app.hex_open);
+        assert!(app.xrefs_open && app.imports_open && app.exports_open && app.types_open);
+        assert!(app.search_open && app.rename.is_some());
+
+        set_all_tool_windows(&mut app, false);
+        let closed_again = frame(&mut app, &ctx);
+        for (title, icon) in &titles {
+            assert_eq!(text_count(&closed_again, title), text_count(&closed, title), "{title:?}");
+            assert_eq!(text_count(&closed_again, icon), text_count(&closed, icon), "{title:?}");
+        }
+    }
+
     #[test]
     fn catalog_tool_windows_paint_without_a_window() {
         let mut app = App::new(|| {});
@@ -5570,9 +5372,11 @@ mod tests {
         assert!(app.imports_open && app.exports_open && app.types_open);
     }
 
-    fn c_tool_pos_seeded(ctx: &egui::Context) -> bool {
-        let pos_id = egui::Id::new("vect_c_v1").with("tool_pos");
-        ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id).is_some())
+    /// Глиф заголовка окна C в кадре — окно нарисовано.
+    fn c_window_painted(app: &mut App, ctx: &egui::Context) -> bool {
+        // Второй кадр: первый у новой `Area` — невидимый sizing pass.
+        let _ = frame(app, ctx);
+        text_count(&frame(app, ctx), ICON_CODE.codepoint) > 0
     }
 
     #[test]
@@ -5580,19 +5384,11 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         assert!(!app.c_open);
-        assert!(!app.c_minimized);
         assert!(app.view.current_tab().is_none());
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
+        let ctx = shell_ctx();
+        assert!(!c_window_painted(&mut app, &ctx), "C must not paint on an empty workspace");
         assert!(!app.c_open);
         assert!(app.view.current_tab().is_none());
-        assert!(!c_tool_pos_seeded(&ctx), "C must not paint on an empty workspace");
     }
 
     #[test]
@@ -5601,15 +5397,15 @@ mod tests {
         app.phase = Phase::Main;
         app.c_open = true;
         assert!(app.view.current_tab().is_none());
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        assert!(!c_tool_pos_seeded(&ctx), "C stays hidden while only the project hub is visible");
+        let ctx = shell_ctx();
+        assert!(
+            !c_window_painted(&mut app, &ctx),
+            "C stays hidden while only the project hub is visible"
+        );
+        // …и рисуется, как только появляется вкладка.
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        assert!(c_window_painted(&mut app, &ctx), "C paints once a tab is current");
     }
 
     #[test]

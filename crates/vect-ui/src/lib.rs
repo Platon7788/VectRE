@@ -37,6 +37,7 @@ mod tools;
 mod tray;
 pub mod view;
 mod vtable;
+mod windows;
 mod worker;
 
 use std::path::PathBuf;

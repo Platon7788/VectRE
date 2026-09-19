@@ -1,7 +1,7 @@
 //! Console — scrollable view over the log ring ([`crate::logs`]).
 //!
 //! Filtered at the source (`event_loop::init_tracing`) to `vect_*` crates.
-//! Toggled by `` ` ``. Rendered inside [`crate::modal::show_tool_window`].
+//! Toggled by `` ` ``. Rendered inside [`crate::windows::tool_window`].
 //!
 //! Idle cost is one atomic load. Visible rows only via `ScrollArea::show_rows`.
 

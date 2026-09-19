@@ -1205,6 +1205,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-window"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "emath",
+ "epaint",
+]
+
+[[package]]
 name = "egui-winit"
 version = "0.36.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5374,6 +5383,7 @@ dependencies = [
  "egui",
  "egui-vtable",
  "egui-wgpu",
+ "egui-window",
  "egui-winit",
  "egui_extras",
  "egui_material_icons",
