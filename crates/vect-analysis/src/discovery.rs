@@ -282,10 +282,36 @@ pub(crate) fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
 /// уже не таблица, а секция.
 const MAX_TABLE_SLOTS: usize = 4096;
 
+/// Сколько подряд «не указателей» (ноль или маленькое целое вне образа)
+/// обход таблицы терпит, прежде чем счесть её законченной. Rust-vtable
+/// несёт два таких слота (`size`, `align`), MSVC-структуры и `luaL_Reg`-и
+/// — по нескольку; девятый пропущенный слот подряд — уже не встроенное
+/// целое, а хвост секции.
+const MAX_NON_POINTER_RUN: usize = 8;
+
+/// «Часовой»-битовый узор (`-1`, `-2`, `0xFFFF_FFFE`, значения с
+/// установленным старшим битом при данной разрядности указателя): такие
+/// значения — жёсткая метка конца, а не встроенное целое. Пример —
+/// `_except_handler4`-scopetable, начинающийся с `-2`. Без этого чека
+/// обход прошёл бы через часового и «нашёл» середины функций, на
+/// которые указывают следующие слоты.
+fn is_sentinel_word(value: u64, ptr: usize) -> bool {
+    let bits = ptr * 8;
+    // Знаковый бит установлен — код userspace таких адресов не образует
+    // ни на x86 (>= 0x8000_0000 — ядро), ни на x64 (>= 0x8000_…_0000 —
+    // канонично только в верхней половине, где userspace не живёт).
+    value >> (bits - 1) == 1
+}
+
 /// Пройти таблицу указателей от `anchor`: слот за слотом шириной `ptr`,
-/// пока слот — ноль или указатель внутрь образа; исполняемые указатели,
-/// похожие на код, — в `out`. Слот, уже пройденный из другого якоря
-/// (`walked`), кончает проход: дальше всё уже прочитано.
+/// исполняемые указатели, похожие на код, — в `out`; маленькие целые
+/// слоты (0 или значение вне образа без старшего бита) не обрывают
+/// обход, пока их подряд не более [`MAX_NON_POINTER_RUN`] — иначе
+/// Rust-vtable отдал бы лишь `drop`, до `size`/`align`. Указатели
+/// внутрь данных (RTTI-строка, вложенный vtable) продолжают таблицу и
+/// не тратят счётчик. Слот со «часовым» узором ([`is_sentinel_word`])
+/// или слот, уже пройденный из другого якоря (`walked`), — жёсткий
+/// конец: дальше по этой оси нечего искать.
 pub(crate) fn pointer_table(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -295,17 +321,24 @@ pub(crate) fn pointer_table(
     out: &mut Vec<u64>,
 ) {
     let mut slot = anchor;
+    let mut non_pointers = 0usize;
     for _ in 0..MAX_TABLE_SLOTS {
         if !walked.insert(slot) {
             break;
         }
         let Some(value) = read_pointer(code, slot, ptr) else { break };
-        if value != 0 {
-            if code.is_executable(value) {
-                if looks_like_code(code, dis, value) {
-                    out.push(value);
-                }
-            } else if code.bytes_at(value, 1).is_none() {
+        if value != 0 && code.is_executable(value) {
+            non_pointers = 0;
+            if looks_like_code(code, dis, value) {
+                out.push(value);
+            }
+        } else if value != 0 && code.bytes_at(value, 1).is_some() {
+            non_pointers = 0;
+        } else if is_sentinel_word(value, ptr) {
+            break;
+        } else {
+            non_pointers += 1;
+            if non_pointers > MAX_NON_POINTER_RUN {
                 break;
             }
         }
@@ -627,5 +660,34 @@ mod tests {
         let found = discover_functions(&mem, &dis, &[CODE, b], &[]);
         assert_eq!(found, vec![CODE, b], "junk promoted: {found:x?}");
         assert_eq!(sane_function_calls() - before, 1, "rejected once, remembered after");
+    }
+
+    #[test]
+    fn a_rust_vtable_yields_the_methods_behind_size_and_align() {
+        // Слоты `size` и `align` (целые, не адреса) не обрывают обход
+        // таблицы: IDA берёт все методы, у нас `pointer_table` обрывался
+        // после первого целого. Расклад Rust vtable:
+        // `[drop, size=0x78, align=8, m1, m2, 0]`. Код-затравка:
+        // `mov eax, offset table; ret`, а drop/m1/m2 — три одинаковые
+        // `mov eax, 7; ret`.
+        let mut code = vec![0xB8];
+        code.extend_from_slice(&le32(DATA));
+        code.push(0xC3);
+        let f = |k: u32| CODE + 6 + u64::from(k) * 6; // каждая — 6 байт
+        for _ in 0..3 {
+            code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]);
+        }
+        let mut data = Vec::new();
+        for v in [f(0), 0x78, 8, f(1), f(2), 0] {
+            data.extend_from_slice(&le32(v));
+        }
+        let mem = Memory { code: (CODE, code), data: (DATA, data) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+
+        let found = discover_functions(&mem, &dis, &[CODE], &[]);
+        assert!(
+            found.contains(&f(1)) && found.contains(&f(2)),
+            "методы за size/align не найдены: {found:x?}"
+        );
     }
 }

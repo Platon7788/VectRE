@@ -254,16 +254,19 @@ fn an_immediate_that_is_not_code_does_not_invent_a_function() {
 
 #[test]
 fn a_pointer_table_in_data_reached_through_call_names_its_functions() {
-    // `call [ops + eax*4]` — таблица из трёх функций, затем терминатор, за
-    // которым лежит ещё один адрес кода: до него таблица не дочитывается.
+    // `call [ops + eax*4]` — три функции, встроенное целое (`10`), ещё одна
+    // функция, потом длинный хвост нулей. По правилу C1 одинокое маленькое
+    // целое таблицу не обрывает (иначе Rust-vtable отдал бы только `drop`,
+    // без методов за `size`/`align`) — дочитываем до всех четырёх адресов;
+    // хвост из [`MAX_NON_POINTER_RUN`] нулей закрывает обход.
     let mut a = CodeAssembler::new(32).expect("assembler");
     let mut f1 = a.create_label();
     let mut f2 = a.create_label();
     let mut f3 = a.create_label();
-    let mut beyond = a.create_label();
+    let mut f4 = a.create_label();
     a.call(dword_ptr(eax * 4 + X86_DATA as u32)).expect("call through the table");
     a.ret().expect("ret");
-    for f in [&mut f1, &mut f2, &mut f3, &mut beyond] {
+    for f in [&mut f1, &mut f2, &mut f3, &mut f4] {
         a.set_label(f).expect("label");
         a.mov(eax, 1).expect("body");
         a.ret().expect("ret");
@@ -274,13 +277,16 @@ fn a_pointer_table_in_data_reached_through_call_names_its_functions() {
     for f in &funcs[..3] {
         data.extend_from_slice(&le32(*f));
     }
-    data.extend_from_slice(&[0x0A, 0x00, 0x00, 0x00]); // 10: не указатель — конец
+    data.extend_from_slice(&[0x0A, 0x00, 0x00, 0x00]); // встроенное целое: обход продолжается
     data.extend_from_slice(&le32(funcs[3]));
+    for _ in 0..12 {
+        data.extend_from_slice(&[0, 0, 0, 0]);
+    }
     let code = Memory { code: (X86_CODE, bytes), data: (X86_DATA, data) };
 
     let dis = Disassembler::new(32).expect("valid bitness");
     let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
-    assert_eq!(found, vec![X86_CODE, funcs[0], funcs[1], funcs[2]], "{found:x?}");
+    assert_eq!(found, vec![X86_CODE, funcs[0], funcs[1], funcs[2], funcs[3]], "{found:x?}");
 }
 
 #[test]
