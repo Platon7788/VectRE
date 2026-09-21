@@ -7,7 +7,8 @@
 //! чанкам всех секций: несчитанный чанк — одна строка-заглушка
 //! («; … считается»), так что номер строки у любого адреса есть всегда, а
 //! `version()` растёт на каждое изменение индекса — виджет по ней переносит
-//! курсор и прокрутку по адресам.
+//! курсор и прокрутку по адресам. Недостающие чанки под видимый диапазон
+//! строк виджета даёт [`ListingDoc::chunks_for_lines`].
 //!
 //! Здесь только модель и индекс — без egui. Спек:
 //! `docs/superpowers/specs/2026-09-18-continuous-listing-design.md`.
@@ -15,7 +16,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
 
 use egui_listing::{ArrowKind, JumpArrow, Line, LineBuilder, LineKind};
 
@@ -43,15 +43,6 @@ pub struct ChunkArrow {
     pub kind: ArrowKind,
 }
 
-/// Позиция в документе: чанк и индекс строки в нём. У несчитанного чанка
-/// ровно одна строка — заглушка, индекс 0. Нужна старому виду
-/// (`listing_doc_view.rs`); виджет работает глобальными индексами.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Pos {
-    pub chunk: u64,
-    pub line: usize,
-}
-
 /// Запись глобального индекса: чанк `key` занимает строки
 /// `first_line..first_line + lines` (несчитанный — одну).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +56,7 @@ struct ChunkSpan {
 /// [`ListingDoc::function_header_before`]) и переходы.
 #[derive(Debug, Clone)]
 struct Chunk {
-    lines: Arc<Vec<Line>>,
+    lines: Vec<Line>,
     headers: Vec<u32>,
     arrows: Vec<ChunkArrow>,
 }
@@ -154,15 +145,6 @@ impl ListingDoc {
         self.sections.iter().filter(|s| s.start >= cand).map(|s| Self::chunk_key(s.start)).min()
     }
 
-    /// Предыдущий чанк перед `key`, `None` перед первым.
-    pub fn prev_key(&self, key: u64) -> Option<u64> {
-        let cand = key.checked_sub(CHUNK)?;
-        if self.chunk_range(cand).is_some() {
-            return Some(cand);
-        }
-        self.sections.iter().filter(|s| s.end <= key).map(|s| Self::chunk_key(s.end - 1)).max()
-    }
-
     pub fn has_chunk(&self, key: u64) -> bool {
         self.chunks.contains_key(&key)
     }
@@ -186,7 +168,7 @@ impl ListingDoc {
             .filter(|(_, l)| l.kind == LineKind::FunctionHeader)
             .map(|(i, _)| i as u32)
             .collect();
-        self.chunks.insert(key, Chunk { lines: Arc::new(lines), headers, arrows });
+        self.chunks.insert(key, Chunk { lines, headers, arrows });
         self.lru.retain(|k| *k != key);
         self.lru.push_back(key);
         while self.lru.len() > CHUNK_CACHE {
@@ -208,22 +190,43 @@ impl ListingDoc {
         self.index.last().map_or(0, |s| s.first_line + s.lines as usize)
     }
 
-    /// Строка по глобальному индексу. У несчитанного чанка — заглушка с
-    /// адресом начала чанка (она одна на документ, поэтому `Cow::Owned`).
+    /// Строка по глобальному индексу. У несчитанного (или пустого
+    /// посчитанного) чанка — заглушка с адресом начала чанка (она одна на
+    /// документ, поэтому `Cow::Owned`).
     pub fn line(&self, global: usize) -> Option<Cow<'_, Line>> {
         let si = self.span_of_line(global)?;
         let span = self.index[si];
         let local = global - span.first_line;
         match self.chunks.get(&span.key) {
-            Some(c) => c.lines.get(local).map(Cow::Borrowed),
-            None => (local == 0).then(|| Cow::Owned(self.pending_line(span.key))),
+            Some(c) if !c.lines.is_empty() => c.lines.get(local).map(Cow::Borrowed),
+            // Несчитанный чанк занимает столько строк, сколько в нём
+            // ожидается (иначе высота документа скакала бы при подгрузке):
+            // все они — одна и та же заглушка, только адрес свой.
+            _ => Some(Cow::Owned(self.pending_line_at(span.key, local))),
         }
     }
 
+    /// Ключи несчитанных чанков, чьи строки попадают в `range`, плюс по
+    /// одному соседнему чанку с каждой стороны (тоже только несчитанные) —
+    /// запас на прокрутку. По возрастанию, без повторов.
+    pub fn chunks_for_lines(&self, range: Range<usize>) -> Vec<u64> {
+        if range.is_empty() || self.index.is_empty() {
+            return Vec::new();
+        }
+        let Some(first) = self.span_of_line(range.start) else {
+            return Vec::new();
+        };
+        let last = self.span_of_line(range.end - 1).unwrap_or(self.index.len() - 1);
+        let lo = first.saturating_sub(1);
+        let hi = (last + 1).min(self.index.len() - 1);
+        self.index[lo..=hi].iter().map(|s| s.key).filter(|k| !self.chunks.contains_key(k)).collect()
+    }
+
     /// Глобальный индекс строки по адресу: точное совпадение — первая строка
-    /// с этим адресом (заголовок раньше инструкции), адрес внутри
-    /// инструкции — её строка; несчитанный чанк — его заглушка; адрес вне
-    /// всех секций — `None`.
+    /// с этим адресом (заголовок функции или метка блока раньше
+    /// инструкции — переход на `loc_X` встаёт на строку `loc_X:`, как в
+    /// IDA), адрес внутри инструкции — её строка; несчитанный чанк — его
+    /// заглушка; адрес вне всех секций — `None`.
     pub fn line_of_addr(&self, addr: u64) -> Option<usize> {
         if !self.sections.iter().any(|s| (s.start..s.end).contains(&addr)) {
             return None;
@@ -231,13 +234,19 @@ impl ListingDoc {
         let si = self.span_of_key(Self::chunk_key(addr))?;
         let span = self.index[si];
         let Some(chunk) = self.chunks.get(&span.key) else {
-            return Some(span.first_line);
+            // Чанк ещё не посчитан: строка — оценка по той же средней длине,
+            // что дала ему высоту (уточнится, когда он придёт).
+            let (start, _) = self.chunk_range(span.key)?;
+            let local = addr.saturating_sub(start) / self.bytes_per_line(start);
+            let local = (local as usize).min(span.lines.saturating_sub(1) as usize);
+            return Some(span.first_line + local);
         };
         Some(span.first_line + Self::local_line_of_addr(&chunk.lines, addr))
     }
 
-    /// Строка адреса только в посчитанном чанке; для стрелок — предпочитая
-    /// инструкцию (или данные) заголовку на том же адресе.
+    /// Строка адреса только в посчитанном чанке; для стрелок — метка блока
+    /// (с неё начинается полоса блока), а без метки — инструкция (или
+    /// данные), не заголовок функции или баннер на том же адресе.
     fn computed_line_of_addr(&self, addr: u64) -> Option<usize> {
         let si = self.span_of_key(Self::chunk_key(addr))?;
         let span = self.index[si];
@@ -245,7 +254,10 @@ impl ListingDoc {
         let mut i = Self::local_line_of_addr(&chunk.lines, addr);
         while i + 1 < chunk.lines.len()
             && chunk.lines[i].address == Some(addr)
-            && !matches!(chunk.lines[i].kind, LineKind::Instruction | LineKind::Data)
+            && !matches!(
+                chunk.lines[i].kind,
+                LineKind::Instruction | LineKind::Data | LineKind::BlockLabel
+            )
             && chunk.lines[i + 1].address == Some(addr)
         {
             i += 1;
@@ -338,7 +350,7 @@ impl ListingDoc {
         for span in &mut self.index {
             span.lines = match self.chunks.get(&span.key) {
                 Some(c) => c.lines.len().max(1) as u32,
-                None => 1,
+                None => estimated_lines(&self.sections, span.key),
             };
             span.first_line = acc;
             acc += span.lines as usize;
@@ -346,106 +358,29 @@ impl ListingDoc {
         self.version += 1;
     }
 
-    /// Заглушка для чанка `key`: общая строка с адресом начала чанка.
-    fn pending_line(&self, key: u64) -> Line {
+    /// Заглушка `local`-й строки несчитанного чанка: адрес — оценка по той
+    /// же средней длине строки, что дала высоту чанка, так что переход по
+    /// адресу попадает примерно в нужное место ещё до подгрузки, а когда
+    /// чанк придёт, виджет сам перенесёт курсор по адресу точно.
+    fn pending_line_at(&self, key: u64, local: usize) -> Line {
         let mut l = self.pending.clone();
-        l.address = Some(self.chunk_range(key).map_or(key, |(start, _)| start));
+        let (start, end) = self.chunk_range(key).unwrap_or((key, key.saturating_add(CHUNK)));
+        let per_line = self.bytes_per_line(start);
+        let addr =
+            start.saturating_add(local as u64 * per_line).min(end.saturating_sub(1).max(start));
+        l.address = Some(addr);
         l
     }
 
-    /// Строки чанка или одна заглушка, если он не посчитан.
-    fn lines_of(&self, key: u64) -> Arc<Vec<Line>> {
-        if let Some(c) = self.chunks.get(&key) {
-            return Arc::clone(&c.lines);
-        }
-        Arc::new(vec![self.pending_line(key)])
-    }
-
-    /// Позиция для адреса: чанк адреса, первая строка с адресом `>= addr`
-    /// (или последняя, если все раньше). Адрес вне секций — ближайший чанк
-    /// не раньше него, иначе `None`.
-    pub fn pos_for_addr(&self, addr: u64) -> Option<Pos> {
-        let key = if self.chunk_range(Self::chunk_key(addr)).is_some() {
-            Self::chunk_key(addr)
-        } else {
-            self.sections
-                .iter()
-                .filter(|s| s.start > addr)
-                .map(|s| Self::chunk_key(s.start))
-                .min()?
-        };
-        let lines = self.lines_of(key);
-        let line = lines
+    /// Сколько байт приходится на строку в секции адреса — код и данные
+    /// печатаются по-разному.
+    fn bytes_per_line(&self, addr: u64) -> u64 {
+        let exec = self
+            .sections
             .iter()
-            .position(|l| l.address.unwrap_or(0) >= addr)
-            .unwrap_or(lines.len().saturating_sub(1));
-        Some(Pos { chunk: key, line })
-    }
-
-    /// Строки от `pos` вперёд, не больше `n`, вместе с их позициями.
-    pub fn lines_from(&self, pos: Pos, n: usize) -> Vec<(Pos, Line)> {
-        let mut out = Vec::with_capacity(n);
-        let mut key = pos.chunk;
-        let mut idx = pos.line;
-        loop {
-            if out.len() >= n {
-                break;
-            }
-            let lines = self.lines_of(key);
-            while idx < lines.len() && out.len() < n {
-                out.push((Pos { chunk: key, line: idx }, lines[idx].clone()));
-                idx += 1;
-            }
-            match self.next_key(key) {
-                Some(k) => {
-                    key = k;
-                    idx = 0;
-                }
-                None => break,
-            }
-        }
-        out
-    }
-
-    /// Позиция через `n` строк вперёд (упирается в конец документа).
-    pub fn step_forward(&self, pos: Pos, n: usize) -> Pos {
-        let mut cur = pos;
-        let mut left = n;
-        while left > 0 {
-            let len = self.lines_of(cur.chunk).len();
-            if cur.line + 1 < len {
-                cur.line += 1;
-            } else if let Some(k) = self.next_key(cur.chunk) {
-                cur = Pos { chunk: k, line: 0 };
-            } else {
-                break;
-            }
-            left -= 1;
-        }
-        cur
-    }
-
-    /// Позиция через `n` строк назад (упирается в начало).
-    pub fn step_back(&self, pos: Pos, n: usize) -> Pos {
-        let mut cur = pos;
-        let mut left = n;
-        while left > 0 {
-            if cur.line > 0 {
-                cur.line -= 1;
-            } else if let Some(k) = self.prev_key(cur.chunk) {
-                let len = self.lines_of(k).len();
-                cur = Pos { chunk: k, line: len.saturating_sub(1) };
-            } else {
-                break;
-            }
-            left -= 1;
-        }
-        cur
-    }
-
-    /// Адрес строки в позиции.
-    pub fn addr_at(&self, pos: Pos) -> u64 {
-        self.lines_of(pos.chunk).get(pos.line).and_then(|l| l.address).unwrap_or(pos.chunk)
+            .find(|s| (s.start..s.end).contains(&addr))
+            .is_some_and(|s| s.executable);
+        if exec { AVG_INSN_LEN } else { DATA_BYTES_PER_LINE }
     }
 
     /// Доля адреса в адресном пространстве документа (0..=1) для скроллбара:
@@ -487,36 +422,39 @@ impl ListingDoc {
         self.sections.last().map(|s| s.end - 1)
     }
 
-    /// Ключи чанков вокруг `pos`, которых ещё нет: сам, `ahead` вперёд, `behind` назад.
-    pub fn missing_around(&self, pos: Pos, ahead: usize, behind: usize) -> Vec<u64> {
-        let mut want = vec![pos.chunk];
-        let mut k = pos.chunk;
-        for _ in 0..ahead {
-            match self.next_key(k) {
-                Some(n) => {
-                    want.push(n);
-                    k = n;
-                }
-                None => break,
-            }
-        }
-        let mut k = pos.chunk;
-        for _ in 0..behind {
-            match self.prev_key(k) {
-                Some(p) => {
-                    want.push(p);
-                    k = p;
-                }
-                None => break,
-            }
-        }
-        want.retain(|k| !self.chunks.contains_key(k));
-        want
-    }
-
     fn span(&self) -> u64 {
         self.sections.iter().map(|s| s.end - s.start).sum()
     }
+}
+
+/// Средняя длина инструкции x86/x64 в байтах — по ней оценивается высота
+/// несчитанного кодового чанка. Точность здесь не нужна: 3–4 байта на
+/// инструкцию держат оценку в пределах четверти от факта, а это разница
+/// между «бегунок почти не дрогнул» и «дно уехало».
+const AVG_INSN_LEN: u64 = 4;
+/// Байт в строке данных — столько кладёт в строку `db` воркер.
+const DATA_BYTES_PER_LINE: u64 = 16;
+
+/// Сколько строк займёт ещё не посчитанный чанк `key`.
+///
+/// Документ обязан знать свою высоту **до** того, как чанк посчитан: иначе
+/// `line_count()` растёт скачками по мере подгрузки, бегунок прокрутки врёт,
+/// а «дно» листинга уезжает вниз каждый раз, когда пользователь до него
+/// доскроллил. Оценка по длине чанка: код — по средней инструкции, данные —
+/// по 16 байт в строке.
+fn estimated_lines(sections: &[DocSection], key: u64) -> u32 {
+    let hi = key.saturating_add(CHUNK);
+    let mut lines = 0u64;
+    for s in sections {
+        let a = s.start.max(key);
+        let b = s.end.min(hi);
+        if a >= b {
+            continue;
+        }
+        let per_line = if s.executable { AVG_INSN_LEN } else { DATA_BYTES_PER_LINE };
+        lines += (b - a).div_ceil(per_line);
+    }
+    u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -579,31 +517,61 @@ mod tests {
         assert_eq!(d.next_key(0x1000), Some(0x2000));
         assert_eq!(d.next_key(0x2000), Some(0x9000), "the hole 0x3000..0x9000 is skipped");
         assert_eq!(d.next_key(0x9000), None);
-        assert_eq!(d.prev_key(0x9000), Some(0x2000));
-        assert_eq!(d.prev_key(0x1000), None);
         assert_eq!(d.chunk_range(0x5000), None);
     }
 
+    /// Ожидаемое число строк в несчитанном чанке кода и данных.
+    const CODE_CHUNK: usize = (CHUNK / AVG_INSN_LEN) as usize;
+    const DATA_CHUNK: usize = (CHUNK / DATA_BYTES_PER_LINE) as usize;
+
     #[test]
-    fn the_global_index_counts_a_pending_chunk_as_one_line() {
+    fn the_global_index_estimates_a_pending_chunk_from_its_span() {
         let mut d = doc();
-        assert_eq!(d.line_count(), 3, "three chunks, all pending");
-        let p = d.line(1).expect("pending line");
+        assert_eq!(
+            d.line_count(),
+            CODE_CHUNK * 2 + DATA_CHUNK,
+            "two code chunks and one data chunk, all pending"
+        );
+        let p = d.line(CODE_CHUNK).expect("pending line");
         assert_eq!(p.kind, LineKind::Comment);
-        assert_eq!(p.address, Some(0x2000), "a pending line carries its chunk start");
+        assert_eq!(p.address, Some(0x2000), "the first line of a chunk carries its start");
         assert_eq!(p.comment.as_ref().map(|c| c.text.as_str()), Some("computing"));
+        assert_eq!(
+            d.line(CODE_CHUNK + 4).unwrap().address,
+            Some(0x2000 + 4 * AVG_INSN_LEN),
+            "inside a pending chunk the address is estimated by the same average"
+        );
 
         d.insert_chunk(0x1000, vec![header(0x1000), insn(0x1000, 2), insn(0x1002, 2)], vec![]);
-        assert_eq!(d.line_count(), 3 + 2, "Σ over chunks: 3 computed + 1 + 1 pending");
+        assert_eq!(
+            d.line_count(),
+            3 + CODE_CHUNK + DATA_CHUNK,
+            "Σ over chunks: the computed one is exact, the rest estimated"
+        );
         assert_eq!(d.line(0).unwrap().kind, LineKind::FunctionHeader);
         assert_eq!(d.line(2).unwrap().address, Some(0x1002));
         assert_eq!(d.line(3).unwrap().address, Some(0x2000), "pending after the computed chunk");
-        assert_eq!(d.line(4).unwrap().address, Some(0x3000));
-        assert!(d.line(5).is_none());
+        assert_eq!(d.line(3 + CODE_CHUNK).unwrap().address, Some(0x3000));
+        assert!(d.line(3 + CODE_CHUNK + DATA_CHUNK).is_none());
 
         d.insert_chunk(0x3000, vec![data(0x3000, 16)], vec![]);
-        assert_eq!(d.line_count(), 5);
-        assert_eq!(d.line(4).unwrap().kind, LineKind::Data);
+        assert_eq!(d.line_count(), 3 + CODE_CHUNK + 1);
+        assert_eq!(d.line(3 + CODE_CHUNK).unwrap().kind, LineKind::Data);
+    }
+
+    #[test]
+    fn the_document_height_barely_moves_when_a_chunk_arrives() {
+        // Бегунок прокрутки читает `line_count()`: пока чанки подгружаются,
+        // высота должна шевелиться на проценты, а не в разы, иначе «дно»
+        // листинга уезжает при каждом приходе чанка.
+        let mut d = doc();
+        let before = d.line_count();
+        // Реальный чанк кода: 4096 байт по 3 байта на инструкцию.
+        let lines: Vec<Line> = (0..CHUNK / 3).map(|i| insn(0x1000 + i * 3, 3)).collect();
+        d.insert_chunk(0x1000, lines, vec![]);
+        let after = d.line_count();
+        let drift = (after as f64 - before as f64).abs() / before as f64;
+        assert!(drift < 0.2, "height drifted {drift:.2} ({before} -> {after})");
     }
 
     #[test]
@@ -615,8 +583,13 @@ mod tests {
         assert_eq!(d.line_of_addr(0x1005), Some(2));
         assert_eq!(d.line_of_addr(0x1006), Some(2), "inside the second instruction");
         assert_eq!(d.line_of_addr(0x1fff), Some(2), "past the last line: the line covering it");
-        assert_eq!(d.line_of_addr(0x2000), Some(3), "a pending chunk is its single line");
-        assert_eq!(d.line_of_addr(0x3fff), Some(4));
+        assert_eq!(d.line_of_addr(0x2000), Some(3), "the first line of the pending chunk");
+        assert_eq!(
+            d.line_of_addr(0x2000 + 8 * AVG_INSN_LEN),
+            Some(3 + 8),
+            "inside a pending chunk the line is estimated by the same average"
+        );
+        assert_eq!(d.line_of_addr(0x3fff), Some(3 + CODE_CHUNK + DATA_CHUNK - 1));
         assert_eq!(d.line_of_addr(0x4000), None, "end of the last section is outside");
         assert_eq!(d.line_of_addr(0x0800), None, "before every section");
         assert_eq!(d.line_of_addr(0x5000), None);
@@ -636,7 +609,11 @@ mod tests {
         assert!(!d.has_chunk(0), "the first chunk was evicted");
         d.clear_chunks();
         seen.push(d.version());
-        assert_eq!(d.line_count(), CHUNK_CACHE + 4, "everything pending again");
+        assert_eq!(
+            d.line_count(),
+            (CHUNK_CACHE + 4) * CODE_CHUNK,
+            "everything pending again, each chunk back to its estimate"
+        );
         for w in seen.windows(2) {
             assert!(w[1] > w[0], "monotonic: {w:?}");
         }
@@ -695,42 +672,101 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_that_is_not_computed_reads_as_one_pending_line() {
-        let d = doc();
-        let pos = d.pos_for_addr(0x1000).unwrap();
-        let lines = d.lines_from(pos, 3);
-        assert_eq!(lines.len(), 3, "three chunks, three pending lines");
-        assert_eq!(lines[0].1.address, Some(0x1000));
-        assert_eq!(lines[1].1.address, Some(0x2000));
-        assert_eq!(lines[2].1.address, Some(0x3000));
-        assert!(lines.iter().all(|(_, l)| l.kind == LineKind::Comment));
+    fn an_empty_computed_chunk_still_reads_as_its_stub_line() {
+        // Пустой посчитанный чанк занимает одну строку индекса — и `line()`
+        // должна её отдать, а не `None`: виджет спрашивает каждую строку
+        // `0..line_count()`.
+        let mut d = doc();
+        d.insert_chunk(0x2000, vec![], vec![]);
+        assert!(d.has_chunk(0x2000));
+        assert_eq!(d.line_count(), CODE_CHUNK + 1 + DATA_CHUNK, "the empty chunk is one line");
+        let l = d.line(CODE_CHUNK).expect("the stub of an empty computed chunk");
+        assert_eq!(l.kind, LineKind::Comment);
+        assert_eq!(l.address, Some(0x2000));
+        assert_eq!(d.line_of_addr(0x2010), Some(CODE_CHUNK));
+    }
+
+    fn block_label(addr: u64) -> Line {
+        let mut l = Line::default();
+        LineBuilder::new(&mut l)
+            .kind(LineKind::BlockLabel)
+            .address(addr)
+            .segment(".text")
+            .block_start()
+            .block_label(&format!("loc_{addr:X}"), SymbolId(addr))
+            .punct(":");
+        l
     }
 
     #[test]
-    fn walking_crosses_chunk_and_section_borders_both_ways() {
+    fn a_block_label_and_its_instruction_share_an_address_goto_and_arrows_land_on_the_label() {
+        // Правило разрешения адреса с несколькими строками: `line_of_addr`
+        // (goto / курсор / `find_by_address`) — первая строка адреса, то есть
+        // заголовок функции или метка блока перед инструкцией (как в IDA:
+        // переход на `loc_X` ставит курсор на строку `loc_X:`). Стрелки —
+        // тоже на метку (полоса блока начинается с неё), а при заголовке
+        // функции без метки — на инструкцию, не на `proc near`.
         let mut d = doc();
-        d.insert_chunk(0x1000, vec![insn(0x1000, 2), insn(0x1002, 2), insn(0x1004, 2)], vec![]);
-        d.insert_chunk(0x2000, vec![insn(0x2000, 2)], vec![]);
-        let start = d.pos_for_addr(0x1004).unwrap();
-        assert_eq!(start, Pos { chunk: 0x1000, line: 2 });
-        let fwd = d.lines_from(start, 4);
-        let addrs: Vec<u64> = fwd.iter().map(|(_, l)| l.address.unwrap()).collect();
-        assert_eq!(addrs, vec![0x1004, 0x2000, 0x3000], "insn, next chunk, pending .data");
-        assert_eq!(d.step_forward(start, 1), Pos { chunk: 0x2000, line: 0 });
-        assert_eq!(d.step_forward(start, 10), Pos { chunk: 0x3000, line: 0 }, "stops at the end");
-        assert_eq!(d.step_back(Pos { chunk: 0x2000, line: 0 }, 1), Pos { chunk: 0x1000, line: 2 });
-        assert_eq!(d.step_back(start, 10), Pos { chunk: 0x1000, line: 0 }, "stops at the start");
+        d.insert_chunk(
+            0x1000,
+            vec![
+                header(0x1000),
+                insn(0x1000, 2),
+                insn(0x1002, 2),
+                block_label(0x1004),
+                insn(0x1004, 2),
+                insn(0x1006, 2),
+            ],
+            vec![
+                ChunkArrow { from: 0x1002, to: 0x1004, kind: ArrowKind::Conditional },
+                ChunkArrow { from: 0x1006, to: 0x1000, kind: ArrowKind::Loop },
+            ],
+        );
+        assert_eq!(d.line_of_addr(0x1000), Some(0), "the header is the first line of 0x1000");
+        assert_eq!(d.line_of_addr(0x1004), Some(3), "the label is the first line of 0x1004");
+        assert_eq!(d.line_of_addr(0x1005), Some(4), "inside the instruction: its line");
+        let mut arrows = d.arrows_in(0..d.line_count());
+        arrows.sort_by_key(|a| a.from_line);
+        assert_eq!(
+            arrows,
+            vec![
+                JumpArrow { from_line: 2, to_line: 3, kind: ArrowKind::Conditional },
+                JumpArrow { from_line: 5, to_line: 1, kind: ArrowKind::Loop },
+            ]
+        );
     }
 
     #[test]
-    fn pos_for_addr_lands_on_the_first_line_at_or_after_the_address() {
-        let mut d = doc();
-        d.insert_chunk(0x1000, vec![header(0x1000), insn(0x1000, 5), insn(0x1005, 2)], vec![]);
-        assert_eq!(d.pos_for_addr(0x1000).unwrap().line, 0, "function header comes first");
-        assert_eq!(d.pos_for_addr(0x1003).unwrap().line, 2, "inside an insn → next line");
-        assert_eq!(d.pos_for_addr(0x1fff).unwrap().line, 2, "past the last → last");
-        assert_eq!(d.pos_for_addr(0x5000), None, "past every section");
-        assert_eq!(d.pos_for_addr(0x0800).unwrap().chunk, 0x1000, "before the first → first chunk");
+    fn chunks_for_lines_asks_for_uncomputed_chunks_in_the_range_plus_one_neighbour_each_side() {
+        // Пять чанков: `.text` 0x1000..0x5000 и `.data` 0x9000..0xa000.
+        let mut d = ListingDoc::new(
+            vec![sec(".text", 0x1000, 0x5000, true), sec(".data", 0x9000, 0xa000, false)],
+            "computing".into(),
+        );
+        // Всё несчитано: каждый кодовый чанк — `CODE_CHUNK` строк. Строки
+        // внутри второго чанка → он сам плюс соседи 0x1000 и 0x3000.
+        assert_eq!(d.chunks_for_lines(CODE_CHUNK..CODE_CHUNK + 2), vec![0x1000, 0x2000, 0x3000]);
+        // Посчитанные не просятся, даже как соседи.
+        d.insert_chunk(0x2000, (0..4).map(|i| insn(0x2000 + i * 2, 2)).collect(), vec![]);
+        d.insert_chunk(0x1000, vec![insn(0x1000, 2)], vec![]);
+        // Строки: 0 → 0x1000; 1..5 → 0x2000; 5.. → 0x3000 (оценка), далее
+        // 0x4000 и 0x9000.
+        assert_eq!(d.chunks_for_lines(1..3), vec![0x3000], "only the uncomputed neighbour");
+        assert_eq!(d.chunks_for_lines(5..6), vec![0x3000, 0x4000], "the chunk and its neighbour");
+        assert_eq!(
+            d.chunks_for_lines(5 + CODE_CHUNK..6 + CODE_CHUNK),
+            vec![0x3000, 0x4000, 0x9000],
+            "the next estimated chunk and both neighbours"
+        );
+        assert_eq!(
+            d.chunks_for_lines(5 + 2 * CODE_CHUNK..6 + 2 * CODE_CHUNK),
+            vec![0x4000, 0x9000],
+            "the hole is not a chunk"
+        );
+        assert!(d.chunks_for_lines(0..1).is_empty(), "the one neighbour (0x2000) is computed");
+        let end = d.line_count();
+        assert!(d.chunks_for_lines(end + 10..end + 20).is_empty(), "past the end: nothing");
+        assert!(d.chunks_for_lines(3..3).is_empty(), "an empty range asks for nothing");
     }
 
     #[test]
@@ -749,19 +785,6 @@ mod tests {
             0.5,
             "an address in the hole reads as the next section start"
         );
-    }
-
-    #[test]
-    fn missing_chunks_are_requested_around_the_viewport_only_once() {
-        let mut d = doc();
-        let pos = d.pos_for_addr(0x2000).unwrap();
-        let mut want = d.missing_around(pos, 2, 2);
-        want.sort_unstable();
-        assert_eq!(want, vec![0x1000, 0x2000, 0x3000]);
-        d.insert_chunk(0x2000, vec![insn(0x2000, 1)], vec![]);
-        let mut want = d.missing_around(pos, 2, 2);
-        want.sort_unstable();
-        assert_eq!(want, vec![0x1000, 0x3000], "a present chunk is not asked again");
     }
 
     #[test]

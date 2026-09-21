@@ -300,6 +300,10 @@ pub enum Key {
     TypesLoading,
     MainEntry,
     TypesDefEmpty,
+    /// Статус: переход по ссылке листинга не удался (`{addr}` — адрес).
+    StatusFollowFailed,
+    /// Статус: `N` на метке блока — имена меток пока не хранятся.
+    StatusRenameLabelUnsupported,
 }
 
 impl Key {
@@ -502,6 +506,8 @@ impl Key {
         Self::TypesLoading,
         Self::MainEntry,
         Self::TypesDefEmpty,
+        Self::StatusFollowFailed,
+        Self::StatusRenameLabelUnsupported,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -786,6 +792,14 @@ impl Key {
             Self::TypesLoading => ("чтение типов…", "reading types…"),
             Self::MainEntry => ("[main entry]", "[main entry]"),
             Self::TypesDefEmpty => ("Выберите тип", "Select a type"),
+            Self::StatusFollowFailed => (
+                "Переход не удался: {addr} вне листинга",
+                "Cannot follow: {addr} is not in the listing",
+            ),
+            Self::StatusRenameLabelUnsupported => (
+                "Метки блоков пока не переименовываются — только функции",
+                "Block labels cannot be renamed yet — only functions",
+            ),
         }
     }
 
@@ -840,7 +854,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 196);
+        assert_eq!(Key::ALL.len(), 198);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

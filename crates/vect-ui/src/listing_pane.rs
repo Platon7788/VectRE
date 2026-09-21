@@ -1,0 +1,340 @@
+//! Листинг на `egui_listing`: конфиг и раскладка клавиш виджета, его
+//! отрисовка в панели контента и разбор событий за кадр. Состояние виджета
+//! (курсор, прокрутка, история, закладки, открытые панели) — на образ, в
+//! [`ImageTables::listing`](crate::vtable::ImageTables), и уходит вместе с
+//! вкладкой; тема — [`crate::theme::listing_theme`]; строки — из
+//! [`DocSource`] над документом образа.
+//!
+//! Внешние переходы (Функции, Сегменты, навигатор, поиск, окна) идут через
+//! [`App::listing_goto`]: виджет разрешает адрес в строку на следующем
+//! кадре и кладёт его в свою историю. Обратно — только в одну сторону:
+//! курсор виджета подводит выделение Функций/Сегментов и подсветку
+//! Hex/Graph/C, но листинг от этого не прокручивается.
+
+use std::ops::Range;
+
+use egui::{Id, Ui};
+use egui_listing::{
+    AddrFormat, KeyMap, LinkTarget, ListingConfig, ListingEvents, ListingState, Selection,
+    SymbolRename, Xref, listing,
+};
+
+use crate::app::{App, names_va};
+use crate::listing_doc::ListingDoc;
+use crate::listing_source::{DocSource, Xrefs};
+use crate::view::{LoadState, ViewStatus};
+use crate::worker::Job;
+
+/// Размер моноширинного шрифта листинга — тот же, что был у старого вида и
+/// у чисел в таблицах.
+pub(crate) const FONT_SIZE: f32 = 12.0;
+/// Сколько чанков просить за кадр под видимый диапазон и сколько — про
+/// запас на экран вверх/вниз. Кэш документа держит 64: в полёте не должно
+/// быть столько, чтобы пришедшие вытесняли друг друга.
+const VISIBLE_REQUESTS: usize = 16;
+const PREFETCH_REQUESTS: usize = 4;
+
+/// Конфиг виджета. Живой крейт: поля, которых здесь нет, — из `Default`.
+#[must_use]
+pub(crate) fn config() -> ListingConfig {
+    ListingConfig {
+        row_h: 0.0,
+        font_size: FONT_SIZE,
+        // `.text:0000000140001000` — как в IDA.
+        addr_format: AddrFormat::SegOffset,
+        bytes_max: 8,
+        mnemonic_width: 8,
+        comment_column: 40,
+        selection: Selection::Multi,
+        keyboard_nav: true,
+        editable: true,
+        copy_to_clipboard: true,
+        auto_scroll_on_append: false,
+        block_striping: true,
+        sticky_header: true,
+        font_zoom: true,
+        follow_on_double_click: true,
+        history_cap: 100,
+        show_gutter_marks: true,
+        hover: true,
+        auto_focus: true,
+        context_menu: true,
+        horizontal_scroll: true,
+        ..ListingConfig::default()
+    }
+}
+
+/// Раскладка клавиш — умолчание крейта, IDA-совместимое: `G`/`Ctrl+G`,
+/// `N`, `;`, `X`, `Esc`, `Ctrl+C`…
+#[must_use]
+pub(crate) fn keymap() -> KeyMap {
+    KeyMap::default()
+}
+
+/// Id виджета — на образ: у каждой вкладки свой фокус и своя память egui.
+#[must_use]
+pub(crate) fn listing_id(image_id: u64) -> Id {
+    Id::new(("listing", image_id))
+}
+
+/// Что панель отдала наверх за кадр: события виджета и видимый диапазон
+/// строк (под него просятся чанки).
+#[derive(Debug, Default)]
+pub(crate) struct PaneOutput {
+    pub events: ListingEvents,
+    pub visible: Range<usize>,
+}
+
+/// Нарисовать листинг образа в панели и собрать его события.
+pub(crate) fn show(
+    ui: &mut Ui,
+    image_id: u64,
+    src: &DocSource<'_>,
+    state: &mut ListingState,
+) -> PaneOutput {
+    let events = listing(
+        ui,
+        listing_id(image_id),
+        src,
+        &config(),
+        &crate::theme::listing_theme(),
+        &keymap(),
+        state,
+    );
+    PaneOutput { events, visible: state.visible_range() }
+}
+
+/// Адрес, на который указывает ссылка, — для статуса о неудачном переходе.
+fn link_addr(target: LinkTarget) -> u64 {
+    match target {
+        LinkTarget::Address(a) | LinkTarget::XrefList(a) | LinkTarget::StringLit(a) => a,
+        LinkTarget::Symbol(s) => s.0,
+    }
+}
+
+impl App {
+    /// События листинга за кадр → приложение.
+    pub(crate) fn on_listing_frame(&mut self, image_id: u64, out: PaneOutput) {
+        let ev = out.events;
+        // Клик по строке с `mod!name` — прыжок по импорту (как у старого
+        // вида): вкладка сменилась, синхронить курсор в ней нечего.
+        let import_jump = ev
+            .clicked
+            .and_then(|_| self.listing_cursor(image_id))
+            .is_some_and(|addr| self.view.click_import_in_listing(addr));
+        if !import_jump {
+            self.sync_listing_cursor(image_id, ev.clicked.is_some() || ev.navigated.is_some());
+        }
+        if let Some(r) = ev.symbol_renamed {
+            self.rename_from_listing(image_id, r);
+        }
+        if let Some(c) = ev.comment_edited
+            && let Some(addr) = c.address
+            && self.view.set_comment(image_id, addr, &c.text)
+        {
+            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
+        }
+        if let Some(t) = ev.follow_failed {
+            self.view.set_status(Some(ViewStatus::FollowFailed(link_addr(t))));
+        }
+        if ev.find_requested {
+            self.search_open = true;
+        }
+        if let Some(addr) = ev.xrefs_shown {
+            self.request_xrefs(image_id, addr);
+        }
+        self.request_visible_chunks(image_id, out.visible);
+    }
+
+    /// Адрес курсора листинга образа.
+    pub(crate) fn listing_cursor(&self, image_id: u64) -> Option<u64> {
+        self.tables.get(&image_id)?.listing.cursor_address()
+    }
+
+    /// Курсор виджета → подсветка Hex/Graph/C (`select_listing`) и функция,
+    /// содержащая адрес (Функции/Сегменты подводятся механизмом
+    /// `synced_rva`/`synced_pos`). Только при смене адреса; в историю
+    /// функций — клики и переходы, не шаг курсора клавиатурой.
+    fn sync_listing_cursor(&mut self, image_id: u64, record: bool) {
+        let cursor = self.listing_cursor(image_id);
+        let tables = self.tables.entry(image_id).or_default();
+        if tables.synced_cursor == cursor {
+            return;
+        }
+        tables.synced_cursor = cursor;
+        let Some(addr) = cursor else {
+            return;
+        };
+        if self.view.current_tab() != Some(image_id) {
+            return;
+        }
+        if let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva)
+            && self.view.current_rva() != Some(rva)
+        {
+            let _ = self.view.select_function_ex(rva, record);
+        }
+        self.view.select_listing(addr);
+    }
+
+    /// `N` в листинге: символ — начало функции → тот же путь, что у диалога
+    /// F2 (строка, overlay, снимок, чанки, `.vectre`); метка блока — пока
+    /// отказ в статус-строке.
+    fn rename_from_listing(&mut self, image_id: u64, r: SymbolRename) {
+        let name = r.new.trim().to_string();
+        if name.is_empty() || name == r.old.as_str() {
+            return;
+        }
+        let rva = match self.view.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => {
+                rows.iter().find(|f| f.addr == r.symbol.0).map(|f| f.rva)
+            }
+            _ => None,
+        };
+        match rva {
+            Some(rva) => self.apply_rename(image_id, rva, name),
+            None => self.view.set_status(Some(ViewStatus::RenameLabelUnsupported)),
+        }
+    }
+
+    /// Пересчитать чанк заново (комментарий изменился): старые строки
+    /// остаются на экране, пока не придёт замена.
+    fn refresh_chunk(&mut self, image_id: u64, key: u64) {
+        self.doc_requested.remove(&(image_id, key));
+        self.request_chunks(image_id, &[key]);
+    }
+
+    /// Чанки под видимый диапазон виджета (плюс сосед с каждой стороны) —
+    /// первыми, затем запас на экран вверх и вниз; в полёте — ограниченно.
+    fn request_visible_chunks(&mut self, image_id: u64, visible: Range<usize>) {
+        let Some(doc) = self.docs.get(&image_id) else {
+            return;
+        };
+        let mut keys = doc.chunks_for_lines(visible.clone());
+        keys.truncate(VISIBLE_REQUESTS);
+        let len = visible.len();
+        let around = doc
+            .chunks_for_lines(visible.start.saturating_sub(len)..visible.end.saturating_add(len));
+        let extra: Vec<u64> =
+            around.into_iter().filter(|k| !keys.contains(k)).take(PREFETCH_REQUESTS).collect();
+        keys.extend(extra);
+        if !keys.is_empty() {
+            self.request_chunks(image_id, &keys);
+        }
+    }
+
+    /// `X` в листинге: перекрёстные ссылки адреса — у воркера, один раз на
+    /// адрес; ответ ложится в кэш образа и в открытую панель.
+    pub(crate) fn request_xrefs(&mut self, image_id: u64, addr: u64) {
+        if self.xrefs.get(&image_id).is_some_and(|m| m.contains_key(&addr)) {
+            return;
+        }
+        if !self.xrefs_requested.insert((image_id, addr)) {
+            return;
+        }
+        let names = names_va(&self.view, image_id);
+        self.worker.send(Job::Xrefs { image_id, addr, names });
+    }
+
+    /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая
+    /// на этом адресе, получает списки сразу (виджет снимает их с источника
+    /// один раз при открытии). Пустое «из строки» не затирает то, что
+    /// виджет собрал сам по токенам.
+    pub(crate) fn on_xrefs(&mut self, image_id: u64, addr: u64, to: Vec<Xref>, from: Vec<Xref>) {
+        self.xrefs_requested.remove(&(image_id, addr));
+        if !self.view.images().iter().any(|img| img.image_id == image_id) {
+            return;
+        }
+        if let Some(t) = self.tables.get_mut(&image_id)
+            && let Some(p) = t.listing.xref_popup.as_mut()
+            && p.addr == addr
+        {
+            p.to = to.clone();
+            if !from.is_empty() {
+                p.from = from.clone();
+            }
+        }
+        self.xrefs.entry(image_id).or_default().insert(addr, Xrefs { to, from });
+    }
+
+    /// Внешний переход в листинг текущей вкладки: адрес ложится в намерение
+    /// образа, кадр листинга отдаёт его виджету — тот разрешит адрес в строку
+    /// и запишет переход в свою историю.
+    pub(crate) fn listing_goto(&mut self, addr: u64) {
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        self.tables.entry(image_id).or_default().pending_goto = Some(addr);
+    }
+
+    /// Отдать виджету накопленное намерение перехода — вызывается один раз
+    /// за кадр, перед отрисовкой листинга.
+    pub(crate) fn take_pending_goto(&mut self, image_id: u64) {
+        let tables = self.tables.entry(image_id).or_default();
+        if let Some(addr) = tables.pending_goto.take() {
+            tables.listing.goto_address(addr);
+        }
+    }
+
+    /// Адрес верхней видимой строки листинга — отметка навигатора.
+    pub(crate) fn listing_top_addr(&self, image_id: u64) -> Option<u64> {
+        let first = self.tables.get(&image_id)?.listing.visible_range().start;
+        self.docs.get(&image_id)?.line(first)?.address
+    }
+
+    /// `сегмент:VA` курсора листинга текущей вкладки — для статус-строки;
+    /// ширина VA по разрядности образа.
+    pub(crate) fn listing_cursor_text(&self) -> Option<String> {
+        let image_id = self.view.current_tab()?;
+        let addr = self.listing_cursor(image_id)?;
+        let va = crate::shell::format_va(addr, self.va_bits());
+        let seg = self.docs.get(&image_id).and_then(|d| {
+            d.sections().iter().find(|s| (s.start..s.end).contains(&addr)).map(|s| s.name.as_str())
+        });
+        Some(match seg {
+            Some(s) if !s.is_empty() => format!("{s}:{va}"),
+            _ => va,
+        })
+    }
+
+    /// Виджет листинга текущей вкладки держит клавиатурный фокус: его
+    /// хоткеи (история `Alt+←/→`, `Esc`) важнее одноимённых у каркаса.
+    pub(crate) fn listing_has_focus(&self, ctx: &egui::Context) -> bool {
+        self.view.current_tab().is_some_and(|id| ctx.memory(|m| m.has_focus(listing_id(id))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_listing::SymbolId;
+
+    #[test]
+    fn the_config_is_ida_like_and_the_rest_is_the_crates_default() {
+        let c = config();
+        assert_eq!(c.addr_format, AddrFormat::SegOffset);
+        assert_eq!(c.font_size, 12.0);
+        assert_eq!((c.bytes_max, c.mnemonic_width, c.comment_column), (8, 8, 40));
+        assert_eq!(c.selection, Selection::Multi);
+        assert!(c.editable && c.copy_to_clipboard && c.block_striping && c.sticky_header);
+        assert!(c.font_zoom && c.follow_on_double_click && c.show_gutter_marks && c.hover);
+        assert!(c.auto_focus && c.context_menu && c.horizontal_scroll && c.keyboard_nav);
+        assert!(!c.auto_scroll_on_append);
+        assert_eq!(c.history_cap, 100);
+        assert_eq!(c.row_h, 0.0, "auto row height: font + 6");
+        assert_eq!(c.row_height(12.0), 18.0, "the old ROW_H");
+        let km = keymap();
+        assert_eq!(km, KeyMap::default());
+        assert_eq!(km.goto_alt.logical_key, egui::Key::G);
+        assert_eq!(km.xrefs.logical_key, egui::Key::X);
+        assert_eq!(km.rename.logical_key, egui::Key::N);
+    }
+
+    #[test]
+    fn link_addr_covers_every_target() {
+        assert_eq!(link_addr(LinkTarget::Address(1)), 1);
+        assert_eq!(link_addr(LinkTarget::XrefList(2)), 2);
+        assert_eq!(link_addr(LinkTarget::StringLit(3)), 3);
+        assert_eq!(link_addr(LinkTarget::Symbol(SymbolId(4))), 4);
+        assert_ne!(listing_id(1), listing_id(2), "one widget id per image");
+    }
+}

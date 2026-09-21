@@ -9,7 +9,7 @@
 //! |------------------------------------|------------------------------------------------|
 //! | `Mnemonic` (+ `Prefix` перед ней)  | `mnemonic` (`rep movsb` — одна мнемоника)      |
 //! | `Register`                         | `register`                                     |
-//! | `Number`                           | `immediate`; ≥ 8 hex-цифр с `h` и имя известно → `symbol_ref`; равно цели перехода → как адрес |
+//! | `Number`                           | `immediate`; ≥ 8 hex-цифр с `h` и имя известно или адрес в секции → как адрес; равно цели перехода → как адрес |
 //! | `LabelAddress` / `FunctionAddress` | имя известно → `symbol_ref`; внутри той же функции → `label_ref("loc_…")`; иначе `address_ref` |
 //! | `Keyword` / `Directive` / `Prefix` | `keyword`                                      |
 //! | `Operator` / `Punct`               | `punct`                                        |
@@ -20,9 +20,12 @@
 //! показывается её именем; `[rsp+50h]` не трогается.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 
-use egui_listing::{ArrowKind, Line, LineBuilder, LineKind, SymbolId};
+use egui_listing::{
+    ArrowKind, EditableRole, Line, LineBuilder, LineKind, SymbolId, Token, TokenClass,
+};
 use vect_disasm::{Decoded, Flow, Tok, TokKind};
 
 use crate::listing_doc::{ChunkArrow, DocSection};
@@ -34,6 +37,49 @@ pub(crate) struct NameCtx<'a> {
     /// Функция, в которой стоит инструкция: от её начала до начала следующей
     /// (или конца секции). Переход внутрь — `label_ref`, наружу — `address_ref`.
     pub function: Option<Range<u64>>,
+    /// Секции образа: широкое hex-число, попадающее в секцию (`[rel
+    /// 140031100h]`, `mov rcx, 140031100h`), — ссылка по адресу, а не число.
+    pub sections: &'a [DocSection],
+}
+
+impl NameCtx<'_> {
+    fn in_sections(&self, addr: u64) -> bool {
+        self.sections.iter().any(|s| (s.start..s.end).contains(&addr))
+    }
+}
+
+/// Байты через пробел: `48 83 EC 28`.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i != 0 {
+            s.push(' ');
+        }
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+/// Код-часть строки одной строкой: `мнемоника операнды` (без паддинга и
+/// комментария) — оракул тестов для текста декодера.
+#[cfg(test)]
+pub(crate) fn code_text(line: &Line) -> String {
+    let mut s = line.mnemonic_str().to_owned();
+    if !line.operands.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        for t in &line.operands {
+            s.push_str(&t.text);
+        }
+    }
+    s
+}
+
+/// Пользовательский комментарий строки — редактируемый по `;`, поверх
+/// автоматического (ASCII данных).
+pub(crate) fn set_comment(line: &mut Line, text: &str) {
+    line.comment = Some(Token::new(text, TokenClass::Comment).with_editable(EditableRole::Comment));
 }
 
 /// Разделитель и баннер секции: `; ═══ .text 0000000140001000–0000000140458000 code ═══`.
@@ -101,7 +147,7 @@ fn operand(b: &mut LineBuilder<'_>, t: &Tok, d: &Decoded, ctx: &NameCtx<'_>) {
             b.register(&t.text);
         }
         TokKind::Number => match parse_number(&t.text) {
-            Some(v) if wide_hex(&t.text) && ctx.names.contains_key(&v) => {
+            Some(v) if wide_hex(&t.text) && (ctx.names.contains_key(&v) || ctx.in_sections(v)) => {
                 address(b, &t.text, v, ctx)
             }
             Some(v) if d.target == Some(v) => address(b, &t.text, v, ctx),
@@ -152,21 +198,40 @@ fn wide_hex(text: &str) -> bool {
     text.strip_suffix('h').is_some_and(|h| h.len() >= 8 && h.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// Строка данных `db 48h, 83h, …` с ASCII в комментарии.
+/// Строка данных `db 48h, 83h, …` с ASCII в комментарии. Все байты — один
+/// токен: 16 отдельных чисел с запятыми не влезали в inline-ёмкость
+/// операндов строки и уходили в кучу на каждой строке данных.
 pub(crate) fn data_row(addr: u64, bytes: &[u8], segment: &str) -> Line {
     let mut line = Line::default();
     let mut b = LineBuilder::new(&mut line);
     b.kind(LineKind::Data).address(addr).segment(segment).bytes(bytes).mnemonic("db");
+    let mut list = String::with_capacity(bytes.len() * 5);
     for (i, byte) in bytes.iter().enumerate() {
         if i > 0 {
-            b.punct(", ");
+            list.push_str(", ");
         }
-        b.immediate(&format!("{byte:02X}h"));
+        let _ = write!(list, "{byte:02X}h");
     }
+    b.immediate(&list);
     let ascii: String =
         bytes.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
     b.comment(&ascii);
     drop(b);
+    line
+}
+
+/// Метка базового блока `loc_XXXX:` перед инструкцией — целью перехода
+/// внутри функции (IDA-style: у `label_ref` есть строка-определение).
+/// Полосу блока открывает метка, а не инструкция за ней.
+pub(crate) fn block_label(addr: u64, segment: &str) -> Line {
+    let mut line = Line::default();
+    LineBuilder::new(&mut line)
+        .kind(LineKind::BlockLabel)
+        .address(addr)
+        .segment(segment)
+        .block_start()
+        .block_label(&format!("loc_{addr:X}"), SymbolId(addr))
+        .punct(":");
     line
 }
 
@@ -200,18 +265,20 @@ pub(crate) fn arrow_of(d: &Decoded) -> Option<ChunkArrow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_listing::{LinkTarget, TokenClass};
+    use egui_listing::{EditableRole, LinkTarget, TokenClass};
     use vect_disasm::Disassembler;
 
     fn text_of(line: &Line) -> String {
-        let mut s = line.mnemonic.as_ref().map(|m| m.text.to_string()).unwrap_or_default();
-        if !line.operands.is_empty() {
-            s.push(' ');
-        }
-        for t in &line.operands {
-            s.push_str(&t.text);
-        }
-        s
+        code_text(line)
+    }
+
+    fn text() -> [DocSection; 1] {
+        [DocSection {
+            name: ".text".into(),
+            start: 0x1_4000_1000,
+            end: 0x1_4004_0000,
+            executable: true,
+        }]
     }
 
     #[test]
@@ -220,7 +287,12 @@ mod tests {
         // call +0x100 → 0000000140001105h
         let d = dis.decode_at(&[0xE8, 0x00, 0x01, 0x00, 0x00], 0x1_4000_1000);
         let names: BTreeMap<u64, String> = [(0x1_4000_1105u64, "busy".to_string())].into();
-        let ctx = NameCtx { names: &names, function: Some(0x1_4000_1000..0x1_4000_1100) };
+        let text = text();
+        let ctx = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_1000..0x1_4000_1100),
+            sections: &text,
+        };
         let l = instruction(&d, &[0xE8, 0, 1, 0, 0], ".text", &ctx);
         assert_eq!(l.kind, LineKind::Instruction);
         assert_eq!(&l.bytes[..], &[0xE8, 0, 1, 0, 0]);
@@ -239,7 +311,12 @@ mod tests {
         let dis = Disassembler::new(64).unwrap();
         let names = BTreeMap::new();
         let jz = dis.decode_at(&[0x74, 0x05], 0x1_4000_1000); // jz short 0000000140001007h
-        let inside = NameCtx { names: &names, function: Some(0x1_4000_1000..0x1_4000_1100) };
+        let text = text();
+        let inside = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_1000..0x1_4000_1100),
+            sections: &text,
+        };
         let l = instruction(&jz, &[0x74, 0x05], ".text", &inside);
         assert_eq!(l.mnemonic_str(), "je");
         let kinds: Vec<(TokenClass, &str)> =
@@ -254,7 +331,11 @@ mod tests {
         );
         assert_eq!(l.operands[2].link, Some(LinkTarget::Address(0x1_4000_1007)));
 
-        let outside = NameCtx { names: &names, function: Some(0x1_4000_0F00..0x1_4000_1004) };
+        let outside = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_0F00..0x1_4000_1004),
+            sections: &text,
+        };
         let l = instruction(&jz, &[0x74, 0x05], ".text", &outside);
         assert_eq!(l.operands[2].class, TokenClass::Address);
         assert_eq!(l.operands[2].text, "0000000140001007h");
@@ -265,7 +346,7 @@ mod tests {
     fn registers_numbers_and_punctuation_keep_the_decoder_text_verbatim() {
         let dis = Disassembler::new(64).unwrap();
         let names: BTreeMap<u64, String> = [(0x28u64, "never".to_string())].into();
-        let ctx = NameCtx { names: &names, function: None };
+        let ctx = NameCtx { names: &names, function: None, sections: &[] };
         let d = dis.decode_at(&[0x48, 0x89, 0x44, 0x24, 0x28], 0x1000); // mov [rsp+28h],rax
         let l = instruction(&d, &[0x48, 0x89, 0x44, 0x24, 0x28], ".text", &ctx);
         assert_eq!(text_of(&l), "mov [rsp+28h],rax");
@@ -299,10 +380,103 @@ mod tests {
         let code = [0x48, 0xB8, 0x00, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
         let d = dis.decode_at(&code, 0x1_4000_2000);
         let names: BTreeMap<u64, String> = [(0x1_4000_1000u64, "main".to_string())].into();
-        let ctx = NameCtx { names: &names, function: None };
+        let ctx = NameCtx { names: &names, function: None, sections: &[] };
         let l = instruction(&d, &code, ".text", &ctx);
         assert_eq!(text_of(&l), "mov rax,main");
         assert_eq!(l.operands.last().unwrap().class, TokenClass::Symbol);
+    }
+
+    #[test]
+    fn a_wide_hex_number_inside_a_section_is_an_address_ref_and_outside_stays_immediate() {
+        // L1a carry-over (b): `[rel 140031100h]` / `mov rcx, 140031100h` без
+        // имени — ссылка по адресу, если адрес лежит в секции образа (IDA
+        // делает переход по нему); число вне секций — просто число.
+        let dis = Disassembler::new(64).unwrap();
+        let names = BTreeMap::new();
+        // mov rcx, 140031100h (imm64)
+        let code = [0x48, 0xB9, 0x00, 0x11, 0x03, 0x40, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&code, 0x1_4000_2000);
+        let text = text();
+        let ctx = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_2000..0x1_4000_2100),
+            sections: &text,
+        };
+        let l = instruction(&d, &code, ".text", &ctx);
+        let t = l.operands.last().unwrap();
+        assert_eq!(t.class, TokenClass::Address);
+        assert_eq!(t.text, "140031100h", "the decoder text is kept verbatim");
+        assert_eq!(t.link, Some(LinkTarget::Address(0x1_4003_1100)));
+        // lea rax,[rel 140031100h]: disp32 от следующей инструкции.
+        let lea = [0x48, 0x8D, 0x05, 0xF9, 0xF0, 0x02, 0x00];
+        let d = dis.decode_at(&lea, 0x1_4000_2000);
+        let l = instruction(&d, &lea, ".text", &ctx);
+        assert_eq!(text_of(&l), "lea rax,[rel 140031100h]");
+        let t = l.operands.iter().find(|t| t.class == TokenClass::Address).expect("address ref");
+        assert_eq!(t.link, Some(LinkTarget::Address(0x1_4003_1100)));
+        // Вне секций — число.
+        let far = [0x48, 0xB9, 0x00, 0x00, 0x00, 0x50, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&far, 0x1_4000_2000);
+        let l = instruction(&d, &far, ".text", &ctx);
+        assert_eq!(l.operands.last().unwrap().class, TokenClass::Immediate);
+        // Число внутри своей функции — метка, как у переходов.
+        let near = [0x48, 0xB9, 0x40, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&near, 0x1_4000_2000);
+        let l = instruction(&d, &near, ".text", &ctx);
+        let t = l.operands.last().unwrap();
+        assert_eq!((t.class, t.text.as_str()), (TokenClass::Label, "loc_140002040"));
+    }
+
+    #[test]
+    fn a_data_row_is_one_immediate_token_and_a_block_label_names_its_address() {
+        // L1a carry-over (a): 16 байт — один токен, а не 31 (`SmallVec<[Token;
+        // 12]>` не переливается в кучу на каждой строке данных).
+        let bytes: Vec<u8> = (0x40..0x50).collect();
+        let d = data_row(0x2000, &bytes, ".rdata");
+        assert_eq!(d.operands.len(), 1);
+        assert_eq!(d.operands[0].class, TokenClass::Immediate);
+        assert_eq!(
+            text_of(&d),
+            "db 40h, 41h, 42h, 43h, 44h, 45h, 46h, 47h, 48h, 49h, 4Ah, 4Bh, 4Ch, 4Dh, 4Eh, 4Fh"
+        );
+        assert_eq!(d.comment.as_ref().map(|c| c.text.as_str()), Some("@ABCDEFGHIJKLMNO"));
+        assert!(!d.operands.spilled(), "inline capacity is enough for a data row");
+
+        // (c): строка-метка перед инструкцией-целью перехода внутри функции.
+        let l = block_label(0x1_4000_1074, ".text");
+        assert_eq!(l.kind, LineKind::BlockLabel);
+        assert_eq!(l.address, Some(0x1_4000_1074));
+        assert_eq!(l.segment, ".text");
+        assert!(l.block_start, "the label opens the basic block, not the instruction after it");
+        assert!(l.mnemonic.is_none());
+        assert_eq!(text_of(&l), "loc_140001074:");
+        let name = &l.operands[0];
+        assert_eq!(name.class, TokenClass::Label);
+        assert_eq!(name.symbol, Some(SymbolId(0x1_4000_1074)));
+        assert_eq!(name.editable, EditableRole::Label);
+        assert_eq!(name.link, Some(LinkTarget::XrefList(0x1_4000_1074)));
+        assert_eq!(l.operands[1].class, TokenClass::Punct);
+    }
+
+    #[test]
+    fn set_comment_replaces_the_line_comment_with_an_editable_one() {
+        let mut d = data_row(0x2000, b"Hi", ".rdata");
+        set_comment(&mut d, "user note");
+        let c = d.comment.as_ref().unwrap();
+        assert_eq!(c.text, "user note");
+        assert_eq!(c.class, TokenClass::Comment);
+        assert_eq!(c.editable, EditableRole::Comment);
+    }
+
+    #[test]
+    fn hex_bytes_and_code_text_are_the_shared_helpers() {
+        assert_eq!(hex_bytes(&[0x48, 0x83, 0xEC, 0x28]), "48 83 EC 28");
+        assert_eq!(hex_bytes(&[]), "");
+        let h = function_header(0x1000, "main", ".text", false);
+        assert_eq!(code_text(&h), "main proc near", "no mnemonic: operands only");
+        let mut nop = Line::default();
+        LineBuilder::new(&mut nop).mnemonic("nop");
+        assert_eq!(code_text(&nop), "nop", "no operands: no trailing space");
     }
 
     #[test]

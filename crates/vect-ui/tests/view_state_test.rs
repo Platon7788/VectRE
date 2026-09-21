@@ -656,3 +656,34 @@ fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
     );
     assert!(!view.rename_function(1, 0x9999, "nope"), "unknown rva is refused");
 }
+
+#[test]
+fn comments_are_per_image_by_address_and_an_empty_text_removes_one() {
+    // Комментарий из листинга (`;`): хранится на образ по VA, пустой текст
+    // снимает его; карта образа уходит воркеру целиком, как имена; закрытие
+    // вкладки её отпускает.
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(2, "bar.dll", base));
+    assert!(view.comments_of(1).is_empty());
+    assert!(view.set_comment(1, base + 0x1000, "init"));
+    assert!(view.set_comment(1, base + 0x1010, "loop head"));
+    assert!(!view.set_comment(1, base + 0x1000, "init"), "the same text changes nothing");
+    assert!(view.set_comment(2, base + 0x1000, "other image"));
+    assert_eq!(view.comment(1, base + 0x1000), Some("init"));
+    assert_eq!(view.comment(2, base + 0x1000), Some("other image"));
+    assert_eq!(view.comment(1, base + 0x1004), None);
+    let map = view.comments_of(1);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get(&(base + 0x1010)).map(String::as_str), Some("loop head"));
+
+    assert!(view.set_comment(1, base + 0x1000, "  "), "blank text removes the comment");
+    assert_eq!(view.comment(1, base + 0x1000), None);
+    assert!(!view.set_comment(1, base + 0x1000, ""), "removing a missing one is a no-op");
+    assert_eq!(view.comments_of(1).len(), 1);
+
+    view.remove_image_tab(2);
+    assert!(view.comments_of(2).is_empty(), "closing the tab drops its comments");
+    assert_eq!(view.comments_of(1).len(), 1, "the other image keeps its own");
+}

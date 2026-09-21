@@ -285,6 +285,12 @@ pub enum ViewStatus {
     /// A function was renamed with no project open: the name lives only in
     /// this session.
     RenameSessionOnly,
+    /// Переход по ссылке листинга не удался: адреса нет ни в одной строке
+    /// (вне секций, символ без адреса).
+    FollowFailed(u64),
+    /// `N` на метке блока (`loc_…`), а не на функции: имена меток пока не
+    /// хранятся.
+    RenameLabelUnsupported,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
@@ -327,6 +333,9 @@ pub struct ViewState {
     catalog_version: BTreeMap<u64, u64>,
     /// Статус-строка: [`ViewStatus::NotInProject`] после клика по импорту вне проекта.
     status: Option<ViewStatus>,
+    /// Комментарии листинга на образ: VA → текст. Уходят воркеру вместе с
+    /// именами при сборке чанка; в `.vectre` их пишет B9.
+    comments: BTreeMap<u64, BTreeMap<u64, String>>,
 }
 
 impl ViewState {
@@ -433,10 +442,39 @@ impl ViewState {
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
+        self.comments.remove(&image_id);
         if self.current_tab == Some(image_id) {
             self.current_tab = self.images.first().map(|img| img.image_id);
         }
         self.search = None;
+    }
+
+    /// Комментарий листинга по VA: пустой (после `trim`) текст снимает его.
+    /// `true`, если карта изменилась.
+    pub fn set_comment(&mut self, image_id: u64, addr: u64, text: &str) -> bool {
+        let text = text.trim();
+        let map = self.comments.entry(image_id).or_default();
+        let changed = if text.is_empty() {
+            map.remove(&addr).is_some()
+        } else if map.get(&addr).map(String::as_str) == Some(text) {
+            false
+        } else {
+            map.insert(addr, text.to_string());
+            true
+        };
+        if map.is_empty() {
+            self.comments.remove(&image_id);
+        }
+        changed
+    }
+
+    pub fn comment(&self, image_id: u64, addr: u64) -> Option<&str> {
+        self.comments.get(&image_id)?.get(&addr).map(String::as_str)
+    }
+
+    /// Комментарии образа `VA → текст` — то, что уходит воркеру с чанком.
+    pub fn comments_of(&self, image_id: u64) -> BTreeMap<u64, String> {
+        self.comments.get(&image_id).cloned().unwrap_or_default()
     }
 
     /// Retarget the open project path after a rename on disk.

@@ -95,6 +95,32 @@ pub fn table_theme() -> egui_vtable::TableTheme {
     }
 }
 
+/// Тема листинга `egui-listing` из тех же токенов: фон — `surface`, текст —
+/// `ink` / `ink_dim`, линии — `hair`, выделение и hover — как у таблиц,
+/// прилипающий заголовок — полоса `chrome`, адрес — `ink_dim`, байты —
+/// `muted`. Цвета классов токенов (мнемоника, регистр, число, символ, метка,
+/// строка, ключевое слово, комментарий) — из `dark()` крейта: на нашем фоне
+/// они читаются, а вторая палитра подсветки кода ни к чему.
+#[must_use]
+pub fn listing_theme() -> egui_listing::ListingTheme {
+    egui_listing::ListingTheme {
+        bg: surface(),
+        fg: ink(),
+        fg_dim: ink_dim(),
+        hair: hair(),
+        accent: accent(),
+        selection: selection(),
+        hover: NXT_DARK.accent.alpha(28).to_color32(),
+        sticky_bg: chrome_bg(),
+        addr: ink_dim(),
+        bytes: muted(),
+        arrow_active: accent(),
+        progress: accent(),
+        bookmark: warn(),
+        ..egui_listing::ListingTheme::dark()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +150,46 @@ mod tests {
         assert_ne!(chrome_bg(), old_tab);
         assert_eq!(ground(), Color32::from_rgb(0x2F, 0x34, 0x3E));
         assert_eq!(surface(), Color32::from_rgb(0x31, 0x35, 0x3D));
+    }
+
+    #[test]
+    fn listing_theme_is_the_app_palette_with_the_crates_token_hues() {
+        // Фон/текст/выделение/акцент — токены каркаса (как у таблиц);
+        // цвета классов токенов — из `dark()` крейта: на нашем фоне они
+        // читаются, а придумывать вторую палитру подсветки не нужно.
+        let t = listing_theme();
+        let dark = egui_listing::ListingTheme::dark();
+        assert_eq!(t.bg, surface());
+        assert_eq!(t.fg, ink());
+        assert_eq!(t.fg_dim, ink_dim());
+        assert_eq!(t.hair, hair());
+        assert_eq!(t.accent, accent());
+        assert_eq!(t.selection, selection());
+        assert_eq!(t.hover, NXT_DARK.accent.alpha(28).to_color32());
+        assert_eq!(t.sticky_bg, chrome_bg());
+        assert_eq!(t.addr, ink_dim());
+        assert_eq!(t.bytes, muted());
+        assert_eq!(t.arrow_active, accent());
+        assert_eq!(t.progress, accent());
+        assert_eq!(t.bookmark, warn());
+        for (ours, theirs) in [
+            (t.mnemonic, dark.mnemonic),
+            (t.register, dark.register),
+            (t.immediate, dark.immediate),
+            (t.address, dark.address),
+            (t.symbol, dark.symbol),
+            (t.label, dark.label),
+            (t.string, dark.string),
+            (t.keyword, dark.keyword),
+            (t.punct, dark.punct),
+            (t.comment, dark.comment),
+            (t.plain, dark.plain),
+            (t.function, dark.function),
+        ] {
+            assert_eq!(ours, theirs);
+        }
+        assert_eq!(t.font_family, egui::FontFamily::Monospace);
+        assert_eq!(t.font(12.0), egui::FontId::monospace(12.0), "the listing font as before");
     }
 
     #[test]

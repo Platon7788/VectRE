@@ -21,7 +21,9 @@ use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
-use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc, Pos};
+use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
+use crate::listing_pane::PaneOutput;
+use crate::listing_source::{DocSource, XrefCache};
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
 use crate::project_hub::{self, ProjectAction, ProjectModalState};
@@ -35,7 +37,7 @@ use crate::theme::{
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::tools::CatalogCtx;
-use crate::view::{HexRow, LoadState, ViewState, is_scratch, layout_cfg};
+use crate::view::{FunctionRow, HexRow, LoadState, ViewState, is_scratch, layout_cfg};
 use crate::vtable::{ImageTables, SegmentRow, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, Worker};
@@ -172,7 +174,7 @@ pub struct App {
     imports_open: bool,
     exports_open: bool,
     types_open: bool,
-    search_open: bool,
+    pub(crate) search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
     hold_functions_load: bool,
     /// Kick autoanalyze for these images once their functions finish loading.
@@ -189,21 +191,24 @@ pub struct App {
     analyzed_cache: Option<(u64, u64, usize)>,
     /// Открытый диалог переименования функции.
     rename: Option<RenameState>,
-    /// Непрерывный листинг: документ на образ, верхняя позиция и чанки,
-    /// уже запрошенные у воркера (чтобы не просить дважды).
-    docs: HashMap<u64, ListingDoc>,
-    doc_top: HashMap<u64, Pos>,
-    doc_requested: HashSet<(u64, u64)>,
-    /// Scroll listing to this VA once the matching insn row is painted.
-    listing_scroll_to: Option<u64>,
+    /// Непрерывный листинг: документ на образ и чанки, уже запрошенные у
+    /// воркера (чтобы не просить дважды). Позиция и курсор — у виджета, в
+    /// `ImageTables::listing`.
+    pub(crate) docs: HashMap<u64, ListingDoc>,
+    pub(crate) doc_requested: HashSet<(u64, u64)>,
+    /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
+    /// листинге, и адреса, по которым ответ ещё в пути.
+    pub(crate) xrefs: HashMap<u64, XrefCache>,
+    pub(crate) xrefs_requested: HashSet<(u64, u64)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
-    /// Состояние таблиц образа — Сегменты, Функции, Импорты (со свёрнутыми
-    /// DLL), Экспорты, Типы (с выбранным типом): сортировка, прокрутка,
-    /// выделение. Вкладки его не делят; закрытие вкладки его отпускает.
-    tables: HashMap<u64, ImageTables>,
+    /// Состояние таблиц и листинга образа — Сегменты, Функции, Импорты (со
+    /// свёрнутыми DLL), Экспорты, Типы (с выбранным типом), виджет
+    /// листинга: сортировка, прокрутка, выделение, курсор. Вкладки его не
+    /// делят; закрытие вкладки его отпускает.
+    pub(crate) tables: HashMap<u64, ImageTables>,
     import_filter: String,
     export_filter: String,
     type_filter: String,
@@ -232,8 +237,8 @@ pub struct App {
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
     /// turns it into [`ChromeAction::ConfirmedExit`].
     exit_confirmed: bool,
-    view: ViewState,
-    worker: Worker,
+    pub(crate) view: ViewState,
+    pub(crate) worker: Worker,
     tiles: Tree<Pane>,
     persisted_tiles: Tree<Pane>,
     tiles_dirty_at: Option<Instant>,
@@ -309,9 +314,9 @@ impl App {
             analyzed_cache: None,
             rename: None,
             docs: HashMap::new(),
-            doc_top: HashMap::new(),
             doc_requested: HashSet::new(),
-            listing_scroll_to: None,
+            xrefs: HashMap::new(),
+            xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
             tables: HashMap::new(),
@@ -804,6 +809,7 @@ impl App {
             });
         if let Some(start) = click {
             self.view.select_graph_block(start);
+            self.listing_goto(start);
         }
     }
 
@@ -832,7 +838,16 @@ impl App {
         if let Some(line) = click
             && !self.view.click_import_in_c_line(line)
         {
-            self.view.select_c_line(line);
+            self.select_c_line(line);
+        }
+    }
+
+    /// Клик по строке C: подсветка листинга — адреса её спанов, курсор
+    /// листинга — на первый из них.
+    fn select_c_line(&mut self, line: u32) {
+        let addrs = self.view.select_c_line(line);
+        if let Some(first) = addrs.iter().copied().min() {
+            self.listing_goto(first);
         }
     }
 
@@ -856,6 +871,7 @@ impl App {
         });
         if let Some(addr) = click {
             self.view.select_listing(addr);
+            self.listing_goto(addr);
         }
     }
 
@@ -889,8 +905,10 @@ impl App {
                 });
             }
         });
-        if let Some(rva) = clicked {
-            let _ = self.view.select_function(rva);
+        if let Some(rva) = clicked
+            && self.view.select_function(rva)
+        {
+            self.focus_current_function();
         }
     }
 
@@ -1280,6 +1298,8 @@ impl App {
         let ctx = ui.ctx().clone();
         let locale = self.locale();
         let mut run = false;
+        // Переход листинга к находке — после окна, по той же причине.
+        let mut goto: Option<u64> = None;
         // Границы текущей функции — до окна: замыкание держит `&mut
         // self.search_open` и поля `self` по отдельности, метод не позвать.
         let range = self.search_range_bounds();
@@ -1380,10 +1400,14 @@ impl App {
             });
             if let Some(hit) = clicked_hit {
                 let _ = self.view.select_search_hit(&hit);
+                goto = Some(hit.addr);
             }
         });
         if run {
             self.request_search();
+        }
+        if let Some(addr) = goto {
+            self.listing_goto(addr);
         }
     }
 
@@ -1402,7 +1426,9 @@ impl App {
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
     fn analysis_shell(&mut self, ui: &mut Ui) {
-        if !ui.ctx().text_edit_focused() {
+        // У листинга в фокусе `Alt+←/→` — его собственная история переходов
+        // (адресная, IDA); история функций каркаса — когда фокус не там.
+        if !ui.ctx().text_edit_focused() && !self.listing_has_focus(ui.ctx()) {
             let (back, forward) = ui.ctx().input(|i| {
                 let alt = i.modifiers.alt;
                 (
@@ -1677,6 +1703,13 @@ impl App {
             Some(crate::view::ViewStatus::RenameSessionOnly) => {
                 parts.push(self.locale().t(Key::StatusRenameSessionOnly).to_string());
             }
+            Some(crate::view::ViewStatus::FollowFailed(addr)) => {
+                let va = crate::shell::format_va(addr, self.va_bits());
+                parts.push(self.locale().t(Key::StatusFollowFailed).replace("{addr}", &va));
+            }
+            Some(crate::view::ViewStatus::RenameLabelUnsupported) => {
+                parts.push(self.locale().t(Key::StatusRenameLabelUnsupported).to_string());
+            }
             None => {}
         }
         if let Some(path) = self.view.project_path() {
@@ -1694,6 +1727,9 @@ impl App {
         }
         if let Some(img) = self.view.current_image() {
             parts.push(format!("{} {}", self.locale().t(Key::StatusSample), img.name));
+        }
+        if let Some(cursor) = self.listing_cursor_text() {
+            parts.push(cursor);
         }
         if let Some(row) = self.view.current_row() {
             parts.push(format!("{}  RVA {:X}", row.name, row.rva));
@@ -1802,7 +1838,7 @@ impl App {
             None => start,
         };
         self.view.select_listing(addr);
-        self.listing_scroll_to = Some(addr);
+        self.listing_goto(addr);
     }
 
     /// Jump listing to a VA: nearest function at/before addr, highlight, scroll.
@@ -1820,7 +1856,7 @@ impl App {
             let _ = self.view.select_function(rva);
         }
         self.view.select_listing(addr);
-        self.listing_scroll_to = Some(addr);
+        self.listing_goto(addr);
         // Also surface hex if the VA is outside the current function's code.
         if best.is_none() {
             self.hex_open = true;
@@ -1868,17 +1904,24 @@ impl App {
         self.docs.insert(image_id, ListingDoc::new(sections, pending));
     }
 
-    /// Запросить у воркера чанки, которых нет и которые ещё не просили.
-    fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
+    /// Запросить у воркера чанки, которых ещё не просили (с именами и
+    /// комментариями образа).
+    pub(crate) fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
         // Воркер держит образ только после финального `Functions`; раньше
         // каждый чанк вернулся бы «image is not loaded».
         if !self.analysis_unlocked.contains(&image_id) || !self.view.functions_final(image_id) {
             return;
         }
         let names = names_va(&self.view, image_id);
+        let comments = self.view.comments_of(image_id);
         for &key in keys {
             if self.doc_requested.insert((image_id, key)) {
-                self.worker.send(Job::ListingChunk { image_id, key, names: names.clone() });
+                self.worker.send(Job::ListingChunk {
+                    image_id,
+                    key,
+                    names: names.clone(),
+                    comments: comments.clone(),
+                });
             }
         }
     }
@@ -1894,8 +1937,7 @@ impl App {
         self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
     }
 
-    /// Применить имя из диалога: строка, overlay, снимок и чанки листинга
-    /// заново; при открытом проекте — в `.vectre` через воркер.
+    /// Применить имя из диалога (см. [`Self::apply_rename`]).
     fn commit_rename(&mut self) {
         let Some(state) = self.rename.take() else {
             return;
@@ -1904,20 +1946,25 @@ impl App {
         if name.is_empty() {
             return;
         }
-        if !self.view.rename_function(state.image_id, state.rva, &name) {
+        self.apply_rename(state.image_id, state.rva, name);
+    }
+
+    /// Новое имя функции — из диалога F2 или `N` в листинге: строка,
+    /// overlay, снимок, чанки листинга и кэш перекрёстков заново; при
+    /// открытом проекте — в `.vectre` через воркер.
+    pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
+        if !self.view.rename_function(image_id, rva, &name) {
             return;
         }
-        if let Some(doc) = self.docs.get_mut(&state.image_id) {
+        if let Some(doc) = self.docs.get_mut(&image_id) {
             doc.clear_chunks();
         }
-        self.doc_requested.retain(|(img, _)| *img != state.image_id);
+        self.doc_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs.remove(&image_id);
         match self.view.project_path().map(Path::to_path_buf) {
-            Some(project) => self.worker.send(Job::RenameFunction {
-                project,
-                image_id: state.image_id,
-                rva: state.rva,
-                name,
-            }),
+            Some(project) => {
+                self.worker.send(Job::RenameFunction { project, image_id, rva, name });
+            }
             None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
         }
     }
@@ -1974,10 +2021,11 @@ impl App {
         }
     }
 
-    /// Листинг едет к текущей функции (клик в «Функциях», история ◀ ▶).
+    /// Листинг едет к текущей функции (клик в «Функциях», перекрёстки,
+    /// история ◀ ▶).
     fn focus_current_function(&mut self) {
-        if let Some(row) = self.view.current_row() {
-            self.listing_scroll_to = Some(row.addr);
+        if let Some(addr) = self.view.current_row().map(|r| r.addr) {
+            self.listing_goto(addr);
         }
     }
 
@@ -2024,7 +2072,7 @@ impl App {
     /// неизвестна — по самому дальнему адресу сегментов и функций (за
     /// `u32::MAX` → 64, иначе 32), а не «64 по умолчанию»: иначе «Старт»
     /// x86-образа печатал 16 цифр во время загрузки и 8 после неё.
-    fn va_bits(&self) -> u32 {
+    pub(crate) fn va_bits(&self) -> u32 {
         let known = self.view.current_image().map(|i| i.bits).filter(|b| matches!(b, 32 | 64));
         if let Some(bits) = known {
             return bits;
@@ -2198,64 +2246,60 @@ impl App {
         let image_id = self.view.current_tab();
         if let Some(id) = image_id {
             self.ensure_doc(id);
+            // Накопленный внешний переход — виджету, до отрисовки кадра.
+            self.take_pending_goto(id);
         }
+        let locale = self.locale();
+        let analysis_open = self.sample_analysis_open(image_id);
+        let show_pane_header = !tiles::is_single_leaf(&self.tiles);
+        let progress = image_id
+            .and_then(|id| self.aa_progress(id))
+            .map(|(done, total)| (done as u64, total as u64));
+        let functions: &[FunctionRow] = match image_id.and_then(|id| self.view.functions_of(id)) {
+            Some(LoadState::Ready(rows)) => rows,
+            _ => &[],
+        };
+        let listing = image_id.map(|id| &mut self.tables.entry(id).or_default().listing);
         let mut behavior = PaneBehavior {
             view: &self.view,
-            locale: self.locale(),
-            analysis_open: self.sample_analysis_open(self.view.current_tab()),
+            locale,
+            analysis_open,
             click_c_line: None,
-            click_listing: None,
             click_graph: None,
             click_hex: None,
-            scroll_listing_to: self.listing_scroll_to,
-            show_pane_header: !tiles::is_single_leaf(&self.tiles),
+            show_pane_header,
+            image_id,
             doc: image_id.and_then(|id| self.docs.get(&id)),
-            doc_top: image_id.and_then(|id| self.doc_top.get(&id).copied()),
-            doc_events: Default::default(),
-            va_bits: self.va_bits(),
+            functions,
+            progress,
+            xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
+            listing,
+            listing_out: None,
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
-        let mut click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
-        self.listing_scroll_to = behavior.scroll_listing_to;
-        let doc_events = std::mem::take(&mut behavior.doc_events);
+        let listing_out = behavior.listing_out.take();
         drop(behavior);
-        if let Some(id) = image_id {
-            if let Some(top) = doc_events.top {
-                self.doc_top.insert(id, top);
-            }
-            if !doc_events.want_chunks.is_empty() {
-                self.request_chunks(id, &doc_events.want_chunks);
-            }
-            if doc_events.click_addr.is_some() {
-                click_l = doc_events.click_addr;
-            }
+        if let Some(id) = image_id
+            && let Some(out) = listing_out
+        {
+            self.on_listing_frame(id, out);
         }
         self.note_tiles_change(ui);
         if let Some(line) = click_c
             && !self.view.click_import_in_c_line(line)
         {
-            self.view.select_c_line(line);
-        }
-        if let Some(addr) = click_l
-            && !self.view.click_import_in_listing(addr)
-        {
-            // Click in a neighbor function switches selection (IDA-like).
-            if let Some(row) = self.view.function_row_for_addr(addr) {
-                let cur = self.view.current_rva();
-                if cur != Some(row.rva) {
-                    let _ = self.view.select_function(row.rva);
-                }
-            }
-            self.view.select_listing(addr);
+            self.select_c_line(line);
         }
         if let Some(start) = click_g {
             self.view.select_graph_block(start);
+            self.listing_goto(start);
         }
         if let Some(addr) = click_h {
             self.view.select_listing(addr);
+            self.listing_goto(addr);
         }
     }
 
@@ -2370,7 +2414,13 @@ impl App {
         let locale = self.locale();
         let mut click_addr: Option<u64> = None;
         let width = crate::analysis::nav_inner_width(ui.available_width());
-        let current = self.view.current_row().map(|r| r.addr);
+        // Отметка навигатора — верхняя видимая строка листинга; пока листинга
+        // нет — начало текущей функции.
+        let current = self
+            .view
+            .current_tab()
+            .and_then(|id| self.listing_top_addr(id))
+            .or_else(|| self.view.current_row().map(|r| r.addr));
         let nav = match (self.view.current_tab(), self.view.current_functions()) {
             (Some(image_id), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
                 // Секции — из пробы образа; без неё одна полоса по диапазону функций.
@@ -2419,7 +2469,7 @@ impl App {
             if let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva) {
                 let _ = self.view.select_function(rva);
             }
-            self.listing_scroll_to = Some(addr);
+            self.listing_goto(addr);
         }
     }
 
@@ -2430,8 +2480,9 @@ impl App {
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
         self.docs.remove(&id);
-        self.doc_top.remove(&id);
         self.doc_requested.retain(|(img, _)| *img != id);
+        self.xrefs.remove(&id);
+        self.xrefs_requested.retain(|(img, _)| *img != id);
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
         self.tables.remove(&id);
@@ -2823,6 +2874,9 @@ impl App {
             Msg::ListingChunkFailed { image_id, key, err } => {
                 tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
                 self.doc_requested.remove(&(image_id, key));
+            }
+            Msg::Xrefs { image_id, addr, to, from } => {
+                self.on_xrefs(image_id, addr, to, from);
             }
         }
     }
@@ -3232,19 +3286,20 @@ struct PaneBehavior<'a> {
     locale: Locale,
     analysis_open: bool,
     click_c_line: Option<u32>,
-    click_listing: Option<u64>,
     click_graph: Option<u64>,
     click_hex: Option<u64>,
-    /// When set, listing scrolls to this VA and clears it.
-    scroll_listing_to: Option<u64>,
     /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
     show_pane_header: bool,
-    /// Непрерывный листинг текущего образа и его верхняя позиция.
+    /// Текущий образ: его документ листинга, функции (имена для `Ctrl+G`),
+    /// ход автоанализа, кэш перекрёстков и состояние виджета листинга.
+    image_id: Option<u64>,
     doc: Option<&'a ListingDoc>,
-    doc_top: Option<Pos>,
-    doc_events: crate::listing_doc_view::DocEvents,
-    /// Разрядность образа — ширина VA в адресной колонке листинга.
-    va_bits: u32,
+    functions: &'a [FunctionRow],
+    progress: Option<(u64, u64)>,
+    xrefs: Option<&'a XrefCache>,
+    listing: Option<&'a mut egui_listing::ListingState>,
+    /// События листинга за кадр — разбирает `App::on_listing_frame`.
+    listing_out: Option<PaneOutput>,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -3298,25 +3353,27 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                 });
             }
             Pane::Listing => {
-                Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| match self.doc {
-                    Some(doc) => {
-                        let selected = self.view.highlighted_listing_addrs().first().copied();
-                        self.doc_events = crate::listing_doc_view::doc_pane(
-                            ui,
-                            doc,
-                            self.doc_top,
-                            selected,
-                            &mut self.scroll_listing_to,
-                            self.va_bits,
-                        );
-                    }
-                    None => {
-                        let key = if self.analysis_open {
-                            Key::StateComputing
-                        } else {
-                            Key::SampleLockedHint
-                        };
-                        ui.label(RichText::new(self.locale.t(key)).color(muted()));
+                Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| {
+                    match (self.image_id, self.doc, self.listing.as_deref_mut()) {
+                        (Some(image_id), Some(doc), Some(state)) => {
+                            let empty = XrefCache::new();
+                            let src = DocSource {
+                                doc,
+                                functions: self.functions,
+                                progress: self.progress,
+                                xrefs: self.xrefs.unwrap_or(&empty),
+                            };
+                            self.listing_out =
+                                Some(crate::listing_pane::show(ui, image_id, &src, state));
+                        }
+                        _ => {
+                            let key = if self.analysis_open {
+                                Key::StateComputing
+                            } else {
+                                Key::SampleLockedHint
+                            };
+                            ui.label(RichText::new(self.locale.t(key)).color(muted()));
+                        }
                     }
                 });
             }
@@ -3955,7 +4012,8 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::CatalogFailed { image_id, .. }
         | Msg::ListingChunk { image_id, .. }
         | Msg::Renamed { image_id, .. }
-        | Msg::ListingChunkFailed { image_id, .. } => Some(*image_id),
+        | Msg::ListingChunkFailed { image_id, .. }
+        | Msg::Xrefs { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }
         | Msg::OpenedScratch { .. }
         | Msg::OpenFailed { .. }
@@ -3983,7 +4041,7 @@ fn autoanalyze_detail(done: usize, total: usize) -> String {
     format!("autoanalyze {done} / {total}")
 }
 
-fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
+pub(crate) fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
         for row in rows {
@@ -4537,6 +4595,12 @@ mod tests {
         &app.tables.get(&crate::SCRATCH_IMAGE_ID).expect("per-image table state").functions
     }
 
+    /// Адрес, который приложение запросило у листинга и который ещё не
+    /// забрал кадр: так проверяется переход, не дожидаясь отрисовки виджета.
+    fn pending_goto(app: &App) -> Option<u64> {
+        app.tables.get(&crate::SCRATCH_IMAGE_ID)?.pending_goto
+    }
+
     #[test]
     fn the_functions_table_takes_its_filter_and_sort_from_the_per_image_state() {
         let mut app = App::new(|| {});
@@ -4600,14 +4664,14 @@ mod tests {
         let id = crate::SCRATCH_IMAGE_ID;
         app.handle_function_events(id, &TableEvents { clicked: Some(0), ..Default::default() });
         assert_eq!(app.view.current_rva(), Some(a.rva));
-        assert_eq!(app.listing_scroll_to, Some(a.addr));
+        assert_eq!(pending_goto(&app), Some(a.addr));
         assert_eq!(app.tables[&id].synced_rva, Some(a.rva));
         assert!(app.rename.is_none());
 
         // Enter does the same as a click.
         app.handle_function_events(id, &TableEvents { activated: Some(1), ..Default::default() });
         assert_eq!(app.view.current_rva(), Some(b.rva));
-        assert_eq!(app.listing_scroll_to, Some(b.addr));
+        assert_eq!(pending_goto(&app), Some(b.addr));
 
         // A double click opens the rename dialog on that function.
         app.handle_function_events(
@@ -4674,7 +4738,7 @@ mod tests {
         // Click on `.rdata` (no functions): the listing goes to its start,
         // the selected row follows the listing position on the next frame.
         app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
-        assert_eq!(app.listing_scroll_to, Some(0x1400_5000));
+        assert_eq!(pending_goto(&app), Some(0x1400_5000));
         assert_eq!(app.view.highlighted_listing_addrs(), &[0x1400_5000]);
         assert!(!app.hex_open);
         let _ = frame(&mut app, &ctx);
@@ -4682,7 +4746,7 @@ mod tests {
 
         // Enter on `.text`: back to its first function.
         app.handle_segment_events(id, &TableEvents { activated: Some(0), ..Default::default() });
-        assert_eq!(app.listing_scroll_to, Some(0x1400_1000));
+        assert_eq!(pending_goto(&app), Some(0x1400_1000));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![0]);
     }
@@ -4711,7 +4775,7 @@ mod tests {
 
         app.handle_function_events(id, &TableEvents { clicked: Some(0), ..Default::default() });
         assert_eq!(app.view.highlighted_listing_addrs(), &[main_row().addr]);
-        assert_eq!(app.listing_scroll_to, Some(main_row().addr));
+        assert_eq!(pending_goto(&app), Some(main_row().addr));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![0], "the listing position is back in .text");
 
@@ -5143,7 +5207,7 @@ mod tests {
         // Секция начинается между функциями: идём к первой функции внутри неё.
         app.jump_to_section(base + 0x1800, base + 0x3000);
         assert_eq!(app.view.current_rva(), Some(0x2000));
-        assert_eq!(app.listing_scroll_to, Some(base + 0x2000));
+        assert_eq!(pending_goto(&app), Some(base + 0x2000));
         assert!(!app.hex_open, "a section jump never opens Hex");
 
         // Секция без функций (`.rdata`, `.pdata`): листинг всё равно
@@ -5152,7 +5216,7 @@ mod tests {
         app.jump_to_section(base + 0x5000, base + 0x6000);
         assert_eq!(app.view.current_rva(), Some(0x2000));
         assert_eq!(app.view.highlighted_listing_addrs(), &[base + 0x5000]);
-        assert_eq!(app.listing_scroll_to, Some(base + 0x5000));
+        assert_eq!(pending_goto(&app), Some(base + 0x5000));
         assert_eq!(app.view.status(), None);
         assert!(!app.hex_open);
     }

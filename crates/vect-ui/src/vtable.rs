@@ -266,9 +266,10 @@ impl ShownCount {
     }
 }
 
-/// Таблицы одного образа — Сегменты, Функции и три каталожных окна:
-/// сортировка, прокрутка, выделение и ширины колонок — свои у каждой
-/// вкладки; закрытие вкладки их отпускает.
+/// Таблицы и листинг одного образа — Сегменты, Функции, три каталожных
+/// окна и состояние виджета листинга: сортировка, прокрутка, выделение,
+/// ширины колонок, курсор и история — свои у каждой вкладки; закрытие
+/// вкладки их отпускает.
 pub struct ImageTables {
     pub segments: TableState,
     pub functions: TableState,
@@ -293,6 +294,18 @@ pub struct ImageTables {
     pub functions_shown: ShownCount,
     pub exports_shown: ShownCount,
     pub types_shown: ShownCount,
+    /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
+    /// закладки, открытые панели — свои у каждой вкладки.
+    pub listing: egui_listing::ListingState,
+    /// Адрес курсора листинга, под который уже подведены подсветка
+    /// Hex/Graph/C и выбор функции — подводится при смене, не каждый кадр.
+    pub synced_cursor: Option<u64>,
+    /// Запрошенный извне переход (Функции, Сегменты, навигатор, окна): его
+    /// забирает кадр листинга и отдаёт виджету, который разрешит адрес в
+    /// строку и запишет переход в свою историю. Намерение живёт у образа, а
+    /// не внутри виджета: вкладка может быть не текущей, а тесты проверяют
+    /// запрос, не дожидаясь отрисовки.
+    pub pending_goto: Option<u64>,
 }
 
 impl Default for ImageTables {
@@ -317,6 +330,9 @@ impl Default for ImageTables {
             functions_shown: ShownCount::default(),
             exports_shown: ShownCount::default(),
             types_shown: ShownCount::default(),
+            listing: egui_listing::ListingState::new(),
+            synced_cursor: None,
+            pending_goto: None,
         }
     }
 }

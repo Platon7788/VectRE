@@ -2,22 +2,37 @@
 //! спрашивает строки по глобальному индексу, документ отдаёт сохранённые
 //! (без повторной токенизации), адрес ↔ строка, версию, заголовок функции,
 //! стрелки и прогресс. Имена для `Ctrl+G` — из таблицы функций вкладки.
-//! `xrefs_to`/`xrefs_from` — задача L1b.
+//! Перекрёстные ссылки — из кэша ответов воркера на образ (`Job::Xrefs`):
+//! пока ответа нет, список пуст.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use egui_listing::{JumpArrow, LineBuilder, ListingSource};
+use egui_listing::{JumpArrow, LineBuilder, ListingSource, Xref};
 
 use crate::listing_doc::ListingDoc;
 use crate::view::FunctionRow;
 
+/// Перекрёстные ссылки одного адреса, как их считает воркер: «на адрес»
+/// (кто ссылается) и «из строки» (куда ведёт).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Xrefs {
+    pub to: Vec<Xref>,
+    pub from: Vec<Xref>,
+}
+
+/// Кэш перекрёстных ссылок образа по адресу.
+pub(crate) type XrefCache = BTreeMap<u64, Xrefs>;
+
 /// Источник строк листинга одного образа на один кадр.
-pub struct DocSource<'a> {
+pub(crate) struct DocSource<'a> {
     pub doc: &'a ListingDoc,
     /// Функции вкладки — для `resolve_symbol` (`main`, `main+0x10`).
     pub functions: &'a [FunctionRow],
     /// Ход автоанализа `(сделано, всего)` — полоска внизу виджета.
     pub progress: Option<(u64, u64)>,
+    /// Ответы воркера на `Job::Xrefs` для этого образа.
+    pub xrefs: &'a XrefCache,
 }
 
 impl DocSource<'_> {
@@ -100,13 +115,29 @@ impl ListingSource for DocSource<'_> {
     fn analysis_progress(&self) -> Option<(u64, u64)> {
         self.progress
     }
+
+    fn xrefs_to(&self, addr: u64, out: &mut Vec<Xref>) {
+        out.clear();
+        if let Some(x) = self.xrefs.get(&addr) {
+            out.extend(x.to.iter().cloned());
+        }
+    }
+
+    /// Пусто, пока воркер не ответил: тогда виджет собирает «из строки» сам
+    /// по ссылкам её токенов.
+    fn xrefs_from(&self, addr: u64, out: &mut Vec<Xref>) {
+        out.clear();
+        if let Some(x) = self.xrefs.get(&addr) {
+            out.extend(x.from.iter().cloned());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::listing_doc::{ChunkArrow, DocSection};
-    use egui_listing::{ArrowKind, Line, LineKind, SymbolId};
+    use egui_listing::{ArrowKind, Line, LineKind, SymbolId, XrefKind};
 
     fn sec(name: &str, start: u64, end: u64) -> DocSection {
         DocSection { name: name.into(), start, end, executable: true }
@@ -166,7 +197,8 @@ mod tests {
     #[test]
     fn build_line_reproduces_the_stored_line_field_for_field() {
         let d = doc();
-        let src = DocSource { doc: &d, functions: &[], progress: None };
+        let cache = BTreeMap::new();
+        let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
         let mut out = Line::default();
         // Мусор в скретче: builder чистит его сам.
         LineBuilder::new(&mut out).mnemonic("junk").register("rax");
@@ -188,7 +220,7 @@ mod tests {
         let mut out = Line::default();
         {
             let mut b = LineBuilder::new(&mut out);
-            src.build_line(99, &mut b);
+            src.build_line(src.line_count(), &mut b);
         }
         assert_eq!(out, Line::default());
     }
@@ -196,13 +228,17 @@ mod tests {
     #[test]
     fn the_source_delegates_count_version_lookup_header_arrows_and_progress() {
         let d = doc();
-        let src = DocSource { doc: &d, functions: &[], progress: Some((3, 10)) };
-        assert_eq!(src.line_count(), 3 + 1 + 1);
+        let cache = BTreeMap::new();
+        let src = DocSource { doc: &d, functions: &[], progress: Some((3, 10)), xrefs: &cache };
+        // 3 посчитанные строки + оценки несчитанных чанков `.text` и `.data`.
+        // Обе секции фикстуры исполняемые — оценка обеих по средней инструкции.
+        let code_chunk = (crate::listing_doc::CHUNK / 4) as usize;
+        assert_eq!(src.line_count(), 3 + code_chunk + code_chunk);
         assert_eq!(src.version(), d.version());
         assert_eq!(src.find_by_address(0x1_4000_1002), Some(1), "inside the call");
         assert_eq!(src.find_by_address(0x1_4000_5000), None);
         assert_eq!(src.function_header_line(2), Some(0));
-        assert_eq!(src.function_header_line(4), None, "pending .data chunk");
+        assert_eq!(src.function_header_line(3 + code_chunk), None, "pending .data chunk");
         assert_eq!(src.analysis_progress(), Some((3, 10)));
         let mut arrows = Vec::new();
         src.line_arrows(0..5, &mut arrows);
@@ -210,10 +246,48 @@ mod tests {
     }
 
     #[test]
+    fn xrefs_come_from_the_per_image_cache_and_are_empty_until_the_worker_answers() {
+        let d = doc();
+        let mut cache = BTreeMap::new();
+        let mut out = vec![Xref { addr: 1, kind: XrefKind::Read, label: "stale".into() }];
+        {
+            let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+            src.xrefs_to(0x1_4000_1000, &mut out);
+            assert!(out.is_empty(), "nothing cached: the panel opens empty and fills later");
+            src.xrefs_from(0x1_4000_1000, &mut out);
+            assert!(out.is_empty());
+        }
+        cache.insert(
+            0x1_4000_1000,
+            Xrefs {
+                to: vec![Xref { addr: 0x1_4000_2010, kind: XrefKind::Call, label: "f+10".into() }],
+                from: vec![Xref {
+                    addr: 0x1_4000_101C,
+                    kind: XrefKind::Call,
+                    label: "busy".into(),
+                }],
+            },
+        );
+        let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+        src.xrefs_to(0x1_4000_1000, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].addr, out[0].kind, out[0].label.as_str()),
+            (0x1_4000_2010, XrefKind::Call, "f+10")
+        );
+        src.xrefs_from(0x1_4000_1000, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].addr, 0x1_4000_101C);
+        src.xrefs_to(0x1_4000_1005, &mut out);
+        assert!(out.is_empty(), "another address: its own entry or nothing");
+    }
+
+    #[test]
     fn resolve_symbol_knows_names_offsets_and_addresses() {
         let d = doc();
         let functions = [row("main", 0x1_4000_1000), row("sub_140001040", 0x1_4000_1040)];
-        let src = DocSource { doc: &d, functions: &functions, progress: None };
+        let cache = BTreeMap::new();
+        let src = DocSource { doc: &d, functions: &functions, progress: None, xrefs: &cache };
         assert_eq!(src.resolve_symbol("main"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("main+0x10"), Some(0x1_4000_1010));
         assert_eq!(src.resolve_symbol("main+10"), Some(0x1_4000_1010), "offset is hex");
