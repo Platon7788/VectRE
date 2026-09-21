@@ -11,7 +11,9 @@ mod imports;
 mod minidump;
 mod pe;
 mod relocs;
+mod seeds;
 
 pub use directories::{ExportedSymbol, FunctionBounds};
 pub use imports::Import;
 pub use pe::{Image, ImageError, Module, Section};
+pub use seeds::{SeedEntry, SeedKind};

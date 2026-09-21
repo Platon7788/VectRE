@@ -74,6 +74,12 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let image = img.parsed(db);
     let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
+    // C3: семена из таблиц загрузчика. `GuardCFFunctionTable` перечисляет
+    // все функции с взятым адресом (обычно 600–1000 записей на средний
+    // MSVC-бинарь). TLS-callbacks, EH-continuation, long-jump-targets,
+    // SafeSEH и __try/__finally funclet-ы читает `rdex::pe_seeds` через
+    // `Image::seed_entries()`; discover_functions дедуп берёт на себя.
+    seeds.extend(image.seed_entries().iter().map(|s| s.addr));
     let dis = disassembler(image.bits());
     discover_functions(&PageSource::new(db, img), &dis, &seeds, function_bounds(db, img))
 }
