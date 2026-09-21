@@ -367,6 +367,30 @@ impl vect_analysis::CodeSource for Image {
     fn is_executable(&self, addr: u64) -> bool {
         Image::is_executable(self, addr)
     }
+
+    /// Только «read-only-ish»-секции — там живут vtable-ы и статические
+    /// массивы указателей на функции (MSVC/Rust складывают их в `.rdata`,
+    /// MinGW — туда же). `.data`/`.bss`/`.tls` из sweep исключены: там
+    /// пишущий код и случайные биты дают ложные срабатывания на серединах
+    /// функций (arrays-x86 corpus_gate `functions_match_the_pdb_on_every_corpus_binary`).
+    fn data_ranges(&self) -> Vec<(u64, u64)> {
+        self.sections
+            .iter()
+            .filter(|s| !s.executable && Self::is_pointer_bearing_section(&s.name))
+            .map(|s| (s.start, s.end))
+            .collect()
+    }
+}
+
+impl Image {
+    /// Имя секции — из тех, где обычно лежат `[fn]`-таблицы: `.rdata`
+    /// (MSVC/Rust/MinGW), `.data.rel.ro` (Clang/LLD), `.rodata`
+    /// (кросс-собранные). Плюс варианты с суффиксом (`$zz`, `$00`).
+    fn is_pointer_bearing_section(name: &str) -> bool {
+        name.starts_with(".rdata")
+            || name.starts_with(".data.rel.ro")
+            || name.starts_with(".rodata")
+    }
 }
 
 /// Образ как память машины оракула 2: каждая секция — сегмент.

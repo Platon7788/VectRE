@@ -275,6 +275,7 @@ pub(crate) fn data_pointer_seeds(
                 && !already_found.contains(&value)
                 && !already_rejected.contains(&value)
                 && starts_like_a_function(code, value, bounds)
+                && starts_with_prologue(code, value, dis.bits())
                 && looks_like_code(code, dis, value)
                 && sane_function(code, dis, value)
             {
@@ -302,6 +303,63 @@ fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &[(u64, u64)
     match code.bytes_at(prev, 1) {
         None => true,
         Some(b) => matches!(b[0], 0xCC | 0xC3 | 0x90 | 0x0B),
+    }
+}
+
+/// Первые байты кандидата похожи на пролог функции. Дополнительный фильтр
+/// прохода C2 по указателям в данных: `starts_like_a_function` пропустит
+/// середину функции, у которой перед ней в коде оказался `ret`/`int3`;
+/// прологовый набор (`push`, `sub rsp,imm`, thunk `jmp`, hot-patch
+/// `mov edi,edi`) отсеивает такие середины без специального `.pdata`.
+fn starts_with_prologue(code: &dyn CodeSource, addr: u64, bits: u32) -> bool {
+    // Хватает 4 байт для любого признака ниже; ближе к концу секции
+    // берём столько, сколько удаётся, но минимум 2 (пролог короче не бывает).
+    let Some(bytes) =
+        (2..=4).rev().find_map(|n| code.bytes_at(addr, n))
+    else {
+        return false;
+    };
+    let b0 = bytes[0];
+    // `jmp rel32`, `jmp rel8`, `jmp [imm]` — thunks (impruntime, IAT).
+    if b0 == 0xE9 || b0 == 0xEB {
+        return true;
+    }
+    if b0 == 0xFF && bytes.len() >= 2 && matches!(bytes[1], 0x25 | 0x15) {
+        return true;
+    }
+    // `nop` (F3 90 endbr / 90 padding), `int3` — редко пролог, но
+    // MS hot-patchable функции иногда начинаются с `90` (endbr64 = `F3 0F 1E FA`).
+    if b0 == 0xF3 && bytes.len() >= 4 && bytes[..4] == [0xF3, 0x0F, 0x1E, 0xFA] {
+        return true; // endbr64
+    }
+    match bits {
+        64 => {
+            // REX.W префикс + `sub rsp, imm` / `push rbp` / `mov [rsp+…], reg` /
+            // REX-префикс + `push r8..r15` (`41 5x`).
+            if b0 == 0x55 {
+                return true; // push rbp
+            }
+            if (0x40..=0x4F).contains(&b0) && bytes.len() >= 2 {
+                // REX-префикс, следующая инструкция — push/sub rsp/mov.
+                let b1 = bytes[1];
+                return matches!(b1, 0x50..=0x57) // push reg
+                    || (b1 == 0x83 && bytes.len() >= 3 && bytes[2] == 0xEC) // sub rsp, imm8
+                    || (b1 == 0x81 && bytes.len() >= 3 && bytes[2] == 0xEC) // sub rsp, imm32
+                    || (b1 == 0x89 || b1 == 0x8B); // mov [rsp+…], reg / mov reg, [rsp+…]
+            }
+            // `mov edi, edi` hot-patch (`8B FF`) — WinAPI на x64 тоже.
+            b0 == 0x8B && bytes.len() >= 2 && bytes[1] == 0xFF
+        }
+        _ => {
+            // x86: push reg (50..57), sub esp,imm (83 EC / 81 EC), mov edi,edi (8B FF),
+            // xor ebp,ebp (33 ED / 31 ED) — стартовые wrappers.
+            matches!(b0, 0x50..=0x57)
+                || (b0 == 0x83 && bytes.len() >= 2 && bytes[1] == 0xEC)
+                || (b0 == 0x81 && bytes.len() >= 2 && bytes[1] == 0xEC)
+                || (b0 == 0x8B && bytes.len() >= 2 && bytes[1] == 0xFF)
+                || (b0 == 0x33 && bytes.len() >= 2 && bytes[1] == 0xED)
+                || (b0 == 0x31 && bytes.len() >= 2 && bytes[1] == 0xED)
+        }
     }
 }
 
@@ -810,12 +868,15 @@ mod tests {
         // В данных лежит `[g, h]`, а из кода на таблицу никто не ссылается
         // (Rust `&[fn]`, статические `PROTECTABLE_TABLE`-ы). Без прохода
         // по указателям в данных мы бы нашли только `entry` (`CODE`);
-        // IDA сеет по data-xref и находит методы.
-        let g = CODE + 6;
-        let h = CODE + 12;
-        let mut code = vec![0xB8, 1, 0, 0, 0, 0xC3]; // entry: mov eax,1; ret
-        code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]); // g
-        code.extend_from_slice(&[0xB8, 8, 0, 0, 0, 0xC3]); // h
+        // IDA сеет по data-xref и находит методы. `g`/`h` начинаются с
+        // `push ebx` — `starts_with_prologue` их принимает; функции
+        // без пролога (например, `mov eax,imm; ret`) отсекаются как
+        // потенциально «середина функции» (см. corpus_gate).
+        let g = CODE + 5;
+        let h = CODE + 10;
+        let mut code = vec![0x53, 0x33, 0xC0, 0x5B, 0xC3]; // entry: push ebx; xor eax,eax; pop ebx; ret
+        code.extend_from_slice(&[0x53, 0x33, 0xC0, 0x5B, 0xC3]); // g
+        code.extend_from_slice(&[0x53, 0x33, 0xC0, 0x5B, 0xC3]); // h
         let mut data = Vec::new();
         for v in [g, h] {
             data.extend_from_slice(&le32(v));
