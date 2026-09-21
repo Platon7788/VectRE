@@ -586,6 +586,8 @@ fn handle_job(
                             &path,
                             pdb.as_deref(),
                             &overlay,
+                            task,
+                            msgs,
                             &mut report,
                             |partial| {
                                 let _ = msgs.send(Msg::FunctionsPartial {
@@ -614,16 +616,24 @@ fn handle_job(
                     }
                 }
             } else {
-                match load_functions(&path, pdb.as_deref(), &overlay, &mut report, |partial| {
-                    let _ = msgs.send(Msg::FunctionsPartial {
-                        image_id,
-                        bits: 0,
-                        base: 0,
-                        entry: None,
-                        rows: partial.to_vec(),
-                    });
-                    wake();
-                }) {
+                match load_functions(
+                    &path,
+                    pdb.as_deref(),
+                    &overlay,
+                    task,
+                    msgs,
+                    &mut report,
+                    |partial| {
+                        let _ = msgs.send(Msg::FunctionsPartial {
+                            image_id,
+                            bits: 0,
+                            base: 0,
+                            entry: None,
+                            rows: partial.to_vec(),
+                        });
+                        wake();
+                    },
+                ) {
                     Ok(loaded) => {
                         let msg = Msg::Functions {
                             image_id,
@@ -1221,10 +1231,82 @@ struct Loaded {
     entry: Option<u64>,
 }
 
+/// Компактный формат размера файла: «12 MB» / «256 KB» / «7 B». Отдельный
+/// helper, чтобы полоса «Чтение · 12 MB» осталась короткой и не сдвигала
+/// подпись за границу узкой полосы.
+fn format_bytes_short(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.0} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.0} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// Запустить `body` (обычно долгий `functions_of`) с heartbeat-потоком,
+/// который раз в 500 мс шлёт `Msg::Progress { phase: Functions, .. }` c
+/// текущей стадией и числом найденных функций из
+/// [`vect_analysis::DiscoveryProgress`]. Устанавливает прогресс на текущий
+/// поток `install_progress`; heartbeat-поток читает те же атомики через
+/// клон `Arc`. Плохой канал (UI закрылся) — просто прекращаем.
+fn with_discovery_heartbeat<T>(
+    msgs: Sender<Msg>,
+    task: AnalysisTask,
+    body: impl FnOnce() -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let progress = std::sync::Arc::new(vect_db::DiscoveryProgress::new());
+    vect_db::install_progress(std::sync::Arc::clone(&progress));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let hb_progress = std::sync::Arc::clone(&progress);
+    let hb_stop = std::sync::Arc::clone(&stop);
+    let hb = thread::spawn(move || {
+        // Первый тик — сразу же, потом раз в 500 мс. Мы читаем `checked` и
+        // `found` — оба relaxed: точное значение не нужно, важна монотонность.
+        loop {
+            let stage = hb_progress.stage.load(Ordering::Relaxed);
+            let found = hb_progress.found.load(Ordering::Relaxed);
+            let stage_str = if stage == vect_db::discovery_stage::SEEDS {
+                "seeding"
+            } else if stage == vect_db::discovery_stage::CODE_DRAIN {
+                "code drain"
+            } else if stage == vect_db::discovery_stage::DATA_SWEEP {
+                "data sweep"
+            } else {
+                "finalizing"
+            };
+            let detail = format!("{stage_str} · {found} found");
+            let _ = msgs.send(Msg::Progress {
+                task,
+                phase: AnalysisPhase::Functions,
+                frac: None,
+                detail,
+            });
+            // Спим короткими шагами, чтобы быстро отреагировать на `stop`
+            // (иначе UI ждёт до 500 мс на завершение задачи-открытия
+            // маленького бинаря).
+            for _ in 0..5 {
+                if hb_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    });
+    let out = body();
+    stop.store(true, Ordering::Relaxed);
+    let _ = hb.join();
+    vect_db::clear_progress();
+    out
+}
+
 fn load_functions<F, P>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
+    task: AnalysisTask,
+    msgs: &Sender<Msg>,
     report: &mut F,
     mut on_partial: P,
 ) -> Result<Loaded, String>
@@ -1232,13 +1314,15 @@ where
     F: FnMut(AnalysisPhase, Option<f32>, String),
     P: FnMut(&[FunctionRow]),
 {
-    let shown = path.display().to_string();
-    report(AnalysisPhase::Reading, Some(0.08), shown.clone());
+    let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
+    let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
+    report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
-    report(AnalysisPhase::Parsing, Some(0.18), shown.clone());
+    let shown = path.display().to_string();
+    report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
     let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
     let parsed = img.parsed(&db);
@@ -1249,14 +1333,27 @@ where
     let bits = parsed.bits();
     let base = parsed.base();
     let entry = parsed.entry_point();
-    report(AnalysisPhase::Functions, Some(0.40), shown.clone());
-    let found = functions_of(&db, img);
+    let n_sections = parsed.sections().len();
+    let entry_bit = entry.map(|e| format!(", entry {e:X}")).unwrap_or_default();
+    report(
+        AnalysisPhase::Functions,
+        Some(0.40),
+        format!("scanning · {n_sections} sections{entry_bit}"),
+    );
+    // Heartbeat: пока salsa крутит `functions_of` (минуты на упакованных
+    // бинарях), фоновой поток раз в 500 мс читает счётчики
+    // `DiscoveryProgress` и шлёт `Progress` с текущей стадией + числом
+    // найденных функций, чтобы полоса «Функции» не выглядела застрявшей.
+    let found = with_discovery_heartbeat(msgs.clone(), task, || functions_of(&db, img).clone());
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
-    report(AnalysisPhase::Symbols, Some(0.55), format!("{} functions", found.len()));
+    report(AnalysisPhase::Symbols, Some(0.55), format!("naming {} functions", found.len()));
     let pdb_names = pdb_names(&db, img);
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
-    const PARTIAL_EVERY: usize = 128;
+    // Каждые 64 строки vtable подхватывает новые — до этого было 128, но
+    // на 14 000-функциональном образе это давало паузы по секунде между
+    // «пачками»; пользователь спрашивал живее (2026-09-21).
+    const PARTIAL_EVERY: usize = 64;
     for (i, &addr) in found.iter().enumerate() {
         let rva = crate::view::rva_of(addr, base);
         rows.push(
