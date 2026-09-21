@@ -102,6 +102,11 @@ pub fn discover_functions(
     // памяти каждый корень строил бы CFG отвергнутого слота заново.
     let mut rejected: FxHashSet<u64> = FxHashSet::default();
     let ptr = (dis.bits() / 8) as usize;
+    // Проход по указателям в данных (C2) — один раз, после того как
+    // основной цикл вытянул всё, что видно из кода. Rust `&[fn]` и
+    // статические vtable-ы, на которые из кода никто не ссылается,
+    // сеют свои методы только через data-xref.
+    let mut data_seeded = false;
 
     for &addr in seeds.iter().chain(bounds.iter().map(|(start, _)| start)) {
         if code.is_executable(addr) && found.insert(addr) {
@@ -110,6 +115,53 @@ pub fn discover_functions(
         }
     }
 
+    loop {
+        drain(
+            code,
+            dis,
+            ptr,
+            bounds,
+            &mut queue,
+            &mut found,
+            &mut scanned,
+            &mut walked,
+            &mut rejected,
+        );
+        if data_seeded {
+            break;
+        }
+        data_seeded = true;
+        for seed in data_pointer_seeds(code, dis, ptr, bounds, &found, &rejected) {
+            if found.insert(seed) {
+                scanned.insert(seed);
+                queue.push((seed, seed));
+            }
+        }
+        if queue.is_empty() {
+            break;
+        }
+    }
+
+    let mut out: Vec<u64> = found.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+/// Тело основного цикла [`discover_functions`], вынесенное отдельной
+/// функцией, чтобы вызвать его дважды: до и после прохода по указателям
+/// в данных ([`data_pointer_seeds`]).
+#[allow(clippy::too_many_arguments)]
+fn drain(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    ptr: usize,
+    bounds: &[(u64, u64)],
+    queue: &mut Vec<(u64, u64)>,
+    found: &mut FxHashSet<u64>,
+    scanned: &mut FxHashSet<u64>,
+    walked: &mut FxHashSet<u64>,
+    rejected: &mut FxHashSet<u64>,
+) {
     while let Some((root, function)) = queue.pop() {
         let limit = bounds.iter().find(|(begin, _)| *begin == function).map(|(_, end)| *end);
         let cfg = recover_cfg(code, dis, root, limit);
@@ -136,7 +188,7 @@ pub fn discover_functions(
                     pointed.push(value);
                 }
             } else {
-                pointer_table(code, dis, ptr, value, &mut walked, &mut pointed);
+                pointer_table(code, dis, ptr, value, walked, &mut pointed);
             }
         }
         let mut roots: Vec<u64> = Vec::new();
@@ -145,7 +197,7 @@ pub fn discover_functions(
             if code.is_executable(mem) {
                 roots.extend(jump_table(code, dis, ptr, mem, &owner));
             } else {
-                pointer_table(code, dis, ptr, mem, &mut walked, &mut pointed);
+                pointer_table(code, dis, ptr, mem, walked, &mut pointed);
             }
         }
         if let Some(base) = image_base {
@@ -189,10 +241,68 @@ pub fn discover_functions(
             }
         }
     }
+}
 
-    let mut out: Vec<u64> = found.into_iter().collect();
+/// Семена по указателям в данных: каждый выровненный слот неисполняемых
+/// диапазонов ([`CodeSource::data_ranges`]), чьё значение — исполняемый
+/// адрес, похожий на начало функции ([`starts_like_a_function`]) и
+/// прошедший [`sane_function`]. «Похоже на начало» — байт перед адресом
+/// `int3`/`ret`/`nop`/хвост `ud2`, или начало диапазона, или запись
+/// `.pdata`; сам адрес — через `sane_function`, чтобы середины функций,
+/// на которые случайно указывают биты данных, не становились функциями.
+/// Так IDA создаёт функции по data-xref — без этого шага статические
+/// vtable-ы и Rust-`&[fn]` теряются в счёте.
+pub(crate) fn data_pointer_seeds(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    ptr: usize,
+    bounds: &[(u64, u64)],
+    already_found: &FxHashSet<u64>,
+    already_rejected: &FxHashSet<u64>,
+) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    for (start, end) in code.data_ranges() {
+        let mut slot = start;
+        while let Some(next) = slot.checked_add(ptr as u64) {
+            if next > end {
+                break;
+            }
+            if let Some(value) = read_pointer(code, slot, ptr)
+                && value != 0
+                && code.is_executable(value)
+                && seen.insert(value)
+                && !already_found.contains(&value)
+                && !already_rejected.contains(&value)
+                && starts_like_a_function(code, value, bounds)
+                && looks_like_code(code, dis, value)
+                && sane_function(code, dis, value)
+            {
+                out.push(value);
+            }
+            slot = next;
+        }
+    }
     out.sort_unstable();
     out
+}
+
+/// «Адрес выглядит как начало функции»: он числится в `bounds` (границы
+/// `.pdata`), либо предыдущего байта нет (начало диапазона), либо этот
+/// байт — типичный «хвост» кода перед функцией: `int3` (0xCC), `ret`
+/// (0xC3), `nop` (0x90) или второй байт `ud2` (0x0B). Пропуск отсеивает
+/// середины функций, на которые случайно указывают биты данных.
+fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &[(u64, u64)]) -> bool {
+    if bounds.iter().any(|&(s, _)| s == addr) {
+        return true;
+    }
+    let Some(prev) = addr.checked_sub(1) else {
+        return true;
+    };
+    match code.bytes_at(prev, 1) {
+        None => true,
+        Some(b) => matches!(b[0], 0xCC | 0xC3 | 0x90 | 0x0B),
+    }
 }
 
 /// Цели безусловных прямых `jmp` из CFG в адреса вне `own` — диапазона,
@@ -597,6 +707,10 @@ mod tests {
         fn is_executable(&self, addr: u64) -> bool {
             (self.code.0..self.code.0 + self.code.1.len() as u64).contains(&addr)
         }
+
+        fn data_ranges(&self) -> Vec<(u64, u64)> {
+            vec![(self.data.0, self.data.0 + self.data.1.len() as u64)]
+        }
     }
 
     const CODE: u64 = 0x40_1000;
@@ -689,5 +803,26 @@ mod tests {
             found.contains(&f(1)) && found.contains(&f(2)),
             "методы за size/align не найдены: {found:x?}"
         );
+    }
+
+    #[test]
+    fn a_pointer_table_nobody_references_still_seeds_its_functions() {
+        // В данных лежит `[g, h]`, а из кода на таблицу никто не ссылается
+        // (Rust `&[fn]`, статические `PROTECTABLE_TABLE`-ы). Без прохода
+        // по указателям в данных мы бы нашли только `entry` (`CODE`);
+        // IDA сеет по data-xref и находит методы.
+        let g = CODE + 6;
+        let h = CODE + 12;
+        let mut code = vec![0xB8, 1, 0, 0, 0, 0xC3]; // entry: mov eax,1; ret
+        code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]); // g
+        code.extend_from_slice(&[0xB8, 8, 0, 0, 0, 0xC3]); // h
+        let mut data = Vec::new();
+        for v in [g, h] {
+            data.extend_from_slice(&le32(v));
+        }
+        let mem = Memory { code: (CODE, code), data: (DATA, data) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+        let found = discover_functions(&mem, &dis, &[CODE], &[]);
+        assert_eq!(found, vec![CODE, g, h]);
     }
 }
