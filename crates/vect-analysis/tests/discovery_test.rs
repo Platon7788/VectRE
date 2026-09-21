@@ -59,9 +59,11 @@ fn results_are_sorted_and_deduplicated() {
 }
 
 #[test]
-fn pdata_bounds_are_seeds_on_their_own() {
-    // Функция, на которую никто не ссылается, но которую объявляет `.pdata`.
-    // Спуск её бы не нашёл — а компилятор про неё знает.
+fn pdata_bounds_seeded_explicitly_by_the_caller_are_found() {
+    // C4: `discover_functions` больше не сеет из `bounds` сам, чтобы
+    // фрагмент с `UNW_FLAG_CHAININFO` не становился функцией. Кто хочет
+    // сеять из `.pdata` — сеет сам, отфильтровав фрагменты; здесь
+    // фильтровать нечего, добавляем начала обеих записей в `seeds`.
     let mut a = CodeAssembler::new(64).expect("assembler");
     a.ret().expect("ret");
     a.nop().expect("padding");
@@ -72,10 +74,11 @@ fn pdata_bounds_are_seeds_on_their_own() {
     let code = Slice { base: ORIGIN, bytes };
 
     let dis = Disassembler::new(64).expect("valid bitness");
-    let found = discover_functions(&code, &dis, &[ORIGIN], &[(orphan, orphan + 8)]);
+    let found =
+        discover_functions(&code, &dis, &[ORIGIN, orphan], &[(orphan, orphan + 8)]);
 
     assert!(found.contains(&ORIGIN));
-    assert!(found.contains(&orphan), ".pdata declares it, so it is a function");
+    assert!(found.contains(&orphan), ".pdata declares it and the caller seeded it");
 }
 
 #[test]
@@ -403,14 +406,17 @@ fn a_jump_out_of_the_pdata_range_into_no_range_is_a_tail_call() {
     let code = Slice { base: ORIGIN, bytes };
     let dis = Disassembler::new(64).expect("valid bitness");
 
-    // С границами `.pdata` у f — хвостовой вызов.
+    // С границами `.pdata` у f — хвостовой вызов. C4: `.pdata`-старты
+    // сеет вызывающий; здесь f — единственный ORIGIN, g находится через
+    // tail_jumps как «вне всех bounds».
     let found = discover_functions(&code, &dis, &[ORIGIN], &[(ORIGIN, ORIGIN + 7)]);
     assert_eq!(found, vec![ORIGIN, g_addr], "{found:x?}");
     // Цель внутри чужого диапазона `.pdata` — фрагмент функции, не вызов.
+    // Вызывающий сеет и `g_addr - 1` как отдельную `.pdata`-запись.
     let found = discover_functions(
         &code,
         &dis,
-        &[ORIGIN],
+        &[ORIGIN, g_addr - 1],
         &[(ORIGIN, ORIGIN + 7), (g_addr - 1, g_addr + 8)],
     );
     assert_eq!(found, vec![ORIGIN, g_addr - 1], "{found:x?}");
@@ -437,7 +443,9 @@ fn a_function_without_pdata_is_bounded_by_the_next_range_for_tail_calls() {
     let code = Slice { base: ORIGIN, bytes };
     let dis = Disassembler::new(64).expect("valid bitness");
 
-    let found = discover_functions(&code, &dis, &[ORIGIN], &[(h_addr, h_addr + 1)]);
+    // C4: h — `.pdata`-запись, сеет её вызывающий.
+    let found =
+        discover_functions(&code, &dis, &[ORIGIN, h_addr], &[(h_addr, h_addr + 1)]);
     assert_eq!(found, vec![ORIGIN, h_addr, g_addr], "{found:x?}");
 }
 

@@ -109,7 +109,13 @@ pub fn discover_functions(
     let mut data_seeded = false;
 
     progress_stage(discovery_stage::SEEDS);
-    for &addr in seeds.iter().chain(bounds.iter().map(|(start, _)| start)) {
+    // Начальные семена = только `seeds`; `bounds` больше НЕ авто-сеятся
+    // (C4): фрагмент функции, у которого `UNW_FLAG_CHAININFO` даёт родителя,
+    // тоже лежит в `bounds` — с ним `Owner`/`tail_jumps` работают правильно,
+    // но семя из него сделало бы фрагмент отдельной функцией. Кто хочет
+    // сеять из `bounds` — сеет сам (`queries::functions` фильтрует по
+    // `parent.is_none()`, тестовые харнесы — берут всё).
+    for &addr in seeds {
         if code.is_executable(addr) && found.insert(addr) {
             scanned.insert(addr);
             queue.push((addr, addr));
