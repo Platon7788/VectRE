@@ -1814,7 +1814,12 @@ mod tests {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(msg) = worker.try_recv() {
-                if matches!(msg, Msg::Progress { .. }) {
+                // `Progress` — heartbeat полосы; `FunctionsPartial` —
+                // промежуточные пачки строк во время naming'а (после
+                // понижения `PARTIAL_EVERY` до 64 они прилетают на любом
+                // тестовом бинаре с 64+ функциями до финального
+                // `Msg::Functions`). Тесту важен финальный ответ.
+                if matches!(msg, Msg::Progress { .. } | Msg::FunctionsPartial { .. }) {
                     continue;
                 }
                 return Some(msg);
