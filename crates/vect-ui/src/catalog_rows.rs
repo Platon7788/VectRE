@@ -1,15 +1,16 @@
-//! Строки каталожных окон — Импорты, Экспорты, Типы — для
-//! [`egui_vtable::virtual_table`]: [`TableRow`] на каждую, их колонки и
-//! плоский список Импортов с группами по DLL. Группировать `egui-vtable` не
-//! умеет: группы и члены идут одним списком, собранным здесь
-//! ([`flatten_imports`]), а виджет его только показывает.
+//! Строки каталожных окон — Импорты (дерево), Экспорты, Типы (таблицы) —
+//! для [`egui_vtree::virtual_tree`] / [`egui_vtable::virtual_table`]:
+//! [`TableRow`]/`TreeNode` на каждую, их колонки и построитель дерева
+//! Импортов. Первая колонка Импортов — Имя (в ней рисуются треугольник
+//! экспанда и индент DLL→импорт), сортировка/сворачивание — на стороне
+//! `egui-vtree`.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use egui::Ui;
-use egui_vtable::{CellStyle, ColumnDef, RowStyle, TableRow, TableState, TableTheme};
+use egui_vtable::{CellKind, CellStyle, ColumnDef, RowStyle, TableRow};
+use egui_vtree::{NodeId, TreeArena, TreeNode, TreeState};
 
 use crate::i18n::{Key, Locale};
 use crate::shell::va_digits;
@@ -17,10 +18,11 @@ use crate::theme::accent;
 use crate::view::{ExportRow, ImportRow, TypeRow};
 use crate::vtable::{cmp_ignore_ascii_case, dim_cell, filter_matches, hex_column};
 
-/// Колонки Импортов: IAT | Ординал | Имя.
-pub const IMP_COL_IAT: usize = 0;
-pub const IMP_COL_ORDINAL: usize = 1;
-pub const IMP_COL_NAME: usize = 2;
+/// Колонки Импортов в новом порядке (первая — Имя, потому что
+/// `egui-vtree` рисует индент+треугольник у первой колонки).
+pub const IMP_COL_NAME: usize = 0;
+pub const IMP_COL_IAT: usize = 1;
+pub const IMP_COL_ORDINAL: usize = 2;
 /// Колонки Экспортов: Имя | Адрес | Ординал.
 pub const EXP_COL_NAME: usize = 0;
 pub const EXP_COL_ADDR: usize = 1;
@@ -34,80 +36,69 @@ const ORDINAL_DIGITS: usize = 5;
 /// Размер типа печатается восемью hex-цифрами.
 const SIZE_DIGITS: usize = 8;
 
-/// Колонки Импортов: IAT по разрядности образа, Ординал, Имя тянется.
-/// Сортировка заголовком — орган управления [`flatten_imports`], не виджета.
-pub fn import_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 3] {
+/// Колонки Импортов (дерево): Имя (первая — с индентом и треугольником
+/// экспанда), IAT по разрядности образа, Ординал. Сортировка — внешняя:
+/// клик по заголовку меняет ключ у [`ImportsTree`], арена пересобирается,
+/// виджет `TreeNode::compare_dir` не зовёт (метода нет — дерево берёт
+/// порядок из арены).
+pub fn import_columns(loc: Locale, bits: u32) -> [ColumnDef; 3] {
     [
-        hex_column(ui, theme, loc.t(Key::ColIat), va_digits(bits)),
-        hex_column(ui, theme, loc.t(Key::ColOrdinal), ORDINAL_DIGITS),
-        ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(140.0).hideable(false),
+        ColumnDef::new(loc.t(Key::ColName))
+            .stretch(1.0)
+            .min(140.0)
+            .hideable(false)
+            .sort_external(true),
+        hex_column(loc.t(Key::ColIat), va_digits(bits)).sort_external(true),
+        hex_column(loc.t(Key::ColOrdinal), ORDINAL_DIGITS).sort_external(true),
     ]
 }
 
 /// Колонки Экспортов: Имя тянется, Адрес по разрядности, Ординал не уже
 /// подписи точки входа `[main entry]`, которая стоит в этой колонке.
-pub fn export_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 3] {
+pub fn export_columns(loc: Locale, bits: u32) -> [ColumnDef; 3] {
     let ordinal_digits = ORDINAL_DIGITS.max(loc.t(Key::MainEntry).chars().count());
     [
         ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(140.0).hideable(false),
-        hex_column(ui, theme, loc.t(Key::ColAddr), va_digits(bits)),
-        hex_column(ui, theme, loc.t(Key::ColOrdinal), ordinal_digits),
+        hex_column(loc.t(Key::ColAddr), va_digits(bits)),
+        hex_column(loc.t(Key::ColOrdinal), ordinal_digits),
     ]
 }
 
 /// Колонки Типов: Имя тянется, Размер — восемь hex-цифр.
-pub fn type_columns(ui: &Ui, theme: &TableTheme, loc: Locale) -> [ColumnDef; 2] {
+pub fn type_columns(loc: Locale) -> [ColumnDef; 2] {
     [
         ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(100.0).hideable(false),
-        hex_column(ui, theme, loc.t(Key::ColSize), SIZE_DIGITS),
+        hex_column(loc.t(Key::ColSize), SIZE_DIGITS),
     ]
 }
 
-/// Строка плоского списка Импортов: группа DLL или её член. Список уже
-/// отфильтрован, отсортирован и сгруппирован ([`flatten_imports`]), и виджет
-/// его не переставляет: `compare` всегда `Equal`, `matches` всегда `true`, а
-/// ничьи `egui-vtable` разрешает исходным номером в обе стороны — порядок
-/// переживает и убывающую сортировку заголовка. Член хранит копию своих
-/// полей: `cell` контекста не получает, а ссылка на строки вида в состоянии
-/// таблицы не живёт; копия делается на пересборку, не на кадр.
+/// Узел дерева Импортов: `egui-vtree` держит его в [`TreeArena`], родитель
+/// (`Library`) содержит детей (`Import`). Каждый узел печатает свои
+/// ячейки — Имя, IAT, Ординал — самостоятельно, потому что `TreeNode::cell`
+/// контекста не получает. Разрядность образа `bits` хранится и в `Library`
+/// (для колонки IAT родительской строки — она пуста, но `bits` нужен для
+/// hover_text вида «Все импорты KERNEL32 → одна DLL»), и в каждом
+/// `Import` (для форматирования VA-ячейки).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImportFlatRow {
-    Group {
-        library: String,
-        count: usize,
-    },
-    Item {
-        /// Номер в исходных строках вида.
-        src: usize,
-        iat_addr: u64,
-        ordinal: Option<u16>,
-        name: String,
-        bits: u32,
-    },
+pub enum ImportNode {
+    /// Библиотека, `count` — сколько импортов из неё видно (после фильтра).
+    Library { name: String, count: usize, bits: u32 },
+    /// Импорт: VA IAT-слота, ординал, имя. `library` дублируется для
+    /// удобных hover-текстов (иначе пришлось бы искать в parent).
+    Import { library: String, iat_addr: u64, ordinal: Option<u16>, name: String, bits: u32 },
 }
 
-impl ImportFlatRow {
-    /// Та же группа или тот же импорт — для переноса выделения через
-    /// пересборку списка (номера строк при ней сдвигаются).
-    fn same_as(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Group { library: a, .. }, Self::Group { library: b, .. }) => a == b,
-            (Self::Item { src: a, .. }, Self::Item { src: b, .. }) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl TableRow for ImportFlatRow {
+impl TreeNode for ImportNode {
     fn cell(&self, col: usize, out: &mut String) {
         out.clear();
         match self {
-            Self::Group { library, count } => {
+            Self::Library { name, count, .. } => {
                 if col == IMP_COL_NAME {
-                    let _ = write!(out, "{library}  ({count})");
+                    let _ = write!(out, "{name}  ({count})");
                 }
             }
-            Self::Item { iat_addr, ordinal, name, bits, .. } => match col {
+            Self::Import { iat_addr, ordinal, name, bits, .. } => match col {
+                IMP_COL_NAME => out.push_str(name),
                 IMP_COL_IAT => {
                     let _ = write!(out, "{iat_addr:0w$X}", w = va_digits(*bits));
                 }
@@ -116,57 +107,170 @@ impl TableRow for ImportFlatRow {
                         let _ = write!(out, "{ordinal}");
                     }
                 }
-                IMP_COL_NAME => {
-                    out.push_str("  ");
-                    out.push_str(name);
-                }
                 _ => {}
             },
         }
     }
 
-    /// Группа — акцентом (жирности в теме нет).
+    fn cell_kind(&self, _col: usize) -> CellKind {
+        CellKind::Text
+    }
+
+    /// Библиотека — акцентом (жирности в теме нет).
     fn row_style(&self) -> Option<RowStyle> {
         match self {
-            Self::Group { .. } => Some(RowStyle { fg: Some(accent()), ..RowStyle::default() }),
-            Self::Item { .. } => None,
+            Self::Library { .. } => Some(RowStyle { fg: Some(accent()), ..RowStyle::default() }),
+            Self::Import { .. } => None,
         }
     }
 
     fn cell_style(&self, col: usize) -> Option<CellStyle> {
         match self {
-            Self::Item { .. } if col != IMP_COL_NAME => dim_cell(),
+            Self::Import { .. } if col != IMP_COL_NAME => dim_cell(),
             _ => None,
         }
     }
 
-    fn compare(&self, _other: &Self, _col: usize) -> Ordering {
-        Ordering::Equal
-    }
-
-    fn matches(&self, _needle: &str) -> bool {
-        true
+    /// Tooltip: у импорта — куда ведёт клик (VA IAT-слота и имя импорта);
+    /// у библиотеки — свернуть/развернуть.
+    fn hover_text(&self, _col: usize) -> Option<String> {
+        Some(match self {
+            Self::Library { name, count, .. } => {
+                format!("{name} · {count} импортов · клик — свернуть/развернуть")
+            }
+            Self::Import { iat_addr, name, bits, .. } => {
+                format!("Перейти к IAT-слоту {:0w$X} · {name}", iat_addr, w = va_digits(*bits))
+            }
+        })
     }
 }
 
-/// Отфильтровать, отсортировать и сгруппировать импорты по DLL. `needle` —
-/// уже [`crate::vtable::normalize_filter`]: имя, библиотека, hex IAT или
-/// ординал. `sort` — ключ заголовка `(колонка, по возрастанию)`, без него —
-/// по IAT ↑; члены группы идут по нему, группы — по имени DLL ↑, а при
-/// сортировке по IAT — по первому IAT группы в её направлении. Свёрнутая
-/// группа прячет членов, но под фильтром раскрыта — совпадения не прячутся.
-/// Второе значение — сколько импортов прошло фильтр (свёрнутые тоже).
-#[must_use]
-pub fn flatten_imports(
-    rows: &[ImportRow],
+/// Пара «узел → id арены»: возврат из [`ImportsTree::activated_addr`] и
+/// адресация экспанда.
+type NodeRef = (NodeId, ImportNode);
+
+/// Дерево Импортов одного образа: арена (родители — библиотеки, дети —
+/// импорты), состояние виджета и сохранение экспандов по имени библиотеки
+/// (при пересборке из-за смены фильтра/сортировки/каталога).
+///
+/// Пересобирается только по смене ключа — `catalog_version`, `needle`,
+/// `sort`, `bits`; свёрнутые группы наружу — через `TreeState::selected`
+/// и `arena.get(id).expanded()`.
+#[derive(Default)]
+pub struct ImportsTree {
+    pub arena: TreeArena<ImportNode>,
+    pub state: TreeState,
+    /// Библиотеки, которые пользователь свернул (по имени). При пересборке
+    /// восстанавливаем `arena.set_expanded(root, false)` для этих имён.
+    collapsed: HashSet<String>,
+    /// Ключ последней пересборки — по нему решаем, нужна ли новая арена.
+    key: Option<ImportsKey>,
+    /// Сколько импортов прошло фильтр (свёрнутые тоже считаем — как в
+    /// таблице). Для поля «показано N из M».
+    shown: usize,
+    /// Инкрементируется на каждую фактическую пересборку арены. Виджету
+    /// `egui-vtree` версия не нужна (арена своя), но потребитель может
+    /// поймать факт пересборки для сброса своего кэша строк / курсора.
+    rebuilt_gen: u64,
+}
+
+impl ImportsTree {
+    /// Пересобрать арену, если ключ (`catalog_version`, фильтр, сортировка,
+    /// разрядность) сменился. Экспанды восстанавливаются по имени
+    /// библиотеки: свёрнутый `KERNEL32.dll` в новой сортировке остаётся
+    /// свёрнутым, даже если оказался в другой позиции списка.
+    pub fn ensure(
+        &mut self,
+        src: &[ImportRow],
+        catalog_version: u64,
+        needle: &str,
+        sort: Option<(usize, bool)>,
+        bits: u32,
+    ) {
+        if self.key.as_ref().is_some_and(|k| k.matches(catalog_version, needle, sort, bits)) {
+            return;
+        }
+        // Активный фильтр раскрывает все группы (не хотим прятать
+        // совпадения); свёрнутость запомнена, но сейчас не применяется.
+        let apply_collapsed = needle.is_empty();
+        let (arena, shown) = build_arena(
+            src,
+            needle,
+            sort,
+            bits,
+            if apply_collapsed { &self.collapsed } else { &EMPTY_COLLAPSED },
+        );
+        self.arena = arena;
+        self.shown = shown;
+        self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits });
+        self.rebuilt_gen = self.rebuilt_gen.wrapping_add(1);
+        // Курсор/выделение переносить нельзя — id узлов новой арены другие;
+        // виджет сам почистит стало-невалидные ссылки.
+    }
+
+    /// Число фактических пересборок арены (для тестов/диагностики).
+    #[cfg(test)]
+    #[must_use]
+    pub fn rebuilt_gen(&self) -> u64 {
+        self.rebuilt_gen
+    }
+
+    /// Свернуть/развернуть библиотеку — пользовательский клик по строке
+    /// `Library` из `imports_pane` (клик по треугольнику виджет обрабатывает
+    /// сам). Синхронно обновляет и арену, и множество `collapsed`.
+    pub fn toggle_library(&mut self, id: NodeId) {
+        if self.arena.toggle_expand(id).is_some() {
+            self.record_expand(id);
+        }
+    }
+
+    /// Уведомление от виджета, что пользователь свернул/развернул узел
+    /// (`TreeEvents::toggled_expand`). Читает актуальное состояние из
+    /// арены и обновляет множество `collapsed`, чтобы пересборка при
+    /// смене фильтра/сортировки его учитывала.
+    pub fn record_expand(&mut self, id: NodeId) {
+        let Some(node) = self.arena.get(id) else { return };
+        // Толькая библиотеки живут в `collapsed`; импорты не сворачиваются.
+        let ImportNode::Library { name, .. } = node.data() else { return };
+        let name = name.clone();
+        if node.expanded() {
+            self.collapsed.remove(&name);
+        } else {
+            self.collapsed.insert(name);
+        }
+    }
+
+    /// Сколько импортов прошло фильтр (свёрнутые тоже) — для «N из M».
+    #[must_use]
+    pub fn shown(&self) -> usize {
+        self.shown
+    }
+
+    /// Возвращает `(NodeId, ImportNode)` строки клика/Enter/двойного клика.
+    /// Копия узла — потому что вызывающий обычно потом трогает `arena`
+    /// (`toggle_library`), и одновременно держать `&Node<T>` нельзя.
+    #[must_use]
+    pub fn node_of(&self, id: NodeId) -> Option<NodeRef> {
+        self.arena.get(id).map(|n| (id, n.data().clone()))
+    }
+}
+
+static EMPTY_COLLAPSED: std::sync::LazyLock<HashSet<String>> =
+    std::sync::LazyLock::new(HashSet::new);
+
+/// Собрать арену дерева Импортов из плоских строк вида и ключа сортировки.
+/// Возвращает арену и число показанных импортов (для «N из M»).
+fn build_arena(
+    src: &[ImportRow],
     needle: &str,
     sort: Option<(usize, bool)>,
-    collapsed: &HashSet<String>,
     bits: u32,
-) -> (Vec<ImportFlatRow>, usize) {
+    collapsed: &HashSet<String>,
+) -> (TreeArena<ImportNode>, usize) {
     let (col, asc) = sort.unwrap_or((IMP_COL_IAT, true));
     let directed = |ord: Ordering| if asc { ord } else { ord.reverse() };
-    let mut idxs: Vec<usize> = rows
+    // Индексы импортов, прошедших фильтр (имя / библиотека / hex IAT / ординал).
+    let mut idxs: Vec<usize> = src
         .iter()
         .enumerate()
         .filter(|(_, r)| {
@@ -179,53 +283,61 @@ pub fn flatten_imports(
         .map(|(i, _)| i)
         .collect();
     idxs.sort_by(|&a, &b| {
-        let (a, b) = (&rows[a], &rows[b]);
+        let (a, b) = (&src[a], &src[b]);
         directed(match col {
             IMP_COL_ORDINAL => a.ordinal.unwrap_or(u16::MAX).cmp(&b.ordinal.unwrap_or(u16::MAX)),
             IMP_COL_NAME => cmp_ignore_ascii_case(&a.name, &b.name),
             _ => a.iat_addr.cmp(&b.iat_addr),
         })
     });
-
-    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    // Группируем по DLL, сохраняя порядок первого вхождения (после
+    // сортировки импортов).
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for i in idxs {
-        let lib = rows[i].library.as_str();
+        let lib = src[i].library.as_str();
         match groups.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(lib)) {
             Some((_, items)) => items.push(i),
-            None => groups.push((lib, vec![i])),
+            None => groups.push((lib.to_owned(), vec![i])),
         }
     }
+    // Сортируем группы: по IAT — по первому слоту в направлении, иначе — по имени.
     groups.sort_by(|(a, ai), (b, bi)| match col {
         IMP_COL_IAT => {
-            let first = |items: &[usize]| items.first().map_or(0, |&i| rows[i].iat_addr);
+            let first = |items: &[usize]| items.first().map_or(0, |&i| src[i].iat_addr);
             directed(first(ai).cmp(&first(bi)))
         }
         _ => cmp_ignore_ascii_case(a, b),
     });
 
-    let shown = groups.iter().map(|(_, items)| items.len()).sum();
-    let mut out = Vec::with_capacity(shown + groups.len());
+    let shown: usize = groups.iter().map(|(_, items)| items.len()).sum();
+    let mut arena = TreeArena::<ImportNode>::new();
     for (lib, items) in groups {
-        let expanded = !needle.is_empty() || !collapsed.contains(lib);
-        out.push(ImportFlatRow::Group { library: lib.to_owned(), count: items.len() });
-        if expanded {
-            out.extend(items.into_iter().map(|src| {
-                let r = &rows[src];
-                ImportFlatRow::Item {
-                    src,
+        let root =
+            arena.add_root(ImportNode::Library { name: lib.clone(), count: items.len(), bits });
+        for i in items {
+            let r = &src[i];
+            let _ = arena.add_child(
+                root,
+                ImportNode::Import {
+                    library: lib.clone(),
                     iat_addr: r.iat_addr,
                     ordinal: r.ordinal,
                     name: r.name.clone(),
                     bits,
-                }
-            }));
+                },
+            );
         }
+        // По умолчанию библиотека раскрыта — `TreeArena::add_root` создаёт
+        // узел свёрнутым; наш UX хочет обратного (импорты сразу видны).
+        // Свёрнутые пользователем DLL остаются в `collapsed` — не
+        // разворачиваем их.
+        let _ = arena.set_expanded(root, !collapsed.contains(&lib));
     }
-    (out, shown)
+    (arena, shown)
 }
 
-/// Ключ плоского списка Импортов: то, от чего он зависит помимо свёрнутых
-/// групп (их смена помечает список устаревшим сама).
+/// Ключ пересборки арены: то, от чего зависит её содержимое (кроме
+/// свёрнутых групп, которые обновляются синхронно с `toggle_library`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImportsKey {
     catalog_version: u64,
@@ -235,8 +347,6 @@ struct ImportsKey {
 }
 
 impl ImportsKey {
-    /// Тот же ключ — сравнение по полям: ключ (с копией `needle`)
-    /// собирается только при промахе, не на каждый кадр.
     fn matches(
         &self,
         catalog_version: u64,
@@ -248,85 +358,6 @@ impl ImportsKey {
             && self.needle == needle
             && self.sort == sort
             && self.bits == bits
-    }
-}
-
-/// Плоский список Импортов одного образа и его свёрнутые группы. Собирается
-/// заново по смене ключа — версии каталога, фильтра, сортировки,
-/// разрядности — или свёрнутых групп; не на кадр. Выделение виджет держит
-/// по номеру строки, а номера при пересборке сдвигаются, поэтому выделенная
-/// строка находится заново по сути — та же DLL или тот же импорт.
-#[derive(Debug, Default)]
-pub struct ImportsList {
-    collapsed: HashSet<String>,
-    key: Option<ImportsKey>,
-    /// Свёрнутые группы сменились после последней сборки.
-    stale: bool,
-    rows: Vec<ImportFlatRow>,
-    shown: usize,
-    /// Растёт с каждой пересборкой — `rows_version` виджету.
-    version: u64,
-}
-
-impl ImportsList {
-    /// Пересобрать список, если ключ сменился. `needle` — уже
-    /// нормализованный фильтр; `state` — таблица, чьё выделение переносится.
-    pub fn ensure(
-        &mut self,
-        src: &[ImportRow],
-        catalog_version: u64,
-        needle: &str,
-        sort: Option<(usize, bool)>,
-        bits: u32,
-        state: &mut TableState,
-    ) {
-        if !self.stale
-            && self.key.as_ref().is_some_and(|k| k.matches(catalog_version, needle, sort, bits))
-        {
-            return;
-        }
-        // В новом каталоге номер импорта — уже другой импорт; DLL остаётся собой.
-        let same_catalog = self.key.as_ref().is_some_and(|k| k.catalog_version == catalog_version);
-        let selected = state
-            .selected()
-            .next()
-            .and_then(|i| self.rows.get(i))
-            .filter(|r| same_catalog || matches!(r, ImportFlatRow::Group { .. }))
-            .cloned();
-        (self.rows, self.shown) = flatten_imports(src, needle, sort, &self.collapsed, bits);
-        self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits });
-        self.stale = false;
-        self.version = self.version.wrapping_add(1);
-        match selected.and_then(|sel| self.rows.iter().position(|r| r.same_as(&sel))) {
-            Some(idx) => state.replace_selection([idx]),
-            None => state.clear_selection(),
-        }
-    }
-
-    /// Свернуть развёрнутую группу или развернуть свёрнутую; список
-    /// пересобирается на ближайшем `ensure`.
-    pub fn toggle(&mut self, library: &str) {
-        if !self.collapsed.remove(library) {
-            self.collapsed.insert(library.to_owned());
-        }
-        self.stale = true;
-    }
-
-    #[must_use]
-    pub fn rows(&self) -> &[ImportFlatRow] {
-        &self.rows
-    }
-
-    /// Сколько импортов прошло фильтр (свёрнутые тоже).
-    #[must_use]
-    pub fn shown(&self) -> usize {
-        self.shown
-    }
-
-    /// Версия строк для виджета: новая на каждую пересборку.
-    #[must_use]
-    pub fn version(&self) -> u64 {
-        self.version
     }
 }
 
@@ -421,19 +452,12 @@ impl TableRow for TypeRow {
 
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-    use std::collections::HashSet;
-
-    use egui_vtable::{TableRow, TableState, virtual_table};
+    use egui_vtable::TableRow;
 
     use super::*;
     use crate::i18n::Locale;
     use crate::theme::accent;
-    use crate::view::{ExportRow, ImportRow, LocalTypeKind, TypeRow};
-
-    fn imp(addr: u64, name: &str, lib: &str, ord: Option<u16>) -> ImportRow {
-        ImportRow { iat_addr: addr, ordinal: ord, name: name.into(), library: lib.into() }
-    }
+    use crate::view::{ExportRow, LocalTypeKind, TypeRow};
 
     fn exp(name: &str, addr: u64, ordinal: u16, is_entry: bool) -> ExportRow {
         ExportRow { name: name.into(), addr, ordinal, is_entry }
@@ -464,249 +488,155 @@ mod tests {
         idxs
     }
 
-    fn name_cells(flat: &[ImportFlatRow]) -> Vec<String> {
-        flat.iter().map(|r| cell(r, IMP_COL_NAME)).collect()
-    }
-
-    /// Один кадр виджета с сортировкой `sort`: тексты колонки Имя сверху
-    /// вниз — порядок, который реально нарисовал `egui-vtable`.
-    fn painted_names(flat: &[ImportFlatRow], sort: Option<(usize, bool)>) -> Vec<String> {
-        let ctx = egui::Context::default();
-        let theme = crate::theme::table_theme();
-        let mut state = TableState::new();
-        state.set_sort(sort);
-        let expected = name_cells(flat);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let cols = import_columns(ui, &theme, Locale::En, 64);
-            let _ = virtual_table(
-                ui,
-                egui::Id::new("t"),
-                flat,
-                1,
-                &cols,
-                &crate::vtable::table_config(),
-                &theme,
-                &mut state,
-            );
-        });
-        let mut texts: Vec<(f32, String)> = std::mem::take(&mut out.shapes)
-            .into_iter()
-            .filter_map(|s| match s.shape {
-                egui::Shape::Text(t) if expected.contains(&t.galley.text().to_owned()) => {
-                    Some((t.pos.y, t.galley.text().to_owned()))
-                }
-                _ => None,
-            })
-            .collect();
-        out.drop_without_applying_deltas();
-        texts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        texts.into_iter().map(|(_, t)| t).collect()
-    }
-
-    #[test]
-    fn import_flat_rows_keep_group_order_under_widget_sort() {
-        // Список уже сгруппирован и отсортирован здесь (по Имени ↑: группы
-        // по DLL, члены по имени); виджет его не переставляет — `compare`
-        // всегда `Equal`, `matches` всегда `true`, — а ничьи `egui-vtable`
-        // решает исходным номером и по возрастанию, и по убыванию.
-        let rows = vec![
-            imp(0x30, "C", "ntdll.dll", None),
-            imp(0x20, "B", "KERNEL32.dll", None),
-            imp(0x10, "A", "ntdll.dll", None),
-        ];
-        let (flat, shown) =
-            flatten_imports(&rows, "", Some((IMP_COL_NAME, true)), &HashSet::new(), 64);
-        assert_eq!(shown, 3);
-        let names = name_cells(&flat);
-        assert_eq!(names, ["KERNEL32.dll  (1)", "  B", "ntdll.dll  (2)", "  A", "  C"]);
-        for a in &flat {
-            for b in &flat {
-                for col in [IMP_COL_IAT, IMP_COL_ORDINAL, IMP_COL_NAME] {
-                    assert_eq!(a.compare(b, col), Ordering::Equal, "{a:?} vs {b:?}");
-                }
-            }
-            assert!(a.matches("zzz"), "the widget filter never hides a row: {a:?}");
-        }
-        for asc in [true, false] {
-            assert_eq!(painted_names(&flat, Some((IMP_COL_NAME, asc))), names, "asc = {asc}");
-            assert_eq!(painted_names(&flat, Some((IMP_COL_IAT, asc))), names, "asc = {asc}");
-        }
-    }
-
-    #[test]
-    fn import_flat_cells_print_the_iat_by_image_bits_and_style_groups_with_the_accent() {
-        let rows = vec![imp(0x40_3000, "GetProcAddress", "KERNEL32.dll", Some(7))];
-        let (flat, _) = flatten_imports(&rows, "", None, &HashSet::new(), 32);
-        assert_eq!(flat.len(), 2);
-        assert_eq!(cell(&flat[0], IMP_COL_IAT), "");
-        assert_eq!(cell(&flat[0], IMP_COL_ORDINAL), "");
-        assert_eq!(cell(&flat[0], IMP_COL_NAME), "KERNEL32.dll  (1)");
-        assert_eq!(flat[0].row_style().and_then(|s| s.fg), Some(accent()), "group: accent");
-        assert_eq!(cell(&flat[1], IMP_COL_IAT), "00403000", "8 hex digits for a 32-bit image");
-        assert_eq!(cell(&flat[1], IMP_COL_ORDINAL), "7");
-        assert_eq!(cell(&flat[1], IMP_COL_NAME), "  GetProcAddress", "members are indented");
-        assert!(flat[1].row_style().is_none());
-        assert!(flat[1].cell_style(IMP_COL_NAME).is_none(), "the name keeps the theme colour");
-        assert!(flat[1].cell_style(IMP_COL_IAT).is_some_and(|s| s.fg.is_some()), "numbers dimmed");
-
-        let rows = vec![imp(0x1_4000_3000, "X", "a.dll", None)];
-        let (flat, _) = flatten_imports(&rows, "", None, &HashSet::new(), 64);
-        assert_eq!(cell(&flat[1], IMP_COL_IAT), "0000000140003000");
-        assert_eq!(cell(&flat[1], IMP_COL_ORDINAL), "", "no ordinal — empty cell");
-    }
-
-    #[test]
-    fn flatten_groups_by_library_and_hides_collapsed_children() {
-        let rows = vec![
-            imp(0x10, "A", "ntdll.dll", None),
-            imp(0x20, "B", "KERNEL32.dll", None),
-            imp(0x30, "C", "ntdll.dll", None),
-        ];
-        let by_name = Some((IMP_COL_NAME, true));
-        let (vis, shown) = flatten_imports(&rows, "", by_name, &HashSet::new(), 64);
-        assert_eq!(shown, 3);
-        let groups: Vec<_> = vis
+    // Строит `ImportsTree` и печатает флаг `имя (count) +/-` для каждого
+    // корня в порядке отрисовки (свёрнутая группа — с `-`, развёрнутая — с `+`).
+    fn tree_summary(tree: &crate::catalog_rows::ImportsTree) -> Vec<String> {
+        tree.arena
+            .roots()
             .iter()
-            .filter_map(|v| match v {
-                ImportFlatRow::Group { library, count } => Some((library.as_str(), *count)),
-                ImportFlatRow::Item { .. } => None,
+            .filter_map(|&root| {
+                let node = tree.arena.get(root)?;
+                let ImportNode::Library { name, count, .. } = node.data() else { return None };
+                let mark = if node.expanded() { "+" } else { "-" };
+                Some(format!("{name}({count}){mark}"))
             })
-            .collect();
-        assert_eq!(groups, vec![("KERNEL32.dll", 1), ("ntdll.dll", 2)]);
+            .collect()
+    }
 
-        let collapsed = HashSet::from(["ntdll.dll".to_owned()]);
-        let (vis, shown) = flatten_imports(&rows, "", by_name, &collapsed, 64);
-        assert_eq!(shown, 3, "collapsed members still count as shown");
-        assert_eq!(name_cells(&vis), ["KERNEL32.dll  (1)", "  B", "ntdll.dll  (2)"]);
-        assert!(matches!(&vis[1], ImportFlatRow::Item { src: 1, .. }), "source index kept");
+    fn child_names(tree: &crate::catalog_rows::ImportsTree, root: usize) -> Vec<String> {
+        let root_id = tree.arena.roots()[root];
+        tree.arena
+            .get(root_id)
+            .map(|n| {
+                n.children()
+                    .iter()
+                    .filter_map(|&c| tree.arena.get(c))
+                    .filter_map(|c| match c.data() {
+                        ImportNode::Import { name, .. } => Some(name.clone()),
+                        ImportNode::Library { .. } => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn imp_row(addr: u64, name: &str, lib: &str, ord: Option<u16>) -> crate::view::ImportRow {
+        crate::view::ImportRow {
+            iat_addr: addr,
+            ordinal: ord,
+            name: name.into(),
+            library: lib.into(),
+        }
     }
 
     #[test]
-    fn flatten_filter_keeps_matching_items_and_expands() {
+    fn imports_tree_groups_by_dll_and_marks_expand_state() {
+        // Дерево — корни-DLL по имени, дети-импорты по IAT: то, что раньше
+        // делал `flatten_imports`, теперь строит `build_arena`, а виджет
+        // `egui-vtree` показывает как настоящее дерево.
         let rows = vec![
-            imp(0x10, "ExAllocatePool", "ntdll.dll", None),
-            imp(0x20, "CreateFileW", "KERNEL32.dll", Some(12)),
+            imp_row(0x30, "C", "ntdll.dll", None),
+            imp_row(0x20, "B", "KERNEL32.dll", None),
+            imp_row(0x10, "A", "ntdll.dll", None),
         ];
-        let collapsed = HashSet::from(["ntdll.dll".to_owned()]);
-        let (vis, shown) =
-            flatten_imports(&rows, "exalloc", Some((IMP_COL_NAME, true)), &collapsed, 64);
-        assert_eq!(shown, 1);
-        assert_eq!(name_cells(&vis), ["ntdll.dll  (1)", "  ExAllocatePool"], "expanded by filter");
-        // Библиотека, hex IAT и ординал — тоже поле поиска.
-        let by_lib = flatten_imports(&rows, "kernel", None, &HashSet::new(), 64).1;
-        let by_iat = flatten_imports(&rows, "20", None, &HashSet::new(), 64).1;
-        let by_ord = flatten_imports(&rows, "12", None, &HashSet::new(), 64).1;
-        assert_eq!((by_lib, by_iat, by_ord), (1, 1, 1));
-        assert!(flatten_imports(&rows, "zzz", None, &HashSet::new(), 64).0.is_empty());
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64);
+        assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+", "ntdll.dll(2)+"]);
+        assert_eq!(child_names(&tree, 1), ["A", "C"]);
+        assert_eq!(tree.shown(), 3);
     }
 
     #[test]
-    fn flatten_sorts_members_by_the_header_key_and_groups_by_dll_or_first_iat() {
+    fn imports_tree_collapses_by_library_name_and_survives_rebuild() {
+        // Свёрнутая библиотека переживает смену сортировки/фильтра: имя
+        // (не id арены) — ключ, по которому восстанавливаем экспанд.
+        let rows =
+            vec![imp_row(0x10, "A", "ntdll.dll", None), imp_row(0x20, "B", "KERNEL32.dll", None)];
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        // По умолчанию — сортировка по IAT ↑: ntdll (0x10) первой, K32 (0x20) второй.
+        tree.ensure(&rows, 1, "", None, 64);
+        assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+", "KERNEL32.dll(1)+"]);
+        let ntdll = tree.arena.roots()[0];
+        tree.toggle_library(ntdll);
+        assert_eq!(tree_summary(&tree), ["ntdll.dll(1)-", "KERNEL32.dll(1)+"]);
+        // Пересобрали при смене сортировки — свёрнутость `ntdll` осталась.
+        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64);
+        // По имени ↑ — KERNEL32.dll первой (ASCII: K < n).
+        assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+", "ntdll.dll(1)-"]);
+        // Фильтр по имени `A` — раскрывает всё (совпадения не прячем).
+        tree.ensure(&rows, 1, "a", Some((IMP_COL_NAME, true)), 64);
+        assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+"]);
+        assert_eq!(child_names(&tree, 0), ["A"]);
+    }
+
+    #[test]
+    fn import_node_cells_use_bits_for_iat_and_dim_group_ordinal_column() {
+        // Ячейки узла — то, что видит `virtual_tree` через `TreeNode::cell`.
+        // Группа: только колонка Имя непустая. Импорт: Имя, IAT (по bits),
+        // Ординал. Стили: библиотека — акцентом, ячейки импорта (не Имя) —
+        // приглушены.
+        let node = ImportNode::Library { name: "kernel32.dll".into(), count: 3, bits: 64 };
+        let mut out = String::new();
+        node.cell(IMP_COL_NAME, &mut out);
+        assert_eq!(out, "kernel32.dll  (3)");
+        node.cell(IMP_COL_IAT, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(node.row_style().and_then(|s| s.fg), Some(accent()));
+        let item = ImportNode::Import {
+            library: "kernel32.dll".into(),
+            iat_addr: 0x1_4000_3000,
+            ordinal: Some(7),
+            name: "GetProcAddress".into(),
+            bits: 64,
+        };
+        item.cell(IMP_COL_IAT, &mut out);
+        assert_eq!(out, "0000000140003000");
+        item.cell(IMP_COL_ORDINAL, &mut out);
+        assert_eq!(out, "7");
+        item.cell(IMP_COL_NAME, &mut out);
+        assert_eq!(out, "GetProcAddress");
+        assert!(item.row_style().is_none());
+        assert!(item.cell_style(IMP_COL_NAME).is_none(), "name keeps theme colour");
+        assert!(item.cell_style(IMP_COL_IAT).is_some_and(|s| s.fg.is_some()), "numbers dimmed");
+        // hover_text: у импорта — «Перейти к IAT…», у библиотеки — свернуть.
+        assert!(item.hover_text(0).unwrap().starts_with("Перейти к IAT-слоту 0000000140003000"));
+        assert!(node.hover_text(0).unwrap().contains("свернуть/развернуть"));
+    }
+
+    #[test]
+    fn imports_tree_filter_keeps_matching_items_by_name_lib_iat_or_ordinal() {
+        // Совпадение — по имени импорта, имени библиотеки, hex IAT, ординалу.
         let rows = vec![
-            imp(0x30, "c", "ntdll.dll", Some(3)),
-            imp(0x20, "B", "KERNEL32.dll", None),
-            imp(0x10, "a", "ntdll.dll", Some(1)),
-            imp(0x40, "D", "KERNEL32.dll", Some(2)),
+            imp_row(0x10, "ExAllocatePool", "ntdll.dll", None),
+            imp_row(0x20, "CreateFileW", "KERNEL32.dll", Some(12)),
         ];
-        let empty = HashSet::new();
-        // По Имени ↓: члены по убыванию, группы — по имени DLL ↑ (как раньше).
-        let (vis, _) = flatten_imports(&rows, "", Some((IMP_COL_NAME, false)), &empty, 64);
-        assert_eq!(
-            name_cells(&vis),
-            ["KERNEL32.dll  (2)", "  D", "  B", "ntdll.dll  (2)", "  c", "  a"]
-        );
-        // По IAT ↓: группы по первому IAT в направлении сортировки.
-        let (vis, _) = flatten_imports(&rows, "", Some((IMP_COL_IAT, false)), &empty, 64);
-        assert_eq!(
-            name_cells(&vis),
-            ["KERNEL32.dll  (2)", "  D", "  B", "ntdll.dll  (2)", "  c", "  a"]
-        );
-        let (vis, _) = flatten_imports(&rows, "", Some((IMP_COL_IAT, true)), &empty, 64);
-        assert_eq!(
-            name_cells(&vis),
-            ["ntdll.dll  (2)", "  a", "  c", "KERNEL32.dll  (2)", "  B", "  D"]
-        );
-        // По Ординалу ↑: без ординала — последними.
-        let (vis, _) = flatten_imports(&rows, "", Some((IMP_COL_ORDINAL, true)), &empty, 64);
-        assert_eq!(
-            name_cells(&vis),
-            ["KERNEL32.dll  (2)", "  D", "  B", "ntdll.dll  (2)", "  a", "  c"]
-        );
-        // Без ключа — как по IAT ↑.
-        assert_eq!(
-            flatten_imports(&rows, "", None, &empty, 64).0,
-            flatten_imports(&rows, "", Some((IMP_COL_IAT, true)), &empty, 64).0
-        );
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        tree.ensure(&rows, 1, "exalloc", Some((IMP_COL_NAME, true)), 64);
+        assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+"]);
+        assert_eq!(tree.shown(), 1);
+        tree.ensure(&rows, 1, "kernel", None, 64);
+        assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+"]);
+        tree.ensure(&rows, 1, "20", None, 64);
+        assert_eq!(tree.shown(), 1, "hex IAT match");
+        tree.ensure(&rows, 1, "12", None, 64);
+        assert_eq!(tree.shown(), 1, "ordinal match");
+        tree.ensure(&rows, 1, "zzz", None, 64);
+        assert!(tree.arena.is_empty());
     }
 
     #[test]
-    fn imports_key_matches_by_fields_so_a_hit_builds_no_key() {
-        // A8b review: the key (with its owned `needle`) was built every frame
-        // just to compare; a hit now compares fields and allocates nothing.
-        let sort = Some((IMP_COL_NAME, true));
-        let key = ImportsKey { catalog_version: 3, needle: "abc".into(), sort, bits: 64 };
-        assert!(key.matches(3, "abc", sort, 64));
-        assert!(!key.matches(4, "abc", sort, 64), "catalog version");
-        assert!(!key.matches(3, "ab", sort, 64), "needle");
-        assert!(!key.matches(3, "abc", None, 64), "sort");
-        assert!(!key.matches(3, "abc", sort, 32), "bits");
+    fn imports_tree_rebuilds_only_on_key_change() {
+        let rows = vec![imp_row(0x10, "A", "ntdll.dll", None)];
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        tree.ensure(&rows, 1, "", None, 64);
+        let gen0 = tree.rebuilt_gen();
+        tree.ensure(&rows, 1, "", None, 64);
+        assert_eq!(tree.rebuilt_gen(), gen0, "same key — no rebuild");
+        tree.ensure(&rows, 2, "", None, 64);
+        assert!(tree.rebuilt_gen() > gen0, "new catalog version — rebuild");
+        tree.ensure(&rows, 2, "a", None, 64);
+        assert_eq!(tree.rebuilt_gen(), gen0 + 2, "filter changed — rebuild");
     }
-
-    #[test]
-    fn imports_list_rebuilds_only_on_key_change_and_keeps_the_selected_row_by_identity() {
-        let rows = vec![
-            imp(0x10, "A", "ntdll.dll", None),
-            imp(0x20, "B", "KERNEL32.dll", None),
-            imp(0x30, "C", "ntdll.dll", None),
-        ];
-        let sort = Some((IMP_COL_NAME, true));
-        let mut list = ImportsList::default();
-        let mut state = TableState::new();
-        list.ensure(&rows, 1, "", sort, 64, &mut state);
-        let version = list.version();
-        assert_eq!(
-            name_cells(list.rows()),
-            ["KERNEL32.dll  (1)", "  B", "ntdll.dll  (2)", "  A", "  C"]
-        );
-        assert_eq!(list.shown(), 3);
-        list.ensure(&rows, 1, "", sort, 64, &mut state);
-        assert_eq!(list.version(), version, "same key — no rebuild");
-
-        // Выделен «C»; свёрнутый KERNEL32 сдвигает строки — выделение
-        // остаётся на «C», не на четвёртой строке.
-        state.replace_selection([4]);
-        list.toggle("KERNEL32.dll");
-        list.ensure(&rows, 1, "", sort, 64, &mut state);
-        assert_ne!(list.version(), version, "a toggle rebuilds");
-        assert_eq!(name_cells(list.rows()), ["KERNEL32.dll  (1)", "ntdll.dll  (2)", "  A", "  C"]);
-        assert_eq!(state.selected().collect::<Vec<_>>(), vec![3]);
-
-        // Фильтр прячет выделенную строку — выделение снимается; свёрнутая
-        // группа под фильтром раскрыта.
-        list.ensure(&rows, 1, "b", sort, 64, &mut state);
-        assert_eq!(name_cells(list.rows()), ["KERNEL32.dll  (1)", "  B"]);
-        assert_eq!(list.shown(), 1);
-        assert_eq!(state.selection_len(), 0);
-
-        // Выделенная группа переживает смену сортировки и версии.
-        state.replace_selection([0]);
-        list.ensure(&rows, 2, "", Some((IMP_COL_NAME, false)), 64, &mut state);
-        assert_eq!(name_cells(list.rows()), ["KERNEL32.dll  (1)", "ntdll.dll  (2)", "  C", "  A"]);
-        assert_eq!(state.selected().collect::<Vec<_>>(), vec![0]);
-        // Новый каталог: импорт с тем же номером — уже другой импорт,
-        // выделение снимается (группа выше пережила смену версии по имени).
-        state.replace_selection([2]);
-        list.ensure(&rows, 3, "", Some((IMP_COL_NAME, false)), 64, &mut state);
-        assert_eq!(state.selection_len(), 0);
-        // Второй toggle разворачивает.
-        list.toggle("KERNEL32.dll");
-        list.ensure(&rows, 3, "", Some((IMP_COL_NAME, false)), 64, &mut state);
-        assert_eq!(
-            name_cells(list.rows()),
-            ["KERNEL32.dll  (1)", "  B", "ntdll.dll  (2)", "  C", "  A"]
-        );
-    }
-
     #[test]
     fn export_rows_sort_and_match() {
         let src = vec![
@@ -766,34 +696,33 @@ mod tests {
 
     #[test]
     fn catalog_columns_are_fixed_and_the_ordinal_column_fits_the_entry_mark() {
-        let ctx = egui::Context::default();
-        let theme = crate::theme::table_theme();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let imports = import_columns(ui, &theme, Locale::Ru, 64);
-            let exports = export_columns(ui, &theme, Locale::Ru, 64);
-            let types = type_columns(ui, &theme, Locale::Ru);
-            assert_eq!(imports.len(), 3);
-            assert_eq!(exports.len(), 3);
-            assert_eq!(types.len(), 2);
-            for c in imports.iter().chain(&exports).chain(&types) {
-                assert!(!c.hideable, "{}: no column menu", c.name);
-                assert!(c.sortable, "{}: the header is the sort control", c.name);
-            }
-            assert_eq!(imports[IMP_COL_IAT].name, "IAT");
-            assert!(
-                imports[IMP_COL_IAT].mono
-                    && imports[IMP_COL_IAT].align == egui_vtable::Align::Right
-            );
-            assert!(matches!(imports[IMP_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
-            assert!(matches!(exports[EXP_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
-            assert!(matches!(types[TYPE_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
-            // `[main entry]` стоит в колонке ординала — она не уже этой подписи.
-            let glyph = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font_mono, '0'));
-            assert!(exports[EXP_COL_ORDINAL].min >= glyph * "[main entry]".len() as f32);
-            assert!(imports[IMP_COL_IAT].min >= glyph * 16.0, "16 hex digits");
-            let x86 = import_columns(ui, &theme, Locale::Ru, 32);
-            assert!(x86[IMP_COL_IAT].min < imports[IMP_COL_IAT].min, "8 digits on x86");
-        })
-        .drop_without_applying_deltas();
+        // Ширины теперь через `Sizing::Chars(digits)` — крейт сам считает
+        // glyph_width из темы, потребитель ни `Ui`, ни `TableTheme` не
+        // передаёт.
+        let imports = import_columns(Locale::Ru, 64);
+        let exports = export_columns(Locale::Ru, 64);
+        let types = type_columns(Locale::Ru);
+        assert_eq!(imports.len(), 3);
+        assert_eq!(exports.len(), 3);
+        assert_eq!(types.len(), 2);
+        for c in imports.iter().chain(&exports).chain(&types) {
+            assert!(!c.hideable, "{}: no column menu", c.name);
+            assert!(c.sortable, "{}: the header is the sort control", c.name);
+        }
+        assert_eq!(imports[IMP_COL_IAT].name, "IAT");
+        assert!(
+            imports[IMP_COL_IAT].mono && imports[IMP_COL_IAT].align == egui_vtable::Align::Right
+        );
+        assert!(matches!(imports[IMP_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
+        assert!(matches!(exports[EXP_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
+        assert!(matches!(types[TYPE_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
+        assert!(matches!(imports[IMP_COL_IAT].sizing, egui_vtable::Sizing::Chars(16)));
+        // `[main entry]` стоит в колонке ординала — она не уже этой подписи
+        // (`max(5, len("[main entry]"))` = 12).
+        assert!(
+            matches!(exports[EXP_COL_ORDINAL].sizing, egui_vtable::Sizing::Chars(n) if n >= 12)
+        );
+        let x86 = import_columns(Locale::Ru, 32);
+        assert!(matches!(x86[IMP_COL_IAT].sizing, egui_vtable::Sizing::Chars(8)));
     }
 }

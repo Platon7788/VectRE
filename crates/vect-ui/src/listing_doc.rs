@@ -69,6 +69,22 @@ pub struct ListingDoc {
     index: Vec<ChunkSpan>,
     chunks: BTreeMap<u64, Chunk>,
     lru: VecDeque<u64>,
+    /// Число строк уже посчитанного чанка сохраняется даже после вытеснения
+    /// из [`chunks`]/[`lru`]: при повторной оценке используется факт, а не
+    /// среднее. Иначе прокрутка по чанкам, которые уже видели, а затем
+    /// уехали вниз, «разъезжается» — оценка меняет высоту документа.
+    known_lines: BTreeMap<u64, u32>,
+    /// Скользящая оценка средней длины инструкции по фактам посчитанных
+    /// исполняемых чанков: `CHUNK * N / Σ_lines`. Стартует с
+    /// [`AVG_INSN_LEN`]; после первого чанка исполняемой секции — сходится к
+    /// правде образа (у x64 обычно ≈ 3.5, у x86 ≈ 2.7). `find_by_address` на
+    /// несчитанных чанках использует ту же величину — оценка «до» и «после»
+    /// прихода чанка расходится минимально, курсор виджета не прыгает.
+    avg_insn_len: u64,
+    /// Сумма байт всех посчитанных исполняемых чанков и суммарное число
+    /// их строк — знаменатель и числитель средней длины.
+    exec_bytes: u64,
+    exec_lines: u64,
     /// Заглушка несчитанного чанка (без адреса — он подставляется по чанку).
     pending: Line,
     version: u64,
@@ -88,6 +104,10 @@ impl ListingDoc {
             index: Vec::new(),
             chunks: BTreeMap::new(),
             lru: VecDeque::new(),
+            known_lines: BTreeMap::new(),
+            avg_insn_len: AVG_INSN_LEN,
+            exec_bytes: 0,
+            exec_lines: 0,
             pending,
             version: 1,
         };
@@ -149,15 +169,48 @@ impl ListingDoc {
         self.chunks.contains_key(&key)
     }
 
-    /// Забыть все чанки — строки несли имена, которые изменились.
+    /// Забыть все чанки — строки несли имена, которые изменились. Сбрасывает
+    /// и «память» о числе строк каждого чанка, и калибровку средней длины
+    /// инструкции: свежий пересчёт начинается с чистого AVG.
     pub fn clear_chunks(&mut self) {
         self.chunks.clear();
         self.lru.clear();
+        self.known_lines.clear();
+        self.avg_insn_len = AVG_INSN_LEN;
+        self.exec_bytes = 0;
+        self.exec_lines = 0;
         self.recount();
     }
 
+    /// Пропатчить комментарий строки адреса и поднять [`version`](Self::version)
+    /// **немедленно**: виджет `egui-listing` кэширует построенные строки между
+    /// кадрами и вызывает `build_line` заново только при смене версии, поэтому
+    /// без бампа правка комментария не появилась бы на экране до прихода
+    /// нового чанка от воркера. Возвращает `true`, если строка адреса нашлась
+    /// в посчитанном чанке; иначе только бампит версию.
+    pub fn patch_line_comment(&mut self, addr: u64, text: &str) -> bool {
+        let patched = self.chunks.get_mut(&Self::chunk_key(addr)).is_some_and(|chunk| {
+            let Some(i) = chunk.lines.iter().position(|l| {
+                l.address == Some(addr)
+                    && matches!(
+                        l.kind,
+                        LineKind::Instruction | LineKind::Data | LineKind::BlockLabel
+                    )
+            }) else {
+                return false;
+            };
+            crate::line_build::set_comment(&mut chunk.lines[i], text);
+            true
+        });
+        self.version += 1;
+        patched
+    }
+
     /// Положить чанк со стрелками; старейшие сверх [`CHUNK_CACHE`]
-    /// выбрасываются. Чанк вне секций (не в индексе) игнорируется.
+    /// выбрасываются, но их число строк остаётся в [`known_lines`]. Чанк
+    /// вне секций (не в индексе) игнорируется. Первый исполняемый чанк
+    /// обновляет калибровку средней длины инструкции: последующие оценки
+    /// «прыгают» на проценты, а не в разы.
     pub fn insert_chunk(&mut self, key: u64, lines: Vec<Line>, arrows: Vec<ChunkArrow>) {
         if self.span_of_key(key).is_none() {
             return;
@@ -168,21 +221,63 @@ impl ListingDoc {
             .filter(|(_, l)| l.kind == LineKind::FunctionHeader)
             .map(|(i, _)| i as u32)
             .collect();
+        let line_count = lines.len().max(1) as u32;
+        self.known_lines.insert(key, line_count);
+        self.calibrate_from_chunk(key, &lines);
         self.chunks.insert(key, Chunk { lines, headers, arrows });
         self.lru.retain(|k| *k != key);
         self.lru.push_back(key);
         while self.lru.len() > CHUNK_CACHE {
             if let Some(old) = self.lru.pop_front() {
                 self.chunks.remove(&old);
+                // `known_lines[old]` НЕ трогаем — эта карта переживает
+                // вытеснение, чтобы оценка соседей осталась точной.
             }
         }
         self.recount();
+    }
+
+    /// Обновить скользящее среднее длины исполняемой инструкции по данным
+    /// нового чанка исполняемой секции. Учитываются только `Instruction`-
+    /// строки — заголовки функций, метки блоков и комментарии высоту дают,
+    /// но байт не тратят и оценку не портят.
+    fn calibrate_from_chunk(&mut self, key: u64, lines: &[Line]) {
+        let executable = self
+            .sections
+            .iter()
+            .find(|s| (s.start..s.end).contains(&key))
+            .is_some_and(|s| s.executable);
+        if !executable {
+            return;
+        }
+        let insn_bytes: u64 = lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Instruction)
+            .map(|l| l.bytes.len() as u64)
+            .sum();
+        let insn_lines: u64 =
+            lines.iter().filter(|l| l.kind == LineKind::Instruction).count() as u64;
+        if insn_lines == 0 || insn_bytes == 0 {
+            return;
+        }
+        self.exec_bytes += insn_bytes;
+        self.exec_lines += insn_lines;
+        // Скользящая средняя всегда ≥ 1 байт/инструкция.
+        self.avg_insn_len = (self.exec_bytes / self.exec_lines).max(1);
     }
 
     /// Версия структуры: растёт на каждое изменение набора чанков
     /// (вставка, вытеснение, сброс) и никогда не повторяется.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Текущая калиброванная средняя длина инструкции — сколько байт на
+    /// строку сейчас закладывается оценкой несчитанного исполняемого чанка.
+    /// Стартует с [`AVG_INSN_LEN`], после первого пришедшего исполняемого
+    /// чанка обновляется скользящим средним.
+    pub fn avg_insn_len(&self) -> u64 {
+        self.avg_insn_len
     }
 
     /// Общее число строк по всем чанкам (несчитанный — одна).
@@ -344,13 +439,19 @@ impl ListingDoc {
     }
 
     /// Пересчитать длины и префиксные суммы после изменения набора чанков и
-    /// поднять версию.
+    /// поднять версию. Порядок: если чанк в LRU — берём точную длину; если
+    /// когда-то был посчитан и вытеснен — берём запомненную ([`known_lines`]);
+    /// иначе — оценка по калиброванной средней. Так соседи уже виденного
+    /// чанка не «разъезжаются», когда мы возвращаемся к ним прокруткой.
     fn recount(&mut self) {
         let mut acc = 0usize;
         for span in &mut self.index {
-            span.lines = match self.chunks.get(&span.key) {
-                Some(c) => c.lines.len().max(1) as u32,
-                None => estimated_lines(&self.sections, span.key),
+            span.lines = if let Some(c) = self.chunks.get(&span.key) {
+                c.lines.len().max(1) as u32
+            } else if let Some(&known) = self.known_lines.get(&span.key) {
+                known
+            } else {
+                estimated_lines(&self.sections, span.key, self.avg_insn_len)
             };
             span.first_line = acc;
             acc += span.lines as usize;
@@ -373,14 +474,17 @@ impl ListingDoc {
     }
 
     /// Сколько байт приходится на строку в секции адреса — код и данные
-    /// печатаются по-разному.
+    /// печатаются по-разному. Для кода используется калиброванная средняя
+    /// (обновляется на каждый посчитанный исполняемый чанк) — иначе
+    /// `find_by_address` на несчитанном чанке и после его прихода вернёт
+    /// разные строки, и виджет прокрутит текст.
     fn bytes_per_line(&self, addr: u64) -> u64 {
         let exec = self
             .sections
             .iter()
             .find(|s| (s.start..s.end).contains(&addr))
             .is_some_and(|s| s.executable);
-        if exec { AVG_INSN_LEN } else { DATA_BYTES_PER_LINE }
+        if exec { self.avg_insn_len } else { DATA_BYTES_PER_LINE }
     }
 
     /// Доля адреса в адресном пространстве документа (0..=1) для скроллбара:
@@ -435,14 +539,17 @@ const AVG_INSN_LEN: u64 = 4;
 /// Байт в строке данных — столько кладёт в строку `db` воркер.
 const DATA_BYTES_PER_LINE: u64 = 16;
 
-/// Сколько строк займёт ещё не посчитанный чанк `key`.
+/// Сколько строк займёт ещё не посчитанный чанк `key` при текущей
+/// калиброванной средней длине инструкции `avg_insn_len`.
 ///
 /// Документ обязан знать свою высоту **до** того, как чанк посчитан: иначе
 /// `line_count()` растёт скачками по мере подгрузки, бегунок прокрутки врёт,
 /// а «дно» листинга уезжает вниз каждый раз, когда пользователь до него
-/// доскроллил. Оценка по длине чанка: код — по средней инструкции, данные —
-/// по 16 байт в строке.
-fn estimated_lines(sections: &[DocSection], key: u64) -> u32 {
+/// доскроллил. `avg_insn_len` стартует с [`AVG_INSN_LEN`] и уточняется на
+/// каждый посчитанный исполняемый чанк — с ним оценка сходится к правде
+/// образа за пару чанков (x64 обычно ≈ 3.5, x86 ≈ 2.7), и прокрутка на
+/// пришедшем чанке двигается на проценты, а не на десятки строк.
+fn estimated_lines(sections: &[DocSection], key: u64, avg_insn_len: u64) -> u32 {
     let hi = key.saturating_add(CHUNK);
     let mut lines = 0u64;
     for s in sections {
@@ -451,7 +558,7 @@ fn estimated_lines(sections: &[DocSection], key: u64) -> u32 {
         if a >= b {
             continue;
         }
-        let per_line = if s.executable { AVG_INSN_LEN } else { DATA_BYTES_PER_LINE };
+        let per_line = if s.executable { avg_insn_len.max(1) } else { DATA_BYTES_PER_LINE };
         lines += (b - a).div_ceil(per_line);
     }
     u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
@@ -520,64 +627,122 @@ mod tests {
         assert_eq!(d.chunk_range(0x5000), None);
     }
 
-    /// Ожидаемое число строк в несчитанном чанке кода и данных.
-    const CODE_CHUNK: usize = (CHUNK / AVG_INSN_LEN) as usize;
+    /// Оценка числа строк для несчитанного чанка данных — константна
+    /// (16 байт/строка). Для кода — считается динамически по текущему
+    /// [`ListingDoc::avg_insn_len`], поэтому в тестах вычисляется рядом.
     const DATA_CHUNK: usize = (CHUNK / DATA_BYTES_PER_LINE) as usize;
+
+    fn code_chunk_at(d: &ListingDoc) -> usize {
+        // `estimated_lines` использует `div_ceil` — здесь тоже, иначе оценки
+        // соседа и хвоста разъезжаются на единицу при неделимом avg (например,
+        // 4096 / 3 = 1365.33 ⇒ 1366).
+        CHUNK.div_ceil(d.avg_insn_len().max(1)) as usize
+    }
 
     #[test]
     fn the_global_index_estimates_a_pending_chunk_from_its_span() {
         let mut d = doc();
+        // На старте калибровки нет — оценка идёт с базовой `AVG_INSN_LEN`.
+        assert_eq!(d.avg_insn_len(), AVG_INSN_LEN);
+        let code0 = code_chunk_at(&d);
         assert_eq!(
             d.line_count(),
-            CODE_CHUNK * 2 + DATA_CHUNK,
-            "two code chunks and one data chunk, all pending"
+            code0 * 2 + DATA_CHUNK,
+            "two code chunks and one data chunk, all pending",
         );
-        let p = d.line(CODE_CHUNK).expect("pending line");
+        let p = d.line(code0).expect("pending line");
         assert_eq!(p.kind, LineKind::Comment);
         assert_eq!(p.address, Some(0x2000), "the first line of a chunk carries its start");
         assert_eq!(p.comment.as_ref().map(|c| c.text.as_str()), Some("computing"));
+        let step = d.avg_insn_len();
         assert_eq!(
-            d.line(CODE_CHUNK + 4).unwrap().address,
-            Some(0x2000 + 4 * AVG_INSN_LEN),
-            "inside a pending chunk the address is estimated by the same average"
+            d.line(code0 + 4).unwrap().address,
+            Some(0x2000 + 4 * step),
+            "inside a pending chunk the address is estimated by the same average",
         );
 
         d.insert_chunk(0x1000, vec![header(0x1000), insn(0x1000, 2), insn(0x1002, 2)], vec![]);
+        // Чанк калибрует: 2 инструкции по 2 байта → avg = 2.
+        assert_eq!(d.avg_insn_len(), 2, "calibrated to the inserted chunk");
+        let code1 = code_chunk_at(&d);
         assert_eq!(
             d.line_count(),
-            3 + CODE_CHUNK + DATA_CHUNK,
-            "Σ over chunks: the computed one is exact, the rest estimated"
+            3 + code1 + DATA_CHUNK,
+            "Σ over chunks: the computed one is exact, the rest estimated with the new avg",
         );
         assert_eq!(d.line(0).unwrap().kind, LineKind::FunctionHeader);
         assert_eq!(d.line(2).unwrap().address, Some(0x1002));
         assert_eq!(d.line(3).unwrap().address, Some(0x2000), "pending after the computed chunk");
-        assert_eq!(d.line(3 + CODE_CHUNK).unwrap().address, Some(0x3000));
-        assert!(d.line(3 + CODE_CHUNK + DATA_CHUNK).is_none());
+        assert_eq!(d.line(3 + code1).unwrap().address, Some(0x3000));
+        assert!(d.line(3 + code1 + DATA_CHUNK).is_none());
 
         d.insert_chunk(0x3000, vec![data(0x3000, 16)], vec![]);
-        assert_eq!(d.line_count(), 3 + CODE_CHUNK + 1);
-        assert_eq!(d.line(3 + CODE_CHUNK).unwrap().kind, LineKind::Data);
+        assert_eq!(d.line_count(), 3 + code1 + 1);
+        assert_eq!(d.line(3 + code1).unwrap().kind, LineKind::Data);
     }
 
     #[test]
-    fn the_document_height_barely_moves_when_a_chunk_arrives() {
-        // Бегунок прокрутки читает `line_count()`: пока чанки подгружаются,
-        // высота должна шевелиться на проценты, а не в разы, иначе «дно»
-        // листинга уезжает при каждом приходе чанка.
+    fn an_evicted_chunk_keeps_its_known_line_count_so_neighbours_do_not_shift() {
+        // Прокрутка в самый низ и обратно: чанк был посчитан, потом уехал
+        // из LRU. При возврате его число строк должно совпасть с фактом,
+        // иначе индексы соседей уплывут и виджет прыгнет по адресу.
+        let mut d = ListingDoc::new(
+            vec![sec(".text", 0x0, CHUNK * (CHUNK_CACHE as u64 + 4), true)],
+            String::new(),
+        );
+        // Первый чанк с 800 инструкциями (нетипичный размер, оценка так не
+        // считала бы): вставили, замерили `line_of_addr` на его последнем
+        // адресе.
+        let lines: Vec<Line> = (0..800).map(|i| insn(i * 5, 5)).collect();
+        d.insert_chunk(0, lines, vec![]);
+        let last_line_before = d.line_of_addr(4090).unwrap();
+        // Заставим его вытеснить: наливаем ещё `CHUNK_CACHE + 1` чанков.
+        for i in 1..=(CHUNK_CACHE as u64 + 1) {
+            d.insert_chunk(i * CHUNK, vec![insn(i * CHUNK, 1)], vec![]);
+        }
+        assert!(!d.has_chunk(0), "the first chunk was evicted");
+        // После вытеснения `line_of_addr` того же адреса должен вернуть тот
+        // же номер строки — оценка живёт в `known_lines`.
+        let last_line_after = d.line_of_addr(4090).unwrap();
+        assert_eq!(
+            last_line_before, last_line_after,
+            "an evicted chunk's line count must survive: indices of its lines are stable",
+        );
+    }
+
+    #[test]
+    fn the_first_chunk_calibrates_the_document_and_further_chunks_barely_move_it() {
+        // Бегунок прокрутки читает `line_count()`. Пока калибровки нет,
+        // первый исполняемый чанк может заметно сдвинуть высоту (базовая
+        // оценка не совпала с правдой образа) — это разовое событие. Но
+        // **после** калибровки прибытие соседнего чанка того же образа
+        // (те же ~3 байта на инструкцию) сдвигает высоту на проценты, а не
+        // в разы: в этом и был визуальный «разъезд» листинга при прокрутке.
         let mut d = doc();
+        // Один общий образец: 4096 байт по 3 байта на инструкцию.
+        let make =
+            |base: u64| -> Vec<Line> { (0..CHUNK / 3).map(|i| insn(base + i * 3, 3)).collect() };
+        // Первый чанк калибрует средний. Дрейф — как получится: это шаг
+        // сходимости, не регресс.
+        d.insert_chunk(0x1000, make(0x1000), vec![]);
+        assert_eq!(d.avg_insn_len(), 3, "calibrated by the first chunk");
+        // Второй чанк того же образа приходит — оценка уже точная, дрейф
+        // считаем на нём.
         let before = d.line_count();
-        // Реальный чанк кода: 4096 байт по 3 байта на инструкцию.
-        let lines: Vec<Line> = (0..CHUNK / 3).map(|i| insn(0x1000 + i * 3, 3)).collect();
-        d.insert_chunk(0x1000, lines, vec![]);
+        d.insert_chunk(0x2000, make(0x2000), vec![]);
         let after = d.line_count();
         let drift = (after as f64 - before as f64).abs() / before as f64;
-        assert!(drift < 0.2, "height drifted {drift:.2} ({before} -> {after})");
+        assert!(drift < 0.05, "post-calibration drift {drift:.3} ({before} -> {after})");
     }
 
     #[test]
     fn line_of_addr_resolves_inside_an_instruction_and_none_outside_every_section() {
         let mut d = doc();
         d.insert_chunk(0x1000, vec![header(0x1000), insn(0x1000, 5), insn(0x1005, 2)], vec![]);
+        // 2 инструкции: 5 и 2 байта → калиброванная средняя = 3.
+        assert_eq!(d.avg_insn_len(), 3);
+        let step = d.avg_insn_len();
+        let code = code_chunk_at(&d);
         assert_eq!(d.line_of_addr(0x1000), Some(0), "an exact address lands on its first line");
         assert_eq!(d.line_of_addr(0x1003), Some(1), "inside the first instruction");
         assert_eq!(d.line_of_addr(0x1005), Some(2));
@@ -585,11 +750,11 @@ mod tests {
         assert_eq!(d.line_of_addr(0x1fff), Some(2), "past the last line: the line covering it");
         assert_eq!(d.line_of_addr(0x2000), Some(3), "the first line of the pending chunk");
         assert_eq!(
-            d.line_of_addr(0x2000 + 8 * AVG_INSN_LEN),
+            d.line_of_addr(0x2000 + 8 * step),
             Some(3 + 8),
-            "inside a pending chunk the line is estimated by the same average"
+            "inside a pending chunk the line is estimated by the same average",
         );
-        assert_eq!(d.line_of_addr(0x3fff), Some(3 + CODE_CHUNK + DATA_CHUNK - 1));
+        assert_eq!(d.line_of_addr(0x3fff), Some(3 + code + DATA_CHUNK - 1));
         assert_eq!(d.line_of_addr(0x4000), None, "end of the last section is outside");
         assert_eq!(d.line_of_addr(0x0800), None, "before every section");
         assert_eq!(d.line_of_addr(0x5000), None);
@@ -608,15 +773,39 @@ mod tests {
         }
         assert!(!d.has_chunk(0), "the first chunk was evicted");
         d.clear_chunks();
+        // `clear_chunks` сбрасывает и `known_lines`, и калибровку — оценка
+        // возвращается к базовой `AVG_INSN_LEN`.
+        assert_eq!(d.avg_insn_len(), AVG_INSN_LEN);
         seen.push(d.version());
+        let code = code_chunk_at(&d);
         assert_eq!(
             d.line_count(),
-            (CHUNK_CACHE + 4) * CODE_CHUNK,
-            "everything pending again, each chunk back to its estimate"
+            (CHUNK_CACHE + 4) * code,
+            "everything pending again, each chunk back to its estimate",
         );
         for w in seen.windows(2) {
             assert!(w[1] > w[0], "monotonic: {w:?}");
         }
+    }
+
+    #[test]
+    fn patch_line_comment_updates_the_line_and_bumps_version_immediately() {
+        // Виджет `egui-listing` кэширует построенные строки между кадрами и
+        // спрашивает `build_line` заново только на смене `version()`. Правка
+        // комментария обязана поднять версию сразу, иначе на экране висит
+        // старый текст до прихода нового чанка от воркера.
+        let mut d = doc();
+        d.insert_chunk(0x1000, vec![header(0x1000), insn(0x1000, 2), insn(0x1002, 2)], vec![]);
+        let v0 = d.version();
+        // Строка адреса — в чанке: комментарий переписан, версия растёт.
+        assert!(d.patch_line_comment(0x1002, "note"));
+        assert!(d.version() > v0);
+        let line = d.line(2).expect("the instruction line");
+        assert_eq!(line.comment.as_ref().map(|c| c.text.as_str()), Some("note"));
+        // Строка адреса — в несчитанном чанке: только бамп версии, без паники.
+        let v1 = d.version();
+        assert!(!d.patch_line_comment(0x2000, "later"));
+        assert!(d.version() > v1);
     }
 
     #[test]
@@ -675,15 +864,17 @@ mod tests {
     fn an_empty_computed_chunk_still_reads_as_its_stub_line() {
         // Пустой посчитанный чанк занимает одну строку индекса — и `line()`
         // должна её отдать, а не `None`: виджет спрашивает каждую строку
-        // `0..line_count()`.
+        // `0..line_count()`. Соседи оценены по актуальному `avg_insn_len`
+        // (пустой чанк калибровку не меняет — в нём нет инструкций).
         let mut d = doc();
         d.insert_chunk(0x2000, vec![], vec![]);
         assert!(d.has_chunk(0x2000));
-        assert_eq!(d.line_count(), CODE_CHUNK + 1 + DATA_CHUNK, "the empty chunk is one line");
-        let l = d.line(CODE_CHUNK).expect("the stub of an empty computed chunk");
+        let code = code_chunk_at(&d);
+        assert_eq!(d.line_count(), code + 1 + DATA_CHUNK, "the empty chunk is one line");
+        let l = d.line(code).expect("the stub of an empty computed chunk");
         assert_eq!(l.kind, LineKind::Comment);
         assert_eq!(l.address, Some(0x2000));
-        assert_eq!(d.line_of_addr(0x2010), Some(CODE_CHUNK));
+        assert_eq!(d.line_of_addr(0x2010), Some(code));
     }
 
     fn block_label(addr: u64) -> Line {
@@ -743,25 +934,28 @@ mod tests {
             vec![sec(".text", 0x1000, 0x5000, true), sec(".data", 0x9000, 0xa000, false)],
             "computing".into(),
         );
-        // Всё несчитано: каждый кодовый чанк — `CODE_CHUNK` строк. Строки
+        // Всё несчитано: оценка кода — по базовой `AVG_INSN_LEN`. Строки
         // внутри второго чанка → он сам плюс соседи 0x1000 и 0x3000.
-        assert_eq!(d.chunks_for_lines(CODE_CHUNK..CODE_CHUNK + 2), vec![0x1000, 0x2000, 0x3000]);
-        // Посчитанные не просятся, даже как соседи.
+        let code0 = code_chunk_at(&d);
+        assert_eq!(d.chunks_for_lines(code0..code0 + 2), vec![0x1000, 0x2000, 0x3000]);
+        // Посчитанные не просятся, даже как соседи. Оба чанка калибруют
+        // avg = 2 → соседние оценки пересчитываются.
         d.insert_chunk(0x2000, (0..4).map(|i| insn(0x2000 + i * 2, 2)).collect(), vec![]);
         d.insert_chunk(0x1000, vec![insn(0x1000, 2)], vec![]);
+        let code = code_chunk_at(&d);
         // Строки: 0 → 0x1000; 1..5 → 0x2000; 5.. → 0x3000 (оценка), далее
         // 0x4000 и 0x9000.
         assert_eq!(d.chunks_for_lines(1..3), vec![0x3000], "only the uncomputed neighbour");
         assert_eq!(d.chunks_for_lines(5..6), vec![0x3000, 0x4000], "the chunk and its neighbour");
         assert_eq!(
-            d.chunks_for_lines(5 + CODE_CHUNK..6 + CODE_CHUNK),
+            d.chunks_for_lines(5 + code..6 + code),
             vec![0x3000, 0x4000, 0x9000],
-            "the next estimated chunk and both neighbours"
+            "the next estimated chunk and both neighbours",
         );
         assert_eq!(
-            d.chunks_for_lines(5 + 2 * CODE_CHUNK..6 + 2 * CODE_CHUNK),
+            d.chunks_for_lines(5 + 2 * code..6 + 2 * code),
             vec![0x4000, 0x9000],
-            "the hole is not a chunk"
+            "the hole is not a chunk",
         );
         assert!(d.chunks_for_lines(0..1).is_empty(), "the one neighbour (0x2000) is computed");
         let end = d.line_count();

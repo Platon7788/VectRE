@@ -1289,6 +1289,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-graph"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+ "emath",
+ "epaint",
+ "foldhash 0.2.0",
+ "smallvec",
+ "smol_str 0.3.6",
+]
+
+[[package]]
 name = "egui-listing"
 version = "0.1.0"
 dependencies = [
@@ -1321,11 +1334,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-theme"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "image",
+]
+
+[[package]]
+name = "egui-theme-kit"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-graph",
+ "egui-listing",
+ "egui-theme",
+ "egui-theme-night-rider",
+ "egui-vtable",
+]
+
+[[package]]
+name = "egui-theme-night-rider"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-theme",
+]
+
+[[package]]
 name = "egui-vtable"
 version = "0.1.0"
 dependencies = [
  "egui",
  "egui-mods-core",
+ "emath",
+ "epaint",
+ "foldhash 0.2.0",
+]
+
+[[package]]
+name = "egui-vtree"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-mods-core",
+ "egui-vtable",
  "emath",
  "epaint",
  "foldhash 0.2.0",
@@ -5744,6 +5797,8 @@ name = "vect-theme"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-theme",
+ "egui-theme-night-rider",
 ]
 
 [[package]]
@@ -5760,9 +5815,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "egui",
+ "egui-graph",
  "egui-listing",
  "egui-modal",
+ "egui-theme-kit",
  "egui-vtable",
+ "egui-vtree",
  "egui-wgpu",
  "egui-window",
  "egui-winit",

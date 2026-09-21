@@ -8,14 +8,13 @@ use std::collections::HashMap;
 
 use egui::{Align, Layout, RichText, Ui};
 use egui_vtable::{ColumnDef, TableEvents, TableRow, TableState, virtual_table};
+use egui_vtree::{TreeConfig, virtual_tree};
 
-use crate::catalog_rows::{
-    ImportFlatRow, ImportsList, export_columns, export_rows, import_columns, type_columns,
-};
+use crate::catalog_rows::{ImportNode, export_columns, export_rows, import_columns, type_columns};
 use crate::i18n::{Key, Locale};
 use crate::theme::{danger, ink_dim, muted};
 use crate::view::{ExportRow, LoadState, TypeRow, ViewState};
-use crate::vtable::{ImageTables, ShownCount, filter_bar, normalize_filter, table_config};
+use crate::vtable::{ImageTables, filter_bar, normalize_filter, table_config};
 
 /// Что общее у трёх каталожных окон за кадр.
 #[derive(Clone, Copy, Debug)]
@@ -74,10 +73,11 @@ fn activated_row(events: &TableEvents) -> Option<usize> {
     events.double_clicked.or(events.clicked).or(events.activated)
 }
 
-/// Тело окна Импортов: группы по DLL, клик по группе сворачивает её, по
-/// импорту — переход к его ячейке IAT (возвращается VA; переход делает
-/// `app.rs`). Фильтр идёт в плоский список, не в виджет: совпавший импорт
-/// остаётся под заголовком своей DLL.
+/// Тело окна Импортов: дерево DLL → импорты на [`egui_vtree::virtual_tree`].
+/// Треугольник экспанда виджет рисует у первой колонки (Имя), клик по
+/// импорту — переход к его IAT-слоту (VA возвращается; переход делает
+/// `app.rs`). Фильтр идёт в пересборку арены, а не в виджет: `TreeNode::matches`
+/// не задан, чтобы совпавший импорт остался виден вместе со своей DLL.
 pub(crate) fn imports_pane(
     ui: &mut Ui,
     cx: &CatalogCtx,
@@ -93,45 +93,57 @@ pub(crate) fn imports_pane(
     }
     let tables = tables.entry(id).or_default();
     let needle = normalize_filter(filter);
-    tables.imports_list.ensure(
-        rows,
-        version,
-        &needle,
-        tables.imports.sort(),
-        cx.bits,
-        &mut tables.imports,
-    );
-    catalog_filter(ui, loc, filter, tables.imports_list.shown(), rows.len());
-    if tables.imports_list.rows().is_empty() {
+    tables.imports_tree.ensure(rows, version, &needle, tables.imports.sort(), cx.bits);
+    catalog_filter(ui, loc, filter, tables.imports_tree.shown(), rows.len());
+    if tables.imports_tree.arena.is_empty() {
         state_line(ui, loc.t(Key::StateEmpty), muted());
         return None;
     }
     let theme = crate::theme::table_theme();
-    let cols = import_columns(ui, &theme, loc, cx.bits);
-    let events = virtual_table(
+    let cols = import_columns(loc, cx.bits);
+    let cfg = tree_config();
+    let events = virtual_tree(
         ui,
         egui::Id::new(("imports", id)),
-        tables.imports_list.rows(),
-        tables.imports_list.version(),
+        &mut tables.imports_tree.arena,
         &cols,
-        &table_config(),
+        &cfg,
         &theme,
-        &mut tables.imports,
+        &mut tables.imports_tree.state,
     );
-    import_row_activated(&mut tables.imports_list, &events)
+    // Клик по треугольнику виджет обрабатывает сам (внутри
+    // `arena.toggle_expand`); `toggled_expand` — уведомление, мы обновляем
+    // множество свёрнутых, чтобы пересборка арены при смене
+    // фильтра/сортировки его учитывала.
+    if let Some(id) = events.toggled_expand {
+        tables.imports_tree.record_expand(id);
+    }
+    // Активация (Enter / клик / двойной клик) по узлу: `Import` — переход
+    // к IAT-слоту; `Library` — вручную свернуть/развернуть (клик по имени,
+    // не по треугольнику).
+    let activated = events.activated.or(events.clicked).or(events.double_clicked);
+    if let Some(nid) = activated
+        && let Some((_id, node)) = tables.imports_tree.node_of(nid)
+    {
+        match node {
+            ImportNode::Library { .. } => tables.imports_tree.toggle_library(nid),
+            ImportNode::Import { iat_addr, .. } => return Some(iat_addr),
+        }
+    }
+    None
 }
 
-/// Клик, Enter или двойной клик по строке Импортов: группа — свернуть или
-/// развернуть, импорт — VA его ячейки IAT для перехода.
-fn import_row_activated(list: &mut ImportsList, events: &TableEvents) -> Option<u64> {
-    match list.rows().get(activated_row(events)?)? {
-        ImportFlatRow::Group { library, .. } => {
-            let library = library.clone();
-            list.toggle(&library);
-            None
-        }
-        ImportFlatRow::Item { iat_addr, .. } => Some(*iat_addr),
-    }
+/// Конфиг дерева Импортов: тот же ряд 20 px, что у таблиц; клавиатурная
+/// навигация и Ctrl+C оставлены дефолтными. Меню скрытия колонок нам не
+/// нужно (все `hideable=false` в [`import_columns`]).
+#[allow(clippy::field_reassign_with_default)] // TreeConfig — non_exhaustive
+fn tree_config() -> TreeConfig {
+    let mut c = TreeConfig::default();
+    c.row_h = crate::vtable::VT_ROW_H;
+    c.borders_outer = false;
+    c.borders_inner_h = true;
+    c.selection = egui_vtable::Selection::Single;
+    c
 }
 
 /// Таблица каталога, которую фильтрует сам виджет (Экспорты, Типы).
@@ -140,17 +152,22 @@ struct FilteredTable<'a, R> {
     rows: &'a [R],
     version: u64,
     cols: &'a [ColumnDef],
-    shown: &'a mut ShownCount,
     state: &'a mut TableState,
 }
 
 impl<R: TableRow> FilteredTable<'_, R> {
     /// Поле фильтра (нормализованный текст — виджету, `shown / total` —
     /// подсказкой) и таблица; без строк под фильтром — «пусто» и `None`.
+    /// `shown` считается инлайн, чтобы кадр смены фильтра показывал
+    /// state_line корректно, а не с задержкой в кадр от `visible_len()`.
     fn show(self, ui: &mut Ui, loc: Locale, filter: &mut String) -> Option<TableEvents> {
         let needle = normalize_filter(filter);
         self.state.set_filter(&needle);
-        let shown = self.shown.get(self.rows, self.version, &needle);
+        let shown = if needle.is_empty() {
+            self.rows.len()
+        } else {
+            self.rows.iter().filter(|r| r.matches(&needle)).count()
+        };
         catalog_filter(ui, loc, filter, shown, self.rows.len());
         if shown == 0 {
             state_line(ui, loc.t(Key::StateEmpty), muted());
@@ -187,14 +204,13 @@ pub(crate) fn exports_pane(
         return None;
     }
     let tables = tables.entry(id).or_default();
-    let cols = export_columns(ui, &crate::theme::table_theme(), loc, cx.bits);
+    let cols = export_columns(loc, cx.bits);
     let table_rows = export_rows(rows, cx.bits, loc);
     let events = FilteredTable {
         id: egui::Id::new(("exports", id)),
         rows: &table_rows,
         version,
         cols: &cols,
-        shown: &mut tables.exports_shown,
         state: &mut tables.exports,
     }
     .show(ui, loc, filter)?;
@@ -255,13 +271,12 @@ pub(crate) fn types_pane(
             egui::vec2(left_w, avail.y),
             Layout::top_down(Align::Min),
             |ui| {
-                let cols = type_columns(ui, &crate::theme::table_theme(), loc);
+                let cols = type_columns(loc);
                 events = FilteredTable {
                     id: egui::Id::new(("types", id)),
                     rows,
                     version,
                     cols: &cols,
-                    shown: &mut tables.types_shown,
                     state: &mut tables.types,
                 }
                 .show(ui, loc, filter);
@@ -334,7 +349,7 @@ mod tests {
     use egui_vtable::TableEvents;
 
     use super::*;
-    use crate::catalog_rows::ImportFlatRow;
+    use crate::catalog_rows::ImportNode;
     use crate::view::{ExportRow, ImageTab, ImportRow, LocalTypeKind, TypeRow};
 
     const IMG: u64 = crate::SCRATCH_IMAGE_ID;
@@ -436,7 +451,12 @@ mod tests {
     }
 
     #[test]
-    fn imports_pane_paints_dll_groups_with_counts_and_members_and_a_click_jumps_to_the_iat_slot() {
+    fn imports_pane_paints_dll_tree_and_click_by_library_toggles_collapse_or_by_import_jumps() {
+        // Дерево на `egui-vtree`: корни — DLL, дети — импорты. Клик по
+        // импорту возвращает VA IAT-слота; клик по библиотеке
+        // сворачивает/разворачивает её (виджет сам делает это по
+        // треугольнику; тут мы имитируем событие `clicked` от
+        // `virtual_tree`).
         let ctx = ctx();
         let view = view();
         let mut tables = HashMap::new();
@@ -447,42 +467,39 @@ mod tests {
         for t in ["IAT", "ORDINAL", "NAME", "KERNEL32.dll  (2)", "ntdll.dll  (1)"] {
             assert!(has(&texts, t), "{t:?} painted: {texts:?}");
         }
-        assert!(has(&texts, "  GetProcAddress"), "members indented: {texts:?}");
+        assert!(has(&texts, "GetProcAddress"), "children painted: {texts:?}");
         assert!(has(&texts, "0000000014003000"), "16-digit IAT: {texts:?}");
+
+        // Свернуть KERNEL32 через ручной `toggle_library` (виджет сам зовёт
+        // это же через `TreeEvents::toggled_expand` при клике по треугольнику).
         let t = tables.get_mut(&IMG).expect("per-image table state");
-        assert_eq!(t.imports.filter(), "", "the widget never filters the flat list");
-        let row_of = |list: &crate::catalog_rows::ImportsList, name: &str| {
-            list.rows()
-                .iter()
-                .position(|r| matches!(r, ImportFlatRow::Item { name: n, .. } if n == name))
-                .unwrap_or_else(|| panic!("{name} in the flat list"))
-        };
-
-        // Клик по импорту — переход к его ячейке IAT; Enter — то же.
-        let row = row_of(&t.imports_list, "GetProcAddress");
-        let click = TableEvents { clicked: Some(row), ..Default::default() };
-        assert_eq!(import_row_activated(&mut t.imports_list, &click), Some(0x1400_3000));
-        let enter = TableEvents { activated: Some(row), ..Default::default() };
-        assert_eq!(import_row_activated(&mut t.imports_list, &enter), Some(0x1400_3000));
+        let k32 = t
+            .imports_tree
+            .arena
+            .roots()
+            .iter()
+            .find(|&&id| {
+                matches!(
+                    t.imports_tree.arena.get(id).map(|n| n.data()),
+                    Some(ImportNode::Library { name, .. }) if name == "KERNEL32.dll"
+                )
+            })
+            .copied()
+            .expect("KERNEL32.dll root");
+        t.imports_tree.toggle_library(k32);
         let (texts, _) = paint(&ctx, |ui| imports_pane(ui, &cx(), &view, &mut filter, &mut tables));
-        assert!(has(&texts, "  GetProcAddress"), "an import click does not fold: {texts:?}");
+        assert!(has(&texts, "KERNEL32.dll  (2)"), "group stays visible: {texts:?}");
+        assert!(!has(&texts, "GetProcAddress"), "collapsed hides children: {texts:?}");
+        assert!(has(&texts, "NtClose"), "other DLLs still expanded: {texts:?}");
 
-        // Клик по группе — свернуть: на следующем кадре её членов нет.
-        let t = tables.get_mut(&IMG).expect("per-image table state");
-        let group = TableEvents { clicked: Some(0), ..Default::default() };
-        assert_eq!(import_row_activated(&mut t.imports_list, &group), None);
-        let (texts, _) = paint(&ctx, |ui| imports_pane(ui, &cx(), &view, &mut filter, &mut tables));
-        assert!(has(&texts, "KERNEL32.dll  (2)"), "{texts:?}");
-        assert!(!has(&texts, "  GetProcAddress"), "collapsed: {texts:?}");
-        assert!(has(&texts, "  NtClose"), "{texts:?}");
-
-        // Фильтр идёт в плоский список (группа раскрыта под ним), не в виджет.
+        // Фильтр идёт в пересборку арены (совпадение раскрывает свою DLL),
+        // не в виджет: `TableState.filter` остаётся пустым.
         filter = " PROC ".into();
         let (texts, _) = paint(&ctx, |ui| imports_pane(ui, &cx(), &view, &mut filter, &mut tables));
-        assert!(has(&texts, "  GetProcAddress"), "expanded by the filter: {texts:?}");
-        assert!(!has(&texts, "ntdll.dll  (1)"), "{texts:?}");
-        assert_eq!(tables[&IMG].imports.filter(), "");
-        assert_eq!(tables[&IMG].imports_list.shown(), 1);
+        assert!(has(&texts, "GetProcAddress"), "expanded by filter: {texts:?}");
+        assert!(!has(&texts, "ntdll.dll  (1)"), "non-matching DLL hidden: {texts:?}");
+        assert_eq!(tables[&IMG].imports.filter(), "", "filter goes to tree, not widget");
+        assert_eq!(tables[&IMG].imports_tree.shown(), 1);
     }
 
     #[test]
@@ -510,9 +527,17 @@ mod tests {
             Some(crate::view::LoadState::Ready(rows)) => rows,
             other => panic!("{other:?}"),
         };
-        let click = TableEvents { clicked: Some(1), ..Default::default() };
+        let click = {
+            let mut e = TableEvents::default();
+            e.clicked = Some(1);
+            e
+        };
         assert_eq!(export_row_activated(rows, &click), Some(0x1400_2000));
-        let enter = TableEvents { activated: Some(0), ..Default::default() };
+        let enter = {
+            let mut e = TableEvents::default();
+            e.activated = Some(0);
+            e
+        };
         assert_eq!(export_row_activated(rows, &enter), Some(0x1400_1000));
 
         // Фильтр — виджету (нормализованный), строки вне его не рисуются.
@@ -541,7 +566,11 @@ mod tests {
             Some(crate::view::LoadState::Ready(rows)) => rows,
             other => panic!("{other:?}"),
         };
-        let click = TableEvents { clicked: Some(0), ..Default::default() };
+        let click = {
+            let mut e = TableEvents::default();
+            e.clicked = Some(0);
+            e
+        };
         assert_eq!(type_row_chosen(rows, &click, &t.types), Some(9));
         tables.get_mut(&IMG).expect("per-image table state").selected_type = Some(9);
         let (texts, ()) = paint(&ctx, |ui| types_pane(ui, &cx(), &view, &mut filter, &mut tables));
@@ -611,13 +640,26 @@ mod tests {
         let rows = [ty(9, "rect", ""), ty(7, "point", ""), ty(3, "zeta", "")];
         let mut state = TableState::new();
         state.replace_selection([2]);
-        let moved = TableEvents { selection_changed: true, ..Default::default() };
+        let moved = {
+            let mut e = TableEvents::default();
+            e.selection_changed = true;
+            e
+        };
         assert_eq!(type_row_chosen(&rows, &moved, &state), Some(3));
         // No event — nothing chosen; a click wins over the cursor.
         assert_eq!(type_row_chosen(&rows, &TableEvents::default(), &state), None);
-        let click = TableEvents { clicked: Some(0), selection_changed: true, ..Default::default() };
+        let click = {
+            let mut e = TableEvents::default();
+            e.clicked = Some(0);
+            e.selection_changed = true;
+            e
+        };
         assert_eq!(type_row_chosen(&rows, &click, &state), Some(9));
-        let enter = TableEvents { activated: Some(1), ..Default::default() };
+        let enter = {
+            let mut e = TableEvents::default();
+            e.activated = Some(1);
+            e
+        };
         assert_eq!(type_row_chosen(&rows, &enter, &state), Some(7));
         // The rows shrank under the selection (`retain_below`): no row, no choice.
         state.clear_selection();

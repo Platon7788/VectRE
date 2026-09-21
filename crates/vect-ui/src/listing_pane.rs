@@ -132,6 +132,12 @@ impl App {
             && let Some(addr) = c.address
             && self.view.set_comment(image_id, addr, &c.text)
         {
+            // Комментарий пропатчен в overlay проекта; в чанке документа —
+            // тоже, с немедленным бампом `version()`, иначе кэш строк
+            // виджета покажет старый текст до прихода нового чанка.
+            if let Some(doc) = self.docs.get_mut(&image_id) {
+                doc.patch_line_comment(addr, &c.text);
+            }
             self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
         }
         if let Some(t) = ev.follow_failed {

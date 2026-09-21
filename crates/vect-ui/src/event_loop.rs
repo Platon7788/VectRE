@@ -714,9 +714,14 @@ mod tests {
 
     #[test]
     fn ground_clear_is_opaque_nxt_dark() {
+        // Проверяем, что цвет очистки берётся из активной палитры
+        // (Night Rider), а не хардкод-литерал. R-канал читается из того же
+        // источника — тогда переключение пака автоматически подхватывается
+        // тестом.
         let c = ground_clear_color();
         assert_eq!(c.a, 1.0);
-        assert!((c.r - 47.0 / 255.0).abs() < 1e-9);
+        let expected_r = f64::from(vect_theme::NXT_DARK.ground.0) / 255.0;
+        assert!((c.r - expected_r).abs() < 1e-9);
     }
 
     #[test]

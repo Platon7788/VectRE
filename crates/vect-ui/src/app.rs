@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::sample_probe::{self, SampleProbe};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetText,
+    ScrollArea, Sense, Stroke, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
@@ -31,13 +31,12 @@ use crate::settings::{self, Settings};
 use crate::sound::{Cue, Sound};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
-    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection,
-    surface, warn,
+    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, surface, warn,
 };
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
 use crate::tools::CatalogCtx;
-use crate::view::{FunctionRow, HexRow, LoadState, ViewState, is_scratch, layout_cfg};
+use crate::view::{FunctionRow, HexRow, LoadState, ViewState, is_scratch};
 use crate::vtable::{ImageTables, SegmentRow, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, Worker};
@@ -46,7 +45,7 @@ use egui_material_icons::icons::{
     ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
 use egui_modal::{ButtonKind, Modal, ModalIcon};
-use egui_vtable::{TableEvents, virtual_table};
+use egui_vtable::{TableEvents, TableRow, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -252,6 +251,12 @@ pub struct App {
     toasts: ToastState,
     /// Звуковые сигналы; устройство открывается при первом из них.
     sound: Sound,
+    /// Фон-канвас пака Night Rider (тайлинговый hex `#3A4E68`): загружается
+    /// один раз в первом кадре из [`egui_theme_night_rider::PACK`] и рисуется
+    /// в фоне окна каждый кадр. `None` — ещё не пробовали загрузить (первый
+    /// кадр ещё не пришёл), `Some(Err)` — ошибка декодирования (в бинарнике
+    /// он всегда валиден, поэтому реально попадает только `Some(Ok)`).
+    canvas: Option<Result<egui_theme_kit::Canvas, String>>,
 }
 
 fn format_bytes(n: u64) -> String {
@@ -347,6 +352,8 @@ impl App {
             error: None,
             toasts: ToastState::default(),
             sound: Sound::new(),
+            // Загрузим в первом же кадре — здесь нет `Context`.
+            canvas: None,
         }
     }
 
@@ -402,6 +409,7 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
         self.poll_worker();
         self.request_missing();
+        self.paint_backdrop(ui);
         match self.phase {
             Phase::Splash => {
                 self.splash(ui);
@@ -409,6 +417,31 @@ impl App {
             }
             Phase::Main => self.main(ui),
         }
+    }
+
+    /// Тайлинговый фон-канвас пака под всем окном. Загружается лениво в
+    /// первом кадре из [`egui_theme_kit::default_pack`] (в реестре у нас
+    /// один пак — Night Rider) и рисуется поверх wgpu-clear в собственном
+    /// фоновом слое. Панели c прозрачным Frame показывают его; панели c
+    /// сплошным `ground()` — закрывают: там канвас не нужен (карточка).
+    fn paint_backdrop(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx();
+        if self.canvas.is_none() {
+            self.canvas = egui_theme_kit::Canvas::from_pack(ctx, egui_theme_kit::default_pack());
+            match &self.canvas {
+                Some(Ok(c)) => tracing::info!("canvas loaded, size {:?}", c.size()),
+                Some(Err(e)) => tracing::warn!("canvas load failed: {e}"),
+                None => tracing::warn!("pack has no canvas_png"),
+            }
+        }
+        let Some(Ok(canvas)) = &self.canvas else {
+            return;
+        };
+        // Рисуем в painter корневого Ui: он попадает в основной frame-list
+        // раньше, чем панели вызывают свой show. Панели с прозрачным Frame
+        // (`Frame::NONE`) не рисуют фон и оставляют канвас видимым; панели
+        // с `ground()` заливкой закрывают его.
+        canvas.paint(ui.painter(), ui.max_rect());
     }
 
     fn splash(&mut self, ui: &mut Ui) {
@@ -803,9 +836,13 @@ impl App {
             None => locale.t(Key::PaneGraph).to_owned(),
         };
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        // Состояние CFG-графа — то же, что у панели `Pane::Graph`: одна
+        // «камера» на образ, окно и панель показывают один и тот же вид.
+        let state =
+            self.view.current_tab().map(|id| &mut self.tables.entry(id).or_default().cfg_graph);
         tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
             .show(&ctx, |ui| {
-                graph_pane(ui, &self.view, locale, &mut click, analysis_open);
+                cfg_graph_pane(ui, &self.view, locale, &mut click, analysis_open, state);
             });
         if let Some(start) = click {
             self.view.select_graph_block(start);
@@ -875,13 +912,21 @@ impl App {
         }
     }
 
+    /// Окно Перекрёстки: Flow-граф на `egui-graph`. Центр — текущая
+    /// функция, слева `xrefs_to` (кто её вызывает), справа `xrefs_from`
+    /// (кого вызывает она). Клик по любому узлу — переход к функции
+    /// (`select_function` + `focus_current_function`). Manual layout,
+    /// направление LeftRight — читается по стрелкам «слева→в центр→справа».
     fn show_xrefs(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         if !self.xrefs_open {
             return;
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut clicked = None;
+        let mut clicked_addr: Option<u64> = None;
+        // Состояние графа — на образ (как у CFG-панели).
+        let image_id = self.view.current_tab();
+        let current_row = self.view.current_row().cloned();
         tool_window(
             "vect_xrefs_v1",
             locale.t(Key::XrefsHeader),
@@ -897,18 +942,60 @@ impl App {
                 ui.label(RichText::new(err).color(danger()));
             }
             Some(LoadState::Ready(snap)) => {
-                let from = snap.xrefs_from.clone();
-                let to = snap.xrefs_to.clone();
-                ui.columns(2, |cols| {
-                    xref_side(&mut cols[0], locale.t(Key::XrefsFrom), &from, &mut clicked);
-                    xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
-                });
+                let Some(row) = current_row.as_ref() else {
+                    ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
+                    return;
+                };
+                if snap.xrefs_from.is_empty() && snap.xrefs_to.is_empty() {
+                    ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
+                    return;
+                }
+                let name = if row.name.is_empty() {
+                    format!("sub_{:X}", row.addr)
+                } else {
+                    row.name.clone()
+                };
+                let g = crate::graph::xref_flow_graph(
+                    &name,
+                    row.addr,
+                    &snap.xrefs_from,
+                    &snap.xrefs_to,
+                );
+                let theme = crate::graph::graph_theme();
+                let cfg = egui_graph::GraphConfig::default();
+                let state = image_id.map(|id| &mut self.tables.entry(id).or_default().xref_graph);
+                if let Some(state) = state {
+                    let events = egui_graph::graph_view(
+                        ui,
+                        egui::Id::new(("xrefs", image_id.unwrap_or(0))),
+                        &g,
+                        &cfg,
+                        &theme,
+                        state,
+                    );
+                    if let Some(id) = events.clicked
+                        && let Some(node) = g.node(id)
+                    {
+                        clicked_addr = Some(node.payload);
+                    }
+                    if let Some(id) = events.activated
+                        && let Some(node) = g.node(id)
+                    {
+                        clicked_addr = Some(node.payload);
+                    }
+                }
             }
         });
-        if let Some(rva) = clicked
-            && self.view.select_function(rva)
-        {
-            self.focus_current_function();
+        if let Some(addr) = clicked_addr {
+            let rva =
+                self.view.current_image().map_or(addr, |img| crate::view::rva_of(addr, img.base));
+            if self.view.select_function(rva) {
+                self.focus_current_function();
+            } else {
+                // Функция не найдена (сторонний адрес) — просто перепрыгнем
+                // листингом.
+                self.listing_goto(addr);
+            }
         }
     }
 
@@ -1444,9 +1531,7 @@ impl App {
         // Sample tabs only appear once an image/project is open. Until then
         // show a quiet home — not empty Listing/Graph/C/Hex with "computing".
         if self.view.images().is_empty() {
-            egui::CentralPanel::default()
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.empty_home(ui));
+            egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| self.empty_home(ui));
             return;
         }
         // Раскладка по макету владельца (2026-09-18): верхние ряды — вкладки,
@@ -1459,17 +1544,20 @@ impl App {
             style.interaction.resize_grab_radius_side = SPLIT_GRAB_RADIUS;
             style.interaction.resize_grab_radius_corner = 10.0;
         }
+        // Верхние ряды тулбаров/вкладок/навигатора — прозрачные (`Frame::NONE`),
+        // чтобы под ними был виден фон-канвас пака (`paint_backdrop`). Их
+        // собственная графика (чипы, вкладки, кнопки) — сама себя рисует.
         egui::Panel::top("tabs_row")
             .show_separator_line(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .frame(Frame::NONE)
             .show(ui, |ui| self.image_tabs(ui));
         egui::Panel::top("nav_row")
             .show_separator_line(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .frame(Frame::NONE)
             .show(ui, |ui| self.paint_ida_strip(ui));
         egui::Panel::top("tools_row")
             .show_separator_line(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .frame(Frame::NONE)
             .show(ui, |ui| self.paint_tools_strip(ui));
 
         // Колонка без собственной рамки и без линии-разделителя: рамки — у
@@ -1487,8 +1575,11 @@ impl App {
             .min_size(320.0 + gap)
             .show_separator_line(false)
             .frame(
-                Frame::new()
-                    .fill(ground())
+                // Прозрачно: сами блоки Сегменты/Функции внутри — с рамкой и
+                // своим фоном (`pane_box` + `TableTheme.bg`). Фон-канвас пака
+                // виден в промежутках между блоками и между колонкой и
+                // контентом (`LEFT_GAP`).
+                Frame::NONE
                     .inner_margin(Margin {
                         left: LEFT_PAD,
                         right: 0,
@@ -1509,7 +1600,7 @@ impl App {
         // сами плитки внешней обводки не рисуют (egui_tiles — только превью
         // перетаскивания, Листинг — рамка без штриха), линии не двоятся.
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(ground()).inner_margin(Margin {
+            .frame(Frame::NONE.inner_margin(Margin {
                 left: 0,
                 right: LEFT_PAD,
                 top: LEFT_PAD,
@@ -1770,7 +1861,7 @@ impl App {
         let rows: Vec<SegmentRow<'_>> =
             sections.iter().map(|section| SegmentRow { section, bits }).collect();
         let theme = crate::theme::table_theme();
-        let cols = crate::vtable::segment_columns(ui, &theme, loc, bits);
+        let cols = crate::vtable::segment_columns(loc, bits);
         // Ни фильтра, ни сортировки — индекс тождественный, версии строк не нужно.
         let events = virtual_table(
             ui,
@@ -2156,7 +2247,16 @@ impl App {
                     tables.functions.set_filter(&filter);
                     tables.synced_rva = None;
                 }
-                let shown = tables.functions_shown.get(rows, rows_version, &filter);
+                // Сколько строк проходит фильтр — считаем инлайн:
+                // `matches(needle)` дёшев (contains по имени + hex), а
+                // индекс виджета обновляется на кадр позже — этой задержки
+                // хватает, чтобы `if shown == 0` в момент смены фильтра
+                // показал таблицу пустой на один кадр вместо state_line.
+                let shown = if filter.is_empty() {
+                    rows.len()
+                } else {
+                    rows.iter().filter(|r| r.matches(&filter)).count()
+                };
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
                 let field = crate::vtable::filter_bar(
@@ -2185,7 +2285,7 @@ impl App {
                     // A8 и A11). Ключ индекса — версия списка: снимки её не
                     // трогают, и автоанализ таблицу не пересортировывает.
                     let theme = crate::theme::table_theme();
-                    let cols = crate::vtable::function_columns(ui, &theme, loc, bits);
+                    let cols = crate::vtable::function_columns(loc, bits);
                     events = Some((
                         image_id,
                         virtual_table(
@@ -2259,7 +2359,16 @@ impl App {
             Some(LoadState::Ready(rows)) => rows,
             _ => &[],
         };
-        let listing = image_id.map(|id| &mut self.tables.entry(id).or_default().listing);
+        // Каждая панель тянет своё состояние из `ImageTables`; три поля
+        // структуры разделяются одним split-borrow, компилятор проверит
+        // непересечение.
+        let (listing, cfg_graph) = match image_id {
+            Some(id) => {
+                let t = self.tables.entry(id).or_default();
+                (Some(&mut t.listing), Some(&mut t.cfg_graph))
+            }
+            None => (None, None),
+        };
         let mut behavior = PaneBehavior {
             view: &self.view,
             locale,
@@ -2274,6 +2383,7 @@ impl App {
             progress,
             xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
             listing,
+            cfg_graph,
             listing_out: None,
         };
         self.tiles.ui(&mut behavior, ui);
@@ -3298,6 +3408,10 @@ struct PaneBehavior<'a> {
     progress: Option<(u64, u64)>,
     xrefs: Option<&'a XrefCache>,
     listing: Option<&'a mut egui_listing::ListingState>,
+    /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
+    /// живут в отдельном tool-окне и берут своё состояние прямо из
+    /// `ImageTables`, здесь не пробрасывается.
+    cfg_graph: Option<&'a mut egui_graph::GraphState>,
     /// События листинга за кадр — разбирает `App::on_listing_frame`.
     listing_out: Option<PaneOutput>,
 }
@@ -3379,12 +3493,13 @@ impl Behavior<Pane> for PaneBehavior<'_> {
             }
             Pane::Graph => {
                 Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    graph_pane(
+                    cfg_graph_pane(
                         ui,
                         self.view,
                         self.locale,
                         &mut self.click_graph,
                         self.analysis_open,
+                        self.cfg_graph.as_deref_mut(),
                     )
                 });
             }
@@ -3664,20 +3779,16 @@ fn c_body_only(c: &str, header_lines: u32) -> &str {
     rest
 }
 
-const CFG_NODE_W: f32 = 280.0;
-const CFG_LINE_H: f32 = 14.0;
-const CFG_NODE_PAD: f32 = 6.0;
-const CFG_GAP_X: f32 = 48.0;
-const CFG_GAP_Y: f32 = 28.0;
-const CFG_MARGIN: f32 = 12.0;
-const CFG_MAX_LINES: usize = 12;
-
-fn graph_pane(
+/// Панель CFG на `egui-graph`: раскладка Sugiyama + ортогональный роутинг
+/// рёбер, LOD, миникарта, пульсация пути. Клик по строке блока — переход
+/// листинга (внешний `listing_goto` через `click_graph`).
+fn cfg_graph_pane(
     ui: &mut Ui,
     view: &ViewState,
     loc: Locale,
     click: &mut Option<u64>,
     analysis_open: bool,
+    state: Option<&mut egui_graph::GraphState>,
 ) {
     match view.current_snapshot() {
         None if !analysis_open => {
@@ -3693,244 +3804,32 @@ fn graph_pane(
             ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
         }
         Some(LoadState::Ready(snap)) => {
-            let layout = layout_cfg(&snap.cfg, snap.cfg_entry);
-            if layout.nodes.is_empty() {
+            let Some(state) = state else {
+                ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                return;
+            };
+            let g = crate::graph::cfg_graph(snap);
+            if g.node_count() == 0 {
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             }
-            let highlighted = view.highlighted_listing_addrs();
-            let entry_id = snap.cfg_entry;
-            // drag_to_scroll: LMB drag pans the CFG (window itself is not movable).
-            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                draw_cfg(ui, &layout, &snap.cfg, &snap.listing_insns, highlighted, entry_id, click);
-            });
-        }
-    }
-}
-
-fn cfg_node_size(insn_lines: usize) -> egui::Vec2 {
-    let lines = insn_lines.clamp(1, CFG_MAX_LINES) + 1; // +1 header addr
-    egui::vec2(CFG_NODE_W, CFG_NODE_PAD * 2.0 + lines as f32 * CFG_LINE_H)
-}
-
-fn cfg_node_rect(origin: egui::Pos2, x: u16, y: usize, heights: &[f32]) -> egui::Rect {
-    let y_off: f32 = heights.iter().take(y).sum::<f32>() + y as f32 * CFG_GAP_Y;
-    let h = heights.get(y).copied().unwrap_or(CFG_LINE_H * 2.0);
-    let min = origin
-        + egui::vec2(CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X), CFG_MARGIN + y_off);
-    egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, h))
-}
-
-fn cfg_edge_color(kind: crate::view::CfgEdgeKind) -> egui::Color32 {
-    use crate::view::CfgEdgeKind::*;
-    match kind {
-        Taken => ok(),
-        Fall => danger(),
-        Uncond => accent(),
-        Back => warn(),
-    }
-}
-
-fn block_lines(
-    insns: &[crate::view::ListingInsn],
-    start: u64,
-    end: u64,
-) -> Vec<&crate::view::ListingInsn> {
-    insns.iter().filter(|i| i.addr >= start && i.addr < end).take(CFG_MAX_LINES).collect()
-}
-
-fn draw_cfg(
-    ui: &mut Ui,
-    layout: &crate::view::CfgLayout,
-    blocks: &[crate::view::CfgBlock],
-    insns: &[crate::view::ListingInsn],
-    highlighted: &[u64],
-    entry_id: Option<u32>,
-    click: &mut Option<u64>,
-) {
-    let by_id: std::collections::BTreeMap<u32, &crate::view::CfgBlock> =
-        blocks.iter().map(|b| (b.id, b)).collect();
-    let rows = layout.nodes.iter().map(|n| n.y).max().unwrap_or(0).saturating_add(1);
-    let cols = layout.nodes.iter().map(|n| n.x as usize).max().unwrap_or(0).saturating_add(1);
-
-    // Per-layer max node height (variable with insn count).
-    let mut layer_h = vec![CFG_LINE_H * 2.0; rows];
-    for node in &layout.nodes {
-        let lines =
-            by_id.get(&node.id).map(|b| block_lines(insns, b.start, b.end).len()).unwrap_or(0);
-        let h = cfg_node_size(lines).y;
-        if let Some(slot) = layer_h.get_mut(node.y) {
-            *slot = (*slot).max(h);
-        }
-    }
-
-    let total_h: f32 =
-        layer_h.iter().sum::<f32>() + rows.saturating_sub(1) as f32 * CFG_GAP_Y + CFG_MARGIN * 2.0;
-    let size = egui::vec2(
-        CFG_MARGIN * 2.0 + cols as f32 * (CFG_NODE_W + CFG_GAP_X) - CFG_GAP_X,
-        total_h.max(1.0),
-    );
-    let (canvas, canvas_resp) =
-        ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::click_and_drag());
-    // Middle-mouse pan always; primary drag pans when not starting on a node
-    // (nodes use Sense::click below and steal the click, not the drag).
-    // Cursor is applied after node hit-tests so PointingHand on blocks wins.
-    let middle_pan = ui.input(|i| {
-        i.pointer.button_down(egui::PointerButton::Middle) && i.pointer.delta() != egui::Vec2::ZERO
-    });
-    let panning = canvas_resp.dragged_by(egui::PointerButton::Primary)
-        || canvas_resp.dragged_by(egui::PointerButton::Middle)
-        || middle_pan;
-    if panning {
-        let delta = ui.input(|i| i.pointer.delta());
-        ui.scroll_with_delta(delta);
-    }
-    let mut over_block = false;
-    let origin = canvas.min;
-    let mut rect_of = BTreeMap::new();
-    for node in &layout.nodes {
-        rect_of.insert(node.id, cfg_node_rect(origin, node.x, node.y, &layer_h));
-    }
-    for (ei, edge) in layout.edges.iter().enumerate() {
-        let Some(from) = rect_of.get(&edge.from) else {
-            continue;
-        };
-        let Some(to) = rect_of.get(&edge.to) else {
-            continue;
-        };
-        let color = cfg_edge_color(edge.kind);
-        let stroke = Stroke::new(
-            if matches!(edge.kind, crate::view::CfgEdgeKind::Back) { 1.6 } else { 1.35 },
-            color,
-        );
-        let nudge = ((ei % 5) as f32 - 2.0) * 4.0;
-        let y1 = from.bottom();
-        let y2 = to.top();
-        let mid_y = (y1 + y2) * 0.5 + nudge;
-        let x1 = match edge.kind {
-            crate::view::CfgEdgeKind::Taken => from.left() + from.width() * 0.28,
-            crate::view::CfgEdgeKind::Fall => from.left() + from.width() * 0.72,
-            _ => from.center().x,
-        };
-        let x2 = match edge.kind {
-            crate::view::CfgEdgeKind::Taken => to.left() + to.width() * 0.28,
-            crate::view::CfgEdgeKind::Fall => to.left() + to.width() * 0.72,
-            _ => to.center().x,
-        };
-        let painter = ui.painter();
-        painter.line_segment([egui::pos2(x1, y1), egui::pos2(x1, mid_y)], stroke);
-        painter.line_segment([egui::pos2(x1, mid_y), egui::pos2(x2, mid_y)], stroke);
-        painter.line_segment([egui::pos2(x2, mid_y), egui::pos2(x2, y2)], stroke);
-        paint_arrowhead(painter, egui::pos2(x2, y2), stroke);
-    }
-    for node in &layout.nodes {
-        let Some(&rect) = rect_of.get(&node.id) else {
-            continue;
-        };
-        let block = by_id.get(&node.id).copied();
-        let lines = block.map(|b| block_lines(insns, b.start, b.end)).unwrap_or_default();
-        let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
-        if resp.hovered() {
-            over_block = true;
-        }
-        let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
-        let is_entry = entry_id == Some(node.id);
-        let fill = if on || resp.hovered() { selection() } else { chrome_bg() };
-        let stroke = if is_entry {
-            Stroke::new(2.0, ok())
-        } else if on {
-            Stroke::new(1.0, warn())
-        } else {
-            Stroke::new(1.0, hair())
-        };
-        ui.painter().rect(rect, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
-        let mut ty = rect.top() + CFG_NODE_PAD + CFG_LINE_H * 0.5;
-        let header =
-            if is_entry { format!("EP {:#x}", node.start) } else { format!("{:#x}", node.start) };
-        ui.painter().text(
-            egui::pos2(rect.left() + CFG_NODE_PAD, ty),
-            Align2::LEFT_CENTER,
-            header,
-            FontId::monospace(11.0),
-            if is_entry { ok() } else { ink() },
-        );
-        ty += CFG_LINE_H;
-        for insn in &lines {
-            let line = format!("{:#x}  {}", insn.addr, insn.text);
-            ui.painter().text(
-                egui::pos2(rect.left() + CFG_NODE_PAD, ty),
-                Align2::LEFT_CENTER,
-                truncate_graph_line(&line, 42),
-                FontId::monospace(10.0),
-                if on { warn() } else { ink_dim() },
-            );
-            ty += CFG_LINE_H;
-        }
-        if resp.clicked() {
-            *click = Some(node.start);
-        }
-    }
-
-    // Windows-style grab hand on empty CFG canvas; pointing hand on blocks.
-    if over_block {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    } else if panning {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if canvas_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
-}
-
-fn paint_arrowhead(painter: &egui::Painter, tip: egui::Pos2, stroke: Stroke) {
-    // Arrow pointing down into the node top (IDA-style).
-    let size = 7.0;
-    let left = egui::pos2(tip.x - size * 0.55, tip.y - size);
-    let right = egui::pos2(tip.x + size * 0.55, tip.y - size);
-    painter.add(egui::Shape::convex_polygon(
-        vec![tip, left, right],
-        stroke.color,
-        egui::Stroke::NONE,
-    ));
-}
-
-fn truncate_graph_line(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-/// `Label` поверх строки: `Sense::click`, без `selectable` (egui 0.36.2).
-/// Иначе `selectable_labels` даёт `click_and_drag` и клик не доходит до `select_*`.
-fn xref_side(ui: &mut Ui, title: &str, rows: &[crate::view::XrefRow], click: &mut Option<u64>) {
-    ui.label(RichText::new(title).size(10.0).color(muted()));
-    ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| {
-        for row in rows {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
+            let theme = crate::graph::graph_theme();
+            let cfg = egui_graph::GraphConfig::default();
+            let events = egui_graph::graph_view(ui, egui::Id::new("cfg"), &g, &cfg, &theme, state);
+            // Клик по строке блока — переход листинга по её адресу
+            // (`data` = VA, кладётся в `line(addr)` при сборке body).
+            if let Some((_node, _line, addr)) = events.line_clicked {
+                *click = Some(addr);
             }
-            let name_resp = ui.put(
-                egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - 68.0, rect.max.y)),
-                clickable_label(RichText::new(&row.name).monospace().size(11.5).color(ink_dim()))
-                    .truncate(),
-            );
-            let rva_resp = ui.put(
-                egui::Rect::from_min_max(egui::pos2(rect.max.x - 64.0, rect.min.y), rect.max),
-                clickable_label(
-                    RichText::new(format!("{:X}", row.rva)).monospace().size(11.5).color(muted()),
-                ),
-            );
-            if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
-                *click = Some(row.rva);
+            // Клик по узлу без попадания в конкретную строку — переход на
+            // начало блока (payload узла = start).
+            if let Some(id) = events.clicked
+                && let Some(node) = g.node(id)
+            {
+                *click = Some(node.payload);
             }
         }
-    });
+    }
 }
 
 fn clickable_label(text: impl Into<WidgetText>) -> Label {
@@ -4601,6 +4500,25 @@ mod tests {
         app.tables.get(&crate::SCRATCH_IMAGE_ID)?.pending_goto
     }
 
+    /// `TableEvents` теперь `#[non_exhaustive]` — литерал с полем и
+    /// `..Default::default()` из внешнего крейта запрещён. Хелперы собирают
+    /// одно событие поверх пустого дефолта.
+    fn ev_click(n: usize) -> TableEvents {
+        let mut e = TableEvents::default();
+        e.clicked = Some(n);
+        e
+    }
+    fn ev_activate(n: usize) -> TableEvents {
+        let mut e = TableEvents::default();
+        e.activated = Some(n);
+        e
+    }
+    fn ev_double(n: usize) -> TableEvents {
+        let mut e = TableEvents::default();
+        e.double_clicked = Some(n);
+        e
+    }
+
     #[test]
     fn the_functions_table_takes_its_filter_and_sort_from_the_per_image_state() {
         let mut app = App::new(|| {});
@@ -4662,22 +4580,19 @@ mod tests {
         // A click through the events path: the function is selected and the
         // listing goes to it; the sync mark moves with it (no scroll jump).
         let id = crate::SCRATCH_IMAGE_ID;
-        app.handle_function_events(id, &TableEvents { clicked: Some(0), ..Default::default() });
+        app.handle_function_events(id, &ev_click(0));
         assert_eq!(app.view.current_rva(), Some(a.rva));
         assert_eq!(pending_goto(&app), Some(a.addr));
         assert_eq!(app.tables[&id].synced_rva, Some(a.rva));
         assert!(app.rename.is_none());
 
         // Enter does the same as a click.
-        app.handle_function_events(id, &TableEvents { activated: Some(1), ..Default::default() });
+        app.handle_function_events(id, &ev_activate(1));
         assert_eq!(app.view.current_rva(), Some(b.rva));
         assert_eq!(pending_goto(&app), Some(b.addr));
 
         // A double click opens the rename dialog on that function.
-        app.handle_function_events(
-            id,
-            &TableEvents { double_clicked: Some(0), ..Default::default() },
-        );
+        app.handle_function_events(id, &ev_double(0));
         let r = app.rename.as_ref().expect("rename dialog");
         assert_eq!((r.rva, r.text.as_str()), (a.rva, "main"));
     }
@@ -4737,7 +4652,7 @@ mod tests {
 
         // Click on `.rdata` (no functions): the listing goes to its start,
         // the selected row follows the listing position on the next frame.
-        app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
+        app.handle_segment_events(id, &ev_click(1));
         assert_eq!(pending_goto(&app), Some(0x1400_5000));
         assert_eq!(app.view.highlighted_listing_addrs(), &[0x1400_5000]);
         assert!(!app.hex_open);
@@ -4745,7 +4660,7 @@ mod tests {
         assert_eq!(segments(&app), vec![1]);
 
         // Enter on `.text`: back to its first function.
-        app.handle_segment_events(id, &TableEvents { activated: Some(0), ..Default::default() });
+        app.handle_segment_events(id, &ev_activate(0));
         assert_eq!(pending_goto(&app), Some(0x1400_1000));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![0]);
@@ -4768,19 +4683,19 @@ mod tests {
         let ctx = shell_ctx();
         let segments = |app: &App| app.tables[&id].segments.selected().collect::<Vec<_>>();
         let _ = frame(&mut app, &ctx);
-        app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
+        app.handle_segment_events(id, &ev_click(1));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![1]);
         assert_eq!(app.view.current_rva(), Some(main_row().rva), "still the current function");
 
-        app.handle_function_events(id, &TableEvents { clicked: Some(0), ..Default::default() });
+        app.handle_function_events(id, &ev_click(0));
         assert_eq!(app.view.highlighted_listing_addrs(), &[main_row().addr]);
         assert_eq!(pending_goto(&app), Some(main_row().addr));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![0], "the listing position is back in .text");
 
-        app.handle_segment_events(id, &TableEvents { clicked: Some(1), ..Default::default() });
-        app.handle_function_events(id, &TableEvents { activated: Some(0), ..Default::default() });
+        app.handle_segment_events(id, &ev_click(1));
+        app.handle_function_events(id, &ev_activate(0));
         let _ = frame(&mut app, &ctx);
         assert_eq!(segments(&app), vec![0], "Enter does the same");
     }
@@ -5648,12 +5563,12 @@ mod tests {
         let _ = frame(&mut app, &ctx);
         let texts = painted_texts(&frame(&mut app, &ctx));
         assert!(app.imports_open && app.exports_open && app.types_open);
-        // Три таблицы на `virtual_table` рисуют строки через каркас: группа
-        // DLL со счётчиком и её член с отступом, экспорт с подписью входа,
-        // тип с размером и его определение.
+        // Три каталога: Импорты (дерево DLL→импорт на `virtual_tree`;
+        // индент рисует сам виджет, cell возвращает чистое имя),
+        // Экспорты и Типы — таблицы на `virtual_table`.
         for t in [
             "KERNEL32.dll  (1)",
-            "  GetProcAddress",
+            "GetProcAddress",
             "DriverEntry",
             "[main entry]",
             "point",

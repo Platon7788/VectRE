@@ -6,9 +6,8 @@
 //! пока ответа нет, список пуст.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 
-use egui_listing::{JumpArrow, LineBuilder, ListingSource, Xref};
+use egui_listing::{JumpArrow, LineBuilder, ListingSource, VisibleLines, Xref};
 
 use crate::listing_doc::ListingDoc;
 use crate::view::FunctionRow;
@@ -104,8 +103,8 @@ impl ListingSource for DocSource<'_> {
         parse_hex(name).and_then(|a| self.in_sections(a))
     }
 
-    fn line_arrows(&self, visible: Range<usize>, out: &mut Vec<JumpArrow>) {
-        out.extend(self.doc.arrows_in(visible));
+    fn line_arrows(&self, visible: &VisibleLines, out: &mut Vec<JumpArrow>) {
+        out.extend(self.doc.arrows_in(visible.lines.clone()));
     }
 
     fn function_header_line(&self, line: usize) -> Option<usize> {
@@ -231,8 +230,10 @@ mod tests {
         let cache = BTreeMap::new();
         let src = DocSource { doc: &d, functions: &[], progress: Some((3, 10)), xrefs: &cache };
         // 3 посчитанные строки + оценки несчитанных чанков `.text` и `.data`.
-        // Обе секции фикстуры исполняемые — оценка обеих по средней инструкции.
-        let code_chunk = (crate::listing_doc::CHUNK / 4) as usize;
+        // Обе секции фикстуры исполняемые — оценка обеих по калиброванной
+        // средней инструкции (после первого чанка с байтами `[0xE8,4×?]`+
+        // `[0x90]`: avg = (5+1)/2 = 3).
+        let code_chunk = crate::listing_doc::CHUNK.div_ceil(d.avg_insn_len()) as usize;
         assert_eq!(src.line_count(), 3 + code_chunk + code_chunk);
         assert_eq!(src.version(), d.version());
         assert_eq!(src.find_by_address(0x1_4000_1002), Some(1), "inside the call");
@@ -241,7 +242,8 @@ mod tests {
         assert_eq!(src.function_header_line(3 + code_chunk), None, "pending .data chunk");
         assert_eq!(src.analysis_progress(), Some((3, 10)));
         let mut arrows = Vec::new();
-        src.line_arrows(0..5, &mut arrows);
+        let visible = VisibleLines { lines: 0..5, addresses: None };
+        src.line_arrows(&visible, &mut arrows);
         assert_eq!(arrows, vec![JumpArrow { from_line: 1, to_line: 2, kind: ArrowKind::Direct }]);
     }
 

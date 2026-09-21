@@ -154,8 +154,6 @@ pub enum Key {
     StateEmpty,
     SampleLockedHint,
     XrefsHeader,
-    XrefsFrom,
-    XrefsTo,
     SplashTagline,
     SplashIdle,
     SplashLoading,
@@ -361,8 +359,6 @@ impl Key {
         Self::StateEmpty,
         Self::SampleLockedHint,
         Self::XrefsHeader,
-        Self::XrefsFrom,
-        Self::XrefsTo,
         Self::SplashTagline,
         Self::SplashIdle,
         Self::SplashLoading,
@@ -594,8 +590,6 @@ impl Key {
                 "Sample is in the project but analysis is not open yet — click the tab or a hub row.",
             ),
             Self::XrefsHeader => ("ПЕРЕКРЁСТКИ", "CODE XREFS"),
-            Self::XrefsFrom => ("ИЗ", "FROM"),
-            Self::XrefsTo => ("В", "TO"),
             Self::SplashTagline => {
                 ("ДИЗАССЕМБЛИРОВАНИЕ / ЭМУЛЯЦИЯ / АНАЛИЗ", "DISASSEMBLY / EMULATION / ANALYSIS")
             }
@@ -854,7 +848,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 198);
+        assert_eq!(Key::ALL.len(), 196);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

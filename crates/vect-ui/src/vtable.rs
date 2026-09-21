@@ -10,11 +10,9 @@ use std::fmt::Write as _;
 
 use egui::{Color32, Margin, Ui};
 use egui_material_icons::icons::ICON_SEARCH;
-use egui_vtable::{
-    Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState, TableTheme,
-};
+use egui_vtable::{Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState};
 
-use crate::catalog_rows::{EXP_COL_NAME, IMP_COL_IAT, ImportsList, TYPE_COL_NAME};
+use crate::catalog_rows::{EXP_COL_NAME, IMP_COL_IAT, ImportsTree, TYPE_COL_NAME};
 use crate::i18n::{Key, Locale};
 use crate::sample_probe::SectionInfo;
 use crate::theme::muted;
@@ -91,43 +89,46 @@ pub const FN_COL_START: usize = 1;
 pub const SEG_COL_NAME: usize = 0;
 pub const SEG_COL_START: usize = 1;
 
-/// Отступ текста ячейки и место под стрелку сортировки в заголовке — как у
-/// `egui-vtable` (`CELL_PAD_X`, `arrow_w`; в крейте они приватные).
-const CELL_PAD_X: f32 = 6.0;
-const SORT_ARROW_W: f32 = 12.0;
-
-/// Ширина колонки под `digits` hex-цифр моноширинным шрифтом темы. `Auto` у
-/// `egui-vtable` меряет только подпись заголовка, а VA шире неё — колонка
-/// получает эту ширину как минимум.
-fn hex_column_width(ui: &Ui, theme: &TableTheme, digits: usize) -> f32 {
-    let glyph = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font_mono, '0'));
-    glyph * digits as f32 + 2.0 * CELL_PAD_X + SORT_ARROW_W
-}
-
-/// Колонка VA/чисел: моноширинная, вправо, не уже `digits` цифр.
-pub(crate) fn hex_column(ui: &Ui, theme: &TableTheme, name: &str, digits: usize) -> ColumnDef {
+/// Колонка VA/чисел: моноширинная, вправо, ширина под `digits` символов
+/// mono-шрифта (см. [`egui_vtable::Sizing::Chars`]). Крейт сам берёт шрифт из
+/// темы и считает glyph_width — потребитель больше не копирует
+/// `CELL_PAD_X`/`SORT_ARROW_W` и не тянет за собой `Ui`/`TableTheme` в API
+/// колонок. Подпись колонки печатается пропорциональным шрифтом; на
+/// коротких VA (8 hex-цифр) заголовок вроде «Ordinal» шире данных, поэтому
+/// берём максимум длины подписи и `digits` — иначе виджет обрезал бы
+/// заголовок в «Or…».
+///
+/// `.min(...)` — страховка на случай, если тестовый `Context` без наших
+/// шрифтов измерит `0` как узкий глиф и колонка схлопнется. Оценка сверху
+/// по мнемонической ширине ~7 px на моно-цифру: не изменит поведения в
+/// прод-рендере, где `Chars` даст более точное число.
+pub(crate) fn hex_column(name: &str, digits: usize) -> ColumnDef {
+    let width = digits.max(name.chars().count());
+    let chars = u16::try_from(width).unwrap_or(u16::MAX);
+    let min_px = 7.0 * width as f32 + 24.0;
     ColumnDef::new(name)
+        .chars(chars)
         .align(egui_vtable::Align::Right)
         .mono(true)
-        .min(hex_column_width(ui, theme, digits))
         .hideable(false)
+        .min(min_px)
 }
 
 /// Колонки Сегментов: Имя тянется, Старт — по разрядности образа. Порядок
 /// секций — порядок в образе: заголовки без сортировки.
-pub fn segment_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 2] {
+pub fn segment_columns(loc: Locale, bits: u32) -> [ColumnDef; 2] {
     [
         ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(80.0).sortable(false).hideable(false),
-        hex_column(ui, theme, loc.t(Key::ColStart), crate::shell::va_digits(bits)).sortable(false),
+        hex_column(loc.t(Key::ColStart), crate::shell::va_digits(bits)).sortable(false),
     ]
 }
 
 /// Колонки Функций: Имя тянется (не уже 140 — в узкой панели она
 /// схлопывалась в ноль), Старт — по разрядности образа; сортировка по любой.
-pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> [ColumnDef; 2] {
+pub fn function_columns(loc: Locale, bits: u32) -> [ColumnDef; 2] {
     [
         ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(140.0).hideable(false),
-        hex_column(ui, theme, loc.t(Key::ColStart), crate::shell::va_digits(bits)),
+        hex_column(loc.t(Key::ColStart), crate::shell::va_digits(bits)),
     ]
 }
 
@@ -138,16 +139,17 @@ pub fn function_columns(ui: &Ui, theme: &TableTheme, loc: Locale, bits: u32) -> 
 /// таблица не должна уезжать к последней строке. Крейт живой — новые поля
 /// берём из `Default`, а не ломаем сборку.
 #[must_use]
+#[allow(clippy::field_reassign_with_default)] // TableConfig — non_exhaustive
 pub fn table_config() -> TableConfig {
-    TableConfig {
-        row_h: VT_ROW_H,
-        borders: Borders { outer: false, inner_h: true, inner_v: false },
-        selection: Selection::Single,
-        auto_scroll_on_append: false,
-        // header, resizable, hover, keyboard_nav, copy_to_clipboard = true;
-        // row_bg, text_editable = false — как в `Default`.
-        ..TableConfig::default()
-    }
+    // `TableConfig` теперь `#[non_exhaustive]` (крейт живой, поля
+    // добавляются) — литерал с `..Default::default()` из внешнего крейта
+    // запрещён. Стартуем из дефолта и перезаписываем свои поля.
+    let mut c = TableConfig::default();
+    c.row_h = VT_ROW_H;
+    c.borders = Borders { outer: false, inner_h: true, inner_v: false };
+    c.selection = Selection::Single;
+    c.auto_scroll_on_append = false;
+    c
 }
 
 /// Порядок строк без учёта регистра ASCII — без аллокаций на сравнение.
@@ -191,6 +193,15 @@ impl TableRow for FunctionRow {
         filter_matches(&self.name, needle)
             || filter_matches(&format!("{:x}", self.addr), needle)
             || filter_matches(&format!("{:x}", self.rva), needle)
+    }
+
+    /// Устойчивый ключ строки — адрес функции: разный у любых двух функций и
+    /// не зависит от их номера в списке. Крейт переносит по нему выделение и
+    /// курсор при смене `rows_version` (autodiscovery подгружает функции,
+    /// список растёт и переупорядочивается) — выделение не уезжает на чужую
+    /// строку.
+    fn key(&self) -> Option<u64> {
+        Some(self.addr)
     }
 }
 
@@ -240,29 +251,31 @@ impl TableRow for SegmentRow<'_> {
     fn matches(&self, needle: &str) -> bool {
         filter_matches(&self.section.name, needle)
     }
-}
 
-/// `(версия строк, фильтр) → сколько строк прошло фильтр` — подсказка
-/// `shown / total` поля фильтра; виджет свой индекс наружу не отдаёт.
-#[derive(Debug, Default)]
-pub struct ShownCount(Option<(u64, String, usize)>);
+    /// Ключ строки — начало секции: у секций без адреса (`— `) он `0`, но
+    /// секции без адреса всегда одна на дамп (`headers`), и коллизий не
+    /// бывает. Крейт переносит по нему выделение при пересборке списка.
+    fn key(&self) -> Option<u64> {
+        Some(self.section.start)
+    }
 
-impl ShownCount {
-    /// Сколько строк проходит `filter` (уже нормализованный): без фильтра —
-    /// все; иначе считается один раз на `(rows_version, filter)`.
-    pub fn get<R: TableRow>(&mut self, rows: &[R], rows_version: u64, filter: &str) -> usize {
-        if filter.is_empty() {
-            return rows.len();
+    /// Tooltip колонок: у клика по строке — переход к началу секции в
+    /// листинге, у ячейки VA — сам VA как подпись. Пустое hover_text у
+    /// «headers»-строки без адреса — там переходить некуда.
+    fn hover_text(&self, col: usize) -> Option<String> {
+        if !section_has_va(self.section) {
+            return None;
         }
-        if let Some((version, cached, n)) = &self.0
-            && *version == rows_version
-            && cached == filter
-        {
-            return *n;
-        }
-        let n = rows.iter().filter(|r| r.matches(filter)).count();
-        self.0 = Some((rows_version, filter.to_owned(), n));
-        n
+        Some(match col {
+            SEG_COL_NAME => format!(
+                "Перейти к {} · {:0w$X}",
+                self.section.name,
+                self.section.start,
+                w = crate::shell::va_digits(self.bits),
+            ),
+            SEG_COL_START => format!("Начало сегмента {}", self.section.name),
+            _ => return None,
+        })
     }
 }
 
@@ -276,8 +289,12 @@ pub struct ImageTables {
     pub imports: TableState,
     pub exports: TableState,
     pub types: TableState,
-    /// Плоский список Импортов с группами по DLL и свёрнутыми группами.
-    pub imports_list: ImportsList,
+    /// Дерево Импортов: арена `egui-vtree` (DLL→импорт) + `TreeState` +
+    /// множество свёрнутых библиотек по имени, чтобы экспанды переживали
+    /// смену фильтра/сортировки. `imports: TableState` больше не хранит
+    /// строки, а только маркер сортировки для заголовка (клик — внешняя,
+    /// арена пересобирается).
+    pub imports_tree: ImportsTree,
     /// Позиция листинга, под которую уже подведено выделение Сегментов —
     /// подводится при смене, не каждый кадр (иначе стрелки в таблице не
     /// работали бы).
@@ -291,9 +308,14 @@ pub struct ImageTables {
     pub selected_type: Option<u32>,
     /// Тип, под который уже подведено выделение Типов.
     pub synced_type: Option<u32>,
-    pub functions_shown: ShownCount,
-    pub exports_shown: ShownCount,
-    pub types_shown: ShownCount,
+    /// CFG текущей функции на `egui-graph`: камера, выделение, история.
+    /// Своя у каждой вкладки, чтобы при переключении образа возвращаться в
+    /// ту же камеру. При смене функции — `state.reset()` / `fit_all()` (в
+    /// панели по факту).
+    pub cfg_graph: egui_graph::GraphState,
+    /// Flow xrefs: центр = функция, слева `to`, справа `from`. Своя у
+    /// каждой вкладки — камера сохраняется до закрытия.
+    pub xref_graph: egui_graph::GraphState,
     /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
     /// закладки, открытые панели — свои у каждой вкладки.
     pub listing: egui_listing::ListingState,
@@ -322,14 +344,13 @@ impl Default for ImageTables {
             imports: sorted_by(IMP_COL_IAT),
             exports: sorted_by(EXP_COL_NAME),
             types: sorted_by(TYPE_COL_NAME),
-            imports_list: ImportsList::default(),
+            imports_tree: ImportsTree::default(),
             synced_pos: None,
             synced_rva: None,
             selected_type: None,
             synced_type: None,
-            functions_shown: ShownCount::default(),
-            exports_shown: ShownCount::default(),
-            types_shown: ShownCount::default(),
+            cfg_graph: egui_graph::GraphState::default(),
+            xref_graph: egui_graph::GraphState::default(),
             listing: egui_listing::ListingState::new(),
             synced_cursor: None,
             pending_goto: None,
@@ -405,30 +426,27 @@ mod tests {
     fn function_columns_are_name_and_start() {
         // Владелец (A11): «от Длины особо толку нет» — Имя | Старт. Имя
         // тянется и не уже 140 (в узкой панели схлопывалась в ноль), Старт —
-        // моно, вправо, не уже VA образа; обе сортируемые, ни одной скрываемой.
-        let ctx = egui::Context::default();
-        let theme = crate::theme::table_theme();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let cols = function_columns(ui, &theme, Locale::Ru, 64);
-            let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
-            assert_eq!(names, [Locale::Ru.t(Key::ColName), Locale::Ru.t(Key::ColStart)]);
-            assert!(!names.iter().any(|n| *n == "Длина" || *n == "Length"), "{names:?}");
-            for c in &cols {
-                assert!(c.sortable, "{}: the header is the sort control", c.name);
-                assert!(!c.hideable, "{}: no column menu", c.name);
-            }
-            assert!(matches!(cols[FN_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
-            assert_eq!(cols[FN_COL_NAME].min, 140.0);
-            assert!(
-                cols[FN_COL_START].mono && cols[FN_COL_START].align == egui_vtable::Align::Right
-            );
-            let glyph = ui.ctx().fonts_mut(|f| f.glyph_width(&theme.font_mono, '0'));
-            assert!(cols[FN_COL_START].min >= glyph * 16.0, "16 hex digits on x64");
-            let x86 = function_columns(ui, &theme, Locale::En, 32);
-            assert!(x86[FN_COL_START].min < cols[FN_COL_START].min, "8 digits on x86");
-            assert_eq!(x86[FN_COL_START].name, "Start");
-        })
-        .drop_without_applying_deltas();
+        // моно, вправо, ширина под 16 hex-цифр (x64) или 8 (x86) через
+        // `Sizing::Chars` (крейт сам считает glyph_width из темы); обе
+        // сортируемые, ни одной скрываемой.
+        let cols = function_columns(Locale::Ru, 64);
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, [Locale::Ru.t(Key::ColName), Locale::Ru.t(Key::ColStart)]);
+        assert!(!names.iter().any(|n| *n == "Длина" || *n == "Length"), "{names:?}");
+        for c in &cols {
+            assert!(c.sortable, "{}: the header is the sort control", c.name);
+            assert!(!c.hideable, "{}: no column menu", c.name);
+        }
+        assert!(matches!(cols[FN_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
+        assert_eq!(cols[FN_COL_NAME].min, 140.0);
+        assert!(cols[FN_COL_START].mono && cols[FN_COL_START].align == egui_vtable::Align::Right);
+        assert!(
+            matches!(cols[FN_COL_START].sizing, egui_vtable::Sizing::Chars(16)),
+            "x64: 16 hex digits",
+        );
+        let x86 = function_columns(Locale::En, 32);
+        assert!(matches!(x86[FN_COL_START].sizing, egui_vtable::Sizing::Chars(8)), "x86: 8 digits",);
+        assert_eq!(x86[FN_COL_START].name, "Start");
     }
 
     #[test]
@@ -494,23 +512,18 @@ mod tests {
     }
 
     #[test]
-    fn shown_count_is_cached_per_key_and_image_tables_default_to_the_old_sorts() {
-        let rows = vec![frow("alpha", 0x2000), frow("beta", 0x1000), frow("gamma", 0x3000)];
+    fn image_tables_default_to_the_old_sorts() {
+        // Сортировка стартует с той же колонки, что и раньше, чтобы
+        // раскладка сессии не менялась: подсказка `shown / total` теперь
+        // берётся не из своего кэша, а из `TableState::visible_len()` —
+        // виджет сам держит эту цифру после каждого кадра, `ShownCount`
+        // удалён.
         let t = ImageTables::default();
         assert_eq!(t.functions.sort(), Some((FN_COL_START, true)), "как до A8: по старту");
         assert_eq!(t.imports.sort(), Some((IMP_COL_IAT, true)), "как до A8b: по IAT");
         assert_eq!(t.exports.sort(), Some((EXP_COL_NAME, true)), "по имени");
         assert_eq!(t.types.sort(), Some((TYPE_COL_NAME, true)), "по имени");
         assert_eq!(t.segments.sort(), None, "порядок образа");
-        let mut shown = ShownCount::default();
-        assert_eq!(shown.get(&rows, 1, ""), 3, "no filter → total, nothing cached");
-        assert_eq!(shown.get(&rows, 1, "a"), 3);
-        assert_eq!(shown.get(&rows, 1, "bet"), 1);
-        // Тот же ключ — из кэша: строки могут измениться под ним только
-        // вместе с версией, поэтому подмена без версии не пересчитывается.
-        let other = vec![frow("x", 0x1000)];
-        assert_eq!(shown.get(&other, 1, "bet"), 1, "same (version, filter) → cached count");
-        assert_eq!(shown.get(&other, 2, "bet"), 0, "new version → recounted");
     }
 
     #[test]

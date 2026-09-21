@@ -25,6 +25,9 @@ egui_extras.workspace = true
 egui_material_icons.workspace = true
 # Таблицы Сегментов / Функций: виртуальная таблица, рисуемая painter'ом.
 egui-vtable.workspace = true
+# Импорты по DLL: дерево с parent/child, экспандами, тем же индексом
+# видимых строк, что и `egui-vtable` (кросс-виджет паритет).
+egui-vtree.workspace = true
 # Инструментальные окна (консоль, граф, C, hex, …) и «Настройки»: рама с
 # иконкой, крестиком, сворачиванием и ресайз-хэндлами.
 egui-window.workspace = true
@@ -35,6 +38,12 @@ egui-modal.workspace = true
 # хранит его `Line` по чанкам и отдаёт их через `ListingSource`
 # (`listing_source.rs`).
 egui-listing.workspace = true
+# CFG и Flow xrefs: слоённая раскладка Sugiyama + ортогональный роутинг.
+# Payload узлов — адрес; body — строки листинга через мост `listing`.
+egui-graph.workspace = true
+# Пак темы Night Rider + мосты палитры в темы виджетов (`listing_theme`,
+# `table_theme`, `graph_theme`): чтобы не изобретать вторую палитру.
+egui-theme-kit.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true

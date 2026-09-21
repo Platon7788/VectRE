@@ -30,9 +30,26 @@ rdex   = { path = "../remu64/rdex", default-features = false }
 # `remu64` — не пинить ревизией и не править здесь. Их `egui = "0.36"`
 # сливается с нашим `=0.36.2` в один экземпляр.
 egui-vtable = { path = "../egui-custom-mods/egui-vtable" }
+egui-vtree  = { path = "../egui-custom-mods/egui-vtree" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
 egui-modal  = { path = "../egui-custom-mods/egui-modal" }
 egui-listing = { path = "../egui-custom-mods/egui-listing" }
+# Слоённая раскладка + ортогональный роутинг: CFG (payload=addr блока,
+# body — строки листинга) и Flow xrefs (центр = функция, соседи слева/справа).
+# Фича `listing` (мост `Body::push_listing_line`) временно выключена: в
+# `egui-graph 0.1.0` match `TokenRef` в мосте не покрывает вариант `Prefix`,
+# добавленный в `egui-listing` после — крейт не собирается. Собираем body
+# сами простыми `mono`-спанами, пока агент крейта не закроет заметку.
+egui-graph = { path = "../egui-custom-mods/egui-graph" }
+# Пак тем и мосты в темы виджетов egui-custom-mods. `default-features` у
+# kit — `packs, canvas`, где `packs = ["night-rider", "dark-outlet",
+# "day-rider"]`; мы включаем только `night-rider`, чтобы в бинарник не
+# тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
+# (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
+# `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph"] }
+egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
+egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 
 # Внутренние крейты.
 vect-image    = { path = "crates/vect-image" }

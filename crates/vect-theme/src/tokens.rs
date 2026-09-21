@@ -1,5 +1,9 @@
-//! Palette tokens. Hex values inherited from E-NxT `e-nxt-theme`
-//! (`crates/theme/src/tokens.rs`) so VectRE chrome matches that shell.
+//! Palette tokens. Источник цветов — пак `Night Rider` из
+//! `egui-custom-mods/Theme/NightRider`: наши поля `ground/surface/hair/ink/…`
+//! берутся из `egui_theme_night_rider::PALETTE`, а несемантические
+//! (`chrome`, `hero_base`, `hero_crest`) выводятся из того же пака (`well`,
+//! `surface`, `accent`) — чтобы весь каркас крутился на одной палитре и не
+//! разъезжался при её смене.
 
 use egui::Color32;
 
@@ -54,44 +58,47 @@ pub struct Tokens {
     pub corner: f32,
 }
 
-/// Dark instrument panel, pinned to the original NxT app's live Dear ImGui
-/// palette (`Dear-imgui-custom-mod/crate/src/theme/dark.rs`) — including the
-/// background now, not just the semantic accent/status colours: `ground`
-/// `BG` `#2f343e`, `surface` `BG_CHILD` `#31353d`, `hair` `BORDER` `#3f4654`,
-/// `ink` `FG` `#e0e4ea`, `accent` `#5b9bd5`, `danger` `#e06060`, `warn`
-/// `#d9a643`, `ok` (`SUCCESS`) `#5fb870`, `muted` (`FG_MUTED`) `#8a92a1`.
-/// Previously this used a much darker, near-black "cool-industrial" ground
-/// inherited from Vectcore `brand-nxt`, which had drifted from the app this
-/// UI is being ported from — confirmed against screenshots of the original
-/// app's actual rendered background, not just its source. Splash and the
-/// analysis workspace now use these same tokens (no second near-black
-/// palette in `vect-ui`).
-/// `ink_dim` has no original counterpart (the original only has two text
-/// tiers, `ink`/`muted`) — kept as E-NxT's own in-between tier.
-pub const NXT_DARK: Tokens = Tokens {
-    ground: Rgba8::rgb(0x2F, 0x34, 0x3E),
-    surface: Rgba8::rgb(0x31, 0x35, 0x3D),
-    hair: Rgba8::rgb(0x3F, 0x46, 0x54),
-    // Original `STATUSBAR_BG` — used there for *both* `nav_colors().bg`
-    // and `statusbar_colors().bg`, i.e. one shared chrome tone.
-    chrome: Rgba8::rgb(0x2B, 0x2F, 0x38),
+/// Токены Night Rider: чарколь `#20/30/1A/48` (`ground/surface/well/hair`) с
+/// приглушённым стальным акцентом `#476BA2`. Значения физически берутся из
+/// `egui_theme_night_rider::PALETTE` — источник истины один. Поля, которых
+/// нет в `ThemePalette`, выводятся из той же палитры:
+///
+/// - `chrome` — та же полоса, что `well` (глубокий тон под статус-бар/шапки
+///   таблиц): темнее `ground` и `surface`, отделяет каркасные ленты от
+///   контента, как раньше делал `STATUSBAR_BG` E-NxT.
+/// - `hero_base` — `surface` (та же приподнятая карточка, что везде).
+/// - `hero_crest` — светло-стальной оттенок из семьи акцента (`#8AB0D0`):
+///   собственный «гребень» hero-баннера и подсказки-иконки (например,
+///   `NavItem::Strings`), заметно отличный от `accent`, но в его же
+///   голубой семье, чтобы баннер не жил чужой палитрой.
+///
+/// Значения `cta`/`cta_ink` совпадают с `accent`/белым текстом на акценте
+/// пака.
+pub const NXT_DARK: Tokens = {
+    let p = &egui_theme_night_rider::PALETTE;
+    Tokens {
+        ground: Rgba8(p.ground.0, p.ground.1, p.ground.2, p.ground.3),
+        surface: Rgba8(p.surface.0, p.surface.1, p.surface.2, p.surface.3),
+        hair: Rgba8(p.hair.0, p.hair.1, p.hair.2, p.hair.3),
+        chrome: Rgba8(p.well.0, p.well.1, p.well.2, p.well.3),
 
-    ink: Rgba8::rgb(0xE0, 0xE4, 0xEA),
-    ink_dim: Rgba8::rgb(0xA9, 0xB6, 0xC4),
-    muted: Rgba8::rgb(0x8A, 0x92, 0xA1),
+        ink: Rgba8(p.ink.0, p.ink.1, p.ink.2, p.ink.3),
+        ink_dim: Rgba8(p.ink_dim.0, p.ink_dim.1, p.ink_dim.2, p.ink_dim.3),
+        muted: Rgba8(p.muted.0, p.muted.1, p.muted.2, p.muted.3),
 
-    accent: Rgba8::rgb(0x5B, 0x9B, 0xD5),
-    cta: Rgba8::rgb(0xE9, 0xEE, 0xF4),
-    cta_ink: Rgba8::rgb(0x0C, 0x10, 0x16),
+        accent: Rgba8(p.accent.0, p.accent.1, p.accent.2, p.accent.3),
+        cta: Rgba8(p.cta.0, p.cta.1, p.cta.2, p.cta.3),
+        cta_ink: Rgba8(p.cta_ink.0, p.cta_ink.1, p.cta_ink.2, p.cta_ink.3),
 
-    ok: Rgba8::rgb(0x5F, 0xB8, 0x70),
-    warn: Rgba8::rgb(0xD9, 0xA6, 0x43),
-    danger: Rgba8::rgb(0xE0, 0x60, 0x60),
+        ok: Rgba8(p.ok.0, p.ok.1, p.ok.2, p.ok.3),
+        warn: Rgba8(p.warn.0, p.warn.1, p.warn.2, p.warn.3),
+        danger: Rgba8(p.danger.0, p.danger.1, p.danger.2, p.danger.3),
 
-    hero_base: Rgba8::rgb(0x25, 0x35, 0x46),
-    hero_crest: Rgba8::rgb(0x57, 0xC4, 0xE5),
+        hero_base: Rgba8(p.surface.0, p.surface.1, p.surface.2, p.surface.3),
+        hero_crest: Rgba8::rgb(0x8A, 0xB0, 0xD0),
 
-    corner: 6.0,
+        corner: p.corner,
+    }
 };
 
 #[cfg(test)]
@@ -120,12 +127,38 @@ mod tests {
     }
 
     #[test]
-    fn nxt_dark_tokens_exist() {
+    fn nxt_dark_tracks_night_rider_pack_field_for_field() {
+        // `NXT_DARK` — не хардкод, а слепок `egui_theme_night_rider::PALETTE`
+        // c нашими доп. полями, выведенными из той же палитры. Тест ловит
+        // расхождение, если апстрим пака поменяет цвет: у нас не должно быть
+        // «отставшей» копии.
         let t = NXT_DARK;
-        assert_eq!(t.ground, Rgba8::rgb(0x2F, 0x34, 0x3E));
-        assert_eq!(t.chrome, Rgba8::rgb(0x2B, 0x2F, 0x38));
-        assert_eq!(t.danger, Rgba8::rgb(0xE0, 0x60, 0x60));
-        assert_eq!(t.corner, 6.0);
+        let p = &egui_theme_night_rider::PALETTE;
+        for (ours, theirs) in [
+            (t.ground, p.ground),
+            (t.surface, p.surface),
+            (t.hair, p.hair),
+            (t.chrome, p.well),
+            (t.ink, p.ink),
+            (t.ink_dim, p.ink_dim),
+            (t.muted, p.muted),
+            (t.accent, p.accent),
+            (t.cta, p.cta),
+            (t.cta_ink, p.cta_ink),
+            (t.ok, p.ok),
+            (t.warn, p.warn),
+            (t.danger, p.danger),
+            (t.hero_base, p.surface),
+        ] {
+            assert_eq!((ours.0, ours.1, ours.2, ours.3), (theirs.0, theirs.1, theirs.2, theirs.3));
+        }
+        assert_eq!(t.corner, p.corner);
+        // Стальной акцент Night Rider (`#476BA2`) — обязательный признак пака.
+        assert_eq!(t.accent, Rgba8::rgb(0x47, 0x6B, 0xA2));
+        // `hero_crest` — светло-стальной из семьи accent, но отличный от него,
+        // иначе баннер / иконка Strings совпали бы с обычным акцентом.
+        assert_eq!(t.hero_crest, Rgba8::rgb(0x8A, 0xB0, 0xD0));
+        assert_ne!(t.hero_crest, t.accent);
         assert_eq!(t.ground.3, 255);
         assert_eq!(t.surface.3, 255);
     }

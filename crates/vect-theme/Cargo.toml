@@ -9,3 +9,6 @@ publish.workspace      = true
 
 [dependencies]
 egui.workspace = true
+# Источник палитры для `NXT_DARK` и мостов виджетных тем.
+egui-theme.workspace = true
+egui-theme-night-rider.workspace = true

@@ -1,11 +1,28 @@
-//! Thin Color32 views of [`vect_theme::NXT_DARK`].
+//! Тонкие Color32-обёртки над палитрой Night Rider и темы виджетов, собранные
+//! из той же палитры.
 //!
-//! Analysis panes used to ship a second near-black palette (`#0e1114` /
-//! `#161b20`). Every value here is taken from the same tokens as chrome
-//! so those fills cannot drift again. Do not add hex literals to this file.
+//! Источник цветов — `egui_theme_night_rider::PACK` через `egui-theme-kit`:
+//! мосты `widgets::listing_theme` / `widgets::table_theme` дают хром
+//! (`bg/fg/hair/accent/selection`), а мы поверх ставим то, чего мост не
+//! знает: моноширинный шрифт 12 (как у листинга), приглушённый hover α28
+//! из акцента и полоса `sticky_bg`/`header_bg` тона `chrome` (глубокий
+//! `well` Night Rider), а не тон карточек. Общие алиасы `ground()`, `ink()`
+//! и т. п. сохранены, чтобы шелл не переписывать построчно; сами они
+//! читаются из [`vect_theme::NXT_DARK`], который построен на той же
+//! палитре Night Rider.
 
 use egui::Color32;
+use egui_theme_kit::ThemePalette;
 use vect_theme::NXT_DARK;
+
+/// Палитра активного пака — источник цветов для мостов виджетных тем.
+/// Реестр kit собран с одним паком (`night-rider`), поэтому `default_pack`
+/// всегда возвращает его; при расширении списка пришедший `id` возьмётся из
+/// настроек.
+#[must_use]
+fn palette() -> &'static ThemePalette {
+    &egui_theme_kit::default_pack().palette
+}
 
 #[must_use]
 pub fn ground() -> Color32 {
@@ -17,7 +34,8 @@ pub fn surface() -> Color32 {
     NXT_DARK.surface.to_color32()
 }
 
-/// Tab strip / inactive tab — the chrome band, not a darker private fill.
+/// Полоса каркаса (титлбар/статус-бар/шапки таблиц/sticky-заголовок): тон
+/// `well` Night Rider — темнее ground/surface, отделяет каркас от контента.
 #[must_use]
 pub fn chrome_bg() -> Color32 {
     NXT_DARK.chrome.to_color32()
@@ -59,66 +77,52 @@ pub fn hero_crest() -> Color32 {
 }
 
 #[must_use]
-pub fn ok() -> Color32 {
-    NXT_DARK.ok.to_color32()
-}
-
-#[must_use]
 pub fn accent() -> Color32 {
     NXT_DARK.accent.to_color32()
 }
 
-/// Row / node selection wash. Same recipe as [`vect_theme::style::apply`].
+/// Заливка выделения строк/ячеек — акцент палитры с фиксированной альфой,
+/// такой же, как у `egui::Visuals::selection.bg_fill` в
+/// [`vect_theme::style::apply`].
 #[must_use]
 pub fn selection() -> Color32 {
     NXT_DARK.accent.alpha(60).to_color32()
 }
 
-/// Тема таблиц `egui-vtable` из тех же токенов: фон — `surface`, текст —
-/// `ink` / `ink_dim`, сетка — `hair`, выделение — как у строк листинга,
-/// hover — тот же акцент слабее, шапка — полоса `chrome`. Числа и адреса —
-/// моноширинным 12 (как листинг), подписи — пропорциональным 12 (как
-/// заголовки блоков).
+/// Мягкий hover: тот же акцент, что и выделение, но заметно прозрачнее —
+/// не спорит с `selection` и остаётся видимым на `surface`.
 #[must_use]
-pub fn table_theme() -> egui_vtable::TableTheme {
-    egui_vtable::TableTheme {
-        bg: surface(),
-        fg: ink(),
-        fg_dim: ink_dim(),
-        hair: hair(),
-        selection: selection(),
-        hover: NXT_DARK.accent.alpha(28).to_color32(),
-        header_bg: chrome_bg(),
-        accent: accent(),
-        font_mono: egui::FontId::monospace(12.0),
-        font_ui: egui::FontId::proportional(12.0),
-    }
+fn hover_soft() -> Color32 {
+    NXT_DARK.accent.alpha(28).to_color32()
 }
 
-/// Тема листинга `egui-listing` из тех же токенов: фон — `surface`, текст —
-/// `ink` / `ink_dim`, линии — `hair`, выделение и hover — как у таблиц,
-/// прилипающий заголовок — полоса `chrome`, адрес — `ink_dim`, байты —
-/// `muted`. Цвета классов токенов (мнемоника, регистр, число, символ, метка,
-/// строка, ключевое слово, комментарий) — из `dark()` крейта: на нашем фоне
-/// они читаются, а вторая палитра подсветки кода ни к чему.
+/// Тема таблиц `egui-vtable` (и `egui-vtree`) из палитры Night Rider.
+/// База — мост `egui_theme_kit::widgets::table_theme`; сверху наши
+/// доводки: шапка на полосе `chrome` (а не `surface`), hover — акцент α28
+/// (мягче стандартного белого α14 из моста), шрифты чисел и подписей —
+/// 12 (тот же, что у листинга и заголовков блоков).
+#[must_use]
+pub fn table_theme() -> egui_vtable::TableTheme {
+    let mut t = egui_theme_kit::widgets::table_theme(palette());
+    t.header_bg = chrome_bg();
+    t.hover = hover_soft();
+    t.font_mono = egui::FontId::monospace(12.0);
+    t.font_ui = egui::FontId::proportional(12.0);
+    t
+}
+
+/// Тема листинга `egui-listing` из палитры Night Rider. База — мост
+/// `egui_theme_kit::widgets::listing_theme` (хром + семантика токенов из
+/// пресета `dark()`); сверху наши доводки: `sticky_bg` — полоса `chrome`
+/// (а не `surface`), hover — акцент α28 (мост даёт белый α14),
+/// моноширинный шрифт 12 — тот же, что был у старого вида.
 #[must_use]
 pub fn listing_theme() -> egui_listing::ListingTheme {
-    egui_listing::ListingTheme {
-        bg: surface(),
-        fg: ink(),
-        fg_dim: ink_dim(),
-        hair: hair(),
-        accent: accent(),
-        selection: selection(),
-        hover: NXT_DARK.accent.alpha(28).to_color32(),
-        sticky_bg: chrome_bg(),
-        addr: ink_dim(),
-        bytes: muted(),
-        arrow_active: accent(),
-        progress: accent(),
-        bookmark: warn(),
-        ..egui_listing::ListingTheme::dark()
-    }
+    let mut t = egui_theme_kit::widgets::listing_theme(palette());
+    t.sticky_bg = chrome_bg();
+    t.hover = hover_soft();
+    t.font_family = egui::FontFamily::Monospace;
+    t
 }
 
 #[cfg(test)]
@@ -127,51 +131,49 @@ mod tests {
     use vect_theme::NXT_DARK;
 
     #[test]
-    fn aliases_are_nxt_dark_not_the_old_near_black() {
+    fn aliases_come_from_night_rider_via_nxt_dark() {
+        // `NXT_DARK` пересобран из `egui_theme_night_rider::PALETTE` —
+        // алиасы обязаны читаться из него, а не из старых литералов E-NxT.
+        // Заодно ловим кейс, когда апстрим Night Rider поменяет цвет: у нас
+        // не должно остаться забытой копии.
+        let p = palette();
         assert_eq!(ground(), NXT_DARK.ground.to_color32());
-        assert_eq!(surface(), NXT_DARK.surface.to_color32());
-        assert_eq!(chrome_bg(), NXT_DARK.chrome.to_color32());
-        assert_eq!(hair(), NXT_DARK.hair.to_color32());
-        assert_eq!(ink(), NXT_DARK.ink.to_color32());
-        assert_eq!(ink_dim(), NXT_DARK.ink_dim.to_color32());
-        assert_eq!(muted(), NXT_DARK.muted.to_color32());
-        assert_eq!(warn(), NXT_DARK.warn.to_color32());
-        assert_eq!(danger(), NXT_DARK.danger.to_color32());
-        assert_eq!(hero_crest(), NXT_DARK.hero_crest.to_color32());
-        assert_eq!(selection(), NXT_DARK.accent.alpha(60).to_color32());
-
-        let old_bg = Color32::from_rgb(0x0e, 0x11, 0x14);
-        let old_bg2 = Color32::from_rgb(0x16, 0x1b, 0x20);
-        let old_bg3 = Color32::from_rgb(0x1c, 0x23, 0x29);
-        let old_tab = Color32::from_rgb(0x12, 0x17, 0x1b);
-        assert_ne!(ground(), old_bg);
-        assert_ne!(surface(), old_bg2);
-        assert_ne!(surface(), old_bg3);
-        assert_ne!(chrome_bg(), old_tab);
-        assert_eq!(ground(), Color32::from_rgb(0x2F, 0x34, 0x3E));
-        assert_eq!(surface(), Color32::from_rgb(0x31, 0x35, 0x3D));
+        assert_eq!(ground(), p.ground.to_color32());
+        assert_eq!(surface(), p.surface.to_color32());
+        assert_eq!(chrome_bg(), p.well.to_color32(), "chrome — тон well");
+        assert_eq!(hair(), p.hair.to_color32());
+        assert_eq!(ink(), p.ink.to_color32());
+        assert_eq!(ink_dim(), p.ink_dim.to_color32());
+        assert_eq!(muted(), p.muted.to_color32());
+        assert_eq!(accent(), p.accent.to_color32());
+        assert_eq!(warn(), p.warn.to_color32());
+        assert_eq!(danger(), p.danger.to_color32());
+        assert_eq!(selection(), p.accent.alpha(60).to_color32());
+        // Стальной акцент Night Rider — обязательный признак пака.
+        assert_eq!(accent(), Color32::from_rgb(0x47, 0x6B, 0xA2));
     }
 
     #[test]
-    fn listing_theme_is_the_app_palette_with_the_crates_token_hues() {
-        // Фон/текст/выделение/акцент — токены каркаса (как у таблиц);
-        // цвета классов токенов — из `dark()` крейта: на нашем фоне они
-        // читаются, а придумывать вторую палитру подсветки не нужно.
+    fn listing_theme_is_the_kit_bridge_with_our_own_sticky_hover_and_font() {
+        // Хром и семантика токенов приходят через мост
+        // `egui_theme_kit::widgets::listing_theme`; наши поверх — `sticky_bg`
+        // на полосе `chrome`, hover — акцент α28 и моноширинный шрифт 12.
         let t = listing_theme();
+        let bridged = egui_theme_kit::widgets::listing_theme(palette());
+        assert_eq!(t.bg, bridged.bg);
+        assert_eq!(t.fg, bridged.fg);
+        assert_eq!(t.hair, bridged.hair);
+        assert_eq!(t.accent, bridged.accent);
+        assert_eq!(t.selection, bridged.selection);
+        assert_eq!(t.addr, bridged.addr);
+        assert_eq!(t.bytes, bridged.bytes);
+        assert_eq!(t.arrow_active, bridged.arrow_active);
+        assert_eq!(t.progress, bridged.progress);
+        assert_eq!(t.bookmark, bridged.bookmark);
+        // Семантика токенов — из `dark()` крейта, мост её оставил на месте.
+        // Исключение: `plain` мост перекрывает на `p.ink` (обычный текст
+        // должен совпадать с ink палитры, а не с независимым `dark.plain`).
         let dark = egui_listing::ListingTheme::dark();
-        assert_eq!(t.bg, surface());
-        assert_eq!(t.fg, ink());
-        assert_eq!(t.fg_dim, ink_dim());
-        assert_eq!(t.hair, hair());
-        assert_eq!(t.accent, accent());
-        assert_eq!(t.selection, selection());
-        assert_eq!(t.hover, NXT_DARK.accent.alpha(28).to_color32());
-        assert_eq!(t.sticky_bg, chrome_bg());
-        assert_eq!(t.addr, ink_dim());
-        assert_eq!(t.bytes, muted());
-        assert_eq!(t.arrow_active, accent());
-        assert_eq!(t.progress, accent());
-        assert_eq!(t.bookmark, warn());
         for (ours, theirs) in [
             (t.mnemonic, dark.mnemonic),
             (t.register, dark.register),
@@ -183,29 +185,31 @@ mod tests {
             (t.keyword, dark.keyword),
             (t.punct, dark.punct),
             (t.comment, dark.comment),
-            (t.plain, dark.plain),
             (t.function, dark.function),
         ] {
             assert_eq!(ours, theirs);
         }
+        assert_eq!(t.plain, palette().ink.to_color32(), "plain overridden to palette ink");
+        // Наши доводки.
+        assert_eq!(t.sticky_bg, chrome_bg(), "sticky — полоса каркаса, не карточка");
+        assert_eq!(t.hover, hover_soft());
         assert_eq!(t.font_family, egui::FontFamily::Monospace);
-        assert_eq!(t.font(12.0), egui::FontId::monospace(12.0), "the listing font as before");
+        assert_eq!(t.font(12.0), egui::FontId::monospace(12.0));
     }
 
     #[test]
-    fn table_theme_uses_the_app_palette() {
-        // `egui-vtable` не изобретает цвета: таблицы красятся теми же
-        // токенами, что и остальной каркас, шрифт чисел — моноширинный
-        // листинга (12), заголовок — шрифт блоков (12).
+    fn table_theme_is_the_kit_bridge_with_our_own_header_hover_and_fonts() {
         let t = table_theme();
-        assert_eq!(t.bg, surface());
-        assert_eq!(t.fg, ink());
-        assert_eq!(t.fg_dim, ink_dim());
-        assert_eq!(t.hair, hair());
-        assert_eq!(t.selection, selection());
+        let bridged = egui_theme_kit::widgets::table_theme(palette());
+        assert_eq!(t.bg, bridged.bg);
+        assert_eq!(t.fg, bridged.fg);
+        assert_eq!(t.fg_dim, bridged.fg_dim);
+        assert_eq!(t.hair, bridged.hair);
+        assert_eq!(t.selection, bridged.selection);
+        assert_eq!(t.accent, bridged.accent);
+        // Наши доводки.
         assert_eq!(t.header_bg, chrome_bg());
-        assert_eq!(t.accent, accent());
-        assert_eq!(t.hover, NXT_DARK.accent.alpha(28).to_color32());
+        assert_eq!(t.hover, hover_soft());
         assert_eq!(t.font_mono, egui::FontId::monospace(12.0));
         assert_eq!(t.font_ui, egui::FontId::proportional(12.0));
     }

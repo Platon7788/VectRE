@@ -18,6 +18,7 @@ mod console;
 mod diag;
 mod event_loop;
 mod gpu;
+mod graph;
 mod i18n;
 mod line_build;
 pub mod listing_doc;

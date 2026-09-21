@@ -7,11 +7,12 @@
 //!
 //! | `TokKind`                          | токен строки                                   |
 //! |------------------------------------|------------------------------------------------|
-//! | `Mnemonic` (+ `Prefix` перед ней)  | `mnemonic` (`rep movsb` — одна мнемоника)      |
+//! | `Prefix` перед `Mnemonic`          | `prefix` (`rep`/`lock` — отдельным токеном; в мнемонику не входят) |
+//! | `Mnemonic`                         | `mnemonic` (чистое `movsb`)                    |
 //! | `Register`                         | `register`                                     |
 //! | `Number`                           | `immediate`; ≥ 8 hex-цифр с `h` и имя известно или адрес в секции → как адрес; равно цели перехода → как адрес |
 //! | `LabelAddress` / `FunctionAddress` | имя известно → `symbol_ref`; внутри той же функции → `label_ref("loc_…")`; иначе `address_ref` |
-//! | `Keyword` / `Directive` / `Prefix` | `keyword`                                      |
+//! | `Keyword` / `Directive` / `Prefix` (в операндах) | `keyword`                        |
 //! | `Operator` / `Punct`               | `punct`                                        |
 //! | `Text` / `Data`                    | `plain` (первый пробел после мнемоники опускается — колонку делает виджет) |
 //!
@@ -60,11 +61,22 @@ pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
-/// Код-часть строки одной строкой: `мнемоника операнды` (без паддинга и
-/// комментария) — оракул тестов для текста декодера.
+/// Код-часть строки одной строкой: `[префикс ]мнемоника операнды` (без
+/// паддинга и комментария) — оракул тестов для текста декодера.
 #[cfg(test)]
 pub(crate) fn code_text(line: &Line) -> String {
-    let mut s = line.mnemonic_str().to_owned();
+    let mut s = String::new();
+    let prefix = line.prefix_str();
+    if !prefix.is_empty() {
+        s.push_str(prefix);
+    }
+    let mnemonic = line.mnemonic_str();
+    if !mnemonic.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(mnemonic);
+    }
     if !line.operands.is_empty() {
         if !s.is_empty() {
             s.push(' ');
@@ -113,20 +125,34 @@ pub(crate) fn function_header(addr: u64, name: &str, segment: &str, entry: bool)
     line
 }
 
-/// Строка инструкции: мнемоника и операнды по токенам декодера.
+/// Строка инструкции: префикс, мнемоника и операнды по токенам декодера.
 pub(crate) fn instruction(d: &Decoded, bytes: &[u8], segment: &str, ctx: &NameCtx<'_>) -> Line {
     let mut line = Line::default();
     let mut b = LineBuilder::new(&mut line);
     b.kind(LineKind::Instruction).address(d.addr).segment(segment).bytes(bytes);
-    // Мнемоника — всё до токена `Mnemonic` включительно: префиксы `rep`/`lock`
-    // остаются при ней. Без мнемоники (`(bad)`) — первый токен.
-    let mn_end = d
-        .tokens
-        .iter()
-        .position(|t| t.kind == TokKind::Mnemonic)
-        .map_or(d.tokens.len().min(1), |i| i + 1);
-    let mnemonic: String = d.tokens[..mn_end].iter().map(|t| t.text.as_str()).collect();
-    b.mnemonic(&mnemonic);
+    // Префиксы `rep`/`lock`/`bnd` перед мнемоникой — отдельным слотом
+    // `prefix`: `mnemonic_str()` возвращает чистое `movsb`, а не
+    // `"rep movsb"`. Без мнемоники (`(bad)`) префикса тоже нет — первый
+    // токен идёт как мнемоника.
+    let mn_pos = d.tokens.iter().position(|t| t.kind == TokKind::Mnemonic);
+    let mn_end = mn_pos.map_or(d.tokens.len().min(1), |i| i + 1);
+    if let Some(mn_at) = mn_pos {
+        let mut prefix = String::new();
+        for t in &d.tokens[..mn_at] {
+            if t.kind == TokKind::Prefix {
+                if !prefix.is_empty() {
+                    prefix.push(' ');
+                }
+                prefix.push_str(&t.text);
+            }
+        }
+        if !prefix.is_empty() {
+            b.prefix(&prefix);
+        }
+        b.mnemonic(&d.tokens[mn_at].text);
+    } else if let Some(first) = d.tokens.first() {
+        b.mnemonic(&first.text);
+    }
     let mut rest = &d.tokens[mn_end..];
     if let Some(first) = rest.first()
         && first.kind == TokKind::Text
@@ -366,10 +392,13 @@ mod tests {
         );
         let rep = dis.decode_at(&[0xF3, 0xA4], 0x1000);
         let l = instruction(&rep, &[0xF3, 0xA4], ".text", &ctx);
-        assert_eq!(l.mnemonic_str(), "rep movsb", "the prefix stays with the mnemonic");
+        assert_eq!(l.prefix_str(), "rep", "prefix goes to its own slot");
+        assert_eq!(l.mnemonic_str(), "movsb", "mnemonic stays clean for lookups");
         assert!(l.operands.is_empty());
+        assert_eq!(code_text(&l), "rep movsb");
         let bad = dis.decode_at(&[0xFF, 0xFF], 0x1000);
         let l = instruction(&bad, &[0xFF], ".text", &ctx);
+        assert_eq!(l.prefix_str(), "");
         assert_eq!(l.mnemonic_str(), "(bad)");
     }
 
