@@ -31,7 +31,7 @@ use crate::settings::{self, Settings};
 use crate::sound::{Cue, Sound};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
-    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, surface, warn,
+    chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, surface, warn,
 };
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
@@ -257,6 +257,10 @@ pub struct App {
     /// кадр ещё не пришёл), `Some(Err)` — ошибка декодирования (в бинарнике
     /// он всегда валиден, поэтому реально попадает только `Some(Ok)`).
     canvas: Option<Result<egui_theme_kit::Canvas, String>>,
+    /// Полоса вкладок образцов на `egui_tabs::TabControl` (A13). Sync с
+    /// `view.images` — каждый кадр (`image_tabs`); события (`Activate`,
+    /// `CloseRequested`, `Reordered`) — обратно в App.
+    sample_tabs: crate::sample_tabs::SampleTabs,
 }
 
 fn format_bytes(n: u64) -> String {
@@ -354,6 +358,11 @@ impl App {
             sound: Sound::new(),
             // Загрузим в первом же кадре — здесь нет `Context`.
             canvas: None,
+            sample_tabs: {
+                let mut tabs = crate::sample_tabs::SampleTabs::default();
+                tabs.set_theme(crate::theme::tab_theme());
+                tabs
+            },
         }
     }
 
@@ -2585,6 +2594,7 @@ impl App {
 
     fn close_sample_tab(&mut self, id: u64) {
         self.view.remove_image_tab(id);
+        self.sample_tabs.close(id);
         self.forget_image_state(id);
         self.worker.send(Job::CloseImage { image_id: id });
         self.analysis_unlocked.remove(&id);
@@ -2603,137 +2613,60 @@ impl App {
     }
 
     fn image_tabs(&mut self, ui: &mut Ui) {
+        use crate::sample_tabs::SampleTabEvent;
         let current = self.view.current_tab();
         let project_tip = self.view.project_path().map(|p| p.display().to_string());
-        let tabs: Vec<TabRow> = self
+        // 1) Sync: полоса = `view.images` + активная = `current_tab`. Busy
+        //    считаем только для фоновых вкладок — у текущей прогресс
+        //    показывает навигатор, а не точка-статус.
+        let busy_by_iid: HashMap<u64, (usize, usize)> = self
             .view
             .images()
             .iter()
-            .map(|img| TabRow {
-                id: img.image_id,
-                name: img.name.clone(),
-                kind: match img.kind {
-                    ImageKind::Pe => "pe",
-                    ImageKind::Minidump => "dmp",
-                },
-                unlocked: self.analysis_unlocked.contains(&img.image_id),
-                sample_path: img.path.display().to_string(),
-                // Автоанализ фоновой вкладки — точка после имени; у текущей
-                // его показывает полоса навигатора.
-                busy: (current != Some(img.image_id))
-                    .then(|| self.aa_progress(img.image_id))
-                    .flatten(),
-            })
+            .filter(|img| current != Some(img.image_id))
+            .filter_map(|img| self.aa_progress(img.image_id).map(|p| (img.image_id, p)))
             .collect();
+        // Клонируем `view.images` в локальный вектор: `sync` берёт `&mut
+        // self.sample_tabs`, но нам нужно ещё раз читать `self.view.images()`
+        // ниже (для проверки «пусто ли») — split-borrow с `self.view` через
+        // `sample_tabs` компилятор в проверить не может, поэтому копия.
+        let images: Vec<crate::view::ImageTab> = self.view.images().to_vec();
+        let unlocked = self.analysis_unlocked.clone();
+        self.sample_tabs.sync(
+            &images,
+            current,
+            project_tip.as_deref(),
+            &unlocked,
+            |iid| busy_by_iid.get(&iid).copied(),
+        );
+        // 2) Отрисовка. Пустая полоса заменяется подсказкой «перетащи PE» —
+        //    как до A13.
         crate::shell::chrome_row(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if tabs.is_empty() {
+            if self.sample_tabs.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     ui.label(
                         RichText::new(self.locale().t(Key::TabsEmptyHint))
                             .size(11.0)
                             .color(muted()),
                     );
-                }
-                let mut close_id: Option<u64> = None;
-                for TabRow { id, name, kind, unlocked, sample_path, busy } in &tabs {
-                    let on = current == Some(*id);
-                    let name_color = if !*unlocked {
-                        ink_dim()
-                    } else if on {
-                        ink()
+                });
+                return;
+            }
+            match self.sample_tabs.render(ui) {
+                Some(SampleTabEvent::Activate(iid)) => self.activate_sample(iid),
+                Some(SampleTabEvent::CloseRequested(iid)) => {
+                    if self.dirty_tabs.contains(&iid) {
+                        self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });
                     } else {
-                        muted()
-                    };
-                    let fill = if on { surface() } else { Color32::TRANSPARENT };
-                    let mut activate = false;
-                    let resp = Frame::new()
-                        .fill(fill)
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                // Name / kind activate the tab — do NOT put Sense::click on the
-                                // whole Frame (that overlays the × and kills hover + clicks).
-                                let title_tip = match project_tip.as_ref() {
-                                    Some(proj) => format!("{proj}\n{sample_path}"),
-                                    None => sample_path.clone(),
-                                };
-                                let name_r = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(name).size(12.0).color(name_color),
-                                        )
-                                        .sense(Sense::click())
-                                        .selectable(false),
-                                    )
-                                    .on_hover_text(title_tip);
-                                // Автоанализ фоновой вкладки идёт: точка после
-                                // имени, подсказка — «автоанализ N / M».
-                                if let Some((done, total)) = busy {
-                                    let tip = format!(
-                                        "{} {done} / {total}",
-                                        self.locale().t(Key::TabAutoanalyzeTip)
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("•").size(12.0).color(accent()),
-                                        )
-                                        .selectable(false),
-                                    )
-                                    .on_hover_text(tip);
-                                }
-                                let kind_r = ui.add(
-                                    egui::Label::new(RichText::new(*kind).size(9.0).color(muted()))
-                                        .sense(Sense::click())
-                                        .selectable(false),
-                                );
-                                if name_r.clicked() || kind_r.clicked() {
-                                    activate = true;
-                                }
-                                ui.add_space(3.0);
-                                // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
-                                // chrome does not reflow.
-                                let close_size = egui::vec2(24.0, 24.0);
-                                let (close_rect, close) =
-                                    ui.allocate_exact_size(close_size, Sense::click());
-                                let close =
-                                    close.on_hover_text(self.locale().t(Key::CloseTabTitle));
-                                let glyph = if close.hovered() { 20.0 } else { 16.0 };
-                                let icon = egui_material_icons::icons::ICON_CLOSE;
-                                ui.painter_at(close_rect).text(
-                                    close_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    icon.codepoint,
-                                    egui::FontId::new(glyph, icon.font_family()),
-                                    danger(),
-                                );
-                                if close.clicked() {
-                                    close_id = Some(*id);
-                                }
-                            });
-                        });
-                    if on {
-                        let rect = resp.response.rect;
-                        ui.painter_at(rect).hline(
-                            rect.x_range(),
-                            rect.max.y - 1.5,
-                            Stroke::new(2.0, warn()),
-                        );
-                    }
-                    if activate {
-                        self.activate_sample(*id);
+                        self.confirm.open(ConfirmKind::CloseTab { image_id: iid });
                     }
                 }
-                if let Some(id) = close_id {
-                    if self.dirty_tabs.contains(&id) {
-                        self.confirm.open(ConfirmKind::CloseTabDirty { image_id: id });
-                    } else {
-                        self.confirm.open(ConfirmKind::CloseTab { image_id: id });
-                    }
+                Some(SampleTabEvent::Reordered(order)) => {
+                    self.view.reorder_images(&order);
                 }
-            });
+                None => {}
+            }
         });
     }
 
@@ -3371,17 +3304,6 @@ impl App {
             names,
         });
     }
-}
-
-/// Одна вкладка образа в ряду вкладок — снимок для отрисовки кадра.
-struct TabRow {
-    id: u64,
-    name: String,
-    kind: &'static str,
-    unlocked: bool,
-    sample_path: String,
-    /// `(done, total)` автоанализа фоновой вкладки — точка после имени.
-    busy: Option<(usize, usize)>,
 }
 
 /// Диалог переименования: какая функция и что набрано.
@@ -4307,17 +4229,18 @@ mod tests {
         assert!(!app.strip_analysis().is_busy(), "B is idle: the strip shows B's navigator");
         assert!(app.wants_animation(), "…but the app still animates A's progress");
 
+        // `egui_tabs::TabControl` рисует точку-статус через `circle_filled`,
+        // а не текстовым `•` — так что раньше тест ловил именно наш глиф;
+        // после A13 достоверная проверка — состояние `SampleTabs::is_busy`,
+        // которое `sync` (внутри `App::ui`) выставляет ровно для фоновых
+        // автоанализирующих вкладок. Один кадр — прогоним, чтобы sync
+        // случился (`shapes_of` заодно вытянет texture-deltas).
         let ctx = shell_ctx();
-        let dots = |shapes: &[egui::epaint::ClippedShape]| {
-            shapes
-                .iter()
-                .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "•"))
-                .count()
-        };
-        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+        let _ = shapes_of(ctx.run_ui(screen_input(), |ui| {
             let _ = app.ui(ui);
         }));
-        assert_eq!(dots(&shapes), 1, "A's tab carries the busy dot while B is current");
+        assert!(app.sample_tabs.is_busy(a), "A's tab carries the busy dot while B is current");
+        assert!(!app.sample_tabs.is_busy(b), "B is current — its progress is on the strip, no dot");
 
         assert!(app.view.select_tab(a));
         assert!(app.strip_analysis().is_busy(), "A is current: its autoanalyze is on the strip");
@@ -4326,10 +4249,10 @@ mod tests {
             detail.starts_with("autoanalyze ") && detail.ends_with(" / 6"),
             "the strip shows A's own counter: {detail}"
         );
-        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+        let _ = shapes_of(ctx.run_ui(screen_input(), |ui| {
             let _ = app.ui(ui);
         }));
-        assert_eq!(dots(&shapes), 0, "the current tab shows its progress on the strip, no dot");
+        assert!(!app.sample_tabs.is_busy(a), "A is current now — progress on strip, no dot");
     }
 
     #[test]

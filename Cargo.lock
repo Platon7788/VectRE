@@ -1334,6 +1334,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-tabs"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-modal",
+ "emath",
+ "epaint",
+]
+
+[[package]]
 name = "egui-theme"
 version = "0.1.0"
 dependencies = [
@@ -1348,6 +1358,7 @@ dependencies = [
  "egui",
  "egui-graph",
  "egui-listing",
+ "egui-tabs",
  "egui-theme",
  "egui-theme-night-rider",
  "egui-vtable",
@@ -5818,6 +5829,7 @@ dependencies = [
  "egui-graph",
  "egui-listing",
  "egui-modal",
+ "egui-tabs",
  "egui-theme-kit",
  "egui-vtable",
  "egui-vtree",

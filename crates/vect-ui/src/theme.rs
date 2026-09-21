@@ -125,6 +125,14 @@ pub fn listing_theme() -> egui_listing::ListingTheme {
     t
 }
 
+/// Тема полосы вкладок `egui-tabs` из палитры Night Rider — без доводок:
+/// мост уже раскладывает `strip_bg`/`tab_bg_active`/`accent`/точки-статусы
+/// по нашей палитре, оставаясь единственной точкой правды по цветам.
+#[must_use]
+pub fn tab_theme() -> egui_tabs::TabTheme {
+    egui_theme_kit::widgets::tab_theme(palette())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

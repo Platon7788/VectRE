@@ -429,6 +429,21 @@ impl ViewState {
         self.status = None;
     }
 
+    /// Переставить `images` в порядок, заданный `image_id`-ами: то, что
+    /// применил drag-reorder в полосе вкладок (`egui_tabs::TabControl`
+    /// сообщает новый порядок через [`crate::sample_tabs::SampleTabEvent::Reordered`]).
+    /// Образы, которых нет в `order` (не должно случаться при живом sync),
+    /// уходят в хвост в исходном относительном порядке; лишние `id` в
+    /// `order` — молча пропускаются.
+    pub fn reorder_images(&mut self, order: &[u64]) {
+        if order.is_empty() {
+            return;
+        }
+        self.images.sort_by_key(|img| {
+            order.iter().position(|&iid| iid == img.image_id).unwrap_or(usize::MAX)
+        });
+    }
+
     /// Drop one image tab; select a neighbour if needed.
     pub fn remove_image_tab(&mut self, image_id: u64) {
         self.images.retain(|img| img.image_id != image_id);

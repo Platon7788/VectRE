@@ -34,6 +34,10 @@ egui-window.workspace = true
 # Блокирующие диалоги («Проект», «Образ открыт», подтверждения): карточка с
 # подложкой, Enter — primary, Esc — cancel.
 egui-modal.workspace = true
+# Полоса вкладок образцов: drag-reorder, overflow-выпадашка, дифференцированный
+# статус (бейдж/точка) фонового автоанализа, `defer_close` — внешнее
+# подтверждение перед удалением (у нас `ConfirmKind::CloseTabDirty`).
+egui-tabs.workspace = true
 # Листинг: виртуализированный виджет владельца; документ (`listing_doc.rs`)
 # хранит его `Line` по чанкам и отдаёт их через `ListingSource`
 # (`listing_source.rs`).

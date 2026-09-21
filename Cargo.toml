@@ -34,6 +34,7 @@ egui-vtree  = { path = "../egui-custom-mods/egui-vtree" }
 egui-window = { path = "../egui-custom-mods/egui-window" }
 egui-modal  = { path = "../egui-custom-mods/egui-modal" }
 egui-listing = { path = "../egui-custom-mods/egui-listing" }
+egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # Слоённая раскладка + ортогональный роутинг: CFG (payload=addr блока,
 # body — строки листинга) и Flow xrefs (центр = функция, соседи слева/справа).
 # Фича `listing` (мост `Body::push_listing_line`) временно выключена: в
@@ -47,7 +48,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph" }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph", "tabs"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 

@@ -30,6 +30,7 @@ mod navmap;
 mod panic_hook;
 mod project_hub;
 mod sample_probe;
+mod sample_tabs;
 mod settings;
 mod shell;
 mod sound;
