@@ -216,11 +216,18 @@ pub enum Msg {
     /// Слот в карте воркера, discovery ещё идёт: UI может просить чанки
     /// листинга — они соберутся линейной развёрткой (D3). `Msg::Functions`
     /// придёт после и переключит документ на построение с заголовками.
+    ///
+    /// `dump_meta` — снимок [`vect_image::DumpMeta`] для минидампа
+    /// (`None` для PE и кэш-пути открытия, у которого нет разобранного
+    /// образа под рукой). UI держит его в `App::dump_meta` и рисует из
+    /// него окно «Debug context» (exception / threads / handles /
+    /// unloaded modules).
     Opened {
         image_id: u64,
         bits: u32,
         base: u64,
         entry: Option<u64>,
+        dump_meta: Option<vect_image::DumpMeta>,
     },
     Functions {
         image_id: u64,
@@ -645,8 +652,12 @@ fn handle_job(
                 // ворота по этому сообщению — линейная развёртка листинга
                 // видна через ~1 с после открытия, а не через минуты.
                 let bits = slot.bits;
+                // Единственный клон DumpMeta за открытие: UI держит его
+                // в `App::dump_meta`, воркер после `Msg::Opened` его
+                // больше не читает. Для PE-образа возвращается None.
+                let dump_meta = slot.img.parsed(&slot.db).dump_meta().cloned();
                 opened.lock().expect("opened").insert(image_id, slot.clone());
-                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry });
+                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry, dump_meta });
                 wake();
             };
             let on_partial = |partial: &[FunctionRow]| {
@@ -680,6 +691,12 @@ fn handle_job(
                             bits: cached.bits,
                             base: cached.base,
                             entry: cached.entry,
+                            // Кэш-путь только для PE (у минидампа
+                            // `try_load_function_index` возвращает Ok(None)):
+                            // DumpMeta прилетит следующим `Msg::Opened`, если
+                            // образ на самом деле минидамп, — но кэш
+                            // отрабатывает только для .exe/.dll.
+                            dump_meta: None,
                         });
                         let _ = emit_progress(
                             msgs,
@@ -1094,7 +1111,8 @@ fn push_debug_context(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
 /// Имя NTSTATUS для типичных exception-кодов, `0x…` — иначе. Список
 /// ограничен: то, что реально попадает в crash-dump'ы Windows —
 /// AV/BP/illegal/stack-overflow и семейство C++ EH / CLR / .NET.
-fn exception_code_label(code: u32) -> String {
+/// `pub(crate)` — переиспользуется `debug_pane::exception_section`.
+pub(crate) fn exception_code_label(code: u32) -> String {
     let name = match code {
         0x8000_0003 => "BREAKPOINT",
         0x8000_0004 => "SINGLE_STEP",

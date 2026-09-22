@@ -79,6 +79,12 @@ const HEX_WINDOW: WindowSpec =
     WindowSpec::sized([100.0, 80.0], [640.0, 420.0], [360.0, 240.0], [1200.0, 800.0]);
 const XREFS_WINDOW: WindowSpec =
     WindowSpec::sized([120.0, 100.0], [520.0, 360.0], [320.0, 220.0], [900.0, 700.0]);
+/// Debug context: exception + threads + handles + unloaded modules.
+/// Пошире, чем xrefs — таблица handles часто широкая (type_name +
+/// object_name); collapsible нет — окно закрывается тем же chip'ом.
+const DEBUG_WINDOW: WindowSpec =
+    WindowSpec::sized([180.0, 140.0], [720.0, 520.0], [420.0, 300.0], [1200.0, 900.0])
+        .collapsible();
 /// Импорты / Экспорты: ровно 640 × 700 без ресайза — только свернуть до
 /// заголовка или закрыть, так просил владелец.
 const CATALOG_SIZE: [f32; 2] = [640.0, 700.0];
@@ -168,6 +174,9 @@ pub struct App {
     graph_open: bool,
     hex_open: bool,
     xrefs_open: bool,
+    /// Debug-context tool window: exception / threads / handles /
+    /// unloaded — только для минидампа (chip неактивен для PE).
+    debug_open: bool,
     /// Pseudocode (C) floating tool window.
     c_open: bool,
     imports_open: bool,
@@ -183,6 +192,10 @@ pub struct App {
     analysis_unlocked: HashSet<u64>,
     /// Section names from the last successful `SampleProbe` per image.
     sample_sections: HashMap<u64, Vec<crate::sample_probe::SectionInfo>>,
+    /// [`vect_image::DumpMeta`] минидампа: exception / threads / handles
+    /// / unloaded — приходит одним `Msg::Opened` вслед за открытием.
+    /// Для PE — записи нет; `show_debug` смотрит на её наличие.
+    dump_meta: HashMap<u64, vect_image::DumpMeta>,
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
@@ -313,6 +326,7 @@ impl App {
             graph_open: false,
             hex_open: false,
             xrefs_open: false,
+            debug_open: false,
             c_open: false,
             imports_open: false,
             exports_open: false,
@@ -322,6 +336,7 @@ impl App {
             pending_autoanalyze: HashSet::new(),
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
+            dump_meta: HashMap::new(),
             nav_cache: NavCache::default(),
             analyzed_cache: None,
             rename: None,
@@ -530,6 +545,7 @@ impl App {
         self.show_c(ui, tokens);
         self.show_hex(ui, tokens);
         self.show_xrefs(ui, tokens);
+        self.show_debug(ui, tokens);
         self.show_imports(ui, tokens);
         self.show_exports(ui, tokens);
         self.show_types(ui, tokens);
@@ -1039,6 +1055,43 @@ impl App {
                 // листингом.
                 self.listing_goto(addr);
             }
+        }
+    }
+
+    /// Окно «Debug context» для минидампа: exception (клик по адресу
+    /// → listing_goto), таблицы нитей / хендлов / выгруженных модулей.
+    /// Показывается только пока есть `DumpMeta` текущего образа; для
+    /// PE — chip заблокирован ещё в toolbar.
+    fn show_debug(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if !self.debug_open {
+            return;
+        }
+        let Some(image_id) = self.view.current_tab() else {
+            return;
+        };
+        let Some(meta) = self.dump_meta.get(&image_id) else {
+            // Пользователь переключил вкладку на PE — окно оставили
+            // открытым, но данных нет: тихо ничего не рисуем (chip
+            // сам сбросит `debug_open` при закрытии окна).
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let locale = self.locale();
+        let bits = self.va_bits();
+        let mut jump: Option<u64> = None;
+        tool_window(
+            "vect_debug_v1",
+            locale.t(Key::PaneDebug),
+            egui_material_icons::icons::ICON_BUG_REPORT,
+            &mut self.debug_open,
+            DEBUG_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            crate::debug_pane::show(ui, locale, bits, meta, &mut jump);
+        });
+        if let Some(addr) = jump {
+            self.view.select_listing(addr);
+            self.listing_goto(addr);
         }
     }
 
@@ -2618,6 +2671,19 @@ impl App {
                 ) {
                     self.types_open = !self.types_open;
                 }
+                // Debug: активен только для минидампа (DumpMeta есть).
+                // Для PE chip приглушён — эти поля пустые.
+                let debug_enabled = enabled
+                    && self.view.current_tab().is_some_and(|id| self.dump_meta.contains_key(&id));
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneDebug),
+                    self.debug_open,
+                    debug_enabled,
+                    "",
+                ) {
+                    self.debug_open = !self.debug_open;
+                }
 
                 // Пауза/продолжить автоанализ текущей вкладки — справа,
                 // только пока он идёт; у других вкладок — своя пауза.
@@ -2783,6 +2849,7 @@ impl App {
         self.worker.send(Job::CloseImage { image_id: id });
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
+        self.dump_meta.remove(&id);
         self.docs.remove(&id);
         self.doc_requested.retain(|(img, _)| *img != id);
         self.xrefs.remove(&id);
@@ -3034,7 +3101,7 @@ impl App {
                     }
                 }
             }
-            Msg::Opened { image_id, bits, base, entry } => {
+            Msg::Opened { image_id, bits, base, entry, dump_meta } => {
                 // D3: слот воркера открыт — линейная развёртка листинга уже
                 // может строить чанки. Discovery ещё считается; финальный
                 // `Msg::Functions` очистит документ и попросит чанки заново
@@ -3046,6 +3113,9 @@ impl App {
                 self.view.set_image_meta(image_id, bits, base);
                 self.image_entry.insert(image_id, entry);
                 self.view.mark_slot_open(image_id);
+                if let Some(meta) = dump_meta {
+                    self.dump_meta.insert(image_id, meta);
+                }
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image

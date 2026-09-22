@@ -288,6 +288,17 @@ pub enum Key {
     ReloadNoProject,
     ReloadDone,
     ReloadFailed,
+    /// Debug-context tool window (minidump-only): title, sections
+    /// (Exception / Threads / Handles / Modules), empty-state.
+    PaneDebug,
+    DebugExceptionHeader,
+    DebugThreadsHeader,
+    DebugHandlesHeader,
+    DebugUnloadedHeader,
+    DebugNoException,
+    DebugNoThreads,
+    DebugNoHandles,
+    DebugNoUnloaded,
     /// Тулбар графа CFG/Flow: hover-подсказки чекбоксов и кнопок.
     GraphFit,
     GraphMinimap,
@@ -527,6 +538,15 @@ impl Key {
         Self::ReloadNoProject,
         Self::ReloadDone,
         Self::ReloadFailed,
+        Self::PaneDebug,
+        Self::DebugExceptionHeader,
+        Self::DebugThreadsHeader,
+        Self::DebugHandlesHeader,
+        Self::DebugUnloadedHeader,
+        Self::DebugNoException,
+        Self::DebugNoThreads,
+        Self::DebugNoHandles,
+        Self::DebugNoUnloaded,
         Self::GraphFit,
         Self::GraphMinimap,
         Self::GraphAnimate,
@@ -844,6 +864,21 @@ impl Key {
                 ("Overlay проекта обновлён с диска", "Project overlay refreshed from disk")
             }
             Self::ReloadFailed => ("Не удалось перечитать overlay", "Overlay reload failed"),
+            Self::PaneDebug => ("Отладка", "Debug"),
+            Self::DebugExceptionHeader => ("Исключение", "Exception"),
+            Self::DebugThreadsHeader => ("Нити", "Threads"),
+            Self::DebugHandlesHeader => ("Хендлы", "Handles"),
+            Self::DebugUnloadedHeader => ("Выгруженные модули", "Unloaded modules"),
+            Self::DebugNoException => (
+                "Нет исключения — дамп снят с работающего процесса",
+                "No exception — dump of a running process",
+            ),
+            Self::DebugNoThreads => ("Нет нитей в потоке", "No threads in the stream"),
+            Self::DebugNoHandles => (
+                "Нет хендлов (нужен MiniDumpWithHandleData)",
+                "No handles (needs MiniDumpWithHandleData)",
+            ),
+            Self::DebugNoUnloaded => ("Нет выгруженных модулей", "No unloaded modules"),
             Self::GraphFit => ("вписать граф (F)", "fit graph (F)"),
             Self::GraphMinimap => ("миникарта", "minimap"),
             Self::GraphAnimate => ("анимации", "animations"),
@@ -955,7 +990,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 226);
+        assert_eq!(Key::ALL.len(), 235);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

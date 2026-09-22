@@ -15,6 +15,7 @@ mod catalog_rows;
 mod chrome;
 mod confirm;
 mod console;
+mod debug_pane;
 mod diag;
 mod event_loop;
 mod gpu;
