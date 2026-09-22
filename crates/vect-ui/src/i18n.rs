@@ -288,6 +288,13 @@ pub enum Key {
     ColIat,
     ColOrdinal,
     ColSize,
+    /// A14: колонки окна Консоли.
+    ColTime,
+    ColLevel,
+    ColTarget,
+    ColMessage,
+    /// A14: подпись контекстного меню заголовка таблицы Консоли.
+    ConsoleColumnsMenu,
     ColSegment,
     ColLength,
     ColKind,
@@ -503,6 +510,11 @@ impl Key {
         Self::ColIat,
         Self::ColOrdinal,
         Self::ColSize,
+        Self::ColTime,
+        Self::ColLevel,
+        Self::ColTarget,
+        Self::ColMessage,
+        Self::ConsoleColumnsMenu,
         Self::ColSegment,
         Self::ColLength,
         Self::ColKind,
@@ -794,6 +806,11 @@ impl Key {
             Self::ColIat => ("IAT", "IAT"),
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
+            Self::ColTime => ("ВРЕМЯ", "TIME"),
+            Self::ColLevel => ("УРОВЕНЬ", "LEVEL"),
+            Self::ColTarget => ("ЦЕЛЬ", "TARGET"),
+            Self::ColMessage => ("СООБЩЕНИЕ", "MESSAGE"),
+            Self::ConsoleColumnsMenu => ("Колонки", "Columns"),
             Self::ColSegment => ("СЕГМЕНТ", "SEGMENT"),
             Self::ColLength => ("ДЛИНА", "LEN"),
             Self::ColKind => ("ТИП", "KIND"),
@@ -879,7 +896,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 205);
+        assert_eq!(Key::ALL.len(), 210);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

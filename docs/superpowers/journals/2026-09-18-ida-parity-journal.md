@@ -545,3 +545,94 @@ DiagHUD и для UI-сигнала «нежданные RVA» (битый `.vec
   `crates/vect-ui/src/view.rs`.
 - Тесты — `crates/vect-ui/tests/view_state_test.rs`.
 - `Key::CommentNotSaved` — `crates/vect-ui/src/i18n.rs`.
+
+## Часть A — A14 (2026-09-22): Консоль на `egui_vtable::virtual_table`
+
+Проблема: `console.rs` рисовал строки `ScrollArea::show_rows` + hand-painted
+`row`/`level_badge`/`short_target`. Работало, но выпадало из архитектурной
+консистентности (Функции/Сегменты/Импорты/Экспорты/Типы/Строки — все на
+`virtual_table`); ресайз/скрытие колонок, единая тема, стандартный TSV в
+буфер по Ctrl+C — недоступны.
+
+Что сделано:
+- `console.rs` полностью переписан на `virtual_table` + `TableState`.
+- Колонки: `Время | Уровень | Цель | Сообщение` (i18n `ColTime` /
+  `ColLevel` / `ColTarget` / `ColMessage`). Первые три `hideable`,
+  сообщение — растягивается. Ресайз перетаскиванием разделителя.
+- `TableConfig::auto_scroll_on_append = true` — follow-tail. Пока
+  пользователь на дне, новые строки двигают прокрутку; прокрутил вверх —
+  режим отключается, возврат на дно — включает обратно.
+- `Selection::Multi` — родное shift/ctrl из виджета.
+- `TableConfig::copy_to_clipboard = true` — TSV в буфер по Ctrl+C
+  (виджет сам форматирует).
+- Ctrl+A — эмулируем: `state.table.replace_selection(0..rows.len())`.
+- `LogTableRow<'a>` — reference-only обёртка `{ entry: &LogEntry,
+  tokens: &Tokens }`. Никаких аллокаций на строку.
+- `filtered_version: u64` — bump'ится при смене фильтра/снапшота, идёт
+  в `virtual_table` как `rows_version` для инвалидации внутренних
+  кэшей сорта/фильтра.
+- Смена level-filter → `state.table.clear_selection()` (индексы `rows`
+  смещаются под фильтром; сохранить выделение по значению без `key()`
+  нельзя, а log-entries стабильного id не имеют — как и до A14).
+
+Level-badge → CellStyle. Крейт egui-vtable ещё не имеет
+`CellKind::Badge { fg, bg, corner_radius }` — задачу вынесли в
+`egui-custom-mods/docs/VECTRE-FEEDBACK.md` (следующее заведение). До
+этого используется `CellStyle { fg, bg }`: ячейка уровня целиком
+тонируется цветом уровня (низкая альфа фона + яркий текст `INFO`/
+`WARN`/…). Той же палитрой, что старый pill-badge, минус скругление.
+Читаемо, визуально сохраняет семантику.
+
+Что упростилось:
+- Убраны `row`, `level_badge`, `short_target` (был `fn`, стал
+  `write_short_target` в `cell`), `copy_selection` (виджет делает TSV),
+  ручная `selected: BTreeSet<usize>` + `select_anchor` (TableState
+  держит).
+- `format_ts` остался — используется `format_entry_line` (экспорт).
+
+Что осталось:
+- Экспорт лога и autosave — не тронуты (читают `state.cached`).
+- Хоткей `` ` `` для toggle — в event_loop; не тронут.
+
+Тесты (16 штук):
+- Sizes / level filter / format_ts / snapshot revision / filter
+  refresh с бампом версии — как раньше.
+- Новое:
+  - `selected_snapshot_indices_maps_through_filtered` — контракт
+    перевода TableState-индексов в snapshot-индексы через `filtered`.
+  - `write_short_target_trims_deep_paths_and_leaves_shallow_ones` —
+    заменил `short_target_keeps_vect_prefix_accented`, проверяет
+    трим `wgpu_core::device::global::something` → `…::global::something`
+    и non-op на `vect_ui::app`.
+  - `level_cell_style_carries_bg_and_fg_for_every_level` — каждая
+    уровневая ячейка несёт и `fg`, и `bg`; временна́я — только `fg`.
+  - `compare_time_is_chronological` — сорт по TIME эквивалентен
+    `timestamp_unix_ms.cmp`.
+
+i18n: 5 новых ключей (`ColTime`/`ColLevel`/`ColTarget`/`ColMessage`/
+`ConsoleColumnsMenu`); `Key::ALL.len()` 205 → 210.
+
+Дизайн-заметка: `virtual_table` даёт колонкам сортировку — для лог-
+таблицы это спорно (естественный порядок хронологический). Оставили
+`compare` работоспособным на всех колонках, чтобы пользователь мог
+кликнуть по заголовку `Уровень` и сгруппировать warns/errors визуально;
+кому не нужно — не кликнет.
+
+Backlog в egui-custom-mods/VECTRE-FEEDBACK.md:
+- `CellKind::Badge { fg, bg, corner_radius }` для настоящих pill-badge
+  в лог/статус-таблицах.
+- `TableConfig::select_all_shortcut: Option<KeyModifiers>` — сейчас
+  Ctrl+A эмулируется потребителем; было бы честнее вынести в конфиг.
+
+Гейт:
+- `cargo fmt --check -p vect-ui` — ok.
+- `cargo clippy -p vect-ui --all-targets -- -D warnings` — ok.
+- `cargo test -p vect-ui --lib console::` — 16/16 ok.
+- `cargo test -p vect-ui --lib` — 287/288 ok (пред-существующий
+  `a_known_function_chunk_…block_starts` не связан с A14).
+
+Ссылки:
+- Новый `console.rs` — `crates/vect-ui/src/console.rs`.
+- Колонки/цвета/сравнение — там же (`LogTableRow`).
+- Feedback egui-vtable — `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`
+  (запись добавлю в отдельном шаге; крейт не редактируем).
