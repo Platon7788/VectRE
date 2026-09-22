@@ -12,7 +12,6 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
-use sha2::{Digest, Sha256};
 use vect_project::{FunctionIndex, FunctionIndexRow, ImageKind};
 
 use vect_db::SearchMode;
@@ -1473,6 +1472,11 @@ impl App {
         self.kick_sample_probe(image_id, path);
     }
 
+    /// D2-B1 (аудит 2026-09-23): раньше `std::fs::read` + `Sha256` бежали
+    /// на UI-потоке — на 300 MB clmods.dll это сотни мс — секунды заморозки
+    /// при каждом `activate_sample`. Теперь I/O + digest на воркере
+    /// (`Job::VerifySampleChecksum`), ответ приходит через
+    /// `Msg::ChecksumVerified` без блокировки кадра.
     fn verify_sample_checksum(&mut self, image_id: u64) {
         let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id).cloned() else {
             return;
@@ -1480,30 +1484,13 @@ impl App {
         if !img.has_stored_hash() {
             return;
         }
-        match std::fs::read(&img.path) {
-            Ok(bytes) => {
-                let now: [u8; 32] = Sha256::digest(&bytes).into();
-                if now != img.sha256 {
-                    let msg = format!(
-                        "семпл изменился: {} (sha {} → {})",
-                        img.name,
-                        img.short_sha(),
-                        now[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
-                    );
-                    tracing::warn!(image_id, path = %img.path.display(), "{msg}");
-                    self.toasts.push_warn(msg.clone());
-                    self.checksum_warning = Some(msg);
-                } else {
-                    self.checksum_warning = None;
-                }
-            }
-            Err(e) => {
-                let msg = format!("не удалось прочитать семпл {}: {e}", img.name);
-                tracing::error!(image_id, "{msg}");
-                self.toasts.push_warn(msg.clone());
-                self.checksum_warning = Some(msg);
-            }
-        }
+        self.worker.send(Job::VerifySampleChecksum {
+            image_id,
+            path: img.path.clone(),
+            expected: img.sha256,
+            name: img.name.clone(),
+            expected_short: img.short_sha(),
+        });
     }
 
     fn kick_sample_probe(&mut self, image_id: u64, path: std::path::PathBuf) {
@@ -3211,8 +3198,16 @@ impl App {
                     self.enqueue_autoanalyze(image_id);
                 }
             }
-            Msg::FunctionIndexSaved { image_id } => {
-                tracing::debug!(image_id, "function index persist ack");
+            Msg::FunctionIndexSaved { image_id, result } => {
+                // D3-C1/D4-D3: раньше только `tracing::warn!` в воркере.
+                // Теперь при Err — toast; успех — тихий debug.
+                match result {
+                    Ok(()) => tracing::debug!(image_id, "function index persist ack"),
+                    Err(err) => {
+                        let loc = self.locale();
+                        self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", &err));
+                    }
+                }
             }
             Msg::ImageClosed { image_id } => {
                 tracing::debug!(image_id, "worker released the image");
@@ -3282,8 +3277,14 @@ impl App {
                 self.on_listing_chunk(image_id, key, lines, arrows);
             }
             Msg::Renamed { image_id, rva, result } => {
+                // D3-C1/D4-D3: раньше только `tracing::warn!` — in-memory
+                // rename применён, а на диск не записалось, пользователь не
+                // знал; при следующем открытии проекта старое имя
+                // возвращалось. Теперь toast как у `CommentSet`.
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "rename not saved to the project");
+                    let loc = self.locale();
+                    self.toasts.push_warn(loc.t(Key::RenameNotSaved).replace("{err}", &err));
                 }
             }
             Msg::CommentSet { image_id, rva, result } => {
@@ -3299,6 +3300,21 @@ impl App {
             }
             Msg::Xrefs { image_id, addr, to, from } => {
                 self.on_xrefs(image_id, addr, to, from);
+            }
+            Msg::ChecksumVerified { image_id, warning } => {
+                // D2-B1: ответ на асинхронный `Job::VerifySampleChecksum`.
+                // Сообщение уже собрано на воркере (mismatch / IO-ошибка),
+                // здесь только показываем toast и держим текст.
+                match warning {
+                    Some(msg) => {
+                        tracing::warn!(image_id, "{msg}");
+                        self.toasts.push_warn(msg.clone());
+                        self.checksum_warning = Some(msg);
+                    }
+                    None => {
+                        self.checksum_warning = None;
+                    }
+                }
             }
         }
     }
@@ -4254,7 +4270,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Search { image_id, .. }
         | Msg::SearchFailed { image_id, .. }
         | Msg::Failed { image_id, .. }
-        | Msg::FunctionIndexSaved { image_id }
+        | Msg::FunctionIndexSaved { image_id, .. }
         | Msg::Catalog { image_id, .. }
         | Msg::CatalogFailed { image_id, .. }
         | Msg::Strings { image_id, .. }
@@ -4263,6 +4279,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::ListingChunk { image_id, .. }
         | Msg::Renamed { image_id, .. }
         | Msg::ListingChunkFailed { image_id, .. }
+        | Msg::ChecksumVerified { image_id, .. }
         | Msg::Xrefs { image_id, .. } => Some(*image_id),
         Msg::Opened { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }

@@ -355,6 +355,14 @@ pub enum Key {
     /// Toast: комментарий не сохранён в `.vectre`. Подстрочный `{err}` —
     /// причина от redb / файловой системы.
     CommentNotSaved,
+    /// Toast: rename не записан в `.vectre` (диск / redb сломались).
+    /// In-memory rename применён — на следующем открытии проекта старое
+    /// имя вернётся, поэтому пользователю надо это видеть, а не только
+    /// в журнал (D3-C1/D4-D3 аудита autoanalyze).
+    RenameNotSaved,
+    /// Toast: индекс функций не записан в `.vectre` (после discovery /
+    /// autoanalyze). Такой же класс тихой потери, как rename.
+    IndexNotSaved,
 }
 
 impl Key {
@@ -601,6 +609,8 @@ impl Key {
         Self::StatusFollowFailed,
         Self::StatusRenameLabelUnsupported,
         Self::CommentNotSaved,
+        Self::RenameNotSaved,
+        Self::IndexNotSaved,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -955,6 +965,14 @@ impl Key {
                 "Комментарий не сохранён в проект: {err}",
                 "Comment not saved to the project: {err}",
             ),
+            Self::RenameNotSaved => (
+                "Переименование не сохранено в проект: {err}",
+                "Rename not saved to the project: {err}",
+            ),
+            Self::IndexNotSaved => (
+                "Индекс функций не сохранён в проект: {err}",
+                "Function index not saved to the project: {err}",
+            ),
         }
     }
 
@@ -1009,7 +1027,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 240);
+        assert_eq!(Key::ALL.len(), 242);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

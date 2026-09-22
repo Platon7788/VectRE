@@ -182,6 +182,20 @@ pub enum Job {
         addr: u64,
         names: Arc<BTreeMap<u64, String>>,
     },
+    /// D2-B1 (аудит 2026-09-23): SHA-256 семпла считаем на воркере, не на
+    /// UI-потоке. Для 300 MB DLL `std::fs::read` + `Sha256::digest` —
+    /// сотни мс / секунды заморозки UI на каждом `activate_sample`.
+    /// Ответ — `Msg::ChecksumVerified` с готовым текстом toast'а (или
+    /// `None` если контрольная сумма совпала).
+    VerifySampleChecksum {
+        image_id: u64,
+        path: PathBuf,
+        expected: [u8; 32],
+        /// Отображаемое имя семпла для сообщения об изменении.
+        name: String,
+        /// Первые 4 байта ожидаемого sha256 для короткого форматирования.
+        expected_short: String,
+    },
 }
 
 pub enum Msg {
@@ -298,6 +312,9 @@ pub enum Msg {
     /// `.vectre` function_index write finished (ok or logged failure).
     FunctionIndexSaved {
         image_id: u64,
+        /// D3-C1: `Err` — запись индекса на диск не удалась. UI показывает
+        /// toast, а не молчит (раньше только `tracing::warn!`).
+        result: Result<(), String>,
     },
     Catalog {
         image_id: u64,
@@ -357,6 +374,14 @@ pub enum Msg {
         addr: u64,
         to: Vec<Xref>,
         from: Vec<Xref>,
+    },
+    /// D2-B1: ответ на `Job::VerifySampleChecksum`. `warning = None` —
+    /// sha совпал (UI очистит `checksum_warning`). `Some(msg)` — надо
+    /// показать toast и сохранить в `checksum_warning`; сообщение уже
+    /// собрано на воркере (mismatch или IO-ошибка), UI его не переформатирует.
+    ChecksumVerified {
+        image_id: u64,
+        warning: Option<String>,
     },
 }
 
@@ -423,6 +448,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         Job::Search { .. }
         | Job::LoadCatalog { .. }
         | Job::LoadStrings { .. }
+        | Job::VerifySampleChecksum { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,
         Job::ListingChunk { .. }
         | Job::Xrefs { .. }
@@ -784,15 +810,18 @@ fn handle_job(
             }
         }
         Job::PersistFunctionIndex { project, image_id, index } => {
-            match persist_function_index(&project, image_id, &index) {
-                Ok(()) => {
-                    tracing::info!(image_id, path = %project.display(), "function index saved");
-                }
-                Err(err) => {
-                    tracing::warn!(image_id, error = %err, "function index save failed");
-                }
+            // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
+            // журнал — ошибка сохранения индекса функций терялась. Теперь
+            // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
+            // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
+            let result = persist_function_index(&project, image_id, &index)
+                .map_err(|e| e.to_string());
+            if let Err(err) = &result {
+                tracing::warn!(image_id, error = %err, "function index save failed");
+            } else {
+                tracing::info!(image_id, path = %project.display(), "function index saved");
             }
-            Msg::FunctionIndexSaved { image_id }
+            Msg::FunctionIndexSaved { image_id, result }
         }
         Job::ReloadProjectOverlay { project } => match reload_project_overlay(&project) {
             Ok((overlay, comments)) => {
@@ -914,6 +943,27 @@ fn handle_job(
                 Err(err) => Msg::SearchFailed { image_id, seq, err },
             }
         }
+        Job::VerifySampleChecksum { image_id, path, expected, name, expected_short } => {
+            // D2-B1: I/O + sha256 на воркере, не на UI-потоке. Для 300 MB
+            // DLL это сотни мс — секунды, ранее замораживало UI на
+            // каждом `activate_sample`.
+            let warning = match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let now: [u8; 32] = Sha256::digest(&bytes).into();
+                    if now != expected {
+                        let seen_short: String =
+                            now[..4].iter().map(|b| format!("{b:02x}")).collect();
+                        Some(format!(
+                            "семпл изменился: {name} (sha {expected_short} → {seen_short})"
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => Some(format!("не удалось прочитать семпл {name}: {e}")),
+            };
+            Msg::ChecksumVerified { image_id, warning }
+        }
     }
 }
 
@@ -931,6 +981,7 @@ enum PanicFallback {
     StringsFailed { image_id: u64 },
     FunctionIndexSaved { image_id: u64 },
     OverlayReloadFailed,
+    ChecksumVerified { image_id: u64 },
 }
 
 /// Баннер документа (B5): шапка из `Comment`-строк над первой секцией —
@@ -1962,6 +2013,9 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::SetComment { image_id, rva, .. } => {
             PanicFallback::CommentSet { image_id: *image_id, rva: *rva }
         }
+        Job::VerifySampleChecksum { image_id, .. } => {
+            PanicFallback::ChecksumVerified { image_id: *image_id }
+        }
     }
 }
 
@@ -1986,8 +2040,17 @@ impl PanicFallback {
             Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
             Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
             Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
-            Self::FunctionIndexSaved { image_id } => Msg::FunctionIndexSaved { image_id },
+            Self::FunctionIndexSaved { image_id } => {
+                Msg::FunctionIndexSaved { image_id, result: Err(err) }
+            }
             Self::OverlayReloadFailed => Msg::ProjectOverlayFailed { err },
+            Self::ChecksumVerified { image_id } => {
+                tracing::warn!(image_id, %err, "sample checksum verify panicked");
+                Msg::ChecksumVerified {
+                    image_id,
+                    warning: Some(format!("не удалось проверить контрольную сумму: {err}")),
+                }
+            }
         }
     }
 }
