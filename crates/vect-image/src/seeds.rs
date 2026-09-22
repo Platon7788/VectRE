@@ -11,6 +11,7 @@
 //! ida-parity плана: заполняет пробел «616 из 14 700 функций vectre.exe,
 //! видимых только через `GuardCFFunctionTable`».
 
+use rdex::diagnostics::Severity;
 use rdex::pe_exception::read_pe_exception_directory;
 use rdex::pe_image::PeImage;
 use rdex::pe_seeds::{EntryKind, entry_points_with_diagnostics};
@@ -164,11 +165,17 @@ pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
     }
     items.sort_unstable_by_key(|s| s.addr);
     items.dedup_by_key(|s| s.addr);
-    let refused = if diagnostics.entries.is_empty() {
-        None
-    } else {
-        Some(diagnostics.entries.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))
-    };
+    // Only `Refused` / `Degraded` diagnostics are user-facing failures;
+    // `Note` entries (e.g. `PE0064` — the pointer_tables scan summary,
+    // always emitted) are internal telemetry and would otherwise flood
+    // Image::diagnostics on every open. We report only the loud ones.
+    let loud: Vec<String> = diagnostics
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.severity, Severity::Note))
+        .map(|e| e.to_string())
+        .collect();
+    let refused = if loud.is_empty() { None } else { Some(loud.join("; ")) };
     Read { items, refused }
 }
 
@@ -183,5 +190,50 @@ mod tests {
         fn is_copy<T: Copy>() {}
         is_copy::<SeedEntry>();
         assert!(std::mem::size_of::<SeedEntry>() <= 16);
+    }
+
+    /// Регрессия для интеграции с rdex T6b (`pointer_tables`): на
+    /// корпусном `fptr-x64-Od.exe` — единственный образец корпуса, чьи
+    /// исходники специально содержат таблицы `fn` — pointer_tables_seeds_of_pe
+    /// не отказывает и находит хотя бы одну функцию среди slot'ов
+    /// vtable / FnSlice. Все возвращённые адреса лежат в исполняемой
+    /// секции образа: если хотя бы один promoted в data — регрессия
+    /// shape-фильтра из commit'а с JumpTable exclusion.
+    ///
+    /// `fptr-x64-Od.exe` не собран — пропускаем без падения (условие
+    /// то же, что у остальных corpus-тестов crate'а).
+    #[test]
+    fn pointer_table_seeds_are_all_executable_on_fptr_x64_od() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/fptr-x64-Od.exe");
+        if !corpus.is_file() {
+            eprintln!("skipping: {} is not built", corpus.display());
+            return;
+        }
+        let bytes = std::fs::read(&corpus).expect("read fptr-x64-Od.exe");
+        let pe = PeImage::load(&bytes).expect("parse PE");
+        let read = pointer_table_seeds_of_pe(&pe);
+        assert!(
+            read.refused.is_none(),
+            "pointer_table_seeds refused on fptr-x64-Od: {:?}",
+            read.refused
+        );
+        assert!(
+            !read.items.is_empty(),
+            "fptr-x64-Od has no pointer-table slots — did rdex integration regress?"
+        );
+        // Каждый slot должен попадать в **исполняемую** секцию: наши
+        // shape-фильтры сознательно отсеивают JumpTable/Vtt/Unknown,
+        // чтобы data-slot не попал в seeds. Проверяем через PeImage.
+        use crate::pe::Image;
+        let image = Image::open(&bytes).expect("open");
+        for s in &read.items {
+            assert_eq!(s.kind, SeedKind::PointerTable, "wrong kind on {:#x}", s.addr);
+            assert!(
+                image.is_executable(s.addr),
+                "slot {:#x} lands in data — vtable/FnSlice shape filter regressed",
+                s.addr
+            );
+        }
     }
 }

@@ -2686,9 +2686,9 @@ impl App {
                 let view = &self.view;
                 let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
                     // Base pass: worst function status per column.
-                    // Ready + snapshot.suspicious → Suspicious (Stage G
-                    // deobf-сигналы: OpaquePredicate / Flattening /
-                    // VmDispatcher / IndirectUnresolved / Overlapping /
+                    // Ready + snapshot.suspicious_kinds != 0 → Suspicious
+                    // (Stage G deobf-сигналы: OpaquePredicate / Flattening
+                    // / VmDispatcher / IndirectUnresolved / Overlapping /
                     // SelfModifying), чтобы navigator сразу же показал
                     // оператору, где deobf-пассы что-то нашли.
                     let mut statuses = map.column_statuses(rows.iter().map(|r| {
@@ -2696,7 +2696,7 @@ impl App {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
                             Some(LoadState::Ready(snap)) => {
-                                if snap.suspicious {
+                                if snap.suspicious_kinds != 0 {
                                     crate::analysis::MapStatus::Suspicious
                                 } else {
                                     crate::analysis::MapStatus::Ready
@@ -2706,6 +2706,20 @@ impl App {
                         };
                         (r.addr, status)
                     }));
+                    // Параллельный пас: OR масок suspicious_kinds по каждой
+                    // колонке. Только Ready → накапливаем; статусы других
+                    // родов маску не читают (Failed / Loading / Packed
+                    // говорят сами за себя).
+                    let mut suspicious_kinds: Vec<u8> = vec![0; statuses.len()];
+                    for r in rows {
+                        if let Some(LoadState::Ready(snap)) = view.snapshot_of(image_id, r.rva)
+                            && snap.suspicious_kinds != 0
+                            && let Some(col) = map.column_of(r.addr)
+                            && let Some(slot) = suspicious_kinds.get_mut(col as usize)
+                        {
+                            *slot |= snap.suspicious_kinds;
+                        }
+                    }
                     // Overlay pass: any band whose section name matches a
                     // known packer / protector gets a Packed tint on every
                     // column. Uses navmap's rank ladder — Packed wins over
@@ -2724,7 +2738,7 @@ impl App {
                             }
                         }
                     }
-                    statuses
+                    (statuses, suspicious_kinds)
                 });
                 Some(entry)
             }

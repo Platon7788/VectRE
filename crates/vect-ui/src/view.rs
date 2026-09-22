@@ -288,14 +288,64 @@ pub struct FunctionSnapshot {
     pub cfg_entry: Option<u32>,
     pub xrefs_from: Vec<XrefRow>,
     pub xrefs_to: Vec<XrefRow>,
-    /// Stage G сигнал: `vect_deobf` (через `vect_db::high`) заявил хотя бы
-    /// одну диагностику подозрительного вида — OpaquePredicate,
-    /// Flattening, VmDispatcher, IndirectUnresolved, OverlappingInstructions
-    /// или SelfModifying. Navigator красит колонку функции в
-    /// `MapStatus::Suspicious` (амбер), чтобы оператор видел, где
-    /// deobf-пассы что-то нашли, без открытия каждой функции. `false` — либо
-    /// deobf ничего не отметил, либо это light snapshot без high().
-    pub suspicious: bool,
+    /// Stage G сигнал: битовая маска [`SuspiciousKind`], которые заявил
+    /// `vect_deobf` через мемо-кэшированный `vect_db::high()`. Нулевая
+    /// маска — либо deobf ничего не отметил, либо это light snapshot
+    /// (autoanalyze) без вызова `high()`. `MapStatus::Suspicious` в
+    /// navigator включается когда любой бит != 0; hover-подсказка
+    /// расшифровывает биты в человекочитаемые слова
+    /// ("opaque, flatten, vm").
+    pub suspicious_kinds: u8,
+}
+
+/// Битовая позиция диагностики Stage G в
+/// [`FunctionSnapshot::suspicious_kinds`]. Один байт хранит до восьми
+/// разных kind'ов; сейчас используется шесть — задел на будущие
+/// deobf-пассы (напр. константная развёртка crypto-таблиц) занимает
+/// оставшиеся биты без ломки формата.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SuspiciousKind {
+    OpaquePredicate = 1 << 0,
+    Flattening = 1 << 1,
+    VmDispatcher = 1 << 2,
+    IndirectUnresolved = 1 << 3,
+    OverlappingInstructions = 1 << 4,
+    SelfModifying = 1 << 5,
+}
+
+impl SuspiciousKind {
+    /// Все шесть kind'ов в порядке битов — для перебора при формировании
+    /// hover-подсказки.
+    pub const ALL: [SuspiciousKind; 6] = [
+        Self::OpaquePredicate,
+        Self::Flattening,
+        Self::VmDispatcher,
+        Self::IndirectUnresolved,
+        Self::OverlappingInstructions,
+        Self::SelfModifying,
+    ];
+
+    /// Короткое слово для UI-подсказки (одно слово, нижним регистром).
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::OpaquePredicate => "opaque",
+            Self::Flattening => "flatten",
+            Self::VmDispatcher => "vm",
+            Self::IndirectUnresolved => "indirect",
+            Self::OverlappingInstructions => "overlap",
+            Self::SelfModifying => "self-mod",
+        }
+    }
+
+    /// Слова, соответствующие битам, установленным в `mask`, в
+    /// каноническом порядке [`Self::ALL`]. Пустой вход — пустой выход;
+    /// вызывающая сторона решает, показывать подсказку или нет.
+    #[must_use]
+    pub fn words_of(mask: u8) -> Vec<&'static str> {
+        Self::ALL.iter().filter(|k| mask & (**k as u8) != 0).map(|k| k.word()).collect()
+    }
 }
 
 /// User-visible analysis status (translated by the shell, not stored as text).

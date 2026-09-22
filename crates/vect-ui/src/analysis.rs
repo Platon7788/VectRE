@@ -397,11 +397,20 @@ pub(crate) fn paint_ida_nav_bar(
         (x >= 0.0).then_some(x as u32)
     };
     if let Some(pos) = resp.hover_pos()
-        && let Some((name, addr)) = column_at(pos).and_then(|x| nav.map.addr_at(x))
+        && let Some(col) = column_at(pos)
+        && let Some((name, addr)) = nav.map.addr_at(col)
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let tip =
+        let mut tip =
             if name.is_empty() { format!("{addr:#x}") } else { format!("{name} · {addr:#x}") };
+        // Stage G: если Suspicious — расшифровка kind'ов, что видел
+        // vect-deobf в этой колонке (opaque / flatten / vm / …).
+        let mask = nav.suspicious_kinds.get(col as usize).copied().unwrap_or(0);
+        if mask != 0 {
+            let words = crate::view::SuspiciousKind::words_of(mask).join(", ");
+            tip.push_str("\nsuspicious: ");
+            tip.push_str(&words);
+        }
         resp.clone().on_hover_text(tip);
     }
     if resp.clicked()
@@ -614,7 +623,8 @@ mod tests {
             let statuses = map.column_statuses(
                 (0..n_sections as u64).map(|i| (i * 0x1_0000 + 0x10, MapStatus::Ready)),
             );
-            NavEntry { map, statuses }
+            let suspicious_kinds = vec![0u8; statuses.len()];
+            NavEntry { map, statuses, suspicious_kinds }
         });
         let ctx = egui::Context::default();
         let mut bar = egui::Rect::NOTHING;

@@ -149,12 +149,20 @@ pub struct NavKey {
     pub version: u64,
 }
 
-/// Готовый навигатор: раскладка и статус каждой колонки.
+/// Готовый навигатор: раскладка, статус каждой колонки и, для
+/// [`MapStatus::Suspicious`] колонок, бит-OR масок
+/// [`crate::view::SuspiciousKind`] (opaque / flatten / vm / …). Нулевая
+/// маска — не-Suspicious колонка; hover-подсказка её не показывает.
 #[derive(Debug, Clone)]
 pub struct NavEntry {
     pub map: NavMap,
     pub statuses: Vec<MapStatus>,
+    pub suspicious_kinds: Vec<u8>,
 }
+
+/// Что возвращает build-замыкание в [`NavCache::get_or_build`]: статусы
+/// и параллельно масок Suspicious-kind'ов по каждой колонке.
+pub type StatusesWithKinds = (Vec<MapStatus>, Vec<u8>);
 
 /// Кэш на один текущий образ. Раньше статусы 50k функций пересчитывались
 /// на каждый кадр — это и была «нагрузка от мыши».
@@ -166,17 +174,19 @@ pub struct NavCache {
 
 impl NavCache {
     /// Вернуть кэш по ключу или собрать заново: `build` получает раскладку и
-    /// отдаёт статусы колонок (`NavMap::column_statuses`).
+    /// отдаёт статусы колонок вместе с маской Suspicious-kind'ов (когда
+    /// статус колонки — [`MapStatus::Suspicious`]).
     pub fn get_or_build(
         &mut self,
         key: NavKey,
         sections: &[NavSection],
-        build: &mut dyn FnMut(&NavMap) -> Vec<MapStatus>,
+        build: &mut dyn FnMut(&NavMap) -> StatusesWithKinds,
     ) -> &NavEntry {
         if self.key != Some(key) || self.entry.is_none() {
             let map = NavMap::new(sections.to_vec(), key.width);
-            let statuses = build(&map);
-            self.entry = Some(NavEntry { map, statuses });
+            let (statuses, suspicious_kinds) = build(&map);
+            debug_assert_eq!(statuses.len(), suspicious_kinds.len());
+            self.entry = Some(NavEntry { map, statuses, suspicious_kinds });
             self.key = Some(key);
         }
         self.entry.as_ref().expect("entry was just built")
@@ -293,7 +303,7 @@ mod tests {
         let builds = std::cell::Cell::new(0);
         let mut build = |_: &NavMap| {
             builds.set(builds.get() + 1);
-            vec![MapStatus::Empty; 10]
+            (vec![MapStatus::Empty; 10], vec![0u8; 10])
         };
         let sections = vec![sec(".text", 0x1000, 0x2000)];
         cache.get_or_build(NavKey { image_id: 1, width: 10, version: 7 }, &sections, &mut build);

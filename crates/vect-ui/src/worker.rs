@@ -970,7 +970,15 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     } else {
         texts.push(format!("Diagnostics     : {} entries", diags.len()));
         for d in diags.iter().take(8) {
-            texts.push(format!("  · {d}"));
+            // egui-listing не умеет word-wrap у Comment-строк (см.
+            // egui-custom-mods/docs/VECTRE-FEEDBACK.md 2026-09-22 #2),
+            // а rdex-диагностика PE0064 доходит до 500+ символов и
+            // растягивает панель в горизонтальный скроллбар. Локально
+            // разбиваем на подстроки по границе слов ≤ 100 chars с
+            // ведущим `; · ` / `;   ` (2-space продолжение).
+            for line in wrap_diagnostic(d, 100) {
+                texts.push(line);
+            }
         }
         if diags.len() > 8 {
             texts.push(format!("  · … {} more", diags.len() - 8));
@@ -979,6 +987,42 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     texts.push(String::new());
 
     texts.into_iter().map(|t| line_build::header_meta(first, seg, &t)).collect()
+}
+
+/// Разбить длинный текст диагностики на строки не длиннее `max` с
+/// первой строкой в виде `  · <chunk>` и продолжениями `    <chunk>` —
+/// два пробела вместо маркера, чтобы читалось как «продолжение того же
+/// пункта». Перенос идёт по последнему пробелу в окне; слово, которое
+/// длиннее `max` целиком, режется по границе — редкий случай (обычно
+/// bare-hex `SHA256` длиной 64), лучше не переносить его вовсе. Пустая
+/// диагностика — одна пустая строка `  · `.
+fn wrap_diagnostic(text: &str, max: usize) -> Vec<String> {
+    let s = text.trim_end();
+    if s.is_empty() {
+        return vec!["  · ".to_string()];
+    }
+    let prefix_first = "  · ";
+    let prefix_cont = "    ";
+    let body_max = max.saturating_sub(prefix_first.len()).max(1);
+    let mut out = Vec::new();
+    let mut rest = s;
+    let mut first = true;
+    while !rest.is_empty() {
+        let prefix = if first { prefix_first } else { prefix_cont };
+        first = false;
+        if rest.chars().count() <= body_max {
+            out.push(format!("{prefix}{rest}"));
+            break;
+        }
+        // Находим позицию последнего пробела в первых body_max символах.
+        let take: String = rest.chars().take(body_max).collect();
+        let cut = take.rfind(' ').unwrap_or(take.len());
+        let (head, tail) = rest.split_at(cut);
+        let head = head.trim_end();
+        out.push(format!("{prefix}{head}"));
+        rest = tail.trim_start();
+    }
+    out
 }
 
 /// Строки баннера для минидампа поверх PE-полей: `CommentStreamA` /
@@ -2237,7 +2281,8 @@ where
     // 15k-функциональном образе прогон стоил бы минуты чистой работы
     // без пользы: navigator тем временем всё равно покажет Ready.
     // Full-снимок при клике по функции подсветит Suspicious сразу.
-    let suspicious = if light { false } else { suspicious_from_high(&slot.db, slot.img, f) };
+    let suspicious_kinds =
+        if light { 0 } else { suspicious_kinds_from_high(&slot.db, slot.img, f) };
     let (c, c_header_lines, spans, xrefs_from, xrefs_to) = if light {
         report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
         (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
@@ -2275,31 +2320,32 @@ where
         cfg_entry,
         xrefs_from,
         xrefs_to,
-        suspicious,
+        suspicious_kinds,
     })
 }
 
-/// Есть ли у функции хотя бы одна диагностика Stage G (deobf) —
-/// OpaquePredicate, Flattening, VmDispatcher, IndirectUnresolved,
-/// OverlappingInstructions или SelfModifying. Пришёл ответ salsa
-/// `vect_db::high` частичный (`done == false`) с одной из этих
-/// диагностик — считается Suspicious; чистое `BudgetExhausted` без
-/// deobf-сигналов не считается, потому что это про наш собственный
-/// потолок, а не про подозрительность кода.
-fn suspicious_from_high(db: &Database, img: ImageInput, f: Function<'_>) -> bool {
+/// Битовая маска [`SuspiciousKind`] от `vect_deobf` через
+/// `vect_db::high()`. Каждый бит установлен, если хотя бы одна
+/// диагностика соответствующего рода найдена. `BudgetExhausted` не
+/// считается — это про наш потолок, не про подозрительность кода.
+fn suspicious_kinds_from_high(db: &Database, img: ImageInput, f: Function<'_>) -> u8 {
+    use crate::view::SuspiciousKind;
     use vect_decomp::DiagnosticKind as K;
     let p = vect_db::high(db, img, f);
-    p.diagnostics.iter().any(|d| {
-        matches!(
-            d.kind,
-            K::OpaquePredicate
-                | K::Flattening
-                | K::VmDispatcher
-                | K::IndirectUnresolved
-                | K::OverlappingInstructions
-                | K::SelfModifying
-        )
-    })
+    let mut mask: u8 = 0;
+    for d in &p.diagnostics {
+        let bit = match d.kind {
+            K::OpaquePredicate => SuspiciousKind::OpaquePredicate as u8,
+            K::Flattening => SuspiciousKind::Flattening as u8,
+            K::VmDispatcher => SuspiciousKind::VmDispatcher as u8,
+            K::IndirectUnresolved => SuspiciousKind::IndirectUnresolved as u8,
+            K::OverlappingInstructions => SuspiciousKind::OverlappingInstructions as u8,
+            K::SelfModifying => SuspiciousKind::SelfModifying as u8,
+            _ => continue,
+        };
+        mask |= bit;
+    }
+    mask
 }
 
 /// Listing-only for a neighbor function (no CFG / decompile).
