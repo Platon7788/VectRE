@@ -21,8 +21,9 @@ use std::thread;
 use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
-    CallGraph, Database, ImageInput, Listing, SearchMode, SearchQuery, abi_of, call_graph,
-    decompile_with_names, frame, listing, open_path_with_pdb, search as search_db, signature,
+    CallGraph, Database, FoundString, ImageInput, Listing, SearchMode, SearchQuery, StringKind,
+    abi_of, call_graph, decompile_with_names, frame, listing, open_path_with_pdb,
+    search as search_db, signature, strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
@@ -1074,6 +1075,42 @@ fn build_chunk(
     // Салса-запрос — memoized, дёшево читать много раз в одном чанке; строим
     // один раз и передаём в `function_header_lines` для CODE XREF.
     let graph = call_graph(&slot.db, slot.img);
+    // B4: строки образа для аннотации `.rdata`/`.rodata`. Salsa хранит один
+    // отсортированный Vec на образ; берём срез по адресам чанка.
+    let all_strings = strings_of(&slot.db, slot.img);
+    let strs_first = all_strings.partition_point(|s| s.addr < start);
+    let strs_last = all_strings.partition_point(|s| s.addr < end);
+    let strings_in_chunk: BTreeMap<u64, &FoundString> =
+        all_strings[strs_first..strs_last].iter().map(|s| (s.addr, s)).collect();
+    // Имя строки для метки: `a` + первое печатное слово, максимум 20 символов.
+    let string_label = |s: &FoundString| -> String {
+        let mut out = String::from("a");
+        for c in s.text.chars() {
+            if out.len() >= 20 {
+                break;
+            }
+            if c.is_ascii_alphanumeric() {
+                if out.len() == 1 {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+            } else if !out.ends_with(|ch: char| ch.is_ascii_uppercase()) {
+                // Пробел / знак → следующий символ в PascalCase.
+                out.push('_');
+            }
+        }
+        if out.trim_end_matches('_').len() <= 1 {
+            format!("aStr_{:X}", s.addr)
+        } else {
+            out.trim_end_matches('_').to_string()
+        }
+    };
+    // Индекс строк для навигации указателя `dq offset aString`.
+    let all_strings_index: BTreeMap<u64, &FoundString> =
+        all_strings.iter().map(|s| (s.addr, s)).collect();
+    let ptr = (slot.bits / 8) as usize;
+    let funcs_set: std::collections::BTreeSet<u64> = funcs.iter().copied().collect();
 
     let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
     let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
@@ -1207,14 +1244,108 @@ fn build_chunk(
                 at = at.saturating_add(len as u64);
             }
         } else {
+            // B4: типизированные строки данных. Порядок: (1) найденная строка;
+            // (2) выровненный указатель на функцию / строку / данные внутри
+            // образа; (3) `.pdata`-запись RUNTIME_FUNCTION (x64, 12 байт);
+            // (4) fallback — 16 байт hex как раньше.
+            let sec = section_of(at);
+            let sec_name = sec.map_or("", |s| s.name.as_str());
+
+            // (1) String
+            if let Some(s) = strings_in_chunk.get(&at) {
+                let is_utf16 = matches!(s.kind, StringKind::Utf16);
+                let unit = if is_utf16 { 2 } else { 1 };
+                let terminated = s.text.chars().count() * unit + unit;
+                let n = terminated.min((stop - at) as usize);
+                if let Some(bytes) = parsed.bytes_at(at, n) {
+                    lines.push(line_build::string_row(
+                        at,
+                        &string_label(s),
+                        is_utf16,
+                        &s.text,
+                        bytes,
+                        sec_name,
+                    ));
+                    at = at.saturating_add(n as u64);
+                    continue;
+                }
+            }
+
+            // (2) Aligned pointer with a known target
+            if at.is_multiple_of(ptr as u64)
+                && (stop - at) >= ptr as u64
+                && let Some(bytes) = parsed.bytes_at(at, ptr)
+            {
+                let value = if ptr == 8 {
+                    u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]))
+                } else {
+                    u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])) as u64
+                };
+                if value != 0 && sections.iter().any(|s| (s.start..s.end).contains(&value)) {
+                    let (target_name, hit) = if let Some(name) = names.get(&value) {
+                        (name.clone(), true)
+                    } else if funcs_set.contains(&value) {
+                        (format!("sub_{value:X}"), true)
+                    } else if let Some(s) = all_strings_index.get(&value) {
+                        (string_label(s), true)
+                    } else {
+                        (String::new(), false)
+                    };
+                    if hit {
+                        lines.push(line_build::pointer_row(
+                            at,
+                            ptr,
+                            value,
+                            &target_name,
+                            sec_name,
+                            bytes,
+                        ));
+                        at = at.saturating_add(ptr as u64);
+                        continue;
+                    }
+                }
+            }
+
+            // (3) RUNTIME_FUNCTION в .pdata: 12 байт с {begin, end, unwind}.
+            if sec.is_some_and(|s| s.name == ".pdata")
+                && let Some(sec_start) = sec.map(|s| s.start)
+                && (at - sec_start).is_multiple_of(12)
+                && (stop - at) >= 12
+                && let Some(bytes) = parsed.bytes_at(at, 12)
+            {
+                let begin_rva = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+                let end_rva = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
+                let unwind_rva = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+                let base = parsed.base();
+                let begin = base.saturating_add(u64::from(begin_rva));
+                let end = base.saturating_add(u64::from(end_rva));
+                let unwind_addr = base.saturating_add(u64::from(unwind_rva));
+                if end > begin && sections.iter().any(|s| (s.start..s.end).contains(&begin)) {
+                    let begin_name =
+                        names.get(&begin).cloned().unwrap_or_else(|| format!("sub_{begin:X}"));
+                    lines.push(line_build::runtime_function_row(
+                        at,
+                        begin,
+                        &begin_name,
+                        end,
+                        unwind_addr,
+                        sec_name,
+                        bytes,
+                    ));
+                    at = at.saturating_add(12);
+                    continue;
+                }
+            }
+
+            // (4) Fallback: 16 байт hex + ASCII (существующее поведение).
             let n = want.min(16);
             match parsed.bytes_at(at, n) {
                 Some(bytes) => {
-                    lines.push(line_build::data_row(at, bytes, segment_of(at)));
+                    lines.push(line_build::data_row(at, bytes, sec_name));
                     at = at.saturating_add(n as u64);
                 }
                 None => {
-                    lines.push(line_build::gap(at, stop, segment_of(at)));
+                    lines.push(line_build::gap(at, stop, sec_name));
                     at = stop;
                 }
             }
@@ -2256,7 +2387,10 @@ mod tests {
             );
         }
 
-        // Чанк `.rdata`: только данные по 16 байт (кроме последней строки) и разделитель.
+        // Чанк `.rdata`: данные — либо raw hex (`db`, 16 байт), либо
+        // B4-типизированные строки (`db 'text',0` / `dw`), указатели
+        // (`dq offset …` / `dd offset …`) или `RUNTIME_FUNCTION`. Каждый
+        // байт секции — ровно в одной строке; кода не должно быть.
         let rdata = image.sections().iter().find(|s| s.name == ".rdata").expect(".rdata");
         let key = ListingDoc::chunk_key(rdata.start);
         worker.send(Job::ListingChunk {
@@ -2275,9 +2409,12 @@ mod tests {
         assert!(arrows.is_empty(), "no jumps in data");
         let data: Vec<&Line> = lines.iter().filter(|l| l.kind == LineKind::Data).collect();
         assert!(!data.is_empty());
-        for l in &data[..data.len() - 1] {
-            assert_eq!(line_bytes(l), 16, "{l:?}");
-            assert_eq!(l.mnemonic_str(), "db");
+        for l in &data {
+            let mnem = l.mnemonic_str();
+            assert!(
+                matches!(mnem, "db" | "dw" | "dq" | "dd" | "RUNTIME_FUNCTION"),
+                "unknown data mnemonic {mnem:?}: {l:?}"
+            );
         }
         assert!(
             lines.iter().all(|l| matches!(
@@ -2995,6 +3132,61 @@ mod tests {
         // клон делит storage через `Arc`, независимо от мьютекса.
         let parsed = cloned.img.parsed(&cloned.db);
         assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// B4: `.rdata` содержит строки (`aName db 'text',0`) и указатели
+    /// (`dq offset name`) — не только 16-байтный hex. Проверяем на
+    /// `strings-x64-Od.exe`: там же есть и указатели vtable, и текст.
+    #[test]
+    fn rdata_chunk_shows_typed_strings_and_pointers() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        let _ = functions_of(&slot.db, slot.img);
+        slot.functions_final.store(true, Ordering::Relaxed);
+
+        // Ищем строку, лежащую в НЕИСПОЛНЯЕМОЙ секции — только там срабатывает
+        // B4-данные (в `.text` строки идут по инструкционному пути).
+        let parsed = slot.img.parsed(&slot.db);
+        let sec_of = |addr: u64| {
+            parsed.sections().iter().find(|s| (s.start..s.end).contains(&addr)).cloned()
+        };
+        let ss = strings_of(&slot.db, slot.img);
+        let s =
+            ss.iter().find(|s| sec_of(s.addr).is_some_and(|sec| !sec.executable)).unwrap_or_else(
+                || panic!("нет строк в неисполняемой секции; в корпусе строк {}", ss.len()),
+            );
+        let key = ListingDoc::chunk_key(s.addr);
+        let (lines, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+
+        let string_lines: Vec<&Line> = lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Data && matches!(l.mnemonic_str(), "db" | "dw"))
+            .filter(|l| l.label_token().is_some_and(|t| t.text.starts_with('a')))
+            .collect();
+        assert!(
+            !string_lines.is_empty(),
+            "B4: строки в data оформлены `aName db '...',0`: {} data-строк, addr={:#x}, sec={:?}",
+            lines.iter().filter(|l| l.kind == LineKind::Data).count(),
+            s.addr,
+            sec_of(s.addr).map(|sec| sec.name),
+        );
+        // Хотя бы одна из них должна нести квотированный текст в immediate:
+        // `'…text…'` — экранированный формат из `string_row`.
+        let has_quoted = string_lines.iter().any(|l| {
+            l.operands
+                .iter()
+                .any(|t| t.text.starts_with('\'') && t.text.ends_with('\'') && t.text.len() >= 3)
+        });
+        assert!(
+            has_quoted,
+            "хотя бы одна строка данных должна содержать квотированный текст: {:?}",
+            string_lines[0]
+        );
     }
 
     /// B2: полный `build_chunk` (после discovery) над функцией с caller'ом

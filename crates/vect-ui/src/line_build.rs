@@ -258,6 +258,108 @@ pub(crate) fn data_row(addr: u64, bytes: &[u8], segment: &str) -> Line {
     line
 }
 
+/// Строка данных для найденной строки (`vect_db::strings`): `aName db
+/// 'text',0` (ASCII) или `aName dw 'text',0` (UTF-16). Байты — сырое
+/// содержимое (включая терминатор, если он поместился в чанк). Мнемоника
+/// `db`/`dw` — как IDA; имя `aName` — идентифицирующая метка, генерируется
+/// вызывающим (обычно `a` + PascalCase из первых слов).
+pub(crate) fn string_row(
+    addr: u64,
+    name: &str,
+    is_utf16: bool,
+    text: &str,
+    bytes: &[u8],
+    segment: &str,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::Data)
+        .address(addr)
+        .segment(segment)
+        .block_start()
+        .bytes(bytes)
+        .label(name, SymbolId(addr))
+        .punct(" ")
+        .mnemonic(if is_utf16 { "dw" } else { "db" })
+        .punct(" ");
+    let mut lit = String::with_capacity(text.len() + 2);
+    lit.push('\'');
+    for c in text.chars() {
+        match c {
+            '\'' => lit.push_str("\\'"),
+            '\\' => lit.push_str("\\\\"),
+            _ => lit.push(c),
+        }
+    }
+    lit.push('\'');
+    b.immediate(&lit);
+    b.punct(",");
+    b.immediate("0");
+    drop(b);
+    line
+}
+
+/// Строка данных для указателя в исполняемое/данные: `aXX dq offset name` /
+/// `dd offset name`. Ширина — размер указателя образа (`ptr` = bits/8).
+/// `target_addr` — цель для навигации (символьная ссылка), `target_name` —
+/// её текстовое представление (`sub_XXXX`, имя функции, `aString`,
+/// `unk_XXXX`).
+pub(crate) fn pointer_row(
+    addr: u64,
+    width: usize,
+    target_addr: u64,
+    target_name: &str,
+    segment: &str,
+    bytes: &[u8],
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    let directive = if width == 8 { "dq" } else { "dd" };
+    b.kind(LineKind::Data)
+        .address(addr)
+        .segment(segment)
+        .bytes(bytes)
+        .mnemonic(directive)
+        .punct(" ")
+        .keyword("offset ")
+        .symbol_ref(target_name, SymbolId(target_addr), Some(target_addr));
+    drop(b);
+    line
+}
+
+/// Строка `.pdata`-записи (x64): 12 байт `RUNTIME_FUNCTION{begin, end,
+/// unwind_info}`. Показывается одной строкой-структурой:
+/// `RUNTIME_FUNCTION <begin_name, begin_name+len, unwind_XXXX>`.
+/// Байты — исходные 12 байт записи; ссылки: `begin_name` — на функцию,
+/// unwind — как raw-адрес (декодирование UNWIND_INFO — отдельная задача).
+pub(crate) fn runtime_function_row(
+    addr: u64,
+    begin: u64,
+    begin_name: &str,
+    end: u64,
+    unwind_addr: u64,
+    segment: &str,
+    bytes: &[u8],
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    let len = end.saturating_sub(begin);
+    b.kind(LineKind::Data)
+        .address(addr)
+        .segment(segment)
+        .bytes(bytes)
+        .mnemonic("RUNTIME_FUNCTION")
+        .punct(" <")
+        .symbol_ref(begin_name, SymbolId(begin), Some(begin))
+        .punct(", ")
+        .symbol_ref(&format!("{begin_name}+{len:X}h"), SymbolId(end), Some(end))
+        .punct(", ")
+        .symbol_ref(&format!("unwind_{unwind_addr:X}"), SymbolId(unwind_addr), Some(unwind_addr))
+        .punct(">");
+    drop(b);
+    line
+}
+
 /// Метка базового блока `loc_XXXX:` перед инструкцией — целью перехода
 /// внутри функции (IDA-style: у `label_ref` есть строка-определение).
 /// Полосу блока открывает метка, а не инструкция за ней.

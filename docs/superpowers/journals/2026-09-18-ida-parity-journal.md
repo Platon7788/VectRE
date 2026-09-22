@@ -218,3 +218,60 @@ header-блок следующей функции больше не считае
 - `enclosing_function` — там же.
 - `Cargo.toml` — добавили `vect-decomp` для типов `Signature`/`Frame`/
   `Abi`/`ParamLoc`/`ValueKind`/`Confidence`/`Convention`.
+
+## Часть B — B4 (2026-09-22): данные по типу в листинге
+
+Проблема: `.rdata`/`.data.rel.ro`/`.pdata` печатались одинаково — 16 байт
+hex через строку. Строки, таблицы указателей vtable, записи `.pdata`
+выглядели как безымянный шум; аналитик читал `db AA, BB, CC …` вместо
+`aHello db 'Hello',0` или `dq offset parse_header`.
+
+Что сделано:
+- `line_build::string_row(addr, name, is_utf16, text, bytes, segment) -> Line` —
+  `aName db 'text',0` (ASCII) или `aName dw 'text',0` (UTF-16). Байты —
+  сырые (включая терминатор). Экранирование `'` и `\` внутри литерала.
+- `line_build::pointer_row(addr, width, target_addr, target_name, segment,
+  bytes) -> Line` — `dq offset name` (64-бит) / `dd offset name` (32).
+  `symbol_ref` цели даёт навигацию кликом.
+- `line_build::runtime_function_row(addr, begin, begin_name, end, unwind,
+  segment, bytes) -> Line` — одна строка-структура
+  `RUNTIME_FUNCTION <begin, begin+lenh, unwind_XXXX>`. Три symbol_ref для
+  трёх полей. UNWIND_INFO не декодируем — задача крупная (версии, codes,
+  chaining), в бэклоге.
+- `build_chunk` в data-ветке (`!executable`) ветвится по правилам:
+  1. Если `at` матчит `FoundString::addr` → `string_row`, `at += strlen`.
+  2. Иначе если `at % ptr == 0` и слот указывает на функцию / строку /
+     секцию → `pointer_row`, `at += ptr`.
+  3. Иначе если секция `.pdata` и `(at - sec.start) % 12 == 0` →
+     `runtime_function_row`, `at += 12`.
+  4. Иначе — 16 байт hex (как раньше).
+
+Индекс строк собираем один раз на чанк: `strings_of(&db, img)` — salsa,
+`partition_point` даёт срез внутри чанка + полный индекс для указателей.
+
+Дизайн: без новых Line-вариантов в egui-listing — `LineKind::Data` с
+разной мнемоникой (`db`/`dw`/`dq`/`dd`/`RUNTIME_FUNCTION`) и токенами
+покрывает всё. Тот же принцип, что B2: расширение семантики без нового
+плумбинга. IDA сама использует один тип строки для всех данных.
+
+Тест `rdata_chunk_shows_typed_strings_and_pointers` на `strings-x64-Od.exe`:
+находит строку в неисполняемой секции, строит её чанк, проверяет что
+хотя бы одна строка данных — `aName db '…',0` с квотированным
+immediate-токеном.
+
+Правка `a_text_chunk_covers_every_byte_exactly_once…`: тест раньше
+требовал `mnemonic == "db"` для каждой data-строки. Теперь допускает
+`db|dw|dq|dd|RUNTIME_FUNCTION` — новые типизированные представления.
+`line_bytes` по-прежнему считает от `l.bytes.len()` — покрытие каждого
+байта секции ровно одной строкой сохранено.
+
+Backlog:
+- UNWIND_INFO decoding (version/flags/codes; chained → перекрёстная
+  ссылка на родительский RUNTIME_FUNCTION).
+- Struct-типы через `vect-types` для `.data`/`.bss` глобалов, когда
+  анализ типов даст структуру.
+
+Ссылки:
+- `line_build::{string_row, pointer_row, runtime_function_row}` —
+  `crates/vect-ui/src/line_build.rs`.
+- Data-ветка `build_chunk` — `crates/vect-ui/src/worker.rs`.
