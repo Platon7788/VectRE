@@ -1,20 +1,33 @@
-//! Семена функций из таблиц загрузчика: TLS-callbacks, `GuardCFFunctionTable`
-//! (address-taken code), `GuardEHContinuationTable`, `GuardLongJumpTargetTable`,
-//! `SEHandlerTable` (SafeSEH, только PE32), scope- и C++-EH funclet-ы.
+//! Семена функций из таблиц загрузчика и EH-инфраструктуры:
+//! TLS-callbacks, `GuardCFFunctionTable` (address-taken code),
+//! `GuardEHContinuationTable`, `GuardLongJumpTargetTable`,
+//! `SEHandlerTable` (SafeSEH, только PE32), UNWIND_INFO scope-tables
+//! (`__except` filters и `__finally` handlers), C++ EH funclets
+//! (`FuncInfo v3/v4` catch и unwind actions).
 //!
-//! Читает rdex (`pe_seeds::entry_points_with_diagnostics`) — он же держит
-//! у себя host-oracle корпус (`tests/pe_seeds_host_oracle.rs`), поэтому
-//! копии парсера здесь нет: только отображение `EntryKind` → [`SeedKind`]
-//! и фильтр «не сеем то, что уже сеется отдельно» (EntryPoint/DllMain и
-//! экспорты — их берёт `image.entry_point()`/`image.exports()`; IAT-slot
-//! `GuardAddressTakenIatEntry` — данные, не код). Соответствует C3
-//! ida-parity плана: заполняет пробел «616 из 14 700 функций vectre.exe,
-//! видимых только через `GuardCFFunctionTable`».
+//! Читает rdex — три функции с host-oracle корпусом:
+//!   * `pe_seeds::entry_points_with_diagnostics` — loader-таблицы.
+//!   * `pe_seeds::scope_seeds` — `__except`/`__finally` из UNWIND_INFO
+//!     (wave 6, VectRE request 10a). Закрывает 7 dangling функций на
+//!     vectre.exe, которых обход от вызовов не находит: `core::any::
+//!     type_name<vect_db::decomp_query::*>` (6 шт.) и один
+//!     `FnOnce::call_once` — закрывались только через SEH scope
+//!     handlers.
+//!   * `pe_seeds::cxx_seeds` — MSVC C++ EH funclets (wave 6 task 3,
+//!     VectRE item 10b).
+//!
+//! Копии парсера здесь нет: только отображение `EntryKind` →
+//! [`SeedKind`] и фильтр «не сеем то, что уже сеется отдельно»
+//! (EntryPoint/DllMain и экспорты — их берёт `image.entry_point()` /
+//! `image.exports()`; IAT-slot `GuardAddressTakenIatEntry` — данные,
+//! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::diagnostics::Severity;
-use rdex::pe_exception::read_pe_exception_directory;
+use rdex::pe_exception::{HandlerNames, read_pe_exception_directory};
+use rdex::pe_exports::read_pe_exports;
 use rdex::pe_image::PeImage;
-use rdex::pe_seeds::{EntryKind, entry_points_with_diagnostics};
+use rdex::pe_imports::read_pe_imports;
+use rdex::pe_seeds::{EntryKind, cxx_seeds, entry_points_with_diagnostics, scope_seeds};
 use rdex::pointer_tables::{TableShape, pointer_tables_with_diagnostics};
 
 use crate::directories::Read;
@@ -52,52 +65,127 @@ pub struct SeedEntry {
 }
 
 /// Семена образа + причины отказа rdex-читателей директорий. По
-/// возрастанию адреса, без дублей по `addr` (rdex уже так и отдаёт).
+/// возрастанию адреса, без дублей по `addr`.
+///
+/// Три источника семян:
+///   1. `entry_points_with_diagnostics` — TLS-callbacks, GuardCF,
+///      GuardEHContinuation, GuardLongJumpTarget, SafeSEH.
+///   2. `scope_seeds` — `__except` filters и `__finally` handlers из
+///      UNWIND_INFO scope-tables (Remu wave 6, VectRE request 10a).
+///      Без этого 7 dangling функций на vectre.exe (SEH scope handlers,
+///      которых обход от вызовов не находит).
+///   3. `cxx_seeds` — C++ EH funclets (`__CxxFrameHandler3/4` catch и
+///      unwind actions; wave 6 task 3, VectRE item 10b).
+///
+/// `HandlerNames` строится один раз на образ (`resolve` каждого scope-
+/// table вызывает его через closure). Отказ любого из трёх источников —
+/// строка в `refused`, диагностика склеивается в одну строку.
 pub(crate) fn seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
-    let (seeds, diagnostics) = match entry_points_with_diagnostics(pe) {
-        Ok(pair) => pair,
-        Err(e) => return Read { items: Vec::new(), refused: Some(format!("seeds: {e:#}")) },
+    let mut items: Vec<SeedEntry> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    // 1) Loader tables (TLS, Guard*, SafeSEH).
+    match entry_points_with_diagnostics(pe) {
+        Ok((seeds, diagnostics)) => {
+            append_seeds(&mut items, seeds);
+            append_diagnostic_lines(&mut refused, &diagnostics);
+        }
+        Err(e) => refused.push(format!("seeds: {e:#}")),
+    }
+    // 2) Scope handlers + 3) C++ funclets. Оба resolver'а идут через
+    // одну и ту же `HandlerNames`: imports/exports читаются по разу.
+    // Отказ читателя импортов/экспортов — просто короткая строка в
+    // refused и пропуск обоих scope/cxx (они без имён отличают меньше
+    // handler-shapes → больше PE0018/PE0030 нот, но seed'ы всё равно
+    // валидны структурно).
+    let imports = match read_pe_imports(pe) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            refused.push(format!("scope/cxx seeds: import directory: {e:#}"));
+            None
+        }
     };
-    let mut items: Vec<SeedEntry> = seeds
-        .into_iter()
-        .filter_map(|s| {
-            let kind = match s.kind {
-                EntryKind::TlsCallback => SeedKind::TlsCallback,
-                EntryKind::GuardCfFunction { .. } => SeedKind::GuardCf,
-                EntryKind::GuardEhContinuation => SeedKind::GuardEhContinuation,
-                EntryKind::GuardLongJumpTarget => SeedKind::GuardLongJumpTarget,
-                EntryKind::SeHandler => SeedKind::SeHandler,
-                EntryKind::ScopeFilter => SeedKind::ScopeFilter,
-                EntryKind::ScopeHandler => SeedKind::ScopeHandler,
-                // EntryPoint/DllMain/Export уже сеются через
-                // `image.entry_point()` и `image.exports()`; IAT-slot —
-                // данные, не код (`EntryKind::is_code()` == false).
-                EntryKind::EntryPoint
-                | EntryKind::DllMain
-                | EntryKind::Export { .. }
-                | EntryKind::GuardAddressTakenIatEntry => return None,
-                // `CxxFunclet` и любые будущие варианты `#[non_exhaustive]`
-                // enum'а: если это код (`is_code()`), пусть сеется в
-                // общей корзине; discover_functions отфильтрует по
-                // `sane_function`.
-                _ if s.kind.is_code() => SeedKind::Other,
-                _ => return None,
-            };
-            Some(SeedEntry { addr: s.va, kind })
-        })
-        .collect();
-    // rdex сортирует по (va, kind) и дедуп по (va, kind); нам достаточно
-    // дедупа по адресу (одному коду — одно семя).
+    let exports = match read_pe_exports(pe) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            refused.push(format!("scope/cxx seeds: export directory: {e:#}"));
+            None
+        }
+    };
+    // Scope/cxx seeds оба входят через exception directory. Если её
+    // здесь нет или она уже отказала (bounds_of_pe добавил свою
+    // строку), молча пропускаем — иначе дублируем ту же ошибку трижды
+    // (bounds, scope, cxx) на тестовых PE-фикстурах без валидной
+    // директории (pdata_test / exports_test / relocs_test).
+    let have_pdata = matches!(read_pe_exception_directory(pe), Ok(v) if !v.is_empty());
+    if have_pdata && let (Some(imports), Some(exports)) = (imports, exports) {
+        let names = HandlerNames::new(pe, &imports, &exports);
+        let resolve = |va: u64| names.resolve(va);
+        // Отказ scope_seeds/cxx_seeds на конкретной функции обычно —
+        // битый UNWIND_INFO у одной записи .pdata (типичный кейс —
+        // синтетические фикстуры pe_fixture::x64 с unwind_info=0). Он
+        // не отменяет ни bounds (bounds уже прочёл директорию), ни
+        // seed'ы обхода: тихо пропускаем такой источник. Успешные
+        // seeds — сливаем в общий пул, notes-диагностика — в общий
+        // refused как обычно.
+        if let Ok((seeds, diagnostics)) = scope_seeds(pe, &resolve) {
+            append_seeds(&mut items, seeds);
+            append_diagnostic_lines(&mut refused, &diagnostics);
+        }
+        if let Ok((seeds, diagnostics)) = cxx_seeds(pe, &resolve) {
+            append_seeds(&mut items, seeds);
+            append_diagnostic_lines(&mut refused, &diagnostics);
+        }
+    }
     items.sort_unstable_by_key(|s| s.addr);
     items.dedup_by_key(|s| s.addr);
-    // Диагностику rdex склеиваем в одну строку — как делают
-    // `exports_of_pe`/`bounds_of_pe`: одна причина отказа = одна запись.
-    let refused = if diagnostics.entries.is_empty() {
-        None
-    } else {
-        Some(diagnostics.entries.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))
-    };
+    let refused = (!refused.is_empty()).then(|| refused.join("; "));
     Read { items, refused }
+}
+
+/// Push each rdex [`Seed`] into `items` as a [`SeedEntry`], mapping
+/// `EntryKind` → `SeedKind`. Non-code kinds and duplicates by (va,kind)
+/// that rdex may still emit are dropped silently — rdex already dedupes
+/// its own output, so this is defensive.
+fn append_seeds(items: &mut Vec<SeedEntry>, seeds: Vec<rdex::pe_seeds::Seed>) {
+    for s in seeds {
+        let Some(kind) = seed_kind_of(s.kind) else { continue };
+        items.push(SeedEntry { addr: s.va, kind });
+    }
+}
+
+fn seed_kind_of(kind: EntryKind) -> Option<SeedKind> {
+    Some(match kind {
+        EntryKind::TlsCallback => SeedKind::TlsCallback,
+        EntryKind::GuardCfFunction { .. } => SeedKind::GuardCf,
+        EntryKind::GuardEhContinuation => SeedKind::GuardEhContinuation,
+        EntryKind::GuardLongJumpTarget => SeedKind::GuardLongJumpTarget,
+        EntryKind::SeHandler => SeedKind::SeHandler,
+        EntryKind::ScopeFilter => SeedKind::ScopeFilter,
+        EntryKind::ScopeHandler => SeedKind::ScopeHandler,
+        // EntryPoint/DllMain/Export уже сеются через
+        // `image.entry_point()` и `image.exports()`; IAT-slot — данные,
+        // не код.
+        EntryKind::EntryPoint
+        | EntryKind::DllMain
+        | EntryKind::Export { .. }
+        | EntryKind::GuardAddressTakenIatEntry => return None,
+        // CxxFunclet и любые новые `#[non_exhaustive]` варианты, где
+        // rdex говорит `is_code()`: пусть будет `Other`, discovery
+        // отфильтрует по sane_function.
+        other if other.is_code() => SeedKind::Other,
+        _ => return None,
+    })
+}
+
+fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &rdex::Diagnostics) {
+    for entry in &diagnostics.entries {
+        // `Note` — телеметрия (PE0064-scan-summary и пр.); в отказы UI
+        // не поднимаем, чтобы не спамить баннер каждого образа.
+        if matches!(entry.severity, Severity::Note) {
+            continue;
+        }
+        refused.push(entry.to_string());
+    }
 }
 
 /// Семена из таблиц указателей (`rdex::pointer_tables`): каждый slot
