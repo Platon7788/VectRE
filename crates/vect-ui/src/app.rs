@@ -242,6 +242,14 @@ pub struct App {
     /// гаснет, когда пусты и его очередь, и его часть этого множества — не
     /// на первом же ответе после последней отправки.
     autoanalyze_inflight: HashSet<(u64, u64)>,
+    /// D2-B3 (аудит 2026-09-23): счётчик открытия образа на `image_id`.
+    /// Бампается на каждом `Msg::Opened`. `image_id` = SHA-256 файла,
+    /// close+reopen того же файла даёт **тот же** id, но light-снимки
+    /// первой сессии всё ещё в полёте — они возвращались с валидным
+    /// `image_id` и бампили `done` чужого прогона автоанализа.
+    /// Теперь `Job::Snapshot` несёт `open_gen`, а App отбрасывает
+    /// ответы с `open_gen != current`.
+    image_open_gen: HashMap<u64, u64>,
     /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
     /// заданиями воркера (`Job::Snapshot::names`, `Job::Xrefs::names`,
     /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
@@ -367,6 +375,7 @@ impl App {
             sample_offer: None,
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
+            image_open_gen: HashMap::new(),
             names_arc_cache: HashMap::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
@@ -3161,6 +3170,11 @@ impl App {
                 if let Some(meta) = dump_meta {
                     self.dump_meta.insert(image_id, meta);
                 }
+                // D2-B3: новый физический прогон — все light-снимки прошлого
+                // (in-flight из закрытой сессии того же файла) больше
+                // неактуальны. Бампаем счётчик; ответы с прежним
+                // `open_gen` отбросятся в Msg::Snapshot handler.
+                *self.image_open_gen.entry(image_id).or_insert(0) += 1;
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
@@ -3213,7 +3227,23 @@ impl App {
                 tracing::debug!(image_id, "worker released the image");
                 self.invalidate_names_arc(image_id);
             }
-            Msg::Snapshot { image_id, rva, snap } => {
+            Msg::Snapshot { image_id, rva, snap, open_gen } => {
+                // D2-B3: отбрасываем ответы прошлой сессии того же файла.
+                // `image_id` = SHA-256, close+reopen дают тот же id, но
+                // in-flight снимки первой сессии всё ещё возвращались и
+                // затирали кэш свежего прогона (плюс бампили `done` не
+                // на своём queue). Проверка стоит до `set_snapshot`.
+                let current = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
+                if open_gen != current {
+                    tracing::debug!(
+                        image_id,
+                        rva,
+                        open_gen,
+                        current,
+                        "stale snapshot from prior open dropped"
+                    );
+                    return;
+                }
                 // A finished snapshot is valid for its (image_id, rva) whoever asked
                 // for it; dropping it by generation only threw away work (b507de0).
                 let light = snap.light;
@@ -3360,6 +3390,7 @@ impl App {
             let (prev_addr, next_addr) = self.view.neighbor_function_addrs();
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);
             let generation = self.snapshot_gen;
+            let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
             self.worker.send(Job::Snapshot {
                 image_id,
                 addr,
@@ -3370,6 +3401,7 @@ impl App {
                 light: false,
                 background: false,
                 generation,
+                open_gen,
             });
         } else {
             self.kick_autoanalyze();
@@ -3536,6 +3568,9 @@ impl App {
         // rename / нового `Msg::Functions`, поэтому цикл не переспрашивает.
         // Хойстим до `get_mut(autoanalyze)`: `names_arc` берёт `&mut self`.
         let names = self.names_arc(image_id);
+        // D2-B3: `open_gen` — счётчик открытий; в light-jobs идёт как тэг,
+        // чтобы отбросить ответы старой сессии того же файла.
+        let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
             return;
         };
@@ -3573,6 +3608,7 @@ impl App {
                         light: true,
                         background,
                         generation: 0,
+                        open_gen,
                     });
                     // removed at i; do not advance i
                     continue;
@@ -4508,6 +4544,7 @@ mod tests {
             image_id: crate::SCRATCH_IMAGE_ID,
             rva: 0x1000,
             snap: light_snapshot(),
+            open_gen: 0,
         });
         let cur = app.strip_analysis().current.as_ref().expect("still running");
         assert_eq!(cur.detail, "autoanalyze 1 / 3");
@@ -4525,6 +4562,7 @@ mod tests {
             image_id: crate::SCRATCH_IMAGE_ID,
             rva: 0x3000,
             snap: light_snapshot(),
+            open_gen: 0,
         });
         assert!(app.strip_analysis().current.is_none(), "all three done → strip finished");
         assert!(!app.wants_animation());
@@ -4568,7 +4606,7 @@ mod tests {
         assert!(app.image_analysis[&a].is_busy(), "A's progress state is still running");
 
         // A's snapshots keep landing, are counted and refill the window.
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert!(matches!(app.view.snapshot_of(a, 0x1000), Some(LoadState::Ready(_))));
         assert_eq!(app.autoanalyze[&a].done, 1);
         assert_eq!(app.image_analysis[&a].current.as_ref().unwrap().detail, "autoanalyze 1 / 6");
@@ -4605,30 +4643,30 @@ mod tests {
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 3), "no slot free for B");
 
         // A slot frees: the current tab (B) is served before A's remaining queue.
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2));
         assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 2));
 
         // Pause is per image: B paused, A keeps flowing even while B is current.
         app.set_autoanalyze_paused(b, true);
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "B sends nothing");
         assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 1), "A took the slot");
         assert!(app.autoanalyze[&b].paused && !app.autoanalyze[&a].paused);
 
         // Resume B: it refills the window first again.
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x3000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x3000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 0));
         app.set_autoanalyze_paused(b, false);
         assert_eq!(app.autoanalyze_inflight.len(), 4, "the window is full again");
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "…but B had no free slot");
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x4000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x4000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (2, 1));
 
         // Switching to A does not change which jobs are already out.
         assert!(app.view.select_tab(a));
         for rva in [0x5000u64, 0x6000] {
-            app.handle_msg(Msg::Snapshot { image_id: a, rva, snap: light_snapshot() });
+            app.handle_msg(Msg::Snapshot { image_id: a, rva, snap: light_snapshot(), open_gen: 0 });
         }
         assert_eq!(inflight_of(&app, a), 0);
         assert!(!app.image_analysis[&a].is_busy(), "A is done → its strip finished");
@@ -4655,9 +4693,9 @@ mod tests {
         // A: two light snapshots drain the run → exactly one cue, in the UI language.
         app.enqueue_autoanalyze(a);
         assert!(played(&app).is_empty(), "enqueue alone is not a completion");
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert!(played(&app).is_empty(), "1 / 2 is not a completion");
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!(played(&app), vec![(Cue::AutoanalysisComplete, Locale::Ru)]);
 
         // An interactive snapshot of A after the run settles the strip again
@@ -4668,7 +4706,7 @@ mod tests {
             frac: Some(0.5),
             detail: "cfg 0x140001000".into(),
         });
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert!(!app.image_analysis[&a].is_busy(), "the interactive strip settled");
         assert_eq!(played(&app).len(), 1, "a settle after the run does not replay the cue");
 
@@ -4679,15 +4717,15 @@ mod tests {
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (4, 2));
         app.set_autoanalyze_paused(b, true);
         for rva in [0x1000u64, 0x2000, 0x3000, 0x4000] {
-            app.handle_msg(Msg::Snapshot { image_id: b, rva, snap: light_snapshot() });
+            app.handle_msg(Msg::Snapshot { image_id: b, rva, snap: light_snapshot(), open_gen: 0 });
         }
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 2), "paused: nothing sent");
         assert!(app.image_analysis[&b].is_busy(), "B's strip stays up while paused");
         assert_eq!(played(&app).len(), 1, "a pause is not a completion");
         app.set_autoanalyze_paused(b, false);
-        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x5000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x5000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!(played(&app).len(), 1, "5 / 6 is not a completion");
-        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x6000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x6000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!(
             played(&app),
             vec![(Cue::AutoanalysisComplete, Locale::Ru), (Cue::AutoanalysisComplete, Locale::En)]
@@ -4702,14 +4740,14 @@ mod tests {
             frac: None,
             detail: "cfg 0x140001000".into(),
         });
-        app.handle_msg(Msg::Snapshot { image_id: c, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: c, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert!(!app.image_analysis[&c].is_busy());
         assert_eq!(played(&app).len(), 2, "an empty queue is not a completion");
 
         // A second run of A is a new completion.
         app.enqueue_autoanalyze(a);
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!(played(&app).len(), 3, "each run of an image cues once");
     }
 
@@ -4788,7 +4826,7 @@ mod tests {
         // The closed tab's last jobs still answer: none of them may create
         // state for it — no rows, no snapshot slot, no strip entry.
         let version = app.view.snapshots_version();
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert!(!app.wants_animation(), "a late reply for a closed tab starts nothing");
         app.handle_msg(Msg::Progress {
             task: crate::analysis::AnalysisTask::Snapshot { image_id: a },
@@ -5621,7 +5659,7 @@ mod tests {
         assert_eq!(queued_of(&app, id), 2);
 
         app.set_autoanalyze_paused(id, true);
-        app.handle_msg(Msg::Snapshot { image_id: id, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: id, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
         assert_eq!(app.autoanalyze_inflight.len(), 3, "the reply is counted…");
         assert_eq!(queued_of(&app, id), 2, "…but nothing new is sent while paused");
         assert!(

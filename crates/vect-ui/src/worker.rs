@@ -122,6 +122,13 @@ pub enum Job {
         /// still queued when a newer one arrives is purged and reported as
         /// `Msg::Superseded`; a completed result is always applied.
         generation: u64,
+        /// D2-B3 (аудит 2026-09-23): счётчик открытия образа. Бампается
+        /// в App на каждом `Msg::Opened`. `image_id` = SHA-256 файла,
+        /// поэтому close+reopen того же файла даёт **тот же** id —
+        /// light-снимки первой сессии могли приходить после `Msg::Opened`
+        /// второй и бампить `done` чужого прогона автоанализа. Теперь
+        /// App отбрасывает ответы со стойким `open_gen != current`.
+        open_gen: u64,
     },
     Search {
         image_id: u64,
@@ -278,6 +285,8 @@ pub enum Msg {
         image_id: u64,
         rva: u64,
         snap: FunctionSnapshot,
+        /// D2-B3: эхо `Job::Snapshot::open_gen`. См. поле в Job.
+        open_gen: u64,
     },
     /// Full `Job::Snapshot` for this function was dropped before or during
     /// work because a newer interactive generation arrived. The UI must
@@ -839,6 +848,7 @@ fn handle_job(
             light,
             background: _,
             generation,
+            open_gen,
         } => {
             if !light && generation < jobs.latest_interactive_gen.load(Ordering::Relaxed) {
                 return Msg::Superseded { image_id, rva };
@@ -858,7 +868,7 @@ fn handle_job(
                 None => Err("image is not loaded".into()),
             };
             match out {
-                Ok(snap) => Msg::Snapshot { image_id, rva, snap },
+                Ok(snap) => Msg::Snapshot { image_id, rva, snap, open_gen },
                 Err(err) => Msg::Failed { image_id, rva: Some(rva), err },
             }
         }
@@ -2824,6 +2834,7 @@ mod tests {
             light: false,
             background: false,
             generation,
+            open_gen: 0,
         }
     }
 
@@ -3438,6 +3449,7 @@ mod tests {
             light: true,
             background: false,
             generation: 0,
+            open_gen: 0,
         });
         let msg = recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot reply");
         assert!(
@@ -3530,6 +3542,7 @@ mod tests {
             light: false,
             background: false,
             generation: 0,
+            open_gen: 0,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
@@ -3575,6 +3588,7 @@ mod tests {
             light: false,
             background: false,
             generation: 0,
+            open_gen: 0,
         });
         let Msg::Snapshot { snap, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
@@ -3716,6 +3730,7 @@ mod tests {
             light: false,
             background: true,
             generation: 1,
+            open_gen: 0,
         };
         assert_eq!(job_priority(&high_snap), JobPriority::High, "only light jobs rank by tab");
         assert_eq!(job_priority(&Job::CloseImage { image_id: 1 }), JobPriority::High);
@@ -3732,6 +3747,7 @@ mod tests {
             light: true,
             background,
             generation: 0,
+            open_gen: 0,
         }
     }
 
@@ -4197,6 +4213,7 @@ mod tests {
                 light: false,
                 background: false,
                 generation: 0,
+                open_gen: 0,
             });
         }
         let mut done = 0;
