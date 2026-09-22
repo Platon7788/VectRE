@@ -12,7 +12,7 @@ use std::path::Path;
 use rdex::minidump_loader::MinidumpLoader;
 use rdex::minidump_streams::MiscInfo;
 use rdex::process_trait::{HandleEntry, ProcessArchitecture, ProcessTrait, VmMemory};
-use rdex::{ExceptionRecord, Frame};
+use rdex::{CrashSummary, ExceptionRecord, Frame};
 use remu64::Permission;
 use remu64::memory::MemoryTrait;
 
@@ -59,6 +59,12 @@ pub struct DumpMeta {
     /// (writer мог не включить thread context, у ARM64 отказ и т.п.);
     /// UI знает по отсутствию `Vec<Frame>` что данных нет.
     pub call_stacks: Vec<(u32, Vec<Frame>)>,
+    /// "Где упало" за один запрос: exception record, faulting thread,
+    /// её call stack, модуль и функция faulting address. `None` для
+    /// дампа без exception stream (running-process snapshot).
+    /// Отдельно от `exception` и `call_stacks`, чтобы UI мог отрисовать
+    /// summary-плашку без пересчёта.
+    pub crash_summary: Option<CrashSummary>,
 }
 
 /// Сколько кадров тянуть на нить в `thread_stacks_all`. WinDbg по
@@ -147,6 +153,7 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
     // с 4-10 нитями это 50-200 мс; ARM64-дампы отсечены выше
     // (`from_loader` возвращает ошибку до `meta_from_loader`).
     let call_stacks = loader.thread_stacks_all(STACK_FRAMES_CAP);
+    let crash_summary = loader.crash_summary();
     DumpMeta {
         comment_a: a.and_then(|r| r.ok()),
         comment_w: w.and_then(|r| r.ok()),
@@ -157,6 +164,7 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
         handles: loader.handles(),
         unloaded_modules,
         call_stacks,
+        crash_summary,
     }
 }
 

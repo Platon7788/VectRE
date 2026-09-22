@@ -1078,7 +1078,20 @@ impl App {
         let ctx = ui.ctx().clone();
         let locale = self.locale();
         let bits = self.va_bits();
-        let mut jump: Option<u64> = None;
+        // Индекс `function_start → name` из discovery + PDB overlay
+        // текущего образа. Frame.function.0 из rdex — это begin
+        // RUNTIME_FUNCTION; discovery присвоила ему имя, если PDB
+        // содержал его. Пустой мап работает — debug_pane печатает
+        // `sub_XXXX+off`, как WinDbg без символов.
+        let symbols: crate::debug_pane::SymbolIndex = match self.view.functions_of(image_id) {
+            Some(crate::view::LoadState::Ready(rows)) => rows
+                .iter()
+                .filter(|f| !f.name.is_empty())
+                .map(|f| (f.addr, f.name.clone()))
+                .collect(),
+            _ => Default::default(),
+        };
+        let mut events = crate::debug_pane::DebugPaneEvents::default();
         tool_window(
             "vect_debug_v1",
             locale.t(Key::PaneDebug),
@@ -1087,9 +1100,12 @@ impl App {
             DEBUG_WINDOW,
         )
         .show(&ctx, |ui| {
-            crate::debug_pane::show(ui, locale, bits, meta, &mut jump);
+            events = crate::debug_pane::show(ui, locale, bits, meta, &symbols);
         });
-        if let Some(addr) = jump {
+        if events.copied_stacks {
+            self.toasts.push_info(locale.t(Key::DebugStacksCopied).to_owned());
+        }
+        if let Some(addr) = events.jump {
             self.view.select_listing(addr);
             self.listing_goto(addr);
         }

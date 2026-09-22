@@ -6,6 +6,8 @@
 //! не пропадая с глаз (аналитику важно знать, что данных нет, а не
 //! что фича не работает).
 
+use std::collections::BTreeMap;
+
 use egui::{RichText, ScrollArea, Sense, Ui};
 use vect_image::DumpMeta;
 
@@ -16,19 +18,118 @@ use crate::theme::{danger, ink, muted, warn};
 const HEADER_SIZE: f32 = 12.5;
 const BODY_SIZE: f32 = 12.0;
 
-/// Отрисовать окно. `jump` — «пойти по адресу листингом»; ставится в
-/// `Some(va)`, если пользователь кликнул по exception-адресу или по
-/// RIP нити (последнее — TODO, требует `get_thread_context`).
-pub(crate) fn show(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta, jump: &mut Option<u64>) {
+/// Индекс `function_start_va → name` по функциям текущего образа
+/// (discovery + PDB overlay). `frame_symbol` подставляет имя вместо
+/// `sub_XXX`, когда `frame.function.0` совпадает с функцией из
+/// индекса. Пустой мап работает — просто печатается `sub_XXX+off`.
+pub(crate) type SymbolIndex = BTreeMap<u64, String>;
+
+/// События окна за кадр. `jump` — «пойти по адресу листингом»;
+/// `copied_stacks` — пользователь нажал Copy stacks (App подкинет toast).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DebugPaneEvents {
+    pub jump: Option<u64>,
+    pub copied_stacks: bool,
+}
+
+pub(crate) fn show(
+    ui: &mut Ui,
+    loc: Locale,
+    bits: u32,
+    meta: &DumpMeta,
+    symbols: &SymbolIndex,
+) -> DebugPaneEvents {
+    let mut ev = DebugPaneEvents::default();
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        exception_section(ui, loc, bits, meta, jump);
+        crash_summary_banner(ui, loc, bits, meta, symbols, &mut ev.jump);
+        exception_section(ui, loc, bits, meta, &mut ev.jump);
         ui.add_space(8.0);
-        threads_section(ui, loc, bits, meta, jump);
+        threads_section(ui, loc, bits, meta, symbols, &mut ev);
         ui.add_space(8.0);
         handles_section(ui, loc, meta);
         ui.add_space(8.0);
         unloaded_section(ui, loc, bits, meta);
     });
+    ev
+}
+
+/// Выделенная плашка «Crashed in module!func+off at thread N with
+/// EXCEPTION_CODE» — читается за секунду и говорит аналитику, куда
+/// смотреть. Ничего не рисует, если у дампа нет `crash_summary`
+/// (running-process snapshot).
+fn crash_summary_banner(
+    ui: &mut Ui,
+    loc: Locale,
+    bits: u32,
+    meta: &DumpMeta,
+    symbols: &SymbolIndex,
+    jump: &mut Option<u64>,
+) {
+    let Some(summary) = &meta.crash_summary else {
+        return;
+    };
+    let code = crate::worker::exception_code_label(summary.record.code);
+    let where_str = crash_location(summary, symbols);
+    let thread_name = meta
+        .thread_names
+        .iter()
+        .find(|(t, _)| *t == summary.thread_id)
+        .map(|(_, n)| format!(" \"{n}\""))
+        .unwrap_or_default();
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgba_premultiplied(0x50, 0x18, 0x18, 0xB0))
+        .stroke(egui::Stroke::new(1.0, danger()))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(loc.t(Key::DebugCrashedIn))
+                        .strong()
+                        .size(HEADER_SIZE)
+                        .color(danger()),
+                );
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(&where_str).monospace().size(HEADER_SIZE).color(ink()),
+                    )
+                    .sense(Sense::click()),
+                );
+                if resp.clicked() {
+                    *jump = Some(summary.record.address);
+                }
+                resp.on_hover_text(format_va(summary.record.address, bits));
+                ui.label(
+                    RichText::new(format!(
+                        " · thread {}{} · {}",
+                        summary.thread_id, thread_name, code
+                    ))
+                    .size(BODY_SIZE)
+                    .color(muted()),
+                );
+            });
+        });
+    ui.add_space(8.0);
+}
+
+/// `module!func+off` для faulting-адреса — если есть модуль и
+/// функция. Иначе fallback на голый адрес.
+fn crash_location(summary: &rdex::CrashSummary, symbols: &SymbolIndex) -> String {
+    let module_name = summary
+        .faulting_module
+        .as_ref()
+        .and_then(|m| std::path::Path::new(&m.name).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("?");
+    let Some((begin, _)) = summary.faulting_function else {
+        return format!("{module_name}+{:#x}", summary.record.address);
+    };
+    let off = summary.record.address.saturating_sub(begin);
+    let named = symbols.get(&begin).map(|s| s.as_str()).unwrap_or("");
+    if named.is_empty() {
+        format!("{module_name}!sub_{begin:X}+{off:#x}")
+    } else {
+        format!("{module_name}!{named}+{off:#x}")
+    }
 }
 
 fn section_header(ui: &mut Ui, text: &str) {
@@ -101,30 +202,85 @@ fn exception_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta, jump:
     });
 }
 
-fn threads_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta, jump: &mut Option<u64>) {
+fn threads_section(
+    ui: &mut Ui,
+    loc: Locale,
+    bits: u32,
+    meta: &DumpMeta,
+    symbols: &SymbolIndex,
+    ev: &mut DebugPaneEvents,
+) {
     let count = meta.thread_ids.len();
     let named = meta.thread_names.len();
-    section_header(ui, &format!("{} · {count} ({named} named)", loc.t(Key::DebugThreadsHeader)));
+    // Заголовок + кнопка Copy stacks справа. Копия — WinDbg-like
+    // текст всех стеков, чтобы аналитик мог вставить в баг-репорт.
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{} · {count} ({named} named)", loc.t(Key::DebugThreadsHeader)))
+                .strong()
+                .size(HEADER_SIZE)
+                .color(ink()),
+        );
+        if !meta.call_stacks.is_empty() && ui.small_button(loc.t(Key::DebugCopyStacks)).clicked() {
+            let text = format_stacks_windbg(meta, symbols);
+            ui.ctx().copy_text(text);
+            ev.copied_stacks = true;
+        }
+    });
+    ui.separator();
     if meta.thread_ids.is_empty() {
         empty_line(ui, loc.t(Key::DebugNoThreads));
         return;
     }
     let fault_tid = meta.exception.as_ref().map(|e| e.thread_id);
     for &tid in &meta.thread_ids {
-        thread_row(ui, loc, bits, tid, meta, fault_tid, jump);
+        thread_row(ui, loc, bits, tid, meta, symbols, fault_tid, &mut ev.jump);
     }
+}
+
+/// WinDbg-подобный дамп всех стеков — вставляется в баг-репорт как
+/// вывод `~*k`. Формат:
+/// ```
+/// Thread 42 "worker" (faulting)
+///   00 00007ffaa8ce0c80  ntdll!NtWaitForSingleObject+0x14
+///   01 …
+///
+/// Thread 100
+///   …
+/// ```
+pub(crate) fn format_stacks_windbg(meta: &DumpMeta, symbols: &SymbolIndex) -> String {
+    use std::fmt::Write;
+    let fault_tid = meta.exception.as_ref().map(|e| e.thread_id);
+    let mut out = String::new();
+    for (tid, frames) in &meta.call_stacks {
+        let name = meta
+            .thread_names
+            .iter()
+            .find(|(t, _)| *t == *tid)
+            .map(|(_, n)| format!(" \"{n}\""))
+            .unwrap_or_default();
+        let mark = if fault_tid == Some(*tid) { " (faulting)" } else { "" };
+        let _ = writeln!(out, "Thread {tid}{name}{mark}");
+        for (i, f) in frames.iter().enumerate() {
+            let _ = writeln!(out, "  {i:>2}  {:016x}  {}", f.rip, frame_symbol(f, symbols));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Одна нить: раскрывающаяся плашка `[TID] name  <RIP top-frame>`;
 /// разворачивание — стек рамками `#N  rip  module!func` (RIP кликабелен
 /// → `jump`). Клик на топовый RIP работает и без разворачивания. У
 /// faulting-нити (по `Exception.thread_id`) марка `†` в заголовке.
+#[allow(clippy::too_many_arguments)]
 fn thread_row(
     ui: &mut Ui,
     loc: Locale,
     bits: u32,
     tid: u32,
     meta: &DumpMeta,
+    symbols: &SymbolIndex,
     fault_tid: Option<u32>,
     jump: &mut Option<u64>,
 ) {
@@ -178,18 +334,21 @@ fn thread_row(
                             *jump = Some(f.rip);
                         }
                         resp.on_hover_text("jump to listing");
-                        ui.label(RichText::new(frame_symbol(f)).size(BODY_SIZE).color(ink()));
+                        ui.label(
+                            RichText::new(frame_symbol(f, symbols)).size(BODY_SIZE).color(ink()),
+                        );
                         ui.end_row();
                     }
                 });
         });
 }
 
-/// `module!func+off` / `module+off` / `<no module>` — WinDbg-подобный
-/// стенд-ин, пока нет символов через PDB. `f.function` из rdex — это
-/// пара `(begin, end)` RUNTIME_FUNCTION; имени функции здесь нет,
-/// поэтому печатаем `sub_{begin}+off`.
-fn frame_symbol(frame: &rdex::Frame) -> String {
+/// `module!func+off` — имя функции из `symbols` (PDB / discovery
+/// overlay), либо `sub_{begin}+off` если функция ещё не названа, либо
+/// `module+off` для листовой (без RUNTIME_FUNCTION), либо
+/// `<no module>+VA` для кода вне любого модуля. WinDbg-подобный
+/// формат: аналитик читает как `~*k`.
+fn frame_symbol(frame: &rdex::Frame, symbols: &SymbolIndex) -> String {
     let Some(module) = &frame.module else {
         return format!("<no module>+{:#x}", frame.rip);
     };
@@ -200,7 +359,12 @@ fn frame_symbol(frame: &rdex::Frame) -> String {
     match frame.function {
         Some((begin, _end)) => {
             let off = frame.rip.saturating_sub(begin);
-            format!("{module_name}!sub_{begin:X}+{off:#x}")
+            let named = symbols.get(&begin).map(|s| s.as_str()).unwrap_or("");
+            if named.is_empty() {
+                format!("{module_name}!sub_{begin:X}+{off:#x}")
+            } else {
+                format!("{module_name}!{named}+{off:#x}")
+            }
         }
         None => format!("{module_name}+{:#x}", module.offset),
     }

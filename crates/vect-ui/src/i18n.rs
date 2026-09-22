@@ -300,6 +300,10 @@ pub enum Key {
     DebugNoStack,
     DebugNoHandles,
     DebugNoUnloaded,
+    /// `crash_summary` баннер сверху и кнопка копирования стеков.
+    DebugCrashedIn,
+    DebugCopyStacks,
+    DebugStacksCopied,
     /// Тулбар графа CFG/Flow: hover-подсказки чекбоксов и кнопок.
     GraphFit,
     GraphMinimap,
@@ -549,6 +553,9 @@ impl Key {
         Self::DebugNoStack,
         Self::DebugNoHandles,
         Self::DebugNoUnloaded,
+        Self::DebugCrashedIn,
+        Self::DebugCopyStacks,
+        Self::DebugStacksCopied,
         Self::GraphFit,
         Self::GraphMinimap,
         Self::GraphAnimate,
@@ -885,6 +892,9 @@ impl Key {
                 "No handles (needs MiniDumpWithHandleData)",
             ),
             Self::DebugNoUnloaded => ("Нет выгруженных модулей", "No unloaded modules"),
+            Self::DebugCrashedIn => ("Упало в", "Crashed in"),
+            Self::DebugCopyStacks => ("Копировать стеки", "Copy stacks"),
+            Self::DebugStacksCopied => ("Стеки скопированы", "Stacks copied"),
             Self::GraphFit => ("вписать граф (F)", "fit graph (F)"),
             Self::GraphMinimap => ("миникарта", "minimap"),
             Self::GraphAnimate => ("анимации", "animations"),
@@ -996,7 +1006,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 236);
+        assert_eq!(Key::ALL.len(), 239);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
