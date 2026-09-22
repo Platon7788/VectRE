@@ -26,10 +26,20 @@ test_output.txt
 .DS_Store
 *.swp
 
-# Local machine config — may contain a real secret (XFLOW_TOKEN), never commit
-.claude/settings.json
-.claude/settings.local.json
-.claude/settings.json.bak.*
+# Local machine config — may contain a real secret (XFLOW_TOKEN), never commit.
+# Весь `.claude/` — per-user (commands, skills, settings), не часть проекта.
+.claude/
+# Cargo per-user overrides (target-dir, network cache и т.п.) — не для репо.
+.cargo/
+# MCP-конфиг клиента (Claude Desktop / IDE) — путь и токены свои у каждого.
+.mcp.json
+# Правила autolf для конкретной машины — избегаем принудительной синхронизации.
+.gitattributes
+
+# Устаревшие рабочие документы, оставленные локально как справка.
+# Прекратил трекать после стадии ida-parity (см. journal
+# `docs/superpowers/journals/2026-09-18-ida-parity-journal.md`).
+DOREALIZATSIYA.md
 
 # Local assistant scratch, not part of the project
 /.xflow/
