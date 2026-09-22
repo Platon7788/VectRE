@@ -87,6 +87,31 @@ fn a_truncated_minidump_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn module_backed_ranges_are_labelled_and_come_before_anonymous_ranges() {
+    // Дамп с двумя диапазонами: heap-подобная страница ниже модуля и
+    // диапазон внутри модуля. rdex вернёт `ranges` отсортированными по
+    // адресу — heap-страница будет первой. VectRE обязан перевесить
+    // модульную наверх и подписать её именем PE (иначе `take(32)` в
+    // sample-probe и в UI-каталоге сегментов покажет одни `unnamed`).
+    const HEAP_ADDR: u64 = 0x0000_0000_1000;
+    let dump = minidump_with_ranges(
+        &[(HEAP_ADDR, PAYLOAD), (PAYLOAD_ADDR, PAYLOAD)],
+        MODULE_BASE,
+        MODULE_SIZE,
+        MODULE_NAME,
+    );
+    let file = DumpFile::write(&dump);
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let names: Vec<&str> = image.sections().iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["app.exe", ""],
+        "named module ranges come first, then anon: {:?}",
+        image.sections(),
+    );
+}
+
+#[test]
 fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
     let dump =
         minidump_with_mapped_bytes(PAYLOAD_ADDR, PAYLOAD, MODULE_BASE, MODULE_SIZE, MODULE_NAME);

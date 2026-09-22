@@ -135,7 +135,8 @@ fn from_loader(
 
     let mut ranges = loader.captured_ranges();
     ranges.sort_unstable();
-    let mut sections: Vec<Section> = Vec::with_capacity(ranges.len());
+    let mut named: Vec<Section> = Vec::with_capacity(modules.len() * 4);
+    let mut anon: Vec<Section> = Vec::with_capacity(ranges.len());
     let mut captured_len = 0usize;
     for &(start, end) in &ranges {
         if end <= start {
@@ -148,10 +149,19 @@ fn from_loader(
             .find(|m| m.size != 0 && start >= m.base && start < m.base.saturating_add(m.size))
             .map(|m| file_name_of(&m.name).to_string())
             .unwrap_or_default();
-        sections.push(Section { name, start, end, executable });
+        let bucket = if name.is_empty() { &mut anon } else { &mut named };
+        bucket.push(Section { name, start, end, executable });
         captured_len =
             captured_len.saturating_add(usize::try_from(end - start).unwrap_or(usize::MAX));
     }
+    // Module-backed ranges first: `.dump /ma` interleaves stack/heap on
+    // low VAs with module images on high VAs, and callers that clip the
+    // list (`sample_probe::probe_minidump.take(32)`, the segments grid)
+    // otherwise show `[unnamed, unnamed, ...]` and hide every loaded
+    // module. Sort stays by VA within each bucket — the listing is
+    // still address-monotonic within a module's own ranges.
+    let mut sections = named;
+    sections.append(&mut anon);
 
     let base = modules.first().map(|m| m.base).or_else(|| ranges.first().map(|r| r.0)).unwrap_or(0);
     let end = ranges.iter().map(|r| r.1).max().unwrap_or(base);
