@@ -248,16 +248,29 @@ impl Image {
         let exports = directories::exports_of_pe(&pe);
         let bounds = directories::bounds_of_pe(&pe);
         let seeds = seeds::seeds_of_pe(&pe);
+        let ptr_seeds = seeds::pointer_table_seeds_of_pe(&pe);
         diagnostics.extend(exports.refused);
         diagnostics.extend(bounds.refused);
         diagnostics.extend(seeds.refused);
+        diagnostics.extend(ptr_seeds.refused);
+        // Слить два потока семян: `seeds_of_pe` уже отсортирован по адресу,
+        // `pointer_table_seeds_of_pe` тоже. Дедуп по адресу — сохраняет
+        // приоритетный источник (более специфичный тип семени, так как
+        // GuardCf / TlsCallback / SeHandler важнее чем «просто slot»).
+        let mut merged = seeds.items;
+        for ps in ptr_seeds.items {
+            if merged.binary_search_by_key(&ps.addr, |s| s.addr).is_err() {
+                merged.push(ps);
+            }
+        }
+        merged.sort_unstable_by_key(|s| s.addr);
         Ok(Self {
             inner: Inner::Pe(pe),
             sections,
             modules,
             exports: exports.items,
             bounds: bounds.items,
-            seeds: seeds.items,
+            seeds: merged,
             diagnostics,
         })
     }

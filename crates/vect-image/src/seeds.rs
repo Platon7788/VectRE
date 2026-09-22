@@ -11,8 +11,10 @@
 //! ida-parity плана: заполняет пробел «616 из 14 700 функций vectre.exe,
 //! видимых только через `GuardCFFunctionTable`».
 
+use rdex::pe_exception::read_pe_exception_directory;
 use rdex::pe_image::PeImage;
 use rdex::pe_seeds::{EntryKind, entry_points_with_diagnostics};
+use rdex::pointer_tables::{TableShape, pointer_tables_with_diagnostics};
 
 use crate::directories::Read;
 
@@ -30,6 +32,14 @@ pub enum SeedKind {
     SeHandler,
     ScopeFilter,
     ScopeHandler,
+    /// Slot из таблицы указателей, найденной `rdex::pointer_tables`:
+    /// vtable (MSVC / Itanium / Rust / COM), jump-table `switch`,
+    /// FnSlice (`&[fn]`, C init array, TLS callback array). rdex
+    /// признаёт shape и удерживает ceilinги на все таблицы; на нашей
+    /// стороне это ещё один источник «взятых-по-адресу» функций,
+    /// закрывающий типичные vtable-кластеры, где `data_pointer_seeds`
+    /// не срабатывает из-за нетипичного пролога у метода.
+    PointerTable,
     Other,
 }
 
@@ -81,6 +91,79 @@ pub(crate) fn seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
     items.dedup_by_key(|s| s.addr);
     // Диагностику rdex склеиваем в одну строку — как делают
     // `exports_of_pe`/`bounds_of_pe`: одна причина отказа = одна запись.
+    let refused = if diagnostics.entries.is_empty() {
+        None
+    } else {
+        Some(diagnostics.entries.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))
+    };
+    Read { items, refused }
+}
+
+/// Семена из таблиц указателей (`rdex::pointer_tables`): каждый slot
+/// vtable-подобной таблицы (MsvcVTable / ItaniumVTable / RustVTable /
+/// ComVTable) или `FnSlice` идёт как `SeedKind::PointerTable` — там slot
+/// это метод/callback, всегда начало функции. `JumpTable` (slots — цели
+/// внутри своей функции), `Vtt` (данные) и `Unknown` (rdex сама
+/// сомневается) сюда не попадают: seed внутрь чужой функции роняет
+/// corpus_gate с «invented function» (проверено на lua-x64-O2, 300+
+/// таких кандидатов из jump-таблиц). Причина refuse от rdex — одной
+/// строкой в `refused`, тем же способом, что у [`seeds_of_pe`] и
+/// `bounds_of_pe`. Не x86/x64 — пусто без ошибки (rdex сам вернёт
+/// `PointerTablesError::UnsupportedMachine`, а нам того же значения
+/// ноль лишних сит).
+///
+/// Дедуп по адресу делает вызывающий (`open_pe` сливает и сортирует все
+/// семена в один вектор).
+pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
+    // `pointer_tables` требует список функций (`.pdata`) для sanity: любой
+    // slot, попадающий в известную функцию, идёт в seeds как есть; slot
+    // между функциями — тоже (это ровно те vtable-методы, что нам нужны).
+    let functions = match read_pe_exception_directory(pe) {
+        Ok(v) => v,
+        // Без `.pdata` (x86 или битая директория) — `pointer_tables`
+        // без функций-опоры даёт слишком широкие результаты. Тихо пусто.
+        Err(_) => return Read { items: Vec::new(), refused: None },
+    };
+    let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, &functions) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Read { items: Vec::new(), refused: Some(format!("pointer_tables: {e:?}")) };
+        }
+    };
+    let mut items: Vec<SeedEntry> = Vec::new();
+    for t in &tables {
+        // Только shape-ы, где каждый slot гарантированно — начало
+        // функции (а не jump-target внутри чужой функции и не data).
+        //
+        // - MsvcVTable / ItaniumVTable / ComVTable / RustVTable — все
+        //   слоты это методы, каждый — начало функции.
+        // - FnSlice — по определению массив `fn`.
+        // - JumpTable — slots это jump-targets, обычно внутрь тела
+        //   функции-владельца, не начала функций. CFG recovery в
+        //   discovery подхватывает их сам как блоки текущей функции;
+        //   если бы мы seed'или их как самостоятельные функции,
+        //   corpus_gate падает с сотнями «invented function» (замерено
+        //   на lua-x64-O2).
+        // - Unknown / Vtt — rdex сама сомневается / это данные.
+        let take = matches!(
+            t.shape,
+            TableShape::MsvcVTable { .. }
+                | TableShape::ItaniumVTable { .. }
+                | TableShape::ComVTable { .. }
+                | TableShape::RustVTable { .. }
+                | TableShape::FnSlice { .. }
+        );
+        if !take {
+            continue;
+        }
+        for &slot in &t.slots {
+            if slot != 0 {
+                items.push(SeedEntry { addr: slot, kind: SeedKind::PointerTable });
+            }
+        }
+    }
+    items.sort_unstable_by_key(|s| s.addr);
+    items.dedup_by_key(|s| s.addr);
     let refused = if diagnostics.entries.is_empty() {
         None
     } else {
