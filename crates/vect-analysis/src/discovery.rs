@@ -332,9 +332,7 @@ fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &[(u64, u64)
 fn starts_with_prologue(code: &dyn CodeSource, addr: u64, bits: u32) -> bool {
     // Хватает 4 байт для любого признака ниже; ближе к концу секции
     // берём столько, сколько удаётся, но минимум 2 (пролог короче не бывает).
-    let Some(bytes) =
-        (2..=4).rev().find_map(|n| code.bytes_at(addr, n))
-    else {
+    let Some(bytes) = (2..=4).rev().find_map(|n| code.bytes_at(addr, n)) else {
         return false;
     };
     let b0 = bytes[0];

@@ -143,11 +143,11 @@ pub use search::{MAX_HITS, SearchError, SearchHit, SearchMode, SearchQuery, sear
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт
 // `functions_of` и `PageSource`.
-pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
 pub use ssa_census_query::{
     Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,
     ssa_verdict,
 };
+pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

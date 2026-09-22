@@ -74,8 +74,7 @@ fn pdata_bounds_seeded_explicitly_by_the_caller_are_found() {
     let code = Slice { base: ORIGIN, bytes };
 
     let dis = Disassembler::new(64).expect("valid bitness");
-    let found =
-        discover_functions(&code, &dis, &[ORIGIN, orphan], &[(orphan, orphan + 8)]);
+    let found = discover_functions(&code, &dis, &[ORIGIN, orphan], &[(orphan, orphan + 8)]);
 
     assert!(found.contains(&ORIGIN));
     assert!(found.contains(&orphan), ".pdata declares it and the caller seeded it");
@@ -444,8 +443,7 @@ fn a_function_without_pdata_is_bounded_by_the_next_range_for_tail_calls() {
     let dis = Disassembler::new(64).expect("valid bitness");
 
     // C4: h — `.pdata`-запись, сеет её вызывающий.
-    let found =
-        discover_functions(&code, &dis, &[ORIGIN, h_addr], &[(h_addr, h_addr + 1)]);
+    let found = discover_functions(&code, &dis, &[ORIGIN, h_addr], &[(h_addr, h_addr + 1)]);
     assert_eq!(found, vec![ORIGIN, h_addr, g_addr], "{found:x?}");
 }
 

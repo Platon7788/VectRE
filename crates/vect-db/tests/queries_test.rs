@@ -54,7 +54,8 @@ impl Direct {
         // bounds сам — сеем здесь, чтобы `functions()` и прямой прогон
         // строили одно и то же множество.
         seeds.extend(image.seed_entries().iter().map(|s| s.addr));
-        seeds.extend(image.function_bounds().iter().filter(|b| b.parent.is_none()).map(|b| b.start));
+        seeds
+            .extend(image.function_bounds().iter().filter(|b| b.parent.is_none()).map(|b| b.start));
         Self { dis, seeds, bounds }
     }
 

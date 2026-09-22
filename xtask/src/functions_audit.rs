@@ -44,8 +44,7 @@ pub fn functions_audit(args: &[String]) -> Result<()> {
 
 fn run(exe: &Path) -> Result<()> {
     let file = fs::read(exe).with_context(|| format!("read {}", exe.display()))?;
-    let (db, img) =
-        vect_db::open(&file).map_err(|e| anyhow::anyhow!("{}: {e}", exe.display()))?;
+    let (db, img) = vect_db::open(&file).map_err(|e| anyhow::anyhow!("{}: {e}", exe.display()))?;
     let image = img.parsed(&db);
     let bits = image.bits();
     let base = image.base();
@@ -56,10 +55,8 @@ fn run(exe: &Path) -> Result<()> {
     let pdata: usize = bounds.len();
     // C4 гарантирует: фрагменты (`parent.is_some()`) — не функции, их не
     // должно быть в `ours`; отсутствие таких же «настоящих» стартов — сигнал.
-    let missing_pdata: usize = bounds
-        .iter()
-        .filter(|b| b.parent.is_none() && !ours.contains(&b.start))
-        .count();
+    let missing_pdata: usize =
+        bounds.iter().filter(|b| b.parent.is_none() && !ours.contains(&b.start)).count();
 
     // Проходим все не-исполняемые секции слот за слотом (шаг `ptr`) и
     // ищем указатели в исполняемый диапазон, отсутствующие в `ours`.
@@ -75,7 +72,11 @@ fn run(exe: &Path) -> Result<()> {
     );
     for (i, addr) in dangling.first_10.iter().enumerate() {
         let hex = if bits == 64 { format!("{addr:016X}") } else { format!("{addr:08X}") };
-        println!("  #{:<2} 0x{hex}{}", i + 1, if i == 9 && dangling.total > 10 { " …" } else { "" });
+        println!(
+            "  #{:<2} 0x{hex}{}",
+            i + 1,
+            if i == 9 && dangling.total > 10 { " …" } else { "" }
+        );
     }
     Ok(())
 }
