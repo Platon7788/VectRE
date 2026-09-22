@@ -569,6 +569,12 @@ impl ViewState {
         }
     }
 
+    /// Imagebase вкладки, если она есть в списке образов. Используется
+    /// B9a для перевода VA курсора листинга в RVA перед `Job::SetComment`.
+    pub fn image_base(&self, image_id: u64) -> Option<u64> {
+        self.images.iter().find(|img| img.image_id == image_id).map(|img| img.base)
+    }
+
     /// Разрядность вкладки, когда она известна (32 / 64).
     fn tab_bits(&self, image_id: u64) -> Option<u32> {
         self.images

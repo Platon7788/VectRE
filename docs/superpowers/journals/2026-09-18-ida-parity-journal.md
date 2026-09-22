@@ -381,3 +381,84 @@ Backlog:
 - `StrRow` + accessors — `crates/vect-ui/src/view.rs`.
 - `strings_pane` — `crates/vect-ui/src/tools.rs`.
 - `show_strings_section` — `crates/vect-ui/src/app.rs`.
+
+## Часть B — B9a (2026-09-22): комментарии сохраняются в проект
+
+Проблема: пользователь редактировал комментарий (`;` в keymap виджета),
+`view.set_comment` хранил in-memory, `doc.patch_line_comment` показывал
+мгновенно — но при закрытии образа или сессии комментарий терялся.
+Переименование функции уже сохранялось через `Project::rename_function`;
+для комментариев не было аналога.
+
+Что сделано:
+- **vect-project (redb-таблица)**:
+  - `COMMENTS: TableDefinition<(u64, u64), &str>` — `(image_id, rva) → text`.
+  - `KIND_COMMENT = "comment"` — новый вид op'ы в существующем `OpRow`;
+    `text = ""` — маркер удаления в журнале.
+  - `Project::set_comment(image_id, rva, text: &str) -> Result<()>` —
+    trim, `""` снимает запись. Одна write-транзакция: append op + upsert
+    (или remove) в `COMMENTS`.
+  - `Project::comments() -> BTreeMap<(u64,u64), String>` — все
+    комментарии; таблица отсутствует (проекты до B9a) — пустая карта.
+  - `Project::comments_of_image(image_id) -> BTreeMap<u64, String>`.
+  - `Project::undo` расширен: `match kind.as_str()` — `KIND_RENAME` откатывает
+    overlay, `KIND_COMMENT` откатывает comments. Предыдущий текст
+    восстанавливается; отсутствие — remove.
+- **vect-ui/worker**:
+  - `Job::SetComment { project, image_id, rva, text }` (High priority, как
+    RenameFunction).
+  - `Msg::CommentSet { image_id, rva, result }` — только для лога;
+    UI применил комментарий оптимистично.
+  - Обработчик: `Project::open + set_comment → Msg::CommentSet`.
+  - `PanicFallback::CommentSet` — покрывает панику воркера.
+- **vect-ui/listing_pane**: `on_listing_frame` на `ev.comment_edited` теперь
+  дополнительно шлёт `Job::SetComment`, если проект открыт. RVA считается
+  из VA через `view.image_base(image_id)`.
+- **vect-ui/view**:
+  - `pub fn image_base(image_id) -> Option<u64>` — прежде метод был
+    приватным (`tab_bits`), теперь публичный для B9a.
+- **vect-ui/app**:
+  - `Msg::OpenedProject { comments: BTreeMap<(u64,u64), String> }` —
+    новое поле; заполняется в `open_project_msg` через
+    `Project::comments()`.
+  - `pending_comments: BTreeMap<(u64,u64), String>` в App — комментарии
+    ожидают открытия своего образа (base становится известен только на
+    `Msg::Opened`, D3).
+  - Обработчик `Msg::Opened` разгружает pending для этого image_id:
+    RVA → VA через свежую base, кладёт в `view.comments`, удаляет из
+    очереди.
+  - Обработчик `Msg::OpenedProject` extends `pending_comments`.
+- **vect-ui/worker Msg::OpenedProject** возит `comments` из
+  `Project::comments()`.
+
+Дизайн: RVA в проекте, VA в runtime. Salsa не хранит комментарии
+(они пользовательская метаданные, не производные от байтов). Оптимистичное
+применение: UI patches doc сразу, воркер сохраняет асинхронно; ошибка
+записи → warn-log, но UI не откатывает — редкий случай (диск / lock).
+
+Тесты `vect-project/tests/comments_test.rs` (5 штук):
+- `comments_persist_across_reopen_and_are_indexed_per_image` — round-trip,
+  разные image_id держат свои карты.
+- `setting_empty_comment_removes_it` — trim() + пусто = delete.
+- `undo_restores_previous_comment_text_or_absence` — Op-журнал даёт
+  историю по каждой правке.
+- `undo_after_delete_restores_the_text` — delete + undo = восстановить.
+- `empty_project_has_no_comments_and_no_table_yet` — совместимость с
+  проектами до B9a (нет таблицы `COMMENTS`).
+
+Все vect-project тесты (23/23) зелёные; vect-ui гейт зелёный (пред-
+существующий фейл `a_known_function_chunk_…block_starts` не связан).
+
+Backlog (**B9b**):
+- «Создать функцию здесь» (`P` в IDA) — новая фича: таблица
+  `user_functions` в проекте, salsa input `user_seeds: Arc<[u64]>` LOW,
+  `Job::AddUserFunction` + инкрементальный пересчёт `functions_of`,
+  UI-хоткей + меню. Не блокер этапа: комментарии закрывают основной
+  запрос по сохранению правок аналитика.
+- Копирование комментария в клипборд, история last-edited.
+
+Ссылки:
+- `Project::set_comment` / `comments` / `undo` — `crates/vect-project/src/lib.rs`.
+- `Job::SetComment` / `Msg::CommentSet` — `crates/vect-ui/src/worker.rs`.
+- Диспатч из UI — `crates/vect-ui/src/listing_pane.rs`.
+- `pending_comments` в App — `crates/vect-ui/src/app.rs`.

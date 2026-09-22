@@ -140,6 +140,16 @@ pub enum Job {
         rva: u64,
         name: String,
     },
+    /// B9a: комментарий строки листинга — в `.vectre` (таблица comments +
+    /// журнал ops). Пустой `text` (после `trim`) снимает комментарий.
+    /// Без проекта не шлётся; UI применяет комментарий in-memory сразу
+    /// (оптимистично), затем ждёт `Msg::CommentSet` только для лога.
+    SetComment {
+        project: PathBuf,
+        image_id: u64,
+        rva: u64,
+        text: String,
+    },
     /// Чанк непрерывного листинга: строки для адресов чанка `key`
     /// (spec `2026-09-18-continuous-listing-design.md` §2). `comments` —
     /// пользовательские комментарии образа по VA (ложатся на строку адреса).
@@ -163,6 +173,9 @@ pub enum Msg {
         path: PathBuf,
         images: Vec<ImageTab>,
         overlay: BTreeMap<(u64, u64), String>,
+        /// B9a: комментарии проекта, `(image_id, rva) → text`. Пусто, если
+        /// таблица `comments` в `.vectre` ещё не заведена (проекты до B9a).
+        comments: BTreeMap<(u64, u64), String>,
     },
     OpenedScratch {
         image: ImageTab,
@@ -286,6 +299,13 @@ pub enum Msg {
         rva: u64,
         result: Result<(), String>,
     },
+    /// B9a: комментарий записан в `.vectre` — или не записан, с причиной.
+    /// UI уже применил комментарий in-memory, здесь только логирование.
+    CommentSet {
+        image_id: u64,
+        rva: u64,
+        result: Result<(), String>,
+    },
     /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
     /// забывает, что просил, и переспрашивает, когда снова понадобится.
     ListingChunkFailed {
@@ -359,9 +379,10 @@ pub fn job_priority(job: &Job) -> JobPriority {
         | Job::LoadCatalog { .. }
         | Job::LoadStrings { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,
-        Job::ListingChunk { .. } | Job::Xrefs { .. } | Job::RenameFunction { .. } => {
-            JobPriority::High
-        }
+        Job::ListingChunk { .. }
+        | Job::Xrefs { .. }
+        | Job::RenameFunction { .. }
+        | Job::SetComment { .. } => JobPriority::High,
         _ => JobPriority::High,
     }
 }
@@ -796,6 +817,12 @@ fn handle_job(
                 .map_err(|e| e.to_string());
             Msg::Renamed { image_id, rva, result }
         }
+        Job::SetComment { project, image_id, rva, text } => {
+            let result = Project::open(&project)
+                .and_then(|p| p.set_comment(image_id, rva, &text))
+                .map_err(|e| e.to_string());
+            Msg::CommentSet { image_id, rva, result }
+        }
         Job::ListingChunk { image_id, key, names, comments } => match slot_of(opened, image_id) {
             Some(slot) => {
                 let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
@@ -834,6 +861,7 @@ enum PanicFallback {
     ListingChunkFailed { image_id: u64, key: u64 },
     Xrefs { image_id: u64, addr: u64 },
     Renamed { image_id: u64, rva: u64 },
+    CommentSet { image_id: u64, rva: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -1621,6 +1649,9 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::RenameFunction { image_id, rva, .. } => {
             PanicFallback::Renamed { image_id: *image_id, rva: *rva }
         }
+        Job::SetComment { image_id, rva, .. } => {
+            PanicFallback::CommentSet { image_id: *image_id, rva: *rva }
+        }
     }
 }
 
@@ -1636,6 +1667,9 @@ impl PanicFallback {
                 Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new() }
             }
             Self::Renamed { image_id, rva } => Msg::Renamed { image_id, rva, result: Err(err) },
+            Self::CommentSet { image_id, rva } => {
+                Msg::CommentSet { image_id, rva, result: Err(err) }
+            }
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
@@ -1697,11 +1731,13 @@ fn open_project_msg(path: &Path) -> Result<Msg, String> {
     let project = Project::open(path).map_err(|e| e.to_string())?;
     let records = project.images().map_err(|e| e.to_string())?;
     let overlay = project.names().map_err(|e| e.to_string())?;
+    // B9a: комментарии проекта — сразу в состояние UI при открытии.
+    let comments = project.comments().map_err(|e| e.to_string())?;
     let images = records
         .iter()
         .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
         .collect();
-    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay })
+    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay, comments })
 }
 
 fn open_scratch(path: &Path) -> Result<ImageTab, String> {

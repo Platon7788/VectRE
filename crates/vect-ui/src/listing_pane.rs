@@ -132,13 +132,22 @@ impl App {
             && let Some(addr) = c.address
             && self.view.set_comment(image_id, addr, &c.text)
         {
-            // Комментарий пропатчен в overlay проекта; в чанке документа —
+            // Комментарий применён in-memory; в чанке документа —
             // тоже, с немедленным бампом `version()`, иначе кэш строк
             // виджета покажет старый текст до прихода нового чанка.
             if let Some(doc) = self.docs.get_mut(&image_id) {
                 doc.patch_line_comment(addr, &c.text);
             }
             self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
+            // B9a: сохраняем в проект, если он открыт. RVA считаем из VA
+            // относительно `image_base` образа (в `view.image_meta`).
+            if let (Some(project), Some(base)) = (
+                self.view.project_path().map(std::path::Path::to_path_buf),
+                self.view.image_base(image_id),
+            ) {
+                let rva = addr.saturating_sub(base);
+                self.worker.send(Job::SetComment { project, image_id, rva, text: c.text.clone() });
+            }
         }
         if let Some(t) = ev.follow_failed {
             self.view.set_status(Some(ViewStatus::FollowFailed(link_addr(t))));

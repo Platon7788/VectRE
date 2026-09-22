@@ -214,6 +214,10 @@ pub struct App {
     /// Фильтр окна «Строки» (B6). Общий на все вкладки, как и у остальных
     /// каталожных окон — переключение вкладки не сбрасывает.
     strings_filter: String,
+    /// B9a: комментарии проекта, ожидающие открытия своего образа. RVA
+    /// хранится в `.vectre`; при `Msg::Opened` образа с известной `base`
+    /// они превращаются в VA и уходят в `view.comments`.
+    pending_comments: BTreeMap<(u64, u64), String>,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
@@ -336,6 +340,7 @@ impl App {
             export_filter: String::new(),
             type_filter: String::new(),
             strings_filter: String::new(),
+            pending_comments: BTreeMap::new(),
             image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
@@ -2766,7 +2771,7 @@ impl App {
                     state.begin(task, phase, detail);
                 }
             }
-            Msg::OpenedProject { path, images, overlay } => {
+            Msg::OpenedProject { path, images, overlay, comments } => {
                 self.analysis.finish();
                 self.settings.remember_project(&path);
                 tracing::info!(
@@ -2779,6 +2784,11 @@ impl App {
                 for ((id, rva), name) in overlay {
                     self.view.set_overlay_name(id, rva, name);
                 }
+                // B9a: комментарии проекта. RVA хранится в `.vectre`, VA
+                // считаем через `image_base` образа — но её знаем только
+                // после `Msg::Opened` (D3). Складываем в очередь; она
+                // разгружается при открытии соответствующего образа.
+                self.pending_comments.extend(comments);
                 self.invalidate_search();
                 self.save_settings();
                 // The old project's tabs are gone; scratch tabs keep running.
@@ -2867,6 +2877,20 @@ impl App {
                 self.view.set_image_meta(image_id, bits, base);
                 self.image_entry.insert(image_id, entry);
                 self.view.mark_slot_open(image_id);
+                // B9a: подхватываем комментарии проекта, ждавшие своего
+                // образа. RVA → VA через свежую `base`.
+                let pending: Vec<(u64, String)> = self
+                    .pending_comments
+                    .range((image_id, 0)..(image_id.saturating_add(1), 0))
+                    .map(|(&(_, rva), text)| (rva, text.clone()))
+                    .collect();
+                if !pending.is_empty() {
+                    for (rva, text) in pending {
+                        let va = base.saturating_add(rva);
+                        self.view.set_comment(image_id, va, &text);
+                        self.pending_comments.remove(&(image_id, rva));
+                    }
+                }
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
@@ -2972,6 +2996,11 @@ impl App {
             Msg::Renamed { image_id, rva, result } => {
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "rename not saved to the project");
+                }
+            }
+            Msg::CommentSet { image_id, rva, result } => {
+                if let Err(err) = result {
+                    tracing::warn!(image_id, rva, %err, "comment not saved to the project");
                 }
             }
             Msg::ListingChunkFailed { image_id, key, err } => {
@@ -3893,6 +3922,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::CatalogFailed { image_id, .. }
         | Msg::Strings { image_id, .. }
         | Msg::StringsFailed { image_id, .. }
+        | Msg::CommentSet { image_id, .. }
         | Msg::ListingChunk { image_id, .. }
         | Msg::Renamed { image_id, .. }
         | Msg::ListingChunkFailed { image_id, .. }
@@ -4333,6 +4363,7 @@ mod tests {
             path: PathBuf::from("foo.vectre"),
             images: Vec::new(),
             overlay: BTreeMap::new(),
+            comments: BTreeMap::new(),
         });
         assert_eq!(app.view.project_path(), Some(Path::new("foo.vectre")));
         assert_eq!(app.view.images().len(), 1, "the scratch tab survives the project open");
@@ -5794,6 +5825,7 @@ mod tests {
             path: PathBuf::from("foo.vectre"),
             images: vec![scratch_tab("foo.exe")],
             overlay: BTreeMap::new(),
+            comments: BTreeMap::new(),
         });
         assert_eq!(app.search_seq, 5);
         assert!(app.last_search.is_none());

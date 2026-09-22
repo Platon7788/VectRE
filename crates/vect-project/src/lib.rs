@@ -23,6 +23,10 @@ const IMAGES: TableDefinition<u64, ImageRow> = TableDefinition::new("images");
 /// (image_id, rva) → user name. Overlay поверх export/PDB/`sub_*`; salsa не видит.
 const OVERLAY: TableDefinition<(u64, u64), &str> = TableDefinition::new("overlay");
 const OVERLAY_V1: TableDefinition<u64, &str> = TableDefinition::new("overlay");
+/// (image_id, rva) → пользовательский комментарий к строке листинга (B9a).
+/// `text = ""` в OPS-журнале означает удаление (в самой таблице удалённых
+/// записей нет: `remove` очищает ключ).
+const COMMENTS: TableDefinition<(u64, u64), &str> = TableDefinition::new("comments");
 /// seq → (kind, image_id, rva, old, new). Append-only журнал; undo берёт last.
 type OpRow = (&'static str, u64, u64, Option<&'static str>, &'static str);
 type OpRowV1 = (&'static str, u64, Option<&'static str>, &'static str);
@@ -38,6 +42,7 @@ const KEY_CREATED: &str = "created";
 const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
 const KIND_RENAME: &str = "rename";
+const KIND_COMMENT: &str = "comment";
 const MINIDUMP_MAGIC: &[u8] = b"MDMP";
 const PE_MAGIC: &[u8] = b"MZ";
 
@@ -426,6 +431,68 @@ impl Project {
         Ok(Some(index))
     }
 
+    /// Пользовательский комментарий строки листинга (B9a). `text.trim()`
+    /// пустой — снять комментарий (запись из таблицы удаляется). Одна
+    /// write-транзакция: append op + upsert/remove comments.
+    ///
+    /// Undo восстанавливает предыдущее значение (Some — вернуть текст,
+    /// None — снова снять). Формат OPS: `new = ""` — маркер удаления.
+    pub fn set_comment(&self, image_id: u64, rva: u64, text: &str) -> Result<(), Error> {
+        let text = text.trim();
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        {
+            let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
+            let key = (image_id, rva);
+            let old = comments.get(key).map_err(Error::from_redb)?.map(|v| v.value().to_owned());
+            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+            let seq = match ops.last().map_err(Error::from_redb)? {
+                Some((k, _)) => k
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::NotAVectre("op seq overflow".into()))?,
+                None => 1,
+            };
+            ops.insert(seq, (KIND_COMMENT, image_id, rva, old.as_deref(), text))
+                .map_err(Error::from_redb)?;
+            if text.is_empty() {
+                comments.remove(key).map_err(Error::from_redb)?;
+            } else {
+                comments.insert(key, text).map_err(Error::from_redb)?;
+            }
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(())
+    }
+
+    /// Все комментарии проекта: `(image_id, rva) → text`. Нет таблицы —
+    /// пустая карта (совместимо с проектами до B9a).
+    pub fn comments(&self) -> Result<BTreeMap<(u64, u64), String>, Error> {
+        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let table = match txn.open_table(COMMENTS) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut out = BTreeMap::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            out.insert(k.value(), v.value().to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Комментарии одного образа: `rva → text`. Нет записей / нет таблицы —
+    /// пустая карта.
+    pub fn comments_of_image(&self, image_id: u64) -> Result<BTreeMap<u64, String>, Error> {
+        let mut out = BTreeMap::new();
+        for ((id, rva), text) in self.comments()? {
+            if id == image_id {
+                out.insert(rva, text);
+            }
+        }
+        Ok(out)
+    }
+
     /// Overlay имя функции. Одна write-транзакция: append op + overlay.
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(Error::from_redb)?;
@@ -503,19 +570,34 @@ impl Project {
                 }
                 None => return Err(Error::NothingToUndo),
             };
-            if kind != KIND_RENAME {
-                return Err(Error::NotAVectre(format!("unknown op kind {kind}")));
-            }
-            ops.remove(seq).map_err(Error::from_redb)?;
-            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
-            let key = (image_id, rva);
-            match old.as_deref() {
-                Some(name) => {
-                    overlay.insert(key, name).map_err(Error::from_redb)?;
+            match kind.as_str() {
+                KIND_RENAME => {
+                    ops.remove(seq).map_err(Error::from_redb)?;
+                    let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+                    let key = (image_id, rva);
+                    match old.as_deref() {
+                        Some(name) => {
+                            overlay.insert(key, name).map_err(Error::from_redb)?;
+                        }
+                        None => {
+                            overlay.remove(key).map_err(Error::from_redb)?;
+                        }
+                    }
                 }
-                None => {
-                    overlay.remove(key).map_err(Error::from_redb)?;
+                KIND_COMMENT => {
+                    ops.remove(seq).map_err(Error::from_redb)?;
+                    let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
+                    let key = (image_id, rva);
+                    match old.as_deref() {
+                        Some(text) if !text.is_empty() => {
+                            comments.insert(key, text).map_err(Error::from_redb)?;
+                        }
+                        _ => {
+                            comments.remove(key).map_err(Error::from_redb)?;
+                        }
+                    }
                 }
+                other => return Err(Error::NotAVectre(format!("unknown op kind {other}"))),
             }
         }
         txn.commit().map_err(Error::from_redb)?;
