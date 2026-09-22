@@ -99,10 +99,16 @@ fn probe_minidump(
         file_size,
         timestamp: None,
         subsystem: None,
+        // D2-B2 (аудит 2026-09-23): без cap. Раньше стояло `.take(32)` —
+        // packed DLL (VMProtect: `.vmp0..vmp7` + host-секции) имеют > 32
+        // и все секции за 32-й индексом становились невидимыми для
+        // навигатора и `ListingDoc` (chunks для них не запрашивались).
+        // PE-спека ограничивает `.NumberOfSections` 16-битным полем, а на
+        // практике сотни секций — редкость; полный список не создаёт
+        // проблем.
         sections: image
             .sections()
             .iter()
-            .take(32)
             .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
             .collect(),
         pdb,
@@ -137,11 +143,11 @@ fn probe_pe(
         file_size,
         timestamp: (info.time_date_stamp != 0).then_some(info.time_date_stamp),
         subsystem: (info.subsystem != 0).then_some(info.subsystem),
+        // D2-B2: cap `.take(32)` снят — см. `probe_minidump`.
         sections: match vect_image::Image::open(bytes) {
             Ok(image) => image
                 .sections()
                 .iter()
-                .take(32)
                 .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
                 .collect(),
             Err(_) => info

@@ -1527,8 +1527,16 @@ fn build_chunk(
     let entry = parsed.entry_point();
     let dis = vect_db::queries::disassembler(slot.bits);
 
-    let mut funcs = functions_of(&slot.db, slot.img).clone();
-    funcs.sort_unstable();
+    // D1-F1 (аудит 2026-09-23): `functions_of` — `#[tracked(returns(ref))]`,
+    // отдаёт уже отсортированный `Vec<u64>` (`discovery.rs:158-160`). Клон
+    // + `sort_unstable` на 28k-функциональном образе — 224 КБ + повторная
+    // сортировка на КАЖДЫЙ `build_chunk`, а таких вызовов десятки за кадр
+    // прокрутки. Берём срез.
+    let funcs: &[u64] = functions_of(&slot.db, slot.img).as_slice();
+    debug_assert!(
+        funcs.windows(2).all(|w| w[0] < w[1]),
+        "functions_of должен возвращать отсортированный уникальный Vec"
+    );
     let first = funcs.partition_point(|&a| a < start);
     let mut consider: Vec<u64> = Vec::new();
     if first > 0 {
@@ -1573,7 +1581,6 @@ fn build_chunk(
     let all_strings_index: BTreeMap<u64, &FoundString> =
         all_strings.iter().map(|s| (s.addr, s)).collect();
     let ptr = (slot.bits / 8) as usize;
-    let funcs_set: std::collections::BTreeSet<u64> = funcs.iter().copied().collect();
 
     let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
     let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
@@ -1753,7 +1760,7 @@ fn build_chunk(
                 if value != 0 && sections.iter().any(|s| (s.start..s.end).contains(&value)) {
                     let (target_name, hit) = if let Some(name) = names.get(&value) {
                         (name.clone(), true)
-                    } else if funcs_set.contains(&value) {
+                    } else if funcs.binary_search(&value).is_ok() {
                         (format!("sub_{value:X}"), true)
                     } else if let Some(s) = all_strings_index.get(&value) {
                         (string_label(s), true)
@@ -1855,8 +1862,8 @@ fn build_chunk(
 /// `addr` (`call`/`jmp`/`jcc`).
 fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xref>, Vec<Xref>) {
     let dis = vect_db::queries::disassembler(slot.bits);
-    let mut funcs = functions_of(&slot.db, slot.img).clone();
-    funcs.sort_unstable();
+    // D1-F1 (аудит 2026-09-23): срез вместо clone + sort_unstable.
+    let funcs: &[u64] = functions_of(&slot.db, slot.img).as_slice();
     let name_of = |f: u64| names.get(&f).cloned().unwrap_or_else(|| format!("sub_{f:X}"));
     let label_at = |site: u64| -> String {
         let i = funcs.partition_point(|&a| a <= site).checked_sub(1);
