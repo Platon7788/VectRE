@@ -93,13 +93,16 @@ async fn a_cancelled_task_frees_the_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     let Some(path) = sample(KERNEL32) else { return };
-    // TTL короче обхода с запасом в обе стороны. Обход `ssa_census`
-    // kernel32 `states: 1` — 8.9 с на тихой машине (в прежние 10 с он
-    // укладывался, и тест видел `completed`) и 20 с под чужой нагрузкой;
-    // первый шаг хода (сто вердиктов, первые сотни функций kernel32 —
-    // тяжёлые) — около секунды на тихой и 2.0–2.5 с под нагрузкой. 5 с: до
-    // первого шага в запасе ещё столько же, до конца обхода — ещё раз
-    // столько же.
+    // TTL короче обхода с запасом в обе стороны. `states: 4` (тот же
+    // default, что у `vectre ssa-census`): на быстрой машине kernel32
+    // проходит за 20-40 с, на нагруженной 60-120 с — гарантированно
+    // больше 5 с TTL даже в лучшем случае (Grok 2026-09-22: при
+    // `states: 1` обход укладывался в 4.93 с и тест ловил `Completed`
+    // вместо `Failed`; states=4 умножает работу вчетверо и переводит
+    // «около-TTL» в «сильно за TTL»). Первый шаг хода (сто вердиктов,
+    // первые сотни функций kernel32 — тяжёлые) — секунду-две даже под
+    // нагрузкой. 5 с: до первого шага в запасе ещё столько же, до
+    // конца обхода — с гарантией на любой машине.
     let ttl = Duration::from_secs(5);
     let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
     let server = vect_mcp::VectServer::new(ws).with_task_ttl_ms(ttl.as_millis() as u64);
@@ -114,7 +117,7 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
 
     let created = Instant::now();
-    let id = task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 1 })).await);
+    let id = task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 4 })).await);
     // До истечения TTL задача только `working`; первый шаг хода должен
     // прийти за полсекунды до него — иначе нечем доказать, что ход
     // перестал писаться.
