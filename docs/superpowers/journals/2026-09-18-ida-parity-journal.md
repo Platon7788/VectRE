@@ -275,3 +275,44 @@ Backlog:
 - `line_build::{string_row, pointer_row, runtime_function_row}` —
   `crates/vect-ui/src/line_build.rs`.
 - Data-ветка `build_chunk` — `crates/vect-ui/src/worker.rs`.
+
+## Часть B — B5 (2026-09-22): баннер документа
+
+Проблема: листинг открывался прямо с первой инструкции — ни имени файла,
+ни хеша, ни разрядности, ни списка секций. Аналитик не мог по одному
+взгляду понять, какой образ он читает.
+
+Что сделано:
+- `Opened { digest: Arc<OnceLock<String>> }` — SHA-256 файла считается один
+  раз при первой сборке баннера, все клоны слота делят результат. Повторный
+  build_chunk первого чанка (rename → `doc.clear_chunks()`) не пересчитывает.
+- `worker::banner_lines(slot) -> Vec<Line>` — блок `LineKind::Comment` строк
+  с адресом первой секции: `File Name`, `SHA256`, `Format`, `Imagebase`,
+  `Entry point`, `Sections : N` + per-section (`  .text 401000h-405000h code`
+  до 16 строк, дальше «…N more»), `PDB : loaded|not found`, `Diagnostics`
+  (`(none)` или число + до 8 записей).
+- `build_chunk` и `build_chunk_linear` (D3) на первом чанке первой секции
+  прибавляют баннер. Работает и до discovery — читается из parsed-образа,
+  не из salsa-запросов.
+
+Дизайн: без нового `Line::Banner` варианта — тот же принцип, что B2/B4.
+`LineKind::Comment` с адресом секции достаточно; клик по любой строке
+баннера ведёт на начало кода. План 2026-09-18 сам пивотится с `Banner`
+на «только Comment-строки» в тексте — тут это выполнено.
+
+Backlog: копирование хеша в клипборд по хоткею, кликабельный путь файла
+(открыть в проводнике), decoded timestamps (Coff timestamp header — сейчас
+не показывается).
+
+Тест `the_first_chunk_opens_with_the_document_banner` на `calls-x64-Od.exe`:
+все шесть якорных строк (`File Name`/`SHA256`/`Portable executable for
+AMD64`/`Imagebase`/`Entry point`/`Sections`) + `.text` в списке секций
+должны быть в комментариях первого чанка с адресом начала секции.
+
+Правка `a_text_chunk_covers_every_byte_exactly_once…`: раньше проверялось
+`lines[0].kind == Separator`. Теперь ищет позицию Separator и проверяет
+секционный баннер за ним — B5 сдвинул начало на своё количество строк.
+
+Ссылки:
+- `banner_lines` — `crates/vect-ui/src/worker.rs`.
+- `Opened.digest` — там же (`Arc<OnceLock<String>>` в структуре слота).

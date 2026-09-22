@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -297,6 +298,11 @@ struct Opened {
     /// `functions_of` — тот блокируется в salsa на весь discovery в другом
     /// потоке — и без заголовков функций (кроме entry).
     functions_final: Arc<AtomicBool>,
+    /// SHA-256 файла образа (hex, lowercase) — считаем однажды при первой
+    /// сборке баннера документа (B5). `Arc<OnceLock>` — все клоны слота
+    /// делят один результат; повторные `build_chunk` первого чанка
+    /// (например, после rename → `doc.clear_chunks()`) не пересчитывают.
+    digest: Arc<OnceLock<String>>,
 }
 
 /// Клон слота под кратким захватом мьютекса.
@@ -786,6 +792,76 @@ enum PanicFallback {
     FunctionIndexSaved { image_id: u64 },
 }
 
+/// Баннер документа (B5): шапка из `Comment`-строк над первой секцией —
+/// имя файла, SHA-256, формат/разрядность, imagebase, entry, число секций,
+/// краткий список секций, PDB, диагностики загрузчика. Все строки идут
+/// как `LineKind::Comment` с адресом `first_section.start` (клик по любой
+/// строке ведёт на начало кода), без байтов.
+///
+/// SHA-256 считается лениво через `Arc<OnceLock>` в `Opened.digest`:
+/// первый вызов читает файл целиком, повторные — lookup.
+fn banner_lines(slot: &Opened) -> Vec<Line> {
+    use std::fmt::Write as _;
+
+    let parsed = slot.img.parsed(&slot.db);
+    let sections = parsed.sections();
+    let Some(first) = sections.iter().map(|s| s.start).min() else {
+        return Vec::new();
+    };
+    let seg = sections.iter().find(|s| s.start == first).map(|s| s.name.as_str()).unwrap_or("");
+
+    let sha = slot.digest.get_or_init(|| {
+        std::fs::read(&slot.path)
+            .map(|bytes| {
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            })
+            .unwrap_or_else(|_| "?".to_string())
+    });
+
+    let bits = slot.bits;
+    let base = parsed.base();
+    let arch = if bits == 64 { "AMD64" } else { "80386" };
+    let entry_text =
+        parsed.entry_point().map(|e| format!("{e:X}h")).unwrap_or_else(|| "none".to_string());
+    let has_pdb = slot.img.pdb(&slot.db).is_some();
+    let pdb_text = if has_pdb { "loaded".to_string() } else { "not found".to_string() };
+
+    let mut texts: Vec<String> = Vec::new();
+    texts.push(format!("File Name       : {}", slot.path));
+    texts.push(format!("SHA256          : {sha}"));
+    texts.push(format!("Format          : Portable executable for {arch} (PE)"));
+    texts.push(format!("Imagebase       : {base:X}h"));
+    texts.push(format!("Entry point     : {entry_text}"));
+    texts.push(format!("Sections        : {}", sections.len()));
+    for s in sections.iter().take(16) {
+        let kind = if s.executable { "code" } else { "data" };
+        let mut line = String::new();
+        let _ = write!(line, "  {:<10} {:X}h-{:X}h  {kind}", s.name, s.start, s.end);
+        texts.push(line);
+    }
+    if sections.len() > 16 {
+        texts.push(format!("  … {} more sections", sections.len() - 16));
+    }
+    texts.push(format!("PDB             : {pdb_text}"));
+    let diags = parsed.diagnostics();
+    if diags.is_empty() {
+        texts.push("Diagnostics     : (none)".to_string());
+    } else {
+        texts.push(format!("Diagnostics     : {} entries", diags.len()));
+        for d in diags.iter().take(8) {
+            texts.push(format!("  · {d}"));
+        }
+        if diags.len() > 8 {
+            texts.push(format!("  · … {} more", diags.len() - 8));
+        }
+    }
+    texts.push(String::new());
+
+    texts.into_iter().map(|t| line_build::header_meta(first, seg, &t)).collect()
+}
+
 /// Слово по соглашению — совпадает с CLI `vect_print::signature`.
 fn convention_word(c: Convention) -> &'static str {
     match c {
@@ -948,6 +1024,12 @@ fn build_chunk_linear(
     let mut lines: Vec<Line> = Vec::new();
     let mut arrows: Vec<ChunkArrow> = Vec::new();
     let mut at = start;
+    // B5: баннер документа доступен и до конца discovery — читается из
+    // parsed-образа, не из salsa-запросов discovery.
+    let first_section_start = sections.iter().map(|s| s.start).min();
+    if first_section_start.is_some_and(|s| ListingDoc::chunk_key(s) == key) {
+        lines.extend(banner_lines(slot));
+    }
     while at < end {
         for s in &sections {
             if s.start == at {
@@ -1164,6 +1246,12 @@ fn build_chunk(
     let mut at = start;
     let mut oi = 0usize;
     let mut fi = first;
+    // B5: баннер документа — над первой строкой первого чанка первой секции.
+    // Считаем принадлежность по адресу: `chunk_key(section.start) == key`.
+    let first_section_start = sections.iter().map(|s| s.start).min();
+    if first_section_start.is_some_and(|s| ListingDoc::chunk_key(s) == key) {
+        lines.extend(banner_lines(slot));
+    }
     while at < end {
         // Метки, стоящие ровно на `at`: секция, точка входа, функция.
         for s in &sections {
@@ -1738,8 +1826,14 @@ where
     let entry_bit = entry.map(|e| format!(", entry {e:X}")).unwrap_or_default();
     // Слот со свежим `functions_final=false`: линейная развёртка (D3) уже
     // может собирать чанки, пока salsa считает discovery.
-    let slot =
-        Opened { db, img, path: shown, bits, functions_final: Arc::new(AtomicBool::new(false)) };
+    let slot = Opened {
+        db,
+        img,
+        path: shown,
+        bits,
+        functions_final: Arc::new(AtomicBool::new(false)),
+        digest: Arc::new(OnceLock::new()),
+    };
     on_slot_open(&slot, base, entry);
     report(
         AnalysisPhase::Functions,
@@ -1803,7 +1897,14 @@ fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Op
     let bits = img.parsed(&db).bits();
     // functions_final=false: discovery ещё не запускалась. Кэш-путь
     // (`try_load_function_index`) сразу поднимает флаг у своего клона.
-    Ok(Opened { db, img, path: shown, bits, functions_final: Arc::new(AtomicBool::new(false)) })
+    Ok(Opened {
+        db,
+        img,
+        path: shown,
+        bits,
+        functions_final: Arc::new(AtomicBool::new(false)),
+        digest: Arc::new(OnceLock::new()),
+    })
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
@@ -2378,12 +2479,20 @@ mod tests {
             lines.get(pos + 1)
         );
         if text.start == start {
-            assert_eq!(lines[0].kind, LineKind::Separator);
+            // B5 добавил Comment-баннер документа в самом начале первого
+            // чанка первой секции. Разделитель `.text` идёт сразу за ним.
+            let sep_pos = lines
+                .iter()
+                .position(|l| l.kind == LineKind::Separator)
+                .expect("section separator");
             assert!(
-                lines[1].kind == LineKind::Comment
-                    && lines[1].comment.as_ref().is_some_and(|c| c.text.contains(".text")),
+                lines[sep_pos + 1].kind == LineKind::Comment
+                    && lines[sep_pos + 1]
+                        .comment
+                        .as_ref()
+                        .is_some_and(|c| c.text.contains(".text")),
                 "section banner: {:?}",
-                lines[1]
+                lines[sep_pos + 1]
             );
         }
 
@@ -3132,6 +3241,41 @@ mod tests {
         // клон делит storage через `Arc`, независимо от мьютекса.
         let parsed = cloned.img.parsed(&cloned.db);
         assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// B5: первый чанк первой секции открывается баннером документа —
+    /// имя файла, SHA256, формат, imagebase, entry, число/список секций,
+    /// PDB. Все строки — `LineKind::Comment` с адресом начала секции.
+    #[test]
+    fn the_first_chunk_opens_with_the_document_banner() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        // Баннер работает и до discovery, и после — тестируем на полном пути.
+        let _ = functions_of(&slot.db, slot.img);
+        slot.functions_final.store(true, Ordering::Relaxed);
+
+        let first = slot.img.parsed(&slot.db).sections().iter().map(|s| s.start).min().unwrap();
+        let key = ListingDoc::chunk_key(first);
+        let (lines, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+
+        let banner: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.address == Some(first) && l.kind == LineKind::Comment)
+            .filter_map(|l| l.comment.as_ref().map(|c| c.text.as_str()))
+            .collect();
+        assert!(!banner.is_empty(), "первый чанк должен нести баннер");
+        assert!(banner.iter().any(|t| t.starts_with("File Name")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("SHA256")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.contains("Portable executable for AMD64")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("Imagebase")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("Entry point")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("Sections")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.contains(".text")), "{banner:?}");
     }
 
     /// B4: `.rdata` содержит строки (`aName db 'text',0`) и указатели
