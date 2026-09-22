@@ -288,6 +288,14 @@ pub struct FunctionSnapshot {
     pub cfg_entry: Option<u32>,
     pub xrefs_from: Vec<XrefRow>,
     pub xrefs_to: Vec<XrefRow>,
+    /// Stage G сигнал: `vect_deobf` (через `vect_db::high`) заявил хотя бы
+    /// одну диагностику подозрительного вида — OpaquePredicate,
+    /// Flattening, VmDispatcher, IndirectUnresolved, OverlappingInstructions
+    /// или SelfModifying. Navigator красит колонку функции в
+    /// `MapStatus::Suspicious` (амбер), чтобы оператор видел, где
+    /// deobf-пассы что-то нашли, без открытия каждой функции. `false` — либо
+    /// deobf ничего не отметил, либо это light snapshot без high().
+    pub suspicious: bool,
 }
 
 /// User-visible analysis status (translated by the shell, not stored as text).

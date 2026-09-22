@@ -2686,11 +2686,22 @@ impl App {
                 let view = &self.view;
                 let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
                     // Base pass: worst function status per column.
+                    // Ready + snapshot.suspicious → Suspicious (Stage G
+                    // deobf-сигналы: OpaquePredicate / Flattening /
+                    // VmDispatcher / IndirectUnresolved / Overlapping /
+                    // SelfModifying), чтобы navigator сразу же показал
+                    // оператору, где deobf-пассы что-то нашли.
                     let mut statuses = map.column_statuses(rows.iter().map(|r| {
                         let status = match view.snapshot_of(image_id, r.rva) {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
-                            Some(LoadState::Ready(_)) => crate::analysis::MapStatus::Ready,
+                            Some(LoadState::Ready(snap)) => {
+                                if snap.suspicious {
+                                    crate::analysis::MapStatus::Suspicious
+                                } else {
+                                    crate::analysis::MapStatus::Ready
+                                }
+                            }
                             Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
                         };
                         (r.addr, status)

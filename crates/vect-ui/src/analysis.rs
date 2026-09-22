@@ -216,9 +216,11 @@ pub enum MapStatus {
     /// Snapshot returned but flagged unusual results — e.g. lifter refusals
     /// inside the function, opaque predicates or an unreachable-heavy CFG.
     /// Not a hard failure, but the operator should look before trusting.
-    /// Not yet wired to a producer — call sites will land with the vect-
-    /// deobf snapshot integration (opaque / unflatten / VM heuristics).
-    #[allow(dead_code)]
+    /// Producer: `FunctionSnapshot::suspicious` (Stage G — vect_deobf
+    /// diagnostics in `vect_db::high`): OpaquePredicate, Flattening,
+    /// VmDispatcher, IndirectUnresolved, OverlappingInstructions,
+    /// SelfModifying. See `paint_ida_strip` in `app.rs` for the
+    /// Ready → Suspicious upgrade rule.
     Suspicious,
     /// Column lies inside a section whose name matches a known packer /
     /// protector (`UPX*`, `.aaz*` / Themida, `.vmp*` / VMProtect,

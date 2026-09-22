@@ -2231,6 +2231,13 @@ where
         names.entry(*iat).or_insert_with(|| token.clone());
     }
     let base = slot.img.parsed(&slot.db).base();
+    // Stage G: deobf-диагностики из уже мемо-кэшированного `high()`.
+    // Считаем только у full-снимков — у light autoanalyze их не строит,
+    // а `high()` (даже с бюджетом) стоит миллисекунды на функцию, и на
+    // 15k-функциональном образе прогон стоил бы минуты чистой работы
+    // без пользы: navigator тем временем всё равно покажет Ready.
+    // Full-снимок при клике по функции подсветит Suspicious сразу.
+    let suspicious = if light { false } else { suspicious_from_high(&slot.db, slot.img, f) };
     let (c, c_header_lines, spans, xrefs_from, xrefs_to) = if light {
         report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
         (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
@@ -2268,6 +2275,30 @@ where
         cfg_entry,
         xrefs_from,
         xrefs_to,
+        suspicious,
+    })
+}
+
+/// Есть ли у функции хотя бы одна диагностика Stage G (deobf) —
+/// OpaquePredicate, Flattening, VmDispatcher, IndirectUnresolved,
+/// OverlappingInstructions или SelfModifying. Пришёл ответ salsa
+/// `vect_db::high` частичный (`done == false`) с одной из этих
+/// диагностик — считается Suspicious; чистое `BudgetExhausted` без
+/// deobf-сигналов не считается, потому что это про наш собственный
+/// потолок, а не про подозрительность кода.
+fn suspicious_from_high(db: &Database, img: ImageInput, f: Function<'_>) -> bool {
+    use vect_decomp::DiagnosticKind as K;
+    let p = vect_db::high(db, img, f);
+    p.diagnostics.iter().any(|d| {
+        matches!(
+            d.kind,
+            K::OpaquePredicate
+                | K::Flattening
+                | K::VmDispatcher
+                | K::IndirectUnresolved
+                | K::OverlappingInstructions
+                | K::SelfModifying
+        )
     })
 }
 
