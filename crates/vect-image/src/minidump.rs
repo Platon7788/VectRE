@@ -9,18 +9,21 @@
 
 use std::path::Path;
 
+use rdex::ExceptionRecord;
 use rdex::minidump_loader::MinidumpLoader;
 use rdex::minidump_streams::MiscInfo;
-use rdex::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
+use rdex::process_trait::{HandleEntry, ProcessArchitecture, ProcessTrait, VmMemory};
 use remu64::Permission;
 use remu64::memory::MemoryTrait;
 
 use crate::pe::{ImageError, Module, Section};
 
-/// Метаданные писателя дампа (что попало в потоки Comment* и MiscInfo).
-/// Пустые опционы — писатель не включал эти потоки в дамп; тексты
-/// комментариев — как есть, без обрезки. UI показывает то, что нашлось
-/// в баннере вкладки.
+/// Метаданные писателя дампа: потоки `Comment*`/`MiscInfo`, exception
+/// (для crash-dump'ов), потоки нитей и хендлов, unloaded modules.
+/// Пустые опционы — писатель не включал соответствующий поток; вектор
+/// — writer включал поток, но он пуст, парсер отверг, или ничего не
+/// содержится. UI показывает счётчики в баннере и отдельные подпанели
+/// (Debug context — WIP).
 #[derive(Debug, Clone, Default)]
 pub struct DumpMeta {
     /// `CommentStreamA` (10) — ASCII-комментарий, обычно от `procdump -c`
@@ -31,6 +34,23 @@ pub struct DumpMeta {
     /// `MiscInfoStream` (15) — PID, времена процесса, CPU. Флаги внутри
     /// `MiscInfo` говорят, какие поля валидны.
     pub misc_info: Option<MiscInfo>,
+    /// `ExceptionStream` (6) — что упало и на какой нити. `None` — дамп
+    /// снят без exception-param (running process, не crash).
+    pub exception: Option<ExceptionRecord>,
+    /// `ThreadNamesStream` (16) — `(tid, name)` для нитей, у которых
+    /// writer записал имя. Не все нити обязаны быть здесь.
+    pub thread_names: Vec<(u32, String)>,
+    /// Все TID из `ThreadListStream` (у него нет имён — только контексты
+    /// и TEB). Отдельно от `thread_names`, чтобы Debug-панель показала
+    /// строку на каждую нить, а имя проставила если writer его знает.
+    pub thread_ids: Vec<u32>,
+    /// `HandleDataStream` (12) — kernel handles процесса на момент дампа.
+    /// Требует флаг `MiniDumpWithHandleData`; иначе пусто.
+    pub handles: Vec<HandleEntry>,
+    /// `UnloadedModuleListStream` (14) — модули, которые процесс
+    /// выгрузил ко времени дампа; ring из последних N unloads
+    /// (ntdll держит несколько десятков), с зависимостями.
+    pub unloaded_modules: Vec<Module>,
 }
 
 /// Память дампа как её отдал rdex, плюс то, что образу нужно знать о ней.
@@ -103,10 +123,20 @@ pub(crate) fn open_path(
 /// корявый UTF-16), MiscInfo — то, что rdex смог разобрать.
 fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
     let (a, w) = loader.comments();
+    let unloaded_modules = loader
+        .unloaded_modules()
+        .into_iter()
+        .map(|(name, base, size)| Module { name, base, size })
+        .collect();
     DumpMeta {
         comment_a: a.and_then(|r| r.ok()),
         comment_w: w.and_then(|r| r.ok()),
         misc_info: loader.misc_info(),
+        exception: loader.exception(),
+        thread_names: loader.thread_names(),
+        thread_ids: loader.thread_ids(),
+        handles: loader.handles(),
+        unloaded_modules,
     }
 }
 

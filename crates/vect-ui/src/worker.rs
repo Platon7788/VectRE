@@ -990,7 +990,15 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
 /// дампа зафиксировал о процессе. Пропускаем пустые поля, чтобы блок
 /// не расплывался у дампов, где писатель включил только заголовки.
 fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
-    if meta.comment_a.is_none() && meta.comment_w.is_none() && meta.misc_info.is_none() {
+    let has_extras = meta.exception.is_some()
+        || !meta.thread_ids.is_empty()
+        || !meta.handles.is_empty()
+        || !meta.unloaded_modules.is_empty();
+    if meta.comment_a.is_none()
+        && meta.comment_w.is_none()
+        && meta.misc_info.is_none()
+        && !has_extras
+    {
         return;
     }
     if let Some(c) = &meta.comment_a {
@@ -1041,6 +1049,79 @@ fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
     {
         texts.push("Protected proc  : yes".to_string());
     }
+    push_debug_context(texts, meta);
+}
+
+/// Debug-context блок для минидампа: exception, счётчики нитей/handles/
+/// unloaded. Показывается только когда хотя бы одно поле непустое, —
+/// у running-process дампов exception=None и блок сжимается. Полная
+/// панель с per-thread stacks / handles list — WIP (см. `docs/grok-
+/// report-2026-09-22.md` D-раздел, топ-3 gap).
+fn push_debug_context(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
+    if let Some(ex) = &meta.exception {
+        // Имя нити, если writer его знал.
+        let name = meta
+            .thread_names
+            .iter()
+            .find(|(tid, _)| *tid == ex.thread_id)
+            .map(|(_, n)| format!(" \"{n}\""))
+            .unwrap_or_default();
+        texts.push(format!(
+            "Exception       : {} at {:#x} on thread {}{}",
+            exception_code_label(ex.code),
+            ex.address,
+            ex.thread_id,
+            name,
+        ));
+        if ex.flags != 0 {
+            let cont = if ex.flags & 0x1 != 0 { "noncontinuable" } else { "continuable" };
+            texts.push(format!("Exception flags : 0x{:X} ({cont})", ex.flags));
+        }
+    }
+    if !meta.thread_ids.is_empty() {
+        let named = meta.thread_names.len();
+        let extra = if named != 0 { format!(" ({named} named)") } else { String::new() };
+        texts.push(format!("Threads         : {}{extra}", meta.thread_ids.len()));
+    }
+    if !meta.handles.is_empty() {
+        texts.push(format!("Handles         : {}", meta.handles.len()));
+    }
+    if !meta.unloaded_modules.is_empty() {
+        texts.push(format!("Unloaded modules: {}", meta.unloaded_modules.len()));
+    }
+}
+
+/// Имя NTSTATUS для типичных exception-кодов, `0x…` — иначе. Список
+/// ограничен: то, что реально попадает в crash-dump'ы Windows —
+/// AV/BP/illegal/stack-overflow и семейство C++ EH / CLR / .NET.
+fn exception_code_label(code: u32) -> String {
+    let name = match code {
+        0x8000_0003 => "BREAKPOINT",
+        0x8000_0004 => "SINGLE_STEP",
+        0xC000_0005 => "ACCESS_VIOLATION",
+        0xC000_001D => "ILLEGAL_INSTRUCTION",
+        0xC000_0025 => "NONCONTINUABLE_EXCEPTION",
+        0xC000_0026 => "INVALID_DISPOSITION",
+        0xC000_008C => "ARRAY_BOUNDS_EXCEEDED",
+        0xC000_008D => "FLT_DENORMAL_OPERAND",
+        0xC000_008E => "FLT_DIVIDE_BY_ZERO",
+        0xC000_008F => "FLT_INEXACT_RESULT",
+        0xC000_0090 => "FLT_INVALID_OPERATION",
+        0xC000_0091 => "FLT_OVERFLOW",
+        0xC000_0092 => "FLT_STACK_CHECK",
+        0xC000_0093 => "FLT_UNDERFLOW",
+        0xC000_0094 => "INT_DIVIDE_BY_ZERO",
+        0xC000_0095 => "INT_OVERFLOW",
+        0xC000_0096 => "PRIV_INSTRUCTION",
+        0xC000_00FD => "STACK_OVERFLOW",
+        0xC000_0135 => "DLL_NOT_FOUND",
+        0xC000_0142 => "DLL_INIT_FAILED",
+        0xC000_013A => "CONTROL_C_EXIT",
+        0xE064_0000..=0xE064_00FF => "CLR",
+        0xE06D_7363 => "CXX_EH",
+        _ => "",
+    };
+    if name.is_empty() { format!("0x{code:08X}") } else { format!("{name} (0x{code:08X})") }
 }
 
 /// `time_t` → UTC-строка в ISO-8601. Без chrono: свой минимальный
@@ -2536,6 +2617,60 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn exception_code_label_covers_the_top_ntstatus() {
+        // Топ, что попадает в crash-dump'ы Windows. Регрессия — если
+        // строка вдруг станет `0x…` без имени, аналитик прочитает
+        // код руками.
+        assert!(exception_code_label(0x8000_0003).starts_with("BREAKPOINT"));
+        assert!(exception_code_label(0xC000_0005).starts_with("ACCESS_VIOLATION"));
+        assert!(exception_code_label(0xC000_00FD).starts_with("STACK_OVERFLOW"));
+        assert!(exception_code_label(0xC000_001D).starts_with("ILLEGAL_INSTRUCTION"));
+        assert!(exception_code_label(0xE06D_7363).starts_with("CXX_EH"));
+        assert!(exception_code_label(0xE064_00AB).starts_with("CLR"));
+        // Незнакомый код — только hex, без имени.
+        assert_eq!(exception_code_label(0xDEAD_BEEF), "0xDEADBEEF");
+    }
+
+    #[test]
+    fn push_debug_context_writes_a_line_per_source_and_none_when_empty() {
+        // Пустой meta без exception / threads / handles / unloaded — ни
+        // одной строки, как у running-process дампа.
+        let empty = vect_image::DumpMeta::default();
+        let mut lines = Vec::new();
+        push_debug_context(&mut lines, &empty);
+        assert!(lines.is_empty(), "empty meta must not emit anything, got {lines:?}");
+
+        // Реальный crash-dump: exception + threads + handles + unloaded.
+        let meta = vect_image::DumpMeta {
+            exception: Some(rdex::ExceptionRecord {
+                thread_id: 42,
+                code: 0xC000_0005,
+                flags: 0x1, // noncontinuable
+                address: 0x7ffa_a8ce_0c80,
+                parameters: vec![],
+            }),
+            thread_names: vec![(42, "worker".into())],
+            thread_ids: vec![10, 42, 99],
+            handles: vec![],
+            unloaded_modules: vec![vect_image::Module {
+                name: "shim.dll".into(),
+                base: 0x7fff_1000_0000,
+                size: 0x1000,
+            }],
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        push_debug_context(&mut lines, &meta);
+        let joined = lines.join("\n");
+        assert!(joined.contains("ACCESS_VIOLATION"), "{joined}");
+        assert!(joined.contains("thread 42 \"worker\""), "{joined}");
+        assert!(joined.contains("noncontinuable"), "{joined}");
+        assert!(joined.contains("Threads         : 3 (1 named)"), "{joined}");
+        assert!(joined.contains("Unloaded modules: 1"), "{joined}");
+        assert!(!joined.contains("Handles"), "handles=0 → no line, got {joined}");
+    }
 
     fn full_snapshot(rva: u64, generation: u64) -> Job {
         Job::Snapshot {
