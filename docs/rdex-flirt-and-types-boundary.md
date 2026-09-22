@@ -107,4 +107,5 @@ provenance }` и запускаем IP-fixed-point.
   дублировать после интеграции rdex.
 - `docs/rdex-requests-2026-09-18.md` — предыдущий раунд запросов к rdex.
 - `docs/rdex-requests-unwind-info.md` — тот же жанр, отдельный запрос.
-- Аудит autoanalyze — коммит `1c65e0f`, разбор copy-waste (F1+F2+F3+F6).
+- Аудит autoanalyze — коммит `1c65e0f`, разбор copy-waste (F1+F2+F3+F6);
+  измеренное ускорение на r_clmods_dump.dll — ~75% (30 мин → ~7-8 мин).
