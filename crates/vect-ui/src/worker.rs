@@ -418,6 +418,16 @@ struct Opened {
     /// `Arc<OnceLock>` — тот же паттерн, что у `digest`: все клоны
     /// слота делят одну инициализацию.
     imports_map: Arc<OnceLock<BTreeMap<u64, String>>>,
+    /// Баннер документа (шапка B5): считается ровно один раз на слот и
+    /// делится через `Arc<OnceLock>` со всеми клонами. До кэша `build_chunk`
+    /// и `xrefs_of` для чанка с первой секцией каждый раз перечитывали
+    /// PE-разбор, диагностики и (что дороже всего) поднимали SHA-256 —
+    /// `slot.digest` вычисляется лениво, но SHA-256 в него попадает
+    /// именно первым вызовом `banner_lines`, значит первый чанк платил
+    /// эту цену снова после каждого `snapshots_version` bump'а. Плюс
+    /// сборка `Vec<Line>` с обёрткой `header_meta_wrapped` — сотни
+    /// формат-вызовов. Теперь всё это один раз.
+    banner: Arc<OnceLock<Vec<Line>>>,
 }
 
 /// Клон слота под кратким захватом мьютекса.
@@ -1002,7 +1012,21 @@ enum PanicFallback {
 ///
 /// SHA-256 считается лениво через `Arc<OnceLock>` в `Opened.digest`:
 /// первый вызов читает файл целиком, повторные — lookup.
+///
+/// D1-F5 (2026-09-23): собранный `Vec<Line>` кэшируется в
+/// `slot.banner: Arc<OnceLock<Vec<Line>>>`. Баннер зависит только от
+/// свойств файла (SHA-256, imagebase, entry, секции, PDB, диагностики
+/// PE-парсера) — а всё это фиксировано на время жизни слота, — поэтому
+/// одного вычисления на весь прогон достаточно. Каллер получает клон;
+/// клон `Vec<Line>` (Line — короткая тегированная запись без больших
+/// String'ов внутри) кратно дешевле повторной сборки, где SHA-256
+/// потенциально снова читает файл, а `header_meta_wrapped` крутит
+/// десятки строк.
 fn banner_lines(slot: &Opened) -> Vec<Line> {
+    slot.banner.get_or_init(|| build_banner_lines(slot)).clone()
+}
+
+fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     use std::fmt::Write as _;
 
     let parsed = slot.img.parsed(&slot.db);
@@ -2322,6 +2346,7 @@ where
         functions_final: Arc::new(AtomicBool::new(false)),
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
+        banner: Arc::new(OnceLock::new()),
     };
     on_slot_open(&slot, base, entry);
     report(
@@ -2394,6 +2419,7 @@ fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Op
         functions_final: Arc::new(AtomicBool::new(false)),
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
+        banner: Arc::new(OnceLock::new()),
     })
 }
 
