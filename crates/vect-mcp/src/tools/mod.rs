@@ -648,6 +648,22 @@ impl VectServer {
     }
 
     #[tool(
+        name = "project_close",
+        description = "Закрыть открытый `.vectre` (redb single-writer lock отпускается). Читатели, зашедшие раньше, продолжают на своей копии; следующие `functions` / `decompile` идут без overlay, пока не открыть проект снова."
+    )]
+    async fn project_close(&self) -> Result<CallToolResult, McpError> {
+        let ws = self.ws.clone();
+        let closed =
+            tokio::task::spawn_blocking(move || ws.project_close()).await.map_err(join_failed)?;
+        let msg = if closed {
+            "project closed\n".to_string()
+        } else {
+            "no project was open\n".to_string()
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
+    }
+
+    #[tool(
         name = "project_save",
         description = "Сохранить открытые образы в файл `.vectre` (создать, если нет); overlay и список образов остаются на диске",
         output_schema = schema_for_type::<ProjectOut>()

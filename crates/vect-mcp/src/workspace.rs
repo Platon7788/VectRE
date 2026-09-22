@@ -551,6 +551,14 @@ impl Workspace {
         }
     }
 
+    /// Закрыть открытый `.vectre` (redb single-writer lock отпускается).
+    /// Идёт без параметров: рабочее пространство держит только один
+    /// проект за раз. `false` — проект и так не был открыт.
+    pub fn project_close(&self) -> bool {
+        let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        g.take().is_some()
+    }
+
     /// Открыть существующий `.vectre`. Потерянный path образа — диагностика, не wipe.
     pub fn project_open(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
         self.guard_project_path(path)?;
