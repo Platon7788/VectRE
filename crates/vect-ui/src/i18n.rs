@@ -309,6 +309,9 @@ pub enum Key {
     StatusFollowFailed,
     /// Статус: `N` на метке блока — имена меток пока не хранятся.
     StatusRenameLabelUnsupported,
+    /// Toast: комментарий не сохранён в `.vectre`. Подстрочный `{err}` —
+    /// причина от redb / файловой системы.
+    CommentNotSaved,
 }
 
 impl Key {
@@ -519,6 +522,7 @@ impl Key {
         Self::TypesDefEmpty,
         Self::StatusFollowFailed,
         Self::StatusRenameLabelUnsupported,
+        Self::CommentNotSaved,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -817,6 +821,10 @@ impl Key {
                 "Метки блоков пока не переименовываются — только функции",
                 "Block labels cannot be renamed yet — only functions",
             ),
+            Self::CommentNotSaved => (
+                "Комментарий не сохранён в проект: {err}",
+                "Comment not saved to the project: {err}",
+            ),
         }
     }
 
@@ -871,7 +879,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 204);
+        assert_eq!(Key::ALL.len(), 205);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

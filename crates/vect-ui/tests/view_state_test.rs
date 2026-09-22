@@ -687,3 +687,60 @@ fn comments_are_per_image_by_address_and_an_empty_text_removes_one() {
     assert!(view.comments_of(2).is_empty(), "closing the tab drops its comments");
     assert_eq!(view.comments_of(1).len(), 1, "the other image keeps its own");
 }
+
+/// B9a+: `queue_pending_comments` держит RVA-карту до открытия образа;
+/// `set_image_meta` разгружает свою часть через VA = base + rva. Другие
+/// image_id остаются в очереди; повторное открытие того же image_id ничего
+/// не меняет — записи уже перенесены.
+#[test]
+fn pending_comments_drain_into_view_on_set_image_meta() {
+    use std::collections::BTreeMap;
+    let id_a = 1u64;
+    let id_b = 2u64;
+    let base_a = 0x1400_0000u64;
+    let base_b = 0x0040_0000u64;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(id_a, "a.exe", 0));
+    view.add_scratch(tab(id_b, "b.exe", 0));
+
+    let mut pending: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    pending.insert((id_a, 0x1000), "entry check".into());
+    pending.insert((id_a, 0x1010), "loop head".into());
+    pending.insert((id_b, 0x2000), "vtable ptr".into());
+    pending.insert((99, 0x3000), "unknown image".into()); // никогда не откроется в этой сессии
+    view.queue_pending_comments(pending);
+    assert_eq!(view.pending_comments_len(), 4);
+
+    // Открытие A: две записи A уходят в VA-карту, B и 99 остаются.
+    view.set_image_meta(id_a, 64, base_a);
+    assert_eq!(view.comment(id_a, base_a + 0x1000), Some("entry check"));
+    assert_eq!(view.comment(id_a, base_a + 0x1010), Some("loop head"));
+    assert_eq!(view.pending_comments_len(), 2);
+    assert_eq!(view.comment(id_b, base_b + 0x2000), None, "B ещё не открыт");
+
+    // Открытие B: его запись уходит; 99 остаётся.
+    view.set_image_meta(id_b, 64, base_b);
+    assert_eq!(view.comment(id_b, base_b + 0x2000), Some("vtable ptr"));
+    assert_eq!(view.pending_comments_len(), 1);
+
+    // Повторный set_image_meta A ничего не сдвигает — pending A уже пуст.
+    view.set_image_meta(id_a, 64, base_a);
+    assert_eq!(view.pending_comments_len(), 1);
+}
+
+/// B9a+: открытие нового проекта чистит pending прошлого — их image_id
+/// принадлежат другому digest.
+#[test]
+fn set_project_clears_pending_comments_of_the_previous_project() {
+    use std::collections::BTreeMap;
+    let id = 7u64;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(id, "a.exe", 0));
+    let mut pending: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    pending.insert((id, 0x1000), "will die".into());
+    view.queue_pending_comments(pending);
+    assert_eq!(view.pending_comments_len(), 1);
+
+    view.set_project(PathBuf::from("new.vectre"), Vec::new());
+    assert_eq!(view.pending_comments_len(), 0, "pending от старого проекта не переносится");
+}

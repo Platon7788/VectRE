@@ -353,8 +353,14 @@ pub struct ViewState {
     /// Статус-строка: [`ViewStatus::NotInProject`] после клика по импорту вне проекта.
     status: Option<ViewStatus>,
     /// Комментарии листинга на образ: VA → текст. Уходят воркеру вместе с
-    /// именами при сборке чанка; в `.vectre` их пишет B9.
+    /// именами при сборке чанка; в `.vectre` их пишет B9a.
     comments: BTreeMap<u64, BTreeMap<u64, String>>,
+    /// B9a: комментарии проекта, ждущие открытия своего образа. RVA →
+    /// текст; ключ `(image_id, rva)`. После открытия образа (`Msg::Opened`
+    /// D3 → `set_image_meta` с известной `base`) относящиеся к нему записи
+    /// автоматически конвертируются в VA и переезжают в [`Self::comments`].
+    /// Держится до `set_project` — открытие нового проекта чистит.
+    pending_comments: BTreeMap<(u64, u64), String>,
 }
 
 impl ViewState {
@@ -409,6 +415,9 @@ impl ViewState {
     pub fn set_project(&mut self, path: PathBuf, images: Vec<ImageTab>) {
         self.project_path = Some(path);
         self.replace_project_tabs(images);
+        // B9a: pending от прежнего проекта устарел (их image_id — из старого
+        // digests, к новым не привяжется).
+        self.pending_comments.clear();
     }
 
     /// Добавить образ без проекта. `project_path` не трогает: scratch живёт
@@ -555,6 +564,10 @@ impl ViewState {
     /// Разрядность и база образа — от пробы или списка функций. Строки
     /// Функций следуют за вкладкой (см. [`FunctionRow::bits`]): ширина VA
     /// в таблице та же, что у листинга и Сегментов.
+    ///
+    /// B9a: этот же вызов разгружает [`Self::pending_comments`] для
+    /// `image_id` — RVA → VA через свежую `base`. Так `Msg::Opened` (D3)
+    /// достаточно, чтобы сохранённые комментарии открылись под курсором.
     pub fn set_image_meta(&mut self, image_id: u64, bits: u32, base: u64) {
         if let Some(img) = self.images.iter_mut().find(|img| img.image_id == image_id) {
             img.bits = bits;
@@ -567,6 +580,34 @@ impl ViewState {
                 row.bits = bits;
             }
         }
+        // Собираем RVA-ключи image_id из pending (BTreeMap отсортирован по
+        // ключу — берём срез [(id,0)..(id+1,0))).
+        let lo = (image_id, 0u64);
+        let hi = (image_id.saturating_add(1), 0u64);
+        let rvas: Vec<u64> =
+            self.pending_comments.range(lo..hi).map(|(&(_, rva), _)| rva).collect();
+        for rva in rvas {
+            let text = self.pending_comments.remove(&(image_id, rva)).unwrap_or_default();
+            let va = base.saturating_add(rva);
+            self.set_comment(image_id, va, &text);
+        }
+    }
+
+    /// B9a: положить комментарии проекта (`(image_id, rva) → text`) в
+    /// очередь ожидания открытия образов. Существующие записи с теми же
+    /// ключами перезаписываются — открытие того же проекта дважды не
+    /// раздувает карту.
+    pub fn queue_pending_comments(&mut self, comments: BTreeMap<(u64, u64), String>) {
+        self.pending_comments.extend(comments);
+    }
+
+    /// Сколько комментариев ждут открытия своего образа. 0 в норме
+    /// после того, как все образы проекта увидели `set_image_meta`.
+    /// Полезно для диагностики (тесты, DiagHUD) и для чистки в UI, где
+    /// «нежданные RVA» — сигнал битого `.vectre` или изменившегося digest.
+    #[must_use]
+    pub fn pending_comments_len(&self) -> usize {
+        self.pending_comments.len()
     }
 
     /// Imagebase вкладки, если она есть в списке образов. Используется

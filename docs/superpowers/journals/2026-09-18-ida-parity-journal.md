@@ -462,3 +462,86 @@ Backlog (**B9b**):
 - `Job::SetComment` / `Msg::CommentSet` — `crates/vect-ui/src/worker.rs`.
 - Диспатч из UI — `crates/vect-ui/src/listing_pane.rs`.
 - `pending_comments` в App — `crates/vect-ui/src/app.rs`.
+
+## Часть B — B9a+ (2026-09-22): полировка до продакшн-качества
+
+Аудит B9a обнажил три сохраняющиеся дыры; закрыты в этом коммите.
+
+### 1. Silent-fail при ошибке записи → toast + tracing::warn
+
+Проблема: `Msg::CommentSet { result: Err }` шёл только в `tracing::warn!`.
+Пользователь видел комментарий сохранённым; при reopen — пусто. Диск
+полный, `.vectre` read-only, конкурентный lock — молча теряется.
+
+Решение: обработчик `Msg::CommentSet` в App теперь дополнительно шлёт
+предупреждающий тост через `toasts.push_warn(loc.t(Key::CommentNotSaved)
+.replace("{err}", &err))`. Новый i18n-ключ `CommentNotSaved` в двух
+локалях; `Key::ALL.len()` 204 → 205. Явное сообщение с причиной от
+redb/FS: пользователь знает, что править или ретраить.
+
+Revert (отзыв in-memory) сознательно НЕ делаем — правки после ошибочной
+могут висеть на тех же данных, откат одной ломает семантику. Discord/
+Slack тому пример: message stays with "not delivered" badge, а не
+исчезает.
+
+### 2. `pending_comments` → в ViewState, не в App
+
+Проблема: `App::pending_comments` + два места логики (extend в
+`Msg::OpenedProject`, drain в `Msg::Opened`). Utility state с
+трансляцией живёт в App, хотя это внутренняя механика ViewState.
+
+Решение: поле `ViewState { pending_comments: BTreeMap<(u64, u64), String> }`
++ `queue_pending_comments(map)`. `set_image_meta(id, bits, base)`
+автоматически разгружает свою часть (`range((id,0)..(id+1,0))` в
+BTreeMap — O(log n) начало + линейный проход по срезу). `set_project`
+чистит очередь — старые image_id из другого digest.
+
+App упрощён: `Msg::OpenedProject` → `view.queue_pending_comments(comments)`,
+`Msg::Opened` → `view.set_image_meta(id, bits, base)` (без дополнительной
+логики). −13 строк из app.rs, +18 в view.rs, чистый separation of
+concerns.
+
+`pending_comments_len` сделал публичным (не `cfg(test)`) — полезно для
+DiagHUD и для UI-сигнала «нежданные RVA» (битый `.vectre` или digest
+изменился).
+
+### 3. UI-интеграционный тест `pending → set_image_meta → view.comment`
+
+Два новых теста в `crates/vect-ui/tests/view_state_test.rs`:
+- `pending_comments_drain_into_view_on_set_image_meta`: очередь на 4
+  ключа (2× id_A, 1× id_B, 1× id_99 никогда не откроется). После
+  `set_image_meta(id_A)` — 2 в очереди, `view.comment(id_A, base+rva)`
+  видит переведённые. После `set_image_meta(id_B)` — 1 в очереди
+  (только id_99). Повторный `set_image_meta(id_A)` не меняет счёт.
+- `set_project_clears_pending_comments_of_the_previous_project`: после
+  `view.set_project` очередь пуста — pending старого проекта не
+  переносится.
+
+Тесты защищают контракт, когда кто-нибудь тронет `set_image_meta`.
+
+### Что осталось за скобками (осознанно)
+
+- **Undo per-tab.** `Project::undo` глобальный — исторически так; per-tab
+  требует поле current_image в проекте и меняет семантику для rename тоже.
+  Не блокер, косметика UI.
+- **Schema v4 с `Option<&str>` new**. Хак `text=""` контейнирован через
+  `trim`; миграция схемы дороже пользы.
+- **Cached Project handle.** `Project::open` mmap-дёшев, не bottleneck.
+- **Debounce.** `ev.comment_edited` файрится на commit (Enter/blur), не
+  на клавишу — не нужен.
+
+### Гейт
+
+- `cargo fmt --check -p vect-ui -p vect-project` — ok.
+- `cargo clippy -p vect-ui -p vect-project --all-targets -- -D warnings` — ok.
+- `cargo test -p vect-project` — 23/23 ok.
+- `cargo test -p vect-ui --tests` — 30/30 integration ok; 284/285 lib
+  (пред-существующий фейл `a_known_function_chunk_…block_starts` не
+  связан).
+
+Ссылки:
+- `Msg::CommentSet` handler → toast — `crates/vect-ui/src/app.rs`.
+- `ViewState::queue_pending_comments` / `set_image_meta` drain —
+  `crates/vect-ui/src/view.rs`.
+- Тесты — `crates/vect-ui/tests/view_state_test.rs`.
+- `Key::CommentNotSaved` — `crates/vect-ui/src/i18n.rs`.

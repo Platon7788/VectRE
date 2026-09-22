@@ -214,10 +214,6 @@ pub struct App {
     /// Фильтр окна «Строки» (B6). Общий на все вкладки, как и у остальных
     /// каталожных окон — переключение вкладки не сбрасывает.
     strings_filter: String,
-    /// B9a: комментарии проекта, ожидающие открытия своего образа. RVA
-    /// хранится в `.vectre`; при `Msg::Opened` образа с известной `base`
-    /// они превращаются в VA и уходят в `view.comments`.
-    pending_comments: BTreeMap<(u64, u64), String>,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
@@ -340,7 +336,6 @@ impl App {
             export_filter: String::new(),
             type_filter: String::new(),
             strings_filter: String::new(),
-            pending_comments: BTreeMap::new(),
             image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
@@ -2784,11 +2779,10 @@ impl App {
                 for ((id, rva), name) in overlay {
                     self.view.set_overlay_name(id, rva, name);
                 }
-                // B9a: комментарии проекта. RVA хранится в `.vectre`, VA
-                // считаем через `image_base` образа — но её знаем только
-                // после `Msg::Opened` (D3). Складываем в очередь; она
-                // разгружается при открытии соответствующего образа.
-                self.pending_comments.extend(comments);
+                // B9a: комментарии проекта — в очередь ожидания открытия
+                // образов. `ViewState::set_image_meta` (по `Msg::Opened`)
+                // сам разгрузит relevant для того image_id.
+                self.view.queue_pending_comments(comments);
                 self.invalidate_search();
                 self.save_settings();
                 // The old project's tabs are gone; scratch tabs keep running.
@@ -2874,23 +2868,13 @@ impl App {
                 // может строить чанки. Discovery ещё считается; финальный
                 // `Msg::Functions` очистит документ и попросит чанки заново
                 // с заголовками.
+                //
+                // B9a: `set_image_meta` внутри сам разгрузит
+                // `pending_comments` для этого image_id (RVA → VA через
+                // свежую `base`); App отдельной логики не держит.
                 self.view.set_image_meta(image_id, bits, base);
                 self.image_entry.insert(image_id, entry);
                 self.view.mark_slot_open(image_id);
-                // B9a: подхватываем комментарии проекта, ждавшие своего
-                // образа. RVA → VA через свежую `base`.
-                let pending: Vec<(u64, String)> = self
-                    .pending_comments
-                    .range((image_id, 0)..(image_id.saturating_add(1), 0))
-                    .map(|(&(_, rva), text)| (rva, text.clone()))
-                    .collect();
-                if !pending.is_empty() {
-                    for (rva, text) in pending {
-                        let va = base.saturating_add(rva);
-                        self.view.set_comment(image_id, va, &text);
-                        self.pending_comments.remove(&(image_id, rva));
-                    }
-                }
             }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
@@ -3001,6 +2985,8 @@ impl App {
             Msg::CommentSet { image_id, rva, result } => {
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "comment not saved to the project");
+                    let loc = self.locale();
+                    self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
                 }
             }
             Msg::ListingChunkFailed { image_id, key, err } => {
