@@ -154,6 +154,46 @@ pub struct PatchArgs {
     pub hex: String,
 }
 
+/// `rename(image, addr, name)` — задать overlay-имя функции. Пишет в
+/// открытый `.vectre`; без открытого проекта — отказ. Пустое `name` в
+/// журнале означает «снять имя» (в UI показ вернётся к `sub_XXXX` /
+/// имени экспорта).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenameArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес функции (как у CLI — обычно PDB VA, свёрнутый в RVA внутри).
+    pub addr: u64,
+    /// Новое имя. Пустая строка — снять overlay.
+    pub name: String,
+}
+
+/// Ответ `rename`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct RenameOut {
+    pub addr: u64,
+    pub name: String,
+}
+
+/// `set_comment(image, addr, text)` — задать комментарий по адресу.
+/// Пустое `text` — удалить.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetCommentArgs {
+    /// Идентификатор образа из `open`.
+    pub image: String,
+    /// Адрес (VA), к которому привязан комментарий.
+    pub addr: u64,
+    /// Текст. Пустая строка — удалить комментарий (журнал сохраняет обе версии).
+    pub text: String,
+}
+
+/// Ответ `set_comment`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SetCommentOut {
+    pub addr: u64,
+    pub text: String,
+}
+
 /// Ответ `patch`.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct PatchOut {

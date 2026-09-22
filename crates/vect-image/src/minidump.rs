@@ -10,11 +10,28 @@
 use std::path::Path;
 
 use rdex::minidump_loader::MinidumpLoader;
+use rdex::minidump_streams::MiscInfo;
 use rdex::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
 use remu64::Permission;
 use remu64::memory::MemoryTrait;
 
 use crate::pe::{ImageError, Module, Section};
+
+/// Метаданные писателя дампа (что попало в потоки Comment* и MiscInfo).
+/// Пустые опционы — писатель не включал эти потоки в дамп; тексты
+/// комментариев — как есть, без обрезки. UI показывает то, что нашлось
+/// в баннере вкладки.
+#[derive(Debug, Clone, Default)]
+pub struct DumpMeta {
+    /// `CommentStreamA` (10) — ASCII-комментарий, обычно от `procdump -c`
+    /// или собственного writer'а.
+    pub comment_a: Option<String>,
+    /// `CommentStreamW` (11) — UTF-16 comment.
+    pub comment_w: Option<String>,
+    /// `MiscInfoStream` (15) — PID, времена процесса, CPU. Флаги внутри
+    /// `MiscInfo` говорят, какие поля валидны.
+    pub misc_info: Option<MiscInfo>,
+}
 
 /// Память дампа как её отдал rdex, плюс то, что образу нужно знать о ней.
 pub(crate) struct DumpImage {
@@ -69,11 +86,28 @@ impl DumpImage {
     }
 }
 
-/// Открыть дамп по пути через [`MinidumpLoader`].
-pub(crate) fn open_path(path: &Path) -> Result<(DumpImage, Vec<Section>, Vec<Module>), ImageError> {
+/// Открыть дамп по пути через [`MinidumpLoader`]. Возвращает и метаданные
+/// потоков `Comment*` / `MiscInfo` (нет потоков — [`DumpMeta::default`]).
+pub(crate) fn open_path(
+    path: &Path,
+) -> Result<(DumpImage, Vec<Section>, Vec<Module>, DumpMeta), ImageError> {
     let loader = MinidumpLoader::load(path)
         .map_err(|e| ImageError::NotAMinidump(format!("{}: {e:#}", path.display())))?;
-    from_loader(&loader)
+    let (dump, sections, modules) = from_loader(&loader)?;
+    let meta = meta_from_loader(&loader);
+    Ok((dump, sections, modules, meta))
+}
+
+/// Прочитать три инфо-потока писателя дампа. Битые/усечённые тексты
+/// молча выбрасываются (dump не perverted тем, что кто-то прислал
+/// корявый UTF-16), MiscInfo — то, что rdex смог разобрать.
+fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
+    let (a, w) = loader.comments();
+    DumpMeta {
+        comment_a: a.and_then(|r| r.ok()),
+        comment_w: w.and_then(|r| r.ok()),
+        misc_info: loader.misc_info(),
+    }
 }
 
 fn from_loader(

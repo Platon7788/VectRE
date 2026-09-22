@@ -56,9 +56,10 @@ use args::{
     FrameOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut,
     HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened,
     ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs,
-    ReexecutedOut, RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut, SectionsOut,
-    SignatureOut, SlotOut, SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut,
-    StringsArgs, StringsOut, StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
+    ReexecutedOut, RenameArgs, RenameOut, RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut,
+    SectionsOut, SetCommentArgs, SetCommentOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
+    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut,
+    TypesOut, VirOut, XrefOut, XrefsOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -1573,6 +1574,67 @@ impl VectServer {
             .map_err(read_failed)?;
         let (text, out) = answer.ok_or_else(|| read_failed(ReadError::Cancelled))?;
         both(text, &out)
+    }
+
+    #[tool(
+        name = "rename",
+        description = "Задать overlay-имя функции в открытом `.vectre` (`project_open` заранее). Пустое `name` снимает overlay. Пишется через журнал: `undo` в UI вернёт прежнее.",
+        output_schema = schema_for_type::<RenameOut>()
+    )]
+    async fn rename(
+        &self,
+        Parameters(RenameArgs { image, addr, name }): Parameters<RenameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = std::path::PathBuf::from(&slot.path);
+        let ws = Arc::clone(self.workspace());
+        let name_owned = name.clone();
+        // Работа с redb — блокирующая I/O; отдаём на blocking-пул.
+        let outcome = tokio::task::spawn_blocking(move || -> Result<(u64, String), McpError> {
+            let image_id = ws.project_image_id_of_path(&path).ok_or_else(|| {
+                invalid(format!(
+                    "no project open, or `{}` is not in it (run `project_save` first)",
+                    path.display()
+                ))
+            })?;
+            ws.rename_overlay(image_id, addr, &name_owned).map_err(invalid)?;
+            Ok((image_id, name_owned))
+        })
+        .await
+        .map_err(join_failed)??;
+        let (_image_id, name) = outcome;
+        let shown = if name.is_empty() { "<cleared>" } else { name.as_str() };
+        both(format!("renamed {addr:#x} → {shown}\n"), &RenameOut { addr, name })
+    }
+
+    #[tool(
+        name = "set_comment",
+        description = "Установить комментарий по адресу в открытом `.vectre` (`project_open` заранее). Пустое `text` — удалить комментарий (журнал сохраняет обе версии, `undo` вернёт).",
+        output_schema = schema_for_type::<SetCommentOut>()
+    )]
+    async fn set_comment(
+        &self,
+        Parameters(SetCommentArgs { image, addr, text }): Parameters<SetCommentArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self.slot(&image)?;
+        let path = std::path::PathBuf::from(&slot.path);
+        let ws = Arc::clone(self.workspace());
+        let text_owned = text.clone();
+        let outcome = tokio::task::spawn_blocking(move || -> Result<(u64, String), McpError> {
+            let image_id = ws.project_image_id_of_path(&path).ok_or_else(|| {
+                invalid(format!(
+                    "no project open, or `{}` is not in it (run `project_save` first)",
+                    path.display()
+                ))
+            })?;
+            ws.set_comment_overlay(image_id, addr, &text_owned).map_err(invalid)?;
+            Ok((image_id, text_owned))
+        })
+        .await
+        .map_err(join_failed)??;
+        let (_image_id, text) = outcome;
+        let shown = if text.is_empty() { "<cleared>" } else { text.as_str() };
+        both(format!("comment {addr:#x} := {shown}\n"), &SetCommentOut { addr, text })
     }
 
     #[tool(

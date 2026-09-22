@@ -503,6 +503,41 @@ impl Workspace {
         Ok(())
     }
 
+    /// Overlay-комментарий: тот же контракт, что у [`Self::rename_overlay`].
+    /// Пустой `text` — удалить (`Project::set_comment` пишет маркер удаления
+    /// в журнал OPS, `undo` вернёт).
+    pub fn set_comment_overlay(
+        &self,
+        image_id: u64,
+        addr: u64,
+        text: &str,
+    ) -> Result<(), ProjectFailure> {
+        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        let p = g.as_ref().ok_or_else(|| {
+            ProjectFailure::Vectre(vect_project::Error::NotAVectre("no project open".into()))
+        })?;
+        let rec =
+            p.inner.images()?.into_iter().find(|img| img.id == image_id).ok_or_else(|| {
+                ProjectFailure::Vectre(vect_project::Error::NotAVectre(format!(
+                    "no image {image_id}"
+                )))
+            })?;
+        let image = Image::open_path(&rec.path)
+            .map_err(|e| vect_project::Error::NotAnImage(format!("{}: {e}", rec.path.display())))?;
+        let rva = overlay_rva(addr, image.base());
+        p.inner.set_comment(image_id, rva, text)?;
+        Ok(())
+    }
+
+    /// `image_id` открытого `.vectre` для файла по пути, если есть. Нет
+    /// проекта или файла в нём — `None`. Инструменты `rename` / `set_comment`
+    /// зовут это, чтобы связать MCP-id (`img1`) с id проекта (SHA-256 hash).
+    pub fn project_image_id_of_path(&self, image_path: &Path) -> Option<u64> {
+        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
+        let p = g.as_ref()?;
+        p.inner.images().ok()?.into_iter().find(|i| paths_eq(&i.path, image_path)).map(|i| i.id)
+    }
+
     /// Overlay одного образа, если проект открыт. Нет совпадения пути — пустая карта.
     pub fn overlay_table(&self, image_path: &Path) -> Option<BTreeMap<u64, String>> {
         let g = self.project.lock().unwrap_or_else(|e| e.into_inner());

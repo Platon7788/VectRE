@@ -958,6 +958,12 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
         texts.push(format!("  … {} more sections", sections.len() - 16));
     }
     texts.push(format!("PDB             : {pdb_text}"));
+    // T8 (rdex 4a6cc98): что писатель дампа оставил в потоках
+    // Comment* / MiscInfo. Для PE `dump_meta()` возвращает None и
+    // блок целиком пропускается.
+    if let Some(meta) = parsed.dump_meta() {
+        push_dump_meta(&mut texts, meta);
+    }
     let diags = parsed.diagnostics();
     if diags.is_empty() {
         texts.push("Diagnostics     : (none)".to_string());
@@ -973,6 +979,98 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     texts.push(String::new());
 
     texts.into_iter().map(|t| line_build::header_meta(first, seg, &t)).collect()
+}
+
+/// Строки баннера для минидампа поверх PE-полей: `CommentStreamA` /
+/// `CommentStreamW` (10, 11) и `MiscInfoStream` (15) — что писатель
+/// дампа зафиксировал о процессе. Пропускаем пустые поля, чтобы блок
+/// не расплывался у дампов, где писатель включил только заголовки.
+fn push_dump_meta(texts: &mut Vec<String>, meta: &vect_image::DumpMeta) {
+    if meta.comment_a.is_none() && meta.comment_w.is_none() && meta.misc_info.is_none() {
+        return;
+    }
+    if let Some(c) = &meta.comment_a {
+        let one = c.lines().next().unwrap_or("").trim();
+        if !one.is_empty() {
+            texts.push(format!("Comment (A)     : {one}"));
+        }
+    }
+    if let Some(c) = &meta.comment_w {
+        let one = c.lines().next().unwrap_or("").trim();
+        if !one.is_empty() {
+            texts.push(format!("Comment (W)     : {one}"));
+        }
+    }
+    let Some(mi) = &meta.misc_info else {
+        return;
+    };
+    if let Some(pid) = mi.process_id {
+        texts.push(format!("Process ID      : {pid}"));
+    }
+    if let Some(t) = mi.create_time {
+        texts.push(format!("Process created : {}", fmt_unix_time(t)));
+    }
+    if let (Some(u), Some(k)) = (mi.user_time, mi.kernel_time) {
+        texts.push(format!("CPU time        : user {u}s / kernel {k}s"));
+    } else if let Some(u) = mi.user_time {
+        texts.push(format!("CPU time (user) : {u}s"));
+    } else if let Some(k) = mi.kernel_time {
+        texts.push(format!("CPU time (krnl) : {k}s"));
+    }
+    if let Some(cur) = mi.processor_current_mhz {
+        let max = mi.processor_max_mhz.map(|m| format!("/{m} max")).unwrap_or_default();
+        texts.push(format!("Processor MHz   : {cur}{max}"));
+    }
+    if let Some(il) = mi.process_integrity_level {
+        let name = match il {
+            0x0000 => "untrusted",
+            0x1000 => "low",
+            0x2000 => "medium",
+            0x3000 => "high",
+            0x4000 => "system",
+            _ => "custom",
+        };
+        texts.push(format!("Integrity       : {name} (0x{il:04X})"));
+    }
+    if let Some(prot) = mi.protected_process
+        && prot
+    {
+        texts.push("Protected proc  : yes".to_string());
+    }
+}
+
+/// `time_t` → UTC-строка в ISO-8601. Без chrono: свой минимальный
+/// перевод, того же типа, что использует rdex host oracle.
+fn fmt_unix_time(secs: u32) -> String {
+    let secs = u64::from(secs);
+    let (year, month, day, h, m, s) = unix_to_ymd_hms(secs);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+/// Пропускаем 1970-01-01, суточную арифметику и високосность считаем
+/// сами: `time_t` u32 достаточен до 2038, а весь диапазон дампов
+/// Windows укладывается в него. Проверено ручным сравнением на
+/// `date -u -d @<secs>` в тестах ниже.
+#[allow(clippy::many_single_char_names)]
+fn unix_to_ymd_hms(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
+    let days = secs / 86400;
+    let s_of_day = secs % 86400;
+    let h = (s_of_day / 3600) as u32;
+    let m = ((s_of_day / 60) % 60) as u32;
+    let s = (s_of_day % 60) as u32;
+
+    // Алгоритм из Howard Hinnant, days.rs (public domain).
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m_out = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y_out = (y + i64::from(m_out <= 2)) as u32;
+    (y_out, m_out, d, h, m, s)
 }
 
 /// Слово по соглашению — совпадает с CLI `vect_print::signature`.

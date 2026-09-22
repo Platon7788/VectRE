@@ -64,6 +64,10 @@ pub struct Image {
     /// дамп — пусто.
     seeds: Vec<SeedEntry>,
     diagnostics: Vec<String>,
+    /// Метаданные писателя дампа (`CommentStreamA/W`, `MiscInfoStream`).
+    /// Заполняется в [`open_minidump_path`]; для PE — [`None`], и UI
+    /// пропускает соответствующие строки баннера.
+    dump_meta: Option<crate::minidump::DumpMeta>,
 }
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -118,7 +122,7 @@ impl Image {
     }
 
     fn open_minidump_path(path: &Path) -> Result<Self, ImageError> {
-        let (dump, sections, modules) = minidump::open_path(path)?;
+        let (dump, sections, modules, meta) = minidump::open_path(path)?;
         let mut image = Self {
             inner: Inner::Dump(dump),
             sections,
@@ -130,6 +134,7 @@ impl Image {
             // образе; для B2/D их можно вернуть отдельным проходом.
             seeds: Vec::new(),
             diagnostics: Vec::new(),
+            dump_meta: Some(meta),
         };
         image.exports = image.dump_exports();
         let (bounds, diagnostics) = image.dump_bounds();
@@ -187,6 +192,14 @@ impl Image {
     /// отверг, — по строке на причину, текст rdex как есть. Пусто — всё
     /// прочитано. Не ошибка открытия: директория, которая коду не нужна, не
     /// закрывает образ; но и молчать о ней нельзя.
+    /// Метаданные писателя дампа (`CommentStreamA/W`, `MiscInfoStream`),
+    /// если образ — minidump. Для PE — [`None`]. UI показывает Comment /
+    /// PID / times в баннере вкладки, когда это `Some`.
+    #[must_use]
+    pub fn dump_meta(&self) -> Option<&crate::minidump::DumpMeta> {
+        self.dump_meta.as_ref()
+    }
+
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
     }
@@ -272,6 +285,7 @@ impl Image {
             bounds: bounds.items,
             seeds: merged,
             diagnostics,
+            dump_meta: None,
         })
     }
 
