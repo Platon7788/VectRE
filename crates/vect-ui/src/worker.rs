@@ -2606,7 +2606,7 @@ fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result
         })
         .collect();
     let entry = image.entry_point();
-    let exports: Vec<ExportRow> = image
+    let mut exports: Vec<ExportRow> = image
         .exports()
         .into_iter()
         .map(|e| ExportRow {
@@ -2616,6 +2616,18 @@ fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result
             is_entry: entry == Some(e.addr),
         })
         .collect();
+    // IDA-parity: `AddressOfEntryPoint` из PE-заголовка — это не
+    // экспорт из EAT, а «main entry» образа. IDA показывает его в
+    // панели Exports отдельной строкой (`DllEntryPoint`/`start`) даже
+    // у DLL с пустой export directory (типичный сценарий). Добавляем
+    // синтетическую строку, если entry не совпадает ни с одним из
+    // экспортов; имя выбираем по `IMAGE_FILE_DLL`.
+    if let Some(ep) = entry
+        && !exports.iter().any(|e| e.addr == ep)
+    {
+        let name = if image.is_dll() { "DllEntryPoint" } else { "EntryPoint" };
+        exports.push(ExportRow { name: name.to_string(), addr: ep, ordinal: 0, is_entry: true });
+    }
     let pdb_bytes = match pdb {
         Some(p) if p.is_file() => std::fs::read(p).ok(),
         _ => vect_db::sidecar_pdb(path),
@@ -3681,6 +3693,15 @@ mod tests {
                     "PE catalog should have imports or exports"
                 );
                 assert!(imports.iter().all(|i| !i.library.is_empty()));
+                // IDA-parity: у EXE (calls-x64-Od.exe) EAT пустая, но
+                // `AddressOfEntryPoint` из PE-заголовка виден в панели
+                // Exports отдельной строкой `EntryPoint [main entry]`.
+                let entry_row = exports.iter().find(|e| e.is_entry).expect("entry row");
+                assert_eq!(
+                    entry_row.name, "EntryPoint",
+                    "EXE → EntryPoint (DLL — DllEntryPoint): {entry_row:?}"
+                );
+                assert!(entry_row.addr != 0, "entry addr non-zero");
                 match types {
                     Ok(rows) => {
                         for r in &rows {

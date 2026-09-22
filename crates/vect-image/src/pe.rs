@@ -321,6 +321,18 @@ impl Image {
         }
     }
 
+    /// `IMAGE_FILE_HEADER.Characteristics & IMAGE_FILE_DLL`. У minidump
+    /// не выставляется — там нет одного «файла», а сам процесс это
+    /// исполняемый образ. Используется UI-панелью Экспортов, чтобы
+    /// назвать синтетическую строку entry point'а `DllEntryPoint` vs
+    /// `EntryPoint` (как в IDA).
+    pub fn is_dll(&self) -> bool {
+        match &self.inner {
+            Inner::Pe(pe) => pe.is_dll(),
+            Inner::Dump(_) => false,
+        }
+    }
+
     pub fn sections(&self) -> &[Section] {
         &self.sections
     }
