@@ -1630,9 +1630,15 @@ impl App {
     fn left_stack(&mut self, ui: &mut Ui) {
         let header_h = crate::shell::PANEL_HEADER_H;
         let gap = f32::from(LEFT_GAP);
+        // Default: 7 строк таблицы + её шапка + заголовок блока + зазор.
+        // Точно 7 узлов Сегментов помещаются без прокрутки при первом
+        // запуске; пользовательский ресайз egui сохраняет в memory —
+        // повторный запуск ту величину и покажет.
+        let default_seven =
+            header_h + crate::vtable::VT_ROW_H + 7.0 * crate::vtable::VT_ROW_H + gap;
         let top = egui::Panel::top("segments")
             .resizable(true)
-            .default_size(200.0)
+            .default_size(default_seven)
             // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
             // `virtual_table` — той же высоты, что строка).
             .min_size(header_h + 3.0 * crate::vtable::VT_ROW_H + gap)

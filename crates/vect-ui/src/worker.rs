@@ -908,6 +908,12 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     let pdb_text = if has_pdb { "loaded".to_string() } else { "not found".to_string() };
 
     let mut texts: Vec<String> = Vec::new();
+    // Фирменная подпись — как IDA пишет `Auto-analysis by IDA Pro …`.
+    // Три строки в начале, отдельно от машинной метаданной образа.
+    texts.push("Analyzed by     : VectRE".to_string());
+    texts.push("Author          : ︻┻┳══━一 Pl∀tonシ".to_string());
+    texts.push("Built with      : Claude & Grok".to_string());
+    texts.push(String::new());
     texts.push(format!("File Name       : {}", slot.path));
     texts.push(format!("SHA256          : {sha}"));
     texts.push(format!("Format          : Portable executable for {arch} (PE)"));
@@ -1051,13 +1057,42 @@ fn function_header_lines(
     );
     out.push(line_build::header_meta(addr, segment, &meta_text));
 
-    // 3. CODE XREF: до 8 caller'ов, стрелка по знаку.
+    // 3a. CODE XREF: до 8 caller'ов (кто вызывает эту функцию), стрелка по
+    // знаку разности адресов, суффикс `p` — «procedure» в IDA-нотации.
     if let Some(callers) = graph.callers.get(&addr) {
         for &caller in callers.iter().take(8) {
             let (fname, off) = enclosing_function(funcs, names, caller);
             let dir = if caller < addr { '\u{2191}' } else { '\u{2193}' };
             let text = format!("CODE XREF: {fname}+{off:X}h {dir}p");
-            out.push(line_build::header_meta(addr, segment, &text));
+            out.push(line_build::xref_meta(
+                addr,
+                segment,
+                "CODE XREF: ",
+                &format!("{fname}+{off:X}h"),
+                caller,
+                dir,
+                'p',
+                &text,
+            ));
+        }
+    }
+    // 3b. CALL: до 8 callee'ев (кого вызывает эта функция); суффикс `o` —
+    // «out», такой же формат, что XREF-TO, но направлен наружу.
+    if let Some(callees) = graph.callees.get(&addr) {
+        for &callee in callees.iter().take(8) {
+            let (fname, _) = enclosing_function(funcs, names, callee);
+            let dir = if callee < addr { '\u{2191}' } else { '\u{2193}' };
+            let text = format!("CALL:      {fname} {dir}o");
+            out.push(line_build::xref_meta(
+                addr,
+                segment,
+                "CALL:      ",
+                &fname,
+                callee,
+                dir,
+                'o',
+                &text,
+            ));
         }
     }
 
