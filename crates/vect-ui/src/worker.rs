@@ -104,7 +104,11 @@ pub enum Job {
         image_id: u64,
         addr: u64,
         rva: u64,
-        names: BTreeMap<u64, String>,
+        /// Карта VA → имя функции для декомпиляции/xrefs. Хранится
+        /// `Arc` — 28k-функциональный образ + 28k заданий автоанализа
+        /// = 800M строчных клонов, если не разделять. Единственный
+        /// владелец на `App::names_arc`; сюда `Arc::clone` (24 байта).
+        names: Arc<BTreeMap<u64, String>>,
         /// Optional neighbor function entry VAs for listing context (MVP).
         prev_addr: Option<u64>,
         next_addr: Option<u64>,
@@ -126,7 +130,10 @@ pub enum Job {
         query: String,
         addr: Option<u64>,
         overlay: BTreeMap<u64, String>,
-        names: BTreeMap<u64, String>,
+        /// См. `Job::Snapshot::names`. Overlay остаётся owned — он
+        /// уникален на поиск (сохранённые пользователем имена) и
+        /// небольшой.
+        names: Arc<BTreeMap<u64, String>>,
     },
     /// Imports + exports + Local Types for one image. Independent of salsa.
     LoadCatalog {
@@ -163,7 +170,9 @@ pub enum Job {
     ListingChunk {
         image_id: u64,
         key: u64,
-        names: BTreeMap<u64, String>,
+        /// См. `Job::Snapshot::names` — общий Arc, чтобы прокрутка
+        /// листинга по чанкам не копировала карту имён N раз.
+        names: Arc<BTreeMap<u64, String>>,
         comments: BTreeMap<u64, String>,
     },
     /// Перекрёстные ссылки адреса для панели `X` листинга: кто ссылается на
@@ -171,7 +180,7 @@ pub enum Job {
     Xrefs {
         image_id: u64,
         addr: u64,
-        names: BTreeMap<u64, String>,
+        names: Arc<BTreeMap<u64, String>>,
     },
 }
 
@@ -367,6 +376,14 @@ struct Opened {
     /// делят один результат; повторные `build_chunk` первого чанка
     /// (например, после rename → `doc.clear_chunks()`) не пересчитывают.
     digest: Arc<OnceLock<String>>,
+    /// Карта VA IAT-слота → `Dll!Name` для аннотации операндов
+    /// листинга. `parsed().imports()` возвращает fresh `Vec` при каждом
+    /// вызове, а `import_labels` строил из него `BTreeMap` заново на
+    /// каждый snapshot — на 28k заданий автоанализа это 63 × 28k =
+    /// 1.8M бесполезных String-аллокаций (F3, аудит autoanalyze).
+    /// `Arc<OnceLock>` — тот же паттерн, что у `digest`: все клоны
+    /// слота делят одну инициализацию.
+    imports_map: Arc<OnceLock<BTreeMap<u64, String>>>,
 }
 
 /// Клон слота под кратким захватом мьютекса.
@@ -2224,6 +2241,7 @@ where
         bits,
         functions_final: Arc::new(AtomicBool::new(false)),
         digest: Arc::new(OnceLock::new()),
+        imports_map: Arc::new(OnceLock::new()),
     };
     on_slot_open(&slot, base, entry);
     report(
@@ -2295,6 +2313,7 @@ fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Op
         bits,
         functions_final: Arc::new(AtomicBool::new(false)),
         digest: Arc::new(OnceLock::new()),
+        imports_map: Arc::new(OnceLock::new()),
     })
 }
 
@@ -2325,9 +2344,9 @@ where
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
-    let listing_insns = listing_insns(listing, &imports, slot.bits);
-    let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, &imports, names);
-    let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, &imports, names);
+    let listing_insns = listing_insns(listing, imports, slot.bits);
+    let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, imports, names);
+    let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, imports, names);
     let hex_rows = hex_rows(listing);
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
@@ -2341,10 +2360,6 @@ where
             succs: b.succs.iter().map(|s| s.index() as u32).collect(),
         })
         .collect();
-    let mut names = names.clone();
-    for (iat, token) in &imports {
-        names.entry(*iat).or_insert_with(|| token.clone());
-    }
     let base = slot.img.parsed(&slot.db).base();
     // Stage G: deobf-диагностики из уже мемо-кэшированного `high()`.
     // Считаем только у full-снимков — у light autoanalyze их не строит,
@@ -2355,9 +2370,18 @@ where
     let suspicious_kinds =
         if light { 0 } else { suspicious_kinds_from_high(&slot.db, slot.img, f) };
     let (c, c_header_lines, spans, xrefs_from, xrefs_to) = if light {
+        // Light-путь `names` не читает — избегаем клона 28k-entry карты
+        // (F2 аудита: 28k × O(28k) String-клонов на прогоне autoanalyze).
         report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
         (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
     } else {
+        // Full-путь: обогащаем карту именами IAT-слотов, чтобы декомпилер
+        // подставил `Dll!Name` вместо голого адреса. Клон нужен, так как
+        // `names` — общий `Arc` App'а, чужой мутации не ждёт.
+        let mut names = names.clone();
+        for (iat, token) in imports {
+            names.entry(*iat).or_insert_with(|| token.clone());
+        }
         report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
         let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
         let c = decompile_text(&slot.path, slot.bits, addr, &printed);
@@ -2450,20 +2474,25 @@ fn xref_rows(addrs: &[u64], base: u64, names: &BTreeMap<u64, String>) -> Vec<Xre
         .collect()
 }
 
-fn import_labels(slot: &Opened) -> BTreeMap<u64, String> {
-    slot.img
-        .parsed(&slot.db)
-        .imports()
-        .into_iter()
-        .map(|imp| {
-            let token = match (imp.name.as_deref(), imp.ordinal) {
-                (Some(name), _) => format!("{}!{name}", imp.dll),
-                (_, Some(ord)) => format!("{}!Ord{ord}", imp.dll),
-                _ => format!("{}!?", imp.dll),
-            };
-            (imp.iat_addr, token)
-        })
-        .collect()
+/// Карта VA IAT-слота → `Dll!Name` для аннотации операндов листинга.
+/// Инициализируется один раз на слот (`Opened::imports_map`) — все
+/// повторные вызовы возвращают ту же ссылку. См. поле в [`Opened`].
+fn import_labels(slot: &Opened) -> &BTreeMap<u64, String> {
+    slot.imports_map.get_or_init(|| {
+        slot.img
+            .parsed(&slot.db)
+            .imports()
+            .into_iter()
+            .map(|imp| {
+                let token = match (imp.name.as_deref(), imp.ordinal) {
+                    (Some(name), _) => format!("{}!{name}", imp.dll),
+                    (_, Some(ord)) => format!("{}!Ord{ord}", imp.dll),
+                    _ => format!("{}!?", imp.dll),
+                };
+                (imp.iat_addr, token)
+            })
+            .collect()
+    })
 }
 
 fn listing_insns(
@@ -2719,7 +2748,7 @@ mod tests {
             image_id: 1,
             addr: 0x1400_0000 + rva,
             rva,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             prev_addr: None,
             next_addr: None,
             light: false,
@@ -2773,7 +2802,7 @@ mod tests {
         worker.send(Job::ListingChunk {
             image_id: id,
             key: 0,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             comments: BTreeMap::new(),
         });
         let reply = recv_timeout(&worker, Duration::from_secs(10)).expect("chunk reply");
@@ -2920,7 +2949,8 @@ mod tests {
         else {
             panic!("LoadFunctions");
         };
-        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        let names: Arc<BTreeMap<u64, String>> =
+            Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect());
 
         // Чанк с точкой входа: каждый байт — ровно в одной строке, адреса
         // растут, перед первой инструкцией функции стоит её заголовок.
@@ -2928,7 +2958,7 @@ mod tests {
         worker.send(Job::ListingChunk {
             image_id: SCRATCH_IMAGE_ID,
             key,
-            names: names.clone(),
+            names: Arc::clone(&names),
             comments: BTreeMap::new(),
         });
         let Msg::ListingChunk { lines, key: got, .. } =
@@ -3047,14 +3077,15 @@ mod tests {
         else {
             panic!("LoadFunctions");
         };
-        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        let names: Arc<BTreeMap<u64, String>> =
+            Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect());
         let main = rows.iter().find(|r| r.name == "main").expect("lua has main");
         let key = ListingDoc::chunk_key(main.addr);
         let comments: BTreeMap<u64, String> = [(main.addr, "user note".to_string())].into();
         worker.send(Job::ListingChunk {
             image_id: SCRATCH_IMAGE_ID,
             key,
-            names: names.clone(),
+            names: Arc::clone(&names),
             comments,
         });
         let Msg::ListingChunk { lines, arrows, .. } =
@@ -3270,7 +3301,7 @@ mod tests {
         worker.send(Job::ListingChunk {
             image_id: 77,
             key: 0x1000,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             comments: BTreeMap::new(),
         });
         let msg = recv_timeout(&worker, Duration::from_secs(5)).expect("reply");
@@ -3331,7 +3362,7 @@ mod tests {
             image_id,
             addr: 0x1_4000_1000,
             rva: 0x1000,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             prev_addr: None,
             next_addr: None,
             light: true,
@@ -3423,7 +3454,7 @@ mod tests {
             image_id: SCRATCH_IMAGE_ID,
             addr: row.addr,
             rva: row.rva,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             prev_addr: None,
             next_addr: None,
             light: false,
@@ -3468,7 +3499,7 @@ mod tests {
             image_id: SCRATCH_IMAGE_ID,
             addr: busy.addr,
             rva: busy.rva,
-            names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+            names: Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect()),
             prev_addr: None,
             next_addr: None,
             light: false,
@@ -3522,7 +3553,7 @@ mod tests {
             query: "hello, world".into(),
             addr: None,
             overlay: BTreeMap::new(),
-            names: rows.iter().map(|r| (r.addr, r.name.clone())).collect(),
+            names: Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect()),
         });
         let Msg::Search { hits, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("search")
@@ -3537,7 +3568,7 @@ mod tests {
             query: "68656c6c6f2c20776f726c64".into(),
             addr: None,
             overlay: BTreeMap::new(),
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
         });
         let Msg::Search { hits, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("hex search")
@@ -3600,7 +3631,7 @@ mod tests {
             query: "a".into(),
             addr: None,
             overlay: BTreeMap::new(),
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
         };
         assert_eq!(job_priority(&mid), JobPriority::Mid);
         let high = Job::Open { path: PathBuf::from("a.exe") };
@@ -3609,7 +3640,7 @@ mod tests {
             image_id: 1,
             addr: 0,
             rva: 0,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             prev_addr: None,
             next_addr: None,
             light: false,
@@ -3625,7 +3656,7 @@ mod tests {
             image_id,
             addr: 0x1400_0000 + rva,
             rva,
-            names: BTreeMap::new(),
+            names: Arc::new(BTreeMap::new()),
             prev_addr: None,
             next_addr: None,
             light: true,
@@ -4048,7 +4079,8 @@ mod tests {
         };
         assert!(rows.len() >= JOBS, "corpus has enough functions: {}", rows.len());
         let sample: Vec<(u64, u64)> = rows.iter().take(JOBS).map(|r| (r.addr, r.rva)).collect();
-        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        let names: Arc<BTreeMap<u64, String>> =
+            Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect());
         drop(worker_sample); // не смешиваем его DB с замерами ниже.
 
         // Serial baseline: свежий DB, ни одного посчитанного запроса. Клон
@@ -4089,7 +4121,7 @@ mod tests {
                 image_id: SCRATCH_IMAGE_ID,
                 addr: *addr,
                 rva: *rva,
-                names: names.clone(),
+                names: Arc::clone(&names),
                 prev_addr: None,
                 next_addr: None,
                 light: false,

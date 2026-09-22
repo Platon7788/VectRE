@@ -19,7 +19,7 @@ use egui_listing::{
     SymbolRename, Xref, listing,
 };
 
-use crate::app::{App, names_va};
+use crate::app::App;
 use crate::listing_doc::ListingDoc;
 use crate::listing_source::{DocSource, Xrefs};
 use crate::view::{LoadState, ViewStatus};
@@ -258,7 +258,7 @@ impl App {
         if !self.xrefs_requested.insert((image_id, addr)) {
             return;
         }
-        let names = names_va(&self.view, image_id);
+        let names = self.names_arc(image_id);
         self.worker.send(Job::Xrefs { image_id, addr, names });
     }
 

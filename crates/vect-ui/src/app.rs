@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::sample_probe::{self, SampleProbe};
@@ -242,6 +243,16 @@ pub struct App {
     /// гаснет, когда пусты и его очередь, и его часть этого множества — не
     /// на первом же ответе после последней отправки.
     autoanalyze_inflight: HashSet<(u64, u64)>,
+    /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
+    /// заданиями воркера (`Job::Snapshot::names`, `Job::Xrefs::names`,
+    /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
+    /// образа рассылал бы 28k × 28k = 800M String-клонов через MPSC,
+    /// если карта клонировалась бы полностью (F1 аудита autoanalyze).
+    /// Инвалидируется только на события, меняющие карту имён:
+    /// `Msg::Functions`, `Msg::FunctionsPartial`, `apply_rename`,
+    /// `Msg::ImageClosed`. Ленивая пересборка через
+    /// [`Self::names_arc`].
+    names_arc_cache: HashMap<u64, Arc<BTreeMap<u64, String>>>,
     search_in_range: bool,
     /// Global activity — project open, sample probe — not tied to a tab.
     analysis: AnalysisState,
@@ -357,6 +368,7 @@ impl App {
             sample_offer: None,
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
+            names_arc_cache: HashMap::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
             image_analysis: HashMap::new(),
@@ -2158,14 +2170,14 @@ impl App {
         if !self.analysis_unlocked.contains(&image_id) || !self.view.is_slot_open(image_id) {
             return;
         }
-        let names = names_va(&self.view, image_id);
+        let names = self.names_arc(image_id);
         let comments = self.view.comments_of(image_id);
         for &key in keys {
             if self.doc_requested.insert((image_id, key)) {
                 self.worker.send(Job::ListingChunk {
                     image_id,
                     key,
-                    names: names.clone(),
+                    names: Arc::clone(&names),
                     comments: comments.clone(),
                 });
             }
@@ -2207,6 +2219,8 @@ impl App {
         }
         self.doc_requested.retain(|(img, _)| *img != image_id);
         self.xrefs.remove(&image_id);
+        // Rename поменял имя одной функции — общий Arc-кэш имён протух.
+        self.invalidate_names_arc(image_id);
         match self.view.project_path().map(Path::to_path_buf) {
             Some(project) => {
                 self.worker.send(Job::RenameFunction { project, image_id, rva, name });
@@ -3137,6 +3151,9 @@ impl App {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
                 self.view.set_functions_partial(image_id, rows);
+                // Новые имена — старый `Arc<BTreeMap>` протух: следующая
+                // `names_arc` пересоберёт из свежего `ViewState`.
+                self.invalidate_names_arc(image_id);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.image_state_mut(image_id).finish();
@@ -3144,6 +3161,7 @@ impl App {
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
+                self.invalidate_names_arc(image_id);
                 // D3: чанки, собранные линейной развёрткой, пересобираем с
                 // заголовками функций — документ забывает старые, следующий
                 // кадр перезапросит видимые.
@@ -3170,6 +3188,7 @@ impl App {
             }
             Msg::ImageClosed { image_id } => {
                 tracing::debug!(image_id, "worker released the image");
+                self.invalidate_names_arc(image_id);
             }
             Msg::Snapshot { image_id, rva, snap } => {
                 // A finished snapshot is valid for its (image_id, rva) whoever asked
@@ -3293,7 +3312,7 @@ impl App {
             } else {
                 self.view.set_snapshot_loading(image_id, rva);
             }
-            let names = names_va(&self.view, image_id);
+            let names = self.names_arc(image_id);
             let (prev_addr, next_addr) = self.view.neighbor_function_addrs();
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);
             let generation = self.snapshot_gen;
@@ -3448,8 +3467,7 @@ impl App {
     /// one in-flight cap: the current tab first, then the other tabs in
     /// order; a paused image sends nothing.
     fn kick_autoanalyze(&mut self) {
-        // Phase C: feed the worker pool with several Low light snapshots at once.
-        const MAX_INFLIGHT: usize = 4;
+        let max_inflight = autoanalyze_max_inflight();
         let current = self.view.current_tab();
         let order: Vec<u64> = current
             .into_iter()
@@ -3458,10 +3476,10 @@ impl App {
             )
             .collect();
         for image_id in order {
-            if self.autoanalyze_inflight.len() >= MAX_INFLIGHT {
+            if self.autoanalyze_inflight.len() >= max_inflight {
                 return;
             }
-            self.kick_autoanalyze_of(image_id, MAX_INFLIGHT);
+            self.kick_autoanalyze_of(image_id, max_inflight);
         }
     }
 
@@ -3469,6 +3487,11 @@ impl App {
         // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок:
         // задание само говорит, фоновое оно или нет.
         let background = self.view.current_tab() != Some(image_id);
+        // Разделяемый `Arc` — на каждое задание кладём `Arc::clone` вместо
+        // 28k-entry `BTreeMap` (F1 аудита autoanalyze). Кэш `App` живёт до
+        // rename / нового `Msg::Functions`, поэтому цикл не переспрашивает.
+        // Хойстим до `get_mut(autoanalyze)`: `names_arc` берёт `&mut self`.
+        let names = self.names_arc(image_id);
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
             return;
         };
@@ -3496,12 +3519,11 @@ impl App {
                     state.queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
                     self.autoanalyze_inflight.insert((image_id, rva));
-                    let names = names_va(&self.view, image_id);
                     self.worker.send(Job::Snapshot {
                         image_id,
                         addr,
                         rva,
-                        names,
+                        names: Arc::clone(&names),
                         prev_addr: None,
                         next_addr: None,
                         light: true,
@@ -3625,7 +3647,7 @@ impl App {
         self.search_seq = self.search_seq.saturating_add(1);
         self.view.set_search_loading();
         let overlay = self.view.overlay_of_image(image_id);
-        let names = names_va(&self.view, image_id);
+        let names = self.names_arc(image_id);
         self.worker.send(Job::Search {
             image_id,
             seq: self.search_seq,
@@ -4217,6 +4239,30 @@ fn autoanalyze_detail(done: usize, total: usize) -> String {
     format!("autoanalyze {done} / {total}")
 }
 
+/// Пиковое число параллельных `Job::Snapshot { light: true }` в
+/// автоанализе. F6 аудита autoanalyze (2026-09-22): раньше жёсткий
+/// `MAX_INFLIGHT = 4` простаивал 12 ядер на 16-ядерной машине.
+/// Берём фактическое число ядер и ограничиваем `[4, 8]`: не задираем
+/// пиковую нагрузку на CPU (пользователь: 15-32% при анализе —
+/// норма), но удваиваем throughput на современных машинах.
+///
+/// В тестовой сборке — константа `4`, чтобы регрессии на очередь
+/// автоанализа проверялись детерминированно, независимо от машины
+/// CI. Продовое значение — `available_parallelism().clamp(4, 8)`.
+#[cfg(not(test))]
+pub(crate) fn autoanalyze_max_inflight() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZero::get).clamp(4, 8)
+}
+
+/// Тестовый форс: детерминированный `4` — тесты на конкретные числа
+/// в очереди/полёте (`kick_autoanalyze_serves_the_current_tab_first…`,
+/// `paused_autoanalyze_sends_nothing_until_resumed`) не должны прыгать
+/// от числа ядер CI-раннера.
+#[cfg(test)]
+pub(crate) fn autoanalyze_max_inflight() -> usize {
+    4
+}
+
 pub(crate) fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
@@ -4225,6 +4271,34 @@ pub(crate) fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String>
         }
     }
     out
+}
+
+impl App {
+    /// Разделяемый `Arc` для карты VA → имя функции образа — общий
+    /// адресат `Job::Snapshot::names`, `Job::Xrefs::names`,
+    /// `Job::ListingChunk::names`, `Job::Search::names`. Ленивая сборка
+    /// (первое обращение) + инвалидация через
+    /// [`Self::invalidate_names_arc`] на события, меняющие имена
+    /// (`Msg::Functions`, `Msg::FunctionsPartial`, `apply_rename`,
+    /// `Msg::ImageClosed`). Стоимость на job'е — `Arc::clone` (24 байта);
+    /// раньше `names_va` строила fresh 28k-entry `BTreeMap` **на каждое
+    /// задание** — на прогоне автоанализа это давало 28k × 28k String-
+    /// клонов (F1 аудита autoanalyze, 2026-09-22).
+    pub(crate) fn names_arc(&mut self, image_id: u64) -> Arc<BTreeMap<u64, String>> {
+        if let Some(arc) = self.names_arc_cache.get(&image_id) {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(names_va(&self.view, image_id));
+        self.names_arc_cache.insert(image_id, Arc::clone(&arc));
+        arc
+    }
+
+    /// Сбросить кэш имён образа — карта функций устарела (открытие,
+    /// частичный список, rename, закрытие). Следующий вызов
+    /// [`Self::names_arc`] пересоберёт из свежего `ViewState`.
+    pub(crate) fn invalidate_names_arc(&mut self, image_id: u64) {
+        self.names_arc_cache.remove(&image_id);
+    }
 }
 
 fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
