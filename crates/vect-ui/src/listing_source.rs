@@ -5,6 +5,7 @@
 //! Перекрёстные ссылки — из кэша ответов воркера на образ (`Job::Xrefs`):
 //! пока ответа нет, список пуст.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use egui_listing::{JumpArrow, LineBuilder, ListingSource, VisibleLines, Xref};
@@ -72,8 +73,13 @@ impl ListingSource for DocSource<'_> {
     }
 
     fn build_line(&self, index: usize, out: &mut LineBuilder<'_>) {
-        if let Some(line) = self.doc.line(index) {
-            out.line_mut().clone_from(&line);
+        // Cow::Borrowed — быстрый путь (готовый чанк): клонировать обязательно.
+        // Cow::Owned — pending-заглушка чанка, которого ещё нет: строку можно
+        // забрать move-ом, экономя один клон SmolStr'ов внутри токенов.
+        match self.doc.line(index) {
+            Some(Cow::Borrowed(line)) => out.line_mut().clone_from(line),
+            Some(Cow::Owned(line)) => *out.line_mut() = line,
+            None => {}
         }
     }
 

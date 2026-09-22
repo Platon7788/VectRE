@@ -72,3 +72,35 @@ Full-snapshots (не light), иначе salsa lookup дешевле оверхе
 Ссылки:
 - Тест `slot_of_returns_an_independent_snapshot` — `crates/vect-ui/src/worker.rs`.
 - Бенч `parallel_pool_speedup_bench` — там же (запуск в комментарии наверху).
+
+### D2 — кадр: `line` без лишних клонов, `frame_ms` уже есть
+
+Аудит горячего пути листинга подтвердил, что после L1a контракт уже даёт
+borrow, а не Vec:
+
+- `ListingDoc::line(index) -> Option<Cow<'_, Line>>` — готовые чанки идут как
+  `Cow::Borrowed`, pending-заглушки как `Cow::Owned`.
+- `Line { bytes: SmallVec<[u8;16]>, operands: SmallVec<[Token;12]> }` —
+  inline-ёмкости покрывают типовую инструкцию, `Line::clear()` держит
+  ёмкость между кадрами.
+- `line_build.rs` пишет токены прямо через `LineBuilder` в те же `SmallVec`;
+  `Vec::new`/`vec!` на горячем пути нет (устаревшее имя `tokens_for_insn`
+  из плана — не существует).
+
+Микроправка: `ListingSource::build_line` заменил `clone_from(&line)` на
+разделение по `Cow` — `Borrowed` продолжает клонировать (обязательно), а
+`Owned` теперь **move**, экономя клон SmolStr'ов в токенах pending-заглушки.
+Влияние по перфу невелико (заглушек в кадре единицы), но контракт стал
+честным: не платим за клон там, где владели.
+
+`frame_ms` probe: уже полностью покрыт `Diagnostics` HUD
+(`crates/vect-ui/src/diag.rs`). F12 включает overlay: 240 сэмплов
+(`FRAME_HISTORY`), скользящий график `dt_ms`, среднее и максимум за окно,
+per-phase (`ui_ms`/`tess_ms`/`gpu_ms`), гистограмма распределения с
+разбивкой по 60fps бюджету (16.7 ms) и хитч-порогу (33.4 ms). `event_loop`
+зовёт `diag.tick()` на каждый кадр (`crates/vect-ui/src/event_loop.rs:444`).
+
+Ссылки:
+- `ListingSource::build_line` — `crates/vect-ui/src/listing_source.rs:74`.
+- `Diagnostics` — `crates/vect-ui/src/diag.rs:125`.
+- Хоткей F12 — `crates/vect-ui/src/event_loop.rs:293`.
