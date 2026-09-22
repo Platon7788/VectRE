@@ -23,7 +23,7 @@ pub(crate) fn show(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta, jump: &
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         exception_section(ui, loc, bits, meta, jump);
         ui.add_space(8.0);
-        threads_section(ui, loc, meta);
+        threads_section(ui, loc, bits, meta, jump);
         ui.add_space(8.0);
         handles_section(ui, loc, meta);
         ui.add_space(8.0);
@@ -101,7 +101,7 @@ fn exception_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta, jump:
     });
 }
 
-fn threads_section(ui: &mut Ui, loc: Locale, meta: &DumpMeta) {
+fn threads_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta, jump: &mut Option<u64>) {
     let count = meta.thread_ids.len();
     let named = meta.thread_names.len();
     section_header(ui, &format!("{} · {count} ({named} named)", loc.t(Key::DebugThreadsHeader)));
@@ -109,25 +109,101 @@ fn threads_section(ui: &mut Ui, loc: Locale, meta: &DumpMeta) {
         empty_line(ui, loc.t(Key::DebugNoThreads));
         return;
     }
-    egui::Grid::new("debug_threads_grid").num_columns(2).striped(true).spacing([12.0, 2.0]).show(
-        ui,
-        |ui| {
-            ui.label(RichText::new("TID").strong().size(BODY_SIZE).color(muted()));
-            ui.label(RichText::new("Name").strong().size(BODY_SIZE).color(muted()));
-            ui.end_row();
-            for &tid in &meta.thread_ids {
-                ui.label(RichText::new(format!("{tid}")).monospace().size(BODY_SIZE).color(ink()));
-                let name = meta
-                    .thread_names
-                    .iter()
-                    .find(|(t, _)| *t == tid)
-                    .map(|(_, n)| n.as_str())
-                    .unwrap_or("");
-                ui.label(RichText::new(name).size(BODY_SIZE).color(ink()));
-                ui.end_row();
+    let fault_tid = meta.exception.as_ref().map(|e| e.thread_id);
+    for &tid in &meta.thread_ids {
+        thread_row(ui, loc, bits, tid, meta, fault_tid, jump);
+    }
+}
+
+/// Одна нить: раскрывающаяся плашка `[TID] name  <RIP top-frame>`;
+/// разворачивание — стек рамками `#N  rip  module!func` (RIP кликабелен
+/// → `jump`). Клик на топовый RIP работает и без разворачивания. У
+/// faulting-нити (по `Exception.thread_id`) марка `†` в заголовке.
+fn thread_row(
+    ui: &mut Ui,
+    loc: Locale,
+    bits: u32,
+    tid: u32,
+    meta: &DumpMeta,
+    fault_tid: Option<u32>,
+    jump: &mut Option<u64>,
+) {
+    let name =
+        meta.thread_names.iter().find(|(t, _)| *t == tid).map(|(_, n)| n.as_str()).unwrap_or("");
+    let stack = meta.call_stacks.iter().find(|(t, _)| *t == tid).map(|(_, s)| s.as_slice());
+    let mark = if fault_tid == Some(tid) { "† " } else { "  " };
+    let name_part = if name.is_empty() { String::new() } else { format!(" \"{name}\"") };
+    let top = stack
+        .and_then(|s| s.first())
+        .map(|f| format!("  RIP {}", format_va(f.rip, bits)))
+        .unwrap_or_else(|| "  RIP —".to_string());
+    let header = format!("{mark}TID {tid}{name_part}{top}");
+    let color = if fault_tid == Some(tid) { danger() } else { ink() };
+    egui::CollapsingHeader::new(RichText::new(header).size(BODY_SIZE).color(color).monospace())
+        .id_salt(("debug_thread", tid))
+        .default_open(fault_tid == Some(tid))
+        .show(ui, |ui| {
+            let Some(frames) = stack else {
+                empty_line(ui, loc.t(Key::DebugNoStack));
+                return;
+            };
+            if frames.is_empty() {
+                empty_line(ui, loc.t(Key::DebugNoStack));
+                return;
             }
-        },
-    );
+            egui::Grid::new(("debug_stack_grid", tid))
+                .num_columns(3)
+                .striped(true)
+                .spacing([12.0, 2.0])
+                .show(ui, |ui| {
+                    for h in &["#", "RIP", "Module!Function"] {
+                        ui.label(RichText::new(*h).strong().size(BODY_SIZE).color(muted()));
+                    }
+                    ui.end_row();
+                    for (i, f) in frames.iter().enumerate() {
+                        ui.label(
+                            RichText::new(format!("{i:>2}"))
+                                .monospace()
+                                .size(BODY_SIZE)
+                                .color(muted()),
+                        );
+                        let rip = format_va(f.rip, bits);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&rip).monospace().size(BODY_SIZE).color(ink()),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if resp.clicked() {
+                            *jump = Some(f.rip);
+                        }
+                        resp.on_hover_text("jump to listing");
+                        ui.label(RichText::new(frame_symbol(f)).size(BODY_SIZE).color(ink()));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// `module!func+off` / `module+off` / `<no module>` — WinDbg-подобный
+/// стенд-ин, пока нет символов через PDB. `f.function` из rdex — это
+/// пара `(begin, end)` RUNTIME_FUNCTION; имени функции здесь нет,
+/// поэтому печатаем `sub_{begin}+off`.
+fn frame_symbol(frame: &rdex::Frame) -> String {
+    let Some(module) = &frame.module else {
+        return format!("<no module>+{:#x}", frame.rip);
+    };
+    let module_name = std::path::Path::new(&module.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&module.name);
+    match frame.function {
+        Some((begin, _end)) => {
+            let off = frame.rip.saturating_sub(begin);
+            format!("{module_name}!sub_{begin:X}+{off:#x}")
+        }
+        None => format!("{module_name}+{:#x}", module.offset),
+    }
 }
 
 fn handles_section(ui: &mut Ui, loc: Locale, meta: &DumpMeta) {
@@ -136,12 +212,25 @@ fn handles_section(ui: &mut Ui, loc: Locale, meta: &DumpMeta) {
         empty_line(ui, loc.t(Key::DebugNoHandles));
         return;
     }
-    egui::Grid::new("debug_handles_grid").num_columns(4).striped(true).spacing([12.0, 2.0]).show(
-        ui,
-        |ui| {
-            for h in &["Handle", "Type", "Access", "Name"] {
-                ui.label(RichText::new(*h).strong().size(BODY_SIZE).color(muted()));
+    // `Attributes` на Windows 11 всегда 0 (rdex host-oracle это
+    // фиксирует), но Windows Server и старые дампы могут писать
+    // OBJ_INHERIT/OBJ_PERMANENT. Показываем колонку только когда
+    // хоть у одного handle attribute ненулевой — иначе она пустая
+    // и просто шумит.
+    let show_attrs = meta.handles.iter().any(|h| h.attributes != 0);
+    let cols = if show_attrs { 5 } else { 4 };
+    egui::Grid::new("debug_handles_grid")
+        .num_columns(cols)
+        .striped(true)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new("Handle").strong().size(BODY_SIZE).color(muted()));
+            ui.label(RichText::new("Type").strong().size(BODY_SIZE).color(muted()));
+            ui.label(RichText::new("Access").strong().size(BODY_SIZE).color(muted()));
+            if show_attrs {
+                ui.label(RichText::new("Attrs").strong().size(BODY_SIZE).color(muted()));
             }
+            ui.label(RichText::new("Name").strong().size(BODY_SIZE).color(muted()));
             ui.end_row();
             for h in &meta.handles {
                 ui.label(
@@ -157,11 +246,18 @@ fn handles_section(ui: &mut Ui, loc: Locale, meta: &DumpMeta) {
                         .size(BODY_SIZE)
                         .color(ink()),
                 );
+                if show_attrs {
+                    ui.label(
+                        RichText::new(format!("0x{:X}", h.attributes))
+                            .monospace()
+                            .size(BODY_SIZE)
+                            .color(ink()),
+                    );
+                }
                 ui.label(RichText::new(&h.object_name).size(BODY_SIZE).color(muted()));
                 ui.end_row();
             }
-        },
-    );
+        });
 }
 
 fn unloaded_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta) {

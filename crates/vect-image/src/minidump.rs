@@ -9,10 +9,10 @@
 
 use std::path::Path;
 
-use rdex::ExceptionRecord;
 use rdex::minidump_loader::MinidumpLoader;
 use rdex::minidump_streams::MiscInfo;
 use rdex::process_trait::{HandleEntry, ProcessArchitecture, ProcessTrait, VmMemory};
+use rdex::{ExceptionRecord, Frame};
 use remu64::Permission;
 use remu64::memory::MemoryTrait;
 
@@ -51,7 +51,20 @@ pub struct DumpMeta {
     /// выгрузил ко времени дампа; ring из последних N unloads
     /// (ntdll держит несколько десятков), с зависимостями.
     pub unloaded_modules: Vec<Module>,
+    /// Раскрученные стеки нитей — `Vec<(tid, Vec<Frame>)>`. Ограничены
+    /// `STACK_FRAMES_CAP` кадрами на нить (типичный WinDbg-показ 16-32
+    /// уже хватает аналитику; полные стеки тянут через `rdex::call_stack`
+    /// API отдельным вызовом). Ключи те же, что у `thread_ids`. Если
+    /// раскрутка отказалась для конкретной нити — записи для неё нет
+    /// (writer мог не включить thread context, у ARM64 отказ и т.п.);
+    /// UI знает по отсутствию `Vec<Frame>` что данных нет.
+    pub call_stacks: Vec<(u32, Vec<Frame>)>,
 }
+
+/// Сколько кадров тянуть на нить в `thread_stacks_all`. WinDbg по
+/// умолчанию печатает 16 (после этого просит `k 100`), 32 покрывает
+/// глубокие C++/Rust panic и Windows dispatch без хвоста.
+const STACK_FRAMES_CAP: usize = 32;
 
 /// Память дампа как её отдал rdex, плюс то, что образу нужно знать о ней.
 pub(crate) struct DumpImage {
@@ -128,6 +141,12 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
         .into_iter()
         .map(|(name, base, size)| Module { name, base, size })
         .collect();
+    // Раскрутка стеков — одна тяжёлая операция за открытие: rdex
+    // читает каждую RUNTIME_FUNCTION участвующих модулей и по кадру
+    // ходит от текущего RIP до `EndOfStack` / `MaxFrames`. Для дампа
+    // с 4-10 нитями это 50-200 мс; ARM64-дампы отсечены выше
+    // (`from_loader` возвращает ошибку до `meta_from_loader`).
+    let call_stacks = loader.thread_stacks_all(STACK_FRAMES_CAP);
     DumpMeta {
         comment_a: a.and_then(|r| r.ok()),
         comment_w: w.and_then(|r| r.ok()),
@@ -137,6 +156,7 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
         thread_ids: loader.thread_ids(),
         handles: loader.handles(),
         unloaded_modules,
+        call_stacks,
     }
 }
 

@@ -297,6 +297,7 @@ pub enum Key {
     DebugUnloadedHeader,
     DebugNoException,
     DebugNoThreads,
+    DebugNoStack,
     DebugNoHandles,
     DebugNoUnloaded,
     /// Тулбар графа CFG/Flow: hover-подсказки чекбоксов и кнопок.
@@ -545,6 +546,7 @@ impl Key {
         Self::DebugUnloadedHeader,
         Self::DebugNoException,
         Self::DebugNoThreads,
+        Self::DebugNoStack,
         Self::DebugNoHandles,
         Self::DebugNoUnloaded,
         Self::GraphFit,
@@ -874,6 +876,10 @@ impl Key {
                 "No exception — dump of a running process",
             ),
             Self::DebugNoThreads => ("Нет нитей в потоке", "No threads in the stream"),
+            Self::DebugNoStack => (
+                "Стек не раскручен (нет thread context или битые фреймы)",
+                "Stack not walked (no thread context or broken frames)",
+            ),
             Self::DebugNoHandles => (
                 "Нет хендлов (нужен MiniDumpWithHandleData)",
                 "No handles (needs MiniDumpWithHandleData)",
@@ -990,7 +996,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 235);
+        assert_eq!(Key::ALL.len(), 236);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
