@@ -154,6 +154,13 @@ pub struct PatchArgs {
     pub hex: String,
 }
 
+/// Ответ `project_close` — что произошло на самом деле. `closed` = true
+/// если проект был открыт и лок отпущен, false — проекта не было.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ProjectCloseOut {
+    pub closed: bool,
+}
+
 /// `rename(image, addr, name)` — задать overlay-имя функции. Пишет в
 /// открытый `.vectre`; без открытого проекта — отказ. Пустое `name` в
 /// журнале означает «снять имя» (в UI показ вернётся к `sub_XXXX` /

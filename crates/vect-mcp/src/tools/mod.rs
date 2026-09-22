@@ -55,11 +55,11 @@ use args::{
     EntryOut, ExitOut, ExportOut, ExportsOut, FindBytesArgs, FindBytesOut, Finding, FlagsOut,
     FrameOut, FunctionItem, FunctionOut, FunctionsArgs, FunctionsOut, HighBlockOut, HighOut,
     HighVarOut, ImageArgs, ImageInfo, ImagesOut, ImportOut, ImportsOut, InsnOut, OpenArgs, Opened,
-    ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectOut, ProjectPathArgs,
-    ReexecutedOut, RenameArgs, RenameOut, RetOut, SearchArgs, SearchHitOut, SearchOut, SectionOut,
-    SectionsOut, SetCommentArgs, SetCommentOut, SignatureOut, SlotOut, SsaArgs, SsaBlockOut,
-    SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut, StructureOut,
-    TypesOut, VirOut, XrefOut, XrefsOut,
+    ParamOut, PatchArgs, PatchItem, PatchOut, PatchesOut, ProjectCloseOut, ProjectOut,
+    ProjectPathArgs, ReexecutedOut, RenameArgs, RenameOut, RetOut, SearchArgs, SearchHitOut,
+    SearchOut, SectionOut, SectionsOut, SetCommentArgs, SetCommentOut, SignatureOut, SlotOut,
+    SsaArgs, SsaBlockOut, SsaCensusArgs, SsaCensusOut, SsaOut, StringOut, StringsArgs, StringsOut,
+    StructureOut, TypesOut, VirOut, XrefOut, XrefsOut,
 };
 
 /// Сколько элементов отдаёт страница `functions`/`strings`/`find_bytes`
@@ -649,18 +649,15 @@ impl VectServer {
 
     #[tool(
         name = "project_close",
-        description = "Закрыть открытый `.vectre` (redb single-writer lock отпускается). Читатели, зашедшие раньше, продолжают на своей копии; следующие `functions` / `decompile` идут без overlay, пока не открыть проект снова."
+        description = "Закрыть открытый `.vectre` (redb single-writer lock отпускается). Читатели, зашедшие раньше, продолжают на своей копии; следующие `functions` / `decompile` идут без overlay, пока не открыть проект снова.",
+        output_schema = schema_for_type::<ProjectCloseOut>()
     )]
     async fn project_close(&self) -> Result<CallToolResult, McpError> {
         let ws = self.ws.clone();
         let closed =
             tokio::task::spawn_blocking(move || ws.project_close()).await.map_err(join_failed)?;
-        let msg = if closed {
-            "project closed\n".to_string()
-        } else {
-            "no project was open\n".to_string()
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(msg)]))
+        let msg = if closed { "project closed\n" } else { "no project was open\n" };
+        both(msg, &ProjectCloseOut { closed })
     }
 
     #[tool(

@@ -75,12 +75,17 @@ fn probe_minidump(
     path: &Path,
     name: String,
     file_size: u64,
-    bytes: &[u8],
+    _bytes: &[u8],
     pdb: Option<PathBuf>,
 ) -> Result<SampleProbe, String> {
-    // Full open is acceptable here: dumps are already identified, and we need
-    // bits/base/entry/modules without inventing a second minidump parser.
-    let image = vect_image::Image::open(bytes).map_err(|e| e.to_string())?;
+    // Dumps go through the path-open path: rdex maps the file with mmap
+    // instead of copying its bytes (a real minidump can be gigabytes).
+    // `Image::open` on bytes deliberately refuses `MDMP` with
+    // "opened by path", which used to surface here as
+    // "not a usable minidump" for every real cdb-produced dump — the
+    // reason Grok's 2026-09-22 minidump gap-list saw
+    // `sample probe: not a usable minidump` on his sleeper.exe .dmp.
+    let image = vect_image::Image::open_path(path).map_err(|e| e.to_string())?;
     let modules = image.modules();
     Ok(SampleProbe {
         path: path.to_path_buf(),

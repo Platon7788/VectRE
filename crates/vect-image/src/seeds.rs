@@ -120,10 +120,12 @@ pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
     // slot, попадающий в известную функцию, идёт в seeds как есть; slot
     // между функциями — тоже (это ровно те vtable-методы, что нам нужны).
     let functions = match read_pe_exception_directory(pe) {
-        Ok(v) => v,
-        // Без `.pdata` (x86 или битая директория) — `pointer_tables`
-        // без функций-опоры даёт слишком широкие результаты. Тихо пусто.
-        Err(_) => return Read { items: Vec::new(), refused: None },
+        Ok(v) if !v.is_empty() => v,
+        // Без `.pdata` (x86, битая директория, или маленький фикстур-PE
+        // без exception directory вовсе) — `pointer_tables` без
+        // функций-опоры даёт слишком широкие результаты и роняет
+        // PE0065 в diagnostics. Тихо пусто.
+        _ => return Read { items: Vec::new(), refused: None },
     };
     let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, &functions) {
         Ok(pair) => pair,
