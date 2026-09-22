@@ -2,6 +2,15 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+## Статус (2026-09-22)
+
+**Сделано:** A1–A6, A7, A8, A8b, A9, A10, A11, A12, A13 · S1 · B1 · L1a, L1b · C1, C2, C3, C4, C5.
+**В работе:** — .
+**Осталось:** D1 → D2 → D3 · B-content (B2, B5, B6, B4, B9; **B3/B7/B8 покрыты L1b — см. отметки в задачах**) · A14 · F.
+**Ledger:** `.superpowers/sdd/2026-09-18-ida-parity/progress.md`; журнал `docs/superpowers/journals/2026-09-18-ida-parity-journal.md`.
+**Drift vs плана:** порядок реального исполнения A → C → D (не A → D → C, как задумывалось): C1–C5 сделаны раньше D1–D3, потому что A13 был запаркован на API `egui-tabs` и было удобнее двигать в analysis-стеке. Всё измеряется — числа полноты и точности после C сохранились (см. журнал).
+**Меры полноты (C5, `xtask functions-audit`):** `lua-x64-O2` `pdata=1065 ours=821 missing=0 dangling=0`; `calls-x64-Od` `pdata=28 ours=72 missing=0 dangling=0`; `vectre.exe` `pdata=13883 ours=15106 missing=0 dangling=10 (padded 10)` — цель `≥ 14 600` перевыполнена, все missing из плана закрыты.
+
 **Goal:** левая колонка и таблицы ровно по макету владельца (без сворачивания, «Сегменты»,
 Функции `Имя | Сегмент | Старт | Длина`, ни одной линии вне своего прямоугольника); семена
 функций из указателей в данных и таблиц загрузчика (≥ 14 600 на `vectre.exe` при нулевых ложных
@@ -43,29 +52,35 @@ C — `vect-analysis::discovery` (обход таблиц, проход по д�
 
 | Файл | После стадии |
 |---|---|
-| `crates/vect-ui/src/shell.rs` | `panel_header(ui, title)` без переключателя; `format_va(addr, bits)` |
-| `crates/vect-ui/src/worker.rs` (D1) | `Opened: Clone`; задачи берут клон слота и отпускают мьютекс |
-| `crates/vect-ui/src/tokens.rs` (новый, B3) | `Token`, `TokenKind`, `tokenize_insn(text, names, strings, labels)` |
-| `crates/vect-ui/src/listing_select.rs` (новый, B8) | `Selection { caret, anchor }`, `selected_range`, `copy_text(doc, sel)` — чистая логика |
-| `crates/vect-ui/src/listing_actions.rs` (новый, B8) | `ListingAction` enum, `action_for_key`, `context_menu_items(line)` |
-| `crates/vect-project/src/lib.rs` (B9) | `comments`, `user_functions` таблицы + undo |
-| `crates/vect-db/src/lib.rs` (B9) | `ImageInput.user_seeds` (salsa input, LOW) |
-| `crates/vect-ui/src/vtable.rs` | `filter_sort_functions(rows, filter, sort)`; ключи сортировки 0..3 |
-| `crates/vect-ui/src/view.rs` | `FunctionRow { addr, rva, name, segment, len }`; `FunctionSnapshot { header, stack_vars, end }`; `ViewState::function_len_from_snapshot` |
-| `crates/vect-ui/src/worker.rs` | строки с `segment`/`len`; снимок с `header`/`stack_vars`/`end`; `build_chunk` с `Str`/`Pointer`/`Struct`/`Comment`/`StackVar`/`Label`/`Banner`; `annotate_operands` |
-| `crates/vect-ui/src/app.rs` | `left_stack` без сворачивания; таблица Функций 4 колонки; окно «Строки»; инвалидация чанков по снимку |
-| `crates/vect-ui/src/listing_doc.rs` | новые варианты `Line`; `clear_chunks_in(range)` |
-| `crates/vect-ui/src/listing_doc_view.rs` | `сегмент:адрес`; печать новых строк; столбец стрелок |
-| `crates/vect-ui/src/navmap.rs` | `layout_bands` не выходит за `width` при любом числе секций |
-| `crates/vect-ui/src/analysis.rs` | навигатор через `painter_at`; тест границ фигур |
-| `crates/vect-ui/src/i18n.rs` | ключи: `SegmentsHeader`, `ColSegment`, `ColStart`, `ColLength`, `StringsHeader`, `ColKind`, `ColText`, `StringsFilterHint`, `ListingPending` |
-| `crates/vect-analysis/src/discovery.rs` | `pointer_table` пропускает целые; `data_pointer_seeds` |
-| `crates/vect-image/src/directories.rs` | `FunctionBounds { start, end, parent }`; `bounds_of_pe` читает unwind |
-| `crates/vect-image/src/seeds.rs` (новый) | `Image::seed_entries() -> Vec<SeedEntry>` (TLS, CFG, SEH) |
-| `crates/vect-image/tests/pe_fixture/mod.rs` | `.rdata`-секция, `with_tls_callbacks`, `with_cfg_table`, `with_seh_table`, `with_chained_pdata` |
-| `crates/vect-db/src/queries.rs` | `functions`: семена из `seed_entries`, фрагменты не сеются, проход по данным |
-| `xtask/src/functions_audit.rs` (новый) | `xtask functions-audit <exe>` |
-| `docs/superpowers/journals/2026-09-18-ida-parity-journal.md` | журнал |
+| Файл | Что там сейчас | Стадия |
+|---|---|---|
+| `crates/vect-ui/src/shell.rs` | `panel_header(ui, title)` без переключателя; `format_va(addr, bits)` | ✓ A1 |
+| `crates/vect-ui/src/worker.rs` (D1) | **TODO** `Opened: Clone`; задачи берут клон слота и отпускают мьютекс | ✗ D1 |
+| `crates/vect-ui/src/line_build.rs` (**новый L1a**) | `LineBuilder`-обёртки: `section_banner`, `function_header`, `tokens_for_insn` — токенизация через `egui_listing::TokenClass`; `symbol_ref`/`label_ref`/`address_ref` — **уже покрывает B3-tokens** | ✓ L1a |
+| `crates/vect-ui/src/listing_pane.rs` (**новый L1b**) | Конфиг виджета (`Selection::Multi`, `context_menu: true`, `keyboard_nav: true`, `KeyMap::default()`), `on_listing_frame` — маршрутизация событий (rename/comment/xrefs/find/goto) — **уже покрывает B8-selection/keys/menu (кроме F5)** | ✓ L1b |
+| `crates/vect-ui/src/listing_source.rs` (**новый L1a**) | `impl ListingSource for DocSource`: `line_count`, `build_line`, `find_by_address`, `version`, `resolve_symbol`, `function_header_line`, `line_arrows`, `xrefs_to/from` | ✓ L1a |
+| `crates/vect-ui/src/sample_tabs.rs` (**новый A13**) | `SampleTabs` — обёртка над `egui_tabs::TabControl<SampleTabItem>` с `defer_close` и sync к `view.images` | ✓ A13 |
+| `crates/vect-ui/src/graph.rs` (**новый A12+**) | `cfg_graph(&FunctionSnapshot) -> egui_graph::Graph`, `xref_flow_graph(...)` | ✓ (бандл к A12) |
+| `crates/vect-project/src/lib.rs` (B9) | **TODO** `comments`, `user_functions` таблицы + undo | ✗ B9 |
+| `crates/vect-db/src/lib.rs` (B9) | Реэкспорт `DiscoveryProgress`; **TODO** `ImageInput.user_seeds` (salsa input, LOW) | ✗ B9 (частично) |
+| `crates/vect-ui/src/vtable.rs` | `filter_sort_functions(rows, filter, sort)`; ключи сортировки 0..1 (Имя, Старт) | ✓ A11 |
+| `crates/vect-ui/src/view.rs` | `FunctionRow { addr, rva, name, bits }` (A11: `len`/`segment` убраны); `FunctionSnapshot { .. }`; `reorder_images` (A13) | ✓ A11+A13 |
+| `crates/vect-ui/src/worker.rs` | `build_chunk` строит `egui_listing::Line` через `LineBuilder`; heartbeat `DiscoveryProgress`; `PARTIAL_EVERY=64` | ✓ L1a+live-progress |
+| `crates/vect-ui/src/app.rs` | `left_stack` без сворачивания; таблица Функций 2 колонки; canvas Night Rider; `PaneBehavior` с CFG-графом; `image_tabs` — на `sample_tabs` | ✓ A1..A13 |
+| `crates/vect-ui/src/listing_doc.rs` | `egui_listing::Line` по чанкам, global index, `arrows_in(range)`, `avg_insn_len` калибровка, `known_lines` для устойчивости при подгрузке | ✓ L1a+drift-fix |
+| ~~`crates/vect-ui/src/listing_doc_view.rs`~~ | **удалён L1b** (виджет вместо самопального рисовалки) | ✓ L1b |
+| ~~`crates/vect-ui/src/tokens.rs`~~ | **не создавался** — токены пришли из `egui_listing::TokenClass` (см. `line_build.rs`) | — |
+| ~~`crates/vect-ui/src/listing_select.rs`~~ / ~~`listing_actions.rs`~~ | **не создавались** — курсор/выделение/меню внутри виджета `egui-listing` | — |
+| `crates/vect-ui/src/navmap.rs` | `layout_bands` не выходит за `width` при любом числе секций | ✓ A4 |
+| `crates/vect-ui/src/analysis.rs` | навигатор через `painter_at`; тест границ фигур; `DiscoveryProgress` heartbeat потребитель | ✓ A4+live-progress |
+| `crates/vect-ui/src/i18n.rs` | ключи `SegmentsHeader`, `ColStart`, …; `TabAutoanalyzeTip` удалён A13; `XrefsFrom/To` удалены A12 | ✓ |
+| `crates/vect-analysis/src/discovery.rs` | C1 (`MAX_NON_POINTER_RUN`+`is_sentinel_word`), C2 (`data_pointer_seeds`+`starts_with_prologue`), `drain` refactor, `DiscoveryProgress` + thread-local | ✓ C1+C2 |
+| `crates/vect-image/src/directories.rs` | `FunctionBounds { start, end, parent }`; `bounds_of_pe` вызывает `chain_parent` | ✓ C4 |
+| `crates/vect-image/src/seeds.rs` (**новый C3**) | `Image::seed_entries() -> &[SeedEntry]` через `rdex::pe_seeds` (TLS/CFG/EH-cont/long-jump/SEH/scope) | ✓ C3 |
+| `crates/vect-image/tests/pe_fixture/mod.rs` | **синтетическая .rdata-фикстура НЕ построена** — вместо неё покрытие обеспечивается rdex host-oracle корпусом (реальный MSVC c `/guard:cf/xfg/ehcont`), плюс `corpus_gate` следит за отсутствием регресса | ⚠ иначе, но покрыто |
+| `crates/vect-db/src/queries.rs` | `functions`: семена из `entry_point` + `exports` + `seed_entries` (C3) + `function_bounds.filter(parent.is_none())` (C4); `PageSource::data_ranges` реэкспорт из образа | ✓ C3+C4 |
+| `xtask/src/functions_audit.rs` (**новый C5**) | `xtask functions-audit <exe>` — `pdata=N ours=M missing=K dangling=L (padded P)` + первые 10 адресов | ✓ C5 |
+| `docs/superpowers/journals/2026-09-18-ida-parity-journal.md` | Часть C — числа; **TODO** — числа D1/D2 (frame_ms до/после) при выполнении | ✓ (частично) |
 
 ---
 
@@ -996,23 +1011,37 @@ EOF
 
 ---
 
-### Task D2: Кадр — `lines_from` без клонов, замер `frame_ms`
+### Task D2: Кадр — `line` без клонов, замер `frame_ms`
+
+**Пересмотрено (2026-09-22): контракт `ListingDoc` уже поменялся после L1a.** Виджет запрашивает
+строку через `ListingSource::build_line(index, out)`; сборка идёт из `ListingDoc::line(global) ->
+Option<Cow<'_, Line>>` (`crates/vect-ui/src/listing_doc.rs:291`). Для готового чанка это уже
+`Cow::Borrowed` — клонов нет. Клонится **только** для pending-заглушки (одна строка на несчитанный
+чанк, дешёвая). `lines_from` из старого плана — не существует.
+
+**Что реально нужно в D2:**
+- **Замер `frame_ms`.** Скользящее среднее `ctx.input(|i| i.unstable_dt)` по последним 100 кадрам,
+  дампится в console.rs / status_bar по хоткею отладки (`F12`) или в `diag`-панели. Цель — < 2 мс
+  на активной прокрутке `r_clmods.dll` (28k функций). Числа до/после D1 — в журнал.
+- **Аудит клонов на горячем пути.** `line_build.rs::tokens_for_insn` пересобирает `Vec<Token>` при
+  каждом вызове; проверить, что `LineBuilder` не аллоцирует на каждой строке — если да, кэшировать
+  токены рядом с байтами в `Line` (или через `SmallVec<[Token;12]>` — так уже сделано в
+  `egui_listing::Line`).
+- **`ListingSource::build_line` — заменить `line_mut().clone_from(...)` на move.** Сейчас, если
+  билдер даёт `&mut Line`, а `doc.line()` возвращает `Cow`, есть шанс лишнего клона; `swap`/`take`
+  сюда просится, но проверить контракт крейта.
 
 **Files:**
-- Modify: `crates/vect-ui/src/listing_doc.rs:182` (`lines_from` → `visible(&self, pos, n) -> Vec<(Pos, Arc<Vec<Line>>, usize)>` или итератор по `(Pos, &Line)` с временем жизни `&self`), `listing_doc_view.rs` (потребитель)
-- Modify: `crates/vect-ui/src/app.rs` — счётчик `frame_ms` (среднее `unstable_dt` за последние 100 кадров) в консоль по `F12`/пункту меню отладки
+- Modify: `crates/vect-ui/src/app.rs` — счётчик `frame_ms` и его отображение.
+- Modify: `crates/vect-ui/src/listing_source.rs` — если найдены лишние клоны в `build_line`, поправить.
+- Modify: `crates/vect-ui/src/line_build.rs` — SmallVec для токенов, если микротесты покажут
+  выигрыш.
 
-- [ ] **Step 1:** `lines_from` возвращает `impl Iterator<Item = (Pos, &Line)> + '_` (тесты `listing_doc.rs` — `.collect::<Vec<_>>()` и сравнение по `clone()` там, где нужно). `doc_pane` рисует из ссылок.
-- [ ] **Step 2:** `frame_ms` в консоль: `tracing::info!(frame_ms = …)` по запросу; замер на clmods.dll при движении мыши — в журнал до/после A3+D2 (цель < 2 мс).
-- [ ] **Step 3:** Зелёный + commit
-```bash
-git add crates/vect-ui
-git commit -q -F - <<'EOF'
-perf(ui): visible listing lines are borrowed, not cloned; frame_ms probe
-
-Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
-EOF
-```
+- [ ] **Step 1:** `frame_ms` в diag/status_bar; `tracing::info!(frame_ms=…)` в log-console.
+- [ ] **Step 2:** ручной замер на `r_clmods.dll` (при движении мыши по листингу) и на `vectre.exe`;
+  числа до/после — в журнал.
+- [ ] **Step 3:** Если > 2 мс — профилирование `puffin` (у нас в deps), затем прицельные правки.
+- [ ] **Step 4:** Commit `perf(ui): frame_ms probe; listing line reads verified borrow, not clone`.
 
 ---
 
@@ -1963,10 +1992,22 @@ EOF
 
 ### Task B3: Операнды — токены (`tokens.rs`), имена строк и меток
 
-**Files:**
-- Create: `crates/vect-ui/src/tokens.rs`; Modify: `lib.rs` (`pub mod tokens;`)
-- Modify: `crates/vect-ui/src/listing_doc.rs` (`Line::Insn { addr, bytes, tokens: Arc<[Token]>, owned }`), `worker.rs` (`build_chunk` зовёт `tokenize_insn`; `name_targets` удаляется; `Job::ListingChunk { strings }`), `listing_doc_view.rs` (печать по токенам, hit-test по токену, hover), `app.rs` (индекс строк на образ: `Job::Strings { image_id }` → `Msg::Strings { image_id, index }` после `FunctionsPartial`; клик по токену → переход)
-- Test: `crates/vect-ui/src/tokens.rs`
+**Статус (2026-09-22): большая часть покрыта L1a/L1b.** Токены операндов пришли из
+`egui_listing::TokenClass::{Mnemonic, Register, Immediate, Address, Symbol, Label, String, Keyword,
+Punct, Comment, Plain}`; сборка — в `crates/vect-ui/src/line_build.rs::tokens_for_insn`
+(`symbol_ref`/`label_ref`/`address_ref`/`register`/`immediate`/`punct`/`keyword`). Клик по токену
+разрешает виджет; события `follow_failed`/`navigated`/`hovered_token` — в `listing_pane::on_listing_frame`.
+**Осталось только одно — подстановка строковых литералов** (`lea rcx,[aHelloS] ; "Hello, %s"`):
+операнд с указателем на строку сейчас идёт как `address_ref` без имени/комментария, потому что нет
+индекса строк. Индекс приезжает в B6 (`Image::strings` + `StrEntry`), после B6 `line_build` должен
+получить `strings: &BTreeMap<u64, StrEntry>` и подставлять `TokenClass::String` + хвостовой
+`TokenClass::Comment` с текстом. Оригинальный план ниже — оставлен как техническая справка (файлы
+`tokens.rs`/`listing_doc_view.rs` не создаются: заменены `line_build.rs` и внешним виджетом).
+
+**Files (original — outdated):**
+- ~~Create: `crates/vect-ui/src/tokens.rs`; Modify: `lib.rs` (`pub mod tokens;`)~~
+- ~~Modify: `crates/vect-ui/src/listing_doc.rs`, `worker.rs`, `listing_doc_view.rs`~~
+- **B3-remainder files:** `crates/vect-ui/src/line_build.rs` (принять `strings: &BTreeMap<u64, StrEntry>`, менять `Address`-токен на `String`-токен + `Comment` с `"text"`), `crates/vect-ui/src/worker.rs::build_chunk` (передавать `strings` в билдер), `Job::ListingChunk { strings }` (после B6 `Job::Strings`).
 
 **Interfaces:**
 - `pub enum TokenKind { Mnemonic, Register, Number, Address { target: u64 }, Name { target: u64 }, Str { target: u64 }, Label { target: u64 }, Punct, Comment }`
@@ -2238,10 +2279,23 @@ EOF
 
 ### Task B8: Листинг как текст — курсор, выделение, копирование, контекстное меню, клавиши
 
-**Files:**
-- Create: `crates/vect-ui/src/listing_select.rs`, `crates/vect-ui/src/listing_actions.rs`; Modify: `lib.rs`
-- Modify: `crates/vect-ui/src/listing_doc_view.rs` (`DocEvents { caret, anchor, action }`, заливка выделения, правая кнопка → `Response::context_menu`), `app.rs` (`ListingSel` на образ; обработчик `ListingAction`; `G`-диалог; хоткеи), `i18n.rs` (пункты меню: `MenuPseudocode`, `MenuGraph`, `MenuXrefsTo`, `MenuXrefsFrom`, `MenuRename`, `MenuComment`, `MenuGoto`, `MenuCopyAddr`, `MenuCopyLine`, `MenuCopySelection`, `MenuOpenHex`, `MenuMakeFunction`, `GotoTitle`, `GotoHint`, `ToastSelectionTooLarge`)
-- Test: `listing_select.rs`, `listing_actions.rs`
+**Статус (2026-09-22): покрыто L1b.** Виджет `egui_listing::listing` даёт всё это внутри —
+`Selection::Multi`, `context_menu: true`, `keyboard_nav: true`, `copy_to_clipboard: true` (см.
+`crates/vect-ui/src/listing_pane.rs::config`), `KeyMap::default()` (G/Ctrl+G, N, ;, X, Enter,
+Space, Esc, Alt+←/→, Ctrl+C, Ctrl+Shift+C, Ctrl+F, F3, Ctrl+A, M, H, Shift+H). События
+маршрутизирует `listing_pane::on_listing_frame`: `symbol_renamed → apply_rename`, `comment_edited
+→ view.set_comment + patch_line_comment`, `xrefs_shown → request_xrefs`, `follow_failed →
+status`, `find_requested → search_open`. Файлы `listing_select.rs`/`listing_actions.rs` не создавались.
+
+**Единственная дыра — F5 (Pseudocode) в keymap виджета не значится.** Правится в один заход: свой
+`KeyMap { pseudocode: ks(Modifiers::NONE, Key::F5), ..KeyMap::default() }` в `listing_pane::keymap()`
+и в `on_listing_frame` обработать событие `ev.pseudocode_requested` (если крейт даёт это событие;
+иначе — поймать `key_pressed(F5)` в `App::ui` и открыть C-панель самим). Плюс `Ctrl+X` для xrefs как
+альтернатива `X` — если владельцу нужно точно по плану IDA.
+
+**Files (original — outdated):** файлы ниже не понадобятся; оригинал плана оставлен как ссылка.
+- ~~Create: `crates/vect-ui/src/listing_select.rs`, `crates/vect-ui/src/listing_actions.rs`~~
+- **F5-remainder:** `crates/vect-ui/src/listing_pane.rs::keymap()` — свой хоткей + обработка события в `on_listing_frame`.
 
 **Interfaces:**
 - `pub struct Selection { pub caret: Pos, pub anchor: Option<Pos> }`; `Selection::range(&self) -> (Pos, Pos)`;
@@ -2322,11 +2376,22 @@ EOF
 
 ### Task B9: Комментарии и «создать функцию здесь» — в проекте, с undo
 
+**Статус (2026-09-22): комментарии частично, «создать функцию» — нет.**
+- Пользователь редактирует комментарий (виджет через ; в keymap → `ev.comment_edited` →
+  `listing_pane::on_listing_frame` → `view.set_comment` + `doc.patch_line_comment`) — **только
+  in-memory**: `ViewState::comments: BTreeMap<(u64, u64), String>`. При закрытии образа/сессии
+  теряются, в `.vectre` **не сохраняются** (в отличие от переименования, которое сохраняется
+  `apply_rename` → `Project::rename_function`).
+- «Создать функцию здесь» (`P` в IDA) не реализована ни в keymap, ни в `Project`, ни в
+  `queries::functions`.
+
 **Files:**
 - Modify: `crates/vect-project/src/lib.rs` (таблицы `comments`, `user_functions`; `set_comment`, `comments_of`, `add_user_function`, `user_functions_of`; undo-записи), тесты `crates/vect-project/tests/*`
-- Modify: `crates/vect-db/src/lib.rs` (`ImageInput.user_seeds: Arc<[u64]>` LOW; `set_user_seeds`), `queries.rs::functions` (семена += `user_seeds`), тест `crates/vect-db/tests/user_seeds_test.rs`
-- Modify: `crates/vect-ui/src/worker.rs` (`Job::SetComment`, `Job::AddUserFunction` → проект + `Msg::CommentSet`/`Msg::UserFunctionAdded`; `Opened` получает `set_user_seeds` перед пересчётом `functions_of`), `view.rs` (`comments`, `set_comment`), `app.rs` (`;`-диалог = rename-диалог с другим заголовком; `P` → job), `build_chunk` (хвостовой `Comment`-токен из `comments`)
-- Test: `vect-project`, `vect-db`, `vect-ui`
+- Modify: `crates/vect-db/src/lib.rs` (`ImageInput.user_seeds: Arc<[u64]>` LOW; `set_user_seeds`), `queries.rs::functions` (семена += `user_seeds` — рядом с C3/C4-семенами), тест `crates/vect-db/tests/user_seeds_test.rs`
+- Modify: `crates/vect-ui/src/worker.rs` (`Job::SetComment` → `Project::set_comment` → `Msg::CommentSet`; `Job::AddUserFunction` → `Project::add_user_function` + `set_user_seeds` перед следующим `functions_of`)
+- Modify: `crates/vect-ui/src/listing_pane.rs::on_listing_frame` — на `ev.comment_edited` отправлять `Job::SetComment` (сейчас пишет только в `view`).
+- Modify: `crates/vect-ui/src/app.rs` — `P` хоткей / пункт меню «Make function»; при открытии проекта — загрузить комментарии и user-functions из `.vectre` в `view.comments` и `db.set_user_seeds`.
+- Test: `vect-project` (round-trip комментария и user-функции), `vect-db` (`user_seeds` попадают в `functions()`), `vect-ui` (`ev.comment_edited` → `Job::SetComment`).
 
 **Interfaces:**
 - `Project::set_comment(image_id, rva, text: Option<&str>) -> Result<()>` (`None` — удалить), `Project::comments(image_id) -> Result<BTreeMap<u64, String>>`; `Project::add_user_function(image_id, rva) -> Result<()>`, `Project::user_functions(image_id) -> Result<Vec<u64>>`; обе операции — в undo (`Project::undo` откатывает).
@@ -2384,9 +2449,14 @@ EOF
 
 ### Task B7: Столбец стрелок переходов (последняя; переносится, если не успевает)
 
-**Files:**
-- Modify: `crates/vect-ui/src/listing_doc_view.rs` (`ARROWS_W = 24.0`, `paint_arcs(painter, rows, arcs)`), `worker.rs` (`Line::Insn` получает `jump: Option<u64>` — цель `jmp/jcc` внутри функции)
-- Test: `listing_doc_view.rs` (`arc_lanes` — чистая раскладка: пересекающиеся дуги в разных колонках, ≤ 4)
+**Статус (2026-09-22): полностью покрыто L1b.** Данные — `ListingDoc::arrows_in(range) →
+Vec<JumpArrow>` (`crates/vect-ui/src/listing_doc.rs:399`); отдаются виджету через
+`ListingSource::line_arrows` (`crates/vect-ui/src/listing_source.rs:106`); виджет сам делает
+`assign_lanes_into` (лимит полос через `cfg.arrow_lanes`) и `draw_arrows` (`egui-listing/src/widget.rs:303, 429`).
+
+**Files (original — outdated):**
+- ~~Modify: `crates/vect-ui/src/listing_doc_view.rs` (`ARROWS_W = 24.0`, `paint_arcs(painter, rows, arcs)`), `worker.rs` (`Line::Insn` получает `jump: Option<u64>`)~~ — заменено виджетным ренделером.
+- Follow-up (не блокер): в `listing_pane::config` поднять `arrow_lanes` (умолчание крейта) если владельцу мало полос.
 
 - [ ] Тест раскладки дуг → реализация → снимок на lua → commit
 ```bash
@@ -2396,6 +2466,63 @@ feat(ui): jump arcs in a left column of the listing, up to four lanes
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 EOF
 ```
+
+---
+
+### Optimization backlog (2026-09-22, вне обязательного ida-parity)
+
+Найдено при аудите — не блокеры, но конкретные ручки, которые стоит покрутить, когда стадия
+закроется. Каждый пункт — маленький, тестируемый, независимый.
+
+- **C6 — 10 dangling на `vectre.exe`.** `xtask functions-audit target/release/vectre.exe`
+  показывает 10 адресов в одном соседстве `.rdata` (все начинаются с `0x140164_6A0..F0`,
+  паддинг всегда есть — реальные функции). Скорее всего — виртуальные методы за таблицей,
+  которая не в `.rdata` секции, а в `.data.rel.ro`/`.rodata` (или таблица не выровнена так,
+  как ждёт `data_pointer_seeds`). Проверить: (a) снять фильтр по имени секции, посмотреть,
+  из какого диапазона указатели; (b) если из `.data` — расширить фильтр или добавить sweep
+  «указатели в исполняемое в любой не-code секции, если предшествует паддинг». Ожидание:
+  dangling → 0.
+- **5 real PDB функций потеряны на lua-x64-O2** (после C4, recall 99.4%). `chain_parent`
+  когда-то возвращает Some, а адрес всё-таки — начало функции. Найти какие 5 (сравнить
+  `functions()` до и после C4 по diff адресов) и посмотреть их unwind chain руками; при
+  необходимости — уточнить `is_chunk`: фрагмент = `chain_parent.is_some()` **и** адрес не
+  внутри тела родителя (`[parent.begin, parent.end)`). Если внутри — считать родителем той
+  же, а точку — не сеять; если ВНЕ (POGO-переезд) — тоже фрагмент, тоже не сеять. Это как
+  сейчас, но добавить `is_code`-подтверждение через `sane_function` перед выкидыванием
+  адреса из семян. Ожидание: recall lua-x64-O2 → 100 %.
+- **`functions()` детект прогресса streaming'ом.** Сейчас `discover_functions` возвращает
+  `Vec<u64>` целиком; heartbeat отдаёт только счётчик. Вариант: канал `Sender<u64>` в
+  `DiscoveryProgress` — открывать перед `functions_of`, читать в UI-поток, наливать
+  `view.set_functions_partial(image_id, addrs)` инкрементально до финального `Msg::Functions`.
+  Плюс — pdata-seeded «первые 800» функций видны в vtable через ~10 мс после открытия, до
+  завершения data-sweep. Пруф-of-concept: перед D3.
+- **`Image::seed_entries()` кэшировать по `image_id`.** Сейчас `queries::functions` зовёт
+  `image.seed_entries()` при каждом запросе (`&[SeedEntry]` — дешёвый borrow), но
+  `chain_parent` внутри `bounds_of_pe` бегает по каждой директории заново на каждое открытие
+  проекта. `Image::open` уже кладёт `seeds`/`bounds` в поле, так что здесь всё в порядке; но
+  проверить, что `bounds_of_pe` действительно один раз на образ вызывается (grep дал 2
+  вызова — `open_pe` и `open_minidump_path`; они на разных путях, по одному на образ).
+- **`sample_tabs::sync` за кадр перебирает `images`.** `images` обычно 1–5 штук — O(n²)
+  сравнение с `by_iid`-мапой нестрашно. Но при мультитабе × автосинке 60 FPS это лишняя
+  работа. `rebuilt_gen` в `ViewState` (или `images.len()` + хэш последнего id) — sync
+  выполнять только на изменении.
+- **`heartbeat` частота.** 500 мс — компромисс, но на маленьких бинарях (< 1 сек discovery)
+  heartbeat даёт лишний Progress и потом стирается финальным. Порог: не слать первое
+  сообщение раньше 200 мс от старта.
+- **`egui-tabs` трапеции + drag-reorder.** Обновление крейта b3e6e20 привезло трапеции, но
+  `ViewState::reorder_images` мы получаем через ordering — проверить, что при drag-reorder
+  вкладок ordering в `ViewState` действительно синхронизируется на следующий кадр (тест +
+  визуал).
+- **`.vectre` overlay: single-writer worker очередь.** B9 требует, чтобы user-comment и
+  user-function записывались через воркер (не UI). Уже есть `Job::RenameFunction` — добавить
+  `Job::SetComment` и `Job::AddUserFunction` в ту же очередь. Undo — `Project::begin_change` /
+  `commit`, тест round-trip.
+- **`egui-listing::TokenClass::String` подстановка.** После B6 передавать `strings:
+  &BTreeMap<u64, StrEntry>` в `line_build::tokens_for_insn`; проверить, что виджет
+  корректно рендерит `String`-токен с ссылкой на строку (не как plain address).
+
+Приоритет для follow-up: C6 (простой win: 10 real functions) → D2 (frame_ms, узнаём где
+болит) → streaming discovery (при желании) → остальное.
 
 ---
 
