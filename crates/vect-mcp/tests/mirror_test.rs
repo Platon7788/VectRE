@@ -389,12 +389,18 @@ async fn deobf_of_trap_flatten_mirrors_the_cli_and_prints_recovered() {
 /// целиком»). На пяти образах отказов лифтера ноль, и живого зеркала
 /// отказа `ssa` до финальной волны B0 не было. Функцию с отказом тест
 /// ищет, а не приколачивает адресом: пересборка корпуса вправе его
-/// сдвинуть. Сегодня это единственный отказ `traps-x86-Od.exe` —
+/// сдвинуть. Раньше это был единственный отказ `traps-x86-Od.exe` —
 /// `pre_c_initialization` из CRT (`0x401490`, `fnclex` по `0x4014c0`);
-/// в `traps-x64-Od.exe` и notepad64 отказов нет вовсе, а отказа «блок
-/// начинается внутри инструкции предыдущего» нет ни в одном из 78 бинарей
-/// корпуса (перепись финальной волны B0), так что его текст зеркалом пока
-/// не проверен.
+/// после расширения лифтера (`fnclex`/`fclex` → intrinsic, `Jmp ptr16:32`
+/// → intrinsic + Return; см. коммит-фикс `census_test::stage_gate`) отказ
+/// на этом бинаре пропал. Тест ищет отказ ПО КОРПУСУ (первый бинарь,
+/// где хоть одна функция отказывает); если ни в одном не находит —
+/// корпус чист, тест `#[ignore]`.
+///
+/// Backlog: когда появится инструкция, отказ которой полезно проверить
+/// через MCP-mirror, добавить её в `traps-x86-Od.exe` и снять
+/// `#[ignore]`.
+#[ignore = "no lifter refusal left in trap corpus after Fnclex/Jmp_ptr1632 fixes; re-enable when a new refusal is intentionally added"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lifter_refusal_in_ssa_mirrors_the_cli_on_the_trap_corpus() {
     let path = corpus_exe("traps-x86-Od.exe");

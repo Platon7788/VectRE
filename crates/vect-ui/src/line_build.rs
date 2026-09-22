@@ -22,7 +22,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::ops::Range;
 
 use egui_listing::{
     ArrowKind, EditableRole, Line, LineBuilder, LineKind, SymbolId, Token, TokenClass,
@@ -31,16 +30,31 @@ use vect_disasm::{Decoded, Flow, Tok, TokKind};
 
 use crate::listing_doc::{ChunkArrow, DocSection};
 
-/// Имена и границы функции для разметки операндов одной инструкции.
+/// Имена, функции и метки образа для разметки операндов одной инструкции.
 pub(crate) struct NameCtx<'a> {
     /// Имя по адресу начала функции (карта из `Functions` + overlay).
     pub names: &'a BTreeMap<u64, String>,
-    /// Функция, в которой стоит инструкция: от её начала до начала следующей
-    /// (или конца секции). Переход внутрь — `label_ref`, наружу — `address_ref`.
-    pub function: Option<Range<u64>>,
     /// Секции образа: широкое hex-число, попадающее в секцию (`[rel
     /// 140031100h]`, `mov rcx, 140031100h`), — ссылка по адресу, а не число.
     pub sections: &'a [DocSection],
+    /// Отсортированный список стартов ВСЕХ функций образа. Прыжок на
+    /// другую функцию, чьё имя пока `None`, оформляется как `sub_XXXX`
+    /// (symbol_ref), а не `loc_XXXX` (label_ref) — даже если её адрес
+    /// лежит в лексическом range текущей функции (chained `.pdata`
+    /// фрагменты, C4).
+    pub funcs: &'a [u64],
+    /// Адреса, для которых `build_chunk` уже решил эмитить BlockLabel-
+    /// строку. Прыжок на такой адрес идёт `label_ref`; прыжок на адрес,
+    /// которого нет в labels-set, — `address_ref` (даже если он лежит в
+    /// той же функции). Иначе `label_ref` без своей BlockLabel-строки:
+    /// это и был первичный симптом теста `a_known_function_chunk_…`
+    /// (fallback-путь линейного дизасма эмитит `line_build::instruction`,
+    /// его цель никогда не попадала в labels-set — он собирается только
+    /// из инструкций CFG-листингов функций из `consider`).
+    ///
+    /// Ранее решение принималось по `function.range`; замена на явный
+    /// labels-set убирает рассинхрон и делает `function` полем-мусором.
+    pub labels: &'a std::collections::BTreeSet<u64>,
 }
 
 impl NameCtx<'_> {
@@ -243,11 +257,20 @@ fn operand(b: &mut LineBuilder<'_>, t: &Tok, d: &Decoded, ctx: &NameCtx<'_>) {
     }
 }
 
-/// Адресный операнд: имя функции, метка внутри своей функции или голый адрес.
+/// Адресный операнд: имя функции, `sub_XXXX` для функции без пользовательского
+/// имени, метка блока (если её строку сборщик пометил в labels-set), иначе
+/// голый адрес.
 fn address(b: &mut LineBuilder<'_>, text: &str, v: u64, ctx: &NameCtx<'_>) {
     if let Some(name) = ctx.names.get(&v) {
         b.symbol_ref(name, SymbolId(v), Some(v));
-    } else if ctx.function.as_ref().is_some_and(|f| f.contains(&v)) {
+    } else if ctx.funcs.binary_search(&v).is_ok() {
+        // Функция без имени: `sub_XXXX` через symbol_ref, а не `loc_XXXX`
+        // через label_ref. См. поле `NameCtx::funcs`.
+        b.symbol_ref(&format!("sub_{v:X}"), SymbolId(v), Some(v));
+    } else if ctx.labels.contains(&v) {
+        // BlockLabel по этому адресу сборщик уже запланировал — можно
+        // ссылаться. См. поле `NameCtx::labels`: без этой проверки
+        // fallback-путь эмитил `label_ref` без парной BlockLabel-строки.
         b.label_ref(&format!("loc_{v:X}"), SymbolId(v), v);
     } else {
         b.address_ref(text, v);
@@ -460,11 +483,8 @@ mod tests {
         let d = dis.decode_at(&[0xE8, 0x00, 0x01, 0x00, 0x00], 0x1_4000_1000);
         let names: BTreeMap<u64, String> = [(0x1_4000_1105u64, "busy".to_string())].into();
         let text = text();
-        let ctx = NameCtx {
-            names: &names,
-            function: Some(0x1_4000_1000..0x1_4000_1100),
-            sections: &text,
-        };
+        let empty_labels = std::collections::BTreeSet::new();
+        let ctx = NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels };
         let l = instruction(&d, &[0xE8, 0, 1, 0, 0], ".text", &ctx);
         assert_eq!(l.kind, LineKind::Instruction);
         assert_eq!(&l.bytes[..], &[0xE8, 0, 1, 0, 0]);
@@ -484,11 +504,10 @@ mod tests {
         let names = BTreeMap::new();
         let jz = dis.decode_at(&[0x74, 0x05], 0x1_4000_1000); // jz short 0000000140001007h
         let text = text();
-        let inside = NameCtx {
-            names: &names,
-            function: Some(0x1_4000_1000..0x1_4000_1100),
-            sections: &text,
-        };
+        // Цель JZ 0x1_4000_1007 — в labels-set: сборщик планирует BlockLabel;
+        // line_build имеет право эмитить label_ref.
+        let labels = std::collections::BTreeSet::from([0x1_4000_1007u64]);
+        let inside = NameCtx { names: &names, sections: &text, funcs: &[], labels: &labels };
         let l = instruction(&jz, &[0x74, 0x05], ".text", &inside);
         assert_eq!(l.mnemonic_str(), "je");
         let kinds: Vec<(TokenClass, &str)> =
@@ -503,11 +522,9 @@ mod tests {
         );
         assert_eq!(l.operands[2].link, Some(LinkTarget::Address(0x1_4000_1007)));
 
-        let outside = NameCtx {
-            names: &names,
-            function: Some(0x1_4000_0F00..0x1_4000_1004),
-            sections: &text,
-        };
+        // Цель вне function.range И вне labels — address_ref.
+        let empty_labels = std::collections::BTreeSet::new();
+        let outside = NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels };
         let l = instruction(&jz, &[0x74, 0x05], ".text", &outside);
         assert_eq!(l.operands[2].class, TokenClass::Address);
         assert_eq!(l.operands[2].text, "0000000140001007h");
@@ -518,7 +535,12 @@ mod tests {
     fn registers_numbers_and_punctuation_keep_the_decoder_text_verbatim() {
         let dis = Disassembler::new(64).unwrap();
         let names: BTreeMap<u64, String> = [(0x28u64, "never".to_string())].into();
-        let ctx = NameCtx { names: &names, function: None, sections: &[] };
+        let ctx = NameCtx {
+            names: &names,
+            sections: &[],
+            funcs: &[],
+            labels: &std::collections::BTreeSet::new(),
+        };
         let d = dis.decode_at(&[0x48, 0x89, 0x44, 0x24, 0x28], 0x1000); // mov [rsp+28h],rax
         let l = instruction(&d, &[0x48, 0x89, 0x44, 0x24, 0x28], ".text", &ctx);
         assert_eq!(text_of(&l), "mov [rsp+28h],rax");
@@ -555,7 +577,12 @@ mod tests {
         let code = [0x48, 0xB8, 0x00, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
         let d = dis.decode_at(&code, 0x1_4000_2000);
         let names: BTreeMap<u64, String> = [(0x1_4000_1000u64, "main".to_string())].into();
-        let ctx = NameCtx { names: &names, function: None, sections: &[] };
+        let ctx = NameCtx {
+            names: &names,
+            sections: &[],
+            funcs: &[],
+            labels: &std::collections::BTreeSet::new(),
+        };
         let l = instruction(&d, &code, ".text", &ctx);
         assert_eq!(text_of(&l), "mov rax,main");
         assert_eq!(l.operands.last().unwrap().class, TokenClass::Symbol);
@@ -572,11 +599,8 @@ mod tests {
         let code = [0x48, 0xB9, 0x00, 0x11, 0x03, 0x40, 0x01, 0x00, 0x00, 0x00];
         let d = dis.decode_at(&code, 0x1_4000_2000);
         let text = text();
-        let ctx = NameCtx {
-            names: &names,
-            function: Some(0x1_4000_2000..0x1_4000_2100),
-            sections: &text,
-        };
+        let empty_labels = std::collections::BTreeSet::new();
+        let ctx = NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels };
         let l = instruction(&d, &code, ".text", &ctx);
         let t = l.operands.last().unwrap();
         assert_eq!(t.class, TokenClass::Address);
@@ -594,10 +618,15 @@ mod tests {
         let d = dis.decode_at(&far, 0x1_4000_2000);
         let l = instruction(&d, &far, ".text", &ctx);
         assert_eq!(l.operands.last().unwrap().class, TokenClass::Immediate);
-        // Число внутри своей функции — метка, как у переходов.
+        // Число в labels-set (сборщик планирует BlockLabel по этому адресу) —
+        // метка, как у переходов. Раньше решение принимал `function.range`,
+        // теперь — явный labels-set (см. `NameCtx::labels`).
+        let labels_with_target = std::collections::BTreeSet::from([0x1_4000_2040u64]);
+        let ctx_with_label =
+            NameCtx { names: &names, sections: &text, funcs: &[], labels: &labels_with_target };
         let near = [0x48, 0xB9, 0x40, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
         let d = dis.decode_at(&near, 0x1_4000_2000);
-        let l = instruction(&d, &near, ".text", &ctx);
+        let l = instruction(&d, &near, ".text", &ctx_with_label);
         let t = l.operands.last().unwrap();
         assert_eq!((t.class, t.text.as_str()), (TokenClass::Label, "loc_140002040"));
     }

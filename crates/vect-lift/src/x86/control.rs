@@ -17,16 +17,45 @@ impl super::X86Lifter {
         let sp = Varnode::reg(32, ptr);
 
         match insn.mnemonic() {
-            Mnemonic::Jmp => match transfer_target(&mut e, insn, ptr)? {
-                Target::Static(addr) => {
-                    e.push(Op::new(OpCode::Branch, &[Varnode::constant(addr, 8)]));
-                    Ok(())
+            Mnemonic::Jmp => {
+                use iced_x86::OpKind;
+                // Дальний jmp `seg:off` — смена режима (Mode16 ↔ Mode32).
+                // Модель регистров сегмента у нас плоская; полноценная
+                // поддержка mode-switch — в очереди Remu (H2). Здесь именуем
+                // инструкцию: интринсик с `(selector, offset)` в качестве
+                // входов, следом `Return` — CFG видит выход и не пытается
+                // следовать за 32-битным смещением как за near-адресом
+                // (что было бы молчаливо неверным ответом). Без этого
+                // ветви `Mnemonic::Jmp` дальний вариант отказывался в
+                // `transfer_target`, и census (`SysWOW64\\notepad.exe` в
+                // новых Win11-обновлениях) видел `refused > 0`.
+                if matches!(insn.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32) {
+                    let sel = Varnode::constant(u64::from(insn.far_branch_selector()), 2);
+                    let (off_val, off_size) = match insn.op0_kind() {
+                        OpKind::FarBranch16 => (u64::from(insn.far_branch16()), 2),
+                        _ => (u64::from(insn.far_branch32()), 4),
+                    };
+                    let off = Varnode::constant(off_val, off_size);
+                    e.push(Op::new(
+                        OpCode::Intrinsic(vect_ir::IntrinsicId(insn.code() as u32)),
+                        &[sel, off],
+                    ));
+                    // Return-маркер без осмысленной цели: CFG-построитель
+                    // читает его как «функция здесь заканчивается».
+                    e.push(Op::new(OpCode::Return, &[Varnode::constant(0, ptr)]));
+                    return Ok(());
                 }
-                Target::Computed(vn) => {
-                    e.push(Op::new(OpCode::BranchInd, &[vn]));
-                    Ok(())
+                match transfer_target(&mut e, insn, ptr)? {
+                    Target::Static(addr) => {
+                        e.push(Op::new(OpCode::Branch, &[Varnode::constant(addr, 8)]));
+                        Ok(())
+                    }
+                    Target::Computed(vn) => {
+                        e.push(Op::new(OpCode::BranchInd, &[vn]));
+                        Ok(())
+                    }
                 }
-            },
+            }
             Mnemonic::Call => {
                 // Адрес возврата ложится на стек перед передачей управления.
                 // Шаг — у декодера: у ближнего вызова он совпадает с
