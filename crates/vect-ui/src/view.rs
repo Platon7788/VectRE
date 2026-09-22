@@ -377,6 +377,38 @@ impl ViewState {
         self.snapshots_version = self.snapshots_version.wrapping_add(1);
     }
 
+    /// Forcibly invalidate snapshot / navigator caches — used when the
+    /// backing `.vectre` file was rewritten by another writer (e.g. an
+    /// MCP tool running in a separate process). Every listing chunk,
+    /// nav-map and function-row cache is next-rebuild-from-scratch after
+    /// this call, so an operator sees the new names and comments on the
+    /// very next paint. Bumps `snapshots_version` for **every** currently
+    /// open image, so image-scoped caches (functions_version) also miss.
+    pub fn invalidate_all_snapshots(&mut self) {
+        self.touch_map();
+        // Bumping every image's `functions_version` — a project reload
+        // could have renamed functions we currently show.
+        let ids: Vec<u64> = self.images.iter().map(|img| img.image_id).collect();
+        for id in ids {
+            self.touch_functions(id);
+        }
+    }
+
+    /// Drop the entire in-memory overlay (project rename map). The caller
+    /// typically follows this with a fresh insertion pass from disk. Pair
+    /// with [`invalidate_all_snapshots`] so listings redraw with the new
+    /// names.
+    pub fn clear_overlay(&mut self) {
+        self.overlay.clear();
+    }
+
+    /// Drop cached per-image comments. Same pattern as [`clear_overlay`]:
+    /// the caller reloads from `Project::comments` afterwards.
+    pub fn clear_comments(&mut self) {
+        self.comments.clear();
+        self.pending_comments.clear();
+    }
+
     /// Версия строк функций образа (см. поле). `0`, пока строк не было.
     pub fn functions_version(&self, image_id: u64) -> u64 {
         self.functions_version.get(&image_id).copied().unwrap_or(0)

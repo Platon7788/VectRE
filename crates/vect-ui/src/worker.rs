@@ -93,6 +93,13 @@ pub enum Job {
         image_id: u64,
         index: vect_project::FunctionIndex,
     },
+    /// Re-read the project overlay (names + comments) from disk without
+    /// closing images. Used when a peer writer (MCP tool in another
+    /// process) may have added or renamed something. Cheap: it reads two
+    /// small tables from the redb file. Result: `Msg::ProjectOverlayReloaded`.
+    ReloadProjectOverlay {
+        project: PathBuf,
+    },
     Snapshot {
         image_id: u64,
         addr: u64,
@@ -176,6 +183,19 @@ pub enum Msg {
         /// B9a: комментарии проекта, `(image_id, rva) → text`. Пусто, если
         /// таблица `comments` в `.vectre` ещё не заведена (проекты до B9a).
         comments: BTreeMap<(u64, u64), String>,
+    },
+    /// Response to [`Job::ReloadProjectOverlay`]. Same shape as the
+    /// overlay/comments halves of `OpenedProject`, minus the images
+    /// (the UI keeps every open tab intact while it swaps the maps).
+    ProjectOverlayReloaded {
+        path: PathBuf,
+        overlay: BTreeMap<(u64, u64), String>,
+        comments: BTreeMap<(u64, u64), String>,
+    },
+    /// The overlay reload failed — carries the disk-side error verbatim
+    /// so the UI can surface it in a toast without inventing text.
+    ProjectOverlayFailed {
+        err: String,
     },
     OpenedScratch {
         image: ImageTab,
@@ -375,6 +395,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
             }
         }
         Job::PersistFunctionIndex { .. } => JobPriority::Low,
+        Job::ReloadProjectOverlay { .. } => JobPriority::High,
         Job::Search { .. }
         | Job::LoadCatalog { .. }
         | Job::LoadStrings { .. }
@@ -739,6 +760,12 @@ fn handle_job(
             }
             Msg::FunctionIndexSaved { image_id }
         }
+        Job::ReloadProjectOverlay { project } => match reload_project_overlay(&project) {
+            Ok((overlay, comments)) => {
+                Msg::ProjectOverlayReloaded { path: project, overlay, comments }
+            }
+            Err(err) => Msg::ProjectOverlayFailed { err },
+        },
         Job::Snapshot {
             image_id,
             addr,
@@ -869,6 +896,7 @@ enum PanicFallback {
     CatalogFailed { image_id: u64 },
     StringsFailed { image_id: u64 },
     FunctionIndexSaved { image_id: u64 },
+    OverlayReloadFailed,
 }
 
 /// Баннер документа (B5): шапка из `Comment`-строк над первой секцией —
@@ -1676,6 +1704,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::PersistFunctionIndex { image_id, .. } => {
             PanicFallback::FunctionIndexSaved { image_id: *image_id }
         }
+        Job::ReloadProjectOverlay { .. } => PanicFallback::OverlayReloadFailed,
         Job::Snapshot { image_id, rva, .. } => {
             PanicFallback::Failed { image_id: *image_id, rva: Some(*rva) }
         }
@@ -1721,6 +1750,7 @@ impl PanicFallback {
             Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
             Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
             Self::FunctionIndexSaved { image_id } => Msg::FunctionIndexSaved { image_id },
+            Self::OverlayReloadFailed => Msg::ProjectOverlayFailed { err },
         }
     }
 }
@@ -1769,6 +1799,21 @@ fn open_path(path: &Path) -> Msg {
             Err(err) => Msg::OpenFailed { err },
         }
     }
+}
+
+/// One (image_id, rva) → text map, keyed by the same tuple both the
+/// overlay (names) and the comments journal use.
+type OverlayMap = BTreeMap<(u64, u64), String>;
+
+/// Read just the overlay tables (`names`, `comments`) of an open project
+/// so the UI can refresh what an external writer (an MCP tool in another
+/// process, a hand-edit) changed since the tab was opened. Cheap: two
+/// redb reads and no image parsing.
+fn reload_project_overlay(path: &Path) -> Result<(OverlayMap, OverlayMap), String> {
+    let project = Project::open(path).map_err(|e| e.to_string())?;
+    let overlay = project.names().map_err(|e| e.to_string())?;
+    let comments = project.comments().map_err(|e| e.to_string())?;
+    Ok((overlay, comments))
 }
 
 fn open_project_msg(path: &Path) -> Result<Msg, String> {

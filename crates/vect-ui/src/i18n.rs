@@ -279,6 +279,15 @@ pub enum Key {
     PaneStrings,
     AutoanalyzePause,
     AutoanalyzeResume,
+    /// Явное сохранение: кнопка в шапке пула и tooltip'ы.
+    SaveNow,
+    SaveNoProject,
+    SaveDone,
+    /// Пере-чтение overlay проекта (rename/comment писал другой процесс).
+    ReloadFromDisk,
+    ReloadNoProject,
+    ReloadDone,
+    ReloadFailed,
     StatusSample,
     StatusRenameSessionOnly,
     RenameTitle,
@@ -501,6 +510,13 @@ impl Key {
         Self::PaneStrings,
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
+        Self::SaveNow,
+        Self::SaveNoProject,
+        Self::SaveDone,
+        Self::ReloadFromDisk,
+        Self::ReloadNoProject,
+        Self::ReloadDone,
+        Self::ReloadFailed,
         Self::StatusSample,
         Self::StatusRenameSessionOnly,
         Self::RenameTitle,
@@ -794,6 +810,21 @@ impl Key {
             Self::PaneStrings => ("Строки", "Strings"),
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
+            Self::SaveNow => ("Сохранить сейчас (Ctrl+S)", "Save now (Ctrl+S)"),
+            Self::SaveNoProject => {
+                ("Проект не открыт — сохранять некуда", "No project is open — nothing to save to")
+            }
+            Self::SaveDone => ("Проект сохранён", "Project saved"),
+            Self::ReloadFromDisk => {
+                ("Перечитать имена и комментарии (Ctrl+R)", "Reload names and comments (Ctrl+R)")
+            }
+            Self::ReloadNoProject => {
+                ("Проект не открыт — читать нечего", "No project is open — nothing to reload")
+            }
+            Self::ReloadDone => {
+                ("Overlay проекта обновлён с диска", "Project overlay refreshed from disk")
+            }
+            Self::ReloadFailed => ("Не удалось перечитать overlay", "Overlay reload failed"),
             Self::StatusSample => ("образец:", "cur.sample:"),
             Self::StatusRenameSessionOnly => (
                 "Имя действует до закрытия: проект не открыт",
@@ -896,7 +927,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 210);
+        assert_eq!(Key::ALL.len(), 217);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

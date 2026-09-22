@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vect_disasm::{Disassembler, Flow};
 use vect_ir::Cfg;
 
@@ -278,6 +278,32 @@ pub(crate) fn data_pointer_seeds(
     already_found: &FxHashSet<u64>,
     already_rejected: &FxHashSet<u64>,
 ) -> Vec<u64> {
+    // Проход 1: собираем счётчики упоминаний. Одна цель, упомянутая двумя
+    // и более слотами данных, — vtable/dispatch-table pattern (RTTI, Rust
+    // `&[fn]`, MSVC vtable): даже если её пролог нестандартный (thunk,
+    // `xor eax,eax; ret`, `sub rsp,imm32` без REX-префикса и т.п.),
+    // множественная ссылка снаружи — сильный сигнал, что это функция.
+    let mut refs: FxHashMap<u64, u32> = FxHashMap::default();
+    for (start, end) in code.data_ranges() {
+        let mut slot = start;
+        while let Some(next) = slot.checked_add(ptr as u64) {
+            if next > end {
+                break;
+            }
+            if let Some(value) = read_pointer(code, slot, ptr)
+                && value != 0
+                && code.is_executable(value)
+            {
+                *refs.entry(value).or_insert(0) += 1;
+            }
+            slot = next;
+        }
+    }
+    // Проход 2: пропускаем кандидатов через фильтры. Одиночный указатель
+    // — полный набор (пролог обязателен, чтобы не подхватить середины
+    // функций). Ссылка ≥2 раз — послабление: пролог можно не проверять,
+    // остаются `sane_function` (валидный CFG без пересечений блоков) и
+    // `looks_like_code` (первые байты не текст и не таблица указателей).
     let mut out: Vec<u64> = Vec::new();
     let mut seen: FxHashSet<u64> = FxHashSet::default();
     for (start, end) in code.data_ranges() {
@@ -293,7 +319,8 @@ pub(crate) fn data_pointer_seeds(
                 && !already_found.contains(&value)
                 && !already_rejected.contains(&value)
                 && starts_like_a_function(code, value, bounds)
-                && starts_with_prologue(code, value, dis.bits())
+                && (starts_with_prologue(code, value, dis.bits())
+                    || refs.get(&value).copied().unwrap_or(0) >= 2)
                 && looks_like_code(code, dis, value)
                 && sane_function(code, dis, value)
             {

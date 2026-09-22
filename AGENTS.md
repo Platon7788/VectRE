@@ -1,15 +1,40 @@
 # VectRE
 
 ## Stack
-Rust
+Rust 2024 (edition 2024, rust-toolchain 1.98+). Salsa 2026 for the
+incremental DB, egui 0.36 (`eframe` + wgpu-glow) for the shell, redb
+for the `.vectre` project journal. Two binaries: `vectre` (GUI + CLI)
+and `vectre-mcp` (MCP server). See [README.md](README.md) for the
+one-page overview and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md)
+for the architecture.
 
 ## Build & test
-- `cargo test` — the crate you changed (`-p <crate>`) rather than the whole workspace when it is large
-- `cargo clippy --all-targets` — warnings are treated as work, not noise
+- `cargo test -p <crate>` — target the crate you changed; workspace-wide
+  runs are slow and mostly redundant with the specialised gates in
+  `vect-db/tests/*_gate.rs`.
+- `cargo clippy --workspace -- -D warnings` — clean before pushing.
+- **Never** `cargo fmt --all` — it rewrites the sibling path-deps
+  (`../remu64`, `../egui-custom-mods`) that are not rustfmt-clean under
+  their own config. Use `cargo fmt --check` at workspace root, or
+  `cargo fmt -p <crate>` for one crate.
+- Gate suites (`corpus_gate`, `oracle_mode64/32`, `frame_gate`,
+  `structure_gate`, `high_gate`, `oracle3_gate`, mirror tests in
+  `vect-mcp`) protect specific invariants — run the one that covers
+  your change before opening a PR.
 
 ## Layout
-- `crates` — workspace members
-- `docs` — documentation
+- `crates/` — 17 workspace members, one responsibility each
+  (see the crate table in `docs/VectRE-Concept-v2.4.md`)
+- `xtask/` — housekeeping tools (`functions-audit`, `ghidra`)
+- `docs/` — architecture, MCP reference, stage journals
+- `corpus/` — MSVC-built test binaries + PDB truth for `corpus_gate`
+
+## External dependencies (live path-deps, do not pin)
+- `../remu64` — real emulator; source of truth for oracle gates
+- `../egui-custom-mods` — reusable egui widgets (vtable / vtree / tabs /
+  window / modal / listing / theme-kit). Feedback goes into
+  `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`; do **not** edit the
+  crate itself from VectRE.
 
 ## Conventions
 Learned in this workspace — these came from real corrections, not guesses.

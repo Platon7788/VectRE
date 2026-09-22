@@ -1,10 +1,30 @@
 # VectRE
 
+Full contributor guide lives in [AGENTS.md](AGENTS.md); this file is
+picked up by Claude Code / Claude Desktop specifically, so it stays
+short and points there.
+
 ## Stack
-Not detected from marker files — add it here.
+Rust 2024, Salsa 2026, egui 0.36, redb. Two bins: `vectre`, `vectre-mcp`.
+See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md).
 
 ## Build & test
-- Add the commands you actually run before calling work done.
+- `cargo test -p <crate>` — the crate you touched; workspace-wide runs
+  are slow and redundant with `vect-db/tests/*_gate.rs`.
+- `cargo clippy --workspace -- -D warnings`.
+- **Never `cargo fmt --all`** — it rewrites sibling path-deps
+  (`../remu64`, `../egui-custom-mods`). Use `cargo fmt --check` at
+  workspace root, or `cargo fmt -p <crate>` scoped.
+- Before pushing: run the gate that covers your change
+  (`corpus_gate` for discovery, `oracle_mode64/32` for lifter, `mirror_test`
+  for MCP, `structure_gate` / `frame_gate` / `high_gate` for the decomp
+  pipeline).
+
+## Do not
+- Edit `../remu64` or `../egui-custom-mods` from this workspace. Feedback
+  for the latter goes into `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`.
+- Create sibling worktrees (`../VectRE-a2`). Branch in place.
+- Save auto-notes / plan docs unless the user asked for them.
 
 ## This project has an xflow brain
 

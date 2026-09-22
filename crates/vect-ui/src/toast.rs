@@ -11,6 +11,8 @@ const MAX_TOASTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
+    /// Non-error confirmation (e.g. "Project saved") — palette `ok` tint.
+    Info,
     Warn,
     Error,
 }
@@ -38,6 +40,12 @@ impl ToastState {
         let text = text.into();
         tracing::warn!(%text, "toast");
         self.push(ToastLevel::Warn, text);
+    }
+
+    pub fn push_info(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        tracing::info!(%text, "toast");
+        self.push(ToastLevel::Info, text);
     }
 
     fn push(&mut self, level: ToastLevel, text: String) {
@@ -76,6 +84,7 @@ impl ToastState {
                     let (fill, fg) = match toast.level {
                         ToastLevel::Error => (tokens.danger.to_color32(), tokens.ink.to_color32()),
                         ToastLevel::Warn => (tokens.warn.to_color32(), tokens.ink.to_color32()),
+                        ToastLevel::Info => (tokens.ok.to_color32(), tokens.ink.to_color32()),
                     };
                     let resp = Frame::new()
                         .fill(fill)

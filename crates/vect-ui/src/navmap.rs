@@ -91,6 +91,14 @@ impl NavMap {
         &self.bands
     }
 
+    /// Секции, из которых собран навигатор — тот же срез, что передан в
+    /// [`NavMap::new`]. Нужен рисующему коду, чтобы связать `Band.section`
+    /// с именем/диапазоном и, например, покрасить упакованные секции
+    /// (`MapStatus::Packed`) поверх статусов функций.
+    pub fn sections(&self) -> &[NavSection] {
+        &self.sections
+    }
+
     /// Колонка, в которую попадает адрес, или `None` вне всех секций.
     pub fn column_of(&self, addr: u64) -> Option<u32> {
         let band = self.bands.iter().find(|b| {
@@ -175,11 +183,17 @@ impl NavCache {
     }
 }
 
-fn worst(a: MapStatus, b: MapStatus) -> MapStatus {
+pub fn worst(a: MapStatus, b: MapStatus) -> MapStatus {
     fn rank(s: MapStatus) -> u8 {
+        // Higher rank = louder signal, wins on collision. Packed always
+        // wins over Ready (the section, not one function, is the point);
+        // Loading wins over everything so an in-flight snapshot never
+        // shows as Failed/Suspicious while it is still running.
         match s {
-            MapStatus::Loading => 4,
-            MapStatus::Failed => 3,
+            MapStatus::Loading => 6,
+            MapStatus::Failed => 5,
+            MapStatus::Suspicious => 4,
+            MapStatus::Packed => 3,
             MapStatus::Unknown => 2,
             MapStatus::Ready => 1,
             MapStatus::Empty => 0,

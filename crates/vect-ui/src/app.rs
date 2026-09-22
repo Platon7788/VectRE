@@ -802,7 +802,7 @@ impl App {
         if ui.ctx().text_edit_focused() {
             return;
         }
-        let (f2, f3, f4, f5, f6, ctrl_f) = ui.ctx().input(|i| {
+        let (f2, f3, f4, f5, f6, ctrl_f, ctrl_s, ctrl_r) = ui.ctx().input(|i| {
             (
                 i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::F3),
@@ -810,6 +810,8 @@ impl App {
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::F6),
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
+                i.key_pressed(egui::Key::S) && i.modifiers.command,
+                i.key_pressed(egui::Key::R) && i.modifiers.command,
             )
         });
         if self.view.current_tab().is_some() {
@@ -828,9 +830,15 @@ impl App {
             if f6 {
                 self.c_open = !self.c_open;
             }
+            if ctrl_s {
+                self.save_now();
+            }
         }
         if ctrl_f {
             self.search_open = true;
+        }
+        if ctrl_r {
+            self.reload_project_overlay();
         }
     }
 
@@ -2177,6 +2185,39 @@ impl App {
         }
     }
 
+    /// Explicit "Save now" — write the current tab's function index to the
+    /// open project. Comments and renames already persist through the
+    /// journal as the operator makes them; this call is for the function
+    /// index, which normally lands only when an autoanalyze pass finishes.
+    /// Surfaces a toast so the operator sees what actually happened —
+    /// silent success is worse than a warn, and this button is the one an
+    /// operator hits when they are worried something did not save.
+    fn save_now(&mut self) {
+        let loc = self.locale();
+        let Some(id) = self.view.current_tab() else {
+            return;
+        };
+        if self.view.project_path().is_none() {
+            self.toasts.push_warn(loc.t(Key::SaveNoProject));
+            return;
+        }
+        self.persist_function_index(id);
+        self.toasts.push_info(loc.t(Key::SaveDone));
+    }
+
+    /// Trigger a background reload of the project overlay (names +
+    /// comments). Cheap: two redb reads on the worker thread; the UI
+    /// applies the result in [`Msg::ProjectOverlayReloaded`] without
+    /// touching open tabs or snapshots.
+    fn reload_project_overlay(&mut self) {
+        let loc = self.locale();
+        let Some(path) = self.view.project_path().map(Path::to_path_buf) else {
+            self.toasts.push_warn(loc.t(Key::ReloadNoProject));
+            return;
+        };
+        self.worker.send(Job::ReloadProjectOverlay { project: path });
+    }
+
     fn persist_function_index(&mut self, image_id: u64) {
         let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
             return;
@@ -2556,6 +2597,10 @@ impl App {
 
                 // Пауза/продолжить автоанализ текущей вкладки — справа,
                 // только пока он идёт; у других вкладок — своя пауза.
+                // Рядом с ней — явная кнопка "Сохранить" (и Ctrl+S), чтобы
+                // журнал переименований/комментариев принудительно ушёл в
+                // `.vectre` даже если автосохранение выключено или мы ещё
+                // не дошли до конца autoanalyze.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let current = self.view.current_tab();
                     let aa_active = current.is_some_and(|id| self.aa_active(id));
@@ -2570,6 +2615,41 @@ impl App {
                         && let Some(id) = current
                     {
                         self.set_autoanalyze_paused(id, !paused);
+                    }
+                    // Explicit Save — active whenever a project is open.
+                    let save_active =
+                        enabled && self.view.project_path().is_some() && current.is_some();
+                    let save_tip = if self.view.project_path().is_some() {
+                        loc.t(Key::SaveNow)
+                    } else {
+                        loc.t(Key::SaveNoProject)
+                    };
+                    if crate::shell::tool_chip_icon(
+                        ui,
+                        egui_material_icons::icons::ICON_SAVE,
+                        false,
+                        save_active,
+                        save_tip,
+                    ) {
+                        self.save_now();
+                    }
+                    // Explicit Reload — picks up changes another writer
+                    // (an MCP tool in a separate process) made to the
+                    // project's names and comments while this UI was open.
+                    let reload_active = enabled && self.view.project_path().is_some();
+                    let reload_tip = if self.view.project_path().is_some() {
+                        loc.t(Key::ReloadFromDisk)
+                    } else {
+                        loc.t(Key::ReloadNoProject)
+                    };
+                    if crate::shell::tool_chip_icon(
+                        ui,
+                        egui_material_icons::icons::ICON_REFRESH,
+                        false,
+                        reload_active,
+                        reload_tip,
+                    ) {
+                        self.reload_project_overlay();
                     }
                 });
             });
@@ -2605,7 +2685,8 @@ impl App {
                 let key = NavKey { image_id, width, version: self.view.snapshots_version() };
                 let view = &self.view;
                 let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
-                    map.column_statuses(rows.iter().map(|r| {
+                    // Base pass: worst function status per column.
+                    let mut statuses = map.column_statuses(rows.iter().map(|r| {
                         let status = match view.snapshot_of(image_id, r.rva) {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
@@ -2613,7 +2694,26 @@ impl App {
                             Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
                         };
                         (r.addr, status)
-                    }))
+                    }));
+                    // Overlay pass: any band whose section name matches a
+                    // known packer / protector gets a Packed tint on every
+                    // column. Uses navmap's rank ladder — Packed wins over
+                    // Ready/Unknown/Empty, but Loading/Failed/Suspicious
+                    // stay loud so an operator still sees the alarms.
+                    for band in map.bands() {
+                        let name =
+                            map.sections().get(band.section).map(|s| s.name.as_str()).unwrap_or("");
+                        if !crate::analysis::is_packed_section(name) {
+                            continue;
+                        }
+                        for x in band.x0..band.x1 {
+                            if let Some(slot) = statuses.get_mut(x as usize) {
+                                *slot =
+                                    crate::navmap::worst(*slot, crate::analysis::MapStatus::Packed);
+                            }
+                        }
+                    }
+                    statuses
                 });
                 Some(entry)
             }
@@ -2802,6 +2902,35 @@ impl App {
                     self.view.push_image_ex(img, true);
                     self.activate_sample(id);
                 }
+            }
+            Msg::ProjectOverlayReloaded { path, overlay, comments } => {
+                // A peer writer (typically an MCP tool in another process)
+                // touched the project's names / comments; swap the maps in
+                // place — no tabs closed, no snapshots re-run beyond the
+                // cache miss that `invalidate_all_snapshots` forces.
+                let loc = self.locale();
+                let current_path = self.view.project_path().map(Path::to_path_buf);
+                if current_path.as_deref() != Some(path.as_path()) {
+                    tracing::info!(
+                        arrived = %path.display(),
+                        current = ?current_path.as_ref().map(|p| p.display()),
+                        "overlay reload ignored: project changed under it"
+                    );
+                    return;
+                }
+                self.view.clear_overlay();
+                self.view.clear_comments();
+                for ((id, rva), name) in &overlay {
+                    self.view.set_overlay_name(*id, *rva, name.clone());
+                }
+                self.view.queue_pending_comments(comments);
+                self.view.invalidate_all_snapshots();
+                self.invalidate_search();
+                self.toasts.push_info(loc.t(Key::ReloadDone));
+            }
+            Msg::ProjectOverlayFailed { err } => {
+                let loc = self.locale();
+                self.toasts.push_error(format!("{}: {err}", loc.t(Key::ReloadFailed)));
             }
             Msg::OpenedScratch { image } => {
                 self.analysis.finish();
@@ -3925,7 +4054,9 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::OpenFailed { .. }
         | Msg::AddedImage { .. }
         | Msg::RemovedImage { .. }
-        | Msg::ImageClosed { .. } => None,
+        | Msg::ImageClosed { .. }
+        | Msg::ProjectOverlayReloaded { .. }
+        | Msg::ProjectOverlayFailed { .. } => None,
     }
 }
 

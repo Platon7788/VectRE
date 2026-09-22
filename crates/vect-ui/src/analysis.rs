@@ -197,6 +197,12 @@ impl AnalysisState {
 }
 
 /// One cell on the idle function status map (under sample tabs).
+///
+/// Ranked (see `worst` in [`crate::navmap`]) so a column with several
+/// functions surfaces the most alarming state: a Loading job masks a
+/// Failed neighbour (still analysing), Failed masks Suspicious, and
+/// Packed always dominates plain Ready so an operator sees at a glance
+/// where an image's packer sections start and end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapStatus {
     /// Never opened / no snapshot yet.
@@ -207,8 +213,44 @@ pub enum MapStatus {
     Ready,
     /// Last snapshot failed (decomp / cfg / …).
     Failed,
+    /// Snapshot returned but flagged unusual results — e.g. lifter refusals
+    /// inside the function, opaque predicates or an unreachable-heavy CFG.
+    /// Not a hard failure, but the operator should look before trusting.
+    /// Not yet wired to a producer — call sites will land with the vect-
+    /// deobf snapshot integration (opaque / unflatten / VM heuristics).
+    #[allow(dead_code)]
+    Suspicious,
+    /// Column lies inside a section whose name matches a known packer /
+    /// protector (`UPX*`, `.aaz*` / Themida, `.vmp*` / VMProtect,
+    /// `.enigma*`, `.mpress*`, `.petite*`). Colour code says "here be
+    /// dragons" long before the lifter tries and refuses.
+    Packed,
     /// No function starts in this column at all (navigator only).
     Empty,
+}
+
+/// Section-name heuristic for [`MapStatus::Packed`]. Matches the well-known
+/// section markers used by common Windows packers and protectors:
+///
+/// - **UPX** → `UPX0`, `UPX1`, `UPX2`
+/// - **Themida** / WinLicense → `.aaz0` … `.aaz9`, `.themida`, `.taz*`
+/// - **VMProtect** → `.vmp0`, `.vmp1`, `.vmp2`
+/// - **Enigma** → `.enigma1`, `.enigma2`
+/// - **MPRESS** → `.MPRESS1`, `.MPRESS2`
+/// - **PECompact / Petite** → `pec*`, `.petite`
+/// - **ASPack / ASProtect** → `.aspack`, `.asprot*`, `.adata`
+///
+/// Comparison is case-insensitive because different packers ship both
+/// upper and lower spellings. The check is cheap enough (`starts_with`
+/// with tiny prefixes) to run per band on every navigator rebuild.
+#[must_use]
+pub fn is_packed_section(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "upx", ".aaz", ".themida", ".taz", ".vmp", ".enigma", ".mpress", ".pec", ".petite",
+        ".aspack", ".asprot", ".adata", ".nsp",
+    ];
+    PREFIXES.iter().any(|p| n.starts_with(p))
 }
 
 /// Drop filesystem paths from worker detail — the tab already shows name/path.
@@ -244,8 +286,11 @@ pub(crate) fn nav_inner_width(available: f32) -> u32 {
 }
 
 const NAV_PAD: f32 = 4.0;
-/// Высота полосы навигатора.
-const NAV_H: f32 = 24.0;
+/// Высота полосы навигатора. Увеличена на 2 px против прежних 24, чтобы
+/// разные семантические статусы (Packed / Suspicious / Failed / Loading)
+/// читались как самостоятельные цветовые ленты, а не как узкая полоска
+/// одного оттенка.
+const NAV_H: f32 = 26.0;
 /// Зазор над рабочей полосой: в него целиком помещается маркер текущего
 /// адреса (треугольник в 5 px над рамкой) — раньше его основание лежало
 /// на пиксель выше полосы, в соседнем ряду.
@@ -382,7 +427,16 @@ fn map_status_color(tokens: &Tokens, status: MapStatus, is_current: bool) -> egu
         MapStatus::Unknown => tokens.hair.to_color32(),
         MapStatus::Loading => tokens.accent.to_color32(),
         MapStatus::Ready => tokens.ok.to_color32(),
-        MapStatus::Failed => tokens.warn.to_color32(),
+        // Suspicious sits between Ready and Failed — a distinct amber
+        // read so an operator does not confuse "worth a second look"
+        // with "this exploded". `warn` in the palette is that amber.
+        MapStatus::Suspicious => tokens.warn.to_color32(),
+        // Failed is the strongest alarm — palette `danger` (red).
+        MapStatus::Failed => tokens.danger.to_color32(),
+        // Packer / protector sections — magenta, the industry cue in
+        // IDA and x64dbg for "not straight code" so an operator's eye
+        // finds them at a glance without reading section names.
+        MapStatus::Packed => egui::Color32::from_rgb(0xA0, 0x50, 0xE0),
         MapStatus::Empty => tokens.ground.to_color32(),
     };
     if is_current { tokens.hero_crest.to_color32() } else { base }
@@ -588,7 +642,7 @@ mod tests {
     /// клипом — у текста проверяется обрезанная часть; клип каждой фигуры —
     /// сама полоса, т.е. рисует `painter_at(rect)`.
     fn assert_inside(bar: egui::Rect, shapes: &[egui::epaint::ClippedShape], what: &str) {
-        assert_eq!(bar.height(), 24.0, "{what}: bar {bar:?}");
+        assert_eq!(bar.height(), NAV_H, "{what}: bar {bar:?}");
         let tolerant = bar.expand(0.5);
         for s in shapes {
             let r = s.shape.visual_bounding_rect();
