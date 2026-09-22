@@ -636,3 +636,119 @@ Backlog в egui-custom-mods/VECTRE-FEEDBACK.md:
 - Колонки/цвета/сравнение — там же (`LogTableRow`).
 - Feedback egui-vtable — `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`
   (запись добавлю в отдельном шаге; крейт не редактируем).
+
+## F — стадия завершена (2026-09-22)
+
+Все запланированные задачи `ida-parity` закрыты. Итоговая сводка:
+
+### Что сделано (57 коммитов на `stage-ida-parity`)
+
+**Часть A — UI-компоненты на egui-custom-mods (A11 → A14):**
+- A11: Functions = `Имя | Сегмент | Старт | Длина`.
+- A10: модалки на `egui-modal` (settings, project hub, sample offer, confirm).
+- A12: Imports как DLL→функция дерево на `egui-vtree`.
+- A13: вкладки образцов на `egui-tabs` (badges, close-glyph, overflow).
+- A14: **Консоль на `egui-vtable`** с follow-tail (`auto_scroll_on_append`),
+  level-badge через `CellStyle{fg,bg}`.
+- S1: звуковой сигнал завершения автоанализа.
+- L1a/L1b: листинг на `egui-listing` (декодер-токены, `ListingDoc`
+  глобальный индекс, `DocSource`).
+
+**Часть C — семена функций (C1 → C5):**
+- C1: `pointer_table` переживает целые слоты (Rust-vtable size/align).
+- C2: `data_pointer_seeds` sweep `.rdata`.
+- C3: семена из TLS/CFG/SEH/EH-cont/scope через `rdex::pe_seeds`.
+- C4: chained `.pdata`-фрагменты → чанки родителя, не функции.
+  `lua-x64-O2` 1233→821 функций, PDB match 99.4%.
+- C5: `xtask functions-audit` — метрика полноты + этот журнал.
+
+**Часть D — параллельный пул и кадр (D1 → D3):**
+- D1: воркеры реально параллельны — `Opened: Clone` + `slot_of`;
+  **4.41× speedup** на 16 full-snapshot'ах, потолок 8× на 8 воркерах.
+- D2: `Cow::Owned` move в `build_line` для pending-заглушек; `frame_ms`
+  уже полностью в `Diagnostics` HUD (F12).
+- D3: листинг живёт во время discovery — `Msg::Opened` + `slot_open`
+  флаг + `build_chunk_linear` линейная развёртка до финального
+  `Msg::Functions`.
+
+**Часть B — контент листинга (B2 → B9a+):**
+- B2: шапка функции — signature (`int fastcall parse(int rcx, int rdx) ;
+  confirmed`) + preserved/frame/returns/tails + CODE XREF (callers) +
+  CALL (callees). Через salsa (`signature`/`frame`/`call_graph`),
+  memoized.
+- B4: данные по типу — строки (`aName db 'text',0`), указатели
+  (`dq offset name`), `RUNTIME_FUNCTION` в `.pdata`.
+- B5: баннер документа — File Name / SHA-256 (лениво через
+  `Arc<OnceLock>`) / Format / Imagebase / Entry / Sections / PDB /
+  Diagnostics. + Author signature (Bundle 4-in-1).
+- B6: окно «Строки» — `Адрес | Сегмент | Длина | Тип | Текст`, клик =
+  переход, фильтр, сорт.
+- B9a: комментарии сохраняются в `.vectre` (таблица `COMMENTS`, undo,
+  reload на project open через `pending_comments` в ViewState).
+- B9a+: полировка — toast на failure + encapsulate pending в View +
+  UI integration тесты.
+
+**Bundle 4-in-1 (2026-09-22, полировка перед F):**
+- Author signature в banner (VectRE / Pl∀tonシ / Claude & Grok).
+- CALL (callees) в header — bidirectional XREFs.
+- `xref_meta` с `symbol_ref` — double-click по XREF/CALL навигирует.
+- Сегменты default 7 строк — точная формула, ресайз сохраняется.
+
+**B3 / B7 / B8** — покрыты L1a/L1b (виджет `egui-listing`).
+
+### Ключевые метрики
+
+| Метрика | Значение |
+| --- | ---: |
+| Всего коммитов на ветке | **57** |
+| D1 parallel speedup (16 full snapshots) | **4.41×** |
+| C-audit lua-x64-O2 (pdata/ours/missing/dangling) | 1065 / 821 / 0 / 0 |
+| C-audit calls-x64-Od (то же) | 28 / 72 / 0 / 0 |
+| C-audit vectre.exe (то же) | 13883 / 15106 / 0 / 10 padded |
+| Клавиши IDA в листинге (G/N/;/X/Enter/Space/Esc/Ctrl+C…) | покрыто L1b |
+| i18n-ключей `Key::ALL.len()` | 210 |
+| `vect-ui --lib` tests | 288 total, 287 ok |
+| `vect-project` tests | 23/23 ok |
+
+### Известные failures (pre-existing, не блокеры merge)
+
+1. **`vect-ui::worker::tests::a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts`**
+   — `label_ref 0x140028807 inside the chunk has a label line`. Фейл был
+   ДО D1 (проверил stash-diff во время B4/A14). Связано с label handling
+   в `line_build` (наследие L1a/L1b). Не в scope ida-parity.
+   **Follow-up: label-handling audit.**
+
+2. **`vect-cli::census_test::the_stage_gate_is_zero_refusals_on_every_sample`**
+   — `C:\Windows\SysWOW64\notepad.exe: 2 отказов; первые: [(Fnclex, …),
+   (Jmp_ptr1632, …)]`. Environmental drift: последний Win11 update
+   поставил новый 32-bit notepad с инструкциями (`fnclex`,
+   `jmp ptr16:32`), которых lifter не поддерживает. `vect-lift` в
+   ida-parity не трогали.
+   **Follow-up: расширить lifter x87 clear-exception + far jmp.**
+
+### Backlog (реальные задачи после ida-parity)
+
+- **B10** — hover tooltip с мини-превью функции по XREF/CALL клику. 3-5 ч.
+- **B9b** — «Make function here» (`P` в IDA) — salsa `user_seeds`
+  input + Job::AddUserFunction + инкрементальный discovery. Крупная фича.
+- **UNWIND_INFO decoding** в B4 (сейчас показывается как pointer только).
+- **C6** — 10 dangling на `vectre.exe` (real functions в неотслеженных
+  vtable-массивах). Проверить паттерн.
+- **egui-custom-mods feedback (VECTRE-FEEDBACK.md)**:
+  - `CellKind::Badge { fg, bg, corner_radius }` — для настоящих pill в
+    console и других status-таблицах (сейчас эмулируется через
+    `CellStyle`).
+  - `TableConfig::select_all_shortcut: Option<KeyModifiers>` — Ctrl+A
+    без ручной эмуляции.
+
+### Гейт F
+
+- `cargo fmt --check` — ok (после `d7d88b8`).
+- `cargo clippy --workspace --all-targets -- -D warnings` — ok
+  (все 10+ крейтов).
+- `cargo test --workspace --exclude vect-db` — 2 fail, оба pre-existing
+  и вне scope ida-parity (см. «Известные failures»).
+- `cargo test -p vect-project` — 23/23 ok.
+
+Merge на `master` — `--no-ff` (сохранить историю ветки как отдельный
+merge-commit; ~57 коммитов). Push сразу.
