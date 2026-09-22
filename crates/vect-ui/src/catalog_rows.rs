@@ -15,7 +15,7 @@ use egui_vtree::{NodeId, TreeArena, TreeNode, TreeState};
 use crate::i18n::{Key, Locale};
 use crate::shell::va_digits;
 use crate::theme::accent;
-use crate::view::{ExportRow, ImportRow, TypeRow};
+use crate::view::{ExportRow, ImportRow, StrRow, TypeRow};
 use crate::vtable::{cmp_ignore_ascii_case, dim_cell, filter_matches, hex_column};
 
 /// Колонки Импортов в новом порядке (первая — Имя, потому что
@@ -30,6 +30,12 @@ pub const EXP_COL_ORDINAL: usize = 2;
 /// Колонки Типов: Имя | Размер.
 pub const TYPE_COL_NAME: usize = 0;
 pub const TYPE_COL_SIZE: usize = 1;
+/// Колонки Строк: Адрес | Сегмент | Длина | Тип | Текст.
+pub const STR_COL_ADDR: usize = 0;
+pub const STR_COL_SEG: usize = 1;
+pub const STR_COL_LEN: usize = 2;
+pub const STR_COL_KIND: usize = 3;
+pub const STR_COL_TEXT: usize = 4;
 
 /// Ординалов больше пяти десятичных цифр не бывает (`u16`).
 const ORDINAL_DIGITS: usize = 5;
@@ -69,6 +75,18 @@ pub fn type_columns(loc: Locale) -> [ColumnDef; 2] {
     [
         ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(100.0).hideable(false),
         hex_column(loc.t(Key::ColSize), SIZE_DIGITS),
+    ]
+}
+
+/// Колонки Строк (B6): Адрес по разрядности, Сегмент, Длина (hex, до 8),
+/// Тип (ASCII/UTF-16), Текст — тянется до конца.
+pub fn string_columns(loc: Locale, bits: u32) -> [ColumnDef; 5] {
+    [
+        hex_column(loc.t(Key::ColAddr), va_digits(bits)),
+        ColumnDef::new(loc.t(Key::ColSegment)).min(70.0),
+        hex_column(loc.t(Key::ColLength), 6),
+        ColumnDef::new(loc.t(Key::ColKind)).min(60.0),
+        ColumnDef::new(loc.t(Key::ColText)).stretch(1.0).min(160.0).hideable(false),
     ]
 }
 
@@ -447,6 +465,77 @@ impl TableRow for TypeRow {
     /// `needle` — уже нормализован: имя или hex размер.
     fn matches(&self, needle: &str) -> bool {
         filter_matches(&self.name, needle) || filter_matches(&format!("{:x}", self.size), needle)
+    }
+}
+
+/// Строка Строк для таблицы (B6): ссылка на `StrRow`, разрядность образа
+/// для VA-колонки, локализованные подписи ASCII/UTF-16.
+pub struct StringsTableRow<'a> {
+    pub row: &'a StrRow,
+    pub bits: u32,
+    pub ascii_label: &'static str,
+    pub utf16_label: &'static str,
+}
+
+/// Строки образа для таблицы окна «Строки».
+#[must_use]
+pub fn string_rows<'a>(rows: &'a [StrRow], bits: u32, loc: Locale) -> Vec<StringsTableRow<'a>> {
+    let ascii_label = loc.t(Key::StringKindAscii);
+    let utf16_label = loc.t(Key::StringKindUtf16);
+    rows.iter().map(|row| StringsTableRow { row, bits, ascii_label, utf16_label }).collect()
+}
+
+impl StringsTableRow<'_> {
+    fn kind_label(&self) -> &'static str {
+        match self.row.kind {
+            vect_db::StringKind::Ascii => self.ascii_label,
+            vect_db::StringKind::Utf16 => self.utf16_label,
+        }
+    }
+}
+
+impl TableRow for StringsTableRow<'_> {
+    fn cell(&self, col: usize, out: &mut String) {
+        out.clear();
+        match col {
+            STR_COL_ADDR => {
+                let _ = write!(out, "{:0w$X}", self.row.addr, w = va_digits(self.bits));
+            }
+            STR_COL_SEG => out.push_str(&self.row.segment),
+            STR_COL_LEN => {
+                let _ = write!(out, "{:X}", self.row.len);
+            }
+            STR_COL_KIND => out.push_str(self.kind_label()),
+            STR_COL_TEXT => out.push_str(&self.row.text),
+            _ => {}
+        }
+    }
+
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        // Текст — «яркий» (без dim); остальное — приглушённое, как в других
+        // каталожных окнах.
+        if col == STR_COL_TEXT { None } else { dim_cell() }
+    }
+
+    /// Ничьи — по адресу: последовательное появление в секции.
+    fn compare(&self, other: &Self, col: usize) -> Ordering {
+        let (a, b) = (self.row, other.row);
+        let by_addr = a.addr.cmp(&b.addr);
+        match col {
+            STR_COL_SEG => cmp_ignore_ascii_case(&a.segment, &b.segment).then(by_addr),
+            STR_COL_LEN => a.len.cmp(&b.len).then(by_addr),
+            STR_COL_KIND => (a.kind as u8).cmp(&(b.kind as u8)).then(by_addr),
+            STR_COL_TEXT => cmp_ignore_ascii_case(&a.text, &b.text).then(by_addr),
+            _ => by_addr,
+        }
+    }
+
+    /// Фильтр по тексту, сегменту или hex-адресу.
+    fn matches(&self, needle: &str) -> bool {
+        let r = self.row;
+        filter_matches(&r.text, needle)
+            || filter_matches(&r.segment, needle)
+            || filter_matches(&format!("{:x}", r.addr), needle)
     }
 }
 

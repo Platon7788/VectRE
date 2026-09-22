@@ -42,7 +42,7 @@ use crate::sample_probe::SampleProbe;
 use crate::view::SCRATCH_IMAGE_ID;
 use crate::view::{
     CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
-    ListingInsn, LocalTypeKind, SearchHit, TypeRow, XrefRow, rva_of, scratch_image_id,
+    ListingInsn, LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
 
 pub struct Worker {
@@ -126,6 +126,12 @@ pub enum Job {
         image_id: u64,
         path: PathBuf,
         pdb: Option<PathBuf>,
+    },
+    /// B6: индекс строк образа. Слот воркера уже держит DB — переиспользуем
+    /// его `strings_of` (salsa memo), чтобы кэш пришёлся тому же образу, что
+    /// и `build_chunk` (аннотация строк в `.rdata`).
+    LoadStrings {
+        image_id: u64,
     },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
     RenameFunction {
@@ -254,6 +260,17 @@ pub enum Msg {
         image_id: u64,
         err: String,
     },
+    /// B6: строки образа. Считается на слоте воркера (`strings_of` salsa),
+    /// поэтому кэш переиспользуется с `build_chunk` (аннотация строк в
+    /// `.rdata`).
+    Strings {
+        image_id: u64,
+        rows: Vec<StrRow>,
+    },
+    StringsFailed {
+        image_id: u64,
+        err: String,
+    },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
     /// `arrows` — переходы инструкций чанка парами адресов; в номера строк
     /// их переводит документ.
@@ -338,7 +355,10 @@ pub fn job_priority(job: &Job) -> JobPriority {
             }
         }
         Job::PersistFunctionIndex { .. } => JobPriority::Low,
-        Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
+        Job::Search { .. }
+        | Job::LoadCatalog { .. }
+        | Job::LoadStrings { .. }
+        | Job::ProbeSample { .. } => JobPriority::Mid,
         Job::ListingChunk { .. } | Job::Xrefs { .. } | Job::RenameFunction { .. } => {
             JobPriority::High
         }
@@ -740,6 +760,36 @@ fn handle_job(
             },
             Err(err) => Msg::CatalogFailed { image_id, err },
         },
+        Job::LoadStrings { image_id } => match slot_of(opened, image_id) {
+            Some(slot) => {
+                let parsed = slot.img.parsed(&slot.db);
+                let ss = strings_of(&slot.db, slot.img);
+                let seg_of = |addr: u64| {
+                    parsed
+                        .sections()
+                        .iter()
+                        .find(|s| (s.start..s.end).contains(&addr))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default()
+                };
+                let rows: Vec<StrRow> = ss
+                    .iter()
+                    .map(|s| {
+                        let unit = if matches!(s.kind, StringKind::Utf16) { 2 } else { 1 };
+                        let len = (s.text.chars().count() as u64) * unit as u64;
+                        StrRow {
+                            addr: s.addr,
+                            segment: seg_of(s.addr),
+                            len,
+                            kind: s.kind,
+                            text: s.text.clone(),
+                        }
+                    })
+                    .collect();
+                Msg::Strings { image_id, rows }
+            }
+            None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
+        },
         Job::RenameFunction { project, image_id, rva, name } => {
             let result = Project::open(&project)
                 .and_then(|p| p.rename_function(image_id, rva, &name))
@@ -789,6 +839,7 @@ enum PanicFallback {
     Failed { image_id: u64, rva: Option<u64> },
     SearchFailed { image_id: u64, seq: u64 },
     CatalogFailed { image_id: u64 },
+    StringsFailed { image_id: u64 },
     FunctionIndexSaved { image_id: u64 },
 }
 
@@ -1560,6 +1611,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::SearchFailed { image_id: *image_id, seq: *seq }
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
+        Job::LoadStrings { image_id } => PanicFallback::StringsFailed { image_id: *image_id },
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
@@ -1589,6 +1641,7 @@ impl PanicFallback {
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
             Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
             Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
+            Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
             Self::FunctionIndexSaved { image_id } => Msg::FunctionIndexSaved { image_id },
         }
     }
@@ -3241,6 +3294,48 @@ mod tests {
         // клон делит storage через `Arc`, независимо от мьютекса.
         let parsed = cloned.img.parsed(&cloned.db);
         assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// B6: `Job::LoadStrings` возвращает `Msg::Strings` с непустым списком
+    /// строк для образа, у которого они есть; каждая строка имеет сегмент,
+    /// длину > 0 и текст. Салса-запрос `strings_of` мемоизирован — B4 уже
+    /// его пробовал, здесь он приходит из кэша.
+    #[test]
+    fn load_strings_returns_the_string_index_of_the_image() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        // Ждём Msg::Functions, чтобы слот был в карте воркера.
+        let _ =
+            recv_until(&worker, Duration::from_secs(60), |m| matches!(m, Msg::Functions { .. }))
+                .expect("functions");
+        worker.send(Job::LoadStrings { image_id: SCRATCH_IMAGE_ID });
+        let msg = recv_until(&worker, Duration::from_secs(60), |m| {
+            matches!(m, Msg::Strings { .. } | Msg::StringsFailed { .. })
+        })
+        .expect("strings");
+        let Msg::Strings { rows, .. } = msg else {
+            panic!("StringsFailed вместо Strings");
+        };
+        assert!(!rows.is_empty(), "в strings-корпусе должен быть непустой индекс строк");
+        // У всех строк ненулевая длина и непустой сегмент (все строки
+        // корпуса лежат в разбираемых секциях).
+        for r in &rows {
+            assert!(r.len > 0, "нулевая длина: {r:?}");
+            assert!(!r.segment.is_empty(), "пустой сегмент: {r:?}");
+            assert!(!r.text.is_empty(), "пустой текст: {r:?}");
+        }
     }
 
     /// B5: первый чанк первой секции открывается баннером документа —

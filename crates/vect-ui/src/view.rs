@@ -126,6 +126,19 @@ pub struct TypeRow {
     pub definition: String,
 }
 
+/// Строка окна «Строки» (B6): VA, сегмент, длина (в байтах), кодировка,
+/// текст. Получается из `vect_db::strings` (salsa memo), сегмент — имя секции,
+/// в которой лежит адрес.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrRow {
+    pub addr: u64,
+    pub segment: String,
+    /// Длина в БАЙТАХ (ASCII: chars, UTF-16: chars*2). Терминатор не входит.
+    pub len: u64,
+    pub kind: vect_db::StringKind,
+    pub text: String,
+}
+
 /// Кодовый xref текущей функции: имя + RVA. Данных (dw в .rdata) нет.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XrefRow {
@@ -332,6 +345,7 @@ pub struct ViewState {
     imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
     exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
     types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
+    strings: BTreeMap<u64, LoadState<Vec<StrRow>>>,
     /// Версия каталога образа (импорты, экспорты, типы): растёт на каждую
     /// загрузку, готовность и ошибку — таблицы каталожных окон пересобирают
     /// свой индекс только по ней.
@@ -463,6 +477,7 @@ impl ViewState {
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
+        self.strings.remove(&image_id);
         self.comments.remove(&image_id);
         if self.current_tab == Some(image_id) {
             self.current_tab = self.images.first().map(|img| img.image_id);
@@ -721,6 +736,36 @@ impl ViewState {
 
     pub fn types_of(&self, image_id: u64) -> Option<&LoadState<Vec<TypeRow>>> {
         self.types.get(&image_id)
+    }
+
+    /// B6: строки образа для окна «Строки» — своя LoadState-карта,
+    /// заполняется на `Msg::Strings` после `Job::LoadStrings`. Версия
+    /// (`catalog_version`) общая с импортами/экспортами/типами: таблица
+    /// пересчитывает индексы только при её изменении.
+    pub fn strings_of(&self, image_id: u64) -> Option<&LoadState<Vec<StrRow>>> {
+        self.strings.get(&image_id)
+    }
+
+    pub fn set_strings_loading(&mut self, image_id: u64) {
+        self.strings.insert(image_id, LoadState::Loading);
+        self.touch_catalog(image_id);
+    }
+
+    pub fn set_strings(&mut self, image_id: u64, rows: Vec<StrRow>) {
+        self.strings.insert(image_id, LoadState::Ready(rows));
+        self.touch_catalog(image_id);
+    }
+
+    pub fn set_strings_failed(&mut self, image_id: u64, err: impl Into<String>) {
+        self.strings.insert(image_id, LoadState::Failed(err.into()));
+        self.touch_catalog(image_id);
+    }
+
+    /// True, если для образа ещё не запрашивали строки — App диспатчит
+    /// `Job::LoadStrings` в этом случае, при первом открытии окна.
+    pub fn needs_strings_load(&self, image_id: u64) -> bool {
+        !self.strings.contains_key(&image_id)
+            && self.images.iter().any(|img| img.image_id == image_id)
     }
 
     pub fn current_imports(&self) -> Option<&LoadState<Vec<ImportRow>>> {

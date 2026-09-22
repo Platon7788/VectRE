@@ -211,6 +211,9 @@ pub struct App {
     import_filter: String,
     export_filter: String,
     type_filter: String,
+    /// Фильтр окна «Строки» (B6). Общий на все вкладки, как и у остальных
+    /// каталожных окон — переключение вкладки не сбрасывает.
+    strings_filter: String,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
@@ -332,6 +335,7 @@ impl App {
             import_filter: String::new(),
             export_filter: String::new(),
             type_filter: String::new(),
+            strings_filter: String::new(),
             image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
@@ -515,6 +519,7 @@ impl App {
 
         match self.nav.selected {
             NavItem::Workspace => self.analysis_shell(ui),
+            NavItem::Strings => self.show_strings_section(ui, tokens),
             item => self.nav_placeholder(ui, item),
         }
         self.show_settings(ui, tokens);
@@ -1747,6 +1752,42 @@ impl App {
         });
     }
 
+    /// Секция «Строки» (B6): fills central panel with the strings table.
+    /// Диспатчит `Job::LoadStrings` при первом показе, когда для текущего
+    /// образа ещё нет `ViewState::strings_of` — по маркеру `needs_strings_load`.
+    fn show_strings_section(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if let Some(id) = self.view.current_tab()
+            && self.view.needs_strings_load(id)
+            && self.view.is_slot_open(id)
+        {
+            self.view.set_strings_loading(id);
+            self.worker.send(Job::LoadStrings { image_id: id });
+        }
+        let cx = self.catalog_ctx();
+        let mut jump = None;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(cx.locale.t(Key::PaneStrings))
+                        .size(14.0)
+                        .color(vect_theme::NXT_DARK.ink.to_color32()),
+                );
+                ui.add_space(6.0);
+                jump = crate::tools::strings_pane(
+                    ui,
+                    &cx,
+                    &self.view,
+                    &mut self.strings_filter,
+                    &mut self.tables,
+                );
+            });
+        if let Some(addr) = jump {
+            self.jump_to_va(addr);
+        }
+    }
+
     fn nav_placeholder(&self, ui: &mut Ui, item: NavItem) {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
@@ -2919,6 +2960,12 @@ impl App {
             Msg::CatalogFailed { image_id, err } => {
                 self.view.set_catalog_failed(image_id, err);
             }
+            Msg::Strings { image_id, rows } => {
+                self.view.set_strings(image_id, rows);
+            }
+            Msg::StringsFailed { image_id, err } => {
+                self.view.set_strings_failed(image_id, err);
+            }
             Msg::ListingChunk { image_id, key, lines, arrows } => {
                 self.on_listing_chunk(image_id, key, lines, arrows);
             }
@@ -3844,6 +3891,8 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::FunctionIndexSaved { image_id }
         | Msg::Catalog { image_id, .. }
         | Msg::CatalogFailed { image_id, .. }
+        | Msg::Strings { image_id, .. }
+        | Msg::StringsFailed { image_id, .. }
         | Msg::ListingChunk { image_id, .. }
         | Msg::Renamed { image_id, .. }
         | Msg::ListingChunkFailed { image_id, .. }

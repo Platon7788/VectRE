@@ -276,6 +276,7 @@ pub enum Key {
     PaneImports,
     PaneExports,
     PaneLocalTypes,
+    PaneStrings,
     AutoanalyzePause,
     AutoanalyzeResume,
     StatusSample,
@@ -287,13 +288,21 @@ pub enum Key {
     ColIat,
     ColOrdinal,
     ColSize,
+    ColSegment,
+    ColLength,
+    ColKind,
+    ColText,
     TableFilterHint,
     ImportsEmpty,
     ExportsEmpty,
     TypesEmpty,
+    StringsEmpty,
     ImportsLoading,
     ExportsLoading,
     TypesLoading,
+    StringsLoading,
+    StringKindAscii,
+    StringKindUtf16,
     MainEntry,
     TypesDefEmpty,
     /// Статус: переход по ссылке листинга не удался (`{addr}` — адрес).
@@ -479,6 +488,7 @@ impl Key {
         Self::PaneImports,
         Self::PaneExports,
         Self::PaneLocalTypes,
+        Self::PaneStrings,
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
         Self::StatusSample,
@@ -490,13 +500,21 @@ impl Key {
         Self::ColIat,
         Self::ColOrdinal,
         Self::ColSize,
+        Self::ColSegment,
+        Self::ColLength,
+        Self::ColKind,
+        Self::ColText,
         Self::TableFilterHint,
         Self::ImportsEmpty,
         Self::ExportsEmpty,
         Self::TypesEmpty,
+        Self::StringsEmpty,
         Self::ImportsLoading,
         Self::ExportsLoading,
         Self::TypesLoading,
+        Self::StringsLoading,
+        Self::StringKindAscii,
+        Self::StringKindUtf16,
         Self::MainEntry,
         Self::TypesDefEmpty,
         Self::StatusFollowFailed,
@@ -757,6 +775,7 @@ impl Key {
             Self::PaneImports => ("Импорты", "Imports"),
             Self::PaneExports => ("Экспорты", "Exports"),
             Self::PaneLocalTypes => ("Локальные типы", "Local Types"),
+            Self::PaneStrings => ("Строки", "Strings"),
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
             Self::StatusSample => ("образец:", "cur.sample:"),
@@ -771,15 +790,23 @@ impl Key {
             Self::ColIat => ("IAT", "IAT"),
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
+            Self::ColSegment => ("СЕГМЕНТ", "SEGMENT"),
+            Self::ColLength => ("ДЛИНА", "LEN"),
+            Self::ColKind => ("ТИП", "KIND"),
+            Self::ColText => ("ТЕКСТ", "TEXT"),
             Self::TableFilterHint => ("фильтр…", "Filter"),
             Self::ImportsEmpty => ("Нет импортов", "No imports"),
             Self::ExportsEmpty => ("Нет экспортов", "No exports"),
             Self::TypesEmpty => {
                 ("Нет типов — нет PDB или арена пуста", "No types — no PDB or the arena is empty")
             }
+            Self::StringsEmpty => ("Нет строк", "No strings"),
             Self::ImportsLoading => ("чтение импортов…", "reading imports…"),
             Self::ExportsLoading => ("чтение экспортов…", "reading exports…"),
             Self::TypesLoading => ("чтение типов…", "reading types…"),
+            Self::StringsLoading => ("чтение строк…", "reading strings…"),
+            Self::StringKindAscii => ("ASCII", "ASCII"),
+            Self::StringKindUtf16 => ("UTF-16", "UTF-16"),
             Self::MainEntry => ("[main entry]", "[main entry]"),
             Self::TypesDefEmpty => ("Выберите тип", "Select a type"),
             Self::StatusFollowFailed => (
@@ -844,7 +871,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 195);
+        assert_eq!(Key::ALL.len(), 204);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

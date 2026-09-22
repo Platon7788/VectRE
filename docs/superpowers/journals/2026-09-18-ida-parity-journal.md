@@ -316,3 +316,68 @@ AMD64`/`Imagebase`/`Entry point`/`Sections`) + `.text` в списке секц�
 Ссылки:
 - `banner_lines` — `crates/vect-ui/src/worker.rs`.
 - `Opened.digest` — там же (`Arc<OnceLock<String>>` в структуре слота).
+
+## Часть B — B6 (2026-09-22): окно «Строки»
+
+Проблема: `NavItem::Strings` был placeholder'ом — клик по иконке
+показывал только заголовок. Индекс строк образа (`vect_db::strings`)
+уже существовал и использовался B4 для аннотации `.rdata`, но у
+аналитика не было списка «все строки образа с фильтром/сортировкой».
+
+Что сделано:
+- `view::StrRow { addr, segment, len, kind: vect_db::StringKind, text }` —
+  строка таблицы; длина в **байтах** (ASCII: chars, UTF-16: chars×2),
+  без терминатора.
+- `ViewState { strings: BTreeMap<u64, LoadState<Vec<StrRow>>> }` +
+  `strings_of` / `set_strings_loading` / `set_strings` /
+  `set_strings_failed` / `needs_strings_load`. Общий `catalog_version`
+  переиспользуется — таблица пересчитывает индексы только при его
+  изменении.
+- `Msg::Strings { image_id, rows }` + `Msg::StringsFailed`,
+  `Job::LoadStrings { image_id }` (Mid-priority, как LoadCatalog/Search).
+- Обработчик `Job::LoadStrings` в worker: `slot_of(opened, id) →
+  strings_of(&db, img)` (salsa memo, уже прогрето B4) → `StrRow`-список
+  с сегментом через `parsed.sections()` lookup → `Msg::Strings`.
+- `catalog_rows::{STR_COL_*, string_columns, StringsTableRow, string_rows}` —
+  колонки Адрес | Сегмент | Длина | Тип | Текст. Сорт по любой; фильтр
+  по тексту / сегменту / hex-адресу. Стиль: текст «яркий», остальное
+  приглушено (как в других каталожных окнах).
+- `ImageTables { strings: TableState }` — сортировка / выделение /
+  прокрутка своей у каждой вкладки, дефолт — по адресу восходящий.
+- `tools::strings_pane(ui, cx, view, filter, tables) -> Option<u64>` —
+  тело окна, возвращает VA для перехода при клике / Enter / dblclick.
+- `App::show_strings_section` — заполняет CentralPanel при
+  `NavItem::Strings` (без tool_window, как placeholder до этого): заголовок
+  `PaneStrings` + `strings_pane`; при переходе — `jump_to_va`. Дифферентно
+  от Импортов/Экспортов, которые открываются как tool_window через кнопки
+  в analysis_shell.
+- Ленивая загрузка: при первом показе секции, если `needs_strings_load(id)
+  && is_slot_open(id)` → диспатчим `Job::LoadStrings`. Слот-гейт `is_slot_open`
+  (D3) гарантирует, что воркер держит образ.
+
+Дизайн: строки — свойство образа (не проекта), живут рядом с
+импортами/экспортами/типами в ViewState LoadState-картах. Msg::Strings
+не пропускается в `recv_timeout` — тесту важен именно ответ строк.
+
+i18n: 9 новых ключей — `PaneStrings`, `StringsEmpty`, `StringsLoading`,
+`ColSegment`, `ColLength`, `ColKind`, `ColText`, `StringKindAscii`,
+`StringKindUtf16`.
+
+Тест `load_strings_returns_the_string_index_of_the_image` на
+`strings-x64-Od.exe`: `Job::LoadStrings → Msg::Strings` с непустыми
+rows; каждая — длина > 0, сегмент непустой, текст непустой.
+
+Пред-существующий фейл `a_known_function_chunk_…block_starts` — не
+связан с B6.
+
+Backlog:
+- Клавиатурная навигация по таблице → focus в листинг + подсветка
+  выбранной строки на её `Data`-строке.
+- Копирование текста строки в клипборд из контекстного меню.
+- Фильтр по типу (ASCII / UTF-16) через чипы над таблицей.
+
+Ссылки:
+- `Msg::Strings` / `Job::LoadStrings` / handler — `crates/vect-ui/src/worker.rs`.
+- `StrRow` + accessors — `crates/vect-ui/src/view.rs`.
+- `strings_pane` — `crates/vect-ui/src/tools.rs`.
+- `show_strings_section` — `crates/vect-ui/src/app.rs`.
