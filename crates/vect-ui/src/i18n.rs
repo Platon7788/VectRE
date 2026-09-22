@@ -314,6 +314,7 @@ pub enum Key {
     GraphStats,
     GraphDirection,
     GraphEdges,
+    GraphWheelZoom,
     StatusSample,
     StatusRenameSessionOnly,
     RenameTitle,
@@ -565,6 +566,7 @@ impl Key {
         Self::GraphStats,
         Self::GraphDirection,
         Self::GraphEdges,
+        Self::GraphWheelZoom,
         Self::StatusSample,
         Self::StatusRenameSessionOnly,
         Self::RenameTitle,
@@ -904,6 +906,7 @@ impl Key {
             Self::GraphStats => ("оверлей статистики", "stats overlay"),
             Self::GraphDirection => ("направление", "direction"),
             Self::GraphEdges => ("стиль рёбер", "edge style"),
+            Self::GraphWheelZoom => ("колесо ↔ zoom", "wheel ↔ zoom"),
             Self::StatusSample => ("образец:", "cur.sample:"),
             Self::StatusRenameSessionOnly => (
                 "Имя действует до закрытия: проект не открыт",
@@ -1006,7 +1009,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 239);
+        assert_eq!(Key::ALL.len(), 240);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

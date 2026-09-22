@@ -111,6 +111,11 @@ pub fn toolbar_ui(ui: &mut Ui, loc: Locale, cfg: &mut GraphConfig) -> ToolbarOut
         ui.checkbox(&mut cfg.dim_unrelated, loc.t(Key::GraphDim));
         ui.checkbox(&mut cfg.edge_labels, loc.t(Key::GraphLabels));
         ui.checkbox(&mut cfg.stats_overlay, loc.t(Key::GraphStats));
+        // «Колесо → zoom» (иначе колесо скроллит canvas, а zoom только
+        // на Ctrl+wheel). Дефолт `true` в наших пресетах, но пользователь
+        // видит флаг и может переключить.
+        ui.checkbox(&mut cfg.input.wheel_zooms, loc.t(Key::GraphWheelZoom))
+            .on_hover_text(loc.t(Key::GraphWheelZoom));
         egui::ComboBox::from_id_salt("graph_dir")
             .selected_text(match cfg.layout.direction {
                 Direction::TopDown => "↓",
