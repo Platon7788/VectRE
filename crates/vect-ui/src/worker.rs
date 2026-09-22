@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -170,6 +170,15 @@ pub enum Msg {
     ImageClosed {
         image_id: u64,
     },
+    /// Слот в карте воркера, discovery ещё идёт: UI может просить чанки
+    /// листинга — они соберутся линейной развёрткой (D3). `Msg::Functions`
+    /// придёт после и переключит документ на построение с заголовками.
+    Opened {
+        image_id: u64,
+        bits: u32,
+        base: u64,
+        entry: Option<u64>,
+    },
     Functions {
         image_id: u64,
         bits: u32,
@@ -280,6 +289,11 @@ struct Opened {
     img: ImageInput,
     path: String,
     bits: u32,
+    /// Discovery завершилась и `functions_of` больше не будет пересчитывать
+    /// (D3). Пока `false`, `build_chunk` идёт линейной развёрткой без
+    /// `functions_of` — тот блокируется в salsa на весь discovery в другом
+    /// потоке — и без заголовков функций (кроме entry).
+    functions_final: Arc<AtomicBool>,
 }
 
 /// Клон слота под кратким захватом мьютекса.
@@ -554,18 +568,48 @@ fn handle_job(
             let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                 let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
             };
+            let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
+                // D3: слот вставляем в карту сразу, до discovery, и тут же
+                // шлём `Msg::Opened`. `request_chunks` в UI снимает свои
+                // ворота по этому сообщению — линейная развёртка листинга
+                // видна через ~1 с после открытия, а не через минуты.
+                let bits = slot.bits;
+                opened.lock().expect("opened").insert(image_id, slot.clone());
+                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry });
+                wake();
+            };
+            let on_partial = |partial: &[FunctionRow]| {
+                let _ = msgs.send(Msg::FunctionsPartial {
+                    image_id,
+                    bits: 0,
+                    base: 0,
+                    entry: None,
+                    rows: partial.to_vec(),
+                });
+                wake();
+            };
             if let Some(project_path) = project.as_ref() {
                 match try_load_function_index(project_path, image_id) {
                     Ok(Some(cached)) => {
                         // Кэш экономит discovery, но не открытие: без `Opened`
                         // у воркера каждый снимок/чанк/поиск отвечал бы
                         // «image is not loaded» (8a9bb21).
-                        match open_slot(&path, pdb.as_deref()) {
-                            Ok(slot) => {
-                                opened.lock().expect("opened").insert(image_id, slot);
-                            }
+                        let slot = match open_slot(&path, pdb.as_deref()) {
+                            Ok(s) => s,
                             Err(err) => return Msg::Failed { image_id, rva: None, err },
-                        }
+                        };
+                        // Кэш = список функций уже финальный: клон в карте и
+                        // локальный клон делят Arc<AtomicBool>; поднимаем один
+                        // раз до вставки — build_chunk сразу пойдёт по полному
+                        // пути.
+                        slot.functions_final.store(true, Ordering::Relaxed);
+                        opened.lock().expect("opened").insert(image_id, slot);
+                        let _ = msgs.send(Msg::Opened {
+                            image_id,
+                            bits: cached.bits,
+                            base: cached.base,
+                            entry: cached.entry,
+                        });
                         let _ = emit_progress(
                             msgs,
                             &wake,
@@ -592,39 +636,25 @@ fn handle_job(
                             rows,
                         }
                     }
-                    Ok(None) | Err(_) => {
-                        match load_functions(
-                            &path,
-                            pdb.as_deref(),
-                            &overlay,
-                            task,
-                            msgs,
-                            &mut report,
-                            |partial| {
-                                let _ = msgs.send(Msg::FunctionsPartial {
-                                    image_id,
-                                    bits: 0,
-                                    base: 0,
-                                    entry: None,
-                                    rows: partial.to_vec(),
-                                });
-                                wake();
-                            },
-                        ) {
-                            Ok(loaded) => {
-                                let msg = Msg::Functions {
-                                    image_id,
-                                    bits: loaded.bits,
-                                    base: loaded.base,
-                                    entry: loaded.entry,
-                                    rows: loaded.rows,
-                                };
-                                opened.lock().expect("opened").insert(image_id, loaded.opened);
-                                msg
-                            }
-                            Err(err) => Msg::Failed { image_id, rva: None, err },
-                        }
-                    }
+                    Ok(None) | Err(_) => match load_functions(
+                        &path,
+                        pdb.as_deref(),
+                        &overlay,
+                        task,
+                        msgs,
+                        &mut report,
+                        on_slot_open,
+                        on_partial,
+                    ) {
+                        Ok(loaded) => Msg::Functions {
+                            image_id,
+                            bits: loaded.bits,
+                            base: loaded.base,
+                            entry: loaded.entry,
+                            rows: loaded.rows,
+                        },
+                        Err(err) => Msg::Failed { image_id, rva: None, err },
+                    },
                 }
             } else {
                 match load_functions(
@@ -634,28 +664,16 @@ fn handle_job(
                     task,
                     msgs,
                     &mut report,
-                    |partial| {
-                        let _ = msgs.send(Msg::FunctionsPartial {
-                            image_id,
-                            bits: 0,
-                            base: 0,
-                            entry: None,
-                            rows: partial.to_vec(),
-                        });
-                        wake();
-                    },
+                    on_slot_open,
+                    on_partial,
                 ) {
-                    Ok(loaded) => {
-                        let msg = Msg::Functions {
-                            image_id,
-                            bits: loaded.bits,
-                            base: loaded.base,
-                            entry: loaded.entry,
-                            rows: loaded.rows,
-                        };
-                        opened.lock().expect("opened").insert(image_id, loaded.opened);
-                        msg
-                    }
+                    Ok(loaded) => Msg::Functions {
+                        image_id,
+                        bits: loaded.bits,
+                        base: loaded.base,
+                        entry: loaded.entry,
+                        rows: loaded.rows,
+                    },
                     Err(err) => Msg::Failed { image_id, rva: None, err },
                 }
             }
@@ -765,6 +783,97 @@ enum PanicFallback {
     FunctionIndexSaved { image_id: u64 },
 }
 
+/// Линейная развёртка чанка до окончания discovery (D3): секции, точка
+/// входа, декодированные инструкции и данные — но без `functions_of` (он
+/// заблокировался бы на весь discovery в другом воркере), без заголовков
+/// функций, без label'ов из соседних чанков. Комментарии образа
+/// применяются как есть — пользователь мог оставить их до открытия.
+fn build_chunk_linear(
+    slot: &Opened,
+    key: u64,
+    comments: &BTreeMap<u64, String>,
+) -> (Vec<Line>, Vec<ChunkArrow>) {
+    let parsed = slot.img.parsed(&slot.db);
+    let sections = doc_sections(parsed);
+    let doc = ListingDoc::new(sections.clone(), String::new());
+    let Some((start, end)) = doc.chunk_range(key) else {
+        return (Vec::new(), Vec::new());
+    };
+    let entry = parsed.entry_point();
+    let dis = vect_db::queries::disassembler(slot.bits);
+    let names: BTreeMap<u64, String> = BTreeMap::new();
+    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
+    let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut arrows: Vec<ChunkArrow> = Vec::new();
+    let mut at = start;
+    while at < end {
+        for s in &sections {
+            if s.start == at {
+                lines.extend(line_build::section_banner(s));
+            }
+        }
+        if entry == Some(at) {
+            lines.push(line_build::function_header(at, "start", segment_of(at), true));
+        }
+        // Стоп до ближайшей границы: следующая секция, entry, конец чанка.
+        let mut stop = end;
+        if let Some(s) = sections.iter().map(|s| s.start).filter(|&x| x > at).min() {
+            stop = stop.min(s);
+        }
+        if let Some(e) = entry.filter(|&e| e > at) {
+            stop = stop.min(e);
+        }
+        let executable = section_of(at).is_some_and(|s| s.executable);
+        let want = usize::try_from(stop - at).unwrap_or(usize::MAX);
+        if executable {
+            let Some(bytes) = parsed
+                .bytes_at(at, want.min(dis.max_insn_len()))
+                .or_else(|| parsed.bytes_at(at, 1))
+            else {
+                lines.push(line_build::gap(at, stop, segment_of(at)));
+                at = stop;
+                continue;
+            };
+            let d = dis.decode_at(bytes, at);
+            let len = usize::from(d.len).clamp(1, bytes.len());
+            if at.saturating_add(len as u64) > stop {
+                let n = want.min(bytes.len());
+                lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
+                at = stop;
+            } else {
+                let ctx = NameCtx { names: &names, function: None, sections: &sections };
+                lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
+                arrows.extend(line_build::arrow_of(&d));
+                at = at.saturating_add(len as u64);
+            }
+        } else {
+            let n = want.min(16);
+            match parsed.bytes_at(at, n) {
+                Some(bytes) => {
+                    lines.push(line_build::data_row(at, bytes, segment_of(at)));
+                    at = at.saturating_add(n as u64);
+                }
+                None => {
+                    lines.push(line_build::gap(at, stop, segment_of(at)));
+                    at = stop;
+                }
+            }
+        }
+    }
+    if !comments.is_empty() {
+        for l in &mut lines {
+            if matches!(l.kind, LineKind::Instruction | LineKind::Data)
+                && let Some(text) = l.address.and_then(|a| comments.get(&a))
+            {
+                line_build::set_comment(l, text);
+            }
+        }
+    }
+    (lines, arrows)
+}
+
 /// Секции образа как их видит непрерывный листинг.
 pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
     image
@@ -800,6 +909,12 @@ fn build_chunk(
     names: &BTreeMap<u64, String>,
     comments: &BTreeMap<u64, String>,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
+    // D3: пока discovery в другом потоке, `functions_of` бы заблокировался
+    // в salsa на всё её время — линейная развёртка не зовёт его и не рисует
+    // заголовков функций, кроме entry.
+    if !slot.functions_final.load(Ordering::Relaxed) {
+        return build_chunk_linear(slot, key, comments);
+    }
     let parsed = slot.img.parsed(&slot.db);
     let sections = doc_sections(parsed);
     let doc = ListingDoc::new(sections.clone(), String::new());
@@ -1222,8 +1337,10 @@ fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
     }
 }
 
+/// Итог discovery: слот уже лежит в карте воркера (вставили в
+/// `on_slot_open`), здесь только то, что нужно для финального
+/// `Msg::Functions`.
 struct Loaded {
-    opened: Opened,
     rows: Vec<FunctionRow>,
     bits: u32,
     base: u64,
@@ -1300,18 +1417,21 @@ fn with_discovery_heartbeat<T>(
     out
 }
 
-fn load_functions<F, P>(
+#[allow(clippy::too_many_arguments)]
+fn load_functions<F, P, O>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
     task: AnalysisTask,
     msgs: &Sender<Msg>,
     report: &mut F,
+    on_slot_open: O,
     mut on_partial: P,
 ) -> Result<Loaded, String>
 where
     F: FnMut(AnalysisPhase, Option<f32>, String),
     P: FnMut(&[FunctionRow]),
+    O: FnOnce(&Opened, u64, Option<u64>),
 {
     let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
     let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
@@ -1334,6 +1454,11 @@ where
     let entry = parsed.entry_point();
     let n_sections = parsed.sections().len();
     let entry_bit = entry.map(|e| format!(", entry {e:X}")).unwrap_or_default();
+    // Слот со свежим `functions_final=false`: линейная развёртка (D3) уже
+    // может собирать чанки, пока salsa считает discovery.
+    let slot =
+        Opened { db, img, path: shown, bits, functions_final: Arc::new(AtomicBool::new(false)) };
+    on_slot_open(&slot, base, entry);
     report(
         AnalysisPhase::Functions,
         Some(0.40),
@@ -1343,11 +1468,13 @@ where
     // бинарях), фоновой поток раз в 500 мс читает счётчики
     // `DiscoveryProgress` и шлёт `Progress` с текущей стадией + числом
     // найденных функций, чтобы полоса «Функции» не выглядела застрявшей.
-    let found = with_discovery_heartbeat(msgs.clone(), task, || functions_of(&db, img).clone());
+    let found =
+        with_discovery_heartbeat(msgs.clone(), task, || functions_of(&slot.db, slot.img).clone());
+    let parsed = slot.img.parsed(&slot.db);
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
     report(AnalysisPhase::Symbols, Some(0.55), format!("naming {} functions", found.len()));
-    let pdb_names = pdb_names(&db, img);
+    let pdb_names = pdb_names(&slot.db, slot.img);
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
     // Каждые 64 строки vtable подхватывает новые — до этого было 128, но
     // на 14 000-функциональном образе это давало паузы по секунде между
@@ -1375,7 +1502,11 @@ where
             );
         }
     }
-    Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base, entry })
+    // Discovery закончилась — открываем ворота полноценной сборке чанков.
+    // Все клоны слота (в карте воркера, в pending ListingChunk-jobах) видят
+    // тот же Arc<AtomicBool>: следующий `build_chunk` пойдёт по полному пути.
+    slot.functions_final.store(true, Ordering::Relaxed);
+    Ok(Loaded { rows, bits, base, entry })
 }
 
 /// Открыть образ базой без discovery — для пути с кэшированным индексом.
@@ -1388,7 +1519,9 @@ fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Op
     let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
     let bits = img.parsed(&db).bits();
-    Ok(Opened { db, img, path: shown, bits })
+    // functions_final=false: discovery ещё не запускалась. Кэш-путь
+    // (`try_load_function_index`) сразу поднимает флаг у своего клона.
+    Ok(Opened { db, img, path: shown, bits, functions_final: Arc::new(AtomicBool::new(false)) })
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
@@ -1817,8 +1950,13 @@ mod tests {
                 // промежуточные пачки строк во время naming'а (после
                 // понижения `PARTIAL_EVERY` до 64 они прилетают на любом
                 // тестовом бинаре с 64+ функциями до финального
-                // `Msg::Functions`). Тесту важен финальный ответ.
-                if matches!(msg, Msg::Progress { .. } | Msg::FunctionsPartial { .. }) {
+                // `Msg::Functions`); `Opened` — D3-маркер, что слот в
+                // карте воркера (шлётся до финального `Msg::Functions`).
+                // Тесту важен финальный ответ.
+                if matches!(
+                    msg,
+                    Msg::Progress { .. } | Msg::FunctionsPartial { .. } | Msg::Opened { .. }
+                ) {
                     continue;
                 }
                 return Some(msg);
@@ -2700,6 +2838,63 @@ mod tests {
         // клон делит storage через `Arc`, независимо от мьютекса.
         let parsed = cloned.img.parsed(&cloned.db);
         assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// D3: `build_chunk` до окончания discovery идёт линейной развёрткой —
+    /// не зовёт `functions_of` (тот бы заблокировался на весь discovery в
+    /// другом потоке) и не рисует заголовков функций (кроме entry).
+    /// После поднятия `functions_final` тот же чанк собирается с
+    /// заголовками из `functions_of`.
+    #[test]
+    fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        assert!(
+            !slot.functions_final.load(Ordering::Relaxed),
+            "open_slot оставляет флаг сброшенным — discovery ещё не запускалась"
+        );
+
+        // Ключ чанка, покрывающего entry, — берём через `chunk_of_addr` на
+        // временном документе с секциями образа.
+        let entry = slot.img.parsed(&slot.db).entry_point().expect("calls-x64-Od has entry");
+        let key = ListingDoc::chunk_key(entry);
+
+        // Разогреваем счётчик исполнявшихся запросов — все запросы образа
+        // (парсинг, секции) уходят из take, дальше он ловит только новые.
+        let _ = slot.db.take_executed();
+
+        let (lines_linear, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+        assert!(!lines_linear.is_empty(), "линейная развёртка отдаёт строки");
+        let fn_headers_linear: usize =
+            lines_linear.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
+        // Ровно 0 или 1: entry-баннер, если entry попал в этот чанк, — но
+        // никаких «обычных» заголовков функций (их пока нет — flags=false).
+        assert!(
+            fn_headers_linear <= 1,
+            "линейная развёртка не должна вставлять заголовки, кроме entry: got {fn_headers_linear}"
+        );
+
+        // Проверяем, что `functions` salsa-запрос не исполнялся.
+        let executed = slot.db.take_executed();
+        assert!(
+            !executed.iter().any(|s| s.starts_with("functions(")),
+            "линейный путь не должен запускать `functions` в salsa: {executed:?}"
+        );
+
+        // Поднимаем флаг — та же карта, но теперь строим по полному пути.
+        slot.functions_final.store(true, Ordering::Relaxed);
+        let (lines_full, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+        let fn_headers_full: usize =
+            lines_full.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
+        assert!(
+            fn_headers_full > fn_headers_linear,
+            "полный путь должен добавить заголовки функций: linear={fn_headers_linear}, full={fn_headers_full}"
+        );
     }
 
     /// D1 бенч (opt-in, `--ignored --nocapture`): пул реально считает

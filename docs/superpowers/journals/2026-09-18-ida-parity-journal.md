@@ -104,3 +104,54 @@ per-phase (`ui_ms`/`tess_ms`/`gpu_ms`), гистограмма распреде�
 - `ListingSource::build_line` — `crates/vect-ui/src/listing_source.rs:74`.
 - `Diagnostics` — `crates/vect-ui/src/diag.rs:125`.
 - Хоткей F12 — `crates/vect-ui/src/event_loop.rs:293`.
+
+### D3 — листинг живёт во время discovery
+
+Проблема до D3: `Job::LoadFunctions` открывал слот и **сразу** гнал
+`functions_of` (минуты на `r_clmods.dll`, 28k функций, VMProtect). Слот
+попадал в `opened` только после финального `Msg::Functions`. Всё это время
+`ListingChunk` возвращал `image is not loaded`, документ показывал
+`computing` на каждом чанке. Пользователь видел пустоту, пока discovery
+считалась.
+
+Что сделано:
+- `Opened { functions_final: Arc<AtomicBool> }` — все клоны слота делят
+  один флаг: карта воркера, pending-jobы, снапшоты. Discovery поднимает
+  его один раз, после `functions_of` (в кэш-пути — сразу).
+- Новый `Msg::Opened { image_id, bits, base, entry }` — шлётся сразу после
+  `open_slot`, до запуска discovery. UI по нему включает `slot_open` и
+  разрешает `request_chunks`. Флажок `analysis_unlocked` остаётся: без
+  подтверждения пользователя чанки не идут.
+- `load_functions` разбит: коллбек `on_slot_open(&slot, base, entry)`
+  вставляет клон в карту воркера и шлёт `Msg::Opened` **до** `functions_of`.
+  После discovery: `functions_final.store(true)`, шлётся `Msg::Functions`.
+- `build_chunk` ветвится по флагу: линейная развёртка (`build_chunk_linear`)
+  не зовёт `functions_of` (он бы блокировался в salsa на весь discovery в
+  другом воркере — критично после D1) и не рисует заголовков функций, кроме
+  entry-баннера. После `Msg::Functions` документ очищается
+  (`doc.clear_chunks() + doc_requested.retain(!=id)`) и следующий кадр
+  перезапрашивает видимые чанки полным путём с заголовками.
+- `ViewState::slot_open: HashSet<u64>` (+`is_slot_open`/`mark_slot_open`/
+  `mark_slot_closed`) — заменяет `functions_final` в гейте `request_chunks`.
+  `remove_image_tab` чистит и его.
+- `recv_timeout` в тестах теперь пропускает `Msg::Opened`, как раньше
+  пропускал `Msg::Progress`/`Msg::FunctionsPartial` — для тестов финальный
+  ответ важен.
+
+Тест `build_chunk_before_discovery_shows_bytes_without_function_headers`
+подтверждает контракт: свежий `open_slot` → `build_chunk` даёт ≥ 1 строку,
+не более одного `FunctionHeader` (только entry), и `db.take_executed()` не
+содержит `functions(...)`. После `functions_final.store(true)` тот же чанк
+собирается с заголовками из `functions_of`.
+
+Ссылки:
+- `Opened.functions_final` — `crates/vect-ui/src/worker.rs`.
+- `Msg::Opened` — там же (перечень `Msg`).
+- `build_chunk_linear` — там же.
+- `ViewState::slot_open` — `crates/vect-ui/src/view.rs`.
+- `App::request_chunks` gate — `crates/vect-ui/src/app.rs`.
+
+Ручной замер (UI) — при следующем открытии `r_clmods.dll`: листинг должен
+появиться через ~1 с после открытия (парсинг PE), заголовки функций
+дорисоваться после «Функции [N/N]». До D3 — ничего до финала (минуты
+пустоты).

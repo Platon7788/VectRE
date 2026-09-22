@@ -321,6 +321,11 @@ pub struct ViewState {
     /// них не просим — образ ещё не открыт у воркера, и ответ был бы
     /// «image is not loaded» навсегда.
     functions_partial: HashSet<u64>,
+    /// Образы, чей слот воркер уже держит (пришёл `Msg::Opened`). D3:
+    /// `request_chunks` открывается по этому флагу, а не по финальному
+    /// `Msg::Functions`, — чанки листинга собираются линейной развёрткой,
+    /// пока discovery считается в фоне.
+    slot_open: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
@@ -452,6 +457,7 @@ impl ViewState {
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
         self.functions_partial.remove(&image_id);
+        self.slot_open.remove(&image_id);
         self.touch_map();
         self.touch_functions(image_id);
         self.imports.remove(&image_id);
@@ -906,6 +912,22 @@ impl ViewState {
     pub fn functions_final(&self, image_id: u64) -> bool {
         matches!(self.functions.get(&image_id), Some(LoadState::Ready(_)))
             && !self.functions_partial.contains(&image_id)
+    }
+
+    /// D3: слот воркера открыт (`Msg::Opened`), но discovery ещё может идти.
+    /// UI просит чанки листинга по этому флагу — построятся линейной
+    /// развёрткой; после `Msg::Functions` документ очищается и просит их
+    /// повторно с заголовками.
+    pub fn is_slot_open(&self, image_id: u64) -> bool {
+        self.slot_open.contains(&image_id)
+    }
+
+    pub fn mark_slot_open(&mut self, image_id: u64) {
+        self.slot_open.insert(image_id);
+    }
+
+    pub fn mark_slot_closed(&mut self, image_id: u64) {
+        self.slot_open.remove(&image_id);
     }
 
     pub fn needs_functions_load(&self, image_id: u64) -> bool {

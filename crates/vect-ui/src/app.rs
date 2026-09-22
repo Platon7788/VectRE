@@ -2007,9 +2007,10 @@ impl App {
     /// Запросить у воркера чанки, которых ещё не просили (с именами и
     /// комментариями образа).
     pub(crate) fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
-        // Воркер держит образ только после финального `Functions`; раньше
-        // каждый чанк вернулся бы «image is not loaded».
-        if !self.analysis_unlocked.contains(&image_id) || !self.view.functions_final(image_id) {
+        // D3: воркер держит слот сразу после `Msg::Opened` (до конца discovery);
+        // ранее ждали финального `Msg::Functions`, и `computing` висел
+        // минутами на упакованных образах.
+        if !self.analysis_unlocked.contains(&image_id) || !self.view.is_slot_open(image_id) {
             return;
         }
         let names = names_va(&self.view, image_id);
@@ -2817,6 +2818,15 @@ impl App {
                     }
                 }
             }
+            Msg::Opened { image_id, bits, base, entry } => {
+                // D3: слот воркера открыт — линейная развёртка листинга уже
+                // может строить чанки. Discovery ещё считается; финальный
+                // `Msg::Functions` очистит документ и попросит чанки заново
+                // с заголовками.
+                self.view.set_image_meta(image_id, bits, base);
+                self.image_entry.insert(image_id, entry);
+                self.view.mark_slot_open(image_id);
+            }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
@@ -2828,6 +2838,13 @@ impl App {
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
+                // D3: чанки, собранные линейной развёрткой, пересобираем с
+                // заголовками функций — документ забывает старые, следующий
+                // кадр перезапросит видимые.
+                if let Some(doc) = self.docs.get_mut(&image_id) {
+                    doc.clear_chunks();
+                }
+                self.doc_requested.retain(|(img, _)| *img != image_id);
                 if let Some(offer) = self.sample_offer.as_mut()
                     && offer.image_id == image_id
                 {
@@ -3831,6 +3848,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Renamed { image_id, .. }
         | Msg::ListingChunkFailed { image_id, .. }
         | Msg::Xrefs { image_id, .. } => Some(*image_id),
+        Msg::Opened { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }
         | Msg::OpenedScratch { .. }
         | Msg::OpenFailed { .. }
