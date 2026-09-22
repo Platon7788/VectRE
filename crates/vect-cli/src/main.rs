@@ -213,6 +213,14 @@ enum ProjectCommand {
         addr: u64,
         name: String,
     },
+    /// Комментарий по адресу: `(image_id, rva)`. Пустой `text` — удалить.
+    Comment {
+        project: String,
+        image_id: u64,
+        #[arg(value_parser = parse_addr)]
+        addr: u64,
+        text: String,
+    },
     /// Undo последней правки.
     Undo { project: String },
 }
@@ -252,6 +260,9 @@ fn main() -> Result<()> {
             }
             ProjectCommand::Rename { project, image_id, addr, name } => {
                 project_rename(&project, image_id, addr, &name)
+            }
+            ProjectCommand::Comment { project, image_id, addr, text } => {
+                project_comment(&project, image_id, addr, &text)
             }
             ProjectCommand::Undo { project } => project_undo(&project),
         },
@@ -372,6 +383,27 @@ fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result
     let rva = overlay_rva(addr, image.base());
     p.rename_function(image_id, rva, name)?;
     println!("renamed {image_id} {addr:#x} -> {name}");
+    Ok(())
+}
+
+/// Overlay-комментарий по адресу — тот же контракт, что у
+/// `project_rename`: путь образа резолвится по `image_id`, `addr`
+/// (VA, часто PDB) сворачивается в RVA через `overlay_rva`. Пустой
+/// `text` — маркер удаления (`Project::set_comment` пишет обе версии
+/// в журнал OPS, undo вернёт).
+fn project_comment(project: &str, image_id: u64, addr: u64, text: &str) -> Result<()> {
+    let p = Project::open(Path::new(project))?;
+    let rec = p
+        .images()?
+        .into_iter()
+        .find(|img| img.id == image_id)
+        .with_context(|| format!("no image {image_id} in {project}"))?;
+    let image = vect_image::Image::open_path(&rec.path)
+        .with_context(|| format!("parsing {}", rec.path.display()))?;
+    let rva = overlay_rva(addr, image.base());
+    p.set_comment(image_id, rva, text)?;
+    let shown = if text.is_empty() { "<cleared>" } else { text };
+    println!("comment {image_id} {addr:#x} := {shown}");
     Ok(())
 }
 
