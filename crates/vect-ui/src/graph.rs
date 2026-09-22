@@ -14,7 +14,9 @@
 //! на `Body::push_listing_line` и получим полную раскраску токенов.
 
 use egui::Ui;
-use egui_graph::config::{Direction, EdgeStyle, InputConfig, InputPreset};
+use egui_graph::config::{
+    Direction, EdgeStyle, GridStyle, InputConfig, InputPreset, LayoutConfig, LayoutKind,
+};
 use egui_graph::{
     Body, EdgeKind, Graph, GraphConfig, GraphState, GraphTheme, NodeId, NodeKind, PulseConfig,
 };
@@ -38,6 +40,15 @@ pub fn graph_theme() -> GraphTheme {
 /// Пресет CFG-панели: IDA-like, но колесо сразу zoomит (пользователю не
 /// нужно ловить Ctrl), подписи T/F у ветвлений и миникарта включены
 /// по умолчанию — пульс выключен, включается чекбоксом из тулбара.
+///
+/// **NB:** `fit_on_change` **выключен**. Раньше был `true` — вместе с
+/// пересборкой `Graph::new()` каждый кадр (см. `cfg_graph_pane` до
+/// коммита с кэшем) это ретригерило refit на каждом кадре и стирало
+/// пользовательский зум/панораму сразу после клика. Fit теперь
+/// **эксплицитно**: `state.fit_all()` при пересборке кэшированного
+/// графа (смена функции) + кнопка «⤢» в тулбаре. `fit_max_zoom = 2.0`
+/// — на одноблочных CFG узел не жмётся в 1× (дефолт `1.0` оставлял
+/// его точкой в углу).
 #[must_use]
 pub fn cfg_config() -> GraphConfig {
     // LMB-drag панит, Shift+LMB — рамка, ПКМ — контекстное меню; колесо
@@ -50,9 +61,8 @@ pub fn cfg_config() -> GraphConfig {
         input,
         edge_labels: true,
         stats_overlay: false,
-        // fit_on_change: при смене функции граф автоматически впишется в
-        // холст — раньше приходилось жать F.
-        fit_on_change: true,
+        fit_on_change: false,
+        fit_max_zoom: 2.0,
         ..GraphConfig::default()
     }
 }
@@ -61,20 +71,38 @@ pub fn cfg_config() -> GraphConfig {
 /// рисует рамку (Space/MMB — pan), направление LeftRight, кривые
 /// рёбра, миникарта. Пульс «поток данных» — включён по умолчанию:
 /// это ключевой визуальный акцент flow-редакторов.
+///
+/// **Важно:** `LayoutKind::Manual` — иначе Sugiyama-layout игнорирует
+/// `Node::pos()`, и наш star-layout из `xref_flow_graph` (центр слева,
+/// callers-справа, callees-слева) не применяется. Проверено сравнением
+/// с demo.rs (`egui-custom-mods/egui-graph/examples/demo.rs:413`).
+/// `fit_on_change` выключен (см. `cfg_config`), fit — эксплицитно из
+/// вызывающего при пересборке графа.
 #[must_use]
 pub fn xref_config() -> GraphConfig {
     let base = GraphConfig::default();
-    let layout = egui_graph::config::LayoutConfig {
+    let layout = LayoutConfig {
+        kind: LayoutKind::Manual,
         direction: Direction::LeftRight,
         edge_style: EdgeStyle::Curved,
         ..base.layout
     };
+    // Editor-preset уже включает colour dragging + wheel_zooms; добавляем
+    // snap-to-grid по 8 px — как в demo.rs:418: даёт визуальную сетку,
+    // на маленьких графах убирает ощущение «плавающих в пустоте» узлов.
+    let mut input = InputConfig::preset(InputPreset::Editor);
+    input.snap_to_grid = Some(8.0);
+    let mut minimap = base.minimap;
+    minimap.show = false; // demo.rs:419 — на flow миникарта дублирует холст
     GraphConfig {
-        input: InputConfig::preset(InputPreset::Editor),
+        input,
         layout,
+        minimap,
+        grid: GridStyle::Lines,
         pulse: Some(PulseConfig::default()),
         pulse_all: true,
-        fit_on_change: true,
+        fit_on_change: false,
+        fit_max_zoom: 2.0,
         ..base
     }
 }

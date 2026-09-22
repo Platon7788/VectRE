@@ -889,12 +889,12 @@ impl App {
         // Состояние CFG-графа и его настройки — те же, что у панели
         // `Pane::Graph`: одна «камера» и один тулбар на образ, окно и
         // панель показывают один и тот же вид.
-        let (state, cfg_config) = match self.view.current_tab() {
+        let (state, cfg_config, cache) = match self.view.current_tab() {
             Some(id) => {
                 let t = self.tables.entry(id).or_default();
-                (Some(&mut t.cfg_graph), Some(&mut t.cfg_config))
+                (Some(&mut t.cfg_graph), Some(&mut t.cfg_config), Some(&mut t.cfg_graph_cache))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
             .show(&ctx, |ui| {
@@ -906,6 +906,7 @@ impl App {
                     analysis_open,
                     state,
                     cfg_config,
+                    cache,
                 );
             });
         if let Some(start) = click {
@@ -1019,27 +1020,42 @@ impl App {
                 } else {
                     row.name.clone()
                 };
-                let g = crate::graph::xref_flow_graph(
-                    &name,
-                    row.addr,
-                    &snap.xrefs_from,
-                    &snap.xrefs_to,
-                );
                 let theme = crate::graph::graph_theme();
-                let (state, cfg) = match image_id {
+                let (state, cfg, cache) = match image_id {
                     Some(id) => {
                         let t = self.tables.entry(id).or_default();
-                        (Some(&mut t.xref_graph), Some(&mut t.xref_config))
+                        (
+                            Some(&mut t.xref_graph),
+                            Some(&mut t.xref_config),
+                            Some(&mut t.xref_graph_cache),
+                        )
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
-                if let (Some(state), Some(cfg)) = (state, cfg) {
+                if let (Some(state), Some(cfg), Some(cache)) = (state, cfg, cache) {
+                    // Кэш flow-графа xrefs: пересобираем только при смене
+                    // функции. Раньше `Graph::new()` строился каждый
+                    // кадр — вместе с `fit_on_change=true` затирал зум
+                    // пользователя мгновенно. При пересборке
+                    // эксплицитно жмём `state.fit_all()` — так же, как
+                    // делает demo.rs при регенерации графа.
+                    if cache.as_ref().map(|(k, _)| *k) != Some(row.addr) {
+                        let g = crate::graph::xref_flow_graph(
+                            &name,
+                            row.addr,
+                            &snap.xrefs_from,
+                            &snap.xrefs_to,
+                        );
+                        *cache = Some((row.addr, g));
+                        state.fit_all();
+                    }
+                    let g = &cache.as_ref().expect("cache set above").1;
                     let out = crate::graph::toolbar_ui(ui, locale, cfg);
                     crate::graph::apply_toolbar(out, state);
                     let events = egui_graph::graph_view(
                         ui,
                         egui::Id::new(("xrefs", image_id.unwrap_or(0))),
-                        &g,
+                        g,
                         cfg,
                         &theme,
                         state,
@@ -2221,6 +2237,12 @@ impl App {
         self.xrefs.remove(&image_id);
         // Rename поменял имя одной функции — общий Arc-кэш имён протух.
         self.invalidate_names_arc(image_id);
+        // Кэш flow-графа xrefs хранит подписи узлов (имена вызывающих /
+        // вызываемых) — после rename их надо пересобрать. Сбрасываем
+        // тайминги камеры вместе с графом.
+        if let Some(t) = self.tables.get_mut(&image_id) {
+            t.xref_graph_cache = None;
+        }
         match self.view.project_path().map(Path::to_path_buf) {
             Some(project) => {
                 self.worker.send(Job::RenameFunction { project, image_id, rva, name });
@@ -2565,12 +2587,17 @@ impl App {
         // структуры разделяются одним split-borrow, компилятор проверит
         // непересечение.
         let va_bits = self.va_bits() as u8;
-        let (listing, cfg_graph, cfg_config) = match image_id {
+        let (listing, cfg_graph, cfg_config, cfg_graph_cache) = match image_id {
             Some(id) => {
                 let t = self.tables.entry(id).or_default();
-                (Some(&mut t.listing), Some(&mut t.cfg_graph), Some(&mut t.cfg_config))
+                (
+                    Some(&mut t.listing),
+                    Some(&mut t.cfg_graph),
+                    Some(&mut t.cfg_config),
+                    Some(&mut t.cfg_graph_cache),
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         let mut behavior = PaneBehavior {
             view: &self.view,
@@ -2588,6 +2615,7 @@ impl App {
             listing,
             cfg_graph,
             cfg_config,
+            cfg_graph_cache,
             va_bits,
             listing_out: None,
         };
@@ -3691,6 +3719,10 @@ struct PaneBehavior<'a> {
     /// Конфиг CFG-графа — свой у образа: `wheel_zooms`, миникарта,
     /// пульс — крутятся из тулбара графа.
     cfg_config: Option<&'a mut egui_graph::GraphConfig>,
+    /// Кэш построенного CFG-графа: пересобирается только при смене
+    /// функции (см. `cfg_graph_pane`). Раньше строился каждый кадр →
+    /// зум/панорама пользователя затирались `fit_on_change`.
+    cfg_graph_cache: Option<&'a mut Option<(u64, egui_graph::Graph<u64>)>>,
     /// Разрядность образа (8 / 16 hex-цифр адреса) — прокидывается в
     /// `ListingConfig::addr_format` через `AddrFormat::seg_offset_bits`.
     va_bits: u8,
@@ -3788,6 +3820,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                         self.analysis_open,
                         self.cfg_graph.as_deref_mut(),
                         self.cfg_config.as_deref_mut(),
+                        self.cfg_graph_cache.as_deref_mut(),
                     )
                 });
             }
@@ -4072,6 +4105,7 @@ fn c_body_only(c: &str, header_lines: u32) -> &str {
 /// Sugiyama + ортогональный роутинг рёбер, LOD, миникарта. Клик по
 /// строке блока — переход листинга (внешний `listing_goto` через
 /// `click_graph`). `state`/`config` — свои у образа (см. `ImageTables`).
+#[allow(clippy::too_many_arguments)] // panel wiring: state + config + cache split across ImageTables
 fn cfg_graph_pane(
     ui: &mut Ui,
     view: &ViewState,
@@ -4080,6 +4114,7 @@ fn cfg_graph_pane(
     analysis_open: bool,
     state: Option<&mut egui_graph::GraphState>,
     config: Option<&mut egui_graph::GraphConfig>,
+    cache: Option<&mut Option<(u64, egui_graph::Graph<u64>)>>,
 ) {
     match view.current_snapshot() {
         None if !analysis_open => {
@@ -4095,20 +4130,40 @@ fn cfg_graph_pane(
             ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
         }
         Some(LoadState::Ready(snap)) => {
-            let (Some(state), Some(config)) = (state, config) else {
+            let (Some(state), Some(config), Some(cache)) = (state, config, cache) else {
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             };
-            let g = crate::graph::cfg_graph(snap);
-            if g.node_count() == 0 {
-                ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
-                return;
+            // Ключ кэша — адрес entry-блока функции. Раньше `Graph::new()`
+            // строился каждый кадр, `ensure_layout` делал полный
+            // re-layout, `fit_on_change` затирал камеру пользователя.
+            // Теперь пересобираем только при смене функции и вызываем
+            // `state.fit_all()` эксплицитно ровно один раз при
+            // пересборке — камера стабильна между кадрами, зум и
+            // панорама пользователя остаются.
+            let key = snap.cfg.iter().find(|b| Some(b.id) == snap.cfg_entry).map(|b| b.start);
+            let key = match key {
+                Some(k) => k,
+                None => {
+                    ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                    return;
+                }
+            };
+            if cache.as_ref().map(|(k, _)| *k) != Some(key) {
+                let g = crate::graph::cfg_graph(snap);
+                if g.node_count() == 0 {
+                    ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                    return;
+                }
+                *cache = Some((key, g));
+                state.fit_all();
             }
+            let g = &cache.as_ref().expect("cache set above").1;
             let out = crate::graph::toolbar_ui(ui, loc, config);
             crate::graph::apply_toolbar(out, state);
             let theme = crate::graph::graph_theme();
             let events =
-                egui_graph::graph_view(ui, egui::Id::new("cfg"), &g, config, &theme, state);
+                egui_graph::graph_view(ui, egui::Id::new("cfg"), g, config, &theme, state);
             // Клик по строке блока — переход листинга по её адресу
             // (`data` = VA, кладётся в `line(addr)` при сборке body).
             if let Some((_node, _line, addr)) = events.line_clicked {

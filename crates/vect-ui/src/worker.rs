@@ -1658,7 +1658,7 @@ fn build_chunk(
                 &func_name(at),
                 segment_of(at),
                 is_entry,
-                &funcs,
+                funcs,
                 names,
                 graph,
             ));
@@ -1675,7 +1675,7 @@ fn build_chunk(
             }
             let (_, bytes) = &owned[oi];
             let d = dis.decode_at(bytes, at);
-            let ctx = NameCtx { names, sections: &sections, funcs: &funcs, labels: &labels };
+            let ctx = NameCtx { names, sections: &sections, funcs, labels: &labels };
             lines.push(line_build::instruction(&d, bytes, segment_of(at), &ctx));
             arrows.extend(line_build::arrow_of(&d));
             at = at.saturating_add((bytes.len() as u64).max(1)).min(end);
@@ -1714,7 +1714,7 @@ fn build_chunk(
                 lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
                 at = stop;
             } else {
-                let ctx = NameCtx { names, sections: &sections, funcs: &funcs, labels: &labels };
+                let ctx = NameCtx { names, sections: &sections, funcs, labels: &labels };
                 lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
                 arrows.extend(line_build::arrow_of(&d));
                 at = at.saturating_add(len as u64);

@@ -320,12 +320,26 @@ pub struct ImageTables {
     /// рёбер — переключаются из тулбара графа. Своя у образа: настройки
     /// сохраняются, пока вкладка открыта.
     pub cfg_config: egui_graph::GraphConfig,
+    /// Кэш построенного `Graph<u64>` для CFG. Ключ — адрес entry-блока
+    /// (сменился = другая функция = пересобираем). Раньше `Graph::new()`
+    /// строился **каждый кадр** — `instance_id` рос, `ensure_layout`
+    /// делал полный re-layout, а `fit_on_change` затирал камеру
+    /// пользователя. Кэш убирает это ретригерение и делает зум/панораму
+    /// стабильными между кадрами. Обнуляется при `Msg::Opened`
+    /// (`App::forget_image_state`) — новый файл = новый CFG.
+    pub cfg_graph_cache: Option<(u64, egui_graph::Graph<u64>)>,
     /// Flow xrefs: центр = функция, слева `to`, справа `from`. Своя у
     /// каждой вкладки — камера сохраняется до закрытия.
     pub xref_graph: egui_graph::GraphState,
     /// Настройки Flow-графа: Editor-preset (n8n), LeftRight, curved,
     /// пульс включён (n8n «поток данных») — тоже переключаются из тулбара.
     pub xref_config: egui_graph::GraphConfig,
+    /// Кэш построенного flow-графа xrefs. Ключ = адрес функции; при
+    /// смене выбранной функции пересобираем. Инвалидируется в
+    /// `App::apply_rename` (имена узлов меняются) и `Msg::Snapshot`
+    /// full-снимка (новые xrefs_from/xrefs_to). См. комментарий у
+    /// `cfg_graph_cache` — та же логика.
+    pub xref_graph_cache: Option<(u64, egui_graph::Graph<u64>)>,
     /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
     /// закладки, открытые панели — свои у каждой вкладки.
     pub listing: egui_listing::ListingState,
@@ -364,8 +378,10 @@ impl Default for ImageTables {
             synced_type: None,
             cfg_graph: egui_graph::GraphState::default(),
             cfg_config: crate::graph::cfg_config(),
+            cfg_graph_cache: None,
             xref_graph: egui_graph::GraphState::default(),
             xref_config: crate::graph::xref_config(),
+            xref_graph_cache: None,
             listing: egui_listing::ListingState::new(),
             synced_cursor: None,
             pending_goto: None,
