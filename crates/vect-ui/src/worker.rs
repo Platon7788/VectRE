@@ -274,11 +274,22 @@ pub enum Msg {
     },
 }
 
+#[derive(Clone)]
 struct Opened {
     db: Database,
     img: ImageInput,
     path: String,
     bits: u32,
+}
+
+/// Клон слота под кратким захватом мьютекса.
+///
+/// `Database` — salsa-хэндл (`Arc` внутри storage/pages), клонируется в
+/// микросекунды и даёт независимый снапшот; `ImageInput` — интернированный id.
+/// Итог: рабочий поток берёт клон, отпускает `opened.lock()` и уходит
+/// считать; параллельные воркеры делают то же и не сериализуются на карте.
+fn slot_of(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64) -> Option<Opened> {
+    opened.lock().expect("opened").get(&image_id).cloned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -682,14 +693,11 @@ fn handle_job(
                     let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
                 }
             };
-            let out = {
-                let map = opened.lock().expect("opened");
-                match map.get(&image_id) {
-                    Some(slot) => {
-                        snapshot_of(slot, addr, prev_addr, next_addr, light, &names, &mut report)
-                    }
-                    None => Err("image is not loaded".into()),
+            let out = match slot_of(opened, image_id) {
+                Some(slot) => {
+                    snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report)
                 }
+                None => Err("image is not loaded".into()),
             };
             match out {
                 Ok(snap) => Msg::Snapshot { image_id, rva, snap },
@@ -711,22 +719,16 @@ fn handle_job(
                 .map_err(|e| e.to_string());
             Msg::Renamed { image_id, rva, result }
         }
-        Job::ListingChunk { image_id, key, names, comments } => {
-            let map = opened.lock().expect("opened");
-            match map.get(&image_id) {
-                Some(slot) => {
-                    let (lines, arrows) = build_chunk(slot, key, &names, &comments);
-                    Msg::ListingChunk { image_id, key, lines, arrows }
-                }
-                None => {
-                    Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
-                }
+        Job::ListingChunk { image_id, key, names, comments } => match slot_of(opened, image_id) {
+            Some(slot) => {
+                let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
+                Msg::ListingChunk { image_id, key, lines, arrows }
             }
-        }
+            None => Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() },
+        },
         Job::Xrefs { image_id, addr, names } => {
-            let map = opened.lock().expect("opened");
-            let (to, from) = match map.get(&image_id) {
-                Some(slot) => xrefs_of(slot, addr, &names),
+            let (to, from) = match slot_of(opened, image_id) {
+                Some(slot) => xrefs_of(&slot, addr, &names),
                 None => {
                     tracing::debug!(image_id, addr, "xrefs: image is not loaded");
                     (Vec::new(), Vec::new())
@@ -738,12 +740,9 @@ fn handle_job(
             let task = AnalysisTask::Search { image_id };
             let _ =
                 emit_progress(msgs, &wake, task, AnalysisPhase::Search, Some(0.3), query.clone());
-            let out = {
-                let map = opened.lock().expect("opened");
-                match map.get(&image_id) {
-                    Some(slot) => search_of(slot, mode, &query, addr, &overlay, &names),
-                    None => Err("image is not loaded".into()),
-                }
+            let out = match slot_of(opened, image_id) {
+                Some(slot) => search_of(&slot, mode, &query, addr, &overlay, &names),
+                None => Err("image is not loaded".into()),
             };
             match out {
                 Ok(hits) => Msg::Search { image_id, seq, hits },
@@ -2675,5 +2674,160 @@ mod tests {
             Msg::CatalogFailed { err, .. } => panic!("LoadCatalog failed: {err}"),
             _ => panic!("LoadCatalog: unexpected message"),
         }
+    }
+
+    /// D1: `slot_of` возвращает независимый снапшот — карта может отпустить
+    /// запись до того, как salsa-запросы на клоне завершатся. Это то, что
+    /// разрешает воркерам считать параллельно: карту держит только
+    /// микросекунды на клон, а не десятки миллисекунд на весь запрос.
+    #[test]
+    fn slot_of_returns_an_independent_snapshot() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        opened.lock().expect("opened").insert(1, slot);
+
+        let cloned = slot_of(&opened, 1).expect("slot");
+        // Убираем запись — исходный слот уходит; клон обязан остаться жив.
+        assert!(opened.lock().expect("opened").remove(&1).is_some());
+        assert!(opened.lock().expect("opened").is_empty());
+        // Salsa-запросы на клоне отвечают и после удаления записи из карты:
+        // клон делит storage через `Arc`, независимо от мьютекса.
+        let parsed = cloned.img.parsed(&cloned.db);
+        assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// D1 бенч (opt-in, `--ignored --nocapture`): пул реально считает
+    /// параллельно.
+    ///
+    /// Как запускать (release; иначе snapshot слишком дёшев, ratio теряется):
+    /// `cargo test -p vect-ui --release parallel_pool_speedup_bench -- --ignored --nocapture`.
+    ///
+    /// Как замеряется. Салса меморизует результаты, поэтому serial и parallel
+    /// должны стартовать с **изолированных** DB — иначе второй замер станет
+    /// lookup'ом первого. Открываем `lua-x64-O2.exe` дважды: свой `Worker` и
+    /// свой DB для каждого замера. Берём 16 адресов функций (одинаковый набор)
+    /// и считаем full-snapshots — сначала serially через `snapshot_of` на
+    /// клоне слота (модель поведения до D1: мьютекс держался на весь запрос,
+    /// воркеры сериализовались), потом теми же 16 job'ами через пул
+    /// `available_parallelism.clamp(2, 8)`. Full-snapshots (не light), потому
+    /// что они дороже — параллельный выигрыш виден.
+    ///
+    /// Ratio ≈ min(16, workers). Ниже — где-то ещё сидит сериализация или
+    /// работы недостаточно, чтобы окупить оверхед канала.
+    ///
+    /// Тест не ворота: числа зависят от машины, порог — 1.5×, что заведомо
+    /// достижимо при ≥2 воркерах.
+    #[test]
+    #[ignore = "release bench; run explicitly: cargo test --release -- --ignored parallel_pool_speedup_bench --nocapture"]
+    fn parallel_pool_speedup_bench() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-O2.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let pdb = path.with_extension("pdb");
+        let pdb = pdb.is_file().then_some(pdb);
+        const JOBS: usize = 16;
+
+        // Общий набор адресов — берём из первого воркера, чтобы обе стороны
+        // считали одно и то же (одинаковая работа при cold-cache).
+        let worker_sample = Worker::spawn(|| {});
+        worker_sample.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: pdb.clone(),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        let Msg::Functions { rows, .. } =
+            recv_until(&worker_sample, Duration::from_secs(120), |m| {
+                matches!(m, Msg::Functions { .. })
+            })
+            .expect("functions")
+        else {
+            panic!("Functions");
+        };
+        assert!(rows.len() >= JOBS, "corpus has enough functions: {}", rows.len());
+        let sample: Vec<(u64, u64)> = rows.iter().take(JOBS).map(|r| (r.addr, r.rva)).collect();
+        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        drop(worker_sample); // не смешиваем его DB с замерами ниже.
+
+        // Serial baseline: свежий DB, ни одного посчитанного запроса. Клон
+        // слота один раз, `snapshot_of` без пула — модель поведения до D1
+        // (мьютекс держался на весь запрос → воркеры сериализовались).
+        // Full snapshot (`light=false`): decompile + структура + сигнатуры.
+        let slot = open_slot(&path, pdb.as_deref()).expect("open serial slot");
+        let serial_start = Instant::now();
+        for (addr, _) in &sample {
+            let mut report = |_p: AnalysisPhase, _f: Option<f32>, _d: String| {};
+            let out =
+                snapshot_of(&slot, *addr, None, None, /* light */ false, &names, &mut report);
+            assert!(out.is_ok(), "serial snapshot failed at 0x{:X}: {:?}", addr, out.err());
+        }
+        let serial = serial_start.elapsed();
+        drop(slot);
+
+        // Parallel: свежий Worker → свежий DB, кэши холодные (те же 16
+        // адресов, та же работа). wall-time от «отослали первый» до
+        // «получили последний».
+        let worker_parallel = Worker::spawn(|| {});
+        worker_parallel.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: pdb.clone(),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        // LoadFunctions прогревает discovery, но не сигнатуры/декомпайл —
+        // ровно то же, что до D1 делал первый LoadFunctions в UI.
+        let _ = recv_until(&worker_parallel, Duration::from_secs(120), |m| {
+            matches!(m, Msg::Functions { .. })
+        })
+        .expect("parallel LoadFunctions");
+        let parallel_start = Instant::now();
+        for (addr, rva) in &sample {
+            worker_parallel.send(Job::Snapshot {
+                image_id: SCRATCH_IMAGE_ID,
+                addr: *addr,
+                rva: *rva,
+                names: names.clone(),
+                prev_addr: None,
+                next_addr: None,
+                light: false,
+                background: false,
+                generation: 0,
+            });
+        }
+        let mut done = 0;
+        while done < sample.len() {
+            match recv_until(&worker_parallel, Duration::from_secs(600), |m| {
+                matches!(m, Msg::Snapshot { .. } | Msg::Failed { .. } | Msg::Superseded { .. })
+            }) {
+                Some(Msg::Snapshot { .. }) | Some(Msg::Superseded { .. }) => done += 1,
+                Some(Msg::Failed { err, .. }) => panic!("parallel snapshot failed: {err}"),
+                Some(_) => unreachable!(),
+                None => panic!("parallel timed out at {done}/{}", sample.len()),
+            }
+        }
+        let parallel = parallel_start.elapsed();
+
+        let ratio = serial.as_secs_f64() / parallel.as_secs_f64();
+        let workers =
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
+        eprintln!("=== D1 parallel-pool bench ({JOBS} full snapshots, {workers} workers) ===");
+        eprintln!("serial   : {serial:?}");
+        eprintln!("parallel : {parallel:?}");
+        eprintln!("speedup  : {ratio:.2}x  (upper bound {})", workers.min(JOBS));
+        assert!(
+            ratio >= 1.5,
+            "pool did not show parallel speedup: serial={serial:?}, parallel={parallel:?}, ratio={ratio:.2}"
+        );
     }
 }

@@ -13,7 +13,9 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::Ui;
-use egui_tabs::{Badge, TabAction, TabControl, TabControlConfig, TabId, TabItem, TabStatus, TabTheme};
+use egui_tabs::{
+    Badge, TabAction, TabControl, TabControlConfig, TabId, TabItem, TabStatus, TabTheme,
+};
 use vect_project::ImageKind;
 
 use crate::view::ImageTab;
@@ -66,11 +68,7 @@ impl TabItem for SampleTabItem {
     fn text_color(&self) -> Option<[u8; 3]> {
         // Не unlocked (`analysis_unlocked` в App) — образ ждёт «Открыть»
         // подтверждения, показываем его серым.
-        if self.unlocked {
-            None
-        } else {
-            Some([0x88, 0x88, 0x88])
-        }
+        if self.unlocked { None } else { Some([0x88, 0x88, 0x88]) }
     }
 }
 

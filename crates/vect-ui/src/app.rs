@@ -2632,13 +2632,9 @@ impl App {
         // `sample_tabs` компилятор в проверить не может, поэтому копия.
         let images: Vec<crate::view::ImageTab> = self.view.images().to_vec();
         let unlocked = self.analysis_unlocked.clone();
-        self.sample_tabs.sync(
-            &images,
-            current,
-            project_tip.as_deref(),
-            &unlocked,
-            |iid| busy_by_iid.get(&iid).copied(),
-        );
+        self.sample_tabs.sync(&images, current, project_tip.as_deref(), &unlocked, |iid| {
+            busy_by_iid.get(&iid).copied()
+        });
         // 2) Отрисовка. Пустая полоса заменяется подсказкой «перетащи PE» —
         //    как до A13.
         crate::shell::chrome_row(ui, |ui| {
