@@ -53,6 +53,9 @@ serde.workspace = true
 serde_json.workspace = true
 vect-theme.workspace = true
 vect-db.workspace    = true
+# Типы `Signature`/`Frame`/`Confidence`/`Convention`/`Abi`/`ParamLoc`/`ValueKind`
+# для заголовка функции листинга (B2, `function_header_lines` в worker).
+vect-decomp.workspace = true
 # Токены декодера (`Decoded::tokens`) → токены строк листинга (`line_build.rs`).
 vect-disasm.workspace = true
 tracing.workspace    = true

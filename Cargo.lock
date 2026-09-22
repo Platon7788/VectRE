@@ -5856,6 +5856,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "vect-db",
+ "vect-decomp",
  "vect-disasm",
  "vect-image",
  "vect-print",

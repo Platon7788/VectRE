@@ -125,6 +125,18 @@ pub(crate) fn function_header(addr: u64, name: &str, segment: &str, entry: bool)
     line
 }
 
+/// Строка-комментарий над функцией: signature-summary, preserved/frame,
+/// CODE XREF. Адрес и сегмент — те же, что у заголовка, чтобы прыжок по
+/// строке вёл в начало функции. `LineKind::Comment` рендерится виджетом
+/// приглушённым цветом без байтов и без mnemonic-колонки.
+pub(crate) fn header_meta(addr: u64, segment: &str, text: &str) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::Comment).address(addr).segment(segment).comment(text);
+    drop(b);
+    line
+}
+
 /// Строка инструкции: префикс, мнемоника и операнды по токенам декодера.
 pub(crate) fn instruction(d: &Decoded, bytes: &[u8], segment: &str, ctx: &NameCtx<'_>) -> Line {
     let mut line = Line::default();

@@ -155,3 +155,66 @@ per-phase (`ui_ms`/`tess_ms`/`gpu_ms`), гистограмма распреде�
 появиться через ~1 с после открытия (парсинг PE), заголовки функций
 дорисоваться после «Функции [N/N]». До D3 — ничего до финала (минуты
 пустоты).
+
+## Часть B — B2 (2026-09-22): шапка функции в листинге
+
+Проблема: каждая функция листинга представлялась одной строкой
+`name proc near` — IDA-подобная семантика (сигнатура, соглашение, сохранённые
+регистры, CODE XREF) не показывалась. Аналитик читал листинг «в
+слепую», без входного контракта.
+
+Что сделано:
+- `line_build::header_meta(addr, segment, text) -> Line` — новая обёртка над
+  `LineKind::Comment` со сохранением адреса и сегмента (клик по строке
+  ведёт на начало функции).
+- `worker::function_header_lines(slot, addr, name, segment, is_entry, funcs,
+  names, graph) -> Vec<Line>` собирает блок над `FunctionHeader`:
+  1. `Comment` с сигнатурой: `ret conv name(params)   ; confidence
+     [· noreturn]`. Тип возврата / параметров — `int8_t/int16_t/int32_t/
+     int64_t/float/double` по `ValueKind + size`. Имя параметра —
+     регистр из `Abi` для `ParamLoc::Reg`, `arg_XX` для `Stack`.
+  2. `Comment` с preserved / frame / returns / tails:
+     `preserved: rbx rbp · frame: balanced · returns: 3 · tails: 0`.
+     `frame_word` — `balanced` при `Partial::done`, иначе `not balanced`.
+  3. Ноль или до 8 `Comment`-строк CODE XREF по `CallGraph::callers`:
+     `CODE XREF: main+2Ah ↑p` (стрелка по знаку `caller ⋛ addr`).
+  4. Существующая строка `FunctionHeader` — `name proc near`.
+- `build_chunk` встраивает блок в место, где раньше был одинокий
+  `line_build::function_header`. Всё считается через salsa
+  (`signature`/`frame`/`abi_of`/`call_graph`) — memoized; первый вызов
+  для функции стоит анализа, дальше — lookup.
+
+Инвалидация. Salsa делает точную инвалидацию сама: `signature`/`frame`
+пересчитываются только когда меняются входы (байты образа); rename и
+overlay-правки идут через `doc.clear_chunks()` (уже есть) — следующий
+`build_chunk` возьмёт свежее имя. Никакого нового кэша в ViewState,
+никакого нового поля в `Job::ListingChunk`, никаких новых Line-вариантов
+в egui-listing — то, что план 2026-09-18 предлагал добавить, оказалось
+избыточным после L1a/L1b.
+
+Дизайнерский выбор. B2 (полный) вместо B2-mini/medium: разделение
+«chunk = байты + декод» и «header = семантика функции» — правильная
+граница. Считать header в snapshot-джобе (как предлагал план через
+`ViewState::header_blocks`) было бы честно, но требует новых типов, кэша
+по `snapshots_version`, `clear_chunks_in`, ре-запросов на `Msg::Snapshot`.
+Salsa memoization уже делает то, ради чего этот плумбинг существовал —
+атомарная инвалидация по адресу. Меньше кода — то же поведение.
+
+Тест `function_header_block_shows_signature_preserved_and_code_xrefs`
+(на `calls-x64-Od.exe`, `busy` вызывается из `main`) проверяет:
+- есть сигнатурная строка с `win64` + `busy(` перед `FunctionHeader`;
+- есть строка с `preserved:` + `frame:`;
+- есть `CODE XREF:` с `main+`.
+
+Плюс правка в `a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts`:
+`body_end` теперь останавливается и на `Comment` с чужим адресом —
+header-блок следующей функции больше не считается телом текущей. Сам
+тест продолжает падать на пред-существующей проблеме `label_ref
+0x140028807` (не связана с B2 — фейл был до D-серии).
+
+Ссылки:
+- `line_build::header_meta` — `crates/vect-ui/src/line_build.rs`.
+- `function_header_lines` — `crates/vect-ui/src/worker.rs`.
+- `enclosing_function` — там же.
+- `Cargo.toml` — добавили `vect-decomp` для типов `Signature`/`Frame`/
+  `Abi`/`ParamLoc`/`ValueKind`/`Confidence`/`Convention`.

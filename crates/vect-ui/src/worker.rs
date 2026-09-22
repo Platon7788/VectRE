@@ -21,9 +21,11 @@ use std::thread;
 use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
-    Database, ImageInput, Listing, SearchMode, SearchQuery, call_graph, decompile_with_names,
-    listing, open_path_with_pdb, search as search_db,
+    CallGraph, Database, ImageInput, Listing, SearchMode, SearchQuery, abi_of, call_graph,
+    decompile_with_names, frame, listing, open_path_with_pdb, search as search_db, signature,
 };
+use vect_decomp::abi::{Abi, Convention};
+use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
@@ -783,6 +785,143 @@ enum PanicFallback {
     FunctionIndexSaved { image_id: u64 },
 }
 
+/// Слово по соглашению — совпадает с CLI `vect_print::signature`.
+fn convention_word(c: Convention) -> &'static str {
+    match c {
+        Convention::Win64 => "win64",
+        Convention::Cdecl => "cdecl",
+        Convention::Stdcall => "stdcall",
+        Convention::Fastcall => "fastcall",
+        Convention::Unknown => "unknown",
+    }
+}
+
+fn confidence_word(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Confirmed => "confirmed",
+        Confidence::Hypothesis => "hypothesis",
+        Confidence::Unknown => "unknown",
+    }
+}
+
+fn type_word(kind: ValueKind, size: u16) -> String {
+    // Простой C-like тип по kind+size. Уточнить сможет типовой вывод
+    // (`vect_types`) — здесь ровно то, что уже знает сигнатура.
+    match kind {
+        ValueKind::Int => match size {
+            1 => "int8_t".into(),
+            2 => "int16_t".into(),
+            4 => "int32_t".into(),
+            8 => "int64_t".into(),
+            _ => format!("int{}_t", size * 8),
+        },
+        ValueKind::Float => match size {
+            4 => "float".into(),
+            8 => "double".into(),
+            _ => format!("float{}", size * 8),
+        },
+    }
+}
+
+fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
+    // Регистровому параметру даём имя регистра из ABI (rcx/rdx/…), стековому —
+    // `arg_XX` по смещению; так же, как IDA.
+    match loc {
+        ParamLoc::Reg(vn) => abi.name(vn).map_or_else(|| format!("a{}", index + 1), str::to_owned),
+        ParamLoc::Stack { offset } => format!("arg_{offset:X}"),
+    }
+}
+
+/// Заголовок функции для листинга (B2) — блок строк над `FunctionHeader`:
+///
+/// 1. `Comment` с сигнатурой в C-стиле: `int fastcall parse(int rcx, int rdx)   ; confirmed`.
+/// 2. `Comment` с preserved/frame/returns: `preserved: rbx rbp · frame: balanced · returns: 3 · tails: 0`.
+/// 3. По одной `Comment` на caller (до 8): `CODE XREF: main+10h ↑p`.
+/// 4. Обычная строка `FunctionHeader` (`name proc near`, у entry — «entry point»).
+///
+/// Всё считается через salsa (`signature`/`frame`/`call_graph`/`abi_of`) —
+/// memoized. Вызывается из [`build_chunk`] только по полному пути
+/// (`functions_final=true`): линейная развёртка (D3) заголовков не рисует.
+#[allow(clippy::too_many_arguments)]
+fn function_header_lines(
+    slot: &Opened,
+    addr: u64,
+    name: &str,
+    segment: &str,
+    is_entry: bool,
+    funcs: &[u64],
+    names: &BTreeMap<u64, String>,
+    graph: &CallGraph,
+) -> Vec<Line> {
+    let f = Function::new(&slot.db, addr);
+    let sig = signature(&slot.db, slot.img, f);
+    let fr = frame(&slot.db, slot.img, f);
+    let abi = abi_of(&slot.db, slot.img);
+
+    let mut out = Vec::with_capacity(4);
+
+    // 1. Signature line: `ret conv name(params)   ; confidence`
+    let s = &sig.value;
+    let ret_text =
+        s.ret.as_ref().map(|r| type_word(r.kind, r.size)).unwrap_or_else(|| "void".to_string());
+    let params_text: Vec<String> = s
+        .params
+        .iter()
+        .map(|p| format!("{} {}", type_word(p.kind, p.size), param_name(p.loc, &abi, p.index)))
+        .collect();
+    let sig_text = format!(
+        "{ret_text} {} {name}({})   ; {}{}",
+        convention_word(s.convention),
+        params_text.join(", "),
+        confidence_word(s.confidence),
+        if s.noreturn { " · noreturn" } else { "" }
+    );
+    out.push(line_build::header_meta(addr, segment, &sig_text));
+
+    // 2. Preserved / frame / returns / tails
+    let preserved_text: Vec<String> = s
+        .preserved
+        .iter()
+        .map(|vn| abi.name(*vn).map_or_else(|| format!("{vn}"), str::to_owned))
+        .collect();
+    // `done` у Partial: `true` — кадр сошёлся целиком; `false` — что-то не
+    // добралось (бюджет, обфускация — подробности в CLI `frame`).
+    let frame_word = if fr.done { "balanced" } else { "not balanced" };
+    let meta_text = format!(
+        "preserved: {} · frame: {frame_word} · returns: {} · tails: {}",
+        if preserved_text.is_empty() { "none".to_string() } else { preserved_text.join(" ") },
+        fr.value.returns.len(),
+        fr.value.tails.len(),
+    );
+    out.push(line_build::header_meta(addr, segment, &meta_text));
+
+    // 3. CODE XREF: до 8 caller'ов, стрелка по знаку.
+    if let Some(callers) = graph.callers.get(&addr) {
+        for &caller in callers.iter().take(8) {
+            let (fname, off) = enclosing_function(funcs, names, caller);
+            let dir = if caller < addr { '\u{2191}' } else { '\u{2193}' };
+            let text = format!("CODE XREF: {fname}+{off:X}h {dir}p");
+            out.push(line_build::header_meta(addr, segment, &text));
+        }
+    }
+
+    // 4. Собственно `name proc near`.
+    out.push(line_build::function_header(addr, name, segment, is_entry));
+    out
+}
+
+/// Функция, в которой лежит `addr`: последняя из `funcs` с началом ≤ addr.
+/// Возвращает имя (из `names` или `sub_XXXX`) и смещение внутри функции.
+fn enclosing_function(funcs: &[u64], names: &BTreeMap<u64, String>, addr: u64) -> (String, u64) {
+    let idx = funcs.partition_point(|&a| a <= addr).saturating_sub(1);
+    if idx >= funcs.len() {
+        return (format!("sub_{addr:X}"), 0);
+    }
+    let start = funcs[idx];
+    let name = names.get(&start).cloned().unwrap_or_else(|| format!("sub_{start:X}"));
+    (name, addr.saturating_sub(start))
+}
+
 /// Линейная развёртка чанка до окончания discovery (D3): секции, точка
 /// входа, декодированные инструкции и данные — но без `functions_of` (он
 /// заблокировался бы на весь discovery в другом воркере), без заголовков
@@ -932,6 +1071,9 @@ fn build_chunk(
         consider.push(funcs[first - 1]);
     }
     consider.extend(funcs[first..].iter().take_while(|&&a| a < end).copied());
+    // Салса-запрос — memoized, дёшево читать много раз в одном чанке; строим
+    // один раз и передаём в `function_header_lines` для CODE XREF.
+    let graph = call_graph(&slot.db, slot.img);
 
     let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
     let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
@@ -997,7 +1139,16 @@ fn build_chunk(
         }
         let is_entry = entry == Some(at);
         if fi < funcs.len() && funcs[fi] == at {
-            lines.push(line_build::function_header(at, &func_name(at), segment_of(at), is_entry));
+            lines.extend(function_header_lines(
+                slot,
+                at,
+                &func_name(at),
+                segment_of(at),
+                is_entry,
+                &funcs,
+                names,
+                graph,
+            ));
         } else if is_entry {
             lines.push(line_build::function_header(at, "start", segment_of(at), true));
         }
@@ -2195,9 +2346,15 @@ mod tests {
             main.addr
         );
         assert_ne!(lines[hdr].comment.as_ref().map(|c| c.text.as_str()), Some("user note"));
+        // B2 добавил блок `LineKind::Comment` перед `FunctionHeader` каждой
+        // функции; тело `main` заканчивается на первой строке следующего
+        // блока — заголовке ИЛИ его комментариях с чужим адресом.
         let body_end = lines[hdr + 1..]
             .iter()
-            .position(|l| l.kind == LineKind::FunctionHeader)
+            .position(|l| {
+                l.kind == LineKind::FunctionHeader
+                    || (l.kind == LineKind::Comment && l.address != Some(main.addr))
+            })
             .map_or(lines.len(), |i| hdr + 1 + i);
         let body = &lines[hdr + 1..body_end];
         assert!(
@@ -2838,6 +2995,64 @@ mod tests {
         // клон делит storage через `Arc`, независимо от мьютекса.
         let parsed = cloned.img.parsed(&cloned.db);
         assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// B2: полный `build_chunk` (после discovery) над функцией с caller'ом
+    /// в корпусе (`busy`, которого зовёт `main`) отдаёт header-блок из
+    /// комментариев (signature, preserved/frame/returns/tails, CODE XREF)
+    /// перед собственно `FunctionHeader`.
+    #[test]
+    fn function_header_block_shows_signature_preserved_and_code_xrefs() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        // Прогоняем discovery: без неё build_chunk уйдёт в линейную развёртку
+        // (D3), и заголовков функций не будет.
+        let funcs = functions_of(&slot.db, slot.img).clone();
+        slot.functions_final.store(true, Ordering::Relaxed);
+
+        // Ищем адрес `busy` через PDB — она у корпуса есть.
+        let pdb_path = path.with_extension("pdb");
+        let slot_with_pdb = open_slot(&path, Some(&pdb_path)).expect("pdb corpus");
+        let names = pdb_names(&slot_with_pdb.db, slot_with_pdb.img);
+        let busy_addr = *names.iter().find(|(_, n)| *n == "busy").map(|(a, _)| a).expect("busy");
+        assert!(funcs.contains(&busy_addr), "discovery нашла busy");
+
+        let key = ListingDoc::chunk_key(busy_addr);
+        let (lines, _) = build_chunk(&slot, key, &names, &BTreeMap::new());
+
+        // Собираем текст всех комментариев на адресе `busy`, шедших **до**
+        // строки `FunctionHeader` этой же функции.
+        let header_idx = lines
+            .iter()
+            .position(|l| l.address == Some(busy_addr) && l.kind == LineKind::FunctionHeader)
+            .expect("FunctionHeader для busy");
+        let header_meta: Vec<String> = lines[..header_idx]
+            .iter()
+            .filter(|l| l.address == Some(busy_addr) && l.kind == LineKind::Comment)
+            .filter_map(|l| l.comment.as_ref().map(|c| c.text.to_string()))
+            .collect();
+
+        assert!(!header_meta.is_empty(), "заголовок-блок должен быть непустым");
+        // Строка 1: signature. `busy` — win64 на 64-битном PE, confidence будет
+        // тем или иным, но конвенция + скобки — обязательно.
+        let sig_line =
+            &header_meta.iter().find(|l| l.contains("busy(")).expect("сигнатурная строка");
+        assert!(sig_line.contains("win64"), "convention: {sig_line}");
+        // Строка 2: preserved/frame/returns.
+        assert!(
+            header_meta.iter().any(|l| l.starts_with("preserved:") && l.contains("frame:")),
+            "preserved/frame: {header_meta:?}"
+        );
+        // XREF: `main` зовёт `busy` в этом корпусе.
+        assert!(
+            header_meta.iter().any(|l| l.starts_with("CODE XREF:") && l.contains("main+")),
+            "CODE XREF: {header_meta:?}"
+        );
     }
 
     /// D3: `build_chunk` до окончания discovery идёт линейной развёрткой —
