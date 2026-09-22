@@ -151,6 +151,94 @@ pub(crate) fn header_meta(addr: u64, segment: &str, text: &str) -> Line {
     line
 }
 
+/// Приемлемая длина payload комментария (после `; `) до жёсткого переноса
+/// в [`header_meta_wrapped`]. Не зависит от ширины окна — хэш строк
+/// стабилен, а виджет не «съедает» адрес и колонку значения при переносе.
+pub(crate) const COMMENT_HARD_WRAP: usize = 100;
+
+/// [`header_meta`], но с жёстким переносом длинного текста на несколько
+/// строк с общим адресом и сегментом. Каждый кусок — своя
+/// `LineKind::Comment`, у продолжений двухпробельный hanging-indent, чтобы
+/// читалось как продолжение под ведущим `;`. Разбиение — по последнему
+/// пробелу до порога [`COMMENT_HARD_WRAP`]; если «слово» длиннее порога
+/// целиком, режем принудительно. Виджетный `wrap_comments` при таком
+/// подходе выключен ([`listing_pane::config`]) — виджет иначе клал бы
+/// перенос под точку `;` без адреса и без колонки-выравнивания.
+pub(crate) fn header_meta_wrapped(addr: u64, segment: &str, text: &str) -> Vec<Line> {
+    let chunks = wrap_comment(text, COMMENT_HARD_WRAP);
+    chunks.into_iter().map(|chunk| header_meta(addr, segment, &chunk)).collect()
+}
+
+/// Разбить `text` на строки не длиннее `width` символов. Продолжения
+/// получают двухпробельный hanging-indent. Разбиение — по последнему
+/// пробелу до порога; одно длинное слово — принудительно на границе
+/// `width`. Считаем длину в char-ах (без учёта графемных кластеров): для
+/// ASCII-payload из декомпилятора этого достаточно, а redundant
+/// unicode-safe-режется тем же принципом.
+fn wrap_comment(text: &str, width: usize) -> Vec<String> {
+    if text.chars().count() <= width {
+        return vec![text.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let hanging = "  ";
+    let hanging_len = hanging.chars().count();
+    let mut first = true;
+    let mut rest: String = text.to_string();
+    loop {
+        let cap = if first { width } else { width.saturating_sub(hanging_len) };
+        let len = rest.chars().count();
+        if len <= cap {
+            let mut line = String::with_capacity(rest.len() + hanging_len);
+            if !first {
+                line.push_str(hanging);
+            }
+            line.push_str(&rest);
+            out.push(line);
+            return out;
+        }
+        let take = split_at_boundary(&rest, cap);
+        let (head, tail) = char_split(&rest, take);
+        let mut line = String::with_capacity(head.len() + hanging_len);
+        if !first {
+            line.push_str(hanging);
+        }
+        line.push_str(head.trim_end());
+        out.push(line);
+        rest = tail.trim_start().to_string();
+        first = false;
+        if rest.is_empty() {
+            return out;
+        }
+    }
+}
+
+/// Число char-ов от начала `s` до последнего пробела в пределах `cap`.
+/// Если такого пробела нет — возвращает `cap` (принудительный разрез).
+fn split_at_boundary(s: &str, cap: usize) -> usize {
+    let mut last_space: Option<usize> = None;
+    for (i, ch) in s.chars().take(cap + 1).enumerate() {
+        if i == cap {
+            break;
+        }
+        if ch == ' ' {
+            last_space = Some(i);
+        }
+    }
+    last_space.unwrap_or(cap)
+}
+
+/// Как `str::split_at`, но по индексу в char-ах, а не байтах.
+fn char_split(s: &str, at: usize) -> (&str, &str) {
+    let mut byte_idx = s.len();
+    for (i, (b, _)) in s.char_indices().enumerate() {
+        if i == at {
+            byte_idx = b;
+            break;
+        }
+    }
+    s.split_at(byte_idx)
+}
+
 /// XREF-строка над функцией: `CODE XREF: main+2Ah ↑p` / `CALL: parse ↓o`.
 /// Отличие от [`header_meta`] — имя цели идёт `symbol_ref`-токеном:
 /// двойной клик в виджете `egui-listing` навигирует по нему как по
@@ -722,6 +810,65 @@ mod tests {
             banner.comment.as_ref().map(|c| c.text.as_str()),
             Some("═══ .text 0000000140001000–0000000140002000 code ═══")
         );
+    }
+
+    #[test]
+    fn header_meta_wrapped_keeps_short_comment_as_one_line_and_carries_address() {
+        let out = header_meta_wrapped(0x1000, ".text", "preserved: rbx rdi · frame: balanced");
+        assert_eq!(out.len(), 1, "короткий комментарий — одна строка, никакого split");
+        assert_eq!(out[0].address, Some(0x1000));
+        assert_eq!(out[0].kind, LineKind::Comment);
+        assert_eq!(out[0].segment, ".text");
+    }
+
+    #[test]
+    fn header_meta_wrapped_splits_long_comment_on_word_boundary_and_repeats_address() {
+        let long = "int64_t cdecl sub_6CAD55AC(int32_t arg_4, int32_t arg_8, \
+                    int32_t arg_C, int32_t arg_10, int32_t arg_14, int32_t arg_18, \
+                    int32_t arg_1C)   ; hypothesis";
+        assert!(long.chars().count() > COMMENT_HARD_WRAP);
+        let out = header_meta_wrapped(0x6CAD55AC, ".text", long);
+        assert!(out.len() >= 2, "длинный комментарий разбит на несколько строк");
+        for line in &out {
+            assert_eq!(line.address, Some(0x6CAD55AC), "адрес повторён на всех кусках");
+            assert_eq!(line.segment, ".text");
+            assert_eq!(line.kind, LineKind::Comment);
+            let text = line.comment.as_ref().expect("comment").text.as_str();
+            assert!(text.chars().count() <= COMMENT_HARD_WRAP, "чанк вписался в порог");
+        }
+        for tail in &out[1..] {
+            let text = tail.comment.as_ref().unwrap().text.as_str();
+            assert!(text.starts_with("  "), "продолжение с hanging-indent: {text:?}");
+        }
+        let head = out[0].comment.as_ref().unwrap().text.as_str();
+        assert!(!head.ends_with(' '), "trailing whitespace срезан на границе");
+        let joined_no_indent: String = out
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let t = l.comment.as_ref().unwrap().text.as_str();
+                if i == 0 { t.to_string() } else { t[2..].to_string() }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Внутренние повторы пробелов (`)   ;`) chunk может сохранить
+        // целиком — нормализуем обе стороны, чтобы ассерт проверял
+        // смысл (порядок слов), а не пробельную геометрию.
+        let normalise = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(normalise(&joined_no_indent), normalise(long), "смысл сохранён после склейки");
+    }
+
+    #[test]
+    fn header_meta_wrapped_hard_cuts_a_word_longer_than_the_threshold() {
+        let mut long = String::new();
+        long.push_str("hash ");
+        long.extend(std::iter::repeat_n('a', COMMENT_HARD_WRAP + 40));
+        let out = header_meta_wrapped(0x2000, ".rdata", &long);
+        assert!(out.len() >= 2);
+        for line in &out {
+            let t = line.comment.as_ref().unwrap().text.as_str();
+            assert!(t.chars().count() <= COMMENT_HARD_WRAP);
+        }
     }
 
     #[test]

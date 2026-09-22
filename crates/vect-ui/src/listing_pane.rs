@@ -63,11 +63,14 @@ pub(crate) fn config(va_bits: u8) -> ListingConfig {
         auto_focus: true,
         context_menu: true,
         horizontal_scroll: true,
-        // Многострочные `LineKind::Comment` (баннер PE0064 и длинные
-        // комментарии инструкций) переносим по границе слов вместо
-        // разворота на весь виджет. Крейт: `ListingConfig::wrap_comments`,
-        // feedback 22.09.2026.
-        wrap_comments: true,
+        // Widget-wrap выключен: длинные `LineKind::Comment` (signature,
+        // preserved/frame, баннер PE0064, диагностика) режет
+        // `line_build::header_meta_wrapped` на этапе сборки Doc-а, каждый
+        // кусок — своя строка с общим адресом и сегментом. Дефолт-wrap
+        // кладёт продолжение под первый ведущий `;` без адреса и без
+        // выравнивания под колонку значения, из-за чего ломается фокус на
+        // строке (feedback 22.09.2026).
+        wrap_comments: false,
         ..ListingConfig::default()
     }
 }
@@ -336,7 +339,10 @@ mod tests {
     fn the_config_is_ida_like_and_the_rest_is_the_crates_default() {
         let c = config(64);
         assert_eq!(c.addr_format, AddrFormat::seg_offset_bits(64));
-        assert!(c.wrap_comments, "PE0064 diagnostics wrap instead of stretching the pane");
+        assert!(
+            !c.wrap_comments,
+            "wrap выполняет line_build::header_meta_wrapped на сборке — виджет не должен трогать"
+        );
         let c32 = config(32);
         assert_eq!(c32.addr_format, AddrFormat::seg_offset_bits(32));
         assert_eq!(c.font_size, 12.0);

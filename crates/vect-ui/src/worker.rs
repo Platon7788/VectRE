@@ -960,12 +960,13 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     texts.push("Built with      : Claude & Grok".to_string());
     texts.push(String::new());
     texts.push(format!("File Name       : {}", slot.path));
-    // SHA256 — 64 hex-цифры. Одна строка шире типового окна листинга,
-    // а wrap виджета кладёт продолжение под первый ведущий `;` — с
-    // отступом два пробела, без выравнивания под колонку значения
-    // ("SHA256          : "). Разбиваем сами на две половины по 32:
-    // первая идёт с ключом, вторая — с 18-пробельной паддинг-строкой,
-    // ровно под колонкой значения. Читается как в WinDbg `dumpbin`.
+    // SHA256 — 64 hex-цифры. Одна строка шире типового окна листинга.
+    // Общий hard-wrap `header_meta_wrapped` разрезал бы её посередине
+    // по границе слова (пробелов нет — принудительный разрез в
+    // случайной позиции). Здесь свой семантический split: две половины
+    // по 32 hex-а — первая с ключом, вторая с 18-пробельной паддинг-
+    // строкой, ровно под колонкой значения. Читается как в WinDbg
+    // `dumpbin /headers`.
     if sha.len() == 64 {
         texts.push(format!("SHA256          : {}", &sha[..32]));
         texts.push(format!("                  {}", &sha[32..]));
@@ -997,10 +998,10 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
         texts.push("Diagnostics     : (none)".to_string());
     } else {
         texts.push(format!("Diagnostics     : {} entries", diags.len()));
-        // Wrap выполняет виджет (`ListingConfig::wrap_comments`,
-        // включено в `listing_pane::config`); нам достаточно
-        // ведущего маркера `  · ` — многострочная диагностика
-        // разложится под ним автоматически.
+        // Длинные диагностики режет `header_meta_wrapped` на этапе
+        // сборки (widget-wrap выключен, см. `listing_pane::config`):
+        // каждый кусок — своя `LineKind::Comment` с общим адресом,
+        // продолжения — с двухпробельным hanging-indent под `  · `.
         for d in diags.iter().take(8) {
             texts.push(format!("  · {}", d.trim_end()));
         }
@@ -1010,7 +1011,7 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     }
     texts.push(String::new());
 
-    texts.into_iter().map(|t| line_build::header_meta(first, seg, &t)).collect()
+    texts.into_iter().flat_map(|t| line_build::header_meta_wrapped(first, seg, &t)).collect()
 }
 
 /// Строки баннера для минидампа поверх PE-полей: `CommentStreamA` /
@@ -1278,7 +1279,7 @@ fn function_header_lines(
         confidence_word(s.confidence),
         if s.noreturn { " · noreturn" } else { "" }
     );
-    out.push(line_build::header_meta(addr, segment, &sig_text));
+    out.extend(line_build::header_meta_wrapped(addr, segment, &sig_text));
 
     // 2. Preserved / frame / returns / tails
     let preserved_text: Vec<String> = s
@@ -1295,7 +1296,7 @@ fn function_header_lines(
         fr.value.returns.len(),
         fr.value.tails.len(),
     );
-    out.push(line_build::header_meta(addr, segment, &meta_text));
+    out.extend(line_build::header_meta_wrapped(addr, segment, &meta_text));
 
     // 3a. CODE XREF: до 8 caller'ов (кто вызывает эту функцию), стрелка по
     // знаку разности адресов, суффикс `p` — «procedure» в IDA-нотации.
@@ -3899,11 +3900,15 @@ mod tests {
         let sig_line =
             &header_meta.iter().find(|l| l.contains("busy(")).expect("сигнатурная строка");
         assert!(sig_line.contains("win64"), "convention: {sig_line}");
-        // Строка 2: preserved/frame/returns.
+        // Строка 2: preserved/frame/returns. При много-регистровом
+        // preserved (`busy` — win64, non-volatile — до 18 имён) строка
+        // выходит за `COMMENT_HARD_WRAP` и режется `header_meta_wrapped`
+        // на два куска: голова с `preserved:`, продолжение с `frame:`.
         assert!(
-            header_meta.iter().any(|l| l.starts_with("preserved:") && l.contains("frame:")),
-            "preserved/frame: {header_meta:?}"
+            header_meta.iter().any(|l| l.starts_with("preserved:")),
+            "preserved: {header_meta:?}"
         );
+        assert!(header_meta.iter().any(|l| l.contains("frame:")), "frame: {header_meta:?}");
         // XREF: `main` зовёт `busy` в этом корпусе.
         assert!(
             header_meta.iter().any(|l| l.starts_with("CODE XREF:") && l.contains("main+")),
