@@ -418,6 +418,7 @@ mod tests {
             kind: vect_project::ImageKind::Pe,
             bits: 64,
             base: 0x1400_0000,
+            entry: None,
             sha256: [0u8; 32],
         });
         view.set_catalog(
@@ -644,6 +645,7 @@ mod tests {
             kind: vect_project::ImageKind::Pe,
             bits: 64,
             base: 0x1400_0000,
+            entry: None,
             sha256: [1u8; 32],
         });
         view.set_catalog(b, vec![], vec![], Ok(vec![ty(3, "zeta", "struct zeta")]));
@@ -723,6 +725,7 @@ mod tests {
             kind: vect_project::ImageKind::Pe,
             bits: 64,
             base: 0x1400_0000,
+            entry: None,
             sha256: [0u8; 32],
         });
         view.set_catalog_loading(IMG);

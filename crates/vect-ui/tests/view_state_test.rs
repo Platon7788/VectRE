@@ -18,6 +18,7 @@ fn tab(id: u64, name: &str, base: u64) -> ImageTab {
         kind: ImageKind::Pe,
         bits: 64,
         base,
+        entry: None,
         sha256: [0u8; 32],
     }
 }

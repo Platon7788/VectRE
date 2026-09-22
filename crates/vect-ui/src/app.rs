@@ -227,8 +227,6 @@ pub struct App {
     /// Фильтр окна «Строки» (B6). Общий на все вкладки, как и у остальных
     /// каталожных окон — переключение вкладки не сбрасывает.
     strings_filter: String,
-    /// Entry VA from last Functions msg per image.
-    image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
     checksum_warning: Option<String>,
     /// After Accept opens another project, activate this sample id once.
@@ -369,7 +367,6 @@ impl App {
             export_filter: String::new(),
             type_filter: String::new(),
             strings_filter: String::new(),
-            image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
             sample_offer: None,
@@ -2351,7 +2348,7 @@ impl App {
         let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) else {
             return;
         };
-        let entry = self.image_entry.get(&image_id).copied().flatten();
+        let entry = self.view.entry_of(image_id);
         let index = FunctionIndex {
             bits: img.bits,
             base: img.base,
@@ -2414,7 +2411,13 @@ impl App {
             Some(LoadState::Ready(rows)) => rows
                 .iter()
                 .filter(|r| {
-                    matches!(self.view.snapshot_of(image_id, r.rva), Some(LoadState::Ready(_)))
+                    // D2-B4: считаем через nav_status — тот переживает
+                    // LRU-эвикцию, счётчик «сколько проанализировано»
+                    // не должен падать после сокращения кэша снимков.
+                    matches!(
+                        self.view.nav_status_of(image_id, r.rva),
+                        Some(bits) if matches!(bits.kind, crate::view::NavStatusKind::Ready)
+                    )
                 })
                 .count(),
             _ => 0,
@@ -2840,39 +2843,48 @@ impl App {
                 let key = NavKey { image_id, width, version: self.view.snapshots_version() };
                 let view = &self.view;
                 let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
-                    // Base pass: worst function status per column.
-                    // Ready + snapshot.suspicious_kinds != 0 → Suspicious
-                    // (Stage G deobf-сигналы: OpaquePredicate / Flattening
-                    // / VmDispatcher / IndirectUnresolved / Overlapping /
-                    // SelfModifying), чтобы navigator сразу же показал
-                    // оператору, где deobf-пассы что-то нашли.
+                    // Base pass: worst function status per column. Читаем
+                    // nav_status_of (D2-B4, LRU 2026-09-23), а не сам
+                    // snapshot — тот может быть эвиктнут; nav_status
+                    // переживает LRU и хранит `suspicious_kinds`
+                    // (маска Stage G: OpaquePredicate / Flattening /
+                    // VmDispatcher / IndirectUnresolved / Overlapping /
+                    // SelfModifying — навигатор красит Suspicious при
+                    // любом ненулевом бите).
                     let statuses = map.column_statuses(rows.iter().map(|r| {
-                        let status = match view.snapshot_of(image_id, r.rva) {
+                        let status = match view.nav_status_of(image_id, r.rva) {
                             None => crate::analysis::MapStatus::Unknown,
-                            Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
-                            Some(LoadState::Ready(snap)) => {
-                                if snap.suspicious_kinds != 0 {
-                                    crate::analysis::MapStatus::Suspicious
-                                } else {
-                                    crate::analysis::MapStatus::Ready
+                            Some(bits) => match bits.kind {
+                                crate::view::NavStatusKind::Loading => {
+                                    crate::analysis::MapStatus::Loading
                                 }
-                            }
-                            Some(LoadState::Failed(_)) => crate::analysis::MapStatus::Failed,
+                                crate::view::NavStatusKind::Failed => {
+                                    crate::analysis::MapStatus::Failed
+                                }
+                                crate::view::NavStatusKind::Ready => {
+                                    if bits.suspicious_kinds != 0 {
+                                        crate::analysis::MapStatus::Suspicious
+                                    } else {
+                                        crate::analysis::MapStatus::Ready
+                                    }
+                                }
+                            },
                         };
                         (r.addr, status)
                     }));
                     // Параллельный пас: OR масок suspicious_kinds по каждой
-                    // колонке. Только Ready → накапливаем; статусы других
-                    // родов маску не читают (Failed / Loading говорят
-                    // сами за себя).
+                    // колонке. Только Ready-nav_status → накапливаем;
+                    // статусы других родов маску не читают (Failed / Loading
+                    // говорят сами за себя).
                     let mut suspicious_kinds: Vec<u8> = vec![0; statuses.len()];
                     for r in rows {
-                        if let Some(LoadState::Ready(snap)) = view.snapshot_of(image_id, r.rva)
-                            && snap.suspicious_kinds != 0
+                        if let Some(bits) = view.nav_status_of(image_id, r.rva)
+                            && matches!(bits.kind, crate::view::NavStatusKind::Ready)
+                            && bits.suspicious_kinds != 0
                             && let Some(col) = map.column_of(r.addr)
                             && let Some(slot) = suspicious_kinds.get_mut(col as usize)
                         {
-                            *slot |= snap.suspicious_kinds;
+                            *slot |= bits.suspicious_kinds;
                         }
                     }
                     // Packer / protector overlay больше не встраивается в
@@ -2919,7 +2931,8 @@ impl App {
         self.doc_requested.retain(|(img, _)| *img != id);
         self.xrefs.remove(&id);
         self.xrefs_requested.retain(|(img, _)| *img != id);
-        self.image_entry.remove(&id);
+        // D4-D2: entry живёт на ImageTab; view.remove_image_tab уносит его
+        // вместе со всем ImageTab. Отдельной чистки не нужно.
         self.dirty_tabs.remove(&id);
         self.tables.remove(&id);
         if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
@@ -2942,15 +2955,22 @@ impl App {
             .filter(|img| current != Some(img.image_id))
             .filter_map(|img| self.aa_progress(img.image_id).map(|p| (img.image_id, p)))
             .collect();
-        // Клонируем `view.images` в локальный вектор: `sync` берёт `&mut
-        // self.sample_tabs`, но нам нужно ещё раз читать `self.view.images()`
-        // ниже (для проверки «пусто ли») — split-borrow с `self.view` через
-        // `sample_tabs` компилятор в проверить не может, поэтому копия.
-        let images: Vec<crate::view::ImageTab> = self.view.images().to_vec();
-        let unlocked = self.analysis_unlocked.clone();
-        self.sample_tabs.sync(&images, current, project_tip.as_deref(), &unlocked, |iid| {
-            busy_by_iid.get(&iid).copied()
-        });
+        // D1-F3 (2026-09-23): раньше здесь были `view.images().to_vec()` +
+        // `analysis_unlocked.clone()` — «поля разные, но компилятор не
+        // разберётся». Разберётся: `sample_tabs`, `view`, `analysis_unlocked`
+        // — независимые поля `App`, метод-вызов `self.sample_tabs.sync(...)`
+        // берёт `&mut self.sample_tabs`, а `self.view.images()` /
+        // `&self.analysis_unlocked` в аргументах — disjoint borrows, NLL их
+        // пропускает. На 5–10 вкладок клоны копеечные, но `Vec<ImageTab>` +
+        // `HashSet<u64>` без нужды дёргать аллокатор каждый кадр — расход,
+        // от которого легко избавиться.
+        self.sample_tabs.sync(
+            self.view.images(),
+            current,
+            project_tip.as_deref(),
+            &self.analysis_unlocked,
+            |iid| busy_by_iid.get(&iid).copied(),
+        );
         // 2) Отрисовка. Пустая полоса заменяется подсказкой «перетащи PE» —
         //    как до A13.
         crate::shell::chrome_row(ui, |ui| {
@@ -3176,7 +3196,7 @@ impl App {
                 // `pending_comments` для этого image_id (RVA → VA через
                 // свежую `base`); App отдельной логики не держит.
                 self.view.set_image_meta(image_id, bits, base);
-                self.image_entry.insert(image_id, entry);
+                self.view.set_image_entry(image_id, entry);
                 self.view.mark_slot_open(image_id);
                 if let Some(meta) = dump_meta {
                     self.dump_meta.insert(image_id, meta);
@@ -3198,7 +3218,9 @@ impl App {
             Msg::Functions { image_id, bits, base, entry, rows } => {
                 self.image_state_mut(image_id).finish();
                 self.view.set_image_meta(image_id, bits, base);
-                self.image_entry.insert(image_id, entry);
+                // D4-D2: entry уходит внутрь `set_functions` — тот пишет её
+                // на ImageTab (single source of truth). Отдельного `insert`
+                // в App больше нет.
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
                 self.invalidate_names_arc(image_id);
@@ -4840,7 +4862,7 @@ mod tests {
         assert!(!app.autoanalyze.contains_key(&a));
         assert_eq!(app.autoanalyze_inflight.len(), 0);
         assert!(!app.image_analysis.contains_key(&a));
-        assert!(!app.image_entry.contains_key(&a));
+        assert_eq!(app.view.entry_of(a), None, "closed tab has no entry via view");
 
         // The closed tab's last jobs still answer: none of them may create
         // state for it — no rows, no snapshot slot, no strip entry.
@@ -4868,7 +4890,7 @@ mod tests {
         assert!(app.view.snapshot_of(a, 0x2000).is_none(), "a late failure is dropped");
         assert_eq!(app.view.snapshots_version(), version, "the map version is untouched");
         assert!(!app.image_analysis.contains_key(&a));
-        assert!(!app.image_entry.contains_key(&a));
+        assert_eq!(app.view.entry_of(a), None, "late Msg::Functions does not leak entry");
         assert!(!app.wants_animation());
     }
 
@@ -6189,6 +6211,7 @@ mod tests {
             kind: ImageKind::Pe,
             bits: 64,
             base: 0x1400_0000,
+            entry: None,
             sha256: [0u8; 32],
         }
     }

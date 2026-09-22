@@ -3,11 +3,49 @@
 //! Без окна и GPU: тесты гоняют это напрямую. salsa сюда не входит — только
 //! уже свёрнутые строки и RVA.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use vect_print::folded_function_name;
 use vect_project::ImageKind;
+
+/// Верхний предел light snapshot'ов в памяти (D2-B4, LRU 2026-09-23).
+/// Автоанализ 28k-функционального образа порождал ~140 МиБ snapshot'ов;
+/// теперь при превышении LRU-эвикция сбрасывает самые старые записи из
+/// [`ViewState::snapshots`], а nav-статус функции переносится в
+/// [`ViewState::nav_status`] — навигатор не теряет цвет. 2000 × ~5 КиБ ≈
+/// 10 МиБ рабочего окна; когда пользователь скроллит по горячим областям,
+/// повторное срабатывание автоанализа не понадобится (там уже full snapshot
+/// после клика; full не вытесняется).
+///
+/// Порог выбран консервативно: реалистичное рабочее окно (просмотр
+/// нескольких десятков функций подряд) целиком помещается; при этом
+/// после автоанализа целого 28k-образа мы не таскаем в RAM снимки,
+/// которые никто больше не откроет за сессию.
+pub const SNAPSHOTS_LIGHT_CAP: usize = 2000;
+
+/// Компактный статус функции для навигатора. Живёт в
+/// [`ViewState::nav_status`] независимо от карты снимков и переживает
+/// LRU-эвикцию light-снимка (D2-B4). Раньше navigator читал `snapshot_of`
+/// напрямую — эвикция мгновенно превращала бы Ready в Unknown, и цветная
+/// карта после автоанализа деградировала бы у больших образов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavStatusBits {
+    pub kind: NavStatusKind,
+    /// Маска [`SuspiciousKind`] — та же, что в
+    /// [`FunctionSnapshot::suspicious_kinds`]. Ненулевая только для
+    /// Ready-статусов, в которых deobf-пассы что-то отметили.
+    pub suspicious_kinds: u8,
+}
+
+/// Категория nav-статуса функции: Loading / Ready / Failed. `Unknown`
+/// (функция ещё не пробовали) — отсутствие записи, не отдельный вариант.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavStatusKind {
+    Loading,
+    Ready,
+    Failed,
+}
 
 /// Старший бит id образа, открытого без `.vectre` («scratch»). Id образов
 /// проекта — малые числа redb (с 1), так что scratch-вкладка никогда не
@@ -45,6 +83,14 @@ pub struct ImageTab {
     pub kind: ImageKind,
     pub bits: u32,
     pub base: u64,
+    /// VA точки входа образа. `None` до `Msg::Opened` / `Msg::Functions`,
+    /// у dump/PE без entry — тоже `None`. Раньше жил в
+    /// `App.image_entry: HashMap<u64, Option<u64>>` — параллельная карта,
+    /// которую надо было вручную синхронизировать с `ImageTab` (D4-D2 в
+    /// аудите 2026-09-23: любой не тот `insert/remove` — drift). Теперь
+    /// принадлежит `ImageTab` рядом с `bits`/`base`; `remove_image_tab`
+    /// уносит всё разом.
+    pub entry: Option<u64>,
     /// SHA-256 of file bytes as stored in `.vectre` (or computed for scratch).
     pub sha256: [u8; 32],
 }
@@ -61,7 +107,7 @@ impl ImageTab {
         sha256: [u8; 32],
     ) -> Self {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Self { image_id, name, path: path.to_path_buf(), kind, bits: 0, base: 0, sha256 }
+        Self { image_id, name, path: path.to_path_buf(), kind, bits: 0, base: 0, entry: None, sha256 }
     }
 
     /// First 8 hex chars of the stored digest (for lists).
@@ -71,6 +117,13 @@ impl ImageTab {
 
     pub fn has_stored_hash(&self) -> bool {
         self.sha256 != [0u8; 32]
+    }
+
+    /// VA точки входа образа — `None`, если entry не задана (dump/PE без
+    /// `AddressOfEntryPoint`, либо `Msg::Opened` ещё не пришёл).
+    #[must_use]
+    pub fn entry_va(&self) -> Option<u64> {
+        self.entry
     }
 }
 
@@ -379,6 +432,17 @@ pub struct ViewState {
     /// Full decompile requested for a light Ready slot — keep showing light.
     full_upgrade_pending: HashSet<(u64, u64)>,
     snapshots: BTreeMap<(u64, u64), LoadState<FunctionSnapshot>>,
+    /// Nav-статус функции для карты навигатора: сохраняется даже после
+    /// LRU-эвикции light-снимка (D2-B4). Обновляется всякий раз, когда
+    /// меняется статус в [`Self::snapshots`], но живёт независимо от
+    /// цены хранения (~16 байт/запись против ~5 КиБ снимка).
+    nav_status: BTreeMap<(u64, u64), NavStatusBits>,
+    /// Insertion-order очередь **light Ready** записей для LRU-эвикции
+    /// (D2-B4). Инвариант: каждая light Ready в [`Self::snapshots`] имеет
+    /// ровно одну запись здесь. Full-снимки в LRU не входят (их немного,
+    /// каждый — интерактивный клик пользователя, ценнее). Loading/Failed
+    /// тоже не в LRU: Loading заменяется быстро, Failed мал (String).
+    snapshots_light_lru: VecDeque<(u64, u64)>,
     /// Растёт при любом изменении карты снимков или списков функций —
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,
@@ -450,6 +514,36 @@ impl ViewState {
         for id in ids {
             self.touch_functions(id);
         }
+        // D2-B4: пересобираем nav_status из живых снимков — их состояние
+        // не меняется от внешнего reload (`.vectre` мог переименовать
+        // функции, но их анализ и `suspicious_kinds` — то, что мы
+        // считали, — остаются валидными до следующего снимка). Иначе
+        // навигатор моргнул бы в Unknown до прихода новых снимков.
+        self.nav_status.clear();
+        let updates: Vec<((u64, u64), NavStatusBits)> = self
+            .snapshots
+            .iter()
+            .map(|(&k, state)| {
+                let bits = match state {
+                    LoadState::Loading => {
+                        NavStatusBits { kind: NavStatusKind::Loading, suspicious_kinds: 0 }
+                    }
+                    LoadState::Ready(snap) => NavStatusBits {
+                        kind: NavStatusKind::Ready,
+                        suspicious_kinds: snap.suspicious_kinds,
+                    },
+                    LoadState::Failed(_) => {
+                        NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 }
+                    }
+                };
+                (k, bits)
+            })
+            .collect();
+        for (k, bits) in updates {
+            self.nav_status.insert(k, bits);
+        }
+        // LRU перестраивать не нужно: инвалидация не трогает `snapshots`,
+        // а light-снимки, что были в LRU, остаются на своих местах.
     }
 
     /// Drop the entire in-memory overlay (project rename map). The caller
@@ -569,6 +663,11 @@ impl ViewState {
         self.current_rva.remove(&image_id);
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
+        // D2-B4: LRU и nav_status тянутся за snapshots — иначе после
+        // close+reopen того же файла (image_id = SHA-256) LRU переполнится
+        // призраками прошлой сессии и начнёт эвиктить свежие снимки.
+        self.nav_status.retain(|&(id, _), _| id != image_id);
+        self.snapshots_light_lru.retain(|(id, _)| *id != image_id);
         self.functions_partial.remove(&image_id);
         self.slot_open.remove(&image_id);
         self.touch_map();
@@ -667,6 +766,10 @@ impl ViewState {
     /// B9a: этот же вызов разгружает [`Self::pending_comments`] для
     /// `image_id` — RVA → VA через свежую `base`. Так `Msg::Opened` (D3)
     /// достаточно, чтобы сохранённые комментарии открылись под курсором.
+    ///
+    /// D4-D2 (2026-09-23): entry не входит — пробы образцов её не знают
+    /// (даёт только `Msg::Opened`/`Msg::Functions`). Отдельный
+    /// [`Self::set_image_entry`] пишет её, когда она приходит.
     pub fn set_image_meta(&mut self, image_id: u64, bits: u32, base: u64) {
         if let Some(img) = self.images.iter_mut().find(|img| img.image_id == image_id) {
             img.bits = bits;
@@ -690,6 +793,27 @@ impl ViewState {
             let va = base.saturating_add(rva);
             self.set_comment(image_id, va, &text);
         }
+    }
+
+    /// Записать VA точки входа образа. `Msg::Opened` даёт entry сразу
+    /// после парсинга PE; `Msg::Functions` перезаписывает тем же значением
+    /// (discovery не меняет entry). Для образов без `AddressOfEntryPoint`
+    /// (у минидампов встречается) вызов с `None` — легитимный.
+    ///
+    /// D4-D2 (2026-09-23): раньше `App.image_entry: HashMap<u64,
+    /// Option<u64>>` был параллельной картой. Теперь entry живёт на
+    /// `ImageTab`; `remove_image_tab` уносит запись без отдельной чистки.
+    pub fn set_image_entry(&mut self, image_id: u64, entry: Option<u64>) {
+        if let Some(img) = self.images.iter_mut().find(|img| img.image_id == image_id) {
+            img.entry = entry;
+        }
+    }
+
+    /// VA точки входа образа, если известна. `None` — образа нет во
+    /// вкладках, либо entry ещё не пришла / отсутствует в PE.
+    #[must_use]
+    pub fn entry_of(&self, image_id: u64) -> Option<u64> {
+        self.images.iter().find(|img| img.image_id == image_id).and_then(|img| img.entry)
     }
 
     /// B9a: положить комментарии проекта (`(image_id, rva) → text`) в
@@ -742,6 +866,10 @@ impl ViewState {
         row.name = name.to_string();
         self.overlay.insert((image_id, rva), name.to_string());
         self.snapshots.remove(&(image_id, rva));
+        // D2-B4: nav_status оставляем — переименование не меняет
+        // фактический статус анализа функции (Ready как был, cusp-биты
+        // те же). LRU-строку убираем, потому что светлый snapshot ушёл.
+        Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.touch_map();
         self.touch_functions(image_id);
@@ -783,6 +911,15 @@ impl ViewState {
         mut rows: Vec<FunctionRow>,
         prefer_entry: Option<u64>,
     ) {
+        // D4-D2 (2026-09-23): entry образа приходит с `Msg::Functions`;
+        // `set_functions_partial(rows)` внутри зовёт нас с `None` — тогда
+        // ImageTab не трогаем, чтобы entry от `Msg::Opened` не терялся до
+        // прихода финального списка. Иначе окно между partial и final —
+        // `entry_of == None`; ни один текущий consumer этого не читает,
+        // но контракт слабый — лучше не порождать пропасти вовсе.
+        if let Some(entry) = prefer_entry {
+            self.set_image_entry(image_id, Some(entry));
+        }
         if let Some(bits) = self.tab_bits(image_id) {
             for row in &mut rows {
                 row.bits = bits;
@@ -795,6 +932,20 @@ impl ViewState {
                 !(id == image_id
                     && matches!(state, LoadState::Failed(e) if e == "image is not loaded"))
             });
+            // D2-B4: у Failed('image is not loaded') был выставлен
+            // nav_status=Failed — теперь слот вернулся в Unknown, чтобы
+            // навигатор не подсвечивал функцию красным зря. Сначала
+            // собираем ключи; retain + чтение self.snapshots — двойной
+            // борроу.
+            let stale: Vec<(u64, u64)> = self
+                .nav_status
+                .keys()
+                .copied()
+                .filter(|&(id, rva)| id == image_id && !self.snapshots.contains_key(&(id, rva)))
+                .collect();
+            for k in stale {
+                self.nav_status.remove(&k);
+            }
         }
         if let std::collections::btree_map::Entry::Vacant(e) = self.current_rva.entry(image_id) {
             let rva = prefer_entry
@@ -1062,35 +1213,108 @@ impl ViewState {
 
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {
         self.snapshots.insert((image_id, rva), LoadState::Loading);
+        self.nav_status.insert(
+            (image_id, rva),
+            NavStatusBits { kind: NavStatusKind::Loading, suspicious_kinds: 0 },
+        );
+        // Loading выбивает предыдущий light Ready из LRU: цвет навигатора
+        // временно уходит в Loading, снимок больше не нужен.
+        Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
         self.touch_map();
     }
 
     /// Снимок функции: карту снимков трогает, строки Функций — нет (их
     /// версия — только за списком, см. `functions_version`).
+    ///
+    /// D2-B4 (LRU 2026-09-23): light Ready становится в конец
+    /// [`Self::snapshots_light_lru`]; при переполнении
+    /// [`SNAPSHOTS_LIGHT_CAP`] передний элемент удаляется из
+    /// [`Self::snapshots`]. Full snapshot из LRU выкидывается: у него
+    /// приоритет — не эвиктим то, что пользователь только что открыл.
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
         if !snap.light {
             self.full_upgrade_pending.remove(&(image_id, rva));
         }
+        let kinds = snap.suspicious_kinds;
+        let is_light = snap.light;
         self.snapshots.insert((image_id, rva), LoadState::Ready(snap));
+        self.nav_status.insert(
+            (image_id, rva),
+            NavStatusBits { kind: NavStatusKind::Ready, suspicious_kinds: kinds },
+        );
+        if is_light {
+            // push_back с предварительным remove — LRU-инвариант: одна
+            // запись на (image_id, rva).
+            Self::lru_touch(&mut self.snapshots_light_lru, (image_id, rva));
+            while self.snapshots_light_lru.len() > SNAPSHOTS_LIGHT_CAP {
+                if let Some(k) = self.snapshots_light_lru.pop_front() {
+                    // Инвариант ослабляется только для эвиктированной
+                    // записи: nav_status остаётся Ready — цвет навигатора
+                    // сохраняется, клик по функции честно перезапросит
+                    // snapshot (needs_snapshot увидит None).
+                    self.snapshots.remove(&k);
+                }
+            }
+        } else {
+            // Full snapshot заменил light: убираем из LRU, чтобы full не
+            // могли эвиктнуть (он не light — inconsistent, если бы попал).
+            Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
+        }
         self.touch_map();
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.snapshots.insert((image_id, rva), LoadState::Failed(err.into()));
+        self.nav_status.insert(
+            (image_id, rva),
+            NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 },
+        );
+        Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
         self.touch_map();
     }
 
     /// Drop a Loading slot (stale interactive Snapshot after gen bump).
+    /// Также убирает nav_status: слот вернулся в Unknown, ни цвета,
+    /// ни LRU-строки после этого быть не должно.
     pub fn clear_snapshot_if_loading(&mut self, image_id: u64, rva: u64) {
         if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Loading)) {
             self.snapshots.remove(&(image_id, rva));
+            self.nav_status.remove(&(image_id, rva));
             self.touch_map();
         }
     }
 
     pub fn snapshot_of(&self, image_id: u64, rva: u64) -> Option<&LoadState<FunctionSnapshot>> {
         self.snapshots.get(&(image_id, rva))
+    }
+
+    /// D2-B4: nav-статус функции — независимо от того, жив ли snapshot в
+    /// [`Self::snapshots`]. Используется навигатором для окрашивания
+    /// колонок (Ready / Loading / Failed / Suspicious), чтобы
+    /// LRU-эвикция light-снимков не деградировала цветную карту.
+    #[must_use]
+    pub fn nav_status_of(&self, image_id: u64, rva: u64) -> Option<NavStatusBits> {
+        self.nav_status.get(&(image_id, rva)).copied()
+    }
+
+    /// Число light snapshot'ов в LRU — для тестов и диагностики.
+    #[cfg(test)]
+    pub(crate) fn snapshots_light_lru_len(&self) -> usize {
+        self.snapshots_light_lru.len()
+    }
+
+    #[inline]
+    fn lru_remove(lru: &mut VecDeque<(u64, u64)>, key: (u64, u64)) {
+        if let Some(pos) = lru.iter().position(|&k| k == key) {
+            lru.remove(pos);
+        }
+    }
+
+    #[inline]
+    fn lru_touch(lru: &mut VecDeque<(u64, u64)>, key: (u64, u64)) {
+        Self::lru_remove(lru, key);
+        lru.push_back(key);
     }
 
     pub fn current_snapshot(&self) -> Option<&LoadState<FunctionSnapshot>> {
@@ -1551,6 +1775,7 @@ mod tests {
             kind: ImageKind::Pe,
             bits: 64,
             base,
+            entry: None,
             sha256: [0u8; 32],
         }
     }
@@ -1628,6 +1853,7 @@ mod tests {
             kind: ImageKind::Pe,
             bits: 64,
             base: 0x1_4000_0000,
+            entry: None,
             sha256: digest,
         }
     }
@@ -1748,5 +1974,107 @@ mod tests {
         let (id, state) = v.current_functions_with_id().expect("tab 2 rows");
         assert_eq!(id, 2);
         assert!(matches!(state, LoadState::Ready(rows) if rows.len() == 1));
+    }
+
+    // --- D2-B4: LRU + nav_status bitmap ------------------------------------
+
+    fn light_snap_with_kinds(kinds: u8) -> FunctionSnapshot {
+        FunctionSnapshot { light: true, suspicious_kinds: kinds, ..Default::default() }
+    }
+
+    #[test]
+    fn nav_status_mirrors_snapshot_state_across_all_setters() {
+        let mut v = ViewState::default();
+        v.set_snapshot_loading(1, 0x1000);
+        assert!(matches!(v.nav_status_of(1, 0x1000), Some(b) if b.kind == NavStatusKind::Loading));
+        v.set_snapshot(1, 0x1000, light_snap_with_kinds(0b0101));
+        let b = v.nav_status_of(1, 0x1000).expect("Ready mirrors");
+        assert_eq!(b.kind, NavStatusKind::Ready);
+        assert_eq!(b.suspicious_kinds, 0b0101, "suspicious_kinds propagate to nav_status");
+        v.set_snapshot_failed(1, 0x1000, "boom");
+        let b = v.nav_status_of(1, 0x1000).expect("Failed mirrors");
+        assert_eq!(b.kind, NavStatusKind::Failed);
+        assert_eq!(b.suspicious_kinds, 0);
+    }
+
+    #[test]
+    fn lru_evicts_the_oldest_light_snapshot_but_keeps_nav_status() {
+        let mut v = ViewState::default();
+        // Заполняем cap + 1 разными адресами.
+        for i in 0..SNAPSHOTS_LIGHT_CAP {
+            v.set_snapshot(1, i as u64 * 4, light_snap_with_kinds(0));
+        }
+        assert_eq!(v.snapshots_light_lru_len(), SNAPSHOTS_LIGHT_CAP, "LRU filled to cap");
+        // Первый — самый старый — ещё в карте.
+        assert!(v.snapshot_of(1, 0).is_some(), "oldest is present before overflow");
+        // Ещё один — эвиктит первый.
+        v.set_snapshot(1, SNAPSHOTS_LIGHT_CAP as u64 * 4, light_snap_with_kinds(0));
+        assert_eq!(v.snapshots_light_lru_len(), SNAPSHOTS_LIGHT_CAP, "cap holds");
+        assert!(v.snapshot_of(1, 0).is_none(), "oldest evicted from snapshots");
+        assert!(
+            v.nav_status_of(1, 0).is_some(),
+            "…but nav_status survives — navigator keeps its Ready color"
+        );
+    }
+
+    #[test]
+    fn a_full_snapshot_is_never_evicted_and_upgrades_kick_light_out_of_lru() {
+        let mut v = ViewState::default();
+        // Light сначала (в LRU), потом апгрейд до full — светлый уходит из LRU.
+        v.set_snapshot(1, 0x1000, light_snap_with_kinds(0));
+        assert_eq!(v.snapshots_light_lru_len(), 1);
+        let full = FunctionSnapshot { light: false, ..Default::default() };
+        v.set_snapshot(1, 0x1000, full);
+        assert_eq!(v.snapshots_light_lru_len(), 0, "full upgrade removed from LRU");
+        // Даже переполнив LRU другими light-функциями, full не эвиктится.
+        for i in 1..=SNAPSHOTS_LIGHT_CAP + 5 {
+            v.set_snapshot(1, i as u64 * 4, light_snap_with_kinds(0));
+        }
+        assert!(v.snapshot_of(1, 0x1000).is_some(), "full snapshot survives LRU pressure");
+    }
+
+    #[test]
+    fn rename_removes_snapshot_but_keeps_nav_status() {
+        let mut v = ViewState::default();
+        let base = 0x1_4000_0000;
+        v.push_image(tab(1, base));
+        v.set_functions(1, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
+        v.set_snapshot(1, 0x1000, light_snap_with_kinds(0b0010));
+        assert!(v.rename_function(1, 0x1000, "parse"));
+        assert!(v.snapshot_of(1, 0x1000).is_none(), "rename dropped snapshot");
+        assert_eq!(v.snapshots_light_lru_len(), 0, "…and its LRU slot");
+        let b = v.nav_status_of(1, 0x1000).expect("nav_status kept");
+        assert_eq!(b.kind, NavStatusKind::Ready, "rename does not change analysis status");
+        assert_eq!(b.suspicious_kinds, 0b0010, "suspicious_kinds survive rename");
+    }
+
+    #[test]
+    fn remove_image_tab_clears_nav_status_and_lru_for_that_image() {
+        let mut v = ViewState::default();
+        let base = 0x1_4000_0000;
+        v.push_image(tab(1, base));
+        v.push_image(tab(2, base));
+        v.set_snapshot(1, 0x1000, light_snap_with_kinds(0));
+        v.set_snapshot(2, 0x1000, light_snap_with_kinds(0));
+        assert_eq!(v.snapshots_light_lru_len(), 2);
+        v.remove_image_tab(1);
+        assert_eq!(v.snapshots_light_lru_len(), 1, "only image 1 was purged from LRU");
+        assert!(v.nav_status_of(1, 0x1000).is_none(), "nav_status of dropped image cleared");
+        assert!(v.nav_status_of(2, 0x1000).is_some(), "…and untouched for the other image");
+    }
+
+    #[test]
+    fn invalidate_all_snapshots_rebuilds_nav_status_from_live_snapshots() {
+        let mut v = ViewState::default();
+        v.push_image(tab(1, 0));
+        v.set_snapshot(1, 0x1000, light_snap_with_kinds(0b0100));
+        v.set_snapshot_loading(1, 0x2000);
+        v.set_snapshot_failed(1, 0x3000, "err");
+        v.invalidate_all_snapshots();
+        let b = v.nav_status_of(1, 0x1000).expect("Ready survives invalidate");
+        assert_eq!(b.kind, NavStatusKind::Ready);
+        assert_eq!(b.suspicious_kinds, 0b0100);
+        assert!(matches!(v.nav_status_of(1, 0x2000), Some(b) if b.kind == NavStatusKind::Loading));
+        assert!(matches!(v.nav_status_of(1, 0x3000), Some(b) if b.kind == NavStatusKind::Failed));
     }
 }
