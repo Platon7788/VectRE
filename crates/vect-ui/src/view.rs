@@ -586,6 +586,15 @@ impl ViewState {
 
     /// Комментарий листинга по VA: пустой (после `trim`) текст снимает его.
     /// `true`, если карта изменилась.
+    ///
+    /// D4-D1 (аудит 2026-09-23): **намеренно** не бампает
+    /// `snapshots_version` / `functions_version`. Комментарий не
+    /// влияет на «проанализированность» функции — навигатор
+    /// (`nav_cache`) и другие потребители версии игнорируют
+    /// комментарии; сам виджет листинга пересобирает `Doc` через
+    /// `ListingDoc::patch_line_comment`, у него своя версия. Если
+    /// когда-нибудь появится consumer `snapshots_version`, которому
+    /// нужны комментарии, — придётся добавить `touch_map()` сюда.
     pub fn set_comment(&mut self, image_id: u64, addr: u64, text: &str) -> bool {
         let text = text.trim();
         let map = self.comments.entry(image_id).or_default();

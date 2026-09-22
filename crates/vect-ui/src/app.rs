@@ -2467,15 +2467,26 @@ impl App {
                     tables.functions.set_filter(&filter);
                     tables.synced_rva = None;
                 }
-                // Сколько строк проходит фильтр — считаем инлайн:
-                // `matches(needle)` дёшев (contains по имени + hex), а
-                // индекс виджета обновляется на кадр позже — этой задержки
-                // хватает, чтобы `if shown == 0` в момент смены фильтра
-                // показал таблицу пустой на один кадр вместо state_line.
+                // D1-F4 (аудит 2026-09-23): раньше `rows.iter().filter(...).count()`
+                // на 28k строках бежал каждый кадр при активном фильтре.
+                // Кэшируем `(filter, rows_version) → shown` в `ImageTables`
+                // — пересчёт только при смене одного из двух ключей.
+                // Комментарий выше сохраняем: индекс виджета обновляется
+                // на кадр позже, поэтому в момент смены фильтра
+                // `if shown == 0` показывает таблицу пустой на один
+                // кадр вместо state_line.
                 let shown = if filter.is_empty() {
                     rows.len()
+                } else if tables
+                    .function_filter_shown
+                    .as_ref()
+                    .is_some_and(|(f, v, _)| f == &filter && *v == rows_version)
+                {
+                    tables.function_filter_shown.as_ref().unwrap().2
                 } else {
-                    rows.iter().filter(|r| r.matches(&filter)).count()
+                    let count = rows.iter().filter(|r| r.matches(&filter)).count();
+                    tables.function_filter_shown = Some((filter.clone(), rows_version, count));
+                    count
                 };
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
@@ -3620,9 +3631,17 @@ impl App {
     /// Ответ воркера на задание автоанализа (снимок, отказ или обгон):
     /// снять с in-flight, продвинуть честный счётчик образа, подать
     /// следующее, погасить полосу образа, когда работы не осталось.
+    ///
+    /// D2-B5 (аудит 2026-09-23): если образ на паузе, in-flight ответы
+    /// **всё равно** возвращаются (fire-and-forget: pause отменяет только
+    /// новые kick, но не отменяет уже отправленные). Раньше `done`
+    /// бампился на этих возвратах — полоса `autoanalyze N/M` двигалась
+    /// после клика Pause, «пауза выглядит как не сработала».
+    /// Теперь бампим только когда `!paused` — прогресс замирает мгновенно.
     fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64) {
         if self.autoanalyze_inflight.remove(&(image_id, rva))
             && let Some(state) = self.autoanalyze.get_mut(&image_id)
+            && !state.paused
         {
             state.done = (state.done + 1).min(state.total);
             self.report_autoanalyze_progress(image_id);
