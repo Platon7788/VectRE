@@ -969,16 +969,12 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
         texts.push("Diagnostics     : (none)".to_string());
     } else {
         texts.push(format!("Diagnostics     : {} entries", diags.len()));
+        // Wrap выполняет виджет (`ListingConfig::wrap_comments`,
+        // включено в `listing_pane::config`); нам достаточно
+        // ведущего маркера `  · ` — многострочная диагностика
+        // разложится под ним автоматически.
         for d in diags.iter().take(8) {
-            // egui-listing не умеет word-wrap у Comment-строк (см.
-            // egui-custom-mods/docs/VECTRE-FEEDBACK.md 2026-09-22 #2),
-            // а rdex-диагностика PE0064 доходит до 500+ символов и
-            // растягивает панель в горизонтальный скроллбар. Локально
-            // разбиваем на подстроки по границе слов ≤ 100 chars с
-            // ведущим `; · ` / `;   ` (2-space продолжение).
-            for line in wrap_diagnostic(d, 100) {
-                texts.push(line);
-            }
+            texts.push(format!("  · {}", d.trim_end()));
         }
         if diags.len() > 8 {
             texts.push(format!("  · … {} more", diags.len() - 8));
@@ -987,42 +983,6 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     texts.push(String::new());
 
     texts.into_iter().map(|t| line_build::header_meta(first, seg, &t)).collect()
-}
-
-/// Разбить длинный текст диагностики на строки не длиннее `max` с
-/// первой строкой в виде `  · <chunk>` и продолжениями `    <chunk>` —
-/// два пробела вместо маркера, чтобы читалось как «продолжение того же
-/// пункта». Перенос идёт по последнему пробелу в окне; слово, которое
-/// длиннее `max` целиком, режется по границе — редкий случай (обычно
-/// bare-hex `SHA256` длиной 64), лучше не переносить его вовсе. Пустая
-/// диагностика — одна пустая строка `  · `.
-fn wrap_diagnostic(text: &str, max: usize) -> Vec<String> {
-    let s = text.trim_end();
-    if s.is_empty() {
-        return vec!["  · ".to_string()];
-    }
-    let prefix_first = "  · ";
-    let prefix_cont = "    ";
-    let body_max = max.saturating_sub(prefix_first.len()).max(1);
-    let mut out = Vec::new();
-    let mut rest = s;
-    let mut first = true;
-    while !rest.is_empty() {
-        let prefix = if first { prefix_first } else { prefix_cont };
-        first = false;
-        if rest.chars().count() <= body_max {
-            out.push(format!("{prefix}{rest}"));
-            break;
-        }
-        // Находим позицию последнего пробела в первых body_max символах.
-        let take: String = rest.chars().take(body_max).collect();
-        let cut = take.rfind(' ').unwrap_or(take.len());
-        let (head, tail) = rest.split_at(cut);
-        let head = head.trim_end();
-        out.push(format!("{prefix}{head}"));
-        rest = tail.trim_start();
-    }
-    out
 }
 
 /// Строки баннера для минидампа поверх PE-полей: `CommentStreamA` /

@@ -288,6 +288,16 @@ pub enum Key {
     ReloadNoProject,
     ReloadDone,
     ReloadFailed,
+    /// Тулбар графа CFG/Flow: hover-подсказки чекбоксов и кнопок.
+    GraphFit,
+    GraphMinimap,
+    GraphAnimate,
+    GraphPulse,
+    GraphDim,
+    GraphLabels,
+    GraphStats,
+    GraphDirection,
+    GraphEdges,
     StatusSample,
     StatusRenameSessionOnly,
     RenameTitle,
@@ -517,6 +527,15 @@ impl Key {
         Self::ReloadNoProject,
         Self::ReloadDone,
         Self::ReloadFailed,
+        Self::GraphFit,
+        Self::GraphMinimap,
+        Self::GraphAnimate,
+        Self::GraphPulse,
+        Self::GraphDim,
+        Self::GraphLabels,
+        Self::GraphStats,
+        Self::GraphDirection,
+        Self::GraphEdges,
         Self::StatusSample,
         Self::StatusRenameSessionOnly,
         Self::RenameTitle,
@@ -825,6 +844,15 @@ impl Key {
                 ("Overlay проекта обновлён с диска", "Project overlay refreshed from disk")
             }
             Self::ReloadFailed => ("Не удалось перечитать overlay", "Overlay reload failed"),
+            Self::GraphFit => ("вписать граф (F)", "fit graph (F)"),
+            Self::GraphMinimap => ("миникарта", "minimap"),
+            Self::GraphAnimate => ("анимации", "animations"),
+            Self::GraphPulse => ("пульс рёбер", "edge pulse"),
+            Self::GraphDim => ("приглушать несвязанное", "dim unrelated"),
+            Self::GraphLabels => ("подписи T/F у ветвлений", "T/F edge labels"),
+            Self::GraphStats => ("оверлей статистики", "stats overlay"),
+            Self::GraphDirection => ("направление", "direction"),
+            Self::GraphEdges => ("стиль рёбер", "edge style"),
             Self::StatusSample => ("образец:", "cur.sample:"),
             Self::StatusRenameSessionOnly => (
                 "Имя действует до закрытия: проект не открыт",
@@ -927,7 +955,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 217);
+        assert_eq!(Key::ALL.len(), 226);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

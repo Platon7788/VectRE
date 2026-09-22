@@ -233,7 +233,7 @@ async fn write_tools_refuse_without_open_project() {
         serde_json::json!({ "image": image, "addr": addr, "name": "x" }),
     )
     .await;
-    let err = r.err().expect("rename without project must fail");
+    let err = r.expect_err("rename without project must fail");
     assert!(
         err.to_string().to_lowercase().contains("project"),
         "rename error should mention project: {err:?}"
@@ -245,7 +245,7 @@ async fn write_tools_refuse_without_open_project() {
         serde_json::json!({ "image": image, "addr": addr, "text": "hi" }),
     )
     .await;
-    let err = r.err().expect("set_comment without project must fail");
+    let err = r.expect_err("set_comment without project must fail");
     assert!(
         err.to_string().to_lowercase().contains("project"),
         "set_comment error should mention project: {err:?}"

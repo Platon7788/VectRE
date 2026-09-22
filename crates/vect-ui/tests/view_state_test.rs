@@ -170,6 +170,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         cfg_entry: None,
         xrefs_from: Vec::new(),
         xrefs_to: Vec::new(),
+        suspicious_kinds: 0,
     }
 }
 

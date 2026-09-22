@@ -13,8 +13,13 @@
 //! `ListingInsn::text` — ждём закрытия заметки крейта, тогда переключимся
 //! на `Body::push_listing_line` и получим полную раскраску токенов.
 
-use egui_graph::{Body, EdgeKind, Graph, GraphTheme, NodeId, NodeKind};
+use egui::Ui;
+use egui_graph::config::{Direction, EdgeStyle, InputConfig, InputPreset};
+use egui_graph::{
+    Body, EdgeKind, Graph, GraphConfig, GraphState, GraphTheme, NodeId, NodeKind, PulseConfig,
+};
 
+use crate::i18n::{Key, Locale};
 use crate::theme::{ink, ink_dim, muted};
 use crate::view::{CfgBlock, CfgEdge, CfgEdgeKind, FunctionSnapshot, ListingInsn, XrefRow};
 
@@ -28,6 +33,127 @@ pub fn graph_theme() -> GraphTheme {
     t.text = ink();
     t.text_dim = ink_dim();
     t
+}
+
+/// Пресет CFG-панели: IDA-like, но колесо сразу zoomит (пользователю не
+/// нужно ловить Ctrl), подписи T/F у ветвлений и миникарта включены
+/// по умолчанию — пульс выключен, включается чекбоксом из тулбара.
+#[must_use]
+pub fn cfg_config() -> GraphConfig {
+    // LMB-drag панит, Shift+LMB — рамка, ПКМ — контекстное меню; колесо
+    // включаем в zoom (Disassembler-preset его отдавал вертикальному
+    // скроллу — на CFG-графе с 10-30 блоками бесполезно, а по колесу
+    // ждут zoom).
+    let mut input = InputConfig::preset(InputPreset::Disassembler);
+    input.wheel_zooms = true;
+    GraphConfig {
+        input,
+        edge_labels: true,
+        stats_overlay: false,
+        // fit_on_change: при смене функции граф автоматически впишется в
+        // холст — раньше приходилось жать F.
+        fit_on_change: true,
+        ..GraphConfig::default()
+    }
+}
+
+/// Пресет Flow-панели (xref): n8n-style — колесо zoomит, LMB-drag
+/// рисует рамку (Space/MMB — pan), направление LeftRight, кривые
+/// рёбра, миникарта. Пульс «поток данных» — включён по умолчанию:
+/// это ключевой визуальный акцент flow-редакторов.
+#[must_use]
+pub fn xref_config() -> GraphConfig {
+    let base = GraphConfig::default();
+    let layout = egui_graph::config::LayoutConfig {
+        direction: Direction::LeftRight,
+        edge_style: EdgeStyle::Curved,
+        ..base.layout
+    };
+    GraphConfig {
+        input: InputConfig::preset(InputPreset::Editor),
+        layout,
+        pulse: Some(PulseConfig::default()),
+        pulse_all: true,
+        fit_on_change: true,
+        ..base
+    }
+}
+
+/// Компактный тулбар над панелью графа: `Fit` + чекбоксы (миникарта,
+/// анимации, пульс, приглушать, T/F, статистика) + два комбобокса
+/// (направление, стиль рёбер). Ширины поджаты под то, что чаще
+/// переключают. Возвращает `true`, если пользователь нажал Fit —
+/// вызывающий вызывает `state.fit_all()` (борроу-чекер: `state` мутирует
+/// в один момент времени).
+#[must_use]
+pub fn toolbar_ui(ui: &mut Ui, loc: Locale, cfg: &mut GraphConfig) -> ToolbarOut {
+    let mut out = ToolbarOut::default();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .small_button(format!("⤢ {}", loc.t(Key::GraphFit)))
+            .on_hover_text(loc.t(Key::GraphFit))
+            .clicked()
+        {
+            out.fit = true;
+        }
+        ui.separator();
+        ui.checkbox(&mut cfg.minimap.show, loc.t(Key::GraphMinimap));
+        ui.checkbox(&mut cfg.animate_layout, loc.t(Key::GraphAnimate));
+        // Пульс: чекбокс включает как `pulse = Some(default)` + `pulse_all
+        // = true`, выключение — `pulse = None`. Без `pulse_all` фича
+        // ждала бы отметки конкретных рёбер через `state.set_edge_pulse`.
+        let mut pulse_on = cfg.pulse.is_some() && cfg.pulse_all;
+        if ui.checkbox(&mut pulse_on, loc.t(Key::GraphPulse)).changed() {
+            cfg.pulse = pulse_on.then(PulseConfig::default);
+            cfg.pulse_all = pulse_on;
+        }
+        ui.checkbox(&mut cfg.dim_unrelated, loc.t(Key::GraphDim));
+        ui.checkbox(&mut cfg.edge_labels, loc.t(Key::GraphLabels));
+        ui.checkbox(&mut cfg.stats_overlay, loc.t(Key::GraphStats));
+        egui::ComboBox::from_id_salt("graph_dir")
+            .selected_text(match cfg.layout.direction {
+                Direction::TopDown => "↓",
+                Direction::LeftRight => "→",
+            })
+            .width(56.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut cfg.layout.direction, Direction::TopDown, "↓");
+                ui.selectable_value(&mut cfg.layout.direction, Direction::LeftRight, "→");
+            })
+            .response
+            .on_hover_text(loc.t(Key::GraphDirection));
+        egui::ComboBox::from_id_salt("graph_edges")
+            .selected_text(match cfg.layout.edge_style {
+                EdgeStyle::Orthogonal => "∟",
+                EdgeStyle::Curved => "⌒",
+                EdgeStyle::Straight => "—",
+            })
+            .width(56.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut cfg.layout.edge_style, EdgeStyle::Orthogonal, "∟");
+                ui.selectable_value(&mut cfg.layout.edge_style, EdgeStyle::Curved, "⌒");
+                ui.selectable_value(&mut cfg.layout.edge_style, EdgeStyle::Straight, "—");
+            })
+            .response
+            .on_hover_text(loc.t(Key::GraphEdges));
+    });
+    out
+}
+
+/// Результат тулбара за кадр: пока только флаг «пользователь жал Fit».
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ToolbarOut {
+    /// Нажат «⤢ Fit» — вызывающий должен позвать `state.fit_all()`.
+    pub fit: bool,
+}
+
+/// Применить `ToolbarOut::fit` к состоянию графа. Вынесено, чтобы
+/// вызывающий не тянул `use egui_graph::GraphState`.
+pub fn apply_toolbar(out: ToolbarOut, state: &mut GraphState) {
+    if out.fit {
+        state.fit_all();
+    }
 }
 
 /// Короткое имя блока в шапке узла CFG: `sub_XXX+off` от начала функции

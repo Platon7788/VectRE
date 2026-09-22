@@ -858,13 +858,27 @@ impl App {
             None => locale.t(Key::PaneGraph).to_owned(),
         };
         let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        // Состояние CFG-графа — то же, что у панели `Pane::Graph`: одна
-        // «камера» на образ, окно и панель показывают один и тот же вид.
-        let state =
-            self.view.current_tab().map(|id| &mut self.tables.entry(id).or_default().cfg_graph);
+        // Состояние CFG-графа и его настройки — те же, что у панели
+        // `Pane::Graph`: одна «камера» и один тулбар на образ, окно и
+        // панель показывают один и тот же вид.
+        let (state, cfg_config) = match self.view.current_tab() {
+            Some(id) => {
+                let t = self.tables.entry(id).or_default();
+                (Some(&mut t.cfg_graph), Some(&mut t.cfg_config))
+            }
+            None => (None, None),
+        };
         tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
             .show(&ctx, |ui| {
-                cfg_graph_pane(ui, &self.view, locale, &mut click, analysis_open, state);
+                cfg_graph_pane(
+                    ui,
+                    &self.view,
+                    locale,
+                    &mut click,
+                    analysis_open,
+                    state,
+                    cfg_config,
+                );
             });
         if let Some(start) = click {
             self.view.select_graph_block(start);
@@ -984,14 +998,21 @@ impl App {
                     &snap.xrefs_to,
                 );
                 let theme = crate::graph::graph_theme();
-                let cfg = egui_graph::GraphConfig::default();
-                let state = image_id.map(|id| &mut self.tables.entry(id).or_default().xref_graph);
-                if let Some(state) = state {
+                let (state, cfg) = match image_id {
+                    Some(id) => {
+                        let t = self.tables.entry(id).or_default();
+                        (Some(&mut t.xref_graph), Some(&mut t.xref_config))
+                    }
+                    None => (None, None),
+                };
+                if let (Some(state), Some(cfg)) = (state, cfg) {
+                    let out = crate::graph::toolbar_ui(ui, locale, cfg);
+                    crate::graph::apply_toolbar(out, state);
                     let events = egui_graph::graph_view(
                         ui,
                         egui::Id::new(("xrefs", image_id.unwrap_or(0))),
                         &g,
-                        &cfg,
+                        cfg,
                         &theme,
                         state,
                     );
@@ -2460,12 +2481,13 @@ impl App {
         // Каждая панель тянет своё состояние из `ImageTables`; три поля
         // структуры разделяются одним split-borrow, компилятор проверит
         // непересечение.
-        let (listing, cfg_graph) = match image_id {
+        let va_bits = self.va_bits() as u8;
+        let (listing, cfg_graph, cfg_config) = match image_id {
             Some(id) => {
                 let t = self.tables.entry(id).or_default();
-                (Some(&mut t.listing), Some(&mut t.cfg_graph))
+                (Some(&mut t.listing), Some(&mut t.cfg_graph), Some(&mut t.cfg_config))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let mut behavior = PaneBehavior {
             view: &self.view,
@@ -2482,6 +2504,8 @@ impl App {
             xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
             listing,
             cfg_graph,
+            cfg_config,
+            va_bits,
             listing_out: None,
         };
         self.tiles.ui(&mut behavior, ui);
@@ -3556,6 +3580,12 @@ struct PaneBehavior<'a> {
     /// живут в отдельном tool-окне и берут своё состояние прямо из
     /// `ImageTables`, здесь не пробрасывается.
     cfg_graph: Option<&'a mut egui_graph::GraphState>,
+    /// Конфиг CFG-графа — свой у образа: `wheel_zooms`, миникарта,
+    /// пульс — крутятся из тулбара графа.
+    cfg_config: Option<&'a mut egui_graph::GraphConfig>,
+    /// Разрядность образа (8 / 16 hex-цифр адреса) — прокидывается в
+    /// `ListingConfig::addr_format` через `AddrFormat::seg_offset_bits`.
+    va_bits: u8,
     /// События листинга за кадр — разбирает `App::on_listing_frame`.
     listing_out: Option<PaneOutput>,
 }
@@ -3621,8 +3651,13 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                                 progress: self.progress,
                                 xrefs: self.xrefs.unwrap_or(&empty),
                             };
-                            self.listing_out =
-                                Some(crate::listing_pane::show(ui, image_id, &src, state));
+                            self.listing_out = Some(crate::listing_pane::show(
+                                ui,
+                                image_id,
+                                self.va_bits,
+                                &src,
+                                state,
+                            ));
                         }
                         _ => {
                             let key = if self.analysis_open {
@@ -3644,6 +3679,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                         &mut self.click_graph,
                         self.analysis_open,
                         self.cfg_graph.as_deref_mut(),
+                        self.cfg_config.as_deref_mut(),
                     )
                 });
             }
@@ -3923,9 +3959,11 @@ fn c_body_only(c: &str, header_lines: u32) -> &str {
     rest
 }
 
-/// Панель CFG на `egui-graph`: раскладка Sugiyama + ортогональный роутинг
-/// рёбер, LOD, миникарта, пульсация пути. Клик по строке блока — переход
-/// листинга (внешний `listing_goto` через `click_graph`).
+/// Панель CFG на `egui-graph`: тулбар с чекбоксами (миникарта / пульс
+/// / T·F / направление / рёбра / статистика) + сам граф. Раскладка
+/// Sugiyama + ортогональный роутинг рёбер, LOD, миникарта. Клик по
+/// строке блока — переход листинга (внешний `listing_goto` через
+/// `click_graph`). `state`/`config` — свои у образа (см. `ImageTables`).
 fn cfg_graph_pane(
     ui: &mut Ui,
     view: &ViewState,
@@ -3933,6 +3971,7 @@ fn cfg_graph_pane(
     click: &mut Option<u64>,
     analysis_open: bool,
     state: Option<&mut egui_graph::GraphState>,
+    config: Option<&mut egui_graph::GraphConfig>,
 ) {
     match view.current_snapshot() {
         None if !analysis_open => {
@@ -3948,7 +3987,7 @@ fn cfg_graph_pane(
             ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
         }
         Some(LoadState::Ready(snap)) => {
-            let Some(state) = state else {
+            let (Some(state), Some(config)) = (state, config) else {
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             };
@@ -3957,9 +3996,11 @@ fn cfg_graph_pane(
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             }
+            let out = crate::graph::toolbar_ui(ui, loc, config);
+            crate::graph::apply_toolbar(out, state);
             let theme = crate::graph::graph_theme();
-            let cfg = egui_graph::GraphConfig::default();
-            let events = egui_graph::graph_view(ui, egui::Id::new("cfg"), &g, &cfg, &theme, state);
+            let events =
+                egui_graph::graph_view(ui, egui::Id::new("cfg"), &g, config, &theme, state);
             // Клик по строке блока — переход листинга по её адресу
             // (`data` = VA, кладётся в `line(addr)` при сборке body).
             if let Some((_node, _line, addr)) = events.line_clicked {

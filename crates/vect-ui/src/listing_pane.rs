@@ -35,13 +35,16 @@ const VISIBLE_REQUESTS: usize = 16;
 const PREFETCH_REQUESTS: usize = 4;
 
 /// Конфиг виджета. Живой крейт: поля, которых здесь нет, — из `Default`.
+/// `va_bits` — разрядность образа (32 / 64): ширина hex-адреса подгоняется
+/// под неё, чтобы у 32-битных PE не тянуть 16 hex-цифр вместо 8.
 #[must_use]
-pub(crate) fn config() -> ListingConfig {
+pub(crate) fn config(va_bits: u8) -> ListingConfig {
     ListingConfig {
         row_h: 0.0,
         font_size: FONT_SIZE,
-        // `.text:0000000140001000` — как в IDA.
-        addr_format: AddrFormat::SegOffset,
+        // `.text:0000000140001000` — как в IDA; ширина под разрядность
+        // образа (крейт: `AddrFormat::seg_offset_bits`, feedback 22.09.2026).
+        addr_format: AddrFormat::seg_offset_bits(va_bits),
         bytes_max: 8,
         mnemonic_width: 8,
         comment_column: 40,
@@ -60,6 +63,11 @@ pub(crate) fn config() -> ListingConfig {
         auto_focus: true,
         context_menu: true,
         horizontal_scroll: true,
+        // Многострочные `LineKind::Comment` (баннер PE0064 и длинные
+        // комментарии инструкций) переносим по границе слов вместо
+        // разворота на весь виджет. Крейт: `ListingConfig::wrap_comments`,
+        // feedback 22.09.2026.
+        wrap_comments: true,
         ..ListingConfig::default()
     }
 }
@@ -89,6 +97,7 @@ pub(crate) struct PaneOutput {
 pub(crate) fn show(
     ui: &mut Ui,
     image_id: u64,
+    va_bits: u8,
     src: &DocSource<'_>,
     state: &mut ListingState,
 ) -> PaneOutput {
@@ -96,7 +105,7 @@ pub(crate) fn show(
         ui,
         listing_id(image_id),
         src,
-        &config(),
+        &config(va_bits),
         &crate::theme::listing_theme(),
         &keymap(),
         state,
@@ -325,8 +334,11 @@ mod tests {
 
     #[test]
     fn the_config_is_ida_like_and_the_rest_is_the_crates_default() {
-        let c = config();
-        assert_eq!(c.addr_format, AddrFormat::SegOffset);
+        let c = config(64);
+        assert_eq!(c.addr_format, AddrFormat::seg_offset_bits(64));
+        assert!(c.wrap_comments, "PE0064 diagnostics wrap instead of stretching the pane");
+        let c32 = config(32);
+        assert_eq!(c32.addr_format, AddrFormat::seg_offset_bits(32));
         assert_eq!(c.font_size, 12.0);
         assert_eq!((c.bytes_max, c.mnemonic_width, c.comment_column), (8, 8, 40));
         assert_eq!(c.selection, Selection::Multi);

@@ -316,9 +316,16 @@ pub struct ImageTables {
     /// ту же камеру. При смене функции — `state.reset()` / `fit_all()` (в
     /// панели по факту).
     pub cfg_graph: egui_graph::GraphState,
+    /// Настройки CFG-графа: колесо-zoom, миникарта, T/F, пульс, стиль
+    /// рёбер — переключаются из тулбара графа. Своя у образа: настройки
+    /// сохраняются, пока вкладка открыта.
+    pub cfg_config: egui_graph::GraphConfig,
     /// Flow xrefs: центр = функция, слева `to`, справа `from`. Своя у
     /// каждой вкладки — камера сохраняется до закрытия.
     pub xref_graph: egui_graph::GraphState,
+    /// Настройки Flow-графа: Editor-preset (n8n), LeftRight, curved,
+    /// пульс включён (n8n «поток данных») — тоже переключаются из тулбара.
+    pub xref_config: egui_graph::GraphConfig,
     /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
     /// закладки, открытые панели — свои у каждой вкладки.
     pub listing: egui_listing::ListingState,
@@ -356,7 +363,9 @@ impl Default for ImageTables {
             selected_type: None,
             synced_type: None,
             cfg_graph: egui_graph::GraphState::default(),
+            cfg_config: crate::graph::cfg_config(),
             xref_graph: egui_graph::GraphState::default(),
+            xref_config: crate::graph::xref_config(),
             listing: egui_listing::ListingState::new(),
             synced_cursor: None,
             pending_goto: None,
