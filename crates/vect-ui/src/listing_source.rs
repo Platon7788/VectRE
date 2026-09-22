@@ -1,0 +1,314 @@
+//! [`DocSource`] — `egui_listing::ListingSource` над [`ListingDoc`]: виджет
+//! спрашивает строки по глобальному индексу, документ отдаёт сохранённые
+//! (без повторной токенизации), адрес ↔ строка, версию, заголовок функции,
+//! стрелки и прогресс. Имена для `Ctrl+G` — из таблицы функций вкладки.
+//! Перекрёстные ссылки — из кэша ответов воркера на образ (`Job::Xrefs`):
+//! пока ответа нет, список пуст.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use egui_listing::{JumpArrow, LineBuilder, ListingSource, VisibleLines, Xref};
+
+use crate::listing_doc::ListingDoc;
+use crate::view::FunctionRow;
+
+/// Перекрёстные ссылки одного адреса, как их считает воркер: «на адрес»
+/// (кто ссылается) и «из строки» (куда ведёт).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Xrefs {
+    pub to: Vec<Xref>,
+    pub from: Vec<Xref>,
+}
+
+/// Кэш перекрёстных ссылок образа по адресу.
+pub(crate) type XrefCache = BTreeMap<u64, Xrefs>;
+
+/// Источник строк листинга одного образа на один кадр.
+pub(crate) struct DocSource<'a> {
+    pub doc: &'a ListingDoc,
+    /// Функции вкладки — для `resolve_symbol` (`main`, `main+0x10`).
+    pub functions: &'a [FunctionRow],
+    /// Ход автоанализа `(сделано, всего)` — полоска внизу виджета.
+    pub progress: Option<(u64, u64)>,
+    /// Ответы воркера на `Job::Xrefs` для этого образа.
+    pub xrefs: &'a XrefCache,
+}
+
+impl DocSource<'_> {
+    /// Адрес, если он лежит внутри какой-нибудь секции документа.
+    fn in_sections(&self, addr: u64) -> Option<u64> {
+        self.doc.sections().iter().any(|s| (s.start..s.end).contains(&addr)).then_some(addr)
+    }
+
+    /// Имя функции (точно, с учётом регистра) или `sub_XXXX`/`loc_XXXX` по
+    /// адресу внутри секций.
+    fn symbol_addr(&self, name: &str) -> Option<u64> {
+        if let Some(row) = self.functions.iter().find(|r| r.name == name) {
+            return Some(row.addr);
+        }
+        let hex = name.strip_prefix("sub_").or_else(|| name.strip_prefix("loc_"))?;
+        u64::from_str_radix(hex, 16).ok().and_then(|a| self.in_sections(a))
+    }
+}
+
+/// Число из строки `Ctrl+G`: `0x…`, `…h`, голый hex.
+fn parse_hex(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let digits = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .or_else(|| t.strip_suffix('h'))
+        .or_else(|| t.strip_suffix('H'))
+        .unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+impl ListingSource for DocSource<'_> {
+    fn line_count(&self) -> usize {
+        self.doc.line_count()
+    }
+
+    fn build_line(&self, index: usize, out: &mut LineBuilder<'_>) {
+        // Cow::Borrowed — быстрый путь (готовый чанк): клонировать обязательно.
+        // Cow::Owned — pending-заглушка чанка, которого ещё нет: строку можно
+        // забрать move-ом, экономя один клон SmolStr'ов внутри токенов.
+        match self.doc.line(index) {
+            Some(Cow::Borrowed(line)) => out.line_mut().clone_from(line),
+            Some(Cow::Owned(line)) => *out.line_mut() = line,
+            None => {}
+        }
+    }
+
+    fn find_by_address(&self, addr: u64) -> Option<usize> {
+        self.doc.line_of_addr(addr)
+    }
+
+    fn version(&self) -> u64 {
+        self.doc.version()
+    }
+
+    /// `main`, `main+0x10`, `main+10` (hex), `0x140001000`, `140001000h`,
+    /// `140001000`, `sub_140001000`. Имена — точные, с регистром.
+    fn resolve_symbol(&self, name: &str) -> Option<u64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some((base, off)) = name.split_once('+') {
+            let base = self.symbol_addr(base.trim())?;
+            let off = parse_hex(off)?;
+            return self.in_sections(base.checked_add(off)?);
+        }
+        if let Some(a) = self.symbol_addr(name) {
+            return Some(a);
+        }
+        parse_hex(name).and_then(|a| self.in_sections(a))
+    }
+
+    fn line_arrows(&self, visible: &VisibleLines, out: &mut Vec<JumpArrow>) {
+        out.extend(self.doc.arrows_in(visible.lines.clone()));
+    }
+
+    fn function_header_line(&self, line: usize) -> Option<usize> {
+        self.doc.function_header_before(line)
+    }
+
+    fn analysis_progress(&self) -> Option<(u64, u64)> {
+        self.progress
+    }
+
+    fn xrefs_to(&self, addr: u64, out: &mut Vec<Xref>) {
+        out.clear();
+        if let Some(x) = self.xrefs.get(&addr) {
+            out.extend(x.to.iter().cloned());
+        }
+    }
+
+    /// Пусто, пока воркер не ответил: тогда виджет собирает «из строки» сам
+    /// по ссылкам её токенов.
+    fn xrefs_from(&self, addr: u64, out: &mut Vec<Xref>) {
+        out.clear();
+        if let Some(x) = self.xrefs.get(&addr) {
+            out.extend(x.from.iter().cloned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing_doc::{ChunkArrow, DocSection};
+    use egui_listing::{ArrowKind, Line, LineKind, SymbolId, XrefKind};
+
+    fn sec(name: &str, start: u64, end: u64) -> DocSection {
+        DocSection { name: name.into(), start, end, executable: true }
+    }
+
+    fn row(name: &str, addr: u64) -> FunctionRow {
+        FunctionRow { addr, rva: addr - 0x1_4000_0000, name: name.into(), bits: 64 }
+    }
+
+    fn rich_line() -> Line {
+        let mut l = Line::default();
+        LineBuilder::new(&mut l)
+            .kind(LineKind::Instruction)
+            .address(0x1_4000_1000)
+            .segment(".text")
+            .bytes(&[0xE8, 0x17, 0, 0, 0])
+            .block_start()
+            .mnemonic("call")
+            .symbol_ref("busy", SymbolId(0x1_4000_101C), Some(0x1_4000_101C))
+            .punct(", ")
+            .keyword("short ")
+            .label_ref("loc_140001010", SymbolId(0x1_4000_1010), 0x1_4000_1010)
+            .comment("init");
+        l
+    }
+
+    fn doc() -> ListingDoc {
+        let mut d = ListingDoc::new(
+            vec![
+                sec(".text", 0x1_4000_1000, 0x1_4000_3000),
+                sec(".data", 0x1_4000_3000, 0x1_4000_4000),
+            ],
+            "computing".into(),
+        );
+        let mut hdr = Line::default();
+        LineBuilder::new(&mut hdr)
+            .kind(LineKind::FunctionHeader)
+            .address(0x1_4000_1000)
+            .segment(".text")
+            .label("main", SymbolId(0x1_4000_1000))
+            .keyword(" proc near");
+        let mut second = Line::default();
+        LineBuilder::new(&mut second)
+            .kind(LineKind::Instruction)
+            .address(0x1_4000_1005)
+            .segment(".text")
+            .bytes(&[0x90])
+            .mnemonic("nop");
+        d.insert_chunk(
+            0x1_4000_1000,
+            vec![hdr, rich_line(), second],
+            vec![ChunkArrow { from: 0x1_4000_1000, to: 0x1_4000_1005, kind: ArrowKind::Direct }],
+        );
+        d
+    }
+
+    #[test]
+    fn build_line_reproduces_the_stored_line_field_for_field() {
+        let d = doc();
+        let cache = BTreeMap::new();
+        let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+        let mut out = Line::default();
+        // Мусор в скретче: builder чистит его сам.
+        LineBuilder::new(&mut out).mnemonic("junk").register("rax");
+        {
+            let mut b = LineBuilder::new(&mut out);
+            src.build_line(1, &mut b);
+        }
+        assert_eq!(out, rich_line());
+        // Заглушка несчитанного чанка — с адресом начала чанка.
+        let mut out = Line::default();
+        {
+            let mut b = LineBuilder::new(&mut out);
+            src.build_line(3, &mut b);
+        }
+        assert_eq!(out.kind, LineKind::Comment);
+        assert_eq!(out.address, Some(0x1_4000_2000));
+        assert_eq!(out.comment.as_ref().map(|c| c.text.as_str()), Some("computing"));
+        // За концом — строка остаётся пустой, без паники.
+        let mut out = Line::default();
+        {
+            let mut b = LineBuilder::new(&mut out);
+            src.build_line(src.line_count(), &mut b);
+        }
+        assert_eq!(out, Line::default());
+    }
+
+    #[test]
+    fn the_source_delegates_count_version_lookup_header_arrows_and_progress() {
+        let d = doc();
+        let cache = BTreeMap::new();
+        let src = DocSource { doc: &d, functions: &[], progress: Some((3, 10)), xrefs: &cache };
+        // 3 посчитанные строки + оценки несчитанных чанков `.text` и `.data`.
+        // Обе секции фикстуры исполняемые — оценка обеих по калиброванной
+        // средней инструкции (после первого чанка с байтами `[0xE8,4×?]`+
+        // `[0x90]`: avg = (5+1)/2 = 3).
+        let code_chunk = crate::listing_doc::CHUNK.div_ceil(d.avg_insn_len()) as usize;
+        assert_eq!(src.line_count(), 3 + code_chunk + code_chunk);
+        assert_eq!(src.version(), d.version());
+        assert_eq!(src.find_by_address(0x1_4000_1002), Some(1), "inside the call");
+        assert_eq!(src.find_by_address(0x1_4000_5000), None);
+        assert_eq!(src.function_header_line(2), Some(0));
+        assert_eq!(src.function_header_line(3 + code_chunk), None, "pending .data chunk");
+        assert_eq!(src.analysis_progress(), Some((3, 10)));
+        let mut arrows = Vec::new();
+        let visible = VisibleLines { lines: 0..5, addresses: None };
+        src.line_arrows(&visible, &mut arrows);
+        assert_eq!(arrows, vec![JumpArrow { from_line: 1, to_line: 2, kind: ArrowKind::Direct }]);
+    }
+
+    #[test]
+    fn xrefs_come_from_the_per_image_cache_and_are_empty_until_the_worker_answers() {
+        let d = doc();
+        let mut cache = BTreeMap::new();
+        let mut out = vec![Xref { addr: 1, kind: XrefKind::Read, label: "stale".into() }];
+        {
+            let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+            src.xrefs_to(0x1_4000_1000, &mut out);
+            assert!(out.is_empty(), "nothing cached: the panel opens empty and fills later");
+            src.xrefs_from(0x1_4000_1000, &mut out);
+            assert!(out.is_empty());
+        }
+        cache.insert(
+            0x1_4000_1000,
+            Xrefs {
+                to: vec![Xref { addr: 0x1_4000_2010, kind: XrefKind::Call, label: "f+10".into() }],
+                from: vec![Xref {
+                    addr: 0x1_4000_101C,
+                    kind: XrefKind::Call,
+                    label: "busy".into(),
+                }],
+            },
+        );
+        let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+        src.xrefs_to(0x1_4000_1000, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].addr, out[0].kind, out[0].label.as_str()),
+            (0x1_4000_2010, XrefKind::Call, "f+10")
+        );
+        src.xrefs_from(0x1_4000_1000, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].addr, 0x1_4000_101C);
+        src.xrefs_to(0x1_4000_1005, &mut out);
+        assert!(out.is_empty(), "another address: its own entry or nothing");
+    }
+
+    #[test]
+    fn resolve_symbol_knows_names_offsets_and_addresses() {
+        let d = doc();
+        let functions = [row("main", 0x1_4000_1000), row("sub_140001040", 0x1_4000_1040)];
+        let cache = BTreeMap::new();
+        let src = DocSource { doc: &d, functions: &functions, progress: None, xrefs: &cache };
+        assert_eq!(src.resolve_symbol("main"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("main+0x10"), Some(0x1_4000_1010));
+        assert_eq!(src.resolve_symbol("main+10"), Some(0x1_4000_1010), "offset is hex");
+        assert_eq!(src.resolve_symbol("main + 10h"), Some(0x1_4000_1010));
+        assert_eq!(src.resolve_symbol("sub_140001040"), Some(0x1_4000_1040));
+        assert_eq!(src.resolve_symbol("sub_140001050"), Some(0x1_4000_1050), "sub_ by address");
+        assert_eq!(src.resolve_symbol("0x140001000"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("140001000h"), Some(0x1_4000_1000));
+        assert_eq!(src.resolve_symbol("140002000"), Some(0x1_4000_2000), "bare hex");
+        assert_eq!(src.resolve_symbol("0x140009000"), None, "outside every section");
+        assert_eq!(src.resolve_symbol("Main"), None, "case-sensitive");
+        assert_eq!(src.resolve_symbol("nope"), None);
+        assert_eq!(src.resolve_symbol("main+zz"), None);
+        assert_eq!(src.resolve_symbol(""), None);
+    }
+}

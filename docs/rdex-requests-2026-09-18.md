@@ -39,6 +39,24 @@ Memory64List, wow64, function tables), `PeSymbolizer` (RSDS + PDB за feature).
    (handoff §1.1). Переименовать поле/док или вернуть `ModuleInfo` целиком, чтобы никто больше не
    принял offset за size.
 
+5a. **`read_pe_exports`: таблицы экспорта вне диапазона data-directory** (найдено 2026-09-18 вечером на
+   `F:\Games\AdenLand\system-aden.land\Engine.dll`, x86, base `0x10000000`, `SizeOfImage 0x2f63000`).
+   Сегодня директория передаётся в `object::ExportTable::parse(&image[start..end], directory_rva)`, и
+   `AddressOfFunctions`/`AddressOfNames`/`AddressOfNameOrdinals`/строки имён резолвятся относительно
+   **начала директории**: если таблица лежит раньше директории или вне её размера, `wrapping_sub`
+   переполняется, `object` отвечает «Invalid PE export address table», rdex отказывает всей директории.
+   В `Engine.dll`: dir 0 = RVA `0x2ea830f`, size `0xb4344`; `IMAGE_EXPORT_DIRECTORY { Name = 0, Base = 1,
+   NumberOfFunctions = 13780, NumberOfNames = 13780, AddressOfFunctions = 0x2dfaba8, AddressOfNames =
+   0x2e9abbf, AddressOfNameOrdinals = 0x2df4000 }` — все 13 780 RVA внутри образа, нулей нет; Windows и
+   IDA читают их. Нужно: разобрать 40-байтную `IMAGE_EXPORT_DIRECTORY` самим и читать три таблицы и
+   строки из **отображённого образа по RVA** с проверкой против `SizeOfImage` (потолки на
+   `NumberOfFunctions/Names` — сколько помещается в образ, как `MAX_EXCEPTION_DIRECTORY_SIZE`);
+   `Name == 0` допустимо; признак форвардера — RVA внутри `[directory_rva, directory_rva + size)` (как
+   сейчас); запись с RVA вне образа — пропуск с диагностикой по записи, не отказ директории. Тест —
+   фикстура с `AddressOfFunctions < directory_rva`; host-оракул — `LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES)`
+   + `GetProcAddress` по ординалам на этом файле. **Потребитель: без этого discovery на защищённых DLL
+   слеп (Engine.dll — 7 функций вместо тысяч).** Приоритет — выше всего блока A.
+
 ## B. Директории и структуры PE, которых нет (для полноты извлечения)
 
 6. **Debug directory публично**: `read_pe_debug_directory(pe) -> Vec<DebugEntry>` — `RSDS` (GUID, age,

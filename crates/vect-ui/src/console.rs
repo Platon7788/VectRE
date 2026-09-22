@@ -1,23 +1,42 @@
-//! Console — scrollable view over the log ring ([`crate::logs`]).
+//! Console — scrollable table of log entries on [`egui_vtable::virtual_table`]
+//! with follow-tail streaming (`TableConfig::auto_scroll_on_append = true`).
 //!
-//! Filtered at the source (`event_loop::init_tracing`) to `vect_*` crates.
-//! Toggled by `` ` ``. Rendered inside [`crate::modal::show_tool_window`].
+//! Filtered at the source (`event_loop::init_tracing`) to `vect_*` crates and
+//! then per-level through the checkboxes above the table. Toggled by `` ` ``,
+//! rendered inside [`crate::windows::tool_window`].
 //!
-//! Idle cost is one atomic load. Visible rows only via `ScrollArea::show_rows`.
+//! ## Level column visual
+//!
+//! egui-vtable has no `CellKind::Badge` (see egui-custom-mods VECTRE-FEEDBACK
+//! backlog); the level column uses [`egui_vtable::CellStyle`] with both `fg`
+//! and `bg` — the whole cell is tinted in the level's colour and the tag text
+//! (`INFO` / `WARN` / …) is drawn in its bright variant. Same palette as the
+//! old hand-painted badge, minus the rounded pill.
+//!
+//! ## Idle cost
+//!
+//! One atomic load per repaint (`LogRing::revision`). The visible-row window
+//! is served by `virtual_table`; the `Vec<LogTableRow>` we build per frame is
+//! reference-only (`&LogEntry` + `&Tokens`), no heap for the rows themselves.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use egui::{Align, Align2, CornerRadius, FontId, Layout, RichText, ScrollArea, Sense, Ui};
+use egui::{Align2, FontId, RichText, Sense, Ui};
+use egui_vtable::{
+    Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState, virtual_table,
+};
 use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
 use crate::logs::{self, LogEntry, LogLevel};
+use crate::theme::table_theme;
 
-const ROW_HEIGHT: f32 = 18.0;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Row height that matches the other tables in the shell (same as
+/// [`crate::vtable::VT_ROW_H`]).
+const ROW_H: f32 = 20.0;
 pub(crate) const DEFAULT_POS: [f32; 2] = [80.0, 60.0];
 pub(crate) const DEFAULT_SIZE: [f32; 2] = [720.0, 420.0];
 /// Hard floor — window cannot shrink below this (filters + actions on one row).
@@ -25,20 +44,44 @@ pub(crate) const MIN_SIZE: [f32; 2] = [620.0, 280.0];
 /// Hard ceiling — window cannot grow past this.
 pub(crate) const MAX_SIZE: [f32; 2] = [1200.0, 600.0];
 
-#[derive(Default)]
+const COL_TIME: usize = 0;
+const COL_LEVEL: usize = 1;
+const COL_TARGET: usize = 2;
+const COL_MESSAGE: usize = 3;
+
+/// Console UI state — kept alive across frames by the app.
 pub struct ConsoleState {
     filter: LevelFilter,
     cached: Vec<Arc<LogEntry>>,
     cached_revision: u64,
     filtered: Vec<u32>,
     filtered_for: Option<LevelFilter>,
-    /// Selected rows by snapshot index into `cached`.
-    selected: BTreeSet<usize>,
-    /// Anchor for shift-click ranges (filtered row index).
-    select_anchor: Option<usize>,
+    /// Bumps on any change to [`Self::filtered`] — either the level filter
+    /// changed or the log ring produced new entries. Passed as
+    /// `rows_version` to `virtual_table`, which uses it to invalidate its
+    /// internal sort/filter caches.
+    filtered_version: u64,
+    /// Selection / scroll / sort / column widths — owned by the widget.
+    table: TableState,
     /// Session autosave file (created on first write when enabled).
     autosave_path: Option<PathBuf>,
     autosave_written_rev: u64,
+}
+
+impl Default for ConsoleState {
+    fn default() -> Self {
+        Self {
+            filter: LevelFilter::default(),
+            cached: Vec::new(),
+            cached_revision: 0,
+            filtered: Vec::new(),
+            filtered_for: None,
+            filtered_version: 0,
+            table: TableState::new(),
+            autosave_path: None,
+            autosave_written_rev: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +132,12 @@ impl ConsoleState {
         true
     }
 
-    fn refresh_filter_if_needed(&mut self, snapshot_changed: bool) {
+    /// Rebuild [`Self::filtered`] if either the snapshot or the level filter
+    /// changed. Returns `true` if [`Self::filtered_version`] was bumped —
+    /// callers pass that version to `virtual_table` as `rows_version`.
+    fn refresh_filter_if_needed(&mut self, snapshot_changed: bool) -> bool {
         if !snapshot_changed && self.filtered_for == Some(self.filter) {
-            return;
+            return false;
         }
         self.filtered.clear();
         self.filtered.reserve(self.cached.len());
@@ -101,7 +147,172 @@ impl ConsoleState {
             }
         }
         self.filtered_for = Some(self.filter);
+        self.filtered_version = self.filtered_version.wrapping_add(1);
+        true
     }
+
+    /// Widget-side selection (filtered indices) → snapshot indices — тот же
+    /// перевод, что раньше делал руками `select_anchor`/`selected` в старой
+    /// hand-painted версии. Публично не нужен: экспорт и Ctrl+C обслуживает
+    /// сам виджет. Оставлен `pub(super)` только под тесты — сохраняет
+    /// контракт «selection валиден в терминах snapshot».
+    #[cfg(test)]
+    pub(super) fn selected_snapshot_indices(&self) -> Vec<usize> {
+        self.table
+            .selected()
+            .filter_map(|filt_i| self.filtered.get(filt_i).map(|&si| si as usize))
+            .collect()
+    }
+}
+
+/// One row for `virtual_table`: reference into the shared snapshot + tokens
+/// palette (borrowed for the whole frame). No allocations per row.
+struct LogTableRow<'a> {
+    entry: &'a LogEntry,
+    tokens: &'a Tokens,
+}
+
+impl TableRow for LogTableRow<'_> {
+    fn cell(&self, col: usize, out: &mut String) {
+        use std::fmt::Write as _;
+        out.clear();
+        match col {
+            COL_TIME => {
+                let day_ms = 24 * 60 * 60 * 1000;
+                let of_day = self.entry.timestamp_unix_ms % day_ms;
+                let ms = of_day % 1000;
+                let secs = of_day / 1000;
+                let s = secs % 60;
+                let m = (secs / 60) % 60;
+                let h = (secs / 3600) % 24;
+                let _ = write!(out, "{h:02}:{m:02}:{s:02}.{ms:03}");
+            }
+            COL_LEVEL => out.push_str(level_tag(self.entry.level)),
+            COL_TARGET => write_short_target(&self.entry.target, out),
+            COL_MESSAGE => out.push_str(&self.entry.message),
+            _ => {}
+        }
+    }
+
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        match col {
+            COL_TIME => Some(CellStyle { fg: Some(self.tokens.muted.to_color32()), bg: None }),
+            COL_LEVEL => {
+                let (fg, bg) = level_palette(self.entry.level);
+                Some(CellStyle { fg: Some(fg), bg: Some(bg) })
+            }
+            COL_TARGET => {
+                let is_ours = self.entry.target.starts_with("vect_")
+                    || self.entry.target.starts_with("vect-");
+                let fg = if is_ours {
+                    self.tokens.accent.alpha(210).to_color32()
+                } else {
+                    self.tokens.ink_dim.to_color32()
+                };
+                Some(CellStyle { fg: Some(fg), bg: None })
+            }
+            COL_MESSAGE => Some(CellStyle {
+                fg: Some(level_message_color(self.entry.level, self.tokens)),
+                bg: None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn compare(&self, other: &Self, col: usize) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match col {
+            COL_TIME => self.entry.timestamp_unix_ms.cmp(&other.entry.timestamp_unix_ms),
+            COL_LEVEL => (self.entry.level as u8).cmp(&(other.entry.level as u8)),
+            COL_TARGET => {
+                self.entry.target.to_ascii_lowercase().cmp(&other.entry.target.to_ascii_lowercase())
+            }
+            COL_MESSAGE => self
+                .entry
+                .message
+                .to_ascii_lowercase()
+                .cmp(&other.entry.message.to_ascii_lowercase()),
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn matches(&self, _needle: &str) -> bool {
+        // Filter is external (checkboxes over the source snapshot); the
+        // widget-level `TableState::set_filter` is unused for logs.
+        true
+    }
+
+    fn hover_text(&self, _col: usize) -> Option<String> {
+        Some(format!("{}\n\n{}", self.entry.target, self.entry.message))
+    }
+}
+
+fn write_short_target(target: &str, out: &mut String) {
+    if target.matches("::").count() >= 3 {
+        let mut parts: Vec<&str> = target.rsplit("::").collect();
+        parts.truncate(2);
+        parts.reverse();
+        out.push_str("…::");
+        out.push_str(&parts.join("::"));
+    } else {
+        out.push_str(target);
+    }
+}
+
+/// Palette for the level cell: `fg` is a bright accent (readable), `bg` is a
+/// low-alpha tint that lets the row's normal background show through. Same
+/// hues as the pre-A14 hand-painted badge.
+fn level_palette(level: LogLevel) -> (egui::Color32, egui::Color32) {
+    use egui::Color32;
+    match level {
+        LogLevel::Trace => {
+            (Color32::from_gray(0xa0), Color32::from_rgba_unmultiplied(0x50, 0x50, 0x50, 0x28))
+        }
+        LogLevel::Debug => {
+            (Color32::from_gray(0xb8), Color32::from_rgba_unmultiplied(0x40, 0x60, 0x80, 0x35))
+        }
+        LogLevel::Info => (
+            Color32::from_rgb(0xd0, 0xe4, 0xff),
+            Color32::from_rgba_unmultiplied(0x2c, 0x60, 0xa0, 0x50),
+        ),
+        LogLevel::Warn => (
+            Color32::from_rgb(0xff, 0xe6, 0xb0),
+            Color32::from_rgba_unmultiplied(0xa0, 0x70, 0x1c, 0x60),
+        ),
+        LogLevel::Error => (
+            Color32::from_rgb(0xff, 0xd0, 0xd0),
+            Color32::from_rgba_unmultiplied(0xa0, 0x30, 0x30, 0x70),
+        ),
+    }
+}
+
+fn level_message_color(level: LogLevel, tokens: &Tokens) -> egui::Color32 {
+    match level {
+        LogLevel::Trace | LogLevel::Debug => tokens.ink_dim.to_color32(),
+        LogLevel::Info => tokens.ink.to_color32(),
+        LogLevel::Warn => egui::Color32::from_rgb(0xff, 0xd4, 0x80),
+        LogLevel::Error => egui::Color32::from_rgb(0xff, 0xa0, 0xa0),
+    }
+}
+
+fn level_tag(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Trace => "TRACE",
+        LogLevel::Debug => "DEBUG",
+        LogLevel::Info => "INFO",
+        LogLevel::Warn => "WARN",
+        LogLevel::Error => "ERROR",
+    }
+}
+
+fn log_columns(locale: Locale) -> [ColumnDef; 4] {
+    [
+        // 12ch monospace `HH:MM:SS.mmm` at 12px ≈ 96px.
+        ColumnDef::new(locale.t(Key::ColTime)).min(96.0).hideable(true),
+        ColumnDef::new(locale.t(Key::ColLevel)).min(56.0).hideable(false),
+        ColumnDef::new(locale.t(Key::ColTarget)).min(140.0).hideable(true),
+        ColumnDef::new(locale.t(Key::ColMessage)).stretch(1.0).min(180.0).hideable(false),
+    ]
 }
 
 /// Draw the console body (below the shared title strip).
@@ -119,20 +330,22 @@ pub fn show(
         return;
     };
 
-    // Ctrl+A / Ctrl+C while console focused.
-    let (ctrl_a, ctrl_c) = ui.ctx().input(|i| {
-        (
-            i.key_pressed(egui::Key::A) && i.modifiers.command,
-            i.key_pressed(egui::Key::C) && i.modifiers.command,
-        )
-    });
+    // Ctrl+A/Ctrl+C: `virtual_table` handles Ctrl+C via `copy_to_clipboard`
+    // (TSV of selected rows); Ctrl+A is not built in — emulate.
+    let ctrl_a = ui.ctx().input(|i| i.key_pressed(egui::Key::A) && i.modifiers.command);
 
     toolbar(ui, tokens, state, ring, locale);
     ui.add_space(4.0);
     ui.separator();
 
-    let snapshot_changed = state.refresh_snapshot_if_needed(ring);
-    state.refresh_filter_if_needed(snapshot_changed);
+    let snap_changed = state.refresh_snapshot_if_needed(ring);
+    let filter_changed = state.refresh_filter_if_needed(snap_changed);
+    if filter_changed && state.table.has_selection() {
+        // Level filter re-flipped: индексы `rows` смещаются, старое
+        // выделение указывает на другие записи. Чище всего снять — то же
+        // делала ручная реализация до A14.
+        state.table.clear_selection();
+    }
     if autosave_logs {
         state.tick_autosave(ring);
     } else {
@@ -140,67 +353,56 @@ pub fn show(
         state.autosave_written_rev = 0;
     }
 
-    if ctrl_a && !state.filtered.is_empty() {
-        state.selected.clear();
-        for &snap in &state.filtered {
-            state.selected.insert(snap as usize);
-        }
-    }
-    if ctrl_c {
-        copy_selection(ui.ctx(), state);
+    if state.filtered.is_empty() {
+        empty_placeholder(ui, tokens, locale);
+        return;
     }
 
-    let remaining = ui.available_size().max(egui::vec2(1.0, 1.0));
-    let mut clicked: Option<(usize, usize, bool, bool)> = None; // filtered_idx, snap_idx, ctrl, shift
-    ui.allocate_ui_with_layout(remaining, Layout::top_down(Align::Min), |ui| {
-        if state.filtered.is_empty() {
-            empty_placeholder(ui, tokens, locale);
-            return;
-        }
-        let total_rows = state.filtered.len();
-        let selected = state.selected.clone();
-        ScrollArea::vertical()
-            .id_salt("vect_console_rows")
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show_rows(ui, ROW_HEIGHT, total_rows, |ui, range| {
-                for row_idx in range {
-                    let snap_idx = state.filtered[row_idx] as usize;
-                    let entry = &state.cached[snap_idx];
-                    let on = selected.contains(&snap_idx);
-                    let resp = row(ui, tokens, entry, row_idx, on);
-                    if resp.clicked() {
-                        let (ctrl, shift) =
-                            ui.ctx().input(|i| (i.modifiers.command, i.modifiers.shift));
-                        clicked = Some((row_idx, snap_idx, ctrl, shift));
-                    }
-                }
-            });
-    });
+    // View rows: one struct per filtered entry, borrowed refs only.
+    let rows: Vec<LogTableRow<'_>> = state
+        .filtered
+        .iter()
+        .filter_map(|&i| state.cached.get(i as usize))
+        .map(|arc| LogTableRow { entry: arc.as_ref(), tokens })
+        .collect();
 
-    if let Some((row_idx, snap_idx, ctrl, shift)) = clicked {
-        if shift {
-            let anchor = state.select_anchor.unwrap_or(row_idx);
-            let (a, b) = if anchor <= row_idx { (anchor, row_idx) } else { (row_idx, anchor) };
-            if !ctrl {
-                state.selected.clear();
-            }
-            for i in a..=b {
-                if let Some(&snap) = state.filtered.get(i) {
-                    state.selected.insert(snap as usize);
-                }
-            }
-        } else if ctrl {
-            if !state.selected.insert(snap_idx) {
-                state.selected.remove(&snap_idx);
-            }
-            state.select_anchor = Some(row_idx);
-        } else {
-            state.selected.clear();
-            state.selected.insert(snap_idx);
-            state.select_anchor = Some(row_idx);
-        }
+    if ctrl_a && !rows.is_empty() {
+        state.table.replace_selection(0..rows.len());
     }
+
+    let cfg = TableConfig {
+        row_h: ROW_H,
+        header: true,
+        borders: Borders::default(),
+        // «Зебра» строк — родная для vtable; наша ручная в старой версии
+        // делала то же самое.
+        row_bg: true,
+        selection: Selection::Multi,
+        resizable: true,
+        hover: true,
+        keyboard_nav: true,
+        // TSV в буфер обмена по Ctrl+C — виджет сам форматирует.
+        copy_to_clipboard: true,
+        text_editable: false,
+        // Follow-tail: пока пользователь на дне, свежие записи двигают
+        // прокрутку вниз. Прокрутил вверх — режим отключается до
+        // возврата на дно.
+        auto_scroll_on_append: true,
+        snap_scroll: true,
+        columns_menu_title: locale.t(Key::ConsoleColumnsMenu),
+    };
+    let theme = table_theme();
+    let cols = log_columns(locale);
+    let _events = virtual_table(
+        ui,
+        egui::Id::new("vect_console_v1"),
+        &rows,
+        state.filtered_version,
+        &cols,
+        &cfg,
+        &theme,
+        &mut state.table,
+    );
 }
 
 fn toolbar(
@@ -210,12 +412,12 @@ fn toolbar(
     ring: &logs::LogRing,
     locale: Locale,
 ) {
-    // One horizontal row: filters | spacer | count + Clear. Wrapping is forbidden
-    // so MIN_SIZE width must fit all five labels plus the action cluster.
+    use egui::{Align, Layout};
+    // One horizontal row: filters | spacer | count + actions.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        // Green check mark stroke (egui paints the tick with widget fg_stroke).
         ui.scope(|ui| {
+            // Green check mark stroke (egui paints the tick with widget fg_stroke).
             let green = tokens.ok.to_color32();
             let tick = egui::Stroke::new(2.0, green);
             let visuals = ui.visuals_mut();
@@ -231,7 +433,7 @@ fn toolbar(
             ui.spacing_mut().item_spacing.x = 8.0;
             if ui.button(locale.t(Key::ConsoleClear)).clicked() {
                 ring.clear();
-                state.selected.clear();
+                state.table.clear_selection();
             }
             if ui
                 .button(locale.t(Key::ConsoleExport))
@@ -241,7 +443,7 @@ fn toolbar(
                 export_log(state);
             }
             let total = ring.len();
-            let sel_n = state.selected.len();
+            let sel_n = state.table.selection_len();
             let label = if sel_n == 0 {
                 locale.console_entries(total)
             } else {
@@ -252,86 +454,6 @@ fn toolbar(
     });
 }
 
-fn row(
-    ui: &mut Ui,
-    tokens: &Tokens,
-    entry: &LogEntry,
-    row_idx: usize,
-    selected: bool,
-) -> egui::Response {
-    use egui::{Color32, Label, Layout};
-
-    const COL_TIME: f32 = 96.0;
-    const COL_LEVEL: f32 = 46.0;
-    const COL_TARGET: f32 = 180.0;
-    const CELL_GAP: f32 = 8.0;
-
-    let stripe_bg = if selected {
-        tokens.accent.alpha(60).to_color32()
-    } else if row_idx.is_multiple_of(2) {
-        Color32::TRANSPARENT
-    } else {
-        tokens.hair.alpha(28).to_color32()
-    };
-
-    let row_rect = ui.available_rect_before_wrap();
-    let row_rect =
-        egui::Rect::from_min_size(row_rect.min, egui::Vec2::new(row_rect.width(), ROW_HEIGHT));
-    let resp = ui.interact(row_rect, ui.id().with(("log_row", row_idx)), Sense::click());
-    if stripe_bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(row_rect, 0, stripe_bg);
-    }
-
-    let hover_text = format!(
-        "{}
-
-{}",
-        entry.target, entry.message
-    );
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = CELL_GAP;
-        ui.set_min_height(ROW_HEIGHT);
-
-        ui.add_sized(
-            [COL_TIME, ROW_HEIGHT],
-            Label::new(
-                RichText::new(format_ts(entry.timestamp_unix_ms))
-                    .font(FontId::monospace(11.0))
-                    .color(tokens.muted.to_color32()),
-            )
-            .truncate(),
-        );
-
-        ui.allocate_ui_with_layout(
-            egui::vec2(COL_LEVEL, ROW_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| level_badge(ui, entry.level),
-        );
-
-        let (target_short, target_color) = short_target(&entry.target, tokens);
-        ui.add_sized(
-            [COL_TARGET, ROW_HEIGHT],
-            Label::new(
-                RichText::new(target_short).font(FontId::proportional(11.0)).color(target_color),
-            )
-            .truncate(),
-        );
-
-        let msg_response = ui.add(
-            Label::new(
-                RichText::new(&entry.message)
-                    .font(FontId::proportional(12.0))
-                    .color(level_colour(entry.level, tokens)),
-            )
-            .truncate(),
-        );
-        msg_response.on_hover_text(&hover_text);
-    });
-
-    resp.on_hover_text(hover_text)
-}
-
 fn format_entry_line(entry: &LogEntry) -> String {
     format!(
         "{} {} {} {}",
@@ -340,27 +462,6 @@ fn format_entry_line(entry: &LogEntry) -> String {
         entry.target,
         entry.message
     )
-}
-
-fn copy_selection(ctx: &egui::Context, state: &ConsoleState) {
-    let lines: Vec<String> = if state.selected.is_empty() {
-        state
-            .filtered
-            .iter()
-            .filter_map(|&i| state.cached.get(i as usize))
-            .map(|e| format_entry_line(e))
-            .collect()
-    } else {
-        state
-            .selected
-            .iter()
-            .filter_map(|&i| state.cached.get(i))
-            .map(|e| format_entry_line(e))
-            .collect()
-    };
-    if !lines.is_empty() {
-        ctx.copy_text(lines.join("\n"));
-    }
 }
 
 fn export_log(state: &ConsoleState) {
@@ -380,13 +481,10 @@ fn export_log(state: &ConsoleState) {
 }
 
 fn timestamped_log_name() -> String {
-    // Local wall clock via Windows-friendly formatting from unix ms.
     let ms = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    // Reuse console clock: HH:MM:SS.mmm — for the filename we need D_M_Y_h_m_s.
-    // Convert with a tiny civil-from-unix (UTC). Good enough for log file names.
     let secs = ms / 1000;
     let (y, mo, d, h, mi, s) = logs::civil_utc(secs);
     format!("{d:02}_{mo:02}_{y:04}_{h:02}_{mi:02}_{s:02}.log")
@@ -416,82 +514,6 @@ impl ConsoleState {
             return;
         }
         self.autosave_written_rev = rev;
-    }
-}
-
-fn short_target<'a>(
-    target: &'a str,
-    tokens: &Tokens,
-) -> (std::borrow::Cow<'a, str>, egui::Color32) {
-    let is_ours = target.starts_with("vect_") || target.starts_with("vect-");
-    let colour =
-        if is_ours { tokens.accent.alpha(210).to_color32() } else { tokens.ink_dim.to_color32() };
-    let display = if target.matches("::").count() >= 3 {
-        let mut parts: Vec<&str> = target.rsplit("::").collect();
-        parts.truncate(2);
-        parts.reverse();
-        std::borrow::Cow::Owned(format!("…::{}", parts.join("::")))
-    } else {
-        std::borrow::Cow::Borrowed(target)
-    };
-    (display, colour)
-}
-
-fn level_badge(ui: &mut Ui, level: LogLevel) {
-    let (label, fg, bg) = match level {
-        LogLevel::Trace => (
-            "TRACE",
-            egui::Color32::from_gray(0xa0),
-            egui::Color32::from_rgba_unmultiplied(0x50, 0x50, 0x50, 0x28),
-        ),
-        LogLevel::Debug => (
-            "DEBUG",
-            egui::Color32::from_gray(0xb8),
-            egui::Color32::from_rgba_unmultiplied(0x40, 0x60, 0x80, 0x35),
-        ),
-        LogLevel::Info => (
-            "INFO ",
-            egui::Color32::from_rgb(0xd0, 0xe4, 0xff),
-            egui::Color32::from_rgba_unmultiplied(0x2c, 0x60, 0xa0, 0x50),
-        ),
-        LogLevel::Warn => (
-            "WARN ",
-            egui::Color32::from_rgb(0xff, 0xe6, 0xb0),
-            egui::Color32::from_rgba_unmultiplied(0xa0, 0x70, 0x1c, 0x60),
-        ),
-        LogLevel::Error => (
-            "ERROR",
-            egui::Color32::from_rgb(0xff, 0xd0, 0xd0),
-            egui::Color32::from_rgba_unmultiplied(0xa0, 0x30, 0x30, 0x70),
-        ),
-    };
-    let font = FontId::monospace(10.0);
-    let galley = ui.painter().layout_no_wrap(label.into(), font.clone(), fg);
-    let padding = egui::Vec2::new(6.0, 1.0);
-    let size = galley.size() + padding * 2.0;
-    let (rect, _resp) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(3), bg);
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
-}
-
-fn level_tag(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Trace => "TRACE",
-        LogLevel::Debug => "DEBUG",
-        LogLevel::Info => "INFO",
-        LogLevel::Warn => "WARN",
-        LogLevel::Error => "ERROR",
-    }
-}
-
-fn level_colour(level: LogLevel, tokens: &Tokens) -> egui::Color32 {
-    match level {
-        LogLevel::Trace => tokens.ink_dim.to_color32(),
-        LogLevel::Debug => tokens.ink_dim.to_color32(),
-        LogLevel::Info => tokens.ink.to_color32(),
-        LogLevel::Warn => egui::Color32::from_rgb(0xff, 0xd4, 0x80),
-        LogLevel::Error => egui::Color32::from_rgb(0xff, 0xa0, 0xa0),
     }
 }
 
@@ -528,7 +550,7 @@ mod tests {
         assert_eq!(DEFAULT_SIZE, [720.0, 420.0]);
         assert_eq!(MIN_SIZE, [620.0, 280.0]);
         assert_eq!(MAX_SIZE, [1200.0, 600.0]);
-        assert_eq!(ROW_HEIGHT, 18.0);
+        assert_eq!(ROW_H, 20.0);
         assert_eq!(Locale::En.t(Key::ConsoleEmpty), "No log entries yet");
         assert_eq!(Locale::Ru.t(Key::ConsoleEmpty), "Пока нет записей");
         const { assert!(MIN_SIZE[0] <= DEFAULT_SIZE[0] && DEFAULT_SIZE[0] <= MAX_SIZE[0]) };
@@ -593,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_filter_reruns_on_filter_change() {
+    fn refresh_filter_reruns_on_filter_change_and_bumps_version() {
         let mut state = ConsoleState {
             cached: vec![
                 Arc::new(crate::logs::LogEntry {
@@ -613,17 +635,60 @@ mod tests {
             filter: LevelFilter::default(),
             ..Default::default()
         };
-        state.refresh_filter_if_needed(true);
+        let v0 = state.filtered_version;
+        assert!(state.refresh_filter_if_needed(true));
         assert_eq!(state.filtered, vec![0, 1]);
+        assert_ne!(state.filtered_version, v0, "версия таблицы бампнута");
 
+        let v1 = state.filtered_version;
         state.filter =
             LevelFilter { trace: false, debug: false, info: false, warn: true, error: false };
-        state.refresh_filter_if_needed(false);
+        assert!(state.refresh_filter_if_needed(false));
         assert_eq!(state.filtered, vec![1]);
+        assert_ne!(state.filtered_version, v1);
 
-        let before = state.filtered.clone();
-        state.refresh_filter_if_needed(false);
-        assert_eq!(state.filtered, before);
+        let v2 = state.filtered_version;
+        assert!(!state.refresh_filter_if_needed(false));
+        assert_eq!(state.filtered_version, v2, "версия без изменений — тот же ключ");
+    }
+
+    #[test]
+    fn selected_snapshot_indices_maps_through_filtered() {
+        let mut state = ConsoleState {
+            cached: vec![
+                Arc::new(entry(LogLevel::Info, "i")),
+                Arc::new(entry(LogLevel::Warn, "w")),
+                Arc::new(entry(LogLevel::Error, "e")),
+            ],
+            cached_revision: 0,
+            filter: LevelFilter {
+                trace: false,
+                debug: false,
+                info: false,
+                warn: true,
+                error: true,
+            },
+            ..Default::default()
+        };
+        state.refresh_filter_if_needed(true);
+        assert_eq!(state.filtered, vec![1, 2]);
+        // Widget selection speaks в терминах фильтрованных индексов; наш helper
+        // переводит в snapshot-индексы.
+        state.table.select(0);
+        state.table.toggle_selection(1);
+        let mut got = state.selected_snapshot_indices();
+        got.sort();
+        assert_eq!(got, vec![1, 2]);
+    }
+
+    #[test]
+    fn write_short_target_trims_deep_paths_and_leaves_shallow_ones() {
+        let mut out = String::new();
+        write_short_target("vect_ui::app", &mut out);
+        assert_eq!(out, "vect_ui::app");
+        out.clear();
+        write_short_target("wgpu_core::device::global::something", &mut out);
+        assert_eq!(out, "…::global::something");
     }
 
     #[test]
@@ -670,12 +735,40 @@ mod tests {
         assert!(state.filtered.is_empty());
     }
 
+    /// A14: level column carries a `CellStyle { fg, bg }` (эмуляция pill-
+    /// badge) для всех уровней; остальные — только `fg`.
     #[test]
-    fn short_target_keeps_vect_prefix_accented() {
+    fn level_cell_style_carries_bg_and_fg_for_every_level() {
         let tokens = vect_theme::NXT_DARK;
-        let (name, _) = short_target("vect_ui::app", &tokens);
-        assert_eq!(name, "vect_ui::app");
-        let (deep, _) = short_target("wgpu_core::device::global::something", &tokens);
-        assert_eq!(deep, "…::global::something");
+        for lvl in
+            [LogLevel::Trace, LogLevel::Debug, LogLevel::Info, LogLevel::Warn, LogLevel::Error]
+        {
+            let e = entry(lvl, "vect_ui::x");
+            let row = LogTableRow { entry: &e, tokens: &tokens };
+            let s = row.cell_style(COL_LEVEL).expect("level cell has style");
+            assert!(s.fg.is_some(), "{lvl:?} fg");
+            assert!(s.bg.is_some(), "{lvl:?} bg");
+            // time — только fg, без фона.
+            let ts = row.cell_style(COL_TIME).expect("time style");
+            assert!(ts.fg.is_some() && ts.bg.is_none());
+        }
+    }
+
+    /// A14: колонка сортировки TIME эквивалентна `timestamp_unix_ms.cmp(...)`
+    /// — то есть строгий хронологический порядок.
+    #[test]
+    fn compare_time_is_chronological() {
+        let tokens = vect_theme::NXT_DARK;
+        let a = LogEntry { timestamp_unix_ms: 1_000, ..entry(LogLevel::Info, "a") };
+        let b = LogEntry { timestamp_unix_ms: 2_000, ..entry(LogLevel::Info, "b") };
+        let ra = LogTableRow { entry: &a, tokens: &tokens };
+        let rb = LogTableRow { entry: &b, tokens: &tokens };
+        assert_eq!(ra.compare(&rb, COL_TIME), std::cmp::Ordering::Less);
+        assert_eq!(rb.compare(&ra, COL_TIME), std::cmp::Ordering::Greater);
+        assert_eq!(ra.compare(&ra, COL_TIME), std::cmp::Ordering::Equal);
+    }
+
+    fn entry(level: LogLevel, target: &str) -> LogEntry {
+        LogEntry { timestamp_unix_ms: 0, level, target: target.into(), message: "msg".into() }
     }
 }

@@ -1,5 +1,6 @@
-//! Бинарь оболочки. Аргумент — `.vectre` или образ; без аргумента — сплэш
-//! и пустая рабочая поверхность.
+//! Бинарь оболочки. Аргументы — `.vectre` или образы (несколько — несколько
+//! вкладок, как drag-and-drop); без аргументов — сплэш и пустая рабочая
+//! поверхность.
 //!
 //! Release Windows builds set `windows_subsystem = "windows"` so the
 //! process does not allocate a console host (the black `cmd.exe` /
@@ -15,8 +16,8 @@
 use std::path::PathBuf;
 
 fn main() {
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
-    if let Err(e) = vect_ui::run(path) {
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if let Err(e) = vect_ui::run(paths) {
         // Visible on the debug console. Release Windows has no console;
         // `vect_ui::run` already showed a MessageBox before returning.
         eprintln!("{e:#}");

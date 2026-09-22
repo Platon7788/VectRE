@@ -11,24 +11,29 @@
 
 mod analysis;
 mod app;
+mod catalog_rows;
 mod chrome;
 mod confirm;
 mod console;
 mod diag;
 mod event_loop;
 mod gpu;
+mod graph;
 mod i18n;
+mod line_build;
 pub mod listing_doc;
-mod listing_doc_view;
+mod listing_pane;
+pub(crate) mod listing_source;
 mod logs;
-mod modal;
 mod nav;
 mod navmap;
 mod panic_hook;
-mod project_modal;
+mod project_hub;
 mod sample_probe;
+mod sample_tabs;
 mod settings;
 mod shell;
+mod sound;
 mod status_bar;
 mod theme;
 mod tiles;
@@ -37,21 +42,27 @@ mod tools;
 mod tray;
 pub mod view;
 mod vtable;
+mod windows;
 mod worker;
 
 use std::path::PathBuf;
 
+#[cfg(test)]
+pub use view::SCRATCH_IMAGE_ID;
 pub use view::{
     CSpan, CfgBlock, CfgEdge, CfgEdgeKind, CfgLayout, CfgNode, ExportRow, FunctionRow,
     FunctionSnapshot, HexRow, ImageTab, ImportRow, ListingInsn, LoadState, LocalTypeKind,
-    SCRATCH_IMAGE_ID, SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, layout_cfg,
-    parse_import_ref, rva_of,
+    SCRATCH_ID_BASE, SearchHit, TypeRow, ViewState, ViewStatus, XrefRow, is_scratch, layout_cfg,
+    parse_import_ref, rva_of, scratch_image_id,
 };
 
 /// РћС‚РєСЂС‹С‚СЊ РѕРґРЅРѕ РѕРєРЅРѕ. `path` вЂ” `.vectre` РёР»Рё PE/minidump; Р±РµР· РїСѓС‚Рё вЂ” РїСѓСЃС‚РѕР№ РІРёРґ.
 ///
 /// РўРµСЃС‚С‹ СЌС‚РѕС‚ РІС…РѕРґ РЅРµ Р·РѕРІСѓС‚: GPU Рё HWND РЅРµ РЅСѓР¶РЅС‹ РґР»СЏ `ViewState`.
-pub fn run(path: Option<PathBuf>) -> anyhow::Result<()> {
+///
+/// Several paths open several samples at once (each its own tab), the same
+/// as dropping them onto the window.
+pub fn run(paths: Vec<PathBuf>) -> anyhow::Result<()> {
     panic_hook::install();
-    event_loop::run(path)
+    event_loop::run(paths)
 }

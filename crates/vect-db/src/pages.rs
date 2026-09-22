@@ -245,4 +245,11 @@ impl CodeSource for PageSource<'_> {
     fn is_executable(&self, addr: u64) -> bool {
         self.image.is_executable(addr)
     }
+
+    /// Данные не читаются через страницы (страницы — только для кода):
+    /// `bytes_at` для неисполняемых адресов идёт напрямую в `Image`, туда же
+    /// и `data_ranges` — образ уже перечислил свои `!executable` секции.
+    fn data_ranges(&self) -> Vec<(u64, u64)> {
+        vect_analysis::CodeSource::data_ranges(self.image)
+    }
 }

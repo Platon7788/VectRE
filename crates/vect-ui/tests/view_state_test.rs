@@ -68,7 +68,7 @@ fn two_images_two_tabs_functions_scoped_to_current() {
 fn click_changes_current_rva() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, None), row(base + 0x2A00, base, None)],
@@ -120,7 +120,7 @@ fn overlay_names_are_per_image_id_and_rva_not_va() {
 fn snapshot_follows_current_function() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, Some("one")), row(base + 0x2000, base, Some("two"))],
@@ -144,7 +144,7 @@ fn snapshot_follows_current_function() {
 #[test]
 fn scratch_collapses_library() {
     let mut view = ViewState::new();
-    view.set_scratch(tab(0, "solo.exe", 0x400000));
+    view.add_scratch(tab(0, "solo.exe", 0x400000));
     assert!(view.library_collapsed());
     assert_eq!(view.images().len(), 1);
     assert_eq!(view.current_tab(), Some(0));
@@ -176,7 +176,7 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
 fn view_with_snap(snap: FunctionSnapshot) -> ViewState {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
     view.set_snapshot(1, 0x1000, snap);
     view
@@ -323,7 +323,7 @@ fn back_edge_when_succ_rpo_leq_from_rpo() {
 fn click_code_xref_selects_that_function_same_image() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
@@ -369,7 +369,7 @@ fn select_graph_block_sets_listing_highlight_to_block_start() {
 fn click_search_hit_selects_containing_function_and_listing() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(
         1,
         vec![row(base + 0x1000, base, Some("busy")), row(base + 0x2000, base, Some("one"))],
@@ -495,12 +495,14 @@ fn parse_import_ref_accepts_mod_name_and_ordn_not_c_operators() {
 }
 
 #[test]
-fn catalog_is_per_image_and_clears_on_scratch_switch() {
+fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", 0x1400_0000));
+    view.add_scratch(tab(1, "foo.exe", 0x1400_0000));
     assert!(view.needs_catalog_load(1));
+    assert_eq!(view.catalog_version(1), 0, "never requested");
     view.set_catalog_loading(1);
     assert!(!view.needs_catalog_load(1));
+    assert_eq!(view.catalog_version(1), 1, "every catalog state bumps the version");
     view.set_catalog(
         1,
         vec![ImportRow {
@@ -538,12 +540,17 @@ fn catalog_is_per_image_and_clears_on_scratch_switch() {
         Some(LoadState::Ready(rows)) => assert_eq!(rows[0].name, "point"),
         other => panic!("{other:?}"),
     }
+    assert_eq!(view.catalog_version(1), 2);
     view.set_catalog(1, vec![], vec![], Err("pdb: truncated".into()));
     assert!(matches!(view.current_types(), Some(LoadState::Failed(_))));
     assert!(matches!(view.current_imports(), Some(LoadState::Ready(r)) if r.is_empty()));
-    view.set_scratch(tab(2, "bar.exe", 0x1800_0000));
+    assert_eq!(view.catalog_version(1), 3);
+    view.set_catalog_failed(1, "boom");
+    assert_eq!(view.catalog_version(1), 4);
+    view.add_scratch(tab(2, "bar.exe", 0x1800_0000));
     assert!(view.current_imports().is_none());
     assert!(view.needs_catalog_load(2));
+    assert_eq!(view.catalog_version(2), 0, "per image");
 }
 
 #[test]
@@ -565,7 +572,7 @@ fn snapshots_version_bumps_on_every_map_change_and_not_on_selection() {
     // карты снимков или списка функций обязано её поднять, выбор функции — нет.
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     let v0 = view.snapshots_version();
     view.set_functions(
         1,
@@ -603,7 +610,7 @@ fn no_snapshot_is_asked_while_the_function_list_is_still_partial() {
     // снимков не просим; финальный список снимает запрет.
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
     assert_eq!(view.current_rva(), Some(0x1000), "the live fill still selects a function");
     assert_eq!(view.needs_snapshot(), None, "…but does not ask for its snapshot yet");
@@ -620,7 +627,7 @@ fn no_snapshot_is_asked_while_the_function_list_is_still_partial() {
 fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions_partial(1, vec![row(base + 0x1000, base, Some("one"))]);
     view.set_snapshot_failed(1, 0x1000, "image is not loaded");
     view.set_functions(1, vec![row(base + 0x1000, base, Some("one"))], None);
@@ -635,7 +642,7 @@ fn a_transient_not_loaded_failure_is_forgotten_when_the_list_becomes_final() {
 fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
     let base = 0x1400_0000;
     let mut view = ViewState::new();
-    view.set_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(1, "foo.exe", base));
     view.set_functions(1, vec![row(base + 0x1000, base, None)], None);
     view.set_snapshot(1, 0x1000, FunctionSnapshot { listing: "old".into(), ..Default::default() });
     assert_eq!(view.current_row().unwrap().name, "sub_14001000");
@@ -648,4 +655,92 @@ fn renaming_a_function_updates_its_row_overlay_and_forgets_its_snapshot() {
         "the snapshot carried the old name; it is re-asked"
     );
     assert!(!view.rename_function(1, 0x9999, "nope"), "unknown rva is refused");
+}
+
+#[test]
+fn comments_are_per_image_by_address_and_an_empty_text_removes_one() {
+    // Комментарий из листинга (`;`): хранится на образ по VA, пустой текст
+    // снимает его; карта образа уходит воркеру целиком, как имена; закрытие
+    // вкладки её отпускает.
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(1, "foo.exe", base));
+    view.add_scratch(tab(2, "bar.dll", base));
+    assert!(view.comments_of(1).is_empty());
+    assert!(view.set_comment(1, base + 0x1000, "init"));
+    assert!(view.set_comment(1, base + 0x1010, "loop head"));
+    assert!(!view.set_comment(1, base + 0x1000, "init"), "the same text changes nothing");
+    assert!(view.set_comment(2, base + 0x1000, "other image"));
+    assert_eq!(view.comment(1, base + 0x1000), Some("init"));
+    assert_eq!(view.comment(2, base + 0x1000), Some("other image"));
+    assert_eq!(view.comment(1, base + 0x1004), None);
+    let map = view.comments_of(1);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get(&(base + 0x1010)).map(String::as_str), Some("loop head"));
+
+    assert!(view.set_comment(1, base + 0x1000, "  "), "blank text removes the comment");
+    assert_eq!(view.comment(1, base + 0x1000), None);
+    assert!(!view.set_comment(1, base + 0x1000, ""), "removing a missing one is a no-op");
+    assert_eq!(view.comments_of(1).len(), 1);
+
+    view.remove_image_tab(2);
+    assert!(view.comments_of(2).is_empty(), "closing the tab drops its comments");
+    assert_eq!(view.comments_of(1).len(), 1, "the other image keeps its own");
+}
+
+/// B9a+: `queue_pending_comments` держит RVA-карту до открытия образа;
+/// `set_image_meta` разгружает свою часть через VA = base + rva. Другие
+/// image_id остаются в очереди; повторное открытие того же image_id ничего
+/// не меняет — записи уже перенесены.
+#[test]
+fn pending_comments_drain_into_view_on_set_image_meta() {
+    use std::collections::BTreeMap;
+    let id_a = 1u64;
+    let id_b = 2u64;
+    let base_a = 0x1400_0000u64;
+    let base_b = 0x0040_0000u64;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(id_a, "a.exe", 0));
+    view.add_scratch(tab(id_b, "b.exe", 0));
+
+    let mut pending: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    pending.insert((id_a, 0x1000), "entry check".into());
+    pending.insert((id_a, 0x1010), "loop head".into());
+    pending.insert((id_b, 0x2000), "vtable ptr".into());
+    pending.insert((99, 0x3000), "unknown image".into()); // никогда не откроется в этой сессии
+    view.queue_pending_comments(pending);
+    assert_eq!(view.pending_comments_len(), 4);
+
+    // Открытие A: две записи A уходят в VA-карту, B и 99 остаются.
+    view.set_image_meta(id_a, 64, base_a);
+    assert_eq!(view.comment(id_a, base_a + 0x1000), Some("entry check"));
+    assert_eq!(view.comment(id_a, base_a + 0x1010), Some("loop head"));
+    assert_eq!(view.pending_comments_len(), 2);
+    assert_eq!(view.comment(id_b, base_b + 0x2000), None, "B ещё не открыт");
+
+    // Открытие B: его запись уходит; 99 остаётся.
+    view.set_image_meta(id_b, 64, base_b);
+    assert_eq!(view.comment(id_b, base_b + 0x2000), Some("vtable ptr"));
+    assert_eq!(view.pending_comments_len(), 1);
+
+    // Повторный set_image_meta A ничего не сдвигает — pending A уже пуст.
+    view.set_image_meta(id_a, 64, base_a);
+    assert_eq!(view.pending_comments_len(), 1);
+}
+
+/// B9a+: открытие нового проекта чистит pending прошлого — их image_id
+/// принадлежат другому digest.
+#[test]
+fn set_project_clears_pending_comments_of_the_previous_project() {
+    use std::collections::BTreeMap;
+    let id = 7u64;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(id, "a.exe", 0));
+    let mut pending: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    pending.insert((id, 0x1000), "will die".into());
+    view.queue_pending_comments(pending);
+    assert_eq!(view.pending_comments_len(), 1);
+
+    view.set_project(PathBuf::from("new.vectre"), Vec::new());
+    assert_eq!(view.pending_comments_len(), 0, "pending от старого проекта не переносится");
 }

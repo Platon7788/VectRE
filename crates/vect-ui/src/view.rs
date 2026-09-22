@@ -9,9 +9,27 @@ use std::path::{Path, PathBuf};
 use vect_print::folded_function_name;
 use vect_project::ImageKind;
 
-/// Идентификатор единственного файла без `.vectre`. Id образов проекта
-/// начинаются с 1.
-pub const SCRATCH_IMAGE_ID: u64 = 0;
+/// Старший бит id образа, открытого без `.vectre` («scratch»). Id образов
+/// проекта — малые числа redb (с 1), так что scratch-вкладка никогда не
+/// совпадает с образом проекта и переживает его открытие.
+pub const SCRATCH_ID_BASE: u64 = 1 << 63;
+
+/// Id scratch-вкладки — по SHA-256 файла: тот же файл, брошенный дважды, —
+/// та же вкладка, а два разных файла — две вкладки, каждая со своим анализом.
+pub fn scratch_image_id(digest: &[u8; 32]) -> u64 {
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    SCRATCH_ID_BASE | (u64::from_le_bytes(head) >> 1)
+}
+
+/// Вкладка без проекта — см. [`SCRATCH_ID_BASE`].
+pub fn is_scratch(image_id: u64) -> bool {
+    image_id & SCRATCH_ID_BASE != 0
+}
+
+/// Фиксированный scratch-id для тестов (в работе id идёт от digest).
+#[cfg(test)]
+pub const SCRATCH_IMAGE_ID: u64 = SCRATCH_ID_BASE | 1;
 
 /// RVA = виртуальный адрес минус база образа. Overlay ищется по RVA, не по VA.
 pub fn rva_of(addr: u64, image_base: u64) -> u64 {
@@ -56,12 +74,22 @@ impl ImageTab {
     }
 }
 
-/// Строка колонки Functions: имя и RVA текущего образа.
+/// Строка таблицы Функций: имя и старт текущего образа. Длины нет с A11
+/// (владелец: «от неё особо толку нет») — вместе с ней ушли заполнение из
+/// `.pdata` / снимков и отдельная версия длин; сегмента нет с A8 — он
+/// виден в колонке адреса листинга, таблица его не показывала.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionRow {
     pub addr: u64,
     pub rva: u64,
     pub name: String,
+    /// Разрядность образа (32 / 64) — ширина VA в колонке «Старт»: строка
+    /// печатает свои ячейки сама (`egui_vtable::TableRow::cell` контекста
+    /// таблицы не получает). Воркер ставит её из заголовков образа
+    /// ([`Self::with_bits`]), [`ViewState`] держит её равной разрядности
+    /// вкладки (та же, что у листинга и Сегментов); без образа
+    /// [`Self::folded`] судит по адресам.
+    pub bits: u32,
 }
 
 /// One PE import: IAT VA, optional ordinal, resolved name, source DLL.
@@ -96,6 +124,19 @@ pub struct TypeRow {
     pub size: u32,
     pub kind: LocalTypeKind,
     pub definition: String,
+}
+
+/// Строка окна «Строки» (B6): VA, сегмент, длина (в байтах), кодировка,
+/// текст. Получается из `vect_db::strings` (salsa memo), сегмент — имя секции,
+/// в которой лежит адрес.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrRow {
+    pub addr: u64,
+    pub segment: String,
+    /// Длина в БАЙТАХ (ASCII: chars, UTF-16: chars*2). Терминатор не входит.
+    pub len: u64,
+    pub kind: vect_db::StringKind,
+    pub text: String,
 }
 
 /// Кодовый xref текущей функции: имя + RVA. Данных (dw в .rdata) нет.
@@ -134,7 +175,17 @@ impl FunctionRow {
         pdb: Option<&str>,
     ) -> Self {
         let rva = rva_of(addr, image_base);
-        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb) }
+        // Без образа — по адресам, как `App::va_bits` без пробы: за
+        // `u32::MAX` только 64-битный образ.
+        let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
+        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb), bits }
+    }
+
+    /// Разрядность образа из его заголовков (см. поле `bits`).
+    #[must_use]
+    pub fn with_bits(mut self, bits: u32) -> Self {
+        self.bits = bits;
+        self
     }
 }
 
@@ -244,11 +295,15 @@ pub struct FunctionSnapshot {
 pub enum ViewStatus {
     /// Import click resolved to no image / export in this project.
     NotInProject,
-    /// A section was clicked and no function starts inside it.
-    NoFunctionsInSection,
     /// A function was renamed with no project open: the name lives only in
     /// this session.
     RenameSessionOnly,
+    /// Переход по ссылке листинга не удался: адреса нет ни в одной строке
+    /// (вне секций, символ без адреса).
+    FollowFailed(u64),
+    /// `N` на метке блока (`loc_…`), а не на функции: имена меток пока не
+    /// хранятся.
+    RenameLabelUnsupported,
 }
 
 /// Вид — чистая функция от снимка и этого состояния (архитектура §8.1).
@@ -269,18 +324,43 @@ pub struct ViewState {
     /// Растёт при любом изменении карты снимков или списков функций —
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,
+    /// Версия строк функций на образ: растёт, когда меняется сам список
+    /// (загрузка, частичный список, переименование, закрытие вкладки).
+    /// Таблица Функций пересчитывает фильтр и сортировку только по ней —
+    /// снимки меняются независимо от строк, поэтому счётчик отдельный, и
+    /// автоанализ (снимок за снимком) не пересортировывает таблицу.
+    functions_version: BTreeMap<u64, u64>,
     /// Образы, чей список функций ещё частичный (discovery идёт): снимков для
     /// них не просим — образ ещё не открыт у воркера, и ответ был бы
     /// «image is not loaded» навсегда.
     functions_partial: HashSet<u64>,
+    /// Образы, чей слот воркер уже держит (пришёл `Msg::Opened`). D3:
+    /// `request_chunks` открывается по этому флагу, а не по финальному
+    /// `Msg::Functions`, — чанки листинга собираются линейной развёрткой,
+    /// пока discovery считается в фоне.
+    slot_open: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
     search: Option<LoadState<Vec<SearchHit>>>,
     imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
     exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
     types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
+    strings: BTreeMap<u64, LoadState<Vec<StrRow>>>,
+    /// Версия каталога образа (импорты, экспорты, типы): растёт на каждую
+    /// загрузку, готовность и ошибку — таблицы каталожных окон пересобирают
+    /// свой индекс только по ней.
+    catalog_version: BTreeMap<u64, u64>,
     /// Статус-строка: [`ViewStatus::NotInProject`] после клика по импорту вне проекта.
     status: Option<ViewStatus>,
+    /// Комментарии листинга на образ: VA → текст. Уходят воркеру вместе с
+    /// именами при сборке чанка; в `.vectre` их пишет B9a.
+    comments: BTreeMap<u64, BTreeMap<u64, String>>,
+    /// B9a: комментарии проекта, ждущие открытия своего образа. RVA →
+    /// текст; ключ `(image_id, rva)`. После открытия образа (`Msg::Opened`
+    /// D3 → `set_image_meta` с известной `base`) относящиеся к нему записи
+    /// автоматически конвертируются в VA и переезжают в [`Self::comments`].
+    /// Держится до `set_project` — открытие нового проекта чистит.
+    pending_comments: BTreeMap<(u64, u64), String>,
 }
 
 impl ViewState {
@@ -295,6 +375,16 @@ impl ViewState {
 
     fn touch_map(&mut self) {
         self.snapshots_version = self.snapshots_version.wrapping_add(1);
+    }
+
+    /// Версия строк функций образа (см. поле). `0`, пока строк не было.
+    pub fn functions_version(&self, image_id: u64) -> u64 {
+        self.functions_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    fn touch_functions(&mut self, image_id: u64) {
+        let v = self.functions_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
     }
 
     /// Без проекта — один файл, колонка библиотеки свёрнута.
@@ -319,36 +409,67 @@ impl ViewState {
         self.images.iter().find(|img| img.image_id == id)
     }
 
+    /// Открыть проект: его образы — вкладки; scratch-вкладки сессии остаются
+    /// в конце списка со всем своим анализом. Текущая — первый образ
+    /// проекта, а без них — первая (оставшаяся) scratch-вкладка.
     pub fn set_project(&mut self, path: PathBuf, images: Vec<ImageTab>) {
         self.project_path = Some(path);
-        self.images = images;
-        self.current_tab = self.images.first().map(|img| img.image_id);
-        self.clear_sync();
-        self.clear_catalog();
-        self.search = None;
-        self.status = None;
+        self.replace_project_tabs(images);
+        // B9a: pending от прежнего проекта устарел (их image_id — из старого
+        // digests, к новым не привяжется).
+        self.pending_comments.clear();
     }
 
-    pub fn set_scratch(&mut self, image: ImageTab) {
-        self.project_path = None;
+    /// Добавить образ без проекта. `project_path` не трогает: scratch живёт
+    /// и рядом с открытым проектом. Вкладка с таким id уже есть (тот же файл
+    /// брошен второй раз) — только выбирается, ничего не открывается заново.
+    pub fn add_scratch(&mut self, image: ImageTab) {
         let id = image.image_id;
-        self.images = vec![image];
+        if !self.images.iter().any(|img| img.image_id == id) {
+            self.images.push(image);
+        }
+        if self.current_tab != Some(id) {
+            self.clear_sync();
+        }
         self.current_tab = Some(id);
-        self.clear_sync();
-        self.clear_catalog();
         self.search = None;
         self.status = None;
     }
 
-    /// Close project: clear images and path.
+    /// Close project: drop its path and tabs; scratch tabs stay.
     pub fn close_project(&mut self) {
         self.project_path = None;
-        self.images.clear();
-        self.current_tab = None;
+        self.replace_project_tabs(Vec::new());
+    }
+
+    fn replace_project_tabs(&mut self, images: Vec<ImageTab>) {
+        let scratch: Vec<ImageTab> =
+            self.images.drain(..).filter(|img| is_scratch(img.image_id)).collect();
+        let scratch_ids: HashSet<u64> = scratch.iter().map(|img| img.image_id).collect();
+        self.images = images;
+        self.images.extend(scratch);
+        self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
-        self.clear_catalog();
+        self.imports.retain(|id, _| scratch_ids.contains(id));
+        self.exports.retain(|id, _| scratch_ids.contains(id));
+        self.types.retain(|id, _| scratch_ids.contains(id));
         self.search = None;
         self.status = None;
+    }
+
+    /// Переставить `images` в порядок, заданный `image_id`-ами: то, что
+    /// применил drag-reorder в полосе вкладок (`egui_tabs::TabControl`
+    /// сообщает новый порядок через [`crate::sample_tabs::SampleTabEvent::Reordered`]).
+    /// Образы, которых нет в `order` (не должно случаться при живом sync),
+    /// уходят в хвост в исходном относительном порядке; лишние `id` в
+    /// `order` — молча пропускаются.
+    pub fn reorder_images(&mut self, order: &[u64]) {
+        if order.is_empty() {
+            return;
+        }
+        self.images.sort_by_key(|img| {
+            order.iter().position(|&iid| iid == img.image_id).unwrap_or(usize::MAX)
+        });
     }
 
     /// Drop one image tab; select a neighbour if needed.
@@ -359,14 +480,46 @@ impl ViewState {
         self.overlay.retain(|&(id, _), _| id != image_id);
         self.snapshots.retain(|&(id, _), _| id != image_id);
         self.functions_partial.remove(&image_id);
+        self.slot_open.remove(&image_id);
         self.touch_map();
+        self.touch_functions(image_id);
         self.imports.remove(&image_id);
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
+        self.strings.remove(&image_id);
+        self.comments.remove(&image_id);
         if self.current_tab == Some(image_id) {
             self.current_tab = self.images.first().map(|img| img.image_id);
         }
         self.search = None;
+    }
+
+    /// Комментарий листинга по VA: пустой (после `trim`) текст снимает его.
+    /// `true`, если карта изменилась.
+    pub fn set_comment(&mut self, image_id: u64, addr: u64, text: &str) -> bool {
+        let text = text.trim();
+        let map = self.comments.entry(image_id).or_default();
+        let changed = if text.is_empty() {
+            map.remove(&addr).is_some()
+        } else if map.get(&addr).map(String::as_str) == Some(text) {
+            false
+        } else {
+            map.insert(addr, text.to_string());
+            true
+        };
+        if map.is_empty() {
+            self.comments.remove(&image_id);
+        }
+        changed
+    }
+
+    pub fn comment(&self, image_id: u64, addr: u64) -> Option<&str> {
+        self.comments.get(&image_id)?.get(&addr).map(String::as_str)
+    }
+
+    /// Комментарии образа `VA → текст` — то, что уходит воркеру с чанком.
+    pub fn comments_of(&self, image_id: u64) -> BTreeMap<u64, String> {
+        self.comments.get(&image_id).cloned().unwrap_or_default()
     }
 
     /// Retarget the open project path after a rename on disk.
@@ -408,11 +561,68 @@ impl ViewState {
         true
     }
 
+    /// Разрядность и база образа — от пробы или списка функций. Строки
+    /// Функций следуют за вкладкой (см. [`FunctionRow::bits`]): ширина VA
+    /// в таблице та же, что у листинга и Сегментов.
+    ///
+    /// B9a: этот же вызов разгружает [`Self::pending_comments`] для
+    /// `image_id` — RVA → VA через свежую `base`. Так `Msg::Opened` (D3)
+    /// достаточно, чтобы сохранённые комментарии открылись под курсором.
     pub fn set_image_meta(&mut self, image_id: u64, bits: u32, base: u64) {
         if let Some(img) = self.images.iter_mut().find(|img| img.image_id == image_id) {
             img.bits = bits;
             img.base = base;
         }
+        if matches!(bits, 32 | 64)
+            && let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id)
+        {
+            for row in rows {
+                row.bits = bits;
+            }
+        }
+        // Собираем RVA-ключи image_id из pending (BTreeMap отсортирован по
+        // ключу — берём срез [(id,0)..(id+1,0))).
+        let lo = (image_id, 0u64);
+        let hi = (image_id.saturating_add(1), 0u64);
+        let rvas: Vec<u64> =
+            self.pending_comments.range(lo..hi).map(|(&(_, rva), _)| rva).collect();
+        for rva in rvas {
+            let text = self.pending_comments.remove(&(image_id, rva)).unwrap_or_default();
+            let va = base.saturating_add(rva);
+            self.set_comment(image_id, va, &text);
+        }
+    }
+
+    /// B9a: положить комментарии проекта (`(image_id, rva) → text`) в
+    /// очередь ожидания открытия образов. Существующие записи с теми же
+    /// ключами перезаписываются — открытие того же проекта дважды не
+    /// раздувает карту.
+    pub fn queue_pending_comments(&mut self, comments: BTreeMap<(u64, u64), String>) {
+        self.pending_comments.extend(comments);
+    }
+
+    /// Сколько комментариев ждут открытия своего образа. 0 в норме
+    /// после того, как все образы проекта увидели `set_image_meta`.
+    /// Полезно для диагностики (тесты, DiagHUD) и для чистки в UI, где
+    /// «нежданные RVA» — сигнал битого `.vectre` или изменившегося digest.
+    #[must_use]
+    pub fn pending_comments_len(&self) -> usize {
+        self.pending_comments.len()
+    }
+
+    /// Imagebase вкладки, если она есть в списке образов. Используется
+    /// B9a для перевода VA курсора листинга в RVA перед `Job::SetComment`.
+    pub fn image_base(&self, image_id: u64) -> Option<u64> {
+        self.images.iter().find(|img| img.image_id == image_id).map(|img| img.base)
+    }
+
+    /// Разрядность вкладки, когда она известна (32 / 64).
+    fn tab_bits(&self, image_id: u64) -> Option<u32> {
+        self.images
+            .iter()
+            .find(|img| img.image_id == image_id)
+            .map(|img| img.bits)
+            .filter(|b| matches!(b, 32 | 64))
     }
 
     /// Overlay: ключ `(image_id, rva)`. Имя — value.
@@ -435,6 +645,7 @@ impl ViewState {
         self.snapshots.remove(&(image_id, rva));
         self.full_upgrade_pending.remove(&(image_id, rva));
         self.touch_map();
+        self.touch_functions(image_id);
         true
     }
 
@@ -456,6 +667,7 @@ impl ViewState {
     pub fn set_functions_loading(&mut self, image_id: u64) {
         self.functions.insert(image_id, LoadState::Loading);
         self.touch_map();
+        self.touch_functions(image_id);
     }
 
     /// Частичный список (discovery ещё идёт): строки показываются, функция
@@ -469,9 +681,14 @@ impl ViewState {
     pub fn set_functions(
         &mut self,
         image_id: u64,
-        rows: Vec<FunctionRow>,
+        mut rows: Vec<FunctionRow>,
         prefer_entry: Option<u64>,
     ) {
+        if let Some(bits) = self.tab_bits(image_id) {
+            for row in &mut rows {
+                row.bits = bits;
+            }
+        }
         if self.functions_partial.remove(&image_id) {
             // Отказы, полученные пока образ ещё не был открыт у воркера, — не
             // приговор функции: слот освобождается и будет запрошен заново.
@@ -499,21 +716,34 @@ impl ViewState {
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
         self.touch_map();
+        self.touch_functions(image_id);
     }
 
     pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.functions.insert(image_id, LoadState::Failed(err.into()));
         self.touch_map();
+        self.touch_functions(image_id);
     }
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
         self.functions.get(&image_id)
     }
 
+    /// Версия каталога образа (см. поле). `0`, пока каталог не запрашивали.
+    pub fn catalog_version(&self, image_id: u64) -> u64 {
+        self.catalog_version.get(&image_id).copied().unwrap_or(0)
+    }
+
+    fn touch_catalog(&mut self, image_id: u64) {
+        let v = self.catalog_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
+    }
+
     pub fn set_catalog_loading(&mut self, image_id: u64) {
         self.imports.insert(image_id, LoadState::Loading);
         self.exports.insert(image_id, LoadState::Loading);
         self.types.insert(image_id, LoadState::Loading);
+        self.touch_catalog(image_id);
     }
 
     pub fn set_catalog(
@@ -532,6 +762,7 @@ impl ViewState {
                 Err(err) => LoadState::Failed(err),
             },
         );
+        self.touch_catalog(image_id);
     }
 
     pub fn set_catalog_failed(&mut self, image_id: u64, err: impl Into<String>) {
@@ -539,6 +770,7 @@ impl ViewState {
         self.imports.insert(image_id, LoadState::Failed(err.clone()));
         self.exports.insert(image_id, LoadState::Failed(err.clone()));
         self.types.insert(image_id, LoadState::Failed(err));
+        self.touch_catalog(image_id);
     }
 
     pub fn imports_of(&self, image_id: u64) -> Option<&LoadState<Vec<ImportRow>>> {
@@ -551,6 +783,36 @@ impl ViewState {
 
     pub fn types_of(&self, image_id: u64) -> Option<&LoadState<Vec<TypeRow>>> {
         self.types.get(&image_id)
+    }
+
+    /// B6: строки образа для окна «Строки» — своя LoadState-карта,
+    /// заполняется на `Msg::Strings` после `Job::LoadStrings`. Версия
+    /// (`catalog_version`) общая с импортами/экспортами/типами: таблица
+    /// пересчитывает индексы только при её изменении.
+    pub fn strings_of(&self, image_id: u64) -> Option<&LoadState<Vec<StrRow>>> {
+        self.strings.get(&image_id)
+    }
+
+    pub fn set_strings_loading(&mut self, image_id: u64) {
+        self.strings.insert(image_id, LoadState::Loading);
+        self.touch_catalog(image_id);
+    }
+
+    pub fn set_strings(&mut self, image_id: u64, rows: Vec<StrRow>) {
+        self.strings.insert(image_id, LoadState::Ready(rows));
+        self.touch_catalog(image_id);
+    }
+
+    pub fn set_strings_failed(&mut self, image_id: u64, err: impl Into<String>) {
+        self.strings.insert(image_id, LoadState::Failed(err.into()));
+        self.touch_catalog(image_id);
+    }
+
+    /// True, если для образа ещё не запрашивали строки — App диспатчит
+    /// `Job::LoadStrings` в этом случае, при первом открытии окна.
+    pub fn needs_strings_load(&self, image_id: u64) -> bool {
+        !self.strings.contains_key(&image_id)
+            && self.images.iter().any(|img| img.image_id == image_id)
     }
 
     pub fn current_imports(&self) -> Option<&LoadState<Vec<ImportRow>>> {
@@ -573,6 +835,13 @@ impl ViewState {
     /// Functions **текущего** образа, не общая куча на проект.
     pub fn current_functions(&self) -> Option<&LoadState<Vec<FunctionRow>>> {
         self.functions_of(self.current_tab?)
+    }
+
+    /// То же вместе с id вкладки — для ключей кэша по образу: строки без
+    /// текущей вкладки не бывают, и подставного id не нужно.
+    pub fn current_functions_with_id(&self) -> Option<(u64, &LoadState<Vec<FunctionRow>>)> {
+        let image_id = self.current_tab?;
+        Some((image_id, self.functions_of(image_id)?))
     }
 
     pub fn select_function(&mut self, rva: u64) -> bool {
@@ -697,6 +966,8 @@ impl ViewState {
         self.touch_map();
     }
 
+    /// Снимок функции: карту снимков трогает, строки Функций — нет (их
+    /// версия — только за списком, см. `functions_version`).
     pub fn set_snapshot(&mut self, image_id: u64, rva: u64, snap: FunctionSnapshot) {
         if !snap.light {
             self.full_upgrade_pending.remove(&(image_id, rva));
@@ -733,6 +1004,22 @@ impl ViewState {
     pub fn functions_final(&self, image_id: u64) -> bool {
         matches!(self.functions.get(&image_id), Some(LoadState::Ready(_)))
             && !self.functions_partial.contains(&image_id)
+    }
+
+    /// D3: слот воркера открыт (`Msg::Opened`), но discovery ещё может идти.
+    /// UI просит чанки листинга по этому флагу — построятся линейной
+    /// развёрткой; после `Msg::Functions` документ очищается и просит их
+    /// повторно с заголовками.
+    pub fn is_slot_open(&self, image_id: u64) -> bool {
+        self.slot_open.contains(&image_id)
+    }
+
+    pub fn mark_slot_open(&mut self, image_id: u64) {
+        self.slot_open.insert(image_id);
+    }
+
+    pub fn mark_slot_closed(&mut self, image_id: u64) {
+        self.slot_open.remove(&image_id);
     }
 
     pub fn needs_functions_load(&self, image_id: u64) -> bool {
@@ -918,12 +1205,6 @@ impl ViewState {
     fn clear_sync(&mut self) {
         self.highlighted_listing_addrs.clear();
         self.highlighted_c_lines.clear();
-    }
-
-    fn clear_catalog(&mut self) {
-        self.imports.clear();
-        self.exports.clear();
-        self.types.clear();
     }
 }
 
@@ -1157,4 +1438,216 @@ fn dfs_post(
         }
     }
     post.push(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(id: u64, base: u64) -> ImageTab {
+        ImageTab {
+            image_id: id,
+            name: "foo.exe".into(),
+            path: PathBuf::from("foo.exe"),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base,
+            sha256: [0u8; 32],
+        }
+    }
+
+    fn ready_rows(v: &ViewState, image_id: u64) -> &[FunctionRow] {
+        match v.functions_of(image_id) {
+            Some(LoadState::Ready(rows)) => rows,
+            other => panic!("expected Ready rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_rows_take_the_bitness_of_their_tab_when_it_is_known() {
+        // Строки печатают VA сами: их разрядность — разрядность вкладки, а
+        // не догадка по адресам (образ x86 весь ниже 4 GiB и наоборот).
+        let mut v = ViewState::default();
+        let base = 0x40_0000;
+        let row = FunctionRow::folded(base + 0x1000, base, None, None, None);
+        assert_eq!(row.bits, 32, "below 4 GiB the guess is 32");
+        assert_eq!(row.clone().with_bits(64).bits, 64);
+
+        // Вкладка с известной разрядностью правит строки при их приходе…
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
+        v.set_functions(1, vec![row.clone()], None);
+        assert_eq!(ready_rows(&v, 1)[0].bits, 64, "the tab says 64");
+
+        // …а разрядность, пришедшая позже строк (проба после частичного
+        // списка), правит уже лежащие строки. Неизвестная (0) — нет.
+        let mut v = ViewState::default();
+        let mut unknown = tab(2, base);
+        unknown.bits = 0;
+        v.set_project(PathBuf::from("foo.vectre"), vec![unknown]);
+        v.set_functions_partial(2, vec![row]);
+        assert_eq!(ready_rows(&v, 2)[0].bits, 32, "no tab bitness → the guess stays");
+        v.set_image_meta(2, 0, base);
+        assert_eq!(ready_rows(&v, 2)[0].bits, 32);
+        v.set_image_meta(2, 64, base);
+        assert_eq!(ready_rows(&v, 2)[0].bits, 64, "meta after rows restamps them");
+    }
+
+    #[test]
+    fn a_snapshot_leaves_the_functions_rows_and_their_version_alone_and_a_rename_bumps_it() {
+        // The rows version is what the Functions index keys on; an autoanalyze
+        // lands one snapshot after another and must not re-sort the table on
+        // every frame. Only the list itself (rename, reload) bumps it.
+        let mut v = ViewState::default();
+        let base = 0x1_4000_0000;
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base)]);
+        let rows = vec![
+            FunctionRow::folded(base + 0x1000, base, None, None, None),
+            FunctionRow::folded(base + 0x2000, base, None, None, None),
+        ];
+        v.set_functions(1, rows.clone(), None);
+        let rows_v = v.functions_version(1);
+        assert!(rows_v > 0, "set_functions bumps the rows version");
+        let map_v = v.snapshots_version();
+
+        v.set_snapshot(1, 0x2000, FunctionSnapshot { listing: "l".into(), ..Default::default() });
+        assert_eq!(ready_rows(&v, 1), rows.as_slice(), "the rows are untouched");
+        assert_eq!(v.functions_version(1), rows_v, "…and so is their version");
+        assert_ne!(v.snapshots_version(), map_v, "the snapshot map moved");
+
+        assert!(v.rename_function(1, 0x1000, "parse"));
+        assert!(v.functions_version(1) > rows_v, "rename bumps the rows version");
+        assert_eq!(ready_rows(&v, 1)[0].name, "parse");
+        assert_eq!(ready_rows(&v, 1)[0].bits, 64, "the bits survive a rename");
+    }
+
+    fn scratch(digest_byte: u8, name: &str) -> ImageTab {
+        let digest = [digest_byte; 32];
+        ImageTab {
+            image_id: scratch_image_id(&digest),
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base: 0x1_4000_0000,
+            sha256: digest,
+        }
+    }
+
+    #[test]
+    fn scratch_ids_come_from_the_digest_and_carry_the_scratch_bit() {
+        let a = scratch_image_id(&[0x11; 32]);
+        let b = scratch_image_id(&[0x22; 32]);
+        assert_eq!(a, scratch_image_id(&[0x11; 32]), "same digest → same id");
+        assert_ne!(a, b);
+        assert!(is_scratch(a) && is_scratch(b));
+        assert!(!is_scratch(1) && !is_scratch(0), "project ids are small redb numbers");
+        assert_eq!(a & SCRATCH_ID_BASE, SCRATCH_ID_BASE);
+        assert_eq!(scratch_image_id(&[0xff; 32]), SCRATCH_ID_BASE | (u64::MAX >> 1));
+    }
+
+    #[test]
+    fn a_second_scratch_image_is_added_not_substituted() {
+        // Владелец 2026-09-18: второй брошенный модуль без проекта заменял
+        // первый, и его анализ пропадал.
+        let base = 0x1_4000_0000;
+        let mut v = ViewState::default();
+        let a = scratch(0xaa, "a.exe");
+        let b = scratch(0xbb, "b.exe");
+        v.add_scratch(a.clone());
+        v.set_functions(
+            a.image_id,
+            vec![FunctionRow::folded(base + 0x1000, base, Some("alpha"), None, None)],
+            None,
+        );
+        v.set_snapshot(
+            a.image_id,
+            0x1000,
+            FunctionSnapshot { listing: "alpha list".into(), ..Default::default() },
+        );
+
+        v.add_scratch(b.clone());
+        assert_eq!(v.images().len(), 2, "both samples are open");
+        assert_eq!(v.images()[0].image_id, a.image_id);
+        assert_eq!(v.images()[1].image_id, b.image_id);
+        assert_eq!(v.current_tab(), Some(b.image_id), "the new sample is selected");
+        assert!(v.library_collapsed(), "still no project");
+        assert_eq!(
+            ready_rows(&v, a.image_id)[0].name,
+            "alpha",
+            "the first sample keeps its functions"
+        );
+        assert!(
+            matches!(v.snapshot_of(a.image_id, 0x1000), Some(LoadState::Ready(_))),
+            "…and its analysis"
+        );
+        assert!(v.select_tab(a.image_id));
+        assert_eq!(v.current_rva(), Some(0x1000), "each tab keeps its own position");
+    }
+
+    #[test]
+    fn the_same_file_dropped_twice_selects_its_tab() {
+        let mut v = ViewState::default();
+        let a = scratch(0xaa, "a.exe");
+        let b = scratch(0xbb, "b.exe");
+        v.add_scratch(a.clone());
+        v.add_scratch(b.clone());
+        assert_eq!(v.current_tab(), Some(b.image_id));
+        // Same digest, dropped from another path: no second tab, just select.
+        let mut again = a.clone();
+        again.path = PathBuf::from("copy/a.exe");
+        v.add_scratch(again);
+        assert_eq!(v.images().len(), 2, "no duplicate tab");
+        assert_eq!(v.current_tab(), Some(a.image_id), "its existing tab is selected");
+        assert_eq!(v.images()[0].path, PathBuf::from("a.exe"), "the open tab is left as is");
+    }
+
+    #[test]
+    fn opening_a_project_keeps_scratch_tabs() {
+        let base = 0x1_4000_0000;
+        let mut v = ViewState::default();
+        let s = scratch(0xcc, "solo.exe");
+        v.add_scratch(s.clone());
+        v.set_functions(
+            s.image_id,
+            vec![FunctionRow::folded(base + 0x1000, base, Some("solo"), None, None)],
+            None,
+        );
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
+        let ids: Vec<u64> = v.images().iter().map(|i| i.image_id).collect();
+        assert_eq!(ids, vec![1, 2, s.image_id], "scratch tabs trail the project's images");
+        assert_eq!(v.current_tab(), Some(1));
+        assert!(!v.library_collapsed());
+        assert_eq!(ready_rows(&v, s.image_id)[0].name, "solo", "the scratch analysis is kept");
+
+        // A project with no working tabs yet (how the app opens one): the
+        // scratch tab stays current instead of the workspace going empty.
+        let mut v = ViewState::default();
+        v.add_scratch(s.clone());
+        v.set_project(PathBuf::from("foo.vectre"), Vec::new());
+        assert_eq!(v.current_tab(), Some(s.image_id));
+        assert_eq!(v.images().len(), 1);
+
+        // Closing the project drops its tabs, not the session's scratch tabs.
+        v.push_image(tab(1, base));
+        assert_eq!(v.current_tab(), Some(1));
+        v.close_project();
+        let ids: Vec<u64> = v.images().iter().map(|i| i.image_id).collect();
+        assert_eq!(ids, vec![s.image_id]);
+        assert_eq!(v.current_tab(), Some(s.image_id));
+        assert!(v.library_collapsed());
+    }
+
+    #[test]
+    fn current_functions_with_id_pairs_the_rows_with_the_current_tab() {
+        let mut v = ViewState::default();
+        assert!(v.current_functions_with_id().is_none(), "no tab → nothing");
+        let base = 0x1_4000_0000;
+        v.set_project(PathBuf::from("foo.vectre"), vec![tab(1, base), tab(2, base)]);
+        v.set_functions(2, vec![FunctionRow::folded(base + 0x1000, base, None, None, None)], None);
+        assert!(v.current_functions_with_id().is_none(), "tab 1 has no rows yet");
+        assert!(v.select_tab(2));
+        let (id, state) = v.current_functions_with_id().expect("tab 2 rows");
+        assert_eq!(id, 2);
+        assert!(matches!(state, LoadState::Ready(rows) if rows.len() == 1));
+    }
 }

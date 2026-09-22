@@ -78,22 +78,6 @@ impl Locale {
         }
     }
 
-    /// `{n} function(s) · {bits}` / `{n} функци(я|и|й) · {bits}`.
-    #[must_use]
-    pub fn functions_meta(self, n: usize, bits: &str) -> String {
-        let word = match self {
-            Self::En => {
-                if n == 1 {
-                    "function"
-                } else {
-                    "functions"
-                }
-            }
-            Self::Ru => ru_plural(n, "функция", "функции", "функций"),
-        };
-        format!("{n} {word} · {bits}")
-    }
-
     /// `{n} entry/entries` / `{n} запис(ь|и|ей)`.
     #[must_use]
     pub fn console_entries(self, n: usize) -> String {
@@ -164,15 +148,12 @@ pub enum Key {
     SearchHint,
     ColAddr,
     ColName,
-    ColRva,
     ColHex,
     ColAscii,
     StateComputing,
     StateEmpty,
     SampleLockedHint,
     XrefsHeader,
-    XrefsFrom,
-    XrefsTo,
     SplashTagline,
     SplashIdle,
     SplashLoading,
@@ -248,8 +229,7 @@ pub enum Key {
     CloseTabConfirm,
     FunctionsFilterHint,
     FunctionsLoading,
-    ColVa,
-    SectionsJumpHint,
+    ColStart,
     AnalysisBusy,
     AnalysisIdle,
     AnalysisPhaseReading,
@@ -296,29 +276,49 @@ pub enum Key {
     PaneImports,
     PaneExports,
     PaneLocalTypes,
+    PaneStrings,
     AutoanalyzePause,
     AutoanalyzeResume,
     StatusSample,
-    StatusNoFunctionsInSection,
     StatusRenameSessionOnly,
     RenameTitle,
     RenameHint,
     RenameApply,
     RenameCancel,
+    ColIat,
     ColOrdinal,
-    ColLibrary,
     ColSize,
+    /// A14: колонки окна Консоли.
+    ColTime,
+    ColLevel,
+    ColTarget,
+    ColMessage,
+    /// A14: подпись контекстного меню заголовка таблицы Консоли.
+    ConsoleColumnsMenu,
+    ColSegment,
+    ColLength,
+    ColKind,
+    ColText,
     TableFilterHint,
     ImportsEmpty,
     ExportsEmpty,
     TypesEmpty,
+    StringsEmpty,
     ImportsLoading,
     ExportsLoading,
     TypesLoading,
+    StringsLoading,
+    StringKindAscii,
+    StringKindUtf16,
     MainEntry,
-    ImportsJumpHint,
-    ExportsJumpHint,
     TypesDefEmpty,
+    /// Статус: переход по ссылке листинга не удался (`{addr}` — адрес).
+    StatusFollowFailed,
+    /// Статус: `N` на метке блока — имена меток пока не хранятся.
+    StatusRenameLabelUnsupported,
+    /// Toast: комментарий не сохранён в `.vectre`. Подстрочный `{err}` —
+    /// причина от redb / файловой системы.
+    CommentNotSaved,
 }
 
 impl Key {
@@ -370,15 +370,12 @@ impl Key {
         Self::SearchHint,
         Self::ColAddr,
         Self::ColName,
-        Self::ColRva,
         Self::ColHex,
         Self::ColAscii,
         Self::StateComputing,
         Self::StateEmpty,
         Self::SampleLockedHint,
         Self::XrefsHeader,
-        Self::XrefsFrom,
-        Self::XrefsTo,
         Self::SplashTagline,
         Self::SplashIdle,
         Self::SplashLoading,
@@ -454,8 +451,7 @@ impl Key {
         Self::CloseTabConfirm,
         Self::FunctionsFilterHint,
         Self::FunctionsLoading,
-        Self::ColVa,
-        Self::SectionsJumpHint,
+        Self::ColStart,
         Self::AnalysisBusy,
         Self::AnalysisIdle,
         Self::AnalysisPhaseReading,
@@ -502,29 +498,43 @@ impl Key {
         Self::PaneImports,
         Self::PaneExports,
         Self::PaneLocalTypes,
+        Self::PaneStrings,
         Self::AutoanalyzePause,
         Self::AutoanalyzeResume,
         Self::StatusSample,
-        Self::StatusNoFunctionsInSection,
         Self::StatusRenameSessionOnly,
         Self::RenameTitle,
         Self::RenameHint,
         Self::RenameApply,
         Self::RenameCancel,
+        Self::ColIat,
         Self::ColOrdinal,
-        Self::ColLibrary,
         Self::ColSize,
+        Self::ColTime,
+        Self::ColLevel,
+        Self::ColTarget,
+        Self::ColMessage,
+        Self::ConsoleColumnsMenu,
+        Self::ColSegment,
+        Self::ColLength,
+        Self::ColKind,
+        Self::ColText,
         Self::TableFilterHint,
         Self::ImportsEmpty,
         Self::ExportsEmpty,
         Self::TypesEmpty,
+        Self::StringsEmpty,
         Self::ImportsLoading,
         Self::ExportsLoading,
         Self::TypesLoading,
+        Self::StringsLoading,
+        Self::StringKindAscii,
+        Self::StringKindUtf16,
         Self::MainEntry,
-        Self::ImportsJumpHint,
-        Self::ExportsJumpHint,
         Self::TypesDefEmpty,
+        Self::StatusFollowFailed,
+        Self::StatusRenameLabelUnsupported,
+        Self::CommentNotSaved,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -575,8 +585,8 @@ impl Key {
             Self::PaneHex => ("Hex", "Hex"),
             Self::LibraryProject => ("ПРОЕКТ", "PROJECT"),
             Self::SymbolsHeader => ("Функции", "Functions"),
-            Self::SectionsHeader => ("Секции", "Sections"),
-            Self::SectionsEmpty => ("Нет секций", "No sections"),
+            Self::SectionsHeader => ("Сегменты", "Segments"),
+            Self::SectionsEmpty => ("Нет сегментов", "No segments"),
             Self::SettingsAutosave => ("Автосохранение", "Autosave"),
             Self::SettingsAutosaveDiscover => {
                 ("Индекс функций после discovery", "Function index after discovery")
@@ -602,7 +612,6 @@ impl Key {
             Self::SearchHint => ("поиск", "search"),
             Self::ColAddr => ("АДРЕС", "ADDR"),
             Self::ColName => ("ИМЯ", "NAME"),
-            Self::ColRva => ("RVA", "RVA"),
             Self::ColHex => ("HEX", "HEX"),
             Self::ColAscii => ("ASCII", "ASCII"),
             Self::StateComputing => ("считается", "computing"),
@@ -612,8 +621,6 @@ impl Key {
                 "Sample is in the project but analysis is not open yet — click the tab or a hub row.",
             ),
             Self::XrefsHeader => ("ПЕРЕКРЁСТКИ", "CODE XREFS"),
-            Self::XrefsFrom => ("ИЗ", "FROM"),
-            Self::XrefsTo => ("В", "TO"),
             Self::SplashTagline => {
                 ("ДИЗАССЕМБЛИРОВАНИЕ / ЭМУЛЯЦИЯ / АНАЛИЗ", "DISASSEMBLY / EMULATION / ANALYSIS")
             }
@@ -730,8 +737,7 @@ impl Key {
             Self::CloseTabConfirm => ("Закрыть", "Close"),
             Self::FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
             Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
-            Self::ColVa => ("VA", "VA"),
-            Self::SectionsJumpHint => ("Перейти к секции", "Go to section"),
+            Self::ColStart => ("Старт", "Start"),
             Self::HubSamplesPreviewHint => (
                 "Превью семплов. Принять откроет этот проект в workspace.",
                 "Sample preview. Accept opens this project in the workspace.",
@@ -785,12 +791,10 @@ impl Key {
             Self::PaneImports => ("Импорты", "Imports"),
             Self::PaneExports => ("Экспорты", "Exports"),
             Self::PaneLocalTypes => ("Локальные типы", "Local Types"),
+            Self::PaneStrings => ("Строки", "Strings"),
             Self::AutoanalyzePause => ("Приостановить автоанализ", "Pause autoanalyze"),
             Self::AutoanalyzeResume => ("Продолжить автоанализ", "Resume autoanalyze"),
             Self::StatusSample => ("образец:", "cur.sample:"),
-            Self::StatusNoFunctionsInSection => {
-                ("В секции нет функций", "No functions in this section")
-            }
             Self::StatusRenameSessionOnly => (
                 "Имя действует до закрытия: проект не открыт",
                 "Name lives until close: no project open",
@@ -799,22 +803,45 @@ impl Key {
             Self::RenameHint => ("F2 / двойной клик — переименовать", "F2 / double-click — rename"),
             Self::RenameApply => ("Применить", "Apply"),
             Self::RenameCancel => ("Отмена", "Cancel"),
+            Self::ColIat => ("IAT", "IAT"),
             Self::ColOrdinal => ("ОРДИНАЛ", "ORDINAL"),
-            Self::ColLibrary => ("БИБЛИОТЕКА", "LIBRARY"),
             Self::ColSize => ("РАЗМЕР", "SIZE"),
+            Self::ColTime => ("ВРЕМЯ", "TIME"),
+            Self::ColLevel => ("УРОВЕНЬ", "LEVEL"),
+            Self::ColTarget => ("ЦЕЛЬ", "TARGET"),
+            Self::ColMessage => ("СООБЩЕНИЕ", "MESSAGE"),
+            Self::ConsoleColumnsMenu => ("Колонки", "Columns"),
+            Self::ColSegment => ("СЕГМЕНТ", "SEGMENT"),
+            Self::ColLength => ("ДЛИНА", "LEN"),
+            Self::ColKind => ("ТИП", "KIND"),
+            Self::ColText => ("ТЕКСТ", "TEXT"),
             Self::TableFilterHint => ("фильтр…", "Filter"),
             Self::ImportsEmpty => ("Нет импортов", "No imports"),
             Self::ExportsEmpty => ("Нет экспортов", "No exports"),
             Self::TypesEmpty => {
                 ("Нет типов — нет PDB или арена пуста", "No types — no PDB or the arena is empty")
             }
+            Self::StringsEmpty => ("Нет строк", "No strings"),
             Self::ImportsLoading => ("чтение импортов…", "reading imports…"),
             Self::ExportsLoading => ("чтение экспортов…", "reading exports…"),
             Self::TypesLoading => ("чтение типов…", "reading types…"),
+            Self::StringsLoading => ("чтение строк…", "reading strings…"),
+            Self::StringKindAscii => ("ASCII", "ASCII"),
+            Self::StringKindUtf16 => ("UTF-16", "UTF-16"),
             Self::MainEntry => ("[main entry]", "[main entry]"),
-            Self::ImportsJumpHint => ("Перейти к ячейке IAT", "Go to IAT slot"),
-            Self::ExportsJumpHint => ("Перейти к экспорту", "Go to export"),
             Self::TypesDefEmpty => ("Выберите тип", "Select a type"),
+            Self::StatusFollowFailed => (
+                "Переход не удался: {addr} вне листинга",
+                "Cannot follow: {addr} is not in the listing",
+            ),
+            Self::StatusRenameLabelUnsupported => (
+                "Метки блоков пока не переименовываются — только функции",
+                "Block labels cannot be renamed yet — only functions",
+            ),
+            Self::CommentNotSaved => (
+                "Комментарий не сохранён в проект: {err}",
+                "Comment not saved to the project: {err}",
+            ),
         }
     }
 
@@ -869,7 +896,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 200);
+        assert_eq!(Key::ALL.len(), 210);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
@@ -911,12 +938,6 @@ mod tests {
         assert_eq!(Locale::Ru.library_images(5), "5 образов · overlay");
         assert_eq!(Locale::Ru.library_images(21), "21 образ · overlay");
         assert_eq!(Locale::Ru.library_images(12), "12 образов · overlay");
-
-        assert_eq!(Locale::En.functions_meta(1, "x64"), "1 function · x64");
-        assert_eq!(Locale::En.functions_meta(3, "x64"), "3 functions · x64");
-        assert_eq!(Locale::Ru.functions_meta(1, "x64"), "1 функция · x64");
-        assert_eq!(Locale::Ru.functions_meta(3, "x64"), "3 функции · x64");
-        assert_eq!(Locale::Ru.functions_meta(11, "x64"), "11 функций · x64");
 
         assert_eq!(Locale::En.console_entries(1), "1 entry");
         assert_eq!(Locale::En.console_entries(4), "4 entries");

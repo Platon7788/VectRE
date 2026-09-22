@@ -23,11 +23,41 @@ pollster.workspace   = true
 egui_tiles = { workspace = true, features = ["serde"] }
 egui_extras.workspace = true
 egui_material_icons.workspace = true
+# Таблицы Сегментов / Функций: виртуальная таблица, рисуемая painter'ом.
+egui-vtable.workspace = true
+# Импорты по DLL: дерево с parent/child, экспандами, тем же индексом
+# видимых строк, что и `egui-vtable` (кросс-виджет паритет).
+egui-vtree.workspace = true
+# Инструментальные окна (консоль, граф, C, hex, …) и «Настройки»: рама с
+# иконкой, крестиком, сворачиванием и ресайз-хэндлами.
+egui-window.workspace = true
+# Блокирующие диалоги («Проект», «Образ открыт», подтверждения): карточка с
+# подложкой, Enter — primary, Esc — cancel.
+egui-modal.workspace = true
+# Полоса вкладок образцов: drag-reorder, overflow-выпадашка, дифференцированный
+# статус (бейдж/точка) фонового автоанализа, `defer_close` — внешнее
+# подтверждение перед удалением (у нас `ConfirmKind::CloseTabDirty`).
+egui-tabs.workspace = true
+# Листинг: виртуализированный виджет владельца; документ (`listing_doc.rs`)
+# хранит его `Line` по чанкам и отдаёт их через `ListingSource`
+# (`listing_source.rs`).
+egui-listing.workspace = true
+# CFG и Flow xrefs: слоённая раскладка Sugiyama + ортогональный роутинг.
+# Payload узлов — адрес; body — строки листинга через мост `listing`.
+egui-graph.workspace = true
+# Пак темы Night Rider + мосты палитры в темы виджетов (`listing_theme`,
+# `table_theme`, `graph_theme`): чтобы не изобретать вторую палитру.
+egui-theme-kit.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vect-theme.workspace = true
 vect-db.workspace    = true
+# Типы `Signature`/`Frame`/`Confidence`/`Convention`/`Abi`/`ParamLoc`/`ValueKind`
+# для заголовка функции листинга (B2, `function_header_lines` в worker).
+vect-decomp.workspace = true
+# Токены декодера (`Decoded::tokens`) → токены строк листинга (`line_build.rs`).
+vect-disasm.workspace = true
 tracing.workspace    = true
 tracing-subscriber.workspace = true
 sysinfo.workspace    = true
@@ -43,6 +73,9 @@ anyhow.workspace     = true
 sha2.workspace       = true
 rfd.workspace        = true
 ico.workspace        = true
+# Сигнал о завершении автоанализа: mp3 из `app/` вшиты в бинарник, устройство
+# открывается лениво при первом сигнале (`sound.rs`).
+rodio.workspace      = true
 
 [build-dependencies]
 embed-resource = "3"

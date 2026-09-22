@@ -1,0 +1,709 @@
+//! Строки чанка листинга из того, что знает воркер: токены декодера
+//! (`vect_disasm::Tok`), байты, имена функций, секции — в
+//! `egui_listing::Line` через `LineBuilder`. Здесь только отображение;
+//! обход адресов чанка — в `worker::build_chunk`.
+//!
+//! Разметка операндов по `TokKind`:
+//!
+//! | `TokKind`                          | токен строки                                   |
+//! |------------------------------------|------------------------------------------------|
+//! | `Prefix` перед `Mnemonic`          | `prefix` (`rep`/`lock` — отдельным токеном; в мнемонику не входят) |
+//! | `Mnemonic`                         | `mnemonic` (чистое `movsb`)                    |
+//! | `Register`                         | `register`                                     |
+//! | `Number`                           | `immediate`; ≥ 8 hex-цифр с `h` и имя известно или адрес в секции → как адрес; равно цели перехода → как адрес |
+//! | `LabelAddress` / `FunctionAddress` | имя известно → `symbol_ref`; внутри той же функции → `label_ref("loc_…")`; иначе `address_ref` |
+//! | `Keyword` / `Directive` / `Prefix` (в операндах) | `keyword`                        |
+//! | `Operator` / `Punct`               | `punct`                                        |
+//! | `Text` / `Data`                    | `plain` (первый пробел после мнемоники опускается — колонку делает виджет) |
+//!
+//! Подстановка имён повторяет старый `name_targets`: целый hex-токен из
+//! ≥ 8 цифр с суффиксом `h`, ровно совпадающий с началом известной функции,
+//! показывается её именем; `[rsp+50h]` не трогается.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use egui_listing::{
+    ArrowKind, EditableRole, Line, LineBuilder, LineKind, SymbolId, Token, TokenClass,
+};
+use vect_disasm::{Decoded, Flow, Tok, TokKind};
+
+use crate::listing_doc::{ChunkArrow, DocSection};
+
+/// Имена и границы функции для разметки операндов одной инструкции.
+pub(crate) struct NameCtx<'a> {
+    /// Имя по адресу начала функции (карта из `Functions` + overlay).
+    pub names: &'a BTreeMap<u64, String>,
+    /// Функция, в которой стоит инструкция: от её начала до начала следующей
+    /// (или конца секции). Переход внутрь — `label_ref`, наружу — `address_ref`.
+    pub function: Option<Range<u64>>,
+    /// Секции образа: широкое hex-число, попадающее в секцию (`[rel
+    /// 140031100h]`, `mov rcx, 140031100h`), — ссылка по адресу, а не число.
+    pub sections: &'a [DocSection],
+}
+
+impl NameCtx<'_> {
+    fn in_sections(&self, addr: u64) -> bool {
+        self.sections.iter().any(|s| (s.start..s.end).contains(&addr))
+    }
+}
+
+/// Байты через пробел: `48 83 EC 28`.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i != 0 {
+            s.push(' ');
+        }
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+/// Код-часть строки одной строкой: `[префикс ]мнемоника операнды` (без
+/// паддинга и комментария) — оракул тестов для текста декодера.
+#[cfg(test)]
+pub(crate) fn code_text(line: &Line) -> String {
+    let mut s = String::new();
+    let prefix = line.prefix_str();
+    if !prefix.is_empty() {
+        s.push_str(prefix);
+    }
+    let mnemonic = line.mnemonic_str();
+    if !mnemonic.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(mnemonic);
+    }
+    if !line.operands.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        for t in &line.operands {
+            s.push_str(&t.text);
+        }
+    }
+    s
+}
+
+/// Пользовательский комментарий строки — редактируемый по `;`, поверх
+/// автоматического (ASCII данных).
+pub(crate) fn set_comment(line: &mut Line, text: &str) {
+    line.comment = Some(Token::new(text, TokenClass::Comment).with_editable(EditableRole::Comment));
+}
+
+/// Разделитель и баннер секции: `; ═══ .text 0000000140001000–0000000140458000 code ═══`.
+pub(crate) fn section_banner(s: &DocSection) -> [Line; 2] {
+    let mut sep = Line::default();
+    LineBuilder::new(&mut sep).kind(LineKind::Separator).address(s.start).segment(&s.name);
+    let mut banner = Line::default();
+    let kind = if s.executable { "code" } else { "data" };
+    LineBuilder::new(&mut banner)
+        .kind(LineKind::Comment)
+        .address(s.start)
+        .segment(&s.name)
+        .comment(&format!("═══ {} {:016X}–{:016X} {kind} ═══", s.name, s.start, s.end));
+    [sep, banner]
+}
+
+/// Заголовок функции `name proc near`; у точки входа — с комментарием.
+pub(crate) fn function_header(addr: u64, name: &str, segment: &str, entry: bool) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::FunctionHeader)
+        .address(addr)
+        .segment(segment)
+        .block_start()
+        .label(name, SymbolId(addr))
+        .keyword(" proc near");
+    if entry {
+        b.comment("entry point");
+    }
+    drop(b);
+    line
+}
+
+/// Строка-комментарий над функцией: signature-summary, preserved/frame.
+/// Адрес и сегмент — те же, что у заголовка, чтобы прыжок по строке вёл
+/// в начало функции. `LineKind::Comment` рендерится виджетом приглушённым
+/// цветом без байтов и без mnemonic-колонки.
+pub(crate) fn header_meta(addr: u64, segment: &str, text: &str) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::Comment).address(addr).segment(segment).comment(text);
+    drop(b);
+    line
+}
+
+/// XREF-строка над функцией: `CODE XREF: main+2Ah ↑p` / `CALL: parse ↓o`.
+/// Отличие от [`header_meta`] — имя цели идёт `symbol_ref`-токеном:
+/// двойной клик в виджете `egui-listing` навигирует по нему как по
+/// обычной символьной ссылке.
+///
+/// `text` — plain-fallback для копирования и hover-текста; настоящие
+/// колонки строит через токены.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn xref_meta(
+    addr: u64,
+    segment: &str,
+    prefix: &str,
+    target_name: &str,
+    target_addr: u64,
+    dir: char,
+    suffix: char,
+    text: &str,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    let tail = format!(" {dir}{suffix}");
+    b.kind(LineKind::Comment)
+        .address(addr)
+        .segment(segment)
+        .keyword(prefix)
+        .symbol_ref(target_name, SymbolId(target_addr), Some(target_addr))
+        .keyword(&tail)
+        .comment(text);
+    drop(b);
+    line
+}
+
+/// Строка инструкции: префикс, мнемоника и операнды по токенам декодера.
+pub(crate) fn instruction(d: &Decoded, bytes: &[u8], segment: &str, ctx: &NameCtx<'_>) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::Instruction).address(d.addr).segment(segment).bytes(bytes);
+    // Префиксы `rep`/`lock`/`bnd` перед мнемоникой — отдельным слотом
+    // `prefix`: `mnemonic_str()` возвращает чистое `movsb`, а не
+    // `"rep movsb"`. Без мнемоники (`(bad)`) префикса тоже нет — первый
+    // токен идёт как мнемоника.
+    let mn_pos = d.tokens.iter().position(|t| t.kind == TokKind::Mnemonic);
+    let mn_end = mn_pos.map_or(d.tokens.len().min(1), |i| i + 1);
+    if let Some(mn_at) = mn_pos {
+        let mut prefix = String::new();
+        for t in &d.tokens[..mn_at] {
+            if t.kind == TokKind::Prefix {
+                if !prefix.is_empty() {
+                    prefix.push(' ');
+                }
+                prefix.push_str(&t.text);
+            }
+        }
+        if !prefix.is_empty() {
+            b.prefix(&prefix);
+        }
+        b.mnemonic(&d.tokens[mn_at].text);
+    } else if let Some(first) = d.tokens.first() {
+        b.mnemonic(&first.text);
+    }
+    let mut rest = &d.tokens[mn_end..];
+    if let Some(first) = rest.first()
+        && first.kind == TokKind::Text
+        && first.text.trim().is_empty()
+    {
+        rest = &rest[1..];
+    }
+    for t in rest {
+        operand(&mut b, t, d, ctx);
+    }
+    drop(b);
+    line
+}
+
+fn operand(b: &mut LineBuilder<'_>, t: &Tok, d: &Decoded, ctx: &NameCtx<'_>) {
+    match t.kind {
+        TokKind::Register => {
+            b.register(&t.text);
+        }
+        TokKind::Number => match parse_number(&t.text) {
+            Some(v) if wide_hex(&t.text) && (ctx.names.contains_key(&v) || ctx.in_sections(v)) => {
+                address(b, &t.text, v, ctx)
+            }
+            Some(v) if d.target == Some(v) => address(b, &t.text, v, ctx),
+            _ => {
+                b.immediate(&t.text);
+            }
+        },
+        TokKind::LabelAddress | TokKind::FunctionAddress => match parse_number(&t.text) {
+            Some(v) => address(b, &t.text, v, ctx),
+            None => {
+                b.plain(&t.text);
+            }
+        },
+        TokKind::Keyword | TokKind::Directive | TokKind::Prefix => {
+            b.keyword(&t.text);
+        }
+        TokKind::Operator | TokKind::Punct => {
+            b.punct(&t.text);
+        }
+        TokKind::Mnemonic | TokKind::Data | TokKind::Text => {
+            b.plain(&t.text);
+        }
+    }
+}
+
+/// Адресный операнд: имя функции, метка внутри своей функции или голый адрес.
+fn address(b: &mut LineBuilder<'_>, text: &str, v: u64, ctx: &NameCtx<'_>) {
+    if let Some(name) = ctx.names.get(&v) {
+        b.symbol_ref(name, SymbolId(v), Some(v));
+    } else if ctx.function.as_ref().is_some_and(|f| f.contains(&v)) {
+        b.label_ref(&format!("loc_{v:X}"), SymbolId(v), v);
+    } else {
+        b.address_ref(text, v);
+    }
+}
+
+/// Число NASM: `28h` / `0000000140001000h` — hex, `8` — десятичное.
+fn parse_number(text: &str) -> Option<u64> {
+    match text.strip_suffix('h') {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// Hex-число, похожее на адрес: ≥ 8 цифр с суффиксом `h` — правило старого
+/// `name_targets`, чтобы `[rsp+50h]` именем не становился.
+fn wide_hex(text: &str) -> bool {
+    text.strip_suffix('h').is_some_and(|h| h.len() >= 8 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Строка данных `db 48h, 83h, …` с ASCII в комментарии. Все байты — один
+/// токен: 16 отдельных чисел с запятыми не влезали в inline-ёмкость
+/// операндов строки и уходили в кучу на каждой строке данных.
+pub(crate) fn data_row(addr: u64, bytes: &[u8], segment: &str) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::Data).address(addr).segment(segment).bytes(bytes).mnemonic("db");
+    let mut list = String::with_capacity(bytes.len() * 5);
+    for (i, byte) in bytes.iter().enumerate() {
+        if i > 0 {
+            list.push_str(", ");
+        }
+        let _ = write!(list, "{byte:02X}h");
+    }
+    b.immediate(&list);
+    let ascii: String =
+        bytes.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
+    b.comment(&ascii);
+    drop(b);
+    line
+}
+
+/// Строка данных для найденной строки (`vect_db::strings`): `aName db
+/// 'text',0` (ASCII) или `aName dw 'text',0` (UTF-16). Байты — сырое
+/// содержимое (включая терминатор, если он поместился в чанк). Мнемоника
+/// `db`/`dw` — как IDA; имя `aName` — идентифицирующая метка, генерируется
+/// вызывающим (обычно `a` + PascalCase из первых слов).
+pub(crate) fn string_row(
+    addr: u64,
+    name: &str,
+    is_utf16: bool,
+    text: &str,
+    bytes: &[u8],
+    segment: &str,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    b.kind(LineKind::Data)
+        .address(addr)
+        .segment(segment)
+        .block_start()
+        .bytes(bytes)
+        .label(name, SymbolId(addr))
+        .punct(" ")
+        .mnemonic(if is_utf16 { "dw" } else { "db" })
+        .punct(" ");
+    let mut lit = String::with_capacity(text.len() + 2);
+    lit.push('\'');
+    for c in text.chars() {
+        match c {
+            '\'' => lit.push_str("\\'"),
+            '\\' => lit.push_str("\\\\"),
+            _ => lit.push(c),
+        }
+    }
+    lit.push('\'');
+    b.immediate(&lit);
+    b.punct(",");
+    b.immediate("0");
+    drop(b);
+    line
+}
+
+/// Строка данных для указателя в исполняемое/данные: `aXX dq offset name` /
+/// `dd offset name`. Ширина — размер указателя образа (`ptr` = bits/8).
+/// `target_addr` — цель для навигации (символьная ссылка), `target_name` —
+/// её текстовое представление (`sub_XXXX`, имя функции, `aString`,
+/// `unk_XXXX`).
+pub(crate) fn pointer_row(
+    addr: u64,
+    width: usize,
+    target_addr: u64,
+    target_name: &str,
+    segment: &str,
+    bytes: &[u8],
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    let directive = if width == 8 { "dq" } else { "dd" };
+    b.kind(LineKind::Data)
+        .address(addr)
+        .segment(segment)
+        .bytes(bytes)
+        .mnemonic(directive)
+        .punct(" ")
+        .keyword("offset ")
+        .symbol_ref(target_name, SymbolId(target_addr), Some(target_addr));
+    drop(b);
+    line
+}
+
+/// Строка `.pdata`-записи (x64): 12 байт `RUNTIME_FUNCTION{begin, end,
+/// unwind_info}`. Показывается одной строкой-структурой:
+/// `RUNTIME_FUNCTION <begin_name, begin_name+len, unwind_XXXX>`.
+/// Байты — исходные 12 байт записи; ссылки: `begin_name` — на функцию,
+/// unwind — как raw-адрес (декодирование UNWIND_INFO — отдельная задача).
+pub(crate) fn runtime_function_row(
+    addr: u64,
+    begin: u64,
+    begin_name: &str,
+    end: u64,
+    unwind_addr: u64,
+    segment: &str,
+    bytes: &[u8],
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    let len = end.saturating_sub(begin);
+    b.kind(LineKind::Data)
+        .address(addr)
+        .segment(segment)
+        .bytes(bytes)
+        .mnemonic("RUNTIME_FUNCTION")
+        .punct(" <")
+        .symbol_ref(begin_name, SymbolId(begin), Some(begin))
+        .punct(", ")
+        .symbol_ref(&format!("{begin_name}+{len:X}h"), SymbolId(end), Some(end))
+        .punct(", ")
+        .symbol_ref(&format!("unwind_{unwind_addr:X}"), SymbolId(unwind_addr), Some(unwind_addr))
+        .punct(">");
+    drop(b);
+    line
+}
+
+/// Метка базового блока `loc_XXXX:` перед инструкцией — целью перехода
+/// внутри функции (IDA-style: у `label_ref` есть строка-определение).
+/// Полосу блока открывает метка, а не инструкция за ней.
+pub(crate) fn block_label(addr: u64, segment: &str) -> Line {
+    let mut line = Line::default();
+    LineBuilder::new(&mut line)
+        .kind(LineKind::BlockLabel)
+        .address(addr)
+        .segment(segment)
+        .block_start()
+        .block_label(&format!("loc_{addr:X}"), SymbolId(addr))
+        .punct(":");
+    line
+}
+
+/// Дыра в образе: страниц нет — `; … N bytes not mapped`.
+pub(crate) fn gap(start: u64, end: u64, segment: &str) -> Line {
+    let mut line = Line::default();
+    LineBuilder::new(&mut line)
+        .kind(LineKind::Comment)
+        .address(start)
+        .segment(segment)
+        .comment(&format!("… {} bytes not mapped", end.saturating_sub(start)));
+    line
+}
+
+/// Стрелка перехода инструкции: `jmp` — прямая, `jcc` — условная, назад —
+/// цикл. Переход в себя (`rep`-цикл строковой) стрелки не даёт.
+pub(crate) fn arrow_of(d: &Decoded) -> Option<ChunkArrow> {
+    let kind = match d.flow {
+        Flow::Jump => ArrowKind::Direct,
+        Flow::CondJump => ArrowKind::Conditional,
+        _ => return None,
+    };
+    let to = d.target?;
+    if to == d.addr {
+        return None;
+    }
+    let kind = if to < d.addr { ArrowKind::Loop } else { kind };
+    Some(ChunkArrow { from: d.addr, to, kind })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_listing::{EditableRole, LinkTarget, TokenClass};
+    use vect_disasm::Disassembler;
+
+    fn text_of(line: &Line) -> String {
+        code_text(line)
+    }
+
+    fn text() -> [DocSection; 1] {
+        [DocSection {
+            name: ".text".into(),
+            start: 0x1_4000_1000,
+            end: 0x1_4004_0000,
+            executable: true,
+        }]
+    }
+
+    #[test]
+    fn a_call_to_a_named_function_is_a_symbol_ref_and_the_text_is_the_substituted_one() {
+        let dis = Disassembler::new(64).unwrap();
+        // call +0x100 → 0000000140001105h
+        let d = dis.decode_at(&[0xE8, 0x00, 0x01, 0x00, 0x00], 0x1_4000_1000);
+        let names: BTreeMap<u64, String> = [(0x1_4000_1105u64, "busy".to_string())].into();
+        let text = text();
+        let ctx = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_1000..0x1_4000_1100),
+            sections: &text,
+        };
+        let l = instruction(&d, &[0xE8, 0, 1, 0, 0], ".text", &ctx);
+        assert_eq!(l.kind, LineKind::Instruction);
+        assert_eq!(&l.bytes[..], &[0xE8, 0, 1, 0, 0]);
+        assert_eq!(l.mnemonic_str(), "call");
+        assert_eq!(l.operands.len(), 1);
+        let t = &l.operands[0];
+        assert_eq!(t.class, TokenClass::Symbol);
+        assert_eq!(t.text, "busy");
+        assert_eq!(t.symbol, Some(SymbolId(0x1_4000_1105)));
+        assert_eq!(t.link, Some(LinkTarget::Address(0x1_4000_1105)));
+        assert_eq!(text_of(&l), "call busy");
+    }
+
+    #[test]
+    fn a_jump_inside_the_function_is_a_label_ref_and_outside_an_address_ref() {
+        let dis = Disassembler::new(64).unwrap();
+        let names = BTreeMap::new();
+        let jz = dis.decode_at(&[0x74, 0x05], 0x1_4000_1000); // jz short 0000000140001007h
+        let text = text();
+        let inside = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_1000..0x1_4000_1100),
+            sections: &text,
+        };
+        let l = instruction(&jz, &[0x74, 0x05], ".text", &inside);
+        assert_eq!(l.mnemonic_str(), "je");
+        let kinds: Vec<(TokenClass, &str)> =
+            l.operands.iter().map(|t| (t.class, t.text.as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenClass::Keyword, "short"),
+                (TokenClass::Plain, " "),
+                (TokenClass::Label, "loc_140001007"),
+            ]
+        );
+        assert_eq!(l.operands[2].link, Some(LinkTarget::Address(0x1_4000_1007)));
+
+        let outside = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_0F00..0x1_4000_1004),
+            sections: &text,
+        };
+        let l = instruction(&jz, &[0x74, 0x05], ".text", &outside);
+        assert_eq!(l.operands[2].class, TokenClass::Address);
+        assert_eq!(l.operands[2].text, "0000000140001007h");
+        assert_eq!(text_of(&l), jz.text, "no name, no label: the decoder text verbatim");
+    }
+
+    #[test]
+    fn registers_numbers_and_punctuation_keep_the_decoder_text_verbatim() {
+        let dis = Disassembler::new(64).unwrap();
+        let names: BTreeMap<u64, String> = [(0x28u64, "never".to_string())].into();
+        let ctx = NameCtx { names: &names, function: None, sections: &[] };
+        let d = dis.decode_at(&[0x48, 0x89, 0x44, 0x24, 0x28], 0x1000); // mov [rsp+28h],rax
+        let l = instruction(&d, &[0x48, 0x89, 0x44, 0x24, 0x28], ".text", &ctx);
+        assert_eq!(text_of(&l), "mov [rsp+28h],rax");
+        let classes: Vec<TokenClass> = l.operands.iter().map(|t| t.class).collect();
+        assert_eq!(
+            classes,
+            vec![
+                TokenClass::Punct,
+                TokenClass::Register,
+                TokenClass::Punct,
+                TokenClass::Immediate,
+                TokenClass::Punct,
+                TokenClass::Punct,
+                TokenClass::Register,
+            ],
+            "28h is short hex: never a name even though 0x28 is in the map"
+        );
+        let rep = dis.decode_at(&[0xF3, 0xA4], 0x1000);
+        let l = instruction(&rep, &[0xF3, 0xA4], ".text", &ctx);
+        assert_eq!(l.prefix_str(), "rep", "prefix goes to its own slot");
+        assert_eq!(l.mnemonic_str(), "movsb", "mnemonic stays clean for lookups");
+        assert!(l.operands.is_empty());
+        assert_eq!(code_text(&l), "rep movsb");
+        let bad = dis.decode_at(&[0xFF, 0xFF], 0x1000);
+        let l = instruction(&bad, &[0xFF], ".text", &ctx);
+        assert_eq!(l.prefix_str(), "");
+        assert_eq!(l.mnemonic_str(), "(bad)");
+    }
+
+    #[test]
+    fn a_wide_hex_immediate_naming_a_function_becomes_its_symbol() {
+        let dis = Disassembler::new(64).unwrap();
+        // mov rax,140001000h
+        let code = [0x48, 0xB8, 0x00, 0x10, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&code, 0x1_4000_2000);
+        let names: BTreeMap<u64, String> = [(0x1_4000_1000u64, "main".to_string())].into();
+        let ctx = NameCtx { names: &names, function: None, sections: &[] };
+        let l = instruction(&d, &code, ".text", &ctx);
+        assert_eq!(text_of(&l), "mov rax,main");
+        assert_eq!(l.operands.last().unwrap().class, TokenClass::Symbol);
+    }
+
+    #[test]
+    fn a_wide_hex_number_inside_a_section_is_an_address_ref_and_outside_stays_immediate() {
+        // L1a carry-over (b): `[rel 140031100h]` / `mov rcx, 140031100h` без
+        // имени — ссылка по адресу, если адрес лежит в секции образа (IDA
+        // делает переход по нему); число вне секций — просто число.
+        let dis = Disassembler::new(64).unwrap();
+        let names = BTreeMap::new();
+        // mov rcx, 140031100h (imm64)
+        let code = [0x48, 0xB9, 0x00, 0x11, 0x03, 0x40, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&code, 0x1_4000_2000);
+        let text = text();
+        let ctx = NameCtx {
+            names: &names,
+            function: Some(0x1_4000_2000..0x1_4000_2100),
+            sections: &text,
+        };
+        let l = instruction(&d, &code, ".text", &ctx);
+        let t = l.operands.last().unwrap();
+        assert_eq!(t.class, TokenClass::Address);
+        assert_eq!(t.text, "140031100h", "the decoder text is kept verbatim");
+        assert_eq!(t.link, Some(LinkTarget::Address(0x1_4003_1100)));
+        // lea rax,[rel 140031100h]: disp32 от следующей инструкции.
+        let lea = [0x48, 0x8D, 0x05, 0xF9, 0xF0, 0x02, 0x00];
+        let d = dis.decode_at(&lea, 0x1_4000_2000);
+        let l = instruction(&d, &lea, ".text", &ctx);
+        assert_eq!(text_of(&l), "lea rax,[rel 140031100h]");
+        let t = l.operands.iter().find(|t| t.class == TokenClass::Address).expect("address ref");
+        assert_eq!(t.link, Some(LinkTarget::Address(0x1_4003_1100)));
+        // Вне секций — число.
+        let far = [0x48, 0xB9, 0x00, 0x00, 0x00, 0x50, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&far, 0x1_4000_2000);
+        let l = instruction(&d, &far, ".text", &ctx);
+        assert_eq!(l.operands.last().unwrap().class, TokenClass::Immediate);
+        // Число внутри своей функции — метка, как у переходов.
+        let near = [0x48, 0xB9, 0x40, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
+        let d = dis.decode_at(&near, 0x1_4000_2000);
+        let l = instruction(&d, &near, ".text", &ctx);
+        let t = l.operands.last().unwrap();
+        assert_eq!((t.class, t.text.as_str()), (TokenClass::Label, "loc_140002040"));
+    }
+
+    #[test]
+    fn a_data_row_is_one_immediate_token_and_a_block_label_names_its_address() {
+        // L1a carry-over (a): 16 байт — один токен, а не 31 (`SmallVec<[Token;
+        // 12]>` не переливается в кучу на каждой строке данных).
+        let bytes: Vec<u8> = (0x40..0x50).collect();
+        let d = data_row(0x2000, &bytes, ".rdata");
+        assert_eq!(d.operands.len(), 1);
+        assert_eq!(d.operands[0].class, TokenClass::Immediate);
+        assert_eq!(
+            text_of(&d),
+            "db 40h, 41h, 42h, 43h, 44h, 45h, 46h, 47h, 48h, 49h, 4Ah, 4Bh, 4Ch, 4Dh, 4Eh, 4Fh"
+        );
+        assert_eq!(d.comment.as_ref().map(|c| c.text.as_str()), Some("@ABCDEFGHIJKLMNO"));
+        assert!(!d.operands.spilled(), "inline capacity is enough for a data row");
+
+        // (c): строка-метка перед инструкцией-целью перехода внутри функции.
+        let l = block_label(0x1_4000_1074, ".text");
+        assert_eq!(l.kind, LineKind::BlockLabel);
+        assert_eq!(l.address, Some(0x1_4000_1074));
+        assert_eq!(l.segment, ".text");
+        assert!(l.block_start, "the label opens the basic block, not the instruction after it");
+        assert!(l.mnemonic.is_none());
+        assert_eq!(text_of(&l), "loc_140001074:");
+        let name = &l.operands[0];
+        assert_eq!(name.class, TokenClass::Label);
+        assert_eq!(name.symbol, Some(SymbolId(0x1_4000_1074)));
+        assert_eq!(name.editable, EditableRole::Label);
+        assert_eq!(name.link, Some(LinkTarget::XrefList(0x1_4000_1074)));
+        assert_eq!(l.operands[1].class, TokenClass::Punct);
+    }
+
+    #[test]
+    fn set_comment_replaces_the_line_comment_with_an_editable_one() {
+        let mut d = data_row(0x2000, b"Hi", ".rdata");
+        set_comment(&mut d, "user note");
+        let c = d.comment.as_ref().unwrap();
+        assert_eq!(c.text, "user note");
+        assert_eq!(c.class, TokenClass::Comment);
+        assert_eq!(c.editable, EditableRole::Comment);
+    }
+
+    #[test]
+    fn hex_bytes_and_code_text_are_the_shared_helpers() {
+        assert_eq!(hex_bytes(&[0x48, 0x83, 0xEC, 0x28]), "48 83 EC 28");
+        assert_eq!(hex_bytes(&[]), "");
+        let h = function_header(0x1000, "main", ".text", false);
+        assert_eq!(code_text(&h), "main proc near", "no mnemonic: operands only");
+        let mut nop = Line::default();
+        LineBuilder::new(&mut nop).mnemonic("nop");
+        assert_eq!(code_text(&nop), "nop", "no operands: no trailing space");
+    }
+
+    #[test]
+    fn headers_data_gaps_and_banners_carry_addresses_and_segments() {
+        let h = function_header(0x1000, "main", ".text", true);
+        assert_eq!(h.kind, LineKind::FunctionHeader);
+        assert!(h.block_start);
+        let label = h.label_token().expect("label");
+        assert_eq!(label.text, "main");
+        assert_eq!(label.symbol, Some(SymbolId(0x1000)));
+        assert_eq!(label.link, Some(LinkTarget::XrefList(0x1000)));
+        assert_eq!(h.comment.as_ref().map(|c| c.text.as_str()), Some("entry point"));
+        let ops: String = h.operands.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(ops, "main proc near");
+        assert!(h.mnemonic.is_none(), "a header has no mnemonic column");
+
+        let d = data_row(0x2000, b"Hi\0", ".rdata");
+        assert_eq!(d.kind, LineKind::Data);
+        assert_eq!(&d.bytes[..], b"Hi\0");
+        assert_eq!(text_of(&d), "db 48h, 69h, 00h");
+        assert_eq!(d.comment.as_ref().map(|c| c.text.as_str()), Some("Hi."));
+
+        let g = gap(0x3000, 0x3040, ".bss");
+        assert_eq!(g.kind, LineKind::Comment);
+        assert_eq!(g.address, Some(0x3000));
+        assert_eq!(g.comment.as_ref().map(|c| c.text.as_str()), Some("… 64 bytes not mapped"));
+
+        let [sep, banner] = section_banner(&DocSection {
+            name: ".text".into(),
+            start: 0x1_4000_1000,
+            end: 0x1_4000_2000,
+            executable: true,
+        });
+        assert_eq!(sep.kind, LineKind::Separator);
+        assert_eq!(sep.address, Some(0x1_4000_1000));
+        assert_eq!(banner.kind, LineKind::Comment);
+        assert_eq!(banner.segment, ".text");
+        assert_eq!(
+            banner.comment.as_ref().map(|c| c.text.as_str()),
+            Some("═══ .text 0000000140001000–0000000140002000 code ═══")
+        );
+    }
+
+    #[test]
+    fn arrows_come_from_jumps_only_and_point_backwards_as_loops() {
+        let dis = Disassembler::new(64).unwrap();
+        let fwd = arrow_of(&dis.decode_at(&[0x74, 0x05], 0x1000)).expect("jz");
+        assert_eq!(fwd, ChunkArrow { from: 0x1000, to: 0x1007, kind: ArrowKind::Conditional });
+        let back = arrow_of(&dis.decode_at(&[0xEB, 0xF0], 0x1000)).expect("jmp back");
+        assert_eq!(back, ChunkArrow { from: 0x1000, to: 0x0FF2, kind: ArrowKind::Loop });
+        assert!(arrow_of(&dis.decode_at(&[0xE8, 0, 1, 0, 0], 0x1000)).is_none(), "call");
+        assert!(arrow_of(&dis.decode_at(&[0xF3, 0xA4], 0x1000)).is_none(), "rep self-loop");
+        assert!(arrow_of(&dis.decode_at(&[0xC3], 0x1000)).is_none(), "ret");
+    }
+}

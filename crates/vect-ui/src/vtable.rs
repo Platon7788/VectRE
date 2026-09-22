@@ -1,37 +1,22 @@
-//! Shared virtual-table helpers for Functions / Imports / Exports / Local Types.
-//!
-//! Filter and sort build an index list; [`egui_extras::TableBuilder::body`]
-//! then paints only visible rows via `body.rows`. Never push one widget per
-//! symbol.
+//! Таблицы на [`egui_vtable::virtual_table`]: Сегменты и Функции — здесь
+//! (строки отдают ячейки через [`TableRow`], индекс фильтра/сортировки
+//! кэширует сам виджет), Импорты / Экспорты / Типы — в
+//! [`crate::catalog_rows`]; общие для всех конфиг, поле фильтра и состояние
+//! таблиц образа — здесь. Hex — пока на [`egui_extras::TableBuilder`] до
+//! `egui-hex` владельца. Никогда — по виджету на символ.
 
-use egui::{Align, Color32, Layout, RichText, Sense, Ui};
-use egui_material_icons::icons::{ICON_ARROW_DROP_DOWN, ICON_ARROW_DROP_UP, ICON_SEARCH};
+use std::cmp::Ordering;
+use std::fmt::Write as _;
 
+use egui::{Color32, Margin, Ui};
+use egui_material_icons::icons::ICON_SEARCH;
+use egui_vtable::{Borders, CellStyle, ColumnDef, Selection, TableConfig, TableRow, TableState};
+
+use crate::catalog_rows::{EXP_COL_NAME, IMP_COL_IAT, ImportsTree, TYPE_COL_NAME};
+use crate::i18n::{Key, Locale};
+use crate::sample_probe::SectionInfo;
 use crate::theme::muted;
-use crate::view::{ExportRow, ImportRow, TypeRow};
-
-/// Column index + direction. Clicking the same column flips direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SortSpec {
-    pub col: u8,
-    pub asc: bool,
-}
-
-impl SortSpec {
-    #[must_use]
-    pub const fn new(col: u8, asc: bool) -> Self {
-        Self { col, asc }
-    }
-
-    pub fn toggle(&mut self, col: u8) {
-        if self.col == col {
-            self.asc = !self.asc;
-        } else {
-            self.col = col;
-            self.asc = true;
-        }
-    }
-}
+use crate::view::FunctionRow;
 
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
 /// the needle).
@@ -49,14 +34,34 @@ pub fn normalize_filter(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Высота строки и заголовка во всех таблицах — один ритм.
+/// Высота строки таблиц на `virtual_table`: умолчание `egui-vtable`, как в
+/// демо владельца; шапка виджета той же высоты.
+pub const VT_ROW_H: f32 = 20.0;
+/// Высота строки и заголовка Hex-панели — единственной таблицы ещё на
+/// `TableBuilder` (до `egui-hex` владельца): её прежний ритм.
 pub const ROW_H: f32 = 22.0;
 pub const HEADER_H: f32 = 22.0;
+/// Ширина полосы прокрутки Hex-панели и её отступ от содержимого.
+pub const TABLE_BAR_W: f32 = 8.0;
+pub const TABLE_BAR_INNER: f32 = 2.0;
 
-/// Общий стиль таблиц (Секции / Функции / Импорты / Экспорты / Типы):
-/// без зебры, выбранная строка — акцентная заливка, hover — мягкая,
-/// тонкий скроллбар, строки без вертикальных зазоров.
+/// Стиль Hex-панели — единственной таблицы ещё на `TableBuilder` (до
+/// `egui-hex` владельца): без зебры, выбранная строка — акцентная заливка,
+/// hover — мягкая, строки без вертикальных зазоров. Полоса прокрутки — не
+/// плавающая: она забирает свою полосу справа (`ScrollStyle::floating =
+/// false`), а не ложится поверх последней колонки; `TableBuilder` вычитает
+/// её ширину из доступной всегда, так что без полосы справа остаётся пустая
+/// полоска той же ширины.
+///
+/// Радиус захвата рёбер — обратно к умолчанию egui: каркас ставит его в
+/// ширину зазора сплиттеров (10), а `egui_extras` тем же полем расширяет
+/// ручки колонок (`table.rs`: `line_rect.expand(resize_grab_radius_side)`) —
+/// 20 px мёртвой полосы на каждой границе колонок съедали клик по строке.
+/// Стиль у `Ui` copy-on-write: панели-сплиттеры читают стиль родителя и
+/// остаются при своих 10.
 pub fn table_style(ui: &mut Ui) {
+    ui.style_mut().interaction.resize_grab_radius_side =
+        egui::style::Interaction::default().resize_grab_radius_side;
     let v = ui.visuals_mut();
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(
         crate::theme::accent().r(),
@@ -70,234 +75,517 @@ pub fn table_style(ui: &mut Ui) {
     v.widgets.active.bg_stroke = egui::Stroke::NONE;
     let sp = ui.spacing_mut();
     sp.item_spacing.y = 0.0;
-    sp.scroll.bar_width = 6.0;
-    sp.scroll.bar_inner_margin = 2.0;
+    sp.scroll.floating = false;
+    sp.scroll.bar_width = TABLE_BAR_W;
+    sp.scroll.bar_inner_margin = TABLE_BAR_INNER;
     sp.scroll.bar_outer_margin = 0.0;
 }
 
-/// Sortable header label: капитель, приглушённо; стрелка сортировки —
-/// иконка, не символ. `spec` is updated when the header is clicked.
-pub fn sort_header(ui: &mut Ui, label: &str, spec: &mut SortSpec, col: u8) {
-    let resp = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let text = ui.add(
-                egui::Label::new(RichText::new(label).size(10.5).color(muted()).strong())
-                    .sense(Sense::click()),
-            );
-            let mut resp = text;
-            if spec.col == col {
-                let icon = if spec.asc { ICON_ARROW_DROP_UP } else { ICON_ARROW_DROP_DOWN };
-                let arrow = ui.add(
-                    egui::Label::new(
-                        RichText::new(icon.codepoint)
-                            .font(egui::FontId::new(14.0, icon.font_family()))
-                            .color(muted()),
-                    )
-                    .sense(Sense::click()),
-                );
-                resp = resp.union(arrow);
+/// Колонки Функций: Имя | Старт (Длина снята владельцем в A11 — «от неё
+/// особо толку нет»; сегмента в таблице нет с A8).
+pub const FN_COL_NAME: usize = 0;
+pub const FN_COL_START: usize = 1;
+/// Колонки Сегментов: Имя | Старт.
+pub const SEG_COL_NAME: usize = 0;
+pub const SEG_COL_START: usize = 1;
+
+/// Колонка VA/чисел: моноширинная, вправо, ширина под `digits` символов
+/// mono-шрифта (см. [`egui_vtable::Sizing::Chars`]). Крейт сам берёт шрифт из
+/// темы и считает glyph_width — потребитель больше не копирует
+/// `CELL_PAD_X`/`SORT_ARROW_W` и не тянет за собой `Ui`/`TableTheme` в API
+/// колонок. Подпись колонки печатается пропорциональным шрифтом; на
+/// коротких VA (8 hex-цифр) заголовок вроде «Ordinal» шире данных, поэтому
+/// берём максимум длины подписи и `digits` — иначе виджет обрезал бы
+/// заголовок в «Or…».
+///
+/// `.min(...)` — страховка на случай, если тестовый `Context` без наших
+/// шрифтов измерит `0` как узкий глиф и колонка схлопнется. Оценка сверху
+/// по мнемонической ширине ~7 px на моно-цифру: не изменит поведения в
+/// прод-рендере, где `Chars` даст более точное число.
+pub(crate) fn hex_column(name: &str, digits: usize) -> ColumnDef {
+    let width = digits.max(name.chars().count());
+    let chars = u16::try_from(width).unwrap_or(u16::MAX);
+    let min_px = 7.0 * width as f32 + 24.0;
+    ColumnDef::new(name)
+        .chars(chars)
+        .align(egui_vtable::Align::Right)
+        .mono(true)
+        .hideable(false)
+        .min(min_px)
+}
+
+/// Колонки Сегментов: Имя тянется, Старт — по разрядности образа. Порядок
+/// секций — порядок в образе: заголовки без сортировки.
+pub fn segment_columns(loc: Locale, bits: u32) -> [ColumnDef; 2] {
+    [
+        ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(80.0).sortable(false).hideable(false),
+        hex_column(loc.t(Key::ColStart), crate::shell::va_digits(bits)).sortable(false),
+    ]
+}
+
+/// Колонки Функций: Имя тянется (не уже 140 — в узкой панели она
+/// схлопывалась в ноль), Старт — по разрядности образа; сортировка по любой.
+pub fn function_columns(loc: Locale, bits: u32) -> [ColumnDef; 2] {
+    [
+        ColumnDef::new(loc.t(Key::ColName)).stretch(1.0).min(140.0).hideable(false),
+        hex_column(loc.t(Key::ColStart), crate::shell::va_digits(bits)),
+    ]
+}
+
+/// Конфиг всех таблиц на `virtual_table`: без внешней рамки (она у
+/// `pane_box` или у рамы окна), линии между строками, одиночное выделение,
+/// клавиатура и Ctrl+C.
+/// Follow-newest выключен: список функций растёт во время discovery, и
+/// таблица не должна уезжать к последней строке. Крейт живой — новые поля
+/// берём из `Default`, а не ломаем сборку.
+#[must_use]
+#[allow(clippy::field_reassign_with_default)] // TableConfig — non_exhaustive
+pub fn table_config() -> TableConfig {
+    // `TableConfig` теперь `#[non_exhaustive]` (крейт живой, поля
+    // добавляются) — литерал с `..Default::default()` из внешнего крейта
+    // запрещён. Стартуем из дефолта и перезаписываем свои поля.
+    let mut c = TableConfig::default();
+    c.row_h = VT_ROW_H;
+    c.borders = Borders { outer: false, inner_h: true, inner_v: false };
+    c.selection = Selection::Single;
+    c.auto_scroll_on_append = false;
+    c
+}
+
+/// Порядок строк без учёта регистра ASCII — без аллокаций на сравнение.
+pub(crate) fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// Ячейки чисел — приглушённые, имя — цветом темы.
+pub(crate) fn dim_cell() -> Option<CellStyle> {
+    Some(CellStyle { bg: None, fg: Some(muted()) })
+}
+
+impl TableRow for FunctionRow {
+    fn cell(&self, col: usize, out: &mut String) {
+        out.clear();
+        match col {
+            FN_COL_NAME => out.push_str(&self.name),
+            FN_COL_START => {
+                let _ = write!(out, "{:0w$X}", self.addr, w = crate::shell::va_digits(self.bits));
             }
+            _ => {}
+        }
+    }
+
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        if col == FN_COL_NAME { None } else { dim_cell() }
+    }
+
+    /// Ничьи — по адресу, чтобы порядок не зависел от того, как пришёл список.
+    fn compare(&self, other: &Self, col: usize) -> Ordering {
+        let by_addr = self.addr.cmp(&other.addr);
+        match col {
+            FN_COL_NAME => cmp_ignore_ascii_case(&self.name, &other.name).then(by_addr),
+            _ => by_addr,
+        }
+    }
+
+    /// `needle` — уже [`normalize_filter`]. Имя, hex VA или hex RVA; сегмент
+    /// в таблице не показывается — по нему не ищут.
+    fn matches(&self, needle: &str) -> bool {
+        filter_matches(&self.name, needle)
+            || filter_matches(&format!("{:x}", self.addr), needle)
+            || filter_matches(&format!("{:x}", self.rva), needle)
+    }
+
+    /// Устойчивый ключ строки — адрес функции: разный у любых двух функций и
+    /// не зависит от их номера в списке. Крейт переносит по нему выделение и
+    /// курсор при смене `rows_version` (autodiscovery подгружает функции,
+    /// список растёт и переупорядочивается) — выделение не уезжает на чужую
+    /// строку.
+    fn key(&self) -> Option<u64> {
+        Some(self.addr)
+    }
+}
+
+/// Строка таблицы Сегментов: секция пробы и разрядность образа для VA.
+/// Секций мало — строки собираются на кадр из ссылок.
+pub struct SegmentRow<'a> {
+    pub section: &'a SectionInfo,
+    pub bits: u32,
+}
+
+/// Есть ли у секции адреса: заголовочные «секции» дампа их не имеют — у
+/// такой строки нет VA и перехода.
+#[must_use]
+pub fn section_has_va(section: &SectionInfo) -> bool {
+    section.start != 0 || section.end != 0
+}
+
+impl TableRow for SegmentRow<'_> {
+    fn cell(&self, col: usize, out: &mut String) {
+        out.clear();
+        match col {
+            SEG_COL_NAME => out.push_str(&self.section.name),
+            SEG_COL_START if section_has_va(self.section) => {
+                let _ = write!(
+                    out,
+                    "{:0w$X}",
+                    self.section.start,
+                    w = crate::shell::va_digits(self.bits)
+                );
+            }
+            SEG_COL_START => out.push('—'),
+            _ => {}
+        }
+    }
+
+    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+        if col == SEG_COL_NAME { None } else { dim_cell() }
+    }
+
+    fn compare(&self, other: &Self, col: usize) -> Ordering {
+        match col {
+            SEG_COL_NAME => cmp_ignore_ascii_case(&self.section.name, &other.section.name),
+            _ => self.section.start.cmp(&other.section.start),
+        }
+    }
+
+    fn matches(&self, needle: &str) -> bool {
+        filter_matches(&self.section.name, needle)
+    }
+
+    /// Ключ строки — начало секции: у секций без адреса (`— `) он `0`, но
+    /// секции без адреса всегда одна на дамп (`headers`), и коллизий не
+    /// бывает. Крейт переносит по нему выделение при пересборке списка.
+    fn key(&self) -> Option<u64> {
+        Some(self.section.start)
+    }
+
+    /// Tooltip колонок: у клика по строке — переход к началу секции в
+    /// листинге, у ячейки VA — сам VA как подпись. Пустое hover_text у
+    /// «headers»-строки без адреса — там переходить некуда.
+    fn hover_text(&self, col: usize) -> Option<String> {
+        if !section_has_va(self.section) {
+            return None;
+        }
+        Some(match col {
+            SEG_COL_NAME => format!(
+                "Перейти к {} · {:0w$X}",
+                self.section.name,
+                self.section.start,
+                w = crate::shell::va_digits(self.bits),
+            ),
+            SEG_COL_START => format!("Начало сегмента {}", self.section.name),
+            _ => return None,
+        })
+    }
+}
+
+/// Таблицы и листинг одного образа — Сегменты, Функции, три каталожных
+/// окна и состояние виджета листинга: сортировка, прокрутка, выделение,
+/// ширины колонок, курсор и история — свои у каждой вкладки; закрытие
+/// вкладки их отпускает.
+pub struct ImageTables {
+    pub segments: TableState,
+    pub functions: TableState,
+    pub imports: TableState,
+    pub exports: TableState,
+    pub types: TableState,
+    /// Окно «Строки» (B6): сортировка, прокрутка, выделение. Своя у
+    /// каждой вкладки, как и остальные каталожные таблицы.
+    pub strings: TableState,
+    /// Дерево Импортов: арена `egui-vtree` (DLL→импорт) + `TreeState` +
+    /// множество свёрнутых библиотек по имени, чтобы экспанды переживали
+    /// смену фильтра/сортировки. `imports: TableState` больше не хранит
+    /// строки, а только маркер сортировки для заголовка (клик — внешняя,
+    /// арена пересобирается).
+    pub imports_tree: ImportsTree,
+    /// Позиция листинга, под которую уже подведено выделение Сегментов —
+    /// подводится при смене, не каждый кадр (иначе стрелки в таблице не
+    /// работали бы).
+    pub synced_pos: Option<u64>,
+    /// Функция, под которую уже подведено выделение Функций
+    /// (`replace_selection` + `scroll_to_row` — только при смене выбора).
+    pub synced_rva: Option<u64>,
+    /// Тип, чьё определение показывает окно Типов. Свой у каждой вкладки,
+    /// как и его отметка ниже: id типов — арена образа, и общий на все
+    /// вкладки выбор показывал бы на другой вкладке чужой (или никакой) тип.
+    pub selected_type: Option<u32>,
+    /// Тип, под который уже подведено выделение Типов.
+    pub synced_type: Option<u32>,
+    /// CFG текущей функции на `egui-graph`: камера, выделение, история.
+    /// Своя у каждой вкладки, чтобы при переключении образа возвращаться в
+    /// ту же камеру. При смене функции — `state.reset()` / `fit_all()` (в
+    /// панели по факту).
+    pub cfg_graph: egui_graph::GraphState,
+    /// Flow xrefs: центр = функция, слева `to`, справа `from`. Своя у
+    /// каждой вкладки — камера сохраняется до закрытия.
+    pub xref_graph: egui_graph::GraphState,
+    /// Листинг образа (`egui-listing`): курсор, прокрутка, история,
+    /// закладки, открытые панели — свои у каждой вкладки.
+    pub listing: egui_listing::ListingState,
+    /// Адрес курсора листинга, под который уже подведены подсветка
+    /// Hex/Graph/C и выбор функции — подводится при смене, не каждый кадр.
+    pub synced_cursor: Option<u64>,
+    /// Запрошенный извне переход (Функции, Сегменты, навигатор, окна): его
+    /// забирает кадр листинга и отдаёт виджету, который разрешит адрес в
+    /// строку и запишет переход в свою историю. Намерение живёт у образа, а
+    /// не внутри виджета: вкладка может быть не текущей, а тесты проверяют
+    /// запрос, не дожидаясь отрисовки.
+    pub pending_goto: Option<u64>,
+}
+
+impl Default for ImageTables {
+    fn default() -> Self {
+        let sorted_by = |col: usize| {
+            let mut state = TableState::new();
+            state.set_sort(Some((col, true)));
+            state
+        };
+        Self {
+            segments: TableState::new(),
+            // По умолчанию — по старту, как до A8; каталоги — как до A8b.
+            functions: sorted_by(FN_COL_START),
+            imports: sorted_by(IMP_COL_IAT),
+            exports: sorted_by(EXP_COL_NAME),
+            types: sorted_by(TYPE_COL_NAME),
+            // По умолчанию — по адресу (первая колонка, восходящая),
+            // как выведены строки из образа: последовательность их появления.
+            strings: sorted_by(crate::catalog_rows::STR_COL_ADDR),
+            imports_tree: ImportsTree::default(),
+            synced_pos: None,
+            synced_rva: None,
+            selected_type: None,
+            synced_type: None,
+            cfg_graph: egui_graph::GraphState::default(),
+            xref_graph: egui_graph::GraphState::default(),
+            listing: egui_listing::ListingState::new(),
+            synced_cursor: None,
+            pending_goto: None,
+        }
+    }
+}
+
+/// Отступ поля фильтра от рамки блока.
+const FILTER_PAD: i8 = 4;
+/// Место под лупу справа внутри поля: текст под неё не заходит.
+const FILTER_ICON_W: i8 = 20;
+
+/// Поле фильтра по макету: на всю ширину блока, лупа — справа **внутри**
+/// поля (поверх `TextEdit`, по правому краю его rect). Счётчика в строке нет —
+/// он в заголовке блока; `shown / total` вызывающий вешает подсказкой на
+/// возвращённый ответ, когда фильтр активен.
+pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Response {
+    egui::Frame::NONE
+        .inner_margin(Margin::same(FILTER_PAD))
+        .show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width())
+                    .margin(Margin { left: 4, right: FILTER_ICON_W, top: 2, bottom: 2 }),
+            );
+            let rect = resp.rect;
+            ui.painter_at(rect).text(
+                egui::pos2(rect.right() - 5.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                ICON_SEARCH.codepoint,
+                egui::FontId::new(13.0, ICON_SEARCH.font_family()),
+                muted(),
+            );
             resp
         })
-        .inner;
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if resp.clicked() {
-        spec.toggle(col);
-    }
-}
-
-/// Простой заголовок колонки без сортировки, тем же шрифтом.
-pub fn plain_header(ui: &mut Ui, label: &str) {
-    ui.label(RichText::new(label).size(10.5).color(muted()).strong());
-}
-
-/// IDA-style bottom filter: magnifying glass + live field + `shown / total`.
-pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String, shown: usize, total: usize) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(ICON_SEARCH.codepoint)
-                .font(egui::FontId::new(14.0, ICON_SEARCH.font_family()))
-                .color(muted()),
-        );
-        let count = format!("{shown} / {total}");
-        let count_w = 72.0;
-        let edit_w = (ui.available_width() - count_w).max(72.0);
-        ui.add(egui::TextEdit::singleline(filter).hint_text(hint).desired_width(edit_w));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(count).size(11.0).color(muted()));
-        });
-    });
-}
-
-/// Visible row in a grouped Imports table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImportVis {
-    Group { library: String, count: usize },
-    Item(usize),
-}
-
-/// Filter + sort + group imports. `shown` is the number of matching **items**.
-#[must_use]
-pub fn flatten_imports(
-    rows: &[ImportRow],
-    filter: &str,
-    sort: SortSpec,
-    collapsed: &std::collections::HashSet<String>,
-) -> (Vec<ImportVis>, usize) {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&r.library, &needle)
-                || filter_matches(&format!("{:x}", r.iat_addr), &needle)
-                || filter_matches(&format!("{:X}", r.iat_addr), &needle)
-                || r.ordinal.is_some_and(|o| o.to_string().contains(&needle))
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    idxs.sort_by(|&a, &b| cmp_import(&rows[a], &rows[b], sort));
-
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for i in idxs {
-        let lib = rows[i].library.clone();
-        match groups.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(&lib)) {
-            Some((_, items)) => items.push(i),
-            None => groups.push((lib, vec![i])),
-        }
-    }
-    groups.sort_by(|(a, ai), (b, bi)| match sort.col {
-        3 => cmp_str(a, b, sort.asc),
-        0 => {
-            let aa = ai.first().map(|&i| rows[i].iat_addr).unwrap_or(0);
-            let bb = bi.first().map(|&i| rows[i].iat_addr).unwrap_or(0);
-            cmp_ord(&aa, &bb, sort.asc)
-        }
-        _ => cmp_str(a, b, true),
-    });
-
-    let shown = groups.iter().map(|(_, items)| items.len()).sum();
-    let mut out = Vec::with_capacity(shown + groups.len());
-    for (lib, items) in groups {
-        let count = items.len();
-        let expanded = !collapsed.contains(&lib) || !needle.is_empty();
-        out.push(ImportVis::Group { library: lib, count });
-        if expanded {
-            for i in items {
-                out.push(ImportVis::Item(i));
-            }
-        }
-    }
-    (out, shown)
-}
-
-fn cmp_import(a: &ImportRow, b: &ImportRow, sort: SortSpec) -> std::cmp::Ordering {
-    let ord = match sort.col {
-        0 => a.iat_addr.cmp(&b.iat_addr),
-        1 => a.ordinal.unwrap_or(u16::MAX).cmp(&b.ordinal.unwrap_or(u16::MAX)),
-        2 => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
-        3 => a.library.to_ascii_lowercase().cmp(&b.library.to_ascii_lowercase()),
-        _ => a.iat_addr.cmp(&b.iat_addr),
-    };
-    if sort.asc { ord } else { ord.reverse() }
-}
-
-/// Filtered + sorted export indices.
-#[must_use]
-pub fn filter_sort_exports(rows: &[ExportRow], filter: &str, sort: SortSpec) -> Vec<usize> {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&format!("{:x}", r.addr), &needle)
-                || filter_matches(&format!("{:X}", r.addr), &needle)
-                || r.ordinal.to_string().contains(&needle)
-                || (r.is_entry && filter_matches("main entry", &needle))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    idxs.sort_by(|&a, &b| {
-        let ord = match sort.col {
-            0 => rows[a].name.to_ascii_lowercase().cmp(&rows[b].name.to_ascii_lowercase()),
-            1 => rows[a].addr.cmp(&rows[b].addr),
-            2 => {
-                let ka = if rows[a].is_entry { (0, 0) } else { (1, rows[a].ordinal) };
-                let kb = if rows[b].is_entry { (0, 0) } else { (1, rows[b].ordinal) };
-                ka.cmp(&kb)
-            }
-            _ => rows[a].addr.cmp(&rows[b].addr),
-        };
-        if sort.asc { ord } else { ord.reverse() }
-    });
-    idxs
-}
-
-/// Filtered + sorted local-type indices (Name / Size).
-#[must_use]
-pub fn filter_sort_types(rows: &[TypeRow], filter: &str, sort: SortSpec) -> Vec<usize> {
-    let needle = normalize_filter(filter);
-    let mut idxs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || filter_matches(&r.name, &needle)
-                || filter_matches(&format!("{:x}", r.size), &needle)
-                || filter_matches(&format!("{:X}", r.size), &needle)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    idxs.sort_by(|&a, &b| {
-        let ord = match sort.col {
-            0 => rows[a].name.to_ascii_lowercase().cmp(&rows[b].name.to_ascii_lowercase()),
-            1 => rows[a].size.cmp(&rows[b].size),
-            _ => rows[a].name.cmp(&rows[b].name),
-        };
-        if sort.asc { ord } else { ord.reverse() }
-    });
-    idxs
-}
-
-fn cmp_str(a: &str, b: &str, asc: bool) -> std::cmp::Ordering {
-    let ord = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
-    if asc { ord } else { ord.reverse() }
-}
-
-fn cmp_ord<T: Ord>(a: &T, b: &T, asc: bool) -> std::cmp::Ordering {
-    let ord = a.cmp(b);
-    if asc { ord } else { ord.reverse() }
+        .inner
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::LocalTypeKind;
 
-    fn imp(addr: u64, name: &str, lib: &str, ord: Option<u16>) -> ImportRow {
-        ImportRow { iat_addr: addr, ordinal: ord, name: name.into(), library: lib.into() }
+    fn frow(name: &str, rva: u64) -> crate::view::FunctionRow {
+        crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)
     }
 
-    fn exp(name: &str, addr: u64, ordinal: u16, is_entry: bool) -> ExportRow {
-        ExportRow { name: name.into(), addr, ordinal, is_entry }
+    /// Порядок строк по колонке `col` через `TableRow::compare` — так, как
+    /// `egui-vtable` строит индекс (по возрастанию, ничьи — по исходному
+    /// номеру).
+    fn order_by<R: TableRow>(rows: &[R], col: usize) -> Vec<usize> {
+        let mut idxs: Vec<usize> = (0..rows.len()).collect();
+        idxs.sort_by(|&a, &b| rows[a].compare(&rows[b], col).then(a.cmp(&b)));
+        idxs
     }
 
     #[test]
-    fn sort_spec_toggles_same_column_and_resets_on_other() {
-        let mut s = SortSpec::new(0, true);
-        s.toggle(0);
-        assert_eq!(s, SortSpec { col: 0, asc: false });
-        s.toggle(1);
-        assert_eq!(s, SortSpec { col: 1, asc: true });
+    fn function_rows_sort_by_name_ignoring_case_and_by_start() {
+        // Колонки Функций: Имя (без регистра, ничьи — по адресу) | Старт (по
+        // адресу). Направление задаёт виджет, переворачивая порядок целиком.
+        let rows = vec![
+            frow("b", 0x2000),
+            frow("A", 0x1000),
+            frow("c", 0x9000),
+            frow("d", 0x0800),
+            frow("B", 0x0400),
+        ];
+        assert_eq!(order_by(&rows, FN_COL_NAME), vec![1, 4, 0, 2, 3], "name, case-insensitive");
+        assert_eq!(order_by(&rows, FN_COL_START), vec![4, 3, 1, 0, 2], "start by address");
+    }
+
+    #[test]
+    fn function_columns_are_name_and_start() {
+        // Владелец (A11): «от Длины особо толку нет» — Имя | Старт. Имя
+        // тянется и не уже 140 (в узкой панели схлопывалась в ноль), Старт —
+        // моно, вправо, ширина под 16 hex-цифр (x64) или 8 (x86) через
+        // `Sizing::Chars` (крейт сам считает glyph_width из темы); обе
+        // сортируемые, ни одной скрываемой.
+        let cols = function_columns(Locale::Ru, 64);
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, [Locale::Ru.t(Key::ColName), Locale::Ru.t(Key::ColStart)]);
+        assert!(!names.iter().any(|n| *n == "Длина" || *n == "Length"), "{names:?}");
+        for c in &cols {
+            assert!(c.sortable, "{}: the header is the sort control", c.name);
+            assert!(!c.hideable, "{}: no column menu", c.name);
+        }
+        assert!(matches!(cols[FN_COL_NAME].sizing, egui_vtable::Sizing::Stretch(_)));
+        assert_eq!(cols[FN_COL_NAME].min, 140.0);
+        assert!(cols[FN_COL_START].mono && cols[FN_COL_START].align == egui_vtable::Align::Right);
+        assert!(
+            matches!(cols[FN_COL_START].sizing, egui_vtable::Sizing::Chars(16)),
+            "x64: 16 hex digits",
+        );
+        let x86 = function_columns(Locale::En, 32);
+        assert!(matches!(x86[FN_COL_START].sizing, egui_vtable::Sizing::Chars(8)), "x86: 8 digits",);
+        assert_eq!(x86[FN_COL_START].name, "Start");
+    }
+
+    #[test]
+    fn function_rows_match_name_or_hex() {
+        // Фильтр уже нормализован (`normalize_filter`): имя, hex VA или hex
+        // RVA без регистра.
+        let row = frow("Parse_Header", 0x9000);
+        assert!(row.matches("parse_"));
+        assert!(row.matches("9000"), "rva");
+        assert!(row.matches("140009000"), "va");
+        assert!(row.matches(""), "empty filter matches everything");
+        assert!(!row.matches("zzz"));
+    }
+
+    #[test]
+    fn function_cells_print_the_name_and_the_va_by_image_bits() {
+        let mut out = String::from("stale");
+        let x64 = frow("main", 0x1000);
+        x64.cell(FN_COL_NAME, &mut out);
+        assert_eq!(out, "main");
+        x64.cell(FN_COL_START, &mut out);
+        assert_eq!(out, "0000000140001000", "16 hex digits for a 64-bit image");
+        assert!(x64.cell_style(FN_COL_NAME).is_none(), "the name keeps the theme colour");
+        assert!(x64.cell_style(FN_COL_START).is_some_and(|s| s.fg.is_some()), "VA dimmed");
+        // Колонки, которых нет (бывшая Длина), — пустая ячейка, не паника.
+        x64.cell(2, &mut out);
+        assert_eq!(out, "");
+
+        let x86 = crate::view::FunctionRow::folded(0x40_1000, 0x40_0000, Some("f"), None, None)
+            .with_bits(32);
+        x86.cell(FN_COL_START, &mut out);
+        assert_eq!(out, "00401000", "8 hex digits for a 32-bit image");
+    }
+
+    #[test]
+    fn segment_rows_print_the_start_by_image_bits_and_dash_without_a_va() {
+        let text = crate::sample_probe::SectionInfo {
+            name: ".text".into(),
+            start: 0x40_1000,
+            end: 0x41_0000,
+        };
+        let no_va = crate::sample_probe::SectionInfo { name: "hdr".into(), start: 0, end: 0 };
+        let rows =
+            [SegmentRow { section: &text, bits: 32 }, SegmentRow { section: &no_va, bits: 32 }];
+        let mut out = String::new();
+        rows[0].cell(SEG_COL_NAME, &mut out);
+        assert_eq!(out, ".text");
+        rows[0].cell(SEG_COL_START, &mut out);
+        assert_eq!(out, "00401000");
+        rows[1].cell(SEG_COL_START, &mut out);
+        assert_eq!(out, "—");
+        assert_eq!(order_by(&rows, SEG_COL_START), vec![1, 0], "by start");
+    }
+
+    #[test]
+    fn virtual_tables_have_their_own_row_height_and_the_hex_pane_keeps_its_rhythm() {
+        // Все таблицы на `virtual_table` — 20 px (умолчание `egui-vtable`);
+        // Hex до `egui-hex` — прежние 22 px под заголовком той же высоты.
+        assert_eq!(table_config().row_h, VT_ROW_H);
+        assert_eq!(VT_ROW_H, 20.0);
+        assert_eq!(ROW_H, 22.0);
+        assert_eq!(HEADER_H, ROW_H);
+    }
+
+    #[test]
+    fn image_tables_default_to_the_old_sorts() {
+        // Сортировка стартует с той же колонки, что и раньше, чтобы
+        // раскладка сессии не менялась: подсказка `shown / total` теперь
+        // берётся не из своего кэша, а из `TableState::visible_len()` —
+        // виджет сам держит эту цифру после каждого кадра, `ShownCount`
+        // удалён.
+        let t = ImageTables::default();
+        assert_eq!(t.functions.sort(), Some((FN_COL_START, true)), "как до A8: по старту");
+        assert_eq!(t.imports.sort(), Some((IMP_COL_IAT, true)), "как до A8b: по IAT");
+        assert_eq!(t.exports.sort(), Some((EXP_COL_NAME, true)), "по имени");
+        assert_eq!(t.types.sort(), Some((TYPE_COL_NAME, true)), "по имени");
+        assert_eq!(t.segments.sort(), None, "порядок образа");
+    }
+
+    #[test]
+    fn filter_bar_spans_the_block_and_paints_the_magnifier_inside_the_field_on_the_right() {
+        // Макет: `[ Search 🔍 ]` — поле на всю ширину блока, лупа справа
+        // внутри поля; счётчика в строке нет — он в заголовке блока.
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let mut filter = String::new();
+        let mut field = egui::Rect::NOTHING;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(300.0);
+            field = filter_bar(ui, "name or RVA…", &mut filter).rect;
+        });
+        let icons: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == ICON_SEARCH.codepoint => {
+                    Some(s.shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect();
+        let counts = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains('/')))
+            .count();
+        out.drop_without_applying_deltas();
+        assert!(field.width() >= 280.0, "the field takes the block width: {field:?}");
+        assert_eq!(icons.len(), 1, "one magnifier: {icons:?}");
+        assert!(field.contains_rect(icons[0]), "inside the field {field:?}: {:?}", icons[0]);
+        assert!(
+            icons[0].center().x > field.center().x + 100.0,
+            "at the right edge: {:?}",
+            icons[0]
+        );
+        assert_eq!(counts, 0, "no `shown / total` in the bar");
+    }
+
+    #[test]
+    fn table_style_puts_the_column_handle_grab_radius_back_to_the_egui_default() {
+        // Каркас держит 10 для сплиттеров; ручкам колонок — умолчание egui,
+        // и только в этом `Ui` (стиль copy-on-write), не у родителя.
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.style_mut().interaction.resize_grab_radius_side = 10.0;
+            let radius = ui.scope(|ui| {
+                table_style(ui);
+                ui.style().interaction.resize_grab_radius_side
+            });
+            assert_eq!(radius.inner, egui::style::Interaction::default().resize_grab_radius_side);
+            assert_eq!(ui.style().interaction.resize_grab_radius_side, 10.0, "parent keeps 10");
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -305,96 +593,5 @@ mod tests {
         assert!(filter_matches("ExAllocatePool", "exalloc"));
         assert!(filter_matches("ntdll.dll", "NTDLL"));
         assert!(!filter_matches("ntdll.dll", "kernel"));
-    }
-
-    #[test]
-    fn flatten_groups_by_library_and_hides_collapsed_children() {
-        let rows = vec![
-            imp(0x10, "A", "ntdll.dll", None),
-            imp(0x20, "B", "KERNEL32.dll", None),
-            imp(0x30, "C", "ntdll.dll", None),
-        ];
-        let empty = std::collections::HashSet::new();
-        let (vis, shown) = flatten_imports(&rows, "", SortSpec::new(3, true), &empty);
-        assert_eq!(shown, 3);
-        let groups: Vec<_> = vis
-            .iter()
-            .filter_map(|v| match v {
-                ImportVis::Group { library, count } => Some((library.as_str(), *count)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(groups, vec![("KERNEL32.dll", 1), ("ntdll.dll", 2)]);
-
-        let collapsed = std::collections::HashSet::from(["ntdll.dll".into()]);
-        let (vis, shown) = flatten_imports(&rows, "", SortSpec::new(3, true), &collapsed);
-        assert_eq!(shown, 3);
-        assert!(
-            vis.iter()
-                .any(|v| matches!(v, ImportVis::Group { library, .. } if library == "ntdll.dll"))
-        );
-        let ntdll_items = vis
-            .iter()
-            .filter(|v| matches!(v, ImportVis::Item(i) if rows[*i].library == "ntdll.dll"))
-            .count();
-        assert_eq!(ntdll_items, 0);
-    }
-
-    #[test]
-    fn flatten_filter_keeps_matching_items_and_expands() {
-        let rows = vec![
-            imp(0x10, "ExAllocatePool", "ntdll.dll", None),
-            imp(0x20, "CreateFileW", "KERNEL32.dll", None),
-        ];
-        let collapsed = std::collections::HashSet::from(["ntdll.dll".into()]);
-        let (vis, shown) = flatten_imports(&rows, "exalloc", SortSpec::new(2, true), &collapsed);
-        assert_eq!(shown, 1);
-        assert!(vis.iter().any(|v| matches!(v, ImportVis::Item(0))));
-        assert!(
-            vis.iter()
-                .any(|v| matches!(v, ImportVis::Group { library, .. } if library == "ntdll.dll"))
-        );
-        assert!(
-            !vis.iter().any(
-                |v| matches!(v, ImportVis::Group { library, .. } if library == "KERNEL32.dll")
-            )
-        );
-    }
-
-    #[test]
-    fn export_filter_and_main_entry_sort_first_on_ordinal() {
-        let rows = vec![
-            exp("zzz", 0x2000, 2, false),
-            exp("DriverEntry", 0x1000, 1, true),
-            exp("aaa", 0x3000, 3, false),
-        ];
-        let idxs = filter_sort_exports(&rows, "", SortSpec::new(2, true));
-        assert_eq!(idxs, vec![1, 0, 2]);
-        let idxs = filter_sort_exports(&rows, "main", SortSpec::new(0, true));
-        assert_eq!(idxs, vec![1]);
-    }
-
-    #[test]
-    fn type_filter_sorts_by_size() {
-        let rows = vec![
-            TypeRow {
-                id: 1,
-                name: "big".into(),
-                size: 0x30,
-                kind: LocalTypeKind::Struct,
-                definition: String::new(),
-            },
-            TypeRow {
-                id: 2,
-                name: "tiny".into(),
-                size: 0x8,
-                kind: LocalTypeKind::Struct,
-                definition: String::new(),
-            },
-        ];
-        let idxs = filter_sort_types(&rows, "", SortSpec::new(1, true));
-        assert_eq!(idxs, vec![1, 0]);
-        let idxs = filter_sort_types(&rows, "TIN", SortSpec::new(0, true));
-        assert_eq!(idxs, vec![1]);
     }
 }

@@ -1,13 +1,13 @@
 //! Оболочка: сплэш → колонки (библиотека | Секции+Символы | вкладки образов).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::sample_probe::{self, SampleProbe};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetText,
+    ScrollArea, Sense, Stroke, Ui, WidgetText,
 };
 use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
@@ -21,24 +21,90 @@ use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
 use crate::console::ConsoleState;
 use crate::i18n::{Key, Locale};
-use crate::listing_doc::{DocSection, Line, ListingDoc, Pos};
+use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
+use crate::listing_pane::PaneOutput;
+use crate::listing_source::{DocSource, XrefCache};
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
-use crate::project_modal::{self, ProjectAction, ProjectModalState};
+use crate::project_hub::{self, ProjectAction, ProjectModalState};
 use crate::settings::{self, Settings};
+use crate::sound::{Cue, Sound};
 use crate::status_bar::{self, StatusBar};
 use crate::theme::{
-    accent, chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, ok, selection,
-    surface, warn,
+    chrome_bg, danger, ground, hair, hero_crest, ink, ink_dim, muted, surface, warn,
 };
 use crate::tiles::{self, Pane};
 use crate::toast::ToastState;
-use crate::view::{HexRow, LoadState, ViewState, layout_cfg};
-use crate::vtable::SortSpec;
+use crate::tools::CatalogCtx;
+use crate::view::{FunctionRow, HexRow, LoadState, ViewState, is_scratch};
+use crate::vtable::{ImageTables, SegmentRow, section_has_va};
+use crate::windows::{WindowSpec, tool_window};
 use crate::worker::{Job, Msg, Worker};
+use egui_material_icons::icons::{
+    ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
+    ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
+};
+use egui_modal::{ButtonKind, Modal, ModalIcon};
+use egui_vtable::{TableEvents, TableRow, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Отступ блоков левой колонки и блока контента от рейла, ряда чипов,
+/// статус-бара и правого края окна.
+const LEFT_PAD: i8 = 6;
+/// Зазор между блоками Сегменты и Функции и между колонкой и контентом — от
+/// рамки до рамки; в нём — грип «• • •» / «⋮», за него тянется сплиттер.
+const LEFT_GAP: i8 = 10;
+/// Радиус захвата рёбер сплиттеров. Ребро панели egui лежит у дальнего края
+/// её внешнего поля — то есть на дальней стороне зазора (`panel.rs`:
+/// `resize_pos` = `outer_rect.right()` / `.bottom()`), а зона захвата — это
+/// ребро ± радиус; чтобы тянуть за весь зазор, радиус не меньше зазора.
+const SPLIT_GRAB_RADIUS: f32 = LEFT_GAP as f32;
+const _: () = assert!(SPLIT_GRAB_RADIUS >= LEFT_GAP as f32);
+
+// Геометрия инструментальных окон (`windows::tool_window`): где появляются
+// и в каких пределах тянутся. Позицию и размер после этого помнит окно.
+const CONSOLE_WINDOW: WindowSpec = WindowSpec::sized(
+    crate::console::DEFAULT_POS,
+    crate::console::DEFAULT_SIZE,
+    crate::console::MIN_SIZE,
+    crate::console::MAX_SIZE,
+);
+const GRAPH_WINDOW: WindowSpec =
+    WindowSpec::sized([80.0, 60.0], [720.0, 520.0], [420.0, 280.0], [1400.0, 900.0]).collapsible();
+const C_WINDOW: WindowSpec =
+    WindowSpec::sized([520.0, 60.0], [560.0, 640.0], [420.0, 280.0], [1200.0, 1000.0])
+        .collapsible();
+const HEX_WINDOW: WindowSpec =
+    WindowSpec::sized([100.0, 80.0], [640.0, 420.0], [360.0, 240.0], [1200.0, 800.0]);
+const XREFS_WINDOW: WindowSpec =
+    WindowSpec::sized([120.0, 100.0], [520.0, 360.0], [320.0, 220.0], [900.0, 700.0]);
+/// Импорты / Экспорты: ровно 640 × 700 без ресайза — только свернуть до
+/// заголовка или закрыть, так просил владелец.
+const CATALOG_SIZE: [f32; 2] = [640.0, 700.0];
+const IMPORTS_WINDOW: WindowSpec = WindowSpec::fixed([80.0, 70.0], CATALOG_SIZE).collapsible();
+const EXPORTS_WINDOW: WindowSpec = WindowSpec::fixed([100.0, 90.0], CATALOG_SIZE).collapsible();
+const TYPES_WINDOW: WindowSpec =
+    WindowSpec::sized([90.0, 60.0], [920.0, 520.0], [480.0, 280.0], [1600.0, 1000.0]).collapsible();
+const SEARCH_WINDOW: WindowSpec =
+    WindowSpec::sized([160.0, 120.0], [560.0, 400.0], [400.0, 280.0], [900.0, 700.0]);
+const RENAME_WINDOW: WindowSpec = WindowSpec::fixed([320.0, 220.0], [380.0, 112.0]);
+/// Карточка «Образ открыт» (`egui-modal`); высота — по фактам образа.
+const SAMPLE_OFFER_WIDTH: f32 = 500.0;
+
+/// «Настройки»: при первом открытии — по центру `viewport` (позиция
+/// нужна крейту только пока окно не показывали), размер — в пределах
+/// `settings::view::{MIN_SIZE, MAX_SIZE}`.
+fn settings_window(viewport: egui::Rect) -> WindowSpec {
+    let size = settings::view::SIZE;
+    let centre = viewport.center();
+    WindowSpec::sized(
+        [centre.x - size[0] / 2.0, centre.y - size[1] / 2.0],
+        size,
+        settings::view::MIN_SIZE,
+        settings::view::MAX_SIZE,
+    )
+}
 
 enum Phase {
     Splash,
@@ -53,6 +119,29 @@ pub(crate) enum ExitDecision {
 }
 
 type SearchKey = (u64, SearchMode, String, Option<u64>);
+
+/// Autoanalyze of one image: the queue of light snapshots, an honest
+/// counter for its strip and the tab dot, and its own pause. Jobs sent to
+/// the worker and not yet back live in `App::autoanalyze_inflight` — keyed
+/// by `(image_id, rva)`, shared by all images under one in-flight cap.
+#[derive(Debug, Default)]
+struct AutoanalyzeState {
+    /// `(addr, rva)` still to send.
+    queue: VecDeque<(u64, u64)>,
+    /// How many were queued at start and how many came back (snapshot,
+    /// failure or superseded) — the fraction on the strip.
+    total: usize,
+    done: usize,
+    /// Пауза: очередь и полоса на месте, новые задания не уходят; уже
+    /// отправленные дорабатывают.
+    paused: bool,
+    /// Persist the function index into the project when this run drains.
+    autosave: bool,
+    /// Play [`Cue::AutoanalysisComplete`] when this run drains — once per
+    /// run: a later settle of the same image (an interactive snapshot after
+    /// the run) must not replay it.
+    cue: bool,
+}
 
 /// Detected sample facts shown after open + autoanalyze offer.
 #[derive(Debug, Clone)]
@@ -77,23 +166,18 @@ pub struct App {
     console_open: bool,
     console_state: ConsoleState,
     graph_open: bool,
-    graph_minimized: bool,
-    /// Импорты / Экспорты: свёрнуты до заголовка (размер фиксирован, см. `modal::CATALOG_WINDOW`).
-    imports_minimized: bool,
-    exports_minimized: bool,
     hex_open: bool,
     xrefs_open: bool,
-    /// Pseudocode (C) floating tool window — closable / minimizable.
+    /// Pseudocode (C) floating tool window.
     c_open: bool,
-    c_minimized: bool,
     imports_open: bool,
     exports_open: bool,
     types_open: bool,
-    search_open: bool,
+    pub(crate) search_open: bool,
     /// Hold `LoadFunctions` until the open-sample modal is dismissed.
     hold_functions_load: bool,
-    /// Kick autoanalyze for this image once functions finish loading.
-    pending_autoanalyze: Option<u64>,
+    /// Kick autoanalyze for these images once their functions finish loading.
+    pending_autoanalyze: HashSet<u64>,
     /// Project samples stay locked until the user selects them and dismisses
     /// the open-sample offer (Later or Autoanalyze). Scratch unlocks the same way.
     analysis_unlocked: HashSet<u64>,
@@ -102,39 +186,34 @@ pub struct App {
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
-    /// Панели левой колонки по макету: «−» сворачивает до заголовка.
-    sections_collapsed: bool,
-    functions_collapsed: bool,
     /// «Функции [всего/проанализировано]»: считается по версии карты снимков.
     analyzed_cache: Option<(u64, u64, usize)>,
     /// Открытый диалог переименования функции.
     rename: Option<RenameState>,
-    /// Непрерывный листинг: документ на образ, верхняя позиция и чанки,
-    /// уже запрошенные у воркера (чтобы не просить дважды).
-    docs: HashMap<u64, ListingDoc>,
-    doc_top: HashMap<u64, Pos>,
-    doc_requested: HashSet<(u64, u64)>,
-    /// Last section row the user clicked (for row highlight).
-    selected_section_va: Option<u64>,
-    /// Scroll listing to this VA once the matching insn row is painted.
-    listing_scroll_to: Option<u64>,
+    /// Непрерывный листинг: документ на образ и чанки, уже запрошенные у
+    /// воркера (чтобы не просить дважды). Позиция и курсор — у виджета, в
+    /// `ImageTables::listing`.
+    pub(crate) docs: HashMap<u64, ListingDoc>,
+    pub(crate) doc_requested: HashSet<(u64, u64)>,
+    /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
+    /// листинге, и адреса, по которым ответ ещё в пути.
+    pub(crate) xrefs: HashMap<u64, XrefCache>,
+    pub(crate) xrefs_requested: HashSet<(u64, u64)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
     /// Local filter for the Functions virtual table (name or RVA).
     function_filter: String,
-    function_sort: SortSpec,
+    /// Состояние таблиц и листинга образа — Сегменты, Функции, Импорты (со
+    /// свёрнутыми DLL), Экспорты, Типы (с выбранным типом), виджет
+    /// листинга: сортировка, прокрутка, выделение, курсор. Вкладки его не
+    /// делят; закрытие вкладки его отпускает.
+    pub(crate) tables: HashMap<u64, ImageTables>,
     import_filter: String,
-    import_sort: SortSpec,
-    import_collapsed: HashMap<u64, HashSet<String>>,
-    selected_import: Option<u64>,
     export_filter: String,
-    export_sort: SortSpec,
-    selected_export: Option<u64>,
     type_filter: String,
-    type_sort: SortSpec,
-    selected_type: Option<u32>,
-    /// When set, persist function index once autoanalyze queue for that image drains.
-    autosave_aa_image: Option<u64>,
+    /// Фильтр окна «Строки» (B6). Общий на все вкладки, как и у остальных
+    /// каталожных окон — переключение вкладки не сбрасывает.
+    strings_filter: String,
     /// Entry VA from last Functions msg per image.
     image_entry: HashMap<u64, Option<u64>>,
     /// Last checksum mismatch warning (shown until next successful activate).
@@ -142,26 +221,26 @@ pub struct App {
     /// After Accept opens another project, activate this sample id once.
     pending_hub_sample: Option<u64>,
     sample_offer: Option<SampleOffer>,
-    /// Light snapshots to fill the status map (image_id, addr, rva).
-    autoanalyze_queue: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Автоанализ на образ: несколько образцов анализируются одновременно,
+    /// каждый со своей очередью, счётчиком и паузой.
+    autoanalyze: HashMap<u64, AutoanalyzeState>,
     /// Задания автоанализа, отправленные воркеру и ещё не вернувшиеся
-    /// (Snapshot / Failed / Superseded). Полоса гаснет, когда пусты и
-    /// очередь, и это множество — не на первом же ответе после последней отправки.
-    autoanalyze_inflight: std::collections::HashSet<(u64, u64)>,
-    /// Честный прогресс: сколько было в очереди при старте и сколько вернулось.
-    autoanalyze_total: usize,
-    autoanalyze_done: usize,
-    /// Пауза автоанализа: очередь и полоса на месте, новые задания не уходят;
-    /// уже отправленные (≤ MAX_INFLIGHT) дорабатывают.
-    autoanalyze_paused: bool,
+    /// (Snapshot / Failed / Superseded), по всем образам. Полоса образа
+    /// гаснет, когда пусты и его очередь, и его часть этого множества — не
+    /// на первом же ответе после последней отправки.
+    autoanalyze_inflight: HashSet<(u64, u64)>,
     search_in_range: bool,
+    /// Global activity — project open, sample probe — not tied to a tab.
     analysis: AnalysisState,
+    /// Activity per image: functions discovery, autoanalyze, search. The
+    /// strip shows the current tab's; a busy background tab shows a dot.
+    image_analysis: HashMap<u64, AnalysisState>,
     confirm: ConfirmState,
     /// Set for one frame when exit-confirm is accepted; [`Self::ui`]
     /// turns it into [`ChromeAction::ConfirmedExit`].
     exit_confirmed: bool,
-    view: ViewState,
-    worker: Worker,
+    pub(crate) view: ViewState,
+    pub(crate) worker: Worker,
     tiles: Tree<Pane>,
     persisted_tiles: Tree<Pane>,
     tiles_dirty_at: Option<Instant>,
@@ -173,6 +252,18 @@ pub struct App {
     last_search: Option<SearchKey>,
     error: Option<String>,
     toasts: ToastState,
+    /// Звуковые сигналы; устройство открывается при первом из них.
+    sound: Sound,
+    /// Фон-канвас пака Night Rider (тайлинговый hex `#3A4E68`): загружается
+    /// один раз в первом кадре из [`egui_theme_night_rider::PACK`] и рисуется
+    /// в фоне окна каждый кадр. `None` — ещё не пробовали загрузить (первый
+    /// кадр ещё не пришёл), `Some(Err)` — ошибка декодирования (в бинарнике
+    /// он всегда валиден, поэтому реально попадает только `Some(Ok)`).
+    canvas: Option<Result<egui_theme_kit::Canvas, String>>,
+    /// Полоса вкладок образцов на `egui_tabs::TabControl` (A13). Sync с
+    /// `view.images` — каждый кадр (`image_tabs`); события (`Activate`,
+    /// `CloseRequested`, `Reordered`) — обратно в App.
+    sample_tabs: crate::sample_tabs::SampleTabs,
 }
 
 fn format_bytes(n: u64) -> String {
@@ -220,56 +311,40 @@ impl App {
             console_open: false,
             console_state: ConsoleState::default(),
             graph_open: false,
-            graph_minimized: false,
-            imports_minimized: false,
-            exports_minimized: false,
             hex_open: false,
             xrefs_open: false,
             c_open: false,
-            c_minimized: false,
             imports_open: false,
             exports_open: false,
             types_open: false,
             search_open: false,
             hold_functions_load: false,
-            pending_autoanalyze: None,
+            pending_autoanalyze: HashSet::new(),
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
             nav_cache: NavCache::default(),
-            sections_collapsed: false,
-            functions_collapsed: false,
             analyzed_cache: None,
             rename: None,
             docs: HashMap::new(),
-            doc_top: HashMap::new(),
             doc_requested: HashSet::new(),
-            selected_section_va: None,
-            listing_scroll_to: None,
+            xrefs: HashMap::new(),
+            xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
-            function_sort: SortSpec::new(1, true),
+            tables: HashMap::new(),
             import_filter: String::new(),
-            import_sort: SortSpec::new(0, true),
-            import_collapsed: HashMap::new(),
-            selected_import: None,
             export_filter: String::new(),
-            export_sort: SortSpec::new(0, true),
-            selected_export: None,
             type_filter: String::new(),
-            type_sort: SortSpec::new(0, true),
-            selected_type: None,
-            autosave_aa_image: None,
+            strings_filter: String::new(),
             image_entry: HashMap::new(),
             checksum_warning: None,
             pending_hub_sample: None,
             sample_offer: None,
-            autoanalyze_queue: std::collections::VecDeque::new(),
-            autoanalyze_inflight: std::collections::HashSet::new(),
-            autoanalyze_total: 0,
-            autoanalyze_done: 0,
-            autoanalyze_paused: false,
+            autoanalyze: HashMap::new(),
+            autoanalyze_inflight: HashSet::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
+            image_analysis: HashMap::new(),
             confirm: ConfirmState::default(),
             exit_confirmed: false,
             view: ViewState::new(),
@@ -284,6 +359,14 @@ impl App {
             last_search: None,
             error: None,
             toasts: ToastState::default(),
+            sound: Sound::new(),
+            // Загрузим в первом же кадре — здесь нет `Context`.
+            canvas: None,
+            sample_tabs: {
+                let mut tabs = crate::sample_tabs::SampleTabs::default();
+                tabs.set_theme(crate::theme::tab_theme());
+                tabs
+            },
         }
     }
 
@@ -297,7 +380,9 @@ impl App {
     }
 
     pub fn wants_animation(&self) -> bool {
-        matches!(self.phase, Phase::Splash) || self.analysis.is_busy()
+        matches!(self.phase, Phase::Splash)
+            || self.analysis.is_busy()
+            || self.image_analysis.values().any(AnalysisState::is_busy)
     }
 
     pub fn take_entered_main(&mut self) -> bool {
@@ -337,6 +422,7 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
         self.poll_worker();
         self.request_missing();
+        self.paint_backdrop(ui);
         match self.phase {
             Phase::Splash => {
                 self.splash(ui);
@@ -344,6 +430,31 @@ impl App {
             }
             Phase::Main => self.main(ui),
         }
+    }
+
+    /// Тайлинговый фон-канвас пака под всем окном. Загружается лениво в
+    /// первом кадре из [`egui_theme_kit::default_pack`] (в реестре у нас
+    /// один пак — Night Rider) и рисуется поверх wgpu-clear в собственном
+    /// фоновом слое. Панели c прозрачным Frame показывают его; панели c
+    /// сплошным `ground()` — закрывают: там канвас не нужен (карточка).
+    fn paint_backdrop(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx();
+        if self.canvas.is_none() {
+            self.canvas = egui_theme_kit::Canvas::from_pack(ctx, egui_theme_kit::default_pack());
+            match &self.canvas {
+                Some(Ok(c)) => tracing::info!("canvas loaded, size {:?}", c.size()),
+                Some(Err(e)) => tracing::warn!("canvas load failed: {e}"),
+                None => tracing::warn!("pack has no canvas_png"),
+            }
+        }
+        let Some(Ok(canvas)) = &self.canvas else {
+            return;
+        };
+        // Рисуем в painter корневого Ui: он попадает в основной frame-list
+        // раньше, чем панели вызывают свой show. Панели с прозрачным Frame
+        // (`Frame::NONE`) не рисуют фон и оставляют канвас видимым; панели
+        // с `ground()` заливкой закрывают его.
+        canvas.paint(ui.painter(), ui.max_rect());
     }
 
     fn splash(&mut self, ui: &mut Ui) {
@@ -408,6 +519,7 @@ impl App {
 
         match self.nav.selected {
             NavItem::Workspace => self.analysis_shell(ui),
+            NavItem::Strings => self.show_strings_section(ui, tokens),
             item => self.nav_placeholder(ui, item),
         }
         self.show_settings(ui, tokens);
@@ -452,51 +564,83 @@ impl App {
         resize.map(ChromeAction::BeginResize).or(action)
     }
 
+    /// «Настройки» — инструментальное окно (`egui-window`), не модалка:
+    /// шестерёнка в заголовке, крестик, ресайз; при первом открытии — по
+    /// центру, дальше окно помнит, где его оставили.
     fn show_settings(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
         if !self.settings_open {
             return;
         }
         let ctx = ui.ctx().clone();
-        let mut open = self.settings_open;
+        let title = self.locale().t(Key::SettingsTitle);
+        let spec = settings_window(ctx.viewport_rect());
         let mut changed = false;
-        crate::modal::show(&ctx, "vect_settings_modal_v2", settings::view::SIZE, |ui| {
-            if crate::modal::paint_modal_title(ui, self.locale().t(Key::SettingsTitle)) {
-                open = false;
-            }
-            if settings::view::show(ui, tokens, &mut self.settings, &mut self.settings_tab) {
-                changed = true;
-            }
-        });
-        self.settings_open = open;
+        tool_window("vect_settings_window_v1", title, ICON_SETTINGS, &mut self.settings_open, spec)
+            .show(&ctx, |ui| {
+                changed =
+                    settings::view::show(ui, tokens, &mut self.settings, &mut self.settings_tab);
+            });
         if changed {
             self.save_settings();
         }
     }
 
+    /// «Проект» — `egui_modal::Modal`: Отмена / Принять в футере крейта, Esc
+    /// — Отмена, Enter — Принять; клик по подложке хаб не закрывает.
     fn show_project(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
         if !self.project_open {
             return;
         }
         let ctx = ui.ctx().clone();
+        let locale = self.locale();
         let mut open = self.project_open;
         let mut action = ProjectAction::None;
-        crate::modal::show(&ctx, "vect_project_hub_v1", project_modal::SIZE, |ui| {
-            if crate::modal::paint_modal_title(ui, self.locale().t(Key::ProjectTitle)) {
-                open = false;
+        // Enter, пока курсор в поле имени (создать / переименовать),
+        // принадлежит полю, а не «Принять»: та — только кликом.
+        let typing = ctx.egui_wants_keyboard_input();
+        let mut accepted = false;
+        let out = Modal::new("vect_project_hub_v1")
+            .title(locale.t(Key::ProjectTitle))
+            .width(project_hub::WIDTH)
+            .max_width(project_hub::WIDTH)
+            .close_on_backdrop(false)
+            .open(&mut open)
+            .show(&ctx, |ui, m| {
+                let next = project_hub::show(
+                    ui,
+                    tokens,
+                    locale,
+                    &self.settings,
+                    &self.view,
+                    &mut self.project_modal,
+                    &self.analysis_unlocked,
+                );
+                if next != ProjectAction::None {
+                    action = next;
+                }
+                m.footer(
+                    ui,
+                    |ui, s| {
+                        let _ =
+                            s.button(ui, locale.t(Key::HubCancel), ButtonKind::Default).cancel();
+                    },
+                    |ui, s| {
+                        let accept = s.button(ui, locale.t(Key::HubAccept), ButtonKind::Primary);
+                        if typing {
+                            accepted = accept.plain().clicked();
+                        } else {
+                            let _ = accept.primary();
+                        }
+                    },
+                );
+            });
+        if action == ProjectAction::None {
+            if out.clicked_primary || accepted {
+                action = ProjectAction::Accept;
+            } else if out.clicked_cancel {
+                action = ProjectAction::Cancel;
             }
-            let next = project_modal::show(
-                ui,
-                tokens,
-                self.locale(),
-                &self.settings,
-                &self.view,
-                &mut self.project_modal,
-                &self.analysis_unlocked,
-            );
-            if next != ProjectAction::None {
-                action = next;
-            }
-        });
+        }
         let discard_on_close = matches!(action, ProjectAction::None);
         match action {
             ProjectAction::None => {}
@@ -517,6 +661,7 @@ impl App {
             }
             ProjectAction::CloseProject => {
                 self.view.close_project();
+                self.forget_project_state();
                 self.invalidate_search();
                 self.project_modal.rename_to.clear();
             }
@@ -579,6 +724,7 @@ impl App {
                     self.settings.application.recent_projects.retain(|p| p != &shown);
                     if self.view.project_path() == Some(path.as_path()) {
                         self.view.close_project();
+                        self.forget_project_state();
                         self.invalidate_search();
                     }
                     self.project_modal.pending_delete_project = false;
@@ -639,47 +785,17 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        crate::modal::show_tool_window(
-            &ctx,
+        let autosave_logs = self.settings.application.autosave_logs;
+        tool_window(
             "vect_console_v2",
-            crate::console::DEFAULT_POS,
-            crate::console::DEFAULT_SIZE,
-            crate::console::MIN_SIZE,
-            crate::console::MAX_SIZE,
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::ConsoleTitle),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_console_v2"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                // Frame shrinks to content by default. Pin the body to the
-                // remaining window so resize grows the log/empty area, not
-                // a dead strip of modal chrome under a short pane.
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    let fill = ui.available_size();
-                    ui.set_min_size(fill);
-                    crate::console::show(
-                        ui,
-                        tokens,
-                        &mut self.console_state,
-                        locale,
-                        self.settings.application.autosave_logs,
-                    );
-                });
-            },
-        );
-        if !is_open {
-            self.console_open = false;
-        }
+            locale.t(Key::ConsoleTitle),
+            ICON_TERMINAL,
+            &mut self.console_open,
+            CONSOLE_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            crate::console::show(ui, tokens, &mut self.console_state, locale, autosave_logs);
+        });
     }
 
     fn consume_tool_hotkeys(&mut self, ui: &Ui) {
@@ -701,12 +817,7 @@ impl App {
                 self.begin_rename();
             }
             if f3 {
-                if self.graph_open && !self.graph_minimized {
-                    self.graph_open = false;
-                } else {
-                    self.graph_open = true;
-                    self.graph_minimized = false;
-                }
+                self.graph_open = !self.graph_open;
             }
             if f4 {
                 self.hex_open = !self.hex_open;
@@ -715,12 +826,7 @@ impl App {
                 self.xrefs_open = !self.xrefs_open;
             }
             if f6 {
-                if self.c_open && !self.c_minimized {
-                    self.c_open = false;
-                } else {
-                    self.c_open = true;
-                    self.c_minimized = false;
-                }
+                self.c_open = !self.c_open;
             }
         }
         if ctrl_f {
@@ -734,8 +840,6 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        let mut toggle_min = false;
         let mut click: Option<u64> = None;
         let title = match self.view.current_row() {
             Some(row) => {
@@ -745,54 +849,18 @@ impl App {
             }
             None => locale.t(Key::PaneGraph).to_owned(),
         };
-        let area_id = egui::Id::new("vect_graph_v1");
-        let minimized = self.graph_minimized;
-        let min_size = if minimized { [280.0, 28.0] } else { [420.0, 280.0] };
-        let default_size = if minimized { [480.0, 28.0] } else { [720.0, 520.0] };
-        crate::modal::show_tool_window(
-            &ctx,
-            "vect_graph_v1",
-            [80.0, 60.0],
-            default_size,
-            min_size,
-            [1400.0, 900.0],
-            !minimized,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    &title,
-                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if !minimized {
-                    egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                        let fill = ui.available_size();
-                        ui.set_min_size(fill);
-                        graph_pane(
-                            ui,
-                            &self.view,
-                            locale,
-                            &mut click,
-                            self.sample_analysis_open(self.view.current_tab()),
-                        );
-                    });
-                }
-            },
-        );
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        // Состояние CFG-графа — то же, что у панели `Pane::Graph`: одна
+        // «камера» на образ, окно и панель показывают один и тот же вид.
+        let state =
+            self.view.current_tab().map(|id| &mut self.tables.entry(id).or_default().cfg_graph);
+        tool_window("vect_graph_v1", &title, ICON_ACCOUNT_TREE, &mut self.graph_open, GRAPH_WINDOW)
+            .show(&ctx, |ui| {
+                cfg_graph_pane(ui, &self.view, locale, &mut click, analysis_open, state);
+            });
         if let Some(start) = click {
             self.view.select_graph_block(start);
-        }
-        if toggle_min {
-            self.graph_minimized = !self.graph_minimized;
-        }
-        if !is_open {
-            self.graph_open = false;
-            self.graph_minimized = false;
+            self.listing_goto(start);
         }
     }
 
@@ -805,8 +873,6 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        let mut toggle_min = false;
         let mut click: Option<u32> = None;
         let title = match self.view.current_row() {
             Some(row) => {
@@ -816,54 +882,23 @@ impl App {
             }
             None => locale.t(Key::PaneC).to_owned(),
         };
-        let area_id = egui::Id::new("vect_c_v1");
-        let minimized = self.c_minimized;
-        let min_size = if minimized { [280.0, 28.0] } else { [420.0, 280.0] };
-        let default_size = if minimized { [480.0, 28.0] } else { [560.0, 640.0] };
-        crate::modal::show_tool_window(
-            &ctx,
-            "vect_c_v1",
-            [520.0, 60.0],
-            default_size,
-            min_size,
-            [1200.0, 1000.0],
-            !minimized,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    &title,
-                    crate::modal::TitleOpts { area_id, show_minimize: true, minimized },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if !minimized {
-                    Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-                        c_pane(
-                            ui,
-                            &self.view,
-                            locale,
-                            &mut click,
-                            self.sample_analysis_open(self.view.current_tab()),
-                        );
-                    });
-                }
-            },
-        );
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        tool_window("vect_c_v1", &title, ICON_CODE, &mut self.c_open, C_WINDOW).show(&ctx, |ui| {
+            c_pane(ui, &self.view, locale, &mut click, analysis_open);
+        });
         if let Some(line) = click
             && !self.view.click_import_in_c_line(line)
         {
-            self.view.select_c_line(line);
+            self.select_c_line(line);
         }
-        if toggle_min {
-            self.c_minimized = !self.c_minimized;
-        }
-        if !is_open {
-            self.c_open = false;
-            self.c_minimized = false;
+    }
+
+    /// Клик по строке C: подсветка листинга — адреса её спанов, курсор
+    /// листинга — на первый из них.
+    fn select_c_line(&mut self, line: u32) {
+        let addrs = self.view.select_c_line(line);
+        if let Some(first) = addrs.iter().copied().min() {
+            self.listing_goto(first);
         }
     }
 
@@ -873,109 +908,117 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let mut click: Option<u64> = None;
-        crate::modal::show_tool_window(
-            &ctx,
+        let analysis_open = self.sample_analysis_open(self.view.current_tab());
+        tool_window(
             "vect_hex_v1",
-            [100.0, 80.0],
-            [640.0, 420.0],
-            [360.0, 240.0],
-            [1200.0, 800.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneHex),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_hex_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    hex_pane(
-                        ui,
-                        &self.view,
-                        locale,
-                        &mut click,
-                        self.sample_analysis_open(self.view.current_tab()),
-                    );
-                });
-            },
-        );
+            locale.t(Key::PaneHex),
+            ICON_TAG,
+            &mut self.hex_open,
+            HEX_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            hex_pane(ui, &self.view, locale, &mut click, analysis_open);
+        });
         if let Some(addr) = click {
             self.view.select_listing(addr);
-        }
-        if !is_open {
-            self.hex_open = false;
+            self.listing_goto(addr);
         }
     }
 
+    /// Окно Перекрёстки: Flow-граф на `egui-graph`. Центр — текущая
+    /// функция, слева `xrefs_to` (кто её вызывает), справа `xrefs_from`
+    /// (кого вызывает она). Клик по любому узлу — переход к функции
+    /// (`select_function` + `focus_current_function`). Manual layout,
+    /// направление LeftRight — читается по стрелкам «слева→в центр→справа».
     fn show_xrefs(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         if !self.xrefs_open {
             return;
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
-        let mut clicked = None;
-        crate::modal::show_tool_window(
-            &ctx,
+        let mut clicked_addr: Option<u64> = None;
+        // Состояние графа — на образ (как у CFG-панели).
+        let image_id = self.view.current_tab();
+        let current_row = self.view.current_row().cloned();
+        tool_window(
             "vect_xrefs_v1",
-            [120.0, 100.0],
-            [520.0, 360.0],
-            [320.0, 220.0],
-            [900.0, 700.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::XrefsHeader),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_xrefs_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
+            locale.t(Key::XrefsHeader),
+            ICON_ALT_ROUTE,
+            &mut self.xrefs_open,
+            XREFS_WINDOW,
+        )
+        .show(&ctx, |ui| match self.view.current_snapshot() {
+            None | Some(LoadState::Loading) => {
+                ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+            }
+            Some(LoadState::Failed(err)) => {
+                ui.label(RichText::new(err).color(danger()));
+            }
+            Some(LoadState::Ready(snap)) => {
+                let Some(row) = current_row.as_ref() else {
+                    ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
+                    return;
+                };
+                if snap.xrefs_from.is_empty() && snap.xrefs_to.is_empty() {
+                    ui.label(RichText::new(locale.t(Key::StateEmpty)).color(muted()));
+                    return;
                 }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    match self.view.current_snapshot() {
-                        None | Some(LoadState::Loading) => {
-                            ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                        }
-                        Some(LoadState::Failed(err)) => {
-                            ui.label(RichText::new(err).color(danger()));
-                        }
-                        Some(LoadState::Ready(snap)) => {
-                            let from = snap.xrefs_from.clone();
-                            let to = snap.xrefs_to.clone();
-                            ui.columns(2, |cols| {
-                                xref_side(
-                                    &mut cols[0],
-                                    locale.t(Key::XrefsFrom),
-                                    &from,
-                                    &mut clicked,
-                                );
-                                xref_side(&mut cols[1], locale.t(Key::XrefsTo), &to, &mut clicked);
-                            });
-                        }
+                let name = if row.name.is_empty() {
+                    format!("sub_{:X}", row.addr)
+                } else {
+                    row.name.clone()
+                };
+                let g = crate::graph::xref_flow_graph(
+                    &name,
+                    row.addr,
+                    &snap.xrefs_from,
+                    &snap.xrefs_to,
+                );
+                let theme = crate::graph::graph_theme();
+                let cfg = egui_graph::GraphConfig::default();
+                let state = image_id.map(|id| &mut self.tables.entry(id).or_default().xref_graph);
+                if let Some(state) = state {
+                    let events = egui_graph::graph_view(
+                        ui,
+                        egui::Id::new(("xrefs", image_id.unwrap_or(0))),
+                        &g,
+                        &cfg,
+                        &theme,
+                        state,
+                    );
+                    if let Some(id) = events.clicked
+                        && let Some(node) = g.node(id)
+                    {
+                        clicked_addr = Some(node.payload);
                     }
-                });
-            },
-        );
-        if let Some(rva) = clicked {
-            let _ = self.view.select_function(rva);
+                    if let Some(id) = events.activated
+                        && let Some(node) = g.node(id)
+                    {
+                        clicked_addr = Some(node.payload);
+                    }
+                }
+            }
+        });
+        if let Some(addr) = clicked_addr {
+            let rva =
+                self.view.current_image().map_or(addr, |img| crate::view::rva_of(addr, img.base));
+            if self.view.select_function(rva) {
+                self.focus_current_function();
+            } else {
+                // Функция не найдена (сторонний адрес) — просто перепрыгнем
+                // листингом.
+                self.listing_goto(addr);
+            }
         }
-        if !is_open {
-            self.xrefs_open = false;
+    }
+
+    /// Общее для трёх каталожных окон за кадр.
+    fn catalog_ctx(&self) -> CatalogCtx {
+        CatalogCtx {
+            locale: self.locale(),
+            bits: self.va_bits(),
+            analysis_open: self.sample_analysis_open(self.view.current_tab()),
         }
     }
 
@@ -984,92 +1027,26 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let mut is_open = true;
-        let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        let collapsed = self
-            .view
-            .current_tab()
-            .and_then(|id| self.import_collapsed.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        let mut filter = std::mem::take(&mut self.import_filter);
-        let mut sort = self.import_sort;
-        let selected = self.selected_import;
-        let mut out = crate::tools::ImportsOut::default();
-        let mut toggle_min = false;
-        let minimized = self.imports_minimized;
-        let size = if minimized {
-            crate::modal::CATALOG_WINDOW_MINIMIZED
-        } else {
-            crate::modal::CATALOG_WINDOW
-        };
-        crate::modal::show_tool_window(
-            &ctx,
+        let cx = self.catalog_ctx();
+        let mut jump = None;
+        tool_window(
             "vect_imports_v1",
-            [80.0, 70.0],
-            size,
-            size,
-            size,
-            false,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneImports),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_imports_v1"),
-                        show_minimize: true,
-                        minimized,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if minimized {
-                    return;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    out = crate::tools::imports_pane(
-                        ui,
-                        locale,
-                        bits,
-                        analysis_open,
-                        self.view.current_imports(),
-                        &mut filter,
-                        &mut sort,
-                        &collapsed,
-                        selected,
-                    );
-                });
-            },
-        );
-        self.import_filter = filter;
-        self.import_sort = sort;
-        if let Some(lib) = out.toggle_lib
-            && let Some(id) = self.view.current_tab()
-        {
-            let set = self.import_collapsed.entry(id).or_default();
-            if !set.remove(&lib) {
-                set.insert(lib);
-            }
-        }
-        if let Some(addr) = out.selected {
-            self.selected_import = Some(addr);
-        }
-        if let Some(addr) = out.jump {
+            cx.locale.t(Key::PaneImports),
+            ICON_DOWNLOAD,
+            &mut self.imports_open,
+            IMPORTS_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            jump = crate::tools::imports_pane(
+                ui,
+                &cx,
+                &self.view,
+                &mut self.import_filter,
+                &mut self.tables,
+            );
+        });
+        if let Some(addr) = jump {
             self.jump_to_va(addr);
-        }
-        if toggle_min {
-            self.imports_minimized = !self.imports_minimized;
-        }
-        if !is_open {
-            self.imports_open = false;
-            self.imports_minimized = false;
         }
     }
 
@@ -1078,77 +1055,26 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let mut is_open = true;
-        let bits = self.view.current_image().map(|i| i.bits).unwrap_or(64);
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        let mut filter = std::mem::take(&mut self.export_filter);
-        let mut sort = self.export_sort;
-        let selected = self.selected_export;
-        let mut out = crate::tools::ExportsOut::default();
-        let mut toggle_min = false;
-        let minimized = self.exports_minimized;
-        let size = if minimized {
-            crate::modal::CATALOG_WINDOW_MINIMIZED
-        } else {
-            crate::modal::CATALOG_WINDOW
-        };
-        crate::modal::show_tool_window(
-            &ctx,
+        let cx = self.catalog_ctx();
+        let mut jump = None;
+        tool_window(
             "vect_exports_v1",
-            [100.0, 90.0],
-            size,
-            size,
-            size,
-            false,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneExports),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_exports_v1"),
-                        show_minimize: true,
-                        minimized,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                if hit.minimize {
-                    toggle_min = true;
-                }
-                if minimized {
-                    return;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    out = crate::tools::exports_pane(
-                        ui,
-                        locale,
-                        bits,
-                        analysis_open,
-                        self.view.current_exports(),
-                        &mut filter,
-                        &mut sort,
-                        selected,
-                    );
-                });
-            },
-        );
-        self.export_filter = filter;
-        self.export_sort = sort;
-        if let Some(addr) = out.selected {
-            self.selected_export = Some(addr);
-        }
-        if let Some(addr) = out.jump {
+            cx.locale.t(Key::PaneExports),
+            ICON_UPLOAD,
+            &mut self.exports_open,
+            EXPORTS_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            jump = crate::tools::exports_pane(
+                ui,
+                &cx,
+                &self.view,
+                &mut self.export_filter,
+                &mut self.tables,
+            );
+        });
+        if let Some(addr) = jump {
             self.jump_to_va(addr);
-        }
-        if toggle_min {
-            self.exports_minimized = !self.exports_minimized;
-        }
-        if !is_open {
-            self.exports_open = false;
-            self.exports_minimized = false;
         }
     }
 
@@ -1157,58 +1083,21 @@ impl App {
             return;
         }
         let ctx = ui.ctx().clone();
-        let locale = self.locale();
-        let mut is_open = true;
-        let analysis_open = self.sample_analysis_open(self.view.current_tab());
-        let mut filter = std::mem::take(&mut self.type_filter);
-        let mut sort = self.type_sort;
-        let selected = self.selected_type;
-        let mut out = crate::tools::TypesOut::default();
-        crate::modal::show_tool_window(
-            &ctx,
+        let cx = self.catalog_ctx();
+        tool_window(
             "vect_types_v1",
-            [90.0, 60.0],
-            [920.0, 520.0],
-            [480.0, 280.0],
-            [1600.0, 1000.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::PaneLocalTypes),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_types_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    out = crate::tools::types_pane(
-                        ui,
-                        locale,
-                        analysis_open,
-                        self.view.current_types(),
-                        &mut filter,
-                        &mut sort,
-                        selected,
-                    );
-                });
-            },
-        );
-        self.type_filter = filter;
-        self.type_sort = sort;
-        if let Some(id) = out.selected {
-            self.selected_type = Some(id);
-        }
-        if !is_open {
-            self.types_open = false;
-        }
+            cx.locale.t(Key::PaneLocalTypes),
+            ICON_DATA_OBJECT,
+            &mut self.types_open,
+            TYPES_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            crate::tools::types_pane(ui, &cx, &self.view, &mut self.type_filter, &mut self.tables);
+        });
     }
 
+    /// «Образ открыт» — `egui_modal::Modal` с иконкой Info: факты образа и
+    /// футер Позже / Автоанализ; Enter — Автоанализ, Esc и подложка — Позже.
     fn show_sample_offer(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
         let Some(offer) = self.sample_offer.clone() else {
             return;
@@ -1216,8 +1105,6 @@ impl App {
         let ctx = ui.ctx().clone();
         let locale = self.locale();
         let mut open = true;
-        let mut auto = false;
-        let mut later = false;
         let p = &offer.probe;
         let kind = match p.kind {
             ImageKind::Pe => "PE",
@@ -1252,12 +1139,12 @@ impl App {
             None => "—".into(),
         };
 
-        crate::modal::show(&ctx, "vect_sample_offer_v1", [500.0, 400.0], |ui| {
-            if crate::modal::paint_modal_title(ui, locale.t(Key::SampleOfferTitle)) {
-                open = false;
-            }
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(20, 12)).show(ui, |ui| {
-                ui.set_min_width(460.0);
+        let out = Modal::new("vect_sample_offer_v1")
+            .title(locale.t(Key::SampleOfferTitle))
+            .icon(ModalIcon::Info)
+            .width(SAMPLE_OFFER_WIDTH)
+            .open(&mut open)
+            .show(&ctx, |ui, m| {
                 ui.label(RichText::new(&p.name).size(13.5).strong().color(ink()));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(250.0).id_salt("sample_offer_scroll").show(
@@ -1349,39 +1236,26 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.label(RichText::new(locale.t(Key::SampleOfferBody)).size(12.0).color(ink_dim()));
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(locale.t(Key::SampleOfferAuto)).size(12.5),
-                            )
-                            .min_size([84.0, 24.0].into()),
-                        )
-                        .clicked()
-                    {
-                        auto = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(locale.t(Key::SampleOfferLater)).size(12.5),
-                            )
-                            .min_size([72.0, 24.0].into()),
-                        )
-                        .clicked()
-                    {
-                        later = true;
-                    }
-                });
+                ui.add_space(4.0);
+                m.footer(
+                    ui,
+                    |ui, s| {
+                        let _ = s
+                            .button(ui, locale.t(Key::SampleOfferLater), ButtonKind::Default)
+                            .cancel();
+                    },
+                    |ui, s| {
+                        let _ = s
+                            .button(ui, locale.t(Key::SampleOfferAuto), ButtonKind::Primary)
+                            .primary();
+                    },
+                );
             });
-        });
 
-        if !open || later {
-            self.dismiss_sample_offer(false);
-        } else if auto {
+        if out.clicked_primary {
             self.dismiss_sample_offer(true);
+        } else if !open {
+            self.dismiss_sample_offer(false);
         }
     }
 
@@ -1397,7 +1271,7 @@ impl App {
             if matches!(self.view.functions_of(id), Some(LoadState::Ready(_))) {
                 self.enqueue_autoanalyze(id);
             } else {
-                self.pending_autoanalyze = Some(id);
+                self.pending_autoanalyze.insert(id);
             }
         }
     }
@@ -1441,10 +1315,24 @@ impl App {
     }
 
     fn activate_sample(&mut self, image_id: u64) {
+        self.activate_sample_with(image_id, None);
+    }
+
+    /// `fresh_digest` — SHA-256 the worker just computed for this file (a
+    /// re-drop): equal to the tab's, it proves the content, and the UI thread
+    /// does not read and hash the file a second time.
+    fn activate_sample_with(&mut self, image_id: u64, fresh_digest: Option<[u8; 32]>) {
         if !self.view.select_tab(image_id) {
             return;
         }
-        self.verify_sample_checksum(image_id);
+        let proven = fresh_digest.is_some_and(|digest| {
+            self.view.images().iter().any(|i| i.image_id == image_id && i.sha256 == digest)
+        });
+        if proven {
+            self.checksum_warning = None;
+        } else {
+            self.verify_sample_checksum(image_id);
+        }
         if self.analysis_unlocked.contains(&image_id) {
             return;
         }
@@ -1494,7 +1382,7 @@ impl App {
 
     fn kick_sample_probe(&mut self, image_id: u64, path: std::path::PathBuf) {
         self.hold_functions_load = true;
-        self.pending_autoanalyze = None;
+        self.pending_autoanalyze.remove(&image_id);
         self.sample_offer = None;
         self.analysis.begin(
             crate::analysis::AnalysisTask::Open,
@@ -1510,136 +1398,117 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut is_open = true;
         let mut run = false;
-        crate::modal::show_tool_window(
-            &ctx,
+        // Переход листинга к находке — после окна, по той же причине.
+        let mut goto: Option<u64> = None;
+        // Границы текущей функции — до окна: замыкание держит `&mut
+        // self.search_open` и поля `self` по отдельности, метод не позвать.
+        let range = self.search_range_bounds();
+        tool_window(
             "vect_search_v1",
-            [160.0, 120.0],
-            [560.0, 400.0],
-            [400.0, 280.0],
-            [900.0, 700.0],
-            true,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    locale.t(Key::SearchTitle),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_search_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
-                );
-                if hit.close {
-                    is_open = false;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("search_modal_mode")
-                            .selected_text(search_mode_label(locale, self.search_mode))
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                for mode in SearchMode::ALL {
-                                    ui.selectable_value(
-                                        &mut self.search_mode,
-                                        mode,
-                                        search_mode_label(locale, mode),
-                                    );
-                                }
-                            });
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .desired_width(220.0)
-                                .hint_text(locale.t(Key::SearchHint)),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            run = true;
-                        }
-                        if ui.button(locale.t(Key::SearchRun)).clicked() {
-                            run = true;
+            locale.t(Key::SearchTitle),
+            ICON_SEARCH,
+            &mut self.search_open,
+            SEARCH_WINDOW,
+        )
+        .show(&ctx, |ui| {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("search_modal_mode")
+                    .selected_text(search_mode_label(locale, self.search_mode))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for mode in SearchMode::ALL {
+                            ui.selectable_value(
+                                &mut self.search_mode,
+                                mode,
+                                search_mode_label(locale, mode),
+                            );
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
-                    ui.add_space(8.0);
-                    let mut clicked_hit: Option<crate::view::SearchHit> = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| match self.view.search() {
-                        None => {
-                            ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                        }
-                        Some(LoadState::Loading) => {
-                            ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                        }
-                        Some(LoadState::Failed(err)) => {
-                            ui.label(RichText::new(err).color(danger()));
-                        }
-                        Some(LoadState::Ready(hits)) => {
-                            let range = self.search_range_bounds();
-                            let filtered: Vec<&crate::view::SearchHit> = hits
-                                .iter()
-                                .filter(|hit| {
-                                    if !self.search_in_range {
-                                        return true;
-                                    }
-                                    match range {
-                                        Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
-                                        None => true,
-                                    }
-                                })
-                                .collect();
-                            if filtered.is_empty() {
-                                ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                            } else {
-                                let cap = filtered.len().min(400);
-                                egui::ScrollArea::vertical().show_rows(
-                                    ui,
-                                    18.0,
-                                    cap,
-                                    |ui, row_range| {
-                                        for i in row_range {
-                                            let hit = filtered[i];
-                                            let label = format!("{:#x}  {}", hit.addr, hit.preview);
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new(label).monospace().size(12.0),
-                                                    )
-                                                    .sense(Sense::click()),
-                                                )
-                                                .clicked()
-                                            {
-                                                clicked_hit = Some((*hit).clone());
-                                            }
-                                        }
-                                    },
-                                );
-                                if filtered.len() > cap {
-                                    ui.label(
-                                        RichText::new(
-                                            locale.t(Key::SearchMoreResults).replace(
-                                                "{n}",
-                                                &(filtered.len() - cap).to_string(),
-                                            ),
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .desired_width(220.0)
+                        .hint_text(locale.t(Key::SearchHint)),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run = true;
+                }
+                if ui.button(locale.t(Key::SearchRun)).clicked() {
+                    run = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
+            ui.add_space(8.0);
+            let mut clicked_hit: Option<crate::view::SearchHit> = None;
+            egui::ScrollArea::vertical().show(ui, |ui| match self.view.search() {
+                None => {
+                    ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                }
+                Some(LoadState::Loading) => {
+                    ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
+                }
+                Some(LoadState::Failed(err)) => {
+                    ui.label(RichText::new(err).color(danger()));
+                }
+                Some(LoadState::Ready(hits)) => {
+                    let filtered: Vec<&crate::view::SearchHit> = hits
+                        .iter()
+                        .filter(|hit| {
+                            if !self.search_in_range {
+                                return true;
+                            }
+                            match range {
+                                Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
+                                None => true,
+                            }
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
+                    } else {
+                        let cap = filtered.len().min(400);
+                        egui::ScrollArea::vertical().show_rows(ui, 18.0, cap, |ui, row_range| {
+                            for i in row_range {
+                                let hit = filtered[i];
+                                let label = format!("{:#x}  {}", hit.addr, hit.preview);
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(label).monospace().size(12.0),
                                         )
-                                        .size(11.0)
-                                        .color(muted()),
-                                    );
+                                        .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_hit = Some((*hit).clone());
                                 }
                             }
+                        });
+                        if filtered.len() > cap {
+                            ui.label(
+                                RichText::new(
+                                    locale
+                                        .t(Key::SearchMoreResults)
+                                        .replace("{n}", &(filtered.len() - cap).to_string()),
+                                )
+                                .size(11.0)
+                                .color(muted()),
+                            );
                         }
-                    });
-                    if let Some(hit) = clicked_hit {
-                        let _ = self.view.select_search_hit(&hit);
                     }
-                });
-            },
-        );
+                }
+            });
+            if let Some(hit) = clicked_hit {
+                let _ = self.view.select_search_hit(&hit);
+                goto = Some(hit.addr);
+            }
+        });
         if run {
             self.request_search();
         }
-        if !is_open {
-            self.search_open = false;
+        if let Some(addr) = goto {
+            self.listing_goto(addr);
         }
     }
 
@@ -1658,7 +1527,9 @@ impl App {
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
     fn analysis_shell(&mut self, ui: &mut Ui) {
-        if !ui.ctx().text_edit_focused() {
+        // У листинга в фокусе `Alt+←/→` — его собственная история переходов
+        // (адресная, IDA); история функций каркаса — когда фокус не там.
+        if !ui.ctx().text_edit_focused() && !self.listing_has_focus(ui.ctx()) {
             let (back, forward) = ui.ctx().input(|i| {
                 let alt = i.modifiers.alt;
                 (
@@ -1674,85 +1545,135 @@ impl App {
         // Sample tabs only appear once an image/project is open. Until then
         // show a quiet home — not empty Listing/Graph/C/Hex with "computing".
         if self.view.images().is_empty() {
-            egui::CentralPanel::default()
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.empty_home(ui));
+            egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| self.empty_home(ui));
             return;
         }
         // Раскладка по макету владельца (2026-09-18): верхние ряды — вкладки,
         // навигатор, чипы инструментов — идут ДО левой колонки, поэтому
         // занимают всю ширину; колонка Секции/Функции начинается под ними.
+        // Ребро сплиттера — у дальнего края зазора; радиус захвата не меньше
+        // зазора, так что тянуть можно за любую его точку (см. `SPLIT_GRAB_RADIUS`).
         {
             let style = ui.style_mut();
-            style.interaction.resize_grab_radius_side = 8.0;
+            style.interaction.resize_grab_radius_side = SPLIT_GRAB_RADIUS;
             style.interaction.resize_grab_radius_corner = 10.0;
         }
+        // Верхние ряды тулбаров/вкладок/навигатора — прозрачные (`Frame::NONE`),
+        // чтобы под ними был виден фон-канвас пака (`paint_backdrop`). Их
+        // собственная графика (чипы, вкладки, кнопки) — сама себя рисует.
         egui::Panel::top("tabs_row")
             .show_separator_line(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .frame(Frame::NONE)
             .show(ui, |ui| self.image_tabs(ui));
         egui::Panel::top("nav_row")
             .show_separator_line(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .frame(Frame::NONE)
             .show(ui, |ui| self.paint_ida_strip(ui));
         egui::Panel::top("tools_row")
             .show_separator_line(false)
-            .frame(Frame::new().fill(ground()).inner_margin(0))
+            .frame(Frame::NONE)
             .show(ui, |ui| self.paint_tools_strip(ui));
 
+        // Колонка без собственной рамки и без линии-разделителя: рамки — у
+        // двух её блоков (Сегменты, Функции). Справа у колонки нет внутреннего
+        // поля: от правой рамки блоков до рамки контента — ровно зазор
+        // `LEFT_GAP` во внешнем поле панели, такой же, как между блоками, с
+        // вертикальным грипом «⋮» по центру высоты. Зазор входит в панель, и
+        // её ребро-сплиттер лежит у его дальнего края. Размеры панели —
+        // внешние, с зазором: видимая колонка 400 px по умолчанию и не уже
+        // 320 — три колонки Функций с именем не уже 140 px.
+        let gap = f32::from(LEFT_GAP);
         let left = egui::Panel::left("left_stack")
             .resizable(true)
-            .default_size(260.0)
-            .min_size(160.0)
-            .show_separator_line(true)
+            .default_size(400.0 + gap)
+            .min_size(320.0 + gap)
+            .show_separator_line(false)
             .frame(
-                Frame::new()
-                    .fill(ground())
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .stroke(Stroke::new(1.0, hair())),
+                // Прозрачно: сами блоки Сегменты/Функции внутри — с рамкой и
+                // своим фоном (`pane_box` + `TableTheme.bg`). Фон-канвас пака
+                // виден в промежутках между блоками и между колонкой и
+                // контентом (`LEFT_GAP`).
+                Frame::NONE
+                    .inner_margin(Margin {
+                        left: LEFT_PAD,
+                        right: 0,
+                        top: LEFT_PAD,
+                        bottom: LEFT_PAD,
+                    })
+                    .outer_margin(Margin { right: LEFT_GAP, ..Margin::ZERO }),
             )
             .show(ui, |ui| self.left_stack(ui));
-        // Вертикальный грип «• • •» на разделителе колонка │ контент.
+        // `rect` панели включает внешнее поле — зазор; грип по его центру.
         let r = left.response.rect;
-        crate::shell::grip_dots(ui.painter(), egui::pos2(r.right(), r.center().y), false);
+        crate::shell::grip_dots(ui, egui::pos2(r.right() - gap / 2.0, r.center().y), false);
 
+        // Контент — такой же блок в рамке, как два левых: те же 6 px до ряда
+        // чипов, статус-бара и правого края окна (слева — зазор), верх вровень
+        // с «Сегментами», низ — с «Функциями». Блок без заголовка: рамка
+        // заполняет весь остаток, плитки рисуются внутри неё и клипуются ею;
+        // сами плитки внешней обводки не рисуют (egui_tiles — только превью
+        // перетаскивания, Листинг — рамка без штриха), линии не двоятся.
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(ground()).inner_margin(0))
-            .show(ui, |ui| self.workspace(ui));
+            .frame(Frame::NONE.inner_margin(Margin {
+                left: 0,
+                right: LEFT_PAD,
+                top: LEFT_PAD,
+                bottom: LEFT_PAD,
+            }))
+            .show(ui, |ui| crate::shell::pane_box(ui, |_| {}, |ui| self.workspace(ui)));
     }
 
-    /// Левая колонка: Секции над Функциями, горизонтальный грип между ними.
-    /// Свёрнутая панель — только заголовок; вторая забирает всю высоту.
+    /// Левая колонка по макету: два обрамлённых блока — Сегменты над
+    /// Функциями — и зазор `LEFT_GAP` между ними с горизонтальным грипом
+    /// «• • •»; за зазор тянется сплиттер. Блок Сегментов — верхняя панель с
+    /// зазором в нижнем поле, блок Функций — весь остаток. Оба всегда открыты.
     fn left_stack(&mut self, ui: &mut Ui) {
         let header_h = crate::shell::PANEL_HEADER_H;
-        if self.functions_collapsed {
-            // Функции свёрнуты — их заголовок внизу, Секции получают всё.
-            egui::Panel::bottom("functions_collapsed")
-                .exact_size(header_h)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.functions_header(ui));
-            self.sections_pane(ui);
-            return;
-        }
-        if self.sections_collapsed {
-            egui::Panel::top("sections_collapsed")
-                .exact_size(header_h)
-                .show_separator_line(false)
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.sections_pane(ui));
-        } else {
-            let top = egui::Panel::top("sections")
-                .resizable(true)
-                .default_size(180.0)
-                .min_size(header_h + 40.0)
-                .show_separator_line(true)
-                .frame(Frame::new().fill(ground()).inner_margin(0))
-                .show(ui, |ui| self.sections_pane(ui));
-            let r = top.response.rect;
-            crate::shell::grip_dots(ui.painter(), egui::pos2(r.center().x, r.bottom()), true);
-        }
-        self.functions(ui);
+        let gap = f32::from(LEFT_GAP);
+        // Default: 7 строк таблицы + её шапка + заголовок блока + зазор.
+        // Точно 7 узлов Сегментов помещаются без прокрутки при первом
+        // запуске; пользовательский ресайз egui сохраняет в memory —
+        // повторный запуск ту величину и покажет.
+        let default_seven =
+            header_h + crate::vtable::VT_ROW_H + 7.0 * crate::vtable::VT_ROW_H + gap;
+        let top = egui::Panel::top("segments")
+            .resizable(true)
+            .default_size(default_seven)
+            // Не ниже заголовка блока, шапки таблицы и двух строк (шапка
+            // `virtual_table` — той же высоты, что строка).
+            .min_size(header_h + 3.0 * crate::vtable::VT_ROW_H + gap)
+            .show_separator_line(false)
+            .frame(Frame::NONE.inner_margin(Margin { bottom: LEFT_GAP, ..Margin::ZERO }))
+            .show(ui, |ui| self.segments_box(ui));
+        let r = top.response.rect;
+        crate::shell::grip_dots(ui, egui::pos2(r.center().x, r.bottom() - gap / 2.0), true);
+        self.functions_box(ui);
+    }
+
+    /// Блок «Сегменты»: заголовок по центру, таблица Имя | Старт.
+    fn segments_box(&mut self, ui: &mut Ui) {
+        let title = self.locale().t(Key::SectionsHeader);
+        crate::shell::pane_box(
+            ui,
+            |ui| crate::shell::pane_header(ui, title),
+            |ui| self.sections_pane(ui),
+        );
+    }
+
+    /// Блок «Функции»: заголовок «Функции    [всего/проанализировано]», поиск
+    /// и таблица до низа блока; стрелки навигации — в чипах.
+    fn functions_box(&mut self, ui: &mut Ui) {
+        let title = self.locale().t(Key::SymbolsHeader);
+        let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
+            (Some(id), Some(LoadState::Ready(rows))) => (rows.len(), self.analyzed_count(id)),
+            _ => (0, 0),
+        };
+        let count = crate::shell::functions_count_text(total, analyzed);
+        crate::shell::pane_box(
+            ui,
+            |ui| crate::shell::pane_header_split(ui, title, &count),
+            |ui| self.functions(ui),
+        );
     }
 
     /// egui-winit already maps OS drag-drop into `raw.dropped_files` /
@@ -1837,6 +1758,42 @@ impl App {
         });
     }
 
+    /// Секция «Строки» (B6): fills central panel with the strings table.
+    /// Диспатчит `Job::LoadStrings` при первом показе, когда для текущего
+    /// образа ещё нет `ViewState::strings_of` — по маркеру `needs_strings_load`.
+    fn show_strings_section(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
+        if let Some(id) = self.view.current_tab()
+            && self.view.needs_strings_load(id)
+            && self.view.is_slot_open(id)
+        {
+            self.view.set_strings_loading(id);
+            self.worker.send(Job::LoadStrings { image_id: id });
+        }
+        let cx = self.catalog_ctx();
+        let mut jump = None;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(cx.locale.t(Key::PaneStrings))
+                        .size(14.0)
+                        .color(vect_theme::NXT_DARK.ink.to_color32()),
+                );
+                ui.add_space(6.0);
+                jump = crate::tools::strings_pane(
+                    ui,
+                    &cx,
+                    &self.view,
+                    &mut self.strings_filter,
+                    &mut self.tables,
+                );
+            });
+        if let Some(addr) = jump {
+            self.jump_to_va(addr);
+        }
+    }
+
     fn nav_placeholder(&self, ui: &mut Ui, item: NavItem) {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(vect_theme::NXT_DARK.ground.to_color32()))
@@ -1890,11 +1847,15 @@ impl App {
             Some(crate::view::ViewStatus::NotInProject) => {
                 parts.push(self.locale().t(Key::StatusNotInProject).to_string());
             }
-            Some(crate::view::ViewStatus::NoFunctionsInSection) => {
-                parts.push(self.locale().t(Key::StatusNoFunctionsInSection).to_string());
-            }
             Some(crate::view::ViewStatus::RenameSessionOnly) => {
                 parts.push(self.locale().t(Key::StatusRenameSessionOnly).to_string());
+            }
+            Some(crate::view::ViewStatus::FollowFailed(addr)) => {
+                let va = crate::shell::format_va(addr, self.va_bits());
+                parts.push(self.locale().t(Key::StatusFollowFailed).replace("{addr}", &va));
+            }
+            Some(crate::view::ViewStatus::RenameLabelUnsupported) => {
+                parts.push(self.locale().t(Key::StatusRenameLabelUnsupported).to_string());
             }
             None => {}
         }
@@ -1914,96 +1875,96 @@ impl App {
         if let Some(img) = self.view.current_image() {
             parts.push(format!("{} {}", self.locale().t(Key::StatusSample), img.name));
         }
+        if let Some(cursor) = self.listing_cursor_text() {
+            parts.push(cursor);
+        }
         if let Some(row) = self.view.current_row() {
             parts.push(format!("{}  RVA {:X}", row.name, row.rva));
         }
         parts.join("  ·  ")
     }
 
+    /// Тело блока «Сегменты» (заголовок рисует блок): таблица Имя | Старт до
+    /// низа блока или «Нет сегментов». Выделена строка сегмента, в котором
+    /// стоит листинг.
     fn sections_pane(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        ui.spacing_mut().item_spacing.y = 6.0;
-        crate::shell::panel_header(ui, loc.t(Key::SectionsHeader), &mut self.sections_collapsed);
-        if self.sections_collapsed {
-            return;
-        }
-        let sections = self
+        // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
+        let bits = self.va_bits();
+        let pos = self.listing_position();
+        let Some((image_id, sections)) = self
             .view
             .current_tab()
-            .and_then(|id| self.sample_sections.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        if sections.is_empty() {
-            ui.label(RichText::new(loc.t(Key::SectionsEmpty)).size(12.0).color(muted()));
+            .and_then(|id| Some((id, self.sample_sections.get(&id)?)))
+            .filter(|(_, s)| !s.is_empty())
+        else {
+            pane_state_line(ui, loc.t(Key::SectionsEmpty), muted());
             return;
-        }
+        };
 
-        let selected = self.selected_section_va;
-        let mut clicked: Option<u64> = None;
-        let jump_hint = loc.t(Key::SectionsJumpHint);
-
-        crate::vtable::table_style(ui);
-
-        egui_extras::TableBuilder::new(ui)
-            .id_salt("sections_vtable")
-            .striped(false)
-            .sense(Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(egui_extras::Column::remainder().clip(true))
-            .column(egui_extras::Column::auto().at_least(88.0))
-            .header(crate::vtable::HEADER_H, |mut header| {
-                header.col(|ui| {
-                    crate::vtable::plain_header(ui, loc.t(Key::ColName));
-                });
-                header.col(|ui| {
-                    crate::vtable::plain_header(ui, loc.t(Key::ColVa));
-                });
-            })
-            .body(|body| {
-                body.rows(crate::vtable::ROW_H, sections.len(), |mut row| {
-                    let sec = &sections[row.index()];
-                    let has_va = sec.start != 0 || sec.end != 0;
-                    let on = selected == Some(sec.start) && has_va;
-                    row.set_selected(on);
-                    let name_c = if on { ink() } else { ink_dim() };
-                    let va_c = if on { warn() } else { muted() };
-                    let va_text =
-                        if !has_va { "—".to_owned() } else { format!("{:X}", sec.start) };
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&sec.name).monospace().size(11.5).color(name_c),
-                            )
-                            .selectable(false),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(va_text).monospace().size(11.5).color(va_c),
-                            )
-                            .selectable(false),
-                        );
-                    });
-                    let resp = row.response();
-                    resp.clone().on_hover_text(jump_hint);
-                    if resp.clicked() && has_va {
-                        clicked = Some(sec.start);
-                    }
-                });
+        let tables = self.tables.entry(image_id).or_default();
+        if tables.synced_pos != pos {
+            let inside = pos.and_then(|p| {
+                sections.iter().position(|s| section_has_va(s) && s.start <= p && p < s.end)
             });
-
-        if let Some(start) = clicked {
-            self.selected_section_va = Some(start);
-            let end = sections.iter().find(|s| s.start == start).map(|s| s.end).unwrap_or(start);
-            self.jump_to_section(start, end);
+            match inside {
+                Some(idx) => tables.segments.replace_selection([idx]),
+                None => tables.segments.clear_selection(),
+            }
+            tables.synced_pos = pos;
         }
+
+        let rows: Vec<SegmentRow<'_>> =
+            sections.iter().map(|section| SegmentRow { section, bits }).collect();
+        let theme = crate::theme::table_theme();
+        let cols = crate::vtable::segment_columns(loc, bits);
+        // Ни фильтра, ни сортировки — индекс тождественный, версии строк не нужно.
+        let events = virtual_table(
+            ui,
+            egui::Id::new(("segments", image_id)),
+            &rows,
+            0,
+            &cols,
+            &crate::vtable::table_config(),
+            &theme,
+            &mut tables.segments,
+        );
+        self.handle_segment_events(image_id, &events);
+    }
+
+    /// Позиция листинга для выделения в Сегментах: подсвеченный адрес, а без
+    /// него — старт текущей функции.
+    fn listing_position(&self) -> Option<u64> {
+        self.view
+            .highlighted_listing_addrs()
+            .first()
+            .copied()
+            .or_else(|| self.view.current_row().map(|r| r.addr))
+    }
+
+    /// Клик или Enter по строке Сегментов — переход в начало сегмента
+    /// ([`Self::jump_to_section`]); строка без VA переходить некуда.
+    fn handle_segment_events(&mut self, image_id: u64, events: &TableEvents) {
+        let Some(idx) = events.clicked.or(events.activated) else {
+            return;
+        };
+        let Some((start, end)) = self
+            .sample_sections
+            .get(&image_id)
+            .and_then(|s| s.get(idx))
+            .filter(|s| section_has_va(s))
+            .map(|s| (s.start, s.end))
+        else {
+            return;
+        };
+        self.jump_to_section(start, end);
     }
 
     /// Клик по секции — переход, не Hex: первая функция, начинающаяся внутри
-    /// `[start, end)`. Функций в секции нет — статус называет это, выбор не
-    /// меняется. (Раньше искалась функция *до* адреса, и для секции перед
-    /// первой функцией открывался Hex.)
+    /// `[start, end)`, а без функций (`.rdata`, `.pdata`) — начало секции:
+    /// документ листинга покрывает все секции, данные там есть; выбор
+    /// функции не меняется. (Раньше искалась функция *до* адреса, и для
+    /// секции перед первой функцией открывался Hex.)
     fn jump_to_section(&mut self, start: u64, end: u64) {
         let Some(image_id) = self.view.current_tab() else {
             return;
@@ -2016,14 +1977,15 @@ impl App {
                 .map(|r| (r.rva, r.addr)),
             _ => None,
         };
-        match first_inside {
+        let addr = match first_inside {
             Some((rva, addr)) => {
                 let _ = self.view.select_function(rva);
-                self.view.select_listing(addr);
-                self.listing_scroll_to = Some(addr);
+                addr
             }
-            None => self.view.set_status(Some(crate::view::ViewStatus::NoFunctionsInSection)),
-        }
+            None => start,
+        };
+        self.view.select_listing(addr);
+        self.listing_goto(addr);
     }
 
     /// Jump listing to a VA: nearest function at/before addr, highlight, scroll.
@@ -2041,7 +2003,7 @@ impl App {
             let _ = self.view.select_function(rva);
         }
         self.view.select_listing(addr);
-        self.listing_scroll_to = Some(addr);
+        self.listing_goto(addr);
         // Also surface hex if the VA is outside the current function's code.
         if best.is_none() {
             self.hex_open = true;
@@ -2049,10 +2011,16 @@ impl App {
     }
 
     /// Чанк непрерывного листинга от воркера.
-    fn on_listing_chunk(&mut self, image_id: u64, key: u64, lines: Vec<Line>) {
+    fn on_listing_chunk(
+        &mut self,
+        image_id: u64,
+        key: u64,
+        lines: Vec<egui_listing::Line>,
+        arrows: Vec<ChunkArrow>,
+    ) {
         self.doc_requested.remove(&(image_id, key));
         if let Some(doc) = self.docs.get_mut(&image_id) {
-            doc.insert_chunk(key, lines);
+            doc.insert_chunk(key, lines, arrows);
         }
     }
 
@@ -2077,20 +2045,31 @@ impl App {
                 executable: false,
             })
             .collect();
-        self.docs.insert(image_id, ListingDoc::new(sections));
+        // Заглушка несчитанного чанка — на языке интерфейса; виджет сам
+        // ставит перед ней `; `.
+        let pending = format!("… {}", self.locale().t(Key::StateComputing));
+        self.docs.insert(image_id, ListingDoc::new(sections, pending));
     }
 
-    /// Запросить у воркера чанки, которых нет и которые ещё не просили.
-    fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
-        // Воркер держит образ только после финального `Functions`; раньше
-        // каждый чанк вернулся бы «image is not loaded».
-        if !self.analysis_unlocked.contains(&image_id) || !self.view.functions_final(image_id) {
+    /// Запросить у воркера чанки, которых ещё не просили (с именами и
+    /// комментариями образа).
+    pub(crate) fn request_chunks(&mut self, image_id: u64, keys: &[u64]) {
+        // D3: воркер держит слот сразу после `Msg::Opened` (до конца discovery);
+        // ранее ждали финального `Msg::Functions`, и `computing` висел
+        // минутами на упакованных образах.
+        if !self.analysis_unlocked.contains(&image_id) || !self.view.is_slot_open(image_id) {
             return;
         }
         let names = names_va(&self.view, image_id);
+        let comments = self.view.comments_of(image_id);
         for &key in keys {
             if self.doc_requested.insert((image_id, key)) {
-                self.worker.send(Job::ListingChunk { image_id, key, names: names.clone() });
+                self.worker.send(Job::ListingChunk {
+                    image_id,
+                    key,
+                    names: names.clone(),
+                    comments: comments.clone(),
+                });
             }
         }
     }
@@ -2106,8 +2085,7 @@ impl App {
         self.rename = Some(RenameState { image_id, rva: row.rva, text: row.name.clone() });
     }
 
-    /// Применить имя из диалога: строка, overlay, снимок и чанки листинга
-    /// заново; при открытом проекте — в `.vectre` через воркер.
+    /// Применить имя из диалога (см. [`Self::apply_rename`]).
     fn commit_rename(&mut self) {
         let Some(state) = self.rename.take() else {
             return;
@@ -2116,20 +2094,25 @@ impl App {
         if name.is_empty() {
             return;
         }
-        if !self.view.rename_function(state.image_id, state.rva, &name) {
+        self.apply_rename(state.image_id, state.rva, name);
+    }
+
+    /// Новое имя функции — из диалога F2 или `N` в листинге: строка,
+    /// overlay, снимок, чанки листинга и кэш перекрёстков заново; при
+    /// открытом проекте — в `.vectre` через воркер.
+    pub(crate) fn apply_rename(&mut self, image_id: u64, rva: u64, name: String) {
+        if !self.view.rename_function(image_id, rva, &name) {
             return;
         }
-        if let Some(doc) = self.docs.get_mut(&state.image_id) {
+        if let Some(doc) = self.docs.get_mut(&image_id) {
             doc.clear_chunks();
         }
-        self.doc_requested.retain(|(img, _)| *img != state.image_id);
+        self.doc_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs.remove(&image_id);
         match self.view.project_path().map(Path::to_path_buf) {
-            Some(project) => self.worker.send(Job::RenameFunction {
-                project,
-                image_id: state.image_id,
-                rva: state.rva,
-                name,
-            }),
+            Some(project) => {
+                self.worker.send(Job::RenameFunction { project, image_id, rva, name });
+            }
             None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
         }
     }
@@ -2147,55 +2130,36 @@ impl App {
         let mut cancel = false;
         let (enter, esc) =
             ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-        crate::modal::show_tool_window(
-            &ctx,
-            "vect_rename_v1",
-            [320.0, 220.0],
-            [380.0, 112.0],
-            [380.0, 112.0],
-            [380.0, 112.0],
-            false,
-            |ui| {
-                let hit = crate::modal::paint_tool_title(
-                    ui,
-                    loc.t(Key::RenameTitle),
-                    crate::modal::TitleOpts {
-                        area_id: egui::Id::new("vect_rename_v1"),
-                        show_minimize: false,
-                        minimized: false,
-                    },
+        // Диалог живёт в `Option<RenameState>`, флага нет: крестик окна
+        // опускает локальный `open`, и это — отмена.
+        let mut open = true;
+        tool_window("vect_rename_v1", loc.t(Key::RenameTitle), ICON_EDIT, &mut open, RENAME_WINDOW)
+            .show(&ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.text)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
                 );
-                if hit.close {
-                    cancel = true;
+                if !edit.has_focus() && !edit.lost_focus() {
+                    edit.request_focus();
                 }
-                egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut state.text)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if !edit.has_focus() && !edit.lost_focus() {
-                        edit.request_focus();
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(loc.t(Key::RenameApply)).clicked() {
-                                apply = true;
-                            }
-                            if ui.button(loc.t(Key::RenameCancel)).clicked() {
-                                cancel = true;
-                            }
-                        });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(loc.t(Key::RenameHint)).size(10.5).color(muted()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(loc.t(Key::RenameApply)).clicked() {
+                            apply = true;
+                        }
+                        if ui.button(loc.t(Key::RenameCancel)).clicked() {
+                            cancel = true;
+                        }
                     });
                 });
-            },
-        );
+            });
         if enter {
             apply = true;
         }
-        if esc {
+        if esc || !open {
             cancel = true;
         }
         if apply {
@@ -2205,10 +2169,11 @@ impl App {
         }
     }
 
-    /// Листинг едет к текущей функции (клик в «Функциях», история ◀ ▶).
+    /// Листинг едет к текущей функции (клик в «Функциях», перекрёстки,
+    /// история ◀ ▶).
     fn focus_current_function(&mut self) {
-        if let Some(row) = self.view.current_row() {
-            self.listing_scroll_to = Some(row.addr);
+        if let Some(addr) = self.view.current_row().map(|r| r.addr) {
+            self.listing_goto(addr);
         }
     }
 
@@ -2238,27 +2203,38 @@ impl App {
     }
 
     fn maybe_autosave_after_autoanalyze(&mut self, image_id: u64) {
-        if self.autosave_aa_image != Some(image_id) {
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else {
+            return;
+        };
+        if !state.autosave || !state.queue.is_empty() {
             return;
         }
-        if !self.autoanalyze_queue.is_empty() {
-            return;
-        }
-        self.autosave_aa_image = None;
+        state.autosave = false;
         if self.settings.application.autosave_functions_after_autoanalyze {
             self.persist_function_index(image_id);
         }
     }
 
-    /// «Функции [всего/проанализировано]» с «−»; стрелки навигации — в чипах.
-    fn functions_header(&mut self, ui: &mut Ui) {
-        let loc = self.locale();
-        let (total, analyzed) = match (self.view.current_tab(), self.view.current_functions()) {
-            (Some(id), Some(LoadState::Ready(rows))) => (rows.len(), self.analyzed_count(id)),
-            _ => (0, 0),
+    /// Разрядность для ширины VA в таблицах (8 или 16 hex-цифр): из вкладки
+    /// образа — её заполняет проба, затем загрузка функций; пока она
+    /// неизвестна — по самому дальнему адресу сегментов и функций (за
+    /// `u32::MAX` → 64, иначе 32), а не «64 по умолчанию»: иначе «Старт»
+    /// x86-образа печатал 16 цифр во время загрузки и 8 после неё.
+    pub(crate) fn va_bits(&self) -> u32 {
+        let known = self.view.current_image().map(|i| i.bits).filter(|b| matches!(b, 32 | 64));
+        if let Some(bits) = known {
+            return bits;
+        }
+        let id = self.view.current_tab();
+        let far_section = id
+            .and_then(|id| self.sample_sections.get(&id))
+            .and_then(|s| s.iter().map(|s| s.end).max())
+            .unwrap_or(0);
+        let far_function = match self.view.current_functions() {
+            Some(LoadState::Ready(rows)) => rows.iter().map(|r| r.addr).max().unwrap_or(0),
+            _ => 0,
         };
-        let title = crate::shell::functions_header_text(loc.t(Key::SymbolsHeader), total, analyzed);
-        crate::shell::panel_header(ui, &title, &mut self.functions_collapsed);
+        if far_section.max(far_function) > u64::from(u32::MAX) { 64 } else { 32 }
     }
 
     /// Сколько функций образа имеют снимок Ready (light или full). Считается
@@ -2284,151 +2260,140 @@ impl App {
         n
     }
 
+    /// Тело блока «Функции» (заголовок рисует блок): состояние одной строкой
+    /// — или поиск и таблица Имя | Старт до низа блока.
     fn functions(&mut self, ui: &mut Ui) {
         let loc = self.locale();
-        ui.spacing_mut().item_spacing.y = 8.0;
-        self.functions_header(ui);
-        if self.functions_collapsed {
-            return;
-        }
         let filter = crate::vtable::normalize_filter(&self.function_filter);
         let current_rva = self.view.current_rva();
-        let mut clicked = None;
-        let mut double_clicked = None;
-        let mut total = 0usize;
-        let mut sort = self.function_sort;
-        match self.view.current_functions() {
+        // Ширина VA — по разрядности образа: 8 hex-цифр у x86, 16 у x64.
+        let bits = self.va_bits();
+        let mut events = None;
+        // Строки идут вместе с id вкладки: карта хранит их на каждый образ, а
+        // состояние таблицы — по образу текущей вкладки.
+        match self.view.current_functions_with_id() {
             None if !self.sample_analysis_open(self.view.current_tab()) => {
-                ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
+                pane_state_line(ui, loc.t(Key::SampleLockedHint), muted());
             }
-            None | Some(LoadState::Loading) => {
+            None | Some((_, LoadState::Loading)) => {
+                // Воркер шлёт полный путь образа — в одну строку влезает
+                // только имя файла. Ход загрузки — у состояния этого образа.
                 let detail = self
-                    .analysis
-                    .current
-                    .as_ref()
-                    .map(|c| c.detail.clone())
+                    .view
+                    .current_tab()
+                    .and_then(|id| self.image_analysis.get(&id))
+                    .and_then(|s| s.current.as_ref())
+                    .map(|c| loading_line(&c.detail).to_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| loc.t(Key::FunctionsLoading).to_owned());
-                ui.label(RichText::new(detail).color(muted()));
+                pane_state_line(ui, detail, muted());
             }
-            Some(LoadState::Failed(err)) => {
-                ui.label(RichText::new(err).color(danger()));
+            Some((_, LoadState::Failed(err))) => {
+                pane_state_line(ui, err, danger());
             }
-            Some(LoadState::Ready(rows)) => {
-                total = rows.len();
-                let mut idxs: Vec<usize> = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| {
-                        filter.is_empty()
-                            || crate::vtable::filter_matches(&row.name, &filter)
-                            || crate::vtable::filter_matches(&format!("{:x}", row.rva), &filter)
-                            || crate::vtable::filter_matches(&format!("{:X}", row.rva), &filter)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                idxs.sort_by(|&a, &b| {
-                    let ord = match sort.col {
-                        0 => rows[a]
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&rows[b].name.to_ascii_lowercase()),
-                        _ => rows[a].rva.cmp(&rows[b].rva),
-                    };
-                    if sort.asc { ord } else { ord.reverse() }
-                });
-                let shown = idxs.len();
-                let filtered_owned: Vec<crate::view::FunctionRow> =
-                    idxs.iter().map(|&i| rows[i].clone()).collect();
-                // Фильтр — над таблицей: таблица забирает всю высоту панели, и
-                // всё, что рисуется после неё, оказывается за краем.
-                crate::vtable::filter_bar(
+            Some((image_id, LoadState::Ready(rows))) => {
+                let total = rows.len();
+                let rows_version = self.view.functions_version(image_id);
+                let tables = self.tables.entry(image_id).or_default();
+                // Фильтр — виджету; индекс он пересобирает только по смене
+                // ключа (версия строк, фильтр, сортировка). Смена
+                // фильтра снимает отметку синхронизации: отфильтрованную
+                // функцию `scroll_to_row` не находит, и после снятия фильтра
+                // таблица должна снова подъехать к ней.
+                if tables.functions.filter() != filter {
+                    tables.functions.set_filter(&filter);
+                    tables.synced_rva = None;
+                }
+                // Сколько строк проходит фильтр — считаем инлайн:
+                // `matches(needle)` дёшев (contains по имени + hex), а
+                // индекс виджета обновляется на кадр позже — этой задержки
+                // хватает, чтобы `if shown == 0` в момент смены фильтра
+                // показал таблицу пустой на один кадр вместо state_line.
+                let shown = if filter.is_empty() {
+                    rows.len()
+                } else {
+                    rows.iter().filter(|r| r.matches(&filter)).count()
+                };
+                // Поиск — над таблицей: таблица забирает всю высоту блока.
+                // `shown / total` — только подсказкой поля при активном фильтре.
+                let field = crate::vtable::filter_bar(
                     ui,
                     loc.t(Key::FunctionsFilterHint),
                     &mut self.function_filter,
-                    shown,
-                    total,
                 );
-                ui.add_space(4.0);
-                if filtered_owned.is_empty() {
-                    ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                if !filter.is_empty() {
+                    field.on_hover_text(format!("{shown} / {total}"));
+                }
+                // Выделение таблицы — за выбранной функцией (листинг,
+                // навигатор, поиск): подводится при смене, не каждый кадр.
+                if tables.synced_rva != current_rva {
+                    if let Some(idx) =
+                        current_rva.and_then(|rva| rows.iter().position(|r| r.rva == rva))
+                    {
+                        tables.functions.replace_selection([idx]);
+                        tables.functions.scroll_to_row(idx);
+                    }
+                    tables.synced_rva = current_rva;
+                }
+                if shown == 0 {
+                    pane_state_line(ui, loc.t(Key::StateEmpty), muted());
                 } else {
-                    crate::vtable::table_style(ui);
-                    TableBuilder::new(ui)
-                        .id_salt("functions_vtable")
-                        .striped(false)
-                        .resizable(true)
-                        .sense(Sense::click())
-                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .column(Column::remainder().clip(true).resizable(true))
-                        .column(Column::auto().at_least(72.0).resizable(true))
-                        .header(crate::vtable::HEADER_H, |mut header| {
-                            header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColName), &mut sort, 0);
-                            });
-                            header.col(|ui| {
-                                crate::vtable::sort_header(ui, loc.t(Key::ColRva), &mut sort, 1);
-                            });
-                        })
-                        .body(|body| {
-                            body.rows(crate::vtable::ROW_H, filtered_owned.len(), |mut row| {
-                                let fr = &filtered_owned[row.index()];
-                                let on = current_rva == Some(fr.rva);
-                                row.set_selected(on);
-                                let name_color = if on { ink() } else { ink_dim() };
-                                let rva_color = if on { warn() } else { muted() };
-                                row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&fr.name)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(name_color),
-                                        )
-                                        .selectable(false),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{:X}", fr.rva))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(rva_color),
-                                        )
-                                        .selectable(false),
-                                    );
-                                });
-                                let resp = row.response();
-                                if resp.clicked() {
-                                    clicked = Some(fr.rva);
-                                }
-                                if resp.double_clicked() {
-                                    double_clicked = Some(fr.rva);
-                                }
-                            });
-                        });
+                    // Имя | Старт (ни сегмента, ни длины — решения владельца,
+                    // A8 и A11). Ключ индекса — версия списка: снимки её не
+                    // трогают, и автоанализ таблицу не пересортировывает.
+                    let theme = crate::theme::table_theme();
+                    let cols = crate::vtable::function_columns(loc, bits);
+                    events = Some((
+                        image_id,
+                        virtual_table(
+                            ui,
+                            egui::Id::new(("functions", image_id)),
+                            rows,
+                            rows_version,
+                            &cols,
+                            &crate::vtable::table_config(),
+                            &theme,
+                            &mut tables.functions,
+                        ),
+                    ));
                 }
             }
         }
-        self.function_sort = sort;
-        if let Some(rva) = double_clicked {
-            self.view.select_function(rva);
-            self.begin_rename();
+        if let Some((image_id, events)) = events {
+            self.handle_function_events(image_id, &events);
         }
-        if let Some(rva) = clicked {
-            self.view.select_function(rva);
+    }
+
+    /// `(rva, addr)` строки `idx` (исходный порядок) списка функций образа.
+    fn function_at(&self, image_id: u64, idx: usize) -> Option<(u64, u64)> {
+        match self.view.functions_of(image_id)? {
+            LoadState::Ready(rows) => rows.get(idx).map(|r| (r.rva, r.addr)),
+            _ => None,
+        }
+    }
+
+    /// Клик, Enter или двойной клик по строке Функций: функция выбирается,
+    /// позиция листинга встаёт на её старт (как в [`Self::jump_to_section`] —
+    /// иначе после клика по сегменту данных и повторного клика по той же
+    /// функции Сегменты показывали бы старый сегмент); двойной клик —
+    /// переименование, остальное — переход листинга. Виджет строку уже
+    /// выделил: отмечаем выбор подведённым, чтобы кадр не прокручивал
+    /// таблицу к ней.
+    fn handle_function_events(&mut self, image_id: u64, events: &TableEvents) {
+        let row = events.double_clicked.or(events.clicked).or(events.activated);
+        let Some((rva, addr)) = row.and_then(|i| self.function_at(image_id, i)) else {
+            return;
+        };
+        self.view.select_function(rva);
+        self.view.select_listing(addr);
+        if let Some(tables) = self.tables.get_mut(&image_id) {
+            tables.synced_rva = Some(rva);
+        }
+        if events.double_clicked.is_some() {
+            self.begin_rename();
+        } else {
             self.focus_current_function();
         }
-
-        let meta = match (self.view.current_functions(), self.view.current_image()) {
-            (Some(LoadState::Ready(_)), Some(img)) if total > 0 => {
-                loc.functions_meta(total, &bits_label(img.bits))
-            }
-            (Some(LoadState::Loading), _) => loc.t(Key::FunctionsLoading).to_owned(),
-            _ => String::new(),
-        };
-        ui.label(RichText::new(meta).size(11.0).color(muted()));
     }
 
     fn workspace(&mut self, ui: &mut Ui) {
@@ -2438,63 +2403,70 @@ impl App {
         let image_id = self.view.current_tab();
         if let Some(id) = image_id {
             self.ensure_doc(id);
+            // Накопленный внешний переход — виджету, до отрисовки кадра.
+            self.take_pending_goto(id);
         }
+        let locale = self.locale();
+        let analysis_open = self.sample_analysis_open(image_id);
+        let show_pane_header = !tiles::is_single_leaf(&self.tiles);
+        let progress = image_id
+            .and_then(|id| self.aa_progress(id))
+            .map(|(done, total)| (done as u64, total as u64));
+        let functions: &[FunctionRow] = match image_id.and_then(|id| self.view.functions_of(id)) {
+            Some(LoadState::Ready(rows)) => rows,
+            _ => &[],
+        };
+        // Каждая панель тянет своё состояние из `ImageTables`; три поля
+        // структуры разделяются одним split-borrow, компилятор проверит
+        // непересечение.
+        let (listing, cfg_graph) = match image_id {
+            Some(id) => {
+                let t = self.tables.entry(id).or_default();
+                (Some(&mut t.listing), Some(&mut t.cfg_graph))
+            }
+            None => (None, None),
+        };
         let mut behavior = PaneBehavior {
             view: &self.view,
-            locale: self.locale(),
-            analysis_open: self.sample_analysis_open(self.view.current_tab()),
+            locale,
+            analysis_open,
             click_c_line: None,
-            click_listing: None,
             click_graph: None,
             click_hex: None,
-            scroll_listing_to: self.listing_scroll_to,
-            show_pane_header: !tiles::is_single_leaf(&self.tiles),
+            show_pane_header,
+            image_id,
             doc: image_id.and_then(|id| self.docs.get(&id)),
-            doc_top: image_id.and_then(|id| self.doc_top.get(&id).copied()),
-            doc_events: Default::default(),
+            functions,
+            progress,
+            xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
+            listing,
+            cfg_graph,
+            listing_out: None,
         };
         self.tiles.ui(&mut behavior, ui);
         let click_c = behavior.click_c_line;
-        let mut click_l = behavior.click_listing;
         let click_g = behavior.click_graph;
         let click_h = behavior.click_hex;
-        self.listing_scroll_to = behavior.scroll_listing_to;
-        let doc_events = std::mem::take(&mut behavior.doc_events);
+        let listing_out = behavior.listing_out.take();
         drop(behavior);
-        if let Some(id) = image_id {
-            if let Some(top) = doc_events.top {
-                self.doc_top.insert(id, top);
-            }
-            if !doc_events.want_chunks.is_empty() {
-                self.request_chunks(id, &doc_events.want_chunks);
-            }
-            if doc_events.click_addr.is_some() {
-                click_l = doc_events.click_addr;
-            }
+        if let Some(id) = image_id
+            && let Some(out) = listing_out
+        {
+            self.on_listing_frame(id, out);
         }
         self.note_tiles_change(ui);
         if let Some(line) = click_c
             && !self.view.click_import_in_c_line(line)
         {
-            self.view.select_c_line(line);
-        }
-        if let Some(addr) = click_l
-            && !self.view.click_import_in_listing(addr)
-        {
-            // Click in a neighbor function switches selection (IDA-like).
-            if let Some(row) = self.view.function_row_for_addr(addr) {
-                let cur = self.view.current_rva();
-                if cur != Some(row.rva) {
-                    let _ = self.view.select_function(row.rva);
-                }
-            }
-            self.view.select_listing(addr);
+            self.select_c_line(line);
         }
         if let Some(start) = click_g {
             self.view.select_graph_block(start);
+            self.listing_goto(start);
         }
         if let Some(addr) = click_h {
             self.view.select_listing(addr);
+            self.listing_goto(addr);
         }
     }
 
@@ -2505,120 +2477,103 @@ impl App {
         // path exists (scratch / single-file sessions still need Graph/Hex/Xrefs).
         let enabled = self.view.current_tab().is_some();
         let loc = self.locale();
-        Frame::new()
-            .fill(chrome_bg())
-            .inner_margin(Margin::symmetric(8, 4))
-            .stroke(Stroke::new(1.0, hair()))
-            .show(ui, |ui| {
-                let w = ui.available_width();
-                ui.set_min_width(w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if crate::shell::tool_chip_icon(
-                        ui,
-                        egui_material_icons::icons::ICON_ARROW_BACK,
-                        false,
-                        enabled && self.view.can_nav_back(),
-                        &format!("{} (Alt+←)", loc.t(Key::NavBack)),
-                    ) && self.view.nav_back()
-                    {
-                        self.focus_current_function();
-                    }
-                    if crate::shell::tool_chip_icon(
-                        ui,
-                        egui_material_icons::icons::ICON_ARROW_FORWARD,
-                        false,
-                        enabled && self.view.can_nav_forward(),
-                        &format!("{} (Alt+→)", loc.t(Key::NavForward)),
-                    ) && self.view.nav_forward()
-                    {
-                        self.focus_current_function();
-                    }
-                    ui.add_space(6.0);
+        crate::shell::chrome_row(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if crate::shell::tool_chip_icon(
+                    ui,
+                    egui_material_icons::icons::ICON_ARROW_BACK,
+                    false,
+                    enabled && self.view.can_nav_back(),
+                    &format!("{} (Alt+←)", loc.t(Key::NavBack)),
+                ) && self.view.nav_back()
+                {
+                    self.focus_current_function();
+                }
+                if crate::shell::tool_chip_icon(
+                    ui,
+                    egui_material_icons::icons::ICON_ARROW_FORWARD,
+                    false,
+                    enabled && self.view.can_nav_forward(),
+                    &format!("{} (Alt+→)", loc.t(Key::NavForward)),
+                ) && self.view.nav_forward()
+                {
+                    self.focus_current_function();
+                }
+                ui.add_space(6.0);
 
-                    let graph_on = self.graph_open && !self.graph_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneGraph), graph_on, enabled, "F3") {
-                        if graph_on {
-                            self.graph_open = false;
-                        } else {
-                            self.graph_open = true;
-                            self.graph_minimized = false;
-                        }
-                    }
-                    let c_on = self.c_open && !self.c_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneC), c_on, enabled, "F6") {
-                        if c_on {
-                            self.c_open = false;
-                        } else {
-                            self.c_open = true;
-                            self.c_minimized = false;
-                        }
-                    }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::PaneHex),
-                        self.hex_open,
-                        enabled,
-                        "F4",
-                    ) {
-                        self.hex_open = !self.hex_open;
-                    }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::AnalysisPhaseXrefs),
-                        self.xrefs_open,
-                        enabled,
-                        "F5",
-                    ) {
-                        self.xrefs_open = !self.xrefs_open;
-                    }
-                    let imports_on = self.imports_open && !self.imports_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneImports), imports_on, enabled, "")
-                    {
-                        self.imports_open = !imports_on;
-                        self.imports_minimized = false;
-                    }
-                    let exports_on = self.exports_open && !self.exports_minimized;
-                    if crate::shell::tool_chip(ui, loc.t(Key::PaneExports), exports_on, enabled, "")
-                    {
-                        self.exports_open = !exports_on;
-                        self.exports_minimized = false;
-                    }
-                    if crate::shell::tool_chip(
-                        ui,
-                        loc.t(Key::PaneLocalTypes),
-                        self.types_open,
-                        enabled,
-                        "",
-                    ) {
-                        self.types_open = !self.types_open;
-                    }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneGraph),
+                    self.graph_open,
+                    enabled,
+                    "F3",
+                ) {
+                    self.graph_open = !self.graph_open;
+                }
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneC), self.c_open, enabled, "F6") {
+                    self.c_open = !self.c_open;
+                }
+                if crate::shell::tool_chip(ui, loc.t(Key::PaneHex), self.hex_open, enabled, "F4") {
+                    self.hex_open = !self.hex_open;
+                }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::AnalysisPhaseXrefs),
+                    self.xrefs_open,
+                    enabled,
+                    "F5",
+                ) {
+                    self.xrefs_open = !self.xrefs_open;
+                }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneImports),
+                    self.imports_open,
+                    enabled,
+                    "",
+                ) {
+                    self.imports_open = !self.imports_open;
+                }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneExports),
+                    self.exports_open,
+                    enabled,
+                    "",
+                ) {
+                    self.exports_open = !self.exports_open;
+                }
+                if crate::shell::tool_chip(
+                    ui,
+                    loc.t(Key::PaneLocalTypes),
+                    self.types_open,
+                    enabled,
+                    "",
+                ) {
+                    self.types_open = !self.types_open;
+                }
 
-                    // Пауза/продолжить автоанализ — справа, только пока он идёт.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let aa_active = !self.autoanalyze_queue.is_empty()
-                            || !self.autoanalyze_inflight.is_empty();
-                        let (icon, tip) = if self.autoanalyze_paused {
-                            (
-                                egui_material_icons::icons::ICON_PLAY_ARROW,
-                                loc.t(Key::AutoanalyzeResume),
-                            )
-                        } else {
-                            (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
-                        };
-                        if crate::shell::tool_chip_icon(
-                            ui,
-                            icon,
-                            self.autoanalyze_paused,
-                            enabled && aa_active,
-                            tip,
-                        ) {
-                            let paused = !self.autoanalyze_paused;
-                            self.set_autoanalyze_paused(paused);
-                        }
-                    });
+                // Пауза/продолжить автоанализ текущей вкладки — справа,
+                // только пока он идёт; у других вкладок — своя пауза.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let current = self.view.current_tab();
+                    let aa_active = current.is_some_and(|id| self.aa_active(id));
+                    let paused =
+                        current.and_then(|id| self.autoanalyze.get(&id)).is_some_and(|s| s.paused);
+                    let (icon, tip) = if paused {
+                        (egui_material_icons::icons::ICON_PLAY_ARROW, loc.t(Key::AutoanalyzeResume))
+                    } else {
+                        (egui_material_icons::icons::ICON_PAUSE, loc.t(Key::AutoanalyzePause))
+                    };
+                    if crate::shell::tool_chip_icon(ui, icon, paused, enabled && aa_active, tip)
+                        && let Some(id) = current
+                    {
+                        self.set_autoanalyze_paused(id, !paused);
+                    }
                 });
             });
+        });
     }
 
     fn paint_ida_strip(&mut self, ui: &mut Ui) {
@@ -2626,7 +2581,13 @@ impl App {
         let locale = self.locale();
         let mut click_addr: Option<u64> = None;
         let width = crate::analysis::nav_inner_width(ui.available_width());
-        let current = self.view.current_row().map(|r| r.addr);
+        // Отметка навигатора — верхняя видимая строка листинга; пока листинга
+        // нет — начало текущей функции.
+        let current = self
+            .view
+            .current_tab()
+            .and_then(|id| self.listing_top_addr(id))
+            .or_else(|| self.view.current_row().map(|r| r.addr));
         let nav = match (self.view.current_tab(), self.view.current_functions()) {
             (Some(image_id), Some(LoadState::Ready(rows))) if !rows.is_empty() => {
                 // Секции — из пробы образа; без неё одна полоса по диапазону функций.
@@ -2658,11 +2619,15 @@ impl App {
             }
             _ => None,
         };
+        // Полоса — про текущую вкладку; `nav` держит `nav_cache`, поэтому
+        // состояние берём по полям, не через `&self`.
+        let strip =
+            strip_analysis_of(&self.analysis, &self.image_analysis, self.view.current_tab());
         crate::analysis::paint_ida_nav_bar(
             ui,
             tokens,
             locale,
-            &self.analysis,
+            strip,
             nav,
             current,
             &mut click_addr,
@@ -2671,142 +2636,82 @@ impl App {
             if let Some(rva) = self.view.function_row_for_addr(addr).map(|r| r.rva) {
                 let _ = self.view.select_function(rva);
             }
-            self.listing_scroll_to = Some(addr);
+            self.listing_goto(addr);
         }
     }
 
     fn close_sample_tab(&mut self, id: u64) {
         self.view.remove_image_tab(id);
+        self.sample_tabs.close(id);
+        self.forget_image_state(id);
+        self.worker.send(Job::CloseImage { image_id: id });
         self.analysis_unlocked.remove(&id);
         self.sample_sections.remove(&id);
         self.docs.remove(&id);
-        self.doc_top.remove(&id);
         self.doc_requested.retain(|(img, _)| *img != id);
+        self.xrefs.remove(&id);
+        self.xrefs_requested.retain(|(img, _)| *img != id);
         self.image_entry.remove(&id);
         self.dirty_tabs.remove(&id);
-        self.import_collapsed.remove(&id);
+        self.tables.remove(&id);
         if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
             self.sample_offer = None;
+            self.hold_functions_load = false;
         }
     }
 
     fn image_tabs(&mut self, ui: &mut Ui) {
+        use crate::sample_tabs::SampleTabEvent;
         let current = self.view.current_tab();
         let project_tip = self.view.project_path().map(|p| p.display().to_string());
-        let tabs: Vec<(u64, String, &'static str, bool, String)> = self
+        // 1) Sync: полоса = `view.images` + активная = `current_tab`. Busy
+        //    считаем только для фоновых вкладок — у текущей прогресс
+        //    показывает навигатор, а не точка-статус.
+        let busy_by_iid: HashMap<u64, (usize, usize)> = self
             .view
             .images()
             .iter()
-            .map(|img| {
-                let kind = match img.kind {
-                    ImageKind::Pe => "pe",
-                    ImageKind::Minidump => "dmp",
-                };
-                let unlocked = self.analysis_unlocked.contains(&img.image_id);
-                (img.image_id, img.name.clone(), kind, unlocked, img.path.display().to_string())
-            })
+            .filter(|img| current != Some(img.image_id))
+            .filter_map(|img| self.aa_progress(img.image_id).map(|p| (img.image_id, p)))
             .collect();
-        Frame::new()
-            .fill(chrome_bg())
-            .inner_margin(Margin::symmetric(8, 4))
-            .stroke(Stroke::new(1.0, hair()))
-            .show(ui, |ui| {
+        // Клонируем `view.images` в локальный вектор: `sync` берёт `&mut
+        // self.sample_tabs`, но нам нужно ещё раз читать `self.view.images()`
+        // ниже (для проверки «пусто ли») — split-borrow с `self.view` через
+        // `sample_tabs` компилятор в проверить не может, поэтому копия.
+        let images: Vec<crate::view::ImageTab> = self.view.images().to_vec();
+        let unlocked = self.analysis_unlocked.clone();
+        self.sample_tabs.sync(&images, current, project_tip.as_deref(), &unlocked, |iid| {
+            busy_by_iid.get(&iid).copied()
+        });
+        // 2) Отрисовка. Пустая полоса заменяется подсказкой «перетащи PE» —
+        //    как до A13.
+        crate::shell::chrome_row(ui, |ui| {
+            if self.sample_tabs.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if tabs.is_empty() {
-                        ui.label(
-                            RichText::new(self.locale().t(Key::TabsEmptyHint))
-                                .size(11.0)
-                                .color(muted()),
-                        );
-                    }
-                    let mut close_id: Option<u64> = None;
-                    for (id, name, kind, unlocked, sample_path) in &tabs {
-                        let on = current == Some(*id);
-                        let name_color = if !*unlocked {
-                            ink_dim()
-                        } else if on {
-                            ink()
-                        } else {
-                            muted()
-                        };
-                        let fill = if on { surface() } else { Color32::TRANSPARENT };
-                        let mut activate = false;
-                        let resp = Frame::new()
-                            .fill(fill)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    // Name / kind activate the tab — do NOT put Sense::click on the
-                                    // whole Frame (that overlays the × and kills hover + clicks).
-                                    let title_tip = match project_tip.as_ref() {
-                                        Some(proj) => format!("{proj}\n{sample_path}"),
-                                        None => sample_path.clone(),
-                                    };
-                                    let name_r = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(name).size(12.0).color(name_color),
-                                            )
-                                            .sense(Sense::click())
-                                            .selectable(false),
-                                        )
-                                        .on_hover_text(title_tip);
-                                    let kind_r = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(*kind).size(9.0).color(muted()),
-                                        )
-                                        .sense(Sense::click())
-                                        .selectable(false),
-                                    );
-                                    if name_r.clicked() || kind_r.clicked() {
-                                        activate = true;
-                                    }
-                                    ui.add_space(3.0);
-                                    // Fixed 24×24 hitbox — only the glyph scales on hover so the tab
-                                    // chrome does not reflow.
-                                    let close_size = egui::vec2(24.0, 24.0);
-                                    let (close_rect, close) =
-                                        ui.allocate_exact_size(close_size, Sense::click());
-                                    let close =
-                                        close.on_hover_text(self.locale().t(Key::CloseTabTitle));
-                                    let glyph = if close.hovered() { 20.0 } else { 16.0 };
-                                    let icon = egui_material_icons::icons::ICON_CLOSE;
-                                    ui.painter().text(
-                                        close_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        icon.codepoint,
-                                        egui::FontId::new(glyph, icon.font_family()),
-                                        danger(),
-                                    );
-                                    if close.clicked() {
-                                        close_id = Some(*id);
-                                    }
-                                });
-                            });
-                        if on {
-                            let rect = resp.response.rect;
-                            ui.painter().hline(
-                                rect.x_range(),
-                                rect.max.y - 1.5,
-                                Stroke::new(2.0, warn()),
-                            );
-                        }
-                        if activate {
-                            self.activate_sample(*id);
-                        }
-                    }
-                    if let Some(id) = close_id {
-                        if self.dirty_tabs.contains(&id) {
-                            self.confirm.open(ConfirmKind::CloseTabDirty { image_id: id });
-                        } else {
-                            self.confirm.open(ConfirmKind::CloseTab { image_id: id });
-                        }
-                    }
+                    ui.label(
+                        RichText::new(self.locale().t(Key::TabsEmptyHint))
+                            .size(11.0)
+                            .color(muted()),
+                    );
                 });
-            });
+                return;
+            }
+            match self.sample_tabs.render(ui) {
+                Some(SampleTabEvent::Activate(iid)) => self.activate_sample(iid),
+                Some(SampleTabEvent::CloseRequested(iid)) => {
+                    if self.dirty_tabs.contains(&iid) {
+                        self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });
+                    } else {
+                        self.confirm.open(ConfirmKind::CloseTab { image_id: iid });
+                    }
+                }
+                Some(SampleTabEvent::Reordered(order)) => {
+                    self.view.reorder_images(&order);
+                }
+                None => {}
+            }
+        });
     }
 
     fn poll_worker(&mut self) {
@@ -2844,15 +2749,30 @@ impl App {
     }
 
     fn handle_msg(&mut self, msg: Msg) {
+        // Ответы для закрытой вкладки: ни строк, ни снимков, ни полосы. Список
+        // функций значит, что воркер только что открыл образ, — закрыть и его;
+        // проба — снять задержку загрузки, которую ставила эта вкладка.
+        if let Some(image_id) = msg_image(&msg)
+            && !self.tab_open(image_id)
+        {
+            match msg {
+                Msg::Functions { .. } => self.worker.send(Job::CloseImage { image_id }),
+                Msg::SampleProbed { .. } => self.hold_functions_load = false,
+                _ => {}
+            }
+            tracing::debug!(image_id, "late worker reply for a closed tab dropped");
+            return;
+        }
         match msg {
             Msg::Progress { task, phase, frac, detail } => {
-                if self.analysis.current.is_some() {
-                    self.analysis.update_phase(phase, frac, detail);
+                let state = self.analysis_for(task);
+                if state.current.is_some() {
+                    state.update_phase(phase, frac, detail);
                 } else {
-                    self.analysis.begin(task, phase, detail);
+                    state.begin(task, phase, detail);
                 }
             }
-            Msg::OpenedProject { path, images, overlay } => {
+            Msg::OpenedProject { path, images, overlay, comments } => {
                 self.analysis.finish();
                 self.settings.remember_project(&path);
                 tracing::info!(
@@ -2865,14 +2785,17 @@ impl App {
                 for ((id, rva), name) in overlay {
                     self.view.set_overlay_name(id, rva, name);
                 }
+                // B9a: комментарии проекта — в очередь ожидания открытия
+                // образов. `ViewState::set_image_meta` (по `Msg::Opened`)
+                // сам разгрузит relevant для того image_id.
+                self.view.queue_pending_comments(comments);
                 self.invalidate_search();
                 self.save_settings();
-                self.autoanalyze_queue.clear();
-                self.analysis_unlocked.clear();
+                // The old project's tabs are gone; scratch tabs keep running.
+                self.forget_project_state();
                 self.checksum_warning = None;
                 self.sample_offer = None;
                 self.hold_functions_load = false;
-                self.pending_autoanalyze = None;
                 if let Some(id) = self.pending_hub_sample.take()
                     && let Some(img) = images.into_iter().find(|img| img.image_id == id)
                 {
@@ -2884,10 +2807,18 @@ impl App {
                 self.analysis.finish();
                 let id = image.image_id;
                 let path = image.path.clone();
-                self.view.set_scratch(image);
+                let digest = image.sha256;
+                let already_open = self.tab_open(id);
+                // Adds a tab: the samples already open keep their analysis.
+                self.view.add_scratch(image);
                 self.invalidate_search();
-                self.autoanalyze_queue.clear();
-                self.kick_sample_probe(id, path);
+                if already_open {
+                    // Тот же файл брошен второй раз: его вкладка выбрана;
+                    // проба и предложение анализа — только если он ещё заперт.
+                    self.activate_sample_with(id, Some(digest));
+                } else {
+                    self.kick_sample_probe(id, path);
+                }
             }
             Msg::AddedImage { image } => {
                 self.analysis.finish();
@@ -2903,6 +2834,8 @@ impl App {
                 self.analysis.finish();
                 self.error = None;
                 self.view.remove_image_tab(image_id);
+                self.forget_image_state(image_id);
+                self.worker.send(Job::CloseImage { image_id });
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {
@@ -2922,6 +2855,9 @@ impl App {
                             "sample probe ok — offering analyze/later"
                         );
                         self.sample_sections.insert(image_id, probe.sections.clone());
+                        // Разрядность и базу вкладка знает уже отсюда — VA в
+                        // таблицах не меняют ширину, когда придёт список функций.
+                        self.view.set_image_meta(image_id, probe.bits, probe.base);
                         self.sample_offer =
                             Some(SampleOffer { image_id, probe, function_count: None });
                     }
@@ -2933,17 +2869,37 @@ impl App {
                     }
                 }
             }
+            Msg::Opened { image_id, bits, base, entry } => {
+                // D3: слот воркера открыт — линейная развёртка листинга уже
+                // может строить чанки. Discovery ещё считается; финальный
+                // `Msg::Functions` очистит документ и попросит чанки заново
+                // с заголовками.
+                //
+                // B9a: `set_image_meta` внутри сам разгрузит
+                // `pending_comments` для этого image_id (RVA → VA через
+                // свежую `base`); App отдельной логики не держит.
+                self.view.set_image_meta(image_id, bits, base);
+                self.image_entry.insert(image_id, entry);
+                self.view.mark_slot_open(image_id);
+            }
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
                 self.view.set_functions_partial(image_id, rows);
             }
             Msg::Functions { image_id, bits, base, entry, rows } => {
-                self.analysis.finish();
+                self.image_state_mut(image_id).finish();
                 self.view.set_image_meta(image_id, bits, base);
                 self.image_entry.insert(image_id, entry);
                 let n = rows.len();
                 self.view.set_functions(image_id, rows, entry);
+                // D3: чанки, собранные линейной развёрткой, пересобираем с
+                // заголовками функций — документ забывает старые, следующий
+                // кадр перезапросит видимые.
+                if let Some(doc) = self.docs.get_mut(&image_id) {
+                    doc.clear_chunks();
+                }
+                self.doc_requested.retain(|(img, _)| *img != image_id);
                 if let Some(offer) = self.sample_offer.as_mut()
                     && offer.image_id == image_id
                 {
@@ -2954,13 +2910,15 @@ impl App {
                 } else if self.view.project_path().is_some() {
                     self.dirty_tabs.insert(image_id);
                 }
-                if self.pending_autoanalyze == Some(image_id) {
-                    self.pending_autoanalyze = None;
+                if self.pending_autoanalyze.remove(&image_id) {
                     self.enqueue_autoanalyze(image_id);
                 }
             }
             Msg::FunctionIndexSaved { image_id } => {
                 tracing::debug!(image_id, "function index persist ack");
+            }
+            Msg::ImageClosed { image_id } => {
+                tracing::debug!(image_id, "worker released the image");
             }
             Msg::Snapshot { image_id, rva, snap } => {
                 // A finished snapshot is valid for its (image_id, rva) whoever asked
@@ -2973,17 +2931,17 @@ impl App {
                 } else {
                     // Interactive full snapshot: it does not drive the strip.
                     self.kick_autoanalyze();
-                    self.autoanalyze_settle();
+                    self.autoanalyze_settle(image_id);
                 }
             }
             Msg::Search { image_id, seq, hits } => {
-                self.finish_if_search();
+                self.finish_if_search(image_id);
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search(hits);
                 }
             }
             Msg::SearchFailed { image_id, seq, err } => {
-                self.finish_if_search();
+                self.finish_if_search(image_id);
                 if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
                     self.view.set_search_failed(err);
                 }
@@ -3004,8 +2962,9 @@ impl App {
                     }
                     None => {
                         self.view.set_functions_failed(image_id, err);
+                        self.image_state_mut(image_id).finish();
                         self.kick_autoanalyze();
-                        self.autoanalyze_settle();
+                        self.autoanalyze_settle(image_id);
                     }
                 }
             }
@@ -3015,23 +2974,39 @@ impl App {
             Msg::CatalogFailed { image_id, err } => {
                 self.view.set_catalog_failed(image_id, err);
             }
-            Msg::ListingChunk { image_id, key, lines } => {
-                self.on_listing_chunk(image_id, key, lines);
+            Msg::Strings { image_id, rows } => {
+                self.view.set_strings(image_id, rows);
+            }
+            Msg::StringsFailed { image_id, err } => {
+                self.view.set_strings_failed(image_id, err);
+            }
+            Msg::ListingChunk { image_id, key, lines, arrows } => {
+                self.on_listing_chunk(image_id, key, lines, arrows);
             }
             Msg::Renamed { image_id, rva, result } => {
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "rename not saved to the project");
                 }
             }
+            Msg::CommentSet { image_id, rva, result } => {
+                if let Err(err) = result {
+                    tracing::warn!(image_id, rva, %err, "comment not saved to the project");
+                    let loc = self.locale();
+                    self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
+                }
+            }
             Msg::ListingChunkFailed { image_id, key, err } => {
                 tracing::debug!(image_id, key, %err, "listing chunk not computed; will ask again");
                 self.doc_requested.remove(&(image_id, key));
             }
+            Msg::Xrefs { image_id, addr, to, from } => {
+                self.on_xrefs(image_id, addr, to, from);
+            }
         }
     }
 
-    /// Scratch всегда `image_id=0`: без сброса last/seq тот же query не шлёт Job
-    /// и принимает in-flight находки прошлого файла.
+    /// Открытие файла / проекта меняет текущую вкладку: без сброса last/seq
+    /// тот же query не шлёт Job и принимает in-flight находки прошлого файла.
     fn invalidate_search(&mut self) {
         self.last_search = None;
         self.search_seq = self.search_seq.saturating_add(1);
@@ -3079,6 +3054,7 @@ impl App {
                 prev_addr,
                 next_addr,
                 light: false,
+                background: false,
                 generation,
             });
         } else {
@@ -3114,51 +3090,149 @@ impl App {
         self.worker.send(Job::LoadCatalog { image_id: id, path, pdb });
     }
 
+    /// Progress state of one image (functions discovery, autoanalyze, search).
+    fn image_state_mut(&mut self, image_id: u64) -> &mut AnalysisState {
+        self.image_analysis.entry(image_id).or_default()
+    }
+
+    /// Where a worker task reports: global for open / probe, per image otherwise.
+    fn analysis_for(&mut self, task: crate::analysis::AnalysisTask) -> &mut AnalysisState {
+        match task.image_id() {
+            None => &mut self.analysis,
+            Some(image_id) => self.image_state_mut(image_id),
+        }
+    }
+
+    /// The image still has a tab: worker replies for it are worth keeping.
+    fn tab_open(&self, image_id: u64) -> bool {
+        self.view.images().iter().any(|img| img.image_id == image_id)
+    }
+
+    /// What the navigator strip shows: the current tab's activity, else the
+    /// global one (project open, probe).
+    #[cfg(test)]
+    fn strip_analysis(&self) -> &AnalysisState {
+        strip_analysis_of(&self.analysis, &self.image_analysis, self.view.current_tab())
+    }
+
+    /// Autoanalyze of `image_id` still has work queued or in flight.
+    fn aa_active(&self, image_id: u64) -> bool {
+        self.autoanalyze.get(&image_id).is_some_and(|s| !s.queue.is_empty())
+            || self.autoanalyze_inflight.iter().any(|(img, _)| *img == image_id)
+    }
+
+    /// `(done, total)` of a running autoanalyze — the tab dot's tip.
+    fn aa_progress(&self, image_id: u64) -> Option<(usize, usize)> {
+        if !self.aa_active(image_id) {
+            return None;
+        }
+        self.autoanalyze.get(&image_id).map(|s| (s.done, s.total))
+    }
+
+    /// Drop everything the app keeps for one image's analysis run.
+    fn forget_image_state(&mut self, image_id: u64) {
+        self.autoanalyze.remove(&image_id);
+        self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
+        self.image_analysis.remove(&image_id);
+        self.pending_autoanalyze.remove(&image_id);
+    }
+
+    /// A project was (re)opened or closed: its tabs are gone, scratch tabs
+    /// keep their runs. The worker releases the project's images too — an
+    /// unlocked sample is exactly one whose `LoadFunctions` opened it there.
+    fn forget_project_state(&mut self) {
+        let closing: Vec<u64> =
+            self.analysis_unlocked.iter().copied().filter(|id| !is_scratch(*id)).collect();
+        for image_id in closing {
+            self.worker.send(Job::CloseImage { image_id });
+        }
+        self.autoanalyze.retain(|id, _| is_scratch(*id));
+        self.autoanalyze_inflight.retain(|(img, _)| is_scratch(*img));
+        self.image_analysis.retain(|id, _| is_scratch(*id));
+        self.pending_autoanalyze.retain(|id| is_scratch(*id));
+        self.analysis_unlocked.retain(|id| is_scratch(*id));
+    }
+
     fn enqueue_autoanalyze(&mut self, image_id: u64) {
         let Some(LoadState::Ready(rows)) = self.view.functions_of(image_id) else {
             return;
         };
-        self.autoanalyze_queue.clear();
+        let mut queue = VecDeque::new();
         for row in rows {
             match self.view.snapshot_state(image_id, row.rva) {
                 Some(LoadState::Ready(s)) if !s.light => {}
                 Some(LoadState::Loading) => {}
-                _ => self.autoanalyze_queue.push_back((image_id, row.addr, row.rva)),
+                _ => queue.push_back((row.addr, row.rva)),
             }
         }
-        let total = self.autoanalyze_queue.len();
-        self.autoanalyze_inflight.clear();
-        self.autoanalyze_total = total;
-        self.autoanalyze_done = 0;
+        let total = queue.len();
+        // A fresh run for this image only: other images' jobs stay in flight.
+        self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
+        // An empty queue is not a run: nothing to save, nothing to announce.
+        self.autoanalyze.insert(
+            image_id,
+            AutoanalyzeState {
+                queue,
+                total,
+                done: 0,
+                paused: false,
+                autosave: total > 0,
+                cue: total > 0,
+            },
+        );
         if total > 0 {
-            self.autosave_aa_image = Some(image_id);
-            self.analysis.begin(
+            self.image_state_mut(image_id).begin(
                 crate::analysis::AnalysisTask::Snapshot { image_id },
                 crate::analysis::AnalysisPhase::Listing,
                 autoanalyze_detail(0, total),
             );
-            self.report_autoanalyze_progress();
+            self.report_autoanalyze_progress(image_id);
         } else if self.settings.application.autosave_functions_after_autoanalyze {
             self.persist_function_index(image_id);
         }
         self.kick_autoanalyze();
     }
 
+    /// Feed the worker pool with light snapshots of every open image under
+    /// one in-flight cap: the current tab first, then the other tabs in
+    /// order; a paused image sends nothing.
     fn kick_autoanalyze(&mut self) {
         // Phase C: feed the worker pool with several Low light snapshots at once.
         const MAX_INFLIGHT: usize = 4;
-        if self.autoanalyze_paused {
-            return;
-        }
-        let mut i = 0;
-        while i < self.autoanalyze_queue.len() {
+        let current = self.view.current_tab();
+        let order: Vec<u64> = current
+            .into_iter()
+            .chain(
+                self.view.images().iter().map(|img| img.image_id).filter(|id| Some(*id) != current),
+            )
+            .collect();
+        for image_id in order {
             if self.autoanalyze_inflight.len() >= MAX_INFLIGHT {
                 return;
             }
-            let (image_id, addr, rva) = self.autoanalyze_queue[i];
+            self.kick_autoanalyze_of(image_id, MAX_INFLIGHT);
+        }
+    }
+
+    fn kick_autoanalyze_of(&mut self, image_id: u64, max_inflight: usize) {
+        // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок:
+        // задание само говорит, фоновое оно или нет.
+        let background = self.view.current_tab() != Some(image_id);
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else {
+            return;
+        };
+        if state.paused {
+            return;
+        }
+        let mut i = 0;
+        while i < state.queue.len() {
+            if self.autoanalyze_inflight.len() >= max_inflight {
+                return;
+            }
+            let (addr, rva) = state.queue[i];
             match self.view.snapshot_state(image_id, rva) {
                 Some(LoadState::Ready(s)) if !s.light => {
-                    self.autoanalyze_queue.remove(i);
+                    state.queue.remove(i);
                     continue;
                 }
                 Some(LoadState::Loading) => {
@@ -3168,7 +3242,7 @@ impl App {
                 }
                 Some(LoadState::Ready(_)) | None | Some(LoadState::Failed(_)) => {
                     // Ready(light) / None / Failed - (re)probe lightly for the map.
-                    self.autoanalyze_queue.remove(i);
+                    state.queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
                     self.autoanalyze_inflight.insert((image_id, rva));
                     let names = names_va(&self.view, image_id);
@@ -3180,6 +3254,7 @@ impl App {
                         prev_addr: None,
                         next_addr: None,
                         light: true,
+                        background,
                         generation: 0,
                     });
                     // removed at i; do not advance i
@@ -3190,58 +3265,80 @@ impl App {
     }
 
     /// Ответ воркера на задание автоанализа (снимок, отказ или обгон):
-    /// снять с in-flight, продвинуть честный счётчик, подать следующее,
-    /// погасить полосу, когда работы не осталось.
+    /// снять с in-flight, продвинуть честный счётчик образа, подать
+    /// следующее, погасить полосу образа, когда работы не осталось.
     fn autoanalyze_job_returned(&mut self, image_id: u64, rva: u64) {
-        if self.autoanalyze_inflight.remove(&(image_id, rva)) {
-            self.autoanalyze_done = (self.autoanalyze_done + 1).min(self.autoanalyze_total);
-            self.report_autoanalyze_progress();
+        if self.autoanalyze_inflight.remove(&(image_id, rva))
+            && let Some(state) = self.autoanalyze.get_mut(&image_id)
+        {
+            state.done = (state.done + 1).min(state.total);
+            self.report_autoanalyze_progress(image_id);
         }
         self.kick_autoanalyze();
-        self.autoanalyze_settle();
+        self.autoanalyze_settle(image_id);
     }
 
-    /// Пауза не завершает автоанализ: полоса и очередь остаются, а
-    /// продолжение сразу заполняет окно in-flight.
-    fn set_autoanalyze_paused(&mut self, paused: bool) {
-        self.autoanalyze_paused = paused;
+    /// Пауза одного образа не завершает его автоанализ: полоса и очередь
+    /// остаются, а продолжение сразу заполняет окно in-flight.
+    fn set_autoanalyze_paused(&mut self, image_id: u64, paused: bool) {
+        if let Some(state) = self.autoanalyze.get_mut(&image_id) {
+            state.paused = paused;
+        }
         if !paused {
             self.kick_autoanalyze();
         }
     }
 
-    fn report_autoanalyze_progress(&mut self) {
-        let (done, total) = (self.autoanalyze_done, self.autoanalyze_total);
+    fn report_autoanalyze_progress(&mut self, image_id: u64) {
+        let Some((done, total)) = self.autoanalyze.get(&image_id).map(|s| (s.done, s.total)) else {
+            return;
+        };
         let frac = if total == 0 { 1.0 } else { done as f32 / total as f32 };
-        self.analysis.update_phase(
+        self.image_state_mut(image_id).update_phase(
             crate::analysis::AnalysisPhase::Listing,
             Some(frac),
             autoanalyze_detail(done, total),
         );
     }
 
-    /// Полоса автоанализа гаснет только когда пусты и очередь, и in-flight —
-    /// и только если полоса сейчас про автоанализ, а не про открытие/поиск.
-    fn autoanalyze_settle(&mut self) {
+    /// Полоса автоанализа образа гаснет только когда пусты и его очередь, и
+    /// его задания в полёте — и только если полоса сейчас про автоанализ, а
+    /// не про загрузку функций или поиск.
+    fn autoanalyze_settle(&mut self, image_id: u64) {
         let aa_running = matches!(
-            self.analysis.current.as_ref().map(|c| c.task),
+            self.image_analysis.get(&image_id).and_then(|s| s.current.as_ref()).map(|c| c.task),
             Some(crate::analysis::AnalysisTask::Snapshot { .. })
         );
-        if aa_running && self.autoanalyze_queue.is_empty() && self.autoanalyze_inflight.is_empty() {
-            self.analysis.finish();
-            if let Some(id) = self.autosave_aa_image {
-                self.maybe_autosave_after_autoanalyze(id);
-            }
+        if aa_running && !self.aa_active(image_id) {
+            self.image_state_mut(image_id).finish();
+            self.maybe_autosave_after_autoanalyze(image_id);
+            self.maybe_cue_autoanalysis_complete(image_id);
         }
     }
 
-    /// Поиск закончился: гасить полосу только если она была про поиск.
-    fn finish_if_search(&mut self) {
+    /// Сигнал о завершении прогона — один на образ на прогон, и только у
+    /// прогона, в котором что-то было (пустая очередь — не «завершение»).
+    /// Пауза сюда не доходит: с работой в очереди образ ещё активен; закрытая
+    /// вкладка — тоже, её состояние снял [`Self::forget_image_state`].
+    fn maybe_cue_autoanalysis_complete(&mut self, image_id: u64) {
+        let Some(state) = self.autoanalyze.get_mut(&image_id) else {
+            return;
+        };
+        if !state.cue || !state.queue.is_empty() {
+            return;
+        }
+        state.cue = false;
+        let locale = self.locale();
+        self.sound.play(Cue::AutoanalysisComplete, locale);
+    }
+
+    /// Поиск закончился: гасить полосу образа только если она была про поиск.
+    fn finish_if_search(&mut self, image_id: u64) {
         if matches!(
-            self.analysis.current.as_ref().map(|c| c.task),
+            self.image_analysis.get(&image_id).and_then(|s| s.current.as_ref()).map(|c| c.task),
             Some(crate::analysis::AnalysisTask::Search { .. })
         ) {
-            self.analysis.finish();
+            self.image_state_mut(image_id).finish();
         }
     }
 
@@ -3302,17 +3399,24 @@ struct PaneBehavior<'a> {
     locale: Locale,
     analysis_open: bool,
     click_c_line: Option<u32>,
-    click_listing: Option<u64>,
     click_graph: Option<u64>,
     click_hex: Option<u64>,
-    /// When set, listing scrolls to this VA and clears it.
-    scroll_listing_to: Option<u64>,
     /// Tab / || drag chrome — hidden when the dock is a single Listing leaf.
     show_pane_header: bool,
-    /// Непрерывный листинг текущего образа и его верхняя позиция.
+    /// Текущий образ: его документ листинга, функции (имена для `Ctrl+G`),
+    /// ход автоанализа, кэш перекрёстков и состояние виджета листинга.
+    image_id: Option<u64>,
     doc: Option<&'a ListingDoc>,
-    doc_top: Option<Pos>,
-    doc_events: crate::listing_doc_view::DocEvents,
+    functions: &'a [FunctionRow],
+    progress: Option<(u64, u64)>,
+    xrefs: Option<&'a XrefCache>,
+    listing: Option<&'a mut egui_listing::ListingState>,
+    /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
+    /// живут в отдельном tool-окне и берут своё состояние прямо из
+    /// `ImageTables`, здесь не пробрасывается.
+    cfg_graph: Option<&'a mut egui_graph::GraphState>,
+    /// События листинга за кадр — разбирает `App::on_listing_frame`.
+    listing_out: Option<PaneOutput>,
 }
 
 impl Behavior<Pane> for PaneBehavior<'_> {
@@ -3359,50 +3463,46 @@ impl Behavior<Pane> for PaneBehavior<'_> {
         };
         match *pane {
             Pane::C => {
-                Frame::new()
-                    .fill(ground())
-                    .stroke(Stroke::new(1.0, hair()))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        c_pane(
-                            ui,
-                            self.view,
-                            self.locale,
-                            &mut self.click_c_line,
-                            self.analysis_open,
-                        )
-                    });
+                // Без своей обводки: внутри рамки блока контента она удваивала
+                // бы линию на каждом общем ребре (Листинг/Граф/Hex её не рисуют).
+                Frame::new().fill(ground()).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                    c_pane(ui, self.view, self.locale, &mut self.click_c_line, self.analysis_open)
+                });
             }
             Pane::Listing => {
-                Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| match self.doc {
-                    Some(doc) => {
-                        let selected = self.view.highlighted_listing_addrs().first().copied();
-                        self.doc_events = crate::listing_doc_view::doc_pane(
-                            ui,
-                            doc,
-                            self.doc_top,
-                            selected,
-                            &mut self.scroll_listing_to,
-                        );
-                    }
-                    None => {
-                        let key = if self.analysis_open {
-                            Key::StateComputing
-                        } else {
-                            Key::SampleLockedHint
-                        };
-                        ui.label(RichText::new(self.locale.t(key)).color(muted()));
+                Frame::new().inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| {
+                    match (self.image_id, self.doc, self.listing.as_deref_mut()) {
+                        (Some(image_id), Some(doc), Some(state)) => {
+                            let empty = XrefCache::new();
+                            let src = DocSource {
+                                doc,
+                                functions: self.functions,
+                                progress: self.progress,
+                                xrefs: self.xrefs.unwrap_or(&empty),
+                            };
+                            self.listing_out =
+                                Some(crate::listing_pane::show(ui, image_id, &src, state));
+                        }
+                        _ => {
+                            let key = if self.analysis_open {
+                                Key::StateComputing
+                            } else {
+                                Key::SampleLockedHint
+                            };
+                            ui.label(RichText::new(self.locale.t(key)).color(muted()));
+                        }
                     }
                 });
             }
             Pane::Graph => {
                 Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    graph_pane(
+                    cfg_graph_pane(
                         ui,
                         self.view,
                         self.locale,
                         &mut self.click_graph,
                         self.analysis_open,
+                        self.cfg_graph.as_deref_mut(),
                     )
                 });
             }
@@ -3682,20 +3782,16 @@ fn c_body_only(c: &str, header_lines: u32) -> &str {
     rest
 }
 
-const CFG_NODE_W: f32 = 280.0;
-const CFG_LINE_H: f32 = 14.0;
-const CFG_NODE_PAD: f32 = 6.0;
-const CFG_GAP_X: f32 = 48.0;
-const CFG_GAP_Y: f32 = 28.0;
-const CFG_MARGIN: f32 = 12.0;
-const CFG_MAX_LINES: usize = 12;
-
-fn graph_pane(
+/// Панель CFG на `egui-graph`: раскладка Sugiyama + ортогональный роутинг
+/// рёбер, LOD, миникарта, пульсация пути. Клик по строке блока — переход
+/// листинга (внешний `listing_goto` через `click_graph`).
+fn cfg_graph_pane(
     ui: &mut Ui,
     view: &ViewState,
     loc: Locale,
     click: &mut Option<u64>,
     analysis_open: bool,
+    state: Option<&mut egui_graph::GraphState>,
 ) {
     match view.current_snapshot() {
         None if !analysis_open => {
@@ -3711,244 +3807,32 @@ fn graph_pane(
             ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
         }
         Some(LoadState::Ready(snap)) => {
-            let layout = layout_cfg(&snap.cfg, snap.cfg_entry);
-            if layout.nodes.is_empty() {
+            let Some(state) = state else {
+                ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
+                return;
+            };
+            let g = crate::graph::cfg_graph(snap);
+            if g.node_count() == 0 {
                 ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                 return;
             }
-            let highlighted = view.highlighted_listing_addrs();
-            let entry_id = snap.cfg_entry;
-            // drag_to_scroll: LMB drag pans the CFG (window itself is not movable).
-            ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                draw_cfg(ui, &layout, &snap.cfg, &snap.listing_insns, highlighted, entry_id, click);
-            });
-        }
-    }
-}
-
-fn cfg_node_size(insn_lines: usize) -> egui::Vec2 {
-    let lines = insn_lines.clamp(1, CFG_MAX_LINES) + 1; // +1 header addr
-    egui::vec2(CFG_NODE_W, CFG_NODE_PAD * 2.0 + lines as f32 * CFG_LINE_H)
-}
-
-fn cfg_node_rect(origin: egui::Pos2, x: u16, y: usize, heights: &[f32]) -> egui::Rect {
-    let y_off: f32 = heights.iter().take(y).sum::<f32>() + y as f32 * CFG_GAP_Y;
-    let h = heights.get(y).copied().unwrap_or(CFG_LINE_H * 2.0);
-    let min = origin
-        + egui::vec2(CFG_MARGIN + f32::from(x) * (CFG_NODE_W + CFG_GAP_X), CFG_MARGIN + y_off);
-    egui::Rect::from_min_size(min, egui::vec2(CFG_NODE_W, h))
-}
-
-fn cfg_edge_color(kind: crate::view::CfgEdgeKind) -> egui::Color32 {
-    use crate::view::CfgEdgeKind::*;
-    match kind {
-        Taken => ok(),
-        Fall => danger(),
-        Uncond => accent(),
-        Back => warn(),
-    }
-}
-
-fn block_lines(
-    insns: &[crate::view::ListingInsn],
-    start: u64,
-    end: u64,
-) -> Vec<&crate::view::ListingInsn> {
-    insns.iter().filter(|i| i.addr >= start && i.addr < end).take(CFG_MAX_LINES).collect()
-}
-
-fn draw_cfg(
-    ui: &mut Ui,
-    layout: &crate::view::CfgLayout,
-    blocks: &[crate::view::CfgBlock],
-    insns: &[crate::view::ListingInsn],
-    highlighted: &[u64],
-    entry_id: Option<u32>,
-    click: &mut Option<u64>,
-) {
-    let by_id: std::collections::BTreeMap<u32, &crate::view::CfgBlock> =
-        blocks.iter().map(|b| (b.id, b)).collect();
-    let rows = layout.nodes.iter().map(|n| n.y).max().unwrap_or(0).saturating_add(1);
-    let cols = layout.nodes.iter().map(|n| n.x as usize).max().unwrap_or(0).saturating_add(1);
-
-    // Per-layer max node height (variable with insn count).
-    let mut layer_h = vec![CFG_LINE_H * 2.0; rows];
-    for node in &layout.nodes {
-        let lines =
-            by_id.get(&node.id).map(|b| block_lines(insns, b.start, b.end).len()).unwrap_or(0);
-        let h = cfg_node_size(lines).y;
-        if let Some(slot) = layer_h.get_mut(node.y) {
-            *slot = (*slot).max(h);
-        }
-    }
-
-    let total_h: f32 =
-        layer_h.iter().sum::<f32>() + rows.saturating_sub(1) as f32 * CFG_GAP_Y + CFG_MARGIN * 2.0;
-    let size = egui::vec2(
-        CFG_MARGIN * 2.0 + cols as f32 * (CFG_NODE_W + CFG_GAP_X) - CFG_GAP_X,
-        total_h.max(1.0),
-    );
-    let (canvas, canvas_resp) =
-        ui.allocate_exact_size(size.max(egui::vec2(1.0, 1.0)), Sense::click_and_drag());
-    // Middle-mouse pan always; primary drag pans when not starting on a node
-    // (nodes use Sense::click below and steal the click, not the drag).
-    // Cursor is applied after node hit-tests so PointingHand on blocks wins.
-    let middle_pan = ui.input(|i| {
-        i.pointer.button_down(egui::PointerButton::Middle) && i.pointer.delta() != egui::Vec2::ZERO
-    });
-    let panning = canvas_resp.dragged_by(egui::PointerButton::Primary)
-        || canvas_resp.dragged_by(egui::PointerButton::Middle)
-        || middle_pan;
-    if panning {
-        let delta = ui.input(|i| i.pointer.delta());
-        ui.scroll_with_delta(delta);
-    }
-    let mut over_block = false;
-    let origin = canvas.min;
-    let mut rect_of = BTreeMap::new();
-    for node in &layout.nodes {
-        rect_of.insert(node.id, cfg_node_rect(origin, node.x, node.y, &layer_h));
-    }
-    for (ei, edge) in layout.edges.iter().enumerate() {
-        let Some(from) = rect_of.get(&edge.from) else {
-            continue;
-        };
-        let Some(to) = rect_of.get(&edge.to) else {
-            continue;
-        };
-        let color = cfg_edge_color(edge.kind);
-        let stroke = Stroke::new(
-            if matches!(edge.kind, crate::view::CfgEdgeKind::Back) { 1.6 } else { 1.35 },
-            color,
-        );
-        let nudge = ((ei % 5) as f32 - 2.0) * 4.0;
-        let y1 = from.bottom();
-        let y2 = to.top();
-        let mid_y = (y1 + y2) * 0.5 + nudge;
-        let x1 = match edge.kind {
-            crate::view::CfgEdgeKind::Taken => from.left() + from.width() * 0.28,
-            crate::view::CfgEdgeKind::Fall => from.left() + from.width() * 0.72,
-            _ => from.center().x,
-        };
-        let x2 = match edge.kind {
-            crate::view::CfgEdgeKind::Taken => to.left() + to.width() * 0.28,
-            crate::view::CfgEdgeKind::Fall => to.left() + to.width() * 0.72,
-            _ => to.center().x,
-        };
-        let painter = ui.painter();
-        painter.line_segment([egui::pos2(x1, y1), egui::pos2(x1, mid_y)], stroke);
-        painter.line_segment([egui::pos2(x1, mid_y), egui::pos2(x2, mid_y)], stroke);
-        painter.line_segment([egui::pos2(x2, mid_y), egui::pos2(x2, y2)], stroke);
-        paint_arrowhead(painter, egui::pos2(x2, y2), stroke);
-    }
-    for node in &layout.nodes {
-        let Some(&rect) = rect_of.get(&node.id) else {
-            continue;
-        };
-        let block = by_id.get(&node.id).copied();
-        let lines = block.map(|b| block_lines(insns, b.start, b.end)).unwrap_or_default();
-        let resp = ui.interact(rect, ui.id().with(("cfg-node", node.id)), Sense::click());
-        if resp.hovered() {
-            over_block = true;
-        }
-        let on = highlighted.iter().any(|&addr| (node.start..node.end).contains(&addr));
-        let is_entry = entry_id == Some(node.id);
-        let fill = if on || resp.hovered() { selection() } else { chrome_bg() };
-        let stroke = if is_entry {
-            Stroke::new(2.0, ok())
-        } else if on {
-            Stroke::new(1.0, warn())
-        } else {
-            Stroke::new(1.0, hair())
-        };
-        ui.painter().rect(rect, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
-        let mut ty = rect.top() + CFG_NODE_PAD + CFG_LINE_H * 0.5;
-        let header =
-            if is_entry { format!("EP {:#x}", node.start) } else { format!("{:#x}", node.start) };
-        ui.painter().text(
-            egui::pos2(rect.left() + CFG_NODE_PAD, ty),
-            Align2::LEFT_CENTER,
-            header,
-            FontId::monospace(11.0),
-            if is_entry { ok() } else { ink() },
-        );
-        ty += CFG_LINE_H;
-        for insn in &lines {
-            let line = format!("{:#x}  {}", insn.addr, insn.text);
-            ui.painter().text(
-                egui::pos2(rect.left() + CFG_NODE_PAD, ty),
-                Align2::LEFT_CENTER,
-                truncate_graph_line(&line, 42),
-                FontId::monospace(10.0),
-                if on { warn() } else { ink_dim() },
-            );
-            ty += CFG_LINE_H;
-        }
-        if resp.clicked() {
-            *click = Some(node.start);
-        }
-    }
-
-    // Windows-style grab hand on empty CFG canvas; pointing hand on blocks.
-    if over_block {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    } else if panning {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if canvas_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
-}
-
-fn paint_arrowhead(painter: &egui::Painter, tip: egui::Pos2, stroke: Stroke) {
-    // Arrow pointing down into the node top (IDA-style).
-    let size = 7.0;
-    let left = egui::pos2(tip.x - size * 0.55, tip.y - size);
-    let right = egui::pos2(tip.x + size * 0.55, tip.y - size);
-    painter.add(egui::Shape::convex_polygon(
-        vec![tip, left, right],
-        stroke.color,
-        egui::Stroke::NONE,
-    ));
-}
-
-fn truncate_graph_line(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-/// `Label` поверх строки: `Sense::click`, без `selectable` (egui 0.36.2).
-/// Иначе `selectable_labels` даёт `click_and_drag` и клик не доходит до `select_*`.
-fn xref_side(ui: &mut Ui, title: &str, rows: &[crate::view::XrefRow], click: &mut Option<u64>) {
-    ui.label(RichText::new(title).size(10.0).color(muted()));
-    ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).show(ui, |ui| {
-        for row in rows {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, selection());
+            let theme = crate::graph::graph_theme();
+            let cfg = egui_graph::GraphConfig::default();
+            let events = egui_graph::graph_view(ui, egui::Id::new("cfg"), &g, &cfg, &theme, state);
+            // Клик по строке блока — переход листинга по её адресу
+            // (`data` = VA, кладётся в `line(addr)` при сборке body).
+            if let Some((_node, _line, addr)) = events.line_clicked {
+                *click = Some(addr);
             }
-            let name_resp = ui.put(
-                egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - 68.0, rect.max.y)),
-                clickable_label(RichText::new(&row.name).monospace().size(11.5).color(ink_dim()))
-                    .truncate(),
-            );
-            let rva_resp = ui.put(
-                egui::Rect::from_min_max(egui::pos2(rect.max.x - 64.0, rect.min.y), rect.max),
-                clickable_label(
-                    RichText::new(format!("{:X}", row.rva)).monospace().size(11.5).color(muted()),
-                ),
-            );
-            if resp.clicked() || name_resp.clicked() || rva_resp.clicked() {
-                *click = Some(row.rva);
+            // Клик по узлу без попадания в конкретную строку — переход на
+            // начало блока (payload узла = start).
+            if let Some(id) = events.clicked
+                && let Some(node) = g.node(id)
+            {
+                *click = Some(node.payload);
             }
         }
-    });
+    }
 }
 
 fn clickable_label(text: impl Into<WidgetText>) -> Label {
@@ -3957,6 +3841,29 @@ fn clickable_label(text: impl Into<WidgetText>) -> Label {
 
 fn listing_cell(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(clickable_label(RichText::new(text).monospace().size(11.5).color(color))).clicked()
+}
+
+/// Строка состояния внутри блока («поиск функций…», имя файла, ошибка,
+/// «пусто»): одна строка с отступом от рамки, длинное — обрезается, не
+/// переносится.
+fn pane_state_line(ui: &mut Ui, text: impl Into<String>, color: Color32) {
+    Frame::NONE.inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
+        ui.add(Label::new(RichText::new(text).size(12.0).color(color)).truncate());
+    });
+}
+
+/// Что показать в блоке Функций, пока список ищется: worker шлёт детали
+/// вида `D:\…\lua-x64-O2.exe` — от пути остаётся имя файла; прочие детали
+/// («12 functions», «autoanalyze 0 / 3») — как есть.
+fn loading_line(detail: &str) -> &str {
+    let path = Path::new(detail);
+    let looks_like_path = path.is_absolute()
+        || detail.contains('\\')
+        || (detail.contains('/') && path.extension().is_some());
+    if looks_like_path && let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        return name;
+    }
+    detail
 }
 
 /// Maps a 0-based displayed row (when the decompile banner is still
@@ -3988,12 +3895,59 @@ fn search_should_send(
     }
 }
 
+/// Образ, о котором сообщение воркера, — для сообщений, создающих или
+/// меняющих состояние образа. `None` для общих: открытие, добавление /
+/// удаление в проекте, закрытие у воркера.
+fn msg_image(msg: &Msg) -> Option<u64> {
+    match msg {
+        Msg::Progress { task, .. } => task.image_id(),
+        Msg::SampleProbed { image_id, .. }
+        | Msg::FunctionsPartial { image_id, .. }
+        | Msg::Functions { image_id, .. }
+        | Msg::Snapshot { image_id, .. }
+        | Msg::Superseded { image_id, .. }
+        | Msg::Search { image_id, .. }
+        | Msg::SearchFailed { image_id, .. }
+        | Msg::Failed { image_id, .. }
+        | Msg::FunctionIndexSaved { image_id }
+        | Msg::Catalog { image_id, .. }
+        | Msg::CatalogFailed { image_id, .. }
+        | Msg::Strings { image_id, .. }
+        | Msg::StringsFailed { image_id, .. }
+        | Msg::CommentSet { image_id, .. }
+        | Msg::ListingChunk { image_id, .. }
+        | Msg::Renamed { image_id, .. }
+        | Msg::ListingChunkFailed { image_id, .. }
+        | Msg::Xrefs { image_id, .. } => Some(*image_id),
+        Msg::Opened { image_id, .. } => Some(*image_id),
+        Msg::OpenedProject { .. }
+        | Msg::OpenedScratch { .. }
+        | Msg::OpenFailed { .. }
+        | Msg::AddedImage { .. }
+        | Msg::RemovedImage { .. }
+        | Msg::ImageClosed { .. } => None,
+    }
+}
+
+/// Полоса навигатора: занятость текущей вкладки, иначе — общая (открытие
+/// проекта, проба образца). Фоновые вкладки на полосу не попадают.
+fn strip_analysis_of<'a>(
+    global: &'a AnalysisState,
+    per_image: &'a HashMap<u64, AnalysisState>,
+    current: Option<u64>,
+) -> &'a AnalysisState {
+    match current.and_then(|id| per_image.get(&id)) {
+        Some(state) if state.is_busy() => state,
+        _ => global,
+    }
+}
+
 /// Текст полосы автоанализа: «autoanalyze done / total» — только реальные числа.
 fn autoanalyze_detail(done: usize, total: usize) -> String {
     format!("autoanalyze {done} / {total}")
 }
 
-fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
+pub(crate) fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     if let Some(LoadState::Ready(rows)) = view.functions_of(image_id) {
         for row in rows {
@@ -4006,10 +3960,6 @@ fn names_va(view: &ViewState, image_id: u64) -> BTreeMap<u64, String> {
 fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     let pdb = image.with_extension("pdb");
     pdb.is_file().then_some(pdb)
-}
-
-fn bits_label(bits: u32) -> String {
-    if bits == 0 { String::new() } else { format!("x{bits}") }
 }
 
 fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
@@ -4047,7 +3997,6 @@ mod tests {
         assert!(!app.console_open);
         assert!(!app.confirm.open);
         assert!(!app.c_open);
-        assert!(!app.c_minimized);
         assert!(
             crate::nav::NavVisibility::all().contains(&app.settings.application.nav_visibility)
         );
@@ -4067,25 +4016,20 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_paints_without_a_window() {
-        let mut app = App::new(|| {});
-        app.phase = Phase::Main;
-        app.settings_open = true;
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        assert!(app.settings_open);
-        assert_eq!(app.nav.selected, NavItem::Workspace);
-    }
-
-    #[test]
     fn classify_drop_vectre_always_opens() {
         assert_eq!(classify_drop(Path::new("foo.vectre"), true), DropAction::Open);
         assert_eq!(classify_drop(Path::new("foo.vectre"), false), DropAction::Open);
+    }
+
+    #[test]
+    fn loading_line_keeps_only_the_file_name_of_a_path() {
+        // Владелец: состояние загрузки печатало полный путь в две строки.
+        assert_eq!(loading_line(r"D:\GitHub\corpus\build\lua-x64-O2.exe"), "lua-x64-O2.exe");
+        assert_eq!(loading_line("/home/u/bin/lua.exe"), "lua.exe");
+        assert_eq!(loading_line("corpus/build/lua.exe"), "lua.exe");
+        assert_eq!(loading_line("12 functions"), "12 functions");
+        assert_eq!(loading_line("autoanalyze 0 / 3"), "autoanalyze 0 / 3");
+        assert_eq!(loading_line(""), "");
     }
 
     #[test]
@@ -4095,27 +4039,11 @@ mod tests {
     }
 
     #[test]
-    fn project_modal_paints_without_a_window() {
-        let mut app = App::new(|| {});
-        app.phase = Phase::Main;
-        app.project_open = true;
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        assert!(app.project_open);
-        assert_eq!(app.nav.selected, NavItem::Workspace);
-    }
-
-    #[test]
     fn a_superseded_snapshot_is_requested_again_when_the_user_returns() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let a = main_row();
         let b =
             crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
@@ -4147,7 +4075,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x3000]
             .iter()
@@ -4156,7 +4084,7 @@ mod tests {
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
 
         app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
-        let cur = app.analysis.current.as_ref().expect("autoanalyze is running");
+        let cur = app.strip_analysis().current.as_ref().expect("autoanalyze is running");
         assert_eq!(cur.detail, "autoanalyze 0 / 3");
         assert_eq!(cur.frac, 0.0);
 
@@ -4165,7 +4093,7 @@ mod tests {
             rva: 0x1000,
             snap: light_snapshot(),
         });
-        let cur = app.analysis.current.as_ref().expect("still running");
+        let cur = app.strip_analysis().current.as_ref().expect("still running");
         assert_eq!(cur.detail, "autoanalyze 1 / 3");
         assert!((cur.frac - 1.0 / 3.0).abs() < 1e-6, "{}", cur.frac);
 
@@ -4174,7 +4102,7 @@ mod tests {
             rva: Some(0x2000),
             err: "x".into(),
         });
-        let cur = app.analysis.current.as_ref().expect("still running");
+        let cur = app.strip_analysis().current.as_ref().expect("still running");
         assert_eq!(cur.detail, "autoanalyze 2 / 3", "a failure is finished work too");
 
         app.handle_msg(Msg::Snapshot {
@@ -4182,15 +4110,1016 @@ mod tests {
             rva: 0x3000,
             snap: light_snapshot(),
         });
-        assert!(app.analysis.current.is_none(), "all three done → strip finished");
+        assert!(app.strip_analysis().current.is_none(), "all three done → strip finished");
+        assert!(!app.wants_animation());
+    }
+
+    fn six_rows() -> Vec<crate::view::FunctionRow> {
+        let base = 0x1400_0000;
+        (1..=6u64)
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
+            .collect()
+    }
+
+    fn inflight_of(app: &App, image_id: u64) -> usize {
+        app.autoanalyze_inflight.iter().filter(|(img, _)| *img == image_id).count()
+    }
+
+    fn queued_of(app: &App, image_id: u64) -> usize {
+        app.autoanalyze.get(&image_id).map_or(0, |s| s.queue.len())
     }
 
     #[test]
-    fn a_section_click_goes_to_its_first_function_and_never_opens_hex() {
+    fn autoanalyze_of_the_first_image_survives_a_second_open() {
+        // Владелец 2026-09-18: второй модуль, брошенный без проекта, заменял
+        // первый, и его анализ пропадал.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(a);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.set_functions(a, six_rows(), None);
+        app.enqueue_autoanalyze(a);
+        assert_eq!(inflight_of(&app, a), 4);
+        assert_eq!(queued_of(&app, a), 2);
+
+        let b = scratch_tab_id("b.exe", crate::SCRATCH_ID_BASE | 2);
+        app.handle_msg(Msg::OpenedScratch { image: b.clone() });
+        assert_eq!(app.view.images().len(), 2, "two tabs");
+        assert_eq!(app.view.current_tab(), Some(b.image_id), "the new sample is selected");
+        assert_eq!(inflight_of(&app, a), 4, "A's in-flight jobs are not forgotten");
+        assert_eq!(queued_of(&app, a), 2, "A's queue is not cleared");
+        assert!(app.image_analysis[&a].is_busy(), "A's progress state is still running");
+
+        // A's snapshots keep landing, are counted and refill the window.
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(matches!(app.view.snapshot_of(a, 0x1000), Some(LoadState::Ready(_))));
+        assert_eq!(app.autoanalyze[&a].done, 1);
+        assert_eq!(app.image_analysis[&a].current.as_ref().unwrap().detail, "autoanalyze 1 / 6");
+        assert_eq!(inflight_of(&app, a), 4);
+        assert_eq!(queued_of(&app, a), 1);
+        assert_eq!(app.aa_progress(a), Some((1, 6)), "the tab dot tip of the background tab");
+        assert_eq!(app.aa_progress(b.image_id), None);
+
+        // The same file dropped again: its tab is selected, nothing restarts.
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
+        assert_eq!(app.view.images().len(), 2, "no duplicate tab");
+        assert_eq!(app.view.current_tab(), Some(a));
+        assert_eq!(inflight_of(&app, a), 4);
+        assert_eq!(queued_of(&app, a), 1);
+        assert_eq!(app.autoanalyze[&a].done, 1);
+    }
+
+    #[test]
+    fn kick_autoanalyze_serves_the_current_tab_first_and_pauses_per_image() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.analysis_unlocked.extend([a, b]);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.set_functions(a, six_rows(), None);
+        app.view.set_functions(b, six_rows()[..3].to_vec(), None);
+        assert_eq!(app.view.current_tab(), Some(b));
+
+        app.enqueue_autoanalyze(a);
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (4, 2), "A fills the window");
+        app.enqueue_autoanalyze(b);
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 3), "no slot free for B");
+
+        // A slot frees: the current tab (B) is served before A's remaining queue.
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2));
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 2));
+
+        // Pause is per image: B paused, A keeps flowing even while B is current.
+        app.set_autoanalyze_paused(b, true);
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "B sends nothing");
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 1), "A took the slot");
+        assert!(app.autoanalyze[&b].paused && !app.autoanalyze[&a].paused);
+
+        // Resume B: it refills the window first again.
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x3000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 0));
+        app.set_autoanalyze_paused(b, false);
+        assert_eq!(app.autoanalyze_inflight.len(), 4, "the window is full again");
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "…but B had no free slot");
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x4000, snap: light_snapshot() });
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (2, 1));
+
+        // Switching to A does not change which jobs are already out.
+        assert!(app.view.select_tab(a));
+        for rva in [0x5000u64, 0x6000] {
+            app.handle_msg(Msg::Snapshot { image_id: a, rva, snap: light_snapshot() });
+        }
+        assert_eq!(inflight_of(&app, a), 0);
+        assert!(!app.image_analysis[&a].is_busy(), "A is done → its strip finished");
+        assert!(app.image_analysis[&b].is_busy(), "B still runs");
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (3, 0));
+    }
+
+    #[test]
+    fn autoanalysis_completion_plays_the_cue_once_per_image() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        let c = crate::SCRATCH_ID_BASE | 3;
+        app.analysis_unlocked.extend([a, b, c]);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.add_scratch(scratch_tab_id("c.exe", c));
+        app.view.set_functions(a, six_rows()[..2].to_vec(), None);
+        app.view.set_functions(b, six_rows(), None);
+        app.view.set_functions(c, Vec::new(), None);
+        let played = |app: &App| app.sound.played.clone();
+
+        // A: two light snapshots drain the run → exactly one cue, in the UI language.
+        app.enqueue_autoanalyze(a);
+        assert!(played(&app).is_empty(), "enqueue alone is not a completion");
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(played(&app).is_empty(), "1 / 2 is not a completion");
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        assert_eq!(played(&app), vec![(Cue::AutoanalysisComplete, Locale::Ru)]);
+
+        // An interactive snapshot of A after the run settles the strip again
+        // (Progress begins a Snapshot task) — the cue of that run is spent.
+        app.handle_msg(Msg::Progress {
+            task: crate::analysis::AnalysisTask::Snapshot { image_id: a },
+            phase: crate::analysis::AnalysisPhase::Cfg,
+            frac: Some(0.5),
+            detail: "cfg 0x140001000".into(),
+        });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(!app.image_analysis[&a].is_busy(), "the interactive strip settled");
+        assert_eq!(played(&app).len(), 1, "a settle after the run does not replay the cue");
+
+        // B: pause with work still queued is not a completion; the resumed
+        // run drains → B's own cue, in the language of that moment.
+        app.settings.application.language = Locale::En;
+        app.enqueue_autoanalyze(b);
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (4, 2));
+        app.set_autoanalyze_paused(b, true);
+        for rva in [0x1000u64, 0x2000, 0x3000, 0x4000] {
+            app.handle_msg(Msg::Snapshot { image_id: b, rva, snap: light_snapshot() });
+        }
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 2), "paused: nothing sent");
+        assert!(app.image_analysis[&b].is_busy(), "B's strip stays up while paused");
+        assert_eq!(played(&app).len(), 1, "a pause is not a completion");
+        app.set_autoanalyze_paused(b, false);
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x5000, snap: light_snapshot() });
+        assert_eq!(played(&app).len(), 1, "5 / 6 is not a completion");
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x6000, snap: light_snapshot() });
+        assert_eq!(
+            played(&app),
+            vec![(Cue::AutoanalysisComplete, Locale::Ru), (Cue::AutoanalysisComplete, Locale::En)]
+        );
+
+        // C: nothing to analyze → no run → no cue, even when an interactive
+        // snapshot later settles its strip.
+        app.enqueue_autoanalyze(c);
+        app.handle_msg(Msg::Progress {
+            task: crate::analysis::AnalysisTask::Snapshot { image_id: c },
+            phase: crate::analysis::AnalysisPhase::Cfg,
+            frac: None,
+            detail: "cfg 0x140001000".into(),
+        });
+        app.handle_msg(Msg::Snapshot { image_id: c, rva: 0x1000, snap: light_snapshot() });
+        assert!(!app.image_analysis[&c].is_busy());
+        assert_eq!(played(&app).len(), 2, "an empty queue is not a completion");
+
+        // A second run of A is a new completion.
+        app.enqueue_autoanalyze(a);
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot() });
+        assert_eq!(played(&app).len(), 3, "each run of an image cues once");
+    }
+
+    #[test]
+    fn the_strip_shows_the_current_tabs_analysis_and_a_dot_marks_the_busy_background_tab() {
+        let mut app = shell_app();
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.analysis_unlocked.insert(b);
+        app.view.set_functions(a, six_rows(), None);
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.set_functions(b, vec![main_row()], None);
+        app.enqueue_autoanalyze(a);
+        // Frames below poll the real worker, which fails the unknown image's
+        // jobs at once; pausing A keeps its queue (and the dot) in place.
+        app.set_autoanalyze_paused(a, true);
+        assert_eq!(app.view.current_tab(), Some(b));
+        assert!(!app.strip_analysis().is_busy(), "B is idle: the strip shows B's navigator");
+        assert!(app.wants_animation(), "…but the app still animates A's progress");
+
+        // `egui_tabs::TabControl` рисует точку-статус через `circle_filled`,
+        // а не текстовым `•` — так что раньше тест ловил именно наш глиф;
+        // после A13 достоверная проверка — состояние `SampleTabs::is_busy`,
+        // которое `sync` (внутри `App::ui`) выставляет ровно для фоновых
+        // автоанализирующих вкладок. Один кадр — прогоним, чтобы sync
+        // случился (`shapes_of` заодно вытянет texture-deltas).
+        let ctx = shell_ctx();
+        let _ = shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }));
+        assert!(app.sample_tabs.is_busy(a), "A's tab carries the busy dot while B is current");
+        assert!(!app.sample_tabs.is_busy(b), "B is current — its progress is on the strip, no dot");
+
+        assert!(app.view.select_tab(a));
+        assert!(app.strip_analysis().is_busy(), "A is current: its autoanalyze is on the strip");
+        let detail = app.strip_analysis().current.as_ref().unwrap().detail.clone();
+        assert!(
+            detail.starts_with("autoanalyze ") && detail.ends_with(" / 6"),
+            "the strip shows A's own counter: {detail}"
+        );
+        let _ = shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }));
+        assert!(!app.sample_tabs.is_busy(a), "A is current now — progress on strip, no dot");
+    }
+
+    #[test]
+    fn closing_a_tab_forgets_its_autoanalyze_and_opening_a_project_keeps_scratch_runs() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        app.analysis_unlocked.insert(a);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.set_functions(a, six_rows(), None);
+        app.enqueue_autoanalyze(a);
+        assert_eq!(inflight_of(&app, a), 4);
+
+        app.handle_msg(Msg::OpenedProject {
+            path: PathBuf::from("foo.vectre"),
+            images: Vec::new(),
+            overlay: BTreeMap::new(),
+            comments: BTreeMap::new(),
+        });
+        assert_eq!(app.view.project_path(), Some(Path::new("foo.vectre")));
+        assert_eq!(app.view.images().len(), 1, "the scratch tab survives the project open");
+        assert!(app.analysis_unlocked.contains(&a));
+        assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (4, 2));
+
+        app.close_sample_tab(a);
+        assert!(app.view.images().is_empty());
+        assert!(!app.autoanalyze.contains_key(&a));
+        assert_eq!(app.autoanalyze_inflight.len(), 0);
+        assert!(!app.image_analysis.contains_key(&a));
+        assert!(!app.image_entry.contains_key(&a));
+
+        // The closed tab's last jobs still answer: none of them may create
+        // state for it — no rows, no snapshot slot, no strip entry.
+        let version = app.view.snapshots_version();
+        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot() });
+        assert!(!app.wants_animation(), "a late reply for a closed tab starts nothing");
+        app.handle_msg(Msg::Progress {
+            task: crate::analysis::AnalysisTask::Snapshot { image_id: a },
+            phase: crate::analysis::AnalysisPhase::Cfg,
+            frac: Some(0.5),
+            detail: "cfg 0x140001000".into(),
+        });
+        assert!(!app.wants_animation(), "…and neither does a late progress report");
+        app.handle_msg(Msg::Functions {
+            image_id: a,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            rows: six_rows(),
+        });
+        app.handle_msg(Msg::Failed { image_id: a, rva: None, err: "late".into() });
+        app.handle_msg(Msg::Failed { image_id: a, rva: Some(0x2000), err: "late".into() });
+        assert!(app.view.functions_of(a).is_none(), "a late function list creates no rows");
+        assert!(app.view.snapshot_of(a, 0x1000).is_none(), "a late snapshot is dropped");
+        assert!(app.view.snapshot_of(a, 0x2000).is_none(), "a late failure is dropped");
+        assert_eq!(app.view.snapshots_version(), version, "the map version is untouched");
+        assert!(!app.image_analysis.contains_key(&a));
+        assert!(!app.image_entry.contains_key(&a));
+        assert!(!app.wants_animation());
+    }
+
+    #[test]
+    fn re_dropping_an_open_file_does_not_hash_it_again() {
+        // The worker just hashed the file to make its id: that digest proves
+        // the tab, so the UI thread must not read and SHA-256 it once more
+        // (here the path does not even exist — a re-read would warn).
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let digest = [0xabu8; 32];
+        let a = crate::view::scratch_image_id(&digest);
+        let mut tab = scratch_tab_id("no-such-a.exe", a);
+        tab.sha256 = digest;
+        app.analysis_unlocked.insert(a);
+        app.view.add_scratch(tab.clone());
+        app.view.add_scratch(scratch_tab_id("b.exe", crate::SCRATCH_ID_BASE | 2));
+
+        app.handle_msg(Msg::OpenedScratch { image: tab });
+        assert_eq!(app.view.current_tab(), Some(a), "its tab is selected");
+        assert_eq!(app.view.images().len(), 2);
+        assert!(app.checksum_warning.is_none(), "the fresh digest proves the file: no re-read");
+        assert!(app.toasts.is_empty(), "…so no «could not read» warning either");
+    }
+
+    /// Two real samples, opened one after the other without a project, both
+    /// end with every function analyzed — the headless twin of the manual
+    /// «open lua, then drop calls» check.
+    #[test]
+    fn two_real_samples_analyze_side_by_side_without_a_project() {
+        let build = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
+        let first = build.join("calls-x64-Od.exe");
+        let second = build.join("cond-x64-Od.exe");
+        if !first.is_file() || !second.is_file() {
+            eprintln!("skipping: corpus not built");
+            return;
+        }
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let pump = |app: &mut App, until: &dyn Fn(&App) -> bool| {
+            while !until(app) {
+                assert!(Instant::now() < deadline, "timed out waiting for the worker");
+                app.poll_worker();
+                app.request_missing();
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let open = |app: &mut App, path: &Path| -> u64 {
+            let before: Vec<u64> = app.view.images().iter().map(|i| i.image_id).collect();
+            app.queue_open(path.to_path_buf());
+            pump(app, &|app| app.sample_offer.is_some());
+            let id = app.view.current_tab().expect("the new tab is current");
+            assert!(!before.contains(&id));
+            assert!(crate::view::is_scratch(id));
+            app.dismiss_sample_offer(true);
+            pump(app, &|app| app.view.functions_final(id) && app.autoanalyze.contains_key(&id));
+            id
+        };
+        let a = open(&mut app, &first);
+        let b = open(&mut app, &second);
+        assert_ne!(a, b);
+        assert_eq!(app.view.images().len(), 2, "both samples stay open");
+        pump(&mut app, &|app| !app.aa_active(a) && !app.aa_active(b));
+        for id in [a, b] {
+            let LoadState::Ready(rows) = app.view.functions_of(id).cloned().unwrap() else {
+                panic!("functions of {id:#x}");
+            };
+            assert!(!rows.is_empty());
+            assert_eq!(app.analyzed_count(id), rows.len(), "Functions [N/N] for {id:#x}");
+            assert!(!app.image_analysis.get(&id).is_some_and(AnalysisState::is_busy));
+        }
+        assert!(app.view.select_tab(a));
+        assert!(app.view.current_rva().is_some(), "each tab keeps its own position");
+        assert!(app.view.select_tab(b));
+        assert!(app.view.current_rva().is_some());
+
+        // Closing a tab releases the worker's slot for it; the other stays.
+        assert!(app.worker.is_open(a) && app.worker.is_open(b));
+        app.close_sample_tab(a);
+        pump(&mut app, &|app| !app.worker.is_open(a));
+        assert!(app.worker.is_open(b), "the open tab keeps its database");
+        assert_eq!(app.view.images().len(), 1);
+    }
+
+    /// Тексты всех `Shape::Text` кадра.
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Один кадр каркаса; фигуры — для проверок.
+    fn frame(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape> {
+        shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }))
+    }
+
+    fn functions_table(app: &App) -> &egui_vtable::TableState {
+        &app.tables.get(&crate::SCRATCH_IMAGE_ID).expect("per-image table state").functions
+    }
+
+    /// Адрес, который приложение запросило у листинга и который ещё не
+    /// забрал кадр: так проверяется переход, не дожидаясь отрисовки виджета.
+    fn pending_goto(app: &App) -> Option<u64> {
+        app.tables.get(&crate::SCRATCH_IMAGE_ID)?.pending_goto
+    }
+
+    /// `TableEvents` теперь `#[non_exhaustive]` — литерал с полем и
+    /// `..Default::default()` из внешнего крейта запрещён. Хелперы собирают
+    /// одно событие поверх пустого дефолта.
+    fn ev_click(n: usize) -> TableEvents {
+        let mut e = TableEvents::default();
+        e.clicked = Some(n);
+        e
+    }
+    fn ev_activate(n: usize) -> TableEvents {
+        let mut e = TableEvents::default();
+        e.activated = Some(n);
+        e
+    }
+    fn ev_double(n: usize) -> TableEvents {
+        let mut e = TableEvents::default();
+        e.double_clicked = Some(n);
+        e
+    }
+
+    #[test]
+    fn the_functions_table_takes_its_filter_and_sort_from_the_per_image_state() {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        let base = 0x1400_0000;
+        app.view.set_functions(
+            crate::SCRATCH_IMAGE_ID,
+            vec![
+                crate::view::FunctionRow::folded(base + 0x2000, base, Some("b"), None, None),
+                crate::view::FunctionRow::folded(base + 0x1000, base, Some("a"), None, None),
+            ],
+            None,
+        );
+        app.function_filter = "  A ".into();
+        let ctx = shell_ctx();
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        let table = functions_table(&app);
+        assert_eq!(table.filter(), "a", "the widget gets the normalized filter");
+        assert_eq!(table.sort(), Some((crate::vtable::FN_COL_START, true)), "by Start by default");
+        assert!(texts.iter().any(|t| t == "a"), "'A' matches the row named 'a': {texts:?}");
+        assert!(!texts.iter().any(|t| t == "b"), "…and hides 'b': {texts:?}");
+        // Разрядность — вкладки (64), не догадка по адресам ниже 4 GiB.
+        assert!(texts.iter().any(|t| t == "0000000014001000"), "16-digit VA: {texts:?}");
+    }
+
+    #[test]
+    fn changing_the_sort_does_not_bump_the_functions_version() {
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let version = app.view.functions_version(crate::SCRATCH_IMAGE_ID);
+        let sort = Some((crate::vtable::FN_COL_NAME, false));
+        app.tables.get_mut(&crate::SCRATCH_IMAGE_ID).unwrap().functions.set_sort(sort);
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(app.view.functions_version(crate::SCRATCH_IMAGE_ID), version);
+        assert_eq!(functions_table(&app).sort(), sort, "the sort lives in the table state");
+    }
+
+    #[test]
+    fn the_table_selection_follows_select_function_and_a_row_click_selects_the_function() {
+        let mut app = shell_app();
+        let a = main_row();
+        let b =
+            crate::view::FunctionRow::folded(0x1400_2000, 0x1400_0000, Some("second"), None, None);
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone(), b.clone()], None);
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(app.view.current_rva(), Some(a.rva));
+        assert_eq!(functions_table(&app).selected().collect::<Vec<_>>(), vec![0]);
+
+        // Selection from outside the table (listing, navigator, search).
+        assert!(app.view.select_function(b.rva));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(functions_table(&app).selected().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(app.tables[&crate::SCRATCH_IMAGE_ID].synced_rva, Some(b.rva));
+
+        // A click through the events path: the function is selected and the
+        // listing goes to it; the sync mark moves with it (no scroll jump).
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.handle_function_events(id, &ev_click(0));
+        assert_eq!(app.view.current_rva(), Some(a.rva));
+        assert_eq!(pending_goto(&app), Some(a.addr));
+        assert_eq!(app.tables[&id].synced_rva, Some(a.rva));
+        assert!(app.rename.is_none());
+
+        // Enter does the same as a click.
+        app.handle_function_events(id, &ev_activate(1));
+        assert_eq!(app.view.current_rva(), Some(b.rva));
+        assert_eq!(pending_goto(&app), Some(b.addr));
+
+        // A double click opens the rename dialog on that function.
+        app.handle_function_events(id, &ev_double(0));
+        let r = app.rename.as_ref().expect("rename dialog");
+        assert_eq!((r.rva, r.text.as_str()), (a.rva, "main"));
+    }
+
+    #[test]
+    fn the_functions_table_stays_put_while_snapshots_arrive() {
+        // Autoanalyze lands one snapshot at a time; the table must neither
+        // re-sort nor drift: the selected first function stays painted at
+        // the top frame after frame, without any input.
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (0..200u64)
+            .map(|i| {
+                crate::view::FunctionRow::folded(
+                    base + 0x1000 + i * 0x40,
+                    base,
+                    Some(&format!("f_{i:03}")),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        app.view.set_functions(id, rows, None);
+        assert_eq!(app.view.current_rva(), Some(0x1000));
+        let version = app.view.functions_version(id);
+        let ctx = shell_ctx();
+        for step in 0..6u64 {
+            let texts = painted_texts(&frame(&mut app, &ctx));
+            assert!(
+                texts.iter().any(|t| t == "f_000"),
+                "frame {step}: first row visible: {texts:?}"
+            );
+            assert!(!texts.iter().any(|t| t == "f_199"), "frame {step}: last row not visible");
+            for i in step * 10..step * 10 + 10 {
+                app.view.set_snapshot(id, 0x1000 + i * 0x40, light_snapshot());
+            }
+        }
+        assert_eq!(app.view.functions_version(id), version, "no snapshot bumped the key");
+    }
+
+    #[test]
+    fn a_segment_row_click_through_the_table_events_moves_the_listing() {
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.sample_sections.insert(
+            id,
+            vec![
+                section(".text", 0x1400_1000, 0x1400_2000),
+                section(".rdata", 0x1400_5000, 0x1400_6000),
+            ],
+        );
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let segments = |app: &App| app.tables[&id].segments.selected().collect::<Vec<_>>();
+        assert_eq!(segments(&app), vec![0], "the current function is in .text");
+
+        // Click on `.rdata` (no functions): the listing goes to its start,
+        // the selected row follows the listing position on the next frame.
+        app.handle_segment_events(id, &ev_click(1));
+        assert_eq!(pending_goto(&app), Some(0x1400_5000));
+        assert_eq!(app.view.highlighted_listing_addrs(), &[0x1400_5000]);
+        assert!(!app.hex_open);
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![1]);
+
+        // Enter on `.text`: back to its first function.
+        app.handle_segment_events(id, &ev_activate(0));
+        assert_eq!(pending_goto(&app), Some(0x1400_1000));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![0]);
+    }
+
+    #[test]
+    fn clicking_the_current_function_brings_the_segments_selection_back_to_its_segment() {
+        // После клика по сегменту данных функция осталась текущей; клик (или
+        // Enter) по ней в Функциях ставит позицию листинга на её старт — как
+        // `jump_to_section` — и Сегменты снова показывают `.text`.
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.sample_sections.insert(
+            id,
+            vec![
+                section(".text", 0x1400_1000, 0x1400_2000),
+                section(".rdata", 0x1400_5000, 0x1400_6000),
+            ],
+        );
+        let ctx = shell_ctx();
+        let segments = |app: &App| app.tables[&id].segments.selected().collect::<Vec<_>>();
+        let _ = frame(&mut app, &ctx);
+        app.handle_segment_events(id, &ev_click(1));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![1]);
+        assert_eq!(app.view.current_rva(), Some(main_row().rva), "still the current function");
+
+        app.handle_function_events(id, &ev_click(0));
+        assert_eq!(app.view.highlighted_listing_addrs(), &[main_row().addr]);
+        assert_eq!(pending_goto(&app), Some(main_row().addr));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![0], "the listing position is back in .text");
+
+        app.handle_segment_events(id, &ev_click(1));
+        app.handle_function_events(id, &ev_activate(0));
+        let _ = frame(&mut app, &ctx);
+        assert_eq!(segments(&app), vec![0], "Enter does the same");
+    }
+
+    #[test]
+    fn clearing_the_filter_scrolls_the_table_back_to_the_selected_function() {
+        // Выбранная функция отфильтрована — `scroll_to_row` уходит впустую;
+        // после снятия фильтра таблица должна снова подъехать к ней, а не
+        // остаться на нулевой прокрутке, куда её прижал короткий список.
+        let mut app = shell_app();
+        let id = crate::SCRATCH_IMAGE_ID;
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (0..200u64)
+            .map(|i| {
+                crate::view::FunctionRow::folded(
+                    base + 0x1000 + i * 0x40,
+                    base,
+                    Some(&format!("f_{i:03}")),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        app.view.set_functions(id, rows, None);
+        assert!(app.view.select_function(0x1000 + 150 * 0x40));
+        let ctx = shell_ctx();
+        let visible = |texts: &[String], name: &str| texts.iter().any(|t| t == name);
+
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        assert!(visible(&texts, "f_150") && !visible(&texts, "f_000"), "centred on f_150");
+
+        app.function_filter = "f_00".into();
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        assert!(visible(&texts, "f_000") && !visible(&texts, "f_150"), "f_150 filtered out");
+
+        app.function_filter.clear();
+        let texts = painted_texts(&frame(&mut app, &ctx));
+        assert!(
+            visible(&texts, "f_150") && !visible(&texts, "f_000"),
+            "back at the selected function after the filter is cleared: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_functions_name_column_never_collapses_in_the_default_left_column() {
+        // Владелец: в панели 260 px три правые колонки съедали всю ширину, и
+        // «Имя» схлопывалась в ноль — имён не видно. Теперь колонка по
+        // умолчанию 400 px, а «Имя» не уже 140 px: имя первой строки рисуется
+        // целиком (без «…») левее колонки «Старт».
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let shapes = frame(&mut app, &ctx);
+        let start_x = header_x(&shapes, app.locale().t(Key::ColStart));
+        let names: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "main" => {
+                    Some(s.shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names.iter().any(|r| r.width() > 0.0 && r.right() < start_x),
+            "the name 'main' is painted whole in the Name column, left of Start at {start_x}: {names:?}"
+        );
+    }
+
+    /// Приложение с одной функцией `main` в scratch-образе: каркас анализа
+    /// рисуется целиком — колонка, зазор, контент.
+    fn shell_app() -> App {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
+        app
+    }
+
+    fn shell_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        ctx
+    }
+
+    const SCREEN: egui::Rect =
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1200.0, 800.0));
+
+    fn screen_input() -> egui::RawInput {
+        egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() }
+    }
+
+    /// Фигуры кадра — и сразу отпустить `FullOutput`: красный assert при
+    /// живом `out` уронил бы debug_assert в Drop `TexturesDelta` и убил бы
+    /// весь тестовый бинарник, а не один тест.
+    fn shapes_of(mut out: egui::FullOutput) -> Vec<egui::epaint::ClippedShape> {
+        let shapes = std::mem::take(&mut out.shapes);
+        out.drop_without_applying_deltas();
+        shapes
+    }
+
+    /// Рамки блоков — Сегменты, Функции, контент, в этом порядке: высокие
+    /// прямоугольники с обводкой правее рейла (чипы и поле поиска — по
+    /// 20 px, рейл — у самого левого края окна).
+    fn painted_boxes(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> (egui::Rect, egui::Rect, egui::Rect) {
+        let mut boxes: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width > 0.0 && r.rect.height() >= 100.0 && r.rect.left() >= 1.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.left().total_cmp(&b.left()).then(a.top().total_cmp(&b.top())));
+        assert_eq!(boxes.len(), 3, "Segments, Functions and the content box: {boxes:?}");
+        assert!((boxes[0].left() - boxes[1].left()).abs() <= 0.5, "{boxes:?}");
+        assert!(boxes[0].top() < boxes[1].top(), "{boxes:?}");
+        (boxes[0], boxes[1], boxes[2])
+    }
+
+    #[test]
+    fn the_left_column_and_the_content_are_separated_by_the_gap_with_the_grip_inside() {
+        // Владелец: вертикальный сплиттер — такой же, как горизонтальный
+        // между блоками: от рамок колонки до рамки контента ровно `LEFT_GAP`,
+        // в зазоре ничего, кроме грипа «⋮» по центру высоты. Всё — по
+        // нарисованным фигурам, не по геометрии панели.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }));
+        let (segments, functions, content) = painted_boxes(&shapes);
+        let gap = f32::from(LEFT_GAP);
+        let column_right = segments.right().max(functions.right());
+        let gap_rect = egui::Rect::from_min_max(
+            egui::pos2(column_right, segments.top()),
+            egui::pos2(content.left(), functions.bottom()),
+        );
+        // Внутренность зазора — без его собственных рёбер, на которых
+        // лежат рамки блоков и заливки панелей.
+        let interior = gap_rect.shrink2(egui::vec2(0.5, 0.0));
+        let intruders: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.intersects(interior) => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let mut dots: Vec<egui::Pos2> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c)
+                    if gap_rect.contains_rect(s.shape.visual_bounding_rect()) =>
+                {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            (content.left() - column_right - gap).abs() <= 0.5,
+            "{segments:?} {functions:?} | {content:?}"
+        );
+        assert!(intruders.is_empty(), "rects inside the gap {gap_rect:?}: {intruders:?}");
+        assert_eq!(dots.len(), 3, "three grip dots inside the gap {gap_rect:?}: {dots:?}");
+        dots.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let x = gap_rect.center().x;
+        assert!(dots.iter().all(|c| (c.x - x).abs() <= 0.5), "vertical, centred: {dots:?}");
+        assert!((dots[1].y - gap_rect.center().y).abs() <= 0.5, "mid-height: {dots:?}");
+        assert_eq!(dots[1].y - dots[0].y, crate::shell::GRIP_STEP);
+        assert_eq!(dots[2].y - dots[1].y, crate::shell::GRIP_STEP);
+    }
+
+    #[test]
+    fn the_content_box_is_framed_level_with_the_left_boxes() {
+        // Макет: контент — такой же блок в рамке 1 px, верх вровень с верхом
+        // «Сегментов», низ — с низом «Функций», от колонки — зазор с грипом,
+        // 6 px до правого края окна; линии на рёбрах рамки не двоятся.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+            let _ = app.ui(ui);
+        }));
+        let (segments, functions, content) = painted_boxes(&shapes);
+        let tall_vlines: Vec<f32> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if points[0].x == points[1].x && (points[0].y - points[1].y).abs() > 100.0 =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            (content.top() - segments.top()).abs() <= 0.5,
+            "level tops: {segments:?} {content:?}"
+        );
+        assert!(
+            (content.bottom() - functions.bottom()).abs() <= 0.5,
+            "level bottoms: {functions:?} {content:?}"
+        );
+        let column_right = segments.right().max(functions.right());
+        assert!((content.left() - column_right - f32::from(LEFT_GAP)).abs() <= 0.5, "{content:?}");
+        assert!(
+            (content.right() - (SCREEN.right() - f32::from(LEFT_PAD))).abs() <= 0.5,
+            "{content:?}"
+        );
+        for x in tall_vlines {
+            assert!(
+                (x - content.left()).abs() > 1.5 && (x - content.right()).abs() > 1.5,
+                "a line at x={x} doubles the content frame {content:?}"
+            );
+        }
+    }
+
+    fn section(name: &str, start: u64, end: u64) -> crate::sample_probe::SectionInfo {
+        crate::sample_probe::SectionInfo { name: name.into(), start, end }
+    }
+
+    /// Текст заголовка колонки `label` в кадре: левый край его галереи.
+    fn header_x(shapes: &[egui::epaint::ClippedShape], label: &str) -> f32 {
+        shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos.x),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label:?} painted"))
+    }
+
+    #[test]
+    fn the_functions_header_is_name_and_start_without_a_length_column() {
+        // A11 (владелец: «от Длины особо толку нет»): в блоке Функций —
+        // заголовки Имя и Старт, ни «Длина» / «Length», ни «—» неизвестной
+        // длины; сортировка по умолчанию по-прежнему по Старту.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let loc = app.locale();
+        let texts = painted_texts(&shapes_of(ctx.run_ui(screen_input(), |ui| {
+            ui.set_max_width(540.0);
+            app.functions(ui);
+        })));
+        assert!(texts.iter().any(|t| t == loc.t(Key::ColName)), "Name header: {texts:?}");
+        assert!(texts.iter().any(|t| t == loc.t(Key::ColStart)), "Start header: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Длина" || t == "Length"), "no Length: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "—"), "no unknown-length dash: {texts:?}");
+        assert!(texts.iter().any(|t| t == "main"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "0000000014001000"), "{texts:?}");
+        assert_eq!(functions_table(&app).sort(), Some((crate::vtable::FN_COL_START, true)));
+    }
+
+    #[test]
+    fn the_name_column_stretches_and_the_numbers_sit_at_the_right_edge() {
+        // Спецификация: Имя тянется на остаток, Старт — по содержимому у
+        // правого края, текст выровнен вправо моноширинным —
+        // в обеих таблицах и с первого кадра (ширины считает painter, а не
+        // sizing pass).
+        // Вкладка 64-битная: 16 hex-цифр в обеих таблицах.
+        let mut app = shell_app();
+        app.sample_sections
+            .insert(crate::SCRATCH_IMAGE_ID, vec![section(".text", 0x1400_1000, 0x1400_3000)]);
+        let ctx = shell_ctx();
+        let loc = app.locale();
+        let (name, start) = (loc.t(Key::ColName), loc.t(Key::ColStart));
+        for pane in [0, 1] {
+            let shapes = shapes_of(ctx.run_ui(screen_input(), |ui| {
+                ui.set_max_width(540.0);
+                if pane == 0 { app.sections_pane(ui) } else { app.functions(ui) }
+            }));
+            let (name_x, start_x) = (header_x(&shapes, name), header_x(&shapes, start));
+            let va: Vec<(egui::Rect, egui::FontId)> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "0000000014001000" => Some((
+                        s.shape.visual_bounding_rect(),
+                        t.galley.job.sections[0].format.font_id.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert!(name_x < 20.0, "pane {pane}: Name header at the left edge: {name_x}");
+            assert!(
+                start_x > 300.0 && start_x < 540.0,
+                "pane {pane}: Start header in the right part of a 540 px box: {start_x}"
+            );
+            assert_eq!(va.len(), 1, "pane {pane}: one VA cell: {va:?}");
+            let (cell, font) = &va[0];
+            assert_eq!(font.family, egui::FontFamily::Monospace, "pane {pane}");
+            assert!(cell.right() > 400.0, "pane {pane}: VA right-aligned near the edge: {cell:?}");
+        }
+    }
+
+    #[test]
+    fn the_scrollbar_reserves_its_strip_instead_of_covering_the_last_column() {
+        // Владелец: полоса прокрутки рисовалась поверх последней колонки.
+        // Полоса — не плавающая: таблица отдаёт ей место справа.
+        let mut app = shell_app();
+        let base = 0x1400_0000;
+        let rows: Vec<crate::view::FunctionRow> = (1..=200u64)
+            .map(|i| crate::view::FunctionRow::folded(base + i * 0x40, base, None, None, None))
+            .collect();
+        app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
+        let ctx = shell_ctx();
+        // Окно пониже — блок Функций ~300 px; три кадра с ходом времени, чтобы
+        // полоса появилась (её нужность известна с прошлого кадра) и
+        // анимация её ширины закончилась.
+        let input = |t: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 660.0),
+            )),
+            time: Some(t),
+            ..Default::default()
+        };
+        for t in 0..2 {
+            run_ui(&ctx, input(f64::from(t)), |ui| {
+                let _ = app.ui(ui);
+            });
+        }
+        let shapes = shapes_of(ctx.run_ui(input(2.0), |ui| {
+            let _ = app.ui(ui);
+        }));
+        let (_, functions, _) = painted_boxes(&shapes);
+        let body_top = functions.top() + crate::shell::PANEL_HEADER_H + 80.0;
+        let body: Vec<(egui::Rect, egui::Rect)> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.pos.y >= body_top
+                        && t.pos.y < functions.bottom()
+                        && t.pos.x > functions.left() =>
+                {
+                    Some((s.shape.visual_bounding_rect(), s.clip_rect))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!((250.0..=350.0).contains(&functions.height()), "a ~300 px box: {functions:?}");
+        assert!(body.len() >= 10, "body rows painted: {}", body.len());
+        let inner_right = functions.right() - 1.0;
+        // Полоса `egui-vtable` — своя колонка 10 px справа (`SCROLLBAR_W`,
+        // у крейта приватная).
+        let bar = 10.0;
+        for (text, clip) in &body {
+            assert!(text.right() <= inner_right - bar + 0.5, "text {text:?} under the bar");
+            assert!(
+                clip.right() <= inner_right - bar + 0.5,
+                "cell clip {clip:?} reaches under the bar (inner right {inner_right}, bar {bar})"
+            );
+        }
+    }
+
+    #[test]
+    fn va_width_comes_from_the_probe_or_the_farthest_segment_not_64_by_default() {
+        // Владелец: «Старт» печатал 16 цифр, пока образ грузился (bits ещё
+        // 0), и 8 после — ширина скакала. Разрядность — из пробы вкладки, а
+        // пока её нет — по самому дальнему концу сегмента.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.view.set_image_meta(crate::SCRATCH_IMAGE_ID, 0, 0);
+        app.sample_sections
+            .insert(crate::SCRATCH_IMAGE_ID, vec![section(".text", 0x40_1000, 0x41_0000)]);
+        assert_eq!(app.va_bits(), 32, "segments end below 4 GiB → 8 digits");
+        app.sample_sections
+            .insert(crate::SCRATCH_IMAGE_ID, vec![section(".text", 0x1_4000_1000, 0x1_4003_0000)]);
+        assert_eq!(app.va_bits(), 64, "a segment end past u32::MAX → 16 digits");
+
+        // Проба знает разрядность раньше списка функций: вкладка берёт её.
+        app.sample_sections.remove(&crate::SCRATCH_IMAGE_ID);
+        app.handle_msg(Msg::SampleProbed {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            probe: Ok(crate::sample_probe::SampleProbe {
+                path: PathBuf::from("foo.exe"),
+                name: "foo.exe".into(),
+                kind: ImageKind::Pe,
+                bits: 32,
+                base: 0x40_0000,
+                entry: None,
+                entry_rva: None,
+                size_of_image: 0,
+                file_size: 0,
+                timestamp: None,
+                subsystem: None,
+                sections: vec![section(".text", 0x40_1000, 0x41_0000)],
+                pdb: None,
+                version: Default::default(),
+                module_count: None,
+                captured_bytes: None,
+            }),
+        });
+        assert_eq!(app.view.current_image().map(|i| i.bits), Some(32));
+        assert_eq!(app.va_bits(), 32);
+        // Загрузка функций подтверждает: ширина та же, без скачка.
+        app.view.set_image_meta(crate::SCRATCH_IMAGE_ID, 32, 0x40_0000);
+        assert_eq!(app.va_bits(), 32);
+    }
+
+    #[test]
+    fn a_section_click_goes_to_its_first_function_or_to_its_start_and_never_opens_hex() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = [0x1000u64, 0x2000, 0x2800]
             .iter()
@@ -4202,12 +5131,17 @@ mod tests {
         // Секция начинается между функциями: идём к первой функции внутри неё.
         app.jump_to_section(base + 0x1800, base + 0x3000);
         assert_eq!(app.view.current_rva(), Some(0x2000));
+        assert_eq!(pending_goto(&app), Some(base + 0x2000));
         assert!(!app.hex_open, "a section jump never opens Hex");
 
-        // Секция без функций: выбор не меняется, статус называет причину, Hex закрыт.
+        // Секция без функций (`.rdata`, `.pdata`): листинг всё равно
+        // переходит к её началу — данные там есть; выбор функции не
+        // меняется, статуса нет, Hex закрыт.
         app.jump_to_section(base + 0x5000, base + 0x6000);
         assert_eq!(app.view.current_rva(), Some(0x2000));
-        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::NoFunctionsInSection));
+        assert_eq!(app.view.highlighted_listing_addrs(), &[base + 0x5000]);
+        assert_eq!(pending_goto(&app), Some(base + 0x5000));
+        assert_eq!(app.view.status(), None);
         assert!(!app.hex_open);
     }
 
@@ -4216,7 +5150,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
         let rva = main_row().rva;
         app.sample_sections.insert(
@@ -4228,7 +5162,7 @@ mod tests {
             }],
         );
         app.ensure_doc(crate::SCRATCH_IMAGE_ID);
-        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![]);
+        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![], vec![]);
         assert!(app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000));
 
         assert!(app.rename.is_none());
@@ -4258,33 +5192,30 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let base = 0x1400_0000;
         let rows: Vec<crate::view::FunctionRow> = (1..=6u64)
             .map(|i| crate::view::FunctionRow::folded(base + i * 0x1000, base, None, None, None))
             .collect();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, rows, None);
 
-        app.enqueue_autoanalyze(crate::SCRATCH_IMAGE_ID);
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.enqueue_autoanalyze(id);
         assert_eq!(app.autoanalyze_inflight.len(), 4, "MAX_INFLIGHT jobs go out at once");
-        assert_eq!(app.autoanalyze_queue.len(), 2);
+        assert_eq!(queued_of(&app, id), 2);
 
-        app.set_autoanalyze_paused(true);
-        app.handle_msg(Msg::Snapshot {
-            image_id: crate::SCRATCH_IMAGE_ID,
-            rva: 0x1000,
-            snap: light_snapshot(),
-        });
+        app.set_autoanalyze_paused(id, true);
+        app.handle_msg(Msg::Snapshot { image_id: id, rva: 0x1000, snap: light_snapshot() });
         assert_eq!(app.autoanalyze_inflight.len(), 3, "the reply is counted…");
-        assert_eq!(app.autoanalyze_queue.len(), 2, "…but nothing new is sent while paused");
+        assert_eq!(queued_of(&app, id), 2, "…but nothing new is sent while paused");
         assert!(
-            app.analysis.current.is_some(),
+            app.strip_analysis().current.is_some(),
             "the strip stays: work is not finished, only paused"
         );
 
-        app.set_autoanalyze_paused(false);
+        app.set_autoanalyze_paused(id, false);
         assert_eq!(app.autoanalyze_inflight.len(), 4, "resume refills the in-flight window");
-        assert_eq!(app.autoanalyze_queue.len(), 1);
+        assert_eq!(queued_of(&app, id), 1);
     }
 
     #[test]
@@ -4292,7 +5223,7 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         let a = main_row();
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![a.clone()], None);
         app.view.set_snapshot(crate::SCRATCH_IMAGE_ID, a.rva, light_snapshot());
@@ -4309,6 +5240,300 @@ mod tests {
         );
     }
 
+    /// Сколько раз кадр рисует `text`. Заголовок окна считается рядом с
+    /// одноимённым чипом полосы инструментов, поэтому сравнивают с кадром,
+    /// где окно закрыто, а не с нулём.
+    fn text_count(shapes: &[egui::epaint::ClippedShape], text: &str) -> usize {
+        painted_texts(shapes).iter().filter(|t| t.as_str() == text).count()
+    }
+
+    /// Все окна `App` с иконкой заголовка: `(заголовок, глиф)`. Граф и C
+    /// носят в заголовке текущую функцию (`shell_app` выбирает `main`).
+    fn tool_window_titles(app: &App) -> Vec<(String, &'static str)> {
+        let loc = app.locale();
+        let row = app.view.current_row().expect("shell_app selects main");
+        let of_function = |pane: &str| format!("{}:{:#x} - {}", row.name, row.addr, pane);
+        vec![
+            (loc.t(Key::ConsoleTitle).to_owned(), ICON_TERMINAL.codepoint),
+            (of_function(loc.t(Key::PaneGraph)), ICON_ACCOUNT_TREE.codepoint),
+            (of_function(loc.t(Key::PaneC)), ICON_CODE.codepoint),
+            (loc.t(Key::PaneHex).to_owned(), ICON_TAG.codepoint),
+            (loc.t(Key::XrefsHeader).to_owned(), ICON_ALT_ROUTE.codepoint),
+            (loc.t(Key::PaneImports).to_owned(), ICON_DOWNLOAD.codepoint),
+            (loc.t(Key::PaneExports).to_owned(), ICON_UPLOAD.codepoint),
+            (loc.t(Key::PaneLocalTypes).to_owned(), ICON_DATA_OBJECT.codepoint),
+            (loc.t(Key::SearchTitle).to_owned(), ICON_SEARCH.codepoint),
+            (loc.t(Key::RenameTitle).to_owned(), ICON_EDIT.codepoint),
+            (loc.t(Key::SettingsTitle).to_owned(), ICON_SETTINGS.codepoint),
+        ]
+    }
+
+    fn set_all_tool_windows(app: &mut App, open: bool) {
+        app.settings_open = open;
+        app.console_open = open;
+        app.graph_open = open;
+        app.c_open = open;
+        app.hex_open = open;
+        app.xrefs_open = open;
+        app.imports_open = open;
+        app.exports_open = open;
+        app.types_open = open;
+        app.search_open = open;
+        app.rename = open.then(|| RenameState {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            rva: main_row().rva,
+            text: "main".into(),
+        });
+    }
+
+    #[test]
+    fn tool_windows_paint_icon_and_title_only_while_open() {
+        // Каждое окно — на `egui_window::WindowPanel`: в заголовке глиф
+        // Material и текст `Key::*Title`; с опущенным флагом окно не
+        // рисуется вовсе, и флаг после кадра не трогается.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let closed = frame(&mut app, &ctx);
+        set_all_tool_windows(&mut app, true);
+        // Первый кадр новой `Area` у egui — sizing pass с невидимым
+        // painter'ом (`area.rs`: `sizing_pass = state.is_none()`); фигуры
+        // берут со второго.
+        let _ = frame(&mut app, &ctx);
+        let open = frame(&mut app, &ctx);
+        let titles = tool_window_titles(&app);
+        for (title, icon) in &titles {
+            assert_eq!(
+                text_count(&open, title),
+                text_count(&closed, title) + 1,
+                "title {title:?} is painted once more while the window is open"
+            );
+            assert_eq!(
+                text_count(&open, icon),
+                text_count(&closed, icon) + 1,
+                "the icon of {title:?} is painted in its title bar"
+            );
+        }
+        assert!(app.console_open && app.graph_open && app.c_open && app.hex_open);
+        assert!(app.xrefs_open && app.imports_open && app.exports_open && app.types_open);
+        assert!(app.search_open && app.rename.is_some() && app.settings_open);
+
+        set_all_tool_windows(&mut app, false);
+        let closed_again = frame(&mut app, &ctx);
+        for (title, icon) in &titles {
+            assert_eq!(text_count(&closed_again, title), text_count(&closed, title), "{title:?}");
+            assert_eq!(text_count(&closed_again, icon), text_count(&closed, icon), "{title:?}");
+        }
+    }
+
+    /// Кадр с клавишей `key` (без модификаторов).
+    fn key_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        key: egui::Key,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(SCREEN),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        shapes_of(ctx.run_ui(input, |ui| {
+            let _ = app.ui(ui);
+        }))
+    }
+
+    #[test]
+    fn settings_window_paints_its_tabs_and_closes_via_the_flag() {
+        // «Настройки» — окно на `egui_window` (иконка ICON_SETTINGS, заголовок
+        // `Key::SettingsTitle`), не модалка: вкладки Программа / Проекты / MCP
+        // внутри, опущенный флаг убирает окно, Esc его не трогает.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let ctx = shell_ctx();
+        let closed = frame(&mut app, &ctx);
+        app.settings_open = true;
+        let _ = frame(&mut app, &ctx);
+        let open = frame(&mut app, &ctx);
+        let loc = app.locale();
+        let title = loc.t(Key::SettingsTitle);
+        assert_eq!(text_count(&open, title), text_count(&closed, title) + 1);
+        let icon = ICON_SETTINGS.codepoint;
+        assert_eq!(text_count(&open, icon), text_count(&closed, icon) + 1, "icon in the title bar");
+        for key in [Key::SettingsTabProgram, Key::SettingsTabProjects, Key::SettingsMcp] {
+            let tab = loc.t(key);
+            assert_eq!(text_count(&open, tab), text_count(&closed, tab) + 1, "tab {tab:?}");
+        }
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.settings_open, "a window, not a modal: Esc leaves it open");
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+
+        app.settings_open = false;
+        let again = frame(&mut app, &ctx);
+        assert_eq!(text_count(&again, title), text_count(&closed, title));
+        assert_eq!(text_count(&again, icon), text_count(&closed, icon));
+    }
+
+    #[test]
+    fn project_hub_paints_its_footer_and_escape_cancels_it() {
+        // «Проект» — `egui_modal::Modal`: заголовок `Key::ProjectTitle`, в
+        // футере Отмена / Принять; Esc — это Отмена (правки хаба сброшены).
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.project_open = true;
+        app.project_modal.show_new = true;
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let open = painted_texts(&frame(&mut app, &ctx));
+        let loc = app.locale();
+        for key in [Key::ProjectTitle, Key::HubProjects, Key::HubAccept, Key::HubCancel] {
+            let t = loc.t(key);
+            assert!(open.iter().any(|p| p == t), "{t:?} painted: {open:?}");
+        }
+        assert!(app.project_open);
+        assert_eq!(app.nav.selected, NavItem::Workspace);
+
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(!app.project_open, "Esc closes the hub");
+        assert!(!app.project_modal.show_new, "…as Cancel: the pending edit is discarded");
+    }
+
+    #[test]
+    fn enter_accepts_the_project_hub_unless_a_field_is_being_edited() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.project_open = true;
+        app.project_modal.show_new = true;
+        let ctx = shell_ctx();
+        // Первый кадр — sizing pass, якорь по центру ставит карточку по
+        // размеру прошлого кадра — с третьего она стоит на месте (списки
+        // панелей — ровно `LIST_H`, см. `project_hub::list_box`), и
+        // позиции фигур годятся для клика.
+        let _ = frame(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx);
+        let settled = frame(&mut app, &ctx);
+        let field_of = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "project" => {
+                        Some(t.pos + t.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .expect("the new-project name field is painted")
+        };
+        let field = field_of(&settled);
+        assert_eq!(field_of(&frame(&mut app, &ctx)), field, "the card does not drift");
+
+        // Клик в поле имени нового проекта («project» — его текст) даёт ему
+        // фокус; Enter теперь принадлежит полю, а не «Принять».
+        let modifiers = egui::Modifiers::default();
+        let button = egui::PointerButton::Primary;
+        let pointer = |events: Vec<egui::Event>, t: f64| egui::RawInput {
+            screen_rect: Some(SCREEN),
+            events,
+            time: Some(t),
+            ..Default::default()
+        };
+        run_ui(&ctx, pointer(vec![egui::Event::PointerMoved(field)], 2.0), |ui| {
+            let _ = app.ui(ui);
+        });
+        let press = egui::Event::PointerButton { pos: field, button, pressed: true, modifiers };
+        run_ui(&ctx, pointer(vec![press], 2.1), |ui| {
+            let _ = app.ui(ui);
+        });
+        let release = egui::Event::PointerButton { pos: field, button, pressed: false, modifiers };
+        run_ui(&ctx, pointer(vec![release], 2.2), |ui| {
+            let _ = app.ui(ui);
+        });
+        assert!(ctx.text_edit_focused(), "the click focused the name field");
+        let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(app.project_open, "Enter while editing does not accept the hub");
+
+        // Без фокуса в поле Enter — «Принять».
+        ctx.memory_mut(|m| m.stop_text_input());
+        let _ = frame(&mut app, &ctx);
+        assert!(!ctx.egui_wants_keyboard_input());
+        let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.project_open, "Enter accepts the hub");
+    }
+
+    fn offer_for_test() -> SampleOffer {
+        SampleOffer {
+            image_id: crate::SCRATCH_IMAGE_ID,
+            probe: SampleProbe {
+                path: PathBuf::from("foo.exe"),
+                name: "foo.exe".into(),
+                kind: ImageKind::Pe,
+                bits: 64,
+                base: 0x1_4000_0000,
+                entry: Some(0x1_4000_1000),
+                entry_rva: Some(0x1000),
+                size_of_image: 0x5000,
+                file_size: 4096,
+                timestamp: None,
+                subsystem: None,
+                sections: vec![],
+                pdb: None,
+                version: Default::default(),
+                module_count: None,
+                captured_bytes: None,
+            },
+            function_count: None,
+        }
+    }
+
+    #[test]
+    fn sample_offer_paints_the_facts_and_enter_starts_autoanalyze() {
+        // «Образ открыт» — `egui_modal::Modal` с иконкой Info: имя образа и
+        // факты в теле, в футере Позже / Автоанализ; Enter — Автоанализ.
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.sample_offer = Some(offer_for_test());
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let open = painted_texts(&frame(&mut app, &ctx));
+        let loc = app.locale();
+        for t in [
+            loc.t(Key::SampleOfferTitle),
+            loc.t(Key::SampleOfferAuto),
+            loc.t(Key::SampleOfferLater),
+            loc.t(Key::SampleOfferLabelEntry),
+            "0x140001000",
+        ] {
+            assert!(open.iter().any(|p| p == t), "{t:?} painted: {open:?}");
+        }
+        assert!(app.sample_offer.is_some());
+
+        let id = crate::SCRATCH_IMAGE_ID;
+        let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(app.sample_offer.is_none(), "Enter dismisses the offer");
+        assert!(app.analysis_unlocked.contains(&id));
+        assert!(app.pending_autoanalyze.contains(&id), "…with autoanalyze queued");
+    }
+
+    #[test]
+    fn escape_defers_the_sample_offer_without_autoanalyze() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        app.sample_offer = Some(offer_for_test());
+        let ctx = shell_ctx();
+        let _ = frame(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx);
+        let id = crate::SCRATCH_IMAGE_ID;
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.sample_offer.is_none(), "Esc is «Позже»");
+        assert!(app.analysis_unlocked.contains(&id), "the sample is unlocked either way");
+        assert!(!app.pending_autoanalyze.contains(&id), "…but nothing is queued");
+    }
+
     #[test]
     fn catalog_tool_windows_paint_without_a_window() {
         let mut app = App::new(|| {});
@@ -4317,7 +5542,7 @@ mod tests {
         app.exports_open = true;
         app.types_open = true;
         app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
-        app.view.set_scratch(scratch_tab("foo.exe"));
+        app.view.add_scratch(scratch_tab("foo.exe"));
         app.view.set_functions(crate::SCRATCH_IMAGE_ID, vec![main_row()], None);
         app.view.set_catalog(
             crate::SCRATCH_IMAGE_ID,
@@ -4342,20 +5567,37 @@ mod tests {
                     .into(),
             }]),
         );
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
+        let ctx = shell_ctx();
+        // Первый кадр новой `Area` — sizing pass с невидимым painter'ом.
+        let _ = frame(&mut app, &ctx);
+        let texts = painted_texts(&frame(&mut app, &ctx));
         assert!(app.imports_open && app.exports_open && app.types_open);
+        // Три каталога: Импорты (дерево DLL→импорт на `virtual_tree`;
+        // индент рисует сам виджет, cell возвращает чистое имя),
+        // Экспорты и Типы — таблицы на `virtual_table`.
+        for t in [
+            "KERNEL32.dll  (1)",
+            "GetProcAddress",
+            "DriverEntry",
+            "[main entry]",
+            "point",
+            "00000008",
+            "00000000 struct point  // sizeof=0x8",
+        ] {
+            assert!(texts.iter().any(|s| s == t), "{t:?} painted: {texts:?}");
+        }
+        let tables = &app.tables[&crate::SCRATCH_IMAGE_ID];
+        assert_eq!(tables.imports.sort(), Some((crate::catalog_rows::IMP_COL_IAT, true)));
+        assert_eq!(tables.imports.filter(), "", "the Imports widget never filters");
+        assert_eq!(tables.selected_type, Some(1), "the first type is selected, per image");
+        assert_eq!(tables.types.selected().collect::<Vec<_>>(), vec![0]);
     }
 
-    fn c_tool_pos_seeded(ctx: &egui::Context) -> bool {
-        let pos_id = egui::Id::new("vect_c_v1").with("tool_pos");
-        ctx.data(|d| d.get_temp::<egui::Pos2>(pos_id).is_some())
+    /// Глиф заголовка окна C в кадре — окно нарисовано.
+    fn c_window_painted(app: &mut App, ctx: &egui::Context) -> bool {
+        // Второй кадр: первый у новой `Area` — невидимый sizing pass.
+        let _ = frame(app, ctx);
+        text_count(&frame(app, ctx), ICON_CODE.codepoint) > 0
     }
 
     #[test]
@@ -4363,19 +5605,11 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         assert!(!app.c_open);
-        assert!(!app.c_minimized);
         assert!(app.view.current_tab().is_none());
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
+        let ctx = shell_ctx();
+        assert!(!c_window_painted(&mut app, &ctx), "C must not paint on an empty workspace");
         assert!(!app.c_open);
         assert!(app.view.current_tab().is_none());
-        assert!(!c_tool_pos_seeded(&ctx), "C must not paint on an empty workspace");
     }
 
     #[test]
@@ -4384,15 +5618,15 @@ mod tests {
         app.phase = Phase::Main;
         app.c_open = true;
         assert!(app.view.current_tab().is_none());
-        let ctx = egui::Context::default();
-        vect_theme::install_fonts(&ctx);
-        egui_material_icons::initialize(&ctx);
-        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = app.ui(ui);
-        })
-        .drop_without_applying_deltas();
-        assert!(!c_tool_pos_seeded(&ctx), "C stays hidden while only the project hub is visible");
+        let ctx = shell_ctx();
+        assert!(
+            !c_window_painted(&mut app, &ctx),
+            "C stays hidden while only the project hub is visible"
+        );
+        // …и рисуется, как только появляется вкладка.
+        app.analysis_unlocked.insert(crate::SCRATCH_IMAGE_ID);
+        app.view.add_scratch(scratch_tab("foo.exe"));
+        assert!(c_window_painted(&mut app, &ctx), "C paints once a tab is current");
     }
 
     #[test]
@@ -4471,8 +5705,12 @@ mod tests {
     }
 
     fn scratch_tab(name: &str) -> crate::view::ImageTab {
+        scratch_tab_id(name, crate::SCRATCH_IMAGE_ID)
+    }
+
+    fn scratch_tab_id(name: &str, image_id: u64) -> crate::view::ImageTab {
         crate::view::ImageTab {
-            image_id: crate::SCRATCH_IMAGE_ID,
+            image_id,
             name: name.into(),
             path: PathBuf::from(name),
             kind: ImageKind::Pe,
@@ -4537,7 +5775,10 @@ mod tests {
             None
         ));
 
-        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("b.exe") });
+        // A second sample opens as its own tab; the search box now targets it.
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab_id("b.exe", b) });
+        assert_eq!(app.view.current_tab(), Some(b));
         assert!(app.view.search().is_none(), "hits of a.exe must not remain");
         assert!(app.last_search.is_none());
         let seq_after_open = app.search_seq;
@@ -4546,21 +5787,20 @@ mod tests {
         app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
         assert!(app.view.search().is_none(), "stale seq ignored");
 
-        app.view.set_functions(id, vec![main_row()], None);
-        assert!(search_should_send(
-            app.last_search.as_ref(),
-            id,
-            SearchMode::String,
-            "hello",
-            None
-        ));
+        app.view.set_functions(b, vec![main_row()], None);
+        assert!(search_should_send(app.last_search.as_ref(), b, SearchMode::String, "hello", None));
         app.request_search();
         assert!(app.search_seq > seq_after_open);
-        assert_eq!(app.last_search, Some((id, SearchMode::String, "hello".into(), None)));
+        assert_eq!(app.last_search, Some((b, SearchMode::String, "hello".into(), None)));
         match app.view.search() {
             Some(LoadState::Loading) => {}
             other => panic!("second open must request search, got {other:?}"),
         }
+
+        // Back on a.exe the same query is asked again for that tab.
+        assert!(app.view.select_tab(id));
+        app.request_search();
+        assert_eq!(app.last_search, Some((id, SearchMode::String, "hello".into(), None)));
     }
 
     #[test]
@@ -4577,6 +5817,7 @@ mod tests {
             path: PathBuf::from("foo.vectre"),
             images: vec![scratch_tab("foo.exe")],
             overlay: BTreeMap::new(),
+            comments: BTreeMap::new(),
         });
         assert_eq!(app.search_seq, 5);
         assert!(app.last_search.is_none());

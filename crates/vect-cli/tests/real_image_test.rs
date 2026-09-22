@@ -31,6 +31,11 @@ fn check(path: &str) -> bool {
         image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
     let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
+    // C4: `discover_functions` больше не авто-сеет из `bounds`, чтобы
+    // фрагменты-цепочки (`UNW_FLAG_CHAININFO`) не становились отдельными
+    // функциями. Здесь фильтрация не нужна — тест берёт всё, что видит
+    // компилятор.
+    seeds.extend(image.function_bounds().iter().filter(|b| b.parent.is_none()).map(|b| b.start));
 
     let functions = discover_functions(&image, &dis, &seeds, &bounds);
     assert!(

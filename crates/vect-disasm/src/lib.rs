@@ -8,8 +8,8 @@
 #![forbid(unsafe_code)]
 
 use iced_x86::{
-    Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, Instruction, Mnemonic,
-    NasmFormatter, OpKind, Register,
+    Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, FormatterOutput,
+    FormatterTextKind, Instruction, Mnemonic, NasmFormatter, OpKind, Register,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +55,77 @@ impl Flow {
     }
 }
 
+/// Класс фрагмента текста инструкции — проекция `iced_x86::FormatterTextKind`
+/// на то, что различает листинг: мнемоника, регистр, число, адрес перехода
+/// или вызова, ключевое слово (`short`, `qword ptr`), знак операции,
+/// пунктуация. Чего здесь нет из iced: `Decorator` (`{sae}`, `{k1}`) идёт
+/// как `Keyword`, `SelectorValue` дальнего перехода — как `Number`,
+/// символьные `Label`/`Function` (только с резолвером символов, которого у
+/// нас нет) — как `LabelAddress`/`FunctionAddress`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokKind {
+    Mnemonic,
+    /// `rep`, `lock`, сегментный префикс.
+    Prefix,
+    Register,
+    /// Число: непосредственный операнд, смещение, масштаб.
+    Number,
+    /// Цель `jcc`/`jmp` (`0000000140001000h`).
+    LabelAddress,
+    /// Цель `call`.
+    FunctionAddress,
+    /// `short`, `qword ptr`, `near`, декораторы AVX-512.
+    Keyword,
+    /// `+`, `-`, `*`.
+    Operator,
+    /// `,`, `[`, `]`, `:`.
+    Punct,
+    /// Директива ассемблера.
+    Directive,
+    /// Символ данных.
+    Data,
+    /// Прочий текст: пробел между мнемоникой и операндами, `(bad)`.
+    Text,
+}
+
+/// Фрагмент текста инструкции с классом. `Decoded::tokens` конкатенируется
+/// ровно в `Decoded::text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tok {
+    pub kind: TokKind,
+    pub text: String,
+}
+
+/// Приёмник форматтера iced: каждый `write` — один токен, как есть, без
+/// склейки соседей — так конкатенация совпадает с тем, что форматтер писал
+/// бы в `String`.
+struct TokenSink(Vec<Tok>);
+
+impl FormatterOutput for TokenSink {
+    fn write(&mut self, text: &str, kind: FormatterTextKind) {
+        // `FormatterTextKind` объявлен `non_exhaustive`: у новой версии iced
+        // может появиться вид, которого мы не знаем, — он идёт как текст.
+        let kind = match kind {
+            FormatterTextKind::Mnemonic => TokKind::Mnemonic,
+            FormatterTextKind::Prefix => TokKind::Prefix,
+            FormatterTextKind::Register => TokKind::Register,
+            FormatterTextKind::Number | FormatterTextKind::SelectorValue => TokKind::Number,
+            FormatterTextKind::LabelAddress | FormatterTextKind::Label => TokKind::LabelAddress,
+            FormatterTextKind::FunctionAddress | FormatterTextKind::Function => {
+                TokKind::FunctionAddress
+            }
+            FormatterTextKind::Keyword | FormatterTextKind::Decorator => TokKind::Keyword,
+            FormatterTextKind::Operator => TokKind::Operator,
+            FormatterTextKind::Punctuation => TokKind::Punct,
+            FormatterTextKind::Directive => TokKind::Directive,
+            FormatterTextKind::Data => TokKind::Data,
+            FormatterTextKind::Text => TokKind::Text,
+            _ => TokKind::Text,
+        };
+        self.0.push(Tok { kind, text: text.to_owned() });
+    }
+}
+
 /// Одна декодированная инструкция в том виде, в каком её потребляет анализ.
 #[derive(Debug, Clone)]
 pub struct Decoded {
@@ -89,6 +160,15 @@ pub struct Decoded {
     pub odd: bool,
     /// Текст в синтаксисе NASM — для листинга и сообщений.
     pub text: String,
+    /// Тот же текст по фрагментам с классами (`Decoded::tokens` конкатенируется
+    /// ровно в `text`) — для листинга, который красит и связывает операнды.
+    pub tokens: Vec<Tok>,
+}
+
+/// Единственный текстовый фрагмент — для байтов, которые инструкцией не
+/// стали: конкатенация токенов и здесь равна тексту.
+fn text_only(text: &str) -> Vec<Tok> {
+    vec![Tok { kind: TokKind::Text, text: text.to_owned() }]
 }
 
 impl Decoded {
@@ -144,6 +224,7 @@ impl Disassembler {
                 indexed_disp: None,
                 odd: false,
                 text: "(no bytes)".into(),
+                tokens: text_only("(no bytes)"),
             };
         }
 
@@ -162,6 +243,7 @@ impl Disassembler {
                 indexed_disp: None,
                 odd: false,
                 text: "(bad)".into(),
+                tokens: text_only("(bad)"),
             };
         }
 
@@ -200,8 +282,12 @@ impl Disassembler {
             (flow, target)
         };
 
-        let mut text = String::new();
-        NasmFormatter::new().format(&insn, &mut text);
+        // Форматтер пишет в приёмник токенов; текст — их конкатенация, то есть
+        // байт в байт то, что он написал бы в `String`.
+        let mut sink = TokenSink(Vec::with_capacity(8));
+        NasmFormatter::new().format(&insn, &mut sink);
+        let tokens = sink.0;
+        let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
 
         let (value_ref, mem_ref, indexed_disp) = operand_refs(&insn);
         Decoded {
@@ -214,6 +300,7 @@ impl Disassembler {
             indexed_disp,
             odd: odd_instruction(&insn, bytes),
             text,
+            tokens,
         }
     }
 

@@ -13,7 +13,8 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -21,23 +22,36 @@ use std::thread;
 use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
-    Database, ImageInput, Listing, SearchMode, SearchQuery, call_graph, decompile_with_names,
-    listing, open_path_with_pdb, search as search_db,
+    CallGraph, Database, FoundString, ImageInput, Listing, SearchMode, SearchQuery, StringKind,
+    abi_of, call_graph, decompile_with_names, frame, listing, open_path_with_pdb,
+    search as search_db, signature, strings as strings_of,
 };
+use vect_decomp::abi::{Abi, Convention};
+use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
+use egui_listing::{Line, LineKind, Xref, XrefKind};
+use vect_disasm::Flow;
+
 use crate::analysis::{AnalysisPhase, AnalysisTask};
-use crate::listing_doc::{DocSection, Line, ListingDoc};
+use crate::line_build::{self, NameCtx, hex_bytes};
+use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 use crate::sample_probe::SampleProbe;
+#[cfg(test)]
+use crate::view::SCRATCH_IMAGE_ID;
 use crate::view::{
     CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
-    ListingInsn, LocalTypeKind, SCRATCH_IMAGE_ID, SearchHit, TypeRow, XrefRow, rva_of,
+    ListingInsn, LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
 
 pub struct Worker {
     jobs: Arc<JobInbox>,
     msgs: Receiver<Msg>,
+    /// Images the pool holds open (`LoadFunctions` … `CloseImage`) — tests
+    /// check that a closed tab's slot is really gone.
+    #[cfg(test)]
+    opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
 }
 
 pub enum Job {
@@ -52,6 +66,12 @@ pub enum Job {
     },
     RemoveImage {
         project: PathBuf,
+        image_id: u64,
+    },
+    /// Вкладка закрыта: забыть образ (salsa `Database` + `ImageInput`).
+    /// Id теперь на файл, и без этого каждый когда-либо открытый образец
+    /// сидел бы в памяти до конца сессии; `LoadFunctions` открывает заново.
+    CloseImage {
         image_id: u64,
     },
     /// Fast PE/minidump header probe — no function discovery.
@@ -83,6 +103,10 @@ pub enum Job {
         next_addr: Option<u64>,
         /// Skip decompile/xrefs — used by autoanalyze map fill.
         light: bool,
+        /// Light snapshot of a tab the user is not looking at: served after
+        /// everything else (see [`job_priority`]). The job carries this
+        /// itself, so no shared «current tab» state can lag behind the UI.
+        background: bool,
         /// Interactive generation; light/autoanalyze uses 0. An older full job
         /// still queued when a newer one arrives is purged and reported as
         /// `Msg::Superseded`; a completed result is always applied.
@@ -103,6 +127,12 @@ pub enum Job {
         path: PathBuf,
         pdb: Option<PathBuf>,
     },
+    /// B6: индекс строк образа. Слот воркера уже держит DB — переиспользуем
+    /// его `strings_of` (salsa memo), чтобы кэш пришёлся тому же образу, что
+    /// и `build_chunk` (аннотация строк в `.rdata`).
+    LoadStrings {
+        image_id: u64,
+    },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
     RenameFunction {
         project: PathBuf,
@@ -110,11 +140,30 @@ pub enum Job {
         rva: u64,
         name: String,
     },
+    /// B9a: комментарий строки листинга — в `.vectre` (таблица comments +
+    /// журнал ops). Пустой `text` (после `trim`) снимает комментарий.
+    /// Без проекта не шлётся; UI применяет комментарий in-memory сразу
+    /// (оптимистично), затем ждёт `Msg::CommentSet` только для лога.
+    SetComment {
+        project: PathBuf,
+        image_id: u64,
+        rva: u64,
+        text: String,
+    },
     /// Чанк непрерывного листинга: строки для адресов чанка `key`
-    /// (spec `2026-09-18-continuous-listing-design.md` §2).
+    /// (spec `2026-09-18-continuous-listing-design.md` §2). `comments` —
+    /// пользовательские комментарии образа по VA (ложатся на строку адреса).
     ListingChunk {
         image_id: u64,
         key: u64,
+        names: BTreeMap<u64, String>,
+        comments: BTreeMap<u64, String>,
+    },
+    /// Перекрёстные ссылки адреса для панели `X` листинга: кто ссылается на
+    /// `addr` (места вызовов/переходов) и куда ведёт инструкция по `addr`.
+    Xrefs {
+        image_id: u64,
+        addr: u64,
         names: BTreeMap<u64, String>,
     },
 }
@@ -124,6 +173,9 @@ pub enum Msg {
         path: PathBuf,
         images: Vec<ImageTab>,
         overlay: BTreeMap<(u64, u64), String>,
+        /// B9a: комментарии проекта, `(image_id, rva) → text`. Пусто, если
+        /// таблица `comments` в `.vectre` ещё не заведена (проекты до B9a).
+        comments: BTreeMap<(u64, u64), String>,
     },
     OpenedScratch {
         image: ImageTab,
@@ -136,6 +188,19 @@ pub enum Msg {
     },
     RemovedImage {
         image_id: u64,
+    },
+    /// `Job::CloseImage` done: the worker no longer holds the image.
+    ImageClosed {
+        image_id: u64,
+    },
+    /// Слот в карте воркера, discovery ещё идёт: UI может просить чанки
+    /// листинга — они соберутся линейной развёрткой (D3). `Msg::Functions`
+    /// придёт после и переключит документ на построение с заголовками.
+    Opened {
+        image_id: u64,
+        bits: u32,
+        base: u64,
+        entry: Option<u64>,
     },
     Functions {
         image_id: u64,
@@ -208,14 +273,35 @@ pub enum Msg {
         image_id: u64,
         err: String,
     },
+    /// B6: строки образа. Считается на слоте воркера (`strings_of` salsa),
+    /// поэтому кэш переиспользуется с `build_chunk` (аннотация строк в
+    /// `.rdata`).
+    Strings {
+        image_id: u64,
+        rows: Vec<StrRow>,
+    },
+    StringsFailed {
+        image_id: u64,
+        err: String,
+    },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
+    /// `arrows` — переходы инструкций чанка парами адресов; в номера строк
+    /// их переводит документ.
     ListingChunk {
         image_id: u64,
         key: u64,
         lines: Vec<Line>,
+        arrows: Vec<ChunkArrow>,
     },
     /// Имя записано в `.vectre` — или не записано, с причиной.
     Renamed {
+        image_id: u64,
+        rva: u64,
+        result: Result<(), String>,
+    },
+    /// B9a: комментарий записан в `.vectre` — или не записан, с причиной.
+    /// UI уже применил комментарий in-memory, здесь только логирование.
+    CommentSet {
         image_id: u64,
         rva: u64,
         result: Result<(), String>,
@@ -227,13 +313,43 @@ pub enum Msg {
         key: u64,
         err: String,
     },
+    /// Ответ на [`Job::Xrefs`]: `to` — кто ссылается на `addr`, `from` —
+    /// куда ведёт инструкция по `addr`. Образ не открыт или паника — оба
+    /// списка пусты (причина — в журнале).
+    Xrefs {
+        image_id: u64,
+        addr: u64,
+        to: Vec<Xref>,
+        from: Vec<Xref>,
+    },
 }
 
+#[derive(Clone)]
 struct Opened {
     db: Database,
     img: ImageInput,
     path: String,
     bits: u32,
+    /// Discovery завершилась и `functions_of` больше не будет пересчитывать
+    /// (D3). Пока `false`, `build_chunk` идёт линейной развёрткой без
+    /// `functions_of` — тот блокируется в salsa на весь discovery в другом
+    /// потоке — и без заголовков функций (кроме entry).
+    functions_final: Arc<AtomicBool>,
+    /// SHA-256 файла образа (hex, lowercase) — считаем однажды при первой
+    /// сборке баннера документа (B5). `Arc<OnceLock>` — все клоны слота
+    /// делят один результат; повторные `build_chunk` первого чанка
+    /// (например, после rename → `doc.clear_chunks()`) не пересчитывают.
+    digest: Arc<OnceLock<String>>,
+}
+
+/// Клон слота под кратким захватом мьютекса.
+///
+/// `Database` — salsa-хэндл (`Arc` внутри storage/pages), клонируется в
+/// микросекунды и даёт независимый снапшот; `ImageInput` — интернированный id.
+/// Итог: рабочий поток берёт клон, отпускает `opened.lock()` и уходит
+/// считать; параллельные воркеры делают то же и не сериализуются на карте.
+fn slot_of(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64) -> Option<Opened> {
+    opened.lock().expect("opened").get(&image_id).cloned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -241,15 +357,32 @@ pub enum JobPriority {
     High = 0,
     Mid = 1,
     Low = 2,
+    /// Autoanalyze of a tab the user is not looking at: after everything
+    /// else, so the foreground tab's map fills first.
+    Background = 3,
 }
 
+/// Светлые снимки (автоанализ) текущей вкладки идут раньше снимков
+/// остальных вкладок (`background`), но по-прежнему после интерактивной
+/// работы (High) и поиска / каталога (Mid).
 pub fn job_priority(job: &Job) -> JobPriority {
     match job {
-        Job::Snapshot { light: true, generation: 0, .. } | Job::PersistFunctionIndex { .. } => {
-            JobPriority::Low
+        Job::Snapshot { light: true, generation: 0, background, .. } => {
+            if *background {
+                JobPriority::Background
+            } else {
+                JobPriority::Low
+            }
         }
-        Job::Search { .. } | Job::LoadCatalog { .. } | Job::ProbeSample { .. } => JobPriority::Mid,
-        Job::ListingChunk { .. } | Job::RenameFunction { .. } => JobPriority::High,
+        Job::PersistFunctionIndex { .. } => JobPriority::Low,
+        Job::Search { .. }
+        | Job::LoadCatalog { .. }
+        | Job::LoadStrings { .. }
+        | Job::ProbeSample { .. } => JobPriority::Mid,
+        Job::ListingChunk { .. }
+        | Job::Xrefs { .. }
+        | Job::RenameFunction { .. }
+        | Job::SetComment { .. } => JobPriority::High,
         _ => JobPriority::High,
     }
 }
@@ -258,11 +391,17 @@ struct PriQueues {
     high: VecDeque<Job>,
     mid: VecDeque<Job>,
     low: VecDeque<Job>,
+    background: VecDeque<Job>,
 }
 
 impl PriQueues {
     fn new() -> Self {
-        Self { high: VecDeque::new(), mid: VecDeque::new(), low: VecDeque::new() }
+        Self {
+            high: VecDeque::new(),
+            mid: VecDeque::new(),
+            low: VecDeque::new(),
+            background: VecDeque::new(),
+        }
     }
 
     fn push(&mut self, job: Job) {
@@ -270,11 +409,16 @@ impl PriQueues {
             JobPriority::High => self.high.push_back(job),
             JobPriority::Mid => self.mid.push_back(job),
             JobPriority::Low => self.low.push_back(job),
+            JobPriority::Background => self.background.push_back(job),
         }
     }
 
     fn pop(&mut self) -> Option<Job> {
-        self.high.pop_front().or_else(|| self.mid.pop_front()).or_else(|| self.low.pop_front())
+        self.high
+            .pop_front()
+            .or_else(|| self.mid.pop_front())
+            .or_else(|| self.low.pop_front())
+            .or_else(|| self.background.pop_front())
     }
 }
 
@@ -364,11 +508,22 @@ impl Worker {
                 })
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
         }
-        Self { jobs: inbox, msgs: msg_rx }
+        Self {
+            jobs: inbox,
+            msgs: msg_rx,
+            #[cfg(test)]
+            opened,
+        }
     }
 
     pub fn send(&self, job: Job) {
         self.jobs.push(job);
+    }
+
+    /// The pool still holds this image (its database answers snapshots / chunks).
+    #[cfg(test)]
+    pub fn is_open(&self, image_id: u64) -> bool {
+        self.opened.lock().expect("opened").contains_key(&image_id)
     }
 
     pub fn try_recv(&self) -> Option<Msg> {
@@ -441,6 +596,12 @@ fn handle_job(
                 Err(err) => Msg::OpenFailed { err },
             }
         }
+        Job::CloseImage { image_id } => {
+            // Drop outside the lock: the database may be large.
+            let slot = opened.lock().expect("opened").remove(&image_id);
+            drop(slot);
+            Msg::ImageClosed { image_id }
+        }
         Job::ProbeSample { image_id, path } => {
             let _ = emit_progress(
                 msgs,
@@ -457,18 +618,48 @@ fn handle_job(
             let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                 let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
             };
+            let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
+                // D3: слот вставляем в карту сразу, до discovery, и тут же
+                // шлём `Msg::Opened`. `request_chunks` в UI снимает свои
+                // ворота по этому сообщению — линейная развёртка листинга
+                // видна через ~1 с после открытия, а не через минуты.
+                let bits = slot.bits;
+                opened.lock().expect("opened").insert(image_id, slot.clone());
+                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry });
+                wake();
+            };
+            let on_partial = |partial: &[FunctionRow]| {
+                let _ = msgs.send(Msg::FunctionsPartial {
+                    image_id,
+                    bits: 0,
+                    base: 0,
+                    entry: None,
+                    rows: partial.to_vec(),
+                });
+                wake();
+            };
             if let Some(project_path) = project.as_ref() {
                 match try_load_function_index(project_path, image_id) {
                     Ok(Some(cached)) => {
                         // Кэш экономит discovery, но не открытие: без `Opened`
                         // у воркера каждый снимок/чанк/поиск отвечал бы
                         // «image is not loaded» (8a9bb21).
-                        match open_slot(&path, pdb.as_deref()) {
-                            Ok(slot) => {
-                                opened.lock().expect("opened").insert(image_id, slot);
-                            }
+                        let slot = match open_slot(&path, pdb.as_deref()) {
+                            Ok(s) => s,
                             Err(err) => return Msg::Failed { image_id, rva: None, err },
-                        }
+                        };
+                        // Кэш = список функций уже финальный: клон в карте и
+                        // локальный клон делят Arc<AtomicBool>; поднимаем один
+                        // раз до вставки — build_chunk сразу пойдёт по полному
+                        // пути.
+                        slot.functions_final.store(true, Ordering::Relaxed);
+                        opened.lock().expect("opened").insert(image_id, slot);
+                        let _ = msgs.send(Msg::Opened {
+                            image_id,
+                            bits: cached.bits,
+                            base: cached.base,
+                            entry: cached.entry,
+                        });
                         let _ = emit_progress(
                             msgs,
                             &wake,
@@ -480,7 +671,12 @@ fn handle_job(
                         let rows: Vec<FunctionRow> = cached
                             .rows
                             .into_iter()
-                            .map(|r| FunctionRow { addr: r.addr, rva: r.rva, name: r.name })
+                            .map(|r| FunctionRow {
+                                addr: r.addr,
+                                rva: r.rva,
+                                name: r.name,
+                                bits: cached.bits,
+                            })
                             .collect();
                         Msg::Functions {
                             image_id,
@@ -490,60 +686,44 @@ fn handle_job(
                             rows,
                         }
                     }
-                    Ok(None) | Err(_) => {
-                        match load_functions(
-                            &path,
-                            pdb.as_deref(),
-                            &overlay,
-                            &mut report,
-                            |partial| {
-                                let _ = msgs.send(Msg::FunctionsPartial {
-                                    image_id,
-                                    bits: 0,
-                                    base: 0,
-                                    entry: None,
-                                    rows: partial.to_vec(),
-                                });
-                                wake();
-                            },
-                        ) {
-                            Ok(loaded) => {
-                                let msg = Msg::Functions {
-                                    image_id,
-                                    bits: loaded.bits,
-                                    base: loaded.base,
-                                    entry: loaded.entry,
-                                    rows: loaded.rows,
-                                };
-                                opened.lock().expect("opened").insert(image_id, loaded.opened);
-                                msg
-                            }
-                            Err(err) => Msg::Failed { image_id, rva: None, err },
-                        }
-                    }
-                }
-            } else {
-                match load_functions(&path, pdb.as_deref(), &overlay, &mut report, |partial| {
-                    let _ = msgs.send(Msg::FunctionsPartial {
-                        image_id,
-                        bits: 0,
-                        base: 0,
-                        entry: None,
-                        rows: partial.to_vec(),
-                    });
-                    wake();
-                }) {
-                    Ok(loaded) => {
-                        let msg = Msg::Functions {
+                    Ok(None) | Err(_) => match load_functions(
+                        &path,
+                        pdb.as_deref(),
+                        &overlay,
+                        task,
+                        msgs,
+                        &mut report,
+                        on_slot_open,
+                        on_partial,
+                    ) {
+                        Ok(loaded) => Msg::Functions {
                             image_id,
                             bits: loaded.bits,
                             base: loaded.base,
                             entry: loaded.entry,
                             rows: loaded.rows,
-                        };
-                        opened.lock().expect("opened").insert(image_id, loaded.opened);
-                        msg
-                    }
+                        },
+                        Err(err) => Msg::Failed { image_id, rva: None, err },
+                    },
+                }
+            } else {
+                match load_functions(
+                    &path,
+                    pdb.as_deref(),
+                    &overlay,
+                    task,
+                    msgs,
+                    &mut report,
+                    on_slot_open,
+                    on_partial,
+                ) {
+                    Ok(loaded) => Msg::Functions {
+                        image_id,
+                        bits: loaded.bits,
+                        base: loaded.base,
+                        entry: loaded.entry,
+                        rows: loaded.rows,
+                    },
                     Err(err) => Msg::Failed { image_id, rva: None, err },
                 }
             }
@@ -559,7 +739,17 @@ fn handle_job(
             }
             Msg::FunctionIndexSaved { image_id }
         }
-        Job::Snapshot { image_id, addr, rva, names, prev_addr, next_addr, light, generation } => {
+        Job::Snapshot {
+            image_id,
+            addr,
+            rva,
+            names,
+            prev_addr,
+            next_addr,
+            light,
+            background: _,
+            generation,
+        } => {
             if !light && generation < jobs.latest_interactive_gen.load(Ordering::Relaxed) {
                 return Msg::Superseded { image_id, rva };
             }
@@ -571,14 +761,11 @@ fn handle_job(
                     let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
                 }
             };
-            let out = {
-                let map = opened.lock().expect("opened");
-                match map.get(&image_id) {
-                    Some(slot) => {
-                        snapshot_of(slot, addr, prev_addr, next_addr, light, &names, &mut report)
-                    }
-                    None => Err("image is not loaded".into()),
+            let out = match slot_of(opened, image_id) {
+                Some(slot) => {
+                    snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report)
                 }
+                None => Err("image is not loaded".into()),
             };
             match out {
                 Ok(snap) => Msg::Snapshot { image_id, rva, snap },
@@ -594,33 +781,72 @@ fn handle_job(
             },
             Err(err) => Msg::CatalogFailed { image_id, err },
         },
+        Job::LoadStrings { image_id } => match slot_of(opened, image_id) {
+            Some(slot) => {
+                let parsed = slot.img.parsed(&slot.db);
+                let ss = strings_of(&slot.db, slot.img);
+                let seg_of = |addr: u64| {
+                    parsed
+                        .sections()
+                        .iter()
+                        .find(|s| (s.start..s.end).contains(&addr))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default()
+                };
+                let rows: Vec<StrRow> = ss
+                    .iter()
+                    .map(|s| {
+                        let unit = if matches!(s.kind, StringKind::Utf16) { 2 } else { 1 };
+                        let len = (s.text.chars().count() as u64) * unit as u64;
+                        StrRow {
+                            addr: s.addr,
+                            segment: seg_of(s.addr),
+                            len,
+                            kind: s.kind,
+                            text: s.text.clone(),
+                        }
+                    })
+                    .collect();
+                Msg::Strings { image_id, rows }
+            }
+            None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
+        },
         Job::RenameFunction { project, image_id, rva, name } => {
             let result = Project::open(&project)
                 .and_then(|p| p.rename_function(image_id, rva, &name))
                 .map_err(|e| e.to_string());
             Msg::Renamed { image_id, rva, result }
         }
-        Job::ListingChunk { image_id, key, names } => {
-            let map = opened.lock().expect("opened");
-            match map.get(&image_id) {
-                Some(slot) => {
-                    Msg::ListingChunk { image_id, key, lines: build_chunk(slot, key, &names) }
-                }
-                None => {
-                    Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
-                }
+        Job::SetComment { project, image_id, rva, text } => {
+            let result = Project::open(&project)
+                .and_then(|p| p.set_comment(image_id, rva, &text))
+                .map_err(|e| e.to_string());
+            Msg::CommentSet { image_id, rva, result }
+        }
+        Job::ListingChunk { image_id, key, names, comments } => match slot_of(opened, image_id) {
+            Some(slot) => {
+                let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
+                Msg::ListingChunk { image_id, key, lines, arrows }
             }
+            None => Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() },
+        },
+        Job::Xrefs { image_id, addr, names } => {
+            let (to, from) = match slot_of(opened, image_id) {
+                Some(slot) => xrefs_of(&slot, addr, &names),
+                None => {
+                    tracing::debug!(image_id, addr, "xrefs: image is not loaded");
+                    (Vec::new(), Vec::new())
+                }
+            };
+            Msg::Xrefs { image_id, addr, to, from }
         }
         Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
             let task = AnalysisTask::Search { image_id };
             let _ =
                 emit_progress(msgs, &wake, task, AnalysisPhase::Search, Some(0.3), query.clone());
-            let out = {
-                let map = opened.lock().expect("opened");
-                match map.get(&image_id) {
-                    Some(slot) => search_of(slot, mode, &query, addr, &overlay, &names),
-                    None => Err("image is not loaded".into()),
-                }
+            let out = match slot_of(opened, image_id) {
+                Some(slot) => search_of(&slot, mode, &query, addr, &overlay, &names),
+                None => Err("image is not loaded".into()),
             };
             match out {
                 Ok(hits) => Msg::Search { image_id, seq, hits },
@@ -631,14 +857,357 @@ fn handle_job(
 }
 
 enum PanicFallback {
+    ImageClosed { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
+    Xrefs { image_id: u64, addr: u64 },
     Renamed { image_id: u64, rva: u64 },
+    CommentSet { image_id: u64, rva: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
     SearchFailed { image_id: u64, seq: u64 },
     CatalogFailed { image_id: u64 },
+    StringsFailed { image_id: u64 },
     FunctionIndexSaved { image_id: u64 },
+}
+
+/// Баннер документа (B5): шапка из `Comment`-строк над первой секцией —
+/// имя файла, SHA-256, формат/разрядность, imagebase, entry, число секций,
+/// краткий список секций, PDB, диагностики загрузчика. Все строки идут
+/// как `LineKind::Comment` с адресом `first_section.start` (клик по любой
+/// строке ведёт на начало кода), без байтов.
+///
+/// SHA-256 считается лениво через `Arc<OnceLock>` в `Opened.digest`:
+/// первый вызов читает файл целиком, повторные — lookup.
+fn banner_lines(slot: &Opened) -> Vec<Line> {
+    use std::fmt::Write as _;
+
+    let parsed = slot.img.parsed(&slot.db);
+    let sections = parsed.sections();
+    let Some(first) = sections.iter().map(|s| s.start).min() else {
+        return Vec::new();
+    };
+    let seg = sections.iter().find(|s| s.start == first).map(|s| s.name.as_str()).unwrap_or("");
+
+    let sha = slot.digest.get_or_init(|| {
+        std::fs::read(&slot.path)
+            .map(|bytes| {
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                format!("{:x}", h.finalize())
+            })
+            .unwrap_or_else(|_| "?".to_string())
+    });
+
+    let bits = slot.bits;
+    let base = parsed.base();
+    let arch = if bits == 64 { "AMD64" } else { "80386" };
+    let entry_text =
+        parsed.entry_point().map(|e| format!("{e:X}h")).unwrap_or_else(|| "none".to_string());
+    let has_pdb = slot.img.pdb(&slot.db).is_some();
+    let pdb_text = if has_pdb { "loaded".to_string() } else { "not found".to_string() };
+
+    let mut texts: Vec<String> = Vec::new();
+    // Фирменная подпись — как IDA пишет `Auto-analysis by IDA Pro …`.
+    // Три строки в начале, отдельно от машинной метаданной образа.
+    texts.push("Analyzed by     : VectRE".to_string());
+    texts.push("Author          : ︻┻┳══━一 Pl∀tonシ".to_string());
+    texts.push("Built with      : Claude & Grok".to_string());
+    texts.push(String::new());
+    texts.push(format!("File Name       : {}", slot.path));
+    texts.push(format!("SHA256          : {sha}"));
+    texts.push(format!("Format          : Portable executable for {arch} (PE)"));
+    texts.push(format!("Imagebase       : {base:X}h"));
+    texts.push(format!("Entry point     : {entry_text}"));
+    texts.push(format!("Sections        : {}", sections.len()));
+    for s in sections.iter().take(16) {
+        let kind = if s.executable { "code" } else { "data" };
+        let mut line = String::new();
+        let _ = write!(line, "  {:<10} {:X}h-{:X}h  {kind}", s.name, s.start, s.end);
+        texts.push(line);
+    }
+    if sections.len() > 16 {
+        texts.push(format!("  … {} more sections", sections.len() - 16));
+    }
+    texts.push(format!("PDB             : {pdb_text}"));
+    let diags = parsed.diagnostics();
+    if diags.is_empty() {
+        texts.push("Diagnostics     : (none)".to_string());
+    } else {
+        texts.push(format!("Diagnostics     : {} entries", diags.len()));
+        for d in diags.iter().take(8) {
+            texts.push(format!("  · {d}"));
+        }
+        if diags.len() > 8 {
+            texts.push(format!("  · … {} more", diags.len() - 8));
+        }
+    }
+    texts.push(String::new());
+
+    texts.into_iter().map(|t| line_build::header_meta(first, seg, &t)).collect()
+}
+
+/// Слово по соглашению — совпадает с CLI `vect_print::signature`.
+fn convention_word(c: Convention) -> &'static str {
+    match c {
+        Convention::Win64 => "win64",
+        Convention::Cdecl => "cdecl",
+        Convention::Stdcall => "stdcall",
+        Convention::Fastcall => "fastcall",
+        Convention::Unknown => "unknown",
+    }
+}
+
+fn confidence_word(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Confirmed => "confirmed",
+        Confidence::Hypothesis => "hypothesis",
+        Confidence::Unknown => "unknown",
+    }
+}
+
+fn type_word(kind: ValueKind, size: u16) -> String {
+    // Простой C-like тип по kind+size. Уточнить сможет типовой вывод
+    // (`vect_types`) — здесь ровно то, что уже знает сигнатура.
+    match kind {
+        ValueKind::Int => match size {
+            1 => "int8_t".into(),
+            2 => "int16_t".into(),
+            4 => "int32_t".into(),
+            8 => "int64_t".into(),
+            _ => format!("int{}_t", size * 8),
+        },
+        ValueKind::Float => match size {
+            4 => "float".into(),
+            8 => "double".into(),
+            _ => format!("float{}", size * 8),
+        },
+    }
+}
+
+fn param_name(loc: ParamLoc, abi: &Abi, index: usize) -> String {
+    // Регистровому параметру даём имя регистра из ABI (rcx/rdx/…), стековому —
+    // `arg_XX` по смещению; так же, как IDA.
+    match loc {
+        ParamLoc::Reg(vn) => abi.name(vn).map_or_else(|| format!("a{}", index + 1), str::to_owned),
+        ParamLoc::Stack { offset } => format!("arg_{offset:X}"),
+    }
+}
+
+/// Заголовок функции для листинга (B2) — блок строк над `FunctionHeader`:
+///
+/// 1. `Comment` с сигнатурой в C-стиле: `int fastcall parse(int rcx, int rdx)   ; confirmed`.
+/// 2. `Comment` с preserved/frame/returns: `preserved: rbx rbp · frame: balanced · returns: 3 · tails: 0`.
+/// 3. По одной `Comment` на caller (до 8): `CODE XREF: main+10h ↑p`.
+/// 4. Обычная строка `FunctionHeader` (`name proc near`, у entry — «entry point»).
+///
+/// Всё считается через salsa (`signature`/`frame`/`call_graph`/`abi_of`) —
+/// memoized. Вызывается из [`build_chunk`] только по полному пути
+/// (`functions_final=true`): линейная развёртка (D3) заголовков не рисует.
+#[allow(clippy::too_many_arguments)]
+fn function_header_lines(
+    slot: &Opened,
+    addr: u64,
+    name: &str,
+    segment: &str,
+    is_entry: bool,
+    funcs: &[u64],
+    names: &BTreeMap<u64, String>,
+    graph: &CallGraph,
+) -> Vec<Line> {
+    let f = Function::new(&slot.db, addr);
+    let sig = signature(&slot.db, slot.img, f);
+    let fr = frame(&slot.db, slot.img, f);
+    let abi = abi_of(&slot.db, slot.img);
+
+    let mut out = Vec::with_capacity(4);
+
+    // 1. Signature line: `ret conv name(params)   ; confidence`
+    let s = &sig.value;
+    let ret_text =
+        s.ret.as_ref().map(|r| type_word(r.kind, r.size)).unwrap_or_else(|| "void".to_string());
+    let params_text: Vec<String> = s
+        .params
+        .iter()
+        .map(|p| format!("{} {}", type_word(p.kind, p.size), param_name(p.loc, &abi, p.index)))
+        .collect();
+    let sig_text = format!(
+        "{ret_text} {} {name}({})   ; {}{}",
+        convention_word(s.convention),
+        params_text.join(", "),
+        confidence_word(s.confidence),
+        if s.noreturn { " · noreturn" } else { "" }
+    );
+    out.push(line_build::header_meta(addr, segment, &sig_text));
+
+    // 2. Preserved / frame / returns / tails
+    let preserved_text: Vec<String> = s
+        .preserved
+        .iter()
+        .map(|vn| abi.name(*vn).map_or_else(|| format!("{vn}"), str::to_owned))
+        .collect();
+    // `done` у Partial: `true` — кадр сошёлся целиком; `false` — что-то не
+    // добралось (бюджет, обфускация — подробности в CLI `frame`).
+    let frame_word = if fr.done { "balanced" } else { "not balanced" };
+    let meta_text = format!(
+        "preserved: {} · frame: {frame_word} · returns: {} · tails: {}",
+        if preserved_text.is_empty() { "none".to_string() } else { preserved_text.join(" ") },
+        fr.value.returns.len(),
+        fr.value.tails.len(),
+    );
+    out.push(line_build::header_meta(addr, segment, &meta_text));
+
+    // 3a. CODE XREF: до 8 caller'ов (кто вызывает эту функцию), стрелка по
+    // знаку разности адресов, суффикс `p` — «procedure» в IDA-нотации.
+    if let Some(callers) = graph.callers.get(&addr) {
+        for &caller in callers.iter().take(8) {
+            let (fname, off) = enclosing_function(funcs, names, caller);
+            let dir = if caller < addr { '\u{2191}' } else { '\u{2193}' };
+            let text = format!("CODE XREF: {fname}+{off:X}h {dir}p");
+            out.push(line_build::xref_meta(
+                addr,
+                segment,
+                "CODE XREF: ",
+                &format!("{fname}+{off:X}h"),
+                caller,
+                dir,
+                'p',
+                &text,
+            ));
+        }
+    }
+    // 3b. CALL: до 8 callee'ев (кого вызывает эта функция); суффикс `o` —
+    // «out», такой же формат, что XREF-TO, но направлен наружу.
+    if let Some(callees) = graph.callees.get(&addr) {
+        for &callee in callees.iter().take(8) {
+            let (fname, _) = enclosing_function(funcs, names, callee);
+            let dir = if callee < addr { '\u{2191}' } else { '\u{2193}' };
+            let text = format!("CALL:      {fname} {dir}o");
+            out.push(line_build::xref_meta(
+                addr,
+                segment,
+                "CALL:      ",
+                &fname,
+                callee,
+                dir,
+                'o',
+                &text,
+            ));
+        }
+    }
+
+    // 4. Собственно `name proc near`.
+    out.push(line_build::function_header(addr, name, segment, is_entry));
+    out
+}
+
+/// Функция, в которой лежит `addr`: последняя из `funcs` с началом ≤ addr.
+/// Возвращает имя (из `names` или `sub_XXXX`) и смещение внутри функции.
+fn enclosing_function(funcs: &[u64], names: &BTreeMap<u64, String>, addr: u64) -> (String, u64) {
+    let idx = funcs.partition_point(|&a| a <= addr).saturating_sub(1);
+    if idx >= funcs.len() {
+        return (format!("sub_{addr:X}"), 0);
+    }
+    let start = funcs[idx];
+    let name = names.get(&start).cloned().unwrap_or_else(|| format!("sub_{start:X}"));
+    (name, addr.saturating_sub(start))
+}
+
+/// Линейная развёртка чанка до окончания discovery (D3): секции, точка
+/// входа, декодированные инструкции и данные — но без `functions_of` (он
+/// заблокировался бы на весь discovery в другом воркере), без заголовков
+/// функций, без label'ов из соседних чанков. Комментарии образа
+/// применяются как есть — пользователь мог оставить их до открытия.
+fn build_chunk_linear(
+    slot: &Opened,
+    key: u64,
+    comments: &BTreeMap<u64, String>,
+) -> (Vec<Line>, Vec<ChunkArrow>) {
+    let parsed = slot.img.parsed(&slot.db);
+    let sections = doc_sections(parsed);
+    let doc = ListingDoc::new(sections.clone(), String::new());
+    let Some((start, end)) = doc.chunk_range(key) else {
+        return (Vec::new(), Vec::new());
+    };
+    let entry = parsed.entry_point();
+    let dis = vect_db::queries::disassembler(slot.bits);
+    let names: BTreeMap<u64, String> = BTreeMap::new();
+    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
+    let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut arrows: Vec<ChunkArrow> = Vec::new();
+    let mut at = start;
+    // B5: баннер документа доступен и до конца discovery — читается из
+    // parsed-образа, не из salsa-запросов discovery.
+    let first_section_start = sections.iter().map(|s| s.start).min();
+    if first_section_start.is_some_and(|s| ListingDoc::chunk_key(s) == key) {
+        lines.extend(banner_lines(slot));
+    }
+    while at < end {
+        for s in &sections {
+            if s.start == at {
+                lines.extend(line_build::section_banner(s));
+            }
+        }
+        if entry == Some(at) {
+            lines.push(line_build::function_header(at, "start", segment_of(at), true));
+        }
+        // Стоп до ближайшей границы: следующая секция, entry, конец чанка.
+        let mut stop = end;
+        if let Some(s) = sections.iter().map(|s| s.start).filter(|&x| x > at).min() {
+            stop = stop.min(s);
+        }
+        if let Some(e) = entry.filter(|&e| e > at) {
+            stop = stop.min(e);
+        }
+        let executable = section_of(at).is_some_and(|s| s.executable);
+        let want = usize::try_from(stop - at).unwrap_or(usize::MAX);
+        if executable {
+            let Some(bytes) = parsed
+                .bytes_at(at, want.min(dis.max_insn_len()))
+                .or_else(|| parsed.bytes_at(at, 1))
+            else {
+                lines.push(line_build::gap(at, stop, segment_of(at)));
+                at = stop;
+                continue;
+            };
+            let d = dis.decode_at(bytes, at);
+            let len = usize::from(d.len).clamp(1, bytes.len());
+            if at.saturating_add(len as u64) > stop {
+                let n = want.min(bytes.len());
+                lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
+                at = stop;
+            } else {
+                let ctx = NameCtx { names: &names, function: None, sections: &sections };
+                lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
+                arrows.extend(line_build::arrow_of(&d));
+                at = at.saturating_add(len as u64);
+            }
+        } else {
+            let n = want.min(16);
+            match parsed.bytes_at(at, n) {
+                Some(bytes) => {
+                    lines.push(line_build::data_row(at, bytes, segment_of(at)));
+                    at = at.saturating_add(n as u64);
+                }
+                None => {
+                    lines.push(line_build::gap(at, stop, segment_of(at)));
+                    at = stop;
+                }
+            }
+        }
+    }
+    if !comments.is_empty() {
+        for l in &mut lines {
+            if matches!(l.kind, LineKind::Instruction | LineKind::Data)
+                && let Some(text) = l.address.and_then(|a| comments.get(&a))
+            {
+                line_build::set_comment(l, text);
+            }
+        }
+    }
+    (lines, arrows)
 }
 
 /// Секции образа как их видит непрерывный листинг.
@@ -658,14 +1227,35 @@ pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
 /// Строки чанка `key` (spec §2): инструкции функций, начинающихся в чанке
 /// (и последней перед ним — она может заходить внутрь), линейная развёртка
 /// непокрытого кода, `db`-строки данных, разделители секций, точка входа,
-/// заголовки функций; страниц нет — `Gap`. Каждый байт `[start, end)`
-/// принадлежит ровно одной строке `Insn`/`Data`/`Gap`.
-fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Line> {
+/// заголовки функций; страниц нет — строка-комментарий о дыре. Каждый байт
+/// `[start, end)` принадлежит ровно одной строке `Instruction`/`Data`/дыры.
+/// Вторым — переходы инструкций чанка (стрелки), парами адресов.
+///
+/// Инструкции известных функций декодируются заново по байтам из запроса
+/// `listing` (тот же декодер, те же байты — тот же текст): запросу нужны
+/// токены и цель перехода, а не только текст.
+///
+/// Перед инструкцией — целью перехода внутри своей функции — строка-метка
+/// `loc_XXXX:` (у `label_ref` есть определение, как в IDA). Источники
+/// переходов берутся из всех инструкций рассматриваемых функций, не только
+/// из чанка: цель в этом чанке, прыжок — из соседнего.
+fn build_chunk(
+    slot: &Opened,
+    key: u64,
+    names: &BTreeMap<u64, String>,
+    comments: &BTreeMap<u64, String>,
+) -> (Vec<Line>, Vec<ChunkArrow>) {
+    // D3: пока discovery в другом потоке, `functions_of` бы заблокировался
+    // в salsa на всё её время — линейная развёртка не зовёт его и не рисует
+    // заголовков функций, кроме entry.
+    if !slot.functions_final.load(Ordering::Relaxed) {
+        return build_chunk_linear(slot, key, comments);
+    }
     let parsed = slot.img.parsed(&slot.db);
     let sections = doc_sections(parsed);
-    let doc = ListingDoc::new(sections.clone());
+    let doc = ListingDoc::new(sections.clone(), String::new());
     let Some((start, end)) = doc.chunk_range(key) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let entry = parsed.entry_point();
     let dis = vect_db::queries::disassembler(slot.bits);
@@ -678,15 +1268,86 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
         consider.push(funcs[first - 1]);
     }
     consider.extend(funcs[first..].iter().take_while(|&&a| a < end).copied());
+    // Салса-запрос — memoized, дёшево читать много раз в одном чанке; строим
+    // один раз и передаём в `function_header_lines` для CODE XREF.
+    let graph = call_graph(&slot.db, slot.img);
+    // B4: строки образа для аннотации `.rdata`/`.rodata`. Salsa хранит один
+    // отсортированный Vec на образ; берём срез по адресам чанка.
+    let all_strings = strings_of(&slot.db, slot.img);
+    let strs_first = all_strings.partition_point(|s| s.addr < start);
+    let strs_last = all_strings.partition_point(|s| s.addr < end);
+    let strings_in_chunk: BTreeMap<u64, &FoundString> =
+        all_strings[strs_first..strs_last].iter().map(|s| (s.addr, s)).collect();
+    // Имя строки для метки: `a` + первое печатное слово, максимум 20 символов.
+    let string_label = |s: &FoundString| -> String {
+        let mut out = String::from("a");
+        for c in s.text.chars() {
+            if out.len() >= 20 {
+                break;
+            }
+            if c.is_ascii_alphanumeric() {
+                if out.len() == 1 {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+            } else if !out.ends_with(|ch: char| ch.is_ascii_uppercase()) {
+                // Пробел / знак → следующий символ в PascalCase.
+                out.push('_');
+            }
+        }
+        if out.trim_end_matches('_').len() <= 1 {
+            format!("aStr_{:X}", s.addr)
+        } else {
+            out.trim_end_matches('_').to_string()
+        }
+    };
+    // Индекс строк для навигации указателя `dq offset aString`.
+    let all_strings_index: BTreeMap<u64, &FoundString> =
+        all_strings.iter().map(|s| (s.addr, s)).collect();
+    let ptr = (slot.bits / 8) as usize;
+    let funcs_set: std::collections::BTreeSet<u64> = funcs.iter().copied().collect();
 
-    // Инструкции известных функций в диапазоне чанка, по адресу.
-    let mut owned: Vec<(u64, Vec<u8>, String)> = Vec::new();
+    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
+    let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
+    let func_name =
+        |addr: u64| names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
+    // Функция, в которой стоит адрес: от её начала до начала следующей или
+    // конца секции; функция из другой секции адресом не владеет.
+    let function_of = |addr: u64| -> Option<std::ops::Range<u64>> {
+        let i = funcs.partition_point(|&a| a <= addr).checked_sub(1)?;
+        let f_start = funcs[i];
+        let sec = section_of(f_start)?;
+        if !(sec.start..sec.end).contains(&addr) {
+            return None;
+        }
+        let f_end = funcs.get(i + 1).copied().unwrap_or(sec.end).min(sec.end);
+        Some(f_start..f_end)
+    };
+
+    // Инструкции известных функций в диапазоне чанка, по адресу, и цели
+    // переходов внутри функции, попадающие в чанк, — по всем инструкциям
+    // этих функций (строка-метка нужна и цели прыжка из соседнего чанка).
+    let mut owned: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut labels: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     for &f in &consider {
         let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+        let range = function_of(f);
         for b in &l.blocks {
             for i in &b.insns {
                 if i.addr >= start && i.addr < end {
-                    owned.push((i.addr, i.bytes.clone(), i.text.clone()));
+                    owned.push((i.addr, i.bytes.clone()));
+                }
+                let d = dis.decode_at(&i.bytes, i.addr);
+                if let Some(t) = d.target
+                    && matches!(d.flow, Flow::Jump | Flow::CondJump)
+                    && t >= start
+                    && t < end
+                    && !names.contains_key(&t)
+                    && funcs.binary_search(&t).is_err()
+                    && range.as_ref().is_some_and(|r| r.contains(&t) && r.contains(&i.addr))
+                {
+                    labels.insert(t);
                 }
             }
         }
@@ -694,49 +1355,56 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
     owned.sort_by_key(|o| o.0);
     owned.dedup_by_key(|o| o.0);
 
-    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
-    let func_name =
-        |addr: u64| names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
-
     let mut lines = Vec::new();
+    let mut arrows = Vec::new();
     let mut at = start;
     let mut oi = 0usize;
     let mut fi = first;
+    // B5: баннер документа — над первой строкой первого чанка первой секции.
+    // Считаем принадлежность по адресу: `chunk_key(section.start) == key`.
+    let first_section_start = sections.iter().map(|s| s.start).min();
+    if first_section_start.is_some_and(|s| ListingDoc::chunk_key(s) == key) {
+        lines.extend(banner_lines(slot));
+    }
     while at < end {
         // Метки, стоящие ровно на `at`: секция, точка входа, функция.
         for s in &sections {
             if s.start == at {
-                lines.push(Line::Section {
-                    name: s.name.clone(),
-                    start: s.start,
-                    end: s.end,
-                    executable: s.executable,
-                });
+                lines.extend(line_build::section_banner(s));
             }
-        }
-        if entry == Some(at) {
-            lines.push(Line::Entry { addr: at });
         }
         while fi < funcs.len() && funcs[fi] < at {
             fi += 1;
         }
+        let is_entry = entry == Some(at);
         if fi < funcs.len() && funcs[fi] == at {
-            lines.push(Line::Function { addr: at, name: func_name(at) });
+            lines.extend(function_header_lines(
+                slot,
+                at,
+                &func_name(at),
+                segment_of(at),
+                is_entry,
+                &funcs,
+                names,
+                graph,
+            ));
+        } else if is_entry {
+            lines.push(line_build::function_header(at, "start", segment_of(at), true));
         }
 
         while oi < owned.len() && owned[oi].0 < at {
             oi += 1;
         }
         if oi < owned.len() && owned[oi].0 == at {
-            let (_, bytes, text) = &owned[oi];
-            let len = (bytes.len() as u64).max(1);
-            lines.push(Line::Insn {
-                addr: at,
-                bytes: hex_bytes(bytes),
-                text: name_targets(text, names),
-                owned: true,
-            });
-            at = at.saturating_add(len).min(end);
+            if labels.contains(&at) {
+                lines.push(line_build::block_label(at, segment_of(at)));
+            }
+            let (_, bytes) = &owned[oi];
+            let d = dis.decode_at(bytes, at);
+            let ctx = NameCtx { names, function: function_of(at), sections: &sections };
+            lines.push(line_build::instruction(&d, bytes, segment_of(at), &ctx));
+            arrows.extend(line_build::arrow_of(&d));
+            at = at.saturating_add((bytes.len() as u64).max(1)).min(end);
             oi += 1;
             continue;
         }
@@ -760,7 +1428,7 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
                 .bytes_at(at, want.min(dis.max_insn_len()))
                 .or_else(|| parsed.bytes_at(at, 1))
             else {
-                lines.push(Line::Gap { start: at, end: stop });
+                lines.push(line_build::gap(at, stop, segment_of(at)));
                 at = stop;
                 continue;
             };
@@ -768,64 +1436,222 @@ fn build_chunk(slot: &Opened, key: u64, names: &BTreeMap<u64, String>) -> Vec<Li
             let len = usize::from(d.len).clamp(1, bytes.len());
             if at.saturating_add(len as u64) > stop {
                 // Инструкция вылезла за границу — это не инструкция, а байты.
-                lines.push(Line::Data { addr: at, bytes: bytes[..want.min(bytes.len())].to_vec() });
+                let n = want.min(bytes.len());
+                lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
                 at = stop;
             } else {
-                lines.push(Line::Insn {
-                    addr: at,
-                    bytes: hex_bytes(&bytes[..len]),
-                    text: name_targets(&d.text, names),
-                    owned: false,
-                });
+                let ctx = NameCtx { names, function: function_of(at), sections: &sections };
+                lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
+                arrows.extend(line_build::arrow_of(&d));
                 at = at.saturating_add(len as u64);
             }
         } else {
+            // B4: типизированные строки данных. Порядок: (1) найденная строка;
+            // (2) выровненный указатель на функцию / строку / данные внутри
+            // образа; (3) `.pdata`-запись RUNTIME_FUNCTION (x64, 12 байт);
+            // (4) fallback — 16 байт hex как раньше.
+            let sec = section_of(at);
+            let sec_name = sec.map_or("", |s| s.name.as_str());
+
+            // (1) String
+            if let Some(s) = strings_in_chunk.get(&at) {
+                let is_utf16 = matches!(s.kind, StringKind::Utf16);
+                let unit = if is_utf16 { 2 } else { 1 };
+                let terminated = s.text.chars().count() * unit + unit;
+                let n = terminated.min((stop - at) as usize);
+                if let Some(bytes) = parsed.bytes_at(at, n) {
+                    lines.push(line_build::string_row(
+                        at,
+                        &string_label(s),
+                        is_utf16,
+                        &s.text,
+                        bytes,
+                        sec_name,
+                    ));
+                    at = at.saturating_add(n as u64);
+                    continue;
+                }
+            }
+
+            // (2) Aligned pointer with a known target
+            if at.is_multiple_of(ptr as u64)
+                && (stop - at) >= ptr as u64
+                && let Some(bytes) = parsed.bytes_at(at, ptr)
+            {
+                let value = if ptr == 8 {
+                    u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]))
+                } else {
+                    u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])) as u64
+                };
+                if value != 0 && sections.iter().any(|s| (s.start..s.end).contains(&value)) {
+                    let (target_name, hit) = if let Some(name) = names.get(&value) {
+                        (name.clone(), true)
+                    } else if funcs_set.contains(&value) {
+                        (format!("sub_{value:X}"), true)
+                    } else if let Some(s) = all_strings_index.get(&value) {
+                        (string_label(s), true)
+                    } else {
+                        (String::new(), false)
+                    };
+                    if hit {
+                        lines.push(line_build::pointer_row(
+                            at,
+                            ptr,
+                            value,
+                            &target_name,
+                            sec_name,
+                            bytes,
+                        ));
+                        at = at.saturating_add(ptr as u64);
+                        continue;
+                    }
+                }
+            }
+
+            // (3) RUNTIME_FUNCTION в .pdata: 12 байт с {begin, end, unwind}.
+            if sec.is_some_and(|s| s.name == ".pdata")
+                && let Some(sec_start) = sec.map(|s| s.start)
+                && (at - sec_start).is_multiple_of(12)
+                && (stop - at) >= 12
+                && let Some(bytes) = parsed.bytes_at(at, 12)
+            {
+                let begin_rva = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+                let end_rva = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
+                let unwind_rva = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+                let base = parsed.base();
+                let begin = base.saturating_add(u64::from(begin_rva));
+                let end = base.saturating_add(u64::from(end_rva));
+                let unwind_addr = base.saturating_add(u64::from(unwind_rva));
+                if end > begin && sections.iter().any(|s| (s.start..s.end).contains(&begin)) {
+                    let begin_name =
+                        names.get(&begin).cloned().unwrap_or_else(|| format!("sub_{begin:X}"));
+                    lines.push(line_build::runtime_function_row(
+                        at,
+                        begin,
+                        &begin_name,
+                        end,
+                        unwind_addr,
+                        sec_name,
+                        bytes,
+                    ));
+                    at = at.saturating_add(12);
+                    continue;
+                }
+            }
+
+            // (4) Fallback: 16 байт hex + ASCII (существующее поведение).
             let n = want.min(16);
             match parsed.bytes_at(at, n) {
                 Some(bytes) => {
-                    lines.push(Line::Data { addr: at, bytes: bytes.to_vec() });
+                    lines.push(line_build::data_row(at, bytes, sec_name));
                     at = at.saturating_add(n as u64);
                 }
                 None => {
-                    lines.push(Line::Gap { start: at, end: stop });
+                    lines.push(line_build::gap(at, stop, sec_name));
                     at = stop;
                 }
             }
         }
     }
-    lines
-}
-
-/// `call 0000000140001280h` → `call busy`: hex-адрес с суффиксом `h`,
-/// совпадающий с началом известной функции, заменяется её именем. Только
-/// целые токены, только точные совпадения — `[rsp+50h]` не трогается.
-pub(crate) fn name_targets(text: &str, names: &BTreeMap<u64, String>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(|c: char| c.is_ascii_hexdigit()) {
-        out.push_str(&rest[..pos]);
-        let tail = &rest[pos..];
-        let len = tail.chars().take_while(|c| c.is_ascii_hexdigit()).count();
-        let token = &tail[..len];
-        let after = &tail[len..];
-        let is_addr = after.starts_with('h')
-            && len >= 8
-            && !after[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && (pos == 0
-                || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
-        if is_addr
-            && let Ok(addr) = u64::from_str_radix(token, 16)
-            && let Some(name) = names.get(&addr)
-        {
-            out.push_str(name);
-            rest = &after[1..];
-        } else {
-            out.push_str(token);
-            rest = after;
+    // Цели переходов внутри чанка открывают базовые блоки (striping) — если
+    // перед инструкцией стоит метка, блок открывает она.
+    let targets: std::collections::BTreeSet<u64> = arrows.iter().map(|a| a.to).collect();
+    for i in 0..lines.len() {
+        let l = &lines[i];
+        if l.kind != LineKind::Instruction || !l.address.is_some_and(|a| targets.contains(&a)) {
+            continue;
+        }
+        let labelled = i > 0
+            && lines[i - 1].kind == LineKind::BlockLabel
+            && lines[i - 1].address == lines[i].address;
+        if !labelled {
+            lines[i].block_start = true;
         }
     }
-    out.push_str(rest);
-    out
+    // Пользовательские комментарии — на строку инструкции/данных по адресу.
+    if !comments.is_empty() {
+        for l in &mut lines {
+            if matches!(l.kind, LineKind::Instruction | LineKind::Data)
+                && let Some(text) = l.address.and_then(|a| comments.get(&a))
+            {
+                line_build::set_comment(l, text);
+            }
+        }
+    }
+    (lines, arrows)
+}
+
+/// Перекрёстные ссылки адреса для панели `X`: «на адрес» — места вызовов
+/// из функций-вызывающих (по графу вызовов, с точным адресом `call` и
+/// подписью `имя+смещение`) для начала функции, а для адреса внутри функции
+/// — переходы на него из той же функции; «из строки» — цель инструкции по
+/// `addr` (`call`/`jmp`/`jcc`).
+fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xref>, Vec<Xref>) {
+    let dis = vect_db::queries::disassembler(slot.bits);
+    let mut funcs = functions_of(&slot.db, slot.img).clone();
+    funcs.sort_unstable();
+    let name_of = |f: u64| names.get(&f).cloned().unwrap_or_else(|| format!("sub_{f:X}"));
+    let label_at = |site: u64| -> String {
+        let i = funcs.partition_point(|&a| a <= site).checked_sub(1);
+        match i.map(|i| funcs[i]) {
+            Some(f) if f == site => name_of(f),
+            Some(f) => format!("{}+{:X}", name_of(f), site - f),
+            None => format!("{site:X}"),
+        }
+    };
+    let kind_of = |flow: Flow| match flow {
+        Flow::Call => XrefKind::Call,
+        Flow::Jump | Flow::CondJump => XrefKind::Jump,
+        _ => XrefKind::Read,
+    };
+    // Инструкции функции `f`, ссылающиеся ровно на `addr`.
+    let sites_in = |f: u64, to: &mut Vec<Xref>| {
+        let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+        for b in &l.blocks {
+            for i in &b.insns {
+                let d = dis.decode_at(&i.bytes, i.addr);
+                if d.target == Some(addr) && i.addr != addr {
+                    to.push(Xref {
+                        addr: i.addr,
+                        kind: kind_of(d.flow),
+                        label: label_at(i.addr).into(),
+                    });
+                }
+            }
+        }
+    };
+
+    let mut to = Vec::new();
+    if funcs.binary_search(&addr).is_ok() {
+        let graph = call_graph(&slot.db, slot.img);
+        for &caller in graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]) {
+            let before = to.len();
+            sites_in(caller, &mut to);
+            if to.len() == before {
+                // Вызов есть по графу, а места не нашли (косвенный): хотя бы
+                // начало вызывающей функции.
+                to.push(Xref { addr: caller, kind: XrefKind::Call, label: name_of(caller).into() });
+            }
+        }
+    } else if let Some(i) = funcs.partition_point(|&a| a <= addr).checked_sub(1) {
+        sites_in(funcs[i], &mut to);
+    }
+    to.sort_by_key(|x| x.addr);
+    to.dedup_by_key(|x| x.addr);
+
+    let mut from = Vec::new();
+    if let Some(i) = funcs.partition_point(|&a| a <= addr).checked_sub(1) {
+        let l = listing(&slot.db, slot.img, Function::new(&slot.db, funcs[i]));
+        if let Some(insn) = l.blocks.iter().flat_map(|b| b.insns.iter()).find(|i| i.addr == addr) {
+            let d = dis.decode_at(&insn.bytes, insn.addr);
+            if let Some(t) = d.target
+                && t != addr
+            {
+                from.push(Xref { addr: t, kind: kind_of(d.flow), label: label_at(t).into() });
+            }
+        }
+    }
+    (to, from)
 }
 
 fn panic_fallback(job: &Job) -> PanicFallback {
@@ -833,6 +1659,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::Open { .. } | Job::AddImage { .. } | Job::RemoveImage { .. } => {
             PanicFallback::OpenFailed
         }
+        Job::CloseImage { image_id } => PanicFallback::ImageClosed { image_id: *image_id },
         Job::ProbeSample { image_id, .. } => PanicFallback::SampleProbed(*image_id),
         Job::LoadFunctions { image_id, .. } => {
             PanicFallback::Failed { image_id: *image_id, rva: None }
@@ -847,11 +1674,18 @@ fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::SearchFailed { image_id: *image_id, seq: *seq }
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
+        Job::LoadStrings { image_id } => PanicFallback::StringsFailed { image_id: *image_id },
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
+        Job::Xrefs { image_id, addr, .. } => {
+            PanicFallback::Xrefs { image_id: *image_id, addr: *addr }
+        }
         Job::RenameFunction { image_id, rva, .. } => {
             PanicFallback::Renamed { image_id: *image_id, rva: *rva }
+        }
+        Job::SetComment { image_id, rva, .. } => {
+            PanicFallback::CommentSet { image_id: *image_id, rva: *rva }
         }
     }
 }
@@ -859,15 +1693,24 @@ fn panic_fallback(job: &Job) -> PanicFallback {
 impl PanicFallback {
     fn into_msg(self, err: String) -> Msg {
         match self {
+            Self::ImageClosed { image_id } => Msg::ImageClosed { image_id },
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }
+            Self::Xrefs { image_id, addr } => {
+                tracing::warn!(image_id, addr, %err, "xrefs not computed");
+                Msg::Xrefs { image_id, addr, to: Vec::new(), from: Vec::new() }
+            }
             Self::Renamed { image_id, rva } => Msg::Renamed { image_id, rva, result: Err(err) },
+            Self::CommentSet { image_id, rva } => {
+                Msg::CommentSet { image_id, rva, result: Err(err) }
+            }
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
             Self::Failed { image_id, rva } => Msg::Failed { image_id, rva, err },
             Self::SearchFailed { image_id, seq } => Msg::SearchFailed { image_id, seq, err },
             Self::CatalogFailed { image_id } => Msg::CatalogFailed { image_id, err },
+            Self::StringsFailed { image_id } => Msg::StringsFailed { image_id, err },
             Self::FunctionIndexSaved { image_id } => Msg::FunctionIndexSaved { image_id },
         }
     }
@@ -923,11 +1766,13 @@ fn open_project_msg(path: &Path) -> Result<Msg, String> {
     let project = Project::open(path).map_err(|e| e.to_string())?;
     let records = project.images().map_err(|e| e.to_string())?;
     let overlay = project.names().map_err(|e| e.to_string())?;
+    // B9a: комментарии проекта — сразу в состояние UI при открытии.
+    let comments = project.comments().map_err(|e| e.to_string())?;
     let images = records
         .iter()
         .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
         .collect();
-    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay })
+    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay, comments })
 }
 
 fn open_scratch(path: &Path) -> Result<ImageTab, String> {
@@ -935,7 +1780,8 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
     let kind = sniff_kind_bytes(&bytes).ok_or_else(|| format!("not a PE or minidump: {shown}"))?;
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    Ok(ImageTab::from_path_with_hash(SCRATCH_IMAGE_ID, path, kind, digest))
+    // Id по содержимому: тот же файл — та же вкладка, другой — своя.
+    Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, kind, digest))
 }
 
 fn remove_image_from_project(project_path: &Path, image_id: u64) -> Result<(), String> {
@@ -985,32 +1831,111 @@ fn sniff_magic(file: &mut std::fs::File) -> Option<ImageKind> {
     }
 }
 
+/// Итог discovery: слот уже лежит в карте воркера (вставили в
+/// `on_slot_open`), здесь только то, что нужно для финального
+/// `Msg::Functions`.
 struct Loaded {
-    opened: Opened,
     rows: Vec<FunctionRow>,
     bits: u32,
     base: u64,
     entry: Option<u64>,
 }
 
-fn load_functions<F, P>(
+/// Компактный формат размера файла: «12 MB» / «256 KB» / «7 B». Отдельный
+/// helper, чтобы полоса «Чтение · 12 MB» осталась короткой и не сдвигала
+/// подпись за границу узкой полосы.
+fn format_bytes_short(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.0} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.0} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// Запустить `body` (обычно долгий `functions_of`) с heartbeat-потоком,
+/// который раз в 500 мс шлёт `Msg::Progress { phase: Functions, .. }` c
+/// текущей стадией и числом найденных функций из
+/// [`vect_analysis::DiscoveryProgress`]. Устанавливает прогресс на текущий
+/// поток `install_progress`; heartbeat-поток читает те же атомики через
+/// клон `Arc`. Плохой канал (UI закрылся) — просто прекращаем.
+fn with_discovery_heartbeat<T>(
+    msgs: Sender<Msg>,
+    task: AnalysisTask,
+    body: impl FnOnce() -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let progress = std::sync::Arc::new(vect_db::DiscoveryProgress::new());
+    vect_db::install_progress(std::sync::Arc::clone(&progress));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let hb_progress = std::sync::Arc::clone(&progress);
+    let hb_stop = std::sync::Arc::clone(&stop);
+    let hb = thread::spawn(move || {
+        // Первый тик — сразу же, потом раз в 500 мс. Мы читаем `checked` и
+        // `found` — оба relaxed: точное значение не нужно, важна монотонность.
+        loop {
+            let stage = hb_progress.stage.load(Ordering::Relaxed);
+            let found = hb_progress.found.load(Ordering::Relaxed);
+            let stage_str = if stage == vect_db::discovery_stage::SEEDS {
+                "seeding"
+            } else if stage == vect_db::discovery_stage::CODE_DRAIN {
+                "code drain"
+            } else if stage == vect_db::discovery_stage::DATA_SWEEP {
+                "data sweep"
+            } else {
+                "finalizing"
+            };
+            let detail = format!("{stage_str} · {found} found");
+            let _ = msgs.send(Msg::Progress {
+                task,
+                phase: AnalysisPhase::Functions,
+                frac: None,
+                detail,
+            });
+            // Спим короткими шагами, чтобы быстро отреагировать на `stop`
+            // (иначе UI ждёт до 500 мс на завершение задачи-открытия
+            // маленького бинаря).
+            for _ in 0..5 {
+                if hb_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    });
+    let out = body();
+    stop.store(true, Ordering::Relaxed);
+    let _ = hb.join();
+    vect_db::clear_progress();
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_functions<F, P, O>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
+    task: AnalysisTask,
+    msgs: &Sender<Msg>,
     report: &mut F,
+    on_slot_open: O,
     mut on_partial: P,
 ) -> Result<Loaded, String>
 where
     F: FnMut(AnalysisPhase, Option<f32>, String),
     P: FnMut(&[FunctionRow]),
+    O: FnOnce(&Opened, u64, Option<u64>),
 {
-    let shown = path.display().to_string();
-    report(AnalysisPhase::Reading, Some(0.08), shown.clone());
+    let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
+    let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
+    report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
-    report(AnalysisPhase::Parsing, Some(0.18), shown.clone());
+    let shown = path.display().to_string();
+    report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
     let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
     let parsed = img.parsed(&db);
@@ -1021,23 +1946,52 @@ where
     let bits = parsed.bits();
     let base = parsed.base();
     let entry = parsed.entry_point();
-    report(AnalysisPhase::Functions, Some(0.40), shown.clone());
-    let found = functions_of(&db, img);
+    let n_sections = parsed.sections().len();
+    let entry_bit = entry.map(|e| format!(", entry {e:X}")).unwrap_or_default();
+    // Слот со свежим `functions_final=false`: линейная развёртка (D3) уже
+    // может собирать чанки, пока salsa считает discovery.
+    let slot = Opened {
+        db,
+        img,
+        path: shown,
+        bits,
+        functions_final: Arc::new(AtomicBool::new(false)),
+        digest: Arc::new(OnceLock::new()),
+    };
+    on_slot_open(&slot, base, entry);
+    report(
+        AnalysisPhase::Functions,
+        Some(0.40),
+        format!("scanning · {n_sections} sections{entry_bit}"),
+    );
+    // Heartbeat: пока salsa крутит `functions_of` (минуты на упакованных
+    // бинарях), фоновой поток раз в 500 мс читает счётчики
+    // `DiscoveryProgress` и шлёт `Progress` с текущей стадией + числом
+    // найденных функций, чтобы полоса «Функции» не выглядела застрявшей.
+    let found =
+        with_discovery_heartbeat(msgs.clone(), task, || functions_of(&slot.db, slot.img).clone());
+    let parsed = slot.img.parsed(&slot.db);
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
-    report(AnalysisPhase::Symbols, Some(0.55), format!("{} functions", found.len()));
-    let pdb_names = pdb_names(&db, img);
+    report(AnalysisPhase::Symbols, Some(0.55), format!("naming {} functions", found.len()));
+    let pdb_names = pdb_names(&slot.db, slot.img);
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
-    const PARTIAL_EVERY: usize = 128;
+    // Каждые 64 строки vtable подхватывает новые — до этого было 128, но
+    // на 14 000-функциональном образе это давало паузы по секунде между
+    // «пачками»; пользователь спрашивал живее (2026-09-21).
+    const PARTIAL_EVERY: usize = 64;
     for (i, &addr) in found.iter().enumerate() {
         let rva = crate::view::rva_of(addr, base);
-        rows.push(FunctionRow::folded(
-            addr,
-            base,
-            overlay.get(&rva).map(String::as_str),
-            exports.get(&addr).map(String::as_str),
-            pdb_names.get(&addr).map(String::as_str),
-        ));
+        rows.push(
+            FunctionRow::folded(
+                addr,
+                base,
+                overlay.get(&rva).map(String::as_str),
+                exports.get(&addr).map(String::as_str),
+                pdb_names.get(&addr).map(String::as_str),
+            )
+            .with_bits(bits),
+        );
         if (i + 1) % PARTIAL_EVERY == 0 {
             on_partial(&rows);
             let frac = 0.55 + 0.40 * ((i + 1) as f32 / found.len().max(1) as f32);
@@ -1048,7 +2002,11 @@ where
             );
         }
     }
-    Ok(Loaded { opened: Opened { db, img, path: shown, bits }, rows, bits, base, entry })
+    // Discovery закончилась — открываем ворота полноценной сборке чанков.
+    // Все клоны слота (в карте воркера, в pending ListingChunk-jobах) видят
+    // тот же Arc<AtomicBool>: следующий `build_chunk` пойдёт по полному пути.
+    slot.functions_final.store(true, Ordering::Relaxed);
+    Ok(Loaded { rows, bits, base, entry })
 }
 
 /// Открыть образ базой без discovery — для пути с кэшированным индексом.
@@ -1061,7 +2019,16 @@ fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Op
     let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
     let bits = img.parsed(&db).bits();
-    Ok(Opened { db, img, path: shown, bits })
+    // functions_final=false: discovery ещё не запускалась. Кэш-путь
+    // (`try_load_function_index`) сразу поднимает флаг у своего клона.
+    Ok(Opened {
+        db,
+        img,
+        path: shown,
+        bits,
+        functions_final: Arc::new(AtomicBool::new(false)),
+        digest: Arc::new(OnceLock::new()),
+    })
 }
 
 fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
@@ -1098,7 +2065,7 @@ where
     report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
     let graph = cfg_of(&slot.db, slot.img, f);
     let cfg_entry = graph.entry().map(|id| id.index() as u32);
-    let cfg = graph
+    let cfg: Vec<CfgBlock> = graph
         .blocks()
         .map(|(id, b)| CfgBlock {
             id: id.index() as u32,
@@ -1372,20 +2339,11 @@ fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result
     Ok(Catalog { imports, exports, types })
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i != 0 {
-            s.push(' ');
-        }
-        let _ = write!(s, "{b:02X}");
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_build::code_text;
+    use egui_listing::{LinkTarget, SymbolId, TokenClass};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -1399,8 +2357,64 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: false,
             generation,
         }
+    }
+
+    /// First message that is not `Progress` and satisfies `want`.
+    fn recv_until(worker: &Worker, timeout: Duration, want: impl Fn(&Msg) -> bool) -> Option<Msg> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match recv_timeout(worker, deadline.saturating_duration_since(Instant::now())) {
+                Some(msg) if want(&msg) => return Some(msg),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn closing_an_image_releases_the_workers_slot() {
+        // Ids are per digest now: without a close, every sample ever opened
+        // would keep its salsa database resident for the whole session.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        let id = SCRATCH_IMAGE_ID;
+        worker.send(Job::LoadFunctions {
+            image_id: id,
+            path,
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        recv_until(&worker, Duration::from_secs(30), |m| matches!(m, Msg::Functions { .. }))
+            .expect("functions");
+        assert!(worker.is_open(id), "LoadFunctions keeps the image open for snapshots and chunks");
+
+        worker.send(Job::CloseImage { image_id: id });
+        let closed =
+            recv_until(&worker, Duration::from_secs(10), |m| matches!(m, Msg::ImageClosed { .. }))
+                .expect("ImageClosed");
+        assert!(matches!(closed, Msg::ImageClosed { image_id } if image_id == id));
+        assert!(!worker.is_open(id), "the slot (salsa db + image) is released");
+
+        worker.send(Job::ListingChunk {
+            image_id: id,
+            key: 0,
+            names: BTreeMap::new(),
+            comments: BTreeMap::new(),
+        });
+        let reply = recv_timeout(&worker, Duration::from_secs(10)).expect("chunk reply");
+        assert!(
+            matches!(&reply, Msg::ListingChunkFailed { err, .. } if err == "image is not loaded"),
+            "a closed image answers like one never opened"
+        );
     }
 
     #[test]
@@ -1439,7 +2453,17 @@ mod tests {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(msg) = worker.try_recv() {
-                if matches!(msg, Msg::Progress { .. }) {
+                // `Progress` — heartbeat полосы; `FunctionsPartial` —
+                // промежуточные пачки строк во время naming'а (после
+                // понижения `PARTIAL_EVERY` до 64 они прилетают на любом
+                // тестовом бинаре с 64+ функциями до финального
+                // `Msg::Functions`); `Opened` — D3-маркер, что слот в
+                // карте воркера (шлётся до финального `Msg::Functions`).
+                // Тесту важен финальный ответ.
+                if matches!(
+                    msg,
+                    Msg::Progress { .. } | Msg::FunctionsPartial { .. } | Msg::Opened { .. }
+                ) {
                     continue;
                 }
                 return Some(msg);
@@ -1451,15 +2475,58 @@ mod tests {
         }
     }
 
-    /// Сколько байт занимает строка: `Insn` — по hex-байтам, `Data` — по
-    /// байтам, `Gap` — по диапазону; метки — 0.
+    /// Сколько байт занимает строка: инструкция и данные — по байтам, дыра —
+    /// по числу в комментарии («… N bytes not mapped»); метки, баннеры и
+    /// разделители — 0.
     fn line_bytes(l: &Line) -> u64 {
-        match l {
-            Line::Insn { bytes, .. } => bytes.split(' ').filter(|b| !b.is_empty()).count() as u64,
-            Line::Data { bytes, .. } => bytes.len() as u64,
-            Line::Gap { start, end } | Line::Pending { start, end } => end - start,
-            Line::Section { .. } | Line::Entry { .. } | Line::Function { .. } => 0,
+        match l.kind {
+            LineKind::Instruction | LineKind::Data => l.bytes.len() as u64,
+            LineKind::Comment => l
+                .comment
+                .as_ref()
+                .and_then(|c| c.text.strip_prefix("… "))
+                .and_then(|t| t.strip_suffix(" bytes not mapped"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
+            _ => 0,
         }
+    }
+
+    fn label_text(l: &Line) -> Option<&str> {
+        l.label_token().map(|t| t.text.as_str())
+    }
+
+    /// `call 0000000140001280h` → `call busy`: старое правило подстановки
+    /// имён в текст — оракул для токенного пути. Целый hex-токен из ≥ 8 цифр
+    /// с суффиксом `h`, совпадающий с началом известной функции, заменяется
+    /// её именем; `[rsp+50h]` не трогается.
+    fn name_targets(text: &str, names: &BTreeMap<u64, String>) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(pos) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+            out.push_str(&rest[..pos]);
+            let tail = &rest[pos..];
+            let len = tail.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+            let token = &tail[..len];
+            let after = &tail[len..];
+            let is_addr = after.starts_with('h')
+                && len >= 8
+                && !after[1..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && (pos == 0
+                    || !rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+            if is_addr
+                && let Ok(addr) = u64::from_str_radix(token, 16)
+                && let Some(name) = names.get(&addr)
+            {
+                out.push_str(name);
+                rest = &after[1..];
+            } else {
+                out.push_str(token);
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     #[test]
@@ -1492,84 +2559,353 @@ mod tests {
         // Чанк с точкой входа: каждый байт — ровно в одной строке, адреса
         // растут, перед первой инструкцией функции стоит её заголовок.
         let key = ListingDoc::chunk_key(entry);
-        worker.send(Job::ListingChunk { image_id: SCRATCH_IMAGE_ID, key, names: names.clone() });
+        worker.send(Job::ListingChunk {
+            image_id: SCRATCH_IMAGE_ID,
+            key,
+            names: names.clone(),
+            comments: BTreeMap::new(),
+        });
         let Msg::ListingChunk { lines, key: got, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
         else {
             panic!("ListingChunk");
         };
         assert_eq!(got, key);
-        let doc = ListingDoc::new(doc_sections(&image));
+        let doc = ListingDoc::new(doc_sections(&image), String::new());
         let (start, end) = doc.chunk_range(key).expect("entry chunk is inside a section");
         let covered: u64 = lines.iter().map(line_bytes).sum();
         assert_eq!(covered, end - start, "every byte of the chunk belongs to exactly one line");
         let mut at = start;
         for l in &lines {
-            assert!(l.addr() >= at, "addresses must not go back: {l:?} after {at:#x}");
-            at = l.addr().max(at);
+            let a = l.address.expect("every line carries an address");
+            assert!(a >= at, "addresses must not go back: {l:?} after {at:#x}");
+            assert_eq!(l.segment, ".text", "segment of {l:?}");
+            at = a.max(at);
         }
-        assert!(lines.iter().any(|l| matches!(l, Line::Entry { addr } if *addr == entry)));
         let entry_fn = names.get(&entry).cloned().expect("entry is a function");
         let pos = lines
             .iter()
-            .position(|l| matches!(l, Line::Function { addr, name } if *addr == entry && *name == entry_fn))
+            .position(|l| {
+                l.kind == LineKind::FunctionHeader
+                    && l.address == Some(entry)
+                    && label_text(l) == Some(entry_fn.as_str())
+            })
             .expect("function header for the entry function");
+        assert_eq!(
+            lines[pos].comment.as_ref().map(|c| c.text.as_str()),
+            Some("entry point"),
+            "the entry function's header says so"
+        );
+        assert_eq!(lines[pos].label_token().unwrap().symbol, Some(SymbolId(entry)));
         assert!(
-            matches!(&lines[pos + 1], Line::Insn { addr, owned: true, .. } if *addr == entry),
-            "the header is followed by the function's first owned instruction: {:?}",
+            lines[pos + 1].kind == LineKind::Instruction && lines[pos + 1].address == Some(entry),
+            "the header is followed by the function's first instruction: {:?}",
             lines.get(pos + 1)
         );
         if text.start == start {
-            assert!(matches!(&lines[0], Line::Section { name, .. } if name == ".text"));
+            // B5 добавил Comment-баннер документа в самом начале первого
+            // чанка первой секции. Разделитель `.text` идёт сразу за ним.
+            let sep_pos = lines
+                .iter()
+                .position(|l| l.kind == LineKind::Separator)
+                .expect("section separator");
+            assert!(
+                lines[sep_pos + 1].kind == LineKind::Comment
+                    && lines[sep_pos + 1]
+                        .comment
+                        .as_ref()
+                        .is_some_and(|c| c.text.contains(".text")),
+                "section banner: {:?}",
+                lines[sep_pos + 1]
+            );
         }
 
-        // Чанк `.rdata`: только данные по 16 байт (кроме последней строки) и разделитель.
+        // Чанк `.rdata`: данные — либо raw hex (`db`, 16 байт), либо
+        // B4-типизированные строки (`db 'text',0` / `dw`), указатели
+        // (`dq offset …` / `dd offset …`) или `RUNTIME_FUNCTION`. Каждый
+        // байт секции — ровно в одной строке; кода не должно быть.
         let rdata = image.sections().iter().find(|s| s.name == ".rdata").expect(".rdata");
         let key = ListingDoc::chunk_key(rdata.start);
-        worker.send(Job::ListingChunk { image_id: SCRATCH_IMAGE_ID, key, names });
-        let Msg::ListingChunk { lines, .. } =
+        worker.send(Job::ListingChunk {
+            image_id: SCRATCH_IMAGE_ID,
+            key,
+            names,
+            comments: BTreeMap::new(),
+        });
+        let Msg::ListingChunk { lines, arrows, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
         else {
             panic!("ListingChunk");
         };
         let (start, end) = doc.chunk_range(key).unwrap();
         assert_eq!(lines.iter().map(line_bytes).sum::<u64>(), end - start);
-        let data: Vec<&Line> = lines.iter().filter(|l| matches!(l, Line::Data { .. })).collect();
+        assert!(arrows.is_empty(), "no jumps in data");
+        let data: Vec<&Line> = lines.iter().filter(|l| l.kind == LineKind::Data).collect();
         assert!(!data.is_empty());
-        for l in &data[..data.len() - 1] {
-            assert_eq!(line_bytes(l), 16, "{l:?}");
+        for l in &data {
+            let mnem = l.mnemonic_str();
+            assert!(
+                matches!(mnem, "db" | "dw" | "dq" | "dd" | "RUNTIME_FUNCTION"),
+                "unknown data mnemonic {mnem:?}: {l:?}"
+            );
         }
         assert!(
             lines.iter().all(|l| matches!(
-                l,
-                Line::Data { .. } | Line::Section { .. } | Line::Entry { .. }
+                l.kind,
+                LineKind::Data | LineKind::Separator | LineKind::Comment
             )),
             "no code in .rdata: {lines:?}"
         );
     }
 
     #[test]
+    fn a_known_function_chunk_has_a_header_symbol_refs_labels_and_block_starts() {
+        // lua-x64-O2: `main` вызывает именованные функции и прыгает внутри себя.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-O2.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: Some(path.with_extension("pdb")),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        // lua-x64 has hundreds of functions: `FunctionsPartial` comes first.
+        let Some(Msg::Functions { rows, .. }) =
+            recv_until(&worker, Duration::from_secs(120), |m| matches!(m, Msg::Functions { .. }))
+        else {
+            panic!("LoadFunctions");
+        };
+        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        let main = rows.iter().find(|r| r.name == "main").expect("lua has main");
+        let key = ListingDoc::chunk_key(main.addr);
+        let comments: BTreeMap<u64, String> = [(main.addr, "user note".to_string())].into();
+        worker.send(Job::ListingChunk {
+            image_id: SCRATCH_IMAGE_ID,
+            key,
+            names: names.clone(),
+            comments,
+        });
+        let Msg::ListingChunk { lines, arrows, .. } =
+            recv_timeout(&worker, Duration::from_secs(60)).expect("chunk")
+        else {
+            panic!("ListingChunk");
+        };
+
+        // Заголовок: `main proc near` с меткой, несущей SymbolId(addr).
+        let hdr = lines
+            .iter()
+            .position(|l| l.kind == LineKind::FunctionHeader && l.address == Some(main.addr))
+            .expect("header of main");
+        let label = lines[hdr].label_token().expect("label token");
+        assert_eq!(label.text, "main");
+        assert_eq!(label.symbol, Some(SymbolId(main.addr)));
+        assert_eq!(label.link, Some(LinkTarget::XrefList(main.addr)));
+        assert!(lines[hdr].block_start);
+        // Комментарий пользователя — на строке инструкции по её адресу, не
+        // на заголовке (у того свой: точка входа).
+        assert_eq!(
+            lines[hdr + 1].comment.as_ref().map(|c| c.text.as_str()),
+            Some("user note"),
+            "the comment sits on the instruction at {:#x}",
+            main.addr
+        );
+        assert_ne!(lines[hdr].comment.as_ref().map(|c| c.text.as_str()), Some("user note"));
+        // B2 добавил блок `LineKind::Comment` перед `FunctionHeader` каждой
+        // функции; тело `main` заканчивается на первой строке следующего
+        // блока — заголовке ИЛИ его комментариях с чужим адресом.
+        let body_end = lines[hdr + 1..]
+            .iter()
+            .position(|l| {
+                l.kind == LineKind::FunctionHeader
+                    || (l.kind == LineKind::Comment && l.address != Some(main.addr))
+            })
+            .map_or(lines.len(), |i| hdr + 1 + i);
+        let body = &lines[hdr + 1..body_end];
+        assert!(
+            body.iter().all(|l| matches!(l.kind, LineKind::Instruction | LineKind::BlockLabel)),
+            "main is code and block labels"
+        );
+        // Каждая метка стоит ровно перед инструкцией того же адреса, открывает
+        // блок (инструкция за ней — нет) и на неё есть `label_ref`; каждый
+        // `label_ref` внутри чанка имеет свою строку-метку.
+        let labels: Vec<usize> =
+            (0..body.len()).filter(|&i| body[i].kind == LineKind::BlockLabel).collect();
+        assert!(!labels.is_empty(), "main has intra-function jumps: labels expected");
+        let referenced: std::collections::BTreeSet<u64> = body
+            .iter()
+            .flat_map(|l| l.operands.iter())
+            .filter(|t| t.class == TokenClass::Label)
+            .filter_map(|t| match t.link {
+                Some(LinkTarget::Address(a)) => Some(a),
+                _ => None,
+            })
+            .collect();
+        for &i in &labels {
+            let l = &body[i];
+            let a = l.address.expect("label address");
+            assert_eq!(code_text(l), format!("loc_{a:X}:"));
+            assert!(l.block_start, "the label opens the block: {}", code_text(l));
+            assert_eq!(l.operands[0].symbol, Some(SymbolId(a)));
+            let next = &body[i + 1];
+            assert_eq!((next.kind, next.address), (LineKind::Instruction, Some(a)));
+            assert!(!next.block_start, "the instruction after a label does not flip the stripe");
+            assert!(referenced.contains(&a), "a label without a reference: {}", code_text(l));
+        }
+        for a in &referenced {
+            if body.iter().any(|l| l.address == Some(*a)) {
+                assert!(
+                    body.iter().any(|l| l.kind == LineKind::BlockLabel && l.address == Some(*a)),
+                    "label_ref {a:#x} inside the chunk has a label line"
+                );
+            }
+        }
+
+        // `call` на известную функцию — symbol_ref с адресом и символом.
+        let call = body
+            .iter()
+            .find(|l| l.mnemonic_str() == "call" && l.operands[0].class == TokenClass::Symbol)
+            .expect("main calls a named function");
+        let sym = &call.operands[0];
+        let target = match sym.link {
+            Some(LinkTarget::Address(a)) => a,
+            other => panic!("symbol ref links by address: {other:?}"),
+        };
+        assert_eq!(sym.symbol, Some(SymbolId(target)));
+        assert_eq!(names.get(&target).map(String::as_str), Some(sym.text.as_str()));
+
+        // `jcc short` внутрь функции — label_ref, и целевая строка открывает блок.
+        let mut checked = 0;
+        for l in body {
+            // Строка-определение `loc_…:` тоже несёт токен `Label`, но её
+            // ссылка — список xref на адрес, а не переход: здесь нас
+            // интересуют только сами переходы.
+            if l.kind == LineKind::BlockLabel {
+                continue;
+            }
+            let Some(lbl) = l.operands.iter().find(|t| t.class == TokenClass::Label) else {
+                continue;
+            };
+            let Some(LinkTarget::Address(t)) = lbl.link else {
+                panic!("label links by address: {lbl:?}");
+            };
+            assert_eq!(lbl.text, format!("loc_{t:X}"));
+            assert!(lbl.symbol == Some(SymbolId(t)));
+            assert!(
+                l.operands.iter().any(|o| o.class == TokenClass::Keyword && o.text == "short")
+                    || l.operands
+                        .iter()
+                        .any(|o| o.class == TokenClass::Keyword && o.text == "near"),
+                "{}",
+                code_text(l)
+            );
+            if let Some(dst) = lines.iter().find(|d| d.address == Some(t)) {
+                assert!(dst.block_start, "jump target opens a block: {}", code_text(dst));
+                assert!(
+                    arrows.iter().any(|a| a.from == l.address.unwrap() && a.to == t),
+                    "an arrow for {}",
+                    code_text(l)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "at least one intra-function jump lands in the chunk");
+
+        // Байты — ровно длина инструкции; текст без меток совпадает с
+        // текстом декодера после подстановки имён.
+        let dis = vect_db::queries::disassembler(64);
+        for l in body.iter().filter(|l| l.kind == LineKind::Instruction) {
+            let addr = l.address.unwrap();
+            let d = dis.decode_at(&l.bytes, addr);
+            assert_eq!(usize::from(d.len), l.bytes.len(), "{}", code_text(l));
+            if l.operands.iter().all(|t| t.class != TokenClass::Label) {
+                assert_eq!(code_text(l), name_targets(&d.text, &names), "at {addr:#x}");
+            }
+        }
+
+        // Перекрёстные ссылки: `X` на вызываемой из main функции показывает
+        // место вызова в main (адрес инструкции, `имя+смещение`), а «из
+        // строки» самого `call` — цель вызова.
+        let call_line = body
+            .iter()
+            .find(|l| l.mnemonic_str() == "call" && l.operands[0].class == TokenClass::Symbol)
+            .expect("main calls a named function");
+        let Some(LinkTarget::Address(callee)) = call_line.operands[0].link else {
+            panic!("symbol ref links by address");
+        };
+        let call_at = call_line.address.unwrap();
+        worker.send(Job::Xrefs { image_id: SCRATCH_IMAGE_ID, addr: callee, names: names.clone() });
+        let Msg::Xrefs { addr, to, .. } = recv_until(
+            &worker,
+            Duration::from_secs(60),
+            |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == callee),
+        )
+        .expect("xrefs reply") else {
+            panic!("Xrefs");
+        };
+        assert_eq!(addr, callee);
+        let from_main = to.iter().find(|x| x.addr == call_at).unwrap_or_else(|| {
+            panic!("the call site {call_at:#x} in main is an xref to {callee:#x}: {to:?}")
+        });
+        assert_eq!(from_main.kind, egui_listing::XrefKind::Call);
+        assert_eq!(from_main.label, format!("main+{:X}", call_at - main.addr).as_str());
+
+        worker.send(Job::Xrefs { image_id: SCRATCH_IMAGE_ID, addr: call_at, names: names.clone() });
+        let Msg::Xrefs { from, .. } = recv_until(
+            &worker,
+            Duration::from_secs(60),
+            |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == call_at),
+        )
+        .expect("xrefs reply") else {
+            panic!("Xrefs");
+        };
+        assert_eq!(from.len(), 1, "one call target: {from:?}");
+        assert_eq!(from[0].addr, callee);
+        assert_eq!(from[0].kind, egui_listing::XrefKind::Call);
+        assert_eq!(from[0].label, names[&callee].as_str());
+    }
+
+    #[test]
     fn call_targets_are_named_only_for_whole_known_addresses() {
+        let dis = vect_db::queries::disassembler(64);
         let names: BTreeMap<u64, String> = [(0x1_4000_1280u64, "busy".to_string())].into();
-        assert_eq!(name_targets("call 0000000140001280h", &names), "call busy");
-        assert_eq!(name_targets("jmp 0000000140001280h  ; tail", &names), "jmp busy  ; tail");
-        assert_eq!(
-            name_targets("mov [rsp+50h],edx", &names),
-            "mov [rsp+50h],edx",
-            "short hex is not an address"
-        );
-        assert_eq!(
-            name_targets("call 0000000140001284h", &names),
-            "call 0000000140001284h",
-            "unknown address stays"
-        );
-        assert_eq!(name_targets("lea rax,[0000000140001280h]", &names), "lea rax,[busy]");
+        let line = |bytes: &[u8], addr: u64| {
+            let d = dis.decode_at(bytes, addr);
+            let ctx = NameCtx { names: &names, function: None, sections: &[] };
+            let l = line_build::instruction(&d, &bytes[..usize::from(d.len)], ".text", &ctx);
+            (d.text, code_text(&l))
+        };
+        // call rel32 → 0x140001280 от 0x140001000 (5 байт): disp = 0x27B.
+        let (text, got) = line(&[0xE8, 0x7B, 0x02, 0x00, 0x00], 0x1_4000_1000);
+        assert_eq!(text, "call 0000000140001280h");
+        assert_eq!(got, "call busy");
+        assert_eq!(got, name_targets(&text, &names));
+        let (text, got) = line(&[0x89, 0x54, 0x24, 0x50], 0x1_4000_1000);
+        assert_eq!(got, "mov [rsp+50h],edx", "short hex is not an address");
+        assert_eq!(got, name_targets(&text, &names));
+        let (text, got) = line(&[0xE8, 0x7F, 0x02, 0x00, 0x00], 0x1_4000_1000);
+        assert_eq!(got, "call 0000000140001284h", "unknown address stays");
+        assert_eq!(got, name_targets(&text, &names));
+        // lea rax,[rel 140001280h]: 7 байт от 0x140001000 → disp = 0x279.
+        let (text, got) = line(&[0x48, 0x8D, 0x05, 0x79, 0x02, 0x00, 0x00], 0x1_4000_1000);
+        assert_eq!(got, "lea rax,[rel busy]");
+        assert_eq!(got, name_targets(&text, &names));
     }
 
     #[test]
     fn a_chunk_for_an_image_the_worker_has_not_opened_is_refused_by_name_not_as_functions() {
         let worker = Worker::spawn(|| {});
-        worker.send(Job::ListingChunk { image_id: 77, key: 0x1000, names: BTreeMap::new() });
+        worker.send(Job::ListingChunk {
+            image_id: 77,
+            key: 0x1000,
+            names: BTreeMap::new(),
+            comments: BTreeMap::new(),
+        });
         let msg = recv_timeout(&worker, Duration::from_secs(5)).expect("reply");
         assert!(
             matches!(msg, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, .. }),
@@ -1632,6 +2968,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: true,
+            background: false,
             generation: 0,
         });
         let msg = recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot reply");
@@ -1723,6 +3060,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: false,
             generation: 0,
         });
         let Msg::Snapshot { snap, .. } =
@@ -1767,6 +3105,7 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: false,
             generation: 0,
         });
         let Msg::Snapshot { snap, .. } =
@@ -1844,16 +3183,7 @@ mod tests {
     #[test]
     fn priority_queue_pops_high_before_low() {
         let mut q = PriQueues::new();
-        q.push(Job::Snapshot {
-            image_id: 99,
-            addr: 0,
-            rva: 0,
-            names: BTreeMap::new(),
-            prev_addr: None,
-            next_addr: None,
-            light: true,
-            generation: 0,
-        });
+        q.push(light_snapshot_of(99, 0, false));
         q.push(Job::ProbeSample { image_id: 1, path: PathBuf::from("no-such-probe.bin") });
         q.push(Job::Open { path: PathBuf::from("no-such-open-priority.exe") });
         let kinds: Vec<_> = (0..3)
@@ -1894,16 +3224,7 @@ mod tests {
 
     #[test]
     fn job_priority_mapping() {
-        let low = Job::Snapshot {
-            image_id: 1,
-            addr: 0,
-            rva: 0,
-            names: BTreeMap::new(),
-            prev_addr: None,
-            next_addr: None,
-            light: true,
-            generation: 0,
-        };
+        let low = light_snapshot_of(1, 0, false);
         assert_eq!(job_priority(&low), JobPriority::Low);
         let mid = Job::Search {
             image_id: 1,
@@ -1925,9 +3246,63 @@ mod tests {
             prev_addr: None,
             next_addr: None,
             light: false,
+            background: true,
             generation: 1,
         };
-        assert_eq!(job_priority(&high_snap), JobPriority::High);
+        assert_eq!(job_priority(&high_snap), JobPriority::High, "only light jobs rank by tab");
+        assert_eq!(job_priority(&Job::CloseImage { image_id: 1 }), JobPriority::High);
+    }
+
+    fn light_snapshot_of(image_id: u64, rva: u64, background: bool) -> Job {
+        Job::Snapshot {
+            image_id,
+            addr: 0x1400_0000 + rva,
+            rva,
+            names: BTreeMap::new(),
+            prev_addr: None,
+            next_addr: None,
+            light: true,
+            background,
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn background_light_snapshots_go_after_the_foreground_ones() {
+        // Several samples at once: the tab the user looks at fills its map
+        // first; other tabs' autoanalyze runs after it — and never ahead of
+        // interactive work (High) or user-initiated search/catalog (Mid).
+        // The job itself says which it is: no shared «current tab» state
+        // that could lag a frame behind the UI.
+        assert_eq!(job_priority(&light_snapshot_of(1, 0x10, false)), JobPriority::Low);
+        assert_eq!(job_priority(&light_snapshot_of(2, 0x10, true)), JobPriority::Background);
+        assert!(JobPriority::Low < JobPriority::Background, "Background is the last queue");
+
+        let (tx, _rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        inbox.push(light_snapshot_of(1, 0x10, true));
+        inbox.push(light_snapshot_of(2, 0x20, false));
+        inbox.push(Job::PersistFunctionIndex {
+            project: PathBuf::from("p.vectre"),
+            image_id: 1,
+            index: vect_project::FunctionIndex { bits: 64, base: 0, entry: None, rows: vec![] },
+        });
+        inbox.push(full_snapshot(0x30, 7));
+        let mut q = inbox.q.lock().expect("inbox");
+        let order: Vec<String> = std::iter::from_fn(|| q.pop())
+            .map(|j| match j {
+                Job::Snapshot { image_id, rva, light, .. } => {
+                    format!("{}snap {image_id}:{rva:#x}", if light { "light " } else { "" })
+                }
+                Job::PersistFunctionIndex { .. } => "persist".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec!["snap 1:0x30", "light snap 2:0x20", "persist", "light snap 1:0x10"],
+            "interactive first, then the foreground tab's map, then the rest"
+        );
     }
 
     #[test]
@@ -1964,5 +3339,407 @@ mod tests {
             Msg::CatalogFailed { err, .. } => panic!("LoadCatalog failed: {err}"),
             _ => panic!("LoadCatalog: unexpected message"),
         }
+    }
+
+    /// D1: `slot_of` возвращает независимый снапшот — карта может отпустить
+    /// запись до того, как salsa-запросы на клоне завершатся. Это то, что
+    /// разрешает воркерам считать параллельно: карту держит только
+    /// микросекунды на клон, а не десятки миллисекунд на весь запрос.
+    #[test]
+    fn slot_of_returns_an_independent_snapshot() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        opened.lock().expect("opened").insert(1, slot);
+
+        let cloned = slot_of(&opened, 1).expect("slot");
+        // Убираем запись — исходный слот уходит; клон обязан остаться жив.
+        assert!(opened.lock().expect("opened").remove(&1).is_some());
+        assert!(opened.lock().expect("opened").is_empty());
+        // Salsa-запросы на клоне отвечают и после удаления записи из карты:
+        // клон делит storage через `Arc`, независимо от мьютекса.
+        let parsed = cloned.img.parsed(&cloned.db);
+        assert!(parsed.entry_point().is_some(), "cloned slot answers salsa after map dropped it");
+    }
+
+    /// B6: `Job::LoadStrings` возвращает `Msg::Strings` с непустым списком
+    /// строк для образа, у которого они есть; каждая строка имеет сегмент,
+    /// длину > 0 и текст. Салса-запрос `strings_of` мемоизирован — B4 уже
+    /// его пробовал, здесь он приходит из кэша.
+    #[test]
+    fn load_strings_returns_the_string_index_of_the_image() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        // Ждём Msg::Functions, чтобы слот был в карте воркера.
+        let _ =
+            recv_until(&worker, Duration::from_secs(60), |m| matches!(m, Msg::Functions { .. }))
+                .expect("functions");
+        worker.send(Job::LoadStrings { image_id: SCRATCH_IMAGE_ID });
+        let msg = recv_until(&worker, Duration::from_secs(60), |m| {
+            matches!(m, Msg::Strings { .. } | Msg::StringsFailed { .. })
+        })
+        .expect("strings");
+        let Msg::Strings { rows, .. } = msg else {
+            panic!("StringsFailed вместо Strings");
+        };
+        assert!(!rows.is_empty(), "в strings-корпусе должен быть непустой индекс строк");
+        // У всех строк ненулевая длина и непустой сегмент (все строки
+        // корпуса лежат в разбираемых секциях).
+        for r in &rows {
+            assert!(r.len > 0, "нулевая длина: {r:?}");
+            assert!(!r.segment.is_empty(), "пустой сегмент: {r:?}");
+            assert!(!r.text.is_empty(), "пустой текст: {r:?}");
+        }
+    }
+
+    /// B5: первый чанк первой секции открывается баннером документа —
+    /// имя файла, SHA256, формат, imagebase, entry, число/список секций,
+    /// PDB. Все строки — `LineKind::Comment` с адресом начала секции.
+    #[test]
+    fn the_first_chunk_opens_with_the_document_banner() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        // Баннер работает и до discovery, и после — тестируем на полном пути.
+        let _ = functions_of(&slot.db, slot.img);
+        slot.functions_final.store(true, Ordering::Relaxed);
+
+        let first = slot.img.parsed(&slot.db).sections().iter().map(|s| s.start).min().unwrap();
+        let key = ListingDoc::chunk_key(first);
+        let (lines, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+
+        let banner: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.address == Some(first) && l.kind == LineKind::Comment)
+            .filter_map(|l| l.comment.as_ref().map(|c| c.text.as_str()))
+            .collect();
+        assert!(!banner.is_empty(), "первый чанк должен нести баннер");
+        assert!(banner.iter().any(|t| t.starts_with("File Name")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("SHA256")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.contains("Portable executable for AMD64")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("Imagebase")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("Entry point")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.starts_with("Sections")), "{banner:?}");
+        assert!(banner.iter().any(|t| t.contains(".text")), "{banner:?}");
+    }
+
+    /// B4: `.rdata` содержит строки (`aName db 'text',0`) и указатели
+    /// (`dq offset name`) — не только 16-байтный hex. Проверяем на
+    /// `strings-x64-Od.exe`: там же есть и указатели vtable, и текст.
+    #[test]
+    fn rdata_chunk_shows_typed_strings_and_pointers() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        let _ = functions_of(&slot.db, slot.img);
+        slot.functions_final.store(true, Ordering::Relaxed);
+
+        // Ищем строку, лежащую в НЕИСПОЛНЯЕМОЙ секции — только там срабатывает
+        // B4-данные (в `.text` строки идут по инструкционному пути).
+        let parsed = slot.img.parsed(&slot.db);
+        let sec_of = |addr: u64| {
+            parsed.sections().iter().find(|s| (s.start..s.end).contains(&addr)).cloned()
+        };
+        let ss = strings_of(&slot.db, slot.img);
+        let s =
+            ss.iter().find(|s| sec_of(s.addr).is_some_and(|sec| !sec.executable)).unwrap_or_else(
+                || panic!("нет строк в неисполняемой секции; в корпусе строк {}", ss.len()),
+            );
+        let key = ListingDoc::chunk_key(s.addr);
+        let (lines, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+
+        let string_lines: Vec<&Line> = lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Data && matches!(l.mnemonic_str(), "db" | "dw"))
+            .filter(|l| l.label_token().is_some_and(|t| t.text.starts_with('a')))
+            .collect();
+        assert!(
+            !string_lines.is_empty(),
+            "B4: строки в data оформлены `aName db '...',0`: {} data-строк, addr={:#x}, sec={:?}",
+            lines.iter().filter(|l| l.kind == LineKind::Data).count(),
+            s.addr,
+            sec_of(s.addr).map(|sec| sec.name),
+        );
+        // Хотя бы одна из них должна нести квотированный текст в immediate:
+        // `'…text…'` — экранированный формат из `string_row`.
+        let has_quoted = string_lines.iter().any(|l| {
+            l.operands
+                .iter()
+                .any(|t| t.text.starts_with('\'') && t.text.ends_with('\'') && t.text.len() >= 3)
+        });
+        assert!(
+            has_quoted,
+            "хотя бы одна строка данных должна содержать квотированный текст: {:?}",
+            string_lines[0]
+        );
+    }
+
+    /// B2: полный `build_chunk` (после discovery) над функцией с caller'ом
+    /// в корпусе (`busy`, которого зовёт `main`) отдаёт header-блок из
+    /// комментариев (signature, preserved/frame/returns/tails, CODE XREF)
+    /// перед собственно `FunctionHeader`.
+    #[test]
+    fn function_header_block_shows_signature_preserved_and_code_xrefs() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        // Прогоняем discovery: без неё build_chunk уйдёт в линейную развёртку
+        // (D3), и заголовков функций не будет.
+        let funcs = functions_of(&slot.db, slot.img).clone();
+        slot.functions_final.store(true, Ordering::Relaxed);
+
+        // Ищем адрес `busy` через PDB — она у корпуса есть.
+        let pdb_path = path.with_extension("pdb");
+        let slot_with_pdb = open_slot(&path, Some(&pdb_path)).expect("pdb corpus");
+        let names = pdb_names(&slot_with_pdb.db, slot_with_pdb.img);
+        let busy_addr = *names.iter().find(|(_, n)| *n == "busy").map(|(a, _)| a).expect("busy");
+        assert!(funcs.contains(&busy_addr), "discovery нашла busy");
+
+        let key = ListingDoc::chunk_key(busy_addr);
+        let (lines, _) = build_chunk(&slot, key, &names, &BTreeMap::new());
+
+        // Собираем текст всех комментариев на адресе `busy`, шедших **до**
+        // строки `FunctionHeader` этой же функции.
+        let header_idx = lines
+            .iter()
+            .position(|l| l.address == Some(busy_addr) && l.kind == LineKind::FunctionHeader)
+            .expect("FunctionHeader для busy");
+        let header_meta: Vec<String> = lines[..header_idx]
+            .iter()
+            .filter(|l| l.address == Some(busy_addr) && l.kind == LineKind::Comment)
+            .filter_map(|l| l.comment.as_ref().map(|c| c.text.to_string()))
+            .collect();
+
+        assert!(!header_meta.is_empty(), "заголовок-блок должен быть непустым");
+        // Строка 1: signature. `busy` — win64 на 64-битном PE, confidence будет
+        // тем или иным, но конвенция + скобки — обязательно.
+        let sig_line =
+            &header_meta.iter().find(|l| l.contains("busy(")).expect("сигнатурная строка");
+        assert!(sig_line.contains("win64"), "convention: {sig_line}");
+        // Строка 2: preserved/frame/returns.
+        assert!(
+            header_meta.iter().any(|l| l.starts_with("preserved:") && l.contains("frame:")),
+            "preserved/frame: {header_meta:?}"
+        );
+        // XREF: `main` зовёт `busy` в этом корпусе.
+        assert!(
+            header_meta.iter().any(|l| l.starts_with("CODE XREF:") && l.contains("main+")),
+            "CODE XREF: {header_meta:?}"
+        );
+    }
+
+    /// D3: `build_chunk` до окончания discovery идёт линейной развёрткой —
+    /// не зовёт `functions_of` (тот бы заблокировался на весь discovery в
+    /// другом потоке) и не рисует заголовков функций (кроме entry).
+    /// После поднятия `functions_final` тот же чанк собирается с
+    /// заголовками из `functions_of`.
+    #[test]
+    fn build_chunk_before_discovery_shows_bytes_without_function_headers() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let slot = open_slot(&path, None).expect("corpus");
+        assert!(
+            !slot.functions_final.load(Ordering::Relaxed),
+            "open_slot оставляет флаг сброшенным — discovery ещё не запускалась"
+        );
+
+        // Ключ чанка, покрывающего entry, — берём через `chunk_of_addr` на
+        // временном документе с секциями образа.
+        let entry = slot.img.parsed(&slot.db).entry_point().expect("calls-x64-Od has entry");
+        let key = ListingDoc::chunk_key(entry);
+
+        // Разогреваем счётчик исполнявшихся запросов — все запросы образа
+        // (парсинг, секции) уходят из take, дальше он ловит только новые.
+        let _ = slot.db.take_executed();
+
+        let (lines_linear, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+        assert!(!lines_linear.is_empty(), "линейная развёртка отдаёт строки");
+        let fn_headers_linear: usize =
+            lines_linear.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
+        // Ровно 0 или 1: entry-баннер, если entry попал в этот чанк, — но
+        // никаких «обычных» заголовков функций (их пока нет — flags=false).
+        assert!(
+            fn_headers_linear <= 1,
+            "линейная развёртка не должна вставлять заголовки, кроме entry: got {fn_headers_linear}"
+        );
+
+        // Проверяем, что `functions` salsa-запрос не исполнялся.
+        let executed = slot.db.take_executed();
+        assert!(
+            !executed.iter().any(|s| s.starts_with("functions(")),
+            "линейный путь не должен запускать `functions` в salsa: {executed:?}"
+        );
+
+        // Поднимаем флаг — та же карта, но теперь строим по полному пути.
+        slot.functions_final.store(true, Ordering::Relaxed);
+        let (lines_full, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
+        let fn_headers_full: usize =
+            lines_full.iter().filter(|l| l.kind == LineKind::FunctionHeader).count();
+        assert!(
+            fn_headers_full > fn_headers_linear,
+            "полный путь должен добавить заголовки функций: linear={fn_headers_linear}, full={fn_headers_full}"
+        );
+    }
+
+    /// D1 бенч (opt-in, `--ignored --nocapture`): пул реально считает
+    /// параллельно.
+    ///
+    /// Как запускать (release; иначе snapshot слишком дёшев, ratio теряется):
+    /// `cargo test -p vect-ui --release parallel_pool_speedup_bench -- --ignored --nocapture`.
+    ///
+    /// Как замеряется. Салса меморизует результаты, поэтому serial и parallel
+    /// должны стартовать с **изолированных** DB — иначе второй замер станет
+    /// lookup'ом первого. Открываем `lua-x64-O2.exe` дважды: свой `Worker` и
+    /// свой DB для каждого замера. Берём 16 адресов функций (одинаковый набор)
+    /// и считаем full-snapshots — сначала serially через `snapshot_of` на
+    /// клоне слота (модель поведения до D1: мьютекс держался на весь запрос,
+    /// воркеры сериализовались), потом теми же 16 job'ами через пул
+    /// `available_parallelism.clamp(2, 8)`. Full-snapshots (не light), потому
+    /// что они дороже — параллельный выигрыш виден.
+    ///
+    /// Ratio ≈ min(16, workers). Ниже — где-то ещё сидит сериализация или
+    /// работы недостаточно, чтобы окупить оверхед канала.
+    ///
+    /// Тест не ворота: числа зависят от машины, порог — 1.5×, что заведомо
+    /// достижимо при ≥2 воркерах.
+    #[test]
+    #[ignore = "release bench; run explicitly: cargo test --release -- --ignored parallel_pool_speedup_bench --nocapture"]
+    fn parallel_pool_speedup_bench() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-O2.exe");
+        if !path.is_file() {
+            eprintln!("skipping {}: not present", path.display());
+            return;
+        }
+        let pdb = path.with_extension("pdb");
+        let pdb = pdb.is_file().then_some(pdb);
+        const JOBS: usize = 16;
+
+        // Общий набор адресов — берём из первого воркера, чтобы обе стороны
+        // считали одно и то же (одинаковая работа при cold-cache).
+        let worker_sample = Worker::spawn(|| {});
+        worker_sample.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: pdb.clone(),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        let Msg::Functions { rows, .. } =
+            recv_until(&worker_sample, Duration::from_secs(120), |m| {
+                matches!(m, Msg::Functions { .. })
+            })
+            .expect("functions")
+        else {
+            panic!("Functions");
+        };
+        assert!(rows.len() >= JOBS, "corpus has enough functions: {}", rows.len());
+        let sample: Vec<(u64, u64)> = rows.iter().take(JOBS).map(|r| (r.addr, r.rva)).collect();
+        let names: BTreeMap<u64, String> = rows.iter().map(|r| (r.addr, r.name.clone())).collect();
+        drop(worker_sample); // не смешиваем его DB с замерами ниже.
+
+        // Serial baseline: свежий DB, ни одного посчитанного запроса. Клон
+        // слота один раз, `snapshot_of` без пула — модель поведения до D1
+        // (мьютекс держался на весь запрос → воркеры сериализовались).
+        // Full snapshot (`light=false`): decompile + структура + сигнатуры.
+        let slot = open_slot(&path, pdb.as_deref()).expect("open serial slot");
+        let serial_start = Instant::now();
+        for (addr, _) in &sample {
+            let mut report = |_p: AnalysisPhase, _f: Option<f32>, _d: String| {};
+            let out =
+                snapshot_of(&slot, *addr, None, None, /* light */ false, &names, &mut report);
+            assert!(out.is_ok(), "serial snapshot failed at 0x{:X}: {:?}", addr, out.err());
+        }
+        let serial = serial_start.elapsed();
+        drop(slot);
+
+        // Parallel: свежий Worker → свежий DB, кэши холодные (те же 16
+        // адресов, та же работа). wall-time от «отослали первый» до
+        // «получили последний».
+        let worker_parallel = Worker::spawn(|| {});
+        worker_parallel.send(Job::LoadFunctions {
+            image_id: SCRATCH_IMAGE_ID,
+            path: path.clone(),
+            pdb: pdb.clone(),
+            overlay: BTreeMap::new(),
+            project: None,
+        });
+        // LoadFunctions прогревает discovery, но не сигнатуры/декомпайл —
+        // ровно то же, что до D1 делал первый LoadFunctions в UI.
+        let _ = recv_until(&worker_parallel, Duration::from_secs(120), |m| {
+            matches!(m, Msg::Functions { .. })
+        })
+        .expect("parallel LoadFunctions");
+        let parallel_start = Instant::now();
+        for (addr, rva) in &sample {
+            worker_parallel.send(Job::Snapshot {
+                image_id: SCRATCH_IMAGE_ID,
+                addr: *addr,
+                rva: *rva,
+                names: names.clone(),
+                prev_addr: None,
+                next_addr: None,
+                light: false,
+                background: false,
+                generation: 0,
+            });
+        }
+        let mut done = 0;
+        while done < sample.len() {
+            match recv_until(&worker_parallel, Duration::from_secs(600), |m| {
+                matches!(m, Msg::Snapshot { .. } | Msg::Failed { .. } | Msg::Superseded { .. })
+            }) {
+                Some(Msg::Snapshot { .. }) | Some(Msg::Superseded { .. }) => done += 1,
+                Some(Msg::Failed { err, .. }) => panic!("parallel snapshot failed: {err}"),
+                Some(_) => unreachable!(),
+                None => panic!("parallel timed out at {done}/{}", sample.len()),
+            }
+        }
+        let parallel = parallel_start.elapsed();
+
+        let ratio = serial.as_secs_f64() / parallel.as_secs_f64();
+        let workers =
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
+        eprintln!("=== D1 parallel-pool bench ({JOBS} full snapshots, {workers} workers) ===");
+        eprintln!("serial   : {serial:?}");
+        eprintln!("parallel : {parallel:?}");
+        eprintln!("speedup  : {ratio:.2}x  (upper bound {})", workers.min(JOBS));
+        assert!(
+            ratio >= 1.5,
+            "pool did not show parallel speedup: serial={serial:?}, parallel={parallel:?}, ratio={ratio:.2}"
+        );
     }
 }

@@ -6,7 +6,8 @@
 //! не было бы (handoff §2).
 
 use rdex::pe_exception::{
-    PeRuntimeFunction, read_pe_exception_directory, read_pe_exception_directory_from_memory,
+    PeRuntimeFunction, chain_parent, read_pe_exception_directory,
+    read_pe_exception_directory_from_memory,
 };
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
@@ -64,10 +65,16 @@ pub(crate) fn exports_of_pe(pe: &PeImage) -> Read<ExportedSymbol> {
 }
 
 /// Границы функции, как их объявил компилятор (`RUNTIME_FUNCTION`).
+/// `parent` заполнен у записи-фрагмента (`UNW_FLAG_CHAININFO`): её код
+/// исполняется как продолжение функции, начинающейся по этому адресу
+/// (POGO/BBT переезд). Discovery не сеет фрагменты, но `Owner` их
+/// диапазоны видит — иначе `tail_jumps` в перекладной блок принял бы
+/// его за хвостовой вызов новой функции.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionBounds {
     pub start: u64,
     pub end: u64,
+    pub parent: Option<u64>,
 }
 
 /// `.pdata` PE-файла. rdex гарантирует кратность 12 и сортировку по `begin`,
@@ -75,7 +82,10 @@ pub struct FunctionBounds {
 /// есть только там, где его требует x64 ABI.
 pub(crate) fn bounds_of_pe(pe: &PeImage) -> Read<FunctionBounds> {
     match read_pe_exception_directory(pe) {
-        Ok(table) => Read { items: bounds_from_table(pe.base(), &table), refused: None },
+        Ok(table) => {
+            let memory = pe.as_memory();
+            Read { items: bounds_from_table(pe.base(), &table, &memory), refused: None }
+        }
         Err(e) => Read::refused(format!("exception directory: {e:#}")),
     }
 }
@@ -89,24 +99,38 @@ pub(crate) fn bounds_of_dump_module(
     base: u64,
 ) -> Read<FunctionBounds> {
     match read_pe_exception_directory_from_memory(memory, base) {
-        Ok(table) => Read { items: bounds_from_table(base, &table), refused: None },
+        Ok(table) => Read { items: bounds_from_table(base, &table, memory), refused: None },
         Err(e) => Read::refused(format!("exception directory of {name} at {base:#x}: {e:#}")),
     }
 }
 
-fn bounds_from_table(base: u64, table: &[PeRuntimeFunction]) -> Vec<FunctionBounds> {
+fn bounds_from_table(
+    base: u64,
+    table: &[PeRuntimeFunction],
+    memory: &dyn MemoryTrait,
+) -> Vec<FunctionBounds> {
     table
         .iter()
-        .filter_map(|f| {
+        .enumerate()
+        .filter_map(|(i, f)| {
             if f.end <= f.begin {
                 return None;
             }
             // Запись, указывающая за край адресного пространства, — не
             // функция; следующая запись может быть в порядке.
-            Some(FunctionBounds {
-                start: base.checked_add(u64::from(f.begin))?,
-                end: base.checked_add(u64::from(f.end))?,
-            })
+            let start = base.checked_add(u64::from(f.begin))?;
+            let end = base.checked_add(u64::from(f.end))?;
+            // C4: цепочка `UNW_FLAG_CHAININFO` — фрагмент читает свой
+            // UNWIND_INFO у родителя. `chain_parent` возвращает индекс
+            // родителя в той же таблице (`Ok(None)` — не фрагмент,
+            // `Err` — цепочка либо битая, либо на страницу без
+            // headers; трактуем как «не знаем родителя», диагностику
+            // не раздуваем — rdex уже пишет свой отчёт по цепочкам).
+            let parent = chain_parent(table, memory, base, i)
+                .ok()
+                .flatten()
+                .and_then(|pi| base.checked_add(u64::from(table[pi].begin)));
+            Some(FunctionBounds { start, end, parent })
         })
         .collect()
 }

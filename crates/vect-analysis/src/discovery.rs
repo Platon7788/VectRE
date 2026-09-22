@@ -102,15 +102,85 @@ pub fn discover_functions(
     // памяти каждый корень строил бы CFG отвергнутого слота заново.
     let mut rejected: FxHashSet<u64> = FxHashSet::default();
     let ptr = (dis.bits() / 8) as usize;
+    // Проход по указателям в данных (C2) — один раз, после того как
+    // основной цикл вытянул всё, что видно из кода. Rust `&[fn]` и
+    // статические vtable-ы, на которые из кода никто не ссылается,
+    // сеют свои методы только через data-xref.
+    let mut data_seeded = false;
 
-    for &addr in seeds.iter().chain(bounds.iter().map(|(start, _)| start)) {
+    progress_stage(discovery_stage::SEEDS);
+    // Начальные семена = только `seeds`; `bounds` больше НЕ авто-сеятся
+    // (C4): фрагмент функции, у которого `UNW_FLAG_CHAININFO` даёт родителя,
+    // тоже лежит в `bounds` — с ним `Owner`/`tail_jumps` работают правильно,
+    // но семя из него сделало бы фрагмент отдельной функцией. Кто хочет
+    // сеять из `bounds` — сеет сам (`queries::functions` фильтрует по
+    // `parent.is_none()`, тестовые харнесы — берут всё).
+    for &addr in seeds {
         if code.is_executable(addr) && found.insert(addr) {
             scanned.insert(addr);
             queue.push((addr, addr));
         }
     }
+    progress_found_set(found.len());
 
+    loop {
+        progress_stage(discovery_stage::CODE_DRAIN);
+        drain(
+            code,
+            dis,
+            ptr,
+            bounds,
+            &mut queue,
+            &mut found,
+            &mut scanned,
+            &mut walked,
+            &mut rejected,
+        );
+        if data_seeded {
+            break;
+        }
+        data_seeded = true;
+        progress_stage(discovery_stage::DATA_SWEEP);
+        for seed in data_pointer_seeds(code, dis, ptr, bounds, &found, &rejected) {
+            if found.insert(seed) {
+                scanned.insert(seed);
+                queue.push((seed, seed));
+            }
+        }
+        progress_found_set(found.len());
+        if queue.is_empty() {
+            break;
+        }
+    }
+
+    progress_stage(discovery_stage::DONE);
+    progress_found_set(found.len());
+    let mut out: Vec<u64> = found.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+/// Тело основного цикла [`discover_functions`], вынесенное отдельной
+/// функцией, чтобы вызвать его дважды: до и после прохода по указателям
+/// в данных ([`data_pointer_seeds`]).
+#[allow(clippy::too_many_arguments)]
+fn drain(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    ptr: usize,
+    bounds: &[(u64, u64)],
+    queue: &mut Vec<(u64, u64)>,
+    found: &mut FxHashSet<u64>,
+    scanned: &mut FxHashSet<u64>,
+    walked: &mut FxHashSet<u64>,
+    rejected: &mut FxHashSet<u64>,
+) {
     while let Some((root, function)) = queue.pop() {
+        // Одна итерация обхода = один «шаг работы» для heartbeat'а UI. Плюс
+        // держим актуальный счётчик найденных — прогресс-полоса сама решит,
+        // как часто снимать статус.
+        progress_checked_add(1);
+        progress_found_set(found.len());
         let limit = bounds.iter().find(|(begin, _)| *begin == function).map(|(_, end)| *end);
         let cfg = recover_cfg(code, dis, root, limit);
 
@@ -136,7 +206,7 @@ pub fn discover_functions(
                     pointed.push(value);
                 }
             } else {
-                pointer_table(code, dis, ptr, value, &mut walked, &mut pointed);
+                pointer_table(code, dis, ptr, value, walked, &mut pointed);
             }
         }
         let mut roots: Vec<u64> = Vec::new();
@@ -145,7 +215,7 @@ pub fn discover_functions(
             if code.is_executable(mem) {
                 roots.extend(jump_table(code, dis, ptr, mem, &owner));
             } else {
-                pointer_table(code, dis, ptr, mem, &mut walked, &mut pointed);
+                pointer_table(code, dis, ptr, mem, walked, &mut pointed);
             }
         }
         if let Some(base) = image_base {
@@ -189,10 +259,124 @@ pub fn discover_functions(
             }
         }
     }
+}
 
-    let mut out: Vec<u64> = found.into_iter().collect();
+/// Семена по указателям в данных: каждый выровненный слот неисполняемых
+/// диапазонов ([`CodeSource::data_ranges`]), чьё значение — исполняемый
+/// адрес, похожий на начало функции ([`starts_like_a_function`]) и
+/// прошедший [`sane_function`]. «Похоже на начало» — байт перед адресом
+/// `int3`/`ret`/`nop`/хвост `ud2`, или начало диапазона, или запись
+/// `.pdata`; сам адрес — через `sane_function`, чтобы середины функций,
+/// на которые случайно указывают биты данных, не становились функциями.
+/// Так IDA создаёт функции по data-xref — без этого шага статические
+/// vtable-ы и Rust-`&[fn]` теряются в счёте.
+pub(crate) fn data_pointer_seeds(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    ptr: usize,
+    bounds: &[(u64, u64)],
+    already_found: &FxHashSet<u64>,
+    already_rejected: &FxHashSet<u64>,
+) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    for (start, end) in code.data_ranges() {
+        let mut slot = start;
+        while let Some(next) = slot.checked_add(ptr as u64) {
+            if next > end {
+                break;
+            }
+            if let Some(value) = read_pointer(code, slot, ptr)
+                && value != 0
+                && code.is_executable(value)
+                && seen.insert(value)
+                && !already_found.contains(&value)
+                && !already_rejected.contains(&value)
+                && starts_like_a_function(code, value, bounds)
+                && starts_with_prologue(code, value, dis.bits())
+                && looks_like_code(code, dis, value)
+                && sane_function(code, dis, value)
+            {
+                out.push(value);
+            }
+            slot = next;
+        }
+    }
     out.sort_unstable();
     out
+}
+
+/// «Адрес выглядит как начало функции»: он числится в `bounds` (границы
+/// `.pdata`), либо предыдущего байта нет (начало диапазона), либо этот
+/// байт — типичный «хвост» кода перед функцией: `int3` (0xCC), `ret`
+/// (0xC3), `nop` (0x90) или второй байт `ud2` (0x0B). Пропуск отсеивает
+/// середины функций, на которые случайно указывают биты данных.
+fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &[(u64, u64)]) -> bool {
+    if bounds.iter().any(|&(s, _)| s == addr) {
+        return true;
+    }
+    let Some(prev) = addr.checked_sub(1) else {
+        return true;
+    };
+    match code.bytes_at(prev, 1) {
+        None => true,
+        Some(b) => matches!(b[0], 0xCC | 0xC3 | 0x90 | 0x0B),
+    }
+}
+
+/// Первые байты кандидата похожи на пролог функции. Дополнительный фильтр
+/// прохода C2 по указателям в данных: `starts_like_a_function` пропустит
+/// середину функции, у которой перед ней в коде оказался `ret`/`int3`;
+/// прологовый набор (`push`, `sub rsp,imm`, thunk `jmp`, hot-patch
+/// `mov edi,edi`) отсеивает такие середины без специального `.pdata`.
+fn starts_with_prologue(code: &dyn CodeSource, addr: u64, bits: u32) -> bool {
+    // Хватает 4 байт для любого признака ниже; ближе к концу секции
+    // берём столько, сколько удаётся, но минимум 2 (пролог короче не бывает).
+    let Some(bytes) = (2..=4).rev().find_map(|n| code.bytes_at(addr, n)) else {
+        return false;
+    };
+    let b0 = bytes[0];
+    // `jmp rel32`, `jmp rel8`, `jmp [imm]` — thunks (impruntime, IAT).
+    if b0 == 0xE9 || b0 == 0xEB {
+        return true;
+    }
+    if b0 == 0xFF && bytes.len() >= 2 && matches!(bytes[1], 0x25 | 0x15) {
+        return true;
+    }
+    // `nop` (F3 90 endbr / 90 padding), `int3` — редко пролог, но
+    // MS hot-patchable функции иногда начинаются с `90` (endbr64 = `F3 0F 1E FA`).
+    if b0 == 0xF3 && bytes.len() >= 4 && bytes[..4] == [0xF3, 0x0F, 0x1E, 0xFA] {
+        return true; // endbr64
+    }
+    match bits {
+        64 => {
+            // REX.W префикс + `sub rsp, imm` / `push rbp` / `mov [rsp+…], reg` /
+            // REX-префикс + `push r8..r15` (`41 5x`).
+            if b0 == 0x55 {
+                return true; // push rbp
+            }
+            if (0x40..=0x4F).contains(&b0) && bytes.len() >= 2 {
+                // REX-префикс, следующая инструкция — push/sub rsp/mov.
+                let b1 = bytes[1];
+                return matches!(b1, 0x50..=0x57) // push reg
+                    || (b1 == 0x83 && bytes.len() >= 3 && bytes[2] == 0xEC) // sub rsp, imm8
+                    || (b1 == 0x81 && bytes.len() >= 3 && bytes[2] == 0xEC) // sub rsp, imm32
+                    || (b1 == 0x89 || b1 == 0x8B); // mov [rsp+…], reg / mov reg, [rsp+…]
+            }
+            // `mov edi, edi` hot-patch (`8B FF`) — WinAPI на x64 тоже.
+            b0 == 0x8B && bytes.len() >= 2 && bytes[1] == 0xFF
+        }
+        _ => {
+            // x86: push reg (50..57), sub esp,imm (83 EC / 81 EC), mov edi,edi (8B FF),
+            // xor ebp,ebp (33 ED / 31 ED) — стартовые wrappers.
+            matches!(b0, 0x50..=0x57)
+                || (b0 == 0x83 && bytes.len() >= 2 && bytes[1] == 0xEC)
+                || (b0 == 0x81 && bytes.len() >= 2 && bytes[1] == 0xEC)
+                || (b0 == 0x8B && bytes.len() >= 2 && bytes[1] == 0xFF)
+                || (b0 == 0x33 && bytes.len() >= 2 && bytes[1] == 0xED)
+                || (b0 == 0x31 && bytes.len() >= 2 && bytes[1] == 0xED)
+        }
+    }
 }
 
 /// Цели безусловных прямых `jmp` из CFG в адреса вне `own` — диапазона,
@@ -277,15 +461,131 @@ pub(crate) fn is_image_base(code: &dyn CodeSource, addr: u64) -> bool {
     !code.is_executable(addr) && code.bytes_at(addr, 2) == Some(b"MZ")
 }
 
+/// Живой прогресс `discover_functions` для внешнего наблюдателя (UI): счётчики
+/// обновляются из горячего цикла (2 атомарных ops на итерацию), стадия —
+/// на переключениях фаз обхода. Snapshot читается heartbeat-потоком раз в
+/// 500 мс и превращается в человекочитаемый `detail` полосы прогресса.
+///
+/// Salsa-чистоту не ломает: `discover_functions` возвращает то же значение
+/// для тех же входов независимо от установленного прогресса — счётчики
+/// только записываются, не читаются алгоритмом.
+pub struct DiscoveryProgress {
+    /// Сколько функций подтверждено (добавлено в `found`).
+    pub found: std::sync::atomic::AtomicUsize,
+    /// Сколько адресов проверено (кандидаты + слоты таблиц) — грубая
+    /// метрика «работа идёт», монотонная.
+    pub checked: std::sync::atomic::AtomicUsize,
+    /// Стадия обхода: 0 — семена, 1 — основной цикл по коду, 2 — sweep
+    /// по указателям в данных, 3 — готово. Держим `u8`-атомик, а не
+    /// строку, чтобы не тянуть блокировку в горячий путь; строку
+    /// склеивает потребитель.
+    pub stage: std::sync::atomic::AtomicU8,
+}
+
+/// Стадии [`DiscoveryProgress::stage`].
+pub mod discovery_stage {
+    pub const SEEDS: u8 = 0;
+    pub const CODE_DRAIN: u8 = 1;
+    pub const DATA_SWEEP: u8 = 2;
+    pub const DONE: u8 = 3;
+}
+
+impl DiscoveryProgress {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            found: std::sync::atomic::AtomicUsize::new(0),
+            checked: std::sync::atomic::AtomicUsize::new(0),
+            stage: std::sync::atomic::AtomicU8::new(discovery_stage::SEEDS),
+        }
+    }
+}
+
+impl Default for DiscoveryProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+std::thread_local! {
+    /// Прогресс текущего вызова [`discover_functions`] на этом потоке.
+    /// Устанавливается [`install_progress`] перед вызовом и снимается
+    /// [`clear_progress`] после. Гарантия «per thread» подходит и для
+    /// пула воркеров: у каждого потока — свой Arc.
+    static DISCOVERY_PROGRESS: std::cell::RefCell<Option<std::sync::Arc<DiscoveryProgress>>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+/// Поставить прогресс на этот поток; следующий [`discover_functions`]
+/// начнёт заполнять его счётчики.
+pub fn install_progress(p: std::sync::Arc<DiscoveryProgress>) {
+    DISCOVERY_PROGRESS.with(|slot| *slot.borrow_mut() = Some(p));
+}
+
+/// Снять прогресс — счётчики больше не обновляются.
+pub fn clear_progress() {
+    DISCOVERY_PROGRESS.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn progress_stage(stage: u8) {
+    DISCOVERY_PROGRESS.with(|slot| {
+        if let Some(p) = slot.borrow().as_ref() {
+            p.stage.store(stage, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+fn progress_checked_add(n: usize) {
+    DISCOVERY_PROGRESS.with(|slot| {
+        if let Some(p) = slot.borrow().as_ref() {
+            p.checked.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+fn progress_found_set(n: usize) {
+    DISCOVERY_PROGRESS.with(|slot| {
+        if let Some(p) = slot.borrow().as_ref() {
+            p.found.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
 /// Верхняя граница таблицы в слотах: `luaL_Reg` самой большой библиотеки —
 /// десятки, таблицы виртуальных функций — сотни; тысячи слотов подряд —
 /// уже не таблица, а секция.
 const MAX_TABLE_SLOTS: usize = 4096;
 
+/// Сколько подряд «не указателей» (ноль или маленькое целое вне образа)
+/// обход таблицы терпит, прежде чем счесть её законченной. Rust-vtable
+/// несёт два таких слота (`size`, `align`), MSVC-структуры и `luaL_Reg`-и
+/// — по нескольку; девятый пропущенный слот подряд — уже не встроенное
+/// целое, а хвост секции.
+const MAX_NON_POINTER_RUN: usize = 8;
+
+/// «Часовой»-битовый узор (`-1`, `-2`, `0xFFFF_FFFE`, значения с
+/// установленным старшим битом при данной разрядности указателя): такие
+/// значения — жёсткая метка конца, а не встроенное целое. Пример —
+/// `_except_handler4`-scopetable, начинающийся с `-2`. Без этого чека
+/// обход прошёл бы через часового и «нашёл» середины функций, на
+/// которые указывают следующие слоты.
+fn is_sentinel_word(value: u64, ptr: usize) -> bool {
+    let bits = ptr * 8;
+    // Знаковый бит установлен — код userspace таких адресов не образует
+    // ни на x86 (>= 0x8000_0000 — ядро), ни на x64 (>= 0x8000_…_0000 —
+    // канонично только в верхней половине, где userspace не живёт).
+    value >> (bits - 1) == 1
+}
+
 /// Пройти таблицу указателей от `anchor`: слот за слотом шириной `ptr`,
-/// пока слот — ноль или указатель внутрь образа; исполняемые указатели,
-/// похожие на код, — в `out`. Слот, уже пройденный из другого якоря
-/// (`walked`), кончает проход: дальше всё уже прочитано.
+/// исполняемые указатели, похожие на код, — в `out`; маленькие целые
+/// слоты (0 или значение вне образа без старшего бита) не обрывают
+/// обход, пока их подряд не более [`MAX_NON_POINTER_RUN`] — иначе
+/// Rust-vtable отдал бы лишь `drop`, до `size`/`align`. Указатели
+/// внутрь данных (RTTI-строка, вложенный vtable) продолжают таблицу и
+/// не тратят счётчик. Слот со «часовым» узором ([`is_sentinel_word`])
+/// или слот, уже пройденный из другого якоря (`walked`), — жёсткий
+/// конец: дальше по этой оси нечего искать.
 pub(crate) fn pointer_table(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -295,17 +595,24 @@ pub(crate) fn pointer_table(
     out: &mut Vec<u64>,
 ) {
     let mut slot = anchor;
+    let mut non_pointers = 0usize;
     for _ in 0..MAX_TABLE_SLOTS {
         if !walked.insert(slot) {
             break;
         }
         let Some(value) = read_pointer(code, slot, ptr) else { break };
-        if value != 0 {
-            if code.is_executable(value) {
-                if looks_like_code(code, dis, value) {
-                    out.push(value);
-                }
-            } else if code.bytes_at(value, 1).is_none() {
+        if value != 0 && code.is_executable(value) {
+            non_pointers = 0;
+            if looks_like_code(code, dis, value) {
+                out.push(value);
+            }
+        } else if value != 0 && code.bytes_at(value, 1).is_some() {
+            non_pointers = 0;
+        } else if is_sentinel_word(value, ptr) {
+            break;
+        } else {
+            non_pointers += 1;
+            if non_pointers > MAX_NON_POINTER_RUN {
                 break;
             }
         }
@@ -564,6 +871,10 @@ mod tests {
         fn is_executable(&self, addr: u64) -> bool {
             (self.code.0..self.code.0 + self.code.1.len() as u64).contains(&addr)
         }
+
+        fn data_ranges(&self) -> Vec<(u64, u64)> {
+            vec![(self.data.0, self.data.0 + self.data.1.len() as u64)]
+        }
     }
 
     const CODE: u64 = 0x40_1000;
@@ -627,5 +938,58 @@ mod tests {
         let found = discover_functions(&mem, &dis, &[CODE, b], &[]);
         assert_eq!(found, vec![CODE, b], "junk promoted: {found:x?}");
         assert_eq!(sane_function_calls() - before, 1, "rejected once, remembered after");
+    }
+
+    #[test]
+    fn a_rust_vtable_yields_the_methods_behind_size_and_align() {
+        // Слоты `size` и `align` (целые, не адреса) не обрывают обход
+        // таблицы: IDA берёт все методы, у нас `pointer_table` обрывался
+        // после первого целого. Расклад Rust vtable:
+        // `[drop, size=0x78, align=8, m1, m2, 0]`. Код-затравка:
+        // `mov eax, offset table; ret`, а drop/m1/m2 — три одинаковые
+        // `mov eax, 7; ret`.
+        let mut code = vec![0xB8];
+        code.extend_from_slice(&le32(DATA));
+        code.push(0xC3);
+        let f = |k: u32| CODE + 6 + u64::from(k) * 6; // каждая — 6 байт
+        for _ in 0..3 {
+            code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]);
+        }
+        let mut data = Vec::new();
+        for v in [f(0), 0x78, 8, f(1), f(2), 0] {
+            data.extend_from_slice(&le32(v));
+        }
+        let mem = Memory { code: (CODE, code), data: (DATA, data) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+
+        let found = discover_functions(&mem, &dis, &[CODE], &[]);
+        assert!(
+            found.contains(&f(1)) && found.contains(&f(2)),
+            "методы за size/align не найдены: {found:x?}"
+        );
+    }
+
+    #[test]
+    fn a_pointer_table_nobody_references_still_seeds_its_functions() {
+        // В данных лежит `[g, h]`, а из кода на таблицу никто не ссылается
+        // (Rust `&[fn]`, статические `PROTECTABLE_TABLE`-ы). Без прохода
+        // по указателям в данных мы бы нашли только `entry` (`CODE`);
+        // IDA сеет по data-xref и находит методы. `g`/`h` начинаются с
+        // `push ebx` — `starts_with_prologue` их принимает; функции
+        // без пролога (например, `mov eax,imm; ret`) отсекаются как
+        // потенциально «середина функции» (см. corpus_gate).
+        let g = CODE + 5;
+        let h = CODE + 10;
+        let mut code = vec![0x53, 0x33, 0xC0, 0x5B, 0xC3]; // entry: push ebx; xor eax,eax; pop ebx; ret
+        code.extend_from_slice(&[0x53, 0x33, 0xC0, 0x5B, 0xC3]); // g
+        code.extend_from_slice(&[0x53, 0x33, 0xC0, 0x5B, 0xC3]); // h
+        let mut data = Vec::new();
+        for v in [g, h] {
+            data.extend_from_slice(&le32(v));
+        }
+        let mem = Memory { code: (CODE, code), data: (DATA, data) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+        let found = discover_functions(&mem, &dis, &[CODE], &[]);
+        assert_eq!(found, vec![CODE, g, h]);
     }
 }

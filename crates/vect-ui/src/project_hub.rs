@@ -2,7 +2,9 @@
 //!
 //! Left: recent / current projects (toolbar: new, open, rename, delete, close).
 //! Right: samples of the focused project (toolbar: add, add many).
-//! Footer: Cancel (discard hub edits) / Accept (open focused project, optional sample).
+//! The body of an [`egui_modal::Modal`] (`app.rs::show_project`), whose
+//! footer carries Cancel (discard hub edits) / Accept (open focused project,
+//! optional sample) — [`ProjectAction::Cancel`] / [`ProjectAction::Accept`].
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -21,8 +23,10 @@ use crate::i18n::{Key, Locale};
 use crate::settings::model::Settings;
 use crate::view::{LoadState, ViewState};
 
-/// Hub size — dual column lists.
-pub(crate) const SIZE: [f32; 2] = [800.0, 460.0];
+/// Hub card width — dual column lists; the height follows the content.
+pub(crate) const WIDTH: f32 = 800.0;
+/// Height of each pane's list — the one part of the hub that scrolls.
+const LIST_H: f32 = 300.0;
 
 /// Transient fields for the Project Hub.
 #[derive(Debug, Clone)]
@@ -110,46 +114,16 @@ pub(crate) fn show(
     }
 
     let action = Cell::new(ProjectAction::None);
-    Frame::NONE.inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-        let full = ui.available_width();
-        let left_w = (full * 0.48).clamp(280.0, 360.0);
-        let list_h = (ui.available_height() - 52.0).max(200.0);
-
-        ui.columns(2, |cols| {
-            cols[0].set_width(left_w);
-            let a = show_projects_pane(&mut cols[0], tokens, locale, settings, view, state, list_h);
-            action.set(merge(action.take(), a));
-            let b = show_samples_pane(
-                &mut cols[1],
-                tokens,
-                locale,
-                view,
-                state,
-                analysis_unlocked,
-                list_h,
-            );
-            action.set(merge(action.take(), b));
-        });
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let accept = egui::Button::new(
-                RichText::new(locale.t(Key::HubAccept)).color(tokens.ok.to_color32()),
-            );
-            if ui.add_sized([108.0, 26.0], accept).clicked() {
-                action.set(ProjectAction::Accept);
-            }
-            let cancel = egui::Button::new(
-                RichText::new(locale.t(Key::HubCancel)).color(tokens.warn.to_color32()),
-            );
-            if ui.add_sized([96.0, 26.0], cancel).clicked() {
-                action.set(ProjectAction::Cancel);
-            }
-        });
+    let full = ui.available_width();
+    let left_w = (full * 0.48).clamp(280.0, 360.0);
+    ui.columns(2, |cols| {
+        cols[0].set_width(left_w);
+        let a = show_projects_pane(&mut cols[0], tokens, locale, settings, view, state);
+        action.set(merge(action.take(), a));
+        let b = show_samples_pane(&mut cols[1], tokens, locale, view, state, analysis_unlocked);
+        action.set(merge(action.take(), b));
     });
+    ui.add_space(4.0);
     action.into_inner()
 }
 
@@ -164,7 +138,6 @@ fn show_projects_pane(
     settings: &Settings,
     view: &ViewState,
     state: &mut ProjectModalState,
-    list_h: f32,
 ) -> ProjectAction {
     let mut action = ProjectAction::None;
     pane_header(ui, tokens, locale.t(Key::HubProjects));
@@ -317,65 +290,55 @@ fn show_projects_pane(
 
     ui.add_space(6.0);
     let projects = project_rows(settings, view);
-    Frame::NONE
-        .stroke(egui::Stroke::new(1.0, tokens.hair.to_color32()))
-        .inner_margin(Margin::symmetric(4, 4))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(list_h - 56.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if projects.is_empty() {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(locale.t(Key::ProjectRecentEmpty))
-                                .size(12.0)
-                                .color(tokens.muted.to_color32()),
-                        );
-                        return;
-                    }
-                    for row in &projects {
-                        let focused = state.focused_project.as_ref() == Some(&row.path);
-                        let is_current = view.project_path() == Some(row.path.as_path());
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 36.0),
-                            Sense::click(),
-                        );
-                        if focused || resp.hovered() {
-                            ui.painter().rect_filled(rect, 4.0, crate::theme::selection());
-                        }
-                        let title = if is_current {
-                            format!("{} · {}", row.label, locale.t(Key::HubCurrentMark))
-                        } else {
-                            row.label.clone()
-                        };
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 8.0, rect.top() + 11.0),
-                            egui::Align2::LEFT_CENTER,
-                            title,
-                            FontId::proportional(12.0),
-                            tokens.ink.to_color32(),
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 8.0, rect.top() + 26.0),
-                            egui::Align2::LEFT_CENTER,
-                            &row.subtitle,
-                            FontId::proportional(10.0),
-                            tokens.muted.to_color32(),
-                        );
-                        if resp.clicked() {
-                            state.focused_project = Some(row.path.clone());
-                            state.focused_sample = None;
-                            state.show_rename = false;
-                        }
-                        if resp.double_clicked() {
-                            state.focused_project = Some(row.path.clone());
-                            action = ProjectAction::Open(row.path.clone());
-                        }
-                        resp.on_hover_text(row.path.display().to_string());
-                    }
-                });
-        });
+    list_box(ui, tokens, |ui| {
+        if projects.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(locale.t(Key::ProjectRecentEmpty))
+                    .size(12.0)
+                    .color(tokens.muted.to_color32()),
+            );
+            return;
+        }
+        for row in &projects {
+            let focused = state.focused_project.as_ref() == Some(&row.path);
+            let is_current = view.project_path() == Some(row.path.as_path());
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::click());
+            if focused || resp.hovered() {
+                ui.painter().rect_filled(rect, 4.0, crate::theme::selection());
+            }
+            let title = if is_current {
+                format!("{} · {}", row.label, locale.t(Key::HubCurrentMark))
+            } else {
+                row.label.clone()
+            };
+            ui.painter().text(
+                egui::pos2(rect.left() + 8.0, rect.top() + 11.0),
+                egui::Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(12.0),
+                tokens.ink.to_color32(),
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 8.0, rect.top() + 26.0),
+                egui::Align2::LEFT_CENTER,
+                &row.subtitle,
+                FontId::proportional(10.0),
+                tokens.muted.to_color32(),
+            );
+            if resp.clicked() {
+                state.focused_project = Some(row.path.clone());
+                state.focused_sample = None;
+                state.show_rename = false;
+            }
+            if resp.double_clicked() {
+                state.focused_project = Some(row.path.clone());
+                action = ProjectAction::Open(row.path.clone());
+            }
+            resp.on_hover_text(row.path.display().to_string());
+        }
+    });
 
     action
 }
@@ -428,7 +391,6 @@ fn show_samples_pane(
     view: &ViewState,
     state: &mut ProjectModalState,
     analysis_unlocked: &HashSet<u64>,
-    list_h: f32,
 ) -> ProjectAction {
     let mut action = ProjectAction::None;
     let focused = state.focused_project.clone();
@@ -479,86 +441,74 @@ fn show_samples_pane(
     ui.add_space(4.0);
     let rows = load_sample_rows(focused.as_ref().unwrap(), view, is_workspace);
 
-    Frame::NONE
-        .stroke(egui::Stroke::new(1.0, tokens.hair.to_color32()))
-        .inner_margin(Margin::symmetric(4, 4))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(list_h - 56.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if rows.is_empty() {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(locale.t(Key::HubSamplesEmpty))
-                                .size(12.0)
-                                .color(tokens.muted.to_color32()),
-                        );
-                        return;
-                    }
-                    for row in &rows {
-                        let on = state.focused_sample == Some(row.id)
-                            || (is_workspace && view.current_tab() == Some(row.id));
-                        let status = if !is_workspace {
-                            locale.t(Key::HubSampleIdle)
-                        } else if matches!(view.functions_of(row.id), Some(LoadState::Ready(_))) {
-                            locale.t(Key::HubSampleAnalyzed)
-                        } else if analysis_unlocked.contains(&row.id) {
-                            locale.t(Key::HubSampleUnlocked)
-                        } else {
-                            locale.t(Key::HubSampleIdle)
-                        };
+    list_box(ui, tokens, |ui| {
+        if rows.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(locale.t(Key::HubSamplesEmpty))
+                    .size(12.0)
+                    .color(tokens.muted.to_color32()),
+            );
+            return;
+        }
+        for row in &rows {
+            let on = state.focused_sample == Some(row.id)
+                || (is_workspace && view.current_tab() == Some(row.id));
+            let status = if !is_workspace {
+                locale.t(Key::HubSampleIdle)
+            } else if matches!(view.functions_of(row.id), Some(LoadState::Ready(_))) {
+                locale.t(Key::HubSampleAnalyzed)
+            } else if analysis_unlocked.contains(&row.id) {
+                locale.t(Key::HubSampleUnlocked)
+            } else {
+                locale.t(Key::HubSampleIdle)
+            };
 
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 40.0),
-                            Sense::click(),
-                        );
-                        if on || resp.hovered() {
-                            ui.painter().rect_filled(rect, 4.0, crate::theme::selection());
-                        }
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 8.0, rect.top() + 12.0),
-                            egui::Align2::LEFT_CENTER,
-                            &row.title,
-                            FontId::proportional(12.0),
-                            tokens.ink.to_color32(),
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 8.0, rect.top() + 28.0),
-                            egui::Align2::LEFT_CENTER,
-                            status,
-                            FontId::proportional(10.0),
-                            tokens.muted.to_color32(),
-                        );
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
+            if on || resp.hovered() {
+                ui.painter().rect_filled(rect, 4.0, crate::theme::selection());
+            }
+            ui.painter().text(
+                egui::pos2(rect.left() + 8.0, rect.top() + 12.0),
+                egui::Align2::LEFT_CENTER,
+                &row.title,
+                FontId::proportional(12.0),
+                tokens.ink.to_color32(),
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 8.0, rect.top() + 28.0),
+                egui::Align2::LEFT_CENTER,
+                status,
+                FontId::proportional(10.0),
+                tokens.muted.to_color32(),
+            );
 
-                        if can_edit {
-                            let del = egui::Rect::from_min_size(
-                                egui::pos2(rect.right() - 58.0, rect.center().y - 11.0),
-                                egui::vec2(52.0, 22.0),
-                            );
-                            if ui
-                                .put(del, egui::Button::new(locale.t(Key::HubRemoveSample)).small())
-                                .clicked()
-                            {
-                                state.pending_remove = Some(row.id);
-                            }
-                        }
+            if can_edit {
+                let del = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - 58.0, rect.center().y - 11.0),
+                    egui::vec2(52.0, 22.0),
+                );
+                if ui.put(del, egui::Button::new(locale.t(Key::HubRemoveSample)).small()).clicked()
+                {
+                    state.pending_remove = Some(row.id);
+                }
+            }
 
-                        if resp.clicked() {
-                            state.focused_sample = Some(row.id);
-                        }
-                        if resp.double_clicked() {
-                            state.focused_sample = Some(row.id);
-                            if is_workspace {
-                                action = ProjectAction::SelectSample(row.id);
-                            } else if let Some(path) = focused.clone() {
-                                action = ProjectAction::OpenAndSelect { path, sample: row.id };
-                            }
-                        }
-                        resp.on_hover_text(locale.t(Key::HubSampleDblOpen));
-                    }
-                });
-        });
+            if resp.clicked() {
+                state.focused_sample = Some(row.id);
+            }
+            if resp.double_clicked() {
+                state.focused_sample = Some(row.id);
+                if is_workspace {
+                    action = ProjectAction::SelectSample(row.id);
+                } else if let Some(path) = focused.clone() {
+                    action = ProjectAction::OpenAndSelect { path, sample: row.id };
+                }
+            }
+            resp.on_hover_text(locale.t(Key::HubSampleDblOpen));
+        }
+    });
 
     if let Some(id) = state.pending_remove {
         ui.add_space(6.0);
@@ -625,6 +575,21 @@ fn short_sha(sha: &[u8; 32]) -> String {
 
 fn peek_records(path: &Path) -> Option<Vec<ImageRecord>> {
     Project::open(path).ok()?.images().ok()
+}
+
+/// Рамка списка панели ровно в `LIST_H`: высота отведена заранее, а не
+/// взята из `available_height` — в карточке `egui-modal` (авто-высота,
+/// якорь по центру) та зависит от размера прошлого кадра, и список,
+/// заполняющий её, растил бы карточку по 20 px за кадр.
+fn list_box(ui: &mut Ui, tokens: &Tokens, add_rows: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .stroke(egui::Stroke::new(1.0, tokens.hair.to_color32()))
+        .inner_margin(Margin::symmetric(4, 4))
+        .show(ui, |ui| {
+            ui.allocate_ui(egui::vec2(ui.available_width(), LIST_H), |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, add_rows);
+            });
+        });
 }
 
 fn pane_header(ui: &mut Ui, tokens: &Tokens, title: &str) {
@@ -696,11 +661,6 @@ fn pick_vectre(settings: &Settings) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn size_is_fixed() {
-        assert_eq!(SIZE, [800.0, 460.0]);
-    }
 
     #[test]
     fn ensure_vectre_suffix_adds_extension() {

@@ -35,22 +35,22 @@ const SPLASH_HEIGHT: f64 = 360.0;
 const UNFOCUSED_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
-pub fn run(path: Option<std::path::PathBuf>) -> Result<()> {
+pub fn run(paths: Vec<std::path::PathBuf>) -> Result<()> {
     crate::panic_hook::install();
     init_tracing();
-    let result = run_inner(path);
+    let result = run_inner(paths);
     if let Err(e) = &result {
         report_fatal(e);
     }
     result
 }
 
-fn run_inner(path: Option<std::path::PathBuf>) -> Result<()> {
+fn run_inner(paths: Vec<std::path::PathBuf>) -> Result<()> {
     let event_loop =
         EventLoop::<UserEvent>::with_user_event().build().context("EventLoop build")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut host = AppHost { path, proxy, inner: None, boot_error: None };
+    let mut host = AppHost { paths, proxy, inner: None, boot_error: None };
     event_loop.run_app(&mut host).context("run_app")?;
     match host.boot_error {
         Some(e) => Err(e),
@@ -97,7 +97,8 @@ fn init_tracing() {
 }
 
 struct AppHost {
-    path: Option<std::path::PathBuf>,
+    /// Samples / project to open at start — each queued like a drop.
+    paths: Vec<std::path::PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
     inner: Option<ActiveHost>,
     /// `resumed` cannot return `Err` through `run_app`; stash it so
@@ -131,7 +132,7 @@ impl ApplicationHandler<UserEvent> for AppHost {
         if self.inner.is_some() {
             return;
         }
-        match ActiveHost::new(event_loop, self.path.clone(), &self.proxy) {
+        match ActiveHost::new(event_loop, self.paths.clone(), &self.proxy) {
             Ok(host) => self.inner = Some(host),
             Err(e) => {
                 self.boot_error = Some(e);
@@ -174,7 +175,7 @@ impl ApplicationHandler<UserEvent> for AppHost {
 impl ActiveHost {
     fn new(
         event_loop: &ActiveEventLoop,
-        path: Option<std::path::PathBuf>,
+        paths: Vec<std::path::PathBuf>,
         proxy: &EventLoopProxy<UserEvent>,
     ) -> Result<Self> {
         let attrs = WindowAttributes::default()
@@ -221,7 +222,7 @@ impl ActiveHost {
                 let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
             }
         });
-        if let Some(path) = path {
+        for path in paths {
             app.queue_open(path);
         }
 
@@ -713,9 +714,14 @@ mod tests {
 
     #[test]
     fn ground_clear_is_opaque_nxt_dark() {
+        // Проверяем, что цвет очистки берётся из активной палитры
+        // (Night Rider), а не хардкод-литерал. R-канал читается из того же
+        // источника — тогда переключение пака автоматически подхватывается
+        // тестом.
         let c = ground_clear_color();
         assert_eq!(c.a, 1.0);
-        assert!((c.r - 47.0 / 255.0).abs() < 1e-9);
+        let expected_r = f64::from(vect_theme::NXT_DARK.ground.0) / 255.0;
+        assert!((c.r - expected_r).abs() < 1e-9);
     }
 
     #[test]

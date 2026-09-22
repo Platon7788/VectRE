@@ -4,6 +4,7 @@ use rdex::pe_image::PeImage;
 
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
+use crate::seeds::{self, SeedEntry};
 
 /// Почему открытие образа может не состояться.
 ///
@@ -56,6 +57,12 @@ pub struct Image {
     /// текст загрузчика как есть. `Arc<Image>` в salsa — неизменяемые данные.
     exports: Vec<ExportedSymbol>,
     bounds: Vec<FunctionBounds>,
+    /// Семена функций из таблиц загрузчика (TLS/CFG/SEH/EH/scope): их
+    /// адреса `queries::functions` добавляет в начальный список семян
+    /// `discover_functions`, помимо `entry_point()` и `exports()`.
+    /// PE — заполняется в `open_pe` через [`crate::seeds::seeds_of_pe`];
+    /// дамп — пусто.
+    seeds: Vec<SeedEntry>,
     diagnostics: Vec<String>,
 }
 
@@ -118,6 +125,10 @@ impl Image {
             modules,
             exports: Vec::new(),
             bounds: Vec::new(),
+            // Дамп: таблицы загрузчика семян отдельно не читаем — их
+            // структуры лежат в отдельных модулях дампа, а не в едином
+            // образе; для B2/D их можно вернуть отдельным проходом.
+            seeds: Vec::new(),
             diagnostics: Vec::new(),
         };
         image.exports = image.dump_exports();
@@ -158,6 +169,16 @@ impl Image {
     /// Границы функций из директории исключений (x64 `.pdata`); у x86 пусто.
     pub fn function_bounds(&self) -> Vec<FunctionBounds> {
         self.bounds.clone()
+    }
+
+    /// Семена функций из таблиц загрузчика (TLS-callbacks,
+    /// `GuardCFFunctionTable`, `GuardEHContinuationTable`,
+    /// `GuardLongJumpTargetTable`, `SEHandlerTable`, `__try`-scope
+    /// funclets) — то, до чего обходу от вызовов не дойти самому. У
+    /// дампа пусто. Читает `rdex::pe_seeds` в `open_pe`; отказы rdex —
+    /// в [`diagnostics`](Self::diagnostics).
+    pub fn seed_entries(&self) -> &[SeedEntry] {
+        &self.seeds
     }
 
     /// Что загрузчик обошёл или отказался читать, но без чего образ
@@ -226,14 +247,17 @@ impl Image {
         let modules = vec![Module { name: String::new(), base, size }];
         let exports = directories::exports_of_pe(&pe);
         let bounds = directories::bounds_of_pe(&pe);
+        let seeds = seeds::seeds_of_pe(&pe);
         diagnostics.extend(exports.refused);
         diagnostics.extend(bounds.refused);
+        diagnostics.extend(seeds.refused);
         Ok(Self {
             inner: Inner::Pe(pe),
             sections,
             modules,
             exports: exports.items,
             bounds: bounds.items,
+            seeds: seeds.items,
             diagnostics,
         })
     }
@@ -366,6 +390,30 @@ impl vect_analysis::CodeSource for Image {
 
     fn is_executable(&self, addr: u64) -> bool {
         Image::is_executable(self, addr)
+    }
+
+    /// Только «read-only-ish»-секции — там живут vtable-ы и статические
+    /// массивы указателей на функции (MSVC/Rust складывают их в `.rdata`,
+    /// MinGW — туда же). `.data`/`.bss`/`.tls` из sweep исключены: там
+    /// пишущий код и случайные биты дают ложные срабатывания на серединах
+    /// функций (arrays-x86 corpus_gate `functions_match_the_pdb_on_every_corpus_binary`).
+    fn data_ranges(&self) -> Vec<(u64, u64)> {
+        self.sections
+            .iter()
+            .filter(|s| !s.executable && Self::is_pointer_bearing_section(&s.name))
+            .map(|s| (s.start, s.end))
+            .collect()
+    }
+}
+
+impl Image {
+    /// Имя секции — из тех, где обычно лежат `[fn]`-таблицы: `.rdata`
+    /// (MSVC/Rust/MinGW), `.data.rel.ro` (Clang/LLD), `.rodata`
+    /// (кросс-собранные). Плюс варианты с суффиксом (`$zz`, `$00`).
+    fn is_pointer_bearing_section(name: &str) -> bool {
+        name.starts_with(".rdata")
+            || name.starts_with(".data.rel.ro")
+            || name.starts_with(".rodata")
     }
 }
 
