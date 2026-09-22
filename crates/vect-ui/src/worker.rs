@@ -960,7 +960,18 @@ fn banner_lines(slot: &Opened) -> Vec<Line> {
     texts.push("Built with      : Claude & Grok".to_string());
     texts.push(String::new());
     texts.push(format!("File Name       : {}", slot.path));
-    texts.push(format!("SHA256          : {sha}"));
+    // SHA256 — 64 hex-цифры. Одна строка шире типового окна листинга,
+    // а wrap виджета кладёт продолжение под первый ведущий `;` — с
+    // отступом два пробела, без выравнивания под колонку значения
+    // ("SHA256          : "). Разбиваем сами на две половины по 32:
+    // первая идёт с ключом, вторая — с 18-пробельной паддинг-строкой,
+    // ровно под колонкой значения. Читается как в WinDbg `dumpbin`.
+    if sha.len() == 64 {
+        texts.push(format!("SHA256          : {}", &sha[..32]));
+        texts.push(format!("                  {}", &sha[32..]));
+    } else {
+        texts.push(format!("SHA256          : {sha}"));
+    }
     texts.push(format!("Format          : Portable executable for {arch} (PE)"));
     texts.push(format!("Imagebase       : {base:X}h"));
     texts.push(format!("Entry point     : {entry_text}"));
