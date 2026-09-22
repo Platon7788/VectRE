@@ -108,6 +108,12 @@ pub fn table_theme() -> egui_vtable::TableTheme {
     t.hover = hover_soft();
     t.font_mono = egui::FontId::monospace(12.0);
     t.font_ui = egui::FontId::proportional(12.0);
+    // Bridge selection is accent @ alpha 70 in dark mode — that reads
+    // as a solid blue slab across multi-row selection in the Console
+    // and drowns the level-badge tint underneath. 42/255 keeps the
+    // "you are here" cue but lets the level bg and row content
+    // breathe through it.
+    t.selection = NXT_DARK.accent.alpha(42).to_color32();
     t
 }
 
@@ -213,12 +219,15 @@ mod tests {
         assert_eq!(t.fg, bridged.fg);
         assert_eq!(t.fg_dim, bridged.fg_dim);
         assert_eq!(t.hair, bridged.hair);
-        assert_eq!(t.selection, bridged.selection);
         assert_eq!(t.accent, bridged.accent);
         // Наши доводки.
         assert_eq!(t.header_bg, chrome_bg());
         assert_eq!(t.hover, hover_soft());
         assert_eq!(t.font_mono, egui::FontId::monospace(12.0));
         assert_eq!(t.font_ui, egui::FontId::proportional(12.0));
+        // Selection мы приглушаем над мостовым значением, чтобы синяя
+        // плита не забивала level-badge под ней. См. table_theme().
+        assert_eq!(t.selection, NXT_DARK.accent.alpha(42).to_color32());
+        assert_ne!(t.selection, bridged.selection, "must be softer than bridge");
     }
 }

@@ -242,7 +242,17 @@ impl TableRow for LogTableRow<'_> {
         true
     }
 
-    fn hover_text(&self, _col: usize) -> Option<String> {
+    fn hover_text(&self, col: usize) -> Option<String> {
+        // MESSAGE cell already gets an ellipsis-driven cell tooltip from
+        // egui-vtable when its text is clipped — a second row-level
+        // tooltip stacked with the identical text would show two
+        // popovers side-by-side (see console screenshot 2026-09-22).
+        // For the other columns we surface the compact context
+        // "TARGET → message" the operator wants to skim without moving
+        // to the MESSAGE column.
+        if col == COL_MESSAGE {
+            return None;
+        }
         Some(format!("{}\n\n{}", self.entry.target, self.entry.message))
     }
 }
