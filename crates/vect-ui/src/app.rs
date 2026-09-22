@@ -2691,7 +2691,7 @@ impl App {
                     // / VmDispatcher / IndirectUnresolved / Overlapping /
                     // SelfModifying), чтобы navigator сразу же показал
                     // оператору, где deobf-пассы что-то нашли.
-                    let mut statuses = map.column_statuses(rows.iter().map(|r| {
+                    let statuses = map.column_statuses(rows.iter().map(|r| {
                         let status = match view.snapshot_of(image_id, r.rva) {
                             None => crate::analysis::MapStatus::Unknown,
                             Some(LoadState::Loading) => crate::analysis::MapStatus::Loading,
@@ -2708,8 +2708,8 @@ impl App {
                     }));
                     // Параллельный пас: OR масок suspicious_kinds по каждой
                     // колонке. Только Ready → накапливаем; статусы других
-                    // родов маску не читают (Failed / Loading / Packed
-                    // говорят сами за себя).
+                    // родов маску не читают (Failed / Loading говорят
+                    // сами за себя).
                     let mut suspicious_kinds: Vec<u8> = vec![0; statuses.len()];
                     for r in rows {
                         if let Some(LoadState::Ready(snap)) = view.snapshot_of(image_id, r.rva)
@@ -2720,24 +2720,11 @@ impl App {
                             *slot |= snap.suspicious_kinds;
                         }
                     }
-                    // Overlay pass: any band whose section name matches a
-                    // known packer / protector gets a Packed tint on every
-                    // column. Uses navmap's rank ladder — Packed wins over
-                    // Ready/Unknown/Empty, but Loading/Failed/Suspicious
-                    // stay loud so an operator still sees the alarms.
-                    for band in map.bands() {
-                        let name =
-                            map.sections().get(band.section).map(|s| s.name.as_str()).unwrap_or("");
-                        if !crate::analysis::is_packed_section(name) {
-                            continue;
-                        }
-                        for x in band.x0..band.x1 {
-                            if let Some(slot) = statuses.get_mut(x as usize) {
-                                *slot =
-                                    crate::navmap::worst(*slot, crate::analysis::MapStatus::Packed);
-                            }
-                        }
-                    }
+                    // Packer / protector overlay больше не встраивается в
+                    // `statuses`: navigator paint красит magenta band как
+                    // независимый background-слой, чтобы Loading во время
+                    // autoanalyze не перекрывал сигнал packed-секции (см.
+                    // отчёт Grok 2026-09-22, `nav-r-clmods-auto.png`).
                     (statuses, suspicious_kinds)
                 });
                 Some(entry)

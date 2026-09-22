@@ -226,6 +226,15 @@ pub enum MapStatus {
     /// protector (`UPX*`, `.aaz*` / Themida, `.vmp*` / VMProtect,
     /// `.enigma*`, `.mpress*`, `.petite*`). Colour code says "here be
     /// dragons" long before the lifter tries and refuses.
+    ///
+    /// Not produced by `paint_ida_strip` anymore — packer bands render
+    /// as an independent magenta background layer in `paint_ida_nav_bar`,
+    /// so Loading / Failed / Suspicious on individual functions stay
+    /// visible on top (Grok report 2026-09-22 caught the earlier
+    /// `worst(Loading, Packed) → Loading` regression on `r_clmods.dll`
+    /// during autoanalyze). Kept in the enum for `map_status_color` and
+    /// as a stable API surface for future producers.
+    #[allow(dead_code)]
     Packed,
     /// No function starts in this column at all (navigator only).
     Empty,
@@ -360,6 +369,25 @@ pub(crate) fn paint_ida_nav_bar(
     // Одна колонка = один пиксель `inner`; прогоны одного статуса — одним
     // прямоугольником. Полосы секций разделены «делениями» цвета рамки.
     let col_x = |x: u32| inner.left() + x as f32;
+    // Background pass: packer / protector bands — magenta заливка на всю
+    // высоту полосы, но приглушённая, чтобы поверх был виден Loading /
+    // Failed / Ready функции. Это независимый визуальный слой: если весь
+    // band в Loading во время autoanalyze, оператор всё равно видит, что
+    // регион упакован (см. отчёт Grok 2026-09-22, `nav-r-clmods-auto.png`
+    // — до этой правки magenta не рисовалось из-за rank Loading > Packed
+    // в `worst()`). Цвет — тот же, что MapStatus::Packed рендерил бы, но
+    // с альфой 0x38 (~22 %).
+    for band in nav.map.bands() {
+        let name = nav.map.sections().get(band.section).map(|s| s.name.as_str()).unwrap_or("");
+        if !is_packed_section(name) {
+            continue;
+        }
+        let r = egui::Rect::from_min_max(
+            egui::pos2(col_x(band.x0), inner.top()),
+            egui::pos2(col_x(band.x1), inner.bottom()),
+        );
+        painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(0xA0, 0x50, 0xE0, 0x38));
+    }
     for band in nav.map.bands() {
         let mut run_start = band.x0;
         let mut run_status =
