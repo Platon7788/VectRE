@@ -3055,6 +3055,8 @@ where
     report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
     let (mut db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
+    // UI телеметрию запросов не читает — не копим её на каждом исполнении.
+    db.set_telemetry(false);
     // B9b: подкладываем пользовательские seed'ы ДО первого `functions_of`.
     // В `.vectre` они хранятся как RVA (стабильны при rebase образа), а
     // discovery ждёт VA — конвертим по свежеразобранной `base` образа.
@@ -3173,6 +3175,8 @@ fn open_slot(
     };
     let (mut db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
+    // UI телеметрию запросов не читает (см. load_functions).
+    db.set_telemetry(false);
     // B9b (см. load_functions): RVA → VA конвертация по свежей base.
     if !user_seeds.is_empty() {
         let base = img.parsed(&db).base();
@@ -5114,6 +5118,10 @@ mod tests {
 
         // Разогреваем счётчик исполнявшихся запросов — все запросы образа
         // (парсинг, секции) уходят из take, дальше он ловит только новые.
+        // Слот UI открывается с выключенной телеметрией — тесту она нужна.
+        let _ = vect_db::queries::function_bounds(&slot.db, slot.img);
+        assert!(slot.db.take_executed().is_empty(), "UI slots record no telemetry");
+        slot.db.set_telemetry(true);
         let _ = slot.db.take_executed();
 
         let (lines_linear, _) = build_chunk(&slot, key, &BTreeMap::new(), &BTreeMap::new());
