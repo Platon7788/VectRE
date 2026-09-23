@@ -29,6 +29,9 @@ vect-symbols.workspace  = true
 vect-image.workspace    = true
 anyhow.workspace        = true
 clap.workspace          = true
+# ENG-11/12: журнал и хук паники в stderr.
+tracing.workspace       = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 vect-disasm.workspace   = true
@@ -36,3 +39,6 @@ vect-disasm.workspace   = true
 vect-vir-interp.workspace = true
 # Пустая таблица снятий для `compare_one` (B1, задача 3b).
 rustc-hash.workspace      = true
+
+[lints]
+workspace = true

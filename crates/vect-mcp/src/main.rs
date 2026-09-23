@@ -45,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    install_panic_hook();
     let cli = Cli::parse();
     // Один токен на остановку: транспорт SDK (дочерний, в `router`),
     // переписи обычных инструментов (смотрят между функциями) и задачи
@@ -92,4 +93,33 @@ async fn main() -> anyhow::Result<()> {
 /// 128 бит из системного генератора, в hex.
 fn fresh_token() -> String {
     rand::random::<[u8; 16]>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// ENG-11: паника — одной записью в stderr (stdout в режиме `--stdio` —
+/// протокол): поток, место, сообщение и бэктрейс (без `RUST_BACKTRACE`).
+/// Через `tracing`, если уровень `error` у цели `panic` включён, иначе прямо
+/// в stderr — `RUST_LOG=off` не должен прятать крах. Паника инструмента,
+/// пойманная сервером, тоже оставляет запись с местом. Отмены salsa
+/// (`resume_unwind`) хук не видят. Копия того же хука — в `vectre`
+/// (`crates/vect-cli/src/main.rs`).
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("Box<dyn Any>");
+        let location = info
+            .location()
+            .map_or_else(|| "<unknown>".into(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("<unnamed>");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        if tracing::enabled!(target: "panic", tracing::Level::ERROR) {
+            tracing::error!(target: "panic", "thread '{thread}' panicked at {location}: {msg}\n{backtrace}");
+        } else {
+            eprintln!("thread '{thread}' panicked at {location}: {msg}\n{backtrace}");
+        }
+    }));
 }
