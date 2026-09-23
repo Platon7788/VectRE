@@ -537,6 +537,8 @@ struct Builder<'a> {
     ssa: Option<&'a SsaFunc>,
     code: Option<&'a dyn vect_analysis::CodeSource>,
     depth: u32,
+    /// Определения переменных — лениво, только для вопросов диспетчера.
+    var_defs: std::cell::OnceCell<VarDefs>,
 }
 
 impl<'a> Builder<'a> {
@@ -580,6 +582,7 @@ impl<'a> Builder<'a> {
             ssa,
             code,
             depth: 0,
+            var_defs: std::cell::OnceCell::new(),
         }
     }
 
@@ -1877,71 +1880,103 @@ impl<'a> Builder<'a> {
     }
 
     /// Состояние CFF пишут константами (`state = 0`); копия слота — тоже.
+    ///
+    /// Поиск достижимости стеком, не рекурсией: цепочка `v1 = v0 + …` —
+    /// вход, и её длина не константа кода. Определения переменных и записи
+    /// слотов — из [`VarDefs`], не скан всей функции на каждый шаг.
     fn flows_from_const(&self, e: ExprId) -> bool {
-        let mut seen = FxHashSet::default();
-        self.flows_from_const_rec(e, &mut seen)
-    }
-
-    fn flows_from_const_rec(&self, e: ExprId, seen: &mut FxHashSet<u32>) -> bool {
-        let e = peel_expr(self.high, e);
-        if !seen.insert(e.0) {
-            return false;
-        }
-        match *self.high.expr(e) {
-            ExprKind::Var(v) => self.high.blocks.iter().any(|b| {
-                b.stmts.iter().any(|s| match s {
-                    Stmt::Assign { dst, src, .. } if *dst == v => {
-                        const_i64(self.high, *src).is_some()
-                            || self.flows_from_const_rec(*src, seen)
+        let high = self.high;
+        let defs = self.defs();
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut stack = vec![e];
+        // Ребро в `src`: константа — ответ сразу, иначе идти дальше.
+        let follow = |src: ExprId, stack: &mut Vec<ExprId>| {
+            if const_i64(high, src).is_some() {
+                return true;
+            }
+            stack.push(src);
+            false
+        };
+        while let Some(e) = stack.pop() {
+            let e = peel_expr(high, e);
+            if !seen.insert(e.0) {
+                continue;
+            }
+            match *high.expr(e) {
+                ExprKind::Var(v) => {
+                    for &src in defs.assigns(v) {
+                        if follow(src, &mut stack) {
+                            return true;
+                        }
                     }
-                    _ => false,
-                })
-            }),
-            ExprKind::Load { addr, class, .. } => self.high.blocks.iter().any(|b| {
-                b.stmts.iter().any(|s| match s {
-                    Stmt::Store { addr: a, val, class: sc, .. } => {
-                        let same = expr_eq(self.high, *a, addr)
+                }
+                ExprKind::Load { addr, class, .. } => {
+                    for &(a, val, sc) in &defs.stores {
+                        let same = expr_eq(high, a, addr)
                             || matches!(
                                 (class, sc),
                                 (AliasClass::Frame { offset: x }, AliasClass::Frame { offset: y })
-                                    if x == *y
+                                    if x == y
                             );
-                        same && (const_i64(self.high, *val).is_some()
-                            || self.flows_from_const_rec(*val, seen))
+                        if same && follow(val, &mut stack) {
+                            return true;
+                        }
                     }
-                    Stmt::Assign { dst, src, .. } => {
-                        self.high.vars.get(dst.index()).is_some_and(|var| {
-                            match (class, var.origin) {
-                                (
-                                    AliasClass::Frame { offset: x },
-                                    VarOrigin::Frame { offset: y },
-                                ) if x == y => {
-                                    const_i64(self.high, *src).is_some()
-                                        || self.flows_from_const_rec(*src, seen)
-                                }
-                                _ => false,
+                    if let AliasClass::Frame { offset } = class {
+                        for &src in defs.frame_assigns(offset) {
+                            if follow(src, &mut stack) {
+                                return true;
                             }
-                        })
+                        }
                     }
-                    _ => false,
-                })
-            }),
-            ExprKind::Op {
-                code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
-                ref args,
-                ..
-            } => args.first().is_some_and(|&a| self.flows_from_const_rec(a, seen)),
-            // Piece(high, low): x86 /Od writes the 32-bit state in the low half;
-            // args[0] is leftover register high bits, a different slot.
-            ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
-                args.get(1).is_some_and(|&a| self.flows_from_const_rec(a, seen))
+                }
+                ExprKind::Op {
+                    code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
+                    ref args,
+                    ..
+                } => stack.extend(args.first().copied()),
+                // Piece(high, low): x86 /Od writes the 32-bit state in the low half;
+                // args[0] is leftover register high bits, a different slot.
+                ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
+                    stack.extend(args.get(1).copied());
+                }
+                _ => {}
             }
-            _ => false,
         }
+        false
     }
 
+    /// Селектор — байт из статического массива (`code[pc]`), в том числе
+    /// через переменные и слот кадра. Достижимость стеком, как у
+    /// [`Self::flows_from_const`].
     fn selector_is_array_load(&self, e: ExprId) -> bool {
-        selector_array_rec(self.high, e, &mut FxHashSet::default())
+        let high = self.high;
+        let defs = self.defs();
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut stack = vec![e];
+        while let Some(e) = stack.pop() {
+            let e = peel_expr(high, e);
+            if !seen.insert(e.0) {
+                continue;
+            }
+            match high.expr(e) {
+                ExprKind::Load { addr, size, class } => match class {
+                    AliasClass::Global { .. } | AliasClass::Unknown => {
+                        if is_bytecode_fetch(high, defs, *addr, *size) {
+                            return true;
+                        }
+                    }
+                    AliasClass::Frame { offset } => {
+                        stack.extend(defs.frame_stores(*offset).iter().copied());
+                        stack.extend(defs.frame_assigns(*offset).iter().copied());
+                    }
+                },
+                ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+                ExprKind::Var(v) => stack.extend(defs.assigns(*v).iter().copied()),
+                _ => {}
+            }
+        }
+        false
     }
 
     fn is_state_var(&self, e: ExprId) -> bool {
@@ -1953,50 +1988,75 @@ impl<'a> Builder<'a> {
         {
             return false;
         }
-        assigned_const(self.high, v, 0)
+        assigned_const(self.high, self.defs(), v, 0)
+    }
+
+    fn defs(&self) -> &VarDefs {
+        self.var_defs.get_or_init(|| VarDefs::new(self.high))
     }
 }
 
-fn frame_spills_array(high: &HighFunc, offset: i64, seen: &mut FxHashSet<u32>) -> bool {
-    high.blocks.iter().any(|b| {
-        b.stmts.iter().any(|s| match s {
-            Stmt::Store { class: AliasClass::Frame { offset: o }, val, .. } if *o == offset => {
-                selector_array_rec(high, *val, seen)
-            }
-            Stmt::Assign { dst, src, .. } => high.vars.get(dst.index()).is_some_and(|v| {
-                v.origin == VarOrigin::Frame { offset } && selector_array_rec(high, *src, seen)
-            }),
-            _ => false,
-        })
-    })
+/// Определения High одним проходом: источники `Assign` по переменной, записи
+/// в память и в слоты кадра — в порядке блоков и операторов. Раньше каждый
+/// вопрос «чем определена `v`» сканировал всю функцию (DEC-12).
+struct VarDefs {
+    assigns: FxHashMap<VarId, Vec<ExprId>>,
+    /// Источники `Assign`, чей `dst` — переменная слота кадра.
+    frame_assigns: FxHashMap<i64, Vec<ExprId>>,
+    /// Значения `Store` в слот кадра.
+    frame_stores: FxHashMap<i64, Vec<ExprId>>,
+    /// Все `Store`: адрес, значение, класс.
+    stores: Vec<(ExprId, ExprId, AliasClass)>,
 }
 
-fn selector_array_rec(high: &HighFunc, e: ExprId, seen: &mut FxHashSet<u32>) -> bool {
-    let e = peel_expr(high, e);
-    if !seen.insert(e.0) {
-        return false;
-    }
-    match high.expr(e) {
-        ExprKind::Load { addr, size, class } => match class {
-            AliasClass::Global { .. } | AliasClass::Unknown => {
-                is_bytecode_fetch(high, *addr, *size)
+impl VarDefs {
+    fn new(high: &HighFunc) -> Self {
+        let mut d = VarDefs {
+            assigns: FxHashMap::default(),
+            frame_assigns: FxHashMap::default(),
+            frame_stores: FxHashMap::default(),
+            stores: Vec::new(),
+        };
+        for b in &high.blocks {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Assign { dst, src, .. } => {
+                        d.assigns.entry(*dst).or_default().push(*src);
+                        if let Some(VarOrigin::Frame { offset }) =
+                            high.vars.get(dst.index()).map(|v| v.origin)
+                        {
+                            d.frame_assigns.entry(offset).or_default().push(*src);
+                        }
+                    }
+                    Stmt::Store { addr, val, class, .. } => {
+                        d.stores.push((*addr, *val, *class));
+                        if let AliasClass::Frame { offset } = class {
+                            d.frame_stores.entry(*offset).or_default().push(*val);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            AliasClass::Frame { offset } => frame_spills_array(high, *offset, seen),
-        },
-        ExprKind::Op { args, .. } => args.iter().any(|&a| selector_array_rec(high, a, seen)),
-        ExprKind::Var(v) => high.blocks.iter().any(|b| {
-            b.stmts.iter().any(|s| match s {
-                Stmt::Assign { dst, src, .. } if *dst == *v => selector_array_rec(high, *src, seen),
-                _ => false,
-            })
-        }),
-        _ => false,
+        }
+        d
+    }
+
+    fn assigns(&self, v: VarId) -> &[ExprId] {
+        self.assigns.get(&v).map_or(&[], Vec::as_slice)
+    }
+
+    fn frame_assigns(&self, offset: i64) -> &[ExprId] {
+        self.frame_assigns.get(&offset).map_or(&[], Vec::as_slice)
+    }
+
+    fn frame_stores(&self, offset: i64) -> &[ExprId] {
+        self.frame_stores.get(&offset).map_or(&[], Vec::as_slice)
     }
 }
 
 /// Opcode fetch: byte from a static array (`code[pc]`), not `argv[i][1]` /
 /// `optsnum[i]`. Base is an image address; the other addend varies.
-fn is_bytecode_fetch(high: &HighFunc, addr: ExprId, size: u16) -> bool {
+fn is_bytecode_fetch(high: &HighFunc, defs: &VarDefs, addr: ExprId, size: u16) -> bool {
     if size != 1 {
         return false;
     }
@@ -2007,59 +2067,51 @@ fn is_bytecode_fetch(high: &HighFunc, addr: ExprId, size: u16) -> bool {
     if args.len() != 2 {
         return false;
     }
-    let a = folded_image_const(high, args[0]);
-    let b = folded_image_const(high, args[1]);
+    let a = folded_image_const(high, defs, args[0]);
+    let b = folded_image_const(high, defs, args[1]);
     matches!((a, b), (true, false) | (false, true))
 }
 
-fn folded_image_const(high: &HighFunc, e: ExprId) -> bool {
-    folded_const_u64(high, e).is_some_and(|k| k >= 0x10000)
+fn folded_image_const(high: &HighFunc, defs: &VarDefs, e: ExprId) -> bool {
+    folded_const_u64(high, defs, e).is_some_and(|k| k >= 0x10000)
 }
 
-fn folded_const_u64(high: &HighFunc, e: ExprId) -> Option<u64> {
-    if let Some(k) = const_i64(high, e) {
-        return Some(k as u64);
-    }
-    let e = peel_expr(high, e);
-    match *high.expr(e) {
-        ExprKind::Var(v) => {
-            let mut k = None;
-            for b in &high.blocks {
-                for s in &b.stmts {
-                    let Stmt::Assign { dst, src, .. } = s else { continue };
-                    if *dst != v {
-                        continue;
-                    }
-                    k = Some(const_i64(high, *src)? as u64);
+fn folded_const_u64(high: &HighFunc, defs: &VarDefs, mut e: ExprId) -> Option<u64> {
+    // Цепочка `Piece` → младшая половина: одна ветка на шаг, петлёй.
+    for _ in 0..MAX_PEEL_CHAIN {
+        if let Some(k) = const_i64(high, e) {
+            return Some(k as u64);
+        }
+        e = match *high.expr(peel_expr(high, e)) {
+            ExprKind::Var(v) => {
+                let mut k = None;
+                for &src in defs.assigns(v) {
+                    k = Some(const_i64(high, src)? as u64);
                 }
+                return k;
             }
-            k
-        }
-        ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
-            args.get(1).and_then(|&a| folded_const_u64(high, a))
-        }
-        _ => None,
+            ExprKind::Op { code: OpCode::Piece, ref args, .. } => *args.get(1)?,
+            _ => return None,
+        };
     }
+    None
 }
 
-fn assigned_const(high: &HighFunc, v: VarId, depth: u32) -> bool {
+/// Шагов по цепочке одной ветки (`Piece` → младшая половина и т. п.).
+const MAX_PEEL_CHAIN: usize = 4096;
+
+fn assigned_const(high: &HighFunc, defs: &VarDefs, v: VarId, depth: u32) -> bool {
     if depth > 8 {
         return false;
     }
-    for b in &high.blocks {
-        for s in &b.stmts {
-            let Stmt::Assign { dst, src, .. } = s else { continue };
-            if *dst != v {
-                continue;
-            }
-            if const_i64(high, *src).is_some() {
-                return true;
-            }
-            if let ExprKind::Var(u) = *high.expr(peel_expr(high, *src))
-                && assigned_const(high, u, depth + 1)
-            {
-                return true;
-            }
+    for &src in defs.assigns(v) {
+        if const_i64(high, src).is_some() {
+            return true;
+        }
+        if let ExprKind::Var(u) = *high.expr(peel_expr(high, src))
+            && assigned_const(high, defs, u, depth + 1)
+        {
+            return true;
         }
     }
     false
@@ -2114,7 +2166,24 @@ enum CmpKind {
     ULe { base: ExprId, bound: i64, raw: ExprId },
 }
 
-fn peel_expr(high: &HighFunc, mut e: ExprId) -> ExprId {
+fn peel_expr(high: &HighFunc, e: ExprId) -> ExprId {
+    peel_expr_in(high, e, &mut EQ_BUDGET.clone())
+}
+
+/// Сколько пар узлов вправе сравнить один [`expr_eq`] (с вложенными
+/// `peel_expr`). Рекурсия по двум деревьям сразу: без предела глубокое
+/// дерево — переполнение стека, DAG с общими поддеревьями — экспонента.
+/// Исчерпание — «не равны»: осторожный ответ, `switch` не соберётся.
+#[derive(Clone)]
+struct EqBudget {
+    pairs: u32,
+    depth: u32,
+}
+
+const EQ_BUDGET: EqBudget = EqBudget { pairs: 4096, depth: 0 };
+const EQ_MAX_DEPTH: u32 = 128;
+
+fn peel_expr_in(high: &HighFunc, mut e: ExprId, budget: &mut EqBudget) -> ExprId {
     for _ in 0..8 {
         match high.expr(e) {
             ExprKind::Op {
@@ -2125,7 +2194,7 @@ fn peel_expr(high: &HighFunc, mut e: ExprId) -> ExprId {
                 e = args[0];
             }
             ExprKind::Op { code: OpCode::IntAnd, args, .. }
-                if args.len() == 2 && expr_eq(high, args[0], args[1]) =>
+                if args.len() == 2 && expr_eq_in(high, args[0], args[1], budget) =>
             {
                 e = args[0];
             }
@@ -2137,8 +2206,23 @@ fn peel_expr(high: &HighFunc, mut e: ExprId) -> ExprId {
 }
 
 fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
-    let a = peel_expr(high, a);
-    let b = peel_expr(high, b);
+    expr_eq_in(high, a, b, &mut EQ_BUDGET.clone())
+}
+
+fn expr_eq_in(high: &HighFunc, a: ExprId, b: ExprId, budget: &mut EqBudget) -> bool {
+    if budget.pairs == 0 || budget.depth >= EQ_MAX_DEPTH {
+        return false;
+    }
+    budget.pairs -= 1;
+    budget.depth += 1;
+    let eq = expr_eq_step(high, a, b, budget);
+    budget.depth -= 1;
+    eq
+}
+
+fn expr_eq_step(high: &HighFunc, a: ExprId, b: ExprId, budget: &mut EqBudget) -> bool {
+    let a = peel_expr_in(high, a, budget);
+    let b = peel_expr_in(high, b, budget);
     if a == b {
         return true;
     }
@@ -2148,7 +2232,7 @@ fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
         }
         (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
         (ExprKind::Load { addr: aa, size: sa, .. }, ExprKind::Load { addr: ab, size: sb, .. }) => {
-            sa == sb && expr_eq(high, *aa, *ab)
+            sa == sb && expr_eq_in(high, *aa, *ab, budget)
         }
         (
             ExprKind::Op { code: ca, args: aa, size: sa },
@@ -2157,7 +2241,7 @@ fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
             ca == cb
                 && sa == sb
                 && aa.len() == ab.len()
-                && aa.iter().zip(ab.iter()).all(|(x, y)| expr_eq(high, *x, *y))
+                && aa.iter().zip(ab.iter()).all(|(x, y)| expr_eq_in(high, *x, *y, budget))
         }
         _ => false,
     }

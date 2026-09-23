@@ -15,7 +15,7 @@ use egg::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use vect_ir::{IntrinsicId, OpCode};
+use vect_ir::OpCode;
 
 use crate::budget::{Exhausted, Meter};
 use crate::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId};
@@ -134,7 +134,11 @@ fn simplify_with(
     if roots.is_empty() {
         return Ok(());
     }
-    let recs: Vec<RecExpr<HighLang>> = roots.iter().map(|&r| to_recexpr(high, r)).collect();
+    // Символ `Other` → опкод: обратный путь не разбирает строку (DEC-20),
+    // незнакомый символ — не паника, а отказ переписать этот корень.
+    let mut ops: FxHashMap<Symbol, OpCode> = FxHashMap::default();
+    let recs: Vec<RecExpr<HighLang>> =
+        roots.iter().map(|&r| to_recexpr(high, r, &mut ops)).collect();
     let wall = meter.budget().wall.unwrap_or(Duration::MAX);
     let mut runner = Runner::<HighLang, ()>::default()
         .with_node_limit(meter.budget().egraph_nodes as usize)
@@ -151,7 +155,11 @@ fn simplify_with(
     };
     let mut map = FxHashMap::default();
     for (root, best) in roots.iter().copied().zip(extracted) {
-        map.insert(root, intern_recexpr(high, &best));
+        // Терм, который не опускается обратно в High (не должно случаться:
+        // экстрактор строит его из наших же узлов), оставляет корень как был.
+        if let Some(e) = intern_recexpr(high, &best, &ops) {
+            map.insert(root, e);
+        }
     }
     remap(high, &map);
     if matches!(runner.stop_reason, Some(StopReason::TimeLimit(_))) {
@@ -350,42 +358,73 @@ fn collect_roots(high: &HighFunc) -> Vec<ExprId> {
     roots
 }
 
-fn to_recexpr(high: &HighFunc, root: ExprId) -> RecExpr<HighLang> {
+fn to_recexpr(
+    high: &HighFunc,
+    root: ExprId,
+    ops: &mut FxHashMap<Symbol, OpCode>,
+) -> RecExpr<HighLang> {
     let mut rec = RecExpr::default();
     let mut memo = FxHashMap::default();
-    add_expr(high, root, &mut rec, &mut memo);
+    add_expr(high, root, &mut rec, &mut memo, ops);
     rec
 }
 
+/// Кадр обхода: войти в узел или, после детей, сложить его в `RecExpr`.
+enum Walk<N, W> {
+    Enter(N),
+    Exit(N, W),
+}
+
+/// Дерево `id` в `rec` — постфиксом, стеком вместо рекурсии (глубина дерева —
+/// вход). Порядок `rec.add` тот же, что у рекурсивного обхода: `Width` до
+/// детей, дети слева направо, узел последним.
 fn add_expr(
     high: &HighFunc,
     id: ExprId,
     rec: &mut RecExpr<HighLang>,
     memo: &mut FxHashMap<ExprId, Id>,
+    ops: &mut FxHashMap<Symbol, OpCode>,
 ) -> Id {
-    if let Some(&i) = memo.get(&id) {
-        return i;
+    let mut stack = vec![Walk::Enter(id)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Walk::Enter(e) => {
+                if memo.contains_key(&e) {
+                    continue;
+                }
+                let node = match high.expr(e) {
+                    ExprKind::Const { value, size } => {
+                        HighLang::Const(ConstVal { value: *value, size: *size })
+                    }
+                    ExprKind::Var(v) => HighLang::Var(VarRef {
+                        id: v.0,
+                        size: high.vars.get(v.index()).map_or(0, |x| var_size(&x.hint)),
+                    }),
+                    ExprKind::Load { size, .. } => {
+                        HighLang::Opaque(OpaqueRef { id: e.0, size: *size })
+                    }
+                    ExprKind::Op { size, args, .. } => {
+                        let w = rec.add(HighLang::Width(*size));
+                        stack.push(Walk::Exit(e, w));
+                        stack.extend(args.iter().rev().map(|&a| Walk::Enter(a)));
+                        continue;
+                    }
+                };
+                let i = rec.add(node);
+                memo.insert(e, i);
+            }
+            Walk::Exit(e, w) => {
+                let ExprKind::Op { code, args, .. } = high.expr(e) else { continue };
+                let cs: Vec<Id> = args.iter().map(|a| memo[a]).collect();
+                let i = rec.add(enode(*code, w, &cs, ops));
+                memo.insert(e, i);
+            }
+        }
     }
-    let node = match high.expr(id) {
-        ExprKind::Const { value, size } => HighLang::Const(ConstVal { value: *value, size: *size }),
-        ExprKind::Var(v) => {
-            HighLang::Var(VarRef { id: v.0, size: var_size(&high.vars[v.index()].hint) })
-        }
-        ExprKind::Load { size, .. } => HighLang::Opaque(OpaqueRef { id: id.0, size: *size }),
-        ExprKind::Op { code, args, size } => {
-            let w = rec.add(HighLang::Width(*size));
-            let cs: Vec<Id> = args.iter().map(|&a| add_expr(high, a, rec, memo)).collect();
-            let i = rec.add(enode(*code, w, &cs));
-            memo.insert(id, i);
-            return i;
-        }
-    };
-    let i = rec.add(node);
-    memo.insert(id, i);
-    i
+    memo[&id]
 }
 
-fn enode(code: OpCode, w: Id, args: &[Id]) -> HighLang {
+fn enode(code: OpCode, w: Id, args: &[Id], ops: &mut FxHashMap<Symbol, OpCode>) -> HighLang {
     match (code, args) {
         (OpCode::IntAdd, [a, b]) => HighLang::Add([w, *a, *b]),
         (OpCode::IntSub, [a, b]) => HighLang::Sub([w, *a, *b]),
@@ -400,65 +439,86 @@ fn enode(code: OpCode, w: Id, args: &[Id]) -> HighLang {
             let mut ch = Vec::with_capacity(args.len() + 1);
             ch.push(w);
             ch.extend_from_slice(args);
-            HighLang::Other(op_symbol(code), ch)
+            let sym = op_symbol(code);
+            ops.insert(sym, code);
+            HighLang::Other(sym, ch)
         }
     }
 }
 
-fn intern_recexpr(high: &mut HighFunc, rec: &RecExpr<HighLang>) -> ExprId {
+/// Опкод, ширина и дети узла операции `node`; `None` — узел не операция
+/// (лист) или сложен не нами (нет ширины первым ребёнком, символ не из
+/// `ops`).
+fn op_parts<'r>(
+    rec: &'r RecExpr<HighLang>,
+    node: &'r HighLang,
+    ops: &FxHashMap<Symbol, OpCode>,
+) -> Option<(OpCode, u16, &'r [Id])> {
+    let (code, ids): (OpCode, &[Id]) = match node {
+        HighLang::Add(ids) => (OpCode::IntAdd, ids),
+        HighLang::Sub(ids) => (OpCode::IntSub, ids),
+        HighLang::Mul(ids) => (OpCode::IntMult, ids),
+        HighLang::Xor(ids) => (OpCode::IntXor, ids),
+        HighLang::And(ids) => (OpCode::IntAnd, ids),
+        HighLang::Shl(ids) => (OpCode::IntLeft, ids),
+        HighLang::ZExt(ids) => (OpCode::IntZExt, ids),
+        HighLang::SubPiece(ids) => (OpCode::SubPiece, ids),
+        HighLang::SLess(ids) => (OpCode::IntSLess, ids),
+        HighLang::Other(sym, ids) => (*ops.get(sym)?, ids.as_slice()),
+        HighLang::Const(_) | HighLang::Var(_) | HighLang::Opaque(_) | HighLang::Width(_) => {
+            return None;
+        }
+    };
+    let (w, args) = ids.split_first()?;
+    match rec[*w] {
+        HighLang::Width(size) => Some((code, size, args)),
+        _ => None,
+    }
+}
+
+/// Лучший терм обратно в арену High. Стеком, не рекурсией; порядок
+/// `high.intern` — постфикс, как у рекурсивного обхода. `None` — терм не из
+/// наших узлов (ширина-выражение, чужой символ): корень остаётся прежним.
+fn intern_recexpr(
+    high: &mut HighFunc,
+    rec: &RecExpr<HighLang>,
+    ops: &FxHashMap<Symbol, OpCode>,
+) -> Option<ExprId> {
     let root = rec.root();
-    intern_id(high, rec, root, &mut FxHashMap::default())
-}
-
-fn intern_id(
-    high: &mut HighFunc,
-    rec: &RecExpr<HighLang>,
-    id: Id,
-    memo: &mut FxHashMap<Id, ExprId>,
-) -> ExprId {
-    if let Some(&e) = memo.get(&id) {
-        return e;
+    let mut memo: FxHashMap<Id, ExprId> = FxHashMap::default();
+    let mut stack = vec![Walk::Enter(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Walk::Enter(id) => {
+                if memo.contains_key(&id) {
+                    continue;
+                }
+                let e = match &rec[id] {
+                    HighLang::Width(_) => return None,
+                    HighLang::Const(c) => {
+                        high.intern(ExprKind::Const { value: c.value, size: c.size })
+                    }
+                    HighLang::Var(v) => high.intern(ExprKind::Var(VarId(v.id))),
+                    HighLang::Opaque(o) => ExprId(o.id),
+                    node => {
+                        let (_, _, args) = op_parts(rec, node, ops)?;
+                        stack.push(Walk::Exit(id, ()));
+                        stack.extend(args.iter().rev().map(|&a| Walk::Enter(a)));
+                        continue;
+                    }
+                };
+                memo.insert(id, e);
+            }
+            Walk::Exit(id, ()) => {
+                let (code, size, args) = op_parts(rec, &rec[id], ops)?;
+                let args: SmallVec<[ExprId; 2]> =
+                    args.iter().map(|a| memo.get(a).copied()).collect::<Option<_>>()?;
+                let e = high.intern(ExprKind::Op { code, args, size });
+                memo.insert(id, e);
+            }
+        }
     }
-    let e = match &rec[id] {
-        HighLang::Width(_) => panic!("узел Width не является выражением High"),
-        HighLang::Const(c) => high.intern(ExprKind::Const { value: c.value, size: c.size }),
-        HighLang::Var(v) => high.intern(ExprKind::Var(VarId(v.id))),
-        HighLang::Opaque(o) => ExprId(o.id),
-        HighLang::Add([w, a, b]) => intern_op(high, rec, OpCode::IntAdd, *w, &[*a, *b], memo),
-        HighLang::Sub([w, a, b]) => intern_op(high, rec, OpCode::IntSub, *w, &[*a, *b], memo),
-        HighLang::Mul([w, a, b]) => intern_op(high, rec, OpCode::IntMult, *w, &[*a, *b], memo),
-        HighLang::Xor([w, a, b]) => intern_op(high, rec, OpCode::IntXor, *w, &[*a, *b], memo),
-        HighLang::And([w, a, b]) => intern_op(high, rec, OpCode::IntAnd, *w, &[*a, *b], memo),
-        HighLang::Shl([w, a, b]) => intern_op(high, rec, OpCode::IntLeft, *w, &[*a, *b], memo),
-        HighLang::ZExt([w, a]) => intern_op(high, rec, OpCode::IntZExt, *w, &[*a], memo),
-        HighLang::SubPiece([w, a, b]) => {
-            intern_op(high, rec, OpCode::SubPiece, *w, &[*a, *b], memo)
-        }
-        HighLang::SLess([w, a, b]) => intern_op(high, rec, OpCode::IntSLess, *w, &[*a, *b], memo),
-        HighLang::Other(sym, ids) => {
-            let code = opcode_from_symbol(&sym.to_string());
-            let (w, args) = ids.split_first().expect("Other несёт ширину");
-            intern_op(high, rec, code, *w, args, memo)
-        }
-    };
-    memo.insert(id, e);
-    e
-}
-
-fn intern_op(
-    high: &mut HighFunc,
-    rec: &RecExpr<HighLang>,
-    code: OpCode,
-    w: Id,
-    args: &[Id],
-    memo: &mut FxHashMap<Id, ExprId>,
-) -> ExprId {
-    let size = match rec[w] {
-        HighLang::Width(s) => s,
-        _ => panic!("первый ребёнок операции — Width"),
-    };
-    let args: SmallVec<[ExprId; 2]> = args.iter().map(|&a| intern_id(high, rec, a, memo)).collect();
-    high.intern(ExprKind::Op { code, args, size })
+    memo.get(&root).copied()
 }
 
 fn remap(high: &mut HighFunc, map: &FxHashMap<ExprId, ExprId>) {
@@ -515,56 +575,5 @@ fn op_symbol(code: OpCode) -> Symbol {
     match code {
         OpCode::Intrinsic(id) => format!("Intrinsic({})", id.0).into(),
         other => format!("{other:?}").into(),
-    }
-}
-
-fn opcode_from_symbol(s: &str) -> OpCode {
-    if let Some(n) = s.strip_prefix("Intrinsic(").and_then(|t| t.strip_suffix(')'))
-        && let Ok(n) = n.parse()
-    {
-        return OpCode::Intrinsic(IntrinsicId(n));
-    }
-    match s {
-        "Copy" => OpCode::Copy,
-        "IntAdd" => OpCode::IntAdd,
-        "IntSub" => OpCode::IntSub,
-        "IntMult" => OpCode::IntMult,
-        "IntNegate" => OpCode::IntNegate,
-        "IntNot" => OpCode::IntNot,
-        "IntAnd" => OpCode::IntAnd,
-        "IntOr" => OpCode::IntOr,
-        "IntXor" => OpCode::IntXor,
-        "IntLeft" => OpCode::IntLeft,
-        "IntRight" => OpCode::IntRight,
-        "IntSRight" => OpCode::IntSRight,
-        "IntDiv" => OpCode::IntDiv,
-        "IntSDiv" => OpCode::IntSDiv,
-        "IntRem" => OpCode::IntRem,
-        "IntSRem" => OpCode::IntSRem,
-        "IntEqual" => OpCode::IntEqual,
-        "IntNotEqual" => OpCode::IntNotEqual,
-        "IntLess" => OpCode::IntLess,
-        "IntSLess" => OpCode::IntSLess,
-        "IntLessEqual" => OpCode::IntLessEqual,
-        "IntSLessEqual" => OpCode::IntSLessEqual,
-        "IntCarry" => OpCode::IntCarry,
-        "IntSCarry" => OpCode::IntSCarry,
-        "IntSBorrow" => OpCode::IntSBorrow,
-        "IntZExt" => OpCode::IntZExt,
-        "IntSExt" => OpCode::IntSExt,
-        "SubPiece" => OpCode::SubPiece,
-        "Piece" => OpCode::Piece,
-        "BoolAnd" => OpCode::BoolAnd,
-        "BoolOr" => OpCode::BoolOr,
-        "BoolNot" => OpCode::BoolNot,
-        "Load" => OpCode::Load,
-        "Store" => OpCode::Store,
-        "Branch" => OpCode::Branch,
-        "CBranch" => OpCode::CBranch,
-        "BranchInd" => OpCode::BranchInd,
-        "Call" => OpCode::Call,
-        "CallInd" => OpCode::CallInd,
-        "Return" => OpCode::Return,
-        other => panic!("неизвестный опкод e-graph: {other}"),
     }
 }

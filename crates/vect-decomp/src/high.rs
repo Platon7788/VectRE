@@ -207,9 +207,10 @@ impl HighFunc {
     /// они ещё встречаются в этих деревьях.
     pub fn keep_reachable_vars(&mut self) {
         let mut used = HashSet::new();
+        let mut walked = HashSet::new();
         for b in &self.blocks {
             for s in &b.stmts {
-                mark_stmt_vars(self, s, &mut used);
+                mark_stmt_vars(self, s, &mut used, &mut walked);
             }
         }
         for v in &self.vars {
@@ -250,45 +251,48 @@ impl HighFunc {
     }
 }
 
-fn mark_stmt_vars(high: &HighFunc, s: &Stmt, used: &mut HashSet<VarId>) {
+fn mark_stmt_vars(
+    high: &HighFunc,
+    s: &Stmt,
+    used: &mut HashSet<VarId>,
+    walked: &mut HashSet<ExprId>,
+) {
     match s {
-        Stmt::Assign { dst, src, .. } => {
+        Stmt::Assign { dst, .. } => {
             used.insert(*dst);
-            mark_expr_vars(high, *src, used);
         }
-        Stmt::Store { addr, val, .. } => {
-            mark_expr_vars(high, *addr, used);
-            mark_expr_vars(high, *val, used);
+        Stmt::Call { ret: Some(r), .. } => {
+            used.insert(*r);
         }
-        Stmt::Call { target, args, ret, .. } => {
-            if let CallTarget::Indirect(e) = target {
-                mark_expr_vars(high, *e, used);
-            }
-            for &a in args {
-                mark_expr_vars(high, a, used);
-            }
-            if let Some(r) = ret {
-                used.insert(*r);
-            }
-        }
-        Stmt::Branch { cond: Some(c), .. } => mark_expr_vars(high, *c, used),
-        Stmt::Return { val: Some(v), .. } => mark_expr_vars(high, *v, used),
-        Stmt::Branch { cond: None, .. } | Stmt::Return { val: None, .. } => {}
+        _ => {}
+    }
+    for e in stmt_exprs(s) {
+        mark_expr_vars(high, e, used, walked);
     }
 }
 
-fn mark_expr_vars(high: &HighFunc, id: ExprId, used: &mut HashSet<VarId>) {
-    match *high.expr(id) {
-        ExprKind::Const { .. } => {}
-        ExprKind::Var(v) => {
-            used.insert(v);
+/// Переменные дерева `id` — обход стеком, не рекурсией: глубина дерева —
+/// вход, а не константа кода. `walked` — уже обойдённые узлы (деревья
+/// делят поддеревья после деобфускации).
+fn mark_expr_vars(
+    high: &HighFunc,
+    id: ExprId,
+    used: &mut HashSet<VarId>,
+    walked: &mut HashSet<ExprId>,
+) {
+    let mut stack = vec![id];
+    while let Some(e) = stack.pop() {
+        if !walked.insert(e) {
+            continue;
         }
-        ExprKind::Op { ref args, .. } => {
-            for &a in args {
-                mark_expr_vars(high, a, used);
+        match *high.expr(e) {
+            ExprKind::Const { .. } => {}
+            ExprKind::Var(v) => {
+                used.insert(v);
             }
+            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Load { addr, .. } => stack.push(addr),
         }
-        ExprKind::Load { addr, .. } => mark_expr_vars(high, addr, used),
     }
 }
 
@@ -315,21 +319,21 @@ fn remap_expr_vars(
     map: &[Option<VarId>],
     seen: &mut HashSet<ExprId>,
 ) {
-    if !seen.insert(id) {
-        return;
-    }
-    let children: Vec<ExprId> = match high.expr(id) {
-        ExprKind::Op { args, .. } => args.iter().copied().collect(),
-        ExprKind::Load { addr, .. } => vec![*addr],
-        ExprKind::Const { .. } | ExprKind::Var(_) => Vec::new(),
-    };
-    if let ExprKind::Var(v) = &mut high.exprs[id.index()]
-        && let Some(n) = map.get(v.index()).copied().flatten()
-    {
-        *v = n;
-    }
-    for c in children {
-        remap_expr_vars(high, c, map, seen);
+    let mut stack = vec![id];
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match &mut high.exprs[e.index()] {
+            ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Load { addr, .. } => stack.push(*addr),
+            ExprKind::Var(v) => {
+                if let Some(n) = map.get(v.index()).copied().flatten() {
+                    *v = n;
+                }
+            }
+            ExprKind::Const { .. } => {}
+        }
     }
 }
 
@@ -1023,10 +1027,24 @@ fn phi_reg_slots(ssa: &SsaFunc) -> Vec<Option<u64>> {
     slots
 }
 
+/// Предел глубины дерева, которое [`decide_fold`] соберёт из однократных
+/// значений. Цепочка длиннее (обфускатор, развёрнутый хэш) без него дала бы
+/// дерево в десятки тысяч уровней, а каждый обход High — печать, `simplify`,
+/// `eval_high`, деобфускатор — рекурсивен по глубине: переполнение стека
+/// аварийно снимает процесс, не отвечает `Partial`. Значение, чьё дерево
+/// вышло бы глубже, остаётся переменной (`Assign`), как многократное — смысл
+/// тот же, дерево короче. На корпусе предел 64 не срабатывает ни разу (C по
+/// всем 84 бинарям байт-в-байт тот же, что без него) и держит рекурсивную
+/// печать далеко от стека рабочего потока.
+pub(crate) const MAX_FOLD_DEPTH: u32 = 64;
+
 fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {
     let n = ssa.values.len();
     let mut can_fold = vec![false; n];
     let mut folded_mem = vec![None; n];
+    // Глубина дерева значения, если его свернуть: 1 + глубина самого
+    // глубокого свёрнутого входа. Несвёрнутый вход — лист `Var`.
+    let mut depth = vec![1u32; n];
     for (bi, block) in ssa.blocks.iter().enumerate() {
         for (oi, op) in block.ops.iter().enumerate() {
             let Some(out) = op.output else { continue };
@@ -1059,6 +1077,20 @@ fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {
             {
                 continue;
             }
+            let d = op
+                .inputs
+                .iter()
+                .filter_map(|inp| match inp {
+                    Operand::Value(v) if can_fold[v.index()] => Some(depth[v.index()]),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            if d > MAX_FOLD_DEPTH {
+                continue;
+            }
+            depth[out.index()] = d;
             can_fold[out.index()] = true;
             folded_mem[out.index()] = mc;
         }

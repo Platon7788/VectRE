@@ -18,7 +18,7 @@ use vect_ir::{BlockId, OpCode};
 use vect_types::{Field, Type, TypeId, TypeStore};
 
 use crate::abi::Abi;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::high::{
     AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
     VarOrigin,
@@ -88,6 +88,7 @@ pub fn emit_c_named(
     names: Option<&BTreeMap<u64, String>>,
 ) -> Decompiled {
     let mut p = Printer::new(Abi::for_bits(bits), types, names);
+    p.func_addr = addr;
     p.write("#include <stdint.h>\n");
     if bits == 32 {
         p.write(
@@ -965,7 +966,31 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
     }
 }
 
+/// Предел вложенности печати выражения: печать рекурсивна по дереву, а
+/// глубину дерева задаёт вход. Построитель High сам держит свёртку в
+/// [`crate::high::MAX_FOLD_DEPTH`]; этот предел — страховка от деревьев,
+/// собранных после него (деобфускатор, ручной High).
+const MAX_PRINT_DEPTH: u32 = 256;
+
+/// Предел узлов одного выражения: DAG после деобфускации (общие поддеревья)
+/// печатается деревом, и `dup; mul` по кругу раздувает текст экспоненциально.
+const MAX_PRINT_NODES: u32 = 1 << 16;
+
 fn emit_expr(p: &mut Printer, high: &HighFunc, id: ExprId) {
+    if p.expr_depth == 0 {
+        p.expr_nodes = 0;
+    }
+    p.expr_nodes = p.expr_nodes.saturating_add(1);
+    if p.expr_depth >= MAX_PRINT_DEPTH || p.expr_nodes > MAX_PRINT_NODES {
+        p.elide_expr();
+        return;
+    }
+    p.expr_depth += 1;
+    emit_expr_inner(p, high, id);
+    p.expr_depth -= 1;
+}
+
+fn emit_expr_inner(p: &mut Printer, high: &HighFunc, id: ExprId) {
     match high.expr(id) {
         ExprKind::Var(vid) => p.write(&var_c_name(&high.vars[vid.index()])),
         ExprKind::Const { value, .. } => p.write(&value.to_string()),
@@ -1235,42 +1260,51 @@ fn bin_op(code: OpCode) -> Option<&'static str> {
 
 fn collect_opaques(high: &HighFunc, st: &Structured, id: RegionId) -> Vec<u64> {
     let mut out = Vec::new();
-    walk_opaques(high, st, id, &mut out);
-    out
-}
-
-fn walk_opaques(high: &HighFunc, st: &Structured, id: RegionId, out: &mut Vec<u64>) {
-    match st.region(id) {
-        Region::Seq(ids) => {
-            for &c in ids {
-                walk_opaques(high, st, c, out);
-            }
-        }
-        Region::If { then, els, .. } => {
-            walk_opaques(high, st, *then, out);
-            if let Some(e) = els {
-                walk_opaques(high, st, *e, out);
-            }
-        }
-        Region::While { body, .. } | Region::DoWhile { body, .. } | Region::For { body, .. } => {
-            walk_opaques(high, st, *body, out);
-        }
-        Region::Switch { cases, default, .. } => {
-            for (_, b) in cases {
-                walk_opaques(high, st, *b, out);
-            }
-            if let Some(d) = default {
-                walk_opaques(high, st, *d, out);
-            }
-        }
-        Region::Opaque { blocks, .. } => {
+    for r in regions_preorder(st, id) {
+        if let Region::Opaque { blocks, .. } = st.region(r) {
             let addr = opaque_addr(high, blocks);
             if !out.contains(&addr) {
                 out.push(addr);
             }
         }
-        _ => {}
     }
+    out
+}
+
+/// Регионы дерева от `root` в прямом порядке обхода, каждый один раз.
+/// Стеком, не рекурсией; метки делают дерево DAG (руку, что кончается
+/// `Return`, строитель переиспользует), и повторный заход ничего нового
+/// не даёт тем, кто собирает множества.
+fn regions_preorder(st: &Structured, root: RegionId) -> Vec<RegionId> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        out.push(id);
+        let at = stack.len();
+        match st.region(id) {
+            Region::Seq(ids) => stack.extend(ids.iter().copied()),
+            Region::If { then, els, .. } => {
+                stack.push(*then);
+                stack.extend(*els);
+            }
+            Region::While { body, .. }
+            | Region::DoWhile { body, .. }
+            | Region::For { body, .. } => {
+                stack.push(*body);
+            }
+            Region::Switch { cases, default, .. } => {
+                stack.extend(cases.iter().map(|(_, b)| *b));
+                stack.extend(*default);
+            }
+            _ => {}
+        }
+        stack[at..].reverse();
+    }
+    out
 }
 
 fn opaque_addr(high: &HighFunc, blocks: &[BlockId]) -> u64 {
@@ -1309,58 +1343,75 @@ fn is_sp_fp_id(high: &HighFunc, id: VarId, abi: &Abi) -> bool {
     high.vars.get(id.index()).is_some_and(|v| is_sp_fp_var(v, abi))
 }
 
+/// Предел шагов по цепочке `Copy`/расширений/`base + const`: цепочку задаёт
+/// вход, и петля в арене (её не строит никто, но арена — не доказательство)
+/// не должна вешать печать.
+const MAX_CHAIN: usize = 4096;
+
 fn inner_var(high: &HighFunc, id: ExprId) -> Option<VarId> {
-    match high.expr(id) {
-        ExprKind::Var(v) => Some(*v),
-        ExprKind::Op { code: OpCode::Piece, args, .. } => {
-            args.get(1).or(args.first()).and_then(|&a| inner_var(high, a))
-        }
-        ExprKind::Op {
-            code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
-            args,
-            ..
-        } => args.first().and_then(|&a| inner_var(high, a)),
-        _ => None,
+    let mut e = id;
+    for _ in 0..MAX_CHAIN {
+        e = match high.expr(e) {
+            ExprKind::Var(v) => return Some(*v),
+            ExprKind::Op { code: OpCode::Piece, args, .. } => *args.get(1).or(args.first())?,
+            ExprKind::Op {
+                code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+                args,
+                ..
+            } => *args.first()?,
+            _ => return None,
+        };
     }
+    None
 }
 
 fn as_const(high: &HighFunc, id: ExprId) -> Option<u64> {
-    match high.expr(id) {
-        ExprKind::Const { value, .. } => Some(*value),
-        ExprKind::Op {
-            code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
-            args,
-            ..
-        } => args.first().and_then(|&a| as_const(high, a)),
-        _ => None,
+    let mut e = id;
+    for _ in 0..MAX_CHAIN {
+        e = match high.expr(e) {
+            ExprKind::Const { value, .. } => return Some(*value),
+            ExprKind::Op {
+                code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+                args,
+                ..
+            } => *args.first()?,
+            _ => return None,
+        };
     }
+    None
 }
 
+/// Смещение адреса от SP/FP: цепочка `Copy`/расширений и `± const`. Одна
+/// ветка на уровень — константная сторона `IntAdd` не может быть стековой
+/// (`as_const` видит только `Const` за расширениями), так что обход линеен.
 fn stack_offset(high: &HighFunc, addr: ExprId, abi: &Abi) -> Option<i64> {
-    match high.expr(addr) {
-        ExprKind::Var(v) if is_sp_fp_id(high, *v, abi) => Some(0),
-        ExprKind::Op {
-            code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
-            args,
-            ..
-        } => args.first().and_then(|&a| stack_offset(high, a, abi)),
-        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
-            match (stack_offset(high, args[0], abi), as_const(high, args[1])) {
-                (Some(base), Some(c)) => Some(base.wrapping_add(c as i64)),
-                _ => match (as_const(high, args[0]), stack_offset(high, args[1], abi)) {
-                    (Some(c), Some(base)) => Some(base.wrapping_add(c as i64)),
-                    _ => None,
-                },
+    let mut e = addr;
+    let mut acc = 0i64;
+    for _ in 0..MAX_CHAIN {
+        e = match high.expr(e) {
+            ExprKind::Var(v) if is_sp_fp_id(high, *v, abi) => return Some(acc),
+            ExprKind::Op {
+                code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
+                args,
+                ..
+            } => *args.first()?,
+            ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+                if let Some(c) = as_const(high, args[1]) {
+                    acc = acc.wrapping_add(c as i64);
+                    args[0]
+                } else {
+                    acc = acc.wrapping_add(as_const(high, args[0])? as i64);
+                    args[1]
+                }
             }
-        }
-        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
-            match (stack_offset(high, args[0], abi), as_const(high, args[1])) {
-                (Some(base), Some(c)) => Some(base.wrapping_sub(c as i64)),
-                _ => None,
+            ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+                acc = acc.wrapping_sub(as_const(high, args[1])? as i64);
+                args[0]
             }
-        }
-        _ => None,
+            _ => return None,
+        };
     }
+    None
 }
 
 fn frame_slot(high: &HighFunc, addr: ExprId, class: AliasClass, abi: &Abi) -> Option<i64> {
@@ -1372,66 +1423,41 @@ fn frame_slot(high: &HighFunc, addr: ExprId, class: AliasClass, abi: &Abi) -> Op
 
 fn collect_slots(high: &HighFunc, st: &Structured, abi: &Abi) -> BTreeMap<i64, u16> {
     let mut m = BTreeMap::new();
-    if let Some(root) = st.root {
-        collect_slots_region(high, st, root, abi, &mut m);
-    }
-    m
-}
-
-fn collect_slots_region(
-    high: &HighFunc,
-    st: &Structured,
-    id: RegionId,
-    abi: &Abi,
-    m: &mut BTreeMap<i64, u16>,
-) {
-    match *st.region(id) {
-        Region::Seq(ref ids) => {
-            for &c in ids {
-                collect_slots_region(high, st, c, abi, m);
+    let Some(root) = st.root else {
+        return m;
+    };
+    for id in regions_preorder(st, root) {
+        match *st.region(id) {
+            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
+                collect_slot_expr(high, abi, cond, &mut m);
             }
-        }
-        Region::If { cond, then, els } => {
-            collect_slot_expr(high, abi, cond, m);
-            collect_slots_region(high, st, then, abi, m);
-            if let Some(e) = els {
-                collect_slots_region(high, st, e, abi, m);
-            }
-        }
-        Region::While { cond, body } | Region::DoWhile { cond, body } => {
-            collect_slot_expr(high, abi, cond, m);
-            collect_slots_region(high, st, body, abi, m);
-        }
-        Region::For { init, cond, step, body } => {
-            if let Some(e) = init {
-                collect_slot_expr(high, abi, e, m);
-            }
-            collect_slot_expr(high, abi, cond, m);
-            if let Some(e) = step {
-                collect_slot_expr(high, abi, e, m);
-            }
-            collect_slots_region(high, st, body, abi, m);
-        }
-        Region::Switch { val, ref cases, default, dispatch: _ } => {
-            collect_slot_expr(high, abi, val, m);
-            for &(_, body) in cases {
-                collect_slots_region(high, st, body, abi, m);
-            }
-            if let Some(d) = default {
-                collect_slots_region(high, st, d, abi, m);
-            }
-        }
-        Region::Return { val: Some(e) } => collect_slot_expr(high, abi, e, m),
-        Region::Leaf(bid) => {
-            if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
-                for s in &b.stmts {
-                    collect_slots_stmt(high, abi, s, m);
+            Region::For { init, cond, step, .. } => {
+                if let Some(e) = init {
+                    collect_slot_expr(high, abi, e, &mut m);
+                }
+                collect_slot_expr(high, abi, cond, &mut m);
+                if let Some(e) = step {
+                    collect_slot_expr(high, abi, e, &mut m);
                 }
             }
+            Region::Switch { val, .. } => collect_slot_expr(high, abi, val, &mut m),
+            Region::Return { val: Some(e) } => collect_slot_expr(high, abi, e, &mut m),
+            Region::Leaf(bid) => {
+                if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
+                    for s in &b.stmts {
+                        collect_slots_stmt(high, abi, s, &mut m);
+                    }
+                }
+            }
+            Region::Seq(_)
+            | Region::Opaque { .. }
+            | Region::Break
+            | Region::Continue
+            | Region::Goto(_)
+            | Region::Return { val: None } => {}
         }
-        Region::Opaque { .. } => {}
-        Region::Break | Region::Continue | Region::Goto(_) | Region::Return { val: None } => {}
     }
+    m
 }
 
 fn collect_slots_stmt(high: &HighFunc, abi: &Abi, s: &Stmt, m: &mut BTreeMap<i64, u16>) {
@@ -1466,18 +1492,23 @@ fn collect_slots_stmt(high: &HighFunc, abi: &Abi, s: &Stmt, m: &mut BTreeMap<i64
     }
 }
 
+/// Слоты кадра в дереве `id`: стеком, не рекурсией, и каждый узел — один
+/// раз (после деобфускации дерево может делить поддеревья).
 fn collect_slot_expr(high: &HighFunc, abi: &Abi, id: ExprId, slots: &mut BTreeMap<i64, u16>) {
-    match *high.expr(id) {
-        ExprKind::Const { .. } | ExprKind::Var(_) => {}
-        ExprKind::Op { ref args, .. } => {
-            for &a in args {
-                collect_slot_expr(high, abi, a, slots);
-            }
+    let mut stack = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) {
+            continue;
         }
-        ExprKind::Load { addr, size, class } => {
-            collect_slot_expr(high, abi, addr, slots);
-            if let Some(o) = frame_slot(high, addr, class, abi) {
-                slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
+        match *high.expr(e) {
+            ExprKind::Const { .. } | ExprKind::Var(_) => {}
+            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Load { addr, size, class } => {
+                stack.push(addr);
+                if let Some(o) = frame_slot(high, addr, class, abi) {
+                    slots.entry(o).and_modify(|s| *s = (*s).max(size)).or_insert(size);
+                }
             }
         }
     }
@@ -1487,8 +1518,39 @@ fn collect_slot_expr(high: &HighFunc, abi: &Abi, id: ExprId, slots: &mut BTreeMa
 /// блоки вне него — мусор диспетчера).
 fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<VarId> {
     let mut used = HashSet::new();
-    if let Some(root) = st.root {
-        mark_region_print_vars(high, st, root, abi, &mut used);
+    let Some(root) = st.root else {
+        return used;
+    };
+    for id in regions_preorder(st, root) {
+        match *st.region(id) {
+            Region::If { cond, .. } | Region::While { cond, .. } | Region::DoWhile { cond, .. } => {
+                mark_expr_print_vars(high, cond, abi, &mut used);
+            }
+            Region::For { init, cond, step, .. } => {
+                if let Some(e) = init {
+                    mark_expr_print_vars(high, e, abi, &mut used);
+                }
+                mark_expr_print_vars(high, cond, abi, &mut used);
+                if let Some(e) = step {
+                    mark_expr_print_vars(high, e, abi, &mut used);
+                }
+            }
+            Region::Switch { val, .. } => mark_expr_print_vars(high, val, abi, &mut used),
+            Region::Return { val: Some(e) } => mark_expr_print_vars(high, e, abi, &mut used),
+            Region::Leaf(bid) => {
+                if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
+                    for s in &b.stmts {
+                        mark_stmt_print_vars(high, s, abi, &mut used);
+                    }
+                }
+            }
+            Region::Seq(_)
+            | Region::Opaque { .. }
+            | Region::Break
+            | Region::Continue
+            | Region::Goto(_)
+            | Region::Return { val: None } => {}
+        }
     }
     used
 }
@@ -1527,77 +1589,24 @@ fn mark_stmt_print_vars(high: &HighFunc, s: &Stmt, abi: &Abi, used: &mut HashSet
 }
 
 fn mark_expr_print_vars(high: &HighFunc, id: ExprId, abi: &Abi, used: &mut HashSet<VarId>) {
-    match *high.expr(id) {
-        ExprKind::Const { .. } => {}
-        ExprKind::Var(v) => {
-            used.insert(v);
+    let mut stack = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) {
+            continue;
         }
-        ExprKind::Op { ref args, .. } => {
-            for &a in args {
-                mark_expr_print_vars(high, a, abi, used);
+        match *high.expr(e) {
+            ExprKind::Const { .. } => {}
+            ExprKind::Var(v) => {
+                used.insert(v);
             }
-        }
-        ExprKind::Load { addr, class, .. } => {
-            if frame_slot(high, addr, class, abi).is_none() {
-                mark_expr_print_vars(high, addr, abi, used);
-            }
-        }
-    }
-}
-
-fn mark_region_print_vars(
-    high: &HighFunc,
-    st: &Structured,
-    id: RegionId,
-    abi: &Abi,
-    used: &mut HashSet<VarId>,
-) {
-    match *st.region(id) {
-        Region::Seq(ref ids) => {
-            for &c in ids {
-                mark_region_print_vars(high, st, c, abi, used);
-            }
-        }
-        Region::If { cond, then, els } => {
-            mark_expr_print_vars(high, cond, abi, used);
-            mark_region_print_vars(high, st, then, abi, used);
-            if let Some(e) = els {
-                mark_region_print_vars(high, st, e, abi, used);
-            }
-        }
-        Region::While { cond, body } | Region::DoWhile { cond, body } => {
-            mark_expr_print_vars(high, cond, abi, used);
-            mark_region_print_vars(high, st, body, abi, used);
-        }
-        Region::For { init, cond, step, body } => {
-            if let Some(e) = init {
-                mark_expr_print_vars(high, e, abi, used);
-            }
-            mark_expr_print_vars(high, cond, abi, used);
-            if let Some(e) = step {
-                mark_expr_print_vars(high, e, abi, used);
-            }
-            mark_region_print_vars(high, st, body, abi, used);
-        }
-        Region::Switch { val, ref cases, default, dispatch: _ } => {
-            mark_expr_print_vars(high, val, abi, used);
-            for &(_, body) in cases {
-                mark_region_print_vars(high, st, body, abi, used);
-            }
-            if let Some(d) = default {
-                mark_region_print_vars(high, st, d, abi, used);
-            }
-        }
-        Region::Return { val: Some(e) } => mark_expr_print_vars(high, e, abi, used),
-        Region::Leaf(bid) => {
-            if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
-                for s in &b.stmts {
-                    mark_stmt_print_vars(high, s, abi, used);
+            ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Load { addr, class, .. } => {
+                if frame_slot(high, addr, class, abi).is_none() {
+                    stack.push(addr);
                 }
             }
         }
-        Region::Opaque { .. } => {}
-        Region::Break | Region::Continue | Region::Goto(_) | Region::Return { val: None } => {}
     }
 }
 
@@ -1626,23 +1635,37 @@ fn param_index_at(offset: i64, ptr: u16) -> Option<usize> {
     usize::try_from(offset / ptr - 1).ok()
 }
 
+/// Выведено ли значение из SP/FP копиями, расширениями и `±`. Стеком и с
+/// множеством обойдённых: `any` по детям рекурсией экспоненциален на DAG.
 fn expr_is_sp_fp(high: &HighFunc, id: ExprId, abi: &Abi) -> bool {
-    match high.expr(id) {
-        ExprKind::Var(v) => is_sp_fp_id(high, *v, abi),
-        ExprKind::Op {
-            code:
-                OpCode::Copy
-                | OpCode::IntZExt
-                | OpCode::IntSExt
-                | OpCode::SubPiece
-                | OpCode::Piece
-                | OpCode::IntAdd
-                | OpCode::IntSub,
-            args,
-            ..
-        } => args.iter().any(|&a| expr_is_sp_fp(high, a, abi)),
-        _ => false,
+    let mut stack = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match high.expr(e) {
+            ExprKind::Var(v) => {
+                if is_sp_fp_id(high, *v, abi) {
+                    return true;
+                }
+            }
+            ExprKind::Op {
+                code:
+                    OpCode::Copy
+                    | OpCode::IntZExt
+                    | OpCode::IntSExt
+                    | OpCode::SubPiece
+                    | OpCode::Piece
+                    | OpCode::IntAdd
+                    | OpCode::IntSub,
+                args,
+                ..
+            } => stack.extend(args.iter().copied()),
+            _ => {}
+        }
     }
+    false
 }
 
 fn signed_const(value: u64, size: u16) -> String {
@@ -1700,9 +1723,32 @@ struct Printer<'a> {
     names: Option<&'a BTreeMap<u64, String>>,
     param_ty: HashMap<usize, TypeId>,
     param_alias: crate::infer::ParamAliases,
+    /// Вложенность текущего [`emit_expr`] и число узлов выражения верхнего
+    /// уровня — пределы [`MAX_PRINT_DEPTH`] / [`MAX_PRINT_NODES`].
+    expr_depth: u32,
+    expr_nodes: u32,
+    diagnostics: Vec<Diagnostic>,
+    /// Адрес функции — для диагностик печати.
+    func_addr: u64,
 }
 
 impl<'a> Printer<'a> {
+    /// Выражение за пределом печати: компилируемая заглушка и одна
+    /// диагностика на функцию — текст неполон, `done` снимается.
+    fn elide_expr(&mut self) {
+        self.write("0 /* выражение за пределом печати */");
+        if self.diagnostics.is_empty() {
+            self.diagnostics.push(Diagnostic {
+                kind: DiagnosticKind::BudgetExhausted,
+                addr: self.func_addr,
+                message: format!(
+                    "печать C: выражение глубже {MAX_PRINT_DEPTH} или больше {MAX_PRINT_NODES} \
+                     узлов заменено заглушкой"
+                ),
+            });
+        }
+    }
+
     fn new(
         abi: Abi,
         types: Option<&'a TypeStore>,
@@ -1724,6 +1770,10 @@ impl<'a> Printer<'a> {
             names,
             param_ty: HashMap::new(),
             param_alias: crate::infer::ParamAliases::default(),
+            expr_depth: 0,
+            expr_nodes: 0,
+            diagnostics: Vec::new(),
+            func_addr: 0,
         }
     }
 
@@ -1755,6 +1805,6 @@ impl<'a> Printer<'a> {
     }
 
     fn finish(self) -> Decompiled {
-        Decompiled { text: self.text, spans: self.spans, diagnostics: Vec::new() }
+        Decompiled { text: self.text, spans: self.spans, diagnostics: self.diagnostics }
     }
 }
