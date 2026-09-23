@@ -13,17 +13,25 @@
 //! Протокол 2026-07-28 сессий не имеет, и SDK обслуживает его без
 //! состояния, — поэтому открытые образы живут в сервере ([`Workspace`]) и
 //! общие для всех клиентов.
+//!
+//! `.vectre` сервер **не держит открытым**: redb берёт на файл
+//! исключительную блокировку, и UI, открывший тот же проект, не мог бы
+//! писать, пока сервер жив. Каждая операция открывает проект, делает одну
+//! транзакцию и закрывает его ([`Workspace::with_project`]), повторяя
+//! открытие с короткой паузой, пока файл занят другим владельцем. В памяти —
+//! только путь и кэш overlay / seed'ов, сверяемый по размеру и mtime файла.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
-use vect_project::{Project, overlay_rva};
+use vect_project::{ImageRecord, Project, canonical_path, is_share_or_device, overlay_rva};
 
 /// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
 /// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
@@ -127,32 +135,43 @@ pub struct AppliedPatch {
     pub reexecuted_since: Reexecuted,
 }
 
-/// Патч в журнале: байты и позиция в `Ledger::executed`, с которой считать
-/// пересчёты.
+/// Патч в журнале: байты и значения счётчиков [`Ledger`] в момент патча.
 struct PatchRecord {
     addr: u64,
     old: Vec<u8>,
     new: Vec<u8>,
-    executed_at: usize,
+    at: Reexecuted,
 }
 
-/// Журнал слота — под **одним** мьютексом. Патчи и исполнившиеся запросы
+/// Журнал слота — под **одним** мьютексом. Патчи и счётчики исполнений
 /// читаются и пишутся всегда вместе; два замка дали бы порядок захвата,
 /// который надо помнить, а перепутанный порядок — взаимную блокировку между
 /// читателем, заканчивающим `with_db`, и патчем, держащим `db`.
+///
+/// Исполнения хранятся **счётчиками**, а не именами: журнал живёт весь сеанс,
+/// и список имён после первого патча рос бы с каждым чтением.
 #[derive(Default)]
 struct Ledger {
     patches: Vec<PatchRecord>,
-    /// Имена исполнившихся запросов (`Database::take_executed`) после
-    /// каждого `with_db` — пока есть хоть один патч, которому это считать.
-    executed: Vec<String>,
+    /// Сколько `cfg` / `vir_ssa` исполнилось с первого патча.
+    totals: Reexecuted,
+    /// Сколько раз менялись пользовательские seed'ы — часть версии списка
+    /// функций ([`ImageSlot::version`]).
+    seed_generation: u64,
 }
 
 impl Ledger {
     fn record(&mut self, names: Vec<String>) {
-        // Считать не от чего: без патчей журнал не рос бы никому на пользу.
-        if !self.patches.is_empty() {
-            self.executed.extend(names);
+        // Считать не от чего: без патчей счёт никому не нужен.
+        if self.patches.is_empty() {
+            return;
+        }
+        for name in names {
+            match name.split('(').next().unwrap_or("") {
+                "cfg" => self.totals.cfg += 1,
+                "vir_ssa" => self.totals.vir_ssa += 1,
+                _ => {}
+            }
         }
     }
 }
@@ -162,6 +181,8 @@ pub struct ImageSlot {
     /// Путь, как его дал клиент, — ровно то, что `vectre` печатает в
     /// заголовках. Идентичность файла — по [`Self::key`].
     pub path: String,
+    /// Канонический путь ([`vect_project::canonical_path`]) — тот же вид,
+    /// в котором `.vectre` хранит пути образов.
     key: PathBuf,
     /// Разобранный образ — тот же `Arc`, что в `ImageInput.parsed`; читается
     /// без базы и без замка.
@@ -174,6 +195,8 @@ pub struct ImageSlot {
     /// уже не вернётся, а имена, снятые `take_executed` с общего буфера,
     /// иначе пропали бы вместе с ним — и `reexecuted_since` недосчитал бы.
     ledger: Arc<Mutex<Ledger>>,
+    /// Пользовательские seed'ы (VA), которые сейчас стоят во входе базы.
+    seeds: Mutex<Arc<[u64]>>,
 }
 
 impl fmt::Debug for ImageSlot {
@@ -199,6 +222,7 @@ impl ImageSlot {
             image,
             db: Arc::new(Mutex::new((db, img))),
             ledger: Arc::new(Mutex::new(Ledger::default())),
+            seeds: Mutex::new(Arc::from(Vec::<u64>::new())),
         })
     }
 
@@ -240,7 +264,7 @@ impl ImageSlot {
             let ledger = self.ledger.clone();
             let out = tokio::task::spawn_blocking(move || {
                 let (db, img) = {
-                    let g = db.lock().unwrap_or_else(|e| e.into_inner());
+                    let g = db.lock().unwrap_or_else(PoisonError::into_inner);
                     (g.0.clone(), g.1)
                 };
                 let out = vect_db::catch_cancelled(|| f(&db, img));
@@ -252,7 +276,7 @@ impl ImageSlot {
                 // ждущий снимки, не должен видеть нас с журналом в руках.
                 drop(db);
                 if !executed.is_empty() {
-                    ledger.lock().unwrap_or_else(|e| e.into_inner()).record(executed);
+                    ledger.lock().unwrap_or_else(PoisonError::into_inner).record(executed);
                 }
                 out
             })
@@ -267,14 +291,14 @@ impl ImageSlot {
     }
 
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
-        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Записать `bytes` по адресу `addr` под мьютексом базы. Блокируется,
     /// пока живые снимки не отпустят базу (salsa отменяет их запросы), —
     /// звать из `spawn_blocking`, не с исполнителя tokio.
     pub fn patch(&self, addr: u64, bytes: &[u8]) -> Result<PatchOutcome, PatchError> {
-        let mut g = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let old = old_bytes(&g.0, addr, bytes.len());
         vect_db::patch(&mut g.0, addr, bytes)?;
         // `take_executed` под тем же замком: всё, что исполнилось до патча,
@@ -282,14 +306,38 @@ impl ImageSlot {
         let before = g.0.take_executed();
         let mut ledger = self.ledger();
         ledger.record(before);
-        let executed_at = ledger.executed.len();
+        let at = ledger.totals;
         ledger.patches.push(PatchRecord {
             addr,
             old: old.unwrap_or_default(),
             new: bytes.to_vec(),
-            executed_at,
+            at,
         });
         Ok(PatchOutcome { applied: bytes.len() })
+    }
+
+    /// Поставить пользовательские seed'ы проекта (RVA) во вход базы — те же,
+    /// что UI кладёт через `set_user_seeds` при открытии образа. Без
+    /// изменений — ничего не делает; иначе ждёт, пока снимки отпустят базу,
+    /// как [`Self::patch`], — звать из `spawn_blocking`. `true` — seed'ы
+    /// поменялись (и версия списка функций выросла).
+    pub fn set_user_seeds(&self, rvas: &[u64]) -> bool {
+        let base = self.image.base();
+        let mut vas: Vec<u64> = rvas.iter().filter_map(|&r| base.checked_add(r)).collect();
+        vas.sort_unstable();
+        vas.dedup();
+        let mut current = self.seeds.lock().unwrap_or_else(PoisonError::into_inner);
+        if **current == *vas {
+            return false;
+        }
+        let vas: Arc<[u64]> = Arc::from(vas);
+        let mut g = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let img = g.1;
+        vect_db::set_user_seeds(&mut g.0, img, Arc::clone(&vas));
+        self.ledger().seed_generation += 1;
+        drop(g);
+        *current = vas;
+        true
     }
 
     /// Журнал патчей в порядке применения, с числом пересчётов после каждого
@@ -299,21 +347,14 @@ impl ImageSlot {
         ledger
             .patches
             .iter()
-            .map(|p| {
-                let mut since = Reexecuted::default();
-                for name in ledger.executed.get(p.executed_at..).unwrap_or_default() {
-                    match name.split('(').next().unwrap_or("") {
-                        "cfg" => since.cfg += 1,
-                        "vir_ssa" => since.vir_ssa += 1,
-                        _ => {}
-                    }
-                }
-                AppliedPatch {
-                    addr: p.addr,
-                    old: p.old.clone(),
-                    new: p.new.clone(),
-                    reexecuted_since: since,
-                }
+            .map(|p| AppliedPatch {
+                addr: p.addr,
+                old: p.old.clone(),
+                new: p.new.clone(),
+                reexecuted_since: Reexecuted {
+                    cfg: ledger.totals.cfg.saturating_sub(p.at.cfg),
+                    vir_ssa: ledger.totals.vir_ssa.saturating_sub(p.at.vir_ssa),
+                },
             })
             .collect()
     }
@@ -322,18 +363,19 @@ impl ImageSlot {
         self.ledger().patches.len()
     }
 
-    /// Версия списка для курсора страницы — число патчей, **звать из
-    /// замыкания [`Self::with_db`]**, пока снимок жив. Там она точна:
-    /// [`Self::patch`] пишет запись в журнал под замком `db`, поэтому всё,
-    /// что легло до клона снимка, уже в журнале; а новый патч, пока снимок
-    /// жив, не ложится — `zalsa_mut` ждёт, когда отпустят все клоны, и
-    /// запись появится только после конца замыкания. Прочитанная до снимка
-    /// (на исполнителе) версия могла отстать от данных на патч, легший в
-    /// промежутке, — страница новых данных со старым штампом, который
-    /// следующий запрос отверг бы как `stale`. Ждёт только замок журнала,
-    /// короткий; замка `db` здесь нет — порядок `db` → `ledger` не нарушен.
+    /// Версия списка для курсора страницы — число патчей плюс число смен
+    /// seed'ов, **звать из замыкания [`Self::with_db`]**, пока снимок жив.
+    /// Там она точна: [`Self::patch`] и [`Self::set_user_seeds`] пишут
+    /// журнал под замком `db`, поэтому всё, что легло до клона снимка, уже в
+    /// журнале; а новая запись, пока снимок жив, не ложится — `zalsa_mut`
+    /// ждёт, когда отпустят все клоны. Прочитанная до снимка (на
+    /// исполнителе) версия могла отстать от данных — страница новых данных
+    /// со старым штампом, который следующий запрос отверг бы как `stale`.
+    /// Ждёт только замок журнала, короткий; замка `db` здесь нет — порядок
+    /// `db` → `ledger` не нарушен.
     pub fn version(&self) -> u64 {
-        self.patch_count() as u64
+        let ledger = self.ledger();
+        ledger.patches.len() as u64 + ledger.seed_generation
     }
 }
 
@@ -361,42 +403,98 @@ fn panic_text(e: tokio::task::JoinError) -> String {
     }
 }
 
-/// Сетевой путь или устройство — по одному только тексту пути, без
-/// ввода-вывода: префикс не диск (`\\host\share`, `//host/share`,
-/// `\\?\UNC\…`, `\\.\pipe\…`, `\\?\GLOBALROOT\…`) или имя DOS-устройства
-/// (`CON`, `NUL`, `COM1`…`COM9`, `LPT1`…`LPT9`, с расширением или без —
-/// `con.txt` тоже консоль).
-fn paths_eq(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
-}
-
-fn is_share_or_device(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    if let Some(Component::Prefix(p)) = path.components().next()
-        && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-    {
+/// Тот же файл, что открыт в слоте с каноническим путём `key`? `stored` —
+/// путь из `.vectre`, то есть **недоверенные данные**: сетевой путь или
+/// устройство не трогаются вовсе (ни `canonicalize`, ни `open` — утечка
+/// NTLM по `\\host\share`, вечное чтение `CON`), относительный — тоже.
+fn record_is(stored: &Path, key: &Path) -> bool {
+    if stored == key {
         return true;
     }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
-    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
-        s => {
-            s.len() == 4
-                && (s.starts_with("COM") || s.starts_with("LPT"))
-                && s.as_bytes()[3].is_ascii_digit()
-                && s.as_bytes()[3] != b'0'
-        }
+    if is_share_or_device(stored) || !stored.is_absolute() {
+        return false;
     }
+    canonical_path(stored).is_ok_and(|c| c == key)
 }
 
-/// Открытый `.vectre` рабочего пространства: overlay имён и список образов.
+/// Сколько раз открыть `.vectre`, пока его держит другой владелец (UI),
+/// и первая пауза между попытками (дальше — вдвое): всего около 1,3 с.
+const PROJECT_OPEN_ATTEMPTS: u32 = 8;
+const PROJECT_OPEN_BACKOFF: Duration = Duration::from_millis(10);
+
+/// `Project::open` с повтором на [`vect_project::Error::Locked`]. Звать из
+/// блокирующего потока: между попытками — `thread::sleep`.
+fn open_project(path: &Path) -> Result<Project, vect_project::Error> {
+    let mut delay = PROJECT_OPEN_BACKOFF;
+    for _ in 1..PROJECT_OPEN_ATTEMPTS {
+        match Project::open(path) {
+            Err(e) if e.is_locked() => {
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+            }
+            other => return other,
+        }
+    }
+    Project::open(path)
+}
+
+/// Размер и mtime `.vectre`: изменились — кто-то (UI, другой процесс)
+/// записал в проект, кэш overlay устарел.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn stamp_of(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp { len: meta.len(), modified: meta.modified().ok() })
+}
+
+/// Что сервер помнит об открытом `.vectre`: путь и кэш прочитанного.
 struct OpenProject {
     path: PathBuf,
-    inner: Project,
+    cache: Option<ProjectCache>,
+}
+
+/// Снимок таблиц проекта, сверяемый по [`FileStamp`].
+#[derive(Clone)]
+struct ProjectCache {
+    stamp: Option<FileStamp>,
+    images: Arc<[ImageRecord]>,
+    names: Arc<BTreeMap<u64, Arc<BTreeMap<u64, String>>>>,
+    seeds: Arc<BTreeMap<u64, Vec<u64>>>,
+    /// Ключ слота → id образа в проекте: сопоставление пути может стоить
+    /// `canonicalize`, и на каждый `functions` его не повторяем.
+    ids: Arc<Mutex<BTreeMap<PathBuf, Option<u64>>>>,
+}
+
+impl ProjectCache {
+    fn read(project: &Project, stamp: Option<FileStamp>) -> Result<Self, vect_project::Error> {
+        let images: Arc<[ImageRecord]> = project.images()?.into();
+        let mut names: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
+        for ((id, rva), name) in project.names()? {
+            names.entry(id).or_default().insert(rva, name);
+        }
+        let names = names.into_iter().map(|(id, m)| (id, Arc::new(m))).collect();
+        Ok(Self {
+            stamp,
+            images,
+            names: Arc::new(names),
+            seeds: Arc::new(project.user_functions()?),
+            ids: Arc::default(),
+        })
+    }
+
+    fn id_of(&self, slot: &ImageSlot) -> Option<u64> {
+        if let Some(&id) = self.ids.lock().unwrap_or_else(PoisonError::into_inner).get(&slot.key) {
+            return id;
+        }
+        // Вне замка: `record_is` может звать `canonicalize`.
+        let id = self.images.iter().find(|r| record_is(&r.path, &slot.key)).map(|r| r.id);
+        self.ids.lock().unwrap_or_else(PoisonError::into_inner).insert(slot.key.clone(), id);
+        id
+    }
 }
 
 /// Сводка открытого или сохранённого проекта.
@@ -406,13 +504,17 @@ pub struct ProjectInfo {
     pub images: usize,
 }
 
-/// Ошибка `project_open` / `project_save`.
+/// Ошибка `project_open` / `project_save` и записей в проект.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectFailure {
     #[error(
         "{path}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
     )]
     NotAFile { path: String },
+    #[error("no project open (run `project_open` or `project_save` first)")]
+    NoProject,
+    #[error("`{path}` is not in the open project (run `project_save` first)")]
+    NotInProject { path: String },
     #[error("{0}")]
     Vectre(#[from] vect_project::Error),
 }
@@ -422,12 +524,100 @@ pub enum ProjectFailure {
 pub struct Workspace {
     images: RwLock<BTreeMap<u32, Arc<ImageSlot>>>,
     next_id: AtomicU32,
+    /// Только путь и кэш — замок держится на время работы с памятью, никогда
+    /// на время ввода-вывода.
     project: Mutex<Option<OpenProject>>,
 }
 
 impl Workspace {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn project_state(&self) -> std::sync::MutexGuard<'_, Option<OpenProject>> {
+        self.project.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Путь открытого `.vectre`, если он есть.
+    pub fn project_path(&self) -> Option<PathBuf> {
+        self.project_state().as_ref().map(|p| p.path.clone())
+    }
+
+    /// Одна операция над открытым проектом: открыть `.vectre` (с повтором,
+    /// пока его держит другой владелец), `f`, закрыть. Кэш после неё
+    /// сбрасывается — `f` могла писать. Звать из блокирующего потока.
+    pub fn with_project<T>(
+        &self,
+        f: impl FnOnce(&Project) -> Result<T, ProjectFailure>,
+    ) -> Result<T, ProjectFailure> {
+        let path = self.project_path().ok_or(ProjectFailure::NoProject)?;
+        let out = {
+            let project = open_project(&path)?;
+            f(&project)
+        };
+        self.invalidate(&path);
+        out
+    }
+
+    fn invalidate(&self, path: &Path) {
+        if let Some(p) = self.project_state().as_mut()
+            && p.path == path
+        {
+            p.cache = None;
+        }
+    }
+
+    /// Свежий кэш проекта: файл не менялся — из памяти, иначе одно открытие
+    /// и чтение таблиц. `Ok(None)` — проекта нет. Не прочитался (файл занят
+    /// дольше паузы повторов) — старый кэш, если он есть. Блокирующий.
+    fn project_cache(&self) -> Result<Option<ProjectCache>, ProjectFailure> {
+        let (path, cached) = match self.project_state().as_ref() {
+            None => return Ok(None),
+            Some(p) => (p.path.clone(), p.cache.clone()),
+        };
+        let stamp = stamp_of(&path);
+        if let Some(c) = &cached
+            && stamp.is_some()
+            && c.stamp == stamp
+        {
+            return Ok(cached);
+        }
+        let fresh = open_project(&path).and_then(|p| ProjectCache::read(&p, stamp));
+        match fresh {
+            Ok(cache) => {
+                if let Some(p) = self.project_state().as_mut()
+                    && p.path == path
+                {
+                    p.cache = Some(cache.clone());
+                }
+                Ok(Some(cache))
+            }
+            Err(e) => match cached {
+                Some(stale) => {
+                    tracing::warn!(project = %path.display(), %e, "using cached project tables");
+                    Ok(Some(stale))
+                }
+                None => Err(e.into()),
+            },
+        }
+    }
+
+    /// Overlay имён образа из открытого проекта и — попутно — его
+    /// пользовательские seed'ы во входе базы (как у UI). `None` — проекта
+    /// нет; образа нет в проекте — пустая карта. Блокирующий: зовётся из
+    /// `spawn_blocking` **до** `with_db` (смена seed'ов ждёт, пока снимки
+    /// отпустят базу).
+    pub fn overlay_for(
+        &self,
+        slot: &ImageSlot,
+    ) -> Result<Option<Arc<BTreeMap<u64, String>>>, ProjectFailure> {
+        let Some(cache) = self.project_cache()? else {
+            return Ok(None);
+        };
+        let id = cache.id_of(slot);
+        let seeds = id.and_then(|id| cache.seeds.get(&id)).map(Vec::as_slice).unwrap_or(&[]);
+        slot.set_user_seeds(seeds);
+        Ok(Some(id.and_then(|id| cache.names.get(&id).cloned()).unwrap_or_default()))
     }
 
     /// Открыть образ: прочитать файл, разобрать, завести базу. Тот же файл
@@ -440,13 +630,29 @@ impl Workspace {
     /// пользователя сервера — утечка хеша по одному аргументу `open`.
     /// Устройство (`CON`, `\\.\pipe\…`) отвергается до `read`: чтение
     /// с него держало бы блокирующий поток вечно. Каталог — просто не файл.
+    ///
+    /// Открытый проект получает образ в список (ошибка — в лог; вызывающий,
+    /// которому она нужна, зовёт [`Self::open_registered`]).
     pub fn open(&self, path: &Path) -> Result<(ImageId, Arc<ImageSlot>), OpenFailure> {
+        let (id, slot, warning) = self.open_registered(path)?;
+        if let Some(w) = warning {
+            tracing::warn!(image = %slot.path, "{w}");
+        }
+        Ok((id, slot))
+    }
+
+    /// [`Self::open`] плюс текст ошибки записи образа в открытый проект —
+    /// образ открыт, но в `.vectre` не попал (файл занят, диск, …).
+    pub fn open_registered(
+        &self,
+        path: &Path,
+    ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
         let shown = path.to_string_lossy().into_owned();
         let not_a_file = || OpenFailure::NotAFile { path: shown.clone() };
         if is_share_or_device(path) {
             return Err(not_a_file());
         }
-        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
         // Сетевой диск (`Z:` → `\\?\UNC\…`) и ссылка на устройство видны
         // только в канонической форме.
         if is_share_or_device(&key) {
@@ -457,148 +663,216 @@ impl Workspace {
         if !meta.is_file() {
             return Err(not_a_file());
         }
-        if let Some(found) = self.find(&key) {
-            return Ok(found);
-        }
-        // Чтение и разбор — вне замка: kernel32 разбирается не мгновенно.
-        let slot = Arc::new(ImageSlot::open(path, key.clone())?);
-        let mut images = self.images.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = images
-            .iter()
-            .find(|(_, s)| s.key == key)
-            .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
-        {
-            // Кто-то открыл тот же файл, пока мы читали: его база старше,
-            // наша — лишняя.
-            return Ok(found);
-        }
-        let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        images.insert(n, slot.clone());
-        drop(images);
-        self.register_image(path);
-        Ok((ImageId::from_number(n), slot))
+        let (id, slot) = match self.find(&key) {
+            Some(found) => found,
+            None => {
+                // Чтение и разбор — вне замка: kernel32 разбирается не мгновенно.
+                let slot = Arc::new(ImageSlot::open(path, key.clone())?);
+                let mut images = self.images.write().unwrap_or_else(PoisonError::into_inner);
+                if let Some(found) = images
+                    .iter()
+                    .find(|(_, s)| s.key == key)
+                    .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
+                {
+                    // Кто-то открыл тот же файл, пока мы читали: его база
+                    // старше, наша — лишняя.
+                    found
+                } else {
+                    let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    images.insert(n, slot.clone());
+                    (ImageId::from_number(n), slot)
+                }
+            }
+        };
+        let warning =
+            self.register(&slot).err().map(|e| format!("not added to the open project: {e}"));
+        Ok((id, slot, warning))
     }
 
-    /// Overlay-имя: `addr` как у CLI (часто PDB VA). Ключ в redb — RVA.
+    /// Записать образ слота в открытый проект (если его там нет) и
+    /// поставить его seed'ы. `Ok(None)` — проекта нет.
+    fn register(&self, slot: &ImageSlot) -> Result<Option<u64>, ProjectFailure> {
+        if self.project_path().is_none() {
+            return Ok(None);
+        }
+        let id = self.with_project(|p| {
+            if let Some(rec) = p.images()?.into_iter().find(|r| record_is(&r.path, &slot.key)) {
+                return Ok(rec.id);
+            }
+            let sidecar = slot.key.with_extension("pdb");
+            let pdb = sidecar.is_file().then_some(sidecar.as_path());
+            Ok(p.add_image(&slot.key, pdb)?)
+        })?;
+        self.overlay_for(slot)?;
+        Ok(Some(id))
+    }
+
+    /// Id образа слота в открытом проекте — из свежего списка, одна
+    /// сессия проекта с записью `write`. Та же сессия — никакого окна между
+    /// «нашли id» и «записали» (проект не сменится посреди).
+    fn write_for_slot(
+        &self,
+        slot: &ImageSlot,
+        write: impl FnOnce(&Project, u64, u64) -> Result<(), vect_project::Error>,
+        addr: u64,
+    ) -> Result<u64, ProjectFailure> {
+        self.with_project(|p| {
+            let id = p
+                .images()?
+                .into_iter()
+                .find(|r| record_is(&r.path, &slot.key))
+                .map(|r| r.id)
+                .ok_or_else(|| ProjectFailure::NotInProject { path: slot.path.clone() })?;
+            // База — из открытого образа, не чтением файла заново.
+            write(p, id, overlay_rva(addr, slot.image().base()))?;
+            Ok(id)
+        })
+    }
+
+    /// Overlay-имя функции образа слота; пустое `name` снимает overlay.
+    /// `addr` — как у CLI (часто PDB VA); ключ в redb — RVA. Возвращает id
+    /// образа в проекте.
+    pub fn rename_in_project(
+        &self,
+        slot: &ImageSlot,
+        addr: u64,
+        name: &str,
+    ) -> Result<u64, ProjectFailure> {
+        self.write_for_slot(slot, |p, id, rva| p.rename_function(id, rva, name), addr)
+    }
+
+    /// Комментарий по адресу образа слота; пустой `text` — удалить
+    /// (`Project::set_comment` пишет маркер удаления в журнал, `undo` вернёт).
+    pub fn comment_in_project(
+        &self,
+        slot: &ImageSlot,
+        addr: u64,
+        text: &str,
+    ) -> Result<u64, ProjectFailure> {
+        self.write_for_slot(slot, |p, id, rva| p.set_comment(id, rva, text), addr)
+    }
+
+    /// Overlay-имя по id образа проекта. База — из открытого образа того же
+    /// файла; если он не открыт — разбором файла из `.vectre` (путь —
+    /// недоверенные данные: сетевой путь или устройство отвергаются).
     pub fn rename_overlay(
         &self,
         image_id: u64,
         addr: u64,
         name: &str,
     ) -> Result<(), ProjectFailure> {
-        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        let p = g.as_ref().ok_or_else(|| {
-            ProjectFailure::Vectre(vect_project::Error::NotAVectre("no project open".into()))
-        })?;
-        let rec =
-            p.inner.images()?.into_iter().find(|img| img.id == image_id).ok_or_else(|| {
-                ProjectFailure::Vectre(vect_project::Error::NotAVectre(format!(
-                    "no image {image_id}"
+        self.with_project(|p| {
+            let rec = p.image(image_id)?.ok_or_else(|| {
+                ProjectFailure::Vectre(vect_project::Error::MissingPath(format!(
+                    "image id {image_id}"
                 )))
             })?;
-        let image = Image::open_path(&rec.path)
-            .map_err(|e| vect_project::Error::NotAnImage(format!("{}: {e}", rec.path.display())))?;
-        let rva = overlay_rva(addr, image.base());
-        p.inner.rename_function(image_id, rva, name)?;
-        Ok(())
+            let base = self.base_of_record(&rec)?;
+            p.rename_function(image_id, overlay_rva(addr, base), name)?;
+            Ok(())
+        })
     }
 
-    /// Overlay-комментарий: тот же контракт, что у [`Self::rename_overlay`].
-    /// Пустой `text` — удалить (`Project::set_comment` пишет маркер удаления
-    /// в журнал OPS, `undo` вернёт).
+    /// Overlay-комментарий по id образа проекта — контракт [`Self::rename_overlay`].
     pub fn set_comment_overlay(
         &self,
         image_id: u64,
         addr: u64,
         text: &str,
     ) -> Result<(), ProjectFailure> {
-        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        let p = g.as_ref().ok_or_else(|| {
-            ProjectFailure::Vectre(vect_project::Error::NotAVectre("no project open".into()))
-        })?;
-        let rec =
-            p.inner.images()?.into_iter().find(|img| img.id == image_id).ok_or_else(|| {
-                ProjectFailure::Vectre(vect_project::Error::NotAVectre(format!(
-                    "no image {image_id}"
+        self.with_project(|p| {
+            let rec = p.image(image_id)?.ok_or_else(|| {
+                ProjectFailure::Vectre(vect_project::Error::MissingPath(format!(
+                    "image id {image_id}"
                 )))
             })?;
+            let base = self.base_of_record(&rec)?;
+            p.set_comment(image_id, overlay_rva(addr, base), text)?;
+            Ok(())
+        })
+    }
+
+    fn base_of_record(&self, rec: &ImageRecord) -> Result<u64, ProjectFailure> {
+        if let Some(slot) =
+            self.list().into_iter().map(|(_, s)| s).find(|s| record_is(&rec.path, &s.key))
+        {
+            return Ok(slot.image().base());
+        }
+        if is_share_or_device(&rec.path) {
+            return Err(ProjectFailure::NotAFile { path: rec.path.display().to_string() });
+        }
         let image = Image::open_path(&rec.path)
             .map_err(|e| vect_project::Error::NotAnImage(format!("{}: {e}", rec.path.display())))?;
-        let rva = overlay_rva(addr, image.base());
-        p.inner.set_comment(image_id, rva, text)?;
-        Ok(())
+        Ok(image.base())
     }
 
-    /// `image_id` открытого `.vectre` для файла по пути, если есть. Нет
-    /// проекта или файла в нём — `None`. Инструменты `rename` / `set_comment`
-    /// зовут это, чтобы связать MCP-id (`img1`) с id проекта (SHA-256 hash).
-    pub fn project_image_id_of_path(&self, image_path: &Path) -> Option<u64> {
-        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        let p = g.as_ref()?;
-        p.inner.images().ok()?.into_iter().find(|i| paths_eq(&i.path, image_path)).map(|i| i.id)
-    }
-
-    /// Overlay одного образа, если проект открыт. Нет совпадения пути — пустая карта.
-    pub fn overlay_table(&self, image_path: &Path) -> Option<BTreeMap<u64, String>> {
-        let g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        let p = g.as_ref()?;
-        let id = p.inner.images().ok().and_then(|imgs| {
-            imgs.into_iter().find(|i| paths_eq(&i.path, image_path)).map(|i| i.id)
-        });
-        match id {
-            Some(id) => Some(p.inner.names_of_image(id).unwrap_or_default()),
-            None => Some(BTreeMap::new()),
-        }
-    }
-
-    /// Закрыть открытый `.vectre` (redb single-writer lock отпускается).
-    /// Идёт без параметров: рабочее пространство держит только один
-    /// проект за раз. `false` — проект и так не был открыт.
+    /// Закрыть открытый `.vectre`: сервер его и так не держит — забывается
+    /// путь и кэш, seed'ы проекта уходят из баз открытых образов. `false` —
+    /// проект и так не был открыт.
     pub fn project_close(&self) -> bool {
-        let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        g.take().is_some()
+        let closed = self.project_state().take().is_some();
+        if closed {
+            for (_, slot) in self.list() {
+                slot.set_user_seeds(&[]);
+            }
+        }
+        closed
     }
 
     /// Открыть существующий `.vectre`. Потерянный path образа — диагностика, не wipe.
     pub fn project_open(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
         self.guard_project_path(path)?;
         let shown = path.to_string_lossy().into_owned();
-        let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|p| paths_eq(&p.path, path)) {
-            let images =
-                g.as_ref().map(|p| p.inner.images().map(|i| i.len()).unwrap_or(0)).unwrap_or(0);
-            return Ok(ProjectInfo { path: shown, images });
+        let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
+        if !same {
+            // Проверить, что это проект, — и отпустить.
+            let stamp = stamp_of(path);
+            let cache = ProjectCache::read(&open_project(path)?, stamp)?;
+            *self.project_state() =
+                Some(OpenProject { path: path.to_path_buf(), cache: Some(cache) });
         }
-        let inner = Project::open(path)?;
-        let images = inner.images()?.len();
-        *g = Some(OpenProject { path: path.to_path_buf(), inner });
+        self.sync_open_images()?;
+        let images = self.project_cache()?.map_or(0, |c| c.images.len());
         Ok(ProjectInfo { path: shown, images })
     }
 
-    /// Создать или открыть `.vectre` и дописать открытые образы рабочего пространства.
+    /// Создать или открыть `.vectre` и дописать открытые образы рабочего
+    /// пространства. Образ, который записать не удалось, — ошибка со
+    /// списком таких образов (не молчание).
     pub fn project_save(&self, path: &Path) -> Result<ProjectInfo, ProjectFailure> {
         self.guard_project_path(path)?;
         let shown = path.to_string_lossy().into_owned();
-        {
-            let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.as_ref().is_some_and(|p| paths_eq(&p.path, path)) {
-                let inner =
-                    if path.exists() { Project::open(path)? } else { Project::create(path)? };
-                *g = Some(OpenProject { path: path.to_path_buf(), inner });
+        let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
+        if !same {
+            if path.exists() {
+                drop(open_project(path)?);
+            } else {
+                drop(Project::create(path)?);
+            }
+            *self.project_state() = Some(OpenProject { path: path.to_path_buf(), cache: None });
+        }
+        let mut failed = Vec::new();
+        for (_, slot) in self.list() {
+            if let Err(e) = self.register(&slot) {
+                failed.push(format!("{}: {e}", slot.path));
             }
         }
-        for (_, slot) in self.list() {
-            self.register_image(Path::new(&slot.path));
+        if !failed.is_empty() {
+            return Err(ProjectFailure::Vectre(vect_project::Error::NotAVectre(format!(
+                "saving {shown}: {}",
+                failed.join("; ")
+            ))));
         }
-        let images = self
-            .project
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|p| p.inner.images().ok())
-            .map(|i| i.len())
-            .unwrap_or(0);
+        let images = self.project_cache()?.map_or(0, |c| c.images.len());
         Ok(ProjectInfo { path: shown, images })
+    }
+
+    /// Seed'ы проекта — во все открытые образы (после смены проекта).
+    fn sync_open_images(&self) -> Result<(), ProjectFailure> {
+        for (_, slot) in self.list() {
+            self.overlay_for(&slot)?;
+        }
+        Ok(())
     }
 
     fn guard_project_path(&self, path: &Path) -> Result<(), ProjectFailure> {
@@ -609,28 +883,10 @@ impl Workspace {
         Ok(())
     }
 
-    fn register_image(&self, path: &Path) {
-        let mut g = self.project.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(project) = g.as_mut() else {
-            return;
-        };
-        let already = project
-            .inner
-            .images()
-            .ok()
-            .is_some_and(|imgs| imgs.iter().any(|i| paths_eq(&i.path, path)));
-        if already {
-            return;
-        }
-        let sidecar = path.with_extension("pdb");
-        let pdb = sidecar.is_file().then_some(sidecar.as_path());
-        let _ = project.inner.add_image(path, pdb);
-    }
-
     fn find(&self, key: &Path) -> Option<(ImageId, Arc<ImageSlot>)> {
         self.images
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(_, s)| s.key == key)
             .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
@@ -640,22 +896,31 @@ impl Workspace {
     /// доживают на своих снимках — база освобождается с последним из них.
     pub fn close(&self, id: &ImageId) -> bool {
         let Some(n) = id.number() else { return false };
-        self.images.write().unwrap_or_else(|e| e.into_inner()).remove(&n).is_some()
+        self.images.write().unwrap_or_else(PoisonError::into_inner).remove(&n).is_some()
     }
 
     pub fn get(&self, id: &ImageId) -> Option<Arc<ImageSlot>> {
         let n = id.number()?;
-        self.images.read().unwrap_or_else(|e| e.into_inner()).get(&n).cloned()
+        self.images.read().unwrap_or_else(PoisonError::into_inner).get(&n).cloned()
     }
 
     /// Открытые образы по возрастанию идентификатора.
     pub fn list(&self) -> Vec<(ImageId, Arc<ImageSlot>)> {
         self.images
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .map(|(n, s)| (ImageId::from_number(*n), s.clone()))
             .collect()
+    }
+}
+
+/// Путь `.vectre`, данный клиентом, — тот же файл? Пути клиента уже прошли
+/// [`is_share_or_device`], `canonicalize` на них безопасен.
+fn paths_eq(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -663,34 +928,14 @@ impl Workspace {
 mod tests {
     use std::path::Path;
 
-    use super::is_share_or_device;
+    use super::record_is;
 
     #[test]
-    fn shares_and_devices_are_told_apart_from_files_by_the_path_alone() {
-        for bad in [
-            r"\\attacker\share\x.exe",
-            r"//attacker/share/x.exe",
-            r"\\?\UNC\attacker\share\x.exe",
-            r"\\.\pipe\x",
-            r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.exe",
-            "CON",
-            "con.txt",
-            r"C:\x\NUL",
-            "COM1",
-            "lpt9.exe",
-        ] {
-            assert!(is_share_or_device(Path::new(bad)), "{bad}");
+    fn a_share_or_device_path_from_a_vectre_is_never_touched() {
+        let key = Path::new(r"C:\x\a.exe");
+        for bad in [r"\\attacker\share\a.exe", r"\\.\pipe\x", "CON", r"relative\a.exe"] {
+            assert!(!record_is(Path::new(bad), key), "{bad}");
         }
-        for ok in [
-            r"C:\Windows\System32\notepad.exe",
-            r"\\?\C:\Windows\System32\notepad.exe",
-            "notepad.exe",
-            "console.exe",
-            "COM10",
-            "COM0",
-            "lpt",
-        ] {
-            assert!(!is_share_or_device(Path::new(ok)), "{ok}");
-        }
+        assert!(record_is(key, key));
     }
 }

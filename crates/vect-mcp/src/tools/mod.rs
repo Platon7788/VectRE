@@ -44,7 +44,6 @@ use vect_db::{
     signature as signature_of, structure as structure_of, types as types_of,
 };
 use vect_lift::x86::X86Lifter;
-use vect_project::overlay_rva;
 
 use crate::VectServer;
 use crate::tasks::Progress;
@@ -101,45 +100,16 @@ pub fn read_failed(e: ReadError) -> McpError {
     McpError::internal_error(e.to_string(), None)
 }
 
-fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
-    let Some(bytes) = img.pdb(db) else {
-        return BTreeMap::new();
-    };
-    match vect_symbols::pdb_functions(bytes, img.parsed(db).base()) {
-        Ok(fns) => fns.into_iter().map(|f| (f.addr, f.name)).collect(),
-        Err(_) => BTreeMap::new(),
-    }
-}
-
+/// Свёрнутые имена (overlay ?? export ?? pdb ?? `sub_*`) — общая с CLI
+/// свёртка из `vect-db`: экспорты и PDB разбираются один раз на базу
+/// (запросы `export_names` / `pdb_names`), а не на каждый вызов.
 fn fold_names(
     db: &Database,
     img: ImageInput,
     found: &[u64],
     overlay: &BTreeMap<u64, String>,
 ) -> BTreeMap<u64, String> {
-    let base = img.parsed(db).base();
-    let exports: BTreeMap<u64, String> =
-        img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect();
-    let pdb = pdb_names(db, img);
-    let mut addrs: Vec<u64> = found.to_vec();
-    addrs.extend(overlay.keys().copied().map(|rva| rva.saturating_add(base)));
-    addrs.sort_unstable();
-    addrs.dedup();
-    addrs
-        .into_iter()
-        .map(|addr| {
-            let rva = overlay_rva(addr, base);
-            (
-                addr,
-                vect_print::folded_function_name(
-                    addr,
-                    overlay.get(&rva).map(String::as_str),
-                    exports.get(&addr).map(String::as_str),
-                    pdb.get(&addr).map(String::as_str),
-                ),
-            )
-        })
-        .collect()
+    vect_db::fold_names(db, img, found, overlay)
 }
 
 /// Байты как hex без пробелов, строчными.
@@ -229,7 +199,9 @@ pub(crate) fn states_arg(states: Option<usize>) -> Result<usize, McpError> {
     match states {
         None => Ok(DEFAULT_STATES),
         Some(0) => Err(invalid("states must be at least 1, got 0")),
-        Some(n) => Ok(n),
+        // Больше, чем даёт генератор, — столько, сколько он даёт: иначе
+        // каждое новое число — новый ключ мемо с тем же ответом.
+        Some(n) => Ok(vect_db::clamp_states(n)),
     }
 }
 
@@ -257,16 +229,28 @@ fn bytes_at(db: &Database, img: ImageInput, addr: u64, len: usize) -> Vec<u8> {
             Some(page) => {
                 let start = page.start(db);
                 let end = page.end(db);
-                let off = usize::try_from(at - start).expect("offset within a page");
+                let bytes = page.bytes(db);
+                let Ok(off) = usize::try_from(at - start) else { break };
                 let take = usize::try_from(end - at).map_or(want, |left| left.min(want));
-                out.extend_from_slice(&page.bytes(db)[off..off + take]);
-                at += take as u64;
+                let Some(chunk) = off.checked_add(take).and_then(|stop| bytes.get(off..stop))
+                else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                out.extend_from_slice(chunk);
+                let Some(next) = at.checked_add(chunk.len() as u64) else { break };
+                at = next;
             }
             None => {
                 // Не код: страниц нет, читаем образ до первого адреса, у
-                // которого страница есть, — или до конца образа.
+                // которого страница есть, — или до конца образа (или до
+                // конца адресного пространства).
                 let mut n = 0;
-                while n < want && db.pages().page_at(at + n as u64).is_none() {
+                while n < want
+                    && at.checked_add(n as u64).is_some_and(|a| db.pages().page_at(a).is_none())
+                {
                     n += 1;
                 }
                 // `Image::bytes_at` — всё или ничего: хвост за концом образа
@@ -277,7 +261,8 @@ fn bytes_at(db: &Database, img: ImageInput, addr: u64, len: usize) -> Vec<u8> {
                     Some(b) if !b.is_empty() => out.extend_from_slice(b),
                     _ => break,
                 }
-                at += n as u64;
+                let Some(next) = at.checked_add(n as u64) else { break };
+                at = next;
             }
         }
     }
@@ -310,6 +295,21 @@ impl VectServer {
 
     /// Что останавливает обход обычного инструмента: токен запроса `ct` или
     /// остановка сервера.
+    /// Overlay имён образа из открытого проекта (и его seed'ы во входе базы)
+    /// — в блокирующем потоке: redb и `stat` файла не идут на исполнитель.
+    /// `None` — проекта нет.
+    async fn overlay_of(
+        &self,
+        slot: &Arc<ImageSlot>,
+    ) -> Result<Option<Arc<BTreeMap<u64, String>>>, McpError> {
+        let ws = self.ws.clone();
+        let slot = slot.clone();
+        tokio::task::spawn_blocking(move || ws.overlay_for(&slot))
+            .await
+            .map_err(join_failed)?
+            .map_err(|e| McpError::internal_error(format!("reading the open project: {e}"), None))
+    }
+
     fn stop_with(&self, ct: &CancellationToken) -> Stop {
         Stop::any_of([ct.clone(), self.shutdown.clone()])
     }
@@ -580,10 +580,10 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         // Чтение файла и разбор — в блокирующем потоке: исполнитель tokio не
         // ждёт диска.
-        let (id, slot) = {
+        let (id, slot, warning) = {
             let ws = self.ws.clone();
             let path = path.clone();
-            tokio::task::spawn_blocking(move || ws.open(Path::new(&path)))
+            tokio::task::spawn_blocking(move || ws.open_registered(Path::new(&path)))
                 .await
                 .map_err(join_failed)?
                 .map_err(invalid)?
@@ -601,16 +601,18 @@ impl VectServer {
             Some(e) => format!("entry {e:#x}"),
             None => "no entry point".to_owned(),
         };
-        both(
-            format!(
-                "{id}: {}: {}-bit, base {:#x}, {entry}, {} sections",
-                out.path,
-                out.bits,
-                out.base,
-                out.sections.len()
-            ),
-            &out,
-        )
+        let mut text = format!(
+            "{id}: {}: {}-bit, base {:#x}, {entry}, {} sections",
+            out.path,
+            out.bits,
+            out.base,
+            out.sections.len()
+        );
+        // Образ открыт, но в `.vectre` не записан — сказать, а не промолчать.
+        if let Some(w) = warning {
+            let _ = write!(text, "\nwarning: {w}");
+        }
+        both(text, &out)
     }
 
     #[tool(
@@ -649,7 +651,7 @@ impl VectServer {
 
     #[tool(
         name = "project_close",
-        description = "Закрыть открытый `.vectre` (redb single-writer lock отпускается). Читатели, зашедшие раньше, продолжают на своей копии; следующие `functions` / `decompile` идут без overlay, пока не открыть проект снова.",
+        description = "Закрыть открытый `.vectre`: сервер забывает проект (файл он и так не держит — открывает на время каждой операции), seed'ы проекта уходят из открытых образов; следующие `functions` / `decompile` идут без overlay, пока не открыть проект снова.",
         output_schema = schema_for_type::<ProjectCloseOut>()
     )]
     async fn project_close(&self) -> Result<CallToolResult, McpError> {
@@ -899,21 +901,25 @@ impl VectServer {
         let (items, total, next_cursor) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
-                let all: Vec<StringOut> = vect_db::strings(db, img)
-                    .iter()
-                    .filter(|s| s.text.len() >= min_len)
-                    .map(|s| StringOut {
-                        addr: s.addr,
-                        kind: match s.kind {
-                            StringKind::Ascii => "ascii",
-                            StringKind::Utf16 => "utf16",
-                        }
-                        .to_owned(),
-                        text: s.text.clone(),
-                    })
-                    .collect();
-                cursor::page(&all, cursor.as_deref(), limit, version)
-                    .map(|(page, next)| (page, all.len(), next))
+                // Сначала страница ссылок, потом копии: весь список строк
+                // образа (сотни тысяч у дампа) на каждую страницу не копируется.
+                let all: Vec<&vect_db::FoundString> =
+                    vect_db::strings(db, img).iter().filter(|s| s.text.len() >= min_len).collect();
+                cursor::page(&all, cursor.as_deref(), limit, version).map(|(page, next)| {
+                    let items: Vec<StringOut> = page
+                        .into_iter()
+                        .map(|s| StringOut {
+                            addr: s.addr,
+                            kind: match s.kind {
+                                StringKind::Ascii => "ascii",
+                                StringKind::Utf16 => "utf16",
+                            }
+                            .to_owned(),
+                            text: s.text.clone(),
+                        })
+                        .collect();
+                    (items, all.len(), next)
+                })
             })
             .await
             .map_err(read_failed)?
@@ -939,7 +945,7 @@ impl VectServer {
         let limit = page_limit(limit)?;
         let path = slot.path.clone();
         let versioned = slot.clone();
-        let overlay = self.ws.overlay_table(Path::new(&slot.path));
+        let overlay = self.overlay_of(&slot).await?;
         let (text, out) = slot
             .with_db(ctx.ct, move |db, img| {
                 let version = versioned.version();
@@ -950,8 +956,15 @@ impl VectServer {
                     function_bounds(db, img).iter().map(|&(s, e)| (s, e - s)).collect();
                 if let Some(ref overlay) = overlay {
                     let names = fold_names(db, img, found, overlay);
-                    let rows: Vec<(u64, String)> =
-                        page.iter().map(|&addr| (addr, names[&addr].clone())).collect();
+                    let rows: Vec<(u64, String)> = page
+                        .iter()
+                        .map(|&addr| {
+                            let name = names.get(&addr).cloned().unwrap_or_else(|| {
+                                vect_print::folded_function_name(addr, None, None, None)
+                            });
+                            (addr, name)
+                        })
+                        .collect();
                     let text =
                         vect_print::functions_named(&path, image.bits(), image.base(), &rows);
                     let items = page
@@ -1068,7 +1081,7 @@ impl VectServer {
         }
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
-        let overlay = self.ws.overlay_table(Path::new(&slot.path)).unwrap_or_default();
+        let overlay = self.overlay_of(&slot).await?.unwrap_or_default();
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Answer<SearchOut> {
                 let found = functions(db, img);
@@ -1435,7 +1448,7 @@ impl VectServer {
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
         let path = slot.path.clone();
-        let overlay = self.ws.overlay_table(Path::new(&slot.path));
+        let overlay = self.overlay_of(&slot).await?;
         let answer = slot
             .with_db(ctx.ct, move |db, img| -> Answer<DecompileOut> {
                 let f = Function::new(db, addr);
@@ -1599,23 +1612,15 @@ impl VectServer {
         Parameters(RenameArgs { image, addr, name }): Parameters<RenameArgs>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        let path = std::path::PathBuf::from(&slot.path);
         let ws = Arc::clone(self.workspace());
+        let name = name.trim().to_owned();
         let name_owned = name.clone();
-        // Работа с redb — блокирующая I/O; отдаём на blocking-пул.
-        let outcome = tokio::task::spawn_blocking(move || -> Result<(u64, String), McpError> {
-            let image_id = ws.project_image_id_of_path(&path).ok_or_else(|| {
-                invalid(format!(
-                    "no project open, or `{}` is not in it (run `project_save` first)",
-                    path.display()
-                ))
-            })?;
-            ws.rename_overlay(image_id, addr, &name_owned).map_err(invalid)?;
-            Ok((image_id, name_owned))
-        })
-        .await
-        .map_err(join_failed)??;
-        let (_image_id, name) = outcome;
+        // Работа с redb — блокирующая I/O; отдаём на blocking-пул. Поиск id
+        // образа и запись — одна сессия проекта (без окна между ними).
+        tokio::task::spawn_blocking(move || ws.rename_in_project(&slot, addr, &name_owned))
+            .await
+            .map_err(join_failed)?
+            .map_err(invalid)?;
         let shown = if name.is_empty() { "<cleared>" } else { name.as_str() };
         both(format!("renamed {addr:#x} → {shown}\n"), &RenameOut { addr, name })
     }
@@ -1630,22 +1635,13 @@ impl VectServer {
         Parameters(SetCommentArgs { image, addr, text }): Parameters<SetCommentArgs>,
     ) -> Result<CallToolResult, McpError> {
         let slot = self.slot(&image)?;
-        let path = std::path::PathBuf::from(&slot.path);
         let ws = Arc::clone(self.workspace());
+        let text = text.trim().to_owned();
         let text_owned = text.clone();
-        let outcome = tokio::task::spawn_blocking(move || -> Result<(u64, String), McpError> {
-            let image_id = ws.project_image_id_of_path(&path).ok_or_else(|| {
-                invalid(format!(
-                    "no project open, or `{}` is not in it (run `project_save` first)",
-                    path.display()
-                ))
-            })?;
-            ws.set_comment_overlay(image_id, addr, &text_owned).map_err(invalid)?;
-            Ok((image_id, text_owned))
-        })
-        .await
-        .map_err(join_failed)??;
-        let (_image_id, text) = outcome;
+        tokio::task::spawn_blocking(move || ws.comment_in_project(&slot, addr, &text_owned))
+            .await
+            .map_err(join_failed)?
+            .map_err(invalid)?;
         let shown = if text.is_empty() { "<cleared>" } else { text.as_str() };
         both(format!("comment {addr:#x} := {shown}\n"), &SetCommentOut { addr, text })
     }

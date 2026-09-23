@@ -43,6 +43,8 @@ tracing-subscriber.workspace = true
 rand.workspace               = true
 
 [dev-dependencies]
+# Подложить в `.vectre` запись, какую UI не пишет (сетевой путь) — security-тест.
+redb.workspace = true
 # Клиент — тем же SDK: тесты говорят с сервером по HTTP, как агент.
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process"] }
 # Клиент SDK по умолчанию не держит соединений (`pool_max_idle_per_host(0)`,

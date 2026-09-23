@@ -5827,6 +5827,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "rand 0.10.2",
+ "redb",
  "reqwest",
  "rmcp",
  "schemars",

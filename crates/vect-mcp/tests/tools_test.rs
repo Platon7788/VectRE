@@ -639,3 +639,29 @@ async fn a_function_the_stage_could_not_finish_is_an_answer_with_a_reason() {
     }
     assert!(seen, "no incomplete signature among the first 400 functions of {path}");
 }
+
+/// MCP-4 / MCP-12: шаблон из одних `??` — ошибка аргумента (он совпал бы с
+/// каждым байтом кода), а `bytes` у самого конца адресного пространства не
+/// паникует на переполнении.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_all_wildcard_pattern_is_refused_and_bytes_at_the_top_of_memory_do_not_panic() {
+    let Some(path) = notepad() else { return };
+    let live = start().await;
+    let image = open(&live, path).await;
+    let err =
+        try_call(&live, "find_bytes", serde_json::json!({ "image": image, "pattern": "?? ??" }))
+            .await
+            .expect_err("an all-wildcard pattern must be refused");
+    let msg = invalid_params(err);
+    assert!(msg.contains("concrete"), "{msg}");
+
+    let r = try_call(
+        &live,
+        "bytes",
+        serde_json::json!({ "image": image, "addr": u64::MAX - 3, "len": 16 }),
+    )
+    .await;
+    // Ответ — отказ «не в образе», не паника сервера.
+    let r = r.expect("bytes at the top of memory answers");
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+}

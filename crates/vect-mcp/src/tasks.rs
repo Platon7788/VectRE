@@ -45,7 +45,7 @@ use rmcp::{ErrorData as McpError, RoleServer};
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use vect_db::queries::functions;
+use vect_db::queries::function_bounds;
 
 use crate::VectServer;
 use crate::tools::args::{CensusArgs, SsaCensusArgs};
@@ -56,8 +56,16 @@ use crate::tools::{
 use crate::workspace::{ImageSlot, ReadError};
 
 /// Сколько задача живёт без ответа, прежде чем `TaskManager` уронит её как
-/// `failed`, и сколько её итог хранится после: 5 минут SDK.
-pub const DEFAULT_TTL_MS: u64 = DEFAULT_TASK_TTL_MS;
+/// `failed`, и сколько её итог хранится после: час.
+///
+/// TTL у `rmcp` 3.3 отсчитывается от **создания** задачи и ходом не
+/// продлевается, а `ssa_census` большого образа идёт минутами (дамп — и
+/// дольше): 5 минут SDK ([`DEFAULT_TASK_TTL_MS`]) убивали живую перепись
+/// на полпути. Итог задачи — текст в килобайты, час хранения ничего не
+/// стоит. Меньший TTL задаётся явно ([`crate::VectServer::with_task_ttl_ms`]).
+pub const DEFAULT_TTL_MS: u64 = 60 * 60 * 1000;
+
+const _: () = assert!(DEFAULT_TTL_MS >= DEFAULT_TASK_TTL_MS);
 
 /// `census` становится задачей на образах, где функций больше этого.
 pub const TASK_THRESHOLD: usize = 1000;
@@ -126,11 +134,10 @@ impl VectServer {
         let slot = self.slot(&image)?;
         if matches!(kind, CensusKind::Lifter { .. }) {
             // Маленький образ переписывается быстрее, чем клиент успеет
-            // спросить `tasks/get`; список функций всё равно нужен переписи.
-            let n = slot
-                .with_db(ctx.ct.clone(), |db, img| functions(db, img).len())
-                .await
-                .map_err(read_failed)?;
+            // спросить `tasks/get`. Решение — по дешёвой оценке, а не по
+            // `functions`: discovery большого образа — те самые минуты,
+            // которые задача и должна вынести из ответа `tools/call`.
+            let n = slot.with_db(ctx.ct.clone(), estimated_functions).await.map_err(read_failed)?;
             if n <= TASK_THRESHOLD {
                 return Ok(None);
             }
@@ -217,6 +224,25 @@ impl VectServer {
         })
     }
 }
+
+/// Оценка числа функций без discovery: записи `.pdata` (x64) или байты
+/// кода из расчёта функция на [`BYTES_PER_FUNCTION`] — что больше.
+fn estimated_functions(db: &vect_db::Database, img: vect_db::ImageInput) -> usize {
+    let code: u64 = img
+        .parsed(db)
+        .sections()
+        .iter()
+        .filter(|s| s.executable)
+        .map(|s| s.end.saturating_sub(s.start))
+        .sum();
+    let by_size = usize::try_from(code / BYTES_PER_FUNCTION).unwrap_or(usize::MAX);
+    function_bounds(db, img).len().max(by_size)
+}
+
+/// Средний размер функции для [`estimated_functions`]: у MSVC-образов
+/// корпуса и системных DLL — от 150 до 400 байт; берётся верх, чтобы
+/// маленький образ не стал задачей зря.
+const BYTES_PER_FUNCTION: u64 = 400;
 
 /// Доносить ход до клиента: `statusMessage` задачи всегда, уведомление
 /// `notifications/progress` — если запрос нёс `progressToken` и транспорт

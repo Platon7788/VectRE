@@ -251,3 +251,121 @@ async fn write_tools_refuse_without_open_project() {
         "set_comment error should mention project: {err:?}"
     );
 }
+
+/// MCP-2: сервер не держит `.vectre` открытым — UI (здесь — второй
+/// `Project::open`) может писать в тот же файл, пока проект открыт в
+/// сервере, и сервер видит запись без переоткрытия.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_does_not_hold_the_project_lock_and_sees_outside_writes() {
+    let exe = corpus("cond-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let pdb = exe.with_extension("pdb");
+    let addr = addr_of(&exe, "sign");
+    let vectre = temp_vectre("no-lock");
+    let _g = Guard(&vectre);
+    let image_id = {
+        let project = Project::create(&vectre).unwrap();
+        project.add_image(&exe, Some(&pdb)).unwrap()
+    };
+
+    let live = start().await;
+    let opened =
+        call(&live, "project_open", serde_json::json!({ "path": vectre.display().to_string() }))
+            .await;
+    assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
+    let image = open(&live, &exe.display().to_string()).await;
+    let before =
+        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    assert!(!text(&before).contains("outside_name"));
+
+    // «UI» пишет, пока проект открыт в сервере.
+    {
+        let rva = {
+            let image = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
+            vect_project::overlay_rva(addr, image.base())
+        };
+        let project = Project::open(&vectre).expect("the server must not hold the redb lock");
+        project.rename_function(image_id, rva, "outside_name").unwrap();
+    }
+    let after =
+        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    assert!(text(&after).contains("outside_name"), "outside write not seen:\n{}", text(&after));
+}
+
+/// Seed'ы «Make function» из `.vectre` попадают во вход базы сервера, как у
+/// UI: список функций MCP и UI для одного проекта совпадает.
+#[tokio::test(flavor = "multi_thread")]
+async fn project_user_seeds_reach_the_server_function_list() {
+    let exe = corpus("cond-x64-Od.exe");
+    if !exe.is_file() {
+        eprintln!("skipping: {} is not built", exe.display());
+        return;
+    }
+    let pdb = exe.with_extension("pdb");
+    let image_ref = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();
+    // Внутри функции: discovery сам её началом не назовёт.
+    let seed_va = addr_of(&exe, "sign") + 1;
+    let seed_rva = vect_project::overlay_rva(seed_va, image_ref.base());
+    let vectre = temp_vectre("seeds");
+    let _g = Guard(&vectre);
+    {
+        let project = Project::create(&vectre).unwrap();
+        let id = project.add_image(&exe, Some(&pdb)).unwrap();
+        project.add_user_function(id, seed_rva).unwrap();
+    }
+
+    let live = start().await;
+    let image = open(&live, &exe.display().to_string()).await;
+    let total = |r: &rmcp::model::CallToolResult| {
+        r.structured_content.as_ref().unwrap()["total"].as_u64().unwrap()
+    };
+    let without =
+        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    assert!(!text(&without).contains(&format!("{seed_va:#018x}")));
+
+    let opened =
+        call(&live, "project_open", serde_json::json!({ "path": vectre.display().to_string() }))
+            .await;
+    assert_ne!(opened.is_error, Some(true), "{}", text(&opened));
+    let with =
+        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    assert!(text(&with).contains(&format!("{seed_va:#018x}")), "{}", text(&with));
+    assert_eq!(total(&with), total(&without) + 1);
+
+    // Проект закрыт — seed'ы уходят.
+    let closed = call(&live, "project_close", serde_json::json!({})).await;
+    assert_ne!(closed.is_error, Some(true), "{}", text(&closed));
+    let again =
+        call(&live, "functions", serde_json::json!({ "image": image, "limit": 100_000 })).await;
+    assert_eq!(total(&again), total(&without));
+}
+
+/// Путь образа из `.vectre` — недоверенные данные: `\host\share\…` не
+/// канонизируется и не открывается (NTLM), `rename` по нему отказывает.
+#[test]
+fn a_share_path_in_a_vectre_is_refused_without_touching_it() {
+    let vectre = temp_vectre("share");
+    let _g = Guard(&vectre);
+    {
+        let project = Project::create(&vectre).unwrap();
+        drop(project);
+        // Подложить запись с сетевым путём прямо в redb.
+        type ImageRow = (&'static str, &'static str, Option<&'static str>, &'static [u8]);
+        const IMAGES: redb::TableDefinition<u64, ImageRow> = redb::TableDefinition::new("images");
+        let db = redb::Database::open(&vectre).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut t = txn.open_table(IMAGES).unwrap();
+            let sha = [0u8; 32];
+            t.insert(1, (r"\attacker.invalid\share\x.exe", "pe", None, sha.as_slice())).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let ws = Workspace::new();
+    ws.project_open(&vectre).unwrap();
+    let err = ws.rename_overlay(1, 0x1000, "x").unwrap_err().to_string();
+    assert!(err.contains("attacker.invalid"), "{err}");
+}
