@@ -19,6 +19,9 @@ See [README.md](README.md) and [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept
   (`corpus_gate` for discovery, `oracle_mode64/32` for lifter, `mirror_test`
   for MCP, `structure_gate` / `frame_gate` / `high_gate` for the decomp
   pipeline).
+- No cloud CI: `cargo xtask check` (fmt check, clippy, fast tests,
+  cargo-deny if installed) and `cargo xtask gates [<gate>...]` (heavy
+  gates in release; warns if `../remu64` is behind/dirty, never pulls).
 
 ## Do not
 - Edit `../remu64` or `../egui-custom-mods` from this workspace. Feedback

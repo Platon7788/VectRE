@@ -21,6 +21,13 @@ for the architecture.
   `structure_gate`, `high_gate`, `oracle3_gate`, mirror tests in
   `vect-mcp`) protect specific invariants — run the one that covers
   your change before opening a PR.
+- There is no cloud CI; builds are local. `cargo xtask check` = fmt
+  check (members only), clippy, the fast tests and `cargo deny` (if
+  installed); `cargo xtask gates` = every heavy gate in release, after a
+  warning if `../remu64` is behind or dirty (it never pulls). Both print
+  a pass/fail table; step names narrow a run
+  (`cargo xtask gates corpus_gate`). The `cargo xtask` alias lives in the
+  untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
 ## Layout
 - `crates/` — 17 workspace members, one responsibility each

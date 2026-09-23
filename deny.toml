@@ -1,0 +1,70 @@
+# cargo-deny (ENG-13): `cargo deny check` из корня воркспейса.
+#
+# В `cargo xtask check` шаг `deny` пока не блокирующий (WARN в таблице, а без
+# установленного cargo-deny — SKIP): сначала смотрим, что он находит на живом
+# графе, потом ужесточаем. Список лицензий снят с
+# `cargo deny list` на 2026-09-23 — всё, что есть в графе, кроме
+# copyleft-альтернатив в дуальных лицензиях (`self_cell` — Apache-2.0 OR
+# GPL-2.0-only, `r-efi` — MIT OR Apache-2.0 OR LGPL-2.1-or-later): их
+# покрывает разрешительная половина выражения.
+
+[graph]
+# Бинари собираются и поставляются под Windows; Linux/macOS-ветки графа
+# (wayland, x11, objc2…) в поставку не входят.
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+
+[advisories]
+# RustSec: уязвимости — ошибка, unmaintained — только в прямых зависимостях.
+unmaintained = "workspace"
+yanked = "warn"
+ignore = []
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    # rdex-msvc-demangler (порт LLVM).
+    "NCSA",
+    # Шрифты по умолчанию `epaint`.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# Свои крейты — `license = "UNLICENSED"`, `publish = false`.
+[licenses.private]
+ignore = true
+
+[bans]
+# Дубликаты версий есть (windows-sys 0.45…0.61, rand 0.9/0.10, base64
+# 0.22/0.23 — см. комментарий у `rmcp` в корневом `Cargo.toml`): пока
+# предупреждение, не ошибка.
+multiple-versions = "warn"
+# `warn`, не `deny`: крейты `../egui-custom-mods` (egui-graph, egui-vtree,
+# egui-theme-kit…) держат path-deps друг на друга без `publish = false`, и
+# cargo-deny считает их публичными — `allow-wildcard-paths` на них не
+# действует. Править их отсюда нельзя; когда там появится `publish = false`,
+# вернуть `deny`.
+wildcards = "warn"
+# Path-deps без версии у непубликуемых крейтов (свои, remu64/rdex) — не
+# wildcard.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
