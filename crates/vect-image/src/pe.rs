@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rdex::pe_image::PeImage;
+use rdex::pe_image::{PeImage, PeLoadError};
 
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
@@ -286,7 +286,13 @@ impl Image {
         let mut diagnostics = Vec::new();
         let pe = match PeImage::load(file) {
             Ok(pe) => pe,
-            Err(e) if e.to_string().contains("base relocation table is malformed") => {
+            // IMG-6: типизированный отказ rdex, не текст сообщения.
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<PeLoadError>(),
+                    Some(PeLoadError::MalformedRelocations { .. })
+                ) =>
+            {
                 // Дамп, сохранённый как PE: релокации уже применены и цепочка
                 // битая. По предпочитаемой базе они не нужны — открываем без них.
                 let stripped = crate::relocs::without_relocation_directory(file)
