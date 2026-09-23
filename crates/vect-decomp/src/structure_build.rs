@@ -1692,7 +1692,9 @@ impl<'a> Builder<'a> {
     ) -> Step {
         for &c in &shape.chain {
             self.seen.insert(c);
-            self.in_progress.remove(&c);
+            if c != id {
+                self.in_progress.remove(&c);
+            }
         }
         let jump_table = self.is_jump_table(&shape);
         // Dest bodies are armed; ipdom/join of those dests can sit inside
