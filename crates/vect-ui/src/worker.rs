@@ -555,6 +555,36 @@ impl JobInbox {
                     let _ = self.msgs.send(Msg::Superseded { image_id, rva });
                 }
             }
+            // D3-C2 (аудит 2026-09-23): закрытие вкладки — сигнал «стоп»
+            // автоанализу этого образа. Оставленные в очереди light Snapshot
+            // job'ы иначе продолжают жечь CPU до финала — `handle_msg` их
+            // ответы всё равно дропает (по `tab_open` guard), значит это
+            // чистые дровишки в топку. Проходим по всем очередям (Low /
+            // Background — где живут light по `job_priority`; High / Mid —
+            // defensive scan, если priority-mapping когда-то расширится).
+            // Full Snapshot / ListingChunk / Xrefs / LoadCatalog и прочее
+            // не трогаем: тесты (`late worker reply for a closed tab
+            // dropped`) полагаются на приход финального `Msg::Functions`
+            // как триггера `Job::CloseImage` — если мы уберём его тут,
+            // сложится циклическая зависимость.
+            if let Job::CloseImage { image_id } = &job {
+                let target = *image_id;
+                let is_light_for_target = |j: &Job| -> bool {
+                    matches!(
+                        j,
+                        Job::Snapshot { light: true, image_id: id, .. } if *id == target
+                    )
+                };
+                q.low.retain(|j| !is_light_for_target(j));
+                q.background.retain(|j| !is_light_for_target(j));
+                q.high.retain(|j| !is_light_for_target(j));
+                q.mid.retain(|j| !is_light_for_target(j));
+                // Superseded для эвиктнутых слотов не шлём: UI закрыл
+                // вкладку, `remove_image_tab` уже почистил `snapshots` /
+                // `nav_status` / `autoanalyze_inflight` для этого image_id
+                // (ответ от running-задания придёт в `handle_msg` и
+                // отфильтруется префиксом «msg for closed tab dropped»).
+            }
             q.push(job);
         }
         self.cv.notify_all();
@@ -2949,6 +2979,61 @@ mod tests {
         let mut q = inbox.q.lock().expect("inbox");
         assert!(matches!(q.pop(), Some(Job::Snapshot { generation: 5, .. })), "High first");
         assert!(matches!(q.pop(), Some(Job::Snapshot { light: true, .. })), "then Low");
+    }
+
+    /// D3-C2 (аудит 2026-09-23): CloseImage выпалывает pending light
+    /// Snapshot job'ы этого образа. Идущие уже (popped) — не трогаются,
+    /// но их результаты дропаются `handle_msg` префиксом «msg for closed
+    /// tab dropped». Остальные светлые — соседа, background — остаются.
+    #[test]
+    fn close_image_purges_pending_light_snapshots_of_that_image_only() {
+        let (tx, rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        // Три образа × два вида (foreground Low / background Background).
+        inbox.push(light_snapshot_of(1, 0x1000, false));
+        inbox.push(light_snapshot_of(1, 0x2000, true));
+        inbox.push(light_snapshot_of(2, 0x1000, false));
+        inbox.push(light_snapshot_of(2, 0x2000, true));
+        inbox.push(light_snapshot_of(3, 0x1000, false));
+        // Полный snapshot (High) — образ 1: тестируем, что full НЕ трогаем.
+        inbox.push(full_snapshot(0x3000, 7));
+
+        // Закрываем образ 1.
+        inbox.push(Job::CloseImage { image_id: 1 });
+
+        // Superseded для light-эвикции не шлём — UI уже почистил слоты.
+        assert!(rx.try_recv().is_err(), "no Msg::Superseded for light purge on CloseImage");
+
+        let mut q = inbox.q.lock().expect("inbox");
+        let mut popped = Vec::new();
+        while let Some(j) = q.pop() {
+            popped.push(j);
+        }
+
+        // Что должно остаться: full для image_id=1 (High), light image_id=2
+        // и image_id=3 в своих очередях, плюс сам CloseImage (High).
+        let light_remaining: Vec<u64> = popped
+            .iter()
+            .filter_map(|j| match j {
+                Job::Snapshot { light: true, image_id, .. } => Some(*image_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            light_remaining,
+            vec![2, 3, 2],
+            "image 1's light jobs are gone; image 2 & 3's stay (order: Low then Background)"
+        );
+        assert!(
+            popped
+                .iter()
+                .any(|j| matches!(j, Job::Snapshot { light: false, generation: 7, image_id: 1, .. })),
+            "the full Snapshot for image 1 stays — persistence/rename policies"
+        );
+        assert!(
+            popped.iter().any(|j| matches!(j, Job::CloseImage { image_id: 1 })),
+            "CloseImage itself remains in the queue for the worker"
+        );
     }
 
     fn recv_timeout(worker: &Worker, timeout: Duration) -> Option<Msg> {
