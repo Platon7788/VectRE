@@ -43,7 +43,7 @@ pub fn present_samples() -> Vec<&'static str> {
 /// Живой сервер и подключённый клиент. Сервер гасится с падением `Live`.
 pub struct Live {
     pub url: String,
-    pub client: RunningService<RoleClient, ClientInfo>,
+    pub client: RunningService<RoleClient, ClientConfig>,
     _shutdown: tokio_util::sync::DropGuard,
 }
 
@@ -123,7 +123,7 @@ pub fn pooled() -> reqwest::Client {
 pub async fn connect(
     url: &str,
     caps: ClientCapabilities,
-) -> RunningService<RoleClient, ClientInfo> {
+) -> RunningService<RoleClient, ClientConfig> {
     connect_with(url, caps, pooled()).await
 }
 
@@ -132,12 +132,12 @@ pub async fn connect_with(
     url: &str,
     caps: ClientCapabilities,
     http: reqwest::Client,
-) -> RunningService<RoleClient, ClientInfo> {
+) -> RunningService<RoleClient, ClientConfig> {
     let transport = StreamableHttpClientTransport::with_client(
         http,
         StreamableHttpClientTransportConfig::with_uri(url.to_owned()),
     );
-    ClientInfo::new(caps, Implementation::new("vect-mcp-test", "0"))
+    ClientConfig::new(caps, Implementation::new("vect-mcp-test", "0"))
         .serve_with_lifecycle(
             transport,
             ClientLifecycleMode::Auto {
