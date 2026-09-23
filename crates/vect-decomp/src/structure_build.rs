@@ -566,6 +566,9 @@ struct Builder<'a> {
     seen: FxHashSet<BlockId>,
     in_progress: FxHashSet<BlockId>,
     diagnostics: Vec<Diagnostic>,
+    /// `(kind, addr)` каждой записи [`Self::diagnostics`] — проверка повтора
+    /// без линейного поиска (DEC-21). Порядок вывода — у вектора.
+    noted: FxHashSet<(DiagnosticKind, u64)>,
     ssa: Option<&'a SsaFunc>,
     code: Option<&'a dyn vect_analysis::CodeSource>,
     depth: u32,
@@ -617,6 +620,7 @@ impl<'a> Builder<'a> {
             seen: FxHashSet::default(),
             in_progress: FxHashSet::default(),
             diagnostics: Vec::new(),
+            noted: FxHashSet::default(),
             ssa,
             code,
             depth: 0,
@@ -643,7 +647,7 @@ impl<'a> Builder<'a> {
                 .and_then(|id| self.by_id.get(&id).copied())
                 .map(|i| self.high.blocks[i].start)
                 .unwrap_or(self.high.blocks[0].start);
-            self.diagnostics.push(Diagnostic {
+            self.push_diagnostic(Diagnostic {
                 kind: DiagnosticKind::BudgetExhausted,
                 addr,
                 message: e.to_string(),
@@ -660,7 +664,7 @@ impl<'a> Builder<'a> {
         match self.meter.spend_ops(1) {
             Ok(()) => true,
             Err(e) => {
-                self.diagnostics.push(Diagnostic {
+                self.push_diagnostic(Diagnostic {
                     kind: DiagnosticKind::BudgetExhausted,
                     addr,
                     message: e.to_string(),
@@ -882,7 +886,7 @@ impl<'a> Builder<'a> {
             let start = self.block(id).start;
             if !self.depth_capped {
                 self.depth_capped = true;
-                self.diagnostics.push(Diagnostic {
+                self.push_diagnostic(Diagnostic {
                     kind: DiagnosticKind::BudgetExhausted,
                     addr: start,
                     message: format!(
@@ -1914,12 +1918,8 @@ impl<'a> Builder<'a> {
         if let Some(val) = self.const_of(addr) {
             return self.intern(Region::Return { val: Some(val) });
         }
-        if !self
-            .diagnostics
-            .iter()
-            .any(|d| d.kind == DiagnosticKind::IndirectUnresolved && d.addr == addr)
-        {
-            self.diagnostics.push(Diagnostic {
+        if !self.noted.contains(&(DiagnosticKind::IndirectUnresolved, addr)) {
+            self.push_diagnostic(Diagnostic {
                 kind: DiagnosticKind::IndirectUnresolved,
                 addr,
                 message: format!("leave {addr:#x}: в High нет Const адреса"),
@@ -1928,8 +1928,15 @@ impl<'a> Builder<'a> {
         self.intern(Region::Opaque { blocks: vec![id], reason: DiagnosticKind::IndirectUnresolved })
     }
 
+    /// Запись диагностики — только через эту функцию, чтобы [`Self::noted`]
+    /// знал о каждой.
+    fn push_diagnostic(&mut self, d: Diagnostic) {
+        self.noted.insert((d.kind.clone(), d.addr));
+        self.diagnostics.push(d);
+    }
+
     fn note(&mut self, kind: DiagnosticKind, addr: u64) {
-        if self.diagnostics.iter().any(|d| d.kind == kind && d.addr == addr) {
+        if self.noted.contains(&(kind.clone(), addr)) {
             return;
         }
         let message = match kind {
@@ -1947,7 +1954,7 @@ impl<'a> Builder<'a> {
             }
             _ => format!("{kind:?}"),
         };
-        self.diagnostics.push(Diagnostic { kind, addr, message });
+        self.push_diagnostic(Diagnostic { kind, addr, message });
     }
 
     fn has_null_store(&self, id: BlockId) -> bool {

@@ -417,6 +417,8 @@ struct Builder<'a> {
     /// свёрнутый xmm всё равно пишут слот, даже если `Location` — Scratch.
     live_out_reg: Vec<Option<u64>>,
     diagnostics: Vec<Diagnostic>,
+    /// В [`Self::diagnostics`] уже есть `BudgetExhausted`.
+    budget_noted: bool,
     /// Карты вызовов функции — один раз (DEC-6).
     sites: SiteCtx,
     /// Определяющая операция каждого значения — `(блок, операция)`, первая
@@ -458,6 +460,7 @@ impl<'a> Builder<'a> {
             phi_reg: phi_reg_slots(ssa),
             live_out_reg: live_out_reg_slots(ssa),
             diagnostics: Vec::new(),
+            budget_noted: false,
             sites: SiteCtx::new(ssa),
             defs: first_defs(ssa),
         }
@@ -596,12 +599,15 @@ impl<'a> Builder<'a> {
     }
 
     fn spend(&mut self) -> bool {
-        if self.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
+        // Флаг вместо поиска по диагностикам (DEC-21): `BudgetExhausted`
+        // пишет только эта функция.
+        if self.budget_noted {
             return false;
         }
         match self.meter.spend_ops(1) {
             Ok(()) => true,
             Err(e) => {
+                self.budget_noted = true;
                 self.diagnostics.push(Diagnostic {
                     kind: DiagnosticKind::BudgetExhausted,
                     addr: self.ssa.entry_addr,
