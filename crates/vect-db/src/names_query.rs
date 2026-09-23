@@ -15,7 +15,7 @@ use crate::{Db, ImageInput};
 /// VA → имя экспорта (форвардеры образ уже отбросил).
 #[salsa::tracked(returns(ref))]
 pub fn export_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
-    img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect()
+    img.parsed(db).exports_slice().iter().map(|e| (e.addr, e.name.clone())).collect()
 }
 
 /// VA → имя функции из sidecar PDB. Нет PDB или он битый — пустая карта

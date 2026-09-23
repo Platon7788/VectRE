@@ -3117,7 +3117,7 @@ where
     };
     let parsed = slot.img.parsed(&slot.db);
     let exports: BTreeMap<u64, String> =
-        parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
+        parsed.exports_slice().iter().map(|e| (e.addr, e.name.clone())).collect();
     report(AnalysisPhase::Symbols, Some(0.55), format!("naming {} functions", found.len()));
     let pdb_names = pdb_names(&slot.db, slot.img);
     let mut rows: Vec<FunctionRow> = Vec::with_capacity(found.len());
@@ -3357,8 +3357,8 @@ fn import_labels(slot: &Opened) -> &BTreeMap<u64, String> {
     slot.imports_map.get_or_init(|| {
         slot.img
             .parsed(&slot.db)
-            .imports()
-            .into_iter()
+            .imports_slice()
+            .iter()
             .map(|imp| {
                 let token = match (imp.name.as_deref(), imp.ordinal) {
                     (Some(name), _) => format!("{}!{name}", imp.dll),

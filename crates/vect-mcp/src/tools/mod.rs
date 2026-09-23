@@ -335,8 +335,12 @@ impl VectServer {
                     .iter()
                     .find(|(s, _)| *s == addr)
                     .map(|&(start, end)| BoundsOut { start, end });
-                let name =
-                    img.parsed(db).exports().into_iter().find(|e| e.addr == addr).map(|e| e.name);
+                let name = img
+                    .parsed(db)
+                    .exports_slice()
+                    .iter()
+                    .find(|e| e.addr == addr)
+                    .map(|e| e.name.clone());
                 let calls = vect_db::call_graph(db, img);
                 let callers = calls.callers.get(&addr).cloned().unwrap_or_default();
                 let callees = calls.callees.get(&addr).cloned().unwrap_or_default();
@@ -766,9 +770,9 @@ impl VectServer {
             .with_db(ctx.ct, move |db, img| {
                 let exports: Vec<ExportOut> = img
                     .parsed(db)
-                    .exports()
-                    .into_iter()
-                    .map(|e| ExportOut { name: e.name, addr: e.addr, ordinal: e.ordinal })
+                    .exports_slice()
+                    .iter()
+                    .map(|e| ExportOut { name: e.name.clone(), addr: e.addr, ordinal: e.ordinal })
                     .collect();
                 let mut text = format!("{path}: {} exports\n", exports.len());
                 for e in &exports {
@@ -981,7 +985,7 @@ impl VectServer {
                     ))
                 } else {
                     let names: BTreeMap<u64, String> =
-                        image.exports().into_iter().map(|e| (e.addr, e.name)).collect();
+                        image.exports_slice().iter().map(|e| (e.addr, e.name.clone())).collect();
                     let text = vect_print::functions(&path, image.bits(), image.base(), &page);
                     let items = page
                         .into_iter()

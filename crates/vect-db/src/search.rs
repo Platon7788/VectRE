@@ -149,12 +149,12 @@ fn search_name(
     }
     // `functions` уже по возрастанию.
     let starts: &[u64] = found;
-    for e in parsed.exports() {
-        let label = export_search_label(&e);
+    for e in parsed.exports_slice() {
+        let label = export_search_label(e);
         let preview = if label.to_ascii_lowercase().contains(&needle) {
             label
         } else if e.name.to_ascii_lowercase().contains(&needle) {
-            e.name
+            e.name.clone()
         } else {
             continue;
         };
