@@ -13,6 +13,7 @@ use petgraph::algo::dominators::simple_fast;
 use petgraph::graph::DiGraph;
 use petgraph::visit::Reversed;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
 
 use crate::Partial;
@@ -397,28 +398,29 @@ fn havlak(high: &HighFunc, overlay: &Overlay) -> Vec<Loop> {
     let Some(&ei) = ix.get(&entry) else {
         return Vec::new();
     };
-    fn dfs(
-        u: usize,
-        ids: &[BlockId],
-        ix: &FxHashMap<BlockId, usize>,
-        overlay: &Overlay,
-        number: &mut [i32],
-        last: &mut [i32],
-        counter: &mut i32,
-    ) {
-        number[u] = *counter;
-        *counter += 1;
-        let succs: Vec<BlockId> = overlay.succs(ids[u]).to_vec();
-        for s in succs {
-            if let Some(&v) = ix.get(&s)
+    // Прямая нумерация DFS стеком (узел, следующий преемник), не рекурсией:
+    // глубина DFS — длина пути в CFG, то есть вход (DEC-7). Порядок номеров
+    // тот же, что у рекурсивного обхода.
+    number[ei] = counter;
+    counter += 1;
+    let mut stack: Vec<(usize, usize)> = vec![(ei, 0)];
+    while let Some(top) = stack.last_mut() {
+        let (u, next) = *top;
+        let succs = overlay.succs(ids[u]);
+        if next < succs.len() {
+            top.1 += 1;
+            if let Some(&v) = ix.get(&succs[next])
                 && number[v] == 0
             {
-                dfs(v, ids, ix, overlay, number, last, counter);
+                number[v] = counter;
+                counter += 1;
+                stack.push((v, 0));
             }
+        } else {
+            last[u] = counter - 1;
+            stack.pop();
         }
-        last[u] = *counter - 1;
     }
-    dfs(ei, &ids, &ix, overlay, &mut number, &mut last, &mut counter);
 
     let is_anc = |w: usize, v: usize, number: &[i32], last: &[i32]| {
         number[w] > 0 && number[v] > 0 && number[w] <= number[v] && number[v] <= last[w]
@@ -510,6 +512,31 @@ enum LoopKind {
     Irreducible,
 }
 
+/// Шаг батута построителя: готовый регион или хвостовое продолжение.
+enum Step {
+    Done(RegionId),
+    Tail(Tail),
+}
+
+/// Хвостовое продолжение — всегда в тех же `stop`/`ctx`, что у шага.
+#[derive(Clone, Copy)]
+enum Tail {
+    /// Как [`Builder::arm`].
+    Arm(BlockId),
+    /// `loop_jump` или блок: хвост за `if`/`switch`.
+    Join(BlockId),
+    /// Как [`Builder::structure_from`] (без предела вложенности: цепочка).
+    From(BlockId),
+}
+
+/// Что доделать с хвостом, когда он готов.
+enum Fin {
+    /// `seq(parts ++ [хвост])`.
+    Seq(SmallVec<[RegionId; 4]>),
+    /// Метка блока на регион и снятие `in_progress`.
+    Block(BlockId),
+}
+
 struct SwitchShape {
     val: ExprId,
     chain: Vec<BlockId>,
@@ -537,6 +564,8 @@ struct Builder<'a> {
     ssa: Option<&'a SsaFunc>,
     code: Option<&'a dyn vect_analysis::CodeSource>,
     depth: u32,
+    /// Предел [`MAX_STRUCTURE_DEPTH`] уже назван в диагностиках.
+    depth_capped: bool,
     /// Определения переменных — лениво, только для вопросов диспетчера.
     var_defs: std::cell::OnceCell<VarDefs>,
 }
@@ -582,6 +611,7 @@ impl<'a> Builder<'a> {
             ssa,
             code,
             depth: 0,
+            depth_capped: false,
             var_defs: std::cell::OnceCell::new(),
         }
     }
@@ -611,7 +641,9 @@ impl<'a> Builder<'a> {
     }
 
     fn spend(&mut self, addr: u64) -> bool {
-        if self.diagnostics.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
+        // Исчерпание — у счётчика, не поиском по диагностикам (DEC-21):
+        // диагностика предела вложенности бюджет не тратит.
+        if self.meter.exhausted().is_some() {
             return false;
         }
         match self.meter.spend_ops(1) {
@@ -826,7 +858,23 @@ impl<'a> Builder<'a> {
         if stop.contains(&id) {
             return self.stopped_exit(id);
         }
-        if self.depth > 512 {
+        if self.depth > MAX_STRUCTURE_DEPTH {
+            // Хвост с `id` не разобран: в дереве он — Opaque, а блоки за ним
+            // структурирует обход остатка без привязки к корню (печать их
+            // не покажет). Это неполный ответ, не молчаливый: диагностика
+            // снимает `done` (DEC-3).
+            let start = self.block(id).start;
+            if !self.depth_capped {
+                self.depth_capped = true;
+                self.diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::BudgetExhausted,
+                    addr: start,
+                    message: format!(
+                        "структурирование: вложенность глубже {MAX_STRUCTURE_DEPTH} — хвост с \
+                         {start:#x} не разобран (Opaque)"
+                    ),
+                });
+            }
             let rid = self.intern(Region::Opaque {
                 blocks: vec![id],
                 reason: DiagnosticKind::BudgetExhausted,
@@ -835,17 +883,83 @@ impl<'a> Builder<'a> {
             return rid;
         }
         self.depth += 1;
-        let rid = self.structure_from_inner(id, stop, ctx);
+        let rid = self.drive(Step::Tail(Tail::From(id)), stop, ctx, Vec::new());
         self.depth -= 1;
         rid
     }
 
-    fn structure_from_inner(
+    /// Батут построителя (DEC-3): хвостовые продолжения (`seq([leaf, next])`,
+    /// хвост за `if`/циклом/`switch`) не углубляют стек Rust, а крутятся здесь
+    /// же; `pending` — что доделать с хвостом, когда он готов. Порядок
+    /// `intern` и побочных эффектов (метки, `in_progress`) тот же, что у
+    /// рекурсии: хвост строится после головы, `Seq` и метка — после хвоста.
+    /// Цепочка блоков любой длины больше не упирается в предел вложенности.
+    fn drive(
+        &mut self,
+        mut step: Step,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+        mut pending: Vec<Fin>,
+    ) -> RegionId {
+        let mut r = loop {
+            match step {
+                Step::Done(r) => break r,
+                Step::Tail(t) => step = self.step(t, stop, ctx, &mut pending),
+            }
+        };
+        while let Some(f) = pending.pop() {
+            r = match f {
+                Fin::Seq(parts) => self.seq(parts.into_iter().chain([r])),
+                Fin::Block(id) => {
+                    self.st.labels.insert(Self::label(id), r);
+                    self.in_progress.remove(&id);
+                    r
+                }
+            };
+        }
+        r
+    }
+
+    /// Один шаг батута: продолжение `t` в том же `stop`/`ctx`.
+    fn step(
+        &mut self,
+        t: Tail,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+        pending: &mut Vec<Fin>,
+    ) -> Step {
+        match t {
+            // То же, что `arm`, но переход в блок — шаг батута.
+            Tail::Arm(target) => {
+                if let Some(r) = self.loop_jump(target, ctx) {
+                    return Step::Done(r);
+                }
+                if stop.contains(&target) {
+                    return Step::Done(self.arm_stopped(target, stop, ctx));
+                }
+                self.step_from(target, stop, ctx, pending)
+            }
+            // Хвост за `if`/`switch`: `loop_jump` или блок.
+            Tail::Join(j) => match self.loop_jump(j, ctx) {
+                Some(r) => Step::Done(r),
+                None => self.step_from(j, stop, ctx, pending),
+            },
+            Tail::From(id) => self.step_from(id, stop, ctx, pending),
+        }
+    }
+
+    /// `structure_from` без рекурсии: цикл — [`Self::structure_loop`],
+    /// блок — [`Self::structure_block`] с отложенной меткой.
+    fn step_from(
         &mut self,
         id: BlockId,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
+        if stop.contains(&id) {
+            return Step::Done(self.stopped_exit(id));
+        }
         if let Some(li) = self.innermost.get(&id).copied()
             && self.loops[li].header == id
             && ctx.is_none_or(|c| c.idx != li)
@@ -855,14 +969,27 @@ impl<'a> Builder<'a> {
             let table_dispatcher = matches!(terminator(self.block(id)), Some(Stmt::Return { .. }))
                 && self.discover_switch(id).is_some();
             if !table_dispatcher {
-                return self.structure_loop(li, stop, ctx);
+                return self.structure_loop(li, stop, ctx, pending);
             }
         }
+        match self.enter_block(id) {
+            Some(r) => Step::Done(r),
+            None => {
+                pending.push(Fin::Block(id));
+                self.structure_block(id, stop, ctx, pending)
+            }
+        }
+    }
+
+    /// Вход в блок: выход функции, `goto` на блок в работе или Opaque по
+    /// бюджету — готовый регион; `None` — блок взят в работу (`in_progress`),
+    /// метку и снятие `in_progress` сделает [`Fin::Block`].
+    fn enter_block(&mut self, id: BlockId) -> Option<RegionId> {
         if let Some(r) = self.emit_exit(id) {
-            return r;
+            return Some(r);
         }
         if self.in_progress.contains(&id) {
-            return self.intern(Region::Goto(Self::label(id)));
+            return Some(self.intern(Region::Goto(Self::label(id))));
         }
         self.in_progress.insert(id);
         self.seen.insert(id);
@@ -874,12 +1001,9 @@ impl<'a> Builder<'a> {
             });
             self.st.labels.insert(Self::label(id), rid);
             self.in_progress.remove(&id);
-            return rid;
+            return Some(rid);
         }
-        let rid = self.structure_block(id, stop, ctx);
-        self.st.labels.insert(Self::label(id), rid);
-        self.in_progress.remove(&id);
-        rid
+        None
     }
 
     fn structure_loop(
@@ -887,7 +1011,8 @@ impl<'a> Builder<'a> {
         li: usize,
         stop: &FxHashSet<BlockId>,
         outer: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
         let header = self.loops[li].header;
         self.seen.insert(header);
         let after = self.loop_after(li);
@@ -949,11 +1074,16 @@ impl<'a> Builder<'a> {
             },
         };
         let after = after.or_else(|| self.latch_exit(li));
-        let rest = match after {
-            Some(a) => self.structure_from(a, stop, outer),
-            None => self.intern(Region::Seq(Vec::new())),
-        };
-        self.seq([loop_r, rest])
+        match after {
+            Some(a) => {
+                pending.push(Fin::Seq(smallvec::smallvec![loop_r]));
+                Step::Tail(Tail::From(a))
+            }
+            None => {
+                let rest = self.intern(Region::Seq(Vec::new()));
+                Step::Done(self.seq([loop_r, rest]))
+            }
+        }
     }
 
     fn structure_cfg(
@@ -965,28 +1095,12 @@ impl<'a> Builder<'a> {
         if stop.contains(&id) {
             return self.stopped_exit(id);
         }
-        if let Some(r) = self.emit_exit(id) {
+        if let Some(r) = self.enter_block(id) {
             return r;
         }
-        if self.in_progress.contains(&id) {
-            return self.intern(Region::Goto(Self::label(id)));
-        }
-        self.in_progress.insert(id);
-        self.seen.insert(id);
-        let start = self.block(id).start;
-        if !self.spend(start) {
-            let rid = self.intern(Region::Opaque {
-                blocks: vec![id],
-                reason: DiagnosticKind::BudgetExhausted,
-            });
-            self.st.labels.insert(Self::label(id), rid);
-            self.in_progress.remove(&id);
-            return rid;
-        }
-        let rid = self.structure_block(id, stop, ctx);
-        self.st.labels.insert(Self::label(id), rid);
-        self.in_progress.remove(&id);
-        rid
+        let mut pending = vec![Fin::Block(id)];
+        let step = self.structure_block(id, stop, ctx, &mut pending);
+        self.drive(step, stop, ctx, pending)
     }
 
     fn structure_block(
@@ -994,20 +1108,27 @@ impl<'a> Builder<'a> {
         id: BlockId,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
         if let Some(shape) = self.discover_switch(id) {
             let leaf = self.leaf_always(id);
-            return self.emit_switch(id, Some(leaf), shape, stop, ctx);
+            return self.emit_switch(id, Some(leaf), shape, stop, ctx, pending);
         }
         if self.has_null_store(id) {
-            return self.emit_trap_opaque(id, DiagnosticKind::ExceptionFlow, stop, ctx);
+            return self.emit_trap_opaque(id, DiagnosticKind::ExceptionFlow, stop, ctx, pending);
         }
         if self.has_unresolved_callind(id) {
-            return self.emit_trap_opaque(id, DiagnosticKind::IndirectUnresolved, stop, ctx);
+            return self.emit_trap_opaque(
+                id,
+                DiagnosticKind::IndirectUnresolved,
+                stop,
+                ctx,
+                pending,
+            );
         }
         let leaf = self.leaf_always(id);
         let term = terminator(self.block(id)).cloned();
-        match term {
+        Step::Done(match term {
             Some(Stmt::Return { val, .. }) => {
                 let ret = self.intern(Region::Return { val });
                 self.seq([leaf, ret])
@@ -1015,7 +1136,7 @@ impl<'a> Builder<'a> {
             Some(Stmt::Branch { cond, taken, fall, leave, .. }) => {
                 if let Some(addr) = leave {
                     let leave_r = self.leave_region(id, addr);
-                    return match (cond, fall) {
+                    return Step::Done(match (cond, fall) {
                         (Some(c), Some(f)) => {
                             let els = self.arm(f, stop, ctx);
                             let iff =
@@ -1027,13 +1148,13 @@ impl<'a> Builder<'a> {
                             self.seq([leaf, iff])
                         }
                         _ => self.seq([leaf, leave_r]),
-                    };
+                    });
                 }
                 let taken = follow(self.high, taken);
                 let fall = fall.map(|f| follow(self.high, f));
                 match (cond, fall) {
                     (Some(c), Some(f)) if self.overlay.succs(id).len() > 1 => {
-                        self.structure_if(id, c, taken, f, stop, ctx)
+                        return self.structure_if(id, c, taken, f, stop, ctx, pending);
                     }
                     (Some(c), None) => {
                         let then_r = self.arm(taken, stop, ctx);
@@ -1041,8 +1162,8 @@ impl<'a> Builder<'a> {
                         self.seq([leaf, iff])
                     }
                     _ => {
-                        let next = self.arm(taken, stop, ctx);
-                        self.seq([leaf, next])
+                        pending.push(Fin::Seq(smallvec::smallvec![leaf]));
+                        return Step::Tail(Tail::Arm(taken));
                     }
                 }
             }
@@ -1050,13 +1171,13 @@ impl<'a> Builder<'a> {
                 let succs = self.overlay.succs(id).to_vec();
                 match succs.len() {
                     1 => {
-                        let next = self.arm(succs[0], stop, ctx);
-                        self.seq([leaf, next])
+                        pending.push(Fin::Seq(smallvec::smallvec![leaf]));
+                        return Step::Tail(Tail::Arm(succs[0]));
                     }
                     _ => leaf,
                 }
             }
-        }
+        })
     }
 
     fn structure_if(
@@ -1067,12 +1188,13 @@ impl<'a> Builder<'a> {
         fall: BlockId,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
         // Cond-only blocks have no non-terminal stmts, but eval still needs
         // the Leaf so φ refresh happens at this block (High does it too).
         let leaf = self.leaf_always(id);
         if self.is_do_while_latch(id, ctx) {
-            return leaf;
+            return Step::Done(leaf);
         }
         let join = self.join_of(id, stop, ctx);
         let mut arm_stop = stop.clone();
@@ -1083,7 +1205,7 @@ impl<'a> Builder<'a> {
         let els_r = self.arm(fall, &arm_stop, ctx);
         let els = if self.is_nop(els_r) { None } else { Some(els_r) };
         let iff = self.intern(Region::If { cond, then: then_r, els });
-        self.finish_ctrl(Some(leaf), iff, join, stop, ctx)
+        self.finish_ctrl(Some(leaf), iff, join, stop, pending)
     }
 
     fn finish_ctrl(
@@ -1092,19 +1214,18 @@ impl<'a> Builder<'a> {
         inner: RegionId,
         join: Option<BlockId>,
         stop: &FxHashSet<BlockId>,
-        ctx: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
         let head = match leaf {
             Some(l) => self.seq([l, inner]),
             None => inner,
         };
         match join {
             Some(j) if !stop.contains(&j) => {
-                let rest =
-                    self.loop_jump(j, ctx).unwrap_or_else(|| self.structure_from(j, stop, ctx));
-                self.seq([head, rest])
+                pending.push(Fin::Seq(smallvec::smallvec![head]));
+                Step::Tail(Tail::Join(j))
             }
-            _ => head,
+            _ => Step::Done(head),
         }
     }
 
@@ -1151,22 +1272,33 @@ impl<'a> Builder<'a> {
             return r;
         }
         if stop.contains(&target) {
-            if let Some(&rid) = self.st.labels.get(&Self::label(target))
-                && region_stops(&self.st, rid)
-            {
-                return rid;
-            }
-            if let Some(r) = self.emit_exit(target) {
-                return r;
-            }
-            if let Some(ctx) = ctx
-                && self.is_enclosing_exit(target, ctx)
-            {
-                return self.enclosing_goto(target, stop, ctx);
-            }
-            return self.intern(Region::Seq(Vec::new()));
+            return self.arm_stopped(target, stop, ctx);
         }
         self.structure_from(target, stop, ctx)
+    }
+
+    /// Рука в блок из `stop`: переиспользовать уже выходящий регион, выход
+    /// функции, `goto` за объемлющий цикл или пусто.
+    fn arm_stopped(
+        &mut self,
+        target: BlockId,
+        stop: &FxHashSet<BlockId>,
+        ctx: Option<LoopCtx>,
+    ) -> RegionId {
+        if let Some(&rid) = self.st.labels.get(&Self::label(target))
+            && region_stops(&self.st, rid)
+        {
+            return rid;
+        }
+        if let Some(r) = self.emit_exit(target) {
+            return r;
+        }
+        if let Some(ctx) = ctx
+            && self.is_enclosing_exit(target, ctx)
+        {
+            return self.enclosing_goto(target, stop, ctx);
+        }
+        self.intern(Region::Seq(Vec::new()))
     }
 
     /// Stop-set target: `Return`/`leave` instead of empty Seq (`Exit` vs High `Left`).
@@ -1464,24 +1596,29 @@ impl<'a> Builder<'a> {
 
     fn case_epilogue_rec(
         &self,
-        body: BlockId,
+        mut body: BlockId,
         table: BlockId,
         seen: &mut FxHashSet<BlockId>,
     ) -> bool {
-        if body == table || !seen.insert(body) {
-            return false;
-        }
-        let ss = self.overlay.succs(body);
-        if ss.contains(&table) {
-            return false;
-        }
-        match ss {
-            [] => true,
-            [s] => {
-                matches!(terminator(self.block(*s)), Some(Stmt::Return { .. }))
-                    || self.case_epilogue_rec(*s, table, seen)
+        // Цепочка единственных преемников — петлёй: её длина — вход.
+        loop {
+            if body == table || !seen.insert(body) {
+                return false;
             }
-            _ => false,
+            let ss = self.overlay.succs(body);
+            if ss.contains(&table) {
+                return false;
+            }
+            match ss {
+                [] => return true,
+                [s] => {
+                    if matches!(terminator(self.block(*s)), Some(Stmt::Return { .. })) {
+                        return true;
+                    }
+                    body = *s;
+                }
+                _ => return false,
+            }
         }
     }
 
@@ -1538,7 +1675,8 @@ impl<'a> Builder<'a> {
         mut shape: SwitchShape,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
         for &c in &shape.chain {
             self.seen.insert(c);
             self.in_progress.remove(&c);
@@ -1694,10 +1832,10 @@ impl<'a> Builder<'a> {
             && !stop.contains(&j)
         {
             // Loop header as join is Continue, not a recursive Goto (extra latch).
-            let rest = self.loop_jump(j, ctx).unwrap_or_else(|| self.structure_from(j, stop, ctx));
-            parts.push(rest);
+            pending.push(Fin::Seq(parts.into()));
+            return Step::Tail(Tail::Join(j));
         }
-        self.seq(parts)
+        Step::Done(self.seq(parts))
     }
 
     fn with_prefix(&mut self, prefix: &[BlockId], body: RegionId) -> RegionId {
@@ -1822,14 +1960,15 @@ impl<'a> Builder<'a> {
         kind: DiagnosticKind,
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
-    ) -> RegionId {
+        pending: &mut Vec<Fin>,
+    ) -> Step {
         self.note(kind.clone(), self.block(id).start);
         let opaque = self.intern(Region::Opaque { blocks: vec![id], reason: kind });
-        match terminator(self.block(id)).cloned() {
+        Step::Done(match terminator(self.block(id)).cloned() {
             Some(Stmt::Return { .. }) => opaque,
             Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => {
-                let next = self.arm(follow(self.high, taken), stop, ctx);
-                self.seq([opaque, next])
+                pending.push(Fin::Seq(smallvec::smallvec![opaque]));
+                return Step::Tail(Tail::Arm(follow(self.high, taken)));
             }
             Some(Stmt::Branch { cond: None, leave: Some(addr), .. }) => {
                 let leave_r = self.leave_region(id, addr);
@@ -1848,13 +1987,13 @@ impl<'a> Builder<'a> {
                 let succs = self.overlay.succs(id).to_vec();
                 match succs.as_slice() {
                     [s] => {
-                        let next = self.arm(*s, stop, ctx);
-                        self.seq([opaque, next])
+                        pending.push(Fin::Seq(smallvec::smallvec![opaque]));
+                        return Step::Tail(Tail::Arm(*s));
                     }
                     _ => opaque,
                 }
             }
-        }
+        })
     }
 
     fn dispatcher_kind(
@@ -2157,6 +2296,10 @@ fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
 
 const MAX_SWITCH_SLOTS: usize = 1024;
 
+/// Предел рекурсии построителя по вложенности (цепочка блоков тоже
+/// вкладывается: `Seq[leaf, хвост]`). Глубже — Opaque и диагностика.
+const MAX_STRUCTURE_DEPTH: u32 = 512;
+
 enum CmpKind {
     Eq { base: ExprId, value: i64, raw: ExprId },
     Ne { base: ExprId, value: i64, raw: ExprId },
@@ -2452,21 +2595,30 @@ fn arm_from_vals(vals: &[i64]) -> SwitchArm {
     }
 }
 
-fn region_stops(st: &Structured, id: RegionId) -> bool {
-    match st.region(id) {
-        Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_) => true,
-        Region::Seq(xs) => xs.last().is_some_and(|&l| region_stops(st, l)),
-        _ => false,
+/// Последний не-`Seq` регион цепочки `Seq[…, Seq[…, x]]` — петлёй, не
+/// рекурсией (цепочка блоков любой длины). Пустой `Seq` — `None`.
+fn seq_tail(st: &Structured, mut id: RegionId) -> Option<&Region> {
+    loop {
+        match st.region(id) {
+            Region::Seq(xs) => id = *xs.last()?,
+            r => return Some(r),
+        }
     }
+}
+
+fn region_stops(st: &Structured, id: RegionId) -> bool {
+    matches!(
+        seq_tail(st, id),
+        Some(Region::Return { .. } | Region::Break | Region::Continue | Region::Goto(_))
+    )
 }
 
 /// Arm ends the function (`Return`/`Goto`), not just the `switch` (`Break`).
 fn region_exits_fn(st: &Structured, id: RegionId) -> bool {
-    match st.region(id) {
-        Region::Return { .. } | Region::Goto(_) | Region::Opaque { .. } => true,
-        Region::Seq(xs) => xs.last().is_some_and(|&l| region_exits_fn(st, l)),
-        _ => false,
-    }
+    matches!(
+        seq_tail(st, id),
+        Some(Region::Return { .. } | Region::Goto(_) | Region::Opaque { .. })
+    )
 }
 
 fn read_u32(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u32> {

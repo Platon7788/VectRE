@@ -105,6 +105,12 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
+    /// Сколько передач уже потрачено — для [`crate::eval_structure`]:
+    /// итерация цикла, не потратившая ничего, платит сама.
+    pub(crate) fn spent(&self) -> usize {
+        self.spent
+    }
+
     pub(crate) fn burn(&mut self) -> Result<(), InterpError> {
         if self.spent == FUEL {
             return Err(InterpError::OutOfFuel { fuel: FUEL });
@@ -208,6 +214,7 @@ impl<'a> Eval<'a> {
             if !allowed.contains(&dest) {
                 return Ok(None);
             }
+            let from = self.high.blocks[bi].start;
             cur = match self.resolve(self.block(dest).start, exit)? {
                 Dest::Block(id) => {
                     if !allowed.contains(&id) {
@@ -217,6 +224,7 @@ impl<'a> Eval<'a> {
                 }
                 Dest::Stop(s) => return Ok(Some(s)),
             };
+            self.burn_backward_fall(&stmts, from, cur)?;
         }
     }
 
@@ -298,6 +306,7 @@ impl<'a> Eval<'a> {
                 Some(id) => Dest::Block(id),
                 None => self.resolve(end, exit)?,
             };
+            let from = self.high.blocks[bi].start;
             cur = match dest {
                 Dest::Block(b) => {
                     let start = self.block(b).start;
@@ -308,7 +317,25 @@ impl<'a> Eval<'a> {
                 }
                 Dest::Stop(s) => return Ok(s),
             };
+            self.burn_backward_fall(&stmts, from, cur)?;
         }
+    }
+
+    /// Проход в блок без единого управляющего оператора (передачи не было,
+    /// топливо не тратилось) — назад или на месте (`start` не больше, чем у
+    /// текущего блока) платит одну передачу. Так не зависает High, чей
+    /// «проход» замкнут в кольцо (переписанный деобфускатором или собранный
+    /// руками), а обычный проход вперёд, как и раньше, бесплатен (DEC-13).
+    fn burn_backward_fall(
+        &mut self,
+        stmts: &[Stmt],
+        from: u64,
+        to: BlockId,
+    ) -> Result<(), InterpError> {
+        if !stmts.iter().any(is_control) && self.block(to).start <= from {
+            self.burn()?;
+        }
+        Ok(())
     }
 
     /// Цель `Return` — переход, если это начало преемника текущего блока

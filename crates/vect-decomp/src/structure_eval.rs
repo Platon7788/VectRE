@@ -107,30 +107,86 @@ impl Walker<'_, '_> {
         self.seq_loop(ids, j, Some(target))
     }
 
+    /// Исполнить `ids` с `i`. Последний ребёнок-`Seq` (цепочка блоков —
+    /// `Seq[leaf, Seq[leaf, …]]`) идёт кадром на явном стеке, а не
+    /// рекурсией: глубина рекурсии не равна длине цепочки (DEC-3). Поток,
+    /// которым кончился вложенный кадр, разбирается объемлющим так же, как
+    /// ответ `region` его последнего ребёнка.
     fn seq_loop(
         &mut self,
         ids: &[RegionId],
-        mut i: usize,
-        mut enter: Option<RegionId>,
+        i: usize,
+        enter: Option<RegionId>,
     ) -> Result<Flow, InterpError> {
-        while i < ids.len() {
-            let flow = match enter.take() {
-                Some(target) if ids[i] != target => self.region_from(ids[i], target)?,
-                _ => self.region(ids[i])?,
+        struct Frame {
+            ids: Vec<RegionId>,
+            i: usize,
+            enter: Option<RegionId>,
+        }
+        let st = self.st;
+        let mut stack = vec![Frame { ids: ids.to_vec(), i, enter }];
+        let mut ret: Option<Flow> = None;
+        loop {
+            let Some(top) = stack.last_mut() else {
+                return Ok(ret.unwrap_or(Flow::Fall));
+            };
+            let flow = match ret.take() {
+                Some(f) => f,
+                None => {
+                    if top.i >= top.ids.len() {
+                        stack.pop();
+                        ret = Some(Flow::Fall);
+                        continue;
+                    }
+                    let cur = top.ids[top.i];
+                    let last = top.i + 1 == top.ids.len();
+                    match top.enter.take() {
+                        Some(target) if cur != target => match st.region(cur) {
+                            Region::Seq(child) if last => {
+                                match child.iter().position(|&r| self.contains(r, target)) {
+                                    Some(j) => {
+                                        let ids = child.clone();
+                                        stack.push(Frame { ids, i: j, enter: Some(target) });
+                                        continue;
+                                    }
+                                    None => Flow::Goto(target),
+                                }
+                            }
+                            _ => self.region_from(cur, target)?,
+                        },
+                        _ => match st.region(cur) {
+                            Region::Seq(child) if last => {
+                                let ids = child.clone();
+                                stack.push(Frame { ids, i: 0, enter: None });
+                                continue;
+                            }
+                            _ => self.region(cur)?,
+                        },
+                    }
+                }
+            };
+            let Some(top) = stack.last_mut() else {
+                return Ok(flow);
             };
             match flow {
-                Flow::Fall => i += 1,
-                Flow::Goto(target) => match self.seq_index(ids, target) {
+                Flow::Fall => top.i += 1,
+                Flow::Goto(target) => match self.seq_index(&top.ids, target) {
                     Some((j, nested)) => {
-                        i = j;
-                        enter = nested.then_some(target);
+                        let top = stack.last_mut().expect("frame");
+                        top.i = j;
+                        top.enter = nested.then_some(target);
                     }
-                    None => return Ok(Flow::Goto(target)),
+                    None => {
+                        stack.pop();
+                        ret = Some(Flow::Goto(target));
+                    }
                 },
-                other => return Ok(other),
+                other => {
+                    stack.pop();
+                    ret = Some(other);
+                }
             }
         }
-        Ok(Flow::Fall)
     }
 
     fn seq_index(&self, ids: &[RegionId], target: RegionId) -> Option<(usize, bool)> {
@@ -140,24 +196,31 @@ impl Walker<'_, '_> {
         ids.iter().position(|&r| self.contains(r, target)).map(|j| (j, true))
     }
 
+    /// Лежит ли `target` в поддереве `id`. Стеком, не рекурсией: глубина
+    /// дерева — длина цепочки блоков.
     fn contains(&self, id: RegionId, target: RegionId) -> bool {
-        if id == target {
-            return true;
-        }
-        match self.st.region(id) {
-            Region::Seq(ids) => ids.iter().any(|&c| self.contains(c, target)),
-            Region::If { then, els, .. } => {
-                self.contains(*then, target) || els.is_some_and(|e| self.contains(e, target))
+        let mut stack = vec![id];
+        while let Some(r) = stack.pop() {
+            if r == target {
+                return true;
             }
-            Region::While { body, .. }
-            | Region::DoWhile { body, .. }
-            | Region::For { body, .. } => self.contains(*body, target),
-            Region::Switch { cases, default, .. } => {
-                cases.iter().any(|(_, b)| self.contains(*b, target))
-                    || default.is_some_and(|d| self.contains(d, target))
+            match self.st.region(r) {
+                Region::Seq(ids) => stack.extend(ids.iter().copied()),
+                Region::If { then, els, .. } => {
+                    stack.push(*then);
+                    stack.extend(*els);
+                }
+                Region::While { body, .. }
+                | Region::DoWhile { body, .. }
+                | Region::For { body, .. } => stack.push(*body),
+                Region::Switch { cases, default, .. } => {
+                    stack.extend(cases.iter().map(|(_, b)| *b));
+                    stack.extend(*default);
+                }
+                _ => {}
             }
-            _ => false,
         }
+        false
     }
 
     /// Продолжить с метки: каждый объемлющий Seq — после ребёнка, в котором она.
@@ -230,12 +293,13 @@ impl Walker<'_, '_> {
     fn eval_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
         self.loops += 1;
         let flow = loop {
+            let before = self.ev.spent();
             self.burn_loop(cond)?;
             if self.ev.eval_expr(cond)?.0 == 0 {
                 break Ok(Flow::Fall);
             }
             match self.region(body)? {
-                Flow::Fall | Flow::Continue => {}
+                Flow::Fall | Flow::Continue => self.burn_if_idle(before)?,
                 Flow::Break => break Ok(Flow::Fall),
                 other => break Ok(other),
             }
@@ -247,6 +311,7 @@ impl Walker<'_, '_> {
     fn eval_do_while(&mut self, cond: ExprId, body: RegionId) -> Result<Flow, InterpError> {
         self.loops += 1;
         let flow = loop {
+            let before = self.ev.spent();
             self.burn_loop(cond)?;
             match self.region(body)? {
                 Flow::Fall | Flow::Continue => {}
@@ -256,6 +321,7 @@ impl Walker<'_, '_> {
             if self.ev.eval_expr(cond)?.0 == 0 {
                 break Ok(Flow::Fall);
             }
+            self.burn_if_idle(before)?;
         };
         self.loops -= 1;
         flow
@@ -273,6 +339,7 @@ impl Walker<'_, '_> {
         }
         self.loops += 1;
         let flow = loop {
+            let before = self.ev.spent();
             self.burn_loop(cond)?;
             if self.ev.eval_expr(cond)?.0 == 0 {
                 break Ok(Flow::Fall);
@@ -285,9 +352,19 @@ impl Walker<'_, '_> {
             if let Some(e) = step {
                 let _ = self.ev.eval_expr(e)?;
             }
+            self.burn_if_idle(before)?;
         };
         self.loops -= 1;
         flow
+    }
+
+    /// Итерация цикла, которая не потратила топлива (`while (1) { leaf;
+    /// continue; }`: условие — константа, в теле нет ни `If`, ни вызова), всё
+    /// равно тратит одну передачу. Иначе такой цикл крутится вечно, а оракул
+    /// ждёт `OutOfFuel` (DEC-13). Итерация, что уже жгла топливо, не платит
+    /// дважды — счёт топлива на обычных циклах прежний.
+    fn burn_if_idle(&mut self, before: usize) -> Result<(), InterpError> {
+        if self.ev.spent() == before { self.ev.burn() } else { Ok(()) }
     }
 
     /// `While(true)` / inverted `DoWhile(true)` is an encoding wrapper around

@@ -569,13 +569,23 @@ fn emit_frame_slots(p: &mut Printer, high: &HighFunc, st: &Structured, sig: &Sig
 }
 
 fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, indent: u32) {
+    // Цепочка блоков — это `Seq[leaf, Seq[leaf, …]]`: последний ребёнок `Seq`
+    // печатается в этом же кадре, иначе глубина рекурсии печати равна длине
+    // цепочки (DEC-3). Текст тот же: метки `Seq` — перед его детьми.
+    let mut id = id;
+    while let Region::Seq(ref ids) = *st.region(id) {
+        emit_labels(p, st, id, indent);
+        let Some((&last, init)) = ids.split_last() else {
+            return;
+        };
+        for &child in init {
+            emit_region(p, high, st, child, indent);
+        }
+        id = last;
+    }
     emit_labels(p, st, id, indent);
     match *st.region(id) {
-        Region::Seq(ref ids) => {
-            for &child in ids {
-                emit_region(p, high, st, child, indent);
-            }
-        }
+        Region::Seq(_) => {}
         Region::If { cond, then, els } => {
             p.indent(indent);
             let line = p.line;

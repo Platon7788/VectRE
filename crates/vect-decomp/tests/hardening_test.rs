@@ -22,8 +22,12 @@ use vect_ir::{BlockId, OpCode};
 const SMALL_STACK: usize = 512 * 1024;
 
 fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    on_stack(SMALL_STACK, f)
+}
+
+fn on_stack<T: Send + 'static>(size: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
-        .stack_size(SMALL_STACK)
+        .stack_size(size)
         .spawn(f)
         .expect("spawn")
         .join()
@@ -208,4 +212,172 @@ fn a_shared_subtree_dag_prints_within_the_node_cap() {
     });
     assert!(d.text.len() < 8 << 20, "text {} bytes", d.text.len());
     assert!(!d.diagnostics.is_empty());
+}
+
+/// DEC-13: `while (1) { leaf; continue; }` — условие константа, в теле ни
+/// `If`, ни вызова. Раньше итерация не тратила топлива, и оракул висел;
+/// теперь — `OutOfFuel`.
+#[test]
+fn an_idle_infinite_loop_runs_out_of_fuel_instead_of_hanging() {
+    use vect_analysis::oracle2::seed_machine;
+    use vect_decomp::eval_structure;
+    use vect_vir_interp::InterpError;
+    use vect_vir_interp::states::states;
+
+    let mut h = HighFunc::empty();
+    let v = h.intern_var("v0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let one = h.intern(ExprKind::Const { value: 1, size: 8 });
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x1000,
+        end: 0x1010,
+        succs: vec![id],
+        preds: vec![id],
+        stmts: vec![Stmt::Assign { dst: v, src: one, addr: 0x1000 }],
+    });
+    let mut st = Structured::empty();
+    let leaf = st.intern(Region::Leaf(id));
+    let cont = st.intern(Region::Continue);
+    let body = st.intern(Region::Seq(vec![leaf, cont]));
+    let root = st.intern(Region::While { cond: one, body });
+    st.root = Some(root);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut m = seed_machine(&states()[0], 64, None);
+        let _ = tx.send(eval_structure(&mut m, &st, &h, 0x1000, 0x2000));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("eval_structure must terminate (fuel), not hang");
+    assert!(matches!(got, Err(InterpError::OutOfFuel { .. })), "{got:?}");
+}
+
+/// Цепочка из `n` блоков: `v = k; goto next`, последний — `return`.
+fn block_chain(n: usize) -> HighFunc {
+    let mut h = HighFunc::empty();
+    let v = h.intern_var("v0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let mut ids = Vec::with_capacity(n);
+    let mut id = BlockId::after([]);
+    for _ in 0..n {
+        ids.push(id);
+        id = id.next();
+    }
+    h.entry = Some(ids[0]);
+    for (i, &id) in ids.iter().enumerate() {
+        let start = 0x10_0000 + 0x10 * i as u64;
+        let k = h.intern(ExprKind::Const { value: i as u64, size: 8 });
+        let mut stmts = vec![Stmt::Assign { dst: v, src: k, addr: start }];
+        let succs = if i + 1 < n {
+            stmts.push(Stmt::Branch {
+                cond: None,
+                taken: ids[i + 1],
+                fall: None,
+                leave: None,
+                addr: start + 8,
+            });
+            vec![ids[i + 1]]
+        } else {
+            stmts.push(Stmt::Return { val: None, addr: start + 8 });
+            vec![]
+        };
+        let preds = if i > 0 { vec![ids[i - 1]] } else { vec![] };
+        h.blocks.push(HighBlock { id, start, end: start + 0x10, succs, preds, stmts });
+    }
+    h
+}
+
+/// DEC-7 / DEC-3: 20 000 блоков подряд — Havlak DFS без рекурсии,
+/// построитель идёт по цепочке батутом (не стеком Rust), печать и оценка не
+/// падают. Раньше на 513-м блоке хвост молча становился Opaque.
+#[test]
+fn a_very_long_block_chain_structures_fully_without_recursion() {
+    let (done, opaque, text_len) = on_small_stack(|| {
+        let h = block_chain(20_000);
+        let p = build_structure(&h, None, None, budget());
+        let abi = Abi::for_bits(64);
+        let c = emit_c(&h, &p.value, &Signature::bottom(&abi), 0x10_0000, 64, None);
+        let opaque = p.value.regions.iter().any(|r| matches!(r, Region::Opaque { .. }));
+        (p.done, opaque, c.text.len())
+    });
+    assert!(done, "a chain is not nesting: the whole tree is built");
+    assert!(!opaque, "no Opaque tail");
+    assert!(text_len > 20_000 * 10);
+}
+
+/// Вложенность `if` в 3000 уровней: построитель упирается в предел и честно
+/// говорит об этом (`done == false`, `BudgetExhausted`), а не падает.
+#[test]
+fn a_very_deep_if_nest_is_partial_not_a_crash() {
+    // Настоящая вложенность рекурсивна (руки `if` — не хвост): предел
+    // [`MAX_STRUCTURE_DEPTH`] рассчитан на стек рабочего потока в release;
+    // debug-кадры в разы толще, поэтому здесь 8 МБ, как у главного потока.
+    let (done, has_diag) = on_stack(8 << 20, || {
+        let h = if_nest(3000);
+        let p = build_structure(&h, None, None, budget());
+        let abi = Abi::for_bits(64);
+        let _ = emit_c(&h, &p.value, &Signature::bottom(&abi), 0x10_0000, 64, None);
+        let has = p.diagnostics.iter().any(|d| {
+            d.kind == vect_decomp::DiagnosticKind::BudgetExhausted
+                && d.message.contains("вложенность")
+        });
+        (p.done, has)
+    });
+    assert!(!done, "a truncated tree must not claim done");
+    assert!(has_diag, "the depth cap must be named in diagnostics");
+}
+
+/// `n` вложенных `if`: блок i — `if (a0 == i) goto i+1; else goto exit`.
+fn if_nest(n: usize) -> HighFunc {
+    let mut h = HighFunc::empty();
+    let a0 =
+        h.intern_var("a0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Param { index: 0 });
+    let v = h.intern_var("v0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let pa = h.intern(ExprKind::Var(a0));
+    let mut ids = Vec::with_capacity(n + 1);
+    let mut id = BlockId::after([]);
+    for _ in 0..=n {
+        ids.push(id);
+        id = id.next();
+    }
+    let exit = ids[n];
+    h.entry = Some(ids[0]);
+    for i in 0..n {
+        let start = 0x10_0000 + 0x10 * i as u64;
+        let k = h.intern(ExprKind::Const { value: i as u64, size: 8 });
+        let c = h.intern(ExprKind::Op { code: OpCode::IntEqual, args: smallvec![pa, k], size: 1 });
+        let next = if i + 1 < n { ids[i + 1] } else { exit };
+        let stmts = vec![
+            Stmt::Assign { dst: v, src: k, addr: start },
+            Stmt::Branch {
+                cond: Some(c),
+                taken: next,
+                fall: Some(exit),
+                leave: None,
+                addr: start + 8,
+            },
+        ];
+        let succs = if next == exit { vec![exit] } else { vec![next, exit] };
+        let preds = if i > 0 { vec![ids[i - 1]] } else { vec![] };
+        h.blocks.push(HighBlock { id: ids[i], start, end: start + 0x10, succs, preds, stmts });
+    }
+    let start = 0x10_0000 + 0x10 * n as u64;
+    h.blocks.push(HighBlock {
+        id: exit,
+        start,
+        end: start + 0x10,
+        succs: vec![],
+        preds: ids[..n].to_vec(),
+        stmts: vec![Stmt::Return { val: None, addr: start }],
+    });
+    h
+}
+
+/// Короткая цепочка (под пределом) — полный ответ, без диагностик.
+#[test]
+fn a_short_block_chain_is_complete() {
+    let h = block_chain(100);
+    let p = build_structure(&h, None, None, budget());
+    assert!(p.done, "{:?}", p.diagnostics);
 }
