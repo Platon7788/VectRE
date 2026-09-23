@@ -323,6 +323,7 @@ pub enum Msg {
         rows: Vec<FunctionRow>,
     },
     /// Incremental function list while discovery / naming is still running.
+    /// `rows` — только строки, появившиеся после прошлой пачки (UI-C-5).
     FunctionsPartial {
         image_id: u64,
         #[allow(dead_code)]
@@ -1176,13 +1177,19 @@ fn handle_job(
                 let _ = msgs.send(Msg::Opened { image_id, bits, base, entry, dump_meta });
                 wake();
             };
+            // UI-C-5 (аудит 2026-09-23): только новые строки с прошлой
+            // пачки — раньше каждые 64 строки уходил весь накопленный список
+            // (O(n²) копий на 50k функций).
+            let sent = std::cell::Cell::new(0usize);
             let on_partial = |partial: &[FunctionRow]| {
+                let from = sent.get().min(partial.len());
+                sent.set(partial.len());
                 let _ = msgs.send(Msg::FunctionsPartial {
                     image_id,
                     bits: 0,
                     base: 0,
                     entry: None,
-                    rows: partial.to_vec(),
+                    rows: partial[from..].to_vec(),
                 });
                 wake();
             };

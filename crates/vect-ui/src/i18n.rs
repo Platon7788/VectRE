@@ -249,7 +249,6 @@ pub enum Key {
     SearchRun,
     SearchEmpty,
     SearchInRange,
-    SearchMoreResults,
     SampleOfferTitle,
     SampleOfferBody,
     SampleOfferAuto,
@@ -548,7 +547,6 @@ impl Key {
         Self::SearchRun,
         Self::SearchEmpty,
         Self::SearchInRange,
-        Self::SearchMoreResults,
         Self::SampleOfferTitle,
         Self::SampleOfferBody,
         Self::SampleOfferAuto,
@@ -887,7 +885,6 @@ impl Key {
             Self::SearchRun => ("Искать", "Search"),
             Self::SearchEmpty => ("Нет результатов", "No results"),
             Self::SearchInRange => ("Только в текущей функции", "Current function only"),
-            Self::SearchMoreResults => ("… и ещё {n}", "… and {n} more"),
             Self::SampleOfferTitle => ("Образ открыт", "Sample opened"),
             Self::SampleOfferBody => (
                 "Запустить автоанализ после загрузки функций, чтобы заполнить карту статуса?",
@@ -1114,7 +1111,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 259);
+        assert_eq!(Key::ALL.len(), 258);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

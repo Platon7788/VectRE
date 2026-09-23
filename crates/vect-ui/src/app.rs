@@ -1626,7 +1626,10 @@ impl App {
             ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
             ui.add_space(8.0);
             let mut clicked_hit: Option<crate::view::SearchHit> = None;
-            egui::ScrollArea::vertical().show(ui, |ui| match self.view.search() {
+            // UI-V-16 (аудит 2026-09-23): один `show_rows` без вложенной
+            // прокрутки и без потолка в 400 находок; без фильтра по диапазону
+            // — ни одной копии списка за кадр.
+            match self.view.search() {
                 None => {
                     ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
                 }
@@ -1637,53 +1640,48 @@ impl App {
                     ui.label(RichText::new(err).color(danger()));
                 }
                 Some(LoadState::Ready(hits)) => {
-                    let filtered: Vec<&crate::view::SearchHit> = hits
-                        .iter()
-                        .filter(|hit| {
-                            if !self.search_in_range {
-                                return true;
-                            }
-                            match range {
-                                Some((lo, hi)) => hit.addr >= lo && hit.addr < hi,
-                                None => true,
-                            }
-                        })
-                        .collect();
-                    if filtered.is_empty() {
+                    let in_range: Option<Vec<usize>> = match (self.search_in_range, range) {
+                        (true, Some((lo, hi))) => Some(
+                            hits.iter()
+                                .enumerate()
+                                .filter(|(_, hit)| hit.addr >= lo && hit.addr < hi)
+                                .map(|(i, _)| i)
+                                .collect(),
+                        ),
+                        _ => None,
+                    };
+                    let total = in_range.as_ref().map_or(hits.len(), Vec::len);
+                    if total == 0 {
                         ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
                     } else {
-                        let cap = filtered.len().min(400);
-                        egui::ScrollArea::vertical().show_rows(ui, 18.0, cap, |ui, row_range| {
-                            for i in row_range {
-                                let hit = filtered[i];
-                                let label = format!("{:#x}  {}", hit.addr, hit.preview);
-                                if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(label).monospace().size(12.0),
+                        egui::ScrollArea::vertical().auto_shrink([false, true]).show_rows(
+                            ui,
+                            18.0,
+                            total,
+                            |ui, row_range| {
+                                for i in row_range {
+                                    let at = in_range.as_ref().map_or(i, |idx| idx[i]);
+                                    let Some(hit) = hits.get(at) else {
+                                        continue;
+                                    };
+                                    let label = format!("{:#x}  {}", hit.addr, hit.preview);
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(label).monospace().size(12.0),
+                                            )
+                                            .sense(Sense::click()),
                                         )
-                                        .sense(Sense::click()),
-                                    )
-                                    .clicked()
-                                {
-                                    clicked_hit = Some((*hit).clone());
+                                        .clicked()
+                                    {
+                                        clicked_hit = Some(hit.clone());
+                                    }
                                 }
-                            }
-                        });
-                        if filtered.len() > cap {
-                            ui.label(
-                                RichText::new(
-                                    locale
-                                        .t(Key::SearchMoreResults)
-                                        .replace("{n}", &(filtered.len() - cap).to_string()),
-                                )
-                                .size(11.0)
-                                .color(muted()),
-                            );
-                        }
+                            },
+                        );
                     }
                 }
-            });
+            }
             if let Some(hit) = clicked_hit {
                 let _ = self.view.select_search_hit(&hit);
                 goto = Some(hit.addr);
@@ -1704,7 +1702,7 @@ impl App {
         let LoadState::Ready(rows) = self.view.functions_of(image_id)? else {
             return None;
         };
-        let idx = rows.iter().position(|r| r.rva == row.rva)?;
+        let idx = self.view.row_index(image_id, row.rva)?;
         let lo = row.addr;
         let hi = rows.get(idx + 1).map(|r| r.addr).unwrap_or(lo.saturating_add(0x10000));
         Some((lo, hi))
@@ -2181,12 +2179,7 @@ impl App {
         let Some(image_id) = self.view.current_tab() else {
             return;
         };
-        let best = match self.view.functions_of(image_id) {
-            Some(LoadState::Ready(rows)) => {
-                rows.iter().filter(|r| r.addr <= addr).max_by_key(|r| r.addr).map(|r| r.rva)
-            }
-            _ => None,
-        };
+        let best = self.view.row_containing(image_id, addr).map(|r| r.rva);
         if let Some(rva) = best {
             let _ = self.view.select_function(rva);
         }
@@ -2238,11 +2231,13 @@ impl App {
         }
         let sections = list
             .iter()
+            // UI-V-6: калибровка средней длины инструкции идёт только по
+            // исполняемым секциям — с `false` везде она не работала вовсе.
             .map(|s| DocSection {
                 name: s.name.clone(),
                 start: s.start,
                 end: s.end,
-                executable: false,
+                executable: s.executable,
             })
             .collect();
         // Заглушка несчитанного чанка — на языке интерфейса; виджет сам
@@ -2608,7 +2603,7 @@ impl App {
     /// Сколько функций образа имеют снимок Ready (light или full). Считается
     /// один раз на версию карты снимков — не на каждый кадр.
     fn analyzed_count(&mut self, image_id: u64) -> usize {
-        let version = self.view.snapshots_version();
+        let version = self.view.image_map_version(image_id);
         if let Some((id, v, n)) = self.analyzed_cache
             && id == image_id
             && v == version
@@ -3048,60 +3043,71 @@ impl App {
                         vec![NavSection { name: String::new(), start: lo, end: hi }]
                     }
                 };
-                let key = NavKey { image_id, width, version: self.view.snapshots_version() };
+                // UI-V-7: версия карты **этого** образа (автоанализ фоновой
+                // вкладки навигатор не трогает), пересборка — не чаще 4 Гц.
+                let key =
+                    NavKey { image_id, width, version: self.view.image_map_version(image_id) };
                 let view = &self.view;
-                let entry = self.nav_cache.get_or_build(key, &sections, &mut |map| {
-                    // Base pass: worst function status per column. Читаем
-                    // nav_status_of (D2-B4, LRU 2026-09-23), а не сам
-                    // snapshot — тот может быть эвиктнут; nav_status
-                    // переживает LRU и хранит `suspicious_kinds`
-                    // (маска Stage G: OpaquePredicate / Flattening /
-                    // VmDispatcher / IndirectUnresolved / Overlapping /
-                    // SelfModifying — навигатор красит Suspicious при
-                    // любом ненулевом бите).
-                    let statuses = map.column_statuses(rows.iter().map(|r| {
-                        let status = match view.nav_status_of(image_id, r.rva) {
-                            None => crate::analysis::MapStatus::Unknown,
-                            Some(bits) => match bits.kind {
-                                crate::view::NavStatusKind::Loading => {
-                                    crate::analysis::MapStatus::Loading
-                                }
-                                crate::view::NavStatusKind::Failed => {
-                                    crate::analysis::MapStatus::Failed
-                                }
-                                crate::view::NavStatusKind::Ready => {
-                                    if bits.suspicious_kinds != 0 {
-                                        crate::analysis::MapStatus::Suspicious
-                                    } else {
-                                        crate::analysis::MapStatus::Ready
+                let (entry, retry) = self.nav_cache.get_or_build_throttled(
+                    key,
+                    &sections,
+                    crate::navmap::NAV_REBUILD_MIN,
+                    &mut |map| {
+                        // Base pass: worst function status per column. Читаем
+                        // nav_status_of (D2-B4, LRU 2026-09-23), а не сам
+                        // snapshot — тот может быть эвиктнут; nav_status
+                        // переживает LRU и хранит `suspicious_kinds`
+                        // (маска Stage G: OpaquePredicate / Flattening /
+                        // VmDispatcher / IndirectUnresolved / Overlapping /
+                        // SelfModifying — навигатор красит Suspicious при
+                        // любом ненулевом бите).
+                        let statuses = map.column_statuses(rows.iter().map(|r| {
+                            let status = match view.nav_status_of(image_id, r.rva) {
+                                None => crate::analysis::MapStatus::Unknown,
+                                Some(bits) => match bits.kind {
+                                    crate::view::NavStatusKind::Loading => {
+                                        crate::analysis::MapStatus::Loading
                                     }
-                                }
-                            },
-                        };
-                        (r.addr, status)
-                    }));
-                    // Параллельный пас: OR масок suspicious_kinds по каждой
-                    // колонке. Только Ready-nav_status → накапливаем;
-                    // статусы других родов маску не читают (Failed / Loading
-                    // говорят сами за себя).
-                    let mut suspicious_kinds: Vec<u8> = vec![0; statuses.len()];
-                    for r in rows {
-                        if let Some(bits) = view.nav_status_of(image_id, r.rva)
-                            && matches!(bits.kind, crate::view::NavStatusKind::Ready)
-                            && bits.suspicious_kinds != 0
-                            && let Some(col) = map.column_of(r.addr)
-                            && let Some(slot) = suspicious_kinds.get_mut(col as usize)
-                        {
-                            *slot |= bits.suspicious_kinds;
+                                    crate::view::NavStatusKind::Failed => {
+                                        crate::analysis::MapStatus::Failed
+                                    }
+                                    crate::view::NavStatusKind::Ready => {
+                                        if bits.suspicious_kinds != 0 {
+                                            crate::analysis::MapStatus::Suspicious
+                                        } else {
+                                            crate::analysis::MapStatus::Ready
+                                        }
+                                    }
+                                },
+                            };
+                            (r.addr, status)
+                        }));
+                        // Параллельный пас: OR масок suspicious_kinds по каждой
+                        // колонке. Только Ready-nav_status → накапливаем;
+                        // статусы других родов маску не читают (Failed / Loading
+                        // говорят сами за себя).
+                        let mut suspicious_kinds: Vec<u8> = vec![0; statuses.len()];
+                        for r in rows {
+                            if let Some(bits) = view.nav_status_of(image_id, r.rva)
+                                && matches!(bits.kind, crate::view::NavStatusKind::Ready)
+                                && bits.suspicious_kinds != 0
+                                && let Some(col) = map.column_of(r.addr)
+                                && let Some(slot) = suspicious_kinds.get_mut(col as usize)
+                            {
+                                *slot |= bits.suspicious_kinds;
+                            }
                         }
-                    }
-                    // Packer / protector overlay больше не встраивается в
-                    // `statuses`: navigator paint красит magenta band как
-                    // независимый background-слой, чтобы Loading во время
-                    // autoanalyze не перекрывал сигнал packed-секции (см.
-                    // отчёт Grok 2026-09-22, `nav-r-clmods-auto.png`).
-                    (statuses, suspicious_kinds)
-                });
+                        // Packer / protector overlay больше не встраивается в
+                        // `statuses`: navigator paint красит magenta band как
+                        // независимый background-слой, чтобы Loading во время
+                        // autoanalyze не перекрывал сигнал packed-секции (см.
+                        // отчёт Grok 2026-09-22, `nav-r-clmods-auto.png`).
+                        (statuses, suspicious_kinds)
+                    },
+                );
+                if let Some(after) = retry {
+                    ui.ctx().request_repaint_after(after);
+                }
                 Some(entry)
             }
             _ => None,
@@ -3479,7 +3485,7 @@ impl App {
             Msg::FunctionsPartial { image_id, rows, .. } => {
                 // Live fill while discovery is still naming functions. The image
                 // is not in the worker's `opened` yet: no snapshots until `Functions`.
-                self.view.set_functions_partial(image_id, rows);
+                self.view.extend_functions_partial(image_id, rows);
                 // Новые имена — старый `Arc<BTreeMap>` протух: следующая
                 // `names_arc` пересоберёт из свежего `ViewState`.
                 self.invalidate_names_arc(image_id);

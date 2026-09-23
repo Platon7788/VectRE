@@ -110,7 +110,7 @@ impl ListingSource for DocSource<'_> {
     }
 
     fn line_arrows(&self, visible: &VisibleLines, out: &mut Vec<JumpArrow>) {
-        out.extend(self.doc.arrows_in(visible.lines.clone()));
+        self.doc.extend_arrows_in(visible.lines.clone(), out);
     }
 
     fn function_header_line(&self, line: usize) -> Option<usize> {

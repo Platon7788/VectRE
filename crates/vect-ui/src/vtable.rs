@@ -21,11 +21,35 @@ use crate::view::FunctionRow;
 /// Case-insensitive substring match (ASCII-aware, no per-row allocation beyond
 /// the needle).
 #[must_use]
+///
+/// UI-V-17 (аудит 2026-09-23): без аллокаций — раньше две строчные копии
+/// на каждую строку каждого кадра (50k функций × кадр). ASCII-регистр
+/// игнорируется, прочие байты сравниваются как есть (как и раньше).
 pub fn filter_matches(hay: &str, needle: &str) -> bool {
-    if needle.is_empty() {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
         return true;
     }
-    hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Фильтр по числу в нижнем hex без ведущих нулей (как `{:x}`), без
+/// `format!` на строку.
+pub fn hex_matches(value: impl Into<u64>, needle: &str) -> bool {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    let mut v: u64 = value.into();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = DIGITS[(v & 0xF) as usize];
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    let hex = std::str::from_utf8(&buf[i..]).unwrap_or_default();
+    filter_matches(hex, needle)
 }
 
 /// Lowercase the filter once per frame.
@@ -191,8 +215,8 @@ impl TableRow for FunctionRow {
     /// в таблице не показывается — по нему не ищут.
     fn matches(&self, needle: &str) -> bool {
         filter_matches(&self.name, needle)
-            || filter_matches(&format!("{:x}", self.addr), needle)
-            || filter_matches(&format!("{:x}", self.rva), needle)
+            || hex_matches(self.addr, needle)
+            || hex_matches(self.rva, needle)
     }
 
     /// Устойчивый ключ строки — адрес функции: разный у любых двух функций и
@@ -431,6 +455,21 @@ pub fn filter_bar(ui: &mut Ui, hint: &str, filter: &mut String) -> egui::Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UI-V-17: сравнение без аллокаций ведёт себя как прежнее
+    /// `to_ascii_lowercase().contains(...)`.
+    #[test]
+    fn filter_and_hex_matching_is_case_insensitive_and_alloc_free() {
+        assert!(filter_matches("CreateFileW", "filew"));
+        assert!(filter_matches("CreateFileW", "FILEW"));
+        assert!(filter_matches("anything", ""));
+        assert!(!filter_matches("ab", "abc"));
+        assert!(filter_matches("Строка", "рок"), "non-ASCII bytes compare as is");
+        assert!(hex_matches(0x1400_1000u64, "14001"));
+        assert!(hex_matches(0u64, "0"));
+        assert!(hex_matches(0xABCu32, "abc"));
+        assert!(!hex_matches(0x10u64, "010"), "no leading zeros, like {{:x}}");
+    }
 
     fn frow(name: &str, rva: u64) -> crate::view::FunctionRow {
         crate::view::FunctionRow::folded(0x1_4000_0000 + rva, 0x1_4000_0000, Some(name), None, None)

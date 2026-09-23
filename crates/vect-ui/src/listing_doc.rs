@@ -52,6 +52,9 @@ struct ChunkSpan {
     lines: u32,
 }
 
+/// Стрелки диапазона строк при версии документа (UI-V-14).
+type ArrowsCache = (u64, Range<usize>, Vec<JumpArrow>);
+
 /// Посчитанный чанк: строки, индексы заголовков функций (для
 /// [`ListingDoc::function_header_before`]) и переходы.
 #[derive(Debug, Clone)]
@@ -92,6 +95,10 @@ pub struct ListingDoc {
     /// Чанк, запрошенный до сброса (со старыми именами), приходит после
     /// него — по поколению его отличают и не вставляют.
     generation: u64,
+    /// UI-V-14 (аудит 2026-09-23): стрелки последнего запроса виджета —
+    /// `(version, диапазон строк)`. Виджет спрашивает их каждый кадр, а
+    /// пересчёт идёт по стрелкам всех 64 чанков.
+    arrows_cache: std::cell::RefCell<Option<ArrowsCache>>,
 }
 
 impl ListingDoc {
@@ -115,6 +122,7 @@ impl ListingDoc {
             pending,
             version: 1,
             generation: 0,
+            arrows_cache: std::cell::RefCell::new(None),
         };
         let mut key = doc.first_key();
         while let Some(k) = key {
@@ -409,6 +417,27 @@ impl ListingDoc {
     /// Стрелки переходов, хотя бы один конец которых попадает в `range`
     /// строк. Концы в несчитанных чанках отбрасываются вместе со стрелкой.
     pub fn arrows_in(&self, range: Range<usize>) -> Vec<JumpArrow> {
+        let mut out = Vec::new();
+        self.extend_arrows_in(range, &mut out);
+        out
+    }
+
+    /// То же, дописывая в `out`; повторный запрос того же диапазона при той
+    /// же версии документа берётся из кэша.
+    pub fn extend_arrows_in(&self, range: Range<usize>, out: &mut Vec<JumpArrow>) {
+        if let Some((v, r, arrows)) = &*self.arrows_cache.borrow()
+            && *v == self.version
+            && *r == range
+        {
+            out.extend_from_slice(arrows);
+            return;
+        }
+        let arrows = self.compute_arrows_in(range.clone());
+        out.extend_from_slice(&arrows);
+        *self.arrows_cache.borrow_mut() = Some((self.version, range, arrows));
+    }
+
+    fn compute_arrows_in(&self, range: Range<usize>) -> Vec<JumpArrow> {
         let touches = |span: &ChunkSpan| {
             span.first_line < range.end && span.first_line + span.lines as usize > range.start
         };

@@ -22,7 +22,7 @@ use egui_listing::{
 use crate::app::App;
 use crate::listing_doc::ListingDoc;
 use crate::listing_source::{DocSource, Xrefs};
-use crate::view::{LoadState, ViewStatus};
+use crate::view::ViewStatus;
 use crate::worker::Job;
 
 /// Размер моноширинного шрифта листинга — тот же, что был у старого вида и
@@ -242,12 +242,7 @@ impl App {
         if name.is_empty() || name == r.old.as_str() {
             return;
         }
-        let rva = match self.view.functions_of(image_id) {
-            Some(LoadState::Ready(rows)) => {
-                rows.iter().find(|f| f.addr == r.symbol.0).map(|f| f.rva)
-            }
-            _ => None,
-        };
+        let rva = self.view.row_at_addr(image_id, r.symbol.0).map(|f| f.rva);
         match rva {
             Some(rva) => self.apply_rename(image_id, rva, name),
             None => self.view.set_status(Some(ViewStatus::RenameLabelUnsupported)),

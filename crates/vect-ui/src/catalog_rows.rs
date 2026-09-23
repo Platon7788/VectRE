@@ -16,7 +16,7 @@ use crate::i18n::{Key, Locale};
 use crate::shell::va_digits;
 use crate::theme::accent;
 use crate::view::{ExportRow, ImportRow, StrRow, TypeRow};
-use crate::vtable::{cmp_ignore_ascii_case, dim_cell, filter_matches, hex_column};
+use crate::vtable::{cmp_ignore_ascii_case, dim_cell, filter_matches, hex_column, hex_matches};
 
 /// Колонки Импортов в новом порядке (первая — Имя, потому что
 /// `egui-vtree` рисует индент+треугольник у первой колонки).
@@ -295,7 +295,7 @@ fn build_arena(
             needle.is_empty()
                 || filter_matches(&r.name, needle)
                 || filter_matches(&r.library, needle)
-                || filter_matches(&format!("{:x}", r.iat_addr), needle)
+                || hex_matches(r.iat_addr, needle)
                 || r.ordinal.is_some_and(|o| o.to_string().contains(needle))
         })
         .map(|(i, _)| i)
@@ -431,7 +431,7 @@ impl TableRow for ExportTableRow<'_> {
     fn matches(&self, needle: &str) -> bool {
         let r = self.row;
         filter_matches(&r.name, needle)
-            || filter_matches(&format!("{:x}", r.addr), needle)
+            || hex_matches(r.addr, needle)
             || r.ordinal.to_string().contains(needle)
             || (r.is_entry && filter_matches(self.main_entry, needle))
     }
@@ -464,7 +464,7 @@ impl TableRow for TypeRow {
 
     /// `needle` — уже нормализован: имя или hex размер.
     fn matches(&self, needle: &str) -> bool {
-        filter_matches(&self.name, needle) || filter_matches(&format!("{:x}", self.size), needle)
+        filter_matches(&self.name, needle) || hex_matches(self.size, needle)
     }
 }
 
@@ -535,7 +535,7 @@ impl TableRow for StringsTableRow<'_> {
         let r = self.row;
         filter_matches(&r.text, needle)
             || filter_matches(&r.segment, needle)
-            || filter_matches(&format!("{:x}", r.addr), needle)
+            || hex_matches(r.addr, needle)
     }
 }
 

@@ -455,10 +455,12 @@ pub struct ViewState {
     /// ровно одну запись здесь. Full-снимки в LRU не входят (их немного,
     /// каждый — интерактивный клик пользователя, ценнее). Loading/Failed
     /// тоже не в LRU: Loading заменяется быстро, Failed мал (String).
-    snapshots_light_lru: VecDeque<(u64, u64)>,
+    snapshots_light_lru: LightLru,
     /// Растёт при любом изменении карты снимков или списков функций —
     /// навигатор пересчитывает статусы колонок только по ней, не на каждый кадр.
     snapshots_version: u64,
+    /// UI-V-7: та же версия, но на образ.
+    image_map_version: BTreeMap<u64, u64>,
     /// Версия строк функций на образ: растёт, когда меняется сам список
     /// (загрузка, частичный список, переименование, закрытие вкладки).
     /// Таблица Функций пересчитывает фильтр и сортировку только по ней —
@@ -512,6 +514,21 @@ impl ViewState {
         self.snapshots_version = self.snapshots_version.wrapping_add(1);
     }
 
+    /// Карта снимков / строк образа изменилась: глобальная версия и версия
+    /// образа (UI-V-7 — навигатор текущей вкладки не пересчитывается от
+    /// автоанализа фоновой).
+    fn touch_image_map(&mut self, image_id: u64) {
+        self.touch_map();
+        let v = self.image_map_version.entry(image_id).or_insert(0);
+        *v = v.wrapping_add(1);
+    }
+
+    /// Версия карты снимков и строк одного образа (см. [`Self::touch_image_map`]).
+    #[must_use]
+    pub fn image_map_version(&self, image_id: u64) -> u64 {
+        self.image_map_version.get(&image_id).copied().unwrap_or(0)
+    }
+
     /// Forcibly invalidate snapshot / navigator caches — used when the
     /// backing `.vectre` file was rewritten by another writer (e.g. an
     /// MCP tool running in a separate process). Every listing chunk,
@@ -526,6 +543,7 @@ impl ViewState {
         let ids: Vec<u64> = self.images.iter().map(|img| img.image_id).collect();
         for id in ids {
             self.touch_functions(id);
+            self.touch_image_map(id);
         }
         // D2-B4: nav_status живых снимков переписываем из них — их
         // состояние не меняется от внешнего reload (`.vectre` мог
@@ -587,7 +605,7 @@ impl ViewState {
         for &(image_id, rva) in &changed_keys {
             images.insert(image_id);
             if let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id)
-                && let Some(row) = rows.iter_mut().find(|r| r.rva == rva)
+                && let Some(row) = row_index_in(rows, rva).and_then(|i| rows.get_mut(i))
             {
                 row.name = match self.overlay.get(&(image_id, rva)) {
                     Some(name) => name.clone(),
@@ -605,6 +623,7 @@ impl ViewState {
         }
         for &image_id in &images {
             self.touch_functions(image_id);
+            self.touch_image_map(image_id);
         }
         if !images.is_empty() {
             self.touch_map();
@@ -794,7 +813,7 @@ impl ViewState {
         for k in keys {
             self.nav_status.remove(&k);
         }
-        self.snapshots_light_lru.retain(|(id, _)| *id != image_id);
+        self.snapshots_light_lru.forget_image(image_id);
         self.full_upgrade_pending.retain(|(id, _)| *id != image_id);
         // История ◀ ▶ не должна вести на образ, которого нет (или на
         // чужой образ с тем же id после смены проекта).
@@ -812,7 +831,7 @@ impl ViewState {
         self.exports.remove(&image_id);
         self.types.remove(&image_id);
         self.strings.remove(&image_id);
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
         self.touch_catalog(image_id);
     }
@@ -1046,7 +1065,7 @@ impl ViewState {
         let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
             return false;
         };
-        let Some(row) = rows.iter_mut().find(|r| r.rva == rva) else {
+        let Some(row) = row_index_in(rows, rva).and_then(|i| rows.get_mut(i)) else {
             return false;
         };
         row.name = name.to_string();
@@ -1055,9 +1074,9 @@ impl ViewState {
         // D2-B4: nav_status оставляем — переименование не меняет
         // фактический статус анализа функции (Ready как был, cusp-биты
         // те же). LRU-строку убираем, потому что светлый snapshot ушёл.
-        Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
+        self.snapshots_light_lru.remove((image_id, rva));
         self.full_upgrade_pending.remove(&(image_id, rva));
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
         true
     }
@@ -1079,7 +1098,7 @@ impl ViewState {
 
     pub fn set_functions_loading(&mut self, image_id: u64) {
         self.functions.insert(image_id, LoadState::Loading);
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
     }
 
@@ -1106,7 +1125,8 @@ impl ViewState {
             // Loading / Failed — таблицы нет, вставлять некуда.
             return false;
         };
-        if rows.iter().any(|r| r.addr == addr) {
+        let pos = rows.partition_point(|r| r.addr < addr);
+        if rows.get(pos).is_some_and(|r| r.addr == addr) {
             return false;
         }
         // Дефолтное «sub_ADDR» — как в IDA до присвоения имени. Overlay
@@ -1119,9 +1139,8 @@ impl ViewState {
         row.bits = bits;
         // Держим таблицу отсортированной по адресу — таблица Функций
         // ожидает это (иначе бинпоиск / сортировка виджета съедет).
-        let pos = rows.partition_point(|r| r.addr < addr);
         rows.insert(pos, row);
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
         true
     }
@@ -1133,11 +1152,12 @@ impl ViewState {
         let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
             return false;
         };
-        let Some(pos) = rows.iter().position(|r| r.addr == addr) else {
+        let pos = rows.partition_point(|r| r.addr < addr);
+        if rows.get(pos).is_none_or(|r| r.addr != addr) {
             return false;
-        };
+        }
         rows.remove(pos);
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
         true
     }
@@ -1148,6 +1168,21 @@ impl ViewState {
         self.functions_partial.insert(image_id);
         self.set_functions(image_id, rows, None);
         self.functions_partial.insert(image_id);
+    }
+
+    /// UI-C-5: дописать пачку строк к частичному списку (discovery идёт).
+    /// Первая пачка создаёт список; финальный `set_functions` заменит его.
+    pub fn extend_functions_partial(&mut self, image_id: u64, delta: Vec<FunctionRow>) {
+        if self.functions_final(image_id) {
+            // Финальный список уже здесь — запоздалая пачка его не портит.
+            return;
+        }
+        let mut rows = match self.functions.remove(&image_id) {
+            Some(LoadState::Ready(rows)) if self.functions_partial.contains(&image_id) => rows,
+            _ => Vec::new(),
+        };
+        rows.extend(delta);
+        self.set_functions_partial(image_id, rows);
     }
 
     pub fn set_functions(
@@ -1170,23 +1205,36 @@ impl ViewState {
                 row.bits = bits;
             }
         }
+        // UI-V-13: строки держатся отсортированными по адресу — поиск
+        // строки по RVA / адресу бинарный, а не проход 50k строк несколько
+        // раз за кадр. Уже отсортированный список сортируется за O(n).
+        if !rows.is_sorted_by_key(|r| r.addr) {
+            rows.sort_by_key(|r| r.addr);
+        }
         if self.functions_partial.remove(&image_id) {
             // Отказы, полученные пока образ ещё не был открыт у воркера, — не
             // приговор функции: слот освобождается и будет запрошен заново.
-            self.snapshots.retain(|&(id, _), state| {
-                !(id == image_id
-                    && matches!(state, LoadState::Failed(e) if e == "image is not loaded"))
-            });
+            // UI-V-19: только ключи этого образа (диапазон BTreeMap), не
+            // проход по снимкам всех вкладок.
+            let lo = (image_id, 0u64);
+            let hi = (image_id, u64::MAX);
+            let transient: Vec<(u64, u64)> = self
+                .snapshots
+                .range(lo..=hi)
+                .filter(|(_, st)| matches!(st, LoadState::Failed(e) if e == "image is not loaded"))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in &transient {
+                self.snapshots.remove(k);
+            }
             // D2-B4: у Failed('image is not loaded') был выставлен
             // nav_status=Failed — теперь слот вернулся в Unknown, чтобы
-            // навигатор не подсвечивал функцию красным зря. Сначала
-            // собираем ключи; retain + чтение self.snapshots — двойной
-            // борроу.
+            // навигатор не подсвечивал функцию красным зря.
             let stale: Vec<(u64, u64)> = self
                 .nav_status
-                .keys()
-                .copied()
-                .filter(|&(id, rva)| id == image_id && !self.snapshots.contains_key(&(id, rva)))
+                .range(lo..=hi)
+                .map(|(k, _)| *k)
+                .filter(|k| !self.snapshots.contains_key(k))
                 .collect();
             for k in stale {
                 self.nav_status.remove(&k);
@@ -1210,18 +1258,49 @@ impl ViewState {
             }
         }
         self.functions.insert(image_id, LoadState::Ready(rows));
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
     }
 
     pub fn set_functions_failed(&mut self, image_id: u64, err: impl Into<String>) {
         self.functions.insert(image_id, LoadState::Failed(err.into()));
-        self.touch_map();
+        self.touch_image_map(image_id);
         self.touch_functions(image_id);
     }
 
     pub fn functions_of(&self, image_id: u64) -> Option<&LoadState<Vec<FunctionRow>>> {
         self.functions.get(&image_id)
+    }
+
+    /// Готовые строки образа (отсортированы по адресу).
+    fn ready_rows(&self, image_id: u64) -> Option<&[FunctionRow]> {
+        match self.functions.get(&image_id)? {
+            LoadState::Ready(rows) => Some(rows),
+            _ => None,
+        }
+    }
+
+    /// UI-V-13: индекс строки функции по RVA — бинарный поиск (строки
+    /// отсортированы по адресу, RVA растёт вместе с ним).
+    #[must_use]
+    pub fn row_index(&self, image_id: u64, rva: u64) -> Option<usize> {
+        row_index_in(self.ready_rows(image_id)?, rva)
+    }
+
+    /// Строка функции, начинающейся ровно на `addr`.
+    #[must_use]
+    pub fn row_at_addr(&self, image_id: u64, addr: u64) -> Option<&FunctionRow> {
+        let rows = self.ready_rows(image_id)?;
+        let i = rows.partition_point(|r| r.addr < addr);
+        rows.get(i).filter(|r| r.addr == addr)
+    }
+
+    /// Функция, которой принадлежит `addr` (наибольший старт ≤ `addr`).
+    #[must_use]
+    pub fn row_containing(&self, image_id: u64, addr: u64) -> Option<&FunctionRow> {
+        let rows = self.ready_rows(image_id)?;
+        let i = rows.partition_point(|r| r.addr <= addr);
+        i.checked_sub(1).and_then(|i| rows.get(i))
     }
 
     /// Версия каталога образа (см. поле). `0`, пока каталог не запрашивали.
@@ -1348,10 +1427,7 @@ impl ViewState {
         let Some(image_id) = self.current_tab else {
             return false;
         };
-        let Some(LoadState::Ready(rows)) = self.functions.get(&image_id) else {
-            return false;
-        };
-        if !rows.iter().any(|row| row.rva == rva) {
+        if self.row_index(image_id, rva).is_none() {
             return false;
         }
         if self.current_rva.get(&image_id).copied() != Some(rva) {
@@ -1423,37 +1499,30 @@ impl ViewState {
 
     pub fn current_row(&self) -> Option<&FunctionRow> {
         let image_id = self.current_tab?;
-        let rva = self.current_rva.get(&image_id)?;
-        let LoadState::Ready(rows) = self.functions.get(&image_id)? else {
-            return None;
-        };
-        rows.iter().find(|row| row.rva == *rva)
+        let rva = *self.current_rva.get(&image_id)?;
+        let rows = self.ready_rows(image_id)?;
+        rows.get(row_index_in(rows, rva)?)
     }
 
     /// Previous / next function by VA around the current selection (not the whole image).
     pub fn neighbor_function_addrs(&self) -> (Option<u64>, Option<u64>) {
-        let Some(cur) = self.current_row() else {
+        // UI-V-13: строки уже по адресу — соседи по индексу, без
+        // сортировки копии всего списка на каждый снимок.
+        let (Some(image_id), Some(rva)) = (self.current_tab, self.current_rva()) else {
             return (None, None);
         };
-        let Some(LoadState::Ready(rows)) = self.current_functions() else {
+        let (Some(rows), Some(idx)) = (self.ready_rows(image_id), self.row_index(image_id, rva))
+        else {
             return (None, None);
         };
-        let mut ordered: Vec<&FunctionRow> = rows.iter().collect();
-        ordered.sort_by_key(|r| r.addr);
-        let Some(idx) = ordered.iter().position(|r| r.rva == cur.rva) else {
-            return (None, None);
-        };
-        let prev = idx.checked_sub(1).map(|i| ordered[i].addr);
-        let next = ordered.get(idx + 1).map(|r| r.addr);
+        let prev = idx.checked_sub(1).map(|i| rows[i].addr);
+        let next = rows.get(idx + 1).map(|r| r.addr);
         (prev, next)
     }
 
     /// Function that owns `addr` (largest start VA <= addr), if any.
     pub fn function_row_for_addr(&self, addr: u64) -> Option<&FunctionRow> {
-        let LoadState::Ready(rows) = self.current_functions()? else {
-            return None;
-        };
-        rows.iter().filter(|r| r.addr <= addr).max_by_key(|r| r.addr)
+        self.row_containing(self.current_tab?, addr)
     }
 
     pub fn set_snapshot_loading(&mut self, image_id: u64, rva: u64) {
@@ -1464,8 +1533,8 @@ impl ViewState {
         );
         // Loading выбивает предыдущий light Ready из LRU: цвет навигатора
         // временно уходит в Loading, снимок больше не нужен.
-        Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
-        self.touch_map();
+        self.snapshots_light_lru.remove((image_id, rva));
+        self.touch_image_map(image_id);
     }
 
     /// Снимок функции: карту снимков трогает, строки Функций — нет (их
@@ -1490,9 +1559,9 @@ impl ViewState {
         if is_light {
             // push_back с предварительным remove — LRU-инвариант: одна
             // запись на (image_id, rva).
-            Self::lru_touch(&mut self.snapshots_light_lru, (image_id, rva));
+            self.snapshots_light_lru.touch((image_id, rva));
             while self.snapshots_light_lru.len() > SNAPSHOTS_LIGHT_CAP {
-                if let Some(k) = self.snapshots_light_lru.pop_front() {
+                if let Some(k) = self.snapshots_light_lru.pop_oldest() {
                     // Инвариант ослабляется только для эвиктированной
                     // записи: nav_status остаётся Ready — цвет навигатора
                     // сохраняется, клик по функции честно перезапросит
@@ -1503,9 +1572,9 @@ impl ViewState {
         } else {
             // Full snapshot заменил light: убираем из LRU, чтобы full не
             // могли эвиктнуть (он не light — inconsistent, если бы попал).
-            Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
+            self.snapshots_light_lru.remove((image_id, rva));
         }
-        self.touch_map();
+        self.touch_image_map(image_id);
     }
 
     pub fn set_snapshot_failed(&mut self, image_id: u64, rva: u64, err: impl Into<String>) {
@@ -1515,8 +1584,8 @@ impl ViewState {
             (image_id, rva),
             NavStatusBits { kind: NavStatusKind::Failed, suspicious_kinds: 0 },
         );
-        Self::lru_remove(&mut self.snapshots_light_lru, (image_id, rva));
-        self.touch_map();
+        self.snapshots_light_lru.remove((image_id, rva));
+        self.touch_image_map(image_id);
     }
 
     /// Drop a Loading slot (stale interactive Snapshot after gen bump).
@@ -1526,7 +1595,7 @@ impl ViewState {
         if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Loading)) {
             self.snapshots.remove(&(image_id, rva));
             self.nav_status.remove(&(image_id, rva));
-            self.touch_map();
+            self.touch_image_map(image_id);
         }
     }
 
@@ -1547,19 +1616,6 @@ impl ViewState {
     #[cfg(test)]
     pub(crate) fn snapshots_light_lru_len(&self) -> usize {
         self.snapshots_light_lru.len()
-    }
-
-    #[inline]
-    fn lru_remove(lru: &mut VecDeque<(u64, u64)>, key: (u64, u64)) {
-        if let Some(pos) = lru.iter().position(|&k| k == key) {
-            lru.remove(pos);
-        }
-    }
-
-    #[inline]
-    fn lru_touch(lru: &mut VecDeque<(u64, u64)>, key: (u64, u64)) {
-        Self::lru_remove(lru, key);
-        lru.push_back(key);
     }
 
     pub fn current_snapshot(&self) -> Option<&LoadState<FunctionSnapshot>> {
@@ -1773,6 +1829,68 @@ impl ViewState {
     fn clear_sync(&mut self) {
         self.highlighted_listing_addrs.clear();
         self.highlighted_c_lines.clear();
+    }
+}
+
+/// Индекс строки с этим RVA в отсортированных по адресу строках образа.
+/// RVA = адрес − база растёт вместе с адресом (одна база на образ), поэтому
+/// поиск бинарный — и промах тоже O(log n), без прохода по 50k строк.
+fn row_index_in(rows: &[FunctionRow], rva: u64) -> Option<usize> {
+    let i = rows.partition_point(|r| r.rva < rva);
+    rows.get(i).filter(|r| r.rva == rva).map(|_| i)
+}
+
+/// UI-V-18 (аудит 2026-09-23): LRU light-снимков без линейного поиска.
+/// Раньше каждое касание / удаление искало ключ в `VecDeque` из 2000
+/// записей. Теперь очередь хранит `(ключ, штамп)`, а карта — текущий штамп
+/// ключа: удаление — снятие из карты, устаревшие записи очереди
+/// пропускаются при вытеснении и периодически вычищаются.
+#[derive(Debug, Clone, Default)]
+struct LightLru {
+    order: VecDeque<((u64, u64), u64)>,
+    live: std::collections::HashMap<(u64, u64), u64>,
+    next: u64,
+}
+
+impl LightLru {
+    fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    fn remove(&mut self, key: (u64, u64)) {
+        self.live.remove(&key);
+        self.compact();
+    }
+
+    fn touch(&mut self, key: (u64, u64)) {
+        self.next = self.next.wrapping_add(1);
+        self.live.insert(key, self.next);
+        self.order.push_back((key, self.next));
+        self.compact();
+    }
+
+    /// Самая давняя живая запись — снимается.
+    fn pop_oldest(&mut self) -> Option<(u64, u64)> {
+        while let Some((key, stamp)) = self.order.pop_front() {
+            if self.live.get(&key) == Some(&stamp) {
+                self.live.remove(&key);
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn forget_image(&mut self, image_id: u64) {
+        self.live.retain(|(id, _), _| *id != image_id);
+        self.compact();
+    }
+
+    /// Очередь не растёт без предела из-за устаревших записей.
+    fn compact(&mut self) {
+        if self.order.len() > 2 * self.live.len() + 64 {
+            let live = &self.live;
+            self.order.retain(|(key, stamp)| live.get(key) == Some(stamp));
+        }
     }
 }
 

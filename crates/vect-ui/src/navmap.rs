@@ -170,26 +170,61 @@ pub type StatusesWithKinds = (Vec<MapStatus>, Vec<u8>);
 pub struct NavCache {
     key: Option<NavKey>,
     entry: Option<NavEntry>,
+    built_at: Option<std::time::Instant>,
 }
+
+/// UI-V-7: не чаще этого навигатор пересобирается от новых снимков того же
+/// образа той же ширины — автоанализ бампает версию на каждый снимок.
+pub const NAV_REBUILD_MIN: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl NavCache {
     /// Вернуть кэш по ключу или собрать заново: `build` получает раскладку и
     /// отдаёт статусы колонок вместе с маской Suspicious-kind'ов (когда
     /// статус колонки — [`MapStatus::Suspicious`]).
+    #[cfg(test)]
     pub fn get_or_build(
         &mut self,
         key: NavKey,
         sections: &[NavSection],
         build: &mut dyn FnMut(&NavMap) -> StatusesWithKinds,
     ) -> &NavEntry {
-        if self.key != Some(key) || self.entry.is_none() {
+        self.get_or_build_throttled(key, sections, std::time::Duration::ZERO, build).0
+    }
+
+    /// То же, но пересборка из-за одной лишь новой версии (тот же образ и
+    /// ширина) — не чаще `min_interval`: до тех пор отдаётся прежний
+    /// навигатор и время, через которое стоит перерисовать кадр.
+    pub fn get_or_build_throttled(
+        &mut self,
+        key: NavKey,
+        sections: &[NavSection],
+        min_interval: std::time::Duration,
+        build: &mut dyn FnMut(&NavMap) -> StatusesWithKinds,
+    ) -> (&NavEntry, Option<std::time::Duration>) {
+        let now = std::time::Instant::now();
+        let mut retry = None;
+        let stale = self.key != Some(key) || self.entry.is_none();
+        let only_version = self.key.is_some_and(|k| {
+            k.image_id == key.image_id && k.width == key.width && k.version != key.version
+        });
+        let since = self.built_at.map(|t| now.saturating_duration_since(t));
+        let wait = match since {
+            Some(since) if only_version && self.entry.is_some() && since < min_interval => {
+                Some(min_interval - since)
+            }
+            _ => None,
+        };
+        if stale && wait.is_none() {
             let map = NavMap::new(sections.to_vec(), key.width);
             let (statuses, suspicious_kinds) = build(&map);
             debug_assert_eq!(statuses.len(), suspicious_kinds.len());
             self.entry = Some(NavEntry { map, statuses, suspicious_kinds });
             self.key = Some(key);
+            self.built_at = Some(now);
+        } else if stale {
+            retry = wait;
         }
-        self.entry.as_ref().expect("entry was just built")
+        (self.entry.as_ref().expect("entry was just built"), retry)
     }
 }
 
@@ -322,6 +357,34 @@ mod tests {
         );
         assert_eq!(entry.statuses.len(), 10);
         assert_eq!(entry.map.width(), 12);
+    }
+
+    /// UI-V-7: новая версия того же образа и ширины пересобирает не чаще
+    /// интервала — до тех пор старый навигатор и время до перерисовки;
+    /// другой образ / ширина — сразу.
+    #[test]
+    fn a_version_only_change_is_throttled_but_image_and_width_are_not() {
+        let mut cache = NavCache::default();
+        let builds = std::cell::Cell::new(0);
+        let mut build = |_: &NavMap| {
+            builds.set(builds.get() + 1);
+            (vec![MapStatus::Empty; 10], vec![0u8; 10])
+        };
+        let sections = vec![sec(".text", 0x1000, 0x2000)];
+        let long = std::time::Duration::from_secs(60);
+        let key = |image_id, width, version| NavKey { image_id, width, version };
+        let (_, retry) = cache.get_or_build_throttled(key(1, 10, 1), &sections, long, &mut build);
+        assert_eq!((builds.get(), retry), (1, None));
+        let (_, retry) = cache.get_or_build_throttled(key(1, 10, 2), &sections, long, &mut build);
+        assert_eq!(builds.get(), 1, "a snapshot storm does not rebuild every frame");
+        assert!(retry.is_some(), "…but asks for a repaint to catch up");
+        cache.get_or_build_throttled(key(1, 12, 2), &sections, long, &mut build);
+        assert_eq!(builds.get(), 2, "width change → at once");
+        cache.get_or_build_throttled(key(2, 12, 2), &sections, long, &mut build);
+        assert_eq!(builds.get(), 3, "another image → at once");
+        let zero = std::time::Duration::ZERO;
+        cache.get_or_build_throttled(key(2, 12, 3), &sections, zero, &mut build);
+        assert_eq!(builds.get(), 4, "past the interval the new version is built");
     }
 
     #[test]

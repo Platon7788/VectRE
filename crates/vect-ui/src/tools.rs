@@ -166,10 +166,22 @@ impl<R: TableRow> FilteredTable<'_, R> {
     fn show(self, ui: &mut Ui, loc: Locale, filter: &mut String) -> Option<TableEvents> {
         let needle = normalize_filter(filter);
         self.state.set_filter(&needle);
+        // UI-V-4 (аудит 2026-09-23): счёт — один раз на `(фильтр, версия)`,
+        // не проход по 100k строк на каждый кадр.
         let shown = if needle.is_empty() {
             self.rows.len()
         } else {
-            self.rows.iter().filter(|r| r.matches(&needle)).count()
+            let key = self.id.with("vect_filter_shown");
+            let cached = ui.ctx().data_mut(|d| d.get_temp::<(String, u64, usize)>(key));
+            match cached {
+                Some((n, v, shown)) if n == needle && v == self.version => shown,
+                _ => {
+                    let shown = self.rows.iter().filter(|r| r.matches(&needle)).count();
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(key, (needle.clone(), self.version, shown)));
+                    shown
+                }
+            }
         };
         catalog_filter(ui, loc, filter, shown, self.rows.len());
         if shown == 0 {
