@@ -17,6 +17,16 @@
 //! the family tail so a modern shell can render katakana, box-drawing and
 //! emoji glyphs without shipping a heavy font pack.
 //!
+//! **Linux CJK note.** The probe list is broad — Noto CJK first, then WenQuanYi
+//! Micro Hei / Zen Hei, VLGothic, IPA Gothic, Sazanami Gothic, AR PL UMing.
+//! Any of them makes CJK strings render (imported symbol name from a PDB,
+//! utf-16 string in `.rdata`, user comment). If none are installed and the
+//! distribution needs bundled coverage, build with the `bundled-cjk` feature
+//! and `VECTRE_CJK_FONT_PATH=/abs/path/to/font.ttf` — a compact face (Sarasa
+//! Gothic Regular ≈ 5 MB, or a subsetted Noto Sans CJK) gets included at
+//! compile time and joins the fallback tail (system fonts still win when
+//! present).
+//!
 //! Call [`install`] once at startup **before** `egui_material_icons::initialize`,
 //! so icon glyphs stay a lowest-priority Proportional fallback and never steal
 //! Cyrillic / Latin codepoints.
@@ -29,6 +39,19 @@ const NOTO_SANS: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
 const NOTO_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-SemiBold.ttf");
 const NOTO_SANS_ARABIC: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-Regular.ttf");
 const NOTO_SANS_MONO: &[u8] = include_bytes!("../assets/fonts/NotoSansMono-Regular.ttf");
+
+/// Bundled CJK-fallback (см. док модуля). Значение — байты шрифта,
+/// указанного `VECTRE_CJK_FONT_PATH` при сборке. Только под фичей
+/// `bundled-cjk`: без фичи — крейт не тянет ни байтов, ни env-var'а.
+///
+/// Компилируется при отсутствии env-var'а с внятным сообщением
+/// (`env!` — compile error, а не silent-fail): если фича включена,
+/// путь ОБЯЗАН быть задан.
+#[cfg(feature = "bundled-cjk")]
+const CJK_BUNDLED: &[u8] = include_bytes!(env!(
+    "VECTRE_CJK_FONT_PATH",
+    "feature `bundled-cjk` requires VECTRE_CJK_FONT_PATH env var pointing at a CJK-covering .ttf/.otf"
+));
 
 /// Named family for emphasized UI labels (modal titles, section headers).
 pub const UI_STRONG: &str = "ui-strong";
@@ -153,17 +176,64 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
 
     #[cfg(target_os = "linux")]
     {
-        // Standard Debian/Ubuntu paths — quiet no-op if the package is absent.
+        // Порядок: symbols (мало) → emoji (мало) → **CJK-семейства**
+        // (первое найденное побеждает, чтобы не тащить в память несколько
+        // 15-мегабайтных `.ttc`). Каждая пара — «внутренний slot-name,
+        // абсолютный путь»; slot-name уникальный, чтобы `try_register`
+        // не переписал существующий, если у пользователя две линии.
+        //
+        // Список — с наиболее популярных пакетов Debian/Ubuntu, Arch
+        // и Fedora: `fonts-noto-cjk`, `fonts-wqy-microhei`,
+        // `fonts-wqy-zenhei`, `fonts-vlgothic`, `fonts-ipafont-gothic`,
+        // `fonts-sazanami-gothic`, `fonts-arphic-uming`. Пропуски —
+        // молчаливые: отсутствие пакета не ошибка.
         for (name, path) in [
-            ("SysEmoji", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
-            ("SysCjkJp", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
             ("SysSymbol", "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"),
+            ("SysEmoji", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
         ] {
             if let Some(n) = try_register(fonts, name, Path::new(path), 0) {
                 prop_tail.push(n.clone());
                 mono_tail.push(n);
             }
         }
+        const LINUX_CJK: &[&str] = &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
+            "/usr/share/fonts/vlgothic/VL-Gothic-Regular.ttf",
+            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+            "/usr/share/fonts/truetype/sazanami/sazanami-gothic.ttf",
+            "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+            "/usr/share/fonts/arphic/uming.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+        ];
+        for path in LINUX_CJK {
+            if let Some(n) = try_register(fonts, "SysCjk", Path::new(path), 0) {
+                prop_tail.push(n.clone());
+                mono_tail.push(n);
+                // Одного CJK-семейства достаточно; следующие только
+                // раздувают RAM без пользы для покрытия.
+                break;
+            }
+        }
+    }
+
+    // Bundled-cjk (feature-gated): shift в самый хвост, чтобы system-
+    // fonts из probe выше — при их наличии — всегда побеждали (у них
+    // качество лучше, версии свежее, subset шире).
+    #[cfg(feature = "bundled-cjk")]
+    {
+        use egui::FontData;
+        use std::sync::Arc;
+        fonts
+            .font_data
+            .insert("BundledCjk".to_owned(), Arc::new(FontData::from_static(CJK_BUNDLED)));
+        prop_tail.push("BundledCjk".to_owned());
+        mono_tail.push("BundledCjk".to_owned());
     }
 
     SystemFallbacks { prop_tail, mono_tail }

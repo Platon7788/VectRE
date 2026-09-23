@@ -7,6 +7,15 @@ authors.workspace      = true
 license.workspace      = true
 publish.workspace      = true
 
+[features]
+# Bundle a CJK-covering font into the binary (Linux distribution builds
+# where Noto CJK / WenQuanYi / VLGothic may be missing). Off by default —
+# it adds several MB. Enable via `--features bundled-cjk` **and** set
+# `VECTRE_CJK_FONT_PATH` at build time to an absolute path of the .ttf/.otf
+# to embed. Any font with CJK Unified Ideographs works (Noto Sans CJK
+# subset, Sarasa Gothic, WQY Micro Hei, DroidSansFallback...).
+bundled-cjk = []
+
 [dependencies]
 egui.workspace = true
 # Источник палитры для `NXT_DARK` и мостов виджетных тем.
