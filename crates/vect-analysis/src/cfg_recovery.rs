@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use rustc_hash::{FxHashMap, FxHashSet};
-use vect_disasm::{Disassembler, Flow};
+use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{BlockId, Cfg, CfgBuilder};
 
 use crate::CodeSource;
-use crate::discovery::{Owner, is_image_base, jump_table, rva_table};
+use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table};
 
 /// Восстановить CFG функции, начинающейся в `entry`, рекурсивным спуском.
 ///
@@ -47,7 +49,15 @@ pub fn recover_cfg(
 
     // Для каждого адреса инструкции — длина, поток и якоря таблиц. Заполняется
     // один раз и переиспользуется вторым проходом, чтобы не декодировать дважды.
-    let mut insns: FxHashMap<u64, Insn> = FxHashMap::default();
+    // По возрастанию адреса (ANA-3): слоты таблицы ищутся среди инструкций
+    // блока `[начало, jmp]` — диапазонным запросом, а не обходом всех.
+    let mut insns: BTreeMap<u64, Insn> = BTreeMap::new();
+    // База образа среди `value_ref` функции — первая найденная, как её нашёл
+    // бы проход по всем инструкциям; копится по мере декодирования.
+    let mut image_base: Option<u64> = None;
+    // Слоты таблицы на косвенный переход: `(jmp, инструкций в его блоке,
+    // база) → цели`. Пересчёт — только когда что-то из ключа изменилось.
+    let mut tables: FxHashMap<u64, (usize, Option<u64>, Vec<u64>)> = FxHashMap::default();
 
     let mut queue = vec![entry];
     let mut seen: FxHashSet<u64> = FxHashSet::default();
@@ -64,8 +74,14 @@ pub fn recover_cfg(
                 let Some(bytes) = window(code, addr, limit, dis.max_insn_len()) else {
                     break;
                 };
-                let d = dis.decode_at(bytes, addr);
-                insns.insert(addr, Insn::from_decoded(&d));
+                let d = dis.decode_insn(bytes, addr);
+                insns.insert(addr, d);
+                if image_base.is_none()
+                    && let Some(v) = d.value_ref
+                    && is_image_base(code, v)
+                {
+                    image_base = Some(v);
+                }
 
                 if d.flow == Flow::Invalid {
                     break;
@@ -81,7 +97,18 @@ pub fn recover_cfg(
 
                 if d.flow == Flow::IndirectJump {
                     jmps.push((block_start, addr));
-                    for t in table_targets(code, dis, &insns, entry, limit, block_start, addr) {
+                    let targets = cached_table_targets(
+                        &mut tables,
+                        code,
+                        dis,
+                        &insns,
+                        image_base,
+                        entry,
+                        limit,
+                        block_start,
+                        addr,
+                    );
+                    for &t in targets {
                         if within(t) {
                             leaders.insert(t);
                             queue.push(t);
@@ -107,13 +134,21 @@ pub fn recover_cfg(
         }
         // Таблица могла ссылаться на блоки, чьи `lea`/`mem_ref` декодировались
         // после первого IndirectJump. Пока находятся новые слоты — спускаемся.
-        let extra: Vec<u64> = jmps
-            .iter()
-            .flat_map(|&(block_start, jmp)| {
-                table_targets(code, dis, &insns, entry, limit, block_start, jmp)
-            })
-            .filter(|&t| within(t) && !seen.contains(&t))
-            .collect();
+        let mut extra: Vec<u64> = Vec::new();
+        for &(block_start, jmp) in &jmps {
+            let targets = cached_table_targets(
+                &mut tables,
+                code,
+                dis,
+                &insns,
+                image_base,
+                entry,
+                limit,
+                block_start,
+                jmp,
+            );
+            extra.extend(targets.iter().copied().filter(|&t| within(t) && !seen.contains(&t)));
+        }
         if extra.is_empty() {
             break;
         }
@@ -158,7 +193,18 @@ pub fn recover_cfg(
                 edges.push((start, target));
             }
             if insn.flow == Flow::IndirectJump {
-                for t in table_targets(code, dis, &insns, entry, limit, start, addr) {
+                let targets = cached_table_targets(
+                    &mut tables,
+                    code,
+                    dis,
+                    &insns,
+                    image_base,
+                    entry,
+                    limit,
+                    start,
+                    addr,
+                );
+                for &t in targets {
                     if leaders.contains(&t) {
                         edges.push((start, t));
                     }
@@ -191,60 +237,61 @@ pub fn recover_cfg(
     builder.build()
 }
 
-#[derive(Clone, Copy)]
-struct Insn {
-    len: u8,
-    flow: Flow,
-    target: Option<u64>,
-    mem_ref: Option<u64>,
-    indexed_disp: Option<u64>,
-    value_ref: Option<u64>,
-}
-
-impl Insn {
-    fn from_decoded(d: &vect_disasm::Decoded) -> Self {
-        Insn {
-            len: d.len,
-            flow: d.flow,
-            target: d.target,
-            mem_ref: d.mem_ref,
-            indexed_disp: d.indexed_disp,
-            value_ref: d.value_ref,
-        }
+/// [`table_targets`] с памятью: ответ для `jmp` пересчитывается, только
+/// если с прошлого раза в его блоке `[block_start, jmp]` прибавились
+/// инструкции или нашлась база образа (ANA-3). Прежде таблица искалась
+/// заново на каждый косвенный переход на каждом круге и во втором проходе —
+/// обходом всех инструкций функции.
+#[allow(clippy::too_many_arguments)]
+fn cached_table_targets<'t>(
+    tables: &'t mut FxHashMap<u64, (usize, Option<u64>, Vec<u64>)>,
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    insns: &BTreeMap<u64, Insn>,
+    image_base: Option<u64>,
+    entry: u64,
+    limit: Option<u64>,
+    block_start: u64,
+    jmp_addr: u64,
+) -> &'t [u64] {
+    let in_block = insns.range(block_start..=jmp_addr).count();
+    let fresh =
+        tables.get(&jmp_addr).is_some_and(|&(n, base, _)| n == in_block && base == image_base);
+    if !fresh {
+        let targets =
+            table_targets(code, dis, insns, image_base, entry, limit, block_start, jmp_addr);
+        tables.insert(jmp_addr, (in_block, image_base, targets));
     }
+    &tables[&jmp_addr].2
 }
 
 /// Слоты таблицы этого `IndirectJump`: `mem_ref` / `indexed_disp` инструкций
 /// его блока (включая сам jmp), плюс ImageBase, уже найденный в функции.
 /// `Owner` без `.pdata` — только `entry` и `limit` этой функции.
+#[allow(clippy::too_many_arguments)]
 fn table_targets(
     code: &dyn CodeSource,
     dis: &Disassembler,
-    insns: &FxHashMap<u64, Insn>,
+    insns: &BTreeMap<u64, Insn>,
+    image_base: Option<u64>,
     entry: u64,
     limit: Option<u64>,
     block_start: u64,
     jmp_addr: u64,
 ) -> Vec<u64> {
     let ptr = (dis.bits() / 8) as usize;
-    let owner = Owner { function: entry, limit, bounds: &[] };
+    let no_bounds = Bounds::empty();
+    let owner = Owner { function: entry, limit, bounds: &no_bounds };
     let mut out = Vec::new();
-    for (&addr, insn) in insns {
-        if addr < block_start || addr > jmp_addr {
-            continue;
-        }
+    for insn in insns.range(block_start..=jmp_addr).map(|(_, i)| i) {
         if let Some(mem) = insn.mem_ref
             && code.is_executable(mem)
         {
             out.extend(jump_table(code, dis, ptr, mem, &owner));
         }
     }
-    let image_base = insns.values().filter_map(|i| i.value_ref).find(|&v| is_image_base(code, v));
     if let Some(base) = image_base {
-        for (&addr, insn) in insns {
-            if addr < block_start || addr > jmp_addr {
-                continue;
-            }
+        for insn in insns.range(block_start..=jmp_addr).map(|(_, i)| i) {
             if let Some(disp) = insn.indexed_disp
                 && let Some(table) = base.checked_add(disp)
             {

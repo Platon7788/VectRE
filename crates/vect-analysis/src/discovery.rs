@@ -1,5 +1,5 @@
 use rustc_hash::{FxHashMap, FxHashSet};
-use vect_disasm::{Disassembler, Flow};
+use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::Cfg;
 
 use crate::{CodeSource, recover_cfg};
@@ -20,7 +20,7 @@ use crate::{CodeSource, recover_cfg};
 ///    `lea rcx,[rip+f]`, `mov [g], offset f` — так функция уходит в
 ///    `lua_pcallk`, в `qsort`, в поле структуры. На корпусе B0 ни одно такое
 ///    значение не указало мимо функции. Исключение — адрес, положенный на
-///    стек прямо перед `ret` ([`push_ret_targets`]): `push imm; ret` и
+///    стек прямо перед `ret` (`push_ret_target`): `push imm; ret` и
 ///    `lea r,[t]; push r; ret` — это `jmp t`, продолжение той же функции,
 ///    а не указатель на другую.
 /// 3. **Таблицы указателей** ([`pointer_table`]): операнд, указывающий в
@@ -30,7 +30,7 @@ use crate::{CodeSource, recover_cfg};
 ///    Первый слот, который не указатель, кончает таблицу — это то, что
 ///    отличает `luaL_Reg`/`ops[]` от таблиц областей SEH (`-2, filter,
 ///    handler`: `-2` первым и обрывает) и от текста.
-/// 4. **Хвостовые вызовы** ([`tail_jumps`]): безусловный `jmp` из функции
+/// 4. **Хвостовые вызовы** (хвостовые переходы в [`drain`]): безусловный `jmp` из функции
 ///    наружу её диапазона в адрес, которого нет ни в одном диапазоне
 ///    `.pdata`, — вызов листовой функции, а не переход: у листовой функции
 ///    записи в `.pdata` нет, а блоки самой функции за её концом бывают
@@ -110,6 +110,10 @@ pub fn discover_functions_checked(
     checked: &[u64],
     bounds: &[(u64, u64)],
 ) -> Vec<u64> {
+    // ANA-1: `.pdata` индексируется один раз — точный поиск начала, «следующее
+    // начало», «внутри какого-нибудь диапазона» — вместо линейного прохода по
+    // десяткам тысяч записей на каждый корень и каждого кандидата.
+    let bounds = &Bounds::new(bounds);
     let mut found: FxHashSet<u64> = FxHashSet::default();
     // Корни просмотра: начала функций и цели таблиц переходов; для каждого —
     // начало функции, которой он принадлежит.
@@ -198,7 +202,7 @@ fn drain(
     code: &dyn CodeSource,
     dis: &Disassembler,
     ptr: usize,
-    bounds: &[(u64, u64)],
+    bounds: &Bounds,
     queue: &mut Vec<(u64, u64)>,
     found: &mut FxHashSet<u64>,
     scanned: &mut FxHashSet<u64>,
@@ -211,22 +215,27 @@ fn drain(
         // как часто снимать статус.
         progress_checked_add(1);
         progress_found_set(found.len());
-        let limit = bounds.iter().find(|(begin, _)| *begin == function).map(|(_, end)| *end);
+        let limit = bounds.end_of(function);
         let cfg = recover_cfg(code, dis, root, limit);
 
-        let mut candidates: Vec<u64> = direct_call_targets(code, dis, &cfg);
+        // ANA-2: один проход по инструкциям CFG, без текста, вместо четырёх
+        // (вызовы, хвостовые переходы, операнды, `push …; ret`) с форматтером.
+        let scan = scan_cfg(code, dis, &cfg);
+        let mut candidates: Vec<u64> = scan.calls;
         // Кандидаты из указателей — через `sane_function`.
         let mut pointed: Vec<u64> = Vec::new();
         let own = match limit {
             Some(end) => Some(function..end),
-            None => next_bound_after(bounds, function).map(|next| 0..next),
+            None => bounds.next_start_after(function).map(|next| 0..next),
         };
         if let Some(own) = own {
-            pointed.extend(tail_jumps(code, dis, &cfg, own, bounds));
+            pointed.extend(
+                scan.jumps.iter().copied().filter(|t| !own.contains(t) && !bounds.contains(*t)),
+            );
         }
-        let refs = operand_references(code, dis, &cfg);
+        let refs = scan.refs;
         let image_base = refs.values.iter().copied().find(|&v| is_image_base(code, v));
-        let jumped_to = push_ret_targets(code, dis, &cfg);
+        let jumped_to = scan.push_ret;
         for value in refs.values {
             if jumped_to.contains(&value) {
                 continue;
@@ -304,7 +313,7 @@ pub(crate) fn data_pointer_seeds(
     code: &dyn CodeSource,
     dis: &Disassembler,
     ptr: usize,
-    bounds: &[(u64, u64)],
+    bounds: &Bounds,
     already_found: &FxHashSet<u64>,
     already_rejected: &FxHashSet<u64>,
 ) -> Vec<u64> {
@@ -368,8 +377,8 @@ pub(crate) fn data_pointer_seeds(
 /// байт — типичный «хвост» кода перед функцией: `int3` (0xCC), `ret`
 /// (0xC3), `nop` (0x90) или второй байт `ud2` (0x0B). Пропуск отсеивает
 /// середины функций, на которые случайно указывают биты данных.
-fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &[(u64, u64)]) -> bool {
-    if bounds.iter().any(|&(s, _)| s == addr) {
+fn starts_like_a_function(code: &dyn CodeSource, addr: u64, bounds: &Bounds) -> bool {
+    if bounds.end_of(addr).is_some() {
         return true;
     }
     let Some(prev) = addr.checked_sub(1) else {
@@ -436,42 +445,68 @@ fn starts_with_prologue(code: &dyn CodeSource, addr: u64, bits: u32) -> bool {
     }
 }
 
-/// Цели безусловных прямых `jmp` из CFG в адреса вне `own` — диапазона,
-/// который считается своим кодом функции, — и вне всех диапазонов `bounds`:
-/// хвостовые вызовы листовых функций.
-pub(crate) fn tail_jumps(
-    code: &dyn CodeSource,
-    dis: &Disassembler,
-    cfg: &Cfg,
-    own: std::ops::Range<u64>,
-    bounds: &[(u64, u64)],
-) -> Vec<u64> {
-    let mut out = Vec::new();
-    for_each_insn(code, dis, cfg, |d| {
-        if d.flow == Flow::Jump
-            && let Some(target) = d.target
-            && !own.contains(&target)
-            && !bounds.iter().any(|&(s, e)| (s..e).contains(&target))
-        {
-            out.push(target);
-        }
-    });
-    out
+/// Диапазоны `.pdata` с индексами для трёх вопросов обнаружения (ANA-1):
+/// конец записи, начинающейся ровно здесь; начало ближайшей записи после
+/// адреса; лежит ли адрес внутри какой-нибудь записи. Ответы — те же, что у
+/// линейного прохода по срезу, при любом порядке и любых пересечениях
+/// записей.
+pub(crate) struct Bounds {
+    /// Начало → конец первой (по исходному порядку) записи с этим началом.
+    end_by_start: FxHashMap<u64, u64>,
+    /// Записи по возрастанию начала.
+    sorted: Vec<(u64, u64)>,
+    /// `max_end[i]` — наибольший конец среди `sorted[..=i]`.
+    max_end: Vec<u64>,
 }
 
-/// Начало ближайшего диапазона `.pdata` после `function`.
-fn next_bound_after(bounds: &[(u64, u64)], function: u64) -> Option<u64> {
-    bounds.iter().map(|&(s, _)| s).filter(|&s| s > function).min()
+impl Bounds {
+    pub(crate) fn new(bounds: &[(u64, u64)]) -> Self {
+        let mut end_by_start: FxHashMap<u64, u64> = FxHashMap::default();
+        for &(s, e) in bounds {
+            end_by_start.entry(s).or_insert(e);
+        }
+        let mut sorted = bounds.to_vec();
+        sorted.sort_unstable();
+        let mut max_end = Vec::with_capacity(sorted.len());
+        let mut m = 0u64;
+        for &(_, e) in &sorted {
+            m = m.max(e);
+            max_end.push(m);
+        }
+        Self { end_by_start, sorted, max_end }
+    }
+
+    /// Пустой индекс — функция без `.pdata`.
+    pub(crate) fn empty() -> Self {
+        Self { end_by_start: FxHashMap::default(), sorted: Vec::new(), max_end: Vec::new() }
+    }
+
+    /// Конец записи, начинающейся ровно в `start`.
+    pub(crate) fn end_of(&self, start: u64) -> Option<u64> {
+        self.end_by_start.get(&start).copied()
+    }
+
+    /// Начало ближайшей записи строго после `addr`.
+    fn next_start_after(&self, addr: u64) -> Option<u64> {
+        let i = self.sorted.partition_point(|&(s, _)| s <= addr);
+        self.sorted.get(i).map(|&(s, _)| s)
+    }
+
+    /// Лежит ли `addr` в `[s, e)` какой-нибудь записи.
+    pub(crate) fn contains(&self, addr: u64) -> bool {
+        let i = self.sorted.partition_point(|&(s, _)| s <= addr);
+        i.checked_sub(1).is_some_and(|i| self.max_end[i] > addr)
+    }
 }
 
 /// Чья таблица переходов читается: функция, её конец по `.pdata` и все
 /// диапазоны `.pdata` образа — блок `case` может лежать во фрагменте функции
 /// с собственной записью.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct Owner<'a> {
     pub function: u64,
     pub limit: Option<u64>,
-    pub bounds: &'a [(u64, u64)],
+    pub bounds: &'a Bounds,
 }
 
 impl Owner<'_> {
@@ -480,7 +515,7 @@ impl Owner<'_> {
     /// похожий на код.
     fn owns_block(&self, code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
         let in_range = (addr >= self.function && self.limit.is_none_or(|end| addr < end))
-            || self.bounds.iter().any(|&(s, e)| (s..e).contains(&addr));
+            || self.bounds.contains(addr);
         in_range && code.is_executable(addr) && looks_like_code(code, dis, addr)
     }
 }
@@ -493,22 +528,6 @@ pub(crate) struct OperandReferences {
     pub memory: Vec<u64>,
     /// Смещения `[base+index*4+disp]` — см. `Decoded::indexed_disp`.
     pub indexed: Vec<u64>,
-}
-
-/// `Decoded::value_ref`, `Decoded::mem_ref` и `Decoded::indexed_disp` каждой
-/// инструкции CFG.
-pub(crate) fn operand_references(
-    code: &dyn CodeSource,
-    dis: &Disassembler,
-    cfg: &Cfg,
-) -> OperandReferences {
-    let mut out = OperandReferences::default();
-    for_each_insn(code, dis, cfg, |d| {
-        out.values.extend(d.value_ref);
-        out.memory.extend(d.mem_ref);
-        out.indexed.extend(d.indexed_disp);
-    });
-    out
 }
 
 /// База образа — заголовок PE (`MZ`), не исполняемая секция. Проба в `.text`
@@ -817,19 +836,20 @@ fn for_each_insn(
     code: &dyn CodeSource,
     dis: &Disassembler,
     cfg: &Cfg,
-    mut visit: impl FnMut(&vect_disasm::Decoded),
+    mut visit: impl FnMut(&Insn),
 ) {
     for (_, block) in cfg.blocks() {
         for_each_block_insn(code, dis, block, &mut visit);
     }
 }
 
-/// Каждая инструкция одного блока, по порядку.
+/// Каждая инструкция одного блока, по порядку. Без текста
+/// (`Disassembler::decode_insn`, ANA-2): здесь его никто не читает.
 fn for_each_block_insn(
     code: &dyn CodeSource,
     dis: &Disassembler,
     block: &vect_ir::BasicBlock,
-    mut visit: impl FnMut(&vect_disasm::Decoded),
+    mut visit: impl FnMut(&Insn),
 ) {
     let mut addr = block.start;
     while addr < block.end {
@@ -842,14 +862,60 @@ fn for_each_block_insn(
         let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
             break;
         };
-        let d = dis.decode_at(bytes, addr);
+        let d = dis.decode_insn(bytes, addr);
         visit(&d);
-        // Нет ветки на `d.len == 0`: `decode_at` гарантирует ненулевую длину
+        // Нет ветки на `d.len == 0`: `decode_insn` гарантирует ненулевую длину
         // на каждом пути (нерасшифруемые байты — это `Invalid` длины 1), так
         // что `next_addr()` всегда двигает курсор вперёд. Ветка была бы
         // мёртвой; не возвращать её.
         addr = d.next_addr();
     }
+}
+
+/// Всё, что [`drain`] берёт из инструкций CFG корня, — за один проход:
+/// цели прямых `call` ([`direct_call_targets`]), цели безусловных прямых
+/// `jmp` (кандидаты в хвостовые вызовы, хвостовые переходы в [`drain`] без фильтра),
+/// операнды (`OperandReferences`) и цели `push …; ret`
+/// (`push_ret_target`). Порядок и повторы в каждом списке — те же, что у
+/// отдельных проходов.
+struct CfgScan {
+    calls: Vec<u64>,
+    jumps: Vec<u64>,
+    refs: OperandReferences,
+    push_ret: Vec<u64>,
+}
+
+fn scan_cfg(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> CfgScan {
+    let mut out = CfgScan {
+        calls: Vec::new(),
+        jumps: Vec::new(),
+        refs: OperandReferences::default(),
+        push_ret: Vec::new(),
+    };
+    for (_, block) in cfg.blocks() {
+        let mut recent: [Option<Insn>; 2] = [None, None];
+        for_each_block_insn(code, dis, block, |d| {
+            if d.flow == Flow::Call
+                && let Some(target) = d.target
+                && target != d.next_addr()
+            {
+                out.calls.push(target);
+            }
+            if d.flow == Flow::Jump
+                && let Some(target) = d.target
+            {
+                out.jumps.push(target);
+            }
+            out.refs.values.extend(d.value_ref);
+            out.refs.memory.extend(d.mem_ref);
+            out.refs.indexed.extend(d.indexed_disp);
+            if let Some(value) = push_ret_target(d, &recent) {
+                out.push_ret.push(value);
+            }
+            recent = [recent[1], Some(*d)];
+        });
+    }
+    out
 }
 
 /// Цели прямых `call` внутри уже построенного CFG — в порядке обхода блоков
@@ -877,46 +943,20 @@ pub fn direct_call_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg)
     out
 }
 
-/// Адреса, на которые функция уходит через `push …; ret`: `push imm; ret`
-/// (x86) и `lea r,[imm]; push r; ret` / `mov r,imm; push r; ret` (x64) —
-/// `ret` снимает со стека только что положенное и «возвращается» в него,
-/// то есть это `jmp imm`. Такой адрес — продолжение функции, а не
-/// указатель на другую, и источником функций быть не должен.
-///
-/// Приём ищется по тексту инструкций (`Decoded::text`, синтаксис NASM):
-/// регистр, который `push` кладёт, должен быть тем, куда предыдущая
-/// инструкция положила адрес. Другой формы у этого приёма нет, а
-/// `Decoded` операндов не разбирает — здесь нужен только первый.
-pub(crate) fn push_ret_targets(code: &dyn CodeSource, dis: &Disassembler, cfg: &Cfg) -> Vec<u64> {
-    let mut out = Vec::new();
-    for (_, block) in cfg.blocks() {
-        let mut recent: [Option<vect_disasm::Decoded>; 2] = [None, None];
-        for_each_block_insn(code, dis, block, |d| {
-            if d.flow == Flow::Return
-                && let [Some(before), Some(last)] = &recent
-                && let Some((mnemonic, dest)) = mnemonic_and_dest(&last.text)
-                && mnemonic == "push"
-            {
-                if let Some(value) = last.value_ref {
-                    out.push(value);
-                } else if let Some(value) = before.value_ref
-                    && mnemonic_and_dest(&before.text).is_some_and(|(_, d)| d == dest)
-                {
-                    out.push(value);
-                }
-            }
-            recent = [recent[1].take(), Some(d.clone())];
-        });
+/// Цель `push …; ret` на инструкции `d` с двумя предыдущими в блоке.
+fn push_ret_target(d: &Insn, recent: &[Option<Insn>; 2]) -> Option<u64> {
+    if d.flow != Flow::Return {
+        return None;
     }
-    out
-}
-
-/// Мнемоника и первый операнд текста инструкции: `lea rax,[rel 1000h]` →
-/// `("lea", "rax")`. `None` у инструкции без операндов.
-fn mnemonic_and_dest(text: &str) -> Option<(&str, &str)> {
-    let (mnemonic, rest) = text.split_once(' ')?;
-    let dest = rest.split(',').next()?.trim();
-    (!dest.is_empty()).then_some((mnemonic, dest))
+    let [Some(before), Some(last)] = recent else { return None };
+    if !last.is_push {
+        return None;
+    }
+    if let Some(value) = last.value_ref {
+        return Some(value);
+    }
+    let dest = last.op0?;
+    before.value_ref.filter(|_| before.op0 == Some(dest))
 }
 
 #[cfg(test)]
