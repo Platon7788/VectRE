@@ -42,7 +42,7 @@ pub struct Module {
 }
 
 enum Inner {
-    Pe(PeImage),
+    Pe(Box<PeImage>),
     Dump(DumpImage),
 }
 
@@ -311,7 +311,7 @@ impl Image {
         }
         merged.sort_unstable_by_key(|s| s.addr);
         Ok(Self {
-            inner: Inner::Pe(pe),
+            inner: Inner::Pe(Box::new(pe)),
             sections,
             modules,
             exports: exports.items,

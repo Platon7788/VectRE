@@ -173,7 +173,7 @@ impl DumpImage {
     /// Регион памяти rdex, содержащий `addr`: его база и байты.
     pub(crate) fn region_at(&self, addr: u64) -> Option<(u64, &[u8])> {
         let region = self.memory.find_region(addr)?;
-        Some((region.address, &region.data[..]))
+        Some((region.address, region.data))
     }
 
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
