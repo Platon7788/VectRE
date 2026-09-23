@@ -5885,6 +5885,7 @@ dependencies = [
  "egui",
  "egui-theme",
  "egui-theme-night-rider",
+ "skrifa",
 ]
 
 [[package]]

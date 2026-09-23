@@ -110,6 +110,12 @@ struct SystemFallbacks {
 /// the given TTC index (0 for a plain `.ttf`). Returns `Some(name)` on
 /// success so the caller can splice it into a family list. Any I/O or parse
 /// failure is silent — a missing fallback is not a crash.
+///
+/// THM-1: the bytes are parsed here with `skrifa` — the parser epaint uses —
+/// before egui sees them. epaint's `FontFace::new` **panics** on a file it
+/// cannot parse (`Error parsing … TTF/OTF font file`), and it does so at
+/// startup, so one truncated or replaced system font would stop the app from
+/// opening at all.
 fn try_register(
     fonts: &mut FontDefinitions,
     name: &str,
@@ -117,10 +123,31 @@ fn try_register(
     ttc_index: u32,
 ) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
+    if !is_parsable_font(&bytes, ttc_index) {
+        return None;
+    }
     let mut data = FontData::from_owned(bytes);
     data.index = ttc_index;
     fonts.font_data.insert(name.to_owned(), Arc::new(data));
     Some(name.to_owned())
+}
+
+/// Whether epaint will accept `bytes` as face `index`: the same
+/// `skrifa::FontRef::from_index` its `FontFace::new` calls.
+fn is_parsable_font(bytes: &[u8], index: u32) -> bool {
+    skrifa::FontRef::from_index(bytes, index).is_ok()
+}
+
+/// `%SystemRoot%\Fonts` (THM-2): Windows is not always on `C:`. Falls back to
+/// `%WINDIR%`, then to `C:\Windows`.
+#[cfg(target_os = "windows")]
+fn windows_fonts_dir() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|r| !r.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("C:/Windows"));
+    root.join("Fonts")
 }
 
 /// Probe standard system font paths for CJK, symbol and emoji coverage.
@@ -133,7 +160,7 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
 
     #[cfg(target_os = "windows")]
     {
-        let win_fonts = Path::new("C:/Windows/Fonts");
+        let win_fonts = windows_fonts_dir();
         // Segoe UI Symbol — arrows, box-drawing, mathematical, misc symbols.
         if let Some(n) = try_register(fonts, "SysSymbol", &win_fonts.join("seguisym.ttf"), 0) {
             prop_tail.push(n.clone());
@@ -268,6 +295,39 @@ mod tests {
         assert_eq!(prop[1], "NotoSansArabic");
         let mono = &fonts.families[&FontFamily::Monospace];
         assert_eq!(mono[0], "NotoSansMono");
+    }
+
+    /// THM-1: a system "font" that epaint cannot parse is skipped, not
+    /// handed to egui (where `set_fonts` would panic at startup).
+    #[test]
+    fn an_unparsable_font_file_is_skipped_and_a_valid_one_registered() {
+        let dir = std::env::temp_dir().join(format!("vect-theme-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.ttf");
+        std::fs::write(&junk, b"<html>this is not a font file</html>").unwrap();
+        let good = dir.join("good.ttf");
+        std::fs::write(&good, NOTO_SANS).unwrap();
+
+        let mut fonts = definitions_with_noto();
+        assert_eq!(try_register(&mut fonts, "Junk", &junk, 0), None);
+        assert!(!fonts.font_data.contains_key("Junk"));
+        // A valid .ttf asked for a TTC face it does not have — also refused.
+        assert_eq!(try_register(&mut fonts, "BadIndex", &good, 7), None);
+        assert_eq!(try_register(&mut fonts, "Good", &good, 0).as_deref(), Some("Good"));
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("Good".to_owned());
+
+        // egui accepts what was registered without panicking.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_fonts_dir_ends_in_fonts() {
+        assert!(windows_fonts_dir().ends_with("Fonts"));
     }
 
     #[test]
