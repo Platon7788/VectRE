@@ -746,3 +746,33 @@ fn set_project_clears_pending_comments_of_the_previous_project() {
     view.set_project(PathBuf::from("new.vectre"), Vec::new());
     assert_eq!(view.pending_comments_len(), 0, "pending от старого проекта не переносится");
 }
+
+/// UI-V-13: строки держатся по адресу, поиск строки — бинарный: список в
+/// произвольном порядке приходит отсортированным, соседи и владелец адреса
+/// находятся без прохода по всем строкам.
+#[test]
+fn rows_are_kept_by_address_and_found_by_rva_and_address() {
+    let base = 0x1400_0000;
+    let mut view = ViewState::new();
+    view.add_scratch(tab(1, "foo.exe", base));
+    view.set_functions(
+        1,
+        vec![
+            row(base + 0x3000, base, Some("c")),
+            row(base + 0x1000, base, Some("a")),
+            row(base + 0x2000, base, Some("b")),
+        ],
+        None,
+    );
+    let LoadState::Ready(rows) = view.functions_of(1).unwrap() else { panic!() };
+    let addrs: Vec<u64> = rows.iter().map(|r| r.addr).collect();
+    assert_eq!(addrs, vec![base + 0x1000, base + 0x2000, base + 0x3000]);
+    assert!(view.select_function(0x2000));
+    assert_eq!(view.current_row().unwrap().name, "b");
+    assert_eq!(view.neighbor_function_addrs(), (Some(base + 0x1000), Some(base + 0x3000)));
+    assert_eq!(view.function_row_for_addr(base + 0x2fff).unwrap().name, "b");
+    assert_eq!(view.function_row_for_addr(base + 0x0fff), None);
+    assert_eq!(view.row_index(1, 0x3000), Some(2));
+    assert_eq!(view.row_index(1, 0x2500), None);
+    assert!(!view.select_function(0x2500));
+}

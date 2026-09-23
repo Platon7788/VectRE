@@ -39,7 +39,11 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let pdb = sidecar_pdb(&path);
     let pdb_ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("pdb sidecar read : {:>10.1} ms  ({} bytes)", pdb_ms, pdb.as_deref().map_or(0, <[u8]>::len));
+    println!(
+        "pdb sidecar read : {:>10.1} ms  ({} bytes)",
+        pdb_ms,
+        pdb.as_deref().map_or(0, <[u8]>::len)
+    );
 
     let t = Instant::now();
     let (db, img) = open_path_with_pdb(&path, pdb.as_deref())?;
@@ -89,16 +93,14 @@ fn main() -> Result<()> {
     let n_imports = parsed.imports().len();
     let n_exports = parsed.exports().len();
     let catalog_ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("catalog imp+exp  : {:>10.1} ms  ({} imports, {} exports)", catalog_ms, n_imports, n_exports);
+    println!(
+        "catalog imp+exp  : {:>10.1} ms  ({} imports, {} exports)",
+        catalog_ms, n_imports, n_exports
+    );
 
     // ─── total ────────────────────────────────────────────────────────
-    let total_ms = pdb_ms
-        + parse_ms
-        + seed_entries_ms
-        + bounds_ms
-        + discovery_ms
-        + pdb_names_ms
-        + catalog_ms;
+    let total_ms =
+        pdb_ms + parse_ms + seed_entries_ms + bounds_ms + discovery_ms + pdb_names_ms + catalog_ms;
     println!("──────────────────────────────────────────");
     println!("total            : {:>10.1} ms  ({:.2} s)", total_ms, total_ms / 1000.0);
     println!();

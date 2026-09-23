@@ -36,11 +36,8 @@ fn user_seeds_join_functions_and_only_the_first_call_recomputes() {
     // уже за концом `.text`, и `is_executable` в `functions()` его
     // отсеет. Тогда `functions()` не изменится — тоже валидный
     // контракт: seed вне исполняемой секции игнорируется.
-    let expected_len_after = if is_executable_ish(&file, synthetic) {
-        baseline.len() + 1
-    } else {
-        baseline.len()
-    };
+    let expected_len_after =
+        if is_executable_ish(&file, synthetic) { baseline.len() + 1 } else { baseline.len() };
 
     set_user_seeds(&mut db, img, Arc::new([synthetic]));
     let after = functions(&db, img).clone();
