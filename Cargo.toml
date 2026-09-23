@@ -90,7 +90,7 @@ egui_material_icons = "0.8"
 rfd = "0.17"
 # Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
 ico = "0.5"
-tray-icon = { version = "0.24", default-features = false }
+tray-icon = { version = "0.25", default-features = false }
 # HUD process CPU/RSS (F12). Same pin as E-NxT; `system` only.
 sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
 # F11 streams scopes to an external puffin_viewer. No puffin_egui (that
