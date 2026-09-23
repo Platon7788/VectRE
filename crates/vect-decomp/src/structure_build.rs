@@ -19,9 +19,7 @@ use vect_ir::{BlockId, OpCode, Operand, SsaFunc, SsaOp, ValueId};
 use crate::Partial;
 use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::high::{
-    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin,
-};
+use crate::high::{AliasClass, ExprId, ExprKind, HighBlock, HighFunc, Stmt, VarId, VarOrigin};
 use crate::structure::{Label, Region, RegionId, Structured, SwitchArm};
 
 /// Deopt §4.1.1: пустой блок и константный `cbranch` схлопываются в ребро.
@@ -1117,15 +1115,6 @@ impl<'a> Builder<'a> {
         if self.has_null_store(id) {
             return self.emit_trap_opaque(id, DiagnosticKind::ExceptionFlow, stop, ctx, pending);
         }
-        if self.has_unresolved_callind(id) {
-            return self.emit_trap_opaque(
-                id,
-                DiagnosticKind::IndirectUnresolved,
-                stop,
-                ctx,
-                pending,
-            );
-        }
         let leaf = self.leaf_always(id);
         let term = terminator(self.block(id)).cloned();
         Step::Done(match term {
@@ -1314,7 +1303,7 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_exit(&mut self, id: BlockId) -> Option<RegionId> {
-        if self.has_unresolved_callind(id) || self.has_null_store(id) {
+        if self.has_null_store(id) {
             return None;
         }
         let r = match terminator(self.block(id)).cloned() {
@@ -1944,13 +1933,6 @@ impl<'a> Builder<'a> {
             }
             _ => false,
         })
-    }
-
-    fn has_unresolved_callind(&self, id: BlockId) -> bool {
-        self.block(id)
-            .stmts
-            .iter()
-            .any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
     }
 
     fn emit_trap_opaque(

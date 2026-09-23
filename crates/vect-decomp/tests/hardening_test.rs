@@ -381,3 +381,44 @@ fn a_short_block_chain_is_complete() {
     let p = build_structure(&h, None, None, budget());
     assert!(p.done, "{:?}", p.diagnostics);
 }
+
+/// DEC-4: блок с косвенным вызовом (IAT, виртуальный) — обычный лист, а не
+/// `__opaque_X()`: вызов печатается `((void (*)())(fp))(args)`, дерево полное.
+#[test]
+fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
+    let mut h = HighFunc::empty();
+    let a0 =
+        h.intern_var("a0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Param { index: 0 });
+    let fp = h.intern(ExprKind::Var(a0));
+    let slot = h.intern(ExprKind::Const { value: 0x1_4000_2000, size: 8 });
+    let target = h.intern(ExprKind::Load {
+        addr: slot,
+        size: 8,
+        class: vect_decomp::AliasClass::Global { addr: 0x1_4000_2000 },
+    });
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x1000,
+        end: 0x1010,
+        succs: vec![],
+        preds: vec![],
+        stmts: vec![
+            Stmt::Call {
+                target: vect_decomp::CallTarget::Indirect(target),
+                args: vec![fp],
+                ret: None,
+                addr: 0x1000,
+            },
+            Stmt::Return { val: None, addr: 0x1008 },
+        ],
+    });
+    let p = build_structure(&h, None, None, budget());
+    assert!(p.done, "{:?}", p.diagnostics);
+    assert!(!p.value.regions.iter().any(|r| matches!(r, Region::Opaque { .. })));
+    let abi = Abi::for_bits(64);
+    let c = emit_c(&h, &p.value, &Signature::bottom(&abi), 0x1000, 64, None);
+    assert!(!c.text.contains("__opaque"), "{}", c.text);
+    assert!(c.text.contains("((void (*)())(*(uint64_t *)(5368717312)))(a0);"), "{}", c.text);
+}

@@ -951,10 +951,13 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                         let name = p.func_name(*a);
                         p.write(&name);
                     }
+                    // Косвенный вызов (IAT, виртуальный, указатель на функцию)
+                    // — обычный оператор листа (DEC-4): приведение целиком в
+                    // скобках, иначе C вызвал бы само число и привёл результат.
                     CallTarget::Indirect(e) => {
-                        p.write("(void(*)())(");
+                        p.write("((void (*)())(");
                         emit_expr(p, high, *e);
-                        p.write(")");
+                        p.write("))");
                     }
                 }
                 p.write("(");
