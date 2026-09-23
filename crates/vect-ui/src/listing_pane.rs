@@ -136,11 +136,7 @@ pub(crate) fn show(
     } else {
         None
     };
-    PaneOutput {
-        events,
-        visible: state.visible_range(),
-        make_function_here_addr,
-    }
+    PaneOutput { events, visible: state.visible_range(), make_function_here_addr }
 }
 
 /// Адрес, на который указывает ссылка, — для статуса о неудачном переходе.
@@ -185,7 +181,7 @@ impl App {
                 self.view.image_base(image_id),
             ) {
                 let rva = addr.saturating_sub(base);
-                self.worker.send(Job::SetComment { project, image_id, rva, text: c.text.clone() });
+                self.send_job(Job::SetComment { project, image_id, rva, text: c.text.clone() });
             }
         }
         if let Some(t) = ev.follow_failed {
@@ -293,7 +289,7 @@ impl App {
             return;
         }
         let names = self.names_arc(image_id);
-        self.worker.send(Job::Xrefs { image_id, addr, names });
+        self.send_job(Job::Xrefs { image_id, addr, names });
     }
 
     /// Ответ воркера на [`Job::Xrefs`]: в кэш образа; панель `X`, открытая

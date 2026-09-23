@@ -256,6 +256,15 @@ pub struct App {
     /// Теперь `Job::Snapshot` несёт `open_gen`, а App отбрасывает
     /// ответы с `open_gen != current`.
     image_open_gen: HashMap<u64, u64>,
+    /// UI-V-1 (аудит 2026-09-23): эпоха вкладки образа — уникальна за
+    /// сессию, выдаётся при первом задании вкладки и забывается вместе с
+    /// ней ([`Self::forget_image`]). Каждое задание образа уходит воркеру
+    /// со своей эпохой, каждый ответ возвращается с ней; ответ чужой эпохи
+    /// (закрытая вкладка, образ 1 прошлого проекта при образе 1 нового)
+    /// отбрасывается в [`Self::poll_worker`] — id образов проекта малы и у
+    /// разных проектов совпадают, одного id для «чей ответ» мало.
+    image_epoch: HashMap<u64, u64>,
+    next_epoch: u64,
     /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
     /// заданиями воркера (`Job::Snapshot::names`, `Job::Xrefs::names`,
     /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
@@ -382,6 +391,8 @@ impl App {
             autoanalyze: HashMap::new(),
             autoanalyze_inflight: HashSet::new(),
             image_open_gen: HashMap::new(),
+            image_epoch: HashMap::new(),
+            next_epoch: 0,
             names_arc_cache: HashMap::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
@@ -702,8 +713,9 @@ impl App {
                 }
             }
             ProjectAction::CloseProject => {
-                self.view.close_project();
                 self.forget_project_state();
+                self.view.close_project();
+                self.project_watcher = None;
                 self.invalidate_search();
                 self.project_modal.rename_to.clear();
             }
@@ -726,7 +738,7 @@ impl App {
             }
             ProjectAction::RemoveSample(id) => {
                 if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
-                    self.worker.send(Job::RemoveImage { project, image_id: id });
+                    self.send_job(Job::RemoveImage { project, image_id: id });
                 }
             }
             ProjectAction::SelectSample(id) => {
@@ -768,8 +780,11 @@ impl App {
                     let shown = path.to_string_lossy().into_owned();
                     self.settings.application.recent_projects.retain(|p| p != &shown);
                     if self.view.project_path() == Some(path.as_path()) {
-                        self.view.close_project();
+                        // Файла больше нет — сохранять индекс некуда.
+                        self.dirty_tabs.clear();
                         self.forget_project_state();
+                        self.view.close_project();
+                        self.project_watcher = None;
                         self.invalidate_search();
                     }
                     self.project_modal.pending_delete_project = false;
@@ -1502,7 +1517,7 @@ impl App {
         if !img.has_stored_hash() {
             return;
         }
-        self.worker.send(Job::VerifySampleChecksum {
+        self.send_job(Job::VerifySampleChecksum {
             image_id,
             path: img.path.clone(),
             expected: img.sha256,
@@ -1520,7 +1535,7 @@ impl App {
             crate::analysis::AnalysisPhase::Parsing,
             path.display().to_string(),
         );
-        self.worker.send(Job::ProbeSample { image_id, path });
+        self.send_job(Job::ProbeSample { image_id, path });
     }
 
     fn show_search(&mut self, ui: &mut Ui, _tokens: &vect_theme::Tokens) {
@@ -1898,7 +1913,7 @@ impl App {
             && self.view.is_slot_open(id)
         {
             self.view.set_strings_loading(id);
-            self.worker.send(Job::LoadStrings { image_id: id });
+            self.send_job(Job::LoadStrings { image_id: id });
         }
         let cx = self.catalog_ctx();
         let mut jump = None;
@@ -2195,7 +2210,7 @@ impl App {
         let comments = self.view.comments_of(image_id);
         for &key in keys {
             if self.doc_requested.insert((image_id, key)) {
-                self.worker.send(Job::ListingChunk {
+                self.send_job(Job::ListingChunk {
                     image_id,
                     key,
                     names: Arc::clone(&names),
@@ -2250,12 +2265,9 @@ impl App {
         };
         // Проверка исполняемости — через кэш sample_sections
         // (`ProbeSample` уже прошёл, если вкладка открыта).
-        let executable = self
-            .sample_sections
-            .get(&image_id)
-            .is_some_and(|secs| {
-                secs.iter().any(|s| s.executable && (s.start..s.end).contains(&addr))
-            });
+        let executable = self.sample_sections.get(&image_id).is_some_and(|secs| {
+            secs.iter().any(|s| s.executable && (s.start..s.end).contains(&addr))
+        });
         if !executable {
             let loc = self.locale();
             self.toasts.push_info(loc.t(Key::MakeFunctionNotCode));
@@ -2274,7 +2286,7 @@ impl App {
         // сбросить, иначе `Job::Snapshot` / `ListingChunk` дальше по
         // сессии передадут воркеру карту без нового sub_ADDR.
         self.invalidate_names_arc(image_id);
-        self.worker.send(Job::MakeFunction { project, image_id, rva });
+        self.send_job(Job::MakeFunction { project, image_id, rva });
     }
 
     /// Rollback оптимистичного `add_user_function_row` — вызывается из
@@ -2309,7 +2321,7 @@ impl App {
         }
         match self.view.project_path().map(Path::to_path_buf) {
             Some(project) => {
-                self.worker.send(Job::RenameFunction { project, image_id, rva, name });
+                self.send_job(Job::RenameFunction { project, image_id, rva, name });
             }
             None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
         }
@@ -2405,7 +2417,7 @@ impl App {
             self.toasts.push_warn(loc.t(Key::ReloadNoProject));
             return;
         };
-        self.worker.send(Job::ReloadProjectOverlay { project: path });
+        self.send_job(Job::ReloadProjectOverlay { project: path });
     }
 
     /// Live-watcher `.vectre` файла: заводит `ProjectWatcher` и
@@ -2465,7 +2477,7 @@ impl App {
                 .collect(),
         };
         // Prefer entry from image meta if we stored it — bits/base already on ImageTab.
-        self.worker.send(Job::PersistFunctionIndex { project, image_id, index });
+        self.send_job(Job::PersistFunctionIndex { project, image_id, index });
     }
 
     fn maybe_autosave_after_autoanalyze(&mut self, image_id: u64) {
@@ -3027,24 +3039,7 @@ impl App {
 
     fn close_sample_tab(&mut self, id: u64) {
         self.view.remove_image_tab(id);
-        self.sample_tabs.close(id);
-        self.forget_image_state(id);
-        self.worker.send(Job::CloseImage { image_id: id });
-        self.analysis_unlocked.remove(&id);
-        self.sample_sections.remove(&id);
-        self.dump_meta.remove(&id);
-        self.docs.remove(&id);
-        self.doc_requested.retain(|(img, _)| *img != id);
-        self.xrefs.remove(&id);
-        self.xrefs_requested.retain(|(img, _)| *img != id);
-        // D4-D2: entry живёт на ImageTab; view.remove_image_tab уносит его
-        // вместе со всем ImageTab. Отдельной чистки не нужно.
-        self.dirty_tabs.remove(&id);
-        self.tables.remove(&id);
-        if self.sample_offer.as_ref().map(|o| o.image_id) == Some(id) {
-            self.sample_offer = None;
-            self.hold_functions_load = false;
-        }
+        self.forget_image(id);
     }
 
     fn image_tabs(&mut self, ui: &mut Ui) {
@@ -3113,7 +3108,17 @@ impl App {
         // Snapshots are not coalesced: a light and a full result for the same
         // rva may share a batch, and the full one must never lose to the light.
         let mut batch = Vec::new();
-        while let Some(msg) = self.worker.try_recv() {
+        while let Some((epoch, msg)) = self.worker.try_recv_tagged() {
+            // UI-V-1: ответ вкладки, которой уже нет, или прежней вкладки с
+            // тем же id (другой проект, повторное открытие) — не наш.
+            if self.is_stale_reply(epoch, &msg) {
+                if let Msg::Functions { image_id, .. } = &msg {
+                    // Слот той эпохи мог остаться у воркера — отпустить его.
+                    self.worker.send_tagged(epoch, Job::CloseImage { image_id: *image_id });
+                }
+                tracing::debug!(epoch, "worker reply of a forgotten tab epoch dropped");
+                continue;
+            }
             batch.push(msg);
         }
         if batch.is_empty() {
@@ -3150,7 +3155,10 @@ impl App {
             && !self.tab_open(image_id)
         {
             match msg {
-                Msg::Functions { .. } => self.worker.send(Job::CloseImage { image_id }),
+                Msg::Functions { .. } => self.worker.send_tagged(
+                    self.image_epoch.get(&image_id).copied().unwrap_or(0),
+                    Job::CloseImage { image_id },
+                ),
                 Msg::SampleProbed { .. } => self.hold_functions_load = false,
                 _ => {}
             }
@@ -3181,6 +3189,16 @@ impl App {
                 // drop до старта нового; на отказ notify (WSL без
                 // inotify, права fs) молчим — ручной Ctrl+R остаётся
                 // как fallback.
+                //
+                // UI-C-1 (аудит 2026-09-23): watcher заводится **после**
+                // забывания старого проекта — раньше `forget_project_state`
+                // ниже обнулял только что поднятый watcher, и записи MCP
+                // больше не перечитывались.
+                //
+                // UI-V-1: сначала забыть образы старого проекта (пока
+                // `view.project_path()` ещё старый — грязный индекс функций
+                // уходит в свой `.vectre`), потом ставить новый.
+                self.forget_project_state();
                 self.project_watcher = None;
                 self.spawn_project_watcher(path.clone());
                 // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
@@ -3202,8 +3220,6 @@ impl App {
                 let _ = user_functions;
                 self.invalidate_search();
                 self.save_settings();
-                // The old project's tabs are gone; scratch tabs keep running.
-                self.forget_project_state();
                 self.checksum_warning = None;
                 self.sample_offer = None;
                 self.hold_functions_load = false;
@@ -3281,9 +3297,11 @@ impl App {
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
                 self.error = None;
+                // UI-V-1 / UI-X-2: образ ушёл из проекта — вкладка, все кэши
+                // и проектные аннотации (overlay, комментарии) вместе с ним.
                 self.view.remove_image_tab(image_id);
-                self.forget_image_state(image_id);
-                self.worker.send(Job::CloseImage { image_id });
+                self.view.drop_image_annotations(image_id);
+                self.forget_image(image_id);
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {
@@ -3569,7 +3587,7 @@ impl App {
             let pdb = sidecar_pdb_path(&img.path);
             let project = self.view.project_path().map(PathBuf::from);
             self.view.set_functions_loading(id);
-            self.worker.send(Job::LoadFunctions { image_id: id, path, pdb, overlay, project });
+            self.send_job(Job::LoadFunctions { image_id: id, path, pdb, overlay, project });
         }
         if let Some((image_id, addr, rva)) = self.view.needs_snapshot() {
             // Keep a displayable (light) listing on screen while the full
@@ -3584,7 +3602,7 @@ impl App {
             self.snapshot_gen = self.snapshot_gen.saturating_add(1);
             let generation = self.snapshot_gen;
             let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
-            self.worker.send(Job::Snapshot {
+            self.send_job(Job::Snapshot {
                 image_id,
                 addr,
                 rva,
@@ -3626,7 +3644,7 @@ impl App {
         let path = img.path.clone();
         let pdb = sidecar_pdb_path(&img.path);
         self.view.set_catalog_loading(id);
-        self.worker.send(Job::LoadCatalog { image_id: id, path, pdb });
+        self.send_job(Job::LoadCatalog { image_id: id, path, pdb });
     }
 
     /// Progress state of one image (functions discovery, autoanalyze, search).
@@ -3668,33 +3686,110 @@ impl App {
         self.autoanalyze.get(&image_id).map(|s| (s.done, s.total))
     }
 
-    /// Drop everything the app keeps for one image's analysis run.
-    fn forget_image_state(&mut self, image_id: u64) {
+    /// Эпоха вкладки `image_id` (см. поле `image_epoch`): выдаётся при
+    /// первом обращении и живёт до [`Self::forget_image`].
+    fn epoch_of(&mut self, image_id: u64) -> u64 {
+        if let Some(&epoch) = self.image_epoch.get(&image_id) {
+            return epoch;
+        }
+        self.next_epoch += 1;
+        self.image_epoch.insert(image_id, self.next_epoch);
+        self.next_epoch
+    }
+
+    /// Послать задание воркеру: задание образа — с эпохой его вкладки,
+    /// остальное (проект, открытие файла) — без эпохи.
+    pub(crate) fn send_job(&mut self, job: Job) {
+        let epoch = job_image(&job).map_or(0, |id| self.epoch_of(id));
+        self.worker.send_tagged(epoch, job);
+    }
+
+    /// Ответ задания эпохи `epoch` не про ту вкладку, что сейчас открыта
+    /// под этим id (или вкладки нет): его нельзя применять.
+    fn is_stale_reply(&self, epoch: u64, msg: &Msg) -> bool {
+        epoch != 0
+            && msg_image(msg).is_some_and(|id| self.image_epoch.get(&id).copied() != Some(epoch))
+    }
+
+    /// UI-V-1 / UI-X-2 (аудит 2026-09-23): одна процедура забывания образа
+    /// на стороне App — закрытие вкладки, удаление образа из проекта, смена
+    /// и закрытие проекта идут через неё. Воркер отпускает слот этой эпохи
+    /// и выпалывает её задания; всё, что App держит по образу, уходит;
+    /// эпоха забывается — ответы, что ещё в пути, будут отброшены, а
+    /// вкладка с тем же id позже получит новую. Вид (`ViewState`) чистится
+    /// своими `remove_image_tab` / `forget_image` у вызывающего: смена
+    /// проекта снимает вкладки целиком.
+    ///
+    /// Новое поле «на образ» в `App` обязано чиститься здесь.
+    fn forget_image(&mut self, image_id: u64) {
+        if let Some(epoch) = self.image_epoch.remove(&image_id) {
+            self.worker.send_tagged(epoch, Job::CloseImage { image_id });
+        } else if self.analysis_unlocked.contains(&image_id) {
+            self.worker.send(Job::CloseImage { image_id });
+        }
         self.autoanalyze.remove(&image_id);
         self.autoanalyze_inflight.retain(|(img, _)| *img != image_id);
         self.image_analysis.remove(&image_id);
         self.pending_autoanalyze.remove(&image_id);
+        self.analysis_unlocked.remove(&image_id);
+        self.sample_sections.remove(&image_id);
+        self.dump_meta.remove(&image_id);
+        self.docs.remove(&image_id);
+        self.doc_requested.retain(|(img, _)| *img != image_id);
+        self.xrefs.remove(&image_id);
+        self.xrefs_requested.retain(|(img, _)| *img != image_id);
+        self.dirty_tabs.remove(&image_id);
+        self.tables.remove(&image_id);
+        self.names_arc_cache.remove(&image_id);
+        // `image_open_gen` не удаляется: счётчик только растёт, иначе
+        // ответ прошлого открытия совпал бы с новым `open_gen`.
+        self.sample_tabs.close(image_id);
+        if self.sample_offer.as_ref().map(|o| o.image_id) == Some(image_id) {
+            self.sample_offer = None;
+            self.hold_functions_load = false;
+        }
+        if self.rename.as_ref().is_some_and(|r| r.image_id == image_id) {
+            self.rename = None;
+        }
+        self.analyzed_cache = None;
     }
 
     /// A project was (re)opened or closed: its tabs are gone, scratch tabs
-    /// keep their runs. The worker releases the project's images too — an
-    /// unlocked sample is exactly one whose `LoadFunctions` opened it there.
+    /// keep their runs. Every image id App knows anything about that is not
+    /// scratch is forgotten through [`Self::forget_image`] — including
+    /// tabs that were never unlocked (UI-X-2). A dirty function index of the
+    /// old project is persisted first, while `view.project_path()` still
+    /// names it: the discovery result is not thrown away with the tab.
+    ///
+    /// The live watcher is not touched here (UI-C-1): the caller drops or
+    /// re-arms it for the project that is now current.
     fn forget_project_state(&mut self) {
-        let closing: Vec<u64> =
-            self.analysis_unlocked.iter().copied().filter(|id| !is_scratch(*id)).collect();
-        for image_id in closing {
-            self.worker.send(Job::CloseImage { image_id });
+        let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        ids.extend(self.view.images().iter().map(|img| img.image_id));
+        ids.extend(self.image_epoch.keys().copied());
+        ids.extend(self.analysis_unlocked.iter().copied());
+        ids.extend(self.autoanalyze.keys().copied());
+        ids.extend(self.autoanalyze_inflight.iter().map(|&(id, _)| id));
+        ids.extend(self.image_analysis.keys().copied());
+        ids.extend(self.pending_autoanalyze.iter().copied());
+        ids.extend(self.sample_sections.keys().copied());
+        ids.extend(self.dump_meta.keys().copied());
+        ids.extend(self.docs.keys().copied());
+        ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
+        ids.extend(self.xrefs.keys().copied());
+        ids.extend(self.xrefs_requested.iter().map(|&(id, _)| id));
+        ids.extend(self.dirty_tabs.iter().copied());
+        ids.extend(self.tables.keys().copied());
+        ids.extend(self.names_arc_cache.keys().copied());
+        ids.retain(|id| !is_scratch(*id));
+        let dirty: Vec<u64> =
+            self.dirty_tabs.iter().copied().filter(|id| !is_scratch(*id)).collect();
+        for image_id in dirty {
+            self.persist_function_index(image_id);
         }
-        self.autoanalyze.retain(|id, _| is_scratch(*id));
-        self.autoanalyze_inflight.retain(|(img, _)| is_scratch(*img));
-        self.image_analysis.retain(|id, _| is_scratch(*id));
-        self.pending_autoanalyze.retain(|id| is_scratch(*id));
-        self.analysis_unlocked.retain(|id| is_scratch(*id));
-        // Live-watcher жил от `Msg::OpenedProject` до closing: drop
-        // тут разрывает notify-подписку, debounce-поток естественно
-        // завершится через `raw_rx.recv() == Disconnected`. Новый
-        // watcher поднимется при следующем `Msg::OpenedProject`.
-        self.project_watcher = None;
+        for image_id in ids {
+            self.forget_image(image_id);
+        }
     }
 
     fn enqueue_autoanalyze(&mut self, image_id: u64) {
@@ -3769,6 +3864,7 @@ impl App {
         // D2-B3: `open_gen` — счётчик открытий; в light-jobs идёт как тэг,
         // чтобы отбросить ответы старой сессии того же файла.
         let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
+        let epoch = self.epoch_of(image_id);
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
             return;
         };
@@ -3796,18 +3892,21 @@ impl App {
                     state.queue.remove(i);
                     self.view.set_snapshot_loading(image_id, rva);
                     self.autoanalyze_inflight.insert((image_id, rva));
-                    self.worker.send(Job::Snapshot {
-                        image_id,
-                        addr,
-                        rva,
-                        names: Arc::clone(&names),
-                        prev_addr: None,
-                        next_addr: None,
-                        light: true,
-                        background,
-                        generation: 0,
-                        open_gen,
-                    });
+                    self.worker.send_tagged(
+                        epoch,
+                        Job::Snapshot {
+                            image_id,
+                            addr,
+                            rva,
+                            names: Arc::clone(&names),
+                            prev_addr: None,
+                            next_addr: None,
+                            light: true,
+                            background,
+                            generation: 0,
+                            open_gen,
+                        },
+                    );
                     // removed at i; do not advance i
                     continue;
                 }
@@ -3878,7 +3977,7 @@ impl App {
     /// Сигнал о завершении прогона — один на образ на прогон, и только у
     /// прогона, в котором что-то было (пустая очередь — не «завершение»).
     /// Пауза сюда не доходит: с работой в очереди образ ещё активен; закрытая
-    /// вкладка — тоже, её состояние снял [`Self::forget_image_state`].
+    /// вкладка — тоже, её состояние снял [`Self::forget_image`].
     fn maybe_cue_autoanalysis_complete(&mut self, image_id: u64) {
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
             return;
@@ -3934,7 +4033,7 @@ impl App {
         self.view.set_search_loading();
         let overlay = self.view.overlay_of_image(image_id);
         let names = self.names_arc(image_id);
-        self.worker.send(Job::Search {
+        self.send_job(Job::Search {
             image_id,
             seq: self.search_seq,
             mode: self.search_mode,
@@ -4420,8 +4519,7 @@ fn cfg_graph_pane(
             let out = crate::graph::toolbar_ui(ui, loc, config);
             crate::graph::apply_toolbar(out, state);
             let theme = crate::graph::graph_theme();
-            let events =
-                egui_graph::graph_view(ui, egui::Id::new("cfg"), g, config, &theme, state);
+            let events = egui_graph::graph_view(ui, egui::Id::new("cfg"), g, config, &theme, state);
             // Клик по строке блока — переход листинга по её адресу
             // (`data` = VA, кладётся в `line(addr)` при сборке body).
             if let Some((_node, _line, addr)) = events.line_clicked {
@@ -4501,6 +4599,32 @@ fn search_should_send(
 /// Образ, о котором сообщение воркера, — для сообщений, создающих или
 /// меняющих состояние образа. `None` для общих: открытие, добавление /
 /// удаление в проекте, закрытие у воркера.
+/// Образ, от имени вкладки которого идёт задание пула (и чей ответ надо
+/// сверять с эпохой вкладки). Записи в проект и его открытие — не задания
+/// вкладки: их ответы (ошибки сохранения) нужны и после её закрытия.
+fn job_image(job: &Job) -> Option<u64> {
+    match job {
+        Job::ProbeSample { image_id, .. }
+        | Job::LoadFunctions { image_id, .. }
+        | Job::Snapshot { image_id, .. }
+        | Job::Search { image_id, .. }
+        | Job::LoadCatalog { image_id, .. }
+        | Job::LoadStrings { image_id }
+        | Job::ListingChunk { image_id, .. }
+        | Job::Xrefs { image_id, .. }
+        | Job::VerifySampleChecksum { image_id, .. } => Some(*image_id),
+        Job::Open { .. }
+        | Job::AddImage { .. }
+        | Job::RemoveImage { .. }
+        | Job::CloseImage { .. }
+        | Job::PersistFunctionIndex { .. }
+        | Job::ReloadProjectOverlay { .. }
+        | Job::RenameFunction { .. }
+        | Job::SetComment { .. }
+        | Job::MakeFunction { .. } => None,
+    }
+}
+
 fn msg_image(msg: &Msg) -> Option<u64> {
     match msg {
         Msg::Progress { task, .. } => task.image_id(),
@@ -4813,7 +4937,12 @@ mod tests {
         assert!(app.image_analysis[&a].is_busy(), "A's progress state is still running");
 
         // A's snapshots keep landing, are counted and refill the window.
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert!(matches!(app.view.snapshot_of(a, 0x1000), Some(LoadState::Ready(_))));
         assert_eq!(app.autoanalyze[&a].done, 1);
         assert_eq!(app.image_analysis[&a].current.as_ref().unwrap().detail, "autoanalyze 1 / 6");
@@ -4850,24 +4979,44 @@ mod tests {
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 3), "no slot free for B");
 
         // A slot frees: the current tab (B) is served before A's remaining queue.
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2));
         assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 2));
 
         // Pause is per image: B paused, A keeps flowing even while B is current.
         app.set_autoanalyze_paused(b, true);
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x2000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "B sends nothing");
         assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 1), "A took the slot");
         assert!(app.autoanalyze[&b].paused && !app.autoanalyze[&a].paused);
 
         // Resume B: it refills the window first again.
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x3000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x3000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!((inflight_of(&app, a), queued_of(&app, a)), (3, 0));
         app.set_autoanalyze_paused(b, false);
         assert_eq!(app.autoanalyze_inflight.len(), 4, "the window is full again");
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (1, 2), "…but B had no free slot");
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x4000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x4000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (2, 1));
 
         // Switching to A does not change which jobs are already out.
@@ -4900,9 +5049,19 @@ mod tests {
         // A: two light snapshots drain the run → exactly one cue, in the UI language.
         app.enqueue_autoanalyze(a);
         assert!(played(&app).is_empty(), "enqueue alone is not a completion");
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert!(played(&app).is_empty(), "1 / 2 is not a completion");
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x2000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!(played(&app), vec![(Cue::AutoanalysisComplete, Locale::Ru)]);
 
         // An interactive snapshot of A after the run settles the strip again
@@ -4913,7 +5072,12 @@ mod tests {
             frac: Some(0.5),
             detail: "cfg 0x140001000".into(),
         });
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert!(!app.image_analysis[&a].is_busy(), "the interactive strip settled");
         assert_eq!(played(&app).len(), 1, "a settle after the run does not replay the cue");
 
@@ -4930,9 +5094,19 @@ mod tests {
         assert!(app.image_analysis[&b].is_busy(), "B's strip stays up while paused");
         assert_eq!(played(&app).len(), 1, "a pause is not a completion");
         app.set_autoanalyze_paused(b, false);
-        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x5000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: b,
+            rva: 0x5000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!(played(&app).len(), 1, "5 / 6 is not a completion");
-        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x6000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: b,
+            rva: 0x6000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!(
             played(&app),
             vec![(Cue::AutoanalysisComplete, Locale::Ru), (Cue::AutoanalysisComplete, Locale::En)]
@@ -4947,14 +5121,29 @@ mod tests {
             frac: None,
             detail: "cfg 0x140001000".into(),
         });
-        app.handle_msg(Msg::Snapshot { image_id: c, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: c,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert!(!app.image_analysis[&c].is_busy());
         assert_eq!(played(&app).len(), 2, "an empty queue is not a completion");
 
         // A second run of A is a new completion.
         app.enqueue_autoanalyze(a);
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x2000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x2000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!(played(&app).len(), 3, "each run of an image cues once");
     }
 
@@ -5034,7 +5223,12 @@ mod tests {
         // The closed tab's last jobs still answer: none of them may create
         // state for it — no rows, no snapshot slot, no strip entry.
         let version = app.view.snapshots_version();
-        app.handle_msg(Msg::Snapshot { image_id: a, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert!(!app.wants_animation(), "a late reply for a closed tab starts nothing");
         app.handle_msg(Msg::Progress {
             task: crate::analysis::AnalysisTask::Snapshot { image_id: a },
@@ -5059,6 +5253,141 @@ mod tests {
         assert!(!app.image_analysis.contains_key(&a));
         assert_eq!(app.view.entry_of(a), None, "late Msg::Functions does not leak entry");
         assert!(!app.wants_animation());
+    }
+
+    fn project_tab(id: u64, name: &str) -> crate::view::ImageTab {
+        crate::view::ImageTab {
+            image_id: id,
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: ImageKind::Pe,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            sha256: [0u8; 32],
+        }
+    }
+
+    fn opened_project(path: &Path, overlay: BTreeMap<(u64, u64), String>) -> Msg {
+        let mut comments = BTreeMap::new();
+        if !overlay.is_empty() {
+            comments.insert((1u64, 0x1010u64), "old project comment".to_string());
+        }
+        Msg::OpenedProject {
+            path: path.to_path_buf(),
+            images: Vec::new(),
+            overlay,
+            comments,
+            user_functions: BTreeMap::new(),
+        }
+    }
+
+    /// UI-V-1 (аудит 2026-09-23): id образов проекта — маленькие целые с
+    /// 1, у двух проектов совпадают. После смены проекта образ 1 нового
+    /// проекта не должен показать ничего от образа 1 старого — ни строк, ни
+    /// снимков, ни строк-литералов, ни имён / комментариев, ни документа
+    /// листинга, ни таблиц; ответ воркера старой вкладки отбрасывается.
+    #[test]
+    fn switching_projects_forgets_everything_of_the_old_image_with_the_same_id() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let dir = std::env::temp_dir();
+        let p1 = dir.join(format!("vect-ui-uiv1-p1-{}.vectre", std::process::id()));
+        let p2 = dir.join(format!("vect-ui-uiv1-p2-{}.vectre", std::process::id()));
+        let mut overlay = BTreeMap::new();
+        overlay.insert((1u64, 0x1000u64), "old_project_name".to_string());
+        app.handle_msg(opened_project(&p1, overlay));
+        app.view.push_image_ex(project_tab(1, "old.exe"), true);
+        app.analysis_unlocked.insert(1);
+        let old_epoch = app.epoch_of(1);
+        app.handle_msg(Msg::Opened {
+            image_id: 1,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            dump_meta: None,
+        });
+        app.handle_msg(Msg::Functions {
+            image_id: 1,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            rows: six_rows(),
+        });
+        app.handle_msg(Msg::Snapshot {
+            image_id: 1,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 1,
+        });
+        app.handle_msg(Msg::Strings { image_id: 1, rows: Vec::new() });
+        app.sample_sections.insert(1, vec![section(".text", 0x1400_1000, 0x1400_8000)]);
+        app.ensure_doc(1);
+        app.tables.entry(1).or_default();
+        let _ = app.names_arc(1);
+        assert!(matches!(app.view.functions_of(1), Some(LoadState::Ready(_))));
+        assert_eq!(app.view.overlay_name(1, 0x1000), Some("old_project_name"));
+        assert_eq!(app.view.comment(1, 0x1400_1010), Some("old project comment"));
+        assert!(app.docs.contains_key(&1));
+
+        app.handle_msg(opened_project(&p2, BTreeMap::new()));
+        app.view.push_image_ex(project_tab(1, "new.exe"), true);
+
+        assert!(app.view.functions_of(1).is_none(), "no rows of the old image 1");
+        assert!(app.view.snapshot_of(1, 0x1000).is_none(), "no snapshot of the old image 1");
+        assert!(app.view.nav_status_of(1, 0x1000).is_none(), "no navigator colour either");
+        assert!(app.view.strings_of(1).is_none(), "no strings of the old image 1");
+        assert!(!app.view.is_slot_open(1), "the old worker slot is not ours");
+        assert_eq!(app.view.overlay_name(1, 0x1000), None, "no names of the old project");
+        assert_eq!(app.view.comment(1, 0x1400_1010), None, "no comments of the old project");
+        assert_eq!(app.view.pending_comments_len(), 0);
+        assert!(app.view.needs_functions_load(1), "the new image 1 is loaded afresh");
+        assert!(!app.docs.contains_key(&1), "no listing document of the old image");
+        assert!(!app.tables.contains_key(&1));
+        assert!(!app.sample_sections.contains_key(&1));
+        assert!(!app.names_arc_cache.contains_key(&1));
+        assert!(!app.analysis_unlocked.contains(&1), "the new image 1 is locked until offered");
+
+        // A reply of the old tab still in flight is not the new tab's.
+        let new_epoch = app.epoch_of(1);
+        assert_ne!(new_epoch, old_epoch);
+        let late = Msg::Functions { image_id: 1, bits: 64, base: 0, entry: None, rows: six_rows() };
+        assert!(app.is_stale_reply(old_epoch, &late));
+        assert!(!app.is_stale_reply(new_epoch, &late));
+    }
+
+    /// UI-C-1: watcher `.vectre` жив после открытия проекта — раньше
+    /// `forget_project_state` обнулял его сразу после запуска.
+    #[test]
+    fn the_project_watcher_survives_opening_a_project() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let path = std::env::temp_dir().join(format!("vect-ui-uic1-{}.vectre", std::process::id()));
+        app.handle_msg(opened_project(&path, BTreeMap::new()));
+        assert!(app.project_watcher.is_some(), "MCP writes must keep reloading the UI");
+        app.forget_project_state();
+        assert!(app.project_watcher.is_some(), "forgetting images does not drop the watcher");
+    }
+
+    /// Закрытая вкладка образа проекта не теряет его аннотации: overlay
+    /// остаётся, комментарии ждут повторного открытия.
+    #[test]
+    fn closing_a_project_tab_keeps_its_names_and_comments_for_the_next_open() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let path = std::env::temp_dir().join(format!("vect-ui-keep-{}.vectre", std::process::id()));
+        let mut overlay = BTreeMap::new();
+        overlay.insert((1u64, 0x1000u64), "kept".to_string());
+        app.handle_msg(opened_project(&path, overlay));
+        app.view.push_image_ex(project_tab(1, "a.exe"), true);
+        app.view.set_image_meta(1, 64, 0x1400_0000);
+        assert_eq!(app.view.comment(1, 0x1400_1010), Some("old project comment"));
+        app.close_sample_tab(1);
+        assert_eq!(app.view.overlay_name(1, 0x1000), Some("kept"));
+        assert_eq!(app.view.pending_comments_len(), 1, "the comment waits for the tab again");
+        app.view.push_image_ex(project_tab(1, "a.exe"), true);
+        app.view.set_image_meta(1, 64, 0x1400_0000);
+        assert_eq!(app.view.comment(1, 0x1400_1010), Some("old project comment"));
     }
 
     #[test]
@@ -5873,7 +6202,12 @@ mod tests {
         assert_eq!(queued_of(&app, id), 2);
 
         app.set_autoanalyze_paused(id, true);
-        app.handle_msg(Msg::Snapshot { image_id: id, rva: 0x1000, snap: light_snapshot(), open_gen: 0 });
+        app.handle_msg(Msg::Snapshot {
+            image_id: id,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
         assert_eq!(app.autoanalyze_inflight.len(), 3, "the reply is counted…");
         assert_eq!(queued_of(&app, id), 2, "…but nothing new is sent while paused");
         assert!(

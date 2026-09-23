@@ -107,7 +107,16 @@ impl ImageTab {
         sha256: [u8; 32],
     ) -> Self {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Self { image_id, name, path: path.to_path_buf(), kind, bits: 0, base: 0, entry: None, sha256 }
+        Self {
+            image_id,
+            name,
+            path: path.to_path_buf(),
+            kind,
+            bits: 0,
+            base: 0,
+            entry: None,
+            sha256,
+        }
     }
 
     /// First 8 hex chars of the stored digest (for lists).
@@ -626,19 +635,104 @@ impl ViewState {
         self.replace_project_tabs(Vec::new());
     }
 
+    /// UI-V-1 (аудит 2026-09-23): id образов проекта — маленькие целые
+    /// redb (с 1), у двух проектов они совпадают. Смена проекта обязана
+    /// забыть **всё** по каждому не-scratch id — иначе образ 1 нового
+    /// проекта показывал бы функции / снимки / строки образа 1 старого.
+    /// Забываются и проектные аннотации (overlay, комментарии, pending):
+    /// новый проект приносит свои.
     fn replace_project_tabs(&mut self, images: Vec<ImageTab>) {
+        let mut stale: BTreeSet<u64> = self.known_image_ids();
+        stale.retain(|id| !is_scratch(*id));
+        for id in stale {
+            self.forget_image(id);
+            self.drop_image_annotations(id);
+        }
+        self.pending_comments.retain(|&(id, _), _| is_scratch(id));
         let scratch: Vec<ImageTab> =
             self.images.drain(..).filter(|img| is_scratch(img.image_id)).collect();
-        let scratch_ids: HashSet<u64> = scratch.iter().map(|img| img.image_id).collect();
         self.images = images;
         self.images.extend(scratch);
         self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
-        self.imports.retain(|id, _| scratch_ids.contains(id));
-        self.exports.retain(|id, _| scratch_ids.contains(id));
-        self.types.retain(|id, _| scratch_ids.contains(id));
         self.search = None;
         self.status = None;
+    }
+
+    /// Все id, о которых вид что-то помнит (вкладки и любые карты по образу).
+    fn known_image_ids(&self) -> BTreeSet<u64> {
+        let mut ids: BTreeSet<u64> = self.images.iter().map(|img| img.image_id).collect();
+        ids.extend(self.functions.keys().copied());
+        ids.extend(self.current_rva.keys().copied());
+        ids.extend(self.snapshots.keys().map(|&(id, _)| id));
+        ids.extend(self.nav_status.keys().map(|&(id, _)| id));
+        ids.extend(self.full_upgrade_pending.iter().map(|&(id, _)| id));
+        ids.extend(self.functions_partial.iter().copied());
+        ids.extend(self.slot_open.iter().copied());
+        ids.extend(self.imports.keys().copied());
+        ids.extend(self.exports.keys().copied());
+        ids.extend(self.types.keys().copied());
+        ids.extend(self.strings.keys().copied());
+        ids.extend(self.overlay.keys().map(|&(id, _)| id));
+        ids.extend(self.comments.keys().copied());
+        ids
+    }
+
+    /// UI-V-1: забыть всё, что вид держит о **сессии** образа — строки,
+    /// выбор, историю навигации, снимки, nav-статус, LRU, флаги загрузки,
+    /// каталог, строки. Проектные аннотации (overlay имён, комментарии)
+    /// здесь не трогаются — см. [`Self::drop_image_annotations`]. Версии
+    /// (`functions_version`, `catalog_version`, `snapshots_version`)
+    /// только растут: кэши, ключённые `(image_id, version)`, не совпадут с
+    /// тем, что было до забывания, даже если id вернётся.
+    ///
+    /// Единая точка для закрытия вкладки, удаления образа из проекта и
+    /// смены / закрытия проекта. Новое поле «на образ» обязано чиститься
+    /// здесь.
+    pub fn forget_image(&mut self, image_id: u64) {
+        self.functions.remove(&image_id);
+        self.current_rva.remove(&image_id);
+        let lo = (image_id, 0u64);
+        let hi = (image_id, u64::MAX);
+        let keys: Vec<(u64, u64)> = self.snapshots.range(lo..=hi).map(|(k, _)| *k).collect();
+        for k in keys {
+            self.snapshots.remove(&k);
+        }
+        let keys: Vec<(u64, u64)> = self.nav_status.range(lo..=hi).map(|(k, _)| *k).collect();
+        for k in keys {
+            self.nav_status.remove(&k);
+        }
+        self.snapshots_light_lru.retain(|(id, _)| *id != image_id);
+        self.full_upgrade_pending.retain(|(id, _)| *id != image_id);
+        // История ◀ ▶ не должна вести на образ, которого нет (или на
+        // чужой образ с тем же id после смены проекта).
+        let before = self.nav_stack.len();
+        let cur = self.nav_stack.get(self.nav_index).copied();
+        self.nav_stack.retain(|(id, _)| *id != image_id);
+        if self.nav_stack.len() != before {
+            self.nav_index = cur
+                .and_then(|c| self.nav_stack.iter().position(|e| *e == c))
+                .unwrap_or_else(|| self.nav_stack.len().saturating_sub(1));
+        }
+        self.functions_partial.remove(&image_id);
+        self.slot_open.remove(&image_id);
+        self.imports.remove(&image_id);
+        self.exports.remove(&image_id);
+        self.types.remove(&image_id);
+        self.strings.remove(&image_id);
+        self.touch_map();
+        self.touch_functions(image_id);
+        self.touch_catalog(image_id);
+    }
+
+    /// Проектные аннотации образа: overlay имён, комментарии (VA и
+    /// ожидающие по RVA). Scratch-образ и образ, удалённый из проекта,
+    /// забывают их вместе с вкладкой; закрытая вкладка образа проекта — нет
+    /// (см. [`Self::remove_image_tab`]).
+    pub fn drop_image_annotations(&mut self, image_id: u64) {
+        self.overlay.retain(|&(id, _), _| id != image_id);
+        self.comments.remove(&image_id);
+        self.pending_comments.retain(|&(id, _), _| id != image_id);
     }
 
     /// Переставить `images` в порядок, заданный `image_id`-ами: то, что
@@ -657,26 +751,23 @@ impl ViewState {
     }
 
     /// Drop one image tab; select a neighbour if needed.
+    ///
+    /// Scratch-образ уносит и свои аннотации (они жили только в сессии).
+    /// Образ проекта свои сохраняет: overlay остаётся, комментарии по VA
+    /// возвращаются в очередь ожидания по RVA — повторное открытие той же
+    /// вкладки из хаба покажет их снова (раньше они терялись до reload).
     pub fn remove_image_tab(&mut self, image_id: u64) {
+        let base = self.image_base(image_id);
         self.images.retain(|img| img.image_id != image_id);
-        self.functions.remove(&image_id);
-        self.current_rva.remove(&image_id);
-        self.overlay.retain(|&(id, _), _| id != image_id);
-        self.snapshots.retain(|&(id, _), _| id != image_id);
-        // D2-B4: LRU и nav_status тянутся за snapshots — иначе после
-        // close+reopen того же файла (image_id = SHA-256) LRU переполнится
-        // призраками прошлой сессии и начнёт эвиктить свежие снимки.
-        self.nav_status.retain(|&(id, _), _| id != image_id);
-        self.snapshots_light_lru.retain(|(id, _)| *id != image_id);
-        self.functions_partial.remove(&image_id);
-        self.slot_open.remove(&image_id);
-        self.touch_map();
-        self.touch_functions(image_id);
-        self.imports.remove(&image_id);
-        self.exports.remove(&image_id);
-        self.types.remove(&image_id);
-        self.strings.remove(&image_id);
-        self.comments.remove(&image_id);
+        self.forget_image(image_id);
+        if is_scratch(image_id) {
+            self.drop_image_annotations(image_id);
+        } else if let Some(map) = self.comments.remove(&image_id) {
+            let base = base.unwrap_or(0);
+            for (va, text) in map {
+                self.pending_comments.insert((image_id, rva_of(va, base)), text);
+            }
+        }
         if self.current_tab == Some(image_id) {
             self.current_tab = self.images.first().map(|img| img.image_id);
         }
@@ -915,10 +1006,7 @@ impl ViewState {
         };
         let bits = self.tab_bits(image_id).unwrap_or(64);
         let rva = rva_of(addr, base);
-        let rows = self
-            .functions
-            .entry(image_id)
-            .or_insert_with(|| LoadState::Ready(Vec::new()));
+        let rows = self.functions.entry(image_id).or_insert_with(|| LoadState::Ready(Vec::new()));
         let LoadState::Ready(rows) = rows else {
             // Loading / Failed — таблицы нет, вставлять некуда.
             return false;

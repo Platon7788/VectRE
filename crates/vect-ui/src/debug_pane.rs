@@ -242,7 +242,7 @@ fn threads_section(
 
 /// WinDbg-подобный дамп всех стеков — вставляется в баг-репорт как
 /// вывод `~*k`. Формат:
-/// ```
+/// ```text
 /// Thread 42 "worker" (faulting)
 ///   00 00007ffaa8ce0c80  ntdll!NtWaitForSingleObject+0x14
 ///   01 …
@@ -494,10 +494,7 @@ fn hidden_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta) {
                 // Base + Size — моноширинные VA / hex-len, как в
                 // unloaded-section: одинаковые визуальные пропорции.
                 let base_lbl = ui.label(
-                    RichText::new(format_va(m.base, bits))
-                        .monospace()
-                        .size(BODY_SIZE)
-                        .color(ink()),
+                    RichText::new(format_va(m.base, bits)).monospace().size(BODY_SIZE).color(ink()),
                 );
                 base_lbl.on_hover_text(hidden_module_tooltip(m));
                 ui.label(
@@ -549,8 +546,12 @@ pub(crate) fn hidden_module_tooltip(m: &HiddenModuleInfo) -> String {
         s.push_str(&format!("name={name}\n"));
     }
     match m.evidence {
-        HiddenEvidence::InLdrNotInList => s.push_str("evidence: PEB.Ldr has it, module list does not"),
-        HiddenEvidence::InListNotInLdr => s.push_str("evidence: module list has it, no Ldr list does"),
+        HiddenEvidence::InLdrNotInList => {
+            s.push_str("evidence: PEB.Ldr has it, module list does not")
+        }
+        HiddenEvidence::InListNotInLdr => {
+            s.push_str("evidence: module list has it, no Ldr list does")
+        }
         HiddenEvidence::UnlinkedFromLdrList { which } => {
             s.push_str(&format!("evidence: unlinked from {which:?}"));
         }
@@ -560,8 +561,7 @@ pub(crate) fn hidden_module_tooltip(m: &HiddenModuleInfo) -> String {
             ));
         }
         HiddenEvidence::ImageRegionNotInList { section_count } => {
-            let sc =
-                section_count.map(|c| format!("{c}")).unwrap_or_else(|| "?".into());
+            let sc = section_count.map(|c| format!("{c}")).unwrap_or_else(|| "?".into());
             s.push_str(&format!(
                 "evidence: MEM_IMAGE region no listed module covers (section_count={sc})"
             ));

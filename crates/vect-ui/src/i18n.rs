@@ -946,15 +946,11 @@ impl Key {
             Self::DebugNoHidden => ("Скрытых модулей нет", "No hidden modules"),
             Self::HiddenEvInLdrNotInList => ("В Ldr, не в списке", "In Ldr, not in list"),
             Self::HiddenEvInListNotInLdr => ("В списке, не в Ldr", "In list, not in Ldr"),
-            Self::HiddenEvUnlinkedInLoad => {
-                ("Отвязан из InLoadOrder", "Unlinked from InLoadOrder")
-            }
+            Self::HiddenEvUnlinkedInLoad => ("Отвязан из InLoadOrder", "Unlinked from InLoadOrder"),
             Self::HiddenEvUnlinkedInMemory => {
                 ("Отвязан из InMemoryOrder", "Unlinked from InMemoryOrder")
             }
-            Self::HiddenEvUnlinkedInInit => {
-                ("Отвязан из InInitOrder", "Unlinked from InInitOrder")
-            }
+            Self::HiddenEvUnlinkedInInit => ("Отвязан из InInitOrder", "Unlinked from InInitOrder"),
             Self::HiddenEvPeHeader => ("PE-заголовок в регионе", "PE header in region"),
             Self::HiddenEvImageRegion => ("MEM_IMAGE-регион", "MEM_IMAGE region"),
             Self::HiddenEvOther => ("Другое (новый rdex-вариант)", "Other (new rdex kind)"),

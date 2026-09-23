@@ -7,6 +7,7 @@
 //! свёртки, ключ overlay — RVA (`addr - image_base`).
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 #[cfg(test)]
@@ -16,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
@@ -47,7 +49,10 @@ use crate::view::{
 
 pub struct Worker {
     jobs: Arc<JobInbox>,
-    msgs: Receiver<Msg>,
+    msgs: Receiver<(u64, Msg)>,
+    /// Потоки пула — `shutdown` ждёт их на выходе (UI-C-11 / ENG-7).
+    #[allow(dead_code)]
+    threads: Vec<thread::JoinHandle<()>>,
     /// Images the pool holds open (`LoadFunctions` … `CloseImage`) — tests
     /// check that a closed tab's slot is really gone.
     #[cfg(test)]
@@ -454,7 +459,80 @@ struct Opened {
     /// сборка `Vec<Line>` с обёрткой `header_meta_wrapped` — сотни
     /// формат-вызовов. Теперь всё это один раз.
     banner: Arc<OnceLock<Vec<Line>>>,
+    /// UI-V-1: эпоха вкладки, чьим `LoadFunctions` слот открыт. Id образов
+    /// проекта у разных проектов совпадают, а discovery старого проекта
+    /// может ещё идти, пока новый открывает свой образ с тем же id: слот
+    /// младшей эпохи не вытесняет старшую, задание чужой эпохи слот не
+    /// видит, `CloseImage` снимает только свою (или более раннюю) эпоху.
+    /// `0` — задание без эпохи (тесты воркера).
+    epoch: u64,
 }
+
+/// Слот образа для задания эпохи `epoch`: `None`, если слота нет или он
+/// открыт другой эпохой (другой вкладкой с тем же id). Эпоха `0` — без
+/// проверки.
+fn slot_for(
+    opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
+    image_id: u64,
+    epoch: u64,
+) -> Option<Opened> {
+    let slot = slot_of(opened, image_id)?;
+    (epoch == 0 || slot.epoch == 0 || slot.epoch == epoch).then_some(slot)
+}
+
+/// Положить слот в карту. Отказ (`false`), если его эпоха уже закрыта
+/// (`CloseImage` пришёл, пока шло открытие) или карта держит слот более
+/// поздней эпохи. Проверка и вставка — под одним замком карты, поэтому
+/// `CloseImage`, выставивший флаг до вставки, её не пропустит.
+fn insert_slot(
+    opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
+    jobs: &JobInbox,
+    image_id: u64,
+    slot: Opened,
+) -> bool {
+    let mut map = opened.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.epoch != 0 && jobs.is_cancelled(slot.epoch) {
+        return false;
+    }
+    if map.get(&image_id).is_some_and(|cur| cur.epoch > slot.epoch) {
+        return false;
+    }
+    map.insert(image_id, slot);
+    true
+}
+
+/// Снять слот ровно этой эпохи (отменённое открытие убирает за собой).
+fn remove_slot(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64, epoch: u64) {
+    let slot = {
+        let mut map = opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.get(&image_id).is_some_and(|s| s.epoch == epoch) {
+            map.remove(&image_id)
+        } else {
+            None
+        }
+    };
+    drop(slot);
+}
+
+/// Канал ответов задания: каждое `Msg` уходит с эпохой задания, чтобы UI
+/// отбросил ответы вкладки, которой уже нет (или которая открыта заново
+/// с тем же id — UI-V-1).
+#[derive(Clone)]
+struct Out {
+    tx: Sender<(u64, Msg)>,
+    epoch: u64,
+}
+
+impl Out {
+    /// `Err` — UI закрыл приёмник (приложение выходит).
+    fn send(&self, msg: Msg) -> Result<(), UiGone> {
+        self.tx.send((self.epoch, msg)).map_err(|_| UiGone)
+    }
+}
+
+/// Приёмник ответов (UI) уже закрыт.
+#[derive(Debug)]
+struct UiGone;
 
 /// Клон слота под кратким захватом мьютекса.
 ///
@@ -463,7 +541,7 @@ struct Opened {
 /// Итог: рабочий поток берёт клон, отпускает `opened.lock()` и уходит
 /// считать; параллельные воркеры делают то же и не сериализуются на карте.
 fn slot_of(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64) -> Option<Opened> {
-    opened.lock().expect("opened").get(&image_id).cloned()
+    opened.lock().unwrap_or_else(PoisonError::into_inner).get(&image_id).cloned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -504,11 +582,15 @@ pub fn job_priority(job: &Job) -> JobPriority {
     }
 }
 
+/// Задание в очереди вместе с эпохой вкладки, от имени которой оно
+/// послано (`0` — не образа / без эпохи). См. [`Opened::epoch`].
+type Queued = (u64, Job);
+
 struct PriQueues {
-    high: VecDeque<Job>,
-    mid: VecDeque<Job>,
-    low: VecDeque<Job>,
-    background: VecDeque<Job>,
+    high: VecDeque<Queued>,
+    mid: VecDeque<Queued>,
+    low: VecDeque<Queued>,
+    background: VecDeque<Queued>,
 }
 
 impl PriQueues {
@@ -521,21 +603,42 @@ impl PriQueues {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, job: Job) {
-        match job_priority(&job) {
-            JobPriority::High => self.high.push_back(job),
-            JobPriority::Mid => self.mid.push_back(job),
-            JobPriority::Low => self.low.push_back(job),
-            JobPriority::Background => self.background.push_back(job),
-        }
+        self.push_tagged(0, job);
     }
 
+    fn push_tagged(&mut self, epoch: u64, job: Job) {
+        let queue = match job_priority(&job) {
+            JobPriority::High => &mut self.high,
+            JobPriority::Mid => &mut self.mid,
+            JobPriority::Low => &mut self.low,
+            JobPriority::Background => &mut self.background,
+        };
+        queue.push_back((epoch, job));
+    }
+
+    #[cfg(test)]
     fn pop(&mut self) -> Option<Job> {
+        self.pop_tagged().map(|(_, job)| job)
+    }
+
+    fn pop_tagged(&mut self) -> Option<Queued> {
         self.high
             .pop_front()
             .or_else(|| self.mid.pop_front())
             .or_else(|| self.low.pop_front())
             .or_else(|| self.background.pop_front())
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(u64, &Job) -> bool) {
+        for q in [&mut self.high, &mut self.mid, &mut self.low, &mut self.background] {
+            q.retain(|(epoch, job)| keep(*epoch, job));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.retain(|_, _| false);
     }
 }
 
@@ -543,91 +646,113 @@ impl PriQueues {
 struct JobInbox {
     q: Mutex<PriQueues>,
     cv: Condvar,
-    closed: Mutex<bool>,
+    /// UI-C-11 / ENG-7: пул остановлен — `pop_wait` больше не отдаёт
+    /// заданий, потоки выходят из цикла.
+    closed: AtomicBool,
     /// Highest interactive (full) Snapshot generation enqueued; older ones skip.
     latest_interactive_gen: AtomicU64,
+    /// UI-C-14: эпохи закрытых вкладок. Их задания в очереди выпалываются
+    /// при `CloseImage`, запущенные — сверяются с картой в точках отмены
+    /// (`LoadFunctions`: до discovery, после неё, в цикле именования; слот
+    /// закрытой эпохи в карту не попадает). Эпохи уникальны за сессию,
+    /// поэтому множество только растёт (u64 на закрытую вкладку).
+    cancelled: Mutex<HashSet<u64>>,
     /// Purged jobs are reported here so the UI can drop their `Loading` slot.
-    msgs: Sender<Msg>,
+    msgs: Sender<(u64, Msg)>,
 }
 
 impl JobInbox {
-    fn new(msgs: Sender<Msg>) -> Arc<Self> {
+    fn new(msgs: Sender<(u64, Msg)>) -> Arc<Self> {
         Arc::new(Self {
             q: Mutex::new(PriQueues::new()),
             cv: Condvar::new(),
-            closed: Mutex::new(false),
+            closed: AtomicBool::new(false),
             latest_interactive_gen: AtomicU64::new(0),
+            cancelled: Mutex::new(HashSet::new()),
             msgs,
         })
     }
 
+    fn is_cancelled(&self, epoch: u64) -> bool {
+        epoch != 0
+            && (self.closed.load(Ordering::Relaxed)
+                || self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).contains(&epoch))
+    }
+
+    #[cfg(test)]
     fn push(&self, job: Job) {
+        self.push_tagged(0, job);
+    }
+
+    fn push_tagged(&self, epoch: u64, job: Job) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
         {
-            let mut q = self.q.lock().expect("job inbox");
+            let mut q = self.q.lock().unwrap_or_else(PoisonError::into_inner);
             if let Job::Snapshot { light: false, generation, .. } = &job {
                 self.latest_interactive_gen.store(*generation, Ordering::Relaxed);
                 // Older full Snapshot jobs still waiting in High would only burn
                 // CPU; drop them, but tell the UI which slots just lost their job.
                 let mut purged = Vec::new();
-                q.high.retain(|j| match j {
+                q.high.retain(|(e, j)| match j {
                     Job::Snapshot { light: false, generation: g, image_id, rva, .. }
                         if *g < *generation =>
                     {
-                        purged.push((*image_id, *rva));
+                        purged.push((*e, *image_id, *rva));
                         false
                     }
                     _ => true,
                 });
-                for (image_id, rva) in purged {
-                    let _ = self.msgs.send(Msg::Superseded { image_id, rva });
+                for (e, image_id, rva) in purged {
+                    let _ = self.msgs.send((e, Msg::Superseded { image_id, rva }));
                 }
             }
             // D3-C2 (аудит 2026-09-23): закрытие вкладки — сигнал «стоп»
-            // автоанализу этого образа. Оставленные в очереди light Snapshot
-            // job'ы иначе продолжают жечь CPU до финала — `handle_msg` их
-            // ответы всё равно дропает (по `tab_open` guard), значит это
-            // чистые дровишки в топку. Проходим по всем очередям (Low /
-            // Background — где живут light по `job_priority`; High / Mid —
-            // defensive scan, если priority-mapping когда-то расширится).
-            // Full Snapshot / ListingChunk / Xrefs / LoadCatalog и прочее
-            // не трогаем: тесты (`late worker reply for a closed tab
-            // dropped`) полагаются на приход финального `Msg::Functions`
-            // как триггера `Job::CloseImage` — если мы уберём его тут,
-            // сложится циклическая зависимость.
+            // автоанализу этого образа: его light Snapshot в очередях
+            // выпалываются. UI-C-14: задание с эпохой закрывает именно эту
+            // вкладку — выпалываются **все** её задания (discovery, чанки,
+            // каталог, поиск…), а эпоха помечается отменённой для тех, что
+            // уже бегут. Без эпохи (тесты воркера, старый контракт) —
+            // только light-снимки: финальный `Msg::Functions` без эпохи
+            // остаётся триггером `CloseImage` у старых вызывающих.
             if let Job::CloseImage { image_id } = &job {
                 let target = *image_id;
-                let is_light_for_target = |j: &Job| -> bool {
-                    matches!(
-                        j,
-                        Job::Snapshot { light: true, image_id: id, .. } if *id == target
-                    )
-                };
-                q.low.retain(|j| !is_light_for_target(j));
-                q.background.retain(|j| !is_light_for_target(j));
-                q.high.retain(|j| !is_light_for_target(j));
-                q.mid.retain(|j| !is_light_for_target(j));
-                // Superseded для эвиктнутых слотов не шлём: UI закрыл
-                // вкладку, `remove_image_tab` уже почистил `snapshots` /
-                // `nav_status` / `autoanalyze_inflight` для этого image_id
-                // (ответ от running-задания придёт в `handle_msg` и
-                // отфильтруется префиксом «msg for closed tab dropped»).
+                if epoch != 0 {
+                    // Только своя эпоха: вкладка с тем же id, открытая
+                    // заново, живёт под другой, и её задания остаются.
+                    self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).insert(epoch);
+                    q.retain(|e, j| e != epoch || matches!(j, Job::CloseImage { .. }));
+                } else {
+                    q.retain(|_, j| {
+                        !matches!(j, Job::Snapshot { light: true, image_id: id, .. } if *id == target)
+                    });
+                }
             }
-            q.push(job);
+            q.push_tagged(epoch, job);
         }
         self.cv.notify_all();
     }
 
-    fn pop_wait(&self) -> Option<Job> {
-        let mut q = self.q.lock().expect("job inbox");
+    fn pop_wait(&self) -> Option<Queued> {
+        let mut q = self.q.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(job) = q.pop() {
-                return Some(job);
-            }
-            if *self.closed.lock().expect("job closed") {
+            if self.closed.load(Ordering::Relaxed) {
                 return None;
             }
-            q = self.cv.wait(q).expect("job wait");
+            if let Some(job) = q.pop_tagged() {
+                return Some(job);
+            }
+            q = self.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// UI-C-11 / ENG-7: остановить пул — очередь пуста, ждущие потоки
+    /// просыпаются и выходят; бегущие задания видят отмену своей эпохи.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.q.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.cv.notify_all();
     }
 }
 
@@ -639,12 +764,13 @@ impl Worker {
         let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
         // Mutex so wake need not be Sync (pool threads share one callback).
         let wake = Arc::new(Mutex::new(wake));
+        let mut threads = Vec::with_capacity(n);
         for i in 0..n {
             let jobs = Arc::clone(&inbox);
             let msgs = msg_tx.clone();
             let opened = Arc::clone(&opened);
             let wake = Arc::clone(&wake);
-            thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name(format!("vect-ui-worker-{i}"))
                 .spawn(move || {
                     run_one(jobs, opened, msgs, move || {
@@ -654,17 +780,25 @@ impl Worker {
                     })
                 })
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
+            threads.push(handle);
         }
         Self {
             jobs: inbox,
             msgs: msg_rx,
+            threads,
             #[cfg(test)]
             opened,
         }
     }
 
+    /// Задание без эпохи вкладки (открытие файла, проект, тесты).
     pub fn send(&self, job: Job) {
-        self.jobs.push(job);
+        self.jobs.push_tagged(0, job);
+    }
+
+    /// Задание от имени вкладки эпохи `epoch` (см. [`Opened::epoch`]).
+    pub fn send_tagged(&self, epoch: u64, job: Job) {
+        self.jobs.push_tagged(epoch, job);
     }
 
     /// Клонируемый sender-handle: держит только `Arc<JobInbox>`, без
@@ -678,11 +812,50 @@ impl Worker {
     /// The pool still holds this image (its database answers snapshots / chunks).
     #[cfg(test)]
     pub fn is_open(&self, image_id: u64) -> bool {
-        self.opened.lock().expect("opened").contains_key(&image_id)
+        self.opened.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&image_id)
     }
 
+    #[cfg(test)]
     pub fn try_recv(&self) -> Option<Msg> {
+        self.try_recv_tagged().map(|(_, msg)| msg)
+    }
+
+    /// Ответ вместе с эпохой задания, которое его породило.
+    pub fn try_recv_tagged(&self) -> Option<(u64, Msg)> {
         self.msgs.try_recv().ok()
+    }
+
+    /// UI-C-11 / ENG-7: остановить пул и дождаться потоков не дольше
+    /// `timeout`. Бегущий discovery прервать нельзя (salsa-запрос) — такой
+    /// поток остаётся отсоединённым и умирает с процессом; очередь при этом
+    /// уже пуста, новых заданий он не возьмёт. `true` — все потоки вышли.
+    #[allow(dead_code)]
+    pub fn shutdown(&mut self, timeout: Duration) -> bool {
+        self.jobs.close();
+        let deadline = std::time::Instant::now() + timeout;
+        while self.threads.iter().any(|t| !t.is_finished()) {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!("worker pool: a job is still running at shutdown — detached");
+                self.threads.clear();
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        for t in self.threads.drain(..) {
+            if t.join().is_err() {
+                tracing::warn!("worker pool thread ended with a panic");
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Worker {
+    /// Потоки пула не переживают свой `Worker`: очередь закрывается,
+    /// ждущие потоки выходят. Не ждём — `shutdown` делает это явно на
+    /// выходе из программы.
+    fn drop(&mut self) {
+        self.jobs.close();
     }
 }
 
@@ -695,20 +868,21 @@ pub struct WorkerSender {
 
 impl WorkerSender {
     pub fn send(&self, job: Job) {
-        self.jobs.push(job);
+        self.jobs.push_tagged(0, job);
     }
 }
 
 fn run_one(
     jobs: Arc<JobInbox>,
     opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
-    msgs: Sender<Msg>,
+    msgs: Sender<(u64, Msg)>,
     wake: impl Fn(),
 ) {
-    while let Some(job) = jobs.pop_wait() {
+    while let Some((epoch, job)) = jobs.pop_wait() {
         let fail = panic_fallback(&job);
+        let out = Out { tx: msgs.clone(), epoch };
         let msg = match catch_unwind(AssertUnwindSafe(|| {
-            handle_job(&opened, &jobs, job, &msgs, &wake)
+            handle_job(&opened, &jobs, job, &out, &wake)
         })) {
             Ok(msg) => msg,
             Err(payload) => {
@@ -718,7 +892,7 @@ fn run_one(
                 fail.into_msg(err)
             }
         };
-        if msgs.send(msg).is_err() {
+        if out.send(msg).is_err() {
             break;
         }
         wake();
@@ -729,7 +903,7 @@ fn handle_job(
     opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
     jobs: &JobInbox,
     job: Job,
-    msgs: &Sender<Msg>,
+    msgs: &Out,
     wake: &impl Fn(),
 ) -> Msg {
     match job {
@@ -765,8 +939,18 @@ fn handle_job(
             }
         }
         Job::CloseImage { image_id } => {
-            // Drop outside the lock: the database may be large.
-            let slot = opened.lock().expect("opened").remove(&image_id);
+            // Drop outside the lock: the database may be large. С эпохой —
+            // только слот этой или более ранней эпохи: вкладка с тем же id,
+            // открытая заново, держит свой (UI-V-1).
+            let epoch = msgs.epoch;
+            let slot = {
+                let mut map = opened.lock().unwrap_or_else(PoisonError::into_inner);
+                if map.get(&image_id).is_some_and(|s| epoch == 0 || s.epoch <= epoch) {
+                    map.remove(&image_id)
+                } else {
+                    None
+                }
+            };
             drop(slot);
             Msg::ImageClosed { image_id }
         }
@@ -783,6 +967,16 @@ fn handle_job(
         }
         Job::LoadFunctions { image_id, path, pdb, overlay, project } => {
             let task = AnalysisTask::Functions { image_id };
+            let epoch = msgs.epoch;
+            // UI-C-14: вкладку закрыли, пока задание шло — дальше не
+            // считаем и слот в карту не кладём. Ответ всё равно уйдёт, но
+            // UI его отбросит по эпохе.
+            let cancelled = || jobs.is_cancelled(epoch);
+            let closed_msg =
+                || Msg::Failed { image_id, rva: None, err: "image closed while loading".into() };
+            if cancelled() {
+                return closed_msg();
+            }
             let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                 let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
             };
@@ -794,6 +988,7 @@ fn handle_job(
                 .as_deref()
                 .map(|p| load_user_seeds(p, image_id))
                 .unwrap_or_else(|| Arc::from(Vec::<u64>::new()));
+            let slot_refused = std::cell::Cell::new(false);
             let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
                 // D3: слот вставляем в карту сразу, до discovery, и тут же
                 // шлём `Msg::Opened`. `request_chunks` в UI снимает свои
@@ -804,7 +999,12 @@ fn handle_job(
                 // в `App::dump_meta`, воркер после `Msg::Opened` его
                 // больше не читает. Для PE-образа возвращается None.
                 let dump_meta = slot.img.parsed(&slot.db).dump_meta().cloned();
-                opened.lock().expect("opened").insert(image_id, slot.clone());
+                let mut slot = slot.clone();
+                slot.epoch = epoch;
+                if !insert_slot(opened, jobs, image_id, slot) {
+                    slot_refused.set(true);
+                    return;
+                }
                 let _ = msgs.send(Msg::Opened { image_id, bits, base, entry, dump_meta });
                 wake();
             };
@@ -818,83 +1018,61 @@ fn handle_job(
                 });
                 wake();
             };
-            if let Some(project_path) = project.as_ref() {
-                match try_load_function_index(project_path, image_id) {
-                    Ok(Some(cached)) => {
-                        // Кэш экономит discovery, но не открытие: без `Opened`
-                        // у воркера каждый снимок/чанк/поиск отвечал бы
-                        // «image is not loaded» (8a9bb21).
-                        let slot = match open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)) {
-                            Ok(s) => s,
-                            Err(err) => return Msg::Failed { image_id, rva: None, err },
-                        };
-                        // Кэш = список функций уже финальный: клон в карте и
-                        // локальный клон делят Arc<AtomicBool>; поднимаем один
-                        // раз до вставки — build_chunk сразу пойдёт по полному
-                        // пути.
-                        slot.functions_final.store(true, Ordering::Relaxed);
-                        opened.lock().expect("opened").insert(image_id, slot);
-                        let _ = msgs.send(Msg::Opened {
-                            image_id,
-                            bits: cached.bits,
-                            base: cached.base,
-                            entry: cached.entry,
-                            // Кэш-путь только для PE (у минидампа
-                            // `try_load_function_index` возвращает Ok(None)):
-                            // DumpMeta прилетит следующим `Msg::Opened`, если
-                            // образ на самом деле минидамп, — но кэш
-                            // отрабатывает только для .exe/.dll.
-                            dump_meta: None,
-                        });
-                        let _ = emit_progress(
-                            msgs,
-                            &wake,
-                            task,
-                            AnalysisPhase::Symbols,
-                            Some(1.0),
-                            format!("{} cached functions", cached.rows.len()),
-                        );
-                        let rows: Vec<FunctionRow> = cached
-                            .rows
-                            .into_iter()
-                            .map(|r| FunctionRow {
-                                addr: r.addr,
-                                rva: r.rva,
-                                name: r.name,
-                                bits: cached.bits,
-                            })
-                            .collect();
-                        Msg::Functions {
-                            image_id,
-                            bits: cached.bits,
-                            base: cached.base,
-                            entry: cached.entry,
-                            rows,
-                        }
-                    }
-                    Ok(None) | Err(_) => match load_functions(
-                        &path,
-                        pdb.as_deref(),
-                        &overlay,
-                        Arc::clone(&user_seeds),
-                        task,
-                        msgs,
-                        &mut report,
-                        on_slot_open,
-                        on_partial,
-                    ) {
-                        Ok(loaded) => Msg::Functions {
-                            image_id,
-                            bits: loaded.bits,
-                            base: loaded.base,
-                            entry: loaded.entry,
-                            rows: loaded.rows,
-                        },
-                        Err(err) => Msg::Failed { image_id, rva: None, err },
-                    },
+            let should_stop = || cancelled() || slot_refused.get();
+            let cached = match project.as_ref() {
+                Some(project_path) => try_load_function_index(project_path, image_id),
+                None => Ok(None),
+            };
+            let out = if let Ok(Some(cached)) = cached {
+                // Кэш экономит discovery, но не открытие: без `Opened`
+                // у воркера каждый снимок/чанк/поиск отвечал бы
+                // «image is not loaded» (8a9bb21).
+                let mut slot = match open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)) {
+                    Ok(s) => s,
+                    Err(err) => return Msg::Failed { image_id, rva: None, err },
+                };
+                slot.epoch = epoch;
+                // Кэш = список функций уже финальный: клон в карте и
+                // локальный клон делят Arc<AtomicBool>; поднимаем один
+                // раз до вставки — build_chunk сразу пойдёт по полному
+                // пути.
+                slot.functions_final.store(true, Ordering::Relaxed);
+                if !insert_slot(opened, jobs, image_id, slot) {
+                    return closed_msg();
                 }
+                let _ = msgs.send(Msg::Opened {
+                    image_id,
+                    bits: cached.bits,
+                    base: cached.base,
+                    entry: cached.entry,
+                    // Кэш-путь только для PE (у минидампа
+                    // `try_load_function_index` возвращает Ok(None)):
+                    // DumpMeta прилетит следующим `Msg::Opened`, если
+                    // образ на самом деле минидамп, — но кэш
+                    // отрабатывает только для .exe/.dll.
+                    dump_meta: None,
+                });
+                let _ = emit_progress(
+                    msgs,
+                    &wake,
+                    task,
+                    AnalysisPhase::Symbols,
+                    Some(1.0),
+                    format!("{} cached functions", cached.rows.len()),
+                );
+                let rows: Vec<FunctionRow> = cached
+                    .rows
+                    .into_iter()
+                    .map(|r| FunctionRow {
+                        addr: r.addr,
+                        rva: r.rva,
+                        name: r.name,
+                        bits: cached.bits,
+                    })
+                    .collect();
+                Ok(Loaded { rows, bits: cached.bits, base: cached.base, entry: cached.entry })
             } else {
-                match load_functions(
+                load_functions(
                     &path,
                     pdb.as_deref(),
                     &overlay,
@@ -904,25 +1082,34 @@ fn handle_job(
                     &mut report,
                     on_slot_open,
                     on_partial,
-                ) {
-                    Ok(loaded) => Msg::Functions {
-                        image_id,
-                        bits: loaded.bits,
-                        base: loaded.base,
-                        entry: loaded.entry,
-                        rows: loaded.rows,
-                    },
-                    Err(err) => Msg::Failed { image_id, rva: None, err },
-                }
+                    &should_stop,
+                )
+            };
+            if should_stop() {
+                // Слот мог успеть попасть в карту до отмены: снимаем свою
+                // эпоху, чужую (более позднюю) не трогаем.
+                remove_slot(opened, image_id, epoch);
+                return closed_msg();
+            }
+            match out {
+                Ok(loaded) => Msg::Functions {
+                    image_id,
+                    bits: loaded.bits,
+                    base: loaded.base,
+                    entry: loaded.entry,
+                    rows: loaded.rows,
+                },
+                Err(err) => Msg::Failed { image_id, rva: None, err },
             }
         }
+
         Job::PersistFunctionIndex { project, image_id, index } => {
             // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
             // журнал — ошибка сохранения индекса функций терялась. Теперь
             // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
             // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
-            let result = persist_function_index(&project, image_id, &index)
-                .map_err(|e| e.to_string());
+            let result =
+                persist_function_index(&project, image_id, &index).map_err(|e| e.to_string());
             if let Err(err) = &result {
                 tracing::warn!(image_id, error = %err, "function index save failed");
             } else {
@@ -931,12 +1118,9 @@ fn handle_job(
             Msg::FunctionIndexSaved { image_id, result }
         }
         Job::ReloadProjectOverlay { project } => match reload_project_overlay(&project) {
-            Ok((overlay, comments, user_functions)) => Msg::ProjectOverlayReloaded {
-                path: project,
-                overlay,
-                comments,
-                user_functions,
-            },
+            Ok((overlay, comments, user_functions)) => {
+                Msg::ProjectOverlayReloaded { path: project, overlay, comments, user_functions }
+            }
             Err(err) => Msg::ProjectOverlayFailed { err },
         },
         Job::Snapshot {
@@ -962,7 +1146,7 @@ fn handle_job(
                     let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
                 }
             };
-            let out = match slot_of(opened, image_id) {
+            let out = match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
                     snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report)
                 }
@@ -982,7 +1166,7 @@ fn handle_job(
             },
             Err(err) => Msg::CatalogFailed { image_id, err },
         },
-        Job::LoadStrings { image_id } => match slot_of(opened, image_id) {
+        Job::LoadStrings { image_id } => match slot_for(opened, image_id, msgs.epoch) {
             Some(slot) => {
                 let parsed = slot.img.parsed(&slot.db);
                 let ss = strings_of(&slot.db, slot.img);
@@ -1040,15 +1224,19 @@ fn handle_job(
                 .map_err(|e| e.to_string());
             Msg::UserFunctionAdded { image_id, rva, result }
         }
-        Job::ListingChunk { image_id, key, names, comments } => match slot_of(opened, image_id) {
-            Some(slot) => {
-                let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
-                Msg::ListingChunk { image_id, key, lines, arrows }
+        Job::ListingChunk { image_id, key, names, comments } => {
+            match slot_for(opened, image_id, msgs.epoch) {
+                Some(slot) => {
+                    let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
+                    Msg::ListingChunk { image_id, key, lines, arrows }
+                }
+                None => {
+                    Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
+                }
             }
-            None => Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() },
-        },
+        }
         Job::Xrefs { image_id, addr, names } => {
-            let (to, from) = match slot_of(opened, image_id) {
+            let (to, from) = match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => xrefs_of(&slot, addr, &names),
                 None => {
                     tracing::debug!(image_id, addr, "xrefs: image is not loaded");
@@ -1061,7 +1249,7 @@ fn handle_job(
             let task = AnalysisTask::Search { image_id };
             let _ =
                 emit_progress(msgs, &wake, task, AnalysisPhase::Search, Some(0.3), query.clone());
-            let out = match slot_of(opened, image_id) {
+            let out = match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => search_of(&slot, mode, &query, addr, &overlay, &names),
                 None => Err("image is not loaded".into()),
             };
@@ -2204,7 +2392,7 @@ impl PanicFallback {
 }
 
 fn emit_progress(
-    msgs: &Sender<Msg>,
+    msgs: &Out,
     wake: &impl Fn(),
     task: AnalysisTask,
     phase: AnalysisPhase,
@@ -2401,18 +2589,18 @@ fn format_bytes_short(n: u64) -> String {
 /// [`vect_analysis::DiscoveryProgress`]. Устанавливает прогресс на текущий
 /// поток `install_progress`; heartbeat-поток читает те же атомики через
 /// клон `Arc`. Плохой канал (UI закрылся) — просто прекращаем.
-fn with_discovery_heartbeat<T>(
-    msgs: Sender<Msg>,
-    task: AnalysisTask,
-    body: impl FnOnce() -> T,
-) -> T {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let progress = std::sync::Arc::new(vect_db::DiscoveryProgress::new());
-    vect_db::install_progress(std::sync::Arc::clone(&progress));
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let hb_progress = std::sync::Arc::clone(&progress);
-    let hb_stop = std::sync::Arc::clone(&stop);
-    let hb = thread::spawn(move || {
+///
+/// UI-C-4 (аудит 2026-09-23): остановка — в `Drop` охранника, поэтому
+/// паника внутри `body` (её ловит `catch_unwind` в `run_one`) больше не
+/// оставляет heartbeat-поток слать `Progress` каждые 500 мс до конца
+/// сессии, а `install_progress` не остаётся на потоке пула.
+fn with_discovery_heartbeat<T>(msgs: Out, task: AnalysisTask, body: impl FnOnce() -> T) -> T {
+    let progress = Arc::new(vect_db::DiscoveryProgress::new());
+    vect_db::install_progress(Arc::clone(&progress));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hb_progress = Arc::clone(&progress);
+    let hb_stop = Arc::clone(&stop);
+    let hb = thread::Builder::new().name("vect-ui-discovery-heartbeat".into()).spawn(move || {
         // Первый тик — сразу же, потом раз в 500 мс. Мы читаем `checked` и
         // `found` — оба relaxed: точное значение не нужно, важна монотонность.
         loop {
@@ -2428,12 +2616,15 @@ fn with_discovery_heartbeat<T>(
                 "finalizing"
             };
             let detail = format!("{stage_str} · {found} found");
-            let _ = msgs.send(Msg::Progress {
+            let sent = msgs.send(Msg::Progress {
                 task,
                 phase: AnalysisPhase::Functions,
                 frac: None,
                 detail,
             });
+            if sent.is_err() {
+                return;
+            }
             // Спим короткими шагами, чтобы быстро отреагировать на `stop`
             // (иначе UI ждёт до 500 мс на завершение задачи-открытия
             // маленького бинаря).
@@ -2441,15 +2632,39 @@ fn with_discovery_heartbeat<T>(
                 if hb_stop.load(Ordering::Relaxed) {
                     return;
                 }
-                thread::sleep(std::time::Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(100));
             }
         }
     });
-    let out = body();
-    stop.store(true, Ordering::Relaxed);
-    let _ = hb.join();
-    vect_db::clear_progress();
-    out
+    let hb = match hb {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!(%err, "discovery heartbeat thread not started — no live progress");
+            None
+        }
+    };
+    let _guard = HeartbeatGuard { stop, hb };
+    body()
+}
+
+/// Останавливает heartbeat discovery и снимает `install_progress` — и на
+/// обычном выходе, и при раскрутке паники (UI-C-4).
+struct HeartbeatGuard {
+    stop: Arc<AtomicBool>,
+    hb: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(hb) = self.hb.take()
+            && hb.join().is_err()
+        {
+            // ENG-14: раньше `let _ = hb.join()` молча глотал панику потока.
+            tracing::warn!("discovery heartbeat thread panicked");
+        }
+        vect_db::clear_progress();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2459,10 +2674,11 @@ fn load_functions<F, P, O>(
     overlay: &BTreeMap<u64, String>,
     user_seeds: Arc<[u64]>,
     task: AnalysisTask,
-    msgs: &Sender<Msg>,
+    msgs: &Out,
     report: &mut F,
     on_slot_open: O,
     mut on_partial: P,
+    should_stop: &dyn Fn() -> bool,
 ) -> Result<Loaded, String>
 where
     F: FnMut(AnalysisPhase, Option<f32>, String),
@@ -2486,8 +2702,7 @@ where
     // Salsa storage-input LOW; сеттер сохраняет прежнюю длительность.
     if !user_seeds.is_empty() {
         let base = img.parsed(&db).base();
-        let seeds_va: Arc<[u64]> =
-            user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
+        let seeds_va: Arc<[u64]> = user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
         set_user_seeds(&mut db, img, seeds_va);
     }
     let parsed = img.parsed(&db);
@@ -2511,8 +2726,14 @@ where
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
+        epoch: 0,
     };
     on_slot_open(&slot, base, entry);
+    // UI-C-14: вкладку закрыли (или слот отдан вкладке новее) — discovery
+    // на минуты не запускаем.
+    if should_stop() {
+        return Err("image closed while loading".into());
+    }
     report(
         AnalysisPhase::Functions,
         Some(0.40),
@@ -2524,6 +2745,9 @@ where
     // найденных функций, чтобы полоса «Функции» не выглядела застрявшей.
     let found =
         with_discovery_heartbeat(msgs.clone(), task, || functions_of(&slot.db, slot.img).clone());
+    if should_stop() {
+        return Err("image closed while loading".into());
+    }
     let parsed = slot.img.parsed(&slot.db);
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
@@ -2547,6 +2771,9 @@ where
             .with_bits(bits),
         );
         if (i + 1) % PARTIAL_EVERY == 0 {
+            if should_stop() {
+                return Err("image closed while loading".into());
+            }
             on_partial(&rows);
             let frac = 0.55 + 0.40 * ((i + 1) as f32 / found.len().max(1) as f32);
             report(
@@ -2582,8 +2809,7 @@ fn open_slot(
     // B9b (см. load_functions): RVA → VA конвертация по свежей base.
     if !user_seeds.is_empty() {
         let base = img.parsed(&db).base();
-        let seeds_va: Arc<[u64]> =
-            user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
+        let seeds_va: Arc<[u64]> = user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
         set_user_seeds(&mut db, img, seeds_va);
     }
     let bits = img.parsed(&db).bits();
@@ -2598,6 +2824,7 @@ fn open_slot(
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
+        epoch: 0,
     })
 }
 
@@ -3104,7 +3331,7 @@ mod tests {
         inbox.push(full_snapshot(0x10, 1));
         inbox.push(full_snapshot(0x20, 2));
         assert!(
-            matches!(rx.try_recv(), Ok(Msg::Superseded { image_id: 1, rva: 0x10 })),
+            matches!(rx.try_recv(), Ok((0, Msg::Superseded { image_id: 1, rva: 0x10 }))),
             "the purged gen-1 job must be reported, not dropped silently"
         );
         assert!(rx.try_recv().is_err(), "exactly one Superseded");
@@ -3173,9 +3400,10 @@ mod tests {
             "image 1's light jobs are gone; image 2 & 3's stay (order: Low then Background)"
         );
         assert!(
-            popped
-                .iter()
-                .any(|j| matches!(j, Job::Snapshot { light: false, generation: 7, image_id: 1, .. })),
+            popped.iter().any(|j| matches!(
+                j,
+                Job::Snapshot { light: false, generation: 7, image_id: 1, .. }
+            )),
             "the full Snapshot for image 1 stays — persistence/rename policies"
         );
         assert!(
@@ -4271,7 +4499,9 @@ mod tests {
 
         // Ищем адрес `busy` через PDB — она у корпуса есть.
         let pdb_path = path.with_extension("pdb");
-        let slot_with_pdb = open_slot(&path, Some(&pdb_path), std::sync::Arc::from(Vec::<u64>::new())).expect("pdb corpus");
+        let slot_with_pdb =
+            open_slot(&path, Some(&pdb_path), std::sync::Arc::from(Vec::<u64>::new()))
+                .expect("pdb corpus");
         let names = pdb_names(&slot_with_pdb.db, slot_with_pdb.img);
         let busy_addr = *names.iter().find(|(_, n)| *n == "busy").map(|(a, _)| a).expect("busy");
         assert!(funcs.contains(&busy_addr), "discovery нашла busy");
@@ -4432,7 +4662,8 @@ mod tests {
         // слота один раз, `snapshot_of` без пула — модель поведения до D1
         // (мьютекс держался на весь запрос → воркеры сериализовались).
         // Full snapshot (`light=false`): decompile + структура + сигнатуры.
-        let slot = open_slot(&path, pdb.as_deref(), std::sync::Arc::from(Vec::<u64>::new())).expect("open serial slot");
+        let slot = open_slot(&path, pdb.as_deref(), std::sync::Arc::from(Vec::<u64>::new()))
+            .expect("open serial slot");
         let serial_start = Instant::now();
         for (addr, _) in &sample {
             let mut report = |_p: AnalysisPhase, _f: Option<f32>, _d: String| {};
