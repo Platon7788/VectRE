@@ -111,6 +111,25 @@ fn module_backed_ranges_are_labelled_and_come_before_anonymous_ranges() {
     );
 }
 
+/// T8: `DumpMeta.hidden_modules` — новое поле, `hidden_modules_with_diagnostics`
+/// на compact-фикстуре (без `PEB.Ldr` и `MemoryInfoListStream`) возвращает
+/// diagnostics-degradation, не Err. Наш обёрточный слой глотает Err и
+/// показывает пустой список; здесь проверяем ровно это — поле есть, оно
+/// пустое, и никто не паникнул.
+#[test]
+fn hidden_modules_is_empty_on_a_compact_dump_without_peb_ldr() {
+    let dump =
+        minidump_with_mapped_bytes(PAYLOAD_ADDR, PAYLOAD, MODULE_BASE, MODULE_SIZE, MODULE_NAME);
+    let file = DumpFile::write(&dump);
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let meta = image.dump_meta().expect("compact dump has DumpMeta");
+    assert!(
+        meta.hidden_modules.is_empty(),
+        "no PEB.Ldr → no hidden-module evidence; got {:?}",
+        meta.hidden_modules
+    );
+}
+
 #[test]
 fn a_minidump_fixture_yields_mapped_bytes_without_copying_the_file() {
     let dump =

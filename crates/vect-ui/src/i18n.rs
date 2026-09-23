@@ -295,11 +295,26 @@ pub enum Key {
     DebugThreadsHeader,
     DebugHandlesHeader,
     DebugUnloadedHeader,
+    /// T8: Hidden modules (`lm v` в WinDbg) — модули не в стандартном списке.
+    DebugHiddenHeader,
     DebugNoException,
     DebugNoThreads,
     DebugNoStack,
     DebugNoHandles,
     DebugNoUnloaded,
+    /// T8: пустая секция «Hidden modules» — писатель не дал `PEB.Ldr` /
+    /// memory-info list, либо действительно ничего не спрятано.
+    DebugNoHidden,
+    /// T8: короткие ярлыки для колонки `Evidence` таблицы hidden modules.
+    /// Все — существительные без глагола, помещаются в узкую ячейку.
+    HiddenEvInLdrNotInList,
+    HiddenEvInListNotInLdr,
+    HiddenEvUnlinkedInLoad,
+    HiddenEvUnlinkedInMemory,
+    HiddenEvUnlinkedInInit,
+    HiddenEvPeHeader,
+    HiddenEvImageRegion,
+    HiddenEvOther,
     /// `crash_summary` баннер сверху и кнопка копирования стеков.
     DebugCrashedIn,
     DebugCopyStacks,
@@ -567,11 +582,21 @@ impl Key {
         Self::DebugThreadsHeader,
         Self::DebugHandlesHeader,
         Self::DebugUnloadedHeader,
+        Self::DebugHiddenHeader,
         Self::DebugNoException,
         Self::DebugNoThreads,
         Self::DebugNoStack,
         Self::DebugNoHandles,
         Self::DebugNoUnloaded,
+        Self::DebugNoHidden,
+        Self::HiddenEvInLdrNotInList,
+        Self::HiddenEvInListNotInLdr,
+        Self::HiddenEvUnlinkedInLoad,
+        Self::HiddenEvUnlinkedInMemory,
+        Self::HiddenEvUnlinkedInInit,
+        Self::HiddenEvPeHeader,
+        Self::HiddenEvImageRegion,
+        Self::HiddenEvOther,
         Self::DebugCrashedIn,
         Self::DebugCopyStacks,
         Self::DebugStacksCopied,
@@ -903,6 +928,7 @@ impl Key {
             Self::DebugThreadsHeader => ("Нити", "Threads"),
             Self::DebugHandlesHeader => ("Хендлы", "Handles"),
             Self::DebugUnloadedHeader => ("Выгруженные модули", "Unloaded modules"),
+            Self::DebugHiddenHeader => ("Скрытые модули", "Hidden modules"),
             Self::DebugNoException => (
                 "Нет исключения — дамп снят с работающего процесса",
                 "No exception — dump of a running process",
@@ -917,6 +943,21 @@ impl Key {
                 "No handles (needs MiniDumpWithHandleData)",
             ),
             Self::DebugNoUnloaded => ("Нет выгруженных модулей", "No unloaded modules"),
+            Self::DebugNoHidden => ("Скрытых модулей нет", "No hidden modules"),
+            Self::HiddenEvInLdrNotInList => ("В Ldr, не в списке", "In Ldr, not in list"),
+            Self::HiddenEvInListNotInLdr => ("В списке, не в Ldr", "In list, not in Ldr"),
+            Self::HiddenEvUnlinkedInLoad => {
+                ("Отвязан из InLoadOrder", "Unlinked from InLoadOrder")
+            }
+            Self::HiddenEvUnlinkedInMemory => {
+                ("Отвязан из InMemoryOrder", "Unlinked from InMemoryOrder")
+            }
+            Self::HiddenEvUnlinkedInInit => {
+                ("Отвязан из InInitOrder", "Unlinked from InInitOrder")
+            }
+            Self::HiddenEvPeHeader => ("PE-заголовок в регионе", "PE header in region"),
+            Self::HiddenEvImageRegion => ("MEM_IMAGE-регион", "MEM_IMAGE region"),
+            Self::HiddenEvOther => ("Другое (новый rdex-вариант)", "Other (new rdex kind)"),
             Self::DebugCrashedIn => ("Упало в", "Crashed in"),
             Self::DebugCopyStacks => ("Копировать стеки", "Copy stacks"),
             Self::DebugStacksCopied => ("Стеки скопированы", "Stacks copied"),
@@ -1052,7 +1093,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 245);
+        assert_eq!(Key::ALL.len(), 255);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

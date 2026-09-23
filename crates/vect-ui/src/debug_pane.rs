@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use egui::{RichText, ScrollArea, Sense, Ui};
-use vect_image::DumpMeta;
+use vect_image::{DumpMeta, HiddenEvidence, HiddenModuleInfo, LdrList};
 
 use crate::i18n::{Key, Locale};
 use crate::shell::format_va;
@@ -49,6 +49,8 @@ pub(crate) fn show(
         handles_section(ui, loc, meta);
         ui.add_space(8.0);
         unloaded_section(ui, loc, bits, meta);
+        ui.add_space(8.0);
+        hidden_section(ui, loc, bits, meta);
     });
     ev
 }
@@ -463,4 +465,162 @@ fn unloaded_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta) {
 
 fn grid_cell(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).size(BODY_SIZE).color(muted()));
+}
+
+/// T8: секция «Hidden modules» — модули, которых нет в стандартном
+/// списке дампа (`lm v` в WinDbg). Пусто — сообщаем словом, не молчим.
+/// Каждая строка: Base | Size | Evidence (короткий ярлык) | Name или
+/// «(no name)» для memory-shape-evidence. `on_hover_text` каждой
+/// строки показывает full-detail: `section_count`, `region`, kind
+/// подсписка Ldr — то, что аналитик хочет прочесть перед тем, как
+/// делать вывод об анти-дампе.
+fn hidden_section(ui: &mut Ui, loc: Locale, bits: u32, meta: &DumpMeta) {
+    section_header(
+        ui,
+        &format!("{} · {}", loc.t(Key::DebugHiddenHeader), meta.hidden_modules.len()),
+    );
+    if meta.hidden_modules.is_empty() {
+        empty_line(ui, loc.t(Key::DebugNoHidden));
+        return;
+    }
+    egui::Grid::new("debug_hidden_grid").num_columns(4).striped(true).spacing([12.0, 2.0]).show(
+        ui,
+        |ui| {
+            for h in &["Base", "Size", "Evidence", "Name"] {
+                ui.label(RichText::new(*h).strong().size(BODY_SIZE).color(muted()));
+            }
+            ui.end_row();
+            for m in &meta.hidden_modules {
+                // Base + Size — моноширинные VA / hex-len, как в
+                // unloaded-section: одинаковые визуальные пропорции.
+                let base_lbl = ui.label(
+                    RichText::new(format_va(m.base, bits))
+                        .monospace()
+                        .size(BODY_SIZE)
+                        .color(ink()),
+                );
+                base_lbl.on_hover_text(hidden_module_tooltip(m));
+                ui.label(
+                    RichText::new(format!("0x{:X}", m.size))
+                        .monospace()
+                        .size(BODY_SIZE)
+                        .color(ink()),
+                );
+                ui.label(
+                    RichText::new(loc.t(hidden_evidence_key(m.evidence)))
+                        .size(BODY_SIZE)
+                        // warn-цвет: hidden module — это сигнал (либо
+                        // анти-дамп, либо mid-unload); текст неchoked-
+                        // muted, чтобы аналитик заметил.
+                        .color(warn()),
+                );
+                let name = m.name.as_deref().unwrap_or("(no name)");
+                ui.label(RichText::new(name).size(BODY_SIZE).color(ink()));
+                ui.end_row();
+            }
+        },
+    );
+}
+
+/// Короткий i18n-ярлык для колонки Evidence.
+fn hidden_evidence_key(ev: HiddenEvidence) -> Key {
+    match ev {
+        HiddenEvidence::InLdrNotInList => Key::HiddenEvInLdrNotInList,
+        HiddenEvidence::InListNotInLdr => Key::HiddenEvInListNotInLdr,
+        HiddenEvidence::UnlinkedFromLdrList { which } => match which {
+            LdrList::InLoadOrder => Key::HiddenEvUnlinkedInLoad,
+            LdrList::InMemoryOrder => Key::HiddenEvUnlinkedInMemory,
+            LdrList::InInitializationOrder => Key::HiddenEvUnlinkedInInit,
+        },
+        HiddenEvidence::PeHeaderInRegionNotInList { .. } => Key::HiddenEvPeHeader,
+        HiddenEvidence::ImageRegionNotInList { .. } => Key::HiddenEvImageRegion,
+        HiddenEvidence::Other => Key::HiddenEvOther,
+    }
+}
+
+/// Full-detail для hover: разворачиваем поля evidence-варианта. Пока
+/// не через i18n — эти детали смотрит уже подготовленный аналитик,
+/// keeping the terms of art (section_count, MEM_IMAGE, region) —
+/// как в WinDbg и rdex.
+pub(crate) fn hidden_module_tooltip(m: &HiddenModuleInfo) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("base={:#x} size={:#x}\n", m.base, m.size));
+    if let Some(name) = &m.name {
+        s.push_str(&format!("name={name}\n"));
+    }
+    match m.evidence {
+        HiddenEvidence::InLdrNotInList => s.push_str("evidence: PEB.Ldr has it, module list does not"),
+        HiddenEvidence::InListNotInLdr => s.push_str("evidence: module list has it, no Ldr list does"),
+        HiddenEvidence::UnlinkedFromLdrList { which } => {
+            s.push_str(&format!("evidence: unlinked from {which:?}"));
+        }
+        HiddenEvidence::PeHeaderInRegionNotInList { section_count } => {
+            s.push_str(&format!(
+                "evidence: page-aligned MZ/PE header in an executable region, no listed module covers it (section_count={section_count})"
+            ));
+        }
+        HiddenEvidence::ImageRegionNotInList { section_count } => {
+            let sc =
+                section_count.map(|c| format!("{c}")).unwrap_or_else(|| "?".into());
+            s.push_str(&format!(
+                "evidence: MEM_IMAGE region no listed module covers (section_count={sc})"
+            ));
+        }
+        HiddenEvidence::Other => s.push_str("evidence: rdex added a kind we do not know yet"),
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_evidence_maps_to_a_locale_string_for_every_variant() {
+        // Смысл — не сломать `hidden_evidence_key` на добавлении новых
+        // evidence-вариантов: пять текущих + `Other` = шесть mapping'ов,
+        // каждый — non-empty локализованная строка (RU + EN).
+        let cases = [
+            HiddenEvidence::InLdrNotInList,
+            HiddenEvidence::InListNotInLdr,
+            HiddenEvidence::UnlinkedFromLdrList { which: LdrList::InLoadOrder },
+            HiddenEvidence::UnlinkedFromLdrList { which: LdrList::InMemoryOrder },
+            HiddenEvidence::UnlinkedFromLdrList { which: LdrList::InInitializationOrder },
+            HiddenEvidence::PeHeaderInRegionNotInList { section_count: 5 },
+            HiddenEvidence::ImageRegionNotInList { section_count: Some(3) },
+            HiddenEvidence::ImageRegionNotInList { section_count: None },
+            HiddenEvidence::Other,
+        ];
+        for ev in cases {
+            let key = hidden_evidence_key(ev);
+            assert!(!Locale::Ru.t(key).is_empty(), "{ev:?} ru");
+            assert!(!Locale::En.t(key).is_empty(), "{ev:?} en");
+        }
+    }
+
+    #[test]
+    fn hidden_module_tooltip_includes_base_size_evidence_and_optional_name() {
+        // С именем: name-строка присутствует; base/size — hex.
+        let m = HiddenModuleInfo {
+            base: 0x1234_5678,
+            size: 0xA000,
+            name: Some("evil.dll".into()),
+            evidence: HiddenEvidence::UnlinkedFromLdrList { which: LdrList::InLoadOrder },
+        };
+        let s = hidden_module_tooltip(&m);
+        assert!(s.contains("0x12345678"), "base hex: {s}");
+        assert!(s.contains("0xa000") || s.contains("0xA000"), "size hex: {s}");
+        assert!(s.contains("evil.dll"), "name in tooltip: {s}");
+        assert!(s.contains("InLoadOrder"), "which-list in tooltip: {s}");
+        // Без имени (memory-shape evidence): строка name пропущена.
+        let m = HiddenModuleInfo {
+            base: 0x1000,
+            size: 0x2000,
+            name: None,
+            evidence: HiddenEvidence::PeHeaderInRegionNotInList { section_count: 7 },
+        };
+        let s = hidden_module_tooltip(&m);
+        assert!(!s.contains("name="), "no name line without a name: {s}");
+        assert!(s.contains("section_count=7"), "section_count printed: {s}");
+    }
 }

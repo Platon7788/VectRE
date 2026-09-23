@@ -18,6 +18,67 @@ use remu64::memory::MemoryTrait;
 
 use crate::pe::{ImageError, Module, Section};
 
+/// Один из трёх списков модулей в `PEB_LDR_DATA`. Копия
+/// `rdex::LdrList`, не завязанная на non-exhaustive: если rdex добавит
+/// четвёртый список — VectRE не сломается, а покажет как `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LdrList {
+    InLoadOrder,
+    InMemoryOrder,
+    InInitializationOrder,
+}
+
+/// Откуда rdex взял «hidden module»-сигнал — evidence, не verdict:
+/// анти-дампу тот же паттерн, что и процессу в момент unload. VectRE
+/// показывает всех, аналитик решает.
+///
+/// Копия [`rdex::HiddenEvidence`] в закрытом enum: rdex-варианты помечены
+/// `#[non_exhaustive]` и легко получают новые кейсы; наш `Other` держит
+/// UI совместимым до апгрейда.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenEvidence {
+    /// В `PEB.Ldr` есть, в module-list дампа — нет: writer снял модуль
+    /// из loader'а или взял список откуда-то ещё.
+    InLdrNotInList,
+    /// В module-list есть, ни в одном из трёх `Ldr`-списков — нет:
+    /// unlinked (writer нашёл модуль через image-list менеджера памяти).
+    InListNotInLdr,
+    /// В части `Ldr`-списков есть, в `which` — нет: анти-дампный unlink
+    /// из одного списка (обычно `InLoadOrder`, тот что читают
+    /// `EnumProcessModules` / `dbghelp`).
+    UnlinkedFromLdrList { which: LdrList },
+    /// Page-aligned `MZ`-заголовок с валидным `PE\0\0` в execute-регионе,
+    /// не покрытом ни одним листовым модулем — manual-map-паттерн
+    /// (`VirtualAlloc` и копия байтов, без `LoadLibrary`).
+    /// `section_count` — `NumberOfSections` найденного заголовка.
+    PeHeaderInRegionNotInList { section_count: u16 },
+    /// `MEM_IMAGE`-регион, не покрытый листовым модулем — memory manager
+    /// маппил секцию образа, но loader-запись пропала. `section_count`
+    /// — `NumberOfSections`, когда header-страница захвачена в дампе.
+    ImageRegionNotInList { section_count: Option<u16> },
+    /// Новый вариант rdex, о котором мы ещё не знаем. Держит UI живым
+    /// на форвард-обновлениях: rdex-`HiddenEvidence` помечена
+    /// `#[non_exhaustive]`, и наш `match` иначе перестал бы компилироваться.
+    Other,
+}
+
+/// Один «hidden module» из [`MinidumpLoader::hidden_modules_with_diagnostics`]:
+/// база в адресном пространстве процесса, размер (по `SizeOfImage` или
+/// экстенту региона), имя (когда evidence его знает) и сам evidence.
+///
+/// UI собирает список в `DumpMeta.hidden_modules` — таблица в Debug
+/// context'е рядом с unloaded modules. Клик по строке — пока просто
+/// hover-tooltip с деталями (raw-варианта evidence и `section_count`
+/// / `region`); в будущем — экстракт байтов из региона и открытие как
+/// самостоятельный PE-образец в проекте.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenModuleInfo {
+    pub base: u64,
+    pub size: u64,
+    pub name: Option<String>,
+    pub evidence: HiddenEvidence,
+}
+
 /// Метаданные писателя дампа: потоки `Comment*`/`MiscInfo`, exception
 /// (для crash-dump'ов), потоки нитей и хендлов, unloaded modules.
 /// Пустые опционы — писатель не включал соответствующий поток; вектор
@@ -65,6 +126,12 @@ pub struct DumpMeta {
     /// Отдельно от `exception` и `call_stacks`, чтобы UI мог отрисовать
     /// summary-плашку без пересчёта.
     pub crash_summary: Option<CrashSummary>,
+    /// T8: модули, которых нет в стандартном списке дампа (`lm v` в
+    /// WinDbg). Пять источников сигнала (см. [`HiddenEvidence`]);
+    /// пусто, если дамп не даёт `PEB.Ldr` (типичный `MiniDumpNormal`
+    /// без private memory) или rdex отказал целиком — тогда UI
+    /// покажет пустую секцию без ошибки, ошибка пойдёт в лог.
+    pub hidden_modules: Vec<HiddenModuleInfo>,
 }
 
 /// Сколько кадров тянуть на нить в `thread_stacks_all`. WinDbg по
@@ -154,6 +221,22 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
     // (`from_loader` возвращает ошибку до `meta_from_loader`).
     let call_stacks = loader.thread_stacks_all(STACK_FRAMES_CAP);
     let crash_summary = loader.crash_summary();
+    // T8: hidden modules идут через `_with_diagnostics`-вариант —
+    // дамп без `PEB.Ldr` (частый `MiniDumpNormal`) или без
+    // memory-info list не должен рушить всю секцию, `PE0074`/`75`/`80`
+    // — просто «ничего не проверили, не могу сказать». Пуст result
+    // — normal case; Err — жёсткий отказ (не по evidence, а по
+    // MAX_HIDDEN_MODULE_CANDIDATES / MAX_HIDDEN_MODULES); туда пишем
+    // trace-warn и оставляем пустой список — UI покажет 0.
+    // Err от rdex — жёсткий отказ (`MAX_HIDDEN_MODULE_CANDIDATES` /
+    // `MAX_HIDDEN_MODULES`, редкий кейс); Diagnostics — soft-degrade
+    // (`PE0074` / `75` / `80`), эти сигнальные строки уже уходят в
+    // общий баннер `Image::diagnostics()`. Тихо кладём пустой список
+    // — UI покажет «Hidden modules · 0», а не сломается.
+    let hidden_modules = loader
+        .hidden_modules_with_diagnostics()
+        .map(|(mods, _diag)| mods.into_iter().map(hidden_module_from_rdex).collect())
+        .unwrap_or_default();
     DumpMeta {
         comment_a: a.and_then(|r| r.ok()),
         comment_w: w.and_then(|r| r.ok()),
@@ -165,6 +248,44 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
         unloaded_modules,
         call_stacks,
         crash_summary,
+        hidden_modules,
+    }
+}
+
+/// rdex `HiddenModule` → наш `HiddenModuleInfo`. Имя вытаскивается из
+/// подварианта evidence, где оно есть; для memory-shape evidence'ов
+/// (PeHeader / ImageRegion) имени нет — писатель дампа тогда сам не
+/// знает, что это за модуль, только memory-shape.
+fn hidden_module_from_rdex(m: rdex::HiddenModule) -> HiddenModuleInfo {
+    let (name, evidence) = match m.evidence {
+        rdex::HiddenEvidence::InLdrNotInList { name } => {
+            (Some(name), HiddenEvidence::InLdrNotInList)
+        }
+        rdex::HiddenEvidence::InListNotInLdr { name } => {
+            (Some(name), HiddenEvidence::InListNotInLdr)
+        }
+        rdex::HiddenEvidence::UnlinkedFromLdrList { which, name } => {
+            (Some(name), HiddenEvidence::UnlinkedFromLdrList { which: ldr_list_from_rdex(which) })
+        }
+        rdex::HiddenEvidence::PeHeaderInRegionNotInList { section_count } => {
+            (None, HiddenEvidence::PeHeaderInRegionNotInList { section_count })
+        }
+        rdex::HiddenEvidence::ImageRegionNotInList { section_count, .. } => {
+            (None, HiddenEvidence::ImageRegionNotInList { section_count })
+        }
+        // rdex-enum помечен `#[non_exhaustive]` — новый вариант в rdex
+        // не должен ронять UI; мы честно пометим `Other` и оставим
+        // base/size, что уже есть у самой записи.
+        _ => (None, HiddenEvidence::Other),
+    };
+    HiddenModuleInfo { base: m.base, size: m.size, name, evidence }
+}
+
+fn ldr_list_from_rdex(which: rdex::LdrList) -> LdrList {
+    match which {
+        rdex::LdrList::InLoadOrder => LdrList::InLoadOrder,
+        rdex::LdrList::InMemoryOrder => LdrList::InMemoryOrder,
+        rdex::LdrList::InInitializationOrder => LdrList::InInitializationOrder,
     }
 }
 
