@@ -132,6 +132,19 @@ pub enum Comparison {
     Diverged(String),
 }
 
+/// Сколько начальных состояний генератор вообще даёт. `states` больше
+/// этого считается как это же число — вызывающий обязан прижать аргумент
+/// сам ([`clamp_states`]): иначе `states = 33` и `states = 10⁹` — два разных
+/// ключа salsa с одинаковым ответом, и клиент плодил бы мемо без предела.
+pub fn max_states() -> usize {
+    states::states().len()
+}
+
+/// `states`, прижатое к [`max_states`].
+pub fn clamp_states(states: usize) -> usize {
+    states.min(max_states())
+}
+
 /// Вердикт по функции `f`: `vir_low`, `vir_ssa_raw`, проходы и сравнение
 /// ([`compare_one`] оракула 2) на первых `states` состояниях генератора —
 /// с памятью образа ([`image_map`]): глобалы и константы читаются, а не

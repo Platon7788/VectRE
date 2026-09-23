@@ -124,6 +124,7 @@ mod decomp_query;
 mod find;
 mod image_query;
 mod listing_query;
+mod names_query;
 pub mod oracle;
 mod pages;
 pub mod queries;
@@ -135,22 +136,24 @@ pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, funct
 pub use decomp_query::{
     abi_of, cap_cycle, decompile, decompile_with_names, frame, high, signature, structure, types,
 };
-pub use find::{Pattern, PatternError, find_bytes};
+pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
-pub use pages::{HALO, PAGE, Page, PageMap, PageSource, PatchError, patch};
+pub use names_query::{export_names, fold_names, folded_function_name, pdb_names};
+pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use search::{MAX_HITS, SearchError, SearchHit, SearchMode, SearchQuery, search};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт
 // `functions_of` и `PageSource`.
 pub use ssa_census_query::{
-    Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, render_ssa, ssa_census,
-    ssa_verdict,
+    Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, clamp_states, max_states,
+    render_ssa, ssa_census, ssa_verdict,
 };
 pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vect_image::Image;
 
@@ -206,17 +209,48 @@ pub trait Db: salsa::Database {
 pub struct Database {
     storage: salsa::Storage<Self>,
     pages: Arc<PageMap>,
-    /// Имена запросов, которые исполнялись (событие `WillExecute`), — счётчик
-    /// пересчётов для оракула кэша. Собираются всегда: дёшево, и это то, что
-    /// делает инкрементальность числом, а не впечатлением.
-    executed: Arc<Mutex<Vec<String>>>,
-    /// Итерации неподвижной точки (событие `WillIterateCycle`): `(имя головы
-    /// цикла, номер итерации)`. Тот же счётчик, что salsa отдаёт
-    /// `Cycle::iteration()` в `cycle_fn`, — то есть ровно то число, с которым
-    /// [`cap_cycle`] сравнивает потолок. Собираются всегда, как и
-    /// [`Database::take_executed`]: потолок, о котором нельзя сказать, близко
-    /// ли к нему подходил корпус, — это не мера, а суеверие.
-    iterations: Arc<Mutex<Vec<(String, u32)>>>,
+    /// Телеметрия исполнений — общая для всех клонов (см. [`Telemetry`]).
+    telemetry: Arc<Telemetry>,
+}
+
+/// Сколько записей держит каждый буфер телеметрии, пока его не забрали.
+/// Оракул и ворота забирают буфер перед каждым замером, MCP — после каждого
+/// чтения; тот, кто не забирает никогда (UI, CLI), упирается в предел, а не
+/// растит память весь сеанс. Переполнение считается ([`Database::telemetry_dropped`]).
+pub const TELEMETRY_CAP: usize = 1 << 18;
+
+/// Телеметрия исполнений.
+///
+/// `executed` — имена запросов, которые исполнялись (событие `WillExecute`),
+/// — счётчик пересчётов для оракула кэша: то, что делает инкрементальность
+/// числом, а не впечатлением. `iterations` — итерации неподвижной точки
+/// (событие `WillIterateCycle`): `(имя головы цикла, номер итерации)`, тот же
+/// счётчик, что salsa отдаёт `Cycle::iteration()` в `cycle_fn`, — ровно то
+/// число, с которым [`cap_cycle`] сравнивает потолок.
+///
+/// Включена по умолчанию (ворота и оракул на неё опираются); кому она не
+/// нужна — [`Database::set_telemetry`]`(false)`: тогда событие не стоит ни
+/// замка, ни аллокации. Включённая — ограничена [`TELEMETRY_CAP`].
+#[derive(Default)]
+struct Telemetry {
+    disabled: AtomicBool,
+    dropped: AtomicUsize,
+    executed: Mutex<Vec<String>>,
+    iterations: Mutex<Vec<(String, u32)>>,
+}
+
+impl Telemetry {
+    fn push<T>(&self, buf: &Mutex<Vec<T>>, make: impl FnOnce() -> T) {
+        if self.disabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut g = buf.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.len() >= TELEMETRY_CAP {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        g.push(make());
+    }
 }
 
 #[salsa::db]
@@ -233,7 +267,24 @@ impl Database {
     /// Отдать и очистить имена исполнявшихся запросов — в порядке исполнения,
     /// в виде `имя(Id(n))`, как их печатает `salsa::DatabaseKeyIndex`.
     pub fn take_executed(&self) -> Vec<String> {
-        std::mem::take(&mut *self.executed.lock().unwrap())
+        std::mem::take(&mut *self.telemetry.executed.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Включить / выключить сбор телеметрии ([`Self::take_executed`],
+    /// [`Self::take_iterations`]) — для всех клонов этой базы. Выключение
+    /// очищает буферы.
+    pub fn set_telemetry(&self, enabled: bool) {
+        self.telemetry.disabled.store(!enabled, Ordering::Relaxed);
+        if !enabled {
+            self.take_executed();
+            self.take_iterations();
+        }
+    }
+
+    /// Сколько событий телеметрии не записано: буфер был полон
+    /// ([`TELEMETRY_CAP`]).
+    pub fn telemetry_dropped(&self) -> usize {
+        self.telemetry.dropped.load(Ordering::Relaxed)
     }
 
     /// Отдать и очистить итерации неподвижной точки — `(имя головы цикла,
@@ -248,7 +299,9 @@ impl Database {
     /// всего». Для потолка важна ровно нижняя граница сверху: наибольший
     /// номер, которого достигала итерация.
     pub fn take_iterations(&self) -> Vec<(String, u32)> {
-        std::mem::take(&mut *self.iterations.lock().unwrap())
+        std::mem::take(
+            &mut *self.telemetry.iterations.lock().unwrap_or_else(PoisonError::into_inner),
+        )
     }
 }
 
@@ -261,6 +314,16 @@ impl Database {
 /// перебрасывает всё остальное. `AssertUnwindSafe` честен: после отмены
 /// ничего из захваченного не читается, а после настоящей паники `catch`
 /// разматывает стек дальше.
+///
+/// `PropagatedPanic` — тоже `None`, и это не упущение: salsa отдаёт его
+/// ждущему потоку, когда поток-владелец запроса размотался, **в том числе
+/// по отмене патчем** (отмена — это `resume_unwind`). Отличить «владельца
+/// отменили» от «владелец упал» здесь нельзя, а повтор различает сам: на
+/// следующей попытке мемо нет, запрос исполняет уже этот поток, и настоящая
+/// паника приходит настоящей паникой (у сервера — `ReadError::Panicked`),
+/// а не отменой. Ворота конкуренции MCP (`workspace_test`) держатся на
+/// этом: считать `PropagatedPanic` паникой значило бы ронять читателей,
+/// чей сосед просто был отменён патчем.
 pub fn catch_cancelled<T>(f: impl FnOnce() -> T) -> Option<T> {
     salsa::Cancelled::catch(std::panic::AssertUnwindSafe(f)).ok()
 }
@@ -272,6 +335,10 @@ pub fn catch_cancelled<T>(f: impl FnOnce() -> T) -> Option<T> {
 pub enum OpenError {
     #[error(transparent)]
     NotAPe(#[from] vect_image::ImageError),
+    /// Исполняемая секция объявлена за пределами данных образа: страницы
+    /// кода из неё не нарезать. Битый образ — ошибка, не паника.
+    #[error("not a usable image: executable section at {0:#x} lies outside the image data")]
+    SectionOutsideImage(u64),
 }
 
 /// Байты sidecar `{path}.pdb`, если файл читается. Нет файла — `None`,
@@ -329,29 +396,27 @@ fn build_database(
     image: Arc<Image>,
     pdb: Option<&[u8]>,
 ) -> Result<(Database, ImageInput), OpenError> {
-    let executed: Arc<Mutex<Vec<String>>> = Default::default();
-    let iterations: Arc<Mutex<Vec<(String, u32)>>> = Default::default();
+    let telemetry: Arc<Telemetry> = Default::default();
     let storage = salsa::Storage::new(Some(Box::new({
-        let executed = executed.clone();
-        let iterations = iterations.clone();
+        let telemetry = telemetry.clone();
         move |event: salsa::Event| match event.kind {
             // `Debug` ключа печатает `имя(Id(n))`: salsa подключает базу
             // к потоку на время исполнения запроса, и имя ингредиента
             // доступно. Без подключённой базы печатались бы голые индексы.
             salsa::EventKind::WillExecute { database_key } => {
-                executed.lock().unwrap().push(format!("{database_key:?}"));
+                telemetry.push(&telemetry.executed, || format!("{database_key:?}"));
             }
             salsa::EventKind::WillIterateCycle { database_key, iteration } => {
-                iterations
-                    .lock()
-                    .unwrap()
-                    .push((format!("{database_key:?}"), u32::from(iteration)));
+                telemetry.push(&telemetry.iterations, || {
+                    (format!("{database_key:?}"), u32::from(iteration))
+                });
             }
             _ => {}
         }
     })));
-    let mut db = Database { storage, pages: Arc::new(PageMap::default()), executed, iterations };
-    let pdb = pdb.map(|b| Arc::<[u8]>::from(b.to_vec()));
+    let mut db = Database { storage, pages: Arc::new(PageMap::default()), telemetry };
+    // Одна копия: срез → `Arc<[u8]>` (не `to_vec` и ещё раз в `Arc`).
+    let pdb = pdb.map(Arc::<[u8]>::from);
     // B9b: пустой user_seeds на старт — реальные P-семена придут через
     // set_user_seeds после чтения `.vectre` или на клик «Make function».
     let user_seeds: Arc<[u64]> = Arc::new([]);
@@ -363,7 +428,7 @@ fn build_database(
         // долговечность остальных полей.
         .user_seeds_durability(salsa::Durability::LOW)
         .new(&db);
-    db.pages = Arc::new(PageMap::build(&db, &image));
+    db.pages = Arc::new(PageMap::build(&db, &image)?);
     Ok((db, img))
 }
 

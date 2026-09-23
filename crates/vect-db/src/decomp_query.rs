@@ -35,6 +35,14 @@
 //! sidecar PDB из [`ImageInput::pdb`]. Нет PDB — [`infer`], `done: true`.
 //! PDB есть — `from_pdb` побеждает вывод (правило печати задачи 5). Битый
 //! PDB — `PdbTypes`, арена как без PDB.
+//!
+//! `high`, `structure`, `types` и `decompile` — самые тяжёлые мемо базы
+//! (e-граф, дерево, арена, текст на функцию), и нужны они по одной функции
+//! за раз: у них `lru = 1024`. Salsa вытесняет лишнее на смене ревизии
+//! (патч, seed'ы), так что память UI и сервера после долгого сеанса больше
+//! не растёт с числом когда-либо открытых функций. `frame`, `signature` и
+//! всё ниже `vir_ssa` без предела: их читают соседи (вызывающие, оракулы),
+//! и вытеснение означало бы пересчёт по графу вызовов.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -110,7 +118,7 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 /// запрос обязан быть чистой функцией от входов (рулинг R12). Профиль
 /// Default, поэтому `simplify` и `deobf` зовутся всегда; Fast (если
 /// появится) их не зовёт — ядро `egraph_nodes` само в ноль не ставит.
-#[salsa::tracked(returns(ref))]
+#[salsa::tracked(returns(ref), lru = 1024)]
 pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -171,7 +179,7 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
 ///
 /// Бюджет — [`Budget::deterministic`] с профилем Default: мемоизированный
 /// запрос обязан быть чистой функцией от входов (рулинг R12).
-#[salsa::tracked(returns(ref))]
+#[salsa::tracked(returns(ref), lru = 1024)]
 pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Structured> {
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -215,7 +223,7 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
 /// выбирает пользовательское имя (`point`, не `T_0`). Битый PDB —
 /// `PdbTypes` и арена как без PDB. Отказ Low/SSA — пустая арена с
 /// `Refusal`, как у [`high`].
-#[salsa::tracked(returns(ref))]
+#[salsa::tracked(returns(ref), lru = 1024)]
 pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<TypeStore> {
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -313,7 +321,7 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
 /// с `Refusal` (спек §5.1). Иначе диагностики дерева (уже со слитыми High),
 /// типов и печати сливаются; `done` ложен, если High, дерево или типы
 /// частичны.
-#[salsa::tracked(returns(ref))]
+#[salsa::tracked(returns(ref), lru = 1024)]
 pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Decompiled> {
     decompile_with_names(db, img, f, None)
 }

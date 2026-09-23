@@ -10,7 +10,9 @@ use salsa::Setter;
 use vect_analysis::CodeSource;
 use vect_image::Image;
 
-use crate::{Database, Db, ImageInput};
+use std::sync::Arc;
+
+use crate::{Database, Db, ImageInput, OpenError};
 
 /// Размер страницы в байтах.
 pub const PAGE: u64 = 4096;
@@ -34,8 +36,66 @@ pub struct Page {
     #[returns(copy)]
     pub end: u64,
     #[returns(ref)]
-    pub bytes: Vec<u8>,
+    pub bytes: PageBytes,
 }
+
+/// Байты страницы — copy-on-write.
+///
+/// Пока страницу не патчили, она лишь ссылается на байты образа (`Arc<Image>`,
+/// адрес и длина): карта страниц дампа с гигабайтами исполняемой памяти не
+/// копирует её второй раз. Патч ([`patch`]) заводит собственную копию —
+/// только этой страницы. Для читателя разницы нет: `Deref<Target = [u8]>`.
+#[derive(Clone)]
+pub struct PageBytes(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    /// `image.bytes_at(addr, len)` — проверено при нарезке ([`PageMap::build`]),
+    /// а образ неизменяем.
+    Shared {
+        image: Arc<Image>,
+        addr: u64,
+        len: usize,
+    },
+    Owned(Box<[u8]>),
+}
+
+impl PageBytes {
+    /// Страница владеет своей копией (её патчили).
+    pub fn is_owned(&self) -> bool {
+        matches!(self.0, Repr::Owned(_))
+    }
+}
+
+impl std::ops::Deref for PageBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            // `bytes_at` здесь не отказывает: диапазон проверен в `build`,
+            // образ неизменяем. Пустой срез — страховка, не путь.
+            Repr::Shared { image, addr, len } => image.bytes_at(*addr, *len).unwrap_or(&[]),
+            Repr::Owned(b) => b,
+        }
+    }
+}
+
+impl std::fmt::Debug for PageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageBytes")
+            .field("len", &self.len())
+            .field("owned", &self.is_owned())
+            .finish()
+    }
+}
+
+impl PartialEq for PageBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for PageBytes {}
 
 /// Карта страниц, отсортированная по `start`. Поле базы, не вход: адреса
 /// страниц не меняются никогда, меняются только байты.
@@ -64,25 +124,31 @@ impl PageMap {
     /// двоичным поиском по `starts`, поэтому страницы сортируются здесь, а
     /// что секции не перекрываются — `debug_assert`: перекрытие секций
     /// отверг бы `Image::open`, и здесь это проверка того, что он отверг.
-    pub fn build(db: &dyn Db, image: &Image) -> Self {
+    ///
+    /// Байты не копируются ([`PageBytes`]): страница ссылается на образ, пока
+    /// её не патчили. Исполняемая секция, которой нет в данных образа, —
+    /// [`OpenError::SectionOutsideImage`], не паника.
+    pub fn build(db: &dyn Db, image: &Arc<Image>) -> Result<Self, OpenError> {
         let mut pages: Vec<(u64, u64, u64, Page)> = Vec::new();
         for section in image.sections().iter().filter(|s| s.executable) {
             let mut start = section.start;
             while start < section.end {
-                let end = (start + PAGE).min(section.end);
-                let core = usize::try_from(end - start).expect("page fits in usize");
+                let end = start.saturating_add(PAGE).min(section.end);
+                let core = usize::try_from(end - start)
+                    .map_err(|_| OpenError::SectionOutsideImage(section.start))?;
                 // Нахлёст — сколько образ отдаст: у последней секции он может
                 // кончиться раньше, чем через HALO байт.
-                let bytes = (0..=HALO)
+                let len = (0..=HALO)
                     .rev()
-                    .find_map(|halo| image.bytes_at(start, core + halo))
-                    .expect("an executable section lies within the image");
-                let page = Page::builder(start, end, bytes.to_vec())
+                    .find_map(|halo| image.bytes_at(start, core + halo).map(<[u8]>::len))
+                    .ok_or(OpenError::SectionOutsideImage(section.start))?;
+                let bytes = PageBytes(Repr::Shared { image: Arc::clone(image), addr: start, len });
+                let page = Page::builder(start, end, bytes)
                     .start_durability(salsa::Durability::HIGH)
                     .end_durability(salsa::Durability::HIGH)
                     .bytes_durability(salsa::Durability::LOW)
                     .new(db);
-                pages.push((start, end, start + bytes.len() as u64, page));
+                pages.push((start, end, start + len as u64, page));
                 start = end;
             }
         }
@@ -98,7 +164,7 @@ impl PageMap {
             map.stored_ends.push(stored_end);
             map.pages.push(page);
         }
-        map
+        Ok(map)
     }
 
     /// Страница, владеющая адресом `addr`. Нахлёст не считается: байты за
@@ -194,9 +260,9 @@ pub fn patch(db: &mut Database, addr: u64, bytes: &[u8]) -> Result<(), PatchErro
         if stored[off..off + n] == bytes[..n] {
             continue;
         }
-        let mut new = stored.clone();
+        let mut new: Box<[u8]> = stored.to_vec().into_boxed_slice();
         new[off..off + n].copy_from_slice(&bytes[..n]);
-        page.set_bytes(db).to(new);
+        page.set_bytes(db).to(PageBytes(Repr::Owned(new)));
     }
     Ok(())
 }

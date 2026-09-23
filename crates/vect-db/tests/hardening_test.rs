@@ -1,0 +1,146 @@
+//! Качество 2026-09-23: шаблон из одних `??` отвергается, находки
+//! ограничены, `search hex/pattern` видит патч (как `find_bytes`), страницы
+//! не копируют образ до патча, телеметрия выключается и ограничена.
+
+use std::path::{Path, PathBuf};
+
+use vect_analysis::CodeSource;
+use vect_db::{
+    Db as _, MAX_FIND_HITS, PageSource, Pattern, PatternError, SearchMode, SearchQuery, find_bytes,
+    open, patch, search,
+};
+
+fn corpus(name: &str) -> Option<Vec<u8>> {
+    let p: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
+    if !p.is_file() {
+        eprintln!("skipping {}: not present", p.display());
+        return None;
+    }
+    Some(std::fs::read(p).unwrap())
+}
+
+#[test]
+fn an_all_wildcard_pattern_is_rejected() {
+    assert!(matches!("?? ??".parse::<Pattern>(), Err(PatternError::NoConcreteByte)));
+    assert!(matches!("??".parse::<Pattern>(), Err(PatternError::NoConcreteByte)));
+    assert!("?? 90".parse::<Pattern>().is_ok());
+}
+
+#[test]
+fn find_bytes_is_capped_and_sorted() {
+    let Some(file) = corpus("calls-x64-Od.exe") else { return };
+    let (db, img) = open(&file).unwrap();
+    // Один байт с джокером — совпадает почти везде в коде.
+    let pat: Pattern = "00 ??".parse().unwrap();
+    let hits = find_bytes(&db, img, &pat);
+    assert!(hits.len() <= MAX_FIND_HITS);
+    assert!(hits.windows(2).all(|w| w[0] < w[1]));
+}
+
+fn hex_search(
+    db: &vect_db::Database,
+    img: vect_db::ImageInput,
+    mode: SearchMode,
+    q: &str,
+) -> Vec<u64> {
+    let names = Default::default();
+    let overlay = Default::default();
+    let query = SearchQuery { mode, query: q, insn_addr: None, names: &names, overlay: &overlay };
+    search(db, img, &query).unwrap().into_iter().map(|h| h.addr).collect()
+}
+
+#[test]
+fn search_hex_and_pattern_see_patches_like_find_bytes() {
+    let Some(file) = corpus("calls-x64-Od.exe") else { return };
+    let (mut db, img) = open(&file).unwrap();
+    let entry = img.parsed(&db).entry_point().unwrap();
+    let old = PageSource::new(&db, img).bytes_at(entry, 6).unwrap().to_vec();
+    let new: Vec<u8> = old.iter().map(|b| b ^ 0xa5).collect();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+
+    assert!(hex_search(&db, img, SearchMode::Hex, &hex(&old)).contains(&entry));
+    patch(&mut db, entry, &new).unwrap();
+    assert!(hex_search(&db, img, SearchMode::Hex, &hex(&new)).contains(&entry));
+    assert!(!hex_search(&db, img, SearchMode::Hex, &hex(&old)).contains(&entry));
+    let loose = format!("{} ?? {}", hex(&new[..2]), hex(&new[3..]));
+    assert!(hex_search(&db, img, SearchMode::Pattern, &loose).contains(&entry));
+    // Превью — патченные байты.
+    let names = Default::default();
+    let overlay = Default::default();
+    let q = SearchQuery {
+        mode: SearchMode::Hex,
+        query: &hex(&new),
+        insn_addr: None,
+        names: &names,
+        overlay: &overlay,
+    };
+    let hit = search(&db, img, &q).unwrap().into_iter().find(|h| h.addr == entry).unwrap();
+    assert!(hit.preview.starts_with(&hex(&new[..2])), "{}", hit.preview);
+}
+
+#[test]
+fn search_hex_still_finds_bytes_in_data_sections() {
+    let Some(file) = corpus("calls-x64-Od.exe") else { return };
+    let (db, img) = open(&file).unwrap();
+    let image = img.parsed(&db);
+    let data = image.sections().iter().find(|s| !s.executable && s.end - s.start >= 64).unwrap();
+    // Первые 8 ненулевых байт секции данных.
+    let bytes = image.bytes_at(data.start, (data.end - data.start) as usize).unwrap();
+    let off = bytes.windows(8).position(|w| w.iter().all(|&b| b != 0)).expect("8 non-zero bytes");
+    let needle: Vec<String> = bytes[off..off + 8].iter().map(|b| format!("{b:02x}")).collect();
+    let hits = hex_search(&db, img, SearchMode::Hex, &needle.join(" "));
+    assert!(hits.contains(&(data.start + off as u64)), "{hits:x?}");
+    assert!(hits.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn pages_share_the_image_until_patched() {
+    let Some(file) = corpus("calls-x64-Od.exe") else { return };
+    let (mut db, img) = open(&file).unwrap();
+    let entry = img.parsed(&db).entry_point().unwrap();
+    let page = db.pages().page_at(entry).unwrap();
+    assert!(!page.bytes(&db).is_owned(), "a fresh page borrows the image");
+    let byte = page.bytes(&db)[(entry - page.start(&db)) as usize];
+    patch(&mut db, entry, &[byte ^ 1]).unwrap();
+    let page = db.pages().page_at(entry).unwrap();
+    assert!(page.bytes(&db).is_owned(), "a patched page owns its copy");
+    // Соседняя страница (если есть) по-прежнему заём.
+    if let Some(other) = db.pages().page_at(page.end(&db) + 32) {
+        assert!(!other.bytes(&db).is_owned());
+    }
+    // Образ не изменился.
+    assert_eq!(img.parsed(&db).bytes_at(entry, 1).unwrap()[0], byte);
+}
+
+#[test]
+fn telemetry_can_be_switched_off_and_on() {
+    let Some(file) = corpus("calls-x64-Od.exe") else { return };
+    let (db, img) = open(&file).unwrap();
+    db.set_telemetry(false);
+    let _ = vect_db::queries::functions(&db, img);
+    assert!(db.take_executed().is_empty(), "disabled telemetry records nothing");
+    db.set_telemetry(true);
+    let _ = vect_db::imports(&db, img);
+    assert!(!db.take_executed().is_empty());
+    assert_eq!(db.telemetry_dropped(), 0);
+}
+
+#[test]
+fn a_hex_needle_longer_than_the_halo_is_found_across_a_page_boundary() {
+    let Some(file) = corpus("lua-x64-O2.exe").or_else(|| corpus("calls-x64-Od.exe")) else {
+        return;
+    };
+    let (db, img) = open(&file).unwrap();
+    let image = img.parsed(&db);
+    let text = image.sections().iter().find(|s| s.executable).unwrap();
+    let boundary = text.start + vect_db::PAGE;
+    if boundary + 32 > text.end {
+        eprintln!("skipping: first code section is shorter than a page");
+        return;
+    }
+    let at = boundary - 20;
+    let bytes = image.bytes_at(at, 40).unwrap();
+    let needle: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hits = hex_search(&db, img, SearchMode::Hex, &needle.join(""));
+    assert!(hits.contains(&at), "{hits:x?}");
+}

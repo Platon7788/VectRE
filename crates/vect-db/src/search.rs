@@ -2,7 +2,8 @@
 //!
 //! Не запрос salsa: вход — режим и строка, их нет в базе. `string` читает
 //! [`strings`]; `insn` — [`listing`] **одной** функции, не всех; `hex` /
-//! `pattern` сканируют секции образа. `comment` — только overlay-имена,
+//! `pattern` сканируют код из страниц (патчи видны, как у `find_bytes`) и
+//! данные из образа. `comment` — только overlay-имена,
 //! комментариев D нет. `name` — функции, overlay и каталог `exports()`
 //! (форвардеры образ уже отбросил).
 
@@ -146,8 +147,8 @@ fn search_name(
         let addr = rva.saturating_add(base);
         push_hit(&mut hits, addr, name, Some(addr), &mut seen);
     }
-    let mut starts: Vec<u64> = found.to_vec();
-    starts.sort_unstable();
+    // `functions` уже по возрастанию.
+    let starts: &[u64] = found;
     for e in parsed.exports() {
         let label = export_search_label(&e);
         let preview = if label.to_ascii_lowercase().contains(&needle) {
@@ -157,7 +158,7 @@ fn search_name(
         } else {
             continue;
         };
-        let func = containing_in(&starts, parsed, e.addr);
+        let func = containing_in(starts, parsed, e.addr);
         push_hit(&mut hits, e.addr, &preview, func, &mut seen);
     }
     hits
@@ -221,7 +222,7 @@ fn search_insn(
     insn_addr: Option<u64>,
 ) -> Result<Vec<SearchHit>, SearchError> {
     let addr = insn_addr.ok_or(SearchError::NeedAddr)?;
-    if !functions(db, img).contains(&addr) {
+    if functions(db, img).binary_search(&addr).is_err() {
         return Err(SearchError::NeedFunction { addr });
     }
     let needle = query.to_ascii_lowercase();
@@ -246,16 +247,7 @@ fn search_insn(
 
 fn search_hex(db: &dyn Db, img: ImageInput, query: &str) -> Result<Vec<SearchHit>, SearchError> {
     let needle = parse_hex_query(query)?;
-    let image = img.parsed(db);
-    let hits_at = scan_image(image, needle.len(), |w| w == needle.as_slice());
-    Ok(hits_at
-        .into_iter()
-        .map(|addr| SearchHit {
-            preview: hex_preview(image, addr, needle.len()),
-            func: containing_function(db, img, addr),
-            addr,
-        })
-        .collect())
+    Ok(byte_hits(db, img, needle.len(), |w| w == needle.as_slice()))
 }
 
 fn search_pattern(
@@ -264,23 +256,38 @@ fn search_pattern(
     query: &str,
 ) -> Result<Vec<SearchHit>, SearchError> {
     let pat = parse_pattern_query(query)?;
-    let image = img.parsed(db);
-    let hits_at =
-        scan_image(image, pat.len(), |w| pat.iter().zip(w).all(|(p, b)| p.is_none_or(|p| p == *b)));
-    Ok(hits_at
-        .into_iter()
+    Ok(byte_hits(db, img, pat.len(), |w| pat.iter().zip(w).all(|(p, b)| p.is_none_or(|p| p == *b))))
+}
+
+/// Находки окна из `n` байт по всему образу, по возрастанию адреса, не
+/// больше [`MAX_HITS`]: код — **из страниц** (с патчами, как у
+/// [`find_bytes`](crate::find_bytes)), данные — из образа (их не патчат).
+fn byte_hits(
+    db: &dyn Db,
+    img: ImageInput,
+    n: usize,
+    pred: impl Fn(&[u8]) -> bool,
+) -> Vec<SearchHit> {
+    let mut at = crate::find::scan_code(db, img, n, MAX_HITS, &pred);
+    at.extend(scan_data(img.parsed(db), n, &pred));
+    at.sort_unstable();
+    at.truncate(MAX_HITS);
+    let src = crate::PageSource::new(db, img);
+    at.into_iter()
         .map(|addr| SearchHit {
-            preview: hex_preview(image, addr, pat.len()),
+            preview: hex_preview(&src, addr, n),
             func: containing_function(db, img, addr),
             addr,
         })
-        .collect())
+        .collect()
 }
 
+/// Функции отсортированы (`discover_functions` сортирует) — двоичный поиск
+/// по срезу, без копии и сортировки на каждую находку.
 fn containing_function(db: &dyn Db, img: ImageInput, addr: u64) -> Option<u64> {
-    let mut starts: Vec<u64> = functions(db, img).to_vec();
-    starts.sort_unstable();
-    containing_in(&starts, img.parsed(db), addr)
+    let starts = functions(db, img);
+    debug_assert!(starts.is_sorted(), "functions() must be sorted");
+    containing_in(starts, img.parsed(db), addr)
 }
 
 fn containing_in(starts: &[u64], image: &vect_image::Image, addr: u64) -> Option<u64> {
@@ -291,24 +298,28 @@ fn containing_in(starts: &[u64], image: &vect_image::Image, addr: u64) -> Option
     (i > 0).then(|| starts[i - 1])
 }
 
-fn scan_image(image: &vect_image::Image, n: usize, pred: impl Fn(&[u8]) -> bool) -> Vec<u64> {
+/// Неисполняемые секции образа по адресу; не больше [`MAX_HITS`] находок.
+fn scan_data(image: &vect_image::Image, n: usize, pred: impl Fn(&[u8]) -> bool) -> Vec<u64> {
     let mut hits = Vec::new();
     if n == 0 {
         return hits;
     }
-    for section in image.sections() {
-        let Ok(len) = usize::try_from(section.end.saturating_sub(section.start)) else {
+    let mut sections: Vec<(u64, u64)> =
+        image.sections().iter().filter(|s| !s.executable).map(|s| (s.start, s.end)).collect();
+    sections.sort_unstable();
+    for (start, end) in sections {
+        let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
             continue;
         };
         if len < n {
             continue;
         }
-        let Some(bytes) = image.bytes_at(section.start, len) else {
+        let Some(bytes) = image.bytes_at(start, len) else {
             continue;
         };
         for off in 0..=bytes.len() - n {
             if pred(&bytes[off..off + n]) {
-                hits.push(section.start + off as u64);
+                hits.push(start + off as u64);
                 if hits.len() >= MAX_HITS {
                     return hits;
                 }
@@ -318,12 +329,12 @@ fn scan_image(image: &vect_image::Image, n: usize, pred: impl Fn(&[u8]) -> bool)
     hits
 }
 
-fn hex_preview(image: &vect_image::Image, addr: u64, n: usize) -> String {
+/// Байты находки для превью — через [`PageSource`](crate::PageSource):
+/// код с патчами, данные из образа. У конца образа — сколько есть.
+fn hex_preview(src: &crate::PageSource<'_>, addr: u64, n: usize) -> String {
+    use vect_analysis::CodeSource as _;
     let take = n.clamp(1, 16);
-    match image.bytes_at(addr, take) {
-        Some(b) => hex_bytes(b),
-        None => String::new(),
-    }
+    (1..=take).rev().find_map(|k| src.bytes_at(addr, k)).map(hex_bytes).unwrap_or_default()
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

@@ -25,14 +25,14 @@ vect-deobf.workspace    = true
 vect-types.workspace    = true
 # Таблица снятий `call_purges` (B1, задача 3b) — тот же тип, что у ядра.
 rustc-hash.workspace    = true
+# Имена функций из sidecar PDB — запрос `pdb_names` (один разбор на базу).
+vect-symbols.workspace  = true
 
 [dev-dependencies]
 # Тест листинга сверяет его с текстом `vect_print::vir`: `vect-print` зависит
 # от `vect-db` обычной зависимостью, а `vect-db` от него — только здесь; для
 # cargo это не цикл.
 vect-print.workspace = true
-# Ворота корпуса (`tests/corpus_gate.rs`): правда о функциях — из PDB.
-vect-symbols.workspace = true
 # Оракул 3: `cl /c /Od /TC` → COFF → `remu64::Engine`. Не DLL, не rdex-процесс.
 object.workspace = true
 remu64.workspace = true
