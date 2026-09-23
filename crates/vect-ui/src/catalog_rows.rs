@@ -489,58 +489,65 @@ impl TableRow for TypeRow {
     }
 }
 
-/// Строка Строк для таблицы (B6): ссылка на `StrRow`, разрядность образа
-/// для VA-колонки, локализованные подписи ASCII/UTF-16.
-pub struct StringsTableRow<'a> {
-    pub row: &'a StrRow,
+/// Контекст таблицы окна «Строки» (B6): разрядность образа для VA-колонки,
+/// локализованные подписи ASCII/UTF-16.
+///
+/// UI-V-4 (аудит 2026-09-23): строки таблицы — сами `StrRow` образа
+/// ([`egui_vtable::virtual_table_with`]); раньше каждый кадр собирался
+/// `Vec` обёрток на все (до 100k) строки.
+#[derive(Clone, Copy, Debug)]
+pub struct StringsCtx {
     pub bits: u32,
     pub ascii_label: &'static str,
     pub utf16_label: &'static str,
 }
 
-/// Строки образа для таблицы окна «Строки».
-#[must_use]
-pub fn string_rows<'a>(rows: &'a [StrRow], bits: u32, loc: Locale) -> Vec<StringsTableRow<'a>> {
-    let ascii_label = loc.t(Key::StringKindAscii);
-    let utf16_label = loc.t(Key::StringKindUtf16);
-    rows.iter().map(|row| StringsTableRow { row, bits, ascii_label, utf16_label }).collect()
-}
+impl StringsCtx {
+    #[must_use]
+    pub fn new(bits: u32, loc: Locale) -> Self {
+        Self {
+            bits,
+            ascii_label: loc.t(Key::StringKindAscii),
+            utf16_label: loc.t(Key::StringKindUtf16),
+        }
+    }
 
-impl StringsTableRow<'_> {
-    fn kind_label(&self) -> &'static str {
-        match self.row.kind {
+    fn kind_label(&self, row: &StrRow) -> &'static str {
+        match row.kind {
             vect_db::StringKind::Ascii => self.ascii_label,
             vect_db::StringKind::Utf16 => self.utf16_label,
         }
     }
 }
 
-impl TableRow for StringsTableRow<'_> {
-    fn cell(&self, col: usize, out: &mut String) {
+// Путь полностью: `TableRowCtx` в области видимости модуля сделал бы
+// `matches`/`cell_style` у `TableRow`-строк неоднозначными.
+impl egui_vtable::TableRowCtx<StringsCtx> for StrRow {
+    fn cell(&self, cx: &StringsCtx, col: usize, out: &mut String) {
         out.clear();
         match col {
             STR_COL_ADDR => {
-                let _ = write!(out, "{:0w$X}", self.row.addr, w = va_digits(self.bits));
+                let _ = write!(out, "{:0w$X}", self.addr, w = va_digits(cx.bits));
             }
-            STR_COL_SEG => out.push_str(&self.row.segment),
+            STR_COL_SEG => out.push_str(&self.segment),
             STR_COL_LEN => {
-                let _ = write!(out, "{:X}", self.row.len);
+                let _ = write!(out, "{:X}", self.len);
             }
-            STR_COL_KIND => out.push_str(self.kind_label()),
-            STR_COL_TEXT => out.push_str(&self.row.text),
+            STR_COL_KIND => out.push_str(cx.kind_label(self)),
+            STR_COL_TEXT => out.push_str(&self.text),
             _ => {}
         }
     }
 
-    fn cell_style(&self, col: usize) -> Option<CellStyle> {
+    fn cell_style(&self, _cx: &StringsCtx, col: usize) -> Option<CellStyle> {
         // Текст — «яркий» (без dim); остальное — приглушённое, как в других
         // каталожных окнах.
         if col == STR_COL_TEXT { None } else { dim_cell() }
     }
 
     /// Ничьи — по адресу: последовательное появление в секции.
-    fn compare(&self, other: &Self, col: usize) -> Ordering {
-        let (a, b) = (self.row, other.row);
+    fn compare(&self, _cx: &StringsCtx, other: &Self, col: usize) -> Ordering {
+        let (a, b) = (self, other);
         let by_addr = a.addr.cmp(&b.addr);
         match col {
             STR_COL_SEG => cmp_ignore_ascii_case(&a.segment, &b.segment).then(by_addr),
@@ -552,8 +559,8 @@ impl TableRow for StringsTableRow<'_> {
     }
 
     /// Фильтр по тексту, сегменту или hex-адресу.
-    fn matches(&self, needle: &str) -> bool {
-        let r = self.row;
+    fn matches(&self, _cx: &StringsCtx, needle: &str) -> bool {
+        let r = self;
         filter_matches(&r.text, needle)
             || filter_matches(&r.segment, needle)
             || hex_matches(r.addr, needle)
@@ -777,6 +784,32 @@ mod tests {
         assert!(rows[2].matches("3"), "ordinal");
         assert!(rows[0].matches(""));
         assert!(!rows[0].matches("qqq"));
+    }
+
+    /// UI-V-4: строки окна «Строки» — сами `StrRow` с контекстом таблицы.
+    #[test]
+    fn strings_rows_print_and_match_through_the_table_context() {
+        use egui_vtable::TableRowCtx;
+        let row = StrRow {
+            addr: 0x1_4000_3000,
+            segment: ".rdata".into(),
+            len: 0x1a,
+            kind: vect_db::StringKind::Utf16,
+            text: "Hello World".into(),
+        };
+        let cx = StringsCtx::new(64, Locale::En);
+        let mut out = String::new();
+        row.cell(&cx, STR_COL_ADDR, &mut out);
+        assert_eq!(out, "0000000140003000");
+        row.cell(&cx, STR_COL_LEN, &mut out);
+        assert_eq!(out, "1A");
+        row.cell(&cx, STR_COL_KIND, &mut out);
+        assert_eq!(out, Locale::En.t(Key::StringKindUtf16));
+        assert!(row.matches(&cx, "world"));
+        assert!(row.matches(&cx, "rdata"));
+        assert!(row.matches(&cx, "3000"));
+        assert!(!row.matches(&cx, "qqq"));
+        assert!(row.cell_style(&cx, STR_COL_TEXT).is_none());
     }
 
     #[test]

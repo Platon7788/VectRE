@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 
 use egui::{Align, Layout, RichText, Ui};
-use egui_vtable::{ColumnDef, TableEvents, TableRow, TableState, virtual_table};
+use egui_vtable::{ColumnDef, TableEvents, TableRow, TableRowCtx, TableState, virtual_table_with};
 use egui_vtree::{TreeConfig, virtual_tree};
 
 use crate::catalog_rows::{
-    ImportNode, export_columns, export_rows, import_columns, string_columns, string_rows,
+    ImportNode, StringsCtx, export_columns, export_rows, import_columns, string_columns,
     type_columns,
 };
 use crate::i18n::{Key, Locale};
@@ -149,16 +149,18 @@ fn tree_config() -> TreeConfig {
     c
 }
 
-/// Таблица каталога, которую фильтрует сам виджет (Экспорты, Типы).
-struct FilteredTable<'a, R> {
+/// Таблица каталога, которую фильтрует сам виджет (Экспорты, Типы, Строки).
+/// `ctx` — контекст строк ([`TableRowCtx`]); у обычных [`TableRow`] — `()`.
+struct FilteredTable<'a, R, C> {
     id: egui::Id,
     rows: &'a [R],
+    ctx: &'a C,
     version: u64,
     cols: &'a [ColumnDef],
     state: &'a mut TableState,
 }
 
-impl<R: TableRow> FilteredTable<'_, R> {
+impl<R: TableRowCtx<C>, C> FilteredTable<'_, R, C> {
     /// Поле фильтра (нормализованный текст — виджету, `shown / total` —
     /// подсказкой) и таблица; без строк под фильтром — «пусто» и `None`.
     /// `shown` считается инлайн, чтобы кадр смены фильтра показывал
@@ -176,7 +178,7 @@ impl<R: TableRow> FilteredTable<'_, R> {
             match cached {
                 Some((n, v, shown)) if n == needle && v == self.version => shown,
                 _ => {
-                    let shown = self.rows.iter().filter(|r| r.matches(&needle)).count();
+                    let shown = self.rows.iter().filter(|r| r.matches(self.ctx, &needle)).count();
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(key, (needle.clone(), self.version, shown)));
                     shown
@@ -190,10 +192,11 @@ impl<R: TableRow> FilteredTable<'_, R> {
         }
         let theme = crate::theme::table_theme();
         let cfg = table_config();
-        Some(virtual_table(
+        Some(virtual_table_with(
             ui,
             self.id,
             self.rows,
+            self.ctx,
             self.version,
             self.cols,
             &cfg,
@@ -224,6 +227,7 @@ pub(crate) fn exports_pane(
     let events = FilteredTable {
         id: egui::Id::new(("exports", id)),
         rows: &table_rows,
+        ctx: &(),
         version,
         cols: &cols,
         state: &mut tables.exports,
@@ -256,10 +260,10 @@ pub(crate) fn strings_pane(
     }
     let tables = tables.entry(id).or_default();
     let cols = string_columns(loc, cx.bits);
-    let table_rows = string_rows(rows, cx.bits, loc);
     let events = FilteredTable {
         id: egui::Id::new(("strings", id)),
-        rows: &table_rows,
+        rows,
+        ctx: &StringsCtx::new(cx.bits, loc),
         version,
         cols: &cols,
         state: &mut tables.strings,
@@ -325,6 +329,7 @@ pub(crate) fn types_pane(
                 events = FilteredTable {
                     id: egui::Id::new(("types", id)),
                     rows,
+                    ctx: &(),
                     version,
                     cols: &cols,
                     state: &mut tables.types,
