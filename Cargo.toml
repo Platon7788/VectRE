@@ -87,7 +87,7 @@ egui_extras = { version = "=0.36.2", features = ["syntect"] }
 # Material Symbols glyphs for the nav rail and status-bar Console button.
 # 0.8 targets egui 0.36, same pin as E-NxT. Default feature `filled`.
 egui_material_icons = "0.8"
-rfd = "0.15"
+rfd = "0.17"
 # Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
 ico = "0.5"
 tray-icon = { version = "0.24", default-features = false }
