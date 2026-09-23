@@ -23,14 +23,12 @@
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::diagnostics::Severity;
-use rdex::pe_exception::{HandlerNames, read_pe_exception_directory};
-use rdex::pe_exports::read_pe_exports;
+use rdex::pe_exception::HandlerNames;
 use rdex::pe_image::PeImage;
-use rdex::pe_imports::read_pe_imports;
 use rdex::pe_seeds::{EntryKind, cxx_seeds, entry_points_with_diagnostics, scope_seeds};
 use rdex::pointer_tables::{TableShape, pointer_tables_with_diagnostics};
 
-use crate::directories::Read;
+use crate::directories::{PeDirectories, Read};
 
 /// Откуда семя пришло. Отражает подмножество `rdex::pe_seeds::EntryKind` —
 /// только «код», без служебных (EntryPoint/DllMain — уже семя `entry_point()`;
@@ -94,7 +92,7 @@ pub struct SeedEntry {
 /// `HandlerNames` строится один раз на образ (`resolve` каждого scope-
 /// table вызывает его через closure). Отказ любого из трёх источников —
 /// строка в `refused`, диагностика склеивается в одну строку.
-pub(crate) fn seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
+pub(crate) fn seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry> {
     let mut items: Vec<SeedEntry> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     // 1) Loader tables (TLS, Guard*, SafeSEH).
@@ -111,17 +109,29 @@ pub(crate) fn seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
     // refused и пропуск обоих scope/cxx (они без имён отличают меньше
     // handler-shapes → больше PE0018/PE0030 нот, но seed'ы всё равно
     // валидны структурно).
-    let imports = match read_pe_imports(pe) {
-        Ok(v) => Some(v),
+    //
+    // IMG-5: директории — уже прочитанные `open_pe` (`PeDirectories`).
+    // IMG-3: имена обработчикам дают и отложенные импорты (delay-load IAT):
+    // `__except`-фильтр, зовущий delay-load API через свой слот, иначе
+    // остаётся безымянным. Отказ читателя отложенных импортов не отменяет
+    // обычные — их имён хватает на остальное.
+    let imports = match &dirs.imports {
+        Ok(v) => {
+            let mut all = v.clone();
+            if let Ok(delay) = &dirs.delay_imports {
+                all.extend(delay.iter().cloned());
+            }
+            Some(all)
+        }
         Err(e) => {
-            refused.push(format!("scope/cxx seeds: import directory: {e:#}"));
+            refused.push(format!("scope/cxx seeds: import directory: {e}"));
             None
         }
     };
-    let exports = match read_pe_exports(pe) {
+    let exports = match &dirs.exports {
         Ok(v) => Some(v),
         Err(e) => {
-            refused.push(format!("scope/cxx seeds: export directory: {e:#}"));
+            refused.push(format!("scope/cxx seeds: export directory: {e}"));
             None
         }
     };
@@ -130,9 +140,9 @@ pub(crate) fn seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
     // строку), молча пропускаем — иначе дублируем ту же ошибку трижды
     // (bounds, scope, cxx) на тестовых PE-фикстурах без валидной
     // директории (pdata_test / exports_test / relocs_test).
-    let have_pdata = matches!(read_pe_exception_directory(pe), Ok(v) if !v.is_empty());
+    let have_pdata = matches!(&dirs.pdata, Ok(v) if !v.is_empty());
     if have_pdata && let (Some(imports), Some(exports)) = (imports, exports) {
-        let names = HandlerNames::new(pe, &imports, &exports);
+        let names = HandlerNames::new(pe, &imports, exports);
         let resolve = |va: u64| names.resolve(va);
         // Отказ scope_seeds/cxx_seeds на конкретной функции обычно —
         // битый UNWIND_INFO у одной записи .pdata (типичный кейс —
@@ -150,7 +160,10 @@ pub(crate) fn seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
             append_diagnostic_lines(&mut refused, &diagnostics);
         }
     }
-    items.sort_unstable_by_key(|s| s.addr);
+    // Стабильная сортировка (IMG-4): из семян с одним адресом остаётся
+    // первое по порядку источников — таблицы загрузчика, затем scope,
+    // затем C++ funclets, — а не какое придётся.
+    items.sort_by_key(|s| s.addr);
     items.dedup_by_key(|s| s.addr);
     let refused = (!refused.is_empty()).then(|| refused.join("; "));
     Read { items, refused }
@@ -218,11 +231,11 @@ fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &rdex::Diagno
 ///
 /// Дедуп по адресу делает вызывающий (`open_pe` сливает и сортирует все
 /// семена в один вектор).
-pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
+pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry> {
     // `pointer_tables` требует список функций (`.pdata`) для sanity: любой
     // slot, попадающий в известную функцию, идёт в seeds как есть; slot
     // между функциями — тоже (это ровно те vtable-методы, что нам нужны).
-    let functions = match read_pe_exception_directory(pe) {
+    let functions = match &dirs.pdata {
         Ok(v) if !v.is_empty() => v,
         // Без `.pdata` (x86, битая директория, или маленький фикстур-PE
         // без exception directory вовсе) — `pointer_tables` без
@@ -230,7 +243,7 @@ pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage) -> Read<SeedEntry> {
         // PE0065 в diagnostics. Тихо пусто.
         _ => return Read { items: Vec::new(), refused: None },
     };
-    let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, &functions) {
+    let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, functions) {
         Ok(pair) => pair,
         Err(e) => {
             return Read { items: Vec::new(), refused: Some(format!("pointer_tables: {e:?}")) };
@@ -317,7 +330,7 @@ mod tests {
         }
         let bytes = std::fs::read(&corpus).expect("read fptr-x64-Od.exe");
         let pe = PeImage::load(&bytes).expect("parse PE");
-        let read = pointer_table_seeds_of_pe(&pe);
+        let read = pointer_table_seeds_of_pe(&pe, &PeDirectories::read(&pe));
         assert!(
             read.refused.is_none(),
             "pointer_table_seeds refused on fptr-x64-Od: {:?}",

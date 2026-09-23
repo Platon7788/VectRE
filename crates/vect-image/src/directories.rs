@@ -9,8 +9,9 @@ use rdex::pe_exception::{
     PeRuntimeFunction, chain_parent, read_pe_exception_directory,
     read_pe_exception_directory_from_memory,
 };
-use rdex::pe_exports::{PeExportTarget, read_pe_exports};
+use rdex::pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
+use rdex::pe_imports::{PeImport, read_pe_delay_imports, read_pe_imports};
 use remu64::memory::MemoryTrait;
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
@@ -36,17 +37,43 @@ impl<T> Read<T> {
     }
 }
 
+/// Директории PE, которые нужны нескольким читателям (экспорты — списку
+/// экспортов и именам обработчиков; `.pdata` — границам, семенам scope/C++ и
+/// таблицам указателей; импорты — списку импортов и именам обработчиков).
+/// IMG-5: каждая читается rdex **один раз** в `open_pe`; отказ хранится
+/// текстом (`{e:#}`), чтобы каждый читатель назвал его по-своему.
+pub(crate) struct PeDirectories {
+    pub exports: Result<Vec<PeExport>, String>,
+    pub pdata: Result<Vec<PeRuntimeFunction>, String>,
+    pub imports: Result<Vec<PeImport>, String>,
+    pub delay_imports: Result<Vec<PeImport>, String>,
+}
+
+impl PeDirectories {
+    pub(crate) fn read(pe: &PeImage) -> Self {
+        Self {
+            exports: read_pe_exports(pe).map_err(|e| format!("{e:#}")),
+            pdata: read_pe_exception_directory(pe).map_err(|e| format!("{e:#}")),
+            imports: read_pe_imports(pe).map_err(|e| format!("{e:#}")),
+            delay_imports: read_pe_delay_imports(pe).map_err(|e| format!("{e:#}")),
+        }
+    }
+}
+
 /// Экспорты PE-файла. Форвардеры — не код, пропускаются (отдельный список
 /// — roadmap «позже»). Слот с RVA 0 — дыра в AddressOfFunctions, не функция;
 /// фильтруем сами, на `object` не полагаемся. Порядок — по ординалу.
-pub(crate) fn exports_of_pe(pe: &PeImage) -> Read<ExportedSymbol> {
+pub(crate) fn exports_of_pe(
+    pe: &PeImage,
+    raw: &Result<Vec<PeExport>, String>,
+) -> Read<ExportedSymbol> {
     let base = pe.base();
-    let raw = match read_pe_exports(pe) {
+    let raw = match raw {
         Ok(raw) => raw,
-        Err(e) => return Read::refused(format!("export directory: {e:#}")),
+        Err(e) => return Read::refused(format!("export directory: {e}")),
     };
     let mut items: Vec<ExportedSymbol> = raw
-        .into_iter()
+        .iter()
         .filter_map(|e| {
             let PeExportTarget::Address { rva } = e.target else {
                 return None;
@@ -56,7 +83,7 @@ pub(crate) fn exports_of_pe(pe: &PeImage) -> Read<ExportedSymbol> {
             }
             // checked: база — из файла и ничем не ограничена.
             let addr = base.checked_add(u64::from(rva))?;
-            let name = e.name.unwrap_or_else(|| format!("ord_{}", e.ordinal));
+            let name = e.name.clone().unwrap_or_else(|| format!("ord_{}", e.ordinal));
             Some(ExportedSymbol { name, addr, ordinal: e.ordinal })
         })
         .collect();
@@ -80,13 +107,16 @@ pub struct FunctionBounds {
 /// `.pdata` PE-файла. rdex гарантирует кратность 12 и сортировку по `begin`,
 /// но не `end > begin` — этот фильтр наш. У x86 rdex отдаёт пусто: `.pdata`
 /// есть только там, где его требует x64 ABI.
-pub(crate) fn bounds_of_pe(pe: &PeImage) -> Read<FunctionBounds> {
-    match read_pe_exception_directory(pe) {
+pub(crate) fn bounds_of_pe(
+    pe: &PeImage,
+    table: &Result<Vec<PeRuntimeFunction>, String>,
+) -> Read<FunctionBounds> {
+    match table {
         Ok(table) => {
             let memory = pe.as_memory();
-            Read { items: bounds_from_table(pe.base(), &table, &memory), refused: None }
+            Read { items: bounds_from_table(pe.base(), table, &memory), refused: None }
         }
-        Err(e) => Read::refused(format!("exception directory: {e:#}")),
+        Err(e) => Read::refused(format!("exception directory: {e}")),
     }
 }
 

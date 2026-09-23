@@ -63,6 +63,9 @@ pub struct Image {
     /// PE — заполняется в `open_pe` через [`crate::seeds::seeds_of_pe`];
     /// дамп — пусто.
     seeds: Vec<SeedEntry>,
+    /// Импорты (обычные и отложенные), по возрастанию `iat_addr`; прочитаны
+    /// один раз в `open_pe` (IMG-5). У дампа пусто.
+    imports: Vec<crate::imports::Import>,
     diagnostics: Vec<String>,
     /// Метаданные писателя дампа (`CommentStreamA/W`, `MiscInfoStream`).
     /// Заполняется в [`open_minidump_path`]; для PE — [`None`], и UI
@@ -86,6 +89,26 @@ fn check_pe_file_size(len: u64) -> Result<(), ImageError> {
         )));
     }
     Ok(())
+}
+
+/// Слить семена таблиц загрузчика (`seeds`, по возрастанию адреса, без
+/// дублей) с семенами таблиц указателей (`pointer`, так же). Адрес, который
+/// есть в обоих, остаётся за `seeds`: GuardCf / TlsCallback / SeHandler
+/// специфичнее, чем «просто слот таблицы».
+///
+/// IMG-4: раньше дубль искался `binary_search` по вектору, в который тут же
+/// дописывались элементы — отсортированным он уже не был, и поиск мог и
+/// пропустить дубль, и потерять слот. Теперь поиск — по исходному срезу.
+fn merge_seeds(seeds: Vec<SeedEntry>, pointer: Vec<SeedEntry>) -> Vec<SeedEntry> {
+    let extra: Vec<SeedEntry> = pointer
+        .into_iter()
+        .filter(|p| seeds.binary_search_by_key(&p.addr, |s| s.addr).is_err())
+        .collect();
+    let mut merged = seeds;
+    merged.extend(extra);
+    merged.sort_by_key(|s| s.addr);
+    merged.dedup_by_key(|s| s.addr);
+    merged
 }
 
 /// Сигнатура minidump: little-endian `MDMP`.
@@ -159,6 +182,7 @@ impl Image {
             // структуры лежат в отдельных модулях дампа, а не в едином
             // образе; для B2/D их можно вернуть отдельным проходом.
             seeds: Vec::new(),
+            imports: Vec::new(),
             diagnostics: Vec::new(),
             dump_meta: Some(meta),
         };
@@ -200,13 +224,34 @@ impl Image {
     /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`
     /// (форвардеры пропущены, слот с RVA 0 — дыра); модули дампа — по их
     /// отображённым заголовкам. Отказ rdex — в [`diagnostics`](Self::diagnostics).
+    ///
+    /// Копия — ради старых вызывающих; без копии — [`exports_slice`](Self::exports_slice).
     pub fn exports(&self) -> Vec<ExportedSymbol> {
         self.exports.clone()
     }
 
+    /// Экспорты без копии (IMG-11): у DLL их тысячи, а вызывающие
+    /// спрашивают на каждый запрос.
+    pub fn exports_slice(&self) -> &[ExportedSymbol] {
+        &self.exports
+    }
+
     /// Границы функций из директории исключений (x64 `.pdata`); у x86 пусто.
+    /// Копия — ради старых вызывающих; без копии —
+    /// [`function_bounds_slice`](Self::function_bounds_slice).
     pub fn function_bounds(&self) -> Vec<FunctionBounds> {
         self.bounds.clone()
+    }
+
+    /// Границы функций без копии (IMG-11): у больших x64-образов — десятки
+    /// тысяч записей.
+    pub fn function_bounds_slice(&self) -> &[FunctionBounds] {
+        &self.bounds
+    }
+
+    /// Импорты без копии — см. [`imports`](Self::imports).
+    pub fn imports_slice(&self) -> &[crate::imports::Import] {
+        &self.imports
     }
 
     /// Семена функций из таблиц загрузчика (TLS-callbacks,
@@ -290,26 +335,27 @@ impl Image {
         }
 
         let size = pe.image().len() as u64;
+        // IMG-7: конец образа — тоже из файла (`ImageBase + SizeOfImage`);
+        // `end()` и `bytes_at` полагаются на то, что он помещается в `u64`.
+        if base.checked_add(size).is_none() {
+            return Err(ImageError::NotAPe(format!(
+                "image at {base:#x} of {size:#x} bytes ends past the end of the address space"
+            )));
+        }
         let modules = vec![Module { name: String::new(), base, size }];
-        let exports = directories::exports_of_pe(&pe);
-        let bounds = directories::bounds_of_pe(&pe);
-        let seeds = seeds::seeds_of_pe(&pe);
-        let ptr_seeds = seeds::pointer_table_seeds_of_pe(&pe);
+        // IMG-5: каждая директория — один раз; читатели ниже делят результат.
+        let dirs = directories::PeDirectories::read(&pe);
+        let exports = directories::exports_of_pe(&pe, &dirs.exports);
+        let bounds = directories::bounds_of_pe(&pe, &dirs.pdata);
+        let seeds = seeds::seeds_of_pe(&pe, &dirs);
+        let ptr_seeds = seeds::pointer_table_seeds_of_pe(&pe, &dirs);
+        let imports = crate::imports::imports_of_pe(base, &dirs);
         diagnostics.extend(exports.refused);
         diagnostics.extend(bounds.refused);
         diagnostics.extend(seeds.refused);
         diagnostics.extend(ptr_seeds.refused);
-        // Слить два потока семян: `seeds_of_pe` уже отсортирован по адресу,
-        // `pointer_table_seeds_of_pe` тоже. Дедуп по адресу — сохраняет
-        // приоритетный источник (более специфичный тип семени, так как
-        // GuardCf / TlsCallback / SeHandler важнее чем «просто slot»).
-        let mut merged = seeds.items;
-        for ps in ptr_seeds.items {
-            if merged.binary_search_by_key(&ps.addr, |s| s.addr).is_err() {
-                merged.push(ps);
-            }
-        }
-        merged.sort_unstable_by_key(|s| s.addr);
+        diagnostics.extend(imports.refused);
+        let merged = merge_seeds(seeds.items, ptr_seeds.items);
         Ok(Self {
             inner: Inner::Pe(Box::new(pe)),
             sections,
@@ -317,6 +363,7 @@ impl Image {
             exports: exports.items,
             bounds: bounds.items,
             seeds: merged,
+            imports: imports.items,
             diagnostics,
             dump_meta: None,
         })
@@ -382,7 +429,8 @@ impl Image {
     /// до потолка»: страницы, которых в дампе нет, `bytes_at` не выдумывает.
     pub fn end(&self) -> u64 {
         match &self.inner {
-            Inner::Pe(pe) => self.base() + pe.image().len() as u64,
+            // Сложение проверено в `open_pe` (IMG-7).
+            Inner::Pe(pe) => self.base().saturating_add(pe.image().len() as u64),
             Inner::Dump(d) => d.end(),
         }
     }
@@ -449,15 +497,6 @@ impl Image {
 
     pub fn is_executable(&self, addr: u64) -> bool {
         self.sections.iter().any(|s| s.executable && s.contains(addr))
-    }
-
-    /// Доступ к нижележащему PE — нужен разборщикам директорий внутри
-    /// этого крейта (`imports`), но не наружу. Minidump PE не держит.
-    pub(crate) fn pe(&self) -> Option<&PeImage> {
-        match &self.inner {
-            Inner::Pe(pe) => Some(pe),
-            Inner::Dump(_) => None,
-        }
     }
 }
 
@@ -546,6 +585,27 @@ impl From<&Image> for vect_analysis::oracle2::ImageMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// IMG-4: дубль ищется по исходному срезу, не по дописываемому вектору.
+    /// Старый код на этом входе искал `30` в `[10, 30, 5, 20]` двоичным
+    /// поиском, не находил и дописывал второй `30`.
+    #[test]
+    fn merged_seeds_have_no_duplicates_and_loader_kinds_win() {
+        let s = |addr, kind| SeedEntry { addr, kind };
+        let loader = vec![s(10, crate::SeedKind::GuardCf), s(30, crate::SeedKind::TlsCallback)];
+        let pointer: Vec<SeedEntry> =
+            [5, 10, 20, 30].iter().map(|&a| s(a, crate::SeedKind::PointerTable)).collect();
+        let merged = merge_seeds(loader, pointer);
+        assert_eq!(
+            merged,
+            vec![
+                s(5, crate::SeedKind::PointerTable),
+                s(10, crate::SeedKind::GuardCf),
+                s(20, crate::SeedKind::PointerTable),
+                s(30, crate::SeedKind::TlsCallback),
+            ]
+        );
+    }
 
     /// IMG-12: файл больше потолка — отказ по имени, до чтения.
     #[test]
