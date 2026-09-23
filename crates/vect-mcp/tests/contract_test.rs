@@ -1,0 +1,365 @@
+//! Контракт инструментов (ENG-15): каждый инструмент из `tools/list`
+//! отвечает на обычный вызов, и его `structuredContent` проходит по
+//! объявленному `outputSchema`.
+//!
+//! Остальные тесты сверяют *содержание* ответов (с `vectre`, с
+//! `vect_image::Image`, друг с другом) и ходят по системным образам хоста —
+//! здесь проверяется *форма*: объявленная схема и то, что сервер реально
+//! кладёт в ответ, не расходятся (поле переименовали в структуре, забыли в
+//! схеме — клиент с валидацией отвергнет ответ). Образы — из
+//! `corpus/build` (в репозитории), x64 и x86: результат не зависит от хоста.
+//! Инструмент без случая здесь — провал: новый инструмент приходит сюда
+//! вместе со своим вызовом.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use common::{Live, call, start, text};
+use serde_json::{Map, Value, json};
+
+fn corpus(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name)
+}
+
+/// Адрес `name` по PDB рядом с `exe` — не магическая константа, которая
+/// протухла бы от пересборки корпуса.
+fn addr_of(exe: &Path, name: &str) -> u64 {
+    let image = vect_image::Image::open(&std::fs::read(exe).unwrap()).unwrap();
+    let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
+    vect_symbols::pdb_functions(&pdb, image.base())
+        .unwrap()
+        .into_iter()
+        .find(|f| f.name.trim_start_matches('_') == name)
+        .unwrap_or_else(|| panic!("{name} is not in the pdb of {}", exe.display()))
+        .addr
+}
+
+struct Guard(PathBuf);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Проверить `value` против JSON Schema `schema` (подмножество, которое
+/// выдаёт `schemars`: `$ref` в `$defs`, `type` строкой или списком,
+/// `anyOf`/`oneOf`/`allOf`, `enum`/`const`, `required`/`properties`/
+/// `additionalProperties`, `items`/`prefixItems`, `minimum`). Ошибки — с
+/// JSON-путём.
+fn validate(schema: &Value, value: &Value, root: &Value, at: &str, errors: &mut Vec<String>) {
+    let Some(schema) = schema.as_object() else {
+        // `true` — любое значение; `false` — никакое.
+        if schema == &Value::Bool(false) {
+            errors.push(format!("{at}: schema `false` admits nothing"));
+        }
+        return;
+    };
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        let target = r
+            .strip_prefix("#/")
+            .and_then(|p| p.split('/').try_fold(root, |v, seg| v.get(seg)));
+        match target {
+            Some(t) => validate(t, value, root, at, errors),
+            None => errors.push(format!("{at}: unresolved $ref {r}")),
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+            let fits = branches.iter().any(|b| {
+                let mut e = Vec::new();
+                validate(b, value, root, at, &mut e);
+                e.is_empty()
+            });
+            if !fits {
+                errors.push(format!("{at}: no {key} branch fits {value}"));
+            }
+        }
+    }
+    if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
+        for b in all {
+            validate(b, value, root, at, errors);
+        }
+    }
+    if let Some(ty) = schema.get("type") {
+        let types: Vec<&str> = match ty {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let fits = types.iter().any(|t| match *t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        });
+        if !fits {
+            errors.push(format!("{at}: {value} is not {types:?}"));
+            return;
+        }
+    }
+    if let Some(options) = schema.get("enum").and_then(Value::as_array)
+        && !options.contains(value)
+    {
+        errors.push(format!("{at}: {value} not in enum {options:?}"));
+    }
+    if let Some(c) = schema.get("const")
+        && c != value
+    {
+        errors.push(format!("{at}: {value} != const {c}"));
+    }
+    if let (Some(min), Some(v)) = (schema.get("minimum").and_then(Value::as_f64), value.as_f64())
+        && v < min
+    {
+        errors.push(format!("{at}: {v} < minimum {min}"));
+    }
+    if let Some(obj) = value.as_object() {
+        let props = schema.get("properties").and_then(Value::as_object);
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(key) {
+                    errors.push(format!("{at}: required `{key}` is missing"));
+                }
+            }
+        }
+        for (key, v) in obj {
+            let path = format!("{at}.{key}");
+            match props.and_then(|p| p.get(key)) {
+                Some(s) => validate(s, v, root, &path, errors),
+                None => match schema.get("additionalProperties") {
+                    Some(Value::Bool(false)) => {
+                        errors.push(format!("{path}: not declared in the schema"));
+                    }
+                    Some(extra @ Value::Object(_)) => validate(extra, v, root, &path, errors),
+                    _ => {}
+                },
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let prefix = schema.get("prefixItems").and_then(Value::as_array);
+        for (i, v) in items.iter().enumerate() {
+            let path = format!("{at}[{i}]");
+            match prefix.and_then(|p| p.get(i)) {
+                Some(s) => validate(s, v, root, &path, errors),
+                None => {
+                    if let Some(s) = schema.get("items") {
+                        validate(s, v, root, &path, errors);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Позвать `tool` с `args`, убедиться, что это не отказ, и сверить
+/// `structuredContent` со схемой; вернуть структуру.
+async fn checked(
+    live: &Live,
+    schemas: &Map<String, Value>,
+    seen: &mut BTreeSet<&'static str>,
+    tool: &'static str,
+    args: Value,
+) -> Value {
+    let result = call(live, tool, args.clone()).await;
+    assert_ne!(result.is_error, Some(true), "{tool} {args}: {}", text(&result));
+    let structured = result
+        .structured_content
+        .clone()
+        .unwrap_or_else(|| panic!("{tool} {args}: no structuredContent"));
+    let schema = schemas.get(tool).unwrap_or_else(|| panic!("{tool}: no output schema"));
+    let mut errors = Vec::new();
+    validate(schema, &structured, schema, "$", &mut errors);
+    assert!(errors.is_empty(), "{tool} {args}: answer does not fit its schema:\n{}", errors.join("\n"));
+    seen.insert(tool);
+    structured
+}
+
+/// Весь набор инструментов на одном образе корпуса.
+async fn exercise(
+    live: &Live,
+    schemas: &Map<String, Value>,
+    seen: &mut BTreeSet<&'static str>,
+    exe: &Path,
+    tag: &str,
+) {
+    let main = addr_of(exe, "main");
+    let path = exe.display().to_string();
+
+    let opened = checked(live, schemas, seen, "open", json!({ "path": path })).await;
+    let image = opened["image"].as_str().unwrap().to_owned();
+    // Живая схема действительно что-то требует: ответ без поля не проходит.
+    let mut broken = opened.clone();
+    broken.as_object_mut().unwrap().remove("image");
+    broken["bits"] = json!("64");
+    let mut errors = Vec::new();
+    validate(&schemas["open"], &broken, &schemas["open"], "$", &mut errors);
+    assert_eq!(errors.len(), 2, "the open schema should catch both defects: {errors:?}");
+    let img = json!({ "image": image });
+    let at = json!({ "image": image, "addr": main });
+
+    checked(live, schemas, seen, "images", json!({})).await;
+    checked(live, schemas, seen, "entry", img.clone()).await;
+    checked(live, schemas, seen, "sections", img.clone()).await;
+    checked(live, schemas, seen, "imports", img.clone()).await;
+    checked(live, schemas, seen, "exports", img.clone()).await;
+    checked(live, schemas, seen, "strings", json!({ "image": image, "limit": 5 })).await;
+    let bytes =
+        checked(live, schemas, seen, "bytes", json!({ "image": image, "addr": main, "len": 4 }))
+            .await;
+    // `bytes` отдаёт сплошную строку, шаблон `find_bytes` — токены по байту.
+    let packed = bytes["hex"].as_str().unwrap();
+    let hex = (0..packed.len()).step_by(2).map(|i| &packed[i..i + 2]).collect::<Vec<_>>().join(" ");
+    let found = checked(
+        live,
+        schemas,
+        seen,
+        "find_bytes",
+        json!({ "image": image, "pattern": hex, "limit": 5 }),
+    )
+    .await;
+    assert!(
+        found["hits"].as_array().unwrap().iter().any(|h| h.as_u64() == Some(main)),
+        "find_bytes {hex}: main {main:#x} not among {found}"
+    );
+    checked(live, schemas, seen, "functions", json!({ "image": image, "limit": 5 })).await;
+    for tool in [
+        "function",
+        "cfg",
+        "disasm",
+        "vir",
+        "xrefs",
+        "callers",
+        "callees",
+        "signature",
+        "frame",
+        "high",
+        "structure",
+        "decompile",
+        "deobf",
+        "types",
+    ] {
+        checked(live, schemas, seen, tool, at.clone()).await;
+    }
+    checked(live, schemas, seen, "ssa", json!({ "image": image, "addr": main, "raw": false }))
+        .await;
+    checked(
+        live,
+        schemas,
+        seen,
+        "search",
+        json!({ "image": image, "mode": "name", "query": "main" }),
+    )
+    .await;
+    checked(live, schemas, seen, "census", json!({ "image": image, "intrinsics": false })).await;
+    checked(live, schemas, seen, "ssa_census", json!({ "image": image, "states": 1 })).await;
+
+    // Проект: сохранить открытые образы в новый `.vectre`, открыть его,
+    // записать имя и комментарий, закрыть.
+    let vectre = std::env::temp_dir()
+        .join(format!("vect-mcp-contract-{}-{tag}.vectre", std::process::id()));
+    let _ = std::fs::remove_file(&vectre);
+    let _guard = Guard(vectre.clone());
+    let project = json!({ "path": vectre.display().to_string() });
+    checked(live, schemas, seen, "project_save", project.clone()).await;
+    checked(live, schemas, seen, "project_open", project).await;
+    checked(
+        live,
+        schemas,
+        seen,
+        "rename",
+        json!({ "image": image, "addr": main, "name": "contract_main" }),
+    )
+    .await;
+    checked(
+        live,
+        schemas,
+        seen,
+        "set_comment",
+        json!({ "image": image, "addr": main, "text": "contract" }),
+    )
+    .await;
+    checked(live, schemas, seen, "project_close", json!({})).await;
+
+    // Патч теми же байтами: журнал растёт, код не меняется.
+    let patched = checked(
+        live,
+        schemas,
+        seen,
+        "patch",
+        json!({ "image": image, "addr": main, "hex": hex }),
+    )
+    .await;
+    assert_eq!(patched["applied"], 4, "{patched}");
+    let log = checked(live, schemas, seen, "patches", img.clone()).await;
+    assert_eq!(log["patches"].as_array().unwrap().len(), 1, "{log}");
+
+    checked(live, schemas, seen, "close", img).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tool_answers_a_corpus_image_within_its_output_schema() {
+    let x64 = corpus("calls-x64-O2.exe");
+    let x86 = corpus("calls-x86-O2.exe");
+    for exe in [&x64, &x86] {
+        assert!(exe.is_file(), "{} is part of the repository", exe.display());
+    }
+    let live = start().await;
+    let tools = live.client.list_all_tools().await.unwrap();
+    let schemas: Map<String, Value> = tools
+        .iter()
+        .map(|t| {
+            let schema = t.output_schema.as_ref().unwrap_or_else(|| panic!("{}: no schema", t.name));
+            (t.name.to_string(), Value::Object((**schema).clone()))
+        })
+        .collect();
+    for t in &tools {
+        assert_eq!(
+            t.input_schema.get("type").and_then(Value::as_str),
+            Some("object"),
+            "{}: input schema is not an object",
+            t.name
+        );
+    }
+
+    let mut seen = BTreeSet::new();
+    exercise(&live, &schemas, &mut seen, &x64, "x64").await;
+    exercise(&live, &schemas, &mut seen, &x86, "x86").await;
+
+    let listed: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    let missing: Vec<&&str> = listed.iter().filter(|n| !seen.contains(**n)).collect();
+    assert!(missing.is_empty(), "tools without a contract case: {missing:?}");
+}
+
+/// Самопроверка валидатора: без неё зелёный контракт мог бы значить
+/// «валидатор ничего не проверяет».
+#[test]
+fn the_validator_rejects_what_does_not_fit() {
+    let schema = json!({
+        "type": "object",
+        "required": ["addr", "items"],
+        "properties": {
+            "addr": { "type": "integer", "minimum": 0 },
+            "name": { "type": ["string", "null"] },
+            "items": { "type": "array", "items": { "$ref": "#/$defs/Item" } },
+        },
+        "$defs": { "Item": { "type": "object", "required": ["kind"],
+            "properties": { "kind": { "enum": ["a", "b"] } } } },
+    });
+    let check = |v: Value| {
+        let mut e = Vec::new();
+        validate(&schema, &v, &schema, "$", &mut e);
+        e
+    };
+    assert!(check(json!({ "addr": 1, "name": null, "items": [{ "kind": "a" }] })).is_empty());
+    assert!(!check(json!({ "items": [] })).is_empty(), "missing required");
+    assert!(!check(json!({ "addr": -1, "items": [] })).is_empty(), "below minimum");
+    assert!(!check(json!({ "addr": "1", "items": [] })).is_empty(), "wrong type");
+    assert!(!check(json!({ "addr": 1, "items": [{ "kind": "c" }] })).is_empty(), "enum via $ref");
+    assert!(!check(json!({ "addr": 1, "name": 5, "items": [] })).is_empty(), "type list");
+}
