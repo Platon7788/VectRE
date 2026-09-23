@@ -13,12 +13,16 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::Ui;
-use egui_tabs::{
-    Badge, TabAction, TabControl, TabControlConfig, TabId, TabItem, TabStatus, TabTheme,
-};
+use egui_tabs::{TabAction, TabControl, TabControlConfig, TabId, TabItem, TabStatus, TabTheme};
 use vect_project::ImageKind;
 
 use crate::view::ImageTab;
+
+/// Разделитель между именем файла и типовым тегом «PE»/«DMP» в
+/// [`SampleTabItem::display_title`]. Тонкий средний dot (U+00B7),
+/// а не обычная точка — не путается с `. .bin` / `. .exe`, глазом
+/// читается как «имя · тип».
+const KIND_SEP: &str = " · ";
 
 /// Данные одного образа в полосе вкладок. `TabId` виджета — свой
 /// автоинкремент; настоящий ключ — [`Self::image_id`].
@@ -33,11 +37,34 @@ pub struct SampleTabItem {
     /// показывает точку-статус после имени. Для активной вкладки прогресс
     /// показывает навигатор, а не полоса — поэтому здесь всегда `None`.
     pub busy: Option<(usize, usize)>,
+    /// Пред-собранный display-title: `"{name} · PE"` / `"{name} · DMP"`.
+    /// `TabItem::title` возвращает `&str`, значит формат нужно хранить
+    /// как поле. Пересобирается в `sync` при смене `name` / `kind`.
+    ///
+    /// Ранее тип отображался через `Badge` (round-rect «pill» с
+    /// hardcoded-белым текстом), но пилюля рядом с именем зажимала
+    /// расширение файла и рисовалась «кружочком». Инлайн `· PE` даёт
+    /// явный зазор и одинаковую метрику для всех вкладок; за отдельный
+    /// цвет для «PE» просим `egui-tabs` через VECTRE-FEEDBACK
+    /// (нужен `Badge.text_color` + `Badge.fill: Color32` c alpha,
+    /// либо `title_spans: Vec<(String, Color32)>`).
+    pub display_title: String,
+}
+
+/// Собрать `display_title` из имени и типа. Отдельная функция —
+/// чтобы sync и тесты собирали одну и ту же строку.
+#[must_use]
+pub fn display_title_of(name: &str, kind: ImageKind) -> String {
+    let tag = match kind {
+        ImageKind::Pe => "PE",
+        ImageKind::Minidump => "DMP",
+    };
+    format!("{name}{KIND_SEP}{tag}")
 }
 
 impl TabItem for SampleTabItem {
     fn title(&self) -> &str {
-        &self.name
+        &self.display_title
     }
 
     fn tooltip(&self) -> Option<&str> {
@@ -55,15 +82,12 @@ impl TabItem for SampleTabItem {
         }
     }
 
-    fn badge(&self) -> Option<Badge> {
-        // «pe» / «dmp» — тип образа. Цвет — приглушённый, чтобы тип не
-        // конкурировал с именем файла.
-        let text = match self.kind {
-            ImageKind::Pe => "pe",
-            ImageKind::Minidump => "dmp",
-        };
-        Some(Badge::label(text, [0x55, 0x55, 0x55]))
-    }
+    // `badge()` больше не переопределяем — трейт-дефолт `None`.
+    // Ранее тут был `Badge::label("pe", ...)` — round-rect «pill» с
+    // hardcoded-белым текстом и без alpha; результат сжимал расширение
+    // файла в `L2.bin` до `L2.bi` и рисовался «кружочком» на pe-hover.
+    // Теперь тип встроен в `display_title`. Feedback owner'у egui-tabs
+    // — за возможностью выделить «PE» цветом в самом виджете.
 
     fn text_color(&self) -> Option<[u8; 3]> {
         // Не unlocked (`analysis_unlocked` в App) — образ ждёт «Открыть»
@@ -114,6 +138,15 @@ impl Default for SampleTabs {
             overflow_dropdown: true,
             drag_reorder: true,
             closable: true,
+            // Title теперь несёт `имя · PE` / `имя · DMP` — при
+            // виджет-дефолте 240 px длинное имя (например `L2.bin`)
+            // + разделитель + тег зажимало расширение. 320 px даёт
+            // запас под ~28 символов имени в 13pt proportional +
+            // разделитель + тег + крестик.
+            tab_max_width: 320.0,
+            // Минимум чуть шире: даже пустое имя оставит место для
+            // тега `· PE` без прыжков ширины при typing.
+            tab_min_width: 96.0,
             ..Default::default()
         };
         Self { ctl: TabControl::with_config("vect_sample_tabs", cfg), by_iid: HashMap::new() }
@@ -187,8 +220,13 @@ impl SampleTabs {
                     it.tooltip = tooltip;
                     it.unlocked = unlocked_v;
                     it.busy = busy_v;
+                    // Пере-собрать display_title: `name` или `kind`
+                    // могли смениться (rename файла в проекте, смена
+                    // kind — исключительно теоретически, но дёшево).
+                    it.display_title = display_title_of(&it.name, it.kind);
                 }
             } else {
+                let display_title = display_title_of(&img.name, img.kind);
                 let tid = self.ctl.add(SampleTabItem {
                     image_id: img.image_id,
                     name: img.name.clone(),
@@ -196,6 +234,7 @@ impl SampleTabs {
                     tooltip,
                     unlocked: unlocked_v,
                     busy: busy_v,
+                    display_title,
                 });
                 self.by_iid.insert(img.image_id, tid);
             }
@@ -245,5 +284,34 @@ impl SampleTabs {
         if let Some(tid) = self.by_iid.remove(&image_id) {
             self.ctl.remove(tid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_tabs::TabItem;
+
+    #[test]
+    fn display_title_uses_middot_and_uppercase_kind_tag() {
+        assert_eq!(display_title_of("L2.bin", ImageKind::Pe), "L2.bin · PE");
+        assert_eq!(display_title_of("crash.dmp", ImageKind::Minidump), "crash.dmp · DMP");
+        // Пустое имя — не паникуем, тег виден.
+        assert_eq!(display_title_of("", ImageKind::Pe), " · PE");
+    }
+
+    #[test]
+    fn sample_tab_item_returns_display_title_not_raw_name_and_no_badge() {
+        let it = SampleTabItem {
+            image_id: 1,
+            name: "L2.bin".into(),
+            kind: ImageKind::Pe,
+            tooltip: "/tmp/L2.bin".into(),
+            unlocked: true,
+            busy: None,
+            display_title: display_title_of("L2.bin", ImageKind::Pe),
+        };
+        assert_eq!(it.title(), "L2.bin · PE", "title carries the kind tag inline");
+        assert!(it.badge().is_none(), "no pill/circle badge — tag is inline in title");
     }
 }

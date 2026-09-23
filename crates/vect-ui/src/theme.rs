@@ -131,12 +131,24 @@ pub fn listing_theme() -> egui_listing::ListingTheme {
     t
 }
 
-/// Тема полосы вкладок `egui-tabs` из палитры Night Rider — без доводок:
-/// мост уже раскладывает `strip_bg`/`tab_bg_active`/`accent`/точки-статусы
-/// по нашей палитре, оставаясь единственной точкой правды по цветам.
+/// Тема полосы вкладок `egui-tabs` из палитры Night Rider с одним
+/// override поверх моста: `accent` (базовая заливка активной вкладки)
+/// получает alpha ≈ 75%, чтобы полоса содержимого просвечивала под
+/// вкладкой мягче — visual weight active-таба падает, но подсветка
+/// остаётся читаемой на тёмной шапке.
+///
+/// Мост `egui_theme_kit::widgets::tab_theme` держит остальные слоты
+/// (strip_bg, text_muted, точки-статусы) — единственную точку правды
+/// по палитре не смещаем.
 #[must_use]
 pub fn tab_theme() -> egui_tabs::TabTheme {
-    egui_theme_kit::widgets::tab_theme(palette())
+    let mut t = egui_theme_kit::widgets::tab_theme(palette());
+    // `accent` в mesh-заливке идёт как есть (без premultiplied
+    // conversion): alpha работает буквально как opacity. 0xC0 =
+    // 75% — заметно, что вкладка «дышит», но не «растворяется».
+    let a = t.accent;
+    t.accent = egui::Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 0xC0);
+    t
 }
 
 #[cfg(test)]
