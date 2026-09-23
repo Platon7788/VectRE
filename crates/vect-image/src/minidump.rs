@@ -146,9 +146,6 @@ pub(crate) struct DumpImage {
     base: u64,
     end: u64,
     entry_point: Option<u64>,
-    /// Сумма длин захваченных диапазонов — потолок для reader'а экспортов
-    /// модулей (`PeView::cap`).
-    captured_len: usize,
 }
 
 impl DumpImage {
@@ -166,10 +163,6 @@ impl DumpImage {
 
     pub(crate) fn entry_point(&self) -> Option<u64> {
         self.entry_point
-    }
-
-    pub(crate) fn captured_len(&self) -> usize {
-        self.captured_len
     }
 
     /// Память для читателей rdex по адресу (`.pdata` модуля).
@@ -316,7 +309,6 @@ fn from_loader(
     ranges.sort_unstable();
     let mut named: Vec<Section> = Vec::with_capacity(modules.len() * 4);
     let mut anon: Vec<Section> = Vec::with_capacity(ranges.len());
-    let mut captured_len = 0usize;
     for &(start, end) in &ranges {
         if end <= start {
             continue;
@@ -330,8 +322,6 @@ fn from_loader(
             .unwrap_or_default();
         let bucket = if name.is_empty() { &mut anon } else { &mut named };
         bucket.push(Section { name, start, end, executable });
-        captured_len =
-            captured_len.saturating_add(usize::try_from(end - start).unwrap_or(usize::MAX));
     }
     // Module-backed ranges first: `.dump /ma` interleaves stack/heap on
     // low VAs with module images on high VAs, and callers that clip the
@@ -345,7 +335,7 @@ fn from_loader(
     let base = modules.first().map(|m| m.base).or_else(|| ranges.first().map(|r| r.0)).unwrap_or(0);
     let end = ranges.iter().map(|r| r.1).max().unwrap_or(base);
 
-    let mut dump = DumpImage { memory, bits, base, end, entry_point: None, captured_len };
+    let mut dump = DumpImage { memory, bits, base, end, entry_point: None };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
     Ok((dump, sections, modules))
 }
@@ -355,54 +345,11 @@ fn file_name_of(path: &str) -> &str {
 }
 
 impl DumpImage {
+    /// Точка входа модуля по его отображённым заголовкам — через
+    /// `rdex::pe_image::mapped_headers` (handoff §1.4, item 2): своего
+    /// обхода заголовков здесь больше нет.
     fn mapped_entry_point(&self, base: u64) -> Option<u64> {
-        let headers = self.mapped_headers(base)?;
+        let headers = rdex::pe_image::mapped_headers(self.memory(), base).ok()?;
         (headers.entry_rva != 0).then(|| base.checked_add(u64::from(headers.entry_rva)))?
     }
-
-    pub(crate) fn mapped_data_directory(&self, base: u64, index: usize) -> Option<(u32, u32)> {
-        let headers = self.mapped_headers(base)?;
-        if index >= headers.n_dirs as usize {
-            return None;
-        }
-        let at = headers.dir_at.checked_add((index as u64).checked_mul(8)?)?;
-        let raw = self.bytes_at(at, 8)?;
-        let rva = u32::from_le_bytes(raw.get(0..4)?.try_into().ok()?);
-        let size = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
-        (rva != 0 || size != 0).then_some((rva, size))
-    }
-
-    /// Временно — до `mapped_data_directory` в rdex (spec §7).
-    fn mapped_headers(&self, base: u64) -> Option<MappedHeaders> {
-        let dos = self.bytes_at(base, 0x40)?;
-        if dos[0] != b'M' || dos[1] != b'Z' {
-            return None;
-        }
-        let e_lfanew = u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?);
-        let nt_at = base.checked_add(u64::from(e_lfanew))?;
-        let sig = self.bytes_at(nt_at, 4)?;
-        if sig != b"PE\0\0" {
-            return None;
-        }
-        let opt_at = nt_at.checked_add(24)?;
-        let magic_raw = self.bytes_at(opt_at, 2)?;
-        let magic = u16::from_le_bytes(magic_raw.try_into().ok()?);
-        let (n_dirs_off, dirs_off) = match magic {
-            0x010B => (0x5C, 0x60),
-            0x020B => (0x6C, 0x70),
-            _ => return None,
-        };
-        let entry_raw = self.bytes_at(opt_at.checked_add(0x10)?, 4)?;
-        let entry_rva = u32::from_le_bytes(entry_raw.try_into().ok()?);
-        let n_raw = self.bytes_at(opt_at.checked_add(n_dirs_off)?, 4)?;
-        let n_dirs = u32::from_le_bytes(n_raw.try_into().ok()?);
-        let dir_at = opt_at.checked_add(dirs_off)?;
-        Some(MappedHeaders { entry_rva, n_dirs, dir_at })
-    }
-}
-
-struct MappedHeaders {
-    entry_rva: u32,
-    n_dirs: u32,
-    dir_at: u64,
 }

@@ -222,6 +222,63 @@ fn a_module_with_captured_headers_gets_its_pdata_from_memory() {
     assert_eq!(image.entry_point(), Some(base + 0x1000));
 }
 
+/// Дамп с одним отображённым модулем, у которого есть директория экспортов.
+fn dump_of_module_with_exports(patch: impl FnOnce(&mut [u8])) -> DumpFile {
+    let pe_file = pe_fixture::x64()
+        .with_exports(vec![
+            pe_fixture::Export::code("parse_header", 0x1000),
+            pe_fixture::Export::code("free_header", 0x1040),
+        ])
+        .build();
+    let mut mapped =
+        rdex::pe_image::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    patch(&mut mapped);
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let dump = minidump_with_mapped_bytes(
+        base,
+        &mapped,
+        base,
+        pe_fixture::SIZE_OF_IMAGE,
+        r"C:\mapped.dll",
+    );
+    DumpFile::write(&dump)
+}
+
+#[test]
+fn a_dump_module_exports_are_read_through_rdex() {
+    let file = dump_of_module_with_exports(|_| {});
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let got: Vec<(String, u64, u16)> =
+        image.exports().iter().map(|e| (e.name.clone(), e.addr, e.ordinal)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("parse_header".to_string(), base + 0x1000, 1),
+            ("free_header".to_string(), base + 0x1040, 2)
+        ]
+    );
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+}
+
+/// IMG-1: `NumberOfFunctions = 0xFFFFFFFF` в модуле дампа. Прежний reader
+/// брал потолок от объёма всего дампа и резервировал под него, а затем
+/// крутил 10⁸ пустых итераций. Теперь это отказ rdex по имени — быстро, без
+/// гигабайтных резервов, образ открывается.
+#[test]
+fn a_hostile_export_count_in_a_dump_module_is_refused_by_name_not_allocated() {
+    let file = dump_of_module_with_exports(|mapped| {
+        let at = pe_fixture::EDATA_RVA as usize + 20; // NumberOfFunctions
+        mapped[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    });
+    let started = std::time::Instant::now();
+    let image = Image::open_path(&file.0).expect("an export table must not close the dump");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(image.exports().is_empty());
+    let diag = image.diagnostics();
+    assert!(diag.iter().any(|d| d.starts_with("export directory of ")), "{diag:?}");
+}
+
 /// Compact minidump: SystemInfo + MemoryList + ModuleList. Not rdex's CONTEXT builder.
 fn minidump_with_mapped_bytes(
     addr: u64,

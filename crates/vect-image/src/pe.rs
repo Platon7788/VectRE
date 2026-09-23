@@ -136,32 +136,39 @@ impl Image {
             diagnostics: Vec::new(),
             dump_meta: Some(meta),
         };
-        image.exports = image.dump_exports();
-        let (bounds, diagnostics) = image.dump_bounds();
+        let (exports, bounds, diagnostics) = image.dump_directories();
+        image.exports = exports;
         image.bounds = bounds;
         image.diagnostics = diagnostics;
         Ok(image)
     }
 
-    /// `.pdata` каждого модуля дампа, у которого захвачена заголовочная
-    /// страница. Модуль без неё пропускается молча: `MiniDumpNormal` страниц
-    /// модулей не пишет вовсе, и сотня «does not begin with MZ» была бы
-    /// шумом. В диагностику попадает только таблица, которая есть и отвергнута.
-    fn dump_bounds(&self) -> (Vec<FunctionBounds>, Vec<String>) {
+    /// Экспорты и `.pdata` каждого модуля дампа, у которого захвачена
+    /// заголовочная страница — оба через rdex. Модуль без неё пропускается
+    /// молча: `MiniDumpNormal` страниц модулей не пишет вовсе, и сотня «does
+    /// not begin with MZ» была бы шумом. В диагностику попадает только
+    /// директория, которая есть и отвергнута. Экспорты — по возрастанию
+    /// ординала (как у PE).
+    fn dump_directories(&self) -> (Vec<ExportedSymbol>, Vec<FunctionBounds>, Vec<String>) {
         let Inner::Dump(dump) = &self.inner else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
+        let mut exports = Vec::new();
         let mut bounds = Vec::new();
         let mut diagnostics = Vec::new();
         for m in &self.modules {
             if self.bytes_at(m.base, 2) != Some(b"MZ") {
                 continue;
             }
+            let read = crate::exports::exports_of_dump_module(dump.memory(), &m.name, m.base);
+            exports.extend(read.items);
+            diagnostics.extend(read.refused);
             let read = directories::bounds_of_dump_module(dump.memory(), &m.name, m.base);
             bounds.extend(read.items);
             diagnostics.extend(read.refused);
         }
-        (bounds, diagnostics)
+        exports.sort_by_key(|s: &ExportedSymbol| s.ordinal);
+        (exports, bounds, diagnostics)
     }
 
     /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`
@@ -389,32 +396,6 @@ impl Image {
             Inner::Dump(_) => None,
         }
     }
-
-    /// Модули дампа, с которых свой reader читает директории по отображённым
-    /// заголовкам. У PE-файла пусто: его директории читает rdex
-    /// (`directories`).
-    pub(crate) fn pe_views(&self) -> Vec<PeView> {
-        match &self.inner {
-            Inner::Pe(_) => Vec::new(),
-            Inner::Dump(d) => {
-                let cap = d.captured_len();
-                self.modules.iter().map(|m| PeView { base: m.base, cap }).collect()
-            }
-        }
-    }
-
-    pub(crate) fn data_directory(&self, view: &PeView, index: usize) -> Option<(u32, u32)> {
-        match &self.inner {
-            Inner::Pe(_) => None,
-            Inner::Dump(d) => d.mapped_data_directory(view.base, index),
-        }
-    }
-}
-
-/// Один модуль дампа как PE: база и потолок на объявленные директорией числа.
-pub(crate) struct PeView {
-    pub base: u64,
-    pub cap: usize,
 }
 
 /// Образ как источник кода для анализов.
