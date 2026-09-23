@@ -222,6 +222,29 @@ fn a_module_with_captured_headers_gets_its_pdata_from_memory() {
     assert_eq!(image.entry_point(), Some(base + 0x1000));
 }
 
+/// IMG-8: карта памяти оракула из дампа, где захваченные диапазоны стоят
+/// встык. Раньше каждая секция доставалась одним `bytes_at` с
+/// `expect("section lies within the image")`: секция, которую память rdex
+/// держит не одним регионом, роняла процесс. Теперь — по сегменту на
+/// непрерывный кусок, и все байты на месте.
+#[test]
+fn the_oracle_image_map_of_a_dump_with_adjacent_ranges_holds_every_byte() {
+    let a = [0xAAu8; 0x20];
+    let b = [0xBBu8; 0x10];
+    let dump = minidump_with_two_ranges(PAYLOAD_ADDR, &a, PAYLOAD_ADDR + a.len() as u64, &b);
+    let file = DumpFile::write(&dump);
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let map = vect_analysis::oracle2::ImageMap::from(&image);
+    let mut bytes = Vec::new();
+    let mut next = PAYLOAD_ADDR;
+    for seg in &map.segments {
+        assert_eq!(seg.base, next, "segments are contiguous: {:?}", map.segments);
+        bytes.extend_from_slice(&seg.bytes);
+        next = seg.base + seg.bytes.len() as u64;
+    }
+    assert_eq!(bytes, [&a[..], &b[..]].concat());
+}
+
 /// Дамп с одним отображённым модулем, у которого есть директория экспортов.
 fn dump_of_module_with_exports(patch: impl FnOnce(&mut [u8])) -> DumpFile {
     let pe_file = pe_fixture::x64()

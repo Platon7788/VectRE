@@ -72,6 +72,22 @@ pub struct Image {
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
+/// Самый большой PE-файл, который [`Image::open_path`] читает в память:
+/// дважды `rdex::limits::MAX_IMAGE_SIZE` (1 GiB) — образ больше этого rdex
+/// всё равно отвергнет, а запас сверху — на оверлей и сертификаты, которые
+/// лежат в файле за секциями.
+pub const MAX_PE_FILE_SIZE: u64 = 2 * rdex::limits::MAX_IMAGE_SIZE;
+
+/// Отказ по имени для файла больше [`MAX_PE_FILE_SIZE`] — до чтения.
+fn check_pe_file_size(len: u64) -> Result<(), ImageError> {
+    if len > MAX_PE_FILE_SIZE {
+        return Err(ImageError::NotAPe(format!(
+            "file is {len} bytes, more than the {MAX_PE_FILE_SIZE}-byte cap for a PE file (twice rdex's MAX_IMAGE_SIZE)"
+        )));
+    }
+    Ok(())
+}
+
 /// Сигнатура minidump: little-endian `MDMP`.
 const MINIDUMP_MAGIC: &[u8; 4] = b"MDMP";
 
@@ -103,6 +119,16 @@ impl Image {
         if &magic == MINIDUMP_MAGIC {
             return Self::open_minidump_path(path);
         }
+        // IMG-12: размер — до чтения. PE читается целиком в память, и
+        // многогигабайтный файл (или устройство/символьная ссылка на него)
+        // иначе стоил бы всей памяти раньше первой проверки заголовка.
+        let len = std::fs::metadata(path)
+            .map_err(|e| ImageError::NotAPe(format!("reading {}: {e}", path.display())))?
+            .len();
+        check_pe_file_size(len).map_err(|e| match e {
+            ImageError::NotAPe(why) => ImageError::NotAPe(format!("{}: {why}", path.display())),
+            other => other,
+        })?;
         let file = std::fs::read(path)
             .map_err(|e| ImageError::NotAPe(format!("reading {}: {e}", path.display())))?;
         Self::open_pe(&file)
@@ -384,6 +410,43 @@ impl Image {
         }
     }
 
+    /// Непрерывные куски отображённых байтов внутри `[start, end)`, по
+    /// возрастанию адреса. У PE — один кусок (или ни одного за краем
+    /// образа); у дампа — по куску на регион памяти, дырки пропускаются.
+    pub(crate) fn contiguous_chunks(&self, start: u64, end: u64) -> Vec<(u64, &[u8])> {
+        let mut out = Vec::new();
+        match &self.inner {
+            Inner::Pe(_) => {
+                if let Ok(len) = usize::try_from(end.saturating_sub(start))
+                    && let Some(bytes) = self.bytes_at(start, len)
+                {
+                    out.push((start, bytes));
+                }
+            }
+            Inner::Dump(d) => {
+                let mut at = start;
+                while at < end {
+                    let Some((region_base, data)) = d.region_at(at) else { break };
+                    let region_end = region_base.saturating_add(data.len() as u64);
+                    let upto = region_end.min(end);
+                    if upto <= at {
+                        break;
+                    }
+                    let (Ok(off), Ok(len)) =
+                        (usize::try_from(at - region_base), usize::try_from(upto - at))
+                    else {
+                        break;
+                    };
+                    if let Some(bytes) = data.get(off..off.saturating_add(len)) {
+                        out.push((at, bytes));
+                    }
+                    at = upto;
+                }
+            }
+        }
+        out
+    }
+
     pub fn is_executable(&self, addr: u64) -> bool {
         self.sections.iter().any(|s| s.executable && s.contains(addr))
     }
@@ -463,15 +526,33 @@ impl From<&Image> for vect_analysis::oracle2::ImageMap {
             if start >= end {
                 continue;
             }
-            let len = usize::try_from(end - start).expect("section fits in memory");
-            let bytes = image.bytes_at(start, len).expect("section lies within the image");
-            segments.push(vect_vir_interp::Segment {
-                base: start,
-                bytes: std::sync::Arc::from(bytes),
-                writable: !s.executable && s.name != ".rdata",
-            });
+            // IMG-8: у дампа диапазон секции может лежать в нескольких
+            // регионах памяти rdex (или с дыркой внутри) — `bytes_at` на весь
+            // диапазон тогда `None`, и прежний `expect` ронял процесс. Кладём
+            // сегментом каждый непрерывный кусок; дырка — не сегмент.
+            for (base, bytes) in image.contiguous_chunks(start, end) {
+                segments.push(vect_vir_interp::Segment {
+                    base,
+                    bytes: std::sync::Arc::from(bytes),
+                    writable: !s.executable && s.name != ".rdata",
+                });
+            }
             floor = end;
         }
         vect_analysis::oracle2::ImageMap::from_segments(segments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IMG-12: файл больше потолка — отказ по имени, до чтения.
+    #[test]
+    fn a_pe_file_over_the_cap_is_refused_by_size_before_reading() {
+        assert!(check_pe_file_size(0).is_ok());
+        assert!(check_pe_file_size(MAX_PE_FILE_SIZE).is_ok());
+        let err = check_pe_file_size(MAX_PE_FILE_SIZE + 1).unwrap_err().to_string();
+        assert!(err.contains("cap for a PE file"), "{err}");
     }
 }

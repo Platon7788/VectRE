@@ -170,6 +170,12 @@ impl DumpImage {
         &*self.memory
     }
 
+    /// Регион памяти rdex, содержащий `addr`: его база и байты.
+    pub(crate) fn region_at(&self, addr: u64) -> Option<(u64, &[u8])> {
+        let region = self.memory.find_region(addr)?;
+        Some((region.address, &region.data[..]))
+    }
+
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
     /// захваченного диапазона. Регион `MinidumpMemory` — это один диапазон
     /// дампа, так что дырка между страницами — `None`.
