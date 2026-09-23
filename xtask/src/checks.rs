@@ -31,7 +31,7 @@ const fn step(name: &'static str, args: &'static [&'static str]) -> Step {
 }
 
 /// Быстрый набор: формат, clippy, тесты без ворот, cargo-deny. 10–15 минут
-/// минут на прогретом `target` (сборка — отдельно).
+/// с догоняющей сборкой (прогон 2026-09-23 — 12,5 мин без `fmt`).
 const CHECK: &[Step] = &[
     // Без `--all`: `--all` форматирует и path-зависимости (`../remu64`,
     // `../egui-custom-mods`), они не rustfmt-чистые под своим конфигом.
