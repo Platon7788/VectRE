@@ -337,3 +337,52 @@ fn odd_marks_what_a_compiler_never_emits() {
         assert_eq!(dis.decode_at(bytes, 0x40_1000).odd, odd, "{bytes:02x?}");
     }
 }
+
+/// ANA-3: `int3`, `int 29h` (`__fastfail`), `ud2` — ловушки, не косвенные
+/// переходы; `jmp rax` — по-прежнему косвенный.
+#[test]
+fn traps_are_their_own_flow_and_end_the_block_without_falling_through() {
+    let dis = Disassembler::new(64).expect("valid bitness");
+    for bytes in [&[0xCC][..], &[0xCD, 0x29], &[0x0F, 0x0B]] {
+        let d = dis.decode_at(bytes, ORIGIN);
+        assert_eq!(d.flow, Flow::Trap, "{}", d.text);
+        assert!(d.flow.terminates_block() && !d.flow.falls_through());
+    }
+    assert_eq!(dis.decode_at(&[0xFF, 0xE0], ORIGIN).flow, Flow::IndirectJump);
+}
+
+/// ANA-2: `decode_insn` — те же факты, что `decode_at`, без текста. Сверка
+/// на каждом смещении среза кода с разными формами операндов (и мусора,
+/// когда смещение попадает внутрь инструкции).
+#[test]
+fn decode_insn_agrees_with_decode_at_everywhere() {
+    let code = assemble(|a| {
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.lea(rax, ptr(0x4000_1234u64))?;
+        a.push(rax)?;
+        a.push(0x0040_1000_i32)?;
+        a.mov(rcx, ptr(rdx + rax * 4 + 0x2000))?;
+        a.call(qword_ptr(rbx + 0x10))?;
+        a.jmp(rax)?;
+        a.int3()?;
+        a.ud2()?;
+        a.ret()
+    });
+    for bits in [64u32, 32] {
+        let dis = Disassembler::new(bits).expect("valid bitness");
+        for off in 0..code.len() {
+            let at = ORIGIN + off as u64;
+            let d = dis.decode_at(&code[off..], at);
+            let i = dis.decode_insn(&code[off..], at);
+            assert_eq!(
+                (i.addr, i.len, i.flow, i.target, i.value_ref, i.mem_ref, i.indexed_disp, i.odd),
+                (d.addr, d.len, d.flow, d.target, d.value_ref, d.mem_ref, d.indexed_disp, d.odd),
+                "{bits}-bit at +{off}: {}",
+                d.text
+            );
+            assert_eq!(i.next_addr(), d.next_addr());
+            assert_eq!(i.is_push, d.text.split(' ').next() == Some("push"), "{}", d.text);
+        }
+    }
+}

@@ -39,6 +39,11 @@ pub enum Flow {
     IndirectJump,
     /// Вызов по вычисляемому адресу.
     IndirectCall,
+    /// Ловушка: `int3`, `int1`, `int n`, `into`, `ud0`/`ud1`/`ud2` — поток
+    /// обрывается, и цели нет ни статической, ни вычисляемой (ANA-3). Раньше
+    /// шли как [`Flow::IndirectJump`], и восстановление CFG искало у них
+    /// таблицу переходов.
+    Trap,
     /// Байты не образуют инструкции.
     Invalid,
 }
@@ -123,6 +128,66 @@ impl FormatterOutput for TokenSink {
             _ => TokKind::Text,
         };
         self.0.push(Tok { kind, text: text.to_owned() });
+    }
+}
+
+/// Одна декодированная инструкция без текста — то, что нужно анализу
+/// (обнаружение функций, CFG, подъём): [`Disassembler::decode_insn`] не
+/// зовёт форматтер и не выделяет память (ANA-2). Поля — те же, что у
+/// [`Decoded`], плюс два признака для `push …; ret` вместо разбора текста
+/// (ANA-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Insn {
+    pub addr: u64,
+    pub len: u8,
+    pub flow: Flow,
+    /// См. [`Decoded::target`].
+    pub target: Option<u64>,
+    /// См. [`Decoded::value_ref`].
+    pub value_ref: Option<u64>,
+    /// См. [`Decoded::mem_ref`].
+    pub mem_ref: Option<u64>,
+    /// См. [`Decoded::indexed_disp`].
+    pub indexed_disp: Option<u64>,
+    /// См. [`Decoded::odd`].
+    pub odd: bool,
+    /// `push` без префиксов `rep`/`repne`/`lock` — инструкция, чей текст
+    /// NASM начинается словом `push`.
+    pub is_push: bool,
+    /// Первый операнд, если это регистр или память: равенство [`Op0`] —
+    /// равенство операндов (то, что текст NASM печатает одинаково).
+    pub op0: Option<Op0>,
+}
+
+/// Первый операнд инструкции как непрозрачный ключ сравнения: регистр —
+/// его номер; память — база, индекс, масштаб, смещение, сегмент и размер
+/// доступа. Больше ничего о нём здесь не сказано.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op0 {
+    Reg(u32),
+    Mem { base: u32, index: u32, scale: u32, disp: u64, segment: u32, size: u32 },
+}
+
+impl Insn {
+    /// Адрес следующей инструкции — см. [`Decoded::next_addr`].
+    pub fn next_addr(&self) -> u64 {
+        self.addr.saturating_add(u64::from(self.len))
+    }
+
+    /// Байты, которые инструкцией не стали (или которых нет).
+    fn invalid(addr: u64) -> Self {
+        Insn {
+            addr,
+            len: 1,
+            flow: Flow::Invalid,
+            target: None,
+            value_ref: None,
+            mem_ref: None,
+            indexed_disp: None,
+            odd: false,
+            is_push: false,
+            op0: None,
+        }
     }
 }
 
@@ -213,19 +278,55 @@ impl Disassembler {
     /// [`Flow::Invalid`] с ненулевой длиной. Отказ здесь заставил бы каждого
     /// вызывающего решать, на сколько сдвинуться, а решение везде одно.
     pub fn decode_at(&self, bytes: &[u8], addr: u64) -> Decoded {
-        if bytes.is_empty() {
+        let (i, insn) = self.decode_raw(bytes, addr);
+        let Some(insn) = insn else {
+            let text = if bytes.is_empty() { "(no bytes)" } else { "(bad)" };
             return Decoded {
                 addr,
-                len: 1,
-                flow: Flow::Invalid,
+                len: i.len,
+                flow: i.flow,
                 target: None,
                 value_ref: None,
                 mem_ref: None,
                 indexed_disp: None,
                 odd: false,
-                text: "(no bytes)".into(),
-                tokens: text_only("(no bytes)"),
+                text: text.into(),
+                tokens: text_only(text),
             };
+        };
+        // Форматтер пишет в приёмник токенов; текст — их конкатенация, то есть
+        // байт в байт то, что он написал бы в `String`.
+        let mut sink = TokenSink(Vec::with_capacity(8));
+        NasmFormatter::new().format(&insn, &mut sink);
+        let tokens = sink.0;
+        let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
+        Decoded {
+            addr,
+            len: i.len,
+            flow: i.flow,
+            target: i.target,
+            value_ref: i.value_ref,
+            mem_ref: i.mem_ref,
+            indexed_disp: i.indexed_disp,
+            odd: i.odd,
+            text,
+            tokens,
+        }
+    }
+
+    /// Как [`decode_at`](Self::decode_at), но без текста: ни форматтера, ни
+    /// выделений (ANA-2). Для горячих проходов анализа — обнаружения функций,
+    /// восстановления CFG, подъёма, — которым текст не нужен. Поля те же, что
+    /// у `decode_at`, байт в байт.
+    pub fn decode_insn(&self, bytes: &[u8], addr: u64) -> Insn {
+        self.decode_raw(bytes, addr).0
+    }
+
+    /// Общее ядро `decode_at` / `decode_insn`: факты об инструкции и сама
+    /// инструкция iced (`None` — байтов нет или они не инструкция).
+    fn decode_raw(&self, bytes: &[u8], addr: u64) -> (Insn, Option<Instruction>) {
+        if bytes.is_empty() {
+            return (Insn::invalid(addr), None);
         }
 
         let mut decoder = Decoder::with_ip(self.bits, bytes, addr, DecoderOptions::NONE);
@@ -233,18 +334,7 @@ impl Disassembler {
         decoder.decode_out(&mut insn);
 
         if insn.is_invalid() {
-            return Decoded {
-                addr,
-                len: 1,
-                flow: Flow::Invalid,
-                target: None,
-                value_ref: None,
-                mem_ref: None,
-                indexed_disp: None,
-                odd: false,
-                text: "(bad)".into(),
-                tokens: text_only("(bad)"),
-            };
+            return (Insn::invalid(addr), None);
         }
 
         let flow = match insn.flow_control() {
@@ -255,12 +345,12 @@ impl Disassembler {
             FlowControl::Return => Flow::Return,
             FlowControl::IndirectBranch => Flow::IndirectJump,
             FlowControl::IndirectCall => Flow::IndirectCall,
-            // Прерывание, `xbegin` и исключение обрывают линейный поток так, что
-            // статически продолжить его нечем. Для восстановления CFG это то же
-            // самое, что косвенный переход без известной цели.
-            FlowControl::Interrupt | FlowControl::XbeginXabortXend | FlowControl::Exception => {
-                Flow::IndirectJump
-            }
+            // Прерывание и исключение (`int3`, `int 29h`, `ud2`) обрывают
+            // линейный поток, и цели у них нет — ловушка, не переход (ANA-3).
+            FlowControl::Interrupt | FlowControl::Exception => Flow::Trap,
+            // `xbegin` уходит на обработчик отказа — статически продолжить
+            // поток нечем; для CFG это косвенный переход без известной цели.
+            FlowControl::XbeginXabortXend => Flow::IndirectJump,
         };
 
         // Строковая с `rep`/`repe`/`repne` — цикл в одной инструкции: RIP
@@ -282,15 +372,24 @@ impl Disassembler {
             (flow, target)
         };
 
-        // Форматтер пишет в приёмник токенов; текст — их конкатенация, то есть
-        // байт в байт то, что он написал бы в `String`.
-        let mut sink = TokenSink(Vec::with_capacity(8));
-        NasmFormatter::new().format(&insn, &mut sink);
-        let tokens = sink.0;
-        let text: String = tokens.iter().map(|t| t.text.as_str()).collect();
-
         let (value_ref, mem_ref, indexed_disp) = operand_refs(&insn);
-        Decoded {
+        let is_push = insn.mnemonic() == Mnemonic::Push
+            && !insn.has_rep_prefix()
+            && !insn.has_repne_prefix()
+            && !insn.has_lock_prefix();
+        let op0 = match (insn.op_count() > 0).then(|| insn.op0_kind()) {
+            Some(OpKind::Register) => Some(Op0::Reg(insn.op0_register() as u32)),
+            Some(OpKind::Memory) => Some(Op0::Mem {
+                base: insn.memory_base() as u32,
+                index: insn.memory_index() as u32,
+                scale: insn.memory_index_scale(),
+                disp: insn.memory_displacement64(),
+                segment: insn.segment_prefix() as u32,
+                size: insn.memory_size() as u32,
+            }),
+            _ => None,
+        };
+        let facts = Insn {
             addr,
             len: insn.len() as u8,
             flow,
@@ -299,9 +398,10 @@ impl Disassembler {
             mem_ref,
             indexed_disp,
             odd: odd_instruction(&insn, bytes),
-            text,
-            tokens,
-        }
+            is_push,
+            op0,
+        };
+        (facts, Some(insn))
     }
 
     /// Разрядность режима: 16, 32 или 64. Ширина указателя в байтах — `bits / 8`.
