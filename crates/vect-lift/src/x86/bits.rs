@@ -28,8 +28,10 @@ impl super::X86Lifter {
         let bits = self.bits_inner();
         let mut e = Emitter::new(out, insn.ip());
         let m = insn.mnemonic();
-        let w = op_size(insn, 0)
-            .ok_or(LiftError::UnsupportedOperand { mnemonic: format!("{m:?}"), index: 0 })?;
+        let w = op_size(insn, 0).ok_or_else(|| LiftError::UnsupportedOperand {
+            mnemonic: format!("{m:?}"),
+            index: 0,
+        })?;
 
         // Битовая строка — только когда база в памяти, а смещение в
         // регистре. Непосредственное смещение за операнд не выходит: оно

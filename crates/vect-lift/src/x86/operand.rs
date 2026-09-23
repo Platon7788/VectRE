@@ -78,7 +78,9 @@ pub fn effective_address(
     insn: &Instruction,
     ptr_size: u16,
 ) -> Result<Varnode, LiftError> {
-    let mnemonic = format!("{:?}", insn.mnemonic());
+    // LIFT-1: имя мнемоники — только в тексте отказа, строка не собирается
+    // на каждом операнде памяти каждой инструкции.
+    let mnemonic = || mnemonic_of(insn);
     let addr = e.temp(ptr_size);
 
     // Сегментный префикс молчаливо выбрасывать нельзя. `gs:[0x30]` — это не
@@ -109,7 +111,7 @@ pub fn effective_address(
         // Других сегментных префиксов нет, но если декодер однажды назовёт
         // что-то ещё — это отказ, а не нулевая база.
         other => {
-            return Err(LiftError::Unsupported(format!("{mnemonic} с сегментом {other:?}")));
+            return Err(LiftError::Unsupported(format!("{} с сегментом {other:?}", mnemonic())));
         }
     };
 
@@ -124,7 +126,7 @@ pub fn effective_address(
     if base == iced_x86::Register::RIP || base == iced_x86::Register::EIP {
         e.unary(OpCode::Copy, addr, Varnode::constant(disp, ptr_size));
     } else {
-        add_register_terms(e, insn, &mnemonic, addr, ptr_size)?;
+        add_register_terms(e, insn, addr, ptr_size)?;
     }
 
     // База сегмента хранится восьмибайтовой, а складывается в ширине
@@ -146,7 +148,6 @@ pub fn effective_address(
 fn add_register_terms(
     e: &mut Emitter<'_>,
     insn: &Instruction,
-    mnemonic: &str,
     addr: Varnode,
     ptr_size: u16,
 ) -> Result<(), LiftError> {
@@ -165,7 +166,8 @@ fn add_register_terms(
             let width = regfile::varnode_of(reg).map_or(0, |v| v.size);
             if width != ptr_size {
                 return Err(LiftError::Unsupported(format!(
-                    "{mnemonic} with an address-size override"
+                    "{} with an address-size override",
+                    mnemonic_of(insn)
                 )));
             }
         }
@@ -175,7 +177,7 @@ fn add_register_terms(
 
     if base != iced_x86::Register::None {
         let b = regfile::varnode_of(base).ok_or_else(|| LiftError::UnsupportedOperand {
-            mnemonic: mnemonic.to_owned(),
+            mnemonic: mnemonic_of(insn),
             index: 0,
         })?;
         e.unary(OpCode::Copy, addr, b);
@@ -184,7 +186,7 @@ fn add_register_terms(
 
     if index != iced_x86::Register::None {
         let idx = regfile::varnode_of(index).ok_or_else(|| LiftError::UnsupportedOperand {
-            mnemonic: mnemonic.to_owned(),
+            mnemonic: mnemonic_of(insn),
             index: 0,
         })?;
         let scaled = e.temp(ptr_size);
@@ -223,10 +225,9 @@ pub fn read_operand(
     i: u32,
     ptr_size: u16,
 ) -> Result<Varnode, LiftError> {
-    let mnemonic = format!("{:?}", insn.mnemonic());
+    let refuse = || LiftError::UnsupportedOperand { mnemonic: mnemonic_of(insn), index: i };
     match insn.op_kind(i) {
-        OpKind::Register => regfile::varnode_of(insn.op_register(i))
-            .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i }),
+        OpKind::Register => regfile::varnode_of(insn.op_register(i)).ok_or_else(refuse),
         OpKind::Memory => load_memory(e, insn, i, ptr_size).map(|(value, _)| value),
         OpKind::Immediate8
         | OpKind::Immediate16
@@ -241,7 +242,7 @@ pub fn read_operand(
             let size = other_operand_size(insn, i, ptr_size);
             Ok(Varnode::constant(insn.immediate(i), size))
         }
-        _ => Err(LiftError::UnsupportedOperand { mnemonic, index: i }),
+        _ => Err(refuse()),
     }
 }
 
@@ -256,7 +257,7 @@ fn load_memory(
     i: u32,
     ptr_size: u16,
 ) -> Result<(Varnode, Varnode), LiftError> {
-    let size = op_size(insn, i).ok_or(LiftError::UnsupportedOperand {
+    let size = op_size(insn, i).ok_or_else(|| LiftError::UnsupportedOperand {
         mnemonic: format!("{:?}", insn.mnemonic()),
         index: i,
     })?;
@@ -368,15 +369,20 @@ pub fn write_operand(
     ptr_size: u16,
     bits: u32,
 ) -> Result<(), LiftError> {
-    let mnemonic = format!("{:?}", insn.mnemonic());
+    let refuse = || LiftError::UnsupportedOperand { mnemonic: mnemonic_of(insn), index: i };
     match insn.op_kind(i) {
-        OpKind::Register => write_register(e, insn.op_register(i), value, bits)
-            .ok_or(LiftError::UnsupportedOperand { mnemonic, index: i }),
+        OpKind::Register => write_register(e, insn.op_register(i), value, bits).ok_or_else(refuse),
         OpKind::Memory => {
             let addr = effective_address(e, insn, ptr_size)?;
             e.push(Op::new(OpCode::Store, &[addr, value]));
             Ok(())
         }
-        _ => Err(LiftError::UnsupportedOperand { mnemonic, index: i }),
+        _ => Err(refuse()),
     }
+}
+
+/// Имя мнемоники для текста отказа (`{:?}` iced) — собирается только тогда,
+/// когда отказ действительно случился (LIFT-1).
+fn mnemonic_of(insn: &Instruction) -> String {
+    format!("{:?}", insn.mnemonic())
 }

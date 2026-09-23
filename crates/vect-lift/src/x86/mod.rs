@@ -122,8 +122,27 @@ pub struct X86Lifter {
 
 impl X86Lifter {
     /// `bits` — 32 или 64.
+    ///
+    /// # Panics
+    ///
+    /// На любой другой разрядности (LIFT-2): лифтер с `bits = 16` молча
+    /// считал бы указатель двухбайтовым там, где модель его такого не знает.
+    /// Разрядность из недоверенного источника — через [`X86Lifter::try_new`].
     pub fn new(bits: u32) -> Self {
-        Self { bits }
+        match Self::try_new(bits) {
+            Ok(l) => l,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`X86Lifter::new`] без паники: разрядность, кроме 32 и 64, — отказ.
+    pub fn try_new(bits: u32) -> Result<Self, LiftError> {
+        match bits {
+            32 | 64 => Ok(Self { bits }),
+            other => Err(LiftError::Unsupported(format!(
+                "x86 lifter for {other}-bit mode: expected 32 or 64"
+            ))),
+        }
     }
 
     /// Декодировать одну инструкцию из начала `bytes` и поднять её.

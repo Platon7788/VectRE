@@ -205,7 +205,7 @@ fn xmm_operand(insn: &Instruction, i: u32) -> Result<Varnode, LiftError> {
     if !is_xmm_operand(insn, i) {
         return Err(unsupported_operand(insn, i));
     }
-    regfile::varnode_of(insn.op_register(i)).ok_or(unsupported_operand(insn, i))
+    regfile::varnode_of(insn.op_register(i)).ok_or_else(|| unsupported_operand(insn, i))
 }
 
 /// Младшие `lane` байт xmm-операнда `i`.

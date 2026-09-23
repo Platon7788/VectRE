@@ -43,12 +43,12 @@ impl super::X86Lifter {
                 // маскированием на выходе — там обрезание уже верное; здесь
                 // оно нужно явно только потому, что следом идёт зеро-
                 // расширение, а не обычная запись.
-                let dst = regfile::varnode_of(insn.op_register(0)).ok_or(
+                let dst = regfile::varnode_of(insn.op_register(0)).ok_or_else(|| {
                     LiftError::UnsupportedOperand {
                         mnemonic: format!("{:?}", insn.mnemonic()),
                         index: 0,
-                    },
-                )?;
+                    }
+                })?;
                 let value = if dst.size < ptr {
                     let narrowed = e.temp(dst.size);
                     e.binary(OpCode::SubPiece, narrowed, addr, Varnode::constant(0, 1));
@@ -60,12 +60,12 @@ impl super::X86Lifter {
             }
             Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
                 let src = read_operand(&mut e, insn, 1, ptr)?;
-                let dst = regfile::varnode_of(insn.op_register(0)).ok_or(
+                let dst = regfile::varnode_of(insn.op_register(0)).ok_or_else(|| {
                     LiftError::UnsupportedOperand {
                         mnemonic: format!("{:?}", insn.mnemonic()),
                         index: 0,
-                    },
-                )?;
+                    }
+                })?;
                 let widened = e.temp(dst.size);
                 let code = if insn.mnemonic() == Mnemonic::Movzx {
                     OpCode::IntZExt

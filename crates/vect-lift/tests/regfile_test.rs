@@ -225,3 +225,13 @@ fn the_call_model_names_the_same_slots_as_this_register_file() {
         assert_eq!(layout.slot_of(*s), Some(*s), "{s}");
     }
 }
+
+/// LIFT-2: лифтер x86 — только 32- и 64-битный; остальное — отказ.
+#[test]
+fn the_lifter_accepts_only_32_and_64_bit_modes() {
+    assert!(X86Lifter::try_new(32).is_ok());
+    assert!(X86Lifter::try_new(64).is_ok());
+    assert!(X86Lifter::try_new(16).is_err());
+    assert!(X86Lifter::try_new(0).is_err());
+    assert!(std::panic::catch_unwind(|| X86Lifter::new(16)).is_err());
+}
