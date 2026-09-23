@@ -108,28 +108,43 @@ pub(crate) fn param_aliases(high: &HighFunc) -> ParamAliases {
             m.insert(v.id, index);
         }
     }
+    // Сквозь `Copy`/сужения/расширения источник `Assign` снимается до `Var`
+    // одинаково на каждом проходе — снятие не зависит от `m`. Поэтому
+    // проходы идут по заранее собранным парам `(dst, src-var)` в порядке
+    // операторов (DEC-12: раньше — все операторы и снятие выражения на каждом
+    // проходе). В список идут только пары, чей источник может оказаться в
+    // `m`: параметр или `dst` другой пары. Остальные на любом проходе
+    // пропускались бы, так что результат тот же.
+    let mut assigns: Vec<(VarId, VarId)> = Vec::new();
+    for b in &high.blocks {
+        for s in &b.stmts {
+            let Stmt::Assign { dst, src, .. } = s else { continue };
+            if let Some(v) = expr_param_var(high, *src) {
+                assigns.push((*dst, v));
+            }
+        }
+    }
+    let can_alias: HashSet<VarId> = m.keys().copied().chain(assigns.iter().map(|a| a.0)).collect();
+    assigns.retain(|(_, v)| can_alias.contains(v));
     let mut poison = HashSet::new();
     let mut changed = true;
     while changed {
         changed = false;
-        for b in &high.blocks {
-            for s in &b.stmts {
-                let Stmt::Assign { dst, src, .. } = s else { continue };
-                if poison.contains(dst) {
-                    continue;
+        for (dst, src) in &assigns {
+            if poison.contains(dst) {
+                continue;
+            }
+            let Some(&idx) = m.get(src) else { continue };
+            match m.get(dst) {
+                Some(&old) if old == idx => {}
+                Some(_) => {
+                    m.remove(dst);
+                    poison.insert(*dst);
+                    changed = true;
                 }
-                let Some(idx) = expr_param(high, *src, &m) else { continue };
-                match m.get(dst) {
-                    Some(&old) if old == idx => {}
-                    Some(_) => {
-                        m.remove(dst);
-                        poison.insert(*dst);
-                        changed = true;
-                    }
-                    None => {
-                        m.insert(*dst, idx);
-                        changed = true;
-                    }
+                None => {
+                    m.insert(*dst, idx);
+                    changed = true;
                 }
             }
         }
@@ -211,11 +226,12 @@ fn home_index(offset: i64, ptr: u16) -> Option<usize> {
 /// Шагов по цепочке копий/расширений и `± const`: цепочку задаёт вход.
 const MAX_CHAIN: usize = 4096;
 
-fn expr_param(high: &HighFunc, e: ExprId, aliases: &HashMap<VarId, usize>) -> Option<usize> {
+/// `Var` под `Copy`/`SubPiece`/`IntZExt`/`IntSExt` — не глубже `MAX_CHAIN`.
+fn expr_param_var(high: &HighFunc, e: ExprId) -> Option<VarId> {
     let mut e = e;
     for _ in 0..MAX_CHAIN {
         e = match high.expr(e) {
-            ExprKind::Var(v) => return aliases.get(v).copied(),
+            ExprKind::Var(v) => return Some(*v),
             ExprKind::Op {
                 code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
                 args,

@@ -16,6 +16,7 @@
 //! (DEOBF-6). ANF больше [`MAX_MONOMIALS`] мономов — «не доказано», а не
 //! экспонента (DEOBF-2).
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -38,13 +39,15 @@ pub(crate) fn apply(high: &mut HighFunc, meter: &mut Meter) -> Result<Vec<Diagno
     let mut w = Work::default();
     let mut diags = Vec::new();
     let mut folds: Vec<(usize, BlockId, u64)> = Vec::new();
+    let join = OnceCell::new();
     for i in 0..high.blocks.len() {
         let Some((cond, taken, fall, addr)) = cond_branch(&high.blocks[i]) else {
             continue;
         };
         let at_stmt = high.blocks[i].stmts.len().saturating_sub(1);
         let nonzero = {
-            let mut cx = Cx { high, defs: &defs, w: &mut w, here: defs.epoch(i, at_stmt) };
+            let mut cx =
+                Cx { high, defs: &defs, w: &mut w, here: defs.epoch(i, at_stmt), join: &join };
             cx.nz(At { e: cond, def: None })
         };
         w.settle(meter)?;
@@ -101,6 +104,8 @@ struct Cx<'a> {
     w: &'a mut Work,
     /// Эпоха памяти самого условия (терминатор блока).
     here: (u32, u32),
+    /// [`join_blocks`] — лениво, один раз на проход.
+    join: &'a OnceCell<FxHashMap<VarId, usize>>,
 }
 
 impl Cx<'_> {
@@ -359,8 +364,7 @@ impl Cx<'_> {
     fn msvc32_srem2(&mut self, v: VarId) -> Option<At> {
         let high = self.high;
         let origin = high.vars.get(v.index())?.origin;
-        let join =
-            high.blocks.iter().find(|b| block_uses_var(high, b, v) && !block_assigns_var(b, v))?;
+        let join = &high.blocks[*self.join.get_or_init(|| join_blocks(high)).get(&v)?];
         let preds: Vec<_> = if join.preds.len() >= 2 {
             join.preds.clone()
         } else {
@@ -605,43 +609,56 @@ fn last_def(high: &HighFunc, block: &HighBlock, origin: VarOrigin) -> Option<Exp
     None
 }
 
-fn block_assigns_var(block: &HighBlock, v: VarId) -> bool {
-    block.stmts.iter().any(|s| matches!(s, Stmt::Assign { dst, .. } if *dst == v))
-}
-
-fn block_uses_var(high: &HighFunc, block: &HighBlock, v: VarId) -> bool {
-    block.stmts.iter().any(|s| stmt_uses_var(high, s, v))
-}
-
-fn stmt_uses_var(high: &HighFunc, s: &Stmt, v: VarId) -> bool {
-    match s {
-        Stmt::Assign { src, .. } => expr_uses_var(high, *src, v),
-        Stmt::Store { addr, val, .. } => {
-            expr_uses_var(high, *addr, v) || expr_uses_var(high, *val, v)
+/// Первый по порядку блок, который читает переменную и не пишет её —
+/// для каждой переменной разом (DEC-12: раньше — обход всех блоков и их
+/// выражений на каждый вопрос [`Cx::msvc32_srem2`]).
+///
+/// «Читает» — `Var` в выражении `Assign` (источник), `Store`, аргументе
+/// `Call`, условии `Branch`, значении `Return`; «пишет» — `Assign` в неё.
+fn join_blocks(high: &HighFunc) -> FxHashMap<VarId, usize> {
+    let mut join = FxHashMap::default();
+    let mut used: FxHashSet<VarId> = FxHashSet::default();
+    let mut assigned: FxHashSet<VarId> = FxHashSet::default();
+    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
+    let mut stack: Vec<ExprId> = Vec::new();
+    for (bi, b) in high.blocks.iter().enumerate() {
+        used.clear();
+        assigned.clear();
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { dst, src, .. } => {
+                    assigned.insert(*dst);
+                    stack.push(*src);
+                }
+                Stmt::Store { addr, val, .. } => stack.extend([*addr, *val]),
+                Stmt::Call { args, .. } => stack.extend(args.iter().copied()),
+                Stmt::Branch { cond: Some(c), .. } => stack.push(*c),
+                Stmt::Return { val: Some(e), .. } => stack.push(*e),
+                _ => {}
+            }
+            // Стеком и с множеством обойдённых: DAG без этого — экспонента.
+            seen.clear();
+            while let Some(e) = stack.pop() {
+                if !seen.insert(e) {
+                    continue;
+                }
+                match high.expr(e) {
+                    ExprKind::Var(x) => {
+                        used.insert(*x);
+                    }
+                    ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
+                    ExprKind::Load { addr, .. } => stack.push(*addr),
+                    _ => {}
+                }
+            }
         }
-        Stmt::Call { args, .. } => args.iter().any(|&a| expr_uses_var(high, a, v)),
-        Stmt::Branch { cond: Some(c), .. } => expr_uses_var(high, *c, v),
-        Stmt::Return { val: Some(e), .. } => expr_uses_var(high, *e, v),
-        _ => false,
+        for &v in &used {
+            if !assigned.contains(&v) {
+                join.entry(v).or_insert(bi);
+            }
+        }
     }
-}
-
-/// Стеком и с множеством обойдённых: DAG без этого — экспонента.
-fn expr_uses_var(high: &HighFunc, id: ExprId, v: VarId) -> bool {
-    let mut stack = vec![id];
-    let mut seen = FxHashSet::default();
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        match high.expr(e) {
-            ExprKind::Var(x) if *x == v => return true,
-            ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
-            ExprKind::Load { addr, .. } => stack.push(*addr),
-            _ => {}
-        }
-    }
-    false
+    join
 }
 
 /// XOR мономов над LSB атомов. Пустое множество — 0; `{∅}` — 1.
