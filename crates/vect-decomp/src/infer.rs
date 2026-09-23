@@ -208,16 +208,23 @@ fn home_index(offset: i64, ptr: u16) -> Option<usize> {
     usize::try_from(offset / ptr - 1).ok()
 }
 
+/// Шагов по цепочке копий/расширений и `± const`: цепочку задаёт вход.
+const MAX_CHAIN: usize = 4096;
+
 fn expr_param(high: &HighFunc, e: ExprId, aliases: &HashMap<VarId, usize>) -> Option<usize> {
-    match high.expr(e) {
-        ExprKind::Var(v) => aliases.get(v).copied(),
-        ExprKind::Op {
-            code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
-            args,
-            ..
-        } if !args.is_empty() => expr_param(high, args[0], aliases),
-        _ => None,
+    let mut e = e;
+    for _ in 0..MAX_CHAIN {
+        e = match high.expr(e) {
+            ExprKind::Var(v) => return aliases.get(v).copied(),
+            ExprKind::Op {
+                code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
+                args,
+                ..
+            } if !args.is_empty() => args[0],
+            _ => return None,
+        };
     }
+    None
 }
 
 fn param_base_offset(
@@ -238,41 +245,62 @@ fn param_base_offset(
 }
 
 /// База `param+const`: переменная параметра, слот дома или Load этого слота.
+///
+/// Смещение копится знаковым `i64`: константа читается со знаком своей
+/// ширины (`p + 0xFFFFFFF8` на x86 — это `p - 8`), переполнение — `None`.
+/// Отрицательное итоговое смещение (`CONTAINING_RECORD`, `p - 8`) — не поле
+/// структуры по `p`: `None`, а не насыщение в ноль, которое выдавало
+/// `p - 8` за доступ к полю `f0`.
 pub(crate) fn peel_param(
     high: &HighFunc,
     e: ExprId,
     aliases: &ParamAliases,
 ) -> Option<(usize, u32)> {
-    peel_param_acc(high, e, 0, aliases)
+    let mut e = e;
+    let mut acc = 0i64;
+    for _ in 0..MAX_CHAIN {
+        e = match high.expr(e) {
+            ExprKind::Var(v) => return Some((aliases.of(high, *v)?, u32::try_from(acc).ok()?)),
+            ExprKind::Load { class: AliasClass::Frame { offset }, .. } => {
+                return Some((aliases.of_frame(*offset)?, u32::try_from(acc).ok()?));
+            }
+            ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
+                match (signed_const(high, args[0]), signed_const(high, args[1])) {
+                    (Some(c), None) => {
+                        acc = acc.checked_add(c)?;
+                        args[1]
+                    }
+                    (None, Some(c)) => {
+                        acc = acc.checked_add(c)?;
+                        args[0]
+                    }
+                    _ => return None,
+                }
+            }
+            ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
+                acc = acc.checked_sub(signed_const(high, args[1])?)?;
+                args[0]
+            }
+            ExprKind::Op {
+                code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
+                args,
+                ..
+            } if !args.is_empty() => args[0],
+            _ => return None,
+        };
+    }
+    None
 }
 
-fn peel_param_acc(
-    high: &HighFunc,
-    e: ExprId,
-    acc: u64,
-    aliases: &ParamAliases,
-) -> Option<(usize, u32)> {
+/// Константа со знаком своей ширины.
+fn signed_const(high: &HighFunc, e: ExprId) -> Option<i64> {
     match high.expr(e) {
-        ExprKind::Var(v) => Some((aliases.of(high, *v)?, u32::try_from(acc).ok()?)),
-        ExprKind::Load { class: AliasClass::Frame { offset }, .. } => {
-            Some((aliases.of_frame(*offset)?, u32::try_from(acc).ok()?))
-        }
-        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
-            match (const_value(high, args[0]), const_value(high, args[1])) {
-                (Some(c), None) => peel_param_acc(high, args[1], acc.saturating_add(c), aliases),
-                (None, Some(c)) => peel_param_acc(high, args[0], acc.saturating_add(c), aliases),
-                _ => None,
-            }
-        }
-        ExprKind::Op { code: OpCode::IntSub, args, .. } if args.len() == 2 => {
-            let c = const_value(high, args[1])?;
-            peel_param_acc(high, args[0], acc.saturating_sub(c), aliases)
-        }
-        ExprKind::Op {
-            code: OpCode::Copy | OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt,
-            args,
-            ..
-        } if !args.is_empty() => peel_param_acc(high, args[0], acc, aliases),
+        ExprKind::Const { value, size } => Some(match size {
+            1 => i64::from(*value as u8 as i8),
+            2 => i64::from(*value as u16 as i16),
+            4 => i64::from(*value as u32 as i32),
+            _ => *value as i64,
+        }),
         _ => None,
     }
 }
@@ -283,12 +311,5 @@ fn hint_size(hint: TypeHint) -> u16 {
         | TypeHint::Signed { size }
         | TypeHint::Pointer { size }
         | TypeHint::Unknown { size } => size,
-    }
-}
-
-fn const_value(high: &HighFunc, e: ExprId) -> Option<u64> {
-    match high.expr(e) {
-        ExprKind::Const { value, .. } => Some(*value),
-        _ => None,
     }
 }

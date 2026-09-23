@@ -126,6 +126,68 @@ fn a_hand_built_deep_tree_prints_a_stub_and_a_diagnostic() {
     );
 }
 
+/// DEC-19: `*(p - 8)` (CONTAINING_RECORD) и `*(p + 0xFFFFFFF8)` на 32 битах —
+/// не поле `f0` структуры по `p`. Раньше `saturating_sub` сводил `p - 8` к
+/// смещению 0, а беззнаковая константа давала поле на 4 ГБ.
+#[test]
+fn negative_offsets_from_a_param_are_not_struct_fields() {
+    fn store_with(
+        addr_of: impl Fn(&mut HighFunc, vect_decomp::ExprId) -> vect_decomp::ExprId,
+    ) -> vect_types::TypeStore {
+        let mut h = HighFunc::empty();
+        let a0 =
+            h.intern_var("a0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Param { index: 0 });
+        let p = h.intern(ExprKind::Var(a0));
+        let addr = addr_of(&mut h, p);
+        let load =
+            h.intern(ExprKind::Load { addr, size: 4, class: vect_decomp::AliasClass::Unknown });
+        let id = BlockId::after([]);
+        h.entry = Some(id);
+        h.blocks.push(HighBlock {
+            id,
+            start: 0x1000,
+            end: 0x1010,
+            succs: vec![],
+            preds: vec![],
+            stmts: vec![Stmt::Return { val: Some(load), addr: 0x1000 }],
+        });
+        vect_decomp::infer(&h)
+    }
+    let fields = |store: &vect_types::TypeStore| -> Vec<u32> {
+        store
+            .iter()
+            .flat_map(|(_, ty)| match ty {
+                vect_types::Type::Struct { fields, .. } => {
+                    fields.iter().map(|f| f.offset).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let minus8 = store_with(|h, p| {
+        let c = h.intern(ExprKind::Const { value: 8, size: 8 });
+        h.intern(ExprKind::Op { code: OpCode::IntSub, args: smallvec![p, c], size: 8 })
+    });
+    assert!(fields(&minus8).is_empty(), "p - 8 became a field: {:?}", fields(&minus8));
+    let plus_neg = store_with(|h, p| {
+        let c = h.intern(ExprKind::Const { value: 0xFFFF_FFF8, size: 4 });
+        h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![p, c], size: 4 })
+    });
+    assert!(fields(&plus_neg).is_empty(), "p + (-8) became a field: {:?}", fields(&plus_neg));
+    let plus8 = store_with(|h, p| {
+        let c = h.intern(ExprKind::Const { value: 8, size: 8 });
+        h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![p, c], size: 8 })
+    });
+    assert_eq!(fields(&plus8), vec![8], "p + 8 is field f8");
+    let back = store_with(|h, p| {
+        let c16 = h.intern(ExprKind::Const { value: 16, size: 8 });
+        let up = h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![p, c16], size: 8 });
+        let c8 = h.intern(ExprKind::Const { value: 8, size: 8 });
+        h.intern(ExprKind::Op { code: OpCode::IntSub, args: smallvec![up, c8], size: 8 })
+    });
+    assert_eq!(fields(&back), vec![8], "(p + 16) - 8 is field f8");
+}
+
 /// DEC-1: DAG `x = x*x` по кругу (VM `dup; mul`) — печать не раздувается
 /// экспоненциально: предел узлов выражения.
 #[test]
