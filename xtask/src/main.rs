@@ -69,7 +69,21 @@ fn fuzz(args: &[String]) -> anyhow::Result<()> {
             }
         }
     }
-    let status = Command::new("cargo")
+    let mut cmd = Command::new("cargo");
+    // Windows: цель собрана с ASan, и без `clang_rt.asan_dynamic-x86_64.dll`
+    // в `PATH` падает на старте с `STATUS_DLL_NOT_FOUND` (0xc0000135). DLL
+    // лежит рядом с `cl.exe` x64 — берём его каталог из `vcvarsall`.
+    if cfg!(windows)
+        && let Some(msvc) = msvc::find_msvc(msvc::Arch::X64)
+        && let Some(bin) = msvc.cl.parent()
+        && bin.join("clang_rt.asan_dynamic-x86_64.dll").is_file()
+    {
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin.to_path_buf()];
+        paths.extend(std::env::split_paths(&old));
+        cmd.env("PATH", std::env::join_paths(paths)?);
+    }
+    let status = cmd
         .current_dir(&dir)
         .args(["+nightly", "fuzz", "run", target])
         .arg(&work)
