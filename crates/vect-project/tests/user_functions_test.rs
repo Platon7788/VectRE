@@ -10,8 +10,8 @@ use vect_project::Project;
 fn temp_vectre(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("vect-project-uf-{}-{n}-{tag}.vectre", std::process::id()));
+    let path = std::env::temp_dir()
+        .join(format!("vect-project-uf-{}-{n}-{tag}.vectre", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }

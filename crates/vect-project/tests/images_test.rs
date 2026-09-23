@@ -39,6 +39,9 @@ fn added_image_survives_reopen() {
     assert!(exe.is_file(), "{}", exe.display());
     assert!(pdb.is_file(), "{}", pdb.display());
     let expected_sha = sha256_file(&exe);
+    // Stored paths are canonical (no `..`, no verbatim `\\?\` prefix).
+    let exe = vect_project::canonical_path(&exe).unwrap();
+    let pdb = vect_project::canonical_path(&pdb).unwrap();
     {
         let project = Project::create(&path).unwrap();
         project.add_image(&exe, Some(&pdb)).unwrap();
