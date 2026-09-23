@@ -30,7 +30,13 @@
 //! Call [`install`] once at startup **before** `egui_material_icons::initialize`,
 //! so icon glyphs stay a lowest-priority Proportional fallback and never steal
 //! Cyrillic / Latin codepoints.
+//!
+//! **CJK is lazy (THM-2).** The CJK collections are tens of megabytes; [`install`]
+//! registers only Noto and the small symbol / emoji faces. The app then calls
+//! [`spawn_cjk_fallback`], which reads the CJK faces on a background thread and
+//! appends them to the family tails (after the icons) when ready.
 
+use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::Path;
 use std::sync::Arc;
@@ -122,12 +128,7 @@ fn try_register(
     path: &Path,
     ttc_index: u32,
 ) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    if !is_parsable_font(&bytes, ttc_index) {
-        return None;
-    }
-    let mut data = FontData::from_owned(bytes);
-    data.index = ttc_index;
+    let data = read_font(path, ttc_index)?;
     fonts.font_data.insert(name.to_owned(), Arc::new(data));
     Some(name.to_owned())
 }
@@ -150,10 +151,8 @@ fn windows_fonts_dir() -> std::path::PathBuf {
     root.join("Fonts")
 }
 
-/// Probe standard system font paths for CJK, symbol and emoji coverage.
-/// The order returned puts the more specific coverage first (symbols and
-/// emoji before large CJK collections), so an ASCII glyph never has to walk
-/// past a 10 MB CJK table before finding its home.
+/// Probe standard system font paths for symbol and emoji coverage. CJK is
+/// not here: it joins later, after these, from [`spawn_cjk_fallback`].
 fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
     let mut prop_tail: Vec<String> = Vec::new();
     let mut mono_tail: Vec<String> = Vec::new();
@@ -172,18 +171,6 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
             prop_tail.push(n.clone());
             mono_tail.push(n);
         }
-        // Yu Gothic Medium (index 0 of the TTC) — Japanese kana + kanji,
-        // covers the CJK box-drawing / punctuation blocks Noto Latin lacks.
-        if let Some(n) = try_register(fonts, "SysCjkJp", &win_fonts.join("YuGothM.ttc"), 0) {
-            prop_tail.push(n.clone());
-            mono_tail.push(n);
-        }
-        // Microsoft YaHei (index 0) — Simplified Chinese; broadens CJK
-        // coverage beyond what YuGothic ships.
-        if let Some(n) = try_register(fonts, "SysCjkSc", &win_fonts.join("msyh.ttc"), 0) {
-            prop_tail.push(n.clone());
-            mono_tail.push(n);
-        }
     }
 
     #[cfg(target_os = "macos")]
@@ -193,27 +180,14 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
             prop_tail.push(n.clone());
             mono_tail.push(n);
         }
-        if let Some(n) = try_register(fonts, "SysCjkJp", &sys.join("ヒラギノ角ゴシック W3.ttc"), 0)
-            .or_else(|| try_register(fonts, "SysCjkJp", &sys.join("Hiragino Sans GB.ttc"), 0))
-        {
-            prop_tail.push(n.clone());
-            mono_tail.push(n);
-        }
     }
 
     #[cfg(target_os = "linux")]
     {
-        // Порядок: symbols (мало) → emoji (мало) → **CJK-семейства**
-        // (первое найденное побеждает, чтобы не тащить в память несколько
-        // 15-мегабайтных `.ttc`). Каждая пара — «внутренний slot-name,
-        // абсолютный путь»; slot-name уникальный, чтобы `try_register`
-        // не переписал существующий, если у пользователя две линии.
-        //
-        // Список — с наиболее популярных пакетов Debian/Ubuntu, Arch
-        // и Fedora: `fonts-noto-cjk`, `fonts-wqy-microhei`,
-        // `fonts-wqy-zenhei`, `fonts-vlgothic`, `fonts-ipafont-gothic`,
-        // `fonts-sazanami-gothic`, `fonts-arphic-uming`. Пропуски —
-        // молчаливые: отсутствие пакета не ошибка.
+        // Порядок: symbols (мало) → emoji (мало); CJK — позже и в фоне
+        // ([`spawn_cjk_fallback`]). Каждая пара — «внутренний slot-name,
+        // абсолютный путь». Пропуски — молчаливые: отсутствие пакета не
+        // ошибка.
         for (name, path) in [
             ("SysSymbol", "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"),
             ("SysEmoji", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
@@ -223,6 +197,63 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
                 mono_tail.push(n);
             }
         }
+    }
+
+    SystemFallbacks { prop_tail, mono_tail }
+}
+
+/// Прочитать `path` и проверить лицо `ttc_index` тем же парсером, что у
+/// epaint (THM-1). `None` — файла нет или он не шрифт.
+fn read_font(path: &Path, ttc_index: u32) -> Option<FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    if !is_parsable_font(&bytes, ttc_index) {
+        return None;
+    }
+    let mut data = FontData::from_owned(bytes);
+    data.index = ttc_index;
+    Some(data)
+}
+
+/// CJK-хвост: `(slot-name, данные)` в порядке приоритета. Большие файлы
+/// (Yu Gothic ≈ 14 МБ, YaHei ≈ 20 МБ) — поэтому читаются не на старте, а в
+/// [`spawn_cjk_fallback`] (THM-2).
+fn load_cjk_fallbacks() -> Vec<(&'static str, FontData)> {
+    let mut out: Vec<(&'static str, FontData)> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_fonts = windows_fonts_dir();
+        // Yu Gothic Medium (index 0 of the TTC) — Japanese kana + kanji,
+        // covers the CJK box-drawing / punctuation blocks Noto Latin lacks.
+        if let Some(d) = read_font(&win_fonts.join("YuGothM.ttc"), 0) {
+            out.push(("SysCjkJp", d));
+        }
+        // Microsoft YaHei (index 0) — Simplified Chinese; broadens CJK
+        // coverage beyond what YuGothic ships.
+        if let Some(d) = read_font(&win_fonts.join("msyh.ttc"), 0) {
+            out.push(("SysCjkSc", d));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let sys = Path::new("/System/Library/Fonts");
+        if let Some(d) = read_font(&sys.join("ヒラギノ角ゴシック W3.ttc"), 0)
+            .or_else(|| read_font(&sys.join("Hiragino Sans GB.ttc"), 0))
+        {
+            out.push(("SysCjkJp", d));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // CJK-семейства: первое найденное побеждает, чтобы не тащить в
+        // память несколько 15-мегабайтных `.ttc`.
+        //
+        // Список — с наиболее популярных пакетов Debian/Ubuntu, Arch
+        // и Fedora: `fonts-noto-cjk`, `fonts-wqy-microhei`,
+        // `fonts-wqy-zenhei`, `fonts-vlgothic`, `fonts-ipafont-gothic`,
+        // `fonts-sazanami-gothic`, `fonts-arphic-uming`.
         const LINUX_CJK: &[&str] = &[
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
@@ -239,9 +270,8 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
             "/usr/share/fonts/truetype/arphic/uming.ttc",
         ];
         for path in LINUX_CJK {
-            if let Some(n) = try_register(fonts, "SysCjk", Path::new(path), 0) {
-                prop_tail.push(n.clone());
-                mono_tail.push(n);
+            if let Some(d) = read_font(Path::new(path), 0) {
+                out.push(("SysCjk", d));
                 // Одного CJK-семейства достаточно; следующие только
                 // раздувают RAM без пользы для покрытия.
                 break;
@@ -249,21 +279,43 @@ fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
         }
     }
 
-    // Bundled-cjk (feature-gated): shift в самый хвост, чтобы system-
-    // fonts из probe выше — при их наличии — всегда побеждали (у них
-    // качество лучше, версии свежее, subset шире).
+    // Bundled-cjk (feature-gated): в самый хвост, чтобы system-fonts из
+    // probe выше — при их наличии — всегда побеждали (у них качество лучше,
+    // версии свежее, subset шире).
     #[cfg(feature = "bundled-cjk")]
-    {
-        use egui::FontData;
-        use std::sync::Arc;
-        fonts
-            .font_data
-            .insert("BundledCjk".to_owned(), Arc::new(FontData::from_static(CJK_BUNDLED)));
-        prop_tail.push("BundledCjk".to_owned());
-        mono_tail.push("BundledCjk".to_owned());
-    }
+    out.push(("BundledCjk", FontData::from_static(CJK_BUNDLED)));
 
-    SystemFallbacks { prop_tail, mono_tail }
+    out
+}
+
+/// Подгрузить CJK-хвост в фоне и добавить его в `ctx`, когда прочитан
+/// (THM-2: десятки мегабайт системных `.ttc` на старте каждого запуска).
+///
+/// Зовётся после [`install`] (и после `egui_material_icons::initialize`):
+/// лица встают в конец `Proportional` и `Monospace` — за Noto, системными
+/// symbol/emoji и иконками. `Context::add_font` пересобирает шрифты в начале
+/// следующего прохода, так что разложенный до этого текст с CJK
+/// переразмечается, а не остаётся квадратиками. До прихода шрифтов CJK
+/// рисуется заменителем — это первые кадры старта.
+pub fn spawn_cjk_fallback(ctx: &egui::Context) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let ctx = ctx.clone();
+    std::thread::Builder::new().name("vectre-cjk-fonts".to_owned()).spawn(move || {
+        let fonts = load_cjk_fallbacks();
+        if fonts.is_empty() {
+            return;
+        }
+        for (name, data) in fonts {
+            ctx.add_font(FontInsert::new(
+                name,
+                data,
+                [FontFamily::Proportional, FontFamily::Monospace]
+                    .into_iter()
+                    .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
+                    .collect(),
+            ));
+        }
+        ctx.request_repaint();
+    })
 }
 
 #[cfg(test)]
@@ -328,6 +380,30 @@ mod tests {
     #[test]
     fn windows_fonts_dir_ends_in_fonts() {
         assert!(windows_fonts_dir().ends_with("Fonts"));
+    }
+
+    /// THM-2: `install` does not read the CJK collections; the background
+    /// load adds them to the end of both families on the next pass.
+    #[test]
+    fn cjk_joins_the_family_tails_after_the_background_load() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let names = |ctx: &egui::Context, family: FontFamily| {
+            ctx.fonts(|f| f.definitions().families[&family].clone())
+        };
+        let before = names(&ctx, FontFamily::Proportional);
+        assert!(!before.iter().any(|n| n.starts_with("SysCjk")), "{before:?}");
+
+        let expected: Vec<&str> = load_cjk_fallbacks().into_iter().map(|(n, _)| n).collect();
+        spawn_cjk_fallback(&ctx).expect("spawn").join().expect("no panic");
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let after = names(&ctx, family.clone());
+            let tail: Vec<&str> =
+                after[after.len() - expected.len()..].iter().map(String::as_str).collect();
+            assert_eq!(tail, expected, "{family:?}: {after:?}");
+        }
     }
 
     #[test]

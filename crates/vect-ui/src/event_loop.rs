@@ -224,6 +224,12 @@ impl ActiveHost {
                 let _ = proxy.send_event(UserEvent::Repaint(info.delay));
             });
         }
+        // CJK-хвост шрифтов (десятки МБ) — в фоне, после иконок и после
+        // колбэка перерисовки: готовый шрифт будит цикл (THM-2). Не
+        // запустился поток — CJK просто не будет, это не повод не стартовать.
+        if let Err(e) = vect_theme::spawn_cjk_fallback(&egui_ctx) {
+            tracing::warn!("CJK font fallback thread: {e}");
+        }
 
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),

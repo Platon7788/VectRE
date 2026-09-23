@@ -9,6 +9,6 @@ pub mod fonts;
 pub mod style;
 pub mod tokens;
 
-pub use fonts::{UI_STRONG, install as install_fonts};
+pub use fonts::{UI_STRONG, install as install_fonts, spawn_cjk_fallback};
 pub use style::apply;
 pub use tokens::{NXT_DARK, Rgba8, Tokens};
