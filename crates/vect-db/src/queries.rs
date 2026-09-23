@@ -19,8 +19,8 @@
 use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
-    LiftedFunc, SsaBuildError, build_ssa_with_purges, discover_functions_checked, lift_function,
-    recover_cfg, run_passes, stack_purge as purge_of,
+    LiftedFunc, SsaBuildError, build_ssa_with_purges, discover_functions_cancellable,
+    lift_function, recover_cfg, run_passes, stack_purge as purge_of,
 };
 use vect_disasm::Disassembler;
 use vect_ir::{Cfg, OpCode, Space, SsaFunc};
@@ -107,13 +107,44 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
         checked.dedup();
     }
     let dis = disassembler(image.bits());
-    discover_functions_checked(
+    let found = discover_functions_cancellable(
         &PageSource::new(db, img),
         &dis,
         &seeds,
         &checked,
         function_bounds(db, img),
-    )
+    );
+    match found {
+        Ok(found) => found,
+        // UI-C-14: отмена обнаружения — отмена запроса в понятиях salsa.
+        // Раскрутка с `salsa::Cancelled` в грузе: memo не пишется (следующий
+        // вызов посчитает заново и целиком), а `catch_cancelled` у
+        // вызывающего ловит ровно её — как отмену ревизии.
+        Err(vect_analysis::DiscoveryCancelled) => {
+            std::panic::resume_unwind(Box::new(salsa::Cancelled::Local))
+        }
+    }
+}
+
+/// Выполнить `f` с флагом отмены обнаружения функций на этом потоке
+/// (UI-C-14). Пока `f` идёт, поднятый `flag` прерывает [`functions`] —
+/// и всё, что его спрашивает, — раскруткой с `salsa::Cancelled`: частичный
+/// список не запоминается, [`crate::catch_cancelled`] вокруг вызова даёт
+/// `None`, а следующий вызов без поднятого флага считает список заново и
+/// целиком. Флаг снимается с потока и при выходе раскруткой.
+pub fn with_discovery_cancel<T>(
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            vect_analysis::clear_cancel();
+        }
+    }
+    vect_analysis::install_cancel(flag);
+    let _clear = Clear;
+    f()
 }
 
 /// CFG функции `f`; предел — её конец по `.pdata`, если он там есть.

@@ -110,6 +110,77 @@ pub fn discover_functions_checked(
     checked: &[u64],
     bounds: &[(u64, u64)],
 ) -> Vec<u64> {
+    // Без флага отмены обход не прерывается: `Err` здесь не бывает.
+    discover(code, dis, seeds, checked, bounds, None).unwrap_or_default()
+}
+
+/// Обнаружение прервано флагом отмены ([`install_cancel`]): частичный
+/// список функций не отдаётся — его нельзя принять за полный.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("function discovery was cancelled")]
+pub struct DiscoveryCancelled;
+
+/// [`discover_functions_checked`], которое можно отменить (UI-C-14): флаг,
+/// поставленный на этом потоке [`install_cancel`], проверяется каждые
+/// [`CANCEL_CHECK_EVERY`] корней обхода и столько же слотов прохода по
+/// данным; поднятый флаг — `Err(DiscoveryCancelled)`, и частичного
+/// результата нет. Без установленного флага — то же, что
+/// `discover_functions_checked`.
+pub fn discover_functions_cancellable(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    seeds: &[u64],
+    checked: &[u64],
+    bounds: &[(u64, u64)],
+) -> Result<Vec<u64>, DiscoveryCancelled> {
+    let flag = DISCOVERY_CANCEL.with(|slot| slot.borrow().clone());
+    discover(code, dis, seeds, checked, bounds, flag.as_deref())
+}
+
+/// Как часто обход смотрит на флаг отмены: раз в столько корней (и слотов
+/// данных). Корень — это CFG одной функции; 64 — доли миллисекунды между
+/// проверками на большом образе.
+pub const CANCEL_CHECK_EVERY: usize = 64;
+
+/// Счётчик шагов и флаг отмены: [`Cancel::tick`] — `Err`, когда флаг поднят
+/// (смотрит раз в [`CANCEL_CHECK_EVERY`] шагов).
+struct Cancel<'a> {
+    flag: Option<&'a std::sync::atomic::AtomicBool>,
+    steps: usize,
+}
+
+impl Cancel<'_> {
+    fn tick(&mut self) -> Result<(), DiscoveryCancelled> {
+        let Some(flag) = self.flag else { return Ok(()) };
+        self.steps += 1;
+        if self.steps.is_multiple_of(CANCEL_CHECK_EVERY)
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(DiscoveryCancelled);
+        }
+        Ok(())
+    }
+
+    fn check_now(&self) -> Result<(), DiscoveryCancelled> {
+        match self.flag {
+            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
+                Err(DiscoveryCancelled)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn discover(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    seeds: &[u64],
+    checked: &[u64],
+    bounds: &[(u64, u64)],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<u64>, DiscoveryCancelled> {
+    let mut cancel = Cancel { flag: cancel, steps: 0 };
+    cancel.check_now()?;
     // ANA-1: `.pdata` индексируется один раз — точный поиск начала, «следующее
     // начало», «внутри какого-нибудь диапазона» — вместо линейного прохода по
     // десяткам тысяч записей на каждый корень и каждого кандидата.
@@ -169,13 +240,15 @@ pub fn discover_functions_checked(
             &mut scanned,
             &mut walked,
             &mut rejected,
-        );
+            &mut cancel,
+        )?;
         if data_seeded {
             break;
         }
         data_seeded = true;
         progress_stage(discovery_stage::DATA_SWEEP);
-        for seed in data_pointer_seeds(code, dis, ptr, bounds, &found, &rejected) {
+        let seeds = data_pointer_seeds(code, dis, ptr, bounds, &found, &rejected, &mut cancel)?;
+        for seed in seeds {
             if found.insert(seed) {
                 scanned.insert(seed);
                 queue.push((seed, seed));
@@ -191,7 +264,7 @@ pub fn discover_functions_checked(
     progress_found_set(found.len());
     let mut out: Vec<u64> = found.into_iter().collect();
     out.sort_unstable();
-    out
+    Ok(out)
 }
 
 /// Тело основного цикла [`discover_functions`], вынесенное отдельной
@@ -208,8 +281,10 @@ fn drain(
     scanned: &mut FxHashSet<u64>,
     walked: &mut FxHashSet<u64>,
     rejected: &mut FxHashSet<u64>,
-) {
+    cancel: &mut Cancel<'_>,
+) -> Result<(), DiscoveryCancelled> {
     while let Some((root, function)) = queue.pop() {
+        cancel.tick()?;
         // Одна итерация обхода = один «шаг работы» для heartbeat'а UI. Плюс
         // держим актуальный счётчик найденных — прогресс-полоса сама решит,
         // как часто снимать статус.
@@ -298,6 +373,7 @@ fn drain(
             }
         }
     }
+    Ok(())
 }
 
 /// Семена по указателям в данных: каждый выровненный слот неисполняемых
@@ -309,14 +385,17 @@ fn drain(
 /// на которые случайно указывают биты данных, не становились функциями.
 /// Так IDA создаёт функции по data-xref — без этого шага статические
 /// vtable-ы и Rust-`&[fn]` теряются в счёте.
-pub(crate) fn data_pointer_seeds(
+/// Проверка отмены — на каждом слоте второго прохода (там `sane_function`,
+/// дорогой шаг).
+fn data_pointer_seeds(
     code: &dyn CodeSource,
     dis: &Disassembler,
     ptr: usize,
     bounds: &Bounds,
     already_found: &FxHashSet<u64>,
     already_rejected: &FxHashSet<u64>,
-) -> Vec<u64> {
+    cancel: &mut Cancel<'_>,
+) -> Result<Vec<u64>, DiscoveryCancelled> {
     // Проход 1: собираем счётчики упоминаний. Одна цель, упомянутая двумя
     // и более слотами данных, — vtable/dispatch-table pattern (RTTI, Rust
     // `&[fn]`, MSVC vtable): даже если её пролог нестандартный (thunk,
@@ -351,6 +430,7 @@ pub(crate) fn data_pointer_seeds(
             if next > end {
                 break;
             }
+            cancel.tick()?;
             if let Some(value) = read_pointer(code, slot, ptr)
                 && value != 0
                 && code.is_executable(value)
@@ -369,7 +449,7 @@ pub(crate) fn data_pointer_seeds(
         }
     }
     out.sort_unstable();
-    out
+    Ok(out)
 }
 
 /// «Адрес выглядит как начало функции»: он числится в `bounds` (границы
@@ -601,6 +681,24 @@ pub fn install_progress(p: std::sync::Arc<DiscoveryProgress>) {
 /// Снять прогресс — счётчики больше не обновляются.
 pub fn clear_progress() {
     DISCOVERY_PROGRESS.with(|slot| *slot.borrow_mut() = None);
+}
+
+std::thread_local! {
+    /// Флаг отмены [`discover_functions_cancellable`] на этом потоке — пара
+    /// к `DISCOVERY_PROGRESS` (UI-C-14).
+    static DISCOVERY_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+/// Поставить флаг отмены на этот поток: поднятый (`true`) флаг прерывает
+/// следующий и текущий [`discover_functions_cancellable`] этого потока.
+pub fn install_cancel(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    DISCOVERY_CANCEL.with(|slot| *slot.borrow_mut() = Some(flag));
+}
+
+/// Снять флаг отмены — обход на этом потоке больше не прерывается.
+pub fn clear_cancel() {
+    DISCOVERY_CANCEL.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn progress_stage(stage: u8) {

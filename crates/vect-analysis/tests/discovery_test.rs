@@ -603,3 +603,67 @@ fn an_untrusted_seed_must_look_like_a_function_a_trusted_one_need_not() {
     let found = discover_functions_checked(&code, &dis, &[good, junk], &[], &[]);
     assert_eq!(found, vec![good, junk]);
 }
+
+/// UI-C-14: флаг отмены, поднятый посреди обхода, прерывает его с
+/// `DiscoveryCancelled` — без частичного результата; снятый флаг — полный
+/// список, как у `discover_functions`. Флаг поднимает сам источник кода
+/// после N чтений: детерминированно, без второго потока.
+#[test]
+fn a_flag_raised_mid_walk_cancels_discovery_and_a_cleared_one_does_not() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vect_analysis::{
+        DiscoveryCancelled, clear_cancel, discover_functions_cancellable, install_cancel,
+    };
+
+    // Цепочка из 300 функций: f_i: call f_{i+1}; ret.
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut labels: Vec<CodeLabel> = (0..300).map(|_| a.create_label()).collect();
+    for i in 0..300 {
+        a.set_label(&mut labels[i]).expect("label");
+        if i + 1 < 300 {
+            a.call(labels[i + 1]).expect("call");
+        }
+        a.ret().expect("ret");
+    }
+    let bytes = a.assemble(ORIGIN).expect("encodes");
+
+    struct Tripwire {
+        inner: Slice,
+        reads: AtomicUsize,
+        after: usize,
+        flag: Arc<AtomicBool>,
+    }
+    impl CodeSource for Tripwire {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) == self.after {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+            self.inner.bytes_at(addr, len)
+        }
+        fn is_executable(&self, addr: u64) -> bool {
+            self.inner.is_executable(addr)
+        }
+    }
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let full =
+        discover_functions(&Slice { base: ORIGIN, bytes: bytes.clone() }, &dis, &[ORIGIN], &[]);
+    assert_eq!(full.len(), 300);
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let code = Tripwire {
+        inner: Slice { base: ORIGIN, bytes: bytes.clone() },
+        reads: AtomicUsize::new(0),
+        after: 200,
+        flag: flag.clone(),
+    };
+    install_cancel(flag);
+    let cancelled = discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]);
+    clear_cancel();
+    assert_eq!(cancelled, Err(DiscoveryCancelled));
+
+    // Без флага на потоке — полный список.
+    let code = Slice { base: ORIGIN, bytes };
+    assert_eq!(discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]), Ok(full));
+}
