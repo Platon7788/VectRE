@@ -20,8 +20,13 @@ impl DumpFile {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path =
-            std::env::temp_dir().join(format!("vect-image-test-{}-{n}.dmp", std::process::id()));
+        // Счётчик вдобавок к времени: тесты идут параллельно, а часы Windows
+        // грубее наносекунды — два фикстура с одним именем перезаписывали
+        // друг друга (флейки на соседних тестах).
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("vect-image-test-{}-{n}-{seq}.dmp", std::process::id()));
         std::fs::write(&path, bytes).expect("write dump fixture");
         DumpFile(path)
     }
