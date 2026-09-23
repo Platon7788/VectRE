@@ -43,7 +43,7 @@
 //! не ту, что была до него; исполнитель присваивает версиям вызова синтетику
 //! по адресу, а стек двигает этой операцией — без таблицы, она уже в SSA.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use vect_ir::{
     BlockId, BlockIr, Cfg, Location, Op, OpCode, Operand, Origin, Phi, RegisterLayout, Space,
@@ -179,6 +179,28 @@ struct Builder<'a> {
     /// Снятие аргументов вызываемым по адресу вызова — сверх ширины
     /// указателя (см. [`build_ssa_with_purges`]).
     purges: &'a FxHashMap<u64, u32>,
+    /// φ, чьи аргументы сейчас собираются (`Frame::Operands`): каскад
+    /// удаления тривиальных φ их не трогает (ANA-6).
+    phi_in_progress: FxHashSet<ValueId>,
+    /// Переиспользуемые буферы `run_frames`.
+    scratch_frames: Vec<Frame>,
+    scratch_results: Vec<ValueId>,
+    scratch_pending: FxHashSet<(BlockId, Varnode)>,
+}
+
+/// Кадр развёрнутой рекурсии `readVariable` / `addPhiOperands` (ANA-4).
+#[derive(Clone, Copy)]
+enum Frame {
+    /// Прочитать `slot` в `block`; результат — на стек результатов.
+    Read { block: BlockId, slot: Varnode },
+    /// Результат чтения у единственного предшественника (на вершине стека
+    /// результатов) — записать и в `block`.
+    WriteBack { block: BlockId, slot: Varnode },
+    /// Аргументы φ по предшественникам: `next` — индекс следующего
+    /// предшественника; при `next > 0` на вершине стека результатов —
+    /// аргумент от предшественника `next - 1`. `write_back` — записать итог
+    /// в `current_def` блока (чтение), или нет (запечатывание).
+    Operands { block: BlockId, slot: Varnode, phi: ValueId, next: usize, write_back: bool },
 }
 
 impl<'a> Builder<'a> {
@@ -246,6 +268,10 @@ impl<'a> Builder<'a> {
             volatile,
             bits: func.bits,
             purges,
+            phi_in_progress: FxHashSet::default(),
+            scratch_frames: Vec::new(),
+            scratch_results: Vec::new(),
+            scratch_pending: FxHashSet::default(),
         }
     }
 
@@ -255,63 +281,199 @@ impl<'a> Builder<'a> {
         self.current_def[block.index()].insert(slot, v);
     }
 
+    /// `readVariable` бумаги — без рекурсии (ANA-4).
+    ///
+    /// Рекурсивный вариант уходит в глубину на длину цепочки блоков: чтение
+    /// слота, не тронутого с входа, идёт через предшественников до самого
+    /// входа, и на ста тысячах блоков это переполнение стека — аварийное
+    /// завершение процесса, а не паника. Здесь рекурсия развёрнута в явный
+    /// стек кадров [`Frame`] и стек результатов; порядок действий — ровно
+    /// тот же, что у рекурсии (значения заводятся в том же порядке, и
+    /// нумерация SSA не меняется).
     fn read_variable(&mut self, block: BlockId, slot: Varnode) -> ValueId {
+        // Быстрый путь — слот уже определён в блоке: без кадров.
         if let Some(&v) = self.current_def[block.index()].get(&slot) {
             let v = self.resolve(v);
             self.write_variable(block, slot, v);
             return v;
         }
-        self.read_variable_recursive(block, slot)
+        self.run_frames(Frame::Read { block, slot })
     }
 
-    fn read_variable_recursive(&mut self, block: BlockId, slot: Varnode) -> ValueId {
-        let preds = self.ssa.block(block).preds.clone();
-        let v = if !self.sealed[block.index()] {
-            let phi = self.new_phi(block, slot);
-            self.incomplete[block.index()].push((slot, phi));
-            phi
-        } else if preds.is_empty() {
-            // Вход функции — или недостижимый блок.
-            self.entry_value(slot)
-        } else if preds.len() == 1 {
-            self.read_variable(preds[0], slot)
-        } else {
-            let phi = self.new_phi(block, slot);
-            // Записать до обхода предшественников: цикл вернётся сюда и
-            // прочитает эту же φ, а не заведёт вторую.
-            self.write_variable(block, slot, phi);
-            self.add_phi_operands(block, slot, phi)
-        };
-        self.write_variable(block, slot, v);
-        v
+    /// `addPhiOperands` бумаги для φ, заведённой до запечатывания блока:
+    /// результат (сама φ или её замена) вызывающему не нужен.
+    fn add_phi_operands(&mut self, block: BlockId, slot: Varnode, phi: ValueId) {
+        self.phi_in_progress.insert(phi);
+        self.run_frames(Frame::Operands { block, slot, phi, next: 0, write_back: false });
     }
 
-    fn add_phi_operands(&mut self, block: BlockId, slot: Varnode, phi: ValueId) -> ValueId {
-        let preds = self.ssa.block(block).preds.clone();
-        for p in preds {
-            let arg = self.read_variable(p, slot);
-            self.phi_mut(block, phi).expect("φ ещё в блоке").args.push((p, arg));
-            self.note_phi_use(arg, block, phi);
+    /// Исполнить кадр `root` и всё, что он породит; вернуть его результат.
+    fn run_frames(&mut self, root: Frame) -> ValueId {
+        // Буферы — из построителя: `run_frames` не реентерабелен (ни
+        // каскад, ни `entry_value` чтений не запускают), и чтение на каждый
+        // операнд не должно стоить трёх выделений.
+        let mut frames = std::mem::take(&mut self.scratch_frames);
+        let mut results = std::mem::take(&mut self.scratch_results);
+        // Блоки с единственным предшественником, чьё чтение ещё ждёт ответа
+        // (`WriteBack` на стеке). Повторный вход в такой блок — цикл из
+        // блоков с одним предшественником, в котором слот нигде не
+        // определён: до него не дойти от входа, значение не определено ни
+        // на одном пути — это значение слота на входе, как у φ без
+        // настоящих аргументов. Рекурсия бумаги здесь не останавливалась.
+        let mut pending = std::mem::take(&mut self.scratch_pending);
+        frames.clear();
+        results.clear();
+        pending.clear();
+        frames.push(root);
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Read { block, slot } => {
+                    if let Some(&v) = self.current_def[block.index()].get(&slot) {
+                        let v = self.resolve(v);
+                        self.write_variable(block, slot, v);
+                        results.push(v);
+                        continue;
+                    }
+                    if pending.contains(&(block, slot)) {
+                        let v = self.entry_value(slot);
+                        results.push(v);
+                        continue;
+                    }
+                    let n_preds = self.ssa.block(block).preds.len();
+                    if !self.sealed[block.index()] {
+                        let phi = self.new_phi(block, slot);
+                        self.incomplete[block.index()].push((slot, phi));
+                        self.write_variable(block, slot, phi);
+                        results.push(phi);
+                    } else if n_preds == 0 {
+                        // Вход функции — или недостижимый блок.
+                        let v = self.entry_value(slot);
+                        self.write_variable(block, slot, v);
+                        results.push(v);
+                    } else if n_preds == 1 {
+                        let pred = self.ssa.block(block).preds[0];
+                        pending.insert((block, slot));
+                        frames.push(Frame::WriteBack { block, slot });
+                        frames.push(Frame::Read { block: pred, slot });
+                    } else {
+                        let phi = self.new_phi(block, slot);
+                        // Записать до обхода предшественников: цикл вернётся
+                        // сюда и прочитает эту же φ, а не заведёт вторую.
+                        self.write_variable(block, slot, phi);
+                        self.phi_in_progress.insert(phi);
+                        frames.push(Frame::Operands {
+                            block,
+                            slot,
+                            phi,
+                            next: 0,
+                            write_back: true,
+                        });
+                    }
+                }
+                Frame::WriteBack { block, slot } => {
+                    pending.remove(&(block, slot));
+                    let v = *results.last().expect("кадр чтения оставил результат");
+                    self.write_variable(block, slot, v);
+                }
+                Frame::Operands { block, slot, phi, next, write_back } => {
+                    if next > 0 {
+                        let arg = results.pop().expect("кадр чтения оставил результат");
+                        let pred = self.ssa.block(block).preds[next - 1];
+                        // ANA-6: φ в процессе заполнения каскад не удаляет
+                        // (`phi_in_progress`), так что она на месте; но и
+                        // если нет — аргумент удалённой φ просто не нужен.
+                        if let Some(p) = self.phi_mut(block, phi) {
+                            p.args.push((pred, arg));
+                            self.note_phi_use(arg, block, phi);
+                        }
+                    }
+                    if let Some(&pred) = self.ssa.block(block).preds.get(next) {
+                        frames.push(Frame::Operands {
+                            block,
+                            slot,
+                            phi,
+                            next: next + 1,
+                            write_back,
+                        });
+                        frames.push(Frame::Read { block: pred, slot });
+                    } else {
+                        self.phi_in_progress.remove(&phi);
+                        let v = self.try_remove_trivial_phi(block, phi);
+                        if write_back {
+                            self.write_variable(block, slot, v);
+                        }
+                        results.push(v);
+                    }
+                }
+            }
         }
-        self.try_remove_trivial_phi(block, phi)
+        debug_assert_eq!(results.len(), 1, "один корневой кадр — один результат");
+        let v = results.pop().expect("корневой кадр оставил результат");
+        self.scratch_frames = frames;
+        self.scratch_results = results;
+        self.scratch_pending = pending;
+        v
     }
 
     /// φ, все аргументы которой — она сама или одно и то же значение,
     /// заменяется этим значением. Если после замены тривиальной стала
     /// другая φ, читавшая эту, — и она тоже.
+    ///
+    /// Каскад — явным стеком, в том же порядке, что у рекурсии бумаги
+    /// (прямой обход: пользователь и весь его каскад — раньше следующего
+    /// пользователя). φ, чьи аргументы ещё собираются (`phi_in_progress`),
+    /// каскад не трогает (ANA-6): по неполному списку аргументов она может
+    /// выглядеть тривиальной, а вызывающий ещё допишет в неё аргументы.
+    /// Её проверит сам вызывающий, когда список будет полон.
     fn try_remove_trivial_phi(&mut self, block: BlockId, phi: ValueId) -> ValueId {
-        let Some(p) = self.phi_ref(block, phi) else {
-            // Уже удалена вложенным вызовом — как пользователь другой
-            // тривиальной φ.
+        let Some(same) = self.remove_if_trivial(block, phi, &mut Vec::new()) else {
+            // Не тривиальна — или уже удалена раньше.
             return self.resolve(phi);
         };
+        // `same` может быть одной из этих же φ — и уже удалённой каскадом:
+        // φ₁ = φ(φ₂, φ₂) заменяется на φ₂, а φ₂ = φ(φ₁, x) после замены
+        // становится φ(φ₂, x) и уходит вслед за ней. Вернуть φ₂ значило бы
+        // отдать вызывающему значение, которого больше нет.
+        self.resolve(same)
+    }
+
+    /// Удалить `phi`, если она тривиальна, и прогнать каскад по её
+    /// пользователям. `Some(same)` — чем она заменена.
+    fn remove_if_trivial(
+        &mut self,
+        block: BlockId,
+        phi: ValueId,
+        stack: &mut Vec<(BlockId, ValueId)>,
+    ) -> Option<ValueId> {
+        let first = self.remove_one_trivial(block, phi, stack)?;
+        while let Some((ub, u)) = stack.pop() {
+            if self.phi_in_progress.contains(&u) {
+                continue;
+            }
+            self.remove_one_trivial(ub, u, stack);
+        }
+        Some(first)
+    }
+
+    /// Один шаг каскада: если `phi` ещё в блоке и тривиальна — заменить и
+    /// удалить её, а её пользователей положить на `stack` (в обратном
+    /// порядке, чтобы первый снялся первым).
+    fn remove_one_trivial(
+        &mut self,
+        block: BlockId,
+        phi: ValueId,
+        stack: &mut Vec<(BlockId, ValueId)>,
+    ) -> Option<ValueId> {
+        // Уже удалена вложенным шагом — как пользователь другой
+        // тривиальной φ.
+        let p = self.phi_ref(block, phi)?;
         let mut same: Option<ValueId> = None;
         for &(_, arg) in &p.args {
             if Some(arg) == same || arg == phi {
                 continue;
             }
             if same.is_some() {
-                return phi;
+                return None;
             }
             same = Some(arg);
         }
@@ -323,16 +485,8 @@ impl<'a> Builder<'a> {
         };
         let users = self.replace_uses(phi, same);
         self.remove_phi(block, phi, same);
-        for (ub, u) in users {
-            if u != phi {
-                self.try_remove_trivial_phi(ub, u);
-            }
-        }
-        // `same` может быть одной из этих же φ — и уже удалённой каскадом:
-        // φ₁ = φ(φ₂, φ₂) заменяется на φ₂, а φ₂ = φ(φ₁, x) после замены
-        // становится φ(φ₂, x) и уходит вслед за ней. Вернуть φ₂ значило бы
-        // отдать вызывающему значение, которого больше нет.
-        self.resolve(same)
+        stack.extend(users.into_iter().rev().filter(|&(_, u)| u != phi));
+        Some(same)
     }
 
     // ── Запечатывание ────────────────────────────────────────────────────
