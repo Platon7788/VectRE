@@ -172,3 +172,39 @@ fn an_unreachable_cycle_of_single_predecessor_blocks_reads_the_entry_value() {
     let vect_ir::Operand::Value(v) = add.inputs[0] else { panic!("rax is a value") };
     assert_eq!(ssa.values[v.index()].origin, Origin::Entry);
 }
+
+/// Цикл, где тело лежит по адресу раньше заголовка (MSVC: `jmp` на условие
+/// внизу): `E → H`, `H → b`, `b → H`, `H → X`. `rax` пишет только `E`.
+/// Чтение `rax` в `b` (при сборе `live_out_candidates`) идёт `b → H`, а из
+/// `H` — назад в `b`: цепочка упирается в φ заголовка, и она тривиальна —
+/// в цикле `rax` не меняется. Ранняя версия развёрнутой рекурсии принимала
+/// повторный вход в `b` за цикл без определений и подставляла значение на
+/// входе функции — φ(v, entry) вместо v (расхождения ssa-census на lua).
+#[test]
+fn a_loop_body_placed_before_its_header_keeps_the_value_from_before_the_loop() {
+    let mut cb = CfgBuilder::new(0x1000);
+    let e = cb.add_block(0x1000, 0x1001);
+    let b = cb.add_block(0x1001, 0x1002);
+    let h = cb.add_block(0x1002, 0x1003);
+    let x = cb.add_block(0x1003, 0x1004);
+    cb.add_edge(e, h);
+    cb.add_edge(h, b);
+    cb.add_edge(h, x);
+    cb.add_edge(b, h);
+    let cfg = cb.build();
+    let lifted = func_of(&cfg, &[vec![(RAX, RCX)], vec![], vec![], vec![]]);
+    let ssa = build_ssa(&lifted, &cfg, &X86Lifter::new(64).layout()).expect("builds");
+    assert_eq!(ssa.validate(), Ok(()));
+    let rax_phis = ssa
+        .blocks
+        .iter()
+        .flat_map(|blk| &blk.phis)
+        .filter(|p| ssa.values[p.output.index()].location == vect_ir::Location::Slot(RAX))
+        .count();
+    assert_eq!(rax_phis, 0, "rax is not changed in the loop");
+    for blk in &ssa.blocks {
+        if let Some(&(_, v)) = blk.live_out_candidates.iter().find(|(s, _)| *s == RAX) {
+            assert_eq!(ssa.values[v.index()].origin, Origin::Op, "block {:?}", blk.id);
+        }
+    }
+}

@@ -185,7 +185,7 @@ struct Builder<'a> {
     /// Переиспользуемые буферы `run_frames`.
     scratch_frames: Vec<Frame>,
     scratch_results: Vec<ValueId>,
-    scratch_pending: FxHashSet<(BlockId, Varnode)>,
+    scratch_pending: FxHashMap<(BlockId, Varnode), u64>,
 }
 
 /// Кадр развёрнутой рекурсии `readVariable` / `addPhiOperands` (ANA-4).
@@ -271,7 +271,7 @@ impl<'a> Builder<'a> {
             phi_in_progress: FxHashSet::default(),
             scratch_frames: Vec::new(),
             scratch_results: Vec::new(),
-            scratch_pending: FxHashSet::default(),
+            scratch_pending: FxHashMap::default(),
         }
     }
 
@@ -315,15 +315,23 @@ impl<'a> Builder<'a> {
         let mut frames = std::mem::take(&mut self.scratch_frames);
         let mut results = std::mem::take(&mut self.scratch_results);
         // Блоки с единственным предшественником, чьё чтение ещё ждёт ответа
-        // (`WriteBack` на стеке). Повторный вход в такой блок — цикл из
-        // блоков с одним предшественником, в котором слот нигде не
-        // определён: до него не дойти от входа, значение не определено ни
-        // на одном пути — это значение слота на входе, как у φ без
-        // настоящих аргументов. Рекурсия бумаги здесь не останавливалась.
+        // (`WriteBack` на стеке), с «эпохой» — числом φ со многими
+        // предшественниками, заведённых к моменту входа. Повторный вход в
+        // такой блок в той же эпохе — цикл из одних блоков с одним
+        // предшественником, в котором слот нигде не определён: рекурсия
+        // бумаги здесь не останавливалась. До такого цикла не дойти от
+        // входа, значение не определено ни на одном пути — это значение слота
+        // на входе, как у φ без настоящих аргументов. Если же с тех пор
+        // заведена φ, цепочка упрётся в неё (её блок уже в `current_def`), и
+        // повторный вход — обычное чтение, как у рекурсии.
         let mut pending = std::mem::take(&mut self.scratch_pending);
+        let mut epoch = 0u64;
         frames.clear();
         results.clear();
         pending.clear();
+        if matches!(root, Frame::Operands { .. }) {
+            epoch += 1;
+        }
         frames.push(root);
         while let Some(frame) = frames.pop() {
             match frame {
@@ -334,7 +342,7 @@ impl<'a> Builder<'a> {
                         results.push(v);
                         continue;
                     }
-                    if pending.contains(&(block, slot)) {
+                    if pending.get(&(block, slot)) == Some(&epoch) {
                         let v = self.entry_value(slot);
                         results.push(v);
                         continue;
@@ -352,7 +360,7 @@ impl<'a> Builder<'a> {
                         results.push(v);
                     } else if n_preds == 1 {
                         let pred = self.ssa.block(block).preds[0];
-                        pending.insert((block, slot));
+                        pending.insert((block, slot), epoch);
                         frames.push(Frame::WriteBack { block, slot });
                         frames.push(Frame::Read { block: pred, slot });
                     } else {
@@ -361,6 +369,7 @@ impl<'a> Builder<'a> {
                         // сюда и прочитает эту же φ, а не заведёт вторую.
                         self.write_variable(block, slot, phi);
                         self.phi_in_progress.insert(phi);
+                        epoch += 1;
                         frames.push(Frame::Operands {
                             block,
                             slot,
