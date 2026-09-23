@@ -625,13 +625,30 @@ const MAX_NON_POINTER_RUN: usize = 8;
 /// значения — жёсткая метка конца, а не встроенное целое. Пример —
 /// `_except_handler4`-scopetable, начинающийся с `-2`. Без этого чека
 /// обход прошёл бы через часового и «нашёл» середины функций, на
-/// которые указывают следующие слоты.
-fn is_sentinel_word(value: u64, ptr: usize) -> bool {
+/// которые указывают следующие слоты. Зовётся только для значения, которое
+/// в образе не отображено (указатель в образ проверяется раньше).
+///
+/// ANA-10: «старший бит — конец» верно, только пока сам образ живёт в
+/// нижней половине (userspace). У драйвера x64 (`0xFFFFF800…`) и у x86-образа
+/// над `0x8000_0000` (ядро, `/LARGEADDRESSAWARE` с `/3GB`) старший бит есть у
+/// всех адресов — и у указателя в соседний модуль, которого в образе нет: по
+/// старому правилу таблица такого образа обрывалась на первом же внешнем
+/// указателе. Там концом служит только маленькое отрицательное число (`-1`,
+/// `-2`, … до `-0x10000`), а прочее неотображённое — как любой
+/// не-указатель (счётчик [`MAX_NON_POINTER_RUN`]). Где живёт образ, говорит
+/// адрес самой таблицы (`anchor`): он в образе.
+fn is_sentinel_word(value: u64, ptr: usize, anchor: u64) -> bool {
     let bits = ptr * 8;
-    // Знаковый бит установлен — код userspace таких адресов не образует
-    // ни на x86 (>= 0x8000_0000 — ядро), ни на x64 (>= 0x8000_…_0000 —
-    // канонично только в верхней половине, где userspace не живёт).
-    value >> (bits - 1) == 1
+    let high = |v: u64| v >> (bits - 1) == 1;
+    if high(anchor) {
+        let all_ones = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        value >= all_ones - 0xFFFF && value <= all_ones
+    } else {
+        // Знаковый бит установлен — код userspace таких адресов не образует
+        // ни на x86 (>= 0x8000_0000 — ядро), ни на x64 (>= 0x8000_…_0000 —
+        // канонично только в верхней половине, где userspace не живёт).
+        high(value)
+    }
 }
 
 /// Пройти таблицу указателей от `anchor`: слот за слотом шириной `ptr`,
@@ -665,7 +682,7 @@ pub(crate) fn pointer_table(
             }
         } else if value != 0 && code.bytes_at(value, 1).is_some() {
             non_pointers = 0;
-        } else if is_sentinel_word(value, ptr) {
+        } else if is_sentinel_word(value, ptr, anchor) {
             break;
         } else {
             non_pointers += 1;
@@ -1024,6 +1041,39 @@ mod tests {
             found.contains(&f(1)) && found.contains(&f(2)),
             "методы за size/align не найдены: {found:x?}"
         );
+    }
+
+    /// ANA-10: драйвер x64 живёт в верхней половине (`0xFFFFF800…`), и у
+    /// указателя в соседний модуль (которого в образе нет) тоже старший бит.
+    /// Раньше такой слот считался «часовым» и обрывал таблицу — методы за ним
+    /// не находились. `-2` (scopetable) по-прежнему конец.
+    #[test]
+    fn a_kernel_table_goes_past_a_pointer_into_another_module_but_stops_at_minus_two() {
+        const KCODE: u64 = 0xFFFF_F800_0000_1000;
+        const KDATA: u64 = 0xFFFF_F800_0000_3000;
+        const OTHER_MODULE: u64 = 0xFFFF_F802_1234_5678;
+        // entry: mov rax, imm64 (KDATA); ret; затем f, g, h: mov eax,7; ret.
+        let mut code = vec![0x48, 0xB8];
+        code.extend_from_slice(&KDATA.to_le_bytes());
+        code.push(0xC3);
+        let f = |k: u64| KCODE + 11 + k * 6;
+        for _ in 0..3 {
+            code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]);
+        }
+        let mut data = Vec::new();
+        for v in [f(0), OTHER_MODULE, f(1), u64::MAX - 1, f(2)] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mem = Memory { code: (KCODE, code), data: (KDATA, data) };
+        let dis = Disassembler::new(64).expect("valid bitness");
+        let mut walked = FxHashSet::default();
+        let mut out = Vec::new();
+        pointer_table(&mem, &dis, 8, KDATA, &mut walked, &mut out);
+        assert_eq!(out, vec![f(0), f(1)], "{out:x?}");
+        // Образ в нижней половине — правило прежнее: старший бит — конец.
+        assert!(is_sentinel_word(0x8000_0000, 4, 0x40_3000));
+        assert!(!is_sentinel_word(0x8000_0000, 4, 0x8040_3000));
+        assert!(is_sentinel_word(0xFFFF_FFFE, 4, 0x8040_3000));
     }
 
     #[test]
