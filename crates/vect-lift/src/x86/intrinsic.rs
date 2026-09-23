@@ -225,6 +225,34 @@ fn flags_in(mask: u32, m: Mnemonic) -> Result<Vec<Varnode>, LiftError> {
     Ok(out)
 }
 
+thread_local! {
+    /// Фабрика iced держит буферы регистров и памяти; новая на каждый
+    /// интринсик — две аллокации на инструкцию (LIFT-2). Своя на поток:
+    /// лифтер `Sync`, а фабрика — изменяемое состояние.
+    static INFO_FACTORY: std::cell::RefCell<InstructionInfoFactory> =
+        std::cell::RefCell::new(InstructionInfoFactory::new());
+}
+
+/// Доступ к операндам инструкции — всё, что лифту интринсика нужно от
+/// `InstructionInfo`, скопированное из общей фабрики потока.
+struct OpAccesses([OpAccess; OpAccesses::MAX]);
+
+impl OpAccesses {
+    /// Операндов у инструкции iced — не больше пяти.
+    const MAX: usize = 5;
+
+    fn of(insn: &Instruction) -> Self {
+        INFO_FACTORY.with_borrow_mut(|factory| {
+            let info = factory.info(insn);
+            Self(std::array::from_fn(|i| info.op_access(i as u32)))
+        })
+    }
+
+    fn op_access(&self, operand: u32) -> OpAccess {
+        self.0.get(operand as usize).copied().unwrap_or(OpAccess::None)
+    }
+}
+
 fn unsupported_operand(insn: &Instruction, index: u32) -> LiftError {
     LiftError::UnsupportedOperand { mnemonic: format!("{:?}", insn.mnemonic()), index }
 }
@@ -248,8 +276,7 @@ impl super::X86Lifter {
         let m = insn.mnemonic();
         let mut e = Emitter::new(out, insn.ip());
         let id = IntrinsicId(insn.code() as u32);
-        let mut factory = InstructionInfoFactory::new();
-        let info = factory.info(insn);
+        let info = OpAccesses::of(insn);
 
         let (implicit_ins, implicit_outs) = implicit(m);
         let mut inputs: Vec<Varnode> = Vec::new();
