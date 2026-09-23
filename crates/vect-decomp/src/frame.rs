@@ -601,11 +601,11 @@ fn call_sites(
                 .find(|o| o.code == OpCode::Store && o.addr == op.addr)
                 .and_then(|o| value_in(o, 0))
                 .and_then(|a| rel_of(rel, a).known())
-                .map(|x| x + ptr);
+                .and_then(|x| x.checked_add(ptr));
             let pop = pop_after(ssa, abi, &b.ops, i);
             let purge = pop
                 .and_then(|p| pop_constant(ssa, defs, &b.ops[p]))
-                .map_or(0, |c| u32::try_from(c - ptr).unwrap_or(0));
+                .map_or(0, |c| c.checked_sub(ptr).and_then(|d| u32::try_from(d).ok()).unwrap_or(0));
             let cleanup = match (abi.bits, pop) {
                 (32, Some(p)) => cleanup_after(ssa, abi, rel, defs, &b.ops, p),
                 _ => 0,
@@ -766,7 +766,14 @@ fn exits(
                 .map_or(Rel::Bottom, |v| rel_of(rel, v));
             returns.push((op.addr, after));
             match (before, after) {
-                (Rel::Known(bef), Rel::Known(aft)) => match u32::try_from(aft - bef - ptr) {
+                // Смещения SP — входные данные (`add rsp, K` с любым K): разность
+                // без переполнения, иначе шаг не известен (DEC-18).
+                (Rel::Known(bef), Rel::Known(aft)) => match aft
+                    .checked_sub(bef)
+                    .and_then(|d| d.checked_sub(ptr))
+                    .ok_or(())
+                    .and_then(|d| u32::try_from(d).map_err(|_| ()))
+                {
                     Ok(p) => {
                         // `sub rsp, 8; ret` / `push rbx; ret`: шаг известен,
                         // но выход не сойдётся — причина нужна здесь, иначе
@@ -985,11 +992,11 @@ fn slots(
     accesses.sort_by_key(|a| (a.offset, a.size));
     let mut building: Vec<Building> = Vec::new();
     for a in accesses {
-        let end = a.offset + i64::from(a.size);
+        let end = a.offset.saturating_add(i64::from(a.size));
         match building.last_mut() {
             // Пересечение по байтам — тот же слот; соседство — нет.
-            Some(last) if a.offset < last.slot.offset + i64::from(last.slot.size) => {
-                let last_end = last.slot.offset + i64::from(last.slot.size);
+            Some(last) if a.offset < last.slot.offset.saturating_add(i64::from(last.slot.size)) => {
+                let last_end = last.slot.offset.saturating_add(i64::from(last.slot.size));
                 last.slot.size = (end.max(last_end) - last.slot.offset) as u32;
                 last.slot.indexed |= a.indexed;
                 if a.write {
@@ -1134,7 +1141,10 @@ fn is_global_load(ssa: &SsaFunc, defs: &[Option<(usize, usize)>], v: ValueId) ->
 /// вызова (R13, задача 5b).
 fn outgoing_area(c: &CallSite, abi: &Abi) -> std::ops::Range<i64> {
     match c.sp {
-        Some(x) => (x + abi.shadow)..(x + abi.shadow + 8 * i64::from(abi.ptr)).min(0),
+        Some(x) => {
+            let lo = x.saturating_add(abi.shadow);
+            lo..lo.saturating_add(8 * i64::from(abi.ptr)).min(0)
+        }
         None => 0..0,
     }
 }

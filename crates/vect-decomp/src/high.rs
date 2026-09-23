@@ -376,6 +376,10 @@ pub fn build_high(
 ) -> Partial<HighFunc> {
     let mut b = Builder::new(ssa, frame, abi, self_sig, callees, budget);
     b.build();
+    // Истина для `while (1)`, что строит структурирование: в конце арены,
+    // чтобы первая ненулевая константа функции (её и печатают) не сдвинулась
+    // (DEC-16: раньше без неё условием цикла становилось чужое `cond`).
+    b.intern(ExprKind::Const { value: 1, size: 1 });
     let high = HighFunc {
         exprs: b.exprs,
         vars: b.vars,
@@ -1185,7 +1189,10 @@ fn place_from_loc(frame: &Frame, abi: &Abi, at: u64, loc: ParamLoc) -> ArgPlace 
         ParamLoc::Reg(r) => ArgPlace::Reg(r),
         ParamLoc::Stack { offset } => {
             match frame.calls.iter().find(|c| c.at == at).and_then(|c| c.sp) {
-                Some(sp) => ArgPlace::Frame { offset: sp - i64::from(abi.ptr) + offset },
+                Some(sp) => sp
+                    .checked_sub(i64::from(abi.ptr))
+                    .and_then(|x| x.checked_add(offset))
+                    .map_or(ArgPlace::Unknown, |offset| ArgPlace::Frame { offset }),
                 None => ArgPlace::Unknown,
             }
         }
@@ -1209,7 +1216,16 @@ fn place_from_placed(frame: &Frame, abi: &Abi, at: u64, index: usize, kind: Valu
     };
     let ptr = i64::from(abi.ptr);
     let base = if abi.bits == 64 { 4 } else { 0 };
-    ArgPlace::Frame { offset: sp + abi.shadow + ptr * (index as i64 - base) }
+    // Смещение SP — вход: без переполнения, иначе место неизвестно (DEC-18).
+    let Some(offset) = i64::try_from(index)
+        .ok()
+        .and_then(|i| i.checked_sub(base))
+        .and_then(|i| i.checked_mul(ptr))
+        .and_then(|d| sp.checked_add(abi.shadow)?.checked_add(d))
+    else {
+        return ArgPlace::Unknown;
+    };
+    ArgPlace::Frame { offset }
 }
 
 fn operand_at_place(

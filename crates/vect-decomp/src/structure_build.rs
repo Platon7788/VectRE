@@ -57,6 +57,10 @@ pub fn deopt_jump_thread(high: &HighFunc) -> HighFunc {
 
 /// Deopt §4.1.2: одинаковые `Return` не схлопываются в общий хвост, если это
 /// вводит неприводимость. Предпочесть два `Return`.
+///
+/// **Тождество**: High не переписывается — построитель сам не сливает
+/// одинаковые `Return` (каждый блок структурируется своим регионом), так что
+/// переписывать нечего. Функция остаётся точкой входа для тестов 2′ (DEC-22).
 pub fn deopt_tail_merge(high: &HighFunc) -> HighFunc {
     high.clone()
 }
@@ -64,6 +68,9 @@ pub fn deopt_tail_merge(high: &HighFunc) -> HighFunc {
 /// Deopt §4.1.4: дерево `cmp`/`jcc` с общим значением — группировка в
 /// [`Region::Switch`], не перепись High (ветвление High остаётся двоичным).
 /// Смысл на 2′ не меняется.
+///
+/// **Тождество**: группировку делает построитель (`discover_cmp_switch`) в
+/// дереве регионов; High здесь не меняется (DEC-22).
 pub fn deopt_cmp_tree(high: &HighFunc) -> HighFunc {
     high.clone()
 }
@@ -568,6 +575,8 @@ struct Builder<'a> {
     var_defs: std::cell::OnceCell<VarDefs>,
     /// Индекс SSA для чтения таблиц `switch` — лениво.
     ssa_view: std::cell::OnceCell<SsaView<'a>>,
+    /// [`Self::ktrue`] — лениво.
+    ktrue: std::cell::OnceCell<Option<ExprId>>,
 }
 
 impl<'a> Builder<'a> {
@@ -614,6 +623,7 @@ impl<'a> Builder<'a> {
             depth_capped: false,
             var_defs: std::cell::OnceCell::new(),
             ssa_view: std::cell::OnceCell::new(),
+            ktrue: std::cell::OnceCell::new(),
         }
     }
 
@@ -693,8 +703,13 @@ impl<'a> Builder<'a> {
         rid
     }
 
+    /// Истина для `while (1)`: первая ненулевая константа арены — один раз
+    /// на функцию, а не проход по всей арене на каждый цикл (DEC-16).
+    /// [`crate::build_high`] кладёт в арену `Const 1`, так что у построенного
+    /// High ответ есть всегда; `None` — только у собранного руками без единой
+    /// ненулевой константы.
     fn ktrue(&self) -> Option<ExprId> {
-        nonzero_const(self.high)
+        *self.ktrue.get_or_init(|| nonzero_const(self.high))
     }
 
     fn in_loop(&self, li: usize, id: BlockId) -> bool {
@@ -2271,9 +2286,10 @@ fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
         }
     }
     let mut out = FxHashMap::default();
-    if g.neighbors(vexit).next().is_none()
-        && high.blocks.iter().all(|b| !overlay.succs(b.id).is_empty())
-    {
+    // Ни одного выхода (в `vexit` не ведёт ни одно ребро): постдоминаторов
+    // нет. `g.neighbors(vexit)` здесь проверять бессмысленно — у `vexit`
+    // только входящие рёбра (DEC-22).
+    if high.blocks.iter().all(|b| !overlay.succs(b.id).is_empty()) {
         return out;
     }
     let pdoms = simple_fast(Reversed(&g), vexit);
@@ -2508,7 +2524,7 @@ fn coalesce_arms_prefixed(
         if let Some(last) = groups.last_mut()
             && last.0 == b
             && last.2 == idx
-            && last.1.last().is_some_and(|p| *p + 1 == v)
+            && last.1.last().is_some_and(|p| p.checked_add(1) == Some(v))
         {
             last.1.push(v);
             continue;
@@ -2551,7 +2567,7 @@ fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
     for (v, addr) in pairs {
         if let Some(last) = groups.last_mut()
             && last.0 == addr
-            && last.1.last().is_some_and(|p| *p + 1 == v)
+            && last.1.last().is_some_and(|p| p.checked_add(1) == Some(v))
         {
             last.1.push(v);
             continue;
@@ -2583,7 +2599,7 @@ fn coalesce_missing(mut pairs: Vec<(i64, u64)>) -> Vec<(SwitchArm, u64)> {
 fn arm_from_vals(vals: &[i64]) -> SwitchArm {
     match vals {
         [v] => SwitchArm::Dense(*v),
-        xs if xs.len() > 1 && xs.windows(2).all(|w| w[1] == w[0] + 1) => {
+        xs if xs.len() > 1 && xs.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) => {
             SwitchArm::Range { lo: xs[0], hi: *xs.last().unwrap() }
         }
         xs => SwitchArm::Cluster(xs.to_vec()),

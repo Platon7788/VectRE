@@ -143,12 +143,11 @@ impl Abi {
     /// в этом корпусе — `__vectorcall` вне области B1), 32 — общий регистровый
     /// набор x86, из которого `Convention` выбирает, что аргумент, а что нет.
     ///
-    /// # Panics
-    ///
-    /// На `bits` вне `{32, 64}` — как `queries::disassembler`: разобранный
-    /// образ уже отдал одно из двух, и что-то третье здесь — ошибка вызова,
-    /// а не данных, которую лучше поймать паникой, чем тихо продолжить.
+    /// `bits` вне `{32, 64}` — ошибка вызова (разобранный образ отдаёт одно
+    /// из двух): в отладочной сборке `debug_assert` её ловит, в выпуске —
+    /// набор x86, а не аварийный останов процесса по чужой ошибке (ENG-10).
     pub fn for_bits(bits: u32) -> Abi {
+        debug_assert!(bits == 32 || bits == 64, "unsupported bitness: {bits} (expected 32 or 64)");
         match bits {
             64 => Abi {
                 bits: 64,
@@ -164,7 +163,7 @@ impl Abi {
                 shadow: 32,
                 nonvolatile: &WIN64_NONVOLATILE,
             },
-            32 => Abi {
+            _ => Abi {
                 bits: 32,
                 ptr: 4,
                 sp: RSP,
@@ -178,7 +177,6 @@ impl Abi {
                 shadow: 0,
                 nonvolatile: &X86_NONVOLATILE,
             },
-            other => panic!("unsupported bitness: {other} (expected 32 or 64)"),
         }
     }
 

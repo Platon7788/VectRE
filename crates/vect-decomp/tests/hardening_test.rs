@@ -422,3 +422,28 @@ fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
     assert!(!c.text.contains("__opaque"), "{}", c.text);
     assert!(c.text.contains("((void (*)())(*(uint64_t *)(5368717312)))(a0);"), "{}", c.text);
 }
+
+/// DEC-16: функция без единой ненулевой константы (`L: jmp L`) — `while (1)`
+/// с настоящей истиной, а не чужое условие вместо неё: `build_high` кладёт
+/// `Const 1` в арену.
+#[test]
+fn an_infinite_loop_without_constants_gets_a_true_condition() {
+    let ssa = build(64, |a| {
+        let mut l = a.create_label();
+        a.set_label(&mut l)?;
+        a.jmp(l)
+    });
+    let abi = Abi::for_bits(64);
+    let p = build_high(&ssa, &Frame::empty(), &abi, &Signature::bottom(&abi), &[], budget());
+    let st = build_structure(&p.value, Some(&ssa), None, budget());
+    let cond = st.value.regions.iter().find_map(|r| match r {
+        Region::While { cond, .. } => Some(*cond),
+        _ => None,
+    });
+    let cond = cond.expect("while");
+    assert!(
+        matches!(p.value.expr(cond), ExprKind::Const { value, .. } if *value != 0),
+        "{:?}",
+        p.value.expr(cond)
+    );
+}
