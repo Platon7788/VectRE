@@ -86,3 +86,15 @@ fn garbage_and_truncated_pdb_are_errors_not_panics() {
         assert!(TypeStore::from_pdb(&whole[..cut]).is_err(), "cut at {cut}");
     }
 }
+
+/// TYP-1: один и тот же PDB — одна и та же арена: те же `TypeId`, тот же
+/// выбор полного определения среди одноимённых. На `HashMap` порядок обхода
+/// TPI менялся от экземпляра к экземпляру, и с ним — нумерация.
+#[test]
+fn the_same_pdb_builds_the_same_store_every_time() {
+    let pdb = corpus_pdb("lua-x64-O2.pdb");
+    let first = TypeStore::from_pdb(&pdb).unwrap();
+    for _ in 0..4 {
+        assert!(TypeStore::from_pdb(&pdb).unwrap() == first, "TypeStore differs between builds");
+    }
+}

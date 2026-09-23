@@ -3,7 +3,7 @@
 //! Один проход строит [`TypeFinder`], второй материализует примитивы, на которые
 //! ссылаются поля и указатели. Незнакомый LF_* — [`TpiRec::Unknown`], не ошибка.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use pdb2::{
@@ -46,10 +46,15 @@ pub enum TpiRec {
 }
 
 /// Граф TPI: индекс → запись. Примитивы, на которые есть ссылки, тоже здесь.
+///
+/// `BTreeMap`, не `HashMap` (TYP-1): обход идёт по возрастанию индекса, и
+/// всё, что строится обходом (`TypeStore::from_tpi`: выбор полного
+/// определения среди одноимённых, номера `TypeId`), одинаково от запуска к
+/// запуску — у `HashMap` с `RandomState` порядок менялся каждый раз.
 #[derive(Clone, Debug)]
 pub struct TpiGraph {
     ptr_width: u16,
-    records: HashMap<u32, TpiRec>,
+    records: BTreeMap<u32, TpiRec>,
 }
 
 impl TpiGraph {
@@ -63,7 +68,7 @@ impl TpiGraph {
         self.records.get(&idx)
     }
 
-    /// Все пары (индекс, запись). Порядок не фиксирован.
+    /// Все пары (индекс, запись) по возрастанию индекса.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &TpiRec)> {
         self.records.iter().map(|(k, v)| (*k, v))
     }
@@ -80,7 +85,7 @@ pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
     let type_info = pdb.type_information()?;
     let mut finder = type_info.finder();
     let mut types = type_info.iter();
-    let mut records: HashMap<u32, TpiRec> = HashMap::new();
+    let mut records: BTreeMap<u32, TpiRec> = BTreeMap::new();
     while let Some(item) = types.next()? {
         finder.update(&types);
         let idx = item.index().0;
@@ -92,24 +97,24 @@ pub fn pdb_tpi(pdb_bytes: &[u8]) -> Result<TpiGraph, SymbolsError> {
     }
 
     // Поля и указатели ссылаются на примитивы, которых в потоке нет.
-    for _ in 0..64 {
-        let mut missing = Vec::new();
-        for rec in records.values() {
-            push_refs(rec, &mut missing);
+    // SYM-2: список работ, а не 64 полных прохода по всем записям: ссылки
+    // собираются один раз, а дальше — только у добавленных записей. Каждый
+    // индекс добавляется не больше одного раза, так что цикл конечен и без
+    // потолка на глубину.
+    let mut work: Vec<u32> = Vec::new();
+    for rec in records.values() {
+        push_refs(rec, &mut work);
+    }
+    while let Some(idx) = work.pop() {
+        if records.contains_key(&idx) {
+            continue;
         }
-        missing.sort_unstable();
-        missing.dedup();
-        missing.retain(|i| !records.contains_key(i));
-        if missing.is_empty() {
-            break;
-        }
-        for idx in missing {
-            let rec = match finder.find(TypeIndex(idx)).and_then(|t| t.parse()) {
-                Ok(data) => rec_from_data(idx, data, &finder, ptr_width),
-                Err(_) => TpiRec::Unknown { size: 0 },
-            };
-            records.insert(idx, rec);
-        }
+        let rec = match finder.find(TypeIndex(idx)).and_then(|t| t.parse()) {
+            Ok(data) => rec_from_data(idx, data, &finder, ptr_width),
+            Err(_) => TpiRec::Unknown { size: 0 },
+        };
+        push_refs(&rec, &mut work);
+        records.insert(idx, rec);
     }
 
     Ok(TpiGraph { ptr_width, records })

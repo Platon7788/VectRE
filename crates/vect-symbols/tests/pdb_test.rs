@@ -274,3 +274,20 @@ fn stdcall_and_fastcall_of_conv_are_the_near_std_and_near_fast_codes() {
         ]
     );
 }
+
+/// SYM-1: база у самого потолка `u64` — процедуры, чей адрес за ним, не
+/// функции образа и пропускаются; раньше `image_base + rva` паниковал в
+/// debug и заворачивался в release.
+#[test]
+fn a_base_near_the_top_of_the_address_space_skips_what_overflows() {
+    let pdb = corpus_pdb("cond-x64-Od.pdb");
+    let base = u64::MAX - 0x1000;
+    let functions = pdb_functions(&pdb, base).unwrap();
+    assert!(functions.iter().all(|f| f.addr >= base), "{functions:?}");
+    let publics = pdb_public_functions(&pdb, base).unwrap();
+    assert!(publics.iter().all(|f| f.addr >= base));
+    let signatures = pdb_signatures(&pdb, base).unwrap();
+    assert!(signatures.iter().all(|s| s.addr >= base));
+    // Та же база, что обычно, — те же функции, что до правки.
+    assert!(!pdb_functions(&pdb, BASE).unwrap().is_empty());
+}

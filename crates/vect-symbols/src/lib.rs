@@ -122,12 +122,14 @@ pub enum SymbolsError {
 /// Адрес — `image_base + RVA` через карту адресов PDB; отсортировано по
 /// адресу, дубли (одна функция, упомянутая дважды) сняты.
 pub fn pdb_functions(pdb_bytes: &[u8], image_base: u64) -> Result<Vec<PdbFunction>, SymbolsError> {
-    let mut out: Vec<PdbFunction> = Vec::new();
-    for module in pdb_modules(pdb_bytes, image_base)? {
-        out.extend(module.functions);
-    }
+    // SYM-2: PDB открывается и карта адресов строится один раз — и для
+    // модулей, и для глобального потока.
     let mut pdb = PDB::open(Cursor::new(pdb_bytes))?;
     let map = pdb.address_map()?;
+    let mut out: Vec<PdbFunction> = Vec::new();
+    for module in modules_of(&mut pdb, &map, image_base)? {
+        out.extend(module.functions);
+    }
     let globals = pdb.global_symbols()?;
     collect_procedures(globals.iter(), &map, image_base, &mut out)?;
     dedup_sorted(&mut out);
@@ -139,13 +141,22 @@ pub fn pdb_functions(pdb_bytes: &[u8], image_base: u64) -> Result<Vec<PdbFunctio
 pub fn pdb_modules(pdb_bytes: &[u8], image_base: u64) -> Result<Vec<PdbModule>, SymbolsError> {
     let mut pdb = PDB::open(Cursor::new(pdb_bytes))?;
     let map = pdb.address_map()?;
+    modules_of(&mut pdb, &map, image_base)
+}
+
+/// [`pdb_modules`] над уже открытым PDB и готовой картой адресов.
+fn modules_of<'s, S: pdb2::Source<'s> + 's>(
+    pdb: &mut PDB<'s, S>,
+    map: &pdb2::AddressMap<'_>,
+    image_base: u64,
+) -> Result<Vec<PdbModule>, SymbolsError> {
     let dbi = pdb.debug_information()?;
     let mut modules = dbi.modules()?;
     let mut out = Vec::new();
     while let Some(module) = modules.next()? {
         let mut functions = Vec::new();
         if let Some(info) = pdb.module_info(&module)? {
-            collect_procedures(info.symbols()?, &map, image_base, &mut functions)?;
+            collect_procedures(info.symbols()?, map, image_base, &mut functions)?;
         }
         dedup_sorted(&mut functions);
         out.push(PdbModule {
@@ -171,11 +182,10 @@ fn collect_procedures(
         // Процедура вне карты адресов (секция 0 — отброшенный ICF код) — не
         // функция образа.
         let Some(rva) = p.offset.to_rva(map) else { continue };
-        out.push(PdbFunction {
-            addr: image_base + u64::from(rva.0),
-            len: p.len,
-            name: p.name.to_string().into_owned(),
-        });
+        // SYM-1: база — из образа и ничем не ограничена; адрес за потолком
+        // `u64` — не функция образа (в debug `+` здесь паниковал).
+        let Some(addr) = image_base.checked_add(u64::from(rva.0)) else { continue };
+        out.push(PdbFunction { addr, len: p.len, name: p.name.to_string().into_owned() });
     }
     Ok(())
 }
@@ -204,11 +214,9 @@ pub fn pdb_public_functions(
             continue;
         }
         let Some(rva) = p.offset.to_rva(&map) else { continue };
-        out.push(PdbFunction {
-            addr: image_base + u64::from(rva.0),
-            len: 0,
-            name: p.name.to_string().into_owned(),
-        });
+        // SYM-1: см. `collect_procedures`.
+        let Some(addr) = image_base.checked_add(u64::from(rva.0)) else { continue };
+        out.push(PdbFunction { addr, len: 0, name: p.name.to_string().into_owned() });
     }
     dedup_sorted(&mut out);
     Ok(out)
@@ -290,8 +298,10 @@ fn collect_signatures(
         else {
             continue;
         };
+        // SYM-1: см. `collect_procedures`.
+        let Some(addr) = image_base.checked_add(u64::from(rva.0)) else { continue };
         out.push(PdbSignature {
-            addr: image_base + u64::from(rva.0),
+            addr,
             name: p.name.to_string().into_owned(),
             convention,
             args,
