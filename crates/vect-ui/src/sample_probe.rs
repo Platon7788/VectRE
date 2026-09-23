@@ -19,12 +19,18 @@ pub struct VersionInfo {
 }
 
 /// One PE/minidump section for the left-stack table.
+///
+/// `executable` — из characteristic'ов секции PE (IMAGE_SCN_MEM_EXECUTE),
+/// нужен для B9b «Make function here», чтобы отбросить P на data-адресе
+/// без дорогой перепробы. Для минидампов, где `sections()` парсится
+/// иначе, поле выставляется по эвристике: `.text*` — да, остальное — нет.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionInfo {
     pub name: String,
     /// Virtual address (preferred base + RVA).
     pub start: u64,
     pub end: u64,
+    pub executable: bool,
 }
 
 /// Primary facts for the open-sample modal (pre-functions).
@@ -109,7 +115,12 @@ fn probe_minidump(
         sections: image
             .sections()
             .iter()
-            .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
+            .map(|s| SectionInfo {
+                name: s.name.clone(),
+                start: s.start,
+                end: s.end,
+                executable: s.executable,
+            })
             .collect(),
         pdb,
         version: VersionInfo::default(),
@@ -148,12 +159,25 @@ fn probe_pe(
             Ok(image) => image
                 .sections()
                 .iter()
-                .map(|s| SectionInfo { name: s.name.clone(), start: s.start, end: s.end })
+                .map(|s| SectionInfo {
+                    name: s.name.clone(),
+                    start: s.start,
+                    end: s.end,
+                    executable: s.executable,
+                })
                 .collect(),
             Err(_) => info
                 .section_names
                 .into_iter()
-                .map(|name| SectionInfo { name, start: 0, end: 0 })
+                .map(|name| SectionInfo {
+                    // Fallback без разбора образа: адресов у нас нет
+                    // → `executable` роли не играет (B9b проверит по
+                    // диапазону, а диапазон нулевой — не пройдёт).
+                    executable: name.starts_with(".text"),
+                    name,
+                    start: 0,
+                    end: 0,
+                })
                 .collect(),
         },
         pdb,

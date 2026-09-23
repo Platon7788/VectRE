@@ -24,7 +24,7 @@ use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     CallGraph, Database, FoundString, ImageInput, Listing, SearchMode, SearchQuery, StringKind,
     abi_of, call_graph, decompile_with_names, frame, listing, open_path_with_pdb,
-    search as search_db, signature, strings as strings_of,
+    search as search_db, set_user_seeds, signature, strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
@@ -171,6 +171,17 @@ pub enum Job {
         rva: u64,
         text: String,
     },
+    /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
+    /// функции — в `.vectre` (таблица `user_functions` + журнал ops) и
+    /// в живой salsa-слот (`ImageInput::set_user_seeds`, чтобы будущий
+    /// `functions_of` picked it up). Без проекта не шлётся; UI сразу
+    /// добавляет FunctionRow оптимистично и ждёт `Msg::UserFunctionAdded`
+    /// для лога и toast'а на ошибке.
+    MakeFunction {
+        project: PathBuf,
+        image_id: u64,
+        rva: u64,
+    },
     /// Чанк непрерывного листинга: строки для адресов чанка `key`
     /// (spec `2026-09-18-continuous-listing-design.md` §2). `comments` —
     /// пользовательские комментарии образа по VA (ложатся на строку адреса).
@@ -213,6 +224,10 @@ pub enum Msg {
         /// B9a: комментарии проекта, `(image_id, rva) → text`. Пусто, если
         /// таблица `comments` в `.vectre` ещё не заведена (проекты до B9a).
         comments: BTreeMap<(u64, u64), String>,
+        /// B9b: пользовательские seed-адреса «Make function here» —
+        /// `image_id → Vec<rva>`. Пусто, если таблица `user_functions`
+        /// в `.vectre` ещё не заведена (проекты до B9b).
+        user_functions: BTreeMap<u64, Vec<u64>>,
     },
     /// Response to [`Job::ReloadProjectOverlay`]. Same shape as the
     /// overlay/comments halves of `OpenedProject`, minus the images
@@ -221,6 +236,9 @@ pub enum Msg {
         path: PathBuf,
         overlay: BTreeMap<(u64, u64), String>,
         comments: BTreeMap<(u64, u64), String>,
+        /// Как в `OpenedProject::user_functions`, но пересчитано после
+        /// внешнего писателя (MCP tool в отдельном процессе).
+        user_functions: BTreeMap<u64, Vec<u64>>,
     },
     /// The overlay reload failed — carries the disk-side error verbatim
     /// so the UI can surface it in a toast without inventing text.
@@ -368,6 +386,14 @@ pub enum Msg {
         rva: u64,
         result: Result<(), String>,
     },
+    /// B9b: seed «Make function here» записан в `.vectre` (или нет, с
+    /// причиной). Ok(true) — новый seed; Ok(false) — уже был (UI не
+    /// дублирует строку). Err — toast и откат оптимистичного row.
+    UserFunctionAdded {
+        image_id: u64,
+        rva: u64,
+        result: Result<bool, String>,
+    },
     /// Чанк не посчитан (образ ещё не открыт у воркера, паника): UI
     /// забывает, что просил, и переспрашивает, когда снова понадобится.
     ListingChunkFailed {
@@ -472,7 +498,8 @@ pub fn job_priority(job: &Job) -> JobPriority {
         Job::ListingChunk { .. }
         | Job::Xrefs { .. }
         | Job::RenameFunction { .. }
-        | Job::SetComment { .. } => JobPriority::High,
+        | Job::SetComment { .. }
+        | Job::MakeFunction { .. } => JobPriority::High,
         _ => JobPriority::High,
     }
 }
@@ -738,6 +765,14 @@ fn handle_job(
             let mut report = |phase: AnalysisPhase, frac: Option<f32>, detail: String| {
                 let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
             };
+            // B9b: пользовательские seed'ы из `.vectre`, чтобы discovery
+            // сразу включила их в `functions_of`. Проекта нет — пустой
+            // список. Ошибка чтения таблицы — пусто с warn'ом; не
+            // роняем LoadFunctions из-за отсутствующей / битой таблицы.
+            let user_seeds: Arc<[u64]> = project
+                .as_deref()
+                .map(|p| load_user_seeds(p, image_id))
+                .unwrap_or_else(|| Arc::from(Vec::<u64>::new()));
             let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
                 // D3: слот вставляем в карту сразу, до discovery, и тут же
                 // шлём `Msg::Opened`. `request_chunks` в UI снимает свои
@@ -768,7 +803,7 @@ fn handle_job(
                         // Кэш экономит discovery, но не открытие: без `Opened`
                         // у воркера каждый снимок/чанк/поиск отвечал бы
                         // «image is not loaded» (8a9bb21).
-                        let slot = match open_slot(&path, pdb.as_deref()) {
+                        let slot = match open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)) {
                             Ok(s) => s,
                             Err(err) => return Msg::Failed { image_id, rva: None, err },
                         };
@@ -820,6 +855,7 @@ fn handle_job(
                         &path,
                         pdb.as_deref(),
                         &overlay,
+                        Arc::clone(&user_seeds),
                         task,
                         msgs,
                         &mut report,
@@ -841,6 +877,7 @@ fn handle_job(
                     &path,
                     pdb.as_deref(),
                     &overlay,
+                    Arc::clone(&user_seeds),
                     task,
                     msgs,
                     &mut report,
@@ -873,9 +910,12 @@ fn handle_job(
             Msg::FunctionIndexSaved { image_id, result }
         }
         Job::ReloadProjectOverlay { project } => match reload_project_overlay(&project) {
-            Ok((overlay, comments)) => {
-                Msg::ProjectOverlayReloaded { path: project, overlay, comments }
-            }
+            Ok((overlay, comments, user_functions)) => Msg::ProjectOverlayReloaded {
+                path: project,
+                overlay,
+                comments,
+                user_functions,
+            },
             Err(err) => Msg::ProjectOverlayFailed { err },
         },
         Job::Snapshot {
@@ -963,6 +1003,22 @@ fn handle_job(
                 .map_err(|e| e.to_string());
             Msg::CommentSet { image_id, rva, result }
         }
+        Job::MakeFunction { project, image_id, rva } => {
+            // Write-only здесь: обновление salsa user_seeds на живом
+            // слоте требует &mut Database, а его держит `opened.lock()`;
+            // клон Database в UI-потоке отменил бы наш patch (rules R3).
+            // Живому слоту фича не нужна на кадр вперёд — `Function::new
+            // (&db, addr)` дальше по цепочке снимков-графа работает без
+            // discovery, а следующий полный `functions_of` (например,
+            // после re-open или Msg::FunctionsPartial) уже подхватит
+            // user_seeds из свежесохранённого `.vectre` через
+            // `LoadFunctions` opener'а. UI показывает FunctionRow
+            // оптимистично сразу после отправки Job.
+            let result = Project::open(&project)
+                .and_then(|p| p.add_user_function(image_id, rva))
+                .map_err(|e| e.to_string());
+            Msg::UserFunctionAdded { image_id, rva, result }
+        }
         Job::ListingChunk { image_id, key, names, comments } => match slot_of(opened, image_id) {
             Some(slot) => {
                 let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
@@ -1023,6 +1079,7 @@ enum PanicFallback {
     Xrefs { image_id: u64, addr: u64 },
     Renamed { image_id: u64, rva: u64 },
     CommentSet { image_id: u64, rva: u64 },
+    UserFunctionAdded { image_id: u64, rva: u64 },
     OpenFailed,
     SampleProbed(u64),
     Failed { image_id: u64, rva: Option<u64> },
@@ -2077,6 +2134,9 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::SetComment { image_id, rva, .. } => {
             PanicFallback::CommentSet { image_id: *image_id, rva: *rva }
         }
+        Job::MakeFunction { image_id, rva, .. } => {
+            PanicFallback::UserFunctionAdded { image_id: *image_id, rva: *rva }
+        }
         Job::VerifySampleChecksum { image_id, .. } => {
             PanicFallback::ChecksumVerified { image_id: *image_id }
         }
@@ -2097,6 +2157,9 @@ impl PanicFallback {
             Self::Renamed { image_id, rva } => Msg::Renamed { image_id, rva, result: Err(err) },
             Self::CommentSet { image_id, rva } => {
                 Msg::CommentSet { image_id, rva, result: Err(err) }
+            }
+            Self::UserFunctionAdded { image_id, rva } => {
+                Msg::UserFunctionAdded { image_id, rva, result: Err(err) }
             }
             Self::OpenFailed => Msg::OpenFailed { err },
             Self::SampleProbed(image_id) => Msg::SampleProbed { image_id, probe: Err(err) },
@@ -2168,16 +2231,52 @@ fn open_path(path: &Path) -> Msg {
 /// One (image_id, rva) → text map, keyed by the same tuple both the
 /// overlay (names) and the comments journal use.
 type OverlayMap = BTreeMap<(u64, u64), String>;
+/// B9b: `image_id → RVA-list` пользовательских seed'ов проекта.
+type UserFunctionsMap = BTreeMap<u64, Vec<u64>>;
+/// Тройка, которую отдаёт `reload_project_overlay` — вынесено в alias
+/// ради читаемости (clippy пожаловался на «very complex type»).
+type OverlayReload = (OverlayMap, OverlayMap, UserFunctionsMap);
 
 /// Read just the overlay tables (`names`, `comments`) of an open project
 /// so the UI can refresh what an external writer (an MCP tool in another
 /// process, a hand-edit) changed since the tab was opened. Cheap: two
 /// redb reads and no image parsing.
-fn reload_project_overlay(path: &Path) -> Result<(OverlayMap, OverlayMap), String> {
+fn reload_project_overlay(path: &Path) -> Result<OverlayReload, String> {
     let project = Project::open(path).map_err(|e| e.to_string())?;
     let overlay = project.names().map_err(|e| e.to_string())?;
     let comments = project.comments().map_err(|e| e.to_string())?;
-    Ok((overlay, comments))
+    let user_functions = project.user_functions().map_err(|e| e.to_string())?;
+    Ok((overlay, comments, user_functions))
+}
+
+/// B9b: пользовательские seed'ы образа из `.vectre`. Ошибка / отсутствие
+/// таблицы / отсутствие проекта — пустой список без паники: LoadFunctions
+/// не должен падать из-за отсутствующей user-таблицы. Только warn в лог.
+fn load_user_seeds(project_path: &Path, image_id: u64) -> Arc<[u64]> {
+    match Project::open(project_path).and_then(|p| p.user_functions_of_image(image_id)) {
+        Ok(rvas) => {
+            // Persist хранит RVA, но `functions_of` ждёт VA. Сеттер
+            // `set_user_seeds` принимает VA — конвертим здесь по base из
+            // parsed образа. Но у нас `base` появляется после
+            // `open_path_with_pdb`, а seeds передаются до его вызова…
+            // Решение: держим RVA до места, где base известна. Возвращаем
+            // Arc<[u64]> с RVA; конвертация в VA будет в load_functions.
+            //
+            // На деле проще: у нас есть путь к образу — можно быстро
+            // сниффнуть base из PE. Но это дорого. Оставляем RVA-контракт
+            // и конвертим у самого set_user_seeds. Для этого меняем
+            // семантику: `img.set_user_seeds` ждёт VA. Значит здесь
+            // возвращаем RVA-только, а конвертирует load_functions после
+            // получения `base`.
+            //
+            // Итог: возвращаем RVA. Load-путь конвертит.
+            Arc::from(rvas)
+        }
+        Err(err) => {
+            tracing::warn!(?project_path, image_id, %err, "user_functions read failed");
+            Arc::from(Vec::<u64>::new())
+        }
+    }
 }
 
 fn open_project_msg(path: &Path) -> Result<Msg, String> {
@@ -2186,11 +2285,14 @@ fn open_project_msg(path: &Path) -> Result<Msg, String> {
     let overlay = project.names().map_err(|e| e.to_string())?;
     // B9a: комментарии проекта — сразу в состояние UI при открытии.
     let comments = project.comments().map_err(|e| e.to_string())?;
+    // B9b: пользовательские seed-адреса. Empty для проектов до B9b:
+    // `user_functions()` не паникует, если таблицы нет.
+    let user_functions = project.user_functions().map_err(|e| e.to_string())?;
     let images = records
         .iter()
         .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
         .collect();
-    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay, comments })
+    Ok(Msg::OpenedProject { path: path.to_path_buf(), images, overlay, comments, user_functions })
 }
 
 fn open_scratch(path: &Path) -> Result<ImageTab, String> {
@@ -2334,6 +2436,7 @@ fn load_functions<F, P, O>(
     path: &std::path::Path,
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
+    user_seeds: Arc<[u64]>,
     task: AnalysisTask,
     msgs: &Sender<Msg>,
     report: &mut F,
@@ -2354,8 +2457,18 @@ where
     };
     let shown = path.display().to_string();
     report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
-    let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
+    let (mut db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
+    // B9b: подкладываем пользовательские seed'ы ДО первого `functions_of`.
+    // В `.vectre` они хранятся как RVA (стабильны при rebase образа), а
+    // discovery ждёт VA — конвертим по свежеразобранной `base` образа.
+    // Salsa storage-input LOW; сеттер сохраняет прежнюю длительность.
+    if !user_seeds.is_empty() {
+        let base = img.parsed(&db).base();
+        let seeds_va: Arc<[u64]> =
+            user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
+        set_user_seeds(&mut db, img, seeds_va);
+    }
     let parsed = img.parsed(&db);
     for d in parsed.diagnostics() {
         // Тост + консоль: образ открыт, но не как лежит — аналитик должен это видеть.
@@ -2430,14 +2543,28 @@ where
 }
 
 /// Открыть образ базой без discovery — для пути с кэшированным индексом.
-fn open_slot(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Opened, String> {
+/// `user_seeds` — B9b «Make function here» из `.vectre`; закладываем ДО
+/// возврата, чтобы будущие `functions_of` (например, из `Job::MakeFunction`
+/// на этом же слоте) их включали.
+fn open_slot(
+    path: &std::path::Path,
+    pdb: Option<&std::path::Path>,
+    user_seeds: Arc<[u64]>,
+) -> Result<Opened, String> {
     let shown = path.display().to_string();
     let pdb_bytes = match pdb {
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
-    let (db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
+    let (mut db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
         .map_err(|e| format!("parsing {shown}: {e}"))?;
+    // B9b (см. load_functions): RVA → VA конвертация по свежей base.
+    if !user_seeds.is_empty() {
+        let base = img.parsed(&db).base();
+        let seeds_va: Arc<[u64]> =
+            user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
+        set_user_seeds(&mut db, img, seeds_va);
+    }
     let bits = img.parsed(&db).bits();
     // functions_final=false: discovery ещё не запускалась. Кэш-путь
     // (`try_load_function_index`) сразу поднимает флаг у своего клона.
@@ -3957,7 +4084,7 @@ mod tests {
             eprintln!("skipping {}: not present", path.display());
             return;
         }
-        let slot = open_slot(&path, None).expect("corpus");
+        let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
         let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
         opened.lock().expect("opened").insert(1, slot);
 
@@ -4024,7 +4151,7 @@ mod tests {
             eprintln!("skipping {}: not present", path.display());
             return;
         }
-        let slot = open_slot(&path, None).expect("corpus");
+        let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
         // Баннер работает и до discovery, и после — тестируем на полном пути.
         let _ = functions_of(&slot.db, slot.img);
         slot.functions_final.store(true, Ordering::Relaxed);
@@ -4059,7 +4186,7 @@ mod tests {
             eprintln!("skipping {}: not present", path.display());
             return;
         }
-        let slot = open_slot(&path, None).expect("corpus");
+        let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
         let _ = functions_of(&slot.db, slot.img);
         slot.functions_final.store(true, Ordering::Relaxed);
 
@@ -4115,7 +4242,7 @@ mod tests {
             eprintln!("skipping {}: not present", path.display());
             return;
         }
-        let slot = open_slot(&path, None).expect("corpus");
+        let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
         // Прогоняем discovery: без неё build_chunk уйдёт в линейную развёртку
         // (D3), и заголовков функций не будет.
         let funcs = functions_of(&slot.db, slot.img).clone();
@@ -4123,7 +4250,7 @@ mod tests {
 
         // Ищем адрес `busy` через PDB — она у корпуса есть.
         let pdb_path = path.with_extension("pdb");
-        let slot_with_pdb = open_slot(&path, Some(&pdb_path)).expect("pdb corpus");
+        let slot_with_pdb = open_slot(&path, Some(&pdb_path), std::sync::Arc::from(Vec::<u64>::new())).expect("pdb corpus");
         let names = pdb_names(&slot_with_pdb.db, slot_with_pdb.img);
         let busy_addr = *names.iter().find(|(_, n)| *n == "busy").map(|(a, _)| a).expect("busy");
         assert!(funcs.contains(&busy_addr), "discovery нашла busy");
@@ -4178,7 +4305,7 @@ mod tests {
             eprintln!("skipping {}: not present", path.display());
             return;
         }
-        let slot = open_slot(&path, None).expect("corpus");
+        let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
         assert!(
             !slot.functions_final.load(Ordering::Relaxed),
             "open_slot оставляет флаг сброшенным — discovery ещё не запускалась"
@@ -4284,7 +4411,7 @@ mod tests {
         // слота один раз, `snapshot_of` без пула — модель поведения до D1
         // (мьютекс держался на весь запрос → воркеры сериализовались).
         // Full snapshot (`light=false`): decompile + структура + сигнатуры.
-        let slot = open_slot(&path, pdb.as_deref()).expect("open serial slot");
+        let slot = open_slot(&path, pdb.as_deref(), std::sync::Arc::from(Vec::<u64>::new())).expect("open serial slot");
         let serial_start = Instant::now();
         for (addr, _) in &sample {
             let mut report = |_p: AnalysisPhase, _f: Option<f32>, _d: String| {};

@@ -85,6 +85,10 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     // `discover_functions` больше не авто-сеет из `bounds`, поэтому этот
     // extend теперь обязателен.
     seeds.extend(image.function_bounds().iter().filter(|b| b.parent.is_none()).map(|b| b.start));
+    // B9b: пользовательские семена «Make function here». В исполняемых
+    // секциях (defense-in-depth: битый `.vectre` не должен уронить
+    // discovery на чтении данных); дедуп берёт на себя `discover_functions`.
+    seeds.extend(img.user_seeds(db).iter().copied().filter(|&addr| image.is_executable(addr)));
     let dis = disassembler(image.bits());
     discover_functions(&PageSource::new(db, img), &dis, &seeds, function_bounds(db, img))
 }

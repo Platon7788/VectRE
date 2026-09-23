@@ -65,6 +65,12 @@ impl ToastState {
         self.items.is_empty()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, tokens: &Tokens) {
         let now = Instant::now();
         self.items.retain(|t| t.until > now);

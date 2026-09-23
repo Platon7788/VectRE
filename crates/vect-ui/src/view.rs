@@ -897,6 +897,68 @@ impl ViewState {
         self.touch_functions(image_id);
     }
 
+    /// B9b «Make function here» (P в IDA): добавить пользовательскую
+    /// строку в таблицу Функций образа оптимистично, до подтверждения от
+    /// воркера. Идемпотентно: если строка с таким `rva` уже есть,
+    /// возвращает `false` (UI показывает подсказку «уже функция»).
+    ///
+    /// Ни discovery, ни snapshot не трогаются: `functions_of` подхватит
+    /// seed при следующем открытии образа через `Job::LoadFunctions` —
+    /// воркер вычитал user_functions из `.vectre` и подложил в salsa
+    /// input `user_seeds` до первого запроса. Сейчас строка живёт
+    /// только в UI, но пользователь видит её сразу.
+    #[must_use]
+    pub fn add_user_function_row(&mut self, image_id: u64, addr: u64) -> bool {
+        let base = match self.image_base(image_id) {
+            Some(b) => b,
+            None => return false,
+        };
+        let bits = self.tab_bits(image_id).unwrap_or(64);
+        let rva = rva_of(addr, base);
+        let rows = self
+            .functions
+            .entry(image_id)
+            .or_insert_with(|| LoadState::Ready(Vec::new()));
+        let LoadState::Ready(rows) = rows else {
+            // Loading / Failed — таблицы нет, вставлять некуда.
+            return false;
+        };
+        if rows.iter().any(|r| r.addr == addr) {
+            return false;
+        }
+        // Дефолтное «sub_ADDR» — как в IDA до присвоения имени. Overlay
+        // с этим адресом (user rename до make-function; редкий кейс)
+        // побеждает.
+        let overlay = self.overlay.get(&(image_id, rva)).map(String::as_str);
+        let export = None;
+        let pdb = None;
+        let mut row = FunctionRow::folded(addr, base, overlay, export, pdb);
+        row.bits = bits;
+        // Держим таблицу отсортированной по адресу — таблица Функций
+        // ожидает это (иначе бинпоиск / сортировка виджета съедет).
+        let pos = rows.partition_point(|r| r.addr < addr);
+        rows.insert(pos, row);
+        self.touch_map();
+        self.touch_functions(image_id);
+        true
+    }
+
+    /// Откат `add_user_function_row` — снимает строку с этим addr, если
+    /// её там и правда добавили. Используется на `Msg::UserFunctionAdded
+    /// { Err }`, когда persist в `.vectre` не удался.
+    pub fn remove_user_function_row(&mut self, image_id: u64, addr: u64) -> bool {
+        let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id) else {
+            return false;
+        };
+        let Some(pos) = rows.iter().position(|r| r.addr == addr) else {
+            return false;
+        };
+        rows.remove(pos);
+        self.touch_map();
+        self.touch_functions(image_id);
+        true
+    }
+
     /// Частичный список (discovery ещё идёт): строки показываются, функция
     /// выбирается, но снимки не запрашиваются до [`set_functions`](Self::set_functions).
     pub fn set_functions_partial(&mut self, image_id: u64, rows: Vec<FunctionRow>) {

@@ -27,6 +27,12 @@ const OVERLAY_V1: TableDefinition<u64, &str> = TableDefinition::new("overlay");
 /// `text = ""` в OPS-журнале означает удаление (в самой таблице удалённых
 /// записей нет: `remove` очищает ключ).
 const COMMENTS: TableDefinition<(u64, u64), &str> = TableDefinition::new("comments");
+/// (image_id, rva) → () — пользовательский seed «Make function here» (B9b,
+/// P в IDA). Значение — единица без смысла (redb не любит `()`),
+/// присутствие ключа = «этот адрес пользователь пометил началом функции».
+/// Undo восстанавливает предыдущее наличие: `new = "1"` — seed добавлен,
+/// `new = "0"` — снят; `old` в такой же кодировке.
+const USER_FUNCTIONS: TableDefinition<(u64, u64), u8> = TableDefinition::new("user_functions");
 /// seq → (kind, image_id, rva, old, new). Append-only журнал; undo берёт last.
 type OpRow = (&'static str, u64, u64, Option<&'static str>, &'static str);
 type OpRowV1 = (&'static str, u64, Option<&'static str>, &'static str);
@@ -43,6 +49,10 @@ const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
 const KIND_RENAME: &str = "rename";
 const KIND_COMMENT: &str = "comment";
+/// OPS-kind для «Make function» / «Remove user function» (B9b).
+/// `new = "1"` — добавлено, `new = "0"` — снято; `old` в той же кодировке
+/// (либо `None`, если seed раньше не отмечался).
+const KIND_USER_FUNC: &str = "user_func";
 const MINIDUMP_MAGIC: &[u8] = b"MDMP";
 const PE_MAGIC: &[u8] = b"MZ";
 
@@ -493,6 +503,85 @@ impl Project {
         Ok(out)
     }
 
+    /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
+    /// функции. Одна write-транзакция: append op + upsert в
+    /// `user_functions`. Повторный вызов на том же ключе — no-op с точки
+    /// зрения состояния таблицы, но op всё равно записан (undo вернёт
+    /// прошлое присутствие; для UI это позволяет toggle-семантику).
+    ///
+    /// Возвращает `Ok(true)`, если seed действительно был добавлен
+    /// (раньше отсутствовал), `Ok(false)`, если уже был. UI использует
+    /// это чтобы не двоить строку в таблице Функций.
+    pub fn add_user_function(&self, image_id: u64, rva: u64) -> Result<bool, Error> {
+        self.set_user_function(image_id, rva, true)
+    }
+
+    /// Обратная операция: снять пользовательский seed. `Ok(true)`, если
+    /// присутствовал и удалён; `Ok(false)`, если и так не было.
+    pub fn remove_user_function(&self, image_id: u64, rva: u64) -> Result<bool, Error> {
+        self.set_user_function(image_id, rva, false)
+    }
+
+    fn set_user_function(&self, image_id: u64, rva: u64, present: bool) -> Result<bool, Error> {
+        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let changed;
+        {
+            let mut table = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
+            let key = (image_id, rva);
+            let was_present = table.get(key).map_err(Error::from_redb)?.is_some();
+            changed = was_present != present;
+            let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
+            let seq = match ops.last().map_err(Error::from_redb)? {
+                Some((k, _)) => k
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::NotAVectre("op seq overflow".into()))?,
+                None => 1,
+            };
+            // `old` = предыдущее присутствие («1» / «0»); удобно в
+            // одной ячейке `&str`, что и остальные ops. `None` — если
+            // ключа в таблице никогда не касались (первый add).
+            let old_flag = was_present.then_some("1");
+            let new_flag = if present { "1" } else { "0" };
+            ops.insert(seq, (KIND_USER_FUNC, image_id, rva, old_flag, new_flag))
+                .map_err(Error::from_redb)?;
+            if present {
+                table.insert(key, 1u8).map_err(Error::from_redb)?;
+            } else {
+                table.remove(key).map_err(Error::from_redb)?;
+            }
+        }
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(changed)
+    }
+
+    /// Все пользовательские seed-адреса проекта: `image_id → Vec<rva>` по
+    /// возрастанию `rva`. Нет таблицы — пустая карта (совместимо с
+    /// проектами до B9b).
+    pub fn user_functions(&self) -> Result<BTreeMap<u64, Vec<u64>>, Error> {
+        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let table = match txn.open_table(USER_FUNCTIONS) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            let (k, _) = entry.map_err(Error::from_redb)?;
+            let (image_id, rva) = k.value();
+            out.entry(image_id).or_default().push(rva);
+        }
+        // BTreeMap-итерация уже дала (image_id, rva) по возрастанию — ключ
+        // кортежный, сортируется лексикографически. Значит `Vec<rva>`
+        // каждого image_id тоже отсортирован. Отдельного sort не нужно.
+        Ok(out)
+    }
+
+    /// Пользовательские seed-адреса одного образа. Нет записей — пустой Vec.
+    pub fn user_functions_of_image(&self, image_id: u64) -> Result<Vec<u64>, Error> {
+        Ok(self.user_functions()?.remove(&image_id).unwrap_or_default())
+    }
+
     /// Overlay имя функции. Одна write-транзакция: append op + overlay.
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let txn = self.db.begin_write().map_err(Error::from_redb)?;
@@ -594,6 +683,25 @@ impl Project {
                         }
                         _ => {
                             comments.remove(key).map_err(Error::from_redb)?;
+                        }
+                    }
+                }
+                KIND_USER_FUNC => {
+                    ops.remove(seq).map_err(Error::from_redb)?;
+                    let mut table =
+                        txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
+                    let key = (image_id, rva);
+                    match old.as_deref() {
+                        // Раньше seed был помечен — вернуть его.
+                        Some("1") => {
+                            table.insert(key, 1u8).map_err(Error::from_redb)?;
+                        }
+                        // Раньше seed'а не было — снять запись
+                        // (`None` = вообще никогда не касались,
+                        // `Some("0")` = только что убрали через
+                        // remove_user_function).
+                        None | Some(_) => {
+                            table.remove(key).map_err(Error::from_redb)?;
                         }
                     }
                 }

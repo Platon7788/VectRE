@@ -90,13 +90,24 @@ pub(crate) fn listing_id(image_id: u64) -> Id {
 
 /// Что панель отдала наверх за кадр: события виджета и видимый диапазон
 /// строк (под него просятся чанки).
+///
+/// `make_function_here_addr` — B9b: пользователь нажал P на строке
+/// с этим адресом (виджет `Key::P` не занимает, поэтому мы слушаем сами
+/// в [`show`]). `None`, если P не нажат или у виджета нет фокуса.
 #[derive(Debug, Default)]
 pub(crate) struct PaneOutput {
     pub events: ListingEvents,
     pub visible: Range<usize>,
+    pub make_function_here_addr: Option<u64>,
 }
 
 /// Нарисовать листинг образа в панели и собрать его события.
+///
+/// B9b (2026-09-23): также ловит нажатие `P` (IDA-совместимо: «Make
+/// function here») — виджет `Key::P` не занимает, слушаем сами через
+/// `ctx.input`. Возвращаем через `PaneOutput::make_function_here_addr`
+/// адрес курсора, если P был нажат; App его обрабатывает в
+/// `on_listing_frame`.
 pub(crate) fn show(
     ui: &mut Ui,
     image_id: u64,
@@ -113,7 +124,23 @@ pub(crate) fn show(
         &keymap(),
         state,
     );
-    PaneOutput { events, visible: state.visible_range() }
+    // B9b: P — «Make function here». Слушаем ТОЛЬКО когда фокус
+    // ввода — на нашем виджете листинга (иначе P «в поле поиска» /
+    // «в комментарии» вызывал бы make-function по последнему адресу
+    // курсора). `has_focus(listing_id)` — простой и надёжный чек;
+    // виджет ставит focus на любой клик по строке.
+    let has_focus = ui.ctx().memory(|m| m.has_focus(listing_id(image_id)));
+    let make_function_here_addr = if has_focus {
+        let pressed_p = ui.ctx().input(|i| i.key_pressed(egui::Key::P) && i.modifiers.is_none());
+        pressed_p.then(|| state.cursor_address()).flatten()
+    } else {
+        None
+    };
+    PaneOutput {
+        events,
+        visible: state.visible_range(),
+        make_function_here_addr,
+    }
 }
 
 /// Адрес, на который указывает ссылка, — для статуса о неудачном переходе.
@@ -169,6 +196,13 @@ impl App {
         }
         if let Some(addr) = ev.xrefs_shown {
             self.request_xrefs(image_id, addr);
+        }
+        // B9b: P — «Make function here». Обрабатываем после остальных
+        // событий кадра, чтобы rename/comment под тем же курсором ушли
+        // раньше (у них тоже свои коммит-хоткеи, но защита от гонок
+        // дёшева).
+        if let Some(addr) = out.make_function_here_addr {
+            self.make_function_here(image_id, addr);
         }
         self.request_visible_chunks(image_id, out.visible);
     }

@@ -525,8 +525,14 @@ mod tests {
             name: ".text".into(),
             start: 0x40_1000,
             end: 0x41_0000,
+            executable: true,
         };
-        let no_va = crate::sample_probe::SectionInfo { name: "hdr".into(), start: 0, end: 0 };
+        let no_va = crate::sample_probe::SectionInfo {
+            name: "hdr".into(),
+            start: 0,
+            end: 0,
+            executable: false,
+        };
         let rows =
             [SegmentRow { section: &text, bits: 32 }, SegmentRow { section: &no_va, bits: 32 }];
         let mut out = String::new();

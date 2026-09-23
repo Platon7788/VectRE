@@ -363,6 +363,16 @@ pub enum Key {
     /// Toast: индекс функций не записан в `.vectre` (после discovery /
     /// autoanalyze). Такой же класс тихой потери, как rename.
     IndexNotSaved,
+    /// Toast: пользовательский seed «Make function here» (B9b, P в IDA)
+    /// не записан в `.vectre`. Оптимистичный FunctionRow откачен.
+    MakeFunctionNotSaved,
+    /// Toast: клик «Make function» без открытого проекта — persist
+    /// невозможен, seed прожил бы только эту сессию. Пока просто
+    /// подсказка без выполнения действия.
+    MakeFunctionNoProject,
+    /// Toast: клик «Make function» по не-исполняемому адресу (data
+    /// section, вне секций, между функциями). Действие отклонено.
+    MakeFunctionNotCode,
 }
 
 impl Key {
@@ -611,6 +621,9 @@ impl Key {
         Self::CommentNotSaved,
         Self::RenameNotSaved,
         Self::IndexNotSaved,
+        Self::MakeFunctionNotSaved,
+        Self::MakeFunctionNoProject,
+        Self::MakeFunctionNotCode,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -969,6 +982,18 @@ impl Key {
                 "Переименование не сохранено в проект: {err}",
                 "Rename not saved to the project: {err}",
             ),
+            Self::MakeFunctionNotSaved => (
+                "«Сделать функцией» не сохранено в проект: {err}",
+                "Make function not saved to the project: {err}",
+            ),
+            Self::MakeFunctionNoProject => (
+                "«Сделать функцией»: сначала откройте проект — семя сохраняется в .vectre",
+                "Make function: open a project first — the seed is persisted in .vectre",
+            ),
+            Self::MakeFunctionNotCode => (
+                "«Сделать функцией»: адрес вне исполняемой секции",
+                "Make function: address is outside any executable section",
+            ),
             Self::IndexNotSaved => (
                 "Индекс функций не сохранён в проект: {err}",
                 "Function index not saved to the project: {err}",
@@ -1027,7 +1052,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 242);
+        assert_eq!(Key::ALL.len(), 245);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

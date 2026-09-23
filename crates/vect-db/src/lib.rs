@@ -167,6 +167,18 @@ pub struct ImageInput {
     pub parsed: Arc<Image>,
     #[returns(ref)]
     pub pdb: Option<Arc<[u8]>>,
+    /// B9b: пользовательские семена «Make function here» (P в IDA).
+    /// Дополнительные адреса, которые дискавер обязан считать началами
+    /// функций — даже если ни одна автосемя (`entry`, экспорты, C3
+    /// таблицы загрузчика, `.pdata`) на них не указывает.
+    ///
+    /// Длительность `LOW`: единственный вход, который меняется во время
+    /// сессии (кроме `Page::bytes`). Пустой `Arc<[u64]>` — умолчание для
+    /// свежего PE без открытого `.vectre`. При открытии проекта воркер
+    /// заполняет из `Project::user_functions_of_image`; при клике «Make
+    /// function» — расширяет.
+    #[returns(ref)]
+    pub user_seeds: Arc<[u64]>,
 }
 
 /// База, какой её видят запросы: salsa плюс карта страниц.
@@ -302,6 +314,17 @@ pub fn open_path_with_pdb(
     build_database(Arc::new(Image::open_path(path)?), pdb)
 }
 
+/// B9b: обновить `user_seeds` образа — обёртка над salsa-сеттером, чтобы
+/// вызывающему (vect-ui) не тащить `salsa::Setter` в свои use-декларации.
+/// Сеттер сохраняет прежнюю LOW-длительность поля (см. `build_database`),
+/// поэтому патчить её при каждом вызове не нужно. `db: &mut Database` —
+/// исключительная ссылка на storage; поднимается через `spawn_blocking` /
+/// `opened.lock()`, как обычный salsa-mutation в этом проекте.
+pub fn set_user_seeds(db: &mut Database, img: ImageInput, seeds: Arc<[u64]>) {
+    use salsa::Setter as _;
+    img.set_user_seeds(db).to(seeds);
+}
+
 fn build_database(
     image: Arc<Image>,
     pdb: Option<&[u8]>,
@@ -329,9 +352,16 @@ fn build_database(
     })));
     let mut db = Database { storage, pages: Arc::new(PageMap::default()), executed, iterations };
     let pdb = pdb.map(|b| Arc::<[u8]>::from(b.to_vec()));
-    let img = ImageInput::builder(image.clone(), pdb)
+    // B9b: пустой user_seeds на старт — реальные P-семена придут через
+    // set_user_seeds после чтения `.vectre` или на клик «Make function».
+    let user_seeds: Arc<[u64]> = Arc::new([]);
+    let img = ImageInput::builder(image.clone(), pdb, user_seeds)
         .parsed_durability(salsa::Durability::HIGH)
         .pdb_durability(salsa::Durability::HIGH)
+        // user_seeds — единственный меняющийся вход ImageInput; LOW —
+        // так же, как `Page::bytes`, чтобы патч seed'а не понижал
+        // долговечность остальных полей.
+        .user_seeds_durability(salsa::Durability::LOW)
         .new(&db);
     db.pages = Arc::new(PageMap::build(&db, &image));
     Ok((db, img))

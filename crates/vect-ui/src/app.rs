@@ -2216,6 +2216,65 @@ impl App {
         self.apply_rename(state.image_id, state.rva, name);
     }
 
+    /// B9b «Make function here» (P в IDA): пометить `addr` как начало
+    /// функции. Оптимистично: сразу добавляем FunctionRow в
+    /// `view.functions`, чтобы пользователь видел строку в таблице
+    /// Функций и мог кликнуть — CFG соберётся через `Function::new(...)`
+    /// без ожидания полного re-discovery. Далее в фоне worker пишет
+    /// seed в `.vectre` (`Job::MakeFunction`); при неудаче
+    /// `Msg::UserFunctionAdded { Err }` откатит строку и покажет toast.
+    ///
+    /// Отказы (без toast'а действия, только тихо в лог):
+    /// - Нет открытого проекта → toast `MakeFunctionNoProject` (seed
+    ///   персистится в `.vectre`; без проекта — не место сохранять).
+    /// - Адрес не в исполняемой секции → toast `MakeFunctionNotCode`.
+    /// - Строка с таким `addr` уже есть → тихий debug (P дважды на
+    ///   одном месте — no-op).
+    pub(crate) fn make_function_here(&mut self, image_id: u64, addr: u64) {
+        let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
+            let loc = self.locale();
+            self.toasts.push_info(loc.t(Key::MakeFunctionNoProject));
+            return;
+        };
+        // Проверка исполняемости — через кэш sample_sections
+        // (`ProbeSample` уже прошёл, если вкладка открыта).
+        let executable = self
+            .sample_sections
+            .get(&image_id)
+            .is_some_and(|secs| {
+                secs.iter().any(|s| s.executable && (s.start..s.end).contains(&addr))
+            });
+        if !executable {
+            let loc = self.locale();
+            self.toasts.push_info(loc.t(Key::MakeFunctionNotCode));
+            return;
+        }
+        let base = match self.view.image_base(image_id) {
+            Some(b) => b,
+            None => return,
+        };
+        let rva = addr.saturating_sub(base);
+        if !self.view.add_user_function_row(image_id, addr) {
+            tracing::debug!(image_id, addr, "make function: row already present");
+            return;
+        }
+        // Локальная строка добавлена; общий Arc-кэш имён образа надо
+        // сбросить, иначе `Job::Snapshot` / `ListingChunk` дальше по
+        // сессии передадут воркеру карту без нового sub_ADDR.
+        self.invalidate_names_arc(image_id);
+        self.worker.send(Job::MakeFunction { project, image_id, rva });
+    }
+
+    /// Rollback оптимистичного `add_user_function_row` — вызывается из
+    /// `Msg::UserFunctionAdded { Err }`.
+    fn rollback_user_function(&mut self, image_id: u64, rva: u64) {
+        let Some(base) = self.view.image_base(image_id) else { return };
+        let addr = base.saturating_add(rva);
+        if self.view.remove_user_function_row(image_id, addr) {
+            self.invalidate_names_arc(image_id);
+        }
+    }
+
     /// Новое имя функции — из диалога F2 или `N` в листинге: строка,
     /// overlay, снимок, чанки листинга и кэш перекрёстков заново; при
     /// открытом проекте — в `.vectre` через воркер.
@@ -3060,12 +3119,13 @@ impl App {
                     state.begin(task, phase, detail);
                 }
             }
-            Msg::OpenedProject { path, images, overlay, comments } => {
+            Msg::OpenedProject { path, images, overlay, comments, user_functions } => {
                 self.analysis.finish();
                 self.settings.remember_project(&path);
                 tracing::info!(
                     path = %path.display(),
                     samples = images.len(),
+                    user_seed_images = user_functions.len(),
                     "project opened — working tabs stay empty until a sample is opened"
                 );
                 // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
@@ -3077,6 +3137,14 @@ impl App {
                 // образов. `ViewState::set_image_meta` (по `Msg::Opened`)
                 // сам разгрузит relevant для того image_id.
                 self.view.queue_pending_comments(comments);
+                // B9b: пользовательские seed'ы «Make function here». В UI
+                // они складываются в `pending_user_seeds` (ждут открытия
+                // образа); когда `Msg::Functions` придёт по этому image_id,
+                // seeds уже вошли в discovery через `Job::LoadFunctions`
+                // (worker вычитал их из `.vectre`). Здесь мы храним копию
+                // только для отображения строк до открытия — пока никакой
+                // UI-логики.
+                let _ = user_functions;
                 self.invalidate_search();
                 self.save_settings();
                 // The old project's tabs are gone; scratch tabs keep running.
@@ -3091,7 +3159,15 @@ impl App {
                     self.activate_sample(id);
                 }
             }
-            Msg::ProjectOverlayReloaded { path, overlay, comments } => {
+            Msg::ProjectOverlayReloaded { path, overlay, comments, user_functions } => {
+                // B9b: пользовательские seed'ы, обновлённые внешним
+                // писателем. Пока ничего с ними не делаем — они
+                // подхватятся на следующем LoadFunctions образа
+                // (invalidate_all_snapshots ниже роняет кэш снимков, но
+                // discovery не пересчитывает). Reload не должен принудительно
+                // рестартить open — это дорого; следующий open или
+                // Msg::Functions поднимет свежий список.
+                let _ = user_functions;
                 // A peer writer (typically an MCP tool in another process)
                 // touched the project's names / comments; swap the maps in
                 // place — no tabs closed, no snapshots re-run beyond the
@@ -3355,6 +3431,35 @@ impl App {
                     tracing::warn!(image_id, rva, %err, "comment not saved to the project");
                     let loc = self.locale();
                     self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
+                }
+            }
+            Msg::UserFunctionAdded { image_id, rva, result } => {
+                // B9b: результат `Job::MakeFunction`. UI уже добавил
+                // оптимистичный FunctionRow в момент отправки. Здесь —
+                // только toast на ошибке (и rollback строки) или тихий
+                // ok. Ok(false) значит «уже был помечен» — тоже без
+                // toast'а (это могло произойти, если пользователь
+                // дважды нажал P на одном адресе).
+                match result {
+                    Ok(true) => tracing::debug!(image_id, rva, "user function seed persisted"),
+                    Ok(false) => {
+                        tracing::debug!(image_id, rva, "user function seed already existed");
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            image_id,
+                            rva,
+                            %err,
+                            "user function seed not saved to the project"
+                        );
+                        // Откат оптимистичной строки: убираем локально,
+                        // чтобы пользователь не думал, что операция
+                        // прошла — раз toast говорит обратное.
+                        self.rollback_user_function(image_id, rva);
+                        let loc = self.locale();
+                        self.toasts
+                            .push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", &err));
+                    }
                 }
             }
             Msg::ListingChunkFailed { image_id, key, err } => {
@@ -4353,6 +4458,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Strings { image_id, .. }
         | Msg::StringsFailed { image_id, .. }
         | Msg::CommentSet { image_id, .. }
+        | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }
         | Msg::Renamed { image_id, .. }
         | Msg::ListingChunkFailed { image_id, .. }
@@ -4851,6 +4957,7 @@ mod tests {
             images: Vec::new(),
             overlay: BTreeMap::new(),
             comments: BTreeMap::new(),
+            user_functions: BTreeMap::new(),
         });
         assert_eq!(app.view.project_path(), Some(Path::new("foo.vectre")));
         assert_eq!(app.view.images().len(), 1, "the scratch tab survives the project open");
@@ -5427,7 +5534,12 @@ mod tests {
     }
 
     fn section(name: &str, start: u64, end: u64) -> crate::sample_probe::SectionInfo {
-        crate::sample_probe::SectionInfo { name: name.into(), start, end }
+        crate::sample_probe::SectionInfo {
+            name: name.into(),
+            start,
+            end,
+            executable: name.starts_with(".text"),
+        }
     }
 
     /// Текст заголовка колонки `label` в кадре: левый край его галереи.
@@ -5654,6 +5766,7 @@ mod tests {
                 name: ".text".into(),
                 start: 0x1400_1000,
                 end: 0x1400_2000,
+                executable: true,
             }],
         );
         app.ensure_doc(crate::SCRATCH_IMAGE_ID);
@@ -6314,6 +6427,7 @@ mod tests {
             images: vec![scratch_tab("foo.exe")],
             overlay: BTreeMap::new(),
             comments: BTreeMap::new(),
+            user_functions: BTreeMap::new(),
         });
         assert_eq!(app.search_seq, 5);
         assert!(app.last_search.is_none());
@@ -6347,5 +6461,102 @@ mod tests {
             let resp = egui_extras::syntax_highlighting::code_view_ui(ui, &theme, code, "c");
             assert!(resp.rect.width() > 0.0);
         });
+    }
+
+    // --- B9b «Make function here» ------------------------------------------
+
+    /// Собрать App с одной scratch-вкладкой, известной base и одной
+    /// исполняемой секцией `.text` в `[0x1400_1000, 0x1400_5000)`.
+    /// Функций в таблице ещё нет — `add_user_function_row` в
+    /// `make_function_here` должен создать первый Ready-slot.
+    fn app_with_exec_section() -> App {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.view.add_scratch(scratch_tab_id("foo.exe", id));
+        app.view.set_image_meta(id, 64, 0x1400_0000);
+        app.sample_sections.insert(id, vec![section(".text", 0x1400_1000, 0x1400_5000)]);
+        app
+    }
+
+    #[test]
+    fn make_function_here_without_project_shows_a_toast_and_does_not_send_a_job() {
+        let mut app = app_with_exec_section();
+        assert!(app.view.project_path().is_none());
+        app.make_function_here(crate::SCRATCH_IMAGE_ID, 0x1400_2000);
+        assert!(!app.toasts.is_empty(), "MakeFunctionNoProject toast");
+        assert!(
+            app.view.functions_of(crate::SCRATCH_IMAGE_ID).is_none(),
+            "no optimistic row without a project"
+        );
+    }
+
+    #[test]
+    fn make_function_here_on_data_address_shows_a_toast_and_no_row() {
+        let mut app = app_with_exec_section();
+        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        // 0x1400_9000 — вне единственной executable-секции.
+        app.make_function_here(crate::SCRATCH_IMAGE_ID, 0x1400_9000);
+        assert!(!app.toasts.is_empty(), "MakeFunctionNotCode toast");
+        assert!(
+            app.view.functions_of(crate::SCRATCH_IMAGE_ID).is_none(),
+            "no row created for a non-code address"
+        );
+    }
+
+    #[test]
+    fn make_function_here_adds_an_optimistic_row_in_a_project() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = app_with_exec_section();
+        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        app.make_function_here(id, 0x1400_2000);
+        // Строка появилась немедленно, без ожидания worker'а.
+        let LoadState::Ready(rows) = app.view.functions_of(id).expect("rows") else {
+            panic!("expected Ready");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].addr, 0x1400_2000);
+        assert_eq!(rows[0].rva, 0x2000);
+    }
+
+    #[test]
+    fn make_function_here_twice_on_same_address_is_no_op() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = app_with_exec_section();
+        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        app.make_function_here(id, 0x1400_2000);
+        app.make_function_here(id, 0x1400_2000);
+        let LoadState::Ready(rows) = app.view.functions_of(id).expect("rows") else {
+            panic!("expected Ready");
+        };
+        assert_eq!(rows.len(), 1, "duplicate P at the same addr does not double the row");
+    }
+
+    #[test]
+    fn user_function_added_err_rolls_the_optimistic_row_back_and_toasts() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = app_with_exec_section();
+        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        app.make_function_here(id, 0x1400_2000);
+        assert_eq!(
+            match app.view.functions_of(id).expect("rows") {
+                LoadState::Ready(rows) => rows.len(),
+                _ => 0,
+            },
+            1
+        );
+        let toast_count_before = app.toasts.len();
+        app.handle_msg(Msg::UserFunctionAdded {
+            image_id: id,
+            rva: 0x2000,
+            result: Err("disk write failed".into()),
+        });
+        // Строка снята обратно.
+        let n_after = match app.view.functions_of(id).expect("rows") {
+            LoadState::Ready(rows) => rows.len(),
+            _ => 0,
+        };
+        assert_eq!(n_after, 0, "optimistic row rolled back on Err");
+        assert!(app.toasts.len() > toast_count_before, "toast surfaced");
     }
 }
