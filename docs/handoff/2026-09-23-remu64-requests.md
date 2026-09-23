@@ -149,3 +149,33 @@ R5 → R2 → R7 → R11 → R1 → R4 → R8 → R10 → R9 → R3 → R6.
 - Всё остальное из аудита VectRE исправляет на своей стороне; в частности
   дубль парсера экспортов дампа удалён — используется
   `rdex::read_pe_exports_from_memory` (спасибо за block A).
+
+---
+
+## R12. Dependency versions
+
+Ревизия зависимостей VectRE 2026-09-23 (коммиты `build(deps): …` на
+`stage-quality-hardening`; VectRE поднял sha2 0.11 и object 0.40 до
+линий rdex, так что эти два дубля ушли). Манифесты `../remu64`
+(`remu64`, `rdex`) прочитаны, не правились.
+
+- **Устаревших прямых зависимостей нет.** remu64: `bitflags 2.13`,
+  `bit-vec 0.10`, `iced-x86 1.21`. rdex: `minidump 0.27`, `object 0.40`,
+  `memmap2 0.9`, `clap 4.6`, `colored 3.1`, `cpp_demangle 0.5.1`,
+  `rustc-demangle 0.1.28`, `md-5`/`sha1`/`sha2 0.11`, `rayon 1.12` — всё
+  последние версии на crates.io. Dev: `criterion 0.8`, `proptest 1.11` —
+  тоже.
+- **Дубликаты в графе VectRE, в которых участвует rdex** (ничего не
+  просим, для сведения):
+  - `itertools 0.14` ← `prost-derive 0.14` ← `minidump 0.27` (у puffin
+    тоже 0.14; 0.15 — у остальных). Уйдёт, когда prost перейдёт на 0.15;
+    minidump 0.27 — последняя.
+  - `scroll 0.13` (minidump) + `0.12` (`pdb2 0.10.2` у VectRE, последняя
+    версия). Корень — pdb2, не rdex.
+  - `bit-vec 0.10` (remu64) + `0.9` (naga/wgpu 30) + `0.8`
+    (fancy-regex ← syntect). remu64 на самой новой линии; корни — wgpu и
+    syntect.
+- Единственное пожелание: когда `pdb` из git (фича `pdb-symbols`) будет
+  заменён на crates.io-версию, держать `scroll` на линии minidump (0.13).
+  VectRE собирает rdex с `default-features = false`, поэтому git-`pdb` в
+  его графе сейчас нет.
