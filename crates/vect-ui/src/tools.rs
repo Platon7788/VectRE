@@ -421,7 +421,13 @@ mod tests {
     }
 
     fn imp(addr: u64, name: &str, lib: &str) -> ImportRow {
-        ImportRow { iat_addr: addr, ordinal: None, name: name.into(), library: lib.into() }
+        ImportRow {
+            iat_addr: addr,
+            ordinal: None,
+            name: name.into(),
+            library: lib.into(),
+            delay: false,
+        }
     }
 
     /// Вид с одной scratch-вкладкой и каталогом: два импорта KERNEL32 и

@@ -403,6 +403,8 @@ pub enum Key {
     SegmentTipGoto,
     /// Подсказка ячейки начала сегмента (UI-V-20).
     SegmentTipStart,
+    /// Метка отложенного импорта (`/DELAYLOAD`) после имени в Импортах.
+    ImportDelayTag,
 }
 
 impl Key {
@@ -671,6 +673,7 @@ impl Key {
         Self::ImportTipGoto,
         Self::SegmentTipGoto,
         Self::SegmentTipStart,
+        Self::ImportDelayTag,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -1078,6 +1081,7 @@ impl Key {
             }
             Self::SegmentTipGoto => ("Перейти к {name} · {addr}", "Go to {name} · {addr}"),
             Self::SegmentTipStart => ("Начало сегмента {name}", "Start of segment {name}"),
+            Self::ImportDelayTag => ("[отложенный]", "[delay-load]"),
         }
     }
 
@@ -1132,7 +1136,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 262);
+        assert_eq!(Key::ALL.len(), 263);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

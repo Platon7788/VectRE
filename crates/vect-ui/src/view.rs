@@ -162,6 +162,8 @@ pub struct ImportRow {
     pub ordinal: Option<u16>,
     pub name: String,
     pub library: String,
+    /// Отложенный импорт (`/DELAYLOAD`, `Import::delay`) — в дереве с меткой.
+    pub delay: bool,
 }
 
 /// One PE export. `is_entry` marks the image entry point (`[main entry]`).

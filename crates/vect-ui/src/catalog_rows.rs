@@ -108,6 +108,9 @@ pub enum ImportNode {
         iat_addr: u64,
         ordinal: Option<u16>,
         name: String,
+        /// Отложенный импорт (`/DELAYLOAD`): после имени — метка
+        /// [`Key::ImportDelayTag`].
+        delay: bool,
         bits: u32,
         loc: Locale,
     },
@@ -122,8 +125,14 @@ impl TreeNode for ImportNode {
                     let _ = write!(out, "{name}  ({count})");
                 }
             }
-            Self::Import { iat_addr, ordinal, name, bits, .. } => match col {
-                IMP_COL_NAME => out.push_str(name),
+            Self::Import { iat_addr, ordinal, name, delay, bits, loc, .. } => match col {
+                IMP_COL_NAME => {
+                    out.push_str(name);
+                    if *delay {
+                        out.push_str("  ");
+                        out.push_str(loc.t(Key::ImportDelayTag));
+                    }
+                }
                 IMP_COL_IAT => {
                     let _ = write!(out, "{iat_addr:0w$X}", w = va_digits(*bits));
                 }
@@ -358,6 +367,7 @@ fn build_arena(
                     iat_addr: r.iat_addr,
                     ordinal: r.ordinal,
                     name: r.name.clone(),
+                    delay: r.delay,
                     bits,
                     loc,
                 },
@@ -643,6 +653,7 @@ mod tests {
             ordinal: ord,
             name: name.into(),
             library: lib.into(),
+            delay: false,
         }
     }
 
@@ -709,6 +720,7 @@ mod tests {
             iat_addr: 0x1_4000_3000,
             ordinal: Some(7),
             name: "GetProcAddress".into(),
+            delay: false,
             bits: 64,
             loc: Locale::Ru,
         };
@@ -718,6 +730,23 @@ mod tests {
         assert_eq!(out, "7");
         item.cell(IMP_COL_NAME, &mut out);
         assert_eq!(out, "GetProcAddress");
+        // Отложенный импорт — с меткой после имени, на языке интерфейса.
+        let delayed = match item.clone() {
+            ImportNode::Import { library, iat_addr, ordinal, name, bits, .. } => {
+                ImportNode::Import {
+                    library,
+                    iat_addr,
+                    ordinal,
+                    name,
+                    delay: true,
+                    bits,
+                    loc: Locale::En,
+                }
+            }
+            ImportNode::Library { .. } => unreachable!(),
+        };
+        delayed.cell(IMP_COL_NAME, &mut out);
+        assert_eq!(out, "GetProcAddress  [delay-load]");
         assert!(item.row_style().is_none());
         assert!(item.cell_style(IMP_COL_NAME).is_none(), "name keeps theme colour");
         assert!(item.cell_style(IMP_COL_IAT).is_some_and(|s| s.fg.is_some()), "numbers dimmed");

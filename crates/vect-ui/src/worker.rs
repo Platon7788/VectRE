@@ -3508,6 +3508,7 @@ fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result
                 i.ordinal.map(|o| format!("ord_{o}")).unwrap_or_else(|| "ord_?".into())
             }),
             library: i.dll,
+            delay: i.delay,
         })
         .collect();
     let entry = image.entry_point();
