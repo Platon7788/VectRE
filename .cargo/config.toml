@@ -1,0 +1,17 @@
+# Конфиг cargo проекта (в репо). Только общее для всех машин — алиасы.
+# Машинные настройки (target-cpu, target-dir, jobs) — в `~/.cargo/config.toml`
+# пользователя или через env, НЕ сюда.
+#
+# ENG-6 (quality-hardening, 2026-09-23): baseline сборки — x86-64, бинарь
+# запускается на любом x86-64 процессоре. В коде нет ни `target_feature`, ни
+# `std::arch`, ни `is_x86_feature_detected!`. Опт-ин для своей машины:
+#   PowerShell: $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"; cargo build --release
+#   bash:       RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+# (`RUSTFLAGS` заменяет `build.rustflags` целиком; смена флагов пересобирает граф.)
+
+# `cargo xtask <cmd>` — инструменты сборки из `xtask/`:
+#   check  — fmt --check, clippy -D warnings, быстрые тесты, cargo-deny
+#   gates  — тяжёлые ворота (corpus, oracle, structure, high, frame, …)
+#   fuzz   — cargo-fuzz цели vect-image (нужны nightly + cargo-fuzz)
+[alias]
+xtask = "run -p xtask --"

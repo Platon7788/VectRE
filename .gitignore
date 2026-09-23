@@ -29,8 +29,11 @@ test_output.txt
 # Local machine config — may contain a real secret (XFLOW_TOKEN), never commit.
 # Весь `.claude/` — per-user (commands, skills, settings), не часть проекта.
 .claude/
-# Cargo per-user overrides (target-dir, network cache и т.п.) — не для репо.
-.cargo/
+# `.cargo/config.toml` — в репо (алиас `cargo xtask`, без машинных настроек).
+# Per-user overrides (target-cpu, target-dir, …) — в `~/.cargo/config.toml`
+# или через env, не сюда.
+.cargo/*
+!.cargo/config.toml
 # MCP-конфиг клиента (Claude Desktop / IDE) — путь и токены свои у каждого.
 .mcp.json
 # Правила autolf для конкретной машины — избегаем принудительной синхронизации.
