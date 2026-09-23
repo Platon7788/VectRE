@@ -17,29 +17,60 @@ use std::process::Command;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("fuzz") => fuzz(),
+        Some("fuzz") => fuzz(&args[1..]),
         Some("corpus") => corpus::corpus(&args[1..]),
         Some("traps") => traps::traps(&args[1..]),
         Some("compare-ghidra") => ghidra::compare_ghidra(&args[1..]),
         Some("functions-audit") => functions_audit::functions_audit(&args[1..]),
         other => {
             eprintln!(
-                "usage: cargo xtask <fuzz | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | functions-audit <exe>>\n  (got: {other:?})"
+                "usage: cargo xtask <fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | functions-audit <exe>>\n  (got: {other:?})"
             );
             std::process::exit(2);
         }
     }
 }
 
-/// Углублённый фаззинг `vect-image` через `cargo-fuzz`.
+/// Углублённый фаззинг `vect-image` через `cargo-fuzz`:
+/// `cargo xtask fuzz [image_open|minidump_open] [секунды]` (по умолчанию
+/// `image_open`, 60 с).
 ///
-/// **Требует nightly и потому не является воротами.** Ворота — это
-/// `crates/vect-image/tests/never_panics.rs`, который ходит в обычном
-/// `cargo test` на stable. Здесь nightly запрашивается явно, чтобы
-/// `rust-toolchain.toml` проекта остался stable.
-fn fuzz() -> anyhow::Result<()> {
+/// **Требует nightly и `cargo install cargo-fuzz`, и потому не является
+/// воротами.** Ворота — это `crates/vect-image/tests/never_panics.rs`,
+/// который ходит в обычном `cargo test` на stable. Здесь nightly
+/// запрашивается явно, чтобы `rust-toolchain.toml` проекта остался stable.
+///
+/// Крейт фаззинга — `crates/vect-image/fuzz` (свой воркспейс). Семена
+/// `image_open` — `corpus/build/*.exe`: копируются в рабочий корпус
+/// `fuzz/corpus/image_open` (он в `.gitignore`) при первом запуске, в
+/// репозитории вторых копий нет.
+fn fuzz(args: &[String]) -> anyhow::Result<()> {
+    let target = args.first().map(String::as_str).unwrap_or("image_open");
+    anyhow::ensure!(
+        matches!(target, "image_open" | "minidump_open"),
+        "unknown fuzz target {target:?}: image_open | minidump_open"
+    );
+    let seconds: u64 = match args.get(1) {
+        Some(s) => s.parse().map_err(|e| anyhow::anyhow!("seconds {s:?}: {e}"))?,
+        None => 60,
+    };
+    let root = corpus::repo_root();
+    let dir = root.join("crates").join("vect-image").join("fuzz");
+    let work = dir.join("corpus").join(target);
+    std::fs::create_dir_all(&work)?;
+    if target == "image_open" && std::fs::read_dir(&work)?.next().is_none() {
+        for entry in std::fs::read_dir(root.join("corpus").join("build"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                std::fs::copy(&path, work.join(path.file_name().expect("a file name")))?;
+            }
+        }
+    }
     let status = Command::new("cargo")
-        .args(["+nightly", "fuzz", "run", "image_open", "--", "-max_total_time=60"])
+        .current_dir(&dir)
+        .args(["+nightly", "fuzz", "run", target])
+        .arg(&work)
+        .args(["--", &format!("-max_total_time={seconds}")])
         .status()?;
     anyhow::ensure!(status.success(), "cargo-fuzz reported failure");
     Ok(())

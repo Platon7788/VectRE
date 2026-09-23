@@ -1,0 +1,40 @@
+# Фаззинг разборщиков `vect-image` (ENG-3): `cargo-fuzz`, nightly.
+#
+# Запуск — `cargo xtask fuzz [image_open|minidump_open] [секунды]` из корня
+# (или `cargo +nightly fuzz run image_open` отсюда). Ворота на stable —
+# `crates/vect-image/tests/never_panics.rs`; этот крейт воротами не является.
+#
+# Собственный `[workspace]`: крейт не член воркспейса VectRE (там stable и
+# `cargo test --workspace`), а `libfuzzer-sys` требует nightly. Корневой
+# `Cargo.toml` дополнительно держит этот путь в `exclude`.
+[package]
+name = "vect-image-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Path-dep на крейт основного воркспейса: его `*.workspace = true` (rdex,
+# remu64 из `../remu64`) разрешаются по корневому `Cargo.toml` VectRE.
+vect-image = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "image_open"
+path = "fuzz_targets/image_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "minidump_open"
+path = "fuzz_targets/minidump_open.rs"
+test = false
+doc = false
+bench = false
