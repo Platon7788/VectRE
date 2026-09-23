@@ -39,6 +39,7 @@ use vect_disasm::Flow;
 use crate::analysis::{AnalysisPhase, AnalysisTask};
 use crate::line_build::{self, NameCtx, hex_bytes};
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
+use crate::project_writer::{ProjectWriter, Session, WriterHandle};
 use crate::sample_probe::SampleProbe;
 #[cfg(test)]
 use crate::view::SCRATCH_IMAGE_ID;
@@ -51,8 +52,11 @@ pub struct Worker {
     jobs: Arc<JobInbox>,
     msgs: Receiver<(u64, Msg)>,
     /// Потоки пула — `shutdown` ждёт их на выходе (UI-C-11 / ENG-7).
-    #[allow(dead_code)]
     threads: Vec<thread::JoinHandle<()>>,
+    /// UI-C-2: единственный владелец `.vectre` — задания проекта идут ему,
+    /// не в пул.
+    writer: ProjectWriter,
+    project: ProjectSink,
     /// Images the pool holds open (`LoadFunctions` … `CloseImage`) — tests
     /// check that a closed tab's slot is really gone.
     #[cfg(test)]
@@ -103,6 +107,13 @@ pub enum Job {
     /// process) may have added or renamed something. Cheap: it reads two
     /// small tables from the redb file. Result: `Msg::ProjectOverlayReloaded`.
     ReloadProjectOverlay {
+        project: PathBuf,
+    },
+    /// UI-X-1 / UI-C-16: список образов `.vectre` для хаба проекта и для
+    /// открытия образа из хаба — читается писателем проекта, не UI-потоком
+    /// (раньше хаб открывал redb на каждом кадре). Ответ —
+    /// `Msg::ProjectImages`.
+    PeekProjectImages {
         project: PathBuf,
     },
     Snapshot {
@@ -196,7 +207,10 @@ pub enum Job {
         /// См. `Job::Snapshot::names` — общий Arc, чтобы прокрутка
         /// листинга по чанкам не копировала карту имён N раз.
         names: Arc<BTreeMap<u64, String>>,
-        comments: BTreeMap<u64, String>,
+        /// UI-V-12: общий `Arc` карты комментариев образа.
+        comments: Arc<BTreeMap<u64, String>>,
+        /// UI-V-3: поколение документа на момент запроса — эхом в ответ.
+        generation: u64,
     },
     /// Перекрёстные ссылки адреса для панели `X` листинга: кто ссылается на
     /// `addr` (места вызовов/переходов) и куда ведёт инструкция по `addr`.
@@ -248,6 +262,25 @@ pub enum Msg {
     /// The overlay reload failed — carries the disk-side error verbatim
     /// so the UI can surface it in a toast without inventing text.
     ProjectOverlayFailed {
+        /// UI-C-22: чей reload упал — ответ прошлого проекта не тостится.
+        path: PathBuf,
+        err: String,
+    },
+    /// UI-C-7: задание упало паникой, пойманной воркером, — тост (окно
+    /// краха для пойманных паник не показывается).
+    WorkerPanicked {
+        err: String,
+    },
+    /// Ответ на [`Job::PeekProjectImages`].
+    ProjectImages {
+        path: PathBuf,
+        result: Result<Vec<ImageTab>, String>,
+    },
+    /// UI-C-12: seed'ы «Make function here» образа не прочитались —
+    /// discovery идёт без них, и её итог нельзя сохранять индексом
+    /// функций (кэш тогда навсегда потерял бы пользовательские функции).
+    SeedsUnreadable {
+        image_id: u64,
         err: String,
     },
     OpenedScratch {
@@ -377,6 +410,8 @@ pub enum Msg {
         key: u64,
         lines: Vec<Line>,
         arrows: Vec<ChunkArrow>,
+        /// Эхо `Job::ListingChunk::generation` (UI-V-3).
+        generation: u64,
     },
     /// Имя записано в `.vectre` — или не записано, с причиной.
     Renamed {
@@ -763,22 +798,25 @@ impl Worker {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
         let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
         // Mutex so wake need not be Sync (pool threads share one callback).
-        let wake = Arc::new(Mutex::new(wake));
+        let wake = Mutex::new(wake);
+        let waker: Waker = Arc::new(move || {
+            if let Ok(guard) = wake.lock() {
+                (guard)();
+            }
+        });
+        let writer = ProjectWriter::spawn();
+        let project =
+            ProjectSink { writer: writer.handle(), tx: msg_tx.clone(), wake: Arc::clone(&waker) };
         let mut threads = Vec::with_capacity(n);
         for i in 0..n {
             let jobs = Arc::clone(&inbox);
             let msgs = msg_tx.clone();
             let opened = Arc::clone(&opened);
-            let wake = Arc::clone(&wake);
+            let wake = Arc::clone(&waker);
+            let project = project.clone();
             let handle = thread::Builder::new()
                 .name(format!("vect-ui-worker-{i}"))
-                .spawn(move || {
-                    run_one(jobs, opened, msgs, move || {
-                        if let Ok(guard) = wake.lock() {
-                            (guard)();
-                        }
-                    })
-                })
+                .spawn(move || run_one(jobs, opened, msgs, project, move || wake()))
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
             threads.push(handle);
         }
@@ -786,6 +824,8 @@ impl Worker {
             jobs: inbox,
             msgs: msg_rx,
             threads,
+            writer,
+            project,
             #[cfg(test)]
             opened,
         }
@@ -793,12 +833,13 @@ impl Worker {
 
     /// Задание без эпохи вкладки (открытие файла, проект, тесты).
     pub fn send(&self, job: Job) {
-        self.jobs.push_tagged(0, job);
+        self.send_tagged(0, job);
     }
 
     /// Задание от имени вкладки эпохи `epoch` (см. [`Opened::epoch`]).
+    /// Задания проекта уходят писателю `.vectre`, остальные — в пул.
     pub fn send_tagged(&self, epoch: u64, job: Job) {
-        self.jobs.push_tagged(epoch, job);
+        route(&self.jobs, &self.project, epoch, job);
     }
 
     /// Клонируемый sender-handle: держит только `Arc<JobInbox>`, без
@@ -806,7 +847,7 @@ impl Worker {
     /// (`ProjectWatcher` — file-watcher `.vectre`, из notify-callback'а
     /// шлёт `Job::ReloadProjectOverlay`).
     pub fn sender(&self) -> WorkerSender {
-        WorkerSender { jobs: Arc::clone(&self.jobs) }
+        WorkerSender { jobs: Arc::clone(&self.jobs), project: self.project.clone() }
     }
 
     /// The pool still holds this image (its database answers snapshots / chunks).
@@ -829,10 +870,13 @@ impl Worker {
     /// `timeout`. Бегущий discovery прервать нельзя (salsa-запрос) — такой
     /// поток остаётся отсоединённым и умирает с процессом; очередь при этом
     /// уже пуста, новых заданий он не возьмёт. `true` — все потоки вышли.
-    #[allow(dead_code)]
+    ///
+    /// Сначала писатель проекта дописывает всё, что уже в его очереди
+    /// (записи не теряются на выходе), потом закрывается пул.
     pub fn shutdown(&mut self, timeout: Duration) -> bool {
-        self.jobs.close();
         let deadline = std::time::Instant::now() + timeout;
+        let flushed = self.writer.shutdown(timeout);
+        self.jobs.close();
         while self.threads.iter().any(|t| !t.is_finished()) {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!("worker pool: a job is still running at shutdown — detached");
@@ -846,7 +890,7 @@ impl Worker {
                 tracing::warn!("worker pool thread ended with a panic");
             }
         }
-        true
+        flushed
     }
 }
 
@@ -864,11 +908,118 @@ impl Drop for Worker {
 #[derive(Clone)]
 pub struct WorkerSender {
     jobs: Arc<JobInbox>,
+    project: ProjectSink,
 }
 
 impl WorkerSender {
     pub fn send(&self, job: Job) {
-        self.jobs.push_tagged(0, job);
+        route(&self.jobs, &self.project, 0, job);
+    }
+}
+
+/// Общий будильник UI (зовётся после каждого ответа).
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Задание читает или пишет `.vectre` — его выполняет писатель проекта.
+fn is_project_job(job: &Job) -> bool {
+    match job {
+        Job::Open { path } => is_vectre_path(path),
+        Job::AddImage { .. }
+        | Job::RemoveImage { .. }
+        | Job::PersistFunctionIndex { .. }
+        | Job::ReloadProjectOverlay { .. }
+        | Job::PeekProjectImages { .. }
+        | Job::RenameFunction { .. }
+        | Job::SetComment { .. }
+        | Job::MakeFunction { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_vectre_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("vectre")
+}
+
+fn route(jobs: &JobInbox, project: &ProjectSink, epoch: u64, job: Job) {
+    if is_project_job(&job) {
+        project.submit(epoch, job);
+    } else {
+        jobs.push_tagged(epoch, job);
+    }
+}
+
+/// Выход заданий проекта: писатель `.vectre` + канал ответов UI.
+#[derive(Clone)]
+struct ProjectSink {
+    writer: WriterHandle,
+    tx: Sender<(u64, Msg)>,
+    wake: Waker,
+}
+
+impl ProjectSink {
+    /// Поставить задание проекта в очередь писателя; ответ придёт в канал
+    /// UI, как у задания пула. Писатель остановлен — ответ-отказ сразу.
+    fn submit(&self, epoch: u64, job: Job) {
+        let out = Out { tx: self.tx.clone(), epoch };
+        let wake = Arc::clone(&self.wake);
+        let fail = panic_fallback(&job);
+        let queued = self.writer.submit({
+            let out = out.clone();
+            move |session| {
+                let msg = run_project_job(session, job, &out, &*wake);
+                let _ = out.send(msg);
+                wake();
+            }
+        });
+        if !queued {
+            let _ = out.send(fail.into_msg("project writer is stopped".into()));
+            (self.wake)();
+        }
+    }
+
+    /// То же синхронно — для задания проекта, попавшего в пул в обход
+    /// маршрута (не бывает, но ответ обязан прийти).
+    fn run_sync(&self, job: Job, out: &Out) -> Msg {
+        let fail = panic_fallback(&job);
+        let out2 = out.clone();
+        let wake = Arc::clone(&self.wake);
+        let (tx, rx) = mpsc::channel();
+        let queued = self.writer.submit(move |session| {
+            let _ = tx.send(run_project_job(session, job, &out2, &*wake));
+        });
+        if !queued {
+            return fail.into_msg("project writer is stopped".into());
+        }
+        rx.recv().unwrap_or_else(|_| fail.into_msg("project writer dropped the job".into()))
+    }
+
+    /// Прочитать из проекта на рабочем потоке (ждёт писателя).
+    fn read<T: Send + 'static>(
+        &self,
+        project: &Path,
+        f: impl FnOnce(&Project) -> Result<T, vect_project::Error> + Send + 'static,
+    ) -> Result<T, String> {
+        self.writer.call(project.to_path_buf(), f)
+    }
+}
+
+/// Задание проекта на потоке писателя: паника не роняет писателя и даёт
+/// честный ответ-отказ.
+fn run_project_job(session: &mut Session, job: Job, out: &Out, wake: &dyn Fn()) -> Msg {
+    let fail = panic_fallback(&job);
+    match catch_unwind(AssertUnwindSafe(|| {
+        crate::panic_hook::catching(|| handle_project_job(session, job, out, wake))
+    })) {
+        Ok(msg) => msg,
+        Err(payload) => {
+            let err = format!(
+                "project writer panicked: {}",
+                crate::panic_hook::payload_as_str(&*payload)
+            );
+            tracing::error!("{err}");
+            let _ = out.send(Msg::WorkerPanicked { err: err.clone() });
+            fail.into_msg(err)
+        }
     }
 }
 
@@ -876,19 +1027,22 @@ fn run_one(
     jobs: Arc<JobInbox>,
     opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
     msgs: Sender<(u64, Msg)>,
+    project: ProjectSink,
     wake: impl Fn(),
 ) {
     while let Some((epoch, job)) = jobs.pop_wait() {
         let fail = panic_fallback(&job);
         let out = Out { tx: msgs.clone(), epoch };
         let msg = match catch_unwind(AssertUnwindSafe(|| {
-            handle_job(&opened, &jobs, job, &out, &wake)
+            crate::panic_hook::catching(|| handle_job(&opened, &jobs, &project, job, &out, &wake))
         })) {
             Ok(msg) => msg,
             Err(payload) => {
                 let err =
                     format!("worker panicked: {}", crate::panic_hook::payload_as_str(&*payload));
                 tracing::error!("{err}");
+                // UI-C-7: пойманная паника — тост, не модальное окно.
+                let _ = out.send(Msg::WorkerPanicked { err: err.clone() });
                 fail.into_msg(err)
             }
         };
@@ -902,10 +1056,14 @@ fn run_one(
 fn handle_job(
     opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
     jobs: &JobInbox,
+    project: &ProjectSink,
     job: Job,
     msgs: &Out,
     wake: &impl Fn(),
 ) -> Msg {
+    if is_project_job(&job) {
+        return project.run_sync(job, msgs);
+    }
     match job {
         Job::Open { path } => {
             let _ = emit_progress(
@@ -916,28 +1074,19 @@ fn handle_job(
                 Some(0.1),
                 path.display().to_string(),
             );
-            open_path(&path)
-        }
-        Job::AddImage { project, path } => {
-            let _ = emit_progress(
-                msgs,
-                &wake,
-                AnalysisTask::Open,
-                AnalysisPhase::Reading,
-                Some(0.2),
-                path.display().to_string(),
-            );
-            match add_image_to_project(&project, &path) {
-                Ok(image) => Msg::AddedImage { image },
+            match open_scratch(&path) {
+                Ok(image) => Msg::OpenedScratch { image },
                 Err(err) => Msg::OpenFailed { err },
             }
         }
-        Job::RemoveImage { project, image_id } => {
-            match remove_image_from_project(&project, image_id) {
-                Ok(()) => Msg::RemovedImage { image_id },
-                Err(err) => Msg::OpenFailed { err },
-            }
-        }
+        Job::AddImage { .. }
+        | Job::RemoveImage { .. }
+        | Job::PersistFunctionIndex { .. }
+        | Job::ReloadProjectOverlay { .. }
+        | Job::PeekProjectImages { .. }
+        | Job::RenameFunction { .. }
+        | Job::SetComment { .. }
+        | Job::MakeFunction { .. } => project.run_sync(job, msgs),
         Job::CloseImage { image_id } => {
             // Drop outside the lock: the database may be large. С эпохой —
             // только слот этой или более ранней эпохи: вкладка с тем же id,
@@ -965,7 +1114,9 @@ fn handle_job(
             );
             Msg::SampleProbed { image_id, probe: SampleProbe::probe(&path) }
         }
-        Job::LoadFunctions { image_id, path, pdb, overlay, project } => {
+        Job::LoadFunctions { image_id, path, pdb, overlay, project: project_path } => {
+            let project_io = project;
+            let project = project_path;
             let task = AnalysisTask::Functions { image_id };
             let epoch = msgs.epoch;
             // UI-C-14: вкладку закрыли, пока задание шло — дальше не
@@ -984,10 +1135,21 @@ fn handle_job(
             // сразу включила их в `functions_of`. Проекта нет — пустой
             // список. Ошибка чтения таблицы — пусто с warn'ом; не
             // роняем LoadFunctions из-за отсутствующей / битой таблицы.
-            let user_seeds: Arc<[u64]> = project
-                .as_deref()
-                .map(|p| load_user_seeds(p, image_id))
-                .unwrap_or_else(|| Arc::from(Vec::<u64>::new()));
+            //
+            // UI-C-12: отказ чтения — не «seed'ов нет»: UI узнаёт об этом
+            // и не сохраняет индекс, посчитанный без них.
+            let user_seeds: Arc<[u64]> = match project.as_deref() {
+                Some(p) => match load_user_seeds(project_io, p, image_id) {
+                    Ok(seeds) => seeds,
+                    Err(err) => {
+                        tracing::warn!(image_id, %err, "user_functions read failed");
+                        let _ = msgs.send(Msg::SeedsUnreadable { image_id, err });
+                        wake();
+                        Arc::from(Vec::<u64>::new())
+                    }
+                },
+                None => Arc::from(Vec::<u64>::new()),
+            };
             let slot_refused = std::cell::Cell::new(false);
             let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
                 // D3: слот вставляем в карту сразу, до discovery, и тут же
@@ -1020,7 +1182,7 @@ fn handle_job(
             };
             let should_stop = || cancelled() || slot_refused.get();
             let cached = match project.as_ref() {
-                Some(project_path) => try_load_function_index(project_path, image_id),
+                Some(project_path) => try_load_function_index(project_io, project_path, image_id),
                 None => Ok(None),
             };
             let out = if let Ok(Some(cached)) = cached {
@@ -1103,26 +1265,6 @@ fn handle_job(
             }
         }
 
-        Job::PersistFunctionIndex { project, image_id, index } => {
-            // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
-            // журнал — ошибка сохранения индекса функций терялась. Теперь
-            // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
-            // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
-            let result =
-                persist_function_index(&project, image_id, &index).map_err(|e| e.to_string());
-            if let Err(err) = &result {
-                tracing::warn!(image_id, error = %err, "function index save failed");
-            } else {
-                tracing::info!(image_id, path = %project.display(), "function index saved");
-            }
-            Msg::FunctionIndexSaved { image_id, result }
-        }
-        Job::ReloadProjectOverlay { project } => match reload_project_overlay(&project) {
-            Ok((overlay, comments, user_functions)) => {
-                Msg::ProjectOverlayReloaded { path: project, overlay, comments, user_functions }
-            }
-            Err(err) => Msg::ProjectOverlayFailed { err },
-        },
         Job::Snapshot {
             image_id,
             addr,
@@ -1196,39 +1338,11 @@ fn handle_job(
             }
             None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
         },
-        Job::RenameFunction { project, image_id, rva, name } => {
-            let result = Project::open(&project)
-                .and_then(|p| p.rename_function(image_id, rva, &name))
-                .map_err(|e| e.to_string());
-            Msg::Renamed { image_id, rva, result }
-        }
-        Job::SetComment { project, image_id, rva, text } => {
-            let result = Project::open(&project)
-                .and_then(|p| p.set_comment(image_id, rva, &text))
-                .map_err(|e| e.to_string());
-            Msg::CommentSet { image_id, rva, result }
-        }
-        Job::MakeFunction { project, image_id, rva } => {
-            // Write-only здесь: обновление salsa user_seeds на живом
-            // слоте требует &mut Database, а его держит `opened.lock()`;
-            // клон Database в UI-потоке отменил бы наш patch (rules R3).
-            // Живому слоту фича не нужна на кадр вперёд — `Function::new
-            // (&db, addr)` дальше по цепочке снимков-графа работает без
-            // discovery, а следующий полный `functions_of` (например,
-            // после re-open или Msg::FunctionsPartial) уже подхватит
-            // user_seeds из свежесохранённого `.vectre` через
-            // `LoadFunctions` opener'а. UI показывает FunctionRow
-            // оптимистично сразу после отправки Job.
-            let result = Project::open(&project)
-                .and_then(|p| p.add_user_function(image_id, rva))
-                .map_err(|e| e.to_string());
-            Msg::UserFunctionAdded { image_id, rva, result }
-        }
-        Job::ListingChunk { image_id, key, names, comments } => {
+        Job::ListingChunk { image_id, key, names, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
                     let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
-                    Msg::ListingChunk { image_id, key, lines, arrows }
+                    Msg::ListingChunk { image_id, key, lines, arrows, generation }
                 }
                 None => {
                     Msg::ListingChunkFailed { image_id, key, err: "image is not loaded".into() }
@@ -1296,7 +1410,8 @@ enum PanicFallback {
     CatalogFailed { image_id: u64 },
     StringsFailed { image_id: u64 },
     FunctionIndexSaved { image_id: u64 },
-    OverlayReloadFailed,
+    OverlayReloadFailed(PathBuf),
+    ProjectImages(PathBuf),
     ChecksumVerified { image_id: u64 },
 }
 
@@ -2322,7 +2437,10 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         Job::PersistFunctionIndex { image_id, .. } => {
             PanicFallback::FunctionIndexSaved { image_id: *image_id }
         }
-        Job::ReloadProjectOverlay { .. } => PanicFallback::OverlayReloadFailed,
+        Job::ReloadProjectOverlay { project } => {
+            PanicFallback::OverlayReloadFailed(project.clone())
+        }
+        Job::PeekProjectImages { project } => PanicFallback::ProjectImages(project.clone()),
         Job::Snapshot { image_id, rva, .. } => {
             PanicFallback::Failed { image_id: *image_id, rva: Some(*rva) }
         }
@@ -2379,7 +2497,8 @@ impl PanicFallback {
             Self::FunctionIndexSaved { image_id } => {
                 Msg::FunctionIndexSaved { image_id, result: Err(err) }
             }
-            Self::OverlayReloadFailed => Msg::ProjectOverlayFailed { err },
+            Self::OverlayReloadFailed(path) => Msg::ProjectOverlayFailed { path, err },
+            Self::ProjectImages(path) => Msg::ProjectImages { path, result: Err(err) },
             Self::ChecksumVerified { image_id } => {
                 tracing::warn!(image_id, %err, "sample checksum verify panicked");
                 Msg::ChecksumVerified {
@@ -2407,32 +2526,109 @@ fn emit_progress(
 }
 
 fn try_load_function_index(
+    io: &ProjectSink,
     project: &Path,
     image_id: u64,
 ) -> Result<Option<vect_project::FunctionIndex>, String> {
-    let project = Project::open(project).map_err(|e| e.to_string())?;
-    project.function_index(image_id).map_err(|e| e.to_string())
+    let out = io.read(project, move |p| p.function_index(image_id));
+    if let Err(err) = &out {
+        tracing::warn!(image_id, %err, "function index not read — full discovery");
+    }
+    out
 }
 
-fn persist_function_index(
-    project: &Path,
-    image_id: u64,
-    index: &vect_project::FunctionIndex,
-) -> Result<(), String> {
-    let project = Project::open(project).map_err(|e| e.to_string())?;
-    project.set_function_index(image_id, index).map_err(|e| e.to_string())
-}
-
-fn open_path(path: &Path) -> Msg {
-    if path.extension().and_then(|e| e.to_str()) == Some("vectre") {
-        match open_project_msg(path) {
-            Ok(msg) => msg,
-            Err(err) => Msg::OpenFailed { err },
+/// Задание проекта на потоке писателя `.vectre` (UI-C-2): все чтения и
+/// записи проекта — здесь, по одному, через одну открытую сессию.
+fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn()) -> Msg {
+    match job {
+        Job::Open { path } => {
+            let _ = emit_progress(
+                msgs,
+                &wake,
+                AnalysisTask::Open,
+                AnalysisPhase::Reading,
+                Some(0.1),
+                path.display().to_string(),
+            );
+            match open_project_msg(session, &path) {
+                Ok(msg) => msg,
+                Err(err) => Msg::OpenFailed { err },
+            }
         }
-    } else {
-        match open_scratch(path) {
-            Ok(image) => Msg::OpenedScratch { image },
-            Err(err) => Msg::OpenFailed { err },
+        Job::PeekProjectImages { project } => {
+            let result = session.with(&project, |p| p.images()).map(|records| {
+                records
+                    .iter()
+                    .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
+                    .collect()
+            });
+            Msg::ProjectImages { path: project, result }
+        }
+        Job::AddImage { project, path } => {
+            let _ = emit_progress(
+                msgs,
+                &wake,
+                AnalysisTask::Open,
+                AnalysisPhase::Reading,
+                Some(0.2),
+                path.display().to_string(),
+            );
+            match add_image_to_project(session, &project, &path) {
+                Ok(image) => Msg::AddedImage { image },
+                Err(err) => Msg::OpenFailed { err },
+            }
+        }
+        Job::RemoveImage { project, image_id } => {
+            match remove_image_from_project(session, &project, image_id) {
+                Ok(()) => Msg::RemovedImage { image_id },
+                Err(err) => Msg::OpenFailed { err },
+            }
+        }
+        Job::PersistFunctionIndex { project, image_id, index } => {
+            // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
+            // журнал — ошибка сохранения индекса функций терялась. Теперь
+            // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
+            // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
+            let result = session.with(&project, |p| p.set_function_index(image_id, &index));
+            if let Err(err) = &result {
+                tracing::warn!(image_id, error = %err, "function index save failed");
+            } else {
+                tracing::info!(image_id, path = %project.display(), "function index saved");
+            }
+            Msg::FunctionIndexSaved { image_id, result }
+        }
+        Job::ReloadProjectOverlay { project } => match reload_project_overlay(session, &project) {
+            Ok((overlay, comments, user_functions)) => {
+                Msg::ProjectOverlayReloaded { path: project, overlay, comments, user_functions }
+            }
+            Err(err) => Msg::ProjectOverlayFailed { path: project, err },
+        },
+        Job::RenameFunction { project, image_id, rva, name } => {
+            let result = session.with(&project, |p| p.rename_function(image_id, rva, &name));
+            Msg::Renamed { image_id, rva, result }
+        }
+        Job::SetComment { project, image_id, rva, text } => {
+            let result = session.with(&project, |p| p.set_comment(image_id, rva, &text));
+            Msg::CommentSet { image_id, rva, result }
+        }
+        Job::MakeFunction { project, image_id, rva } => {
+            // Write-only здесь: обновление salsa user_seeds на живом
+            // слоте требует &mut Database, а его держит `opened.lock()`;
+            // клон Database в UI-потоке отменил бы наш patch (rules R3).
+            // Живому слоту фича не нужна на кадр вперёд — `Function::new
+            // (&db, addr)` дальше по цепочке снимков-графа работает без
+            // discovery, а следующий полный `functions_of` (например,
+            // после re-open или Msg::FunctionsPartial) уже подхватит
+            // user_seeds из свежесохранённого `.vectre` через
+            // `LoadFunctions` opener'а. UI показывает FunctionRow
+            // оптимистично сразу после отправки Job.
+            let result = session.with(&project, |p| p.add_user_function(image_id, rva));
+            Msg::UserFunctionAdded { image_id, rva, result }
+        }
+        other => {
+            // `is_project_job` и этот match описывают один список.
+            let fail = panic_fallback(&other);
+            fail.into_msg("not a project job".into())
         }
     }
 }
@@ -2450,53 +2646,38 @@ type OverlayReload = (OverlayMap, OverlayMap, UserFunctionsMap);
 /// so the UI can refresh what an external writer (an MCP tool in another
 /// process, a hand-edit) changed since the tab was opened. Cheap: two
 /// redb reads and no image parsing.
-fn reload_project_overlay(path: &Path) -> Result<OverlayReload, String> {
-    let project = Project::open(path).map_err(|e| e.to_string())?;
-    let overlay = project.names().map_err(|e| e.to_string())?;
-    let comments = project.comments().map_err(|e| e.to_string())?;
-    let user_functions = project.user_functions().map_err(|e| e.to_string())?;
-    Ok((overlay, comments, user_functions))
+fn reload_project_overlay(session: &mut Session, path: &Path) -> Result<OverlayReload, String> {
+    session.with(path, |project| {
+        let overlay = project.names()?;
+        let comments = project.comments()?;
+        let user_functions = project.user_functions()?;
+        Ok((overlay, comments, user_functions))
+    })
 }
 
-/// B9b: пользовательские seed'ы образа из `.vectre`. Ошибка / отсутствие
-/// таблицы / отсутствие проекта — пустой список без паники: LoadFunctions
-/// не должен падать из-за отсутствующей user-таблицы. Только warn в лог.
-fn load_user_seeds(project_path: &Path, image_id: u64) -> Arc<[u64]> {
-    match Project::open(project_path).and_then(|p| p.user_functions_of_image(image_id)) {
-        Ok(rvas) => {
-            // Persist хранит RVA, но `functions_of` ждёт VA. Сеттер
-            // `set_user_seeds` принимает VA — конвертим здесь по base из
-            // parsed образа. Но у нас `base` появляется после
-            // `open_path_with_pdb`, а seeds передаются до его вызова…
-            // Решение: держим RVA до места, где base известна. Возвращаем
-            // Arc<[u64]> с RVA; конвертация в VA будет в load_functions.
-            //
-            // На деле проще: у нас есть путь к образу — можно быстро
-            // сниффнуть base из PE. Но это дорого. Оставляем RVA-контракт
-            // и конвертим у самого set_user_seeds. Для этого меняем
-            // семантику: `img.set_user_seeds` ждёт VA. Значит здесь
-            // возвращаем RVA-только, а конвертирует load_functions после
-            // получения `base`.
-            //
-            // Итог: возвращаем RVA. Load-путь конвертит.
-            Arc::from(rvas)
-        }
-        Err(err) => {
-            tracing::warn!(?project_path, image_id, %err, "user_functions read failed");
-            Arc::from(Vec::<u64>::new())
-        }
-    }
+/// B9b: пользовательские seed'ы образа из `.vectre` (RVA; в VA их
+/// переводит загрузка по свежей `base`). UI-C-12: ошибка чтения — `Err`, не
+/// пустой список: вызывающий сообщает UI, что индекс функций без seed'ов
+/// сохранять нельзя.
+fn load_user_seeds(
+    io: &ProjectSink,
+    project_path: &Path,
+    image_id: u64,
+) -> Result<Arc<[u64]>, String> {
+    io.read(project_path, move |p| p.user_functions_of_image(image_id)).map(Arc::from)
 }
 
-fn open_project_msg(path: &Path) -> Result<Msg, String> {
-    let project = Project::open(path).map_err(|e| e.to_string())?;
-    let records = project.images().map_err(|e| e.to_string())?;
-    let overlay = project.names().map_err(|e| e.to_string())?;
-    // B9a: комментарии проекта — сразу в состояние UI при открытии.
-    let comments = project.comments().map_err(|e| e.to_string())?;
-    // B9b: пользовательские seed-адреса. Empty для проектов до B9b:
-    // `user_functions()` не паникует, если таблицы нет.
-    let user_functions = project.user_functions().map_err(|e| e.to_string())?;
+fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
+    let (records, overlay, comments, user_functions) = session.with(path, |project| {
+        let records = project.images()?;
+        let overlay = project.names()?;
+        // B9a: комментарии проекта — сразу в состояние UI при открытии.
+        let comments = project.comments()?;
+        // B9b: пользовательские seed-адреса. Empty для проектов до B9b:
+        // `user_functions()` не паникует, если таблицы нет.
+        let user_functions = project.user_functions()?;
+        Ok((records, overlay, comments, user_functions))
+    })?;
     let images = records
         .iter()
         .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
@@ -2513,15 +2694,23 @@ fn open_scratch(path: &Path) -> Result<ImageTab, String> {
     Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, kind, digest))
 }
 
-fn remove_image_from_project(project_path: &Path, image_id: u64) -> Result<(), String> {
-    let project = Project::open(project_path).map_err(|e| e.to_string())?;
-    project.remove_image(image_id).map_err(|e| e.to_string())
+fn remove_image_from_project(
+    session: &mut Session,
+    project_path: &Path,
+    image_id: u64,
+) -> Result<(), String> {
+    session.with(project_path, |p| p.remove_image(image_id))
 }
 
-fn add_image_to_project(project_path: &Path, image_path: &Path) -> Result<ImageTab, String> {
-    let project = Project::open(project_path).map_err(|e| e.to_string())?;
-    let id = project.add_image(image_path, None).map_err(|e| e.to_string())?;
-    let records = project.images().map_err(|e| e.to_string())?;
+fn add_image_to_project(
+    session: &mut Session,
+    project_path: &Path,
+    image_path: &Path,
+) -> Result<ImageTab, String> {
+    let (id, records) = session.with(project_path, |project| {
+        let id = project.add_image(image_path, None)?;
+        Ok((id, project.images()?))
+    })?;
     let rec = records
         .iter()
         .find(|r| r.id == id)
@@ -3315,7 +3504,8 @@ mod tests {
             image_id: id,
             key: 0,
             names: Arc::new(BTreeMap::new()),
-            comments: BTreeMap::new(),
+            comments: Arc::new(BTreeMap::new()),
+            generation: 0,
         });
         let reply = recv_timeout(&worker, Duration::from_secs(10)).expect("chunk reply");
         assert!(
@@ -3527,7 +3717,8 @@ mod tests {
             image_id: SCRATCH_IMAGE_ID,
             key,
             names: Arc::clone(&names),
-            comments: BTreeMap::new(),
+            comments: Arc::new(BTreeMap::new()),
+            generation: 0,
         });
         let Msg::ListingChunk { lines, key: got, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
@@ -3594,7 +3785,8 @@ mod tests {
             image_id: SCRATCH_IMAGE_ID,
             key,
             names,
-            comments: BTreeMap::new(),
+            comments: Arc::new(BTreeMap::new()),
+            generation: 0,
         });
         let Msg::ListingChunk { lines, arrows, .. } =
             recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
@@ -3654,7 +3846,8 @@ mod tests {
             image_id: SCRATCH_IMAGE_ID,
             key,
             names: Arc::clone(&names),
-            comments,
+            comments: Arc::new(comments),
+            generation: 0,
         });
         let Msg::ListingChunk { lines, arrows, .. } =
             recv_timeout(&worker, Duration::from_secs(60)).expect("chunk")
@@ -3870,7 +4063,8 @@ mod tests {
             image_id: 77,
             key: 0x1000,
             names: Arc::new(BTreeMap::new()),
-            comments: BTreeMap::new(),
+            comments: Arc::new(BTreeMap::new()),
+            generation: 0,
         });
         let msg = recv_timeout(&worker, Duration::from_secs(5)).expect("reply");
         assert!(

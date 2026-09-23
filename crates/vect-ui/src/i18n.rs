@@ -388,6 +388,12 @@ pub enum Key {
     /// Toast: клик «Make function» по не-исполняемому адресу (data
     /// section, вне секций, между функциями). Действие отклонено.
     MakeFunctionNotCode,
+    /// Toast (UI-C-12): seed'ы «Make function here» не прочитались — индекс функций не сохраняется.
+    SeedsUnreadable,
+    /// Toast (UI-C-10): «Сохранить» до конца загрузки функций — сохранять нечего.
+    SaveNotReady,
+    /// Хаб проекта: список образов читается писателем проекта (UI-X-1).
+    HubSamplesLoading,
 }
 
 impl Key {
@@ -649,6 +655,9 @@ impl Key {
         Self::MakeFunctionNotSaved,
         Self::MakeFunctionNoProject,
         Self::MakeFunctionNotCode,
+        Self::SeedsUnreadable,
+        Self::SaveNotReady,
+        Self::HubSamplesLoading,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -1035,6 +1044,15 @@ impl Key {
                 "Индекс функций не сохранён в проект: {err}",
                 "Function index not saved to the project: {err}",
             ),
+            Self::SeedsUnreadable => (
+                "Пользовательские функции образа не прочитаны из проекта — индекс функций не будет сохранён: {err}",
+                "User functions of the image could not be read from the project — the function index will not be saved: {err}",
+            ),
+            Self::SaveNotReady => (
+                "Функции ещё загружаются — сохранять пока нечего",
+                "Functions are still loading — nothing to save yet",
+            ),
+            Self::HubSamplesLoading => ("Чтение проекта…", "Reading the project…"),
         }
     }
 
@@ -1089,7 +1107,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 255);
+        assert_eq!(Key::ALL.len(), 258);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

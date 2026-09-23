@@ -93,7 +93,10 @@ fn init_tracing() {
     logs::install_global_ring(ring.clone());
     let ring_layer = RingBufferLayer::new(ring).with_filter(ring_filter);
 
-    let _ = tracing_subscriber::registry().with(fmt_layer).with(ring_layer).try_init();
+    if let Err(e) = tracing_subscriber::registry().with(fmt_layer).with(ring_layer).try_init() {
+        // ENG-14: a second subscriber (tests, embedding) is not fatal, but say so.
+        eprintln!("vect-ui: tracing subscriber not installed: {e}");
+    }
 }
 
 struct AppHost {
@@ -148,8 +151,17 @@ impl ApplicationHandler<UserEvent> for AppHost {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(host) = self.inner.as_ref() {
-            let _ = host.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(host) = self.inner.as_mut() {
+            // UI-C-11: every exit path (confirmed, tray Quit, poisoned UI)
+            // ends here — dirty indexes and settings are written and the
+            // project writer drains its queue before the process goes.
+            // Best effort: after a UI panic the app state may be torn.
+            if catch_unwind(AssertUnwindSafe(|| host.app.shutdown())).is_err() {
+                tracing::error!("shutdown panicked — some state may not be saved");
+            }
+            if let Err(e) = host.gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+                tracing::warn!("gpu poll at exit: {e}");
+            }
         }
     }
 
@@ -259,10 +271,7 @@ impl ActiveHost {
         }
         let response = self.egui_state.on_window_event(&self.window, &event);
         match &event {
-            WindowEvent::CloseRequested => match self.app.request_exit() {
-                ExitDecision::Immediate => event_loop.exit(),
-                ExitDecision::PendingConfirmation => self.request_paint(),
-            },
+            WindowEvent::CloseRequested => self.on_exit_request(event_loop),
             WindowEvent::Resized(size) => {
                 self.gpu.resize(size.width, size.height);
                 if let Err(e) = self.paint(event_loop) {
@@ -348,13 +357,26 @@ impl ActiveHost {
                 self.window.focus_window();
                 self.request_paint();
             }
-            TrayAction::Quit => match self.app.request_exit() {
-                ExitDecision::Immediate => event_loop.exit(),
-                ExitDecision::PendingConfirmation => {
-                    self.window.set_visible(true);
-                    self.request_paint();
-                }
-            },
+            TrayAction::Quit => {
+                self.window.set_visible(true);
+                self.on_exit_request(event_loop);
+            }
+        }
+    }
+
+    /// Close button, Alt+F4, tray Quit. UI-C-3: after a panic in
+    /// `App::ui` no frame is drawn any more, so the exit confirmation would
+    /// never appear and the window could not be closed — a poisoned UI
+    /// exits at once (`exiting` still saves what it can).
+    fn on_exit_request(&mut self, event_loop: &ActiveEventLoop) {
+        if self.ui_poisoned {
+            tracing::warn!("exit requested after a UI panic — closing without confirmation");
+            event_loop.exit();
+            return;
+        }
+        match self.app.request_exit() {
+            ExitDecision::Immediate => event_loop.exit(),
+            ExitDecision::PendingConfirmation => self.request_paint(),
         }
     }
 
@@ -479,10 +501,7 @@ impl ActiveHost {
                     #[cfg(windows)]
                     close_self_win32(&self.window);
                     #[cfg(not(windows))]
-                    match self.app.request_exit() {
-                        ExitDecision::Immediate => event_loop.exit(),
-                        ExitDecision::PendingConfirmation => self.request_paint(),
-                    }
+                    self.on_exit_request(event_loop);
                 }
                 other => apply_chrome_action(&self.window, event_loop, other),
             }

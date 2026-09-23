@@ -71,6 +71,12 @@ impl ToastState {
         self.items.len()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn texts(&self) -> Vec<&str> {
+        self.items.iter().map(|t| t.text.as_str()).collect()
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, tokens: &Tokens) {
         let now = Instant::now();
         self.items.retain(|t| t.until > now);

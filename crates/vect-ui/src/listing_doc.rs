@@ -88,6 +88,10 @@ pub struct ListingDoc {
     /// Заглушка несчитанного чанка (без адреса — он подставляется по чанку).
     pending: Line,
     version: u64,
+    /// UI-V-3 (аудит 2026-09-23): растёт на каждый [`Self::clear_chunks`].
+    /// Чанк, запрошенный до сброса (со старыми именами), приходит после
+    /// него — по поколению его отличают и не вставляют.
+    generation: u64,
 }
 
 impl ListingDoc {
@@ -110,6 +114,7 @@ impl ListingDoc {
             exec_lines: 0,
             pending,
             version: 1,
+            generation: 0,
         };
         let mut key = doc.first_key();
         while let Some(k) = key {
@@ -173,6 +178,7 @@ impl ListingDoc {
     /// и «память» о числе строк каждого чанка, и калибровку средней длины
     /// инструкции: свежий пересчёт начинается с чистого AVG.
     pub fn clear_chunks(&mut self) {
+        self.generation += 1;
         self.chunks.clear();
         self.lru.clear();
         self.known_lines.clear();
@@ -264,6 +270,12 @@ impl ListingDoc {
         self.exec_lines += insn_lines;
         // Скользящая средняя всегда ≥ 1 байт/инструкция.
         self.avg_insn_len = (self.exec_bytes / self.exec_lines).max(1);
+    }
+
+    /// Поколение документа: растёт на каждый сброс чанков. Запрос чанка
+    /// несёт его, ответ с другим поколением устарел.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Версия структуры: растёт на каждое изменение набора чанков

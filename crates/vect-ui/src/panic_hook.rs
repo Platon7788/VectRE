@@ -7,6 +7,7 @@
 //! console autosave directory (`<exe>/logs`).
 
 use std::backtrace::Backtrace;
+use std::cell::Cell;
 use std::io::Write;
 use std::panic::{self, PanicHookInfo};
 use std::path::PathBuf;
@@ -16,6 +17,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::logs::{self, LogEntry, LogLevel};
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// UI-C-7: глубина [`catching`] на этом потоке. Паника, которую поймает
+    /// `catch_unwind` вызывающего (задание воркера, писатель проекта), —
+    /// не крах программы: лог и кольцо консоли, но без модального окна,
+    /// которое заблокировало бы поток до клика.
+    static CAUGHT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Выполнить `f`, пометив поток как «паника будет поймана» — хук не
+/// покажет окно краха. Зовётся внутри `catch_unwind`.
+pub fn catching<R>(f: impl FnOnce() -> R) -> R {
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            CAUGHT.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+    CAUGHT.with(|c| c.set(c.get().saturating_add(1)));
+    let _depth = Depth;
+    f()
+}
+
+/// Паника на этом потоке будет поймана вызывающим (см. [`catching`]).
+#[cfg(any(test, all(windows, not(debug_assertions))))]
+pub fn is_caught() -> bool {
+    CAUGHT.with(Cell::get) > 0
+}
 
 /// Install once. Safe to call from `main`, [`crate::run`], and tests.
 pub fn install() {
@@ -83,7 +112,9 @@ fn report_panic(info: &PanicHookInfo<'_>) {
     push_ring_line(&payload, path.as_ref());
 
     #[cfg(all(windows, not(debug_assertions)))]
-    show_windows_box(&payload, path.as_ref());
+    if !is_caught() {
+        show_windows_box(&payload, path.as_ref());
+    }
 
     let _ = writeln!(std::io::stderr(), "{body}");
 }
@@ -125,12 +156,23 @@ fn show_windows_box(payload: &str, path: Option<&PathBuf>) {
     } else {
         msg.push_str("\nCould not write panic-*.log under the program logs directory.");
     }
-    const MAX: usize = 1400;
-    if msg.len() > MAX {
-        msg.truncate(MAX);
+    truncate_on_char(&mut msg, MESSAGE_BOX_MAX);
+    crate::chrome::win32::fatal_message_box(&msg);
+}
+
+/// Предел текста окна краха (байты UTF-8).
+#[cfg(any(test, all(windows, not(debug_assertions))))]
+const MESSAGE_BOX_MAX: usize = 1400;
+
+/// UI-C-7: `String::truncate` по байту посреди кириллической буквы —
+/// паника внутри хука паники, то есть abort. Режем по границе символа.
+#[cfg(any(test, all(windows, not(debug_assertions))))]
+fn truncate_on_char(msg: &mut String, max: usize) {
+    if msg.len() > max {
+        let cut = msg.floor_char_boundary(max);
+        msg.truncate(cut);
         msg.push_str("\n…");
     }
-    crate::chrome::win32::fatal_message_box(&msg);
 }
 
 fn unix_civil_utc() -> (i32, u32, u32, u32, u32, u32) {
@@ -162,6 +204,31 @@ mod tests {
         let text = format_report("index out of bounds", &Backtrace::force_capture());
         assert!(text.contains("index out of bounds"));
         assert!(text.contains("VectRE panic"));
+    }
+
+    #[test]
+    fn truncating_a_cyrillic_message_never_splits_a_char() {
+        // «ы» — 2 байта: любой нечётный предел падает внутрь буквы.
+        let mut msg = "ы".repeat(MESSAGE_BOX_MAX);
+        truncate_on_char(&mut msg, MESSAGE_BOX_MAX - 1);
+        assert!(msg.ends_with('…'));
+        assert!(msg.len() <= MESSAGE_BOX_MAX + "\n…".len());
+        let mut short = String::from("коротко");
+        truncate_on_char(&mut short, MESSAGE_BOX_MAX);
+        assert_eq!(short, "коротко");
+    }
+
+    #[test]
+    fn a_panic_inside_catching_is_marked_caught_and_the_mark_unwinds() {
+        assert!(!is_caught());
+        let seen = std::panic::catch_unwind(|| {
+            catching(|| {
+                assert!(is_caught());
+                panic!("caught on purpose");
+            })
+        });
+        assert!(seen.is_err());
+        assert!(!is_caught(), "the mark is cleared by unwinding");
     }
 
     #[test]

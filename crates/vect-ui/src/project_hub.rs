@@ -7,7 +7,7 @@
 //! optional sample) — [`ProjectAction::Cancel`] / [`ProjectAction::Accept`].
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use egui::{Align2, FontId, Frame, Margin, RichText, Sense, TextEdit, Ui, Vec2};
@@ -16,12 +16,11 @@ use egui_material_icons::icons::{
     ICON_CLOSE, ICON_CREATE_NEW_FOLDER, ICON_DELETE, ICON_EDIT, ICON_FOLDER_OPEN, ICON_LIBRARY_ADD,
     ICON_NOTE_ADD,
 };
-use vect_project::{ImageRecord, Project};
 use vect_theme::Tokens;
 
 use crate::i18n::{Key, Locale};
 use crate::settings::model::Settings;
-use crate::view::{LoadState, ViewState};
+use crate::view::{ImageTab, LoadState, ViewState};
 
 /// Hub card width — dual column lists; the height follows the content.
 pub(crate) const WIDTH: f32 = 800.0;
@@ -41,6 +40,21 @@ pub struct ProjectModalState {
     pub show_rename: bool,
     pub pending_remove: Option<u64>,
     pub pending_delete_project: bool,
+    /// UI-X-1 (аудит 2026-09-23): образы проектов, прочитанные писателем
+    /// `.vectre` (`Job::PeekProjectImages`). Раньше хаб открывал redb на
+    /// UI-потоке каждый кадр — фриз и эксклюзивная блокировка против MCP.
+    /// Чистится на смену / перечитывание проекта ([`Self::forget_peeks`]).
+    pub peeks: HashMap<PathBuf, SamplesPeek>,
+    /// Проекты, чьих образов хаб не знает, — App шлёт запрос после кадра.
+    pub peek_wanted: Vec<PathBuf>,
+}
+
+/// Состояние списка образов одного проекта в хабе.
+#[derive(Debug, Clone)]
+pub enum SamplesPeek {
+    Loading,
+    Ready(Vec<ImageTab>),
+    Failed(String),
 }
 
 impl Default for ProjectModalState {
@@ -54,11 +68,35 @@ impl Default for ProjectModalState {
             show_rename: false,
             pending_remove: None,
             pending_delete_project: false,
+            peeks: HashMap::new(),
+            peek_wanted: Vec::new(),
         }
     }
 }
 
 impl ProjectModalState {
+    /// Список образов проекта изменился (открыт, образ добавлен / удалён,
+    /// внешний писатель) — перечитать при следующем показе.
+    pub fn forget_peeks(&mut self) {
+        self.peeks.clear();
+    }
+
+    /// Образы проекта `path`, если прочитаны; иначе просим прочитать.
+    fn samples_of(&mut self, path: &Path) -> Option<&SamplesPeek> {
+        if !self.peeks.contains_key(path) && !self.peek_wanted.iter().any(|p| p == path) {
+            self.peek_wanted.push(path.to_path_buf());
+        }
+        self.peeks.get(path)
+    }
+
+    /// Запросы кадра: App шлёт `Job::PeekProjectImages` и помечает Loading.
+    pub fn take_peek_wanted(&mut self) -> Vec<PathBuf> {
+        let wanted = std::mem::take(&mut self.peek_wanted);
+        for path in &wanted {
+            self.peeks.insert(path.clone(), SamplesPeek::Loading);
+        }
+        wanted
+    }
     /// Reset ephemeral hub edits (Cancel / ✕).
     pub fn discard_edits(&mut self) {
         self.show_new = false;
@@ -397,8 +435,12 @@ fn show_samples_pane(
     let is_workspace = focused.as_ref().zip(view.project_path()).is_some_and(|(f, cur)| f == cur);
 
     let header = if let Some(path) = focused.as_ref() {
-        let n = sample_count(path, view, is_workspace);
-        format!("{} · {n}", locale.t(Key::HubSamples))
+        match state.samples_of(path) {
+            Some(SamplesPeek::Ready(images)) => {
+                format!("{} · {}", locale.t(Key::HubSamples), images.len())
+            }
+            _ => locale.t(Key::HubSamples).to_string(),
+        }
     } else {
         locale.t(Key::HubSamples).to_string()
     };
@@ -439,16 +481,19 @@ fn show_samples_pane(
     }
 
     ui.add_space(4.0);
-    let rows = load_sample_rows(focused.as_ref().unwrap(), view, is_workspace);
+    let (rows, peek_note) = match focused.as_deref().and_then(|p| state.samples_of(p)) {
+        Some(SamplesPeek::Ready(images)) => (sample_rows(images), None),
+        Some(SamplesPeek::Failed(err)) => (Vec::new(), Some(err.clone())),
+        Some(SamplesPeek::Loading) | None => {
+            (Vec::new(), Some(locale.t(Key::HubSamplesLoading).to_string()))
+        }
+    };
 
     list_box(ui, tokens, |ui| {
         if rows.is_empty() {
             ui.add_space(12.0);
-            ui.label(
-                RichText::new(locale.t(Key::HubSamplesEmpty))
-                    .size(12.0)
-                    .color(tokens.muted.to_color32()),
-            );
+            let note = peek_note.as_deref().unwrap_or(locale.t(Key::HubSamplesEmpty));
+            ui.label(RichText::new(note).size(12.0).color(tokens.muted.to_color32()));
             return;
         }
         for row in &rows {
@@ -540,15 +585,11 @@ struct SampleRow {
 }
 
 /// Hub catalog always comes from `.vectre` — never from workspace tabs.
-/// Tabs are an opt-in working set; the project file is the source of truth.
-fn sample_count(path: &Path, _view: &ViewState, _is_workspace: bool) -> usize {
-    peek_records(path).map(|r| r.len()).unwrap_or(0)
-}
-
-fn load_sample_rows(path: &Path, _view: &ViewState, _is_workspace: bool) -> Vec<SampleRow> {
-    peek_records(path)
-        .unwrap_or_default()
-        .into_iter()
+/// Tabs are an opt-in working set; the project file is the source of truth
+/// (read by the project writer, cached in [`ProjectModalState::peeks`]).
+fn sample_rows(images: &[ImageTab]) -> Vec<SampleRow> {
+    images
+        .iter()
         .map(|r| {
             let name = r
                 .path
@@ -556,7 +597,7 @@ fn load_sample_rows(path: &Path, _view: &ViewState, _is_workspace: bool) -> Vec<
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| r.path.display().to_string());
             let sha = short_sha(&r.sha256);
-            SampleRow { id: r.id, title: format_sample_title(&name, r.kind.as_str(), sha) }
+            SampleRow { id: r.image_id, title: format_sample_title(&name, r.kind.as_str(), sha) }
         })
         .collect()
 }
@@ -571,10 +612,6 @@ fn short_sha(sha: &[u8; 32]) -> String {
     } else {
         sha[..4].iter().map(|b| format!("{b:02x}")).collect()
     }
-}
-
-fn peek_records(path: &Path) -> Option<Vec<ImageRecord>> {
-    Project::open(path).ok()?.images().ok()
 }
 
 /// Рамка списка панели ровно в `LIST_H`: высота отведена заранее, а не

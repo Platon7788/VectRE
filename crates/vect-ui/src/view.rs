@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use vect_print::folded_function_name;
 use vect_project::ImageKind;
@@ -485,7 +486,7 @@ pub struct ViewState {
     status: Option<ViewStatus>,
     /// Комментарии листинга на образ: VA → текст. Уходят воркеру вместе с
     /// именами при сборке чанка; в `.vectre` их пишет B9a.
-    comments: BTreeMap<u64, BTreeMap<u64, String>>,
+    comments: BTreeMap<u64, Arc<BTreeMap<u64, String>>>,
     /// B9a: комментарии проекта, ждущие открытия своего образа. RVA →
     /// текст; ключ `(image_id, rva)`. После открытия образа (`Msg::Opened`
     /// D3 → `set_image_meta` с известной `base`) относящиеся к нему записи
@@ -523,12 +524,15 @@ impl ViewState {
         for id in ids {
             self.touch_functions(id);
         }
-        // D2-B4: пересобираем nav_status из живых снимков — их состояние
-        // не меняется от внешнего reload (`.vectre` мог переименовать
-        // функции, но их анализ и `suspicious_kinds` — то, что мы
-        // считали, — остаются валидными до следующего снимка). Иначе
-        // навигатор моргнул бы в Unknown до прихода новых снимков.
-        self.nav_status.clear();
+        // D2-B4: nav_status живых снимков переписываем из них — их
+        // состояние не меняется от внешнего reload (`.vectre` мог
+        // переименовать функции, но их анализ и `suspicious_kinds`
+        // остаются валидными до следующего снимка).
+        //
+        // UI-V-8 / UI-C-8 (аудит 2026-09-23): карту **не чистим** — у
+        // LRU-эвиктнутых light-снимков nav_status — единственная память о
+        // том, что функция проанализирована; раньше reload стирал её, и
+        // навигатор / «Функции N/M» откатывались до повторного автоанализа.
         let updates: Vec<((u64, u64), NavStatusBits)> = self
             .snapshots
             .iter()
@@ -764,8 +768,8 @@ impl ViewState {
             self.drop_image_annotations(image_id);
         } else if let Some(map) = self.comments.remove(&image_id) {
             let base = base.unwrap_or(0);
-            for (va, text) in map {
-                self.pending_comments.insert((image_id, rva_of(va, base)), text);
+            for (va, text) in map.iter() {
+                self.pending_comments.insert((image_id, rva_of(*va, base)), text.clone());
             }
         }
         if self.current_tab == Some(image_id) {
@@ -787,7 +791,9 @@ impl ViewState {
     /// нужны комментарии, — придётся добавить `touch_map()` сюда.
     pub fn set_comment(&mut self, image_id: u64, addr: u64, text: &str) -> bool {
         let text = text.trim();
-        let map = self.comments.entry(image_id).or_default();
+        // UI-V-12: карта образа — `Arc`, её делят задания чанков; правка —
+        // копия только если задание ещё держит прежнюю.
+        let map = Arc::make_mut(self.comments.entry(image_id).or_default());
         let changed = if text.is_empty() {
             map.remove(&addr).is_some()
         } else if map.get(&addr).map(String::as_str) == Some(text) {
@@ -807,7 +813,8 @@ impl ViewState {
     }
 
     /// Комментарии образа `VA → текст` — то, что уходит воркеру с чанком.
-    pub fn comments_of(&self, image_id: u64) -> BTreeMap<u64, String> {
+    /// UI-V-12: `Arc` — задание получает ссылку, не копию карты на кадр.
+    pub fn comments_of(&self, image_id: u64) -> Arc<BTreeMap<u64, String>> {
         self.comments.get(&image_id).cloned().unwrap_or_default()
     }
 

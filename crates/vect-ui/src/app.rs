@@ -49,6 +49,8 @@ use egui_vtable::{TableEvents, TableRow, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Сколько выход ждёт писателя проекта и пул (UI-C-11).
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// Отступ блоков левой колонки и блока контента от рейла, ряда чипов,
 /// статус-бара и правого края окна.
 const LEFT_PAD: i8 = 6;
@@ -265,6 +267,15 @@ pub struct App {
     /// разных проектов совпадают, одного id для «чей ответ» мало.
     image_epoch: HashMap<u64, u64>,
     next_epoch: u64,
+    /// UI-C-12: образы, чьи seed'ы «Make function here» не прочитались —
+    /// их индекс функций посчитан без seed'ов и в проект не сохраняется.
+    index_incomplete: HashSet<u64>,
+    /// UI-C-10: «Сохранить» ждёт ответа писателя — тост успеха только по
+    /// `Ok`, не в момент нажатия.
+    save_now_pending: HashSet<u64>,
+    /// UI-C-16: образ, выбранный в хабе, пока список образов проекта ещё
+    /// читается писателем — открыть, когда он придёт.
+    pending_open_sample: Option<u64>,
     /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
     /// заданиями воркера (`Job::Snapshot::names`, `Job::Xrefs::names`,
     /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
@@ -393,6 +404,9 @@ impl App {
             image_open_gen: HashMap::new(),
             image_epoch: HashMap::new(),
             next_epoch: 0,
+            index_incomplete: HashSet::new(),
+            save_now_pending: HashSet::new(),
+            pending_open_sample: None,
             names_arc_cache: HashMap::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
@@ -602,8 +616,9 @@ impl App {
                         self.close_sample_tab(image_id);
                     }
                     (ConfirmKind::CloseTabDirty { image_id }, ConfirmChoice::Confirm) => {
-                        self.persist_function_index(image_id);
-                        self.dirty_tabs.remove(&image_id);
+                        // Запись уходит писателю до закрытия; её ошибка
+                        // придёт тостом и после закрытия вкладки.
+                        let _ = self.persist_function_index(image_id);
                         self.close_sample_tab(image_id);
                     }
                     _ => {}
@@ -694,6 +709,11 @@ impl App {
                 action = ProjectAction::Cancel;
             }
         }
+        // UI-X-1: списки образов, которых хаб ещё не знает, читает писатель
+        // проекта — не UI-поток на каждом кадре.
+        for project in self.project_modal.take_peek_wanted() {
+            self.send_job(Job::PeekProjectImages { project });
+        }
         let discard_on_close = matches!(action, ProjectAction::None);
         match action {
             ProjectAction::None => {}
@@ -763,6 +783,7 @@ impl App {
                     let old = from.to_string_lossy().into_owned();
                     self.settings.application.recent_projects.retain(|p| p != &old);
                     self.settings.remember_project(&to);
+                    self.project_modal.forget_peeks();
                     if self.view.project_path() == Some(from.as_path()) {
                         self.view.set_project_path_only(to.clone());
                         // Live-watcher переезжает на новый файл.
@@ -1439,32 +1460,39 @@ impl App {
         image_id.is_some_and(|id| self.analysis_unlocked.contains(&id))
     }
 
-    /// Ensure `image_id` is a working tab (peek `.vectre` if needed), then activate.
+    /// Ensure `image_id` is a working tab, then activate. UI-C-16: the
+    /// sample's record comes from the hub's list read by the project writer
+    /// — never a `Project::open` on the UI thread; while that list is still
+    /// being read, the choice waits in `pending_open_sample`.
     fn open_project_sample(&mut self, image_id: u64) {
         if !self.view.images().iter().any(|img| img.image_id == image_id) {
             let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
                 return;
             };
-            match vect_project::Project::open(&project) {
-                Ok(proj) => match proj.images() {
-                    Ok(records) => {
-                        if let Some(r) = records.into_iter().find(|r| r.id == image_id) {
-                            let tab = crate::view::ImageTab::from_path_with_hash(
-                                r.id, &r.path, r.kind, r.sha256,
-                            );
-                            self.view.push_image_ex(tab, true);
-                        } else {
+            match self.project_modal.peeks.get(&project) {
+                Some(project_hub::SamplesPeek::Ready(images)) => {
+                    match images.iter().find(|img| img.image_id == image_id) {
+                        Some(tab) => self.view.push_image_ex(tab.clone(), true),
+                        None => {
                             tracing::warn!(image_id, "hub sample missing from .vectre");
                             return;
                         }
                     }
-                    Err(err) => {
-                        self.toasts.push_error(err.to_string());
-                        return;
-                    }
-                },
-                Err(err) => {
-                    self.toasts.push_error(err.to_string());
+                }
+                Some(project_hub::SamplesPeek::Failed(err)) => {
+                    self.toasts.push_error(err.clone());
+                    return;
+                }
+                Some(project_hub::SamplesPeek::Loading) => {
+                    self.pending_open_sample = Some(image_id);
+                    return;
+                }
+                None => {
+                    self.pending_open_sample = Some(image_id);
+                    self.project_modal
+                        .peeks
+                        .insert(project.clone(), project_hub::SamplesPeek::Loading);
+                    self.send_job(Job::PeekProjectImages { project });
                     return;
                 }
             }
@@ -2157,17 +2185,29 @@ impl App {
     }
 
     /// Чанк непрерывного листинга от воркера.
+    ///
+    /// UI-V-3: чанк, запрошенный до сброса документа (rename, reload,
+    /// финальный список функций), несёт старые имена — его поколение не
+    /// совпадает, и он отбрасывается; запрос того же ключа после сброса
+    /// остаётся в `doc_requested` и ответит сам.
     fn on_listing_chunk(
         &mut self,
         image_id: u64,
         key: u64,
+        generation: u64,
         lines: Vec<egui_listing::Line>,
         arrows: Vec<ChunkArrow>,
     ) {
-        self.doc_requested.remove(&(image_id, key));
-        if let Some(doc) = self.docs.get_mut(&image_id) {
-            doc.insert_chunk(key, lines, arrows);
+        let Some(doc) = self.docs.get_mut(&image_id) else {
+            self.doc_requested.remove(&(image_id, key));
+            return;
+        };
+        if doc.generation() != generation {
+            tracing::debug!(image_id, key, "stale listing chunk dropped");
+            return;
         }
+        self.doc_requested.remove(&(image_id, key));
+        doc.insert_chunk(key, lines, arrows);
     }
 
     /// Документ листинга образа — по секциям из пробы. Пока секций нет,
@@ -2206,17 +2246,24 @@ impl App {
         if !self.analysis_unlocked.contains(&image_id) || !self.view.is_slot_open(image_id) {
             return;
         }
+        // UI-V-12: сначала — что ещё не просили; пока чанки в пути, кадр не
+        // собирает ни имён, ни комментариев.
+        let fresh: Vec<u64> =
+            keys.iter().copied().filter(|&k| self.doc_requested.insert((image_id, k))).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let generation = self.docs.get(&image_id).map_or(0, ListingDoc::generation);
         let names = self.names_arc(image_id);
         let comments = self.view.comments_of(image_id);
-        for &key in keys {
-            if self.doc_requested.insert((image_id, key)) {
-                self.send_job(Job::ListingChunk {
-                    image_id,
-                    key,
-                    names: Arc::clone(&names),
-                    comments: comments.clone(),
-                });
-            }
+        for key in fresh {
+            self.send_job(Job::ListingChunk {
+                image_id,
+                key,
+                names: Arc::clone(&names),
+                comments: Arc::clone(&comments),
+                generation,
+            });
         }
     }
 
@@ -2403,8 +2450,14 @@ impl App {
             self.toasts.push_warn(loc.t(Key::SaveNoProject));
             return;
         }
-        self.persist_function_index(id);
-        self.toasts.push_info(loc.t(Key::SaveDone));
+        if !self.view.functions_final(id) {
+            self.toasts.push_warn(loc.t(Key::SaveNotReady));
+            return;
+        }
+        // UI-C-10: «сохранено» — по ответу писателя, не по нажатию.
+        if self.persist_function_index(id) {
+            self.save_now_pending.insert(id);
+        }
     }
 
     /// Trigger a background reload of the project overlay (names +
@@ -2455,16 +2508,26 @@ impl App {
         }
     }
 
-    fn persist_function_index(&mut self, image_id: u64) {
+    /// Поставить индекс функций образа в очередь писателя проекта.
+    /// `false` — сохранять нечего или нельзя (нет проекта, scratch, список
+    /// не готов, seed'ы не прочитались). UI-C-10: вкладка остаётся
+    /// «грязной» до `Ok` писателя; ошибка оставляет её грязной и тостится.
+    fn persist_function_index(&mut self, image_id: u64) -> bool {
         let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
-            return;
+            return false;
         };
-        self.dirty_tabs.remove(&image_id);
+        if is_scratch(image_id) {
+            return false;
+        }
+        if self.index_incomplete.contains(&image_id) {
+            tracing::warn!(image_id, "function index not saved: user seeds were not read");
+            return false;
+        }
         let Some(LoadState::Ready(rows)) = self.view.functions_of(image_id) else {
-            return;
+            return false;
         };
         let Some(img) = self.view.images().iter().find(|i| i.image_id == image_id) else {
-            return;
+            return false;
         };
         let entry = self.view.entry_of(image_id);
         let index = FunctionIndex {
@@ -2478,6 +2541,7 @@ impl App {
         };
         // Prefer entry from image meta if we stored it — bits/base already on ImageTab.
         self.send_job(Job::PersistFunctionIndex { project, image_id, index });
+        true
     }
 
     fn maybe_autosave_after_autoanalyze(&mut self, image_id: u64) {
@@ -2489,7 +2553,7 @@ impl App {
         }
         state.autosave = false;
         if self.settings.application.autosave_functions_after_autoanalyze {
-            self.persist_function_index(image_id);
+            let _ = self.persist_function_index(image_id);
         }
     }
 
@@ -3148,6 +3212,12 @@ impl App {
     }
 
     fn handle_msg(&mut self, msg: Msg) {
+        // UI-C-10: итог записи в проект нужен и после закрытия вкладки —
+        // «не сохранено» не должно теряться вместе с ней.
+        let msg = match self.handle_write_result(msg) {
+            Some(msg) => msg,
+            None => return,
+        };
         // Ответы для закрытой вкладки: ни строк, ни снимков, ни полосы. Список
         // функций значит, что воркер только что открыл образ, — закрыть и его;
         // проба — снять задержку загрузки, которую ставила эта вкладка.
@@ -3201,6 +3271,10 @@ impl App {
                 self.forget_project_state();
                 self.project_watcher = None;
                 self.spawn_project_watcher(path.clone());
+                self.project_modal.forget_peeks();
+                self.project_modal
+                    .peeks
+                    .insert(path.clone(), project_hub::SamplesPeek::Ready(images.clone()));
                 // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
                 self.view.set_project(path, Vec::new());
                 for ((id, rva), name) in overlay {
@@ -3260,12 +3334,40 @@ impl App {
                 }
                 self.view.queue_pending_comments(comments);
                 self.view.invalidate_all_snapshots();
+                // Внешний писатель мог добавить / удалить образ.
+                self.project_modal.forget_peeks();
                 self.invalidate_search();
                 self.toasts.push_info(loc.t(Key::ReloadDone));
             }
-            Msg::ProjectOverlayFailed { err } => {
+            Msg::ProjectOverlayFailed { path, err } => {
+                // UI-C-22: reload прошлого проекта (watcher успел выстрелить
+                // до смены) — не про текущий.
+                if self.view.project_path() != Some(path.as_path()) {
+                    tracing::debug!(path = %path.display(), %err, "stale overlay reload failure");
+                    return;
+                }
                 let loc = self.locale();
                 self.toasts.push_error(format!("{}: {err}", loc.t(Key::ReloadFailed)));
+            }
+            Msg::ProjectImages { path, result } => {
+                let peek = match result {
+                    Ok(images) => project_hub::SamplesPeek::Ready(images),
+                    Err(err) => project_hub::SamplesPeek::Failed(err),
+                };
+                self.project_modal.peeks.insert(path.clone(), peek);
+                if self.view.project_path() == Some(path.as_path())
+                    && let Some(id) = self.pending_open_sample.take()
+                {
+                    self.open_project_sample(id);
+                }
+            }
+            Msg::WorkerPanicked { err } => {
+                self.toasts.push_error(err);
+            }
+            Msg::SeedsUnreadable { image_id, err } => {
+                self.index_incomplete.insert(image_id);
+                let loc = self.locale();
+                self.toasts.push_warn(loc.t(Key::SeedsUnreadable).replace("{err}", &err));
             }
             Msg::OpenedScratch { image } => {
                 self.analysis.finish();
@@ -3293,6 +3395,7 @@ impl App {
                     "sample registered in .vectre only (no workspace tab)"
                 );
                 // Hub peeks the catalog; do not open a working tab.
+                self.project_modal.forget_peeks();
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
@@ -3302,6 +3405,7 @@ impl App {
                 self.view.remove_image_tab(image_id);
                 self.view.drop_image_annotations(image_id);
                 self.forget_image(image_id);
+                self.project_modal.forget_peeks();
                 self.invalidate_search();
             }
             Msg::OpenFailed { err } => {
@@ -3385,25 +3489,19 @@ impl App {
                 {
                     offer.function_count = Some(n);
                 }
-                if self.settings.application.autosave_functions_after_discover {
-                    self.persist_function_index(image_id);
-                } else if self.view.project_path().is_some() {
+                // UI-C-10: грязная до подтверждения записи — и при автосохранении.
+                if self.view.project_path().is_some() && !is_scratch(image_id) {
                     self.dirty_tabs.insert(image_id);
+                }
+                if self.settings.application.autosave_functions_after_discover {
+                    let _ = self.persist_function_index(image_id);
                 }
                 if self.pending_autoanalyze.remove(&image_id) {
                     self.enqueue_autoanalyze(image_id);
                 }
             }
-            Msg::FunctionIndexSaved { image_id, result } => {
-                // D3-C1/D4-D3: раньше только `tracing::warn!` в воркере.
-                // Теперь при Err — toast; успех — тихий debug.
-                match result {
-                    Ok(()) => tracing::debug!(image_id, "function index persist ack"),
-                    Err(err) => {
-                        let loc = self.locale();
-                        self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", &err));
-                    }
-                }
+            Msg::FunctionIndexSaved { .. } | Msg::Renamed { .. } | Msg::CommentSet { .. } => {
+                // Разобраны в `handle_write_result`.
             }
             Msg::ImageClosed { image_id } => {
                 tracing::debug!(image_id, "worker released the image");
@@ -3485,27 +3583,10 @@ impl App {
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
             }
-            Msg::ListingChunk { image_id, key, lines, arrows } => {
-                self.on_listing_chunk(image_id, key, lines, arrows);
+            Msg::ListingChunk { image_id, key, lines, arrows, generation } => {
+                self.on_listing_chunk(image_id, key, generation, lines, arrows);
             }
-            Msg::Renamed { image_id, rva, result } => {
-                // D3-C1/D4-D3: раньше только `tracing::warn!` — in-memory
-                // rename применён, а на диск не записалось, пользователь не
-                // знал; при следующем открытии проекта старое имя
-                // возвращалось. Теперь toast как у `CommentSet`.
-                if let Err(err) = result {
-                    tracing::warn!(image_id, rva, %err, "rename not saved to the project");
-                    let loc = self.locale();
-                    self.toasts.push_warn(loc.t(Key::RenameNotSaved).replace("{err}", &err));
-                }
-            }
-            Msg::CommentSet { image_id, rva, result } => {
-                if let Err(err) = result {
-                    tracing::warn!(image_id, rva, %err, "comment not saved to the project");
-                    let loc = self.locale();
-                    self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
-                }
-            }
+
             Msg::UserFunctionAdded { image_id, rva, result } => {
                 // B9b: результат `Job::MakeFunction`. UI уже добавил
                 // оптимистичный FunctionRow в момент отправки. Здесь —
@@ -3519,19 +3600,10 @@ impl App {
                         tracing::debug!(image_id, rva, "user function seed already existed");
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            image_id,
-                            rva,
-                            %err,
-                            "user function seed not saved to the project"
-                        );
-                        // Откат оптимистичной строки: убираем локально,
-                        // чтобы пользователь не думал, что операция
-                        // прошла — раз toast говорит обратное.
+                        // Тост уже показал `handle_write_result`; здесь —
+                        // откат оптимистичной строки открытой вкладки.
+                        tracing::debug!(image_id, rva, %err, "rolling back the optimistic row");
                         self.rollback_user_function(image_id, rva);
-                        let loc = self.locale();
-                        self.toasts
-                            .push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", &err));
                     }
                 }
             }
@@ -3557,6 +3629,74 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Итоги записей в `.vectre`: тост на ошибке — даже если вкладки уже нет
+    /// (UI-C-10); `FunctionIndexSaved` снимает «грязность» только на `Ok`.
+    /// Возвращает сообщение, если его ещё надо разобрать обычным путём.
+    fn handle_write_result(&mut self, msg: Msg) -> Option<Msg> {
+        let loc = self.locale();
+        match msg {
+            Msg::FunctionIndexSaved { image_id, result } => {
+                let explicit = self.save_now_pending.remove(&image_id);
+                match result {
+                    Ok(()) => {
+                        tracing::debug!(image_id, "function index persist ack");
+                        self.dirty_tabs.remove(&image_id);
+                        if explicit {
+                            self.toasts.push_info(loc.t(Key::SaveDone));
+                        }
+                    }
+                    Err(err) => {
+                        if self.tab_open(image_id)
+                            && self.view.project_path().is_some()
+                            && !is_scratch(image_id)
+                        {
+                            self.dirty_tabs.insert(image_id);
+                        }
+                        self.toasts.push_warn(loc.t(Key::IndexNotSaved).replace("{err}", &err));
+                    }
+                }
+                None
+            }
+            Msg::Renamed { image_id, rva, result } => {
+                // D3-C1/D4-D3: in-memory rename применён, а на диск не
+                // записалось — без тоста старое имя вернулось бы молча.
+                if let Err(err) = result {
+                    tracing::warn!(image_id, rva, %err, "rename not saved to the project");
+                    self.toasts.push_warn(loc.t(Key::RenameNotSaved).replace("{err}", &err));
+                }
+                None
+            }
+            Msg::CommentSet { image_id, rva, result } => {
+                if let Err(err) = result {
+                    tracing::warn!(image_id, rva, %err, "comment not saved to the project");
+                    self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
+                }
+                None
+            }
+            Msg::UserFunctionAdded { image_id, rva, result: Err(err) } => {
+                tracing::warn!(image_id, rva, %err, "user function seed not saved to the project");
+                self.toasts.push_warn(loc.t(Key::MakeFunctionNotSaved).replace("{err}", &err));
+                Some(Msg::UserFunctionAdded { image_id, rva, result: Err(err) })
+            }
+            other => Some(other),
+        }
+    }
+
+    /// UI-C-11 / ENG-7: выход из программы. Грязные индексы функций
+    /// открытого проекта уходят писателю, настройки — на диск, затем
+    /// писатель дописывает очередь и пул останавливается (с таймаутом:
+    /// бегущий discovery прервать нельзя, он умрёт с процессом).
+    pub(crate) fn shutdown(&mut self) {
+        let dirty: Vec<u64> = self.dirty_tabs.iter().copied().collect();
+        for image_id in dirty {
+            let _ = self.persist_function_index(image_id);
+        }
+        self.save_settings();
+        if !self.worker.shutdown(SHUTDOWN_WAIT) {
+            tracing::warn!("worker did not stop in {SHUTDOWN_WAIT:?}; exiting anyway");
         }
     }
 
@@ -3741,6 +3881,8 @@ impl App {
         self.dirty_tabs.remove(&image_id);
         self.tables.remove(&image_id);
         self.names_arc_cache.remove(&image_id);
+        self.index_incomplete.remove(&image_id);
+        self.save_now_pending.remove(&image_id);
         // `image_open_gen` не удаляется: счётчик только растёт, иначе
         // ответ прошлого открытия совпал бы с новым `open_gen`.
         self.sample_tabs.close(image_id);
@@ -3785,7 +3927,7 @@ impl App {
         let dirty: Vec<u64> =
             self.dirty_tabs.iter().copied().filter(|id| !is_scratch(*id)).collect();
         for image_id in dirty {
-            self.persist_function_index(image_id);
+            let _ = self.persist_function_index(image_id);
         }
         for image_id in ids {
             self.forget_image(image_id);
@@ -3827,7 +3969,7 @@ impl App {
             );
             self.report_autoanalyze_progress(image_id);
         } else if self.settings.application.autosave_functions_after_autoanalyze {
-            self.persist_function_index(image_id);
+            let _ = self.persist_function_index(image_id);
         }
         self.kick_autoanalyze();
     }
@@ -4619,6 +4761,7 @@ fn job_image(job: &Job) -> Option<u64> {
         | Job::CloseImage { .. }
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
+        | Job::PeekProjectImages { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::MakeFunction { .. } => None,
@@ -4647,6 +4790,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::Renamed { image_id, .. }
         | Msg::ListingChunkFailed { image_id, .. }
         | Msg::ChecksumVerified { image_id, .. }
+        | Msg::SeedsUnreadable { image_id, .. }
         | Msg::Xrefs { image_id, .. } => Some(*image_id),
         Msg::Opened { image_id, .. } => Some(*image_id),
         Msg::OpenedProject { .. }
@@ -4656,7 +4800,9 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::RemovedImage { .. }
         | Msg::ImageClosed { .. }
         | Msg::ProjectOverlayReloaded { .. }
-        | Msg::ProjectOverlayFailed { .. } => None,
+        | Msg::ProjectOverlayFailed { .. }
+        | Msg::ProjectImages { .. }
+        | Msg::WorkerPanicked { .. } => None,
     }
 }
 
@@ -5388,6 +5534,126 @@ mod tests {
         app.view.push_image_ex(project_tab(1, "a.exe"), true);
         app.view.set_image_meta(1, 64, 0x1400_0000);
         assert_eq!(app.view.comment(1, 0x1400_1010), Some("old project comment"));
+    }
+
+    /// Проект с одним открытым образом 1 и готовым списком функций.
+    fn app_with_project_image() -> App {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        app.settings.application.autosave_functions_after_discover = false;
+        let path = std::env::temp_dir().join(format!("vect-ui-b6-{}.vectre", std::process::id()));
+        app.handle_msg(opened_project(&path, BTreeMap::new()));
+        app.view.push_image_ex(project_tab(1, "a.exe"), true);
+        app.analysis_unlocked.insert(1);
+        app.handle_msg(Msg::Functions {
+            image_id: 1,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            rows: six_rows(),
+        });
+        app
+    }
+
+    /// UI-C-10: «грязная» вкладка чистится только по `Ok` писателя; ошибка
+    /// оставляет её грязной и тостится — даже когда вкладку уже закрыли.
+    #[test]
+    fn the_dirty_mark_follows_the_writers_answer_not_the_click() {
+        let mut app = app_with_project_image();
+        assert!(app.dirty_tabs.contains(&1), "a fresh function list is unsaved");
+        assert!(app.persist_function_index(1));
+        assert!(app.dirty_tabs.contains(&1), "still dirty until the writer answers");
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Err("disk full".into()) });
+        assert!(app.dirty_tabs.contains(&1), "a failed save keeps the tab dirty");
+        assert!(app.toasts.texts().iter().any(|t| t.contains("disk full")));
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
+        assert!(!app.dirty_tabs.contains(&1));
+
+        // The tab is gone, the failure of its last save is still shown.
+        app.close_sample_tab(1);
+        let before = app.toasts.len();
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Err("locked".into()) });
+        assert_eq!(app.toasts.len(), before + 1, "a closed tab's failed save is not silent");
+    }
+
+    /// UI-C-10: «Сохранить» — тост успеха по ответу, отказ до готовности.
+    #[test]
+    fn save_now_reports_done_only_after_the_writer_acks() {
+        let mut app = app_with_project_image();
+        let done = app.locale().t(Key::SaveDone);
+        app.save_now();
+        assert!(!app.toasts.texts().contains(&done), "no «saved» before the writer answers");
+        app.handle_msg(Msg::FunctionIndexSaved { image_id: 1, result: Ok(()) });
+        assert!(app.toasts.texts().contains(&done));
+
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let path = std::env::temp_dir().join(format!("vect-ui-b6n-{}.vectre", std::process::id()));
+        app.handle_msg(opened_project(&path, BTreeMap::new()));
+        app.view.push_image_ex(project_tab(1, "a.exe"), true);
+        app.view.set_functions_loading(1);
+        app.save_now();
+        assert!(app.toasts.texts().contains(&app.locale().t(Key::SaveNotReady)));
+        assert!(app.save_now_pending.is_empty());
+    }
+
+    /// UI-C-12: seed'ы не прочитались — индекс без них не сохраняется.
+    #[test]
+    fn unreadable_user_seeds_block_the_index_save() {
+        let mut app = app_with_project_image();
+        app.handle_msg(Msg::SeedsUnreadable { image_id: 1, err: "locked".into() });
+        assert!(!app.toasts.is_empty());
+        assert!(!app.persist_function_index(1), "an index without the user's seeds is not saved");
+    }
+
+    /// UI-V-3: чанк, запрошенный до сброса документа, приходит после — и
+    /// не вставляется.
+    #[test]
+    fn a_listing_chunk_requested_before_a_reset_is_dropped() {
+        let mut app = app_with_project_image();
+        app.sample_sections.insert(1, vec![section(".text", 0x1400_1000, 0x1400_3000)]);
+        app.ensure_doc(1);
+        let old = app.docs[&1].generation();
+        app.docs.get_mut(&1).unwrap().clear_chunks();
+        app.doc_requested.insert((1, 0x1400_1000));
+        let line = |text: &str| {
+            let mut l = egui_listing::Line::default();
+            egui_listing::LineBuilder::new(&mut l)
+                .kind(egui_listing::LineKind::Comment)
+                .comment(text);
+            l.address = Some(0x1400_1000);
+            l
+        };
+        app.on_listing_chunk(1, 0x1400_1000, old, vec![line("old name")], Vec::new());
+        assert!(!app.docs[&1].has_chunk(0x1400_1000), "the stale chunk is not inserted");
+        assert!(app.doc_requested.contains(&(1, 0x1400_1000)), "the fresh request still waits");
+        let fresh = app.docs[&1].generation();
+        app.on_listing_chunk(1, 0x1400_1000, fresh, vec![line("new name")], Vec::new());
+        assert!(app.docs[&1].has_chunk(0x1400_1000));
+    }
+
+    /// UI-X-1 / UI-C-16: хаб и выбор образа не открывают `.vectre` на
+    /// UI-потоке — список просит писатель, выбор ждёт ответа.
+    #[test]
+    fn hub_samples_come_from_the_writer_and_a_pending_choice_opens_on_arrival() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let path = std::env::temp_dir().join(format!("vect-ui-hub-{}.vectre", std::process::id()));
+        app.handle_msg(opened_project(&path, BTreeMap::new()));
+        app.project_modal.forget_peeks();
+        app.open_project_sample(7);
+        assert_eq!(app.pending_open_sample, Some(7), "the choice waits for the list");
+        assert!(matches!(
+            app.project_modal.peeks.get(&path),
+            Some(project_hub::SamplesPeek::Loading)
+        ));
+        assert!(app.view.images().is_empty());
+        app.handle_msg(Msg::ProjectImages {
+            path: path.clone(),
+            result: Ok(vec![project_tab(7, "s.exe")]),
+        });
+        assert_eq!(app.view.current_tab(), Some(7), "the sample opens when the list arrives");
+        assert!(app.pending_open_sample.is_none());
     }
 
     #[test]
@@ -6159,7 +6425,7 @@ mod tests {
             }],
         );
         app.ensure_doc(crate::SCRATCH_IMAGE_ID);
-        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, vec![], vec![]);
+        app.on_listing_chunk(crate::SCRATCH_IMAGE_ID, 0x1400_1000, 0, vec![], vec![]);
         assert!(app.docs[&crate::SCRATCH_IMAGE_ID].has_chunk(0x1400_1000));
 
         assert!(app.rename.is_none());

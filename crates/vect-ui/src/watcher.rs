@@ -135,13 +135,27 @@ impl ProjectWatcher {
 /// debouncer'а нет своего таймера, и `recv` даёт park-нить, пока
 /// notify не пришлёт.
 fn debounce_next(rx: &mpsc::Receiver<()>, debounce: Duration) -> bool {
+    debounce_next_capped(rx, debounce, MAX_DELAY)
+}
+
+/// UI-C-25 (аудит 2026-09-23): не дольше этого от первого события до
+/// перечитывания — непрерывный поток записей (MCP-скрипт, пишущий раз в
+/// 100 мс) иначе откладывал бы reload бесконечно.
+pub const MAX_DELAY: Duration = Duration::from_secs(2);
+
+fn debounce_next_capped(rx: &mpsc::Receiver<()>, debounce: Duration, max_delay: Duration) -> bool {
     if rx.recv().is_err() {
         return false;
     }
+    let first = std::time::Instant::now();
     // Дренаж burst'а: пока приходят события в пределах debounce
-    // друг за другом — сливаем их в тот же fire.
+    // друг за другом — сливаем их в тот же fire, но не дольше `max_delay`.
     loop {
-        match rx.recv_timeout(debounce) {
+        let left = max_delay.saturating_sub(first.elapsed());
+        if left.is_zero() {
+            return true;
+        }
+        match rx.recv_timeout(debounce.min(left)) {
             Ok(()) => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => return true,
             // Disconnect посреди burst'а — watcher уничтожен, но по
@@ -211,6 +225,27 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         tx.send(()).unwrap();
         assert!(debounce_next(&rx, debounce), "second burst fires");
+    }
+
+    /// UI-C-25: непрерывный поток событий чаще debounce не откладывает
+    /// fire дольше `max_delay`.
+    #[test]
+    fn a_continuous_stream_still_fires_after_the_max_delay() {
+        let (tx, rx) = mpsc::channel();
+        let feeder = thread::spawn(move || {
+            for _ in 0..60 {
+                if tx.send(()).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        assert!(debounce_next_capped(&rx, Duration::from_millis(50), Duration::from_millis(120)));
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(400), "fired after {took:?} despite the cap");
+        drop(rx);
+        let _ = feeder.join();
     }
 
     /// Disconnect до первого event — false, поток выходит.
