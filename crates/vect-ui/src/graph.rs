@@ -204,13 +204,18 @@ fn block_title(block: &CfgBlock, entry_start: Option<u64>) -> String {
 /// `Flow / True / False`, обратные дуги отдаём как `Flow` — крейт сам
 /// нарисует их отдельным каналом.
 #[must_use]
-pub fn cfg_graph(snap: &FunctionSnapshot) -> Graph<u64> {
+pub fn cfg_graph(snap: &FunctionSnapshot, bits: u32) -> Graph<u64> {
     let mut g = Graph::<u64>::new();
     if snap.cfg.is_empty() {
         return g;
     }
     let entry_id = snap.cfg_entry;
     let entry_start = entry_id.and_then(|id| snap.cfg.iter().find(|b| b.id == id)).map(|b| b.start);
+    // UI-V-11 (аудит 2026-09-23): инструкции по адресу один раз — блок
+    // берёт свой срез `[start, end)` бинарным поиском, а не фильтром по
+    // всем инструкциям функции на каждый блок.
+    let mut insns: Vec<&ListingInsn> = snap.listing_insns.iter().collect();
+    insns.sort_by_key(|i| i.addr);
     // id блока (в арене снимка) → NodeId egui-graph.
     let mut node_of: std::collections::HashMap<u32, NodeId> = std::collections::HashMap::new();
     for block in &snap.cfg {
@@ -223,11 +228,10 @@ pub fn cfg_graph(snap: &FunctionSnapshot) -> Graph<u64> {
         } else {
             NodeKind::Block
         };
-        let insn_count = snap
-            .listing_insns
-            .iter()
-            .filter(|i| i.addr >= block.start && i.addr < block.end)
-            .count();
+        let lo = insns.partition_point(|i| i.addr < block.start);
+        let hi = insns.partition_point(|i| i.addr < block.end).max(lo);
+        let block_insns = &insns[lo..hi];
+        let insn_count = block_insns.len();
         let subtitle =
             if insn_count == 1 { "1 insn".to_owned() } else { format!("{insn_count} insn") };
         let title = block_title(block, entry_start);
@@ -236,7 +240,7 @@ pub fn cfg_graph(snap: &FunctionSnapshot) -> Graph<u64> {
             .title(title)
             .subtitle(subtitle)
             .kind(kind)
-            .body(|b| fill_body(b, &snap.listing_insns, block.start, block.end))
+            .body(|b| fill_body(b, block_insns, bits))
             .finish();
         node_of.insert(block.id, node);
         if is_entry {
@@ -260,12 +264,15 @@ pub fn cfg_graph(snap: &FunctionSnapshot) -> Graph<u64> {
 /// Инструкции блока `[start, end)` в тело узла. Каждая — одна mono-строка
 /// с VA-префиксом и текстом NASM. `data = addr` — приложение получит его
 /// в `GraphEvents::line_clicked` и вызовет `listing_goto(addr)`.
-fn fill_body(body: &mut Body, insns: &[ListingInsn], start: u64, end: u64) {
+///
+/// UI-V-15: адрес — по разрядности образа (`shell::format_va`); раньше
+/// `{:08X}` от `addr as u32` обрезал x64-VA до младших 32 бит.
+fn fill_body(body: &mut Body, insns: &[&ListingInsn], bits: u32) {
     let mnem = ink();
     let addr_c = muted();
-    for insn in insns.iter().filter(|i| i.addr >= start && i.addr < end) {
+    for insn in insns {
         let mut lb = body.line(insn.addr);
-        lb.mono(&format!("{:08X}  ", insn.addr as u32), addr_c);
+        lb.mono(&format!("{}  ", crate::shell::format_va(insn.addr, bits)), addr_c);
         lb.mono(&insn.text, mnem);
     }
 }

@@ -77,6 +77,9 @@ pub struct LogRing {
 struct Inner {
     entries: Mutex<VecDeque<Arc<LogEntry>>>,
     revision: AtomicU64,
+    /// UI-C-24: будильник UI на новую запись — только пока консоль открыта.
+    waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    wake_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl LogRing {
@@ -85,9 +88,21 @@ impl LogRing {
             inner: Arc::new(Inner {
                 entries: Mutex::new(VecDeque::with_capacity(capacity)),
                 revision: AtomicU64::new(0),
+                waker: OnceLock::new(),
+                wake_enabled: std::sync::atomic::AtomicBool::new(false),
             }),
             capacity,
         }
+    }
+
+    /// Будильник кадра на новую запись (ставится один раз, циклом событий).
+    pub(crate) fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.inner.waker.set(Box::new(wake));
+    }
+
+    /// Будить ли кадр на каждую новую запись (консоль открыта).
+    pub(crate) fn wake_on_push(&self, on: bool) {
+        self.inner.wake_enabled.store(on, Ordering::Relaxed);
     }
 
     pub fn revision(&self) -> u64 {
@@ -132,6 +147,11 @@ impl LogRing {
             guard.push_back(entry);
         }
         self.inner.revision.fetch_add(1, Ordering::AcqRel);
+        if self.inner.wake_enabled.load(Ordering::Relaxed)
+            && let Some(wake) = self.inner.waker.get()
+        {
+            wake();
+        }
     }
 }
 

@@ -17,6 +17,7 @@ mod confirm;
 mod console;
 mod debug_pane;
 mod diag;
+mod dialogs;
 mod event_loop;
 mod gpu;
 mod graph;

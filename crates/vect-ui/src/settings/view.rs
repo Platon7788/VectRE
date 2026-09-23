@@ -2,7 +2,7 @@
 //! bar with the gear, close cross, resize handles — is the `egui-window`
 //! tool window the caller wraps it in (`app.rs::show_settings`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use egui::{FontId, Frame, Margin, RichText, TextEdit, Ui};
 use vect_theme::Tokens;
@@ -314,9 +314,17 @@ fn path_row(
         if resp.changed() {
             changed = true;
         }
-        if ui.add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse))).clicked()
-            && let Some(dir) = pick_directory(resolved)
-        {
+        // UI-C-23: папку выбирает диалог на своём потоке; ключ — поле.
+        let key = format!("settings.dir.{hint_key:?}");
+        if ui.add_sized([64.0, 24.0], egui::Button::new(loc.t(Key::SettingsBrowse))).clicked() {
+            crate::dialogs::spawn(
+                ui.ctx(),
+                &key,
+                crate::dialogs::Kind::Folder,
+                directory_dialog(resolved),
+            );
+        }
+        if let Some(Some(dir)) = crate::dialogs::take_one(&key) {
             *value = dir.to_string_lossy().into_owned();
             changed = true;
         }
@@ -330,14 +338,14 @@ fn path_row(
 }
 
 /// Native folder picker. Starts in `start` when it exists.
-fn pick_directory(start: &Path) -> Option<PathBuf> {
+fn directory_dialog(start: &Path) -> rfd::FileDialog {
     let mut dialog = rfd::FileDialog::new().set_title("VectRE");
     if start.exists() {
         dialog = dialog.set_directory(start);
     } else if let Some(parent) = start.parent().filter(|p| p.exists()) {
         dialog = dialog.set_directory(parent);
     }
-    dialog.pick_folder()
+    dialog
 }
 
 fn visibility_hint(loc: Locale, mode: NavVisibility) -> &'static str {

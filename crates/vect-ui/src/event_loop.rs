@@ -23,7 +23,6 @@ use crate::tray::{self, Tray, TrayAction};
 
 /// Same `.ico` the Windows resource compiler embeds in the exe.
 const VECTRE_ICO: &[u8] = include_bytes!("../../../app/VectRE.ico");
-const TRAY_POLL: Duration = Duration::from_millis(250);
 
 const MAIN_DEFAULT_WIDTH: f64 = 1200.0;
 const MAIN_DEFAULT_HEIGHT: f64 = 800.0;
@@ -121,14 +120,22 @@ struct ActiveHost {
     /// close the TCP listener; toggling F11 only gates scope collection.
     puffin_server: Option<puffin_http::Server>,
     tray: Tray,
-    last_tray_poll: Instant,
     focused: bool,
     redraw_at: Option<Instant>,
     last_paint: Instant,
     /// After a panic inside `App::ui`, skip further paints so we do not
     /// MessageBox-loop. The hook already wrote `panic-*.log`.
     ui_poisoned: bool,
+    /// UI-C-6: окно закрыто другими / свёрнуто — кадры не рисуются, пока
+    /// winit не скажет `Occluded(false)`; логика App (ответы воркера,
+    /// автоанализ) тикает без отрисовки не чаще [`HIDDEN_TICK`].
+    occluded: bool,
 }
+
+/// UI-C-6: пауза между «невидимыми» тиками логики и повторами после
+/// отказа поверхности (Timeout / Lost / Outdated) — не busy-loop.
+const HIDDEN_TICK: Duration = Duration::from_millis(250);
+const SURFACE_RETRY: Duration = Duration::from_millis(100);
 
 impl ApplicationHandler<UserEvent> for AppHost {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -244,7 +251,18 @@ impl ActiveHost {
             diag.set_backend(backend_slug(info.backend), &info.name);
         }
 
-        let mut tray = Tray::new(VECTRE_ICO, "VectRE");
+        if let Some(ring) = logs::global_ring() {
+            let proxy = proxy.clone();
+            ring.set_waker(move || {
+                let _ = proxy.send_event(UserEvent::Repaint(Duration::from_millis(100)));
+            });
+        }
+        let mut tray = Tray::new(VECTRE_ICO, "VectRE", {
+            let proxy = proxy.clone();
+            move || {
+                let _ = proxy.send_event(UserEvent::Repaint(Duration::ZERO));
+            }
+        });
         tray.show();
 
         Ok(Self {
@@ -257,11 +275,11 @@ impl ActiveHost {
             diag,
             puffin_server: None,
             tray,
-            last_tray_poll: Instant::now(),
             focused: true,
             redraw_at: Some(Instant::now()),
             last_paint: Instant::now() - MIN_FRAME_INTERVAL,
             ui_poisoned: false,
+            occluded: false,
         })
     }
 
@@ -273,6 +291,9 @@ impl ActiveHost {
         match &event {
             WindowEvent::CloseRequested => self.on_exit_request(event_loop),
             WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    self.occluded = false;
+                }
                 self.gpu.resize(size.width, size.height);
                 if let Err(e) = self.paint(event_loop) {
                     tracing::error!("paint on resize failed: {e:#}");
@@ -281,6 +302,12 @@ impl ActiveHost {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.paint(event_loop) {
                     tracing::error!("paint failed: {e:#}");
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = *occluded;
+                if !*occluded {
+                    self.request_paint();
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -321,32 +348,31 @@ impl ActiveHost {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_tray(event_loop);
         let now = Instant::now();
-        let mut wake = if let Some(t) = self.redraw_at {
+        let wake = if let Some(t) = self.redraw_at {
             if now >= t {
                 self.redraw_at = None;
-                self.window.request_redraw();
-                None
+                if self.is_hidden() {
+                    // Невидимое окно кадров не получает — логика тикает сама.
+                    self.tick_hidden();
+                } else {
+                    self.window.request_redraw();
+                }
+                self.redraw_at
             } else {
                 Some(t)
             }
         } else {
             None
         };
-        if self.tray.is_shown() {
-            let t = self.last_tray_poll + TRAY_POLL;
-            wake = Some(wake.map_or(t, |e| e.min(t)));
-        }
         event_loop.set_control_flow(match wake {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
     }
 
+    /// UI-C-20: события трея будят цикл сами (обработчик `tray-icon`) —
+    /// здесь только разбор накопленного, без таймера опроса.
     fn poll_tray(&mut self, event_loop: &ActiveEventLoop) {
-        if self.last_tray_poll.elapsed() < TRAY_POLL {
-            return;
-        }
-        self.last_tray_poll = Instant::now();
         let Some(action) = self.tray.poll() else {
             return;
         };
@@ -380,10 +406,38 @@ impl ActiveHost {
         }
     }
 
+    /// Окно не показывает кадров: закрыто другими, свёрнуто, нулевого размера.
+    fn is_hidden(&self) -> bool {
+        let size = self.window.inner_size();
+        self.occluded
+            || size.width == 0
+            || size.height == 0
+            || self.window.is_minimized() == Some(true)
+    }
+
+    /// UI-C-6: тик логики без отрисовки — ответы воркера разбираются и
+    /// автоанализ подаёт задания, пока окно свёрнуто; следующий тик — не
+    /// раньше [`HIDDEN_TICK`], и только если App ещё занят.
+    fn tick_hidden(&mut self) {
+        if self.ui_poisoned {
+            return;
+        }
+        if catch_unwind(AssertUnwindSafe(|| self.app.tick_background())).is_err() {
+            self.ui_poisoned = true;
+            tracing::error!("App background tick panicked; further paints skipped");
+            return;
+        }
+        if self.app.wants_animation() {
+            let at = Instant::now() + HIDDEN_TICK;
+            self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
+        }
+    }
+
     fn on_repaint_request(&mut self, event: &UserEvent) {
         let UserEvent::Repaint(delay) = event;
+        let delay = if self.is_hidden() { (*delay).max(HIDDEN_TICK) } else { *delay };
         if let Some(at) =
-            next_paint_deadline(*delay, self.frame_floor(), Instant::now(), self.last_paint)
+            next_paint_deadline(delay, self.frame_floor(), Instant::now(), self.last_paint)
         {
             self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
         }
@@ -533,12 +587,21 @@ impl ActiveHost {
                 self.gpu.resize(size.width, size.height);
                 self.gpu.reconfigure();
                 self.free_and_clear_textures(&mut full_output.textures_delta);
-                self.redraw_at = Some(Instant::now());
+                // UI-C-6: повтор не сразу — иначе при нулевом размере
+                // (свёрнуто) это был busy-loop.
+                self.redraw_at = Some(Instant::now() + SURFACE_RETRY);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                // До `Occluded(false)` / Resized кадров не просим вовсе.
+                self.occluded = true;
+                self.free_and_clear_textures(&mut full_output.textures_delta);
+                self.redraw_at = None;
                 return Ok(());
             }
             _other => {
                 self.free_and_clear_textures(&mut full_output.textures_delta);
-                self.redraw_at = Some(Instant::now());
+                self.redraw_at = Some(Instant::now() + SURFACE_RETRY);
                 return Ok(());
             }
         };

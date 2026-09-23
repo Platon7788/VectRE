@@ -493,11 +493,40 @@ impl App {
         self.settings.application.language
     }
 
+    /// UI-C-23: забрать закрытые файловые диалоги App.
+    fn poll_dialogs(&mut self) {
+        if let Some(Some(path)) = crate::dialogs::take_one(DLG_OPEN) {
+            self.queue_open(path);
+        }
+        if let Some(Some(path)) = crate::dialogs::take_one(DLG_ADD_SAMPLE)
+            && let Some(project) = self.view.project_path().map(Path::to_path_buf)
+        {
+            tracing::info!(path = %path.display(), "hub: add sample");
+            self.queue_add_image(project, path);
+        }
+        if let Some(paths) = crate::dialogs::take(DLG_ADD_SAMPLES)
+            && let Some(project) = self.view.project_path().map(Path::to_path_buf)
+        {
+            for path in paths {
+                tracing::info!(path = %path.display(), "hub: mass-add sample");
+                self.queue_add_image(project.clone(), path);
+            }
+        }
+    }
+
+    /// UI-C-6: логика кадра без отрисовки — окно свёрнуто или закрыто
+    /// другими: ответы воркера разбираются, автоанализ подаёт задания.
+    pub(crate) fn tick_background(&mut self) {
+        self.poll_worker();
+        self.request_missing();
+    }
+
     /// One egui frame on the root `Ui`. Returns any chrome action the
     /// titlebar/resize layer raised this frame.
     #[must_use]
     pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
         self.poll_worker();
+        self.poll_dialogs();
         self.request_missing();
         self.paint_backdrop(ui);
         match self.phase {
@@ -750,23 +779,20 @@ impl App {
                 self.invalidate_search();
                 self.project_modal.rename_to.clear();
             }
-            ProjectAction::AddSample => {
-                if let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir())
-                    && let Some(project) = self.view.project_path().map(Path::to_path_buf)
-                {
-                    tracing::info!(path = %path.display(), "hub: add sample");
-                    self.queue_add_image(project, path);
-                }
-            }
-            ProjectAction::AddSamples => {
-                let paths = pick_sample_files(&self.settings.resolved_artifacts_dir());
-                if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
-                    for path in paths {
-                        tracing::info!(path = %path.display(), "hub: mass-add sample");
-                        self.queue_add_image(project.clone(), path);
-                    }
-                }
-            }
+            // UI-C-23: диалоги — на своём потоке; результат забирает
+            // `poll_dialogs` в следующих кадрах.
+            ProjectAction::AddSample => crate::dialogs::spawn(
+                &ctx,
+                DLG_ADD_SAMPLE,
+                crate::dialogs::Kind::File,
+                sample_dialog(&self.settings.resolved_artifacts_dir()),
+            ),
+            ProjectAction::AddSamples => crate::dialogs::spawn(
+                &ctx,
+                DLG_ADD_SAMPLES,
+                crate::dialogs::Kind::Files,
+                samples_dialog(&self.settings.resolved_artifacts_dir()),
+            ),
             ProjectAction::RemoveSample(id) => {
                 if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
                     self.send_job(Job::RemoveImage { project, image_id: id });
@@ -873,6 +899,10 @@ impl App {
             self.console_open = !self.console_open;
         }
         if !self.console_open {
+            // Закрытой консоли новые записи кольца кадр не будят.
+            if let Some(ring) = crate::logs::global_ring() {
+                ring.wake_on_push(false);
+            }
             return;
         }
         let ctx = ui.ctx().clone();
@@ -1906,16 +1936,24 @@ impl App {
                 if ui
                     .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenProject)))
                     .clicked()
-                    && let Some(path) = pick_vectre_file(&self.settings.resolved_projects_dir())
                 {
-                    self.queue_open(path);
+                    crate::dialogs::spawn(
+                        ui.ctx(),
+                        DLG_OPEN,
+                        crate::dialogs::Kind::File,
+                        vectre_dialog(&self.settings.resolved_projects_dir()),
+                    );
                 }
                 if ui
                     .add_sized([140.0, 28.0], egui::Button::new(loc.t(Key::HomeOpenFile)))
                     .clicked()
-                    && let Some(path) = pick_sample_file(&self.settings.resolved_artifacts_dir())
                 {
-                    self.queue_open(path);
+                    crate::dialogs::spawn(
+                        ui.ctx(),
+                        DLG_OPEN,
+                        crate::dialogs::Kind::File,
+                        sample_dialog(&self.settings.resolved_artifacts_dir()),
+                    );
                 }
             });
 
@@ -4472,16 +4510,21 @@ fn paint_drop_overlay(ui: &Ui, locale: Locale, project_open: bool, hovered: &[eg
         });
 }
 
-fn pick_vectre_file(start: &Path) -> Option<PathBuf> {
+/// Ключи диалогов App в [`crate::dialogs`].
+const DLG_OPEN: &str = "app.open";
+const DLG_ADD_SAMPLE: &str = "app.add_sample";
+const DLG_ADD_SAMPLES: &str = "app.add_samples";
+
+fn vectre_dialog(start: &Path) -> rfd::FileDialog {
     let mut dialog =
         rfd::FileDialog::new().set_title("VectRE").add_filter("VectRE project", &["vectre"]);
     if start.exists() {
         dialog = dialog.set_directory(start);
     }
-    dialog.pick_file()
+    dialog
 }
 
-fn pick_sample_file(start: &Path) -> Option<PathBuf> {
+fn sample_dialog(start: &Path) -> rfd::FileDialog {
     let mut dialog = rfd::FileDialog::new()
         .set_title("VectRE")
         .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
@@ -4490,10 +4533,10 @@ fn pick_sample_file(start: &Path) -> Option<PathBuf> {
     if start.exists() {
         dialog = dialog.set_directory(start);
     }
-    dialog.pick_file()
+    dialog
 }
 
-fn pick_sample_files(start: &Path) -> Vec<PathBuf> {
+fn samples_dialog(start: &Path) -> rfd::FileDialog {
     let mut dialog = rfd::FileDialog::new()
         .set_title("VectRE")
         .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
@@ -4501,7 +4544,7 @@ fn pick_sample_files(start: &Path) -> Vec<PathBuf> {
     if start.exists() {
         dialog = dialog.set_directory(start);
     }
-    dialog.pick_files().unwrap_or_default()
+    dialog
 }
 
 /// Drag handle for egui_tiles docking. Grab the title strip to tear off / retile.
@@ -4735,7 +4778,8 @@ fn cfg_graph_pane(
                 }
             };
             if cache.as_ref().map(|(k, _)| *k) != Some(key) {
-                let g = crate::graph::cfg_graph(snap);
+                let bits = view.current_image().map_or(64, |img| img.bits);
+                let g = crate::graph::cfg_graph(snap, bits);
                 if g.node_count() == 0 {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                     return;

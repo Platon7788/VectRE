@@ -50,6 +50,27 @@ struct ChunkSpan {
     key: u64,
     first_line: usize,
     lines: u32,
+    /// UI-V-5: состав чанка для оценки высоты, посчитанный один раз в
+    /// [`ListingDoc::new`] — байты исполняемых кусков (чанк пересекает не
+    /// больше двух секций подряд, третий кусок складывается во второй) и
+    /// строки данных. Раньше оценка каждого чанка обходила все секции на
+    /// каждом пересчёте индекса.
+    exec_bytes: [u32; 2],
+    data_lines: u32,
+}
+
+impl ChunkSpan {
+    /// Строк несчитанного чанка при средней длине инструкции `avg`.
+    fn estimate(&self, avg_insn_len: u64) -> u32 {
+        let avg = avg_insn_len.max(1);
+        let mut lines = u64::from(self.data_lines);
+        for b in self.exec_bytes {
+            if b > 0 {
+                lines += u64::from(b).div_ceil(avg);
+            }
+        }
+        u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
+    }
 }
 
 /// Стрелки диапазона строк при версии документа (UI-V-14).
@@ -124,11 +145,7 @@ impl ListingDoc {
             generation: 0,
             arrows_cache: std::cell::RefCell::new(None),
         };
-        let mut key = doc.first_key();
-        while let Some(k) = key {
-            doc.index.push(ChunkSpan { key: k, first_line: 0, lines: 1 });
-            key = doc.next_key(k);
-        }
+        doc.index = build_index(&doc.sections);
         doc.recount();
         doc
     }
@@ -237,6 +254,7 @@ impl ListingDoc {
             .collect();
         let line_count = lines.len().max(1) as u32;
         self.known_lines.insert(key, line_count);
+        let avg_before = self.avg_insn_len;
         self.calibrate_from_chunk(key, &lines);
         self.chunks.insert(key, Chunk { lines, headers, arrows });
         self.lru.retain(|k| *k != key);
@@ -248,7 +266,12 @@ impl ListingDoc {
                 // вытеснение, чтобы оценка соседей осталась точной.
             }
         }
-        self.recount();
+        // Новая средняя длина меняет оценку всех несчитанных чанков —
+        // полный пересчёт; иначе изменилась длина одной записи — хвост.
+        match self.span_of_key(key) {
+            Some(i) if self.avg_insn_len == avg_before => self.recount_from(i),
+            _ => self.recount(),
+        }
     }
 
     /// Обновить скользящее среднее длины исполняемой инструкции по данным
@@ -485,14 +508,23 @@ impl ListingDoc {
     /// иначе — оценка по калиброванной средней. Так соседи уже виденного
     /// чанка не «разъезжаются», когда мы возвращаемся к ним прокруткой.
     fn recount(&mut self) {
-        let mut acc = 0usize;
-        for span in &mut self.index {
+        self.recount_from(0);
+    }
+
+    /// UI-V-5: пересчёт только хвоста индекса начиная с записи `from` —
+    /// вставка чанка меняет длину одной записи, префикс до неё тот же.
+    fn recount_from(&mut self, from: usize) {
+        let mut acc = from
+            .checked_sub(1)
+            .and_then(|i| self.index.get(i))
+            .map_or(0, |s| s.first_line + s.lines as usize);
+        for span in self.index.iter_mut().skip(from) {
             span.lines = if let Some(c) = self.chunks.get(&span.key) {
                 c.lines.len().max(1) as u32
             } else if let Some(&known) = self.known_lines.get(&span.key) {
                 known
             } else {
-                estimated_lines(&self.sections, span.key, self.avg_insn_len)
+                span.estimate(self.avg_insn_len)
             };
             span.first_line = acc;
             acc += span.lines as usize;
@@ -590,6 +622,7 @@ const DATA_BYTES_PER_LINE: u64 = 16;
 /// каждый посчитанный исполняемый чанк — с ним оценка сходится к правде
 /// образа за пару чанков (x64 обычно ≈ 3.5, x86 ≈ 2.7), и прокрутка на
 /// пришедшем чанке двигается на проценты, а не на десятки строк.
+#[cfg(test)]
 fn estimated_lines(sections: &[DocSection], key: u64, avg_insn_len: u64) -> u32 {
     let hi = key.saturating_add(CHUNK);
     let mut lines = 0u64;
@@ -605,10 +638,84 @@ fn estimated_lines(sections: &[DocSection], key: u64, avg_insn_len: u64) -> u32 
     u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
 }
 
+/// UI-V-5: все чанки всех секций по возрастанию ключа вместе с составом
+/// для оценки — за один проход по секциям (секции отсортированы и не
+/// пересекаются), без `chunk_range` на каждый чанк.
+fn build_index(sections: &[DocSection]) -> Vec<ChunkSpan> {
+    let mut index: Vec<ChunkSpan> = Vec::new();
+    for s in sections {
+        let mut key = ListingDoc::chunk_key(s.start);
+        while key < s.end {
+            let hi = key.saturating_add(CHUNK);
+            let a = s.start.max(key);
+            let b = s.end.min(hi);
+            if index.last().is_none_or(|last| last.key != key) {
+                index.push(ChunkSpan {
+                    key,
+                    first_line: 0,
+                    lines: 1,
+                    exec_bytes: [0, 0],
+                    data_lines: 0,
+                });
+            }
+            if let Some(span) = index.last_mut() {
+                let bytes = u32::try_from(b - a).unwrap_or(u32::MAX);
+                if s.executable {
+                    if span.exec_bytes[0] == 0 {
+                        span.exec_bytes[0] = bytes;
+                    } else {
+                        span.exec_bytes[1] = span.exec_bytes[1].saturating_add(bytes);
+                    }
+                } else {
+                    let lines = u64::from(bytes).div_ceil(DATA_BYTES_PER_LINE);
+                    span.data_lines =
+                        span.data_lines.saturating_add(u32::try_from(lines).unwrap_or(u32::MAX));
+                }
+            }
+            if hi <= key {
+                break;
+            }
+            key = hi;
+        }
+    }
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_listing::{LineBuilder, LineKind, SymbolId};
+
+    /// UI-V-5: индекс, собранный за один проход по секциям, даёт те же
+    /// ключи и те же оценки высоты, что и прежний обход секций на чанк.
+    #[test]
+    fn the_one_pass_index_matches_the_per_chunk_estimate() {
+        let sections = vec![
+            sec(".text", 0x1000, 0x5800, true),
+            sec(".rdata", 0x5800, 0x7123, false),
+            sec(".data", 0x9000, 0x9010, false),
+            sec(".tls", 0x9010, 0x9400, true),
+        ];
+        let doc = ListingDoc::new(sections.clone(), "…".into());
+        let mut keys = Vec::new();
+        let mut k = doc.first_key();
+        while let Some(key) = k {
+            keys.push(key);
+            k = doc.next_key(key);
+        }
+        let got: Vec<u64> = doc.index.iter().map(|s| s.key).collect();
+        assert_eq!(got, keys, "same chunks in the same order");
+        for avg in [1u64, 3, 4, 7] {
+            for span in &doc.index {
+                assert_eq!(
+                    span.estimate(avg),
+                    estimated_lines(&sections, span.key, avg),
+                    "chunk {:#x} avg {avg}",
+                    span.key
+                );
+            }
+        }
+    }
 
     fn sec(name: &str, start: u64, end: u64, exec: bool) -> DocSection {
         DocSection { name: name.into(), start, end, executable: exec }

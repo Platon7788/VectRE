@@ -495,6 +495,12 @@ struct Opened {
     /// сборка `Vec<Line>` с обёрткой `header_meta_wrapped` — сотни
     /// формат-вызовов. Теперь всё это один раз.
     banner: Arc<OnceLock<Vec<Line>>>,
+    /// UI-C-19 (аудит 2026-09-23): карта имён App, дополненная метками
+    /// IAT-слотов, — для декомпиляции full-снимков. Раньше каждый full-снимок
+    /// клонировал 28k-записную карту целиком. Держим и исходный `Arc`: пока
+    /// он жив, его адрес не переиспользуется, и сравнение по указателю
+    /// честно отвечает «та же карта».
+    merged_names: NamesMerge,
     /// UI-V-1: эпоха вкладки, чьим `LoadFunctions` слот открыт. Id образов
     /// проекта у разных проектов совпадают, а discovery старого проекта
     /// может ещё идти, пока новый открывает свой образ с тем же id: слот
@@ -502,6 +508,27 @@ struct Opened {
     /// видит, `CloseImage` снимает только свою (или более раннюю) эпоху.
     /// `0` — задание без эпохи (тесты воркера).
     epoch: u64,
+}
+
+/// Кэш слияния имён (см. [`Opened::merged_names`]): `(исходная, слитая)`.
+type NamesMerge = Arc<Mutex<Option<(Arc<BTreeMap<u64, String>>, Arc<BTreeMap<u64, String>>)>>>;
+
+/// Карта имён для декомпиляции: имена App + метки IAT-слотов (имя App
+/// приоритетнее). Собирается один раз на карту имён App, не на снимок.
+fn merged_names(slot: &Opened, names: &Arc<BTreeMap<u64, String>>) -> Arc<BTreeMap<u64, String>> {
+    let mut cache = slot.merged_names.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((src, merged)) = cache.as_ref()
+        && Arc::ptr_eq(src, names)
+    {
+        return Arc::clone(merged);
+    }
+    let mut merged = BTreeMap::clone(names);
+    for (iat, token) in import_labels(slot) {
+        merged.entry(*iat).or_insert_with(|| token.clone());
+    }
+    let merged = Arc::new(merged);
+    *cache = Some((Arc::clone(names), Arc::clone(&merged)));
+    merged
 }
 
 /// Слот образа для задания эпохи `epoch`: `None`, если слота нет или он
@@ -2938,6 +2965,7 @@ where
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
+        merged_names: Arc::new(Mutex::new(None)),
         epoch: 0,
     };
     on_slot_open(&slot, base, entry);
@@ -3036,6 +3064,7 @@ fn open_slot(
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
+        merged_names: Arc::new(Mutex::new(None)),
         epoch: 0,
     })
 }
@@ -3056,7 +3085,7 @@ fn snapshot_of<F>(
     prev_addr: Option<u64>,
     next_addr: Option<u64>,
     light: bool,
-    names: &BTreeMap<u64, String>,
+    names: &Arc<BTreeMap<u64, String>>,
     report: &mut F,
 ) -> Result<FunctionSnapshot, String>
 where
@@ -3098,13 +3127,10 @@ where
         report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
         (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
     } else {
-        // Full-путь: обогащаем карту именами IAT-слотов, чтобы декомпилер
-        // подставил `Dll!Name` вместо голого адреса. Клон нужен, так как
-        // `names` — общий `Arc` App'а, чужой мутации не ждёт.
-        let mut names = names.clone();
-        for (iat, token) in imports {
-            names.entry(*iat).or_insert_with(|| token.clone());
-        }
+        // Full-путь: карта с именами IAT-слотов, чтобы декомпилер
+        // подставил `Dll!Name` вместо голого адреса, — собрана один раз
+        // на карту имён App (UI-C-19), не клоном на каждый снимок.
+        let names = merged_names(slot, names);
         report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
         let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
         let c = decompile_text(&slot.path, slot.bits, addr, &printed);

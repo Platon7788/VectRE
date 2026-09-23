@@ -36,14 +36,14 @@ impl Cue {
 /// Проигрыватель: устройство открывается лениво при первом сигнале и живёт
 /// до конца сессии; воспроизведение не блокирует UI-поток; без устройства
 /// (нет звука, CI) — молча ничего, один `tracing::warn!` на сессию.
+///
+/// UI-C-18 (аудит 2026-09-23): открытие устройства (`open_default_sink` —
+/// десятки–сотни мс на WASAPI) и разбор mp3 — на своём потоке, UI только
+/// кладёт сигнал в канал.
 pub(crate) struct Sound {
-    /// Открытый выход (cpal-поток + микшер). `None` до первого сигнала и
-    /// после отказа устройства.
+    /// Канал потока звука. `None` до первого сигнала.
     #[cfg(not(test))]
-    device: Option<rodio::MixerDeviceSink>,
-    /// Об отказе устройства или декодера предупреждаем один раз за сессию.
-    #[cfg(not(test))]
-    warned: bool,
+    tx: Option<std::sync::mpsc::Sender<(Cue, Locale)>>,
     /// Тесты не открывают устройство: сигналы в порядке вызова.
     #[cfg(test)]
     pub(crate) played: Vec<(Cue, Locale)>,
@@ -53,9 +53,7 @@ impl Sound {
     pub(crate) fn new() -> Self {
         Self {
             #[cfg(not(test))]
-            device: None,
-            #[cfg(not(test))]
-            warned: false,
+            tx: None,
             #[cfg(test)]
             played: Vec::new(),
         }
@@ -70,41 +68,53 @@ impl Sound {
     #[cfg(not(test))]
     pub(crate) fn play(&mut self, cue: Cue, locale: Locale) {
         tracing::info!("sound cue {cue:?} {locale:?}");
-        self.open_device_once();
-        let Some(device) = &self.device else {
-            return;
-        };
-        // Заголовок читается здесь, кадры — на звуковом потоке микшера.
-        match rodio::Decoder::new(std::io::Cursor::new(cue.bytes(locale))) {
-            Ok(source) => device.mixer().add(source),
-            // Вшитые файлы проверяет тест `every_cue_has_a_decodable_mp3…`.
-            Err(err) => tracing::warn!("cannot decode the {cue:?} {locale:?} mp3: {err}"),
+        if self.tx.is_none() {
+            self.tx = spawn_audio_thread();
+        }
+        if let Some(tx) = &self.tx
+            && tx.send((cue, locale)).is_err()
+        {
+            // Поток звука завершился (нет устройства) — дальше молчим.
+            self.tx = None;
         }
     }
+}
 
-    /// Первый сигнал открывает устройство по умолчанию; отказ — одно
-    /// предупреждение за сессию, дальше сигналы молчат без повторных попыток.
-    #[cfg(not(test))]
-    fn open_device_once(&mut self) {
-        if self.device.is_some() || self.warned {
-            return;
-        }
+/// Поток звука: открывает устройство по умолчанию и играет сигналы из
+/// канала. Отказ устройства — одно предупреждение, поток выходит, и
+/// следующие сигналы молчат.
+#[cfg(not(test))]
+fn spawn_audio_thread() -> Option<std::sync::mpsc::Sender<(Cue, Locale)>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(Cue, Locale)>();
+    let spawned = std::thread::Builder::new().name("vect-ui-sound".into()).spawn(move || {
         let started = std::time::Instant::now();
-        match rodio::DeviceSinkBuilder::open_default_sink() {
-            Ok(mut device) => {
-                // Не печатать в stderr при закрытии приложения.
-                device.log_on_drop(false);
-                tracing::debug!(
-                    elapsed_ms = started.elapsed().as_millis(),
-                    config = ?device.config(),
-                    "audio output opened"
-                );
-                self.device = Some(device);
-            }
+        let mut device = match rodio::DeviceSinkBuilder::open_default_sink() {
+            Ok(device) => device,
             Err(err) => {
-                self.warned = true;
                 tracing::warn!("no audio output, sound cues are silent: {err}");
+                return;
             }
+        };
+        // Не печатать в stderr при закрытии приложения.
+        device.log_on_drop(false);
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            config = ?device.config(),
+            "audio output opened"
+        );
+        while let Ok((cue, locale)) = rx.recv() {
+            match rodio::Decoder::new(std::io::Cursor::new(cue.bytes(locale))) {
+                Ok(source) => device.mixer().add(source),
+                // Вшитые файлы проверяет тест `every_cue_has_a_decodable_mp3…`.
+                Err(err) => tracing::warn!("cannot decode the {cue:?} {locale:?} mp3: {err}"),
+            }
+        }
+    });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(err) => {
+            tracing::warn!("sound thread not started: {err}");
+            None
         }
     }
 }

@@ -198,8 +198,16 @@ fn show_projects_pane(
         }
         if mat_icon_btn(ui, ICON_FOLDER_OPEN, accent, locale.t(Key::HomeOpenProject), true)
             .clicked()
-            && let Some(path) = pick_vectre(settings)
         {
+            // UI-C-23: диалог на своём потоке, результат — в следующем кадре.
+            crate::dialogs::spawn(
+                ui.ctx(),
+                DLG_HUB_OPEN,
+                crate::dialogs::Kind::File,
+                vectre_dialog(settings),
+            );
+        }
+        if let Some(Some(path)) = crate::dialogs::take_one(DLG_HUB_OPEN) {
             state.focused_project = Some(path.clone());
             state.focused_sample = None;
             action = ProjectAction::Open(path);
@@ -685,14 +693,16 @@ fn ensure_vectre_suffix(name: &str) -> String {
     }
 }
 
-fn pick_vectre(settings: &Settings) -> Option<PathBuf> {
+const DLG_HUB_OPEN: &str = "hub.open_project";
+
+fn vectre_dialog(settings: &Settings) -> rfd::FileDialog {
     let start = settings.resolved_projects_dir();
     let mut dialog =
         rfd::FileDialog::new().set_title("VectRE").add_filter("VectRE project", &["vectre"]);
     if start.exists() {
         dialog = dialog.set_directory(start);
     }
-    dialog.pick_file()
+    dialog
 }
 
 #[cfg(test)]

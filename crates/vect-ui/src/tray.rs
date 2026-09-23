@@ -16,6 +16,8 @@ pub enum TrayAction {
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::mpsc::{self, Receiver};
+
     use super::TrayAction;
     use tray_icon::{
         Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -29,11 +31,31 @@ mod imp {
         tooltip: String,
         rgba: Vec<u8>,
         side: u32,
+        /// UI-C-20: события приходят через обработчики `tray-icon` / `muda`,
+        /// которые будят цикл событий, — без опроса каждые 250 мс.
+        menu_rx: Receiver<MenuEvent>,
+        tray_rx: Receiver<TrayIconEvent>,
     }
 
     impl Tray {
-        pub fn new(ico_bytes: &[u8], tooltip: impl Into<String>) -> Self {
+        /// `wake` зовётся из потока меню / трея на каждое событие.
+        pub fn new(
+            ico_bytes: &[u8],
+            tooltip: impl Into<String>,
+            wake: impl Fn() + Send + Sync + Clone + 'static,
+        ) -> Self {
             let (rgba, side) = decode_ico_best_frame(ico_bytes).unwrap_or_else(|| (vec![], 0));
+            let (menu_tx, menu_rx) = mpsc::channel();
+            let (tray_tx, tray_rx) = mpsc::channel();
+            let menu_wake = wake.clone();
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                let _ = menu_tx.send(event);
+                menu_wake();
+            }));
+            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                let _ = tray_tx.send(event);
+                wake();
+            }));
             Self {
                 icon: None,
                 restore_id: MenuId::new("vectre-restore"),
@@ -41,11 +63,9 @@ mod imp {
                 tooltip: tooltip.into(),
                 rgba,
                 side,
+                menu_rx,
+                tray_rx,
             }
-        }
-
-        pub fn is_shown(&self) -> bool {
-            self.icon.is_some()
         }
 
         pub fn show(&mut self) {
@@ -77,7 +97,7 @@ mod imp {
 
         pub fn poll(&self) -> Option<TrayAction> {
             let mut action = None;
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
+            while let Ok(event) = self.menu_rx.try_recv() {
                 if event.id == self.quit_id {
                     return Some(TrayAction::Quit);
                 }
@@ -85,7 +105,7 @@ mod imp {
                     action = Some(TrayAction::Restore);
                 }
             }
-            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            while let Ok(event) = self.tray_rx.try_recv() {
                 if let TrayIconEvent::Click { button, .. }
                 | TrayIconEvent::DoubleClick { button, .. } = event
                     && button == tray_icon::MouseButton::Left
@@ -127,11 +147,12 @@ mod imp {
     pub struct Tray;
 
     impl Tray {
-        pub fn new(_ico_bytes: &[u8], _tooltip: impl Into<String>) -> Self {
+        pub fn new(
+            _ico_bytes: &[u8],
+            _tooltip: impl Into<String>,
+            _wake: impl Fn() + Send + Sync + Clone + 'static,
+        ) -> Self {
             Self
-        }
-        pub fn is_shown(&self) -> bool {
-            false
         }
         pub fn show(&mut self) {}
         pub fn hide(&mut self) {}

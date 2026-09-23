@@ -118,6 +118,10 @@ pub enum SampleTabEvent {
 pub struct SampleTabs {
     ctl: TabControl<SampleTabItem>,
     by_iid: HashMap<u64, TabId>,
+    /// UI-V-22: из чего собрана подсказка вкладки (проект, путь) —
+    /// подсказка и заголовок пересобираются только при их смене, не на
+    /// каждый кадр.
+    tip_src: HashMap<u64, (Option<String>, std::path::PathBuf)>,
 }
 
 impl Default for SampleTabs {
@@ -149,7 +153,11 @@ impl Default for SampleTabs {
             tab_min_width: 96.0,
             ..Default::default()
         };
-        Self { ctl: TabControl::with_config("vect_sample_tabs", cfg), by_iid: HashMap::new() }
+        Self {
+            ctl: TabControl::with_config("vect_sample_tabs", cfg),
+            by_iid: HashMap::new(),
+            tip_src: HashMap::new(),
+        }
     }
 }
 
@@ -197,35 +205,53 @@ impl SampleTabs {
     ) {
         // 1) Удалить исчезнувшие. Собираем сначала, потом трогаем — иначе
         //    Iterator::for_each на by_iid.keys() пересекётся с remove.
-        let live: HashSet<u64> = images.iter().map(|i| i.image_id).collect();
-        let dead: Vec<u64> =
-            self.by_iid.keys().copied().filter(|iid| !live.contains(iid)).collect();
+        let dead: Vec<u64> = self
+            .by_iid
+            .keys()
+            .copied()
+            .filter(|iid| !images.iter().any(|i| i.image_id == *iid))
+            .collect();
         for iid in dead {
             if let Some(tid) = self.by_iid.remove(&iid) {
                 self.ctl.remove(tid);
             }
+            self.tip_src.remove(&iid);
         }
         // 2) Добавить / обновить.
+        let tooltip_of = |img: &ImageTab| match project_tip {
+            Some(proj) => format!("{proj}\n{}", img.path.display()),
+            None => img.path.display().to_string(),
+        };
         for img in images {
-            let tooltip = match project_tip {
-                Some(proj) => format!("{proj}\n{}", img.path.display()),
-                None => img.path.display().to_string(),
-            };
             let unlocked_v = unlocked.contains(&img.image_id);
             let busy_v = busy(img.image_id);
             if let Some(&tid) = self.by_iid.get(&img.image_id) {
+                let tip_changed = self
+                    .tip_src
+                    .get(&img.image_id)
+                    .is_none_or(|(proj, path)| proj.as_deref() != project_tip || *path != img.path);
                 if let Some(it) = self.ctl.get_mut(tid) {
-                    it.name.clone_from(&img.name);
-                    it.kind = img.kind;
-                    it.tooltip = tooltip;
+                    if it.name != img.name || it.kind != img.kind {
+                        // `name` или `kind` сменились (rename файла в проекте) —
+                        // заголовок заново; иначе без аллокаций на кадр.
+                        it.name.clone_from(&img.name);
+                        it.kind = img.kind;
+                        it.display_title = display_title_of(&it.name, it.kind);
+                    }
+                    if tip_changed {
+                        it.tooltip = tooltip_of(img);
+                    }
                     it.unlocked = unlocked_v;
                     it.busy = busy_v;
-                    // Пере-собрать display_title: `name` или `kind`
-                    // могли смениться (rename файла в проекте, смена
-                    // kind — исключительно теоретически, но дёшево).
-                    it.display_title = display_title_of(&it.name, it.kind);
+                }
+                if tip_changed {
+                    self.tip_src
+                        .insert(img.image_id, (project_tip.map(str::to_owned), img.path.clone()));
                 }
             } else {
+                let tooltip = tooltip_of(img);
+                self.tip_src
+                    .insert(img.image_id, (project_tip.map(str::to_owned), img.path.clone()));
                 let display_title = display_title_of(&img.name, img.kind);
                 let tid = self.ctl.add(SampleTabItem {
                     image_id: img.image_id,
@@ -284,6 +310,7 @@ impl SampleTabs {
         if let Some(tid) = self.by_iid.remove(&image_id) {
             self.ctl.remove(tid);
         }
+        self.tip_src.remove(&image_id);
     }
 }
 

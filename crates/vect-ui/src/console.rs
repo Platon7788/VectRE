@@ -21,7 +21,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use egui::{Align2, FontId, RichText, Sense, Ui};
 use egui_vtable::{
@@ -33,7 +33,6 @@ use crate::i18n::{Key, Locale};
 use crate::logs::{self, LogEntry, LogLevel};
 use crate::theme::table_theme;
 
-const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 /// Row height that matches the other tables in the shell (same as
 /// [`crate::vtable::VT_ROW_H`]).
 const ROW_H: f32 = 20.0;
@@ -66,6 +65,13 @@ pub struct ConsoleState {
     /// Session autosave file (created on first write when enabled).
     autosave_path: Option<PathBuf>,
     autosave_written_rev: u64,
+    /// UI-C-15: фоновый писатель автосохранения (дописывает в конец файла).
+    autosave: Option<AutosaveWriter>,
+    /// Автосохранение отключено после ошибки записи — до перезапуска.
+    autosave_failed: bool,
+    /// Строки таблицы для `filtered_version` (UI-C-24).
+    rows: Vec<LogTableRow>,
+    rows_version: Option<u64>,
 }
 
 impl Default for ConsoleState {
@@ -80,6 +86,10 @@ impl Default for ConsoleState {
             table: TableState::new(),
             autosave_path: None,
             autosave_written_rev: 0,
+            autosave: None,
+            autosave_failed: false,
+            rows: Vec::new(),
+            rows_version: None,
         }
     }
 }
@@ -165,14 +175,26 @@ impl ConsoleState {
     }
 }
 
-/// One row for `virtual_table`: reference into the shared snapshot + tokens
-/// palette (borrowed for the whole frame). No allocations per row.
-struct LogTableRow<'a> {
-    entry: &'a LogEntry,
-    tokens: &'a Tokens,
+/// Цвета строки консоли, снятые с токенов темы один раз при сборке строк.
+#[derive(Clone, Copy)]
+struct RowPalette {
+    muted: egui::Color32,
+    ours: egui::Color32,
+    ink_dim: egui::Color32,
+    message: egui::Color32,
 }
 
-impl TableRow for LogTableRow<'_> {
+/// One row for `virtual_table`: the shared entry + its palette.
+///
+/// UI-C-24 (аудит 2026-09-23): строки собираются один раз на
+/// `filtered_version` и живут в [`ConsoleState`], а не `Vec` из 10k строк
+/// на каждый кадр.
+struct LogTableRow {
+    entry: Arc<LogEntry>,
+    pal: RowPalette,
+}
+
+impl TableRow for LogTableRow {
     fn cell(&self, col: usize, out: &mut String) {
         use std::fmt::Write as _;
         out.clear();
@@ -196,7 +218,7 @@ impl TableRow for LogTableRow<'_> {
 
     fn cell_style(&self, col: usize) -> Option<CellStyle> {
         match col {
-            COL_TIME => Some(CellStyle { fg: Some(self.tokens.muted.to_color32()), bg: None }),
+            COL_TIME => Some(CellStyle { fg: Some(self.pal.muted), bg: None }),
             COL_LEVEL => {
                 let (fg, bg) = level_palette(self.entry.level);
                 Some(CellStyle { fg: Some(fg), bg: Some(bg) })
@@ -204,17 +226,10 @@ impl TableRow for LogTableRow<'_> {
             COL_TARGET => {
                 let is_ours = self.entry.target.starts_with("vect_")
                     || self.entry.target.starts_with("vect-");
-                let fg = if is_ours {
-                    self.tokens.accent.alpha(210).to_color32()
-                } else {
-                    self.tokens.ink_dim.to_color32()
-                };
+                let fg = if is_ours { self.pal.ours } else { self.pal.ink_dim };
                 Some(CellStyle { fg: Some(fg), bg: None })
             }
-            COL_MESSAGE => Some(CellStyle {
-                fg: Some(level_message_color(self.entry.level, self.tokens)),
-                bg: None,
-            }),
+            COL_MESSAGE => Some(CellStyle { fg: Some(self.pal.message), bg: None }),
             _ => None,
         }
     }
@@ -333,18 +348,22 @@ pub fn show(
     locale: Locale,
     autosave_logs: bool,
 ) {
-    ui.ctx().request_repaint_after(REPAINT_INTERVAL);
-
     let Some(ring) = logs::global_ring() else {
         empty_placeholder(ui, tokens, locale);
         return;
     };
+    // UI-C-24: новая запись в кольце сама будит кадр, пока консоль открыта
+    // (вместо перерисовки 4 раза в секунду впустую).
+    ring.wake_on_push(true);
 
     // Ctrl+A/Ctrl+C: `virtual_table` handles Ctrl+C via `copy_to_clipboard`
     // (TSV of selected rows); Ctrl+A is not built in — emulate.
     let ctrl_a = ui.ctx().input(|i| i.key_pressed(egui::Key::A) && i.modifiers.command);
 
     toolbar(ui, tokens, state, ring, locale);
+    if let Some(Some(path)) = crate::dialogs::take_one(DLG_EXPORT) {
+        export_log(state, path);
+    }
     ui.add_space(4.0);
     ui.separator();
 
@@ -361,6 +380,7 @@ pub fn show(
     } else {
         state.autosave_path = None;
         state.autosave_written_rev = 0;
+        state.autosave = None;
     }
 
     if state.filtered.is_empty() {
@@ -368,13 +388,25 @@ pub fn show(
         return;
     }
 
-    // View rows: one struct per filtered entry, borrowed refs only.
-    let rows: Vec<LogTableRow<'_>> = state
-        .filtered
-        .iter()
-        .filter_map(|&i| state.cached.get(i as usize))
-        .map(|arc| LogTableRow { entry: arc.as_ref(), tokens })
-        .collect();
+    if state.rows_version != Some(state.filtered_version) {
+        let base = RowPalette {
+            muted: tokens.muted.to_color32(),
+            ours: tokens.accent.alpha(210).to_color32(),
+            ink_dim: tokens.ink_dim.to_color32(),
+            message: tokens.ink.to_color32(),
+        };
+        state.rows = state
+            .filtered
+            .iter()
+            .filter_map(|&i| state.cached.get(i as usize))
+            .map(|arc| LogTableRow {
+                entry: Arc::clone(arc),
+                pal: RowPalette { message: level_message_color(arc.level, tokens), ..base },
+            })
+            .collect();
+        state.rows_version = Some(state.filtered_version);
+    }
+    let rows = &state.rows;
 
     if ctrl_a && !rows.is_empty() {
         state.table.replace_selection(0..rows.len());
@@ -406,7 +438,7 @@ pub fn show(
     let _events = virtual_table(
         ui,
         egui::Id::new("vect_console_v1"),
-        &rows,
+        rows,
         state.filtered_version,
         &cols,
         &cfg,
@@ -450,7 +482,14 @@ fn toolbar(
                 .on_hover_text(locale.t(Key::ConsoleExportHint))
                 .clicked()
             {
-                export_log(state);
+                crate::dialogs::spawn(
+                    ui.ctx(),
+                    DLG_EXPORT,
+                    crate::dialogs::Kind::Save,
+                    rfd::FileDialog::new()
+                        .set_file_name(timestamped_log_name())
+                        .add_filter("Log", &["log", "txt"]),
+                );
             }
             let total = ring.len();
             let sel_n = state.table.selection_len();
@@ -474,19 +513,21 @@ fn format_entry_line(entry: &LogEntry) -> String {
     )
 }
 
-fn export_log(state: &ConsoleState) {
+const DLG_EXPORT: &str = "console.export";
+
+/// UI-C-23: экспорт — путь из диалога на своём потоке, запись файла тоже
+/// не на UI-потоке.
+fn export_log(state: &ConsoleState, path: PathBuf) {
     let lines: Vec<String> = state.cached.iter().map(|e| format_entry_line(e)).collect();
-    let suggested = timestamped_log_name();
-    if let Some(path) = rfd::FileDialog::new()
-        .set_file_name(&suggested)
-        .add_filter("Log", &["log", "txt"])
-        .save_file()
-    {
+    let spawned = std::thread::Builder::new().name("vect-ui-log-export".into()).spawn(move || {
         if let Err(err) = std::fs::write(&path, lines.join("\n")) {
             tracing::error!(error = %err, path = %path.display(), "log export failed");
         } else {
             tracing::info!(path = %path.display(), lines = lines.len(), "log exported");
         }
+    });
+    if let Err(err) = spawned {
+        tracing::error!(%err, "log export thread not started");
     }
 }
 
@@ -500,28 +541,96 @@ fn timestamped_log_name() -> String {
     format!("{d:02}_{mo:02}_{y:04}_{h:02}_{mi:02}_{s:02}.log")
 }
 
+/// UI-C-15 (аудит 2026-09-23): автосохранение консоли — поток, который
+/// **дописывает** новые строки в конец файла. Раньше UI-поток на каждую
+/// ревизию кольца переписывал файл целиком (до 10k строк), а ошибка записи
+/// давала `warn` → новую ревизию → новую запись — петлю.
+struct AutosaveWriter {
+    tx: std::sync::mpsc::Sender<String>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AutosaveWriter {
+    fn start(path: PathBuf) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&failed);
+        std::thread::Builder::new()
+            .name("vect-ui-log-autosave".into())
+            .spawn(move || {
+                use std::io::Write as _;
+                let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+                let mut file = match file {
+                    Ok(f) => std::io::BufWriter::new(f),
+                    Err(_) => {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                };
+                while let Ok(chunk) = rx.recv() {
+                    if file.write_all(chunk.as_bytes()).and_then(|()| file.flush()).is_err() {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { tx, failed })
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 impl ConsoleState {
     fn tick_autosave(&mut self, ring: &logs::LogRing) {
+        if self.autosave_failed {
+            return;
+        }
         let rev = ring.revision();
-        if rev == self.autosave_written_rev && self.autosave_path.is_some() {
+        if rev == self.autosave_written_rev && self.autosave.is_some() {
             return;
         }
-        let dir = logs::default_logs_dir();
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(error = %err, path = %dir.display(), "cannot create logs dir");
+        if self.autosave.as_ref().is_some_and(AutosaveWriter::failed) {
+            // Одно предупреждение, дальше автосохранение выключено: иначе
+            // сам warn снова будил бы запись.
+            self.autosave_failed = true;
+            self.autosave = None;
+            tracing::warn!(
+                path = ?self.autosave_path.as_ref().map(|p| p.display().to_string()),
+                "log autosave failed — disabled for this session"
+            );
             return;
         }
-        if self.autosave_path.is_none() {
-            self.autosave_path = Some(dir.join(timestamped_log_name()));
+        if self.autosave.is_none() {
+            let dir = logs::default_logs_dir();
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                self.autosave_failed = true;
+                tracing::warn!(error = %err, path = %dir.display(), "cannot create logs dir");
+                return;
+            }
+            let path = dir.join(timestamped_log_name());
+            self.autosave = AutosaveWriter::start(path.clone());
+            self.autosave_path = Some(path);
+            // Новый файл начинается со всего, что сейчас в снимке.
+            self.autosave_written_rev = rev.saturating_sub(self.cached.len() as u64);
         }
-        let Some(path) = self.autosave_path.clone() else {
-            return;
-        };
-        let body: String =
-            self.cached.iter().map(|e| format_entry_line(e)).collect::<Vec<_>>().join("\n");
-        if let Err(err) = std::fs::write(&path, body) {
-            tracing::warn!(error = %err, path = %path.display(), "log autosave failed");
-            return;
+        // Ревизия растёт на каждую запись: новых — не больше разницы.
+        let new = usize::try_from(rev.saturating_sub(self.autosave_written_rev))
+            .unwrap_or(usize::MAX)
+            .min(self.cached.len());
+        if new > 0
+            && let Some(w) = &self.autosave
+        {
+            let mut chunk = String::new();
+            for e in &self.cached[self.cached.len() - new..] {
+                chunk.push_str(&format_entry_line(e));
+                chunk.push('\n');
+            }
+            if w.tx.send(chunk).is_err() {
+                self.autosave_failed = true;
+            }
         }
         self.autosave_written_rev = rev;
     }
@@ -754,7 +863,7 @@ mod tests {
             [LogLevel::Trace, LogLevel::Debug, LogLevel::Info, LogLevel::Warn, LogLevel::Error]
         {
             let e = entry(lvl, "vect_ui::x");
-            let row = LogTableRow { entry: &e, tokens: &tokens };
+            let row = LogTableRow { entry: Arc::new(e), pal: test_palette(&tokens) };
             let s = row.cell_style(COL_LEVEL).expect("level cell has style");
             assert!(s.fg.is_some(), "{lvl:?} fg");
             assert!(s.bg.is_some(), "{lvl:?} bg");
@@ -771,11 +880,20 @@ mod tests {
         let tokens = vect_theme::NXT_DARK;
         let a = LogEntry { timestamp_unix_ms: 1_000, ..entry(LogLevel::Info, "a") };
         let b = LogEntry { timestamp_unix_ms: 2_000, ..entry(LogLevel::Info, "b") };
-        let ra = LogTableRow { entry: &a, tokens: &tokens };
-        let rb = LogTableRow { entry: &b, tokens: &tokens };
+        let ra = LogTableRow { entry: Arc::new(a), pal: test_palette(&tokens) };
+        let rb = LogTableRow { entry: Arc::new(b), pal: test_palette(&tokens) };
         assert_eq!(ra.compare(&rb, COL_TIME), std::cmp::Ordering::Less);
         assert_eq!(rb.compare(&ra, COL_TIME), std::cmp::Ordering::Greater);
         assert_eq!(ra.compare(&ra, COL_TIME), std::cmp::Ordering::Equal);
+    }
+
+    fn test_palette(tokens: &Tokens) -> RowPalette {
+        RowPalette {
+            muted: tokens.muted.to_color32(),
+            ours: tokens.accent.to_color32(),
+            ink_dim: tokens.ink_dim.to_color32(),
+            message: tokens.ink.to_color32(),
+        }
     }
 
     fn entry(level: LogLevel, target: &str) -> LogEntry {
