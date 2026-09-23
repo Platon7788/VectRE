@@ -50,6 +50,9 @@ enum Inner {
 pub struct Image {
     inner: Inner,
     sections: Vec<Section>,
+    /// Исполняемые диапазоны по возрастанию, слитые встык (IMG-2):
+    /// `is_executable` зовут на каждую инструкцию, а секций у дампа — тысячи.
+    exec: Vec<(u64, u64)>,
     modules: Vec<Module>,
     /// Прочитано при открытии: экспорты (PE — rdex; дамп — reader по
     /// mapped-заголовкам, см. `exports.rs`), границы `.pdata`, и что
@@ -109,6 +112,27 @@ fn merge_seeds(seeds: Vec<SeedEntry>, pointer: Vec<SeedEntry>) -> Vec<SeedEntry>
     merged.sort_by_key(|s| s.addr);
     merged.dedup_by_key(|s| s.addr);
     merged
+}
+
+/// Исполняемые секции как отсортированные непересекающиеся диапазоны:
+/// соседние и пересекающиеся слиты (у PE секции не пересекаются, у дампа
+/// пересечение отвергает загрузчик, но множество адресов от слияния не
+/// меняется в любом случае).
+fn exec_ranges(sections: &[Section]) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = sections
+        .iter()
+        .filter(|s| s.executable && s.start < s.end)
+        .map(|s| (s.start, s.end))
+        .collect();
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
 }
 
 /// Сигнатура minidump: little-endian `MDMP`.
@@ -174,6 +198,7 @@ impl Image {
         let (dump, sections, modules, meta) = minidump::open_path(path)?;
         let mut image = Self {
             inner: Inner::Dump(dump),
+            exec: exec_ranges(&sections),
             sections,
             modules,
             exports: Vec::new(),
@@ -364,6 +389,7 @@ impl Image {
         let merged = merge_seeds(seeds.items, ptr_seeds.items);
         Ok(Self {
             inner: Inner::Pe(Box::new(pe)),
+            exec: exec_ranges(&sections),
             sections,
             modules,
             exports: exports.items,
@@ -502,7 +528,10 @@ impl Image {
     }
 
     pub fn is_executable(&self, addr: u64) -> bool {
-        self.sections.iter().any(|s| s.executable && s.contains(addr))
+        // Последний диапазон, начинающийся не позже `addr`, — единственный
+        // кандидат: диапазоны не пересекаются.
+        let i = self.exec.partition_point(|&(start, _)| start <= addr);
+        i.checked_sub(1).is_some_and(|i| addr < self.exec[i].1)
     }
 }
 
@@ -611,6 +640,29 @@ mod tests {
                 s(30, crate::SeedKind::TlsCallback),
             ]
         );
+    }
+
+    /// IMG-2: двоичный поиск по слитым диапазонам отвечает так же, как
+    /// линейный `any` по секциям.
+    #[test]
+    fn exec_ranges_answer_like_a_linear_scan() {
+        let sec = |start, end, executable| Section { name: String::new(), start, end, executable };
+        let sections = vec![
+            sec(0x3000, 0x3800, true),
+            sec(0x1000, 0x2000, true),
+            sec(0x2000, 0x2400, true),
+            sec(0x2400, 0x3000, false),
+            sec(0x5000, 0x5000, true),
+            sec(0x6000, 0x7000, true),
+        ];
+        let exec = exec_ranges(&sections);
+        assert_eq!(exec, vec![(0x1000, 0x2400), (0x3000, 0x3800), (0x6000, 0x7000)]);
+        for addr in (0..0x8000u64).step_by(0x80) {
+            let linear = sections.iter().any(|s| s.executable && s.contains(addr));
+            let i = exec.partition_point(|&(s, _)| s <= addr);
+            let fast = i.checked_sub(1).is_some_and(|i| addr < exec[i].1);
+            assert_eq!(fast, linear, "{addr:#x}");
+        }
     }
 
     /// IMG-12: файл больше потолка — отказ по имени, до чтения.
