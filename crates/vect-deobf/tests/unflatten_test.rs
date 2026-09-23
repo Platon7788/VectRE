@@ -1,11 +1,64 @@
 //! Unflatten: `state = const` arms stitch to a line; missing next keeps dispatcher.
 
 use rustc_hash::FxHashSet;
-use vect_decomp::high::{AliasClass, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin};
+use smallvec::smallvec;
+use vect_analysis::CodeSource;
+use vect_decomp::high::{
+    AliasClass, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin,
+};
 use vect_decomp::{Budget, DiagnosticKind, Meter, Profile};
-use vect_ir::{BlockId, RegisterLayout, SsaFunc, Varnode};
+use vect_ir::{BlockId, OpCode, RegisterLayout, SsaFunc, Varnode};
 
 const STATE: i64 = -20;
+/// Таблица переходов диспетчера: `jmp [TABLE + (state - bias)*4]`.
+const TABLE: u64 = 0x40_5000;
+
+/// Образ с таблицей: запись `i` — начало руки состояния `i + bias`.
+struct Table {
+    bytes: Vec<u8>,
+}
+
+impl Table {
+    fn new(starts: &[u64]) -> Self {
+        Table { bytes: starts.iter().flat_map(|s| (*s as u32).to_le_bytes()).collect() }
+    }
+}
+
+impl CodeSource for Table {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let off = usize::try_from(addr.checked_sub(TABLE)?).ok()?;
+        let end = off.checked_add(len)?;
+        (end <= self.bytes.len()).then(|| &self.bytes[off..end])
+    }
+
+    fn is_executable(&self, _addr: u64) -> bool {
+        false
+    }
+}
+
+/// `Load(TABLE + (state - bias)*4)` — выборка записи по слоту состояния.
+fn dispatch_val(h: &mut HighFunc, bias: u64) -> ExprId {
+    let slot_addr = h.intern(ExprKind::Const { value: 0, size: 8 });
+    let state = h.intern(ExprKind::Load {
+        addr: slot_addr,
+        size: 4,
+        class: AliasClass::Frame { offset: STATE },
+    });
+    let idx = if bias == 0 {
+        state
+    } else {
+        let b = h.intern(ExprKind::Const { value: bias, size: 4 });
+        h.intern(ExprKind::Op { code: OpCode::IntSub, args: smallvec![state, b], size: 4 })
+    };
+    let wide = h.intern(ExprKind::Op { code: OpCode::IntZExt, args: smallvec![idx], size: 8 });
+    let four = h.intern(ExprKind::Const { value: 4, size: 8 });
+    let scaled =
+        h.intern(ExprKind::Op { code: OpCode::IntMult, args: smallvec![wide, four], size: 8 });
+    let base = h.intern(ExprKind::Const { value: TABLE, size: 8 });
+    let addr =
+        h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![base, scaled], size: 8 });
+    h.intern(ExprKind::Load { addr, size: 4, class: AliasClass::Global { addr: TABLE } })
+}
 
 fn dummy_ssa() -> SsaFunc {
     let layout = RegisterLayout::new(vec![Varnode::reg(0, 8)], vec![]);
@@ -17,9 +70,22 @@ fn budget() -> Budget {
 }
 
 fn apply(high: &mut HighFunc) -> Vec<vect_decomp::Diagnostic> {
+    apply_with(high, None)
+}
+
+fn apply_with(high: &mut HighFunc, code: Option<&dyn CodeSource>) -> Vec<vect_decomp::Diagnostic> {
     let ssa = dummy_ssa();
     let mut meter = Meter::new(budget());
-    vect_deobf::deobf(high, &ssa, None, &mut meter)
+    vect_deobf::deobf(high, &ssa, code, &mut meter)
+}
+
+/// Начала рук по состоянию: состояние `i` — рука `id[3 + i]` (0x130 + i·0x10).
+fn case_starts() -> Vec<u64> {
+    (0..6u64).map(|i| 0x130 + i * 0x10).collect()
+}
+
+fn recovered(diags: &[vect_decomp::Diagnostic]) -> bool {
+    diags.iter().any(|d| d.kind == DiagnosticKind::Flattening && d.message.contains("recovered"))
 }
 
 fn ids(n: usize) -> Vec<BlockId> {
@@ -64,8 +130,14 @@ fn push(
     h.blocks.push(HighBlock { id, start, end: start + 0x10, succs, preds, stmts });
 }
 
-/// 0→3→2→5→1→4 like `trap_flatten`.
+/// 0→3→2→5→1→4 like `trap_flatten`; диспетчер — `jmp [TABLE + state*4]`.
 fn flatten_high(case0_writes_next: bool) -> (HighFunc, Vec<BlockId>) {
+    flatten_high_biased(case0_writes_next, 0)
+}
+
+/// То же, но состояния сдвинуты на `bias`, а диспетчер вычитает его:
+/// `jmp [TABLE + (state - bias)*4]`.
+fn flatten_high_biased(case0_writes_next: bool, bias: u64) -> (HighFunc, Vec<BlockId>) {
     let id = ids(12);
     let mut h = HighFunc::empty();
     h.entry = Some(id[0]);
@@ -75,7 +147,7 @@ fn flatten_high(case0_writes_next: bool) -> (HighFunc, Vec<BlockId>) {
         size: 4,
         class: AliasClass::Frame { offset: STATE },
     });
-    let entry_st = vec![store_state(&mut h, 0, 0x100), br(id[1], 0x108)];
+    let entry_st = vec![store_state(&mut h, bias, 0x100), br(id[1], 0x108)];
     push(&mut h, id[0], 0x100, vec![id[1]], vec![], entry_st);
     let hdr = vec![Stmt::Branch {
         cond: Some(dummy),
@@ -85,9 +157,10 @@ fn flatten_high(case0_writes_next: bool) -> (HighFunc, Vec<BlockId>) {
         addr: 0x11c,
     }];
     push(&mut h, id[1], 0x110, vec![id[9], id[2]], vec![id[0], id[10]], hdr);
-    let disp_ret = ret(&mut h, 0x128);
+    let val = dispatch_val(&mut h, bias);
+    let disp_ret = Stmt::Return { val: Some(val), addr: 0x128 };
     push(&mut h, id[2], 0x120, id[3..9].to_vec(), vec![id[1]], vec![disp_ret]);
-    let nexts = [3u64, 4, 5, 2, 0, 1];
+    let nexts = [3u64, 4, 5, 2, 0, 1].map(|n| n + bias);
     for (i, &nxt) in nexts.iter().enumerate() {
         let b = id[3 + i];
         let start = 0x130 + (i as u64) * 0x10;
@@ -137,13 +210,9 @@ fn line(high: &HighFunc) -> Vec<BlockId> {
 #[test]
 fn trap_flatten_shape_stitches_0_3_2_5_1_4() {
     let (mut high, id) = flatten_high(true);
-    let diags = apply(&mut high);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == DiagnosticKind::Flattening && d.message.contains("recovered")),
-        "diags={diags:?}"
-    );
+    let table = Table::new(&case_starts());
+    let diags = apply_with(&mut high, Some(&table));
+    assert!(recovered(&diags), "diags={diags:?}");
     let got = line(&high);
     let want = vec![id[0], id[3], id[6], id[5], id[8], id[4], id[7], id[11]];
     assert_eq!(got, want, "stitched {:?}", got);
@@ -155,7 +224,8 @@ fn trap_flatten_shape_stitches_0_3_2_5_1_4() {
 fn recovered_flatten_drops_unreachable_dispatcher_vars() {
     let (mut high, _) = flatten_high(true);
     high.intern_var("junk".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Scratch);
-    apply(&mut high);
+    let table = Table::new(&case_starts());
+    apply_with(&mut high, Some(&table));
     assert!(
         high.vars.iter().all(|v| v.name != "junk"),
         "junk survived DCE: {:?}",
@@ -166,7 +236,8 @@ fn recovered_flatten_drops_unreachable_dispatcher_vars() {
 #[test]
 fn missing_state_transition_keeps_dispatcher() {
     let (mut high, id) = flatten_high(false);
-    let diags = apply(&mut high);
+    let table = Table::new(&case_starts());
+    let diags = apply_with(&mut high, Some(&table));
     assert!(
         !diags
             .iter()
@@ -194,4 +265,78 @@ fn return_without_state_machine_is_untouched() {
     let diags = apply(&mut high);
     assert!(!diags.iter().any(|d| d.kind == DiagnosticKind::Flattening), "{diags:?}");
     assert_eq!(high.blocks[0].stmts.len(), 1);
+}
+
+/// DEOBF-3: без таблицы переходов соответствие «состояние → рука» не
+/// доказано — CFG не переписывается (раньше руки раздавались по порядку
+/// адресов), подозрение названо диагностикой.
+#[test]
+fn without_a_jump_table_the_dispatcher_is_only_suspected() {
+    let (mut high, id) = flatten_high(true);
+    let before = high.clone();
+    let diags = apply(&mut high);
+    assert!(!recovered(&diags), "claimed recovered without a table: {diags:?}");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Flattening && d.message.contains("suspected")),
+        "{diags:?}"
+    );
+    assert_eq!(high.blocks, before.blocks, "CFG rewritten without proof");
+    let disp = high.blocks.iter().find(|b| b.id == id[2]).expect("disp");
+    assert_eq!(disp.succs.len(), 6);
+}
+
+/// DEOBF-3: диспетчер `switch (state - 1)`: запись таблицы `i` — состояние
+/// `i + 1`. Раньше смещение терялось, и руки сшивались со сдвигом на одну.
+#[test]
+fn a_biased_state_index_maps_states_through_the_bias() {
+    let (mut high, id) = flatten_high_biased(true, 1);
+    let table = Table::new(&case_starts());
+    let diags = apply_with(&mut high, Some(&table));
+    assert!(recovered(&diags), "diags={diags:?}");
+    let want = vec![id[0], id[3], id[6], id[5], id[8], id[4], id[7], id[11]];
+    assert_eq!(line(&high), want);
+}
+
+/// DEOBF-3: таблица, чья запись ведёт не в руку диспетчера (чужие данные), —
+/// не доказательство.
+#[test]
+fn a_table_pointing_outside_the_cases_is_not_proof() {
+    let (mut high, _) = flatten_high(true);
+    let mut starts = case_starts();
+    starts[2] = 0x9999;
+    let table = Table::new(&starts);
+    let diags = apply_with(&mut high, Some(&table));
+    assert!(!recovered(&diags), "{diags:?}");
+}
+
+/// DEOBF-4: рука, что кончается условным переходом (не безусловным путём
+/// назад к диспетчеру), не переписывается в `goto` — иначе потерялась бы
+/// ветка.
+#[test]
+fn a_case_arm_with_a_conditional_exit_is_not_rewritten() {
+    let (mut high, id) = flatten_high(true);
+    // Рука состояния 3 (id[6]) теперь ветвится: `if (c) goto exit`.
+    let c = high.intern_var(
+        "c".to_owned(),
+        TypeHint::Unknown { size: 1 },
+        VarOrigin::Param { index: 0 },
+    );
+    let cond = high.intern(ExprKind::Var(c));
+    let arm = high.blocks.iter_mut().find(|b| b.id == id[6]).expect("arm");
+    let last = arm.stmts.len() - 1;
+    arm.stmts[last] = Stmt::Branch {
+        cond: Some(cond),
+        taken: id[11],
+        fall: Some(id[10]),
+        leave: None,
+        addr: 0x168,
+    };
+    arm.succs = vec![id[11], id[10]];
+    let before = high.clone();
+    let table = Table::new(&case_starts());
+    let diags = apply_with(&mut high, Some(&table));
+    assert!(!recovered(&diags), "{diags:?}");
+    assert_eq!(high.blocks, before.blocks, "conditional arm rewritten");
 }

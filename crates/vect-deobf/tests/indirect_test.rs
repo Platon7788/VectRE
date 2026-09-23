@@ -123,7 +123,61 @@ fn callind_through_a_four_slot_table_becomes_direct_calls() {
         }
     }
     assert_eq!(found, 4, "прямые Call на {starts:x?}");
+    // DEOBF-5: исходный косвенный вызов остаётся рукой по умолчанию — ровно
+    // один, и в его блок ведёт только «иначе» последнего сравнения.
+    let indirect: Vec<_> = high
+        .blocks
+        .iter()
+        .filter(|b| {
+            b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+        })
+        .collect();
+    assert_eq!(indirect.len(), 1, "одна рука по умолчанию");
+    let default = indirect[0].id;
+    let into_default: Vec<_> = high.blocks.iter().filter(|b| b.succs.contains(&default)).collect();
+    assert_eq!(into_default.len(), 1);
+    assert!(matches!(
+        into_default[0].stmts.last(),
+        Some(Stmt::Branch { cond: Some(_), fall: Some(f), .. }) if *f == default
+    ));
+    // DEOBF-8: синтетические блоки не делят начало с настоящими.
+    let mut seen = std::collections::HashSet::new();
+    for b in &high.blocks {
+        assert!(seen.insert(b.start), "два блока с началом {:#x}", b.start);
+    }
+}
+
+/// DEOBF-5: без маски индекса граница таблицы не доказана — вызов остаётся
+/// косвенным, а не раскрывается в «четыре слота наугад».
+#[test]
+fn callind_without_a_proven_bound_is_left_alone() {
+    let mut a = CodeAssembler::new(64).expect("assembler");
+    let mut table = a.create_label();
+    a.mov(eax, ecx).expect("arg");
+    a.lea(rdx, ptr(table)).expect("table");
+    a.call(qword_ptr(rdx + rax * 8)).expect("callind");
+    a.ret().expect("ret");
+    a.set_label(&mut table).expect("tbl");
+    a.db(&[0u8; 32]).expect("slots");
+    let mut bytes = a.assemble(ORIGIN).expect("encodes");
+    let table_off = bytes.len() - 32;
+    for i in 0..4u64 {
+        let off = table_off + i as usize * 8;
+        bytes[off..off + 8].copy_from_slice(&(ORIGIN + i).to_le_bytes());
+    }
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    let lifter = X86Lifter::new(64);
+    let lifted = lift_function(&code, &dis, &cfg, &lifter);
+    let mut ssa = build_ssa_with_purges(&lifted, &cfg, &lifter.layout(), &FxHashMap::default())
+        .expect("builds");
+    run_passes(&mut ssa);
+    let mut high = from_ssa(&ssa);
+    let mut meter = Meter::new(budget());
+    let diags = vect_deobf::deobf(&mut high, &ssa, Some(&code), &mut meter);
+    assert!(!diags.iter().any(|d| d.message.contains("recovered")), "diags={diags:?}");
     assert!(!high.blocks.iter().any(|b| {
-        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Indirect(_), .. }))
+        b.stmts.iter().any(|s| matches!(s, Stmt::Call { target: CallTarget::Direct(_), .. }))
     }));
 }

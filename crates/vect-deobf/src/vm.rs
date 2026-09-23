@@ -4,19 +4,29 @@
 //! `PUSH 2, ADD, PUSH 3, MUL, RET` над стеком `[x]`. Нет байткода в
 //! страницах — диспетчер остаётся, без `recovered`. Не копировать remu
 //! `Engine`. Не коммерческий VMProtect.
+//!
+//! Опкод → хендлер берётся только из таблицы переходов диспетчера, чей
+//! индекс — байт самого байткода (DEOBF-3): раньше без таблицы опкоды
+//! раздавались хендлерам по порядку адресов. Нет таблицы — функция не
+//! переписывается, подозрение названо диагностикой. Выражение результата
+//! больше [`MAX_EXPR_NODES`] узлов (DAG `dup; mul` раздувается вдвое на шаг)
+//! — тоже отказ, а не экспонента.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
 use vect_analysis::CodeSource;
-use vect_decomp::high::{
-    CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin,
-};
+use vect_decomp::high::{CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, VarId, VarOrigin};
 use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
 use vect_ir::{BlockId, OpCode, SsaFunc};
+
+use crate::high_util::{self, Defs, Peel, Work};
 
 /// Шесть `case` корпуса; больше — не цель G.
 const MAX_OPS: usize = 6;
 const MAX_STEPS: usize = 64;
+/// Узлов в выражении результата, считая общие поддеревья столько раз, сколько
+/// их напечатают.
+const MAX_EXPR_NODES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -41,9 +51,25 @@ pub(crate) fn apply(
         spend_blocks(high, meter)?;
         return Ok(Vec::new());
     };
-    let Some(plan) = detect(high, ssa, code) else {
-        spend_blocks(high, meter)?;
-        return Ok(Vec::new());
+    let defs = Defs::new(high);
+    let mut w = Work::default();
+    let found = detect(high, &defs, ssa, code, &mut w);
+    w.settle(meter)?;
+    let plan = match found {
+        Detect::None => {
+            spend_blocks(high, meter)?;
+            return Ok(Vec::new());
+        }
+        Detect::Suspected { addr } => {
+            spend_blocks(high, meter)?;
+            return Ok(vec![Diagnostic {
+                kind: DiagnosticKind::VmDispatcher,
+                addr,
+                message: "vm dispatcher suspected, not rewritten: opcode table not proven"
+                    .to_owned(),
+            }]);
+        }
+        Detect::Plan(plan) => plan,
     };
     let Some(expr) = interpret(high, code, &plan, meter)? else {
         spend_blocks(high, meter)?;
@@ -51,7 +77,7 @@ pub(crate) fn apply(
     };
     // Jump table that is not a VM (lua `getunopr`): interpret may yield
     // widened a0. Rewriting that to `return a0` lies to C and 2′.
-    if is_identity_param0(high, expr) {
+    if is_identity_param0(high, expr) || tree_size(high, expr) > MAX_EXPR_NODES {
         spend_blocks(high, meter)?;
         return Ok(Vec::new());
     }
@@ -71,39 +97,87 @@ struct Plan {
     ops: FxHashMap<u64, Kind>,
 }
 
+enum Detect {
+    None,
+    /// Байткод и диспетчер есть, таблицы опкодов нет.
+    Suspected {
+        addr: u64,
+    },
+    Plan(Plan),
+}
+
+/// Размер дерева с кратностью общих поддеревьев (как его напечатают),
+/// с насыщением.
+fn tree_size(high: &HighFunc, root: ExprId) -> u64 {
+    let mut memo: FxHashMap<ExprId, u64> = FxHashMap::default();
+    let mut stack = vec![(root, false)];
+    while let Some((e, done)) = stack.pop() {
+        if memo.contains_key(&e) {
+            continue;
+        }
+        let kids: Vec<ExprId> = match high.expr(e) {
+            ExprKind::Op { args, .. } => args.iter().copied().collect(),
+            ExprKind::Load { addr, .. } => vec![*addr],
+            _ => Vec::new(),
+        };
+        if done || kids.is_empty() {
+            let n = kids.iter().fold(1u64, |acc, k| acc.saturating_add(memo[k]));
+            memo.insert(e, n);
+        } else {
+            stack.push((e, true));
+            stack.extend(kids.into_iter().map(|k| (k, false)));
+        }
+    }
+    memo[&root]
+}
+
 fn spend_blocks(high: &HighFunc, meter: &mut Meter) -> Result<(), Exhausted> {
     let n = u64::try_from(high.blocks.len()).unwrap_or(u64::MAX);
     meter.spend_ops(n)
 }
 
-fn detect(high: &HighFunc, ssa: &SsaFunc, code: &dyn CodeSource) -> Option<Plan> {
-    let disp_i = dispatcher_index(high, ssa)?;
+fn detect(
+    high: &HighFunc,
+    defs: &Defs,
+    ssa: &SsaFunc,
+    code: &dyn CodeSource,
+    w: &mut Work,
+) -> Detect {
+    let Some(disp_i) = crate::unflatten::dispatcher_index(high, ssa) else {
+        return Detect::None;
+    };
     let addr = high.blocks[disp_i].start;
     let mut cases = high.blocks[disp_i].succs.clone();
-    cases.sort_by_key(|&id| start_of(high, id).unwrap_or(u64::MAX));
+    cases.sort_by_key(|&id| high_util::block(high, defs, id).map_or(u64::MAX, |b| b.start));
     cases.dedup();
     if cases.len() < 3 || cases.len() > MAX_OPS {
-        return None;
+        return Detect::None;
     }
-    let assigns = unique_assigns(high);
-    let base = find_bytecode_base(high, &assigns)?;
-    code.bytes_at(base, 1)?;
-    let by_op = opcode_map(high, &cases, disp_i, code)
-        .unwrap_or_else(|| cases.iter().enumerate().map(|(i, &id)| (i as u64, id)).collect());
+    let Some(base) = find_bytecode_base(high, defs, w) else {
+        return Detect::None;
+    };
+    if code.bytes_at(base, 1).is_none() {
+        return Detect::None;
+    }
+    let Some(by_op) = opcode_map(high, defs, &cases, disp_i, base, code, w) else {
+        return Detect::Suspected { addr };
+    };
     if by_op.len() < 3 {
-        return None;
+        return Detect::None;
     }
     let mut ops = FxHashMap::default();
+    let mut by_op: Vec<(u64, BlockId)> = by_op.into_iter().collect();
+    by_op.sort_unstable_by_key(|(op, _)| *op);
     for (op, id) in by_op {
-        let Some(kind) = classify(high, id, &assigns) else {
+        let Some(kind) = classify(high, defs, id, w) else {
             continue;
         };
         ops.insert(op, kind);
     }
     if !ops.values().any(|k| *k == Kind::Push) || !ops.values().any(|k| *k == Kind::Ret) {
-        return None;
+        return Detect::None;
     }
-    Some(Plan { addr, base, ops })
+    Detect::Plan(Plan { addr, base, ops })
 }
 
 fn interpret(
@@ -176,7 +250,7 @@ fn rewrite(high: &mut HighFunc, expr: ExprId) {
     let Some(entry) = high.entry else {
         return;
     };
-    let Some(i) = index_of(high, entry) else {
+    let Some(i) = high.blocks.iter().position(|b| b.id == entry) else {
         return;
     };
     let addr = high.blocks[i].start;
@@ -192,41 +266,19 @@ fn rewrite(high: &mut HighFunc, expr: ExprId) {
     high.blocks[i].stmts =
         vec![Stmt::Assign { dst: ret, src, addr }, Stmt::Return { val: Some(src), addr }];
     high.blocks[i].succs.clear();
-    let live = reachable(high);
+    let live = high_util::reachable(high);
     for b in &mut high.blocks {
         if !live.contains(&b.id) {
             b.stmts.clear();
             b.succs.clear();
         }
     }
-    rebuild_preds(high);
+    high_util::rebuild_preds(high);
     high.keep_reachable_vars();
 }
 
-fn dispatcher_index(high: &HighFunc, ssa: &SsaFunc) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    for (i, b) in high.blocks.iter().enumerate() {
-        if b.succs.len() < 3 {
-            continue;
-        }
-        if !matches!(b.stmts.last(), Some(Stmt::Return { .. })) {
-            continue;
-        }
-        if let Some(sb) = ssa.blocks.iter().find(|s| s.start == b.start)
-            && sb.ops.last().is_none_or(|o| o.code != OpCode::BranchInd)
-        {
-            continue;
-        }
-        let n = b.succs.len();
-        if best.is_none_or(|(_, m)| n > m) {
-            best = Some((i, n));
-        }
-    }
-    Some(best?.0)
-}
-
-fn classify(high: &HighFunc, id: BlockId, assigns: &FxHashMap<VarId, ExprId>) -> Option<Kind> {
-    let b = block(high, id)?;
+fn classify(high: &HighFunc, defs: &Defs, id: BlockId, w: &mut Work) -> Option<Kind> {
+    let b = high_util::block(high, defs, id)?;
     let mut byte_load = false;
     let mut add = false;
     let mut mul = false;
@@ -235,13 +287,13 @@ fn classify(high: &HighFunc, id: BlockId, assigns: &FxHashMap<VarId, ExprId>) ->
     for s in &b.stmts {
         match s {
             Stmt::Store { addr, val, size, .. } if *size == 4 || *size == 8 => {
-                if has_byte_load(high, *val, assigns) {
+                if has_byte_load(high, *val, defs, w) {
                     byte_load = true;
                 }
-                if has_scaled(high, *addr, assigns) && is_stack_value(high, *val, assigns) {
+                if has_scaled(high, *addr, defs, w) && is_stack_value(high, *val, defs, w) {
                     stack_copy = true;
                 }
-                match stack_binop(high, *val, assigns) {
+                match stack_binop(high, *val, defs, w) {
                     Some(OpCode::IntAdd) => add = true,
                     Some(OpCode::IntMult) => mul = true,
                     Some(OpCode::IntSub) => sub = true,
@@ -249,17 +301,17 @@ fn classify(high: &HighFunc, id: BlockId, assigns: &FxHashMap<VarId, ExprId>) ->
                 }
             }
             Stmt::Assign { src, .. } => {
-                if has_byte_load(high, *src, assigns) {
+                if has_byte_load(high, *src, defs, w) {
                     byte_load = true;
                 }
-                match stack_binop(high, *src, assigns) {
+                match stack_binop(high, *src, defs, w) {
                     Some(OpCode::IntAdd) => add = true,
                     Some(OpCode::IntMult) => mul = true,
                     Some(OpCode::IntSub) => sub = true,
                     _ => {}
                 }
             }
-            Stmt::Return { val: Some(v), .. } if has_byte_load(high, *v, assigns) => {
+            Stmt::Return { val: Some(v), .. } if has_byte_load(high, *v, defs, w) => {
                 byte_load = true;
             }
             _ => {}
@@ -277,7 +329,7 @@ fn classify(high: &HighFunc, id: BlockId, assigns: &FxHashMap<VarId, ExprId>) ->
     if sub {
         return Some(Kind::Sub);
     }
-    if goes_to_ret(high, id) {
+    if goes_to_ret(high, defs, id) {
         return Some(Kind::Ret);
     }
     if stack_copy {
@@ -286,20 +338,21 @@ fn classify(high: &HighFunc, id: BlockId, assigns: &FxHashMap<VarId, ExprId>) ->
     None
 }
 
-fn goes_to_ret(high: &HighFunc, id: BlockId) -> bool {
-    let Some(b) = block(high, id) else {
+fn goes_to_ret(high: &HighFunc, defs: &Defs, id: BlockId) -> bool {
+    let Some(b) = high_util::block(high, defs, id) else {
         return false;
     };
     match b.stmts.last() {
         Some(Stmt::Return { .. }) => true,
-        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => {
-            matches!(block(high, *taken).and_then(|n| n.stmts.last()), Some(Stmt::Return { .. }))
-        }
+        Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => matches!(
+            high_util::block(high, defs, *taken).and_then(|n| n.stmts.last()),
+            Some(Stmt::Return { .. })
+        ),
         _ => false,
     }
 }
 
-fn find_bytecode_base(high: &HighFunc, assigns: &FxHashMap<VarId, ExprId>) -> Option<u64> {
+fn find_bytecode_base(high: &HighFunc, defs: &Defs, w: &mut Work) -> Option<u64> {
     let mut roots = Vec::new();
     for b in &high.blocks {
         for s in &b.stmts {
@@ -328,7 +381,8 @@ fn find_bytecode_base(high: &HighFunc, assigns: &FxHashMap<VarId, ExprId>) -> Op
         if !seen.insert(e.index()) {
             continue;
         }
-        if let Some(c) = byte_base(high, e, assigns) {
+        w.add(1);
+        if let Some(c) = byte_base(high, e, defs, w) {
             match found {
                 None => found = Some(c),
                 Some(old) if old != c => return None,
@@ -344,26 +398,27 @@ fn find_bytecode_base(high: &HighFunc, assigns: &FxHashMap<VarId, ExprId>) -> Op
     found
 }
 
-fn byte_base(high: &HighFunc, e: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> Option<u64> {
-    let e = peel(high, e, assigns);
+fn byte_base(high: &HighFunc, e: ExprId, defs: &Defs, w: &mut Work) -> Option<u64> {
+    let e = high_util::peel(high, e, defs, Peel::Low);
     let ExprKind::Load { addr, size: 1, .. } = high.expr(e) else {
         return None;
     };
-    let (c, terms) = linear(high, *addr, assigns);
+    let (c, terms) = high_util::linear(high, *addr, defs, w, Peel::Low, &|_| None);
     (c >= 0x10000 && terms.iter().any(|(_, s)| *s == 1 || *s == -1)).then_some(c)
 }
 
-fn has_byte_load(high: &HighFunc, e: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> bool {
+fn has_byte_load(high: &HighFunc, e: ExprId, defs: &Defs, w: &mut Work) -> bool {
     let mut stack = vec![e];
     let mut seen = FxHashSet::default();
     while let Some(cur) = stack.pop() {
-        if !seen.insert(cur.index()) {
+        if !seen.insert(cur.index()) || seen.len() > high_util::MAX_NODES as usize {
             continue;
         }
-        if byte_base(high, cur, assigns).is_some() {
+        w.add(1);
+        if byte_base(high, cur, defs, w).is_some() {
             return true;
         }
-        match high.expr(peel(high, cur, assigns)) {
+        match high.expr(high_util::peel(high, cur, defs, Peel::Low)) {
             ExprKind::Op { args, .. } => stack.extend(args.iter().copied()),
             ExprKind::Load { addr, .. } => stack.push(*addr),
             _ => {}
@@ -372,22 +427,23 @@ fn has_byte_load(high: &HighFunc, e: ExprId, assigns: &FxHashMap<VarId, ExprId>)
     false
 }
 
-fn stack_binop(high: &HighFunc, e: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> Option<OpCode> {
+fn stack_binop(high: &HighFunc, e: ExprId, defs: &Defs, w: &mut Work) -> Option<OpCode> {
     let mut stack = vec![e];
     let mut seen = FxHashSet::default();
     while let Some(cur) = stack.pop() {
-        if !seen.insert(cur.index()) {
+        if !seen.insert(cur.index()) || seen.len() > high_util::MAX_NODES as usize {
             continue;
         }
-        let cur = peel(high, cur, assigns);
+        w.add(1);
+        let cur = high_util::peel(high, cur, defs, Peel::Low);
         match high.expr(cur) {
             ExprKind::Op {
                 code: code @ (OpCode::IntAdd | OpCode::IntMult | OpCode::IntSub),
                 args,
                 ..
             } if args.len() == 2
-                && is_stack_value(high, args[0], assigns)
-                && is_stack_value(high, args[1], assigns) =>
+                && is_stack_value(high, args[0], defs, w)
+                && is_stack_value(high, args[1], defs, w) =>
             {
                 return Some(*code);
             }
@@ -399,46 +455,60 @@ fn stack_binop(high: &HighFunc, e: ExprId, assigns: &FxHashMap<VarId, ExprId>) -
     None
 }
 
-fn is_stack_value(high: &HighFunc, e: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> bool {
-    let e = peel(high, e, assigns);
-    match high.expr(e) {
-        ExprKind::Load { size, addr, .. } if *size == 4 || *size == 8 => {
-            has_scaled(high, *addr, assigns)
-        }
-        ExprKind::Op {
-            code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
-            args,
-            ..
-        } if !args.is_empty() => is_stack_value(high, args[0], assigns),
-        ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => {
-            is_stack_value(high, args[1], assigns)
-        }
-        _ => false,
+fn is_stack_value(high: &HighFunc, e: ExprId, defs: &Defs, w: &mut Work) -> bool {
+    let mut e = e;
+    for _ in 0..high_util::MAX_DEPTH {
+        e = match high.expr(high_util::peel(high, e, defs, Peel::Low)) {
+            ExprKind::Load { size, addr, .. } if *size == 4 || *size == 8 => {
+                return has_scaled(high, *addr, defs, w);
+            }
+            ExprKind::Op {
+                code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
+                args,
+                ..
+            } if !args.is_empty() => args[0],
+            ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => args[1],
+            _ => return false,
+        };
     }
+    false
 }
 
-fn has_scaled(high: &HighFunc, addr: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> bool {
-    let (_, terms) = linear(high, addr, assigns);
+fn has_scaled(high: &HighFunc, addr: ExprId, defs: &Defs, w: &mut Work) -> bool {
+    let (_, terms) = high_util::linear(high, addr, defs, w, Peel::Low, &|_| None);
     terms.iter().any(|(_, s)| s.abs() == 4)
 }
 
+/// Опкод → хендлер по таблице диспетчера: индекс таблицы — байт, прочитанный
+/// из байткода `base` (выборка `code[pc]`), а не что угодно.
+#[allow(clippy::too_many_arguments)]
 fn opcode_map(
     high: &HighFunc,
+    defs: &Defs,
     cases: &[BlockId],
     disp_i: usize,
+    base: u64,
     code: &dyn CodeSource,
+    w: &mut Work,
 ) -> Option<FxHashMap<u64, BlockId>> {
-    let assigns = unique_assigns(high);
     let disp = &high.blocks[disp_i];
     let Stmt::Return { val: Some(v), .. } = disp.stmts.last()? else {
         return None;
     };
-    let (load_addr, rva_base) = jump_load(high, *v, &assigns)?;
-    let (table, terms) = linear(high, load_addr, &assigns);
+    let (load_addr, rva_base) = jump_load(high, defs, *v)?;
+    let (table, terms) = high_util::linear(high, load_addr, defs, w, Peel::Low, &|_| None);
     if table == 0 {
         return None;
     }
-    if !matches!(terms.as_slice(), [(_, 4)]) {
+    let [(index, 4)] = terms.as_slice() else {
+        return None;
+    };
+    // Индекс — выбранный байт `code[pc]`, в том числе через временные слоты
+    // `/Od` (`mov [tmp],eax; ... movsxd rax,[tmp]`).
+    let fetch = high_util::through_slot_copies(high, defs, *index, &mut |e| {
+        byte_base(high, e, defs, w) == Some(base)
+    });
+    if !fetch {
         return None;
     }
     let by_start: FxHashMap<u64, BlockId> = high.blocks.iter().map(|b| (b.start, b.id)).collect();
@@ -460,12 +530,8 @@ fn opcode_map(
     (map.len() == cases.len()).then_some(map)
 }
 
-fn jump_load(
-    high: &HighFunc,
-    val: ExprId,
-    assigns: &FxHashMap<VarId, ExprId>,
-) -> Option<(ExprId, Option<u64>)> {
-    let v = peel(high, val, assigns);
+fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Option<u64>)> {
+    let v = high_util::peel(high, val, defs, Peel::Low);
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(v) {
         return Some((*addr, None));
     }
@@ -475,13 +541,13 @@ fn jump_load(
     if args.len() != 2 {
         return None;
     }
-    let a = peel(high, args[0], assigns);
-    let b = peel(high, args[1], assigns);
+    let a = high_util::peel(high, args[0], defs, Peel::Low);
+    let b = high_util::peel(high, args[1], defs, Peel::Low);
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(a) {
-        return Some((*addr, const_u64(high, b)));
+        return Some((*addr, high_util::const_val(high, b, defs)));
     }
     if let ExprKind::Load { addr, size: 4, .. } = high.expr(b) {
-        return Some((*addr, const_u64(high, a)));
+        return Some((*addr, high_util::const_val(high, a, defs)));
     }
     None
 }
@@ -491,9 +557,9 @@ fn param0(high: &HighFunc) -> Option<VarId> {
 }
 
 fn is_identity_param0(high: &HighFunc, expr: ExprId) -> bool {
-    let assigns = unique_assigns(high);
+    let defs = Defs::new(high);
     matches!(
-        high.expr(peel(high, expr, &assigns)),
+        high.expr(high_util::peel(high, expr, &defs, Peel::Low)),
         ExprKind::Var(v) if matches!(high.vars[v.index()].origin, VarOrigin::Param { index: 0 })
     )
 }
@@ -533,156 +599,6 @@ fn widen_to(high: &mut HighFunc, e: ExprId, size: u16) -> ExprId {
     } else {
         let z = high.intern(ExprKind::Const { value: 0, size: 1 });
         high.intern(ExprKind::Op { code: OpCode::SubPiece, args: smallvec![e, z], size })
-    }
-}
-
-fn reachable(high: &HighFunc) -> FxHashSet<BlockId> {
-    let mut seen = FxHashSet::default();
-    let Some(entry) = high.entry else {
-        return seen;
-    };
-    let mut q = vec![entry];
-    while let Some(id) = q.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        if let Some(b) = block(high, id) {
-            q.extend_from_slice(&b.succs);
-        }
-    }
-    seen
-}
-
-fn rebuild_preds(high: &mut HighFunc) {
-    for b in &mut high.blocks {
-        b.preds.clear();
-    }
-    let edges: Vec<(BlockId, BlockId)> =
-        high.blocks.iter().flat_map(|b| b.succs.iter().map(|&s| (b.id, s))).collect();
-    let ix: FxHashMap<BlockId, usize> =
-        high.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    for (from, to) in edges {
-        if let Some(&i) = ix.get(&to) {
-            high.blocks[i].preds.push(from);
-        }
-    }
-}
-
-fn block(high: &HighFunc, id: BlockId) -> Option<&HighBlock> {
-    high.blocks.iter().find(|b| b.id == id)
-}
-
-fn index_of(high: &HighFunc, id: BlockId) -> Option<usize> {
-    high.blocks.iter().position(|b| b.id == id)
-}
-
-fn start_of(high: &HighFunc, id: BlockId) -> Option<u64> {
-    block(high, id).map(|b| b.start)
-}
-
-fn unique_assigns(high: &HighFunc) -> FxHashMap<VarId, ExprId> {
-    let mut map = FxHashMap::default();
-    let mut dup = FxHashSet::default();
-    for b in &high.blocks {
-        for s in &b.stmts {
-            if let Stmt::Assign { dst, src, .. } = s {
-                if high.phi.get(dst.index()) == Some(&true) {
-                    continue;
-                }
-                if map.insert(*dst, *src).is_some() {
-                    dup.insert(*dst);
-                }
-            }
-        }
-    }
-    for d in dup {
-        map.remove(&d);
-    }
-    map
-}
-
-fn peel(high: &HighFunc, id: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> ExprId {
-    let mut cur = id;
-    let mut seen = FxHashSet::default();
-    loop {
-        if !seen.insert(cur.index()) {
-            return cur;
-        }
-        match high.expr(cur) {
-            ExprKind::Var(v) if high.phi.get(v.index()) != Some(&true) => match assigns.get(v) {
-                Some(&src) => cur = src,
-                None => return cur,
-            },
-            ExprKind::Op {
-                code: OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy, args, ..
-            } if args.len() == 1 => cur = args[0],
-            ExprKind::Op { code: OpCode::SubPiece, args, .. }
-                if args.len() == 2 && const_u64(high, args[1]) == Some(0) =>
-            {
-                cur = args[0];
-            }
-            ExprKind::Op { code: OpCode::Piece, args, .. } if args.len() == 2 => cur = args[1],
-            _ => return cur,
-        }
-    }
-}
-
-fn const_u64(high: &HighFunc, id: ExprId) -> Option<u64> {
-    match high.expr(id) {
-        ExprKind::Const { value, size } => {
-            let m = match *size {
-                0 => 0,
-                1..=7 => (1u64 << (8 * size)) - 1,
-                _ => u64::MAX,
-            };
-            Some(value & m)
-        }
-        ExprKind::Op {
-            code: OpCode::SubPiece | OpCode::IntZExt | OpCode::IntSExt | OpCode::Copy,
-            args,
-            ..
-        } if !args.is_empty() => const_u64(high, args[0]),
-        _ => None,
-    }
-}
-
-fn linear(
-    high: &HighFunc,
-    id: ExprId,
-    assigns: &FxHashMap<VarId, ExprId>,
-) -> (u64, Vec<(ExprId, i64)>) {
-    let id = peel(high, id, assigns);
-    match high.expr(id) {
-        ExprKind::Const { value, .. } => (*value, Vec::new()),
-        ExprKind::Op { code: OpCode::IntAdd, args, .. } if args.len() == 2 => {
-            let (c1, mut t1) = linear(high, args[0], assigns);
-            let (c2, t2) = linear(high, args[1], assigns);
-            t1.extend(t2);
-            (c1.wrapping_add(c2), t1)
-        }
-        ExprKind::Op { code: OpCode::IntLeft, args, .. } if args.len() == 2 => {
-            if let Some(sh) = const_u64(high, args[1])
-                && sh < 8
-            {
-                let (c, t) = linear(high, args[0], assigns);
-                let s = 1i64 << sh;
-                return (
-                    c.wrapping_mul(s as u64),
-                    t.into_iter().map(|(e, k)| (e, k.wrapping_mul(s))).collect(),
-                );
-            }
-            (0, vec![(id, 1)])
-        }
-        ExprKind::Op { code: OpCode::IntMult, args, .. } if args.len() == 2 => {
-            let (k, other) = match (const_u64(high, args[0]), const_u64(high, args[1])) {
-                (Some(k), _) => (k, args[1]),
-                (_, Some(k)) => (k, args[0]),
-                _ => return (0, vec![(id, 1)]),
-            };
-            let (c, t) = linear(high, other, assigns);
-            (c.wrapping_mul(k), t.into_iter().map(|(e, s)| (e, s.wrapping_mul(k as i64))).collect())
-        }
-        _ => (0, vec![(id, 1)]),
     }
 }
 

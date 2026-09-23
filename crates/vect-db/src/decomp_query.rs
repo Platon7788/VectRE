@@ -158,11 +158,13 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
         });
     }
     let pages = PageSource::new(db, img);
-    let extra = vect_deobf::deobf(&mut p.value, ssa, Some(&pages), &mut meter);
-    if extra.iter().any(|d| d.kind == DiagnosticKind::BudgetExhausted) {
+    // Свой счётчик: e-graph `simplify` исчерпывал общий, и deobf молча не шёл.
+    let mut deobf_meter = Meter::new(budget);
+    let extra = vect_deobf::run(&mut p.value, ssa, Some(&pages), &mut deobf_meter);
+    if !extra.done {
         p.done = false;
     }
-    p.diagnostics.extend(extra);
+    p.diagnostics.extend(extra.diagnostics);
     p
 }
 

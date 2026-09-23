@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod high_util;
 mod indirect;
 mod mba;
 mod opaque;
@@ -28,7 +29,9 @@ pub fn deobf(
     meter: &mut Meter,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    if meter.exhausted().is_some() {
+    if let Some(e) = meter.exhausted() {
+        // Бюджет кончился до начала — сказать об этом, а не молчать.
+        diags.push(budget_diag(high, e));
         return diags;
     }
     if let Err(e) = mba::apply(high, meter) {
@@ -42,7 +45,8 @@ pub fn deobf(
             return diags;
         }
     }
-    if meter.exhausted().is_some() {
+    if let Some(e) = meter.exhausted() {
+        diags.push(budget_diag(high, e));
         return diags;
     }
     match indirect::apply(high, code, meter) {
@@ -52,7 +56,8 @@ pub fn deobf(
             return diags;
         }
     }
-    if meter.exhausted().is_some() {
+    if let Some(e) = meter.exhausted() {
+        diags.push(budget_diag(high, e));
         return diags;
     }
     match unflatten::apply(high, ssa, code, meter) {
@@ -62,7 +67,8 @@ pub fn deobf(
             return diags;
         }
     }
-    if meter.exhausted().is_some() {
+    if let Some(e) = meter.exhausted() {
+        diags.push(budget_diag(high, e));
         return diags;
     }
     match vm::apply(high, ssa, code, meter) {
@@ -71,6 +77,38 @@ pub fn deobf(
     }
     diags
 }
+
+/// Итог [`run`]: диагностики и `done` — ручается ли деобфускатор за
+/// результат целиком.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeobfOutcome {
+    pub diagnostics: Vec<Diagnostic>,
+    /// `false`, если бюджет кончился (следующие проходы не шли) или
+    /// диспетчер CFF/VM опознан, но не доказан и оставлен как есть.
+    pub done: bool,
+}
+
+/// [`deobf`] с явным `done`: исчерпание бюджета и «подозрение без
+/// доказательства» — неполный ответ, а не молчание (DEC-11, DEOBF-3).
+/// `meter` — собственный счётчик деобфускатора: делить его с `simplify`
+/// нельзя, e-graph исчерпывает общий бюджет, и деобфускация тихо не шла.
+pub fn run(
+    high: &mut HighFunc,
+    ssa: &SsaFunc,
+    code: Option<&dyn CodeSource>,
+    meter: &mut Meter,
+) -> DeobfOutcome {
+    let diagnostics = deobf(high, ssa, code, meter);
+    let done = !diagnostics.iter().any(|d| {
+        d.kind == DiagnosticKind::BudgetExhausted
+            || (matches!(d.kind, DiagnosticKind::Flattening | DiagnosticKind::VmDispatcher)
+                && d.message.contains(SUSPECTED))
+    });
+    DeobfOutcome { diagnostics, done }
+}
+
+/// Слово в сообщении диагностики «опознано, но не доказано».
+pub(crate) const SUSPECTED: &str = "suspected";
 
 /// Ложное `mba-add-andor`: `(x&y)+(x|y) → x`. Оракул 2′ обязан разойтись.
 #[doc(hidden)]

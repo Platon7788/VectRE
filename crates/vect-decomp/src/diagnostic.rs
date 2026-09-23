@@ -22,6 +22,9 @@ pub enum DiagnosticKind {
     ExceptionFlow,
     /// Косвенный переход или вызов, цель которого не разрешена.
     IndirectUnresolved,
+    /// Косвенный вызов по таблице разрешён в прямые вызовы (деобфускатор):
+    /// успех, а не отказ — отдельно от [`DiagnosticKind::IndirectUnresolved`].
+    IndirectRecovered,
     /// Диспетчер виртуальной машины (обфускация-виртуализация).
     VmDispatcher,
     /// Самомодифицирующийся код.

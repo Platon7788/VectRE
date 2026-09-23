@@ -9,6 +9,8 @@ use vect_ir::{BlockId, OpCode, RegisterLayout, SsaFunc, Varnode};
 
 const BYTECODE: u64 = 0x1_4000_B220;
 const CODE: [u8; 7] = [0, 2, 1, 0, 3, 2, 5];
+/// Таблица переходов диспетчера сразу за байткодом: `jmp [TABLE + op*4]`.
+const TABLE: u64 = BYTECODE + 0x10;
 
 struct Slice {
     base: u64,
@@ -116,7 +118,20 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
     h.intern_var("a0".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::Param { index: 0 });
     h.intern_var("ret".to_owned(), TypeHint::Unknown { size: 4 }, VarOrigin::LiveOut { slot: 0 });
     push(&mut h, id[0], 0x100, vec![id[1]], vec![], vec![br(id[1], 0x108)]);
-    let disp_ret = ret(&mut h, 0x128);
+    let op = byte_load(&mut h);
+    let wide = h.intern(ExprKind::Op { code: OpCode::IntZExt, args: smallvec![op], size: 8 });
+    let four = h.intern(ExprKind::Const { value: 4, size: 8 });
+    let tidx =
+        h.intern(ExprKind::Op { code: OpCode::IntMult, args: smallvec![wide, four], size: 8 });
+    let tbase = h.intern(ExprKind::Const { value: TABLE, size: 8 });
+    let taddr =
+        h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![tbase, tidx], size: 8 });
+    let dest = h.intern(ExprKind::Load {
+        addr: taddr,
+        size: 4,
+        class: AliasClass::Global { addr: TABLE },
+    });
+    let disp_ret = Stmt::Return { val: Some(dest), addr: 0x128 };
     push(&mut h, id[1], 0x120, id[2..8].to_vec(), vec![id[0], id[8]], vec![disp_ret]);
     let byte = byte_load(&mut h);
     let st_addr = scaled(&mut h);
@@ -233,7 +248,19 @@ fn vm_high() -> (HighFunc, Vec<BlockId>) {
     (h, id)
 }
 
+/// Байткод и за ним таблица опкодов: опкод `i` — хендлер по адресу
+/// `0x130 + i·0x10` (PUSH, ADD, MUL, SUB, DUP, RET).
 fn pages() -> Slice {
+    let mut bytes = CODE.to_vec();
+    bytes.resize(0x10, 0);
+    for i in 0..6u32 {
+        bytes.extend_from_slice(&(0x130 + i * 0x10).to_le_bytes());
+    }
+    Slice { base: BYTECODE, bytes }
+}
+
+/// Байткод без таблицы опкодов.
+fn bytecode_only() -> Slice {
     Slice { base: BYTECODE, bytes: CODE.to_vec() }
 }
 
@@ -372,4 +399,30 @@ fn return_without_vm_is_untouched() {
     let diags = apply(&mut high, Some(&pages));
     assert!(!diags.iter().any(|d| d.kind == DiagnosticKind::VmDispatcher), "{diags:?}");
     assert_eq!(high.blocks[0].stmts.len(), 1);
+}
+
+/// DEOBF-3: без таблицы опкодов соответствие «опкод → хендлер» не доказано —
+/// функция не переписывается (раньше опкоды раздавались хендлерам по
+/// порядку адресов), подозрение названо диагностикой.
+#[test]
+fn without_an_opcode_table_the_vm_is_only_suspected() {
+    let (mut high, id) = vm_high();
+    let before = high.clone();
+    let code = bytecode_only();
+    let diags = apply(&mut high, Some(&code));
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::VmDispatcher && d.message.contains("recovered")),
+        "claimed recovered: {diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::VmDispatcher && d.message.contains("suspected")),
+        "{diags:?}"
+    );
+    assert_eq!(high.blocks, before.blocks);
+    let disp = high.blocks.iter().find(|b| b.id == id[1]).expect("disp");
+    assert_eq!(disp.succs.len(), 6);
 }

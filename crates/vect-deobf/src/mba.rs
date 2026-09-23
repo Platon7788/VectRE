@@ -3,12 +3,20 @@
 //! - `mba-add-andor`: `(x & y) + (x | y) → x + y` и коммутации
 //! - `mba-xor-orand`: `(x | y) - (x & y) → x ^ y` и коммутации And/Or
 //! - `mba-neg`: `~x + 1 → -x` и `1 + ~x → -x`
+//!
+//! Операнды ищутся и сквозь переменные ([`high_util::peek_at`]). Перепись
+//! переносит `x`/`y` из определения переменной на место использования —
+//! поэтому она разрешена, только если перенос не меняет значения
+//! ([`Defs::relocatable`]: без `Load` и без переменных с несколькими
+//! `Assign`), а равенство пар сравнивает `Load` с учётом эпохи памяти
+//! (DEOBF-6).
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use vect_decomp::high::{ExprId, ExprKind, HighFunc, Stmt, VarId};
+use vect_decomp::high::{ExprKind, HighFunc};
 use vect_decomp::{Exhausted, Meter};
 use vect_ir::OpCode;
+
+use crate::high_util::{self, At, Defs, Work};
 
 /// Применить пакет MBA. Узлы переписываются на месте; [`Meter::spend_egraph`]
 /// считает размер арены после прохода.
@@ -31,42 +39,28 @@ fn apply_with(high: &mut HighFunc, meter: &mut Meter, mode: Mode) -> Result<(), 
     if meter.budget().egraph_nodes == 0 {
         return Ok(());
     }
-    let assigns = unique_assigns(high);
+    let defs = Defs::new(high);
+    let mut w = Work::default();
     for i in 0..high.exprs.len() {
-        if let Some(kind) = rewrite_at(high, i, &assigns, mode) {
+        w.add(1);
+        if let Some(kind) = rewrite_at(high, i, &defs, mode, &mut w) {
             high.exprs[i] = kind;
         }
-    }
-    let n = u32::try_from(high.exprs.len()).unwrap_or(u32::MAX);
-    meter.spend_egraph(n)
-}
-
-fn unique_assigns(high: &HighFunc) -> FxHashMap<VarId, ExprId> {
-    let mut map = FxHashMap::default();
-    let mut dup = FxHashSet::default();
-    for b in &high.blocks {
-        for s in &b.stmts {
-            if let Stmt::Assign { dst, src, .. } = s {
-                if high.phi[dst.index()] {
-                    continue;
-                }
-                if map.insert(*dst, *src).is_some() {
-                    dup.insert(*dst);
-                }
-            }
+        if i % 1024 == 0 {
+            w.settle(meter)?;
         }
     }
-    for d in dup {
-        map.remove(&d);
-    }
-    map
+    w.settle(meter)?;
+    let n = u32::try_from(high.exprs.len()).unwrap_or(u32::MAX);
+    meter.spend_egraph(n)
 }
 
 fn rewrite_at(
     high: &HighFunc,
     i: usize,
-    assigns: &FxHashMap<VarId, ExprId>,
+    defs: &Defs,
     mode: Mode,
+    w: &mut Work,
 ) -> Option<ExprKind> {
     let ExprKind::Op { code, args, size } = &high.exprs[i] else {
         return None;
@@ -75,165 +69,103 @@ fn rewrite_at(
         return None;
     }
     let size = *size;
-    let a = args[0];
-    let b = args[1];
+    let a = At { e: args[0], def: None };
+    let b = At { e: args[1], def: None };
     match (*code, mode) {
         (OpCode::IntAdd, Mode::Named) => {
-            if let Some((x, y)) = pair_and_or(high, a, b, assigns) {
+            if let Some((x, y)) = pair_and_or(high, a, b, defs, w)
+                && movable(high, defs, &[x, y])
+            {
                 return Some(binop(OpCode::IntAdd, x, y, size));
             }
-            mba_neg(high, a, b, assigns, size)
+            mba_neg(high, a, b, defs, size)
         }
         (OpCode::IntAdd, Mode::WrongAndorToX) => {
-            let (x, _) = pair_and_or(high, a, b, assigns)?;
-            Some(high.expr(x).clone())
+            let (x, y) = pair_and_or(high, a, b, defs, w)?;
+            movable(high, defs, &[x, y]).then(|| high.expr(x.e).clone())
         }
         (OpCode::IntSub, Mode::Named) => {
-            let (x, y) = pair_or_and(high, a, b, assigns)?;
-            Some(binop(OpCode::IntXor, x, y, size))
+            let (x, y) = pair_or_and(high, a, b, defs, w)?;
+            movable(high, defs, &[x, y]).then(|| binop(OpCode::IntXor, x, y, size))
         }
         _ => None,
     }
 }
 
-fn mba_neg(
-    high: &HighFunc,
-    a: ExprId,
-    b: ExprId,
-    assigns: &FxHashMap<VarId, ExprId>,
-    size: u16,
-) -> Option<ExprKind> {
-    if let Some(x) = as_unop(high, a, OpCode::IntNot, assigns)
-        && is_one(high, b, assigns)
+/// Операнды, взятые из определений переменных, можно перенести сюда.
+fn movable(high: &HighFunc, defs: &Defs, xs: &[At]) -> bool {
+    xs.iter().all(|x| x.def.is_none() || defs.relocatable(high, x.e))
+}
+
+fn mba_neg(high: &HighFunc, a: At, b: At, defs: &Defs, size: u16) -> Option<ExprKind> {
+    if let Some(x) = as_unop(high, a, OpCode::IntNot, defs)
+        && high_util::is_const(high, b.e, defs, 1)
+        && movable(high, defs, &[x])
     {
         return Some(unop(OpCode::IntNegate, x, size));
     }
-    if is_one(high, a, assigns)
-        && let Some(x) = as_unop(high, b, OpCode::IntNot, assigns)
+    if high_util::is_const(high, a.e, defs, 1)
+        && let Some(x) = as_unop(high, b, OpCode::IntNot, defs)
+        && movable(high, defs, &[x])
     {
         return Some(unop(OpCode::IntNegate, x, size));
     }
     None
 }
 
-fn pair_and_or(
-    high: &HighFunc,
-    a: ExprId,
-    b: ExprId,
-    assigns: &FxHashMap<VarId, ExprId>,
-) -> Option<(ExprId, ExprId)> {
+fn pair_and_or(high: &HighFunc, a: At, b: At, defs: &Defs, w: &mut Work) -> Option<(At, At)> {
     if let (Some(and), Some(or)) =
-        (as_binop(high, a, OpCode::IntAnd, assigns), as_binop(high, b, OpCode::IntOr, assigns))
-        && same_pair(high, and, or)
+        (as_binop(high, a, OpCode::IntAnd, defs), as_binop(high, b, OpCode::IntOr, defs))
+        && same_pair(high, and, or, defs, w)
     {
         return Some(and);
     }
     if let (Some(or), Some(and)) =
-        (as_binop(high, a, OpCode::IntOr, assigns), as_binop(high, b, OpCode::IntAnd, assigns))
-        && same_pair(high, or, and)
+        (as_binop(high, a, OpCode::IntOr, defs), as_binop(high, b, OpCode::IntAnd, defs))
+        && same_pair(high, or, and, defs, w)
     {
         return Some(or);
     }
     None
 }
 
-fn pair_or_and(
-    high: &HighFunc,
-    a: ExprId,
-    b: ExprId,
-    assigns: &FxHashMap<VarId, ExprId>,
-) -> Option<(ExprId, ExprId)> {
-    let or = as_binop(high, a, OpCode::IntOr, assigns)?;
-    let and = as_binop(high, b, OpCode::IntAnd, assigns)?;
-    same_pair(high, or, and).then_some(or)
+fn pair_or_and(high: &HighFunc, a: At, b: At, defs: &Defs, w: &mut Work) -> Option<(At, At)> {
+    let or = as_binop(high, a, OpCode::IntOr, defs)?;
+    let and = as_binop(high, b, OpCode::IntAnd, defs)?;
+    same_pair(high, or, and, defs, w).then_some(or)
 }
 
-fn as_binop(
-    high: &HighFunc,
-    id: ExprId,
-    code: OpCode,
-    assigns: &FxHashMap<VarId, ExprId>,
-) -> Option<(ExprId, ExprId)> {
-    match high.expr(peek(high, id, assigns)) {
+fn as_binop(high: &HighFunc, at: At, code: OpCode, defs: &Defs) -> Option<(At, At)> {
+    let p = high_util::peek_at(high, at, defs);
+    match high.expr(p.e) {
         ExprKind::Op { code: c, args, .. } if *c == code && args.len() == 2 => {
-            Some((args[0], args[1]))
+            Some((At { e: args[0], def: p.def }, At { e: args[1], def: p.def }))
         }
         _ => None,
     }
 }
 
-fn as_unop(
-    high: &HighFunc,
-    id: ExprId,
-    code: OpCode,
-    assigns: &FxHashMap<VarId, ExprId>,
-) -> Option<ExprId> {
-    match high.expr(peek(high, id, assigns)) {
-        ExprKind::Op { code: c, args, .. } if *c == code && args.len() == 1 => Some(args[0]),
+fn as_unop(high: &HighFunc, at: At, code: OpCode, defs: &Defs) -> Option<At> {
+    let p = high_util::peek_at(high, at, defs);
+    match high.expr(p.e) {
+        ExprKind::Op { code: c, args, .. } if *c == code && args.len() == 1 => {
+            Some(At { e: args[0], def: p.def })
+        }
         _ => None,
     }
 }
 
-fn is_one(high: &HighFunc, id: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> bool {
-    matches!(high.expr(peek(high, id, assigns)), ExprKind::Const { value: 1, .. })
+fn same_pair(high: &HighFunc, a: (At, At), b: (At, At), defs: &Defs, w: &mut Work) -> bool {
+    let eq = |x: At, y: At, w: &mut Work| high_util::expr_eq_at(high, x, y, defs, None, w);
+    (eq(a.0, b.0, w) && eq(a.1, b.1, w)) || (eq(a.0, b.1, w) && eq(a.1, b.0, w))
 }
 
-fn peek(high: &HighFunc, id: ExprId, assigns: &FxHashMap<VarId, ExprId>) -> ExprId {
-    let mut cur = id;
-    let mut seen = FxHashSet::default();
-    loop {
-        match high.expr(cur) {
-            ExprKind::Var(v) if !high.phi[v.index()] => {
-                if !seen.insert(*v) {
-                    return cur;
-                }
-                match assigns.get(v) {
-                    Some(&src) => cur = src,
-                    None => return cur,
-                }
-            }
-            _ => return cur,
-        }
-    }
+fn binop(code: OpCode, x: At, y: At, size: u16) -> ExprKind {
+    ExprKind::Op { code, args: SmallVec::from_buf([x.e, y.e]), size }
 }
 
-fn same_pair(high: &HighFunc, a: (ExprId, ExprId), b: (ExprId, ExprId)) -> bool {
-    (expr_eq(high, a.0, b.0) && expr_eq(high, a.1, b.1))
-        || (expr_eq(high, a.0, b.1) && expr_eq(high, a.1, b.0))
-}
-
-fn expr_eq(high: &HighFunc, a: ExprId, b: ExprId) -> bool {
-    if a == b {
-        return true;
-    }
-    match (high.expr(a), high.expr(b)) {
-        (ExprKind::Const { value: va, size: sa }, ExprKind::Const { value: vb, size: sb }) => {
-            va == vb && sa == sb
-        }
-        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
-        (
-            ExprKind::Op { code: ca, args: aa, size: sa },
-            ExprKind::Op { code: cb, args: ab, size: sb },
-        ) => {
-            ca == cb
-                && sa == sb
-                && aa.len() == ab.len()
-                && aa.iter().zip(ab.iter()).all(|(&x, &y)| expr_eq(high, x, y))
-        }
-        (
-            ExprKind::Load { addr: aa, size: sa, class: ca },
-            ExprKind::Load { addr: ab, size: sb, class: cb },
-        ) => sa == sb && ca == cb && expr_eq(high, *aa, *ab),
-        _ => false,
-    }
-}
-
-fn binop(code: OpCode, x: ExprId, y: ExprId, size: u16) -> ExprKind {
-    ExprKind::Op { code, args: SmallVec::from_buf([x, y]), size }
-}
-
-fn unop(code: OpCode, x: ExprId, size: u16) -> ExprKind {
+fn unop(code: OpCode, x: At, size: u16) -> ExprKind {
     let mut args = SmallVec::new();
-    args.push(x);
+    args.push(x.e);
     ExprKind::Op { code, args, size }
 }
