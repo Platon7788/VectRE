@@ -531,26 +531,88 @@ fn derived(rel: &[Rel], op: &SsaOp) -> Rel {
 
 /// Шаг 2: `rel` до неподвижной точки. Диагностик здесь нет — потеря SP
 /// названа там, где она мешает (шаги 3–5).
+///
+/// Гаусс–Зейдель по «грязным» узлам (DEC-10): раунд обходит в порядке
+/// блоков и операций только узлы, чей вход изменился; изменение будит
+/// читателей — позже по порядку в этом же раунде, раньше — в следующем.
+/// Порядок и значения — те же, что у полного прохода (чистый узел пересчитал
+/// бы то же самое), но раунд не пересчитывает всю функцию ради одного
+/// изменившегося значения, и последний «проверочный» проход не нужен.
+/// Правило `Bottom` не тронуто: пересчёт — тот же [`transfer`].
 fn fixpoint(ssa: &SsaFunc, abi: &Abi, rel: &mut [Rel], meter: &mut Meter) -> Result<(), Exhausted> {
-    loop {
-        meter.tick()?;
-        let mut changed = false;
-        for b in &ssa.blocks {
-            for phi in &b.phis {
-                let new =
-                    phi.args.iter().fold(Rel::Bottom, |acc, (_, a)| acc.join(rel_of(rel, *a)));
-                changed |= update(rel, phi.output, new);
-            }
-            for op in &b.ops {
-                meter.spend_ops(1)?;
-                let Some(out) = op.output else { continue };
-                changed |= update(rel, out, transfer(ssa, abi, rel, op, out));
-            }
+    // Узлы в порядке полного прохода: φ блока, затем его операции с выходом.
+    enum Node {
+        Phi(usize, usize),
+        Op(usize, usize),
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for pi in 0..b.phis.len() {
+            nodes.push(Node::Phi(bi, pi));
         }
-        if !changed {
-            return Ok(());
+        for (oi, op) in b.ops.iter().enumerate() {
+            if op.output.is_some() {
+                nodes.push(Node::Op(bi, oi));
+            }
         }
     }
+    // Читатели каждого значения — номера узлов.
+    let mut users: Vec<Vec<u32>> = vec![Vec::new(); ssa.values.len()];
+    for (n, node) in nodes.iter().enumerate() {
+        let mut add = |v: ValueId| {
+            if let Some(u) = users.get_mut(v.index())
+                && u.last() != Some(&(n as u32))
+            {
+                u.push(n as u32);
+            }
+        };
+        match *node {
+            Node::Phi(bi, pi) => {
+                for &(_, a) in &ssa.blocks[bi].phis[pi].args {
+                    add(a);
+                }
+            }
+            Node::Op(bi, oi) => {
+                for inp in &ssa.blocks[bi].ops[oi].inputs {
+                    if let Operand::Value(v) = inp {
+                        add(*v);
+                    }
+                }
+            }
+        }
+    }
+    let mut round: std::collections::BTreeSet<u32> = (0..nodes.len() as u32).collect();
+    let mut next: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    while !round.is_empty() {
+        meter.tick()?;
+        while let Some(n) = round.pop_first() {
+            meter.spend_ops(1)?;
+            let (out, new) = match nodes[n as usize] {
+                Node::Phi(bi, pi) => {
+                    let phi = &ssa.blocks[bi].phis[pi];
+                    let new =
+                        phi.args.iter().fold(Rel::Bottom, |acc, (_, a)| acc.join(rel_of(rel, *a)));
+                    (phi.output, new)
+                }
+                Node::Op(bi, oi) => {
+                    let op = &ssa.blocks[bi].ops[oi];
+                    let Some(out) = op.output else { continue };
+                    (out, transfer(ssa, abi, rel, op, out))
+                }
+            };
+            if update(rel, out, new) {
+                for &u in users.get(out.index()).map_or(&[][..], Vec::as_slice) {
+                    if u > n {
+                        round.insert(u);
+                    } else {
+                        next.insert(u);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut round, &mut next);
+    }
+    Ok(())
 }
 
 // ── Определения значений ─────────────────────────────────────────────────
