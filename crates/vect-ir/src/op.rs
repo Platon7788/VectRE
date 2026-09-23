@@ -294,8 +294,32 @@ impl FuncIr {
     }
 
     /// Операции, порождённые инструкцией по адресу `addr`.
+    ///
+    /// Обход всей арены — на каждый вызов. Когда операция инструкции уже
+    /// известна, дешевле [`FuncIr::ops_of_insn`].
     pub fn ops_at(&self, addr: u64) -> impl Iterator<Item = (OpId, &Op)> {
         self.ops().filter(move |(id, _)| self.addrs[id.index()] == addr)
+    }
+
+    /// Операции той же инструкции, что и `id`: соседние в арене операции с
+    /// тем же адресом, по порядку (ANA-8). Подъём кладёт операции
+    /// инструкции подряд, так что это те же операции, что у
+    /// [`FuncIr::ops_at`] по её адресу, — без обхода всей арены.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если `id` получен от другой арены.
+    pub fn ops_of_insn(&self, id: OpId) -> impl Iterator<Item = (OpId, &Op)> {
+        let addr = self.addrs[id.index()];
+        let mut first = id.index();
+        while first > 0 && self.addrs[first - 1] == addr {
+            first -= 1;
+        }
+        let mut end = id.index() + 1;
+        while end < self.addrs.len() && self.addrs[end] == addr {
+            end += 1;
+        }
+        (first..end).map(|i| (OpId(i as u32), &self.ops[i]))
     }
 
     /// Завести блок с адресами `[start, end)` как диапазон `ops`.

@@ -58,6 +58,11 @@ pub struct Cfg {
     entry: Option<BlockId>,
     /// Начало блока → его идентификатор. Заполняется один раз при `build`.
     by_start: FxHashMap<u64, BlockId>,
+    /// Индексы блоков по возрастанию `start` (IR-1) и наибольший `end` среди
+    /// первых `i + 1` из них — для [`Cfg::block_at`] по адресу из середины
+    /// блока без обхода всех блоков.
+    order: Vec<u32>,
+    max_end: Vec<u64>,
 }
 
 impl Cfg {
@@ -106,7 +111,21 @@ impl Cfg {
         if let Some(&id) = self.by_start.get(&addr) {
             return Some(id);
         }
-        self.blocks.iter().position(|b| (b.start..b.end).contains(&addr)).map(|i| BlockId(i as u32))
+        // Кандидаты — блоки, начинающиеся не позже `addr`, пока их общий
+        // `end` ещё за `addr`. Блоки обычно не перекрываются, и кандидат один;
+        // при перекрытии (переход внутрь инструкции) ответ — блок с меньшим
+        // индексом, как у прежнего линейного поиска.
+        let mut j = self.order.partition_point(|&i| self.blocks[i as usize].start <= addr);
+        let mut best: Option<u32> = None;
+        while j > 0 && self.max_end[j - 1] > addr {
+            j -= 1;
+            let i = self.order[j];
+            let b = &self.blocks[i as usize];
+            if (b.start..b.end).contains(&addr) && best.is_none_or(|x| i < x) {
+                best = Some(i);
+            }
+        }
+        best.map(BlockId)
     }
 }
 
@@ -157,6 +176,15 @@ impl CfgBuilder {
         let entry =
             self.blocks.iter().position(|b| b.start == self.entry_addr).map(|i| BlockId(i as u32));
 
-        Cfg { blocks: self.blocks, entry, by_start }
+        let mut order: Vec<u32> = (0..self.blocks.len() as u32).collect();
+        order.sort_by_key(|&i| self.blocks[i as usize].start);
+        let mut max_end = Vec::with_capacity(order.len());
+        let mut m = 0u64;
+        for &i in &order {
+            m = m.max(self.blocks[i as usize].end);
+            max_end.push(m);
+        }
+
+        Cfg { blocks: self.blocks, entry, by_start, order, max_end }
     }
 }

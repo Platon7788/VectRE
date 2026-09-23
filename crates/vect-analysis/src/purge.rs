@@ -34,10 +34,9 @@ pub fn stack_purge(func: &LiftedFunc) -> Option<u32> {
         if op.code != OpCode::Return {
             continue;
         }
-        let addr = func.ir.addr_of(id);
         let step = func
             .ir
-            .ops_at(addr)
+            .ops_of_insn(id)
             .find(|(_, o)| o.code == OpCode::IntAdd && o.output == Some(sp))
             .and_then(|(_, o)| o.inputs.get(1))
             .filter(|c| c.space == Space::Const)

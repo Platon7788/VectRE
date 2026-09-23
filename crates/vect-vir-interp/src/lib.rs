@@ -638,6 +638,16 @@ impl Machine {
             let i = blocks.partition_point(|b| b.start <= t).checked_sub(1)?;
             (t < blocks[i].end).then(|| &blocks[i])
         };
+        // Начало блока по его идентификатору — двоичным поиском (IR-1):
+        // проверка «есть ли дуга на цель косвенного перехода» шла обходом всех
+        // блоков на каждого преемника.
+        let mut start_by_id: Vec<(vect_ir::BlockId, u64)> =
+            blocks.iter().map(|b| (b.id, b.start)).collect();
+        start_by_id.sort_unstable();
+        let starts_at = |sid: vect_ir::BlockId, t: u64| -> bool {
+            let i = start_by_id.partition_point(|&(id, _)| id < sid);
+            start_by_id[i..].iter().take_while(|&&(id, _)| id == sid).any(|&(_, s)| s == t)
+        };
         // Куда проваливается операция, если переход не взят: `None` — на
         // следующую операцию арены, `Some(end)` — она последняя в блоке, и
         // дальше конец блока разбирается как цель.
@@ -730,9 +740,8 @@ impl Machine {
             {
                 // Нет дуги на начало преемника — уход, даже если цель
                 // лежит в этой же функции (kernel32 `jmp rcx`).
-                let has_edge = block_of(addrs[pc]).is_some_and(|b| {
-                    b.succs.iter().any(|&sid| blocks.iter().any(|s| s.id == sid && s.start == t))
-                });
+                let has_edge = block_of(addrs[pc])
+                    .is_some_and(|b| b.succs.iter().any(|&sid| starts_at(sid, t)));
                 if !has_edge {
                     return Ok(Stop::Left(t));
                 }

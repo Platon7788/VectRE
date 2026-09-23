@@ -110,26 +110,31 @@ pub fn lift_function(
             let want =
                 dis.max_insn_len().min(usize::try_from(block.end - at).unwrap_or(usize::MAX));
             let Some(bytes) = code.bytes_at(at, want) else { break };
-            let decoded = dis.decode_at(bytes, at);
 
             // Индекс до вызова лифтера: у некоторых инструкций часть операций
             // (например, вычисление адреса операнда) выдаётся до того, как
             // обнаруживается операнд, которого модель не знает. `truncate`
             // отменяет именно эти операции, а не операции предыдущих
             // инструкций блока.
+            //
+            // ANA-7: длину даёт сам лифтер — он уже декодировал инструкцию;
+            // второй раз декодируем только на отказе, где длины от него нет
+            // (у нерасшифруемых байтов она 1, как у `decode_insn`).
             let before = ir.len();
-            match lifter.lift_bytes(bytes, at, &mut ir) {
-                Ok(_) => {}
+            let len = match lifter.lift_bytes(bytes, at, &mut ir) {
+                Ok(len) => len,
                 Err(error) => {
                     ir.truncate(before);
                     refused.push(Refusal { block: id, addr: at, error });
+                    dis.decode_insn(bytes, at).len
                 }
-            }
+            };
 
-            at = decoded.next_addr();
-            if at <= decoded.addr {
+            let next = at.saturating_add(u64::from(len));
+            if next <= at {
                 break;
             }
+            at = next;
         }
         ir.add_block(id, block.start, block.end, first..ir.len());
         ir.blocks_mut().last_mut().expect("add_block just pushed").succs =

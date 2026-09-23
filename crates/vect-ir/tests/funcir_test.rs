@@ -321,3 +321,45 @@ fn truncate_refuses_to_cut_into_an_already_closed_block() {
 
     ir.truncate(0);
 }
+
+/// ANA-8: операции инструкции по одной её операции — соседние с тем же
+/// адресом, те же, что `ops_at`, без обхода всей арены.
+#[test]
+fn ops_of_insn_are_the_neighbours_with_the_same_address() {
+    let mut ir = FuncIr::new();
+    let a = ir.push(0x1000, Op::new(OpCode::Return, &[]));
+    let b = ir.push(0x1004, Op::new(OpCode::Return, &[]));
+    let c = ir.push(0x1004, Op::new(OpCode::Return, &[]));
+    let d = ir.push(0x1004, Op::new(OpCode::Return, &[]));
+    let e = ir.push(0x1008, Op::new(OpCode::Return, &[]));
+    for id in [b, c, d] {
+        let got: Vec<_> = ir.ops_of_insn(id).map(|(i, _)| i).collect();
+        let want: Vec<_> = ir.ops_at(0x1004).map(|(i, _)| i).collect();
+        assert_eq!(got, want);
+        assert_eq!(got, vec![b, c, d]);
+    }
+    assert_eq!(ir.ops_of_insn(a).map(|(i, _)| i).collect::<Vec<_>>(), vec![a]);
+    assert_eq!(ir.ops_of_insn(e).map(|(i, _)| i).collect::<Vec<_>>(), vec![e]);
+}
+
+/// IR-1: `Cfg::block_at` по адресу из середины блока — двоичным поиском,
+/// с тем же ответом, что у линейного поиска, и при перекрытии блоков
+/// (переход внутрь инструкции): блок с меньшим индексом.
+#[test]
+fn block_at_answers_like_a_linear_search_even_with_overlaps() {
+    let mut cb = vect_ir::CfgBuilder::new(0x1000);
+    let ranges = [(0x1030, 0x1040), (0x1000, 0x1010), (0x1008, 0x1020), (0x1050, 0x1051)];
+    for (s, e) in ranges {
+        cb.add_block(s, e);
+    }
+    let cfg = cb.build();
+    for addr in 0x0FF0..0x1060u64 {
+        let linear = ranges
+            .iter()
+            .position(|&(s, e)| (s..e).contains(&addr))
+            .map(|i| cfg.blocks().nth(i).unwrap().0);
+        let exact =
+            ranges.iter().position(|&(s, _)| s == addr).map(|i| cfg.blocks().nth(i).unwrap().0);
+        assert_eq!(cfg.block_at(addr), exact.or(linear), "{addr:#x}");
+    }
+}
