@@ -76,6 +76,9 @@ ico.workspace        = true
 # Сигнал о завершении автоанализа: mp3 из `app/` вшиты в бинарник, устройство
 # открывается лениво при первом сигнале (`sound.rs`).
 rodio.workspace      = true
+# Live-watcher `.vectre`: MCP-tool в другом процессе перезаписал файл —
+# UI автоматически шлёт `Job::ReloadProjectOverlay`, не ждёт Ctrl+R.
+notify.workspace     = true
 
 [build-dependencies]
 embed-resource = "3"

@@ -667,6 +667,14 @@ impl Worker {
         self.jobs.push(job);
     }
 
+    /// Клонируемый sender-handle: держит только `Arc<JobInbox>`, без
+    /// receiver'а и pool-state. Нужен для потоков, что живут вне UI
+    /// (`ProjectWatcher` — file-watcher `.vectre`, из notify-callback'а
+    /// шлёт `Job::ReloadProjectOverlay`).
+    pub fn sender(&self) -> WorkerSender {
+        WorkerSender { jobs: Arc::clone(&self.jobs) }
+    }
+
     /// The pool still holds this image (its database answers snapshots / chunks).
     #[cfg(test)]
     pub fn is_open(&self, image_id: u64) -> bool {
@@ -675,6 +683,19 @@ impl Worker {
 
     pub fn try_recv(&self) -> Option<Msg> {
         self.msgs.try_recv().ok()
+    }
+}
+
+/// Sender-only handle к `Worker::jobs`. `Clone` дешёвый (`Arc::clone`),
+/// `Send + Sync`, безопасно шлётся в watcher-поток.
+#[derive(Clone)]
+pub struct WorkerSender {
+    jobs: Arc<JobInbox>,
+}
+
+impl WorkerSender {
+    pub fn send(&self, job: Job) {
+        self.jobs.push(job);
     }
 }
 

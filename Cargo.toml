@@ -140,6 +140,11 @@ base64             = "0.23"
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand               = "0.10"
+# Живой watcher `.vectre`: MCP-tool в другом процессе перезаписал файл —
+# UI не ждёт Ctrl+R, `ProjectWatcher` дебаунсит events и зовёт
+# `reload_project_overlay`. `notify = 8` — актуальная стабильная линия
+# (2026): cross-platform (ReadDirectoryChangesW / inotify / FSEvents).
+notify             = "8"
 
 [profile.release]
 debug = true

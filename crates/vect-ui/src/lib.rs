@@ -43,6 +43,7 @@ mod tools;
 mod tray;
 pub mod view;
 mod vtable;
+mod watcher;
 mod windows;
 mod worker;
 

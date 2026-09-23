@@ -229,6 +229,14 @@ pub struct App {
     strings_filter: String,
     /// Last checksum mismatch warning (shown until next successful activate).
     checksum_warning: Option<String>,
+    /// Live-watcher `.vectre`: `Some`, пока открыт проект. Другой процесс
+    /// (MCP-tool) переписал файл — debounced-callback шлёт
+    /// `Job::ReloadProjectOverlay` без ожидания `Ctrl+R`. На закрытии /
+    /// смене проекта `None` — dropping разрывает notify-подписку и
+    /// debounce-поток завершается через `raw_rx.recv() == Disconnected`.
+    /// `Option<Result<...>>`, чтобы отказ `notify::start` (WSL без
+    /// inotify, права fs) не мешал ручному Ctrl+R.
+    project_watcher: Option<crate::watcher::ProjectWatcher>,
     /// After Accept opens another project, activate this sample id once.
     pending_hub_sample: Option<u64>,
     sample_offer: Option<SampleOffer>,
@@ -368,6 +376,7 @@ impl App {
             type_filter: String::new(),
             strings_filter: String::new(),
             checksum_warning: None,
+            project_watcher: None,
             pending_hub_sample: None,
             sample_offer: None,
             autoanalyze: HashMap::new(),
@@ -744,6 +753,9 @@ impl App {
                     self.settings.remember_project(&to);
                     if self.view.project_path() == Some(from.as_path()) {
                         self.view.set_project_path_only(to.clone());
+                        // Live-watcher переезжает на новый файл.
+                        self.project_watcher = None;
+                        self.spawn_project_watcher(to.clone());
                     }
                     self.project_modal.focused_project = Some(to);
                     self.project_modal.rename_to.clear();
@@ -2396,6 +2408,41 @@ impl App {
         self.worker.send(Job::ReloadProjectOverlay { project: path });
     }
 
+    /// Live-watcher `.vectre` файла: заводит `ProjectWatcher` и
+    /// подключает его debounced-callback к воркеру. Callback шлёт
+    /// `Job::ReloadProjectOverlay` из notify-потока — тем же путём,
+    /// что и Ctrl+R / кнопка «reload»; UI-thread не трогается.
+    ///
+    /// Отказ `notify::start` (WSL без inotify, права fs, «не тот»
+    /// backend) — молчаливый: `project_watcher` останется `None`,
+    /// user всё ещё может нажать Ctrl+R. Ошибка идёт в `tracing::warn!`
+    /// — не toast: watcher — фонa, а не действие пользователя.
+    fn spawn_project_watcher(&mut self, path: PathBuf) {
+        let sender = self.worker.sender();
+        let watch_path = path.clone();
+        // Клонируем path в замыкание — при каждом debounced-callback
+        // отправляем свежую копию (Job::ReloadProjectOverlay владеет
+        // PathBuf). `move ||` держит sender + path Arc-подобно
+        // (WorkerSender это Clone-обёртка над Arc<JobInbox>).
+        let on_change = move || {
+            sender.send(Job::ReloadProjectOverlay { project: watch_path.clone() });
+        };
+        match crate::watcher::ProjectWatcher::start(path.clone(), on_change) {
+            Ok(w) => {
+                tracing::debug!(path = %path.display(), "project file watcher armed");
+                self.project_watcher = Some(w);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "project file watcher unavailable — Ctrl+R reload still works"
+                );
+                self.project_watcher = None;
+            }
+        }
+    }
+
     fn persist_function_index(&mut self, image_id: u64) {
         let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
             return;
@@ -3128,6 +3175,14 @@ impl App {
                     user_seed_images = user_functions.len(),
                     "project opened — working tabs stay empty until a sample is opened"
                 );
+                // Live-watcher: MCP-tool в другом процессе перезаписал
+                // `.vectre` — UI автоматически reload'ит имена/комменты/
+                // user-функции. Старый watcher (если проект менялся) —
+                // drop до старта нового; на отказ notify (WSL без
+                // inotify, права fs) молчим — ручной Ctrl+R остаётся
+                // как fallback.
+                self.project_watcher = None;
+                self.spawn_project_watcher(path.clone());
                 // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
                 self.view.set_project(path, Vec::new());
                 for ((id, rva), name) in overlay {
@@ -3635,6 +3690,11 @@ impl App {
         self.image_analysis.retain(|id, _| is_scratch(*id));
         self.pending_autoanalyze.retain(|id| is_scratch(*id));
         self.analysis_unlocked.retain(|id| is_scratch(*id));
+        // Live-watcher жил от `Msg::OpenedProject` до closing: drop
+        // тут разрывает notify-подписку, debounce-поток естественно
+        // завершится через `raw_rx.recv() == Disconnected`. Новый
+        // watcher поднимется при следующем `Msg::OpenedProject`.
+        self.project_watcher = None;
     }
 
     fn enqueue_autoanalyze(&mut self, image_id: u64) {
