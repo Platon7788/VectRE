@@ -83,8 +83,10 @@ pub fn save(settings: &Settings) -> std::io::Result<()> {
 
 /// Save settings to a specific path, atomically (write temp, then rename).
 ///
-/// Windows `rename` does not replace an existing destination, so a present
-/// `VectRE.app` is removed immediately before the rename.
+/// UI-C-17 (аудит 2026-09-23): `std::fs::rename` replaces an existing
+/// destination on Windows too (`MoveFileExW` + `MOVEFILE_REPLACE_EXISTING`);
+/// the old `remove_file` before it only opened a window in which a crash
+/// left no settings file at all.
 ///
 /// # Errors
 /// Propagates IO errors from writing/renaming the file.
@@ -92,9 +94,6 @@ pub fn save_to(path: &Path, settings: &Settings) -> std::io::Result<()> {
     let text = format::serialize(&settings.to_document());
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     std::fs::write(&tmp, text)?;
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

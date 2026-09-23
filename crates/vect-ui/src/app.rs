@@ -39,7 +39,7 @@ use crate::tools::CatalogCtx;
 use crate::view::{FunctionRow, HexRow, LoadState, ViewState, is_scratch};
 use crate::vtable::{ImageTables, SegmentRow, section_has_va};
 use crate::windows::{WindowSpec, tool_window};
-use crate::worker::{Job, Msg, Worker};
+use crate::worker::{Job, Msg, ProjectFileOp, Worker};
 use egui_material_icons::icons::{
     ICON_ACCOUNT_TREE, ICON_ALT_ROUTE, ICON_CODE, ICON_DATA_OBJECT, ICON_DOWNLOAD, ICON_EDIT,
     ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
@@ -49,6 +49,8 @@ use egui_vtable::{TableEvents, TableRow, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// UI-C-17: запись `VectRE.app` — не чаще, чем раз в эту паузу правок.
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// Сколько выход ждёт писателя проекта и пул (UI-C-11).
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// Отступ блоков левой колонки и блока контента от рейла, ряда чипов,
@@ -284,6 +286,8 @@ pub struct App {
     pub(crate) unacked_comments: Vec<(u64, u64, String)>,
     /// Ctrl+R / кнопка: тост «перечитано» и без изменений.
     manual_reload: bool,
+    /// UI-C-17: настройки изменены и ещё не записаны.
+    settings_dirty_at: Option<Instant>,
     /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
     /// заданиями воркера (`Job::Snapshot::names`, `Job::Xrefs::names`,
     /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
@@ -418,6 +422,7 @@ impl App {
             unacked_renames: Vec::new(),
             unacked_comments: Vec::new(),
             manual_reload: false,
+            settings_dirty_at: None,
             names_arc_cache: HashMap::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
@@ -527,6 +532,10 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
         self.poll_worker();
         self.poll_dialogs();
+        self.flush_settings(false);
+        if self.settings_dirty_at.is_some() {
+            ui.ctx().request_repaint_after(SETTINGS_SAVE_DEBOUNCE);
+        }
         self.request_missing();
         self.paint_backdrop(ui);
         match self.phase {
@@ -667,6 +676,7 @@ impl App {
         }
         if self.take_confirmed_exit() {
             self.save_settings();
+            self.flush_settings(true);
             return Some(ChromeAction::ConfirmedExit);
         }
         resize.map(ChromeAction::BeginResize).or(action)
@@ -761,16 +771,11 @@ impl App {
                 self.nav.selected = NavItem::Workspace;
                 self.queue_open(path);
             }
+            // Файловые операции над `.vectre` — на писателе проекта; итог
+            // разбирает `on_project_file_done`.
             ProjectAction::Create(path) => {
                 self.nav.selected = NavItem::Workspace;
-                match self.create_project_file(&path) {
-                    Ok(()) => {
-                        self.settings.remember_project(&path);
-                        self.save_settings();
-                        self.queue_open(path);
-                    }
-                    Err(err) => self.toasts.push_error(err),
-                }
+                self.send_job(Job::ProjectFile { op: ProjectFileOp::Create(path) });
             }
             ProjectAction::CloseProject => {
                 self.forget_project_state();
@@ -815,43 +820,21 @@ impl App {
                 }
                 open = false;
             }
-            ProjectAction::RenameProject { from, to } => match std::fs::rename(&from, &to) {
-                Ok(()) => {
-                    let old = from.to_string_lossy().into_owned();
-                    self.settings.application.recent_projects.retain(|p| p != &old);
-                    self.settings.remember_project(&to);
-                    self.project_modal.forget_peeks();
-                    if self.view.project_path() == Some(from.as_path()) {
-                        self.view.set_project_path_only(to.clone());
-                        // Live-watcher переезжает на новый файл.
-                        self.project_watcher = None;
-                        self.spawn_project_watcher(to.clone());
-                    }
-                    self.project_modal.focused_project = Some(to);
-                    self.project_modal.rename_to.clear();
-                    self.save_settings();
+            ProjectAction::RenameProject { from, to } => {
+                self.send_job(Job::ProjectFile { op: ProjectFileOp::Rename { from, to } });
+            }
+            ProjectAction::DeleteProject(path) => {
+                if self.view.project_path() == Some(path.as_path()) {
+                    // Файл уходит — сохранять индекс некуда; образы проекта
+                    // забываются до удаления, чтобы писатель его не держал.
+                    self.dirty_tabs.clear();
+                    self.forget_project_state();
+                    self.view.close_project();
+                    self.project_watcher = None;
+                    self.invalidate_search();
                 }
-                Err(e) => self.toasts.push_error(format!("rename: {e}")),
-            },
-            ProjectAction::DeleteProject(path) => match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    let shown = path.to_string_lossy().into_owned();
-                    self.settings.application.recent_projects.retain(|p| p != &shown);
-                    if self.view.project_path() == Some(path.as_path()) {
-                        // Файла больше нет — сохранять индекс некуда.
-                        self.dirty_tabs.clear();
-                        self.forget_project_state();
-                        self.view.close_project();
-                        self.project_watcher = None;
-                        self.invalidate_search();
-                    }
-                    self.project_modal.pending_delete_project = false;
-                    self.project_modal.focused_project = None;
-                    self.project_modal.rename_to.clear();
-                    self.save_settings();
-                }
-                Err(e) => self.toasts.push_error(format!("delete: {e}")),
-            },
+                self.send_job(Job::ProjectFile { op: ProjectFileOp::Delete(path) });
+            }
             ProjectAction::Accept => {
                 let focus = self.project_modal.focused_project.clone();
                 let sample = self.project_modal.focused_sample;
@@ -885,13 +868,44 @@ impl App {
         self.project_open = open;
     }
 
-    fn create_project_file(&self, path: &std::path::Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    /// Итог файловой операции хаба над `.vectre` (создание, переименование,
+    /// удаление) — выполнена писателем проекта, не UI-потоком.
+    fn on_project_file_done(&mut self, op: ProjectFileOp, result: Result<(), String>) {
+        if let Err(err) = result {
+            self.toasts.push_error(err);
+            return;
         }
-        vect_project::Project::create(path).map_err(|e| e.to_string())?;
-        Ok(())
+        match op {
+            ProjectFileOp::Create(path) => {
+                self.settings.remember_project(&path);
+                self.save_settings();
+                self.queue_open(path);
+            }
+            ProjectFileOp::Rename { from, to } => {
+                let old = from.to_string_lossy().into_owned();
+                self.settings.application.recent_projects.retain(|p| p != &old);
+                self.settings.remember_project(&to);
+                self.project_modal.forget_peeks();
+                if self.view.project_path() == Some(from.as_path()) {
+                    self.view.set_project_path_only(to.clone());
+                    // Live-watcher переезжает на новый файл.
+                    self.project_watcher = None;
+                    self.spawn_project_watcher(to.clone());
+                }
+                self.project_modal.focused_project = Some(to);
+                self.project_modal.rename_to.clear();
+                self.save_settings();
+            }
+            ProjectFileOp::Delete(path) => {
+                let shown = path.to_string_lossy().into_owned();
+                self.settings.application.recent_projects.retain(|p| p != &shown);
+                self.project_modal.forget_peeks();
+                self.project_modal.pending_delete_project = false;
+                self.project_modal.focused_project = None;
+                self.project_modal.rename_to.clear();
+                self.save_settings();
+            }
+        }
     }
 
     fn show_console(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
@@ -2030,8 +2044,23 @@ impl App {
             });
     }
 
+    /// UI-C-17 (аудит 2026-09-23): настройки меняются потоком (ползунок,
+    /// ввод пути) — запись на диск отложена на [`SETTINGS_SAVE_DEBOUNCE`]
+    /// после последней правки, а не на каждый кадр. Выход пишет сразу.
     fn save_settings(&mut self) {
         self.snapshot_tiles();
+        self.settings_dirty_at.get_or_insert_with(Instant::now);
+    }
+
+    /// Записать настройки, если правка отлежалась (или `force`).
+    fn flush_settings(&mut self, force: bool) {
+        let Some(at) = self.settings_dirty_at else {
+            return;
+        };
+        if !force && at.elapsed() < SETTINGS_SAVE_DEBOUNCE {
+            return;
+        }
+        self.settings_dirty_at = None;
         if let Err(e) = settings::store::save(&self.settings) {
             tracing::warn!("failed to save VectRE.app: {e}");
         }
@@ -2139,7 +2168,7 @@ impl App {
         }
 
         let rows: Vec<SegmentRow<'_>> =
-            sections.iter().map(|section| SegmentRow { section, bits }).collect();
+            sections.iter().map(|section| SegmentRow { section, bits, loc }).collect();
         let theme = crate::theme::table_theme();
         let cols = crate::vtable::segment_columns(loc, bits);
         // Ни фильтра, ни сортировки — индекс тождественный, версии строк не нужно.
@@ -3421,6 +3450,7 @@ impl App {
                     self.open_project_sample(id);
                 }
             }
+            Msg::ProjectFileDone { op, result } => self.on_project_file_done(op, result),
             Msg::WorkerPanicked { err } => {
                 self.toasts.push_error(err);
             }
@@ -3772,6 +3802,7 @@ impl App {
             let _ = self.persist_function_index(image_id);
         }
         self.save_settings();
+        self.flush_settings(true);
         if !self.worker.shutdown(SHUTDOWN_WAIT) {
             tracing::warn!("worker did not stop in {SHUTDOWN_WAIT:?}; exiting anyway");
         }
@@ -4653,7 +4684,7 @@ fn hex_pane(
 }
 
 fn hex_row_on(row: &HexRow, addrs: &[u64]) -> bool {
-    addrs.iter().any(|a| *a >= row.addr && *a < row.addr + 16)
+    addrs.iter().any(|a| *a >= row.addr && *a < row.addr.saturating_add(16))
 }
 
 fn c_pane(
@@ -4892,6 +4923,7 @@ fn job_image(job: &Job) -> Option<u64> {
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
         | Job::PeekProjectImages { .. }
+        | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::MakeFunction { .. } => None,
@@ -4932,6 +4964,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::ProjectOverlayReloaded { .. }
         | Msg::ProjectOverlayFailed { .. }
         | Msg::ProjectImages { .. }
+        | Msg::ProjectFileDone { .. }
         | Msg::WorkerPanicked { .. } => None,
     }
 }

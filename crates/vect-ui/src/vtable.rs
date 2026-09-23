@@ -234,6 +234,8 @@ impl TableRow for FunctionRow {
 pub struct SegmentRow<'a> {
     pub section: &'a SectionInfo,
     pub bits: u32,
+    /// UI-V-20: язык подсказок.
+    pub loc: crate::i18n::Locale,
 }
 
 /// Есть ли у секции адреса: заголовочные «секции» дампа их не имеют — у
@@ -290,14 +292,14 @@ impl TableRow for SegmentRow<'_> {
         if !section_has_va(self.section) {
             return None;
         }
+        use crate::i18n::Key;
         Some(match col {
-            SEG_COL_NAME => format!(
-                "Перейти к {} · {:0w$X}",
-                self.section.name,
-                self.section.start,
-                w = crate::shell::va_digits(self.bits),
-            ),
-            SEG_COL_START => format!("Начало сегмента {}", self.section.name),
+            SEG_COL_NAME => self
+                .loc
+                .t(Key::SegmentTipGoto)
+                .replace("{name}", &self.section.name)
+                .replace("{addr}", &crate::shell::format_va(self.section.start, self.bits)),
+            SEG_COL_START => self.loc.t(Key::SegmentTipStart).replace("{name}", &self.section.name),
             _ => return None,
         })
     }
@@ -572,8 +574,10 @@ mod tests {
             end: 0,
             executable: false,
         };
-        let rows =
-            [SegmentRow { section: &text, bits: 32 }, SegmentRow { section: &no_va, bits: 32 }];
+        let rows = [
+            SegmentRow { section: &text, bits: 32, loc: crate::i18n::Locale::Ru },
+            SegmentRow { section: &no_va, bits: 32, loc: crate::i18n::Locale::Ru },
+        ];
         let mut out = String::new();
         rows[0].cell(SEG_COL_NAME, &mut out);
         assert_eq!(out, ".text");

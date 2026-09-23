@@ -109,6 +109,11 @@ pub enum Job {
     ReloadProjectOverlay {
         project: PathBuf,
     },
+    /// Файловая операция над `.vectre` из хаба (создать / переименовать /
+    /// удалить) — на писателе проекта, не на UI-потоке (UI-X-2 / P3).
+    ProjectFile {
+        op: ProjectFileOp,
+    },
     /// UI-X-1 / UI-C-16: список образов `.vectre` для хаба проекта и для
     /// открытия образа из хаба — читается писателем проекта, не UI-потоком
     /// (раньше хаб открывал redb на каждом кадре). Ответ —
@@ -235,6 +240,14 @@ pub enum Job {
     },
 }
 
+/// Файловая операция хаба над `.vectre`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectFileOp {
+    Create(PathBuf),
+    Rename { from: PathBuf, to: PathBuf },
+    Delete(PathBuf),
+}
+
 pub enum Msg {
     OpenedProject {
         path: PathBuf,
@@ -270,6 +283,11 @@ pub enum Msg {
     /// краха для пойманных паник не показывается).
     WorkerPanicked {
         err: String,
+    },
+    /// Ответ на [`Job::ProjectFile`].
+    ProjectFileDone {
+        op: ProjectFileOp,
+        result: Result<(), String>,
     },
     /// Ответ на [`Job::PeekProjectImages`].
     ProjectImages {
@@ -963,6 +981,7 @@ fn is_project_job(job: &Job) -> bool {
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
         | Job::PeekProjectImages { .. }
+        | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::MakeFunction { .. } => true,
@@ -1118,6 +1137,7 @@ fn handle_job(
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
         | Job::PeekProjectImages { .. }
+        | Job::ProjectFile { .. }
         | Job::RenameFunction { .. }
         | Job::SetComment { .. }
         | Job::MakeFunction { .. } => project.run_sync(job, msgs),
@@ -1458,6 +1478,7 @@ enum PanicFallback {
     FunctionIndexSaved { image_id: u64 },
     OverlayReloadFailed(PathBuf),
     ProjectImages(PathBuf),
+    ProjectFile(ProjectFileOp),
     ChecksumVerified { image_id: u64 },
 }
 
@@ -2487,6 +2508,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
             PanicFallback::OverlayReloadFailed(project.clone())
         }
         Job::PeekProjectImages { project } => PanicFallback::ProjectImages(project.clone()),
+        Job::ProjectFile { op } => PanicFallback::ProjectFile(op.clone()),
         Job::Snapshot { image_id, rva, .. } => {
             PanicFallback::Failed { image_id: *image_id, rva: Some(*rva) }
         }
@@ -2545,6 +2567,7 @@ impl PanicFallback {
             }
             Self::OverlayReloadFailed(path) => Msg::ProjectOverlayFailed { path, err },
             Self::ProjectImages(path) => Msg::ProjectImages { path, result: Err(err) },
+            Self::ProjectFile(op) => Msg::ProjectFileDone { op, result: Err(err) },
             Self::ChecksumVerified { image_id } => {
                 tracing::warn!(image_id, %err, "sample checksum verify panicked");
                 Msg::ChecksumVerified {
@@ -2603,6 +2626,13 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
                 }
                 Err(err) => Msg::OpenFailed { err },
             }
+        }
+        Job::ProjectFile { op } => {
+            // Файл не должен быть открыт нами на время переименования /
+            // удаления (Windows не даст).
+            session.close();
+            let result = project_file_op(&op);
+            Msg::ProjectFileDone { op, result }
         }
         Job::PeekProjectImages { project } => {
             let result = session.with(&project, |p| p.images()).map(|records| {
@@ -2715,6 +2745,24 @@ fn load_user_seeds(
     image_id: u64,
 ) -> Result<Arc<[u64]>, String> {
     io.read(project_path, move |p| p.user_functions_of_image(image_id)).map(Arc::from)
+}
+
+fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {
+    match op {
+        ProjectFileOp::Create(path) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            Project::create(path).map(drop).map_err(|e| e.to_string())
+        }
+        ProjectFileOp::Rename { from, to } => {
+            std::fs::rename(from, to).map_err(|e| format!("rename: {e}"))
+        }
+        ProjectFileOp::Delete(path) => {
+            std::fs::remove_file(path).map_err(|e| format!("delete: {e}"))
+        }
+    }
 }
 
 fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
@@ -3687,6 +3735,37 @@ mod tests {
             })
             .collect();
         assert_eq!(left, vec![(6, "load"), (5, "close"), (6, "snap")]);
+    }
+
+    /// P3: создание / переименование / удаление `.vectre` — задания
+    /// писателя проекта, не UI-потока; итог приходит сообщением.
+    #[test]
+    fn project_file_operations_run_on_the_writer_and_report_back() {
+        let dir = std::env::temp_dir().join(format!("vect-ui-pfile-{}", std::process::id()));
+        let a = dir.join("a.vectre");
+        let b = dir.join("b.vectre");
+        let _ = std::fs::remove_dir_all(&dir);
+        let worker = Worker::spawn(|| {});
+        let done = |op: ProjectFileOp| {
+            worker.send(Job::ProjectFile { op: op.clone() });
+            match recv_until(&worker, Duration::from_secs(10), |m| {
+                matches!(m, Msg::ProjectFileDone { .. })
+            }) {
+                Some(Msg::ProjectFileDone { op: got, result }) => {
+                    assert_eq!(got, op);
+                    result
+                }
+                _ => panic!("no ProjectFileDone for {op:?}"),
+            }
+        };
+        assert_eq!(done(ProjectFileOp::Create(a.clone())), Ok(()));
+        assert!(a.is_file(), "created with its parent directory");
+        assert!(done(ProjectFileOp::Create(a.clone())).is_err(), "no overwrite");
+        assert_eq!(done(ProjectFileOp::Rename { from: a.clone(), to: b.clone() }), Ok(()));
+        assert!(b.is_file() && !a.exists());
+        assert_eq!(done(ProjectFileOp::Delete(b.clone())), Ok(()));
+        assert!(!b.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn recv_timeout(worker: &Worker, timeout: Duration) -> Option<Msg> {

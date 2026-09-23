@@ -395,6 +395,14 @@ pub enum Key {
     HubSamplesLoading,
     /// Статус (UI-C-13): `X` до конца discovery — входящие перекрёстки ждут финального списка функций.
     StatusXrefsWaitDiscovery,
+    /// Подсказка библиотеки в Импортах (UI-V-20).
+    ImportTipLibrary,
+    /// Подсказка импорта: куда ведёт клик (UI-V-20).
+    ImportTipGoto,
+    /// Подсказка строки Сегментов (UI-V-20).
+    SegmentTipGoto,
+    /// Подсказка ячейки начала сегмента (UI-V-20).
+    SegmentTipStart,
 }
 
 impl Key {
@@ -659,6 +667,10 @@ impl Key {
         Self::SaveNotReady,
         Self::HubSamplesLoading,
         Self::StatusXrefsWaitDiscovery,
+        Self::ImportTipLibrary,
+        Self::ImportTipGoto,
+        Self::SegmentTipGoto,
+        Self::SegmentTipStart,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -1057,6 +1069,15 @@ impl Key {
                 "Перекрёстные ссылки — после поиска функций",
                 "Cross-references are available once function discovery finishes",
             ),
+            Self::ImportTipLibrary => (
+                "{name} · {count} импортов · клик — свернуть/развернуть",
+                "{name} · {count} imports · click to collapse/expand",
+            ),
+            Self::ImportTipGoto => {
+                ("Перейти к IAT-слоту {addr} · {name}", "Go to IAT slot {addr} · {name}")
+            }
+            Self::SegmentTipGoto => ("Перейти к {name} · {addr}", "Go to {name} · {addr}"),
+            Self::SegmentTipStart => ("Начало сегмента {name}", "Start of segment {name}"),
         }
     }
 
@@ -1111,7 +1132,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 258);
+        assert_eq!(Key::ALL.len(), 262);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

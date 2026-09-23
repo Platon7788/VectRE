@@ -100,10 +100,17 @@ pub fn string_columns(loc: Locale, bits: u32) -> [ColumnDef; 5] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportNode {
     /// Библиотека, `count` — сколько импортов из неё видно (после фильтра).
-    Library { name: String, count: usize, bits: u32 },
+    Library { name: String, count: usize, bits: u32, loc: Locale },
     /// Импорт: VA IAT-слота, ординал, имя. `library` дублируется для
     /// удобных hover-текстов (иначе пришлось бы искать в parent).
-    Import { library: String, iat_addr: u64, ordinal: Option<u16>, name: String, bits: u32 },
+    Import {
+        library: String,
+        iat_addr: u64,
+        ordinal: Option<u16>,
+        name: String,
+        bits: u32,
+        loc: Locale,
+    },
 }
 
 impl TreeNode for ImportNode {
@@ -153,12 +160,15 @@ impl TreeNode for ImportNode {
     /// у библиотеки — свернуть/развернуть.
     fn hover_text(&self, _col: usize) -> Option<String> {
         Some(match self {
-            Self::Library { name, count, .. } => {
-                format!("{name} · {count} импортов · клик — свернуть/развернуть")
-            }
-            Self::Import { iat_addr, name, bits, .. } => {
-                format!("Перейти к IAT-слоту {:0w$X} · {name}", iat_addr, w = va_digits(*bits))
-            }
+            // UI-V-20: подсказки — на языке интерфейса.
+            Self::Library { name, count, loc, .. } => loc
+                .t(Key::ImportTipLibrary)
+                .replace("{name}", name)
+                .replace("{count}", &count.to_string()),
+            Self::Import { iat_addr, name, bits, loc, .. } => loc
+                .t(Key::ImportTipGoto)
+                .replace("{addr}", &format!("{:0w$X}", iat_addr, w = va_digits(*bits)))
+                .replace("{name}", name),
         })
     }
 }
@@ -204,8 +214,9 @@ impl ImportsTree {
         needle: &str,
         sort: Option<(usize, bool)>,
         bits: u32,
+        loc: Locale,
     ) {
-        if self.key.as_ref().is_some_and(|k| k.matches(catalog_version, needle, sort, bits)) {
+        if self.key.as_ref().is_some_and(|k| k.matches(catalog_version, needle, sort, bits, loc)) {
             return;
         }
         // Активный фильтр раскрывает все группы (не хотим прятать
@@ -216,11 +227,12 @@ impl ImportsTree {
             needle,
             sort,
             bits,
+            loc,
             if apply_collapsed { &self.collapsed } else { &EMPTY_COLLAPSED },
         );
         self.arena = arena;
         self.shown = shown;
-        self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits });
+        self.key = Some(ImportsKey { catalog_version, needle: needle.to_owned(), sort, bits, loc });
         self.rebuilt_gen = self.rebuilt_gen.wrapping_add(1);
         // Курсор/выделение переносить нельзя — id узлов новой арены другие;
         // виджет сам почистит стало-невалидные ссылки.
@@ -283,6 +295,7 @@ fn build_arena(
     needle: &str,
     sort: Option<(usize, bool)>,
     bits: u32,
+    loc: Locale,
     collapsed: &HashSet<String>,
 ) -> (TreeArena<ImportNode>, usize) {
     let (col, asc) = sort.unwrap_or((IMP_COL_IAT, true));
@@ -330,8 +343,12 @@ fn build_arena(
     let shown: usize = groups.iter().map(|(_, items)| items.len()).sum();
     let mut arena = TreeArena::<ImportNode>::new();
     for (lib, items) in groups {
-        let root =
-            arena.add_root(ImportNode::Library { name: lib.clone(), count: items.len(), bits });
+        let root = arena.add_root(ImportNode::Library {
+            name: lib.clone(),
+            count: items.len(),
+            bits,
+            loc,
+        });
         for i in items {
             let r = &src[i];
             let _ = arena.add_child(
@@ -342,6 +359,7 @@ fn build_arena(
                     ordinal: r.ordinal,
                     name: r.name.clone(),
                     bits,
+                    loc,
                 },
             );
         }
@@ -362,6 +380,7 @@ struct ImportsKey {
     needle: String,
     sort: Option<(usize, bool)>,
     bits: u32,
+    loc: Locale,
 }
 
 impl ImportsKey {
@@ -371,11 +390,13 @@ impl ImportsKey {
         needle: &str,
         sort: Option<(usize, bool)>,
         bits: u32,
+        loc: Locale,
     ) -> bool {
         self.catalog_version == catalog_version
             && self.needle == needle
             && self.sort == sort
             && self.bits == bits
+            && self.loc == loc
     }
 }
 
@@ -629,7 +650,7 @@ mod tests {
             imp_row(0x10, "A", "ntdll.dll", None),
         ];
         let mut tree = crate::catalog_rows::ImportsTree::default();
-        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64);
+        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
         assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+", "ntdll.dll(2)+"]);
         assert_eq!(child_names(&tree, 1), ["A", "C"]);
         assert_eq!(tree.shown(), 3);
@@ -643,17 +664,17 @@ mod tests {
             vec![imp_row(0x10, "A", "ntdll.dll", None), imp_row(0x20, "B", "KERNEL32.dll", None)];
         let mut tree = crate::catalog_rows::ImportsTree::default();
         // По умолчанию — сортировка по IAT ↑: ntdll (0x10) первой, K32 (0x20) второй.
-        tree.ensure(&rows, 1, "", None, 64);
+        tree.ensure(&rows, 1, "", None, 64, Locale::Ru);
         assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+", "KERNEL32.dll(1)+"]);
         let ntdll = tree.arena.roots()[0];
         tree.toggle_library(ntdll);
         assert_eq!(tree_summary(&tree), ["ntdll.dll(1)-", "KERNEL32.dll(1)+"]);
         // Пересобрали при смене сортировки — свёрнутость `ntdll` осталась.
-        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64);
+        tree.ensure(&rows, 1, "", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
         // По имени ↑ — KERNEL32.dll первой (ASCII: K < n).
         assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+", "ntdll.dll(1)-"]);
         // Фильтр по имени `A` — раскрывает всё (совпадения не прячем).
-        tree.ensure(&rows, 1, "a", Some((IMP_COL_NAME, true)), 64);
+        tree.ensure(&rows, 1, "a", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
         assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+"]);
         assert_eq!(child_names(&tree, 0), ["A"]);
     }
@@ -664,7 +685,12 @@ mod tests {
         // Группа: только колонка Имя непустая. Импорт: Имя, IAT (по bits),
         // Ординал. Стили: библиотека — акцентом, ячейки импорта (не Имя) —
         // приглушены.
-        let node = ImportNode::Library { name: "kernel32.dll".into(), count: 3, bits: 64 };
+        let node = ImportNode::Library {
+            name: "kernel32.dll".into(),
+            count: 3,
+            bits: 64,
+            loc: Locale::Ru,
+        };
         let mut out = String::new();
         node.cell(IMP_COL_NAME, &mut out);
         assert_eq!(out, "kernel32.dll  (3)");
@@ -677,6 +703,7 @@ mod tests {
             ordinal: Some(7),
             name: "GetProcAddress".into(),
             bits: 64,
+            loc: Locale::Ru,
         };
         item.cell(IMP_COL_IAT, &mut out);
         assert_eq!(out, "0000000140003000");
@@ -700,16 +727,16 @@ mod tests {
             imp_row(0x20, "CreateFileW", "KERNEL32.dll", Some(12)),
         ];
         let mut tree = crate::catalog_rows::ImportsTree::default();
-        tree.ensure(&rows, 1, "exalloc", Some((IMP_COL_NAME, true)), 64);
+        tree.ensure(&rows, 1, "exalloc", Some((IMP_COL_NAME, true)), 64, Locale::Ru);
         assert_eq!(tree_summary(&tree), ["ntdll.dll(1)+"]);
         assert_eq!(tree.shown(), 1);
-        tree.ensure(&rows, 1, "kernel", None, 64);
+        tree.ensure(&rows, 1, "kernel", None, 64, Locale::Ru);
         assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+"]);
-        tree.ensure(&rows, 1, "20", None, 64);
+        tree.ensure(&rows, 1, "20", None, 64, Locale::Ru);
         assert_eq!(tree.shown(), 1, "hex IAT match");
-        tree.ensure(&rows, 1, "12", None, 64);
+        tree.ensure(&rows, 1, "12", None, 64, Locale::Ru);
         assert_eq!(tree.shown(), 1, "ordinal match");
-        tree.ensure(&rows, 1, "zzz", None, 64);
+        tree.ensure(&rows, 1, "zzz", None, 64, Locale::Ru);
         assert!(tree.arena.is_empty());
     }
 
@@ -717,13 +744,13 @@ mod tests {
     fn imports_tree_rebuilds_only_on_key_change() {
         let rows = vec![imp_row(0x10, "A", "ntdll.dll", None)];
         let mut tree = crate::catalog_rows::ImportsTree::default();
-        tree.ensure(&rows, 1, "", None, 64);
+        tree.ensure(&rows, 1, "", None, 64, Locale::Ru);
         let gen0 = tree.rebuilt_gen();
-        tree.ensure(&rows, 1, "", None, 64);
+        tree.ensure(&rows, 1, "", None, 64, Locale::Ru);
         assert_eq!(tree.rebuilt_gen(), gen0, "same key — no rebuild");
-        tree.ensure(&rows, 2, "", None, 64);
+        tree.ensure(&rows, 2, "", None, 64, Locale::Ru);
         assert!(tree.rebuilt_gen() > gen0, "new catalog version — rebuild");
-        tree.ensure(&rows, 2, "a", None, 64);
+        tree.ensure(&rows, 2, "a", None, 64, Locale::Ru);
         assert_eq!(tree.rebuilt_gen(), gen0 + 2, "filter changed — rebuild");
     }
     #[test]

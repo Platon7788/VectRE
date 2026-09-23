@@ -96,7 +96,7 @@ pub(crate) fn imports_pane(
     }
     let tables = tables.entry(id).or_default();
     let needle = normalize_filter(filter);
-    tables.imports_tree.ensure(rows, version, &needle, tables.imports.sort(), cx.bits);
+    tables.imports_tree.ensure(rows, version, &needle, tables.imports.sort(), cx.bits, loc);
     catalog_filter(ui, loc, filter, tables.imports_tree.shown(), rows.len());
     if tables.imports_tree.arena.is_empty() {
         state_line(ui, loc.t(Key::StateEmpty), muted());
