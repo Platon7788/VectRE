@@ -33,23 +33,9 @@ pub fn functions(path: &str, bits: u32, base: u64, found: &[u64]) -> String {
 }
 
 /// Имя функции при открытом проекте: overlay ?? export ?? pdb ?? `sub_{addr}`.
-pub fn folded_function_name(
-    addr: u64,
-    overlay: Option<&str>,
-    export: Option<&str>,
-    pdb: Option<&str>,
-) -> String {
-    if let Some(n) = overlay.filter(|s| !s.is_empty()) {
-        return n.to_owned();
-    }
-    if let Some(n) = export.filter(|s| !s.is_empty()) {
-        return n.to_owned();
-    }
-    if let Some(n) = pdb.filter(|s| !s.is_empty()) {
-        return n.to_owned();
-    }
-    format!("sub_{addr:X}")
-}
+/// Живёт в `vect-db` рядом со свёрткой имён ([`vect_db::fold_names`]), общей
+/// для CLI и сервера.
+pub use vect_db::folded_function_name;
 
 /// Текст `functions` с именами: адрес и имя, когда проект открыт.
 pub fn functions_named(path: &str, bits: u32, base: u64, found: &[(u64, String)]) -> String {
@@ -592,22 +578,39 @@ fn block_start(h: &HighFunc, id: BlockId) -> u64 {
     h.blocks.iter().find(|b| b.id == id).map(|b| b.start).unwrap_or(0)
 }
 
+/// Глубже этого печать дерева выражений или регионов не спускается —
+/// ставит `…`. Деревья строит декомпилятор с бюджетом, но печать не должна
+/// зависеть от того, что бюджет соблюдён: рекурсия без предела на
+/// вырожденном дереве — переполнение стека потока, то есть смерть процесса.
+pub const MAX_PRINT_DEPTH: usize = 256;
+
+/// Знак обрезанного по [`MAX_PRINT_DEPTH`] поддерева.
+const ELIDED: &str = "…";
+
 fn expr_text(h: &HighFunc, e: ExprId, paren: bool) -> String {
+    expr_text_at(h, e, paren, 0)
+}
+
+fn expr_text_at(h: &HighFunc, e: ExprId, paren: bool, depth: usize) -> String {
+    if depth > MAX_PRINT_DEPTH {
+        return ELIDED.to_owned();
+    }
     match h.expr(e) {
         ExprKind::Const { value, size } => format!("{value}:{size}"),
         ExprKind::Var(id) => h.vars[id.index()].name.clone(),
         ExprKind::Load { addr, size, .. } => {
-            let t = format!("[{}]:{size}", expr_text(h, *addr, false));
+            let t = format!("[{}]:{size}", expr_text_at(h, *addr, false, depth + 1));
             if paren { format!("({t})") } else { t }
         }
         ExprKind::Op { code, args, size } => {
-            let t = op_text(h, *code, args, *size);
+            let t = op_text(h, *code, args, *size, depth + 1);
             if paren { format!("({t})") } else { t }
         }
     }
 }
 
-fn op_text(h: &HighFunc, code: OpCode, args: &[ExprId], size: u16) -> String {
+fn op_text(h: &HighFunc, code: OpCode, args: &[ExprId], size: u16, depth: usize) -> String {
+    let expr_text = |h: &HighFunc, e: ExprId, paren: bool| expr_text_at(h, e, paren, depth);
     let a = |i: usize, paren: bool| {
         args.get(i).map(|e| expr_text(h, *e, paren)).unwrap_or_else(|| "?".to_owned())
     };
@@ -783,9 +786,12 @@ fn leaf_stmts(h: &HighFunc, id: vect_ir::BlockId) -> Vec<&Stmt> {
         .unwrap_or_default()
 }
 
-fn is_simple(st: &Structured, h: &HighFunc, id: RegionId) -> bool {
+fn is_simple(st: &Structured, h: &HighFunc, id: RegionId, depth: usize) -> bool {
+    if depth > MAX_PRINT_DEPTH {
+        return true;
+    }
     match st.region(id) {
-        Region::Seq(xs) if xs.len() == 1 => is_simple(st, h, xs[0]),
+        Region::Seq(xs) if xs.len() == 1 => is_simple(st, h, xs[0], depth + 1),
         Region::Return { .. }
         | Region::Break
         | Region::Continue
@@ -796,9 +802,12 @@ fn is_simple(st: &Structured, h: &HighFunc, id: RegionId) -> bool {
     }
 }
 
-fn region_inline(st: &Structured, h: &HighFunc, id: RegionId) -> String {
+fn region_inline(st: &Structured, h: &HighFunc, id: RegionId, depth: usize) -> String {
+    if depth > MAX_PRINT_DEPTH {
+        return ELIDED.to_owned();
+    }
     match st.region(id) {
-        Region::Seq(xs) if xs.len() == 1 => region_inline(st, h, xs[0]),
+        Region::Seq(xs) if xs.len() == 1 => region_inline(st, h, xs[0], depth + 1),
         Region::Return { val } => match val {
             Some(e) => format!("return {}", expr_text(h, *e, false)),
             None => "return".to_owned(),
@@ -809,7 +818,9 @@ fn region_inline(st: &Structured, h: &HighFunc, id: RegionId) -> String {
         Region::Leaf(bid) => match leaf_stmts(h, *bid).as_slice() {
             [] => "leaf".to_owned(),
             [s] => high_stmt(h, s),
-            _ => unreachable!("compound leaf is not inline"),
+            // `is_simple` сюда составной лист не пускает; на всякий случай —
+            // первая строка, не паника.
+            [s, ..] => high_stmt(h, s),
         },
         Region::Opaque { reason, .. } => format!("opaque {reason:?}"),
         other => structure_region(h, other),
@@ -824,17 +835,45 @@ fn switch_arm(arm: &SwitchArm) -> String {
     }
 }
 
-fn arm_block(st: &Structured, h: &HighFunc, label: &str, body: RegionId, indent: usize) -> String {
-    let pad = " ".repeat(indent);
-    if is_simple(st, h, body) {
-        format!("{pad}{label}: {}\n", region_inline(st, h, body))
+fn arm_block(
+    st: &Structured,
+    h: &HighFunc,
+    label: &str,
+    body: RegionId,
+    indent: usize,
+    depth: usize,
+) -> String {
+    let pad = " ".repeat(indent.min(2 * MAX_PRINT_DEPTH));
+    if is_simple(st, h, body, depth) {
+        format!("{pad}{label}: {}\n", region_inline(st, h, body, depth))
     } else {
-        format!("{pad}{label}:\n{}", region_text(st, h, body, indent + 2))
+        format!("{pad}{label}:\n{}", region_text_at(st, h, body, indent + 2, depth + 1))
     }
 }
 
 fn region_text(st: &Structured, h: &HighFunc, id: RegionId, indent: usize) -> String {
-    let pad = " ".repeat(indent);
+    region_text_at(st, h, id, indent, 0)
+}
+
+fn region_text_at(
+    st: &Structured,
+    h: &HighFunc,
+    id: RegionId,
+    indent: usize,
+    depth: usize,
+) -> String {
+    // Отступ растёт с глубиной, но не шире предела: вложенность в сотни
+    // уровней иначе дала бы строки из килобайтов пробелов.
+    let pad = " ".repeat(indent.min(2 * MAX_PRINT_DEPTH));
+    if depth > MAX_PRINT_DEPTH {
+        return format!("{pad}{ELIDED}\n");
+    }
+    let region_text = |st: &Structured, h: &HighFunc, id: RegionId, indent: usize| {
+        region_text_at(st, h, id, indent, depth + 1)
+    };
+    let arm_block = |st: &Structured, h: &HighFunc, label: &str, body: RegionId, indent: usize| {
+        arm_block(st, h, label, body, indent, depth + 1)
+    };
     match st.region(id) {
         Region::Seq(xs) if xs.len() == 1 => region_text(st, h, xs[0], indent),
         Region::Seq(xs) => {
