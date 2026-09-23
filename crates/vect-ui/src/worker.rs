@@ -1357,6 +1357,12 @@ fn handle_job(
         }
         Job::Xrefs { image_id, addr, names } => {
             let (to, from) = match slot_for(opened, image_id, msgs.epoch) {
+                // UI-C-13: до конца discovery `functions_of` блокировал бы
+                // поток пула на минуты — отвечаем сразу пустым.
+                Some(slot) if !slot.functions_final.load(Ordering::Relaxed) => {
+                    tracing::debug!(image_id, addr, "xrefs: discovery still running");
+                    (Vec::new(), Vec::new())
+                }
                 Some(slot) => xrefs_of(&slot, addr, &names),
                 None => {
                     tracing::debug!(image_id, addr, "xrefs: image is not loaded");
@@ -3610,6 +3616,44 @@ mod tests {
             popped.iter().any(|j| matches!(j, Job::CloseImage { image_id: 1 })),
             "CloseImage itself remains in the queue for the worker"
         );
+    }
+
+    /// UI-C-14: закрытие вкладки с эпохой выпалывает **все** её задания в
+    /// очереди и отменяет бегущие; вкладка с тем же id под новой эпохой
+    /// свои задания сохраняет.
+    #[test]
+    fn close_image_with_an_epoch_purges_that_tabs_jobs_only() {
+        let (tx, _rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        let load = |id| Job::LoadFunctions {
+            image_id: id,
+            path: PathBuf::from("x.exe"),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: None,
+        };
+        inbox.push_tagged(5, load(1));
+        inbox.push_tagged(5, Job::LoadStrings { image_id: 1 });
+        inbox.push_tagged(5, light_snapshot_of(1, 0x10, false));
+        inbox.push_tagged(6, load(1));
+        inbox.push_tagged(6, light_snapshot_of(1, 0x20, true));
+        inbox.push_tagged(5, Job::CloseImage { image_id: 1 });
+        assert!(inbox.is_cancelled(5));
+        assert!(!inbox.is_cancelled(6));
+        assert!(!inbox.is_cancelled(0), "untagged work is never cancelled");
+        let mut q = inbox.q.lock().expect("inbox");
+        let left: Vec<(u64, &'static str)> = std::iter::from_fn(|| q.pop_tagged())
+            .map(|(e, j)| {
+                let kind = match j {
+                    Job::LoadFunctions { .. } => "load",
+                    Job::CloseImage { .. } => "close",
+                    Job::Snapshot { .. } => "snap",
+                    _ => "other",
+                };
+                (e, kind)
+            })
+            .collect();
+        assert_eq!(left, vec![(6, "load"), (5, "close"), (6, "snap")]);
     }
 
     fn recv_timeout(worker: &Worker, timeout: Duration) -> Option<Msg> {

@@ -394,6 +394,8 @@ pub enum Key {
     SaveNotReady,
     /// Хаб проекта: список образов читается писателем проекта (UI-X-1).
     HubSamplesLoading,
+    /// Статус (UI-C-13): `X` до конца discovery — входящие перекрёстки ждут финального списка функций.
+    StatusXrefsWaitDiscovery,
 }
 
 impl Key {
@@ -658,6 +660,7 @@ impl Key {
         Self::SeedsUnreadable,
         Self::SaveNotReady,
         Self::HubSamplesLoading,
+        Self::StatusXrefsWaitDiscovery,
     ];
 
     /// `(ru, en)` pair so a missing translation is a compile error.
@@ -1053,6 +1056,10 @@ impl Key {
                 "Functions are still loading — nothing to save yet",
             ),
             Self::HubSamplesLoading => ("Чтение проекта…", "Reading the project…"),
+            Self::StatusXrefsWaitDiscovery => (
+                "Перекрёстные ссылки — после поиска функций",
+                "Cross-references are available once function discovery finishes",
+            ),
         }
     }
 
@@ -1107,7 +1114,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 258);
+        assert_eq!(Key::ALL.len(), 259);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

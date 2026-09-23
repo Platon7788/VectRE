@@ -2042,6 +2042,9 @@ impl App {
             Some(crate::view::ViewStatus::RenameLabelUnsupported) => {
                 parts.push(self.locale().t(Key::StatusRenameLabelUnsupported).to_string());
             }
+            Some(crate::view::ViewStatus::XrefsWaitDiscovery) => {
+                parts.push(self.locale().t(Key::StatusXrefsWaitDiscovery).to_string());
+            }
             None => {}
         }
         if let Some(path) = self.view.project_path() {
@@ -2344,6 +2347,8 @@ impl App {
         // сбросить, иначе `Job::Snapshot` / `ListingChunk` дальше по
         // сессии передадут воркеру карту без нового sub_ADDR.
         self.invalidate_names_arc(image_id);
+        // UI-V-10: листинг под адресом пересобирается с новым именем.
+        self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
         self.send_job(Job::MakeFunction { project, image_id, rva });
     }
 
@@ -2354,6 +2359,7 @@ impl App {
         let addr = base.saturating_add(rva);
         if self.view.remove_user_function_row(image_id, addr) {
             self.invalidate_names_arc(image_id);
+            self.refresh_chunk(image_id, ListingDoc::chunk_key(addr));
         }
     }
 
@@ -3532,6 +3538,13 @@ impl App {
                         current,
                         "stale snapshot from prior open dropped"
                     );
+                    // UI-V-9: флаг «ждём full» этого слота принадлежал
+                    // отброшенному ответу — иначе функция навсегда
+                    // осталась бы на light-снимке.
+                    if !snap.light {
+                        self.view.clear_full_upgrade_pending(image_id, rva);
+                        self.view.clear_snapshot_if_loading(image_id, rva);
+                    }
                     return;
                 }
                 // A finished snapshot is valid for its (image_id, rva) whoever asked
@@ -5742,6 +5755,23 @@ mod tests {
         assert_eq!(name_of(&app, 0x1000), "sub_14001000");
     }
 
+    /// UI-C-13: `X` до конца discovery не шлёт задание (оно заняло бы
+    /// поток пула на минуты), а объясняет в статусе.
+    #[test]
+    fn xrefs_wait_for_the_final_function_list() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let id = crate::SCRATCH_IMAGE_ID;
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.set_functions_partial(id, six_rows());
+        app.request_xrefs(id, 0x1400_1000);
+        assert!(app.xrefs_requested.is_empty(), "no job while discovery runs");
+        assert_eq!(app.view.status(), Some(crate::view::ViewStatus::XrefsWaitDiscovery));
+        app.view.set_functions(id, six_rows(), None);
+        app.request_xrefs(id, 0x1400_1000);
+        assert!(app.xrefs_requested.contains(&(id, 0x1400_1000)));
+    }
+
     /// UI-X-1 / UI-C-16: хаб и выбор образа не открывают `.vectre` на
     /// UI-потоке — список просит писатель, выбор ждёт ответа.
     #[test]
@@ -7287,6 +7317,27 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].addr, 0x1400_2000);
         assert_eq!(rows[0].rva, 0x2000);
+    }
+
+    /// UI-V-10: «Make function» и её откат пересобирают чанк листинга.
+    #[test]
+    fn make_function_here_and_its_rollback_refresh_the_listing_chunk() {
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = app_with_exec_section();
+        app.view.set_project(PathBuf::from("t.vectre"), Vec::new());
+        app.analysis_unlocked.insert(id);
+        app.view.mark_slot_open(id);
+        app.ensure_doc(id);
+        let key = ListingDoc::chunk_key(0x1400_2000);
+        app.make_function_here(id, 0x1400_2000);
+        assert!(app.doc_requested.contains(&(id, key)), "the chunk is asked again");
+        app.doc_requested.clear();
+        app.handle_msg(Msg::UserFunctionAdded {
+            image_id: id,
+            rva: 0x2000,
+            result: Err("x".into()),
+        });
+        assert!(app.doc_requested.contains(&(id, key)), "the rollback refreshes it too");
     }
 
     #[test]

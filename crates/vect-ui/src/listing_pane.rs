@@ -256,7 +256,7 @@ impl App {
 
     /// Пересчитать чанк заново (комментарий изменился): старые строки
     /// остаются на экране, пока не придёт замена.
-    fn refresh_chunk(&mut self, image_id: u64, key: u64) {
+    pub(crate) fn refresh_chunk(&mut self, image_id: u64, key: u64) {
         self.doc_requested.remove(&(image_id, key));
         self.request_chunks(image_id, &[key]);
     }
@@ -284,6 +284,14 @@ impl App {
     /// адрес; ответ ложится в кэш образа и в открытую панель.
     pub(crate) fn request_xrefs(&mut self, image_id: u64, addr: u64) {
         if self.xrefs.get(&image_id).is_some_and(|m| m.contains_key(&addr)) {
+            return;
+        }
+        // UI-C-13 (аудит 2026-09-23): перекрёстки строятся по списку
+        // функций; пока discovery идёт, `functions_of` на воркере ждал бы
+        // её минуты, занимая поток пула. Панель покажет то, что виджет
+        // собрал сам по токенам, а статус — почему нет входящих.
+        if !self.view.functions_final(image_id) {
+            self.view.set_status(Some(ViewStatus::XrefsWaitDiscovery));
             return;
         }
         if !self.xrefs_requested.insert((image_id, addr)) {
