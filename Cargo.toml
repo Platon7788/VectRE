@@ -123,7 +123,7 @@ proptest   = { version = "1.11", default-features = false, features = ["std", "b
 pdb2       = "0.10.2"
 sha2       = "0.11"
 # Разбор COFF `.obj` в оракуле 3 (B4): секции, relocs, нулевой хвост VirtualSize.
-object     = "0.36"
+object     = "0.40"
 egg        = "0.11"
 petgraph   = "0.8.3"
 

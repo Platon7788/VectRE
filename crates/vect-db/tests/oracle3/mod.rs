@@ -384,7 +384,6 @@ fn is_loadable(kind: SectionKind) -> bool {
             | SectionKind::ReadOnlyString
             | SectionKind::UninitializedData
             | SectionKind::Tls
-            | SectionKind::Common
     )
 }
 
