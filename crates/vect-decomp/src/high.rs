@@ -25,7 +25,7 @@ use crate::budget::{Budget, Meter};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::frame::{Frame, Rel, SlotKind};
 use crate::signature::{
-    Confidence, ParamLoc, Signature, ValueKind, caller_site, reaching_versions,
+    Confidence, ParamLoc, Signature, SiteCtx, ValueKind, caller_site_in, reaching_in,
 };
 
 /// Индекс выражения в [`HighFunc::exprs`].
@@ -184,6 +184,18 @@ impl HighFunc {
     /// Паникует, если `id` получен от другой функции.
     pub fn expr(&self, id: ExprId) -> &ExprKind {
         &self.exprs[id.index()]
+    }
+
+    /// Блок по идентификатору. Построитель кладёт блоки в порядке их
+    /// [`BlockId`], и `blocks[id.index()]` — прямое попадание; иначе (блоки,
+    /// добавленные деобфускатором, ручной High) — поиск. Тот же ответ, что
+    /// у поиска первого блока с этим `id`, но без прохода по всем блокам на
+    /// каждый вопрос (DEC-8/DEC-15).
+    pub fn block(&self, id: BlockId) -> Option<&HighBlock> {
+        match self.blocks.get(id.index()) {
+            Some(b) if b.id == id => Some(b),
+            _ => self.blocks.iter().find(|b| b.id == id),
+        }
     }
 
     /// Положить узел в арену и вернуть его идентификатор.
@@ -401,6 +413,11 @@ struct Builder<'a> {
     /// свёрнутый xmm всё равно пишут слот, даже если `Location` — Scratch.
     live_out_reg: Vec<Option<u64>>,
     diagnostics: Vec<Diagnostic>,
+    /// Карты вызовов функции — один раз (DEC-6).
+    sites: SiteCtx,
+    /// Определяющая операция каждого значения — `(блок, операция)`, первая
+    /// по порядку (DEC-5: раньше поиск по всем операциям на значение).
+    defs: Vec<Option<(u32, u32)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -437,7 +454,14 @@ impl<'a> Builder<'a> {
             phi_reg: phi_reg_slots(ssa),
             live_out_reg: live_out_reg_slots(ssa),
             diagnostics: Vec::new(),
+            sites: SiteCtx::new(ssa),
+            defs: first_defs(ssa),
         }
+    }
+
+    fn def_op(&self, index: usize) -> Option<&'a SsaOp> {
+        let (bi, oi) = (*self.defs.get(index)?)?;
+        self.ssa.blocks.get(bi as usize)?.ops.get(oi as usize)
     }
 
     fn intern(&mut self, kind: ExprKind) -> ExprId {
@@ -527,21 +551,20 @@ impl<'a> Builder<'a> {
     }
 
     fn load_frame_offset(&self, index: usize) -> Option<i64> {
-        for b in &self.ssa.blocks {
-            for op in &b.ops {
-                if op.output.map(|o| o.index()) != Some(index) || op.code != OpCode::Load {
-                    continue;
-                }
-                return match op.inputs.first() {
-                    Some(Operand::Value(v)) => match self.frame.rel.get(v.index()) {
-                        Some(Rel::Known(k)) => Some(*k),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-            }
+        // Первая операция, чей выход — это значение, и она `Load`. Выход
+        // SSA-значения определяет одна операция, поэтому первое определение
+        // — то же, что искал прежний перебор.
+        let op = self.def_op(index)?;
+        if op.code != OpCode::Load {
+            return None;
         }
-        None
+        match op.inputs.first() {
+            Some(Operand::Value(v)) => match self.frame.rel.get(v.index()) {
+                Some(Rel::Known(k)) => Some(*k),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn is_named_frame_slot(&self, offset: i64) -> bool {
@@ -586,7 +609,7 @@ impl<'a> Builder<'a> {
     }
 
     fn build(&mut self) {
-        let uses = collect_uses(self.ssa, self.frame, self.abi, self.callees);
+        let uses = collect_uses(self.ssa, self.frame, self.abi, self.callees, &self.sites);
         let live_out = live_out_values(self.ssa);
         self.can_fold = decide_fold(self.ssa, self.frame, &uses);
 
@@ -599,7 +622,7 @@ impl<'a> Builder<'a> {
                     !self.can_fold[i]
                         || live_out[i]
                         || self.phi_reg[i].is_some()
-                        || keep_folded_slot_write(self.ssa, i)
+                        || self.def_op(i).is_some_and(|op| keep_folded_assign(self.ssa, op, i))
                 }
             };
             if !need {
@@ -740,7 +763,7 @@ impl<'a> Builder<'a> {
                 None => CallTarget::Direct(0),
             }
         };
-        let places = arg_places(self.ssa, self.frame, self.abi, self.callees, op);
+        let places = arg_places(self.ssa, self.frame, self.abi, self.callees, op, &self.sites);
         let args: Vec<ExprId> = places.iter().map(|p| self.intern_place(bi, oi, *p)).collect();
         // Регистр аргумента жив на вызове: SSA пишет слот, даже если дерево
         // подставили в Call.args. Без Assign rdx = n-1 в ackermann не пишется.
@@ -771,7 +794,7 @@ impl<'a> Builder<'a> {
     }
 
     fn intern_place(&mut self, bi: usize, oi: usize, place: ArgPlace) -> ExprId {
-        match operand_at_place(self.ssa, self.frame, bi, oi, place) {
+        match operand_at_place(self.ssa, self.frame, bi, oi, place, &self.sites) {
             Some(op) => self.intern_operand(&op),
             None => self.intern(ExprKind::Const { value: 0, size: self.abi.ptr }),
         }
@@ -786,7 +809,7 @@ impl<'a> Builder<'a> {
             ValueKind::Int => self.abi.ret_int,
             ValueKind::Float => self.abi.ret_float?,
         };
-        let v = self.ssa.call_results().get(&op.addr).into_iter().flatten().copied().find(
+        let v = self.sites.calls.get(&op.addr).into_iter().flatten().copied().find(
             |&id| matches!(self.ssa.values[id.index()].location, Location::Slot(s) if s == slot),
         )?;
         Some(self.intern_var(v.index()))
@@ -907,6 +930,7 @@ fn collect_uses(
     frame: &Frame,
     abi: &Abi,
     callees: &[(u64, Signature)],
+    sites: &SiteCtx,
 ) -> Vec<UseSite> {
     let mut uses = vec![UseSite::None; ssa.values.len()];
     let add = |uses: &mut [UseSite], v: ValueId, block: usize, op: usize, phi: bool| {
@@ -928,8 +952,10 @@ fn collect_uses(
                 }
             }
             if matches!(op.code, OpCode::Call | OpCode::CallInd) {
-                for place in arg_places(ssa, frame, abi, callees, op) {
-                    if let Some(Operand::Value(v)) = operand_at_place(ssa, frame, bi, oi, place) {
+                for place in arg_places(ssa, frame, abi, callees, op, sites) {
+                    if let Some(Operand::Value(v)) =
+                        operand_at_place(ssa, frame, bi, oi, place, sites)
+                    {
                         add(&mut uses, v, bi, oi, false);
                     }
                 }
@@ -989,12 +1015,19 @@ fn keep_folded_assign(ssa: &SsaFunc, op: &SsaOp, index: usize) -> bool {
     }
 }
 
-fn keep_folded_slot_write(ssa: &SsaFunc, index: usize) -> bool {
-    ssa.blocks.iter().any(|b| {
-        b.ops.iter().any(|op| {
-            op.output.map(|o| o.index()) == Some(index) && keep_folded_assign(ssa, op, index)
-        })
-    })
+/// Первое определение каждого значения — `(блок, операция)`.
+fn first_defs(ssa: &SsaFunc) -> Vec<Option<(u32, u32)>> {
+    let mut defs = vec![None; ssa.values.len()];
+    for (bi, b) in ssa.blocks.iter().enumerate() {
+        for (oi, op) in b.ops.iter().enumerate() {
+            if let Some(slot) = op.output.and_then(|o| defs.get_mut(o.index()))
+                && slot.is_none()
+            {
+                *slot = Some((bi as u32, oi as u32));
+            }
+        }
+    }
+    defs
 }
 
 fn writes_register_slot(ssa: &SsaFunc, index: usize, slot: u64) -> bool {
@@ -1130,6 +1163,7 @@ fn arg_places(
     abi: &Abi,
     callees: &[(u64, Signature)],
     op: &SsaOp,
+    sites: &SiteCtx,
 ) -> Vec<ArgPlace> {
     let target = match (op.code, op.inputs.first()) {
         (OpCode::Call, Some(Operand::Const { value, .. })) => Some(*value),
@@ -1140,7 +1174,7 @@ fn arg_places(
     {
         return sig.params.iter().map(|p| place_from_loc(frame, abi, op.addr, p.loc)).collect();
     }
-    let Some(site) = caller_site(ssa, frame, abi, op.addr) else {
+    let Some(site) = caller_site_in(sites, ssa, frame, abi, op.addr) else {
         return Vec::new();
     };
     site.placed.iter().map(|&(i, kind)| place_from_placed(frame, abi, op.addr, i, kind)).collect()
@@ -1184,11 +1218,13 @@ fn operand_at_place(
     bi: usize,
     oi: usize,
     place: ArgPlace,
+    sites: &SiteCtx,
 ) -> Option<Operand> {
     match place {
-        ArgPlace::Reg(slot) => {
-            reaching_versions(ssa, ssa.blocks[bi].id, oi, slot).first().copied().map(Operand::Value)
-        }
+        ArgPlace::Reg(slot) => reaching_in(sites, ssa, ssa.blocks[bi].id, oi, slot)
+            .first()
+            .copied()
+            .map(Operand::Value),
         ArgPlace::Frame { offset } => stored_at(ssa, frame, bi, oi, offset),
         ArgPlace::Unknown => None,
     }

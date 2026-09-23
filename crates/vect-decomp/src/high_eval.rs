@@ -547,6 +547,6 @@ fn var_size(hint: &TypeHint) -> u16 {
 /// Синтетический вход SSA: тот же адрес, что у настоящего, пустой, в `entry`.
 fn synthetic_entry(high: &HighFunc) -> Option<BlockId> {
     let id = high.entry?;
-    let start = high.blocks.iter().find(|b| b.id == id)?.start;
+    let start = high.block(id)?.start;
     high.blocks.iter().any(|b| b.id != id && b.start == start).then_some(id)
 }

@@ -127,7 +127,7 @@ pub fn stmt_coverage(high: &HighFunc, st: &Structured) -> Result<(), String> {
     for r in &st.regions {
         match r {
             Region::Leaf(id) => {
-                if let Some(b) = high.blocks.iter().find(|b| b.id == *id) {
+                if let Some(b) = high.block(*id) {
                     for (si, s) in b.stmts.iter().enumerate() {
                         if is_terminator(s) {
                             continue;
@@ -150,7 +150,7 @@ pub fn stmt_coverage(high: &HighFunc, st: &Structured) -> Result<(), String> {
                     if st.regions.iter().any(|r| matches!(r, Region::Leaf(x) if x == id)) {
                         continue;
                     }
-                    if let Some(b) = high.blocks.iter().find(|b| b.id == *id) {
+                    if let Some(b) = high.block(*id) {
                         for (si, s) in b.stmts.iter().enumerate() {
                             if is_terminator(s) {
                                 continue;
@@ -231,7 +231,7 @@ fn has_non_terminal(block: &HighBlock) -> bool {
 }
 
 fn is_skippable(high: &HighFunc, id: BlockId) -> bool {
-    let Some(b) = high.blocks.iter().find(|b| b.id == id) else {
+    let Some(b) = high.block(id) else {
         return false;
     };
     if has_non_terminal(b) {
@@ -251,7 +251,7 @@ fn is_skippable(high: &HighFunc, id: BlockId) -> bool {
 }
 
 fn uncond_target(high: &HighFunc, id: BlockId) -> Option<BlockId> {
-    let b = high.blocks.iter().find(|b| b.id == id)?;
+    let b = high.block(id)?;
     match terminator(b) {
         Some(Stmt::Branch { cond: None, taken, leave: None, .. }) => Some(*taken),
         Some(Stmt::Branch { cond: Some(c), taken, fall, leave: None, .. }) => {
@@ -277,7 +277,7 @@ fn follow(high: &HighFunc, mut id: BlockId) -> BlockId {
 }
 
 fn live_succs(high: &HighFunc, id: BlockId) -> Vec<BlockId> {
-    let Some(b) = high.blocks.iter().find(|b| b.id == id) else {
+    let Some(b) = high.block(id) else {
         return Vec::new();
     };
     let raw = match terminator(b) {
@@ -566,6 +566,8 @@ struct Builder<'a> {
     depth_capped: bool,
     /// Определения переменных — лениво, только для вопросов диспетчера.
     var_defs: std::cell::OnceCell<VarDefs>,
+    /// Индекс SSA для чтения таблиц `switch` — лениво.
+    ssa_view: std::cell::OnceCell<SsaView<'a>>,
 }
 
 impl<'a> Builder<'a> {
@@ -611,6 +613,7 @@ impl<'a> Builder<'a> {
             depth: 0,
             depth_capped: false,
             var_defs: std::cell::OnceCell::new(),
+            ssa_view: std::cell::OnceCell::new(),
         }
     }
 
@@ -1412,10 +1415,17 @@ impl<'a> Builder<'a> {
         };
         let (default, table_blk) = if out_is_taken { (taken, fall) } else { (fall, taken) };
         let table_start = self.block(table_blk).start;
-        let ssa_blk = ssa.blocks.iter().find(|b| b.start == table_start)?;
-        let fn_lo = ssa.entry_addr;
-        let fn_hi = ssa.end;
-        let slots = read_jump_table(ssa, code, ssa_blk, nslots, fn_lo, fn_hi)?;
+        let view = self.ssa_view(ssa);
+        let ssa_blk = view.block_at(table_start)?;
+        let slots = read_jump_table(view, code, ssa_blk, nslots)?;
+        // DEC-17: граница таблицы доказана сравнением, но само сравнение
+        // может быть неверно прочитано (или таблица — чужие данные): первая
+        // цель вне исполняемой секции обрывает таблицу — дальше не адреса.
+        // Диапазон функции как граница не годится: тела `case`, до которых
+        // CFG не дошёл (переход по `BranchInd` он не прослеживает), лежат вне
+        // её блоков законно.
+        let slots: Vec<(i64, u64)> =
+            slots.into_iter().take_while(|&(_, addr)| code.is_executable(addr)).collect();
         if slots.len() < 2 {
             return None;
         }
@@ -2111,6 +2121,10 @@ impl<'a> Builder<'a> {
         assigned_const(self.high, self.defs(), v, 0)
     }
 
+    fn ssa_view(&self, ssa: &'a SsaFunc) -> &SsaView<'a> {
+        self.ssa_view.get_or_init(|| SsaView::new(ssa))
+    }
+
     fn defs(&self) -> &VarDefs {
         self.var_defs.get_or_init(|| VarDefs::new(self.high))
     }
@@ -2618,13 +2632,45 @@ fn read_u64(code: &dyn vect_analysis::CodeSource, addr: u64) -> Option<u64> {
     Some(u64::from_le_bytes(a))
 }
 
-fn ssa_def(ssa: &SsaFunc, v: ValueId) -> Option<&SsaOp> {
-    ssa.blocks.iter().flat_map(|b| b.ops.iter()).find(|op| op.output == Some(v))
+/// SSA для чтения таблиц `switch`: определение значения и блок по началу —
+/// индексом, а не поиском по всем операциям на каждый шаг (DEC-2).
+struct SsaView<'a> {
+    f: &'a SsaFunc,
+    defs: Vec<Option<(u32, u32)>>,
+    by_start: FxHashMap<u64, usize>,
 }
 
-fn skip_copy(ssa: &SsaFunc, mut v: ValueId) -> ValueId {
+impl<'a> SsaView<'a> {
+    fn new(f: &'a SsaFunc) -> Self {
+        let mut defs = vec![None; f.values.len()];
+        let mut by_start = FxHashMap::default();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            by_start.entry(b.start).or_insert(bi);
+            for (oi, op) in b.ops.iter().enumerate() {
+                if let Some(slot) = op.output.and_then(|o| defs.get_mut(o.index())) {
+                    // Первое определение, как у прежнего поиска `find`.
+                    if slot.is_none() {
+                        *slot = Some((bi as u32, oi as u32));
+                    }
+                }
+            }
+        }
+        SsaView { f, defs, by_start }
+    }
+
+    fn def(&self, v: ValueId) -> Option<&'a SsaOp> {
+        let (bi, oi) = (*self.defs.get(v.index())?)?;
+        self.f.blocks.get(bi as usize)?.ops.get(oi as usize)
+    }
+
+    fn block_at(&self, start: u64) -> Option<&'a vect_ir::SsaBlock> {
+        self.by_start.get(&start).and_then(|&i| self.f.blocks.get(i))
+    }
+}
+
+fn skip_copy(ssa: &SsaView, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
-        let Some(op) = ssa_def(ssa, v) else { break };
+        let Some(op) = ssa.def(v) else { break };
         if op.code != OpCode::Copy {
             break;
         }
@@ -2636,67 +2682,74 @@ fn skip_copy(ssa: &SsaFunc, mut v: ValueId) -> ValueId {
     v
 }
 
-fn operand_const(ssa: &SsaFunc, op: &Operand) -> Option<u64> {
-    match *op {
-        Operand::Const { value, .. } => Some(value),
-        Operand::Value(v) => {
-            let v = skip_copy(ssa, v);
-            let d = ssa_def(ssa, v)?;
-            if d.code == OpCode::Copy { operand_const(ssa, d.inputs.first()?) } else { None }
+fn operand_const(ssa: &SsaView, op: &Operand) -> Option<u64> {
+    // Цепочка `Copy` — петлёй: рекурсия шла бы на глубину цепочки / 8.
+    let mut op = *op;
+    for _ in 0..MAX_PEEL_CHAIN {
+        match op {
+            Operand::Const { value, .. } => return Some(value),
+            Operand::Value(v) => {
+                let v = skip_copy(ssa, v);
+                let d = ssa.def(v)?;
+                if d.code != OpCode::Copy {
+                    return None;
+                }
+                op = *d.inputs.first()?;
+            }
         }
     }
+    None
+}
+
+/// Сколько узлов вправе обойти один [`flatten_value`] и на какую глубину.
+/// Обход рекурсивен по двум входам `IntAdd`/`IntSub`: DAG из общих
+/// подвыражений без предела — экспонента, длинная цепочка — стек (DEC-2).
+/// Исчерпание оставляет значение термом — адрес таблицы тогда не сходится,
+/// и `switch` не собирается: осторожный ответ.
+struct FlatBudget {
+    nodes: u32,
+    depth: u32,
+}
+
+const FLAT_NODES: u32 = 256;
+const FLAT_DEPTH: u32 = 64;
+
+fn flatten(ssa: &SsaView, v: ValueId, terms: &mut Vec<(ValueId, i64)>, k: &mut i64) {
+    let mut budget = FlatBudget { nodes: FLAT_NODES, depth: 0 };
+    flatten_value(ssa, v, 1, terms, k, &mut budget);
 }
 
 fn flatten_term(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     op: &Operand,
     coeff: i64,
     terms: &mut Vec<(ValueId, i64)>,
     k: &mut i64,
+    budget: &mut FlatBudget,
 ) {
     match *op {
         Operand::Const { value, .. } => *k = k.saturating_add(coeff.saturating_mul(value as i64)),
-        Operand::Value(v) => flatten_value(ssa, v, coeff, terms, k),
+        Operand::Value(v) => flatten_value(ssa, v, coeff, terms, k, budget),
     }
 }
 
 fn flatten_value(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     v: ValueId,
     coeff: i64,
     terms: &mut Vec<(ValueId, i64)>,
     k: &mut i64,
+    budget: &mut FlatBudget,
 ) {
     let v = skip_copy(ssa, v);
-    if let Some(op) = ssa_def(ssa, v) {
-        match op.code {
-            OpCode::IntAdd if op.inputs.len() == 2 => {
-                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
-                flatten_term(ssa, &op.inputs[1], coeff, terms, k);
-                return;
-            }
-            OpCode::IntSub if op.inputs.len() == 2 => {
-                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
-                flatten_term(ssa, &op.inputs[1], -coeff, terms, k);
-                return;
-            }
-            OpCode::IntMult if op.inputs.len() == 2 => {
-                if let Some(c) = operand_const(ssa, &op.inputs[1]) {
-                    flatten_term(ssa, &op.inputs[0], coeff.saturating_mul(c as i64), terms, k);
-                    return;
-                }
-                if let Some(c) = operand_const(ssa, &op.inputs[0]) {
-                    flatten_term(ssa, &op.inputs[1], coeff.saturating_mul(c as i64), terms, k);
-                    return;
-                }
-            }
-            OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy
-                if !op.inputs.is_empty() =>
-            {
-                flatten_term(ssa, &op.inputs[0], coeff, terms, k);
-                return;
-            }
-            _ => {}
+    let open = budget.nodes > 0 && budget.depth < FLAT_DEPTH;
+    if open && let Some(op) = ssa.def(v) {
+        budget.nodes -= 1;
+        budget.depth += 1;
+        let done = flatten_op(ssa, op, coeff, terms, k, budget);
+        budget.depth -= 1;
+        if done {
+            return;
         }
     }
     if let Some(t) = terms.iter_mut().find(|(id, _)| *id == v) {
@@ -2706,10 +2759,51 @@ fn flatten_value(
     }
 }
 
-fn as_load(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u16)> {
+/// Разложить операцию `op`; `false` — не линейная, значение остаётся термом.
+fn flatten_op(
+    ssa: &SsaView,
+    op: &SsaOp,
+    coeff: i64,
+    terms: &mut Vec<(ValueId, i64)>,
+    k: &mut i64,
+    budget: &mut FlatBudget,
+) -> bool {
+    match op.code {
+        OpCode::IntAdd if op.inputs.len() == 2 => {
+            flatten_term(ssa, &op.inputs[0], coeff, terms, k, budget);
+            flatten_term(ssa, &op.inputs[1], coeff, terms, k, budget);
+            true
+        }
+        OpCode::IntSub if op.inputs.len() == 2 => {
+            flatten_term(ssa, &op.inputs[0], coeff, terms, k, budget);
+            flatten_term(ssa, &op.inputs[1], -coeff, terms, k, budget);
+            true
+        }
+        OpCode::IntMult if op.inputs.len() == 2 => {
+            if let Some(c) = operand_const(ssa, &op.inputs[1]) {
+                flatten_term(ssa, &op.inputs[0], coeff.saturating_mul(c as i64), terms, k, budget);
+                return true;
+            }
+            if let Some(c) = operand_const(ssa, &op.inputs[0]) {
+                flatten_term(ssa, &op.inputs[1], coeff.saturating_mul(c as i64), terms, k, budget);
+                return true;
+            }
+            false
+        }
+        OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy
+            if !op.inputs.is_empty() =>
+        {
+            flatten_term(ssa, &op.inputs[0], coeff, terms, k, budget);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn as_load(ssa: &SsaView, v: ValueId) -> Option<(ValueId, u16)> {
     let mut v = skip_copy(ssa, v);
     for _ in 0..4 {
-        let Some(op) = ssa_def(ssa, v) else { break };
+        let Some(op) = ssa.def(v) else { break };
         if matches!(op.code, OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece | OpCode::Copy)
             && let Some(Operand::Value(u)) = op.inputs.first()
         {
@@ -2719,7 +2813,7 @@ fn as_load(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u16)> {
         if op.code == OpCode::Load
             && let Some(Operand::Value(addr)) = op.inputs.first()
         {
-            let size = ssa.values[op.output.unwrap_or(v).index()].size;
+            let size = ssa.f.values[op.output.unwrap_or(v).index()].size;
             return Some((skip_copy(ssa, *addr), size));
         }
         break;
@@ -2727,13 +2821,26 @@ fn as_load(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u16)> {
     None
 }
 
+/// Младшая половина регистра x86: `Piece(hi, lo)` → `lo` (32-битная запись
+/// в 64-битный слот), до четырёх раз.
+fn low_half(ssa: &SsaView, mut v: ValueId) -> ValueId {
+    for _ in 0..4 {
+        match ssa.def(v) {
+            Some(op) if op.code == OpCode::Piece => match op.inputs.get(1) {
+                Some(Operand::Value(lo)) => v = *lo,
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    v
+}
+
 fn read_jump_table(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     block: &vect_ir::SsaBlock,
     nslots: usize,
-    fn_lo: u64,
-    fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let op = block.ops.iter().rev().find(|o| o.code == OpCode::BranchInd)?;
     let target = match op.inputs.first()? {
@@ -2745,22 +2852,20 @@ fn read_jump_table(
         return None;
     }
     // x64 RVA: jmp base + load32(base + idx*4 + disp)
-    if let Some(slots) = table_rva(ssa, code, target, nslots, fn_lo, fn_hi) {
+    if let Some(slots) = table_rva(ssa, code, target, nslots) {
         return Some(slots);
     }
     // x86 abs: jmp [table + idx*4]
-    table_abs(ssa, code, target, nslots, fn_lo, fn_hi)
+    table_abs(ssa, code, target, nslots)
 }
 
 fn table_rva(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     target: ValueId,
     nslots: usize,
-    fn_lo: u64,
-    fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
-    let op = ssa_def(ssa, target)?;
+    let op = ssa.def(target)?;
     if op.code != OpCode::IntAdd || op.inputs.len() != 2 {
         return None;
     }
@@ -2774,27 +2879,25 @@ fn table_rva(
     let Operand::Value(lv) = *loaded else { return None };
     if let Some((addr, size)) = as_load(ssa, lv) {
         if size == 4 {
-            return read_rva_slots(ssa, code, addr, base, nslots, fn_lo, fn_hi);
+            return read_rva_slots(ssa, code, addr, base, nslots);
         }
         if size == 1 {
-            return two_level_table(ssa, code, addr, base, nslots, fn_lo, fn_hi);
+            return two_level_table(ssa, code, addr, base, nslots);
         }
     }
     None
 }
 
 fn read_rva_slots(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     addr: ValueId,
     image_base: u64,
     nslots: usize,
-    _fn_lo: u64,
-    _fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    flatten(ssa, addr, &mut terms, &mut k);
     // two-level: index term is itself a byte load
     if let Some(&(idx_v, scale)) = terms.iter().find(|(_, c)| *c != 0)
         && let Some((baddr, bsz)) = as_load(ssa, idx_v)
@@ -2824,22 +2927,20 @@ fn read_rva_slots(
 }
 
 fn two_level_table(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     addr: ValueId,
     image_base: u64,
     nslots: usize,
-    _fn_lo: u64,
-    _fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    flatten(ssa, addr, &mut terms, &mut k);
     two_level_from_loads(ssa, code, addr, image_base, k, nslots)
 }
 
 fn two_level_from_loads(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     byte_addr: ValueId,
     image_base: u64,
@@ -2848,7 +2949,7 @@ fn two_level_from_loads(
 ) -> Option<Vec<(i64, u64)>> {
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten_value(ssa, byte_addr, 1, &mut terms, &mut k);
+    flatten(ssa, byte_addr, &mut terms, &mut k);
     let byte_table = if k > 0 { k as u64 } else { image_base.wrapping_add(k as u64) };
     // rva table: image_base + rva_disp, or rva_disp already absolute
     let rva_table = if rva_disp >= 0 && (rva_disp as u64) < 0x1_0000_0000 {
@@ -2869,12 +2970,10 @@ fn two_level_from_loads(
 }
 
 fn table_abs(
-    ssa: &SsaFunc,
+    ssa: &SsaView,
     code: &dyn vect_analysis::CodeSource,
     target: ValueId,
     nslots: usize,
-    _fn_lo: u64,
-    _fn_hi: u64,
 ) -> Option<Vec<(i64, u64)>> {
     let (addr, size) = as_load(ssa, target)?;
     if size != 4 && size != 8 {
@@ -2882,12 +2981,39 @@ fn table_abs(
     }
     let mut terms = Vec::new();
     let mut k = 0i64;
-    flatten_value(ssa, addr, 1, &mut terms, &mut k);
+    flatten(ssa, addr, &mut terms, &mut k);
     let table = k as u64;
     let width = u64::from(size);
+    // Двухуровневая таблица x86 (`movzx eax, byte [eax + idx]; jmp [eax*4 +
+    // dest]`): индекс записи — байт из таблицы индексов, а не само значение
+    // `switch`. Раньше записи читались подряд, и руки `case` получали чужие
+    // цели, а за концом таблицы — мусор.
+    let byte_table = terms
+        .iter()
+        .find(|(_, c)| *c == width as i64)
+        .and_then(|&(v, _)| as_load(ssa, low_half(ssa, v)))
+        .filter(|&(_, bsz)| bsz == 1)
+        .map(|(baddr, _)| {
+            let mut bt = Vec::new();
+            let mut bk = 0i64;
+            flatten(ssa, baddr, &mut bt, &mut bk);
+            bk as u64
+        })
+        // `switch (*p)` по байту из памяти — не таблица индексов: у той база
+        // — адрес образа, и она читается.
+        .filter(|&bt| bt >= 0x10000 && code.bytes_at(bt, 1).is_some());
     let mut out = Vec::new();
     for i in 0..nslots {
-        let Some(slot) = table.checked_add((i as u64).saturating_mul(width)) else { break };
+        let entry = match byte_table {
+            Some(bt) => {
+                let Some(b) = bt.checked_add(i as u64).and_then(|a| read_u8(code, a)) else {
+                    break;
+                };
+                u64::from(b)
+            }
+            None => i as u64,
+        };
+        let Some(slot) = table.checked_add(entry.saturating_mul(width)) else { break };
         let Some(dest) =
             (if size == 4 { read_u32(code, slot).map(u64::from) } else { read_u64(code, slot) })
         else {

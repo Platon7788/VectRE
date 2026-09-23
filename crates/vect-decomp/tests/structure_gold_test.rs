@@ -690,7 +690,7 @@ fn table_missing_arm_is_return_dest_not_break() {
     for d in DEST {
         table_bytes.extend_from_slice(&d.to_le_bytes());
     }
-    let code = Slice { base: TABLE, bytes: table_bytes };
+    let code = code_with_table(TABLE, table_bytes, &DEST);
     let p =
         build_structure(&high, Some(&ssa), Some(&code), Budget::deterministic(Profile::Default));
     assert!(p.done, "{:?}", p.diagnostics);
@@ -877,7 +877,7 @@ fn table_dest_in_high_is_case_body_not_return_dest() {
     for d in DEST {
         table_bytes.extend_from_slice(&d.to_le_bytes());
     }
-    let code = Slice { base: TABLE, bytes: table_bytes };
+    let code = code_with_table(TABLE, table_bytes, &DEST);
     let p =
         build_structure(&high, Some(&ssa), Some(&code), Budget::deterministic(Profile::Default));
     assert!(p.done, "{:?}", p.diagnostics);
@@ -1057,7 +1057,7 @@ fn table_dest_outside_function_is_missing_arm() {
     for d in DEST {
         table_bytes.extend_from_slice(&d.to_le_bytes());
     }
-    let code = Slice { base: TABLE, bytes: table_bytes };
+    let code = code_with_table(TABLE, table_bytes, &DEST);
     let p =
         build_structure(&high, Some(&ssa), Some(&code), Budget::deterministic(Profile::Default));
     assert!(p.done, "{:?}", p.diagnostics);
@@ -1302,4 +1302,16 @@ fn goto_out_of_nested_loops_is_goto_not_inner_break() {
     let (high, tree) = structure_of(&ssa);
     assert!(count_kind(&tree, |r| matches!(r, Region::Goto(_))) <= 1, "goto out: {tree:?}");
     agree_eax_eight(&ssa, &high, &tree);
+}
+
+/// Образ функции: код с `ORIGIN` по последнюю цель таблицы (исполняемый, в
+/// нём и таблица, как у MSVC x86 в `.text`) — цели `switch` исполняемы
+/// (DEC-17 обрывает таблицу на первой неисполняемой).
+fn code_with_table(table: u64, table_bytes: Vec<u8>, dest: &[u64]) -> Slice {
+    let end =
+        dest.iter().copied().max().unwrap_or(table).max(table + table_bytes.len() as u64) + 0x10;
+    let mut bytes = vec![0xCC; (end - ORIGIN) as usize];
+    let off = (table - ORIGIN) as usize;
+    bytes[off..off + table_bytes.len()].copy_from_slice(&table_bytes);
+    Slice { base: ORIGIN, bytes }
 }

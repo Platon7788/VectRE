@@ -306,9 +306,36 @@ pub struct CallerSite {
 /// Что кладёт и что читает вызывающий в точке `at`; `None`, если по этому
 /// адресу вызова нет.
 pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<CallerSite> {
-    let (block, index) = call_ops(ssa).get(&at).copied()?;
-    let calls = ssa.call_results();
-    let entries = entry_values(ssa);
+    caller_site_in(&SiteCtx::new(ssa), ssa, frame, abi, at)
+}
+
+/// Карты функции, нужные [`caller_site`] и [`reaching_versions`]: вызовы
+/// по адресу, их синтезированные результаты и входные значения слотов.
+/// Считаются один раз на функцию, а не на каждый вызов (DEC-6): High
+/// спрашивает о каждом вызове дважды, и каждый вопрос обходил все операции.
+pub(crate) struct SiteCtx {
+    call_ops: FxHashMap<u64, (usize, usize)>,
+    pub(crate) calls: FxHashMap<u64, Vec<ValueId>>,
+    entries: FxHashMap<Varnode, ValueId>,
+}
+
+impl SiteCtx {
+    pub(crate) fn new(ssa: &SsaFunc) -> Self {
+        SiteCtx { call_ops: call_ops(ssa), calls: ssa.call_results(), entries: entry_values(ssa) }
+    }
+}
+
+/// [`caller_site`] на заранее посчитанных картах функции.
+pub(crate) fn caller_site_in(
+    ctx: &SiteCtx,
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    at: u64,
+) -> Option<CallerSite> {
+    let (block, index) = ctx.call_ops.get(&at).copied()?;
+    let calls = &ctx.calls;
+    let entries = &ctx.entries;
 
     let mut placed: Vec<(usize, ValueKind)> = Vec::new();
     // Ближайший предшествующий вызов **того же блока** — половина условия
@@ -332,7 +359,7 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
         // (R18).
         let defined = |r: Option<&Varnode>| {
             r.is_some_and(|&r| {
-                reaching(ssa, &calls, &entries, block, index, r).iter().any(|&v| {
+                reaching(ssa, calls, entries, block, index, r).iter().any(|&v| {
                     match ssa.values[v.index()].origin {
                         Origin::Op | Origin::Phi => true,
                         Origin::Call { at } => passed_on(abi, r, at, prev_call),
@@ -438,6 +465,17 @@ pub fn reaching_versions(
     slot: Varnode,
 ) -> SmallVec<[ValueId; 2]> {
     reaching(ssa, &ssa.call_results(), &entry_values(ssa), block.index(), op_index, slot)
+}
+
+/// [`reaching_versions`] на заранее посчитанных картах функции.
+pub(crate) fn reaching_in(
+    ctx: &SiteCtx,
+    ssa: &SsaFunc,
+    block: BlockId,
+    op_index: usize,
+    slot: Varnode,
+) -> SmallVec<[ValueId; 2]> {
+    reaching(ssa, &ctx.calls, &ctx.entries, block.index(), op_index, slot)
 }
 
 /// Рабочая форма [`reaching_versions`]: карты вызовов и входных значений

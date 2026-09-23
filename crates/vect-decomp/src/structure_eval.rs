@@ -499,7 +499,7 @@ impl Walker<'_, '_> {
     }
 
     fn high_block(&self, id: BlockId) -> Option<&HighBlock> {
-        self.high.blocks.iter().find(|b| b.id == id)
+        self.high.block(id)
     }
 
     fn eval_goto(&mut self, label: Label) -> Result<Flow, InterpError> {

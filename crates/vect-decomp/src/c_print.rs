@@ -844,9 +844,20 @@ fn emit_leaf_phis(p: &mut Printer, high: &HighFunc, block: &HighBlock, indent: u
 }
 
 fn emit_labels(p: &mut Printer, st: &Structured, id: RegionId, indent: u32) {
-    let mut ns: Vec<u32> = st.labels.iter().filter(|(_, r)| **r == id).map(|(l, _)| l.0).collect();
-    ns.sort_unstable();
-    ns.dedup();
+    // Обратная карта меток — один раз на функцию: раньше каждый регион
+    // перебирал все метки (DEC-14).
+    if p.labels_of.is_none() {
+        let mut m: HashMap<RegionId, Vec<u32>> = HashMap::new();
+        for (l, r) in &st.labels {
+            m.entry(*r).or_default().push(l.0);
+        }
+        for ns in m.values_mut() {
+            ns.sort_unstable();
+            ns.dedup();
+        }
+        p.labels_of = Some(m);
+    }
+    let ns = p.labels_of.as_ref().and_then(|m| m.get(&id)).cloned().unwrap_or_default();
     for n in ns {
         if !p.emitted_labels.insert(n) {
             continue;
@@ -857,7 +868,7 @@ fn emit_labels(p: &mut Printer, st: &Structured, id: RegionId, indent: u32) {
 }
 
 fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
-    let Some(block) = high.blocks.iter().find(|b| b.id == bid) else {
+    let Some(block) = high.block(bid) else {
         return;
     };
     for stmt in &block.stmts {
@@ -1322,7 +1333,7 @@ fn regions_preorder(st: &Structured, root: RegionId) -> Vec<RegionId> {
 
 fn opaque_addr(high: &HighFunc, blocks: &[BlockId]) -> u64 {
     for id in blocks {
-        if let Some(b) = high.blocks.iter().find(|b| b.id == *id) {
+        if let Some(b) = high.block(*id) {
             return b.start;
         }
     }
@@ -1456,7 +1467,7 @@ fn collect_slots(high: &HighFunc, st: &Structured, abi: &Abi) -> BTreeMap<i64, u
             Region::Switch { val, .. } => collect_slot_expr(high, abi, val, &mut m),
             Region::Return { val: Some(e) } => collect_slot_expr(high, abi, e, &mut m),
             Region::Leaf(bid) => {
-                if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
+                if let Some(b) = high.block(bid) {
                     for s in &b.stmts {
                         collect_slots_stmt(high, abi, s, &mut m);
                     }
@@ -1551,7 +1562,7 @@ fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<
             Region::Switch { val, .. } => mark_expr_print_vars(high, val, abi, &mut used),
             Region::Return { val: Some(e) } => mark_expr_print_vars(high, e, abi, &mut used),
             Region::Leaf(bid) => {
-                if let Some(b) = high.blocks.iter().find(|b| b.id == bid) {
+                if let Some(b) = high.block(bid) {
                     for s in &b.stmts {
                         mark_stmt_print_vars(high, s, abi, &mut used);
                     }
@@ -1743,6 +1754,8 @@ struct Printer<'a> {
     diagnostics: Vec<Diagnostic>,
     /// Адрес функции — для диагностик печати.
     func_addr: u64,
+    /// Метки по региону, отсортированные, — лениво в [`emit_labels`].
+    labels_of: Option<HashMap<RegionId, Vec<u32>>>,
 }
 
 impl<'a> Printer<'a> {
@@ -1787,6 +1800,7 @@ impl<'a> Printer<'a> {
             expr_nodes: 0,
             diagnostics: Vec::new(),
             func_addr: 0,
+            labels_of: None,
         }
     }
 
