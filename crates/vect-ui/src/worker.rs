@@ -1589,9 +1589,11 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     let sha = slot.digest.get_or_init(|| {
         std::fs::read(&slot.path)
             .map(|bytes| {
-                let mut h = Sha256::new();
-                h.update(&bytes);
-                format!("{:x}", h.finalize())
+                // digest 0.11: `Output` (hybrid-array) has no `LowerHex`.
+                Sha256::digest(&bytes).iter().fold(String::with_capacity(64), |mut s, b| {
+                    let _ = write!(s, "{b:02x}");
+                    s
+                })
             })
             .unwrap_or_else(|_| "?".to_string())
     });
