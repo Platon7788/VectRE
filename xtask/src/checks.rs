@@ -30,7 +30,7 @@ const fn step(name: &'static str, args: &'static [&'static str]) -> Step {
     Step { name, args, advisory: false, needs: None }
 }
 
-/// Быстрый набор: формат, clippy, тесты без ворот, cargo-deny. Около пяти
+/// Быстрый набор: формат, clippy, тесты без ворот, cargo-deny. 10–15 минут
 /// минут на прогретом `target` (сборка — отдельно).
 const CHECK: &[Step] = &[
     // Без `--all`: `--all` форматирует и path-зависимости (`../remu64`,
