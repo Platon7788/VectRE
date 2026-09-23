@@ -11,3 +11,6 @@ publish.workspace      = true
 [dependencies]
 thiserror.workspace     = true
 vect-symbols.workspace  = true
+
+[lints]
+workspace = true

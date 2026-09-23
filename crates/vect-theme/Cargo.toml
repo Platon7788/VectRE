@@ -25,3 +25,6 @@ egui-theme-night-rider.workspace = true
 # у epaint (`FontFace::new` паникует на битом файле при старте). Версия и
 # фичи — ровно как у epaint 0.36, новых крейтов в дерево не приходит.
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

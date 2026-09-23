@@ -28,3 +28,6 @@ petgraph.workspace        = true
 vect-lift.workspace     = true
 vect-disasm.workspace   = true
 iced-x86 = { workspace = true, features = ["code_asm"] }
+
+[lints]
+workspace = true

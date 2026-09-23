@@ -19,3 +19,6 @@ serde_json.workspace = true
 [dev-dependencies]
 sha2.workspace      = true
 redb.workspace      = true
+
+[lints]
+workspace = true

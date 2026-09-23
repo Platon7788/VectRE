@@ -17,3 +17,6 @@ vect-lift.workspace     = true
 vect-analysis.workspace = true
 vect-decomp.workspace   = true
 vect-types.workspace    = true
+
+[lints]
+workspace = true

@@ -19,3 +19,6 @@ vect-image.workspace    = true
 vect-analysis.workspace = true
 serde.workspace        = true
 serde_json.workspace   = true
+
+[lints]
+workspace = true

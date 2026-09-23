@@ -11,3 +11,6 @@ publish.workspace      = true
 vect-ir.workspace    = true
 rustc-hash.workspace = true
 thiserror.workspace  = true
+
+[lints]
+workspace = true

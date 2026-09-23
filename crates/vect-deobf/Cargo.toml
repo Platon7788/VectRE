@@ -24,3 +24,6 @@ vect-disasm.workspace     = true
 vect-vir-interp.workspace = true
 rustc-hash.workspace      = true
 iced-x86 = { workspace = true, features = ["code_asm"] }
+
+[lints]
+workspace = true

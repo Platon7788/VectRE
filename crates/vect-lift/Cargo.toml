@@ -17,3 +17,6 @@ thiserror.workspace = true
 iced-x86 = { workspace = true, features = ["code_asm"] }
 remu64.workspace          = true
 vect-vir-interp.workspace = true
+
+[lints]
+workspace = true

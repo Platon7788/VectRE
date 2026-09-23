@@ -93,3 +93,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Своя таблица вместо `workspace = true`: Win32 (`chrome/win32.rs`,
+# `event_loop.rs`, `panic_hook.rs`) требует `unsafe`, а `forbid`
+# воркспейса не снимается локальным `#[allow]`. `deny` + точечные
+# `#[allow(unsafe_code)]` у этих мест; остальное как в `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"

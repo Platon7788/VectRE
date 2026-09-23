@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# Фаззинг — свой воркспейс на nightly (`cargo xtask fuzz`).
+exclude = ["crates/vect-image/fuzz"]
 
 [workspace.package]
 version      = "0.1.0"
@@ -146,8 +148,29 @@ rand               = "0.10"
 # (2026): cross-platform (ReadDirectoryChangesW / inotify / FSEvents).
 notify             = "8"
 
+[workspace.lints.rust]
+# Небезопасный код — только там, где без него нельзя (Win32 в `vect-ui`, у
+# него своя таблица `[lints]` с `deny` и точечными `#[allow(unsafe_code)]`).
+# Остальные члены берут эту таблицу через `[lints] workspace = true`.
+unsafe_code = "forbid"
+
 [profile.release]
 debug = true
+# ENG-4: переполнение в релизе — паника с местом, а не тихая обёртка адреса
+# или размера на враждебном образе. Замер (журнал quality-hardening, поток E):
+# `vectre functions`/`census` на kernel32/shell32/lua — в пределах шума.
+overflow-checks = true
+
+# ENG-5: сборка для распространения — `cargo build --profile dist`.
+# Проверки переполнения наследуются от release; тонкий LTO и одна единица
+# кодогенерации дают быстрее и меньше бинарь ценой времени сборки; вместо
+# полной отладочной информации — только таблицы строк (бэктрейс хука паники
+# остаётся с файлами и строками).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
 
 # Интерпретатор VIR, эмулятор-оракул и декодер — горячие циклы тестов; в чистом debug
 # `cargo test --workspace` шёл ≈15 минут (журнал A4, задача 5). Оптимизируем только эти три

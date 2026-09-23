@@ -15,3 +15,6 @@ thiserror.workspace = true
 # Тесты собирают инструкции вручную. Тот же крейт, что уже в зависимостях,
 # так что это фича, а не новая зависимость — тот же приём, что в remu64.
 iced-x86 = { workspace = true, features = ["code_asm"] }
+
+[lints]
+workspace = true
