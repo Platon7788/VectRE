@@ -69,6 +69,10 @@ enum Command {
         /// Адрес текущей функции — только для `--mode insn`.
         #[arg(long, value_parser = parse_addr)]
         addr: Option<u64>,
+        /// Открытый `.vectre`: overlay-имена в `name` / `comment`, как у
+        /// MCP-инструмента `search`.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Напечатать VIR одного базового блока рядом с породившими его
     /// инструкциями.
@@ -239,7 +243,9 @@ fn main() -> Result<()> {
         Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Xrefs { path, addr } => xrefs(&path, addr),
-        Command::Search { path, mode, query, addr } => search(&path, mode, &query, addr),
+        Command::Search { path, mode, query, addr, project } => {
+            search(&path, mode, &query, addr, project.as_deref())
+        }
         Command::Vir { path, addr } => vir(&path, addr),
         Command::Ssa { path, addr, raw } => ssa(&path, addr, raw),
         Command::Signature { path, addr } => signature(&path, addr),
@@ -270,73 +276,70 @@ fn main() -> Result<()> {
 }
 
 /// Открыть образ базой по пути: дамп rdex отображает, PE читает сам.
+///
+/// Телеметрия исполнений (`take_executed`) команде не нужна — её читает
+/// только оракул (`incremental`), который включает её сам.
 fn open(path: &str) -> Result<(Database, ImageInput)> {
     let pdb = sidecar_pdb(Path::new(path));
-    open_path_with_pdb(Path::new(path), pdb.as_deref()).with_context(|| format!("parsing {path}"))
+    let (db, img) = open_path_with_pdb(Path::new(path), pdb.as_deref())
+        .with_context(|| format!("parsing {path}"))?;
+    db.set_telemetry(false);
+    Ok((db, img))
 }
 
 fn image_paths_match(stored: &Path, given: &Path) -> bool {
     if stored == given {
         return true;
     }
-    match (stored.canonicalize(), given.canonicalize()) {
+    // Путь из `.vectre` — недоверенные данные: сетевой путь или устройство
+    // не канонизируются (SMB-сессия с NTLM-ответом / вечное чтение).
+    if vect_project::is_share_or_device(stored) {
+        return false;
+    }
+    match (vect_project::canonical_path(stored), vect_project::canonical_path(given)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
 }
 
-fn load_overlay(project: Option<&str>, image_path: &str) -> Result<Option<BTreeMap<u64, String>>> {
+/// Что `--project` даёт команде: overlay имён образа и его
+/// пользовательские seed'ы («Make function» UI).
+struct ProjectView {
+    overlay: BTreeMap<u64, String>,
+    seeds: Vec<u64>,
+}
+
+fn load_project(project: Option<&str>, image_path: &str) -> Result<Option<ProjectView>> {
     let Some(path) = project else {
         return Ok(None);
     };
     let p = Project::open(Path::new(path)).with_context(|| format!("opening {path}"))?;
     let given = Path::new(image_path);
-    let id = match p.images()?.into_iter().find(|img| image_paths_match(&img.path, given)) {
-        Some(img) => img.id,
-        None => return Ok(Some(BTreeMap::new())),
+    let found = p.images()?.into_iter().find(|img| image_paths_match(&img.path, given));
+    let Some(id) = found.map(|i| i.id) else {
+        return Ok(Some(ProjectView { overlay: BTreeMap::new(), seeds: Vec::new() }));
     };
-    Ok(Some(p.names_of_image(id).with_context(|| format!("reading overlay of {path}"))?))
+    let overlay = p.names_of_image(id).with_context(|| format!("reading overlay of {path}"))?;
+    let seeds =
+        p.user_functions_of_image(id).with_context(|| format!("reading seeds of {path}"))?;
+    Ok(Some(ProjectView { overlay, seeds }))
 }
 
-fn pdb_names(db: &Database, img: ImageInput) -> BTreeMap<u64, String> {
-    let Some(bytes) = img.pdb(db) else {
-        return BTreeMap::new();
-    };
-    match vect_symbols::pdb_functions(bytes, img.parsed(db).base()) {
-        Ok(fns) => fns.into_iter().map(|f| (f.addr, f.name)).collect(),
-        Err(_) => BTreeMap::new(),
-    }
-}
-
-fn folded_names(
-    db: &Database,
-    img: ImageInput,
-    found: &[u64],
-    overlay: &BTreeMap<u64, String>,
-) -> BTreeMap<u64, String> {
+/// Seed'ы проекта (RVA) — во вход базы, как делает UI при открытии образа:
+/// у `vectre` с `--project` тот же список функций, что у UI и сервера.
+fn apply_seeds(db: &mut Database, img: ImageInput, view: Option<&ProjectView>) {
+    let Some(view) = view.filter(|v| !v.seeds.is_empty()) else { return };
     let base = img.parsed(db).base();
-    let exports: BTreeMap<u64, String> =
-        img.parsed(db).exports().into_iter().map(|e| (e.addr, e.name)).collect();
-    let pdb = pdb_names(db, img);
-    let mut addrs: Vec<u64> = found.to_vec();
-    addrs.extend(overlay.keys().copied().map(|rva| rva.saturating_add(base)));
-    addrs.sort_unstable();
-    addrs.dedup();
-    addrs
-        .into_iter()
-        .map(|addr| {
-            let rva = overlay_rva(addr, base);
-            (
-                addr,
-                vect_print::folded_function_name(
-                    addr,
-                    overlay.get(&rva).map(String::as_str),
-                    exports.get(&addr).map(String::as_str),
-                    pdb.get(&addr).map(String::as_str),
-                ),
-            )
-        })
-        .collect()
+    let vas: Vec<u64> = view.seeds.iter().filter_map(|&rva| base.checked_add(rva)).collect();
+    vect_db::set_user_seeds(db, img, std::sync::Arc::from(vas));
+}
+
+/// Имя из свёрнутой карты; адреса, которого там нет, — `sub_*`.
+fn name_of(names: &BTreeMap<u64, String>, addr: u64) -> String {
+    names
+        .get(&addr)
+        .cloned()
+        .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None))
 }
 
 fn project_new(path: &str) -> Result<()> {
@@ -378,6 +381,9 @@ fn project_rename(project: &str, image_id: u64, addr: u64, name: &str) -> Result
         .into_iter()
         .find(|img| img.id == image_id)
         .with_context(|| format!("no image {image_id} in {project}"))?;
+    if vect_project::is_share_or_device(&rec.path) {
+        bail!("{}: network paths and devices are not opened", rec.path.display());
+    }
     let image = vect_image::Image::open_path(&rec.path)
         .with_context(|| format!("parsing {}", rec.path.display()))?;
     let rva = overlay_rva(addr, image.base());
@@ -398,6 +404,9 @@ fn project_comment(project: &str, image_id: u64, addr: u64, text: &str) -> Resul
         .into_iter()
         .find(|img| img.id == image_id)
         .with_context(|| format!("no image {image_id} in {project}"))?;
+    if vect_project::is_share_or_device(&rec.path) {
+        bail!("{}: network paths and devices are not opened", rec.path.display());
+    }
     let image = vect_image::Image::open_path(&rec.path)
         .with_context(|| format!("parsing {}", rec.path.display()))?;
     let rva = overlay_rva(addr, image.base());
@@ -415,16 +424,17 @@ fn project_undo(project: &str) -> Result<()> {
 }
 
 fn functions(path: &str, project: Option<&str>) -> Result<()> {
-    let overlay = load_overlay(project, path)?;
-    let (db, img) = open(path)?;
+    let view = load_project(project, path)?;
+    let (mut db, img) = open(path)?;
+    apply_seeds(&mut db, img, view.as_ref());
     let image = img.parsed(&db);
     let found = functions_of(&db, img);
 
-    match overlay {
-        Some(overlay) => {
-            let names = folded_names(&db, img, found, &overlay);
+    match view {
+        Some(view) => {
+            let names = vect_db::fold_names(&db, img, found, &view.overlay);
             let rows: Vec<(u64, String)> =
-                found.iter().map(|&addr| (addr, names[&addr].clone())).collect();
+                found.iter().map(|&addr| (addr, name_of(&names, addr))).collect();
             print!("{}", vect_print::functions_named(path, image.bits(), image.base(), &rows));
         }
         None => {
@@ -451,28 +461,31 @@ fn cfg(path: &str, addr: u64) -> Result<()> {
 fn xrefs(path: &str, addr: u64) -> Result<()> {
     let (db, img) = open(path)?;
     let found = functions_of(&db, img);
-    if !found.contains(&addr) {
+    if found.binary_search(&addr).is_err() {
         bail!("{addr:#x} is not a function in {path}");
     }
     let graph = vect_db::call_graph(&db, img);
-    let names = folded_names(&db, img, found, &BTreeMap::new());
+    let names = vect_db::fold_names(&db, img, found, &BTreeMap::new());
     let from = graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
     let to = graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]);
     print!("{}", vect_print::xrefs(addr, &xref_items(from, &names), &xref_items(to, &names)));
     Ok(())
 }
 
-fn search(path: &str, mode: vect_db::SearchMode, query: &str, addr: Option<u64>) -> Result<()> {
-    let (db, img) = open(path)?;
+fn search(
+    path: &str,
+    mode: vect_db::SearchMode,
+    query: &str,
+    addr: Option<u64>,
+    project: Option<&str>,
+) -> Result<()> {
+    let view = load_project(project, path)?;
+    let (mut db, img) = open(path)?;
+    apply_seeds(&mut db, img, view.as_ref());
+    let overlay = view.map(|v| v.overlay).unwrap_or_default();
     let found = functions_of(&db, img);
-    let names = folded_names(&db, img, found, &BTreeMap::new());
-    let q = vect_db::SearchQuery {
-        mode,
-        query,
-        insn_addr: addr,
-        names: &names,
-        overlay: &BTreeMap::new(),
-    };
+    let names = vect_db::fold_names(&db, img, found, &overlay);
+    let q = vect_db::SearchQuery { mode, query, insn_addr: addr, names: &names, overlay: &overlay };
     let hits = match vect_db::search(&db, img, &q) {
         Ok(hits) => hits,
         Err(vect_db::SearchError::NeedFunction { addr }) => {
@@ -485,16 +498,7 @@ fn search(path: &str, mode: vect_db::SearchMode, query: &str, addr: Option<u64>)
 }
 
 fn xref_items(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::Xref> {
-    addrs
-        .iter()
-        .map(|&addr| vect_print::Xref {
-            addr,
-            name: names
-                .get(&addr)
-                .cloned()
-                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
-        })
-        .collect()
+    addrs.iter().map(|&addr| vect_print::Xref { addr, name: name_of(names, addr) }).collect()
 }
 
 /// Один базовый блок в VIR, инструкция за инструкцией.
@@ -618,16 +622,17 @@ fn structure(path: &str, addr: u64) -> Result<()> {
 /// Печать C функции — то же правило тотальности, что у `high`: не-код —
 /// ошибка, иначе текст даже при `done == false`.
 fn decompile(path: &str, addr: u64, project: Option<&str>) -> Result<()> {
-    let overlay = load_overlay(project, path)?;
-    let (db, img) = open(path)?;
+    let view = load_project(project, path)?;
+    let (mut db, img) = open(path)?;
+    apply_seeds(&mut db, img, view.as_ref());
     let f = Function::new(&db, addr);
     if cfg_of(&db, img, f).is_empty() {
         bail!("{addr:#x} is not executable code in {path}");
     }
     let bits = img.parsed(&db).bits();
-    let printed = match overlay {
-        Some(overlay) => {
-            let names = folded_names(&db, img, functions_of(&db, img), &overlay);
+    let printed = match view {
+        Some(view) => {
+            let names = vect_db::fold_names(&db, img, functions_of(&db, img), &view.overlay);
             let p = decompile_with_names(&db, img, f, Some(&names));
             vect_print::decompile_text(path, bits, addr, &p)
         }
@@ -679,7 +684,7 @@ fn census(path: &str, top: usize, intrinsics: bool) -> Result<()> {
 fn ssa_census(path: &str, states: usize) -> Result<()> {
     let (db, img) = open(path)?;
     let started = std::time::Instant::now();
-    let c = vect_db::ssa_census(&db, img, states);
+    let c = vect_db::ssa_census(&db, img, vect_db::clamp_states(states));
     let elapsed = started.elapsed();
 
     print!("{}", vect_print::ssa_census(path, img.parsed(&db).bits(), c, Some(elapsed)));
@@ -693,6 +698,8 @@ fn ssa_census(path: &str, states: usize) -> Result<()> {
 /// последнем шаге (рулинг R5), на остальных — «не проверялась».
 fn incremental(path: &str, patches: usize) -> Result<()> {
     let (mut db, img) = open(path)?;
+    // Оракул считает пересчёты по телеметрии — ей здесь быть.
+    db.set_telemetry(true);
     // `step` открывает свежую базу из байтов: оракул кэша — про PE. Дамп
     // отображается, не копируется, и патч дампа этот оракул не поддерживает.
     let file = std::fs::read(path).with_context(|| format!("reading {path}"))?;
