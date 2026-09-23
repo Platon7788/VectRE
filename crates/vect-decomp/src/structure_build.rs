@@ -1154,7 +1154,7 @@ impl<'a> Builder<'a> {
                 let fall = fall.map(|f| follow(self.high, f));
                 match (cond, fall) {
                     (Some(c), Some(f)) if self.overlay.succs(id).len() > 1 => {
-                        return self.structure_if(id, c, taken, f, stop, ctx, pending);
+                        return self.structure_if(id, c, (taken, f), stop, ctx, pending);
                     }
                     (Some(c), None) => {
                         let then_r = self.arm(taken, stop, ctx);
@@ -1184,8 +1184,7 @@ impl<'a> Builder<'a> {
         &mut self,
         id: BlockId,
         cond: ExprId,
-        taken: BlockId,
-        fall: BlockId,
+        (taken, fall): (BlockId, BlockId),
         stop: &FxHashSet<BlockId>,
         ctx: Option<LoopCtx>,
         pending: &mut Vec<Fin>,
