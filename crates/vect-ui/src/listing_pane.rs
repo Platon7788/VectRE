@@ -181,6 +181,7 @@ impl App {
                 self.view.image_base(image_id),
             ) {
                 let rva = addr.saturating_sub(base);
+                self.unacked_comments.push((image_id, rva, c.text.clone()));
                 self.send_job(Job::SetComment { project, image_id, rva, text: c.text.clone() });
             }
         }

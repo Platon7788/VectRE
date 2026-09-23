@@ -14,6 +14,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,16 +26,49 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// пуста: чужой писатель должен успевать между нашими пачками.
 pub const HOLD_MAX: Duration = Duration::from_millis(250);
 
+/// Отпечаток файла проекта после нашей пачки: размер и время изменения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    path: PathBuf,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(Stamp { path: path.to_path_buf(), len: meta.len(), modified: meta.modified().ok()? })
+}
+
+/// UI-C-9 (аудит 2026-09-23): отпечаток файла после нашей последней
+/// пачки. Watcher `.vectre` срабатывает и на наши собственные записи;
+/// если файл на диске ровно такой, каким его оставила наша пачка, —
+/// это наше эхо, перечитывать нечего. Если между нашими пачками файл
+/// менял кто-то ещё, отпечаток сбрасывается, и следующее событие
+/// watcher'а честно перечитает проект.
+type OwnStamp = Arc<Mutex<Option<Stamp>>>;
+
 /// Открытый проект на время пачки заданий.
 pub struct Session {
     open: Option<(PathBuf, Project)>,
     /// Функция открытия (подменяется в тестах).
     opener: fn(&Path) -> Result<Project, vect_project::Error>,
+    own: OwnStamp,
+    /// Файл изменил кто-то другой после нашей прошлой пачки.
+    foreign_change: bool,
+    /// Пачка перечитала проект целиком (открытие, reload) — чужие правки
+    /// до неё теперь известны UI.
+    synced: bool,
 }
 
 impl Session {
-    fn new(opener: fn(&Path) -> Result<Project, vect_project::Error>) -> Self {
-        Self { open: None, opener }
+    fn new(opener: fn(&Path) -> Result<Project, vect_project::Error>, own: OwnStamp) -> Self {
+        Self { open: None, opener, own, foreign_change: false, synced: false }
+    }
+
+    /// Задание перечитало проект для UI (открытие, reload overlay): чужие
+    /// правки до этого момента учтены — отпечаток после пачки снова «наш».
+    pub fn mark_synced(&mut self) {
+        self.synced = true;
     }
 
     /// Выполнить `f` над проектом `path`: открыть (или взять уже открытый
@@ -54,6 +88,11 @@ impl Session {
             self.open = None;
         }
         if self.open.is_none() {
+            let before = stamp_of(path);
+            let own = self.own.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if own.is_none() || before != own {
+                self.foreign_change = true;
+            }
             let project = open_with_retry(path, self.opener, LOCK_WAIT)?;
             self.open = Some((path.to_path_buf(), project));
         }
@@ -63,9 +102,18 @@ impl Session {
         }
     }
 
-    /// Отпустить файл (конец пачки).
+    /// Отпустить файл (конец пачки) и запомнить, каким мы его оставили —
+    /// только если до пачки он был ровно нашим (иначе чужая правка ещё не
+    /// перечитана, и эхо-фильтр не должен её спрятать).
     fn release(&mut self) {
-        self.open = None;
+        let Some((path, project)) = self.open.take() else {
+            return;
+        };
+        drop(project);
+        let after = if self.foreign_change && !self.synced { None } else { stamp_of(&path) };
+        *self.own.lock().unwrap_or_else(PoisonError::into_inner) = after;
+        self.foreign_change = false;
+        self.synced = false;
     }
 }
 
@@ -110,12 +158,14 @@ enum Req {
 pub struct ProjectWriter {
     tx: Sender<Req>,
     thread: Option<thread::JoinHandle<()>>,
+    own: OwnStamp,
 }
 
 /// Клонируемый отправитель заданий писателю.
 #[derive(Clone)]
 pub struct WriterHandle {
     tx: Sender<Req>,
+    own: OwnStamp,
 }
 
 impl ProjectWriter {
@@ -125,16 +175,18 @@ impl ProjectWriter {
 
     fn spawn_with(opener: fn(&Path) -> Result<Project, vect_project::Error>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let own: OwnStamp = Arc::new(Mutex::new(None));
+        let session = Session::new(opener, Arc::clone(&own));
         let thread = thread::Builder::new()
             .name("vect-ui-project-writer".into())
-            .spawn(move || run(rx, opener))
+            .spawn(move || run(rx, session))
             .map_err(|e| tracing::error!(%e, "project writer thread not started"))
             .ok();
-        Self { tx, thread }
+        Self { tx, thread, own }
     }
 
     pub fn handle(&self) -> WriterHandle {
-        WriterHandle { tx: self.tx.clone() }
+        WriterHandle { tx: self.tx.clone(), own: Arc::clone(&self.own) }
     }
 
     /// Дождаться очереди (не дольше `timeout`) и остановить поток. `true` —
@@ -166,6 +218,13 @@ impl Drop for ProjectWriter {
 }
 
 impl WriterHandle {
+    /// UI-C-9: файл `path` сейчас ровно такой, каким его оставила наша
+    /// последняя пачка, — событие watcher'а об этом файле наше эхо.
+    pub fn is_own_echo(&self, path: &Path) -> bool {
+        let own = self.own.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        own.is_some_and(|own| own.path == path && stamp_of(path).as_ref() == Some(&own))
+    }
+
     /// Поставить задание в очередь. `false` — писатель уже остановлен.
     pub fn submit(&self, task: impl FnOnce(&mut Session) + Send + 'static) -> bool {
         self.tx.send(Req::Run(Box::new(task))).is_ok()
@@ -189,8 +248,7 @@ impl WriterHandle {
     }
 }
 
-fn run(rx: Receiver<Req>, opener: fn(&Path) -> Result<Project, vect_project::Error>) {
-    let mut session = Session::new(opener);
+fn run(rx: Receiver<Req>, mut session: Session) {
     'outer: while let Ok(req) = rx.recv() {
         let started = Instant::now();
         let mut next = Some(req);
@@ -311,6 +369,52 @@ mod tests {
         assert!(writer.shutdown(Duration::from_secs(10)));
         assert_eq!(done.load(Ordering::Relaxed), 20, "queued writes are not lost at exit");
         assert!(!h.submit(|_| {}), "a stopped writer refuses new work");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// UI-C-9: своя запись — эхо, чужая после неё — нет.
+    #[test]
+    fn own_writes_are_recognised_as_echo_and_foreign_ones_are_not() {
+        let path = tmp_project("echo");
+        let mut writer = ProjectWriter::spawn();
+        let h = writer.handle();
+        assert!(!h.is_own_echo(&path), "nothing written by us yet");
+        // Первая пачка — открытие проекта UI: синхронизирует.
+        let synced = {
+            let path = path.clone();
+            move |s: &mut Session| {
+                let _ = s.with(&path, |p| p.images());
+                s.mark_synced();
+            }
+        };
+        h.submit(synced.clone());
+        h.call(path.clone(), |p| p.user_functions()).expect("read");
+        // Пачка закончилась — ждём, пока писатель отпустит файл.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !h.is_own_echo(&path) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(h.is_own_echo(&path), "the file is as our batch left it");
+        // Другой процесс пишет — это уже не эхо.
+        thread::sleep(Duration::from_millis(20));
+        {
+            let other = Project::open(&path).expect("other writer");
+            let img = std::env::current_exe().expect("exe");
+            let _ = other.add_image(&img, None);
+        }
+        assert!(!h.is_own_echo(&path), "a foreign write must be reloaded");
+        // Наша следующая пачка не прячет ту чужую правку.
+        h.call(path.clone(), |p| p.images()).expect("read");
+        thread::sleep(Duration::from_millis(50));
+        assert!(!h.is_own_echo(&path), "the foreign change is still pending a reload");
+        // Reload перечитал проект — дальше снова узнаём своё эхо.
+        h.submit(synced);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !h.is_own_echo(&path) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(h.is_own_echo(&path), "after the reload our own batches are echo again");
+        assert!(writer.shutdown(Duration::from_secs(5)));
         let _ = std::fs::remove_file(&path);
     }
 

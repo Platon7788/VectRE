@@ -915,6 +915,12 @@ impl WorkerSender {
     pub fn send(&self, job: Job) {
         route(&self.jobs, &self.project, 0, job);
     }
+
+    /// UI-C-9: файл проекта ровно такой, каким его оставил наш писатель, —
+    /// событие watcher'а — эхо нашей же записи.
+    pub fn is_own_echo(&self, path: &Path) -> bool {
+        self.project.writer.is_own_echo(path)
+    }
 }
 
 /// Общий будильник UI (зовётся после каждого ответа).
@@ -2551,7 +2557,10 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
                 path.display().to_string(),
             );
             match open_project_msg(session, &path) {
-                Ok(msg) => msg,
+                Ok(msg) => {
+                    session.mark_synced();
+                    msg
+                }
                 Err(err) => Msg::OpenFailed { err },
             }
         }
@@ -2599,6 +2608,7 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
         }
         Job::ReloadProjectOverlay { project } => match reload_project_overlay(session, &project) {
             Ok((overlay, comments, user_functions)) => {
+                session.mark_synced();
                 Msg::ProjectOverlayReloaded { path: project, overlay, comments, user_functions }
             }
             Err(err) => Msg::ProjectOverlayFailed { path: project, err },

@@ -559,19 +559,104 @@ impl ViewState {
         // а light-снимки, что были в LRU, остаются на своих местах.
     }
 
-    /// Drop the entire in-memory overlay (project rename map). The caller
-    /// typically follows this with a fresh insertion pass from disk. Pair
-    /// with [`invalidate_all_snapshots`] so listings redraw with the new
-    /// names.
-    pub fn clear_overlay(&mut self) {
-        self.overlay.clear();
+    /// UI-V-2 (аудит 2026-09-23): заменить overlay имён снимком с диска и
+    /// **применить** его к строкам Функций — раньше reload менял только
+    /// карту, строки / листинг / перекрёстки показывали старые имена. Имя,
+    /// чей overlay исчез, возвращается к имени по адресу (`sub_…`): имя
+    /// экспорта / PDB строка уже не помнит — его вернёт следующая загрузка
+    /// функций. Full-снимки изменившихся функций забываются (C-текст нёс
+    /// старое имя) и будут запрошены снова. Возвращает образы, у которых
+    /// что-то поменялось.
+    pub fn replace_overlay(&mut self, overlay: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
+        let mut changed_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for (k, name) in &overlay {
+            if self.overlay.get(k) != Some(name) {
+                changed_keys.insert(*k);
+            }
+        }
+        for k in self.overlay.keys() {
+            if !overlay.contains_key(k) {
+                changed_keys.insert(*k);
+            }
+        }
+        self.overlay = overlay;
+        let mut images = BTreeSet::new();
+        for &(image_id, rva) in &changed_keys {
+            images.insert(image_id);
+            if let Some(LoadState::Ready(rows)) = self.functions.get_mut(&image_id)
+                && let Some(row) = rows.iter_mut().find(|r| r.rva == rva)
+            {
+                row.name = match self.overlay.get(&(image_id, rva)) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let base = row.addr.saturating_sub(row.rva);
+                        FunctionRow::folded(row.addr, base, None, None, None).name
+                    }
+                };
+            }
+            if matches!(self.snapshots.get(&(image_id, rva)), Some(LoadState::Ready(s)) if !s.light)
+            {
+                self.snapshots.remove(&(image_id, rva));
+                self.full_upgrade_pending.remove(&(image_id, rva));
+            }
+        }
+        for &image_id in &images {
+            self.touch_functions(image_id);
+        }
+        if !images.is_empty() {
+            self.touch_map();
+        }
+        images
     }
 
-    /// Drop cached per-image comments. Same pattern as [`clear_overlay`]:
-    /// the caller reloads from `Project::comments` afterwards.
-    pub fn clear_comments(&mut self) {
-        self.comments.clear();
-        self.pending_comments.clear();
+    /// UI-V-2: заменить комментарии снимком с диска (`(image_id, rva) →
+    /// текст`). Образы, у которых база уже известна (вкладка открыта и
+    /// проба прошла), получают их сразу по VA — раньше reload отправлял всё
+    /// в очередь ожидания, и комментарии открытых вкладок пропадали до
+    /// повторного открытия. Возвращает образы, у которых что-то поменялось.
+    pub fn replace_comments(&mut self, comments: BTreeMap<(u64, u64), String>) -> BTreeSet<u64> {
+        let old_pending = std::mem::take(&mut self.pending_comments);
+        let old_live = std::mem::take(&mut self.comments);
+        self.pending_comments = comments;
+        let ids: Vec<u64> = self
+            .images
+            .iter()
+            .filter(|img| img.base != 0 && matches!(img.bits, 32 | 64))
+            .map(|img| img.image_id)
+            .collect();
+        for id in ids {
+            self.drain_pending_comments(id);
+        }
+        let mut changed = BTreeSet::new();
+        for id in old_live.keys().chain(self.comments.keys()) {
+            if old_live.get(id) != self.comments.get(id) {
+                changed.insert(*id);
+            }
+        }
+        for (id, _) in old_pending.keys().chain(self.pending_comments.keys()) {
+            let old: Vec<_> = old_pending.range((*id, 0)..=(*id, u64::MAX)).collect();
+            let new: Vec<_> = self.pending_comments.range((*id, 0)..=(*id, u64::MAX)).collect();
+            if old != new {
+                changed.insert(*id);
+            }
+        }
+        changed
+    }
+
+    /// Перенести ожидающие комментарии образа (RVA) в живую карту (VA) по
+    /// базе его вкладки.
+    fn drain_pending_comments(&mut self, image_id: u64) {
+        let Some(base) = self.image_base(image_id) else {
+            return;
+        };
+        let lo = (image_id, 0u64);
+        let hi = (image_id, u64::MAX);
+        let rvas: Vec<u64> =
+            self.pending_comments.range(lo..=hi).map(|(&(_, rva), _)| rva).collect();
+        for rva in rvas {
+            let text = self.pending_comments.remove(&(image_id, rva)).unwrap_or_default();
+            self.set_comment(image_id, base.saturating_add(rva), &text);
+        }
     }
 
     /// Версия строк функций образа (см. поле). `0`, пока строк не было.

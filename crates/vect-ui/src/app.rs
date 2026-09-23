@@ -276,6 +276,14 @@ pub struct App {
     /// UI-C-16: образ, выбранный в хабе, пока список образов проекта ещё
     /// читается писателем — открыть, когда он придёт.
     pending_open_sample: Option<u64>,
+    /// UI-C-9: правки пользователя, отправленные писателю и ещё не
+    /// подтверждённые (`Msg::Renamed` / `Msg::CommentSet`). Reload
+    /// проекта, прочитанный до их записи, накладывается под них — иначе
+    /// свежая правка мигала бы старым значением до следующего reload.
+    pub(crate) unacked_renames: Vec<(u64, u64, String)>,
+    pub(crate) unacked_comments: Vec<(u64, u64, String)>,
+    /// Ctrl+R / кнопка: тост «перечитано» и без изменений.
+    manual_reload: bool,
     /// Кэш VA → имя функции на образ, разделяемый через `Arc` со всеми
     /// заданиями воркера (`Job::Snapshot::names`, `Job::Xrefs::names`,
     /// `Job::ListingChunk::names`). Автоанализ 28k-функционального
@@ -407,6 +415,9 @@ impl App {
             index_incomplete: HashSet::new(),
             save_now_pending: HashSet::new(),
             pending_open_sample: None,
+            unacked_renames: Vec::new(),
+            unacked_comments: Vec::new(),
+            manual_reload: false,
             names_arc_cache: HashMap::new(),
             search_in_range: false,
             analysis: AnalysisState::default(),
@@ -2368,6 +2379,7 @@ impl App {
         }
         match self.view.project_path().map(Path::to_path_buf) {
             Some(project) => {
+                self.unacked_renames.push((image_id, rva, name.clone()));
                 self.send_job(Job::RenameFunction { project, image_id, rva, name });
             }
             None => self.view.set_status(Some(crate::view::ViewStatus::RenameSessionOnly)),
@@ -2470,6 +2482,7 @@ impl App {
             self.toasts.push_warn(loc.t(Key::ReloadNoProject));
             return;
         };
+        self.manual_reload = true;
         self.send_job(Job::ReloadProjectOverlay { project: path });
     }
 
@@ -2489,7 +2502,14 @@ impl App {
         // отправляем свежую копию (Job::ReloadProjectOverlay владеет
         // PathBuf). `move ||` держит sender + path Arc-подобно
         // (WorkerSender это Clone-обёртка над Arc<JobInbox>).
+        //
+        // UI-C-9: событие о файле, который ровно такой, каким его оставил
+        // наш писатель, — эхо собственной записи: перечитывать нечего.
         let on_change = move || {
+            if sender.is_own_echo(&watch_path) {
+                tracing::debug!(path = %watch_path.display(), "own write echo — no reload");
+                return;
+            }
             sender.send(Job::ReloadProjectOverlay { project: watch_path.clone() });
         };
         match crate::watcher::ProjectWatcher::start(path.clone(), on_change) {
@@ -3314,10 +3334,8 @@ impl App {
                 // Msg::Functions поднимет свежий список.
                 let _ = user_functions;
                 // A peer writer (typically an MCP tool in another process)
-                // touched the project's names / comments; swap the maps in
-                // place — no tabs closed, no snapshots re-run beyond the
-                // cache miss that `invalidate_all_snapshots` forces.
-                let loc = self.locale();
+                // touched the project's names / comments: apply them to the
+                // rows, listing and comments of the open tabs in place.
                 let current_path = self.view.project_path().map(Path::to_path_buf);
                 if current_path.as_deref() != Some(path.as_path()) {
                     tracing::info!(
@@ -3327,17 +3345,9 @@ impl App {
                     );
                     return;
                 }
-                self.view.clear_overlay();
-                self.view.clear_comments();
-                for ((id, rva), name) in &overlay {
-                    self.view.set_overlay_name(*id, *rva, name.clone());
-                }
-                self.view.queue_pending_comments(comments);
-                self.view.invalidate_all_snapshots();
+                self.apply_project_reload(overlay, comments);
                 // Внешний писатель мог добавить / удалить образ.
                 self.project_modal.forget_peeks();
-                self.invalidate_search();
-                self.toasts.push_info(loc.t(Key::ReloadDone));
             }
             Msg::ProjectOverlayFailed { path, err } => {
                 // UI-C-22: reload прошлого проекта (watcher успел выстрелить
@@ -3661,6 +3671,11 @@ impl App {
                 None
             }
             Msg::Renamed { image_id, rva, result } => {
+                if let Some(i) =
+                    self.unacked_renames.iter().position(|(id, r, _)| *id == image_id && *r == rva)
+                {
+                    self.unacked_renames.remove(i);
+                }
                 // D3-C1/D4-D3: in-memory rename применён, а на диск не
                 // записалось — без тоста старое имя вернулось бы молча.
                 if let Err(err) = result {
@@ -3670,6 +3685,11 @@ impl App {
                 None
             }
             Msg::CommentSet { image_id, rva, result } => {
+                if let Some(i) =
+                    self.unacked_comments.iter().position(|(id, r, _)| *id == image_id && *r == rva)
+                {
+                    self.unacked_comments.remove(i);
+                }
                 if let Err(err) = result {
                     tracing::warn!(image_id, rva, %err, "comment not saved to the project");
                     self.toasts.push_warn(loc.t(Key::CommentNotSaved).replace("{err}", &err));
@@ -3697,6 +3717,51 @@ impl App {
         self.save_settings();
         if !self.worker.shutdown(SHUTDOWN_WAIT) {
             tracing::warn!("worker did not stop in {SHUTDOWN_WAIT:?}; exiting anyway");
+        }
+    }
+
+    /// UI-V-2 / UI-C-9 (аудит 2026-09-23): применить overlay и комментарии,
+    /// перечитанные с диска (внешний писатель — MCP). Имена — в строки
+    /// Функций, комментарии открытых вкладок — сразу по VA; правки
+    /// пользователя, ещё не подтверждённые писателем, накладываются сверху.
+    /// У изменившихся образов листинг, перекрёстки, граф и кэш имён
+    /// пересобираются, full-снимки их функций запрашиваются заново. Тост —
+    /// только если что-то изменилось (или reload просил пользователь).
+    fn apply_project_reload(
+        &mut self,
+        mut overlay: BTreeMap<(u64, u64), String>,
+        mut comments: BTreeMap<(u64, u64), String>,
+    ) {
+        for (image_id, rva, name) in &self.unacked_renames {
+            overlay.insert((*image_id, *rva), name.clone());
+        }
+        for (image_id, rva, text) in &self.unacked_comments {
+            if text.trim().is_empty() {
+                comments.remove(&(*image_id, *rva));
+            } else {
+                comments.insert((*image_id, *rva), text.clone());
+            }
+        }
+        let mut changed = self.view.replace_overlay(overlay);
+        changed.extend(self.view.replace_comments(comments));
+        for &image_id in &changed {
+            if let Some(doc) = self.docs.get_mut(&image_id) {
+                doc.clear_chunks();
+            }
+            self.doc_requested.retain(|(img, _)| *img != image_id);
+            self.xrefs.remove(&image_id);
+            self.xrefs_requested.retain(|(img, _)| *img != image_id);
+            self.invalidate_names_arc(image_id);
+            if let Some(t) = self.tables.get_mut(&image_id) {
+                t.xref_graph_cache = None;
+            }
+        }
+        self.view.invalidate_all_snapshots();
+        self.invalidate_search();
+        let manual = std::mem::take(&mut self.manual_reload);
+        if !changed.is_empty() || manual {
+            let loc = self.locale();
+            self.toasts.push_info(loc.t(Key::ReloadDone));
         }
     }
 
@@ -3883,6 +3948,8 @@ impl App {
         self.names_arc_cache.remove(&image_id);
         self.index_incomplete.remove(&image_id);
         self.save_now_pending.remove(&image_id);
+        self.unacked_renames.retain(|(id, _, _)| *id != image_id);
+        self.unacked_comments.retain(|(id, _, _)| *id != image_id);
         // `image_open_gen` не удаляется: счётчик только растёт, иначе
         // ответ прошлого открытия совпал бы с новым `open_gen`.
         self.sample_tabs.close(image_id);
@@ -5630,6 +5697,49 @@ mod tests {
         let fresh = app.docs[&1].generation();
         app.on_listing_chunk(1, 0x1400_1000, fresh, vec![line("new name")], Vec::new());
         assert!(app.docs[&1].has_chunk(0x1400_1000));
+    }
+
+    /// UI-V-2 / UI-C-9: reload после записи MCP меняет имена в строках и
+    /// показывает комментарии открытых вкладок сразу; неподтверждённая
+    /// правка пользователя не перетирается снимком, прочитанным до неё;
+    /// тост — только когда что-то изменилось.
+    #[test]
+    fn a_project_reload_applies_names_and_comments_and_keeps_unacked_edits() {
+        let mut app = app_with_project_image();
+        let path = app.view.project_path().unwrap().to_path_buf();
+        let base = 0x1400_0000u64;
+        let reload = |overlay: &[((u64, u64), &str)], comments: &[((u64, u64), &str)]| {
+            Msg::ProjectOverlayReloaded {
+                path: path.clone(),
+                overlay: overlay.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+                comments: comments.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+                user_functions: BTreeMap::new(),
+            }
+        };
+        let name_of = |app: &App, rva: u64| {
+            let Some(LoadState::Ready(rows)) = app.view.functions_of(1) else { panic!() };
+            rows.iter().find(|r| r.rva == rva).unwrap().name.clone()
+        };
+        let toasts = app.toasts.len();
+        app.handle_msg(reload(&[((1, 0x1000), "mcp_name")], &[((1, 0x2000), "mcp note")]));
+        assert_eq!(name_of(&app, 0x1000), "mcp_name", "the row shows the new name");
+        assert_eq!(app.view.comment(1, base + 0x2000), Some("mcp note"), "at once, by VA");
+        assert_eq!(app.toasts.len(), toasts + 1);
+
+        // Nothing changed on disk → no toast.
+        app.handle_msg(reload(&[((1, 0x1000), "mcp_name")], &[((1, 0x2000), "mcp note")]));
+        assert_eq!(app.toasts.len(), toasts + 1, "an unchanged reload is silent");
+
+        // The user renames; a reload read before that write lands first.
+        app.apply_rename(1, 0x3000, "mine".into());
+        app.handle_msg(reload(&[((1, 0x1000), "mcp_name")], &[]));
+        assert_eq!(name_of(&app, 0x3000), "mine", "an unacked edit is not overwritten");
+        assert_eq!(app.view.comment(1, base + 0x2000), None, "a removed comment disappears");
+        app.handle_msg(Msg::Renamed { image_id: 1, rva: 0x3000, result: Ok(()) });
+        assert!(app.unacked_renames.is_empty());
+        // Overlay gone on disk: the row goes back to its address name.
+        app.handle_msg(reload(&[], &[]));
+        assert_eq!(name_of(&app, 0x1000), "sub_14001000");
     }
 
     /// UI-X-1 / UI-C-16: хаб и выбор образа не открывают `.vectre` на
