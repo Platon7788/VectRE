@@ -91,8 +91,9 @@ rfd = "0.17"
 # Window / tray icon from app/VectRE.ico (same file the exe resource embeds).
 ico = "0.5"
 tray-icon = { version = "0.25", default-features = false }
-# HUD process CPU/RSS (F12). Same pin as E-NxT; `system` only.
-sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
+# HUD process CPU/RSS (F12); `system` only. 0.39 is on `windows` 0.62 —
+# the same line as the rest of the graph (0.36 pulled a second, 0.61).
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 # F11 streams scopes to an external puffin_viewer. No puffin_egui (that
 # crate's crates.io releases pin egui 0.33 and would pull a second copy).
 puffin = "0.20"
