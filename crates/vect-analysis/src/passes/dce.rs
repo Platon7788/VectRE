@@ -114,7 +114,18 @@ pub fn eliminate_dead(f: &mut SsaFunc) -> Vec<Option<ValueId>> {
             Origin::Op | Origin::Phi => !defined[i],
         })
         .collect();
-    f.compact(&removed)
+    // ENG-10: удалённое значение, которое ещё читают, — ошибка этого
+    // прохода. В debug — паника (тесты её ловят), в release — функция
+    // остаётся без перенумерации, а не роняет анализ всего образа.
+    match f.try_compact(&removed) {
+        Ok(remap) => remap,
+        Err(e) => {
+            if cfg!(debug_assertions) {
+                panic!("{e}");
+            }
+            f.try_compact(&[]).unwrap_or_default()
+        }
+    }
 }
 
 /// Операция, которую нельзя удалить независимо от того, читают ли её выход.

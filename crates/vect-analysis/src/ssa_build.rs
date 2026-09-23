@@ -73,6 +73,11 @@ pub enum SsaBuildError {
     /// подсунуло бы чужое значение — а `validate()` этого не видит.
     #[error("временная {0} прочитана раньше записи в своей инструкции")]
     TempReadBeforeWrite(Varnode),
+    /// Нарушен собственный инвариант построителя (ENG-10): удалённая
+    /// тривиальная φ всё ещё читается. Ошибка этого кода, а не входа, — но
+    /// отказ одной функции, а не паника всего анализа.
+    #[error("внутренний инвариант построения SSA: {0}")]
+    Internal(String),
 }
 
 /// Построить SSA по поднятой функции.
@@ -131,7 +136,7 @@ pub fn build_ssa_with_purges(
         b.mark_filled_and_seal_ready(bi.id);
     }
     b.seal_all_remaining();
-    let ssa = b.finish();
+    let ssa = b.finish()?;
     debug_assert_eq!(ssa.validate(), Ok(()));
     Ok(ssa)
 }
@@ -759,7 +764,7 @@ impl<'a> Builder<'a> {
     // ── Завершение ───────────────────────────────────────────────────────
 
     /// Заполнить `live_out_candidates` и выбросить удалённые φ из `values`.
-    fn finish(mut self) -> SsaFunc {
+    fn finish(mut self) -> Result<SsaFunc, SsaBuildError> {
         // Текущее значение каждого регистрового слота на выходе каждого
         // блока — включая слоты, которых блок не касался: их версия
         // доходит от предшественников, и DCE, укореняясь в этом списке,
@@ -787,8 +792,8 @@ impl<'a> Builder<'a> {
             self.ssa.block_mut(block).live_out_candidates = out;
         }
         let mut ssa = self.ssa;
-        ssa.compact(&self.removed);
-        ssa
+        ssa.try_compact(&self.removed).map_err(SsaBuildError::Internal)?;
+        Ok(ssa)
     }
 }
 

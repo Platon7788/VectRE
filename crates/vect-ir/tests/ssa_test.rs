@@ -590,3 +590,25 @@ fn a_synthetic_entry_with_operations_or_edges_fails_validation() {
     });
     assert!(f.validate().is_err());
 }
+
+/// ENG-10: `try_compact` на удалённом, но читаемом значении — `Err`, и
+/// функция не тронута; `compact` на том же входе по-прежнему паникует.
+#[test]
+fn try_compact_refuses_a_removed_value_that_is_still_read_and_changes_nothing() {
+    let mut f = self_loop_func();
+    let Some(read) =
+        f.blocks.iter().flat_map(|b| &b.ops).flat_map(|op| &op.inputs).find_map(|i| match i {
+            Operand::Value(v) => Some(*v),
+            _ => None,
+        })
+    else {
+        panic!("fixture reads a value");
+    };
+    let mut removed = vec![false; f.values.len()];
+    removed[read.index()] = true;
+    let before = f.clone();
+    let err = f.try_compact(&removed).unwrap_err();
+    assert!(err.contains(&format!("#{}", read.index())), "{err}");
+    assert_eq!(f, before);
+    assert!(std::panic::catch_unwind(move || f.compact(&removed)).is_err());
+}

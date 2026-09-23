@@ -346,6 +346,36 @@ impl SsaFunc {
     /// это ошибка вызывающего — использования обязаны быть заменены или
     /// удалены раньше, чем определение.
     pub fn compact(&mut self, removed: &[bool]) -> Vec<Option<ValueId>> {
+        match self.try_compact(removed) {
+            Ok(remap) => remap,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`SsaFunc::compact`] без паники (ENG-10): если удалённое значение
+    /// всё ещё читает операция или φ, — `Err` с его номером, и функция не
+    /// тронута (проверка идёт до перенумерации).
+    pub fn try_compact(&mut self, removed: &[bool]) -> Result<Vec<Option<ValueId>>, String> {
+        let is_removed = |v: ValueId| removed.get(v.index()).copied().unwrap_or(false);
+        for block in &self.blocks {
+            // Всё, что `compact` перенумерует, кроме `live_out_candidates`
+            // (их удалённые значения просто выбрасываются): выходы и входы.
+            let read = block
+                .phis
+                .iter()
+                .flat_map(|phi| std::iter::once(phi.output).chain(phi.args.iter().map(|&(_, a)| a)))
+                .chain(block.ops.iter().flat_map(|op| {
+                    op.output.into_iter().chain(op.inputs.iter().filter_map(|i| match i {
+                        Operand::Value(v) => Some(*v),
+                        _ => None,
+                    }))
+                }));
+            for v in read {
+                if is_removed(v) {
+                    return Err(format!("значение #{} удалено, но читается", v.index()));
+                }
+            }
+        }
         let mut remap: Vec<Option<ValueId>> = Vec::with_capacity(self.values.len());
         let mut kept: Vec<Def> = Vec::with_capacity(self.values.len());
         for (i, def) in self.values.iter().enumerate() {
@@ -357,7 +387,7 @@ impl SsaFunc {
             }
         }
         if kept.len() == self.values.len() {
-            return remap;
+            return Ok(remap);
         }
         self.values = kept;
         let map = |v: ValueId| {
@@ -384,7 +414,7 @@ impl SsaFunc {
                 *v = map(*v);
             }
         }
-        remap
+        Ok(remap)
     }
 
     /// Проверяет инварианты SSA (спек §5.3). Возвращает первое найденное
