@@ -12,7 +12,8 @@ use vect_analysis::{
     stack_purge,
 };
 use vect_db::queries::{
-    Function, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa, vir_ssa_raw,
+    Function, bounds_by_start, call_purges, cfg, function_bounds, functions, vir_low, vir_ssa,
+    vir_ssa_raw,
 };
 use vect_db::{Database, ImageInput, open};
 use vect_disasm::Disassembler;
@@ -95,6 +96,14 @@ fn functions_and_bounds_agree_with_the_cores() {
         let image: &Image = img.parsed(&db);
         let direct = Direct::of(image);
         assert_eq!(function_bounds(&db, img), &direct.bounds, "{path}");
+        // Бинарный поиск по `bounds_by_start` = прежний линейный `find`.
+        let by_start = bounds_by_start(&db, img);
+        assert!(by_start.windows(2).all(|w| w[0].0 < w[1].0), "{path}");
+        for &(s, _) in &direct.bounds {
+            let linear = direct.bounds.iter().find(|(b, _)| *b == s).map(|(_, e)| *e);
+            let binary = by_start.binary_search_by_key(&s, |&(b, _)| b).ok().map(|i| by_start[i].1);
+            assert_eq!(binary, linear, "{path}: {s:#x}");
+        }
         let expected = discover_functions(image, &direct.dis, &direct.seeds, &direct.bounds);
         assert!(!expected.is_empty(), "{path}: no functions found");
         assert_eq!(functions(&db, img), &expected, "{path}");

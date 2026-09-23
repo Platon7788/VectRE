@@ -54,7 +54,7 @@ pub fn disassembler(bits: u32) -> Disassembler {
 /// образ. У 32-битного образа `.pdata` нет — список пуст.
 #[salsa::tracked(returns(ref))]
 pub fn function_bounds(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
-    img.parsed(db).function_bounds().iter().map(|b| (b.start, b.end)).collect()
+    img.parsed(db).function_bounds_slice().iter().map(|b| (b.start, b.end)).collect()
 }
 
 /// Память образа для оракула 2: секции как сегменты машины, один раз на
@@ -72,7 +72,7 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 #[salsa::tracked(returns(ref))]
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let image = img.parsed(db);
-    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
+    let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
     // C3: семена из таблиц загрузчика. `GuardCFFunctionTable` перечисляет
     // все функции с взятым адресом (обычно 600–1000 записей на средний
@@ -84,7 +84,9 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     // (их семя дало бы отдельную функцию вместо продолжения родителя).
     // `discover_functions` больше не авто-сеет из `bounds`, поэтому этот
     // extend теперь обязателен.
-    seeds.extend(image.function_bounds().iter().filter(|b| b.parent.is_none()).map(|b| b.start));
+    seeds.extend(
+        image.function_bounds_slice().iter().filter(|b| b.parent.is_none()).map(|b| b.start),
+    );
     // B9b: пользовательские семена «Make function here». В исполняемых
     // секциях (defense-in-depth: битый `.vectre` не должен уронить
     // discovery на чтении данных); дедуп берёт на себя `discover_functions`.
@@ -147,11 +149,27 @@ pub fn with_discovery_cancel<T>(
     f()
 }
 
+/// [`function_bounds`] по возрастанию начала, по одной записи на начало —
+/// первой в порядке образа (как у прежнего линейного `find`). У PE `.pdata`
+/// уже отсортирован, а у дампа границы модулей идут в порядке списка
+/// модулей, поэтому сортировка своя. Поиск конца функции в [`cfg`] —
+/// бинарный, а не проход по всей таблице на каждую функцию.
+#[salsa::tracked(returns(ref))]
+pub fn bounds_by_start(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
+    let mut v = function_bounds(db, img).clone();
+    // Устойчивая сортировка: среди равных начал первой остаётся запись,
+    // что стояла первой в образе.
+    v.sort_by_key(|&(start, _)| start);
+    v.dedup_by_key(|&mut (start, _)| start);
+    v
+}
+
 /// CFG функции `f`; предел — её конец по `.pdata`, если он там есть.
 #[salsa::tracked(returns(ref))]
 pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     let entry = f.entry(db);
-    let limit = function_bounds(db, img).iter().find(|(b, _)| *b == entry).map(|(_, e)| *e);
+    let by_start = bounds_by_start(db, img);
+    let limit = by_start.binary_search_by_key(&entry, |&(b, _)| b).ok().map(|i| by_start[i].1);
     let dis = disassembler(img.parsed(db).bits());
     recover_cfg(&PageSource::new(db, img), &dis, entry, limit)
 }
