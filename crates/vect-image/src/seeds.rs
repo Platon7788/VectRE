@@ -57,6 +57,20 @@ pub enum SeedKind {
     Other,
 }
 
+impl SeedKind {
+    /// Семя этого рода — эвристика, а не таблица загрузчика (ANA-5):
+    /// слот таблицы указателей (`rdex::pointer_tables` узнаёт форму, но не
+    /// гарантирует, что каждый слот — начало функции) и `Other` (будущие
+    /// варианты rdex). Discovery пропускает такое семя только через
+    /// `looks_like_code` и `sane_function`
+    /// (`vect_analysis::discover_functions_checked`). Таблицы загрузчика
+    /// (TLS, GuardCF, SafeSEH, scope-таблицы UNWIND_INFO) — доверенные.
+    #[must_use]
+    pub fn needs_code_check(self) -> bool {
+        matches!(self, SeedKind::PointerTable | SeedKind::Other)
+    }
+}
+
 /// Одно семя: адрес по базе образа и его источник.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeedEntry {
@@ -171,7 +185,8 @@ fn seed_kind_of(kind: EntryKind) -> Option<SeedKind> {
         | EntryKind::GuardAddressTakenIatEntry => return None,
         // CxxFunclet и любые новые `#[non_exhaustive]` варианты, где
         // rdex говорит `is_code()`: пусть будет `Other`, discovery
-        // отфильтрует по sane_function.
+        // отфильтрует по looks_like_code + sane_function
+        // (`SeedKind::needs_code_check`).
         other if other.is_code() => SeedKind::Other,
         _ => return None,
     })

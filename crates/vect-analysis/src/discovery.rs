@@ -91,6 +91,25 @@ pub fn discover_functions(
     seeds: &[u64],
     bounds: &[(u64, u64)],
 ) -> Vec<u64> {
+    discover_functions_checked(code, dis, seeds, &[], bounds)
+}
+
+/// [`discover_functions`], где затравки из `checked` (по возрастанию)
+/// недоверенные (ANA-5): эвристика вроде слотов таблиц указателей
+/// (`rdex::pointer_tables`) может назвать середину функции или данные в
+/// `.text`. Такая затравка становится функцией, только если выдержит те же
+/// две проверки, что кандидат из указателя: [`looks_like_code`] и
+/// [`sane_function`]. Доверенные затравки (вход, экспорты, `.pdata`,
+/// таблицы загрузчика) идут как есть. Затравка, которая есть и в `seeds`, и
+/// в `checked`, проверяется: вызывающий кладёт в `checked` только адреса,
+/// которых нет ни в одном доверенном источнике. Порядок `seeds` сохраняется.
+pub fn discover_functions_checked(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    seeds: &[u64],
+    checked: &[u64],
+    bounds: &[(u64, u64)],
+) -> Vec<u64> {
     let mut found: FxHashSet<u64> = FxHashSet::default();
     // Корни просмотра: начала функций и цели таблиц переходов; для каждого —
     // начало функции, которой он принадлежит.
@@ -116,10 +135,21 @@ pub fn discover_functions(
     // сеять из `bounds` — сеет сам (`queries::functions` фильтрует по
     // `parent.is_none()`, тестовые харнесы — берут всё).
     for &addr in seeds {
-        if code.is_executable(addr) && found.insert(addr) {
-            scanned.insert(addr);
-            queue.push((addr, addr));
+        if !code.is_executable(addr) || found.contains(&addr) {
+            continue;
         }
+        if checked.binary_search(&addr).is_ok() {
+            if rejected.contains(&addr) {
+                continue;
+            }
+            if !(looks_like_code(code, dis, addr) && sane_function(code, dis, addr)) {
+                rejected.insert(addr);
+                continue;
+            }
+        }
+        found.insert(addr);
+        scanned.insert(addr);
+        queue.push((addr, addr));
     }
     progress_found_set(found.len());
 

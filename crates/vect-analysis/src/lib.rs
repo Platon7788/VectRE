@@ -68,8 +68,8 @@ mod ssa_metrics;
 pub use cfg_recovery::recover_cfg;
 pub use code_source::CodeSource;
 pub use discovery::{
-    DiscoveryProgress, clear_progress, direct_call_targets, discover_functions, discovery_stage,
-    install_progress,
+    DiscoveryProgress, clear_progress, direct_call_targets, discover_functions,
+    discover_functions_checked, discovery_stage, install_progress,
 };
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};

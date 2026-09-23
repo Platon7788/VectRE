@@ -19,7 +19,7 @@
 use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
-    LiftedFunc, SsaBuildError, build_ssa_with_purges, discover_functions, lift_function,
+    LiftedFunc, SsaBuildError, build_ssa_with_purges, discover_functions_checked, lift_function,
     recover_cfg, run_passes, stack_purge as purge_of,
 };
 use vect_disasm::Disassembler;
@@ -89,8 +89,31 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     // секциях (defense-in-depth: битый `.vectre` не должен уронить
     // discovery на чтении данных); дедуп берёт на себя `discover_functions`.
     seeds.extend(img.user_seeds(db).iter().copied().filter(|&addr| image.is_executable(addr)));
+    // ANA-5: семена-эвристики (слоты таблиц указателей) — только через
+    // проверку кода в discovery, если адреса нет ни в одном доверенном
+    // источнике выше.
+    let mut checked: Vec<u64> =
+        image.seed_entries().iter().filter(|s| s.kind.needs_code_check()).map(|s| s.addr).collect();
+    if !checked.is_empty() {
+        // `seed_entries` без дублей по адресу, так что адрес семени-эвристики
+        // встречается в `seeds` ещё раз, только если его назвал доверенный
+        // источник (экспорт, вход, `.pdata`, пользователь).
+        checked.sort_unstable();
+        let mut hits: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        for a in seeds.iter().filter(|a| checked.binary_search(a).is_ok()) {
+            *hits.entry(*a).or_default() += 1;
+        }
+        checked.retain(|a| hits.get(a).copied().unwrap_or(0) <= 1);
+        checked.dedup();
+    }
     let dis = disassembler(image.bits());
-    discover_functions(&PageSource::new(db, img), &dis, &seeds, function_bounds(db, img))
+    discover_functions_checked(
+        &PageSource::new(db, img),
+        &dis,
+        &seeds,
+        &checked,
+        function_bounds(db, img),
+    )
 }
 
 /// CFG функции `f`; предел — её конец по `.pdata`, если он там есть.

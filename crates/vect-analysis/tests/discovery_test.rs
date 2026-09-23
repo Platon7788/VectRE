@@ -578,3 +578,28 @@ fn an_address_pushed_and_returned_to_is_a_jump_not_a_function_x86() {
     let found = discover_functions(&code, &dis, &[X86_CODE], &[]);
     assert_eq!(found, vec![X86_CODE], "push/ret target promoted: {found:x?}");
 }
+
+/// ANA-5: семя-эвристика (слот таблицы указателей) в середину инструкции
+/// или в данные внутри `.text` не становится функцией: оно проходит те же
+/// `looks_like_code` + `sane_function`, что кандидат из указателя.
+/// Доверенное семя по тому же адресу (экспорт, `.pdata`) идёт как есть.
+#[test]
+fn an_untrusted_seed_must_look_like_a_function_a_trusted_one_need_not() {
+    use vect_analysis::discover_functions_checked;
+    // f: mov eax, imm32; ret   junk: "CRYPT32\0" — текст в `.text`.
+    let mut bytes = vec![0xB8, 1, 0, 0, 0, 0xC3];
+    let junk = ORIGIN + bytes.len() as u64;
+    bytes.extend_from_slice(b"CRYPT32\0");
+    let good = ORIGIN;
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(32).expect("valid bitness");
+
+    let found = discover_functions_checked(&code, &dis, &[good, junk], &[good, junk], &[]);
+    assert_eq!(found, vec![good], "text promoted from an untrusted seed: {found:x?}");
+    // Середина инструкции `mov` — тоже не функция.
+    let found = discover_functions_checked(&code, &dis, &[good + 1], &[good + 1], &[]);
+    assert!(!found.contains(&(good + 1)), "{found:x?}");
+    // Доверенное семя не проверяется: так было и остаётся.
+    let found = discover_functions_checked(&code, &dis, &[good, junk], &[], &[]);
+    assert_eq!(found, vec![good, junk]);
+}
