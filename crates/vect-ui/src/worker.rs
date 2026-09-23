@@ -7,8 +7,8 @@
 //! свёртки, ключ overlay — RVA (`addr - image_base`).
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 #[cfg(test)]
 use std::io::Read;
@@ -738,6 +738,13 @@ struct JobInbox {
     /// закрытой эпохи в карту не попадает). Эпохи уникальны за сессию,
     /// поэтому множество только растёт (u64 на закрытую вкладку).
     cancelled: Mutex<HashSet<u64>>,
+    /// UI-C-14: флаги отмены discovery живых эпох ([`JobInbox::cancel_flag`]).
+    /// `CloseImage` эпохи (и [`JobInbox::close`]) поднимает флаг и снимает
+    /// его из карты — бегущий `functions` раскручивается с
+    /// `salsa::Cancelled`, не дожидаясь конца обхода. Замок берётся только
+    /// под замком `cancelled`: проверка «эпоха закрыта» и выдача флага
+    /// атомарны относительно закрытия.
+    cancel_flags: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     /// Purged jobs are reported here so the UI can drop their `Loading` slot.
     msgs: Sender<(u64, Msg)>,
 }
@@ -750,6 +757,7 @@ impl JobInbox {
             closed: AtomicBool::new(false),
             latest_interactive_gen: AtomicU64::new(0),
             cancelled: Mutex::new(HashSet::new()),
+            cancel_flags: Mutex::new(HashMap::new()),
             msgs,
         })
     }
@@ -758,6 +766,31 @@ impl JobInbox {
         epoch != 0
             && (self.closed.load(Ordering::Relaxed)
                 || self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).contains(&epoch))
+    }
+
+    /// UI-C-14: флаг отмены discovery для заданий эпохи `epoch` — общий у
+    /// всех её заданий; уже поднят, если эпоха закрыта. `None` — задание без
+    /// эпохи (его не отменяют).
+    fn cancel_flag(&self, epoch: u64) -> Option<Arc<AtomicBool>> {
+        if epoch == 0 {
+            return None;
+        }
+        let cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::Relaxed) || cancelled.contains(&epoch) {
+            return Some(Arc::new(AtomicBool::new(true)));
+        }
+        let mut flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(Arc::clone(flags.entry(epoch).or_insert_with(|| Arc::new(AtomicBool::new(false)))))
+    }
+
+    /// Пометить эпоху закрытой и поднять её флаг отмены discovery.
+    fn cancel_epoch(&self, epoch: u64) {
+        let mut cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
+        cancelled.insert(epoch);
+        let flag = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner).remove(&epoch);
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -802,7 +835,7 @@ impl JobInbox {
                 if epoch != 0 {
                     // Только своя эпоха: вкладка с тем же id, открытая
                     // заново, живёт под другой, и её задания остаются.
-                    self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).insert(epoch);
+                    self.cancel_epoch(epoch);
                     q.retain(|e, j| e != epoch || matches!(j, Job::CloseImage { .. }));
                 } else {
                     q.retain(|_, j| {
@@ -831,7 +864,16 @@ impl JobInbox {
     /// UI-C-11 / ENG-7: остановить пул — очередь пуста, ждущие потоки
     /// просыпаются и выходят; бегущие задания видят отмену своей эпохи.
     fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        {
+            // Под замком `cancelled`, как в `cancel_flag`: флаг, выданный
+            // после этого, уже поднят; бегущие discovery раскручиваются.
+            let _cancelled = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner);
+            self.closed.store(true, Ordering::Relaxed);
+            let mut flags = self.cancel_flags.lock().unwrap_or_else(PoisonError::into_inner);
+            for (_, flag) in flags.drain() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         self.q.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.cv.notify_all();
     }
@@ -913,8 +955,9 @@ impl Worker {
     }
 
     /// UI-C-11 / ENG-7: остановить пул и дождаться потоков не дольше
-    /// `timeout`. Бегущий discovery прервать нельзя (salsa-запрос) — такой
-    /// поток остаётся отсоединённым и умирает с процессом; очередь при этом
+    /// `timeout`. Discovery заданий с эпохой прерывается флагом отмены
+    /// (UI-C-14); прочий долгий запрос прервать нельзя — такой поток
+    /// остаётся отсоединённым и умирает с процессом; очередь при этом
     /// уже пуста, новых заданий он не возьмёт. `true` — все потоки вышли.
     ///
     /// Сначала писатель проекта дописывает всё, что уже в его очереди
@@ -1087,7 +1130,11 @@ fn run_one(
         let fail = panic_fallback(&job);
         let out = Out { tx: msgs.clone(), epoch };
         let msg = match catch_unwind(AssertUnwindSafe(|| {
-            crate::panic_hook::catching(|| handle_job(&opened, &jobs, &project, job, &out, &wake))
+            crate::panic_hook::catching(|| {
+                run_cancellable(&jobs, epoch, &fail, || {
+                    handle_job(&opened, &jobs, &project, job, &out, &wake)
+                })
+            })
         })) {
             Ok(msg) => msg,
             Err(payload) => {
@@ -1103,6 +1150,30 @@ fn run_one(
             break;
         }
         wake();
+    }
+}
+
+/// UI-C-14: задание эпохи идёт с её флагом отмены discovery на потоке —
+/// закрытие вкладки прерывает `functions` (и всё, что его ждёт) раскруткой
+/// с `salsa::Cancelled`: memo не пишется, следующий вызов считает заново.
+/// Отмена — не паника: ответ-отказ задания (UI отбросит его по эпохе), без
+/// тоста. Задание без эпохи — как раньше.
+fn run_cancellable(
+    jobs: &JobInbox,
+    epoch: u64,
+    fail: &PanicFallback,
+    body: impl FnOnce() -> Msg,
+) -> Msg {
+    let Some(flag) = jobs.cancel_flag(epoch) else {
+        return body();
+    };
+    match vect_db::catch_cancelled(|| vect_db::queries::with_discovery_cancel(flag, body)) {
+        Some(msg) => msg,
+        None if jobs.is_cancelled(epoch) => {
+            tracing::debug!(epoch, "job of a closed tab cancelled");
+            fail.clone().into_msg("image closed while loading".into())
+        }
+        None => fail.clone().into_msg("query cancelled".into()),
     }
 }
 
@@ -1462,6 +1533,7 @@ fn handle_job(
     }
 }
 
+#[derive(Clone)]
 enum PanicFallback {
     ImageClosed { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
@@ -3031,11 +3103,18 @@ where
     // бинарях), фоновой поток раз в 500 мс читает счётчики
     // `DiscoveryProgress` и шлёт `Progress` с текущей стадией + числом
     // найденных функций, чтобы полоса «Функции» не выглядела застрявшей.
-    let found =
-        with_discovery_heartbeat(msgs.clone(), task, || functions_of(&slot.db, slot.img).clone());
+    //
+    // UI-C-14: флаг отмены эпохи уже на потоке (`run_cancellable`);
+    // отмену ловим здесь, чтобы вызывающий снял слот своей эпохи.
+    let found = with_discovery_heartbeat(msgs.clone(), task, || {
+        vect_db::catch_cancelled(|| functions_of(&slot.db, slot.img).clone())
+    });
     if should_stop() {
         return Err("image closed while loading".into());
     }
+    let Some(found) = found else {
+        return Err("function discovery was cancelled".into());
+    };
     let parsed = slot.img.parsed(&slot.db);
     let exports: BTreeMap<u64, String> =
         parsed.exports().into_iter().map(|e| (e.addr, e.name)).collect();
@@ -3609,6 +3688,111 @@ mod tests {
             matches!(&reply, Msg::ListingChunkFailed { err, .. } if err == "image is not loaded"),
             "a closed image answers like one never opened"
         );
+    }
+
+    fn lua_path() -> Option<PathBuf> {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-Od.exe");
+        if path.is_file() {
+            Some(path)
+        } else {
+            eprintln!("skipping {}: not present", path.display());
+            None
+        }
+    }
+
+    /// UI-C-14: `CloseImage` эпохи посреди discovery поднимает её флаг —
+    /// `functions` раскручивается, задание отвечает «закрыт», memo нет:
+    /// следующий вызов на той же базе даёт полный список.
+    #[test]
+    fn closing_an_epoch_mid_discovery_cancels_it_without_a_memo() {
+        let Some(path) = lua_path() else { return };
+        let file = std::fs::read(&path).expect("read");
+        let (db, img) = vect_db::open(&file).expect("open");
+        let (tx, _rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        let fail = PanicFallback::Failed { image_id: 1, rva: None };
+        let (started_tx, started_rx) = mpsc::channel();
+        let job = {
+            let inbox = Arc::clone(&inbox);
+            thread::spawn(move || {
+                let msg = run_cancellable(&inbox, 5, &fail, || {
+                    let _ = started_tx.send(());
+                    let n = functions_of(&db, img).len();
+                    Msg::Failed { image_id: 1, rva: None, err: format!("finished: {n}") }
+                });
+                (msg, db)
+            })
+        };
+        started_rx.recv().expect("started");
+        inbox.push_tagged(5, Job::CloseImage { image_id: 1 });
+        let (msg, db) = job.join().expect("no panic");
+        assert!(
+            matches!(&msg, Msg::Failed { err, .. } if err == "image closed while loading"),
+            "cancelled, not finished"
+        );
+        let after = functions_of(&db, img).clone();
+        let (fresh_db, fresh_img) = vect_db::open(&file).expect("open");
+        assert_eq!(after, *functions_of(&fresh_db, fresh_img), "no partial memo");
+        // Закрытая эпоха — флаг сразу поднят; чужая — нет.
+        assert!(inbox.cancel_flag(5).is_some_and(|f| f.load(Ordering::Relaxed)));
+        assert!(inbox.cancel_flag(6).is_some_and(|f| !f.load(Ordering::Relaxed)));
+        assert!(inbox.cancel_flag(0).is_none());
+    }
+
+    /// UI-C-14 сквозь пул: вкладку закрыли, пока шла discovery, — задание
+    /// кончается ответом «закрыт» (UI отбросит его по эпохе), без списка
+    /// функций и слота; новая вкладка того же образа получает полный список.
+    #[test]
+    fn closing_a_tab_during_discovery_ends_the_job_and_a_reopen_is_complete() {
+        let Some(path) = lua_path() else { return };
+        let worker = Worker::spawn(|| {});
+        let id = SCRATCH_IMAGE_ID;
+        let load = || Job::LoadFunctions {
+            image_id: id,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: None,
+        };
+        let next = |epoch: u64, want: &dyn Fn(&Msg) -> bool| -> Msg {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                match worker.try_recv_tagged() {
+                    Some((e, msg)) if e == epoch && want(&msg) => return msg,
+                    Some(_) => {}
+                    None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    None => panic!("no reply for epoch {epoch}"),
+                }
+            }
+        };
+        worker.send_tagged(7, load());
+        // `Opened` — слот в карте, discovery начинается.
+        next(7, &|m| matches!(m, Msg::Opened { .. }));
+        worker.send_tagged(7, Job::CloseImage { image_id: id });
+        // `ImageClosed` может прийти раньше ответа discovery — ждём оба.
+        let (mut end, mut closed) = (None, false);
+        while end.is_none() || !closed {
+            match next(7, &|m| {
+                matches!(m, Msg::Functions { .. } | Msg::Failed { .. } | Msg::ImageClosed { .. })
+            }) {
+                Msg::ImageClosed { .. } => closed = true,
+                msg => end = Some(msg),
+            }
+        }
+        assert!(
+            matches!(&end, Some(Msg::Failed { err, .. }) if err == "image closed while loading"),
+            "a closed tab gets no function list (nothing to persist)"
+        );
+        assert!(!worker.is_open(id), "the closed epoch leaves no slot");
+
+        worker.send_tagged(8, load());
+        let Msg::Functions { rows, .. } = next(8, &|m| matches!(m, Msg::Functions { .. })) else {
+            unreachable!()
+        };
+        let file = std::fs::read(&path).expect("read");
+        let (db, img) = vect_db::open(&file).expect("open");
+        assert_eq!(rows.len(), functions_of(&db, img).len(), "the reopened tab has the full list");
     }
 
     #[test]
