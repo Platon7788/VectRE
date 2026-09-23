@@ -874,11 +874,24 @@ fn region_text_at(
     let arm_block = |st: &Structured, h: &HighFunc, label: &str, body: RegionId, indent: usize| {
         arm_block(st, h, label, body, indent, depth + 1)
     };
-    match st.region(id) {
-        Region::Seq(xs) if xs.len() == 1 => region_text(st, h, xs[0], indent),
-        Region::Seq(xs) => {
-            xs.iter().map(|c| region_text(st, h, *c, indent)).filter(|s| !s.is_empty()).collect()
+    // Цепочка блоков — это `Seq[leaf, Seq[leaf, …]]` любой длины (DEC-3):
+    // последний ребёнок `Seq` печатается в этом же кадре, как у
+    // `c_print::emit_region`, иначе глубина рекурсии равна длине цепочки.
+    // Текст тот же: `Seq` — склейка текстов детей с тем же отступом.
+    let mut id = id;
+    let mut out = String::new();
+    while let Region::Seq(xs) = st.region(id) {
+        let Some((&last, init)) = xs.split_last() else {
+            return out;
+        };
+        for &child in init {
+            out.push_str(&region_text(st, h, child, indent));
         }
+        id = last;
+    }
+    out.push_str(&match st.region(id) {
+        // Цикл выше разобрал все `Seq`.
+        Region::Seq(_) => String::new(),
         Region::If { cond, then, els } => {
             let mut out = format!("{pad}if {}\n", expr_text(h, *cond, false));
             out.push_str(&arm_block(st, h, "then", *then, indent + 2));
@@ -942,7 +955,8 @@ fn region_text_at(
             }
         }
         Region::Opaque { reason, .. } => format!("{pad}opaque {reason:?}\n"),
-    }
+    });
+    out
 }
 
 /// Текст подкоманды `structure`.

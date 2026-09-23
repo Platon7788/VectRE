@@ -58,3 +58,85 @@ fn a_refusal_is_partial_and_names_the_reason() {
     assert!(text.contains("    Refusal @0x140001000: функция поднята не целиком\n"), "{text}");
     assert!(!text.contains("  if "), "{text}");
 }
+
+/// Цепочка из `n` блоков: `v0 = k; goto next`, последний — `return`
+/// (как `block_chain` в `vect-decomp/tests/hardening_test.rs`).
+fn block_chain(n: usize) -> HighFunc {
+    use vect_decomp::high::{HighBlock, Stmt};
+    use vect_ir::BlockId;
+    let mut h = HighFunc::empty();
+    let v = h.intern_var("v0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let mut ids = Vec::with_capacity(n);
+    let mut id = BlockId::after([]);
+    for _ in 0..n {
+        ids.push(id);
+        id = id.next();
+    }
+    h.entry = Some(ids[0]);
+    for (i, &id) in ids.iter().enumerate() {
+        let start = 0x10_0000 + 0x10 * i as u64;
+        let k = h.intern(ExprKind::Const { value: i as u64, size: 8 });
+        let mut stmts = vec![Stmt::Assign { dst: v, src: k, addr: start }];
+        let succs = if i + 1 < n {
+            stmts.push(Stmt::Branch {
+                cond: None,
+                taken: ids[i + 1],
+                fall: None,
+                leave: None,
+                addr: start + 8,
+            });
+            vec![ids[i + 1]]
+        } else {
+            stmts.push(Stmt::Return { val: None, addr: start + 8 });
+            vec![]
+        };
+        let preds = if i > 0 { vec![ids[i - 1]] } else { vec![] };
+        h.blocks.push(HighBlock { id, start, end: start + 0x10, succs, preds, stmts });
+    }
+    h
+}
+
+fn chain_text(n: usize) -> String {
+    let h = block_chain(n);
+    let s = vect_decomp::build_structure(
+        &h,
+        None,
+        None,
+        vect_decomp::Budget::deterministic(vect_decomp::Profile::Default),
+    );
+    assert!(s.done, "the chain structures fully");
+    vect_print::structure("a.exe", 64, 0x10_0000, &s, &h)
+}
+
+/// Печать короткой цепочки — эталон формы: строка на блок, без `…`.
+#[test]
+fn a_short_block_chain_prints_one_line_per_block() {
+    let text = chain_text(4);
+    assert_eq!(
+        text,
+        "a.exe: 64-bit, structure of 0x100000 (complete)\n\
+         \x20 v0 = 0:8\n\
+         \x20 v0 = 1:8\n\
+         \x20 v0 = 2:8\n\
+         \x20 v0 = 3:8\n\
+         \x20 return\n\
+         \x20 diagnostics: none\n"
+    );
+}
+
+/// DEC-3 в печати: цепочка `Seq[leaf, Seq[…]]` в 20 000 блоков печатается
+/// целиком на малом стеке — хвост `Seq` идёт в том же кадре, не рекурсией и
+/// не обрезкой по [`vect_print::MAX_PRINT_DEPTH`].
+#[test]
+fn a_very_long_block_chain_prints_fully_on_a_small_stack() {
+    const N: usize = 20_000;
+    let text = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| chain_text(N))
+        .expect("spawn")
+        .join()
+        .expect("no stack overflow on the small stack");
+    assert!(!text.contains('…'), "no elided tail");
+    assert!(text.contains(&format!("  v0 = {}:8\n  return\n", N - 1)), "the tail is printed");
+    assert_eq!(text.lines().filter(|l| l.starts_with("  v0 = ")).count(), N);
+}
