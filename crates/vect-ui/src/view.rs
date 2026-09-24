@@ -268,6 +268,9 @@ pub struct ListingInsn {
     pub addr: u64,
     pub bytes: String,
     pub text: String,
+    /// Токенизированная строка (как в листинге) для тела узла CFG. Только
+    /// у полного снимка текущей функции; `None` — узел рисует `text`.
+    pub line: Option<egui_listing::Line>,
 }
 
 /// Покрытие строки C из `Decompiled.spans`. `line` — 1-based в теле C

@@ -156,8 +156,8 @@ fn snap_with_spans(spans: Vec<CSpan>) -> FunctionSnapshot {
         light: false,
         listing: "list".into(),
         listing_insns: vec![
-            ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into() },
-            ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into() },
+            ListingInsn { addr: 0x1400_1244, bytes: "90".into(), text: "nop".into(), line: None },
+            ListingInsn { addr: 0x1400_1248, bytes: "90".into(), text: "nop".into(), line: None },
         ],
         listing_prev: Vec::new(),
         listing_prev_name: String::new(),
@@ -246,7 +246,12 @@ fn snap_with_cfg(entry: Option<u32>, cfg: Vec<CfgBlock>) -> FunctionSnapshot {
         listing: "list".into(),
         listing_insns: cfg
             .iter()
-            .map(|b| ListingInsn { addr: b.start, bytes: "90".into(), text: "nop".into() })
+            .map(|b| ListingInsn {
+                addr: b.start,
+                bytes: "90".into(),
+                text: "nop".into(),
+                line: None,
+            })
             .collect(),
         c: String::new(),
         cfg,
@@ -470,6 +475,7 @@ fn click_import_in_c_line_of_sibling_switches_tab() {
                 addr: base + 0x1010,
                 bytes: "FF 15".into(),
                 text: "call qword [rip+..]  bar.dll!foo_export".into(),
+                line: None,
             }],
             c: "int main() {\n    bar.dll!foo_export();\n}\n".into(),
             c_header_lines: 0,

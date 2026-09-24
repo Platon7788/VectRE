@@ -7,11 +7,9 @@
 //! из моста `egui_theme_kit::widgets::graph_theme(&palette)`, шрифты —
 //! те же 12 mono, что у листинга и таблиц.
 //!
-//! Body узла CFG собирается без фичи `listing` крейта: у неё сейчас
-//! `match TokenRef` не покрывает вариант `Prefix` (добавлен в `egui-listing`
-//! позже). Мы кладём каждую строку блока как один mono-span из
-//! `ListingInsn::text` — ждём закрытия заметки крейта, тогда переключимся
-//! на `Body::push_listing_line` и получим полную раскраску токенов.
+//! Body узла CFG — строки листинга (`ListingInsn::line`, те же
+//! `line_build::instruction`) с раскраской токенов листинга и VA по
+//! разрядности перед кодом; см. [`fill_body`].
 
 use egui::Ui;
 use egui_graph::config::{
@@ -20,6 +18,7 @@ use egui_graph::config::{
 use egui_graph::{
     Body, EdgeKind, Graph, GraphConfig, GraphState, GraphTheme, NodeId, NodeKind, PulseConfig,
 };
+use egui_listing::CodeText;
 
 use crate::i18n::{Key, Locale};
 use crate::theme::{ink, ink_dim, muted};
@@ -261,19 +260,42 @@ pub fn cfg_graph(snap: &FunctionSnapshot, bits: u32) -> Graph<u64> {
     g
 }
 
-/// Инструкции блока `[start, end)` в тело узла. Каждая — одна mono-строка
-/// с VA-префиксом и текстом NASM. `data = addr` — приложение получит его
-/// в `GraphEvents::line_clicked` и вызовет `listing_goto(addr)`.
+/// Инструкции блока `[start, end)` в тело узла: VA, затем код-часть строки
+/// листинга. `data = addr` — приложение получит его в
+/// `GraphEvents::line_clicked` и вызовет `listing_goto(addr)`.
 ///
 /// UI-V-15: адрес — по разрядности образа (`shell::format_va`); раньше
 /// `{:08X}` от `addr as u32` обрезал x64-VA до младших 32 бит.
+///
+/// Код-часть строит мост `Body::push_listing_line` (фича `listing`):
+/// `compose_code` с паддингом из конфига листинга, цвета 1:1 с листингом
+/// (`egui_listing::token_color`/`gap_color`), ключи подсветки токенов.
+/// Мост открывает строку тела сам и VA-префикса не даёт, поэтому строка
+/// собирается в черновом `Body` и её спаны переносятся в нашу строку после
+/// адреса. Инструкция без токенизированной строки (light-снимок) — одним
+/// mono-спаном текста NASM.
 fn fill_body(body: &mut Body, insns: &[&ListingInsn], bits: u32) {
-    let mnem = ink();
+    let theme = crate::theme::listing_theme();
+    let cfg = crate::listing_pane::config(if bits == 32 { 32 } else { 64 });
     let addr_c = muted();
+    let mut code = CodeText::default();
+    let mut scratch = Body::new();
     for insn in insns {
         let mut lb = body.line(insn.addr);
         lb.mono(&format!("{}  ", crate::shell::format_va(insn.addr, bits)), addr_c);
-        lb.mono(&insn.text, mnem);
+        let Some(line) = &insn.line else {
+            lb.mono(&insn.text, ink());
+            continue;
+        };
+        scratch.clear();
+        scratch.push_listing_line(line, &theme, &cfg, &mut code);
+        let Some(bridged) = scratch.line_ref(0) else { continue };
+        for sp in bridged.spans {
+            lb.span(scratch.span_text(sp), sp.color, sp.font);
+            if sp.key != 0 {
+                lb.key(sp.key);
+            }
+        }
     }
 }
 
@@ -344,4 +366,101 @@ pub fn xref_flow_graph(fname: &str, addr: u64, from: &[XrefRow], to: &[XrefRow])
         g.connect(center, n, EdgeKind::Flow);
     }
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_listing::{Line, LineBuilder, LineKind, SymbolId};
+
+    fn mov_line(addr: u64) -> Line {
+        let mut line = Line::default();
+        LineBuilder::new(&mut line)
+            .kind(LineKind::Instruction)
+            .address(addr)
+            .mnemonic("mov")
+            .register("rax")
+            .punct(", ")
+            .register("rbx");
+        line
+    }
+
+    fn jz_line(addr: u64, target: u64) -> Line {
+        let mut line = Line::default();
+        LineBuilder::new(&mut line)
+            .kind(LineKind::Instruction)
+            .address(addr)
+            .mnemonic("jz")
+            .label_ref(&format!("loc_{target:X}"), SymbolId(target), target);
+        line
+    }
+
+    fn snapshot(base: u64, with_lines: bool) -> FunctionSnapshot {
+        let insn = |addr: u64, text: &str, line: Line| ListingInsn {
+            addr,
+            bytes: String::new(),
+            text: text.to_owned(),
+            line: with_lines.then_some(line),
+        };
+        FunctionSnapshot {
+            listing_insns: vec![
+                insn(base, "mov rax, rbx", mov_line(base)),
+                insn(base + 3, "jz loc", jz_line(base + 3, base + 5)),
+                insn(base + 5, "mov rax, rbx", mov_line(base + 5)),
+            ],
+            cfg: vec![
+                CfgBlock { id: 0, start: base, end: base + 5, succs: vec![1] },
+                CfgBlock { id: 1, start: base + 5, end: base + 8, succs: vec![] },
+            ],
+            cfg_entry: Some(0),
+            ..FunctionSnapshot::default()
+        }
+    }
+
+    fn first_body(g: &Graph<u64>, start: u64) -> &Body {
+        let id = g.find(|n| n.payload == start).expect("node");
+        &g.node(id).expect("node").body
+    }
+
+    /// Токены тела — цветами листинга; VA перед кодом — по разрядности
+    /// (UI-V-15: x64 не обрезается до 32 бит, x86 — 8 цифр).
+    #[test]
+    fn cfg_body_lines_carry_bitness_address_and_listing_token_colours() {
+        let theme = crate::theme::listing_theme();
+        let cfg = crate::listing_pane::config(64);
+        for (bits, base, va) in
+            [(64, 0x1_4000_1000u64, "0000000140001000"), (32, 0x40_1000, "00401000")]
+        {
+            let g = cfg_graph(&snapshot(base, true), bits);
+            assert_eq!(g.node_count(), 2);
+            let body = first_body(&g, base);
+            assert_eq!(body.line_count(), 2);
+            let l = body.line_ref(0).unwrap();
+            assert_eq!(l.meta.data, base);
+            assert!(l.text.starts_with(&format!("{va}  mov")), "{bits}: {:?}", l.text);
+            assert!(l.text.ends_with("rax, rbx"), "{:?}", l.text);
+            let span = |t: &str| *l.spans.iter().find(|s| body.span_text(s) == t).unwrap();
+            assert_eq!(body.span_text(&l.spans[0]).trim_end(), va);
+            assert_eq!(l.spans[0].color, muted());
+            let line = mov_line(base);
+            let want = |t| egui_listing::token_color(&line, t, &theme, &cfg);
+            assert_eq!(span("mov").color, want(egui_listing::TokenRef::Mnemonic));
+            let rax = span("rax");
+            assert_eq!(rax.color, want(egui_listing::TokenRef::Operand(0)));
+            assert_ne!(rax.key, 0, "register gets a highlight key");
+            // Цель прыжка — `loc_X`, как заголовок узла-цели.
+            let jz = body.line_ref(1).unwrap();
+            assert!(jz.text.contains(&format!("loc_{:X}", base + 5)), "{:?}", jz.text);
+        }
+    }
+
+    /// Light-снимок без строк — тело из текста NASM, адрес тот же.
+    #[test]
+    fn cfg_body_falls_back_to_plain_text_without_lines() {
+        let g = cfg_graph(&snapshot(0x1_4000_1000, false), 64);
+        let body = first_body(&g, 0x1_4000_1000);
+        let l = body.line_ref(0).unwrap();
+        assert_eq!(l.text, "0000000140001000  mov rax, rbx");
+        assert_eq!(l.spans.len(), 2);
+    }
 }

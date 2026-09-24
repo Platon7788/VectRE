@@ -43,7 +43,7 @@ egui-tabs.workspace = true
 # (`listing_source.rs`).
 egui-listing.workspace = true
 # CFG и Flow xrefs: слоённая раскладка Sugiyama + ортогональный роутинг.
-# Payload узлов — адрес; body — строки листинга через мост `listing`.
+# Payload узлов — адрес; body — строки листинга (цвета токенов листинга).
 egui-graph.workspace = true
 # Пак темы Night Rider + мосты палитры в темы виджетов (`listing_theme`,
 # `table_theme`, `graph_theme`): чтобы не изобретать вторую палитру.

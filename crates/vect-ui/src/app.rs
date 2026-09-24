@@ -4802,7 +4802,13 @@ fn cfg_graph_pane(
             // панорама пользователя остаются.
             let key = snap.cfg.iter().find(|b| Some(b.id) == snap.cfg_entry).map(|b| b.start);
             let key = match key {
-                Some(k) => k,
+                // Light-снимок (autoanalyze) без токенов в теле узлов —
+                // приход полного снимка той же функции пересобирает граф.
+                Some(k) => {
+                    use std::hash::{BuildHasher as _, BuildHasherDefault};
+                    BuildHasherDefault::<std::hash::DefaultHasher>::default()
+                        .hash_one((k, snap.light))
+                }
                 None => {
                     ui.label(RichText::new(loc.t(Key::StateEmpty)).color(muted()));
                     return;
@@ -4825,7 +4831,11 @@ fn cfg_graph_pane(
             let events = egui_graph::graph_view(ui, egui::Id::new("cfg"), g, config, &theme, state);
             // Клик по строке блока — переход листинга по её адресу
             // (`data` = VA, кладётся в `line(addr)` при сборке body).
-            if let Some((_node, _line, addr)) = events.line_clicked {
+            // `NO_DATA` — строка без адреса (у наших строк его не бывает,
+            // но мост так помечает метки/разделители): не переход.
+            if let Some((_node, _line, addr)) = events.line_clicked
+                && addr != egui_graph::body::NO_DATA
+            {
                 *click = Some(addr);
             }
             // Клик по узлу без попадания в конкретную строку — переход на

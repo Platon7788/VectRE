@@ -1054,6 +1054,7 @@ name = "egui-graph"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-listing",
  "egui-mods-core",
  "emath",
  "epaint",

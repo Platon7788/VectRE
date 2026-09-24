@@ -39,11 +39,11 @@ egui-listing = { path = "../egui-custom-mods/egui-listing" }
 egui-tabs    = { path = "../egui-custom-mods/egui-tabs" }
 # Слоённая раскладка + ортогональный роутинг: CFG (payload=addr блока,
 # body — строки листинга) и Flow xrefs (центр = функция, соседи слева/справа).
-# Фича `listing` (мост `Body::push_listing_line`) временно выключена: в
-# `egui-graph 0.1.0` match `TokenRef` в мосте не покрывает вариант `Prefix`,
-# добавленный в `egui-listing` после — крейт не собирается. Собираем body
-# сами простыми `mono`-спанами, пока агент крейта не закроет заметку.
-egui-graph = { path = "../egui-custom-mods/egui-graph" }
+# Фича `listing` — мост egui-listing → тело узла (`Body::push_listing_line`,
+# цвета 1:1 с листингом); снова собирается (мост покрывает `TokenRef::Prefix`).
+# Строки CFG — через мост, спаны переносятся после VA-префикса по
+# разрядности (UI-V-15): `vect-ui/src/graph.rs::fill_body`.
+egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # Пак тем и мосты в темы виджетов egui-custom-mods. `default-features` у
 # kit — `packs, canvas`, где `packs = ["night-rider", "dark-outlet",
 # "day-rider"]`; мы включаем только `night-rider`, чтобы в бинарник не

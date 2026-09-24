@@ -3245,7 +3245,7 @@ where
     let listing = listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
-    let listing_insns = listing_insns(listing, imports, slot.bits);
+    let mut listing_insns = listing_insns(listing, imports, slot.bits);
     let (listing_prev, listing_prev_name) = neighbor_listing(slot, prev_addr, imports, names);
     let (listing_next, listing_next_name) = neighbor_listing(slot, next_addr, imports, names);
     let hex_rows = hex_rows(listing);
@@ -3280,6 +3280,9 @@ where
         // подставил `Dll!Name` вместо голого адреса, — собрана один раз
         // на карту имён App (UI-C-19), не клоном на каждый снимок.
         let names = merged_names(slot, names);
+        // Тело узлов CFG — токенами листинга (light-снимки autoanalyze
+        // граф не показывают — им строки не нужны).
+        attach_cfg_lines(slot, addr, listing, &cfg, &names, imports, &mut listing_insns);
         report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
         let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
         let c = decompile_text(&slot.path, slot.bits, addr, &printed);
@@ -3406,10 +3409,50 @@ fn listing_insns(
                 Some(tok) if !i.text.contains(tok) => format!("{}  {tok}", i.text),
                 _ => i.text.clone(),
             };
-            out.push(ListingInsn { addr: i.addr, bytes: hex_bytes(&i.bytes), text });
+            out.push(ListingInsn { addr: i.addr, bytes: hex_bytes(&i.bytes), text, line: None });
         }
     }
     out
+}
+
+/// Токенизированные строки инструкций для тела узлов CFG: те же
+/// `line_build::instruction`, что у листинга, поэтому граф красит токены
+/// как листинг. `insns` — из [`listing_insns`] того же `listing` (порядок
+/// совпадает). Прыжок на начало блока — `loc_X` (как заголовок узла), на
+/// начало функции — `sub_X`/имя; импорт через IAT, которого нет в
+/// операндах, — комментарием, как раньше в тексте.
+fn attach_cfg_lines(
+    slot: &Opened,
+    fn_addr: u64,
+    listing: &Listing,
+    cfg: &[CfgBlock],
+    names: &BTreeMap<u64, String>,
+    imports: &BTreeMap<u64, String>,
+    insns: &mut [ListingInsn],
+) {
+    let sections = doc_sections(slot.img.parsed(&slot.db));
+    let dis = vect_db::queries::disassembler(slot.bits);
+    let labels: std::collections::BTreeSet<u64> =
+        cfg.iter().map(|b| b.start).filter(|&s| s != fn_addr).collect();
+    let funcs = [fn_addr];
+    let ctx = NameCtx { names, sections: &sections, funcs: &funcs, labels: &labels };
+    let raw = listing.blocks.iter().flat_map(|b| b.insns.iter());
+    for (insn, i) in insns.iter_mut().zip(raw) {
+        debug_assert_eq!(insn.addr, i.addr);
+        let segment = sections
+            .iter()
+            .find(|s| (s.start..s.end).contains(&i.addr))
+            .map_or("", |s| s.name.as_str());
+        let d = dis.decode_at(&i.bytes, i.addr);
+        let mut line = line_build::instruction(&d, &i.bytes, segment, &ctx);
+        if let Some(tok) =
+            iat_mem_target(i.addr, &i.bytes, slot.bits).and_then(|at| imports.get(&at))
+            && !line.operands.iter().any(|t| t.text.contains(tok.as_str()))
+        {
+            line.comment = Some(egui_listing::Token::new(tok, egui_listing::TokenClass::Comment));
+        }
+        insn.line = Some(line);
+    }
 }
 
 /// `call/jmp [IAT]`: x64 RIP-relative `FF 15/25`, x86 абсолютный disp32.
