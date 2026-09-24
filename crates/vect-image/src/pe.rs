@@ -390,8 +390,24 @@ impl Image {
         let dirs = directories::PeDirectories::read(&pe);
         let exports = directories::exports_of_pe(&pe, &dirs.exports);
         let bounds = directories::bounds_of_pe(&pe, &dirs.pdata);
-        let seeds = seeds::seeds_of_pe(&pe, &dirs);
-        let ptr_seeds = seeds::pointer_table_seeds_of_pe(&pe, &dirs);
+        // R1: читатели семян rdex берут директории из `dirs`, не читая их
+        // снова. `parsed` занимает `pe` и `dirs` — живёт только в этом блоке:
+        // ниже `pe` переезжает в `Inner::Pe`.
+        let (seeds, ptr_seeds) = {
+            let parsed = dirs.parsed(&pe);
+            let seeds = seeds::seeds_of_pe(&parsed, &dirs);
+            let ptr_seeds = seeds::pointer_table_seeds_of_pe(&parsed, &dirs);
+            // Не `debug_assert!`: `never_panics` и fuzz `image_open` идут в
+            // debug, и на враждебном входе rdex вправе отбросить таблицу.
+            // Строка диагностики; `rdex_parity` и корпус требуют её отсутствия.
+            if !parsed.discarded().is_empty() {
+                diagnostics.push(format!(
+                    "rdex discarded the exception table VectRE read: {}",
+                    parsed.discarded().join("; ")
+                ));
+            }
+            (seeds, ptr_seeds)
+        };
         let imports = crate::imports::imports_of_pe(base, &dirs);
         diagnostics.extend(exports.refused);
         diagnostics.extend(bounds.refused);

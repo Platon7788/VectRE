@@ -132,3 +132,29 @@ fn overlapping_pdata_entries_are_not_decoded_for_pointer_tables_and_are_named() 
     let diag = image.diagnostics().join("\n");
     assert!(diag.contains("39 .pdata entries overlap the entry before them"), "{diag}");
 }
+
+/// R1: таблица `.pdata`, которую VectRE прочитал и отдал в `ParsedImage`, —
+/// та же, что rdex прочёл бы сам: на корпусе контекст ничего не отбрасывает.
+#[test]
+fn the_parsed_context_discards_nothing_on_the_corpus() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        eprintln!("skipping {}: corpus not built", dir.display());
+        return;
+    };
+    let mut checked = 0;
+    for p in entries.flatten().map(|e| e.path()) {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.contains("-x64-") && name.ends_with(".exe")) {
+            continue;
+        }
+        let image = Image::open_path(&p).expect("a corpus exe opens");
+        assert!(
+            !image.diagnostics().iter().any(|d| d.contains("rdex discarded")),
+            "{name}: {:?}",
+            image.diagnostics()
+        );
+        checked += 1;
+    }
+    eprintln!("checked {checked} x64 corpus images");
+}

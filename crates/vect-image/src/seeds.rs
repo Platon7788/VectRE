@@ -23,8 +23,9 @@
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::facts::{
-    Diagnostics, EntryKind, HandlerNames, PeImage, PeRuntimeFunction, Seed, Severity, TableShape,
-    cxx_seeds, entry_points_with_diagnostics, pointer_tables_with_diagnostics, scope_seeds,
+    Diagnostics, EntryKind, HandlerNames, ParsedImage, PeRuntimeFunction, Seed, Severity,
+    TableShape, cxx_seeds_from_parsed, entry_points_with_diagnostics, pointer_tables_from_parsed,
+    scope_seeds_from_parsed,
 };
 
 use crate::directories::{PeDirectories, Read};
@@ -91,7 +92,8 @@ pub struct SeedEntry {
 /// `HandlerNames` строится один раз на образ (`resolve` каждого scope-
 /// table вызывает его через closure). Отказ любого из трёх источников —
 /// строка в `refused`, диагностика склеивается в одну строку.
-pub(crate) fn seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry> {
+pub(crate) fn seeds_of_pe(parsed: &ParsedImage<'_>, dirs: &PeDirectories) -> Read<SeedEntry> {
+    let pe = parsed.image();
     let mut items: Vec<SeedEntry> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     // 1) Loader tables (TLS, Guard*, SafeSEH).
@@ -115,7 +117,7 @@ pub(crate) fn seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry>
     // остаётся безымянным. Отказ читателя отложенных импортов не отменяет
     // обычные — их имён хватает на остальное.
     let imports = match &dirs.imports {
-        Ok(v) => {
+        Ok((v, _notes)) => {
             let mut all = v.clone();
             if let Ok(delay) = &dirs.delay_imports {
                 all.extend(delay.iter().cloned());
@@ -150,11 +152,11 @@ pub(crate) fn seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry>
         // seed'ы обхода: тихо пропускаем такой источник. Успешные
         // seeds — сливаем в общий пул, notes-диагностика — в общий
         // refused как обычно.
-        if let Ok((seeds, diagnostics)) = scope_seeds(pe, &resolve) {
+        if let Ok((seeds, diagnostics)) = scope_seeds_from_parsed(parsed, &resolve) {
             append_seeds(&mut items, seeds);
             append_diagnostic_lines(&mut refused, &diagnostics);
         }
-        if let Ok((seeds, diagnostics)) = cxx_seeds(pe, &resolve) {
+        if let Ok((seeds, diagnostics)) = cxx_seeds_from_parsed(parsed, &resolve) {
             append_seeds(&mut items, seeds);
             append_diagnostic_lines(&mut refused, &diagnostics);
         }
@@ -230,7 +232,10 @@ fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &Diagnostics)
 ///
 /// Дедуп по адресу делает вызывающий (`open_pe` сливает и сортирует все
 /// семена в один вектор).
-pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry> {
+pub(crate) fn pointer_table_seeds_of_pe(
+    parsed: &ParsedImage<'_>,
+    dirs: &PeDirectories,
+) -> Read<SeedEntry> {
     // `pointer_tables` требует список функций (`.pdata`) для sanity: любой
     // slot, попадающий в известную функцию, идёт в seeds как есть; slot
     // между функциями — тоже (это ровно те vtable-методы, что нам нужны).
@@ -243,7 +248,7 @@ pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> R
         _ => return Read { items: Vec::new(), refused: None },
     };
     let (functions, overlapping) = disjoint_functions(functions);
-    let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, &functions) {
+    let (tables, diagnostics) = match pointer_tables_from_parsed(parsed, None, &functions) {
         Ok(pair) => pair,
         Err(e) => {
             return Read { items: Vec::new(), refused: Some(format!("pointer_tables: {e:?}")) };
@@ -389,8 +394,9 @@ mod tests {
             return;
         }
         let bytes = std::fs::read(&corpus).expect("read fptr-x64-Od.exe");
-        let pe = PeImage::load(&bytes).expect("parse PE");
-        let read = pointer_table_seeds_of_pe(&pe, &PeDirectories::read(&pe));
+        let pe = rdex::facts::PeImage::load(&bytes).expect("parse PE");
+        let dirs = PeDirectories::read(&pe);
+        let read = pointer_table_seeds_of_pe(&dirs.parsed(&pe), &dirs);
         assert!(
             read.refused.is_none(),
             "pointer_table_seeds refused on fptr-x64-Od: {:?}",

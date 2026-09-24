@@ -58,7 +58,12 @@ pub(crate) fn imports_of_pe(base: u64, dirs: &PeDirectories) -> Read<Import> {
     let mut refused = Vec::new();
     let mut out: Vec<Import> = Vec::new();
     match &dirs.imports {
-        Ok(raw) => out.extend(raw.iter().filter_map(|i| import_of(base, i, false, None))),
+        Ok((raw, notes)) => {
+            out.extend(raw.iter().filter_map(|i| import_of(base, i, false, None)));
+            // У файла заметок не бывает (rdex: они — у образа из памяти);
+            // если будут — каждая строкой, а не молча.
+            refused.extend(notes.iter().map(|n| format!("import directory: {n}")));
+        }
         Err(e) => refused.push(format!("import directory: {e}")),
     }
     match &dirs.delay_imports {

@@ -6,9 +6,10 @@
 //! не было бы (handoff §2).
 
 use rdex::facts::{
-    MemoryTrait, PeExport, PeExportTarget, PeImage, PeImport, PeRuntimeFunction, chain_parent,
-    read_pe_delay_imports, read_pe_exception_directory, read_pe_exception_directory_from_memory,
-    read_pe_exports, read_pe_imports,
+    ImportNote, MemoryTrait, ParsedImage, PeExceptionError, PeExport, PeExportTarget,
+    PeExportsError, PeImage, PeImport, PeImportsError, PeRuntimeFunction, chain_parent,
+    read_pe_delay_imports_typed, read_pe_exception_directory_from_memory,
+    read_pe_exception_directory_typed, read_pe_exports_typed, read_pe_imports_with_notes_typed,
 };
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
@@ -38,22 +39,49 @@ impl<T> Read<T> {
 /// экспортов и именам обработчиков; `.pdata` — границам, семенам scope/C++ и
 /// таблицам указателей; импорты — списку импортов и именам обработчиков).
 /// IMG-5: каждая читается rdex **один раз** в `open_pe`; отказ хранится
-/// текстом (`{e:#}`), чтобы каждый читатель назвал его по-своему.
+/// типизированным (R1): его `Display` — прежний текст (`anyhow`-двери rdex —
+/// ровно `typed.map_err(anyhow::Error::from)`, `source()` у ошибок нет), а
+/// сам отказ уходит в [`ParsedImage`] как отказ, не как пустая таблица.
 pub(crate) struct PeDirectories {
-    pub exports: Result<Vec<PeExport>, String>,
-    pub pdata: Result<Vec<PeRuntimeFunction>, String>,
-    pub imports: Result<Vec<PeImport>, String>,
-    pub delay_imports: Result<Vec<PeImport>, String>,
+    pub exports: Result<Vec<PeExport>, PeExportsError>,
+    pub pdata: Result<Vec<PeRuntimeFunction>, PeExceptionError>,
+    /// Обычные импорты с заметками. У файла, загруженного `PeImage::load`,
+    /// заметок по документации rdex нет (они бывают у образа из памяти).
+    pub imports: Result<(Vec<PeImport>, Vec<ImportNote>), PeImportsError>,
+    pub delay_imports: Result<Vec<PeImport>, PeImportsError>,
 }
 
 impl PeDirectories {
     pub(crate) fn read(pe: &PeImage) -> Self {
         Self {
-            exports: read_pe_exports(pe).map_err(|e| format!("{e:#}")),
-            pdata: read_pe_exception_directory(pe).map_err(|e| format!("{e:#}")),
-            imports: read_pe_imports(pe).map_err(|e| format!("{e:#}")),
-            delay_imports: read_pe_delay_imports(pe).map_err(|e| format!("{e:#}")),
+            exports: read_pe_exports_typed(pe),
+            pdata: read_pe_exception_directory_typed(pe),
+            imports: read_pe_imports_with_notes_typed(pe),
+            delay_imports: read_pe_delay_imports_typed(pe),
         }
+    }
+
+    /// Контекст для трёх читателей rdex (`scope`/`cxx`/`pointer_tables`
+    /// `_from_parsed`), который ничего не читает заново (R1). Правила
+    /// HANDOFF §0 (R1):
+    /// - отказ не подменяется пустой таблицей: экспорты/импорты на `Err` не
+    ///   передаются (контекст прочтёт сам и даст тот же отказ), отказ
+    ///   `.pdata` передаётся отказом;
+    /// - в `with_imports` — только обычные импорты: старая дверь
+    ///   `pointer_tables_with_diagnostics` видела лишь `read_pe_imports`;
+    ///   склейка с delay (IMG-3) — только в `HandlerNames` (`seeds.rs`);
+    /// - `.pdata` — полная таблица, не `disjoint_functions`: контекст сверяет
+    ///   её длину и концы с директорией.
+    pub(crate) fn parsed<'a>(&'a self, pe: &'a PeImage) -> ParsedImage<'a> {
+        let mut parsed =
+            ParsedImage::new(pe).with_exception_directory_result(self.pdata.as_deref());
+        if let Ok(exports) = &self.exports {
+            parsed = parsed.with_exports(&exports[..]);
+        }
+        if let Ok((imports, notes)) = &self.imports {
+            parsed = parsed.with_imports(&imports[..], &notes[..]);
+        }
+        parsed
     }
 }
 
@@ -62,7 +90,7 @@ impl PeDirectories {
 /// фильтруем сами, на `object` не полагаемся. Порядок — по ординалу.
 pub(crate) fn exports_of_pe(
     pe: &PeImage,
-    raw: &Result<Vec<PeExport>, String>,
+    raw: &Result<Vec<PeExport>, PeExportsError>,
 ) -> Read<ExportedSymbol> {
     let base = pe.base();
     let raw = match raw {
@@ -106,7 +134,7 @@ pub struct FunctionBounds {
 /// есть только там, где его требует x64 ABI.
 pub(crate) fn bounds_of_pe(
     pe: &PeImage,
-    table: &Result<Vec<PeRuntimeFunction>, String>,
+    table: &Result<Vec<PeRuntimeFunction>, PeExceptionError>,
 ) -> Read<FunctionBounds> {
     match table {
         Ok(table) => {
@@ -160,4 +188,60 @@ fn bounds_from_table(
             Some(FunctionBounds { start, end, parent })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn corpus(name: &str) -> Option<Vec<u8>> {
+        let p =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
+        std::fs::read(&p).map_err(|_| eprintln!("skipping {}: not present", p.display())).ok()
+    }
+
+    /// Файловое смещение поля `Size` директории исключений PE32+.
+    fn exception_size_at(file: &[u8]) -> usize {
+        let nt = u32::from_le_bytes(file[0x3C..0x40].try_into().unwrap()) as usize;
+        nt + 4 + 20 + 0x70 + 3 * 8 + 4
+    }
+
+    /// R1: отказ `.pdata` уходит в контекст отказом, не пустой таблицей —
+    /// читатели rdex видят тот же `PeExceptionError`, а текст границ прежний.
+    #[test]
+    fn a_refused_pdata_is_handed_in_as_a_refusal_not_an_empty_table() {
+        let Some(mut file) = corpus("calls-x64-Od.exe") else { return };
+        let at = exception_size_at(&file);
+        let size = u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        file[at..at + 4].copy_from_slice(&(size + 4).to_le_bytes()); // не кратно 12
+        let pe = PeImage::load(&file).expect("the image itself loads");
+        let dirs = PeDirectories::read(&pe);
+        let refusal = dirs.pdata.as_ref().expect_err("a size that is not whole entries");
+        let bounds = bounds_of_pe(&pe, &dirs.pdata);
+        assert_eq!(bounds.refused, Some(format!("exception directory: {refusal}")));
+        let parsed = dirs.parsed(&pe);
+        let got = parsed.exception_directory().expect_err("the refusal, not an empty table");
+        assert_eq!(got.to_string(), refusal.to_string());
+        assert!(parsed.discarded().is_empty(), "{:?}", parsed.discarded());
+    }
+
+    /// Контекст получает только обычные импорты: delay — лишь в
+    /// `HandlerNames` (IMG-3), как видела их прежняя дверь `pointer_tables`.
+    #[test]
+    fn delay_imports_are_not_handed_to_the_parsed_context() {
+        let path = r"C:\Windows\System32\shell32.dll";
+        let Ok(file) = std::fs::read(path) else {
+            eprintln!("skipping {path}: not present");
+            return;
+        };
+        let pe = PeImage::load(&file).expect("shell32 loads");
+        let dirs = PeDirectories::read(&pe);
+        assert!(dirs.delay_imports.as_ref().is_ok_and(|d| !d.is_empty()), "shell32 delay-loads");
+        let (imports, notes) = dirs.imports.as_ref().expect("shell32 imports");
+        let parsed = dirs.parsed(&pe);
+        let (got, got_notes) = parsed.imports_with_notes().expect("handed in");
+        assert_eq!(got, &imports[..]);
+        assert_eq!(got_notes, &notes[..]);
+        assert!(parsed.discarded().is_empty());
+    }
 }
