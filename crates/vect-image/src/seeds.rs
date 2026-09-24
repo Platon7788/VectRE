@@ -23,7 +23,7 @@
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::diagnostics::Severity;
-use rdex::pe_exception::HandlerNames;
+use rdex::pe_exception::{HandlerNames, PeRuntimeFunction};
 use rdex::pe_image::PeImage;
 use rdex::pe_seeds::{EntryKind, cxx_seeds, entry_points_with_diagnostics, scope_seeds};
 use rdex::pointer_tables::{TableShape, pointer_tables_with_diagnostics};
@@ -243,7 +243,8 @@ pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> R
         // PE0065 в diagnostics. Тихо пусто.
         _ => return Read { items: Vec::new(), refused: None },
     };
-    let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, functions) {
+    let (functions, overlapping) = disjoint_functions(functions);
+    let (tables, diagnostics) = match pointer_tables_with_diagnostics(pe, None, &functions) {
         Ok(pair) => pair,
         Err(e) => {
             return Read { items: Vec::new(), refused: Some(format!("pointer_tables: {e:?}")) };
@@ -287,14 +288,50 @@ pub(crate) fn pointer_table_seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> R
     // `Note` entries (e.g. `PE0064` — the pointer_tables scan summary,
     // always emitted) are internal telemetry and would otherwise flood
     // Image::diagnostics on every open. We report only the loud ones.
-    let loud: Vec<String> = diagnostics
-        .entries
-        .iter()
-        .filter(|e| !matches!(e.severity, Severity::Note))
-        .map(|e| e.to_string())
-        .collect();
+    let mut loud: Vec<String> = Vec::new();
+    if overlapping > 0 {
+        loud.push(format!(
+            "pointer_tables: {overlapping} .pdata entries overlap the entry before them and are \
+             not decoded for jump tables"
+        ));
+    }
+    loud.extend(
+        diagnostics
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.severity, Severity::Note))
+            .map(|e| e.to_string()),
+    );
     let refused = if loud.is_empty() { None } else { Some(loud.join("; ")) };
     Read { items, refused }
+}
+
+/// Записи `.pdata`, которые не перекрываются: rdex декодирует код каждой
+/// переданной функции целиком, и таблица из тысячи записей, объявляющих
+/// один и тот же 200-килобайтный диапазон, — это сотни мегабайт декодирования
+/// одного и того же кода (fuzz `slow-unit`, 3,5 с в release на 240-КБ входе;
+/// потолок rdex — 256 МиБ на образ — до него не доходит). Корректная
+/// `.pdata` отсортирована и не перекрывается (PE spec), так что на реальном
+/// образе фильтр ничего не выкидывает, а сумма декодируемых диапазонов не
+/// больше самого образа. rdex гарантирует сортировку по `begin`; запись с
+/// `end <= begin` ничего не стоит декодировать и передаётся как есть.
+/// Цепочки фрагментов rdex берёт из своей таблицы, не из этого среза.
+/// Второе значение — сколько записей отброшено из-за перекрытия.
+fn disjoint_functions(table: &[PeRuntimeFunction]) -> (Vec<PeRuntimeFunction>, usize) {
+    let mut kept: Vec<PeRuntimeFunction> = Vec::with_capacity(table.len());
+    let mut overlapping = 0;
+    let mut covered_to = 0u32;
+    for f in table {
+        if f.end > f.begin {
+            if f.begin < covered_to {
+                overlapping += 1;
+                continue;
+            }
+            covered_to = f.end;
+        }
+        kept.push(*f);
+    }
+    (kept, overlapping)
 }
 
 #[cfg(test)]
@@ -303,6 +340,30 @@ mod tests {
 
     /// Дамп/минидамп сюда не приходит — этот модуль вызывается только из
     /// `open_pe`. Юнит-тест: тип семени — компактный (`Copy`, 16 байт).
+    fn rf(begin: u32, end: u32) -> PeRuntimeFunction {
+        PeRuntimeFunction { begin, end, unwind_info: 0 }
+    }
+
+    /// fuzz `slow-unit` (image_open): тысяча записей `.pdata`, каждая до
+    /// конца `.text`, — rdex декодировал бы каждую целиком. Перекрытые
+    /// записи не передаются; непересекающиеся и пустые — как есть.
+    #[test]
+    fn overlapping_pdata_entries_are_not_passed_to_pointer_tables() {
+        let table =
+            [rf(0x1000, 0x9000), rf(0x1001, 0x9000), rf(0x2000, 0x2000), rf(0x9000, 0x9100)];
+        let (kept, dropped) = disjoint_functions(&table);
+        assert_eq!(kept, vec![rf(0x1000, 0x9000), rf(0x2000, 0x2000), rf(0x9000, 0x9100)]);
+        assert_eq!(dropped, 1);
+
+        let hostile: Vec<_> = (0..1000).map(|i| rf(0x1000 + i, 0x40000)).collect();
+        let (kept, dropped) = disjoint_functions(&hostile);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(dropped, 999);
+
+        let valid = [rf(0x1000, 0x1010), rf(0x1010, 0x1020), rf(0x1030, 0x1040)];
+        assert_eq!(disjoint_functions(&valid), (valid.to_vec(), 0));
+    }
+
     #[test]
     fn seed_entry_is_copy_and_small() {
         fn is_copy<T: Copy>() {}

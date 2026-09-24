@@ -179,3 +179,39 @@ R5 → R2 → R7 → R11 → R1 → R4 → R8 → R10 → R9 → R3 → R6.
   заменён на crates.io-версию, держать `scroll` на линии minidump (0.13).
   VectRE собирает rdex с `default-features = false`, поэтому git-`pdb` в
   его графе сейчас нет.
+
+---
+
+## R13. `pointer_tables`: декодирование перекрытых записей `.pdata` не ограничено размером образа
+
+**Вход.** fuzz `image_open` (cargo-fuzz, 2026-09-23), три `slow-unit-*`
+одного вида, 245 768 байт каждый: x64 PE, `.text` 0x30000, `.pdata` из
+1064 записей, отсортированных по `BeginAddress`, но каждая тянется почти до
+конца `.text` (`begin 0x14d3, end 0x35acc`, …; сумма `end - begin` =
+0x881d49b ≈ 143 МБ). Файлы не закоммичены (в `.gitignore` фаззинга);
+лежат у VectRE в `crates/vect-image/fuzz/artifacts/image_open/`, по запросу
+передадим. Воспроизводит синтетика: любая сортированная `.pdata`, где
+записи перекрываются (`begin[i+1] < end[i]`).
+
+**Где время.** `rdex::pointer_tables::pointer_tables_with_diagnostics` →
+`scan::from_image`: и дверь с непустым `functions`
+(`for function in functions` → `entry_at` → `chains.ranges_of` →
+`Unit::decode`), и дверь с пустым срезом (`for (index, entry) in
+module.functions` → `Unit::decode`) декодируют диапазон **каждой**
+записи целиком. `seen` дедуплицирует только одинаковые primary, а у
+перекрытых записей primary разные. Потолки не срабатывают:
+`MAX_FUNCTION_DECODE_BYTES` (1 МиБ) — на функцию, а
+`MAX_DECODE_BYTES_PER_IMAGE` (256 МиБ) выше 143 МБ, так что PE0063 нет.
+Замер на `../remu64` `9a51739` (после R1), release, без ASan: 2,6–3,6 с
+(непустой срез) и 2,7–3,9 с (пустой) на вход; под ASan фаззера — slow-unit.
+
+**Что у VectRE.** `vect-image` передаёт в `pointer_tables` только
+неперекрытые записи (`seeds::disjoint_functions`) и пишет в диагностику,
+сколько отброшено: 6,5 с → 12 мс на этом входе; на корпусе (84 exe)
+перекрытий нет, вывод не изменился.
+
+**Просьба.** Ограничить работу внутри rdex, чтобы защищены были и другие
+вызывающие (пустой срез, `pointer_tables_from_parsed` из R1): например,
+перекрытая запись `.pdata` (spec: записи не перекрываются) — отказ PE00xx
+с именем, или потолок декодирования на образ, привязанный к его размеру
+(`min(256 МиБ, k × SizeOfImage)`), а не только абсолютный.

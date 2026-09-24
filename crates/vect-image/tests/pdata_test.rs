@@ -115,3 +115,20 @@ fn verify_exception_directory_size_offset() {
 
     assert_eq!(size, 12, "exception directory size offset is wrong: expected 12, got {}", size);
 }
+
+/// fuzz `slow-unit` (image_open, 2026-09-23): `.pdata`, отсортированная по
+/// `begin`, где каждая запись тянется до конца `.text`. rdex
+/// `pointer_tables` декодировал код каждой записи целиком — на 240-КБ входе
+/// с 1064 записями ~140 МБ декодирования, 3,5 с в release. Перекрытые
+/// записи в `pointer_tables` не идут, и это названо в диагностике; границы
+/// функций (`function_bounds`) — как объявлены.
+#[test]
+fn overlapping_pdata_entries_are_not_decoded_for_pointer_tables_and_are_named() {
+    let entries: Vec<RuntimeFunction> =
+        (0..40).map(|i| RuntimeFunction { begin_rva: 0x1000 + i, end_rva: 0x1100 }).collect();
+    let file = pe_fixture::x64().with_text(vec![0xC3; 0x100]).with_pdata(entries).build();
+    let image = Image::open(&file).expect("the image itself is fine");
+    assert_eq!(image.function_bounds_slice().len(), 40);
+    let diag = image.diagnostics().join("\n");
+    assert!(diag.contains("39 .pdata entries overlap the entry before them"), "{diag}");
+}
