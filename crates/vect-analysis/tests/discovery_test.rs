@@ -134,8 +134,15 @@ impl Memory {
 }
 
 impl CodeSource for Memory {
+    /// Байт кода — только из `code`, даже если `data` (заголовок `MZ` по
+    /// базе) накрывает тот же адрес: окно у конца кода, которое не
+    /// уместилось в `code`, не должно молча прочитаться нулями из `data`.
     fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
-        Self::slice(&self.code, addr, len).or_else(|| Self::slice(&self.data, addr, len))
+        if self.is_executable(addr) {
+            Self::slice(&self.code, addr, len)
+        } else {
+            Self::slice(&self.data, addr, len)
+        }
     }
 
     fn is_executable(&self, addr: u64) -> bool {
@@ -666,4 +673,54 @@ fn a_flag_raised_mid_walk_cancels_discovery_and_a_cleared_one_does_not() {
     // Без флага на потоке — полный список.
     let code = Slice { base: ORIGIN, bytes };
     assert_eq!(discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]), Ok(full));
+}
+
+/// Задержка отмены не зависит от размера одной функции: флаг смотрят и
+/// внутри спуска по CFG. Прежде — раз в 64 корня, и один корень на 29 МБ
+/// нулей Engine.dll (10–20 с) держал выход из программы; здесь одна функция
+/// на миллион инструкций, флаг поднимается на тысячном чтении, и спуск
+/// обязан остановиться через несколько тысяч чтений, а не через миллион.
+#[test]
+fn a_flag_raised_inside_one_huge_function_stops_the_walk_within_a_few_thousand_reads() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vect_analysis::{
+        DiscoveryCancelled, clear_cancel, discover_functions_cancellable, install_cancel,
+    };
+
+    const NOPS: usize = 1_000_000;
+    const RAISE_AT: usize = 1_000;
+    let mut bytes = vec![0x90u8; NOPS];
+    bytes.push(0xC3);
+
+    struct Tripwire {
+        inner: Slice,
+        reads: AtomicUsize,
+        flag: Arc<AtomicBool>,
+    }
+    impl CodeSource for Tripwire {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) == RAISE_AT {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+            self.inner.bytes_at(addr, len)
+        }
+        fn is_executable(&self, addr: u64) -> bool {
+            self.inner.is_executable(addr)
+        }
+    }
+
+    let dis = Disassembler::new(64).expect("valid bitness");
+    let flag = Arc::new(AtomicBool::new(false));
+    let code = Tripwire {
+        inner: Slice { base: ORIGIN, bytes },
+        reads: AtomicUsize::new(0),
+        flag: flag.clone(),
+    };
+    install_cancel(flag);
+    let result = discover_functions_cancellable(&code, &dis, &[ORIGIN], &[], &[]);
+    clear_cancel();
+    assert_eq!(result, Err(DiscoveryCancelled));
+    let reads = code.reads.load(Ordering::Relaxed);
+    assert!(reads < RAISE_AT + 3 * 4096, "walk went on for {reads} reads after the flag");
 }

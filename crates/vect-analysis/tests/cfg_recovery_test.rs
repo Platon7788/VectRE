@@ -441,3 +441,31 @@ fn an_executable_value_ref_is_not_probed_as_image_base() {
         src.reads.into_inner().into_iter().filter(|&(a, _)| a == OTHER).collect();
     assert!(probes.is_empty(), "ImageBase probe of executable {OTHER:#x}: {probes:x?}");
 }
+
+/// Незаполненный хвост секции (виртуальный размер больше сырого — упакованный
+/// образ, Engine.dll под `.ncg0`: 29 МБ нулей): `00 00` = `add [rax], al`,
+/// поток не уходит, и спуск прежде декодировал нули до конца секции —
+/// миллионы инструкций на каждый корень в этой области (10–20 с на корень,
+/// полчаса обнаружения). Блок обрывается на первой такой инструкции.
+#[test]
+fn zero_fill_ends_the_block_instead_of_running_to_the_end_of_the_section() {
+    let mut bytes = source(|a| {
+        a.mov(rax, 1i64)?;
+        a.add(rax, 2i32)
+    })
+    .bytes;
+    let code_len = bytes.len() as u64;
+    bytes.resize(bytes.len() + 4 * 1024 * 1024, 0);
+    let code = Slice { base: ORIGIN, bytes };
+    let dis = Disassembler::new(64).expect("valid bitness");
+
+    let cfg = recover_cfg(&code, &dis, ORIGIN, None);
+    assert_eq!(cfg.len(), 1);
+    let entry = cfg.entry().expect("one block");
+    assert_eq!(cfg.block(entry).end, ORIGIN + code_len + 2, "code + one `00 00`, not 4 MiB");
+
+    // Корень посреди нулей — один «блок» из одной инструкции.
+    let inside = recover_cfg(&code, &dis, ORIGIN + 0x10_0000, None);
+    let entry = inside.entry().expect("one block");
+    assert_eq!(inside.block(entry).end, ORIGIN + 0x10_0002);
+}

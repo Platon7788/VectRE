@@ -37,10 +37,29 @@ pub fn recover_cfg(
     entry: u64,
     limit: Option<u64>,
 ) -> Cfg {
+    recover_cfg_until(code, dis, entry, limit, &|| false)
+        .unwrap_or_else(|| CfgBuilder::new(entry).build())
+}
+
+/// Сколько инструкций спуск декодирует между опросами `stop` в
+/// [`recover_cfg_until`]: тысячи инструкций — десятые доли миллисекунды.
+const STOP_CHECK_EVERY: usize = 4096;
+
+/// [`recover_cfg`], которое можно прервать: `stop` опрашивается каждые
+/// [`STOP_CHECK_EVERY`] декодированных инструкций, `true` — `None`, графа
+/// нет. Для обнаружения функций (UI-C-14): отмена не ждёт конца обхода
+/// одной огромной функции.
+pub(crate) fn recover_cfg_until(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    entry: u64,
+    limit: Option<u64>,
+    stop: &dyn Fn() -> bool,
+) -> Option<Cfg> {
     let within = |addr: u64| code.is_executable(addr) && limit.is_none_or(|l| addr < l);
 
     if !within(entry) {
-        return CfgBuilder::new(entry).build();
+        return Some(CfgBuilder::new(entry).build());
     }
 
     // ── Проход 1: линейный спуск, сбор лидеров ───────────────────────────────
@@ -76,6 +95,9 @@ pub fn recover_cfg(
                 };
                 let d = dis.decode_insn(bytes, addr);
                 insns.insert(addr, d);
+                if insns.len().is_multiple_of(STOP_CHECK_EVERY) && stop() {
+                    return None;
+                }
                 if image_base.is_none()
                     && let Some(v) = d.value_ref
                     && is_image_base(code, v)
@@ -83,7 +105,7 @@ pub fn recover_cfg(
                     image_base = Some(v);
                 }
 
-                if d.flow == Flow::Invalid {
+                if d.flow == Flow::Invalid || is_zero_fill(bytes) {
                     break;
                 }
 
@@ -234,7 +256,7 @@ pub fn recover_cfg(
         }
     }
 
-    builder.build()
+    Some(builder.build())
 }
 
 /// [`table_targets`] с памятью: ответ для `jmp` пересчитывается, только
@@ -302,6 +324,18 @@ fn table_targets(
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Инструкция из двух нулевых байтов (`add [eax], al` / `add [rax], al`) —
+/// не код, а незаполненная память: хвост секции, у которой виртуальный
+/// размер больше сырого (упакованный образ, код которого распаковывается
+/// при запуске, — Engine.dll под `.ncg0`: 29 МБ нулей за 10 МБ файла), или
+/// набивка. Компилятор её не выпускает (`Decoded::odd`), а спуск по ней не
+/// кончается: `00 00` не уводит поток, и каждый корень в такой области
+/// декодировал бы её до конца секции — миллионы инструкций на корень.
+/// Блок на ней обрывается, как на недекодируемой.
+fn is_zero_fill(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0, 0])
 }
 
 /// Окно байтов под одну инструкцию: до `max_len` байт, обрезанное границей

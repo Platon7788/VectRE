@@ -2,7 +2,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::Cfg;
 
-use crate::{CodeSource, recover_cfg};
+use crate::CodeSource;
+use crate::cfg_recovery::recover_cfg_until;
 
 /// Найти начала функций образа.
 ///
@@ -121,10 +122,11 @@ pub fn discover_functions_checked(
 pub struct DiscoveryCancelled;
 
 /// [`discover_functions_checked`], которое можно отменить (UI-C-14): флаг,
-/// поставленный на этом потоке [`install_cancel`], проверяется каждые
-/// [`CANCEL_CHECK_EVERY`] корней обхода и столько же слотов прохода по
-/// данным; поднятый флаг — `Err(DiscoveryCancelled)`, и частичного
-/// результата нет. Без установленного флага — то же, что
+/// поставленный на этом потоке [`install_cancel`], проверяется на каждом
+/// корне обхода, каждом слоте прохода по данным и внутри спуска по CFG
+/// (раз в несколько тысяч инструкций) — задержка отмены не зависит от
+/// размера одной функции; поднятый флаг — `Err(DiscoveryCancelled)`, и
+/// частичного результата нет. Без установленного флага — то же, что
 /// `discover_functions_checked`.
 pub fn discover_functions_cancellable(
     code: &dyn CodeSource,
@@ -137,37 +139,41 @@ pub fn discover_functions_cancellable(
     discover(code, dis, seeds, checked, bounds, flag.as_deref())
 }
 
-/// Как часто обход смотрит на флаг отмены: раз в столько корней (и слотов
-/// данных). Корень — это CFG одной функции; 64 — доли миллисекунды между
-/// проверками на большом образе.
-pub const CANCEL_CHECK_EVERY: usize = 64;
-
-/// Счётчик шагов и флаг отмены: [`Cancel::tick`] — `Err`, когда флаг поднят
-/// (смотрит раз в [`CANCEL_CHECK_EVERY`] шагов).
+/// Флаг отмены обхода. Опрос — одно `Relaxed`-чтение атомика, поэтому
+/// смотрят на него на каждом шаге: прежде (раз в 64 корня) один корень на
+/// 29 МБ нулей Engine.dll стоил 10–20 с, и отмена ждала минуты.
 struct Cancel<'a> {
     flag: Option<&'a std::sync::atomic::AtomicBool>,
-    steps: usize,
 }
 
 impl Cancel<'_> {
-    fn tick(&mut self) -> Result<(), DiscoveryCancelled> {
-        let Some(flag) = self.flag else { return Ok(()) };
-        self.steps += 1;
-        if self.steps.is_multiple_of(CANCEL_CHECK_EVERY)
-            && flag.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(DiscoveryCancelled);
-        }
-        Ok(())
+    fn raised(&self) -> bool {
+        self.flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn check_now(&self) -> Result<(), DiscoveryCancelled> {
-        match self.flag {
-            Some(flag) if flag.load(std::sync::atomic::Ordering::Relaxed) => {
-                Err(DiscoveryCancelled)
-            }
-            _ => Ok(()),
-        }
+        if self.raised() { Err(DiscoveryCancelled) } else { Ok(()) }
+    }
+
+    /// CFG корня; спуск опрашивает флаг изнутри.
+    fn cfg(
+        &self,
+        code: &dyn CodeSource,
+        dis: &Disassembler,
+        entry: u64,
+        limit: Option<u64>,
+    ) -> Result<Cfg, DiscoveryCancelled> {
+        recover_cfg_until(code, dis, entry, limit, &|| self.raised()).ok_or(DiscoveryCancelled)
+    }
+
+    /// [`sane_function`] с опросом флага внутри спуска.
+    fn sane(
+        &self,
+        code: &dyn CodeSource,
+        dis: &Disassembler,
+        addr: u64,
+    ) -> Result<bool, DiscoveryCancelled> {
+        sane_function(code, dis, addr, &|| self.raised()).ok_or(DiscoveryCancelled)
     }
 }
 
@@ -179,7 +185,7 @@ fn discover(
     bounds: &[(u64, u64)],
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<u64>, DiscoveryCancelled> {
-    let mut cancel = Cancel { flag: cancel, steps: 0 };
+    let cancel = Cancel { flag: cancel };
     cancel.check_now()?;
     // ANA-1: `.pdata` индексируется один раз — точный поиск начала, «следующее
     // начало», «внутри какого-нибудь диапазона» — вместо линейного прохода по
@@ -217,7 +223,7 @@ fn discover(
             if rejected.contains(&addr) {
                 continue;
             }
-            if !(looks_like_code(code, dis, addr) && sane_function(code, dis, addr)) {
+            if !(looks_like_code(code, dis, addr) && cancel.sane(code, dis, addr)?) {
                 rejected.insert(addr);
                 continue;
             }
@@ -240,14 +246,14 @@ fn discover(
             &mut scanned,
             &mut walked,
             &mut rejected,
-            &mut cancel,
+            &cancel,
         )?;
         if data_seeded {
             break;
         }
         data_seeded = true;
         progress_stage(discovery_stage::DATA_SWEEP);
-        let seeds = data_pointer_seeds(code, dis, ptr, bounds, &found, &rejected, &mut cancel)?;
+        let seeds = data_pointer_seeds(code, dis, ptr, bounds, &found, &rejected, &cancel)?;
         for seed in seeds {
             if found.insert(seed) {
                 scanned.insert(seed);
@@ -281,17 +287,17 @@ fn drain(
     scanned: &mut FxHashSet<u64>,
     walked: &mut FxHashSet<u64>,
     rejected: &mut FxHashSet<u64>,
-    cancel: &mut Cancel<'_>,
+    cancel: &Cancel<'_>,
 ) -> Result<(), DiscoveryCancelled> {
     while let Some((root, function)) = queue.pop() {
-        cancel.tick()?;
+        cancel.check_now()?;
         // Одна итерация обхода = один «шаг работы» для heartbeat'а UI. Плюс
         // держим актуальный счётчик найденных — прогресс-полоса сама решит,
         // как часто снимать статус.
         progress_checked_add(1);
         progress_found_set(found.len());
         let limit = bounds.end_of(function);
-        let cfg = recover_cfg(code, dis, root, limit);
+        let cfg = cancel.cfg(code, dis, root, limit)?;
 
         // ANA-2: один проход по инструкциям CFG, без текста, вместо четырёх
         // (вызовы, хвостовые переходы, операнды, `push …; ret`) с форматтером.
@@ -355,16 +361,16 @@ fn drain(
         // из следующих.
         pointed.sort_unstable();
         pointed.dedup();
-        candidates.extend(pointed.into_iter().filter(|&t| {
+        for t in pointed {
             if found.contains(&t) || scanned.contains(&t) || rejected.contains(&t) {
-                return false;
+                continue;
             }
-            let sane = sane_function(code, dis, t);
-            if !sane {
+            if cancel.sane(code, dis, t)? {
+                candidates.push(t);
+            } else {
                 rejected.insert(t);
             }
-            sane
-        }));
+        }
 
         for target in candidates {
             if code.is_executable(target) && found.insert(target) {
@@ -385,8 +391,8 @@ fn drain(
 /// на которые случайно указывают биты данных, не становились функциями.
 /// Так IDA создаёт функции по data-xref — без этого шага статические
 /// vtable-ы и Rust-`&[fn]` теряются в счёте.
-/// Проверка отмены — на каждом слоте второго прохода (там `sane_function`,
-/// дорогой шаг).
+/// Проверка отмены — на каждом слоте обоих проходов и внутри
+/// `sane_function`.
 fn data_pointer_seeds(
     code: &dyn CodeSource,
     dis: &Disassembler,
@@ -394,7 +400,7 @@ fn data_pointer_seeds(
     bounds: &Bounds,
     already_found: &FxHashSet<u64>,
     already_rejected: &FxHashSet<u64>,
-    cancel: &mut Cancel<'_>,
+    cancel: &Cancel<'_>,
 ) -> Result<Vec<u64>, DiscoveryCancelled> {
     // Проход 1: собираем счётчики упоминаний. Одна цель, упомянутая двумя
     // и более слотами данных, — vtable/dispatch-table pattern (RTTI, Rust
@@ -408,6 +414,7 @@ fn data_pointer_seeds(
             if next > end {
                 break;
             }
+            cancel.check_now()?;
             if let Some(value) = read_pointer(code, slot, ptr)
                 && value != 0
                 && code.is_executable(value)
@@ -430,7 +437,7 @@ fn data_pointer_seeds(
             if next > end {
                 break;
             }
-            cancel.tick()?;
+            cancel.check_now()?;
             if let Some(value) = read_pointer(code, slot, ptr)
                 && value != 0
                 && code.is_executable(value)
@@ -441,7 +448,7 @@ fn data_pointer_seeds(
                 && (starts_with_prologue(code, value, dis.bits())
                     || refs.get(&value).copied().unwrap_or(0) >= 2)
                 && looks_like_code(code, dis, value)
-                && sane_function(code, dis, value)
+                && cancel.sane(code, dis, value)?
             {
                 out.push(value);
             }
@@ -903,17 +910,25 @@ fn read_pointer(code: &dyn CodeSource, slot: u64, ptr: usize) -> Option<u64> {
 /// внутри образа. Так отсеиваются данные в исполняемой секции, первые
 /// байты которых `Disassembler::plausible_code` пропустил: GUID, у которого
 /// `push`/`pop` в начале, а `aaa` и `retf` — дальше.
-pub(crate) fn sane_function(code: &dyn CodeSource, dis: &Disassembler, addr: u64) -> bool {
+///
+/// `stop` опрашивается внутри спуска по CFG (отмена обнаружения); `None` —
+/// прервано, ответа нет.
+fn sane_function(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    addr: u64,
+    stop: &dyn Fn() -> bool,
+) -> Option<bool> {
     #[cfg(test)]
     SANE_FUNCTION_CALLS.with(|c| c.set(c.get() + 1));
-    let cfg = recover_cfg(code, dis, addr, None);
+    let cfg = recover_cfg_until(code, dis, addr, None, stop)?;
     let mut ranges: Vec<(u64, u64)> = cfg.blocks().map(|(_, b)| (b.start, b.end)).collect();
     if ranges.is_empty() {
-        return false;
+        return Some(false);
     }
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-        return false;
+        return Some(false);
     }
     let mut valid = true;
     for_each_insn(code, dis, &cfg, |d| {
@@ -921,7 +936,7 @@ pub(crate) fn sane_function(code: &dyn CodeSource, dis: &Disassembler, addr: u64
             && !d.odd
             && d.mem_ref.is_none_or(|m| code.bytes_at(m, 1).is_some());
     });
-    valid
+    Some(valid)
 }
 
 #[cfg(test)]
