@@ -164,6 +164,16 @@ debug = true
 # `vectre functions`/`census` на kernel32/shell32/lua — в пределах шума.
 overflow-checks = true
 
+# …но только для НАШЕГО кода. Сторонние крейты собираются так, как их писали
+# авторы: `iced-x86` 1.21 считает длину инструкции как
+# `self.data_ptr as u32 - data_ptr as u32` (decoder.rs:1421) и рассчитывает на
+# обёртку, когда буфер пересекает границу адресов, кратную 4 ГиБ. С проверками
+# это паника «attempt to subtract with overflow» в discovery на дампе 1 ГБ
+# (2026-09-24, panic-20260924-121717.log). `"*"` = все не-члены воркспейса
+# (включая path-зависимости remu64/rdex/egui-custom-mods).
+[profile.release.package."*"]
+overflow-checks = false
+
 # ENG-5: сборка для распространения — `cargo build --profile dist`.
 # Проверки переполнения наследуются от release; тонкий LTO и одна единица
 # кодогенерации дают быстрее и меньше бинарь ценой времени сборки; вместо
@@ -184,3 +194,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.iced-x86]
 opt-level = 2
+# Та же причина, что у `profile.release.package."*"`: в debug проверки
+# переполнения включены по умолчанию, и iced падал бы на буфере через границу
+# 4 ГиБ. Декодер — чужой код с намеренной 32-битной обёрткой указателей.
+overflow-checks = false
