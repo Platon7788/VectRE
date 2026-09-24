@@ -309,7 +309,11 @@ fn build_arena(
 ) -> (TreeArena<ImportNode>, usize) {
     let (col, asc) = sort.unwrap_or((IMP_COL_IAT, true));
     let directed = |ord: Ordering| if asc { ord } else { ord.reverse() };
-    // Индексы импортов, прошедших фильтр (имя / библиотека / hex IAT / ординал).
+    // Индексы импортов, прошедших фильтр (имя / библиотека / hex IAT /
+    // ординал / метка отложенного импорта). Метка — та, что видна в ячейке
+    // Имя ([`Key::ImportDelayTag`] языка интерфейса), плюс английская: «delay»
+    // находит `/DELAYLOAD`-импорты и в русском интерфейсе.
+    let delay_tags = [loc.t(Key::ImportDelayTag), Locale::En.t(Key::ImportDelayTag)];
     let mut idxs: Vec<usize> = src
         .iter()
         .enumerate()
@@ -319,6 +323,7 @@ fn build_arena(
                 || filter_matches(&r.library, needle)
                 || hex_matches(r.iat_addr, needle)
                 || r.ordinal.is_some_and(|o| o.to_string().contains(needle))
+                || (r.delay && delay_tags.iter().any(|t| filter_matches(t, needle)))
         })
         .map(|(i, _)| i)
         .collect();
@@ -773,6 +778,30 @@ mod tests {
         tree.ensure(&rows, 1, "12", None, 64, Locale::Ru);
         assert_eq!(tree.shown(), 1, "ordinal match");
         tree.ensure(&rows, 1, "zzz", None, 64, Locale::Ru);
+        assert!(tree.arena.is_empty());
+    }
+
+    /// The `[delay-load]` / `[отложенный]` tag shown after the name is
+    /// matchable: "delay" finds the `/DELAYLOAD` imports in either UI
+    /// language, the Russian tag in the Russian UI, and never an eager import.
+    #[test]
+    fn imports_filter_matches_the_delay_load_tag() {
+        let mut delayed = imp_row(0x30, "MessageBoxW", "USER32.dll", None);
+        delayed.delay = true;
+        let rows = vec![imp_row(0x10, "CreateFileW", "KERNEL32.dll", None), delayed];
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        for (needle, loc) in [
+            ("delay", Locale::En),
+            ("[DELAY-LOAD]", Locale::En),
+            ("delay", Locale::Ru),
+            ("отложен", Locale::Ru),
+        ] {
+            tree.ensure(&rows, 1, needle, None, 64, loc);
+            assert_eq!(tree_summary(&tree), ["USER32.dll(1)+"], "{needle:?} {loc:?}");
+            assert_eq!(child_names(&tree, 0), ["MessageBoxW"]);
+        }
+        // The Russian tag is not a keyword of the English UI.
+        tree.ensure(&rows, 1, "отложен", None, 64, Locale::En);
         assert!(tree.arena.is_empty());
     }
 
