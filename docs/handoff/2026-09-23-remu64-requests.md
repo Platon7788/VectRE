@@ -304,3 +304,12 @@ fuzz-входа с `.text` из NOP — 45,4 с → 164 мс). Внутри rdex
 без такого фильтра (`pointer_tables_from_parsed` с полной таблицей и
 дверь с пустым срезом) по-прежнему открыты этому входу; в
 `VECTRE-REQUESTS-STATUS.md` R13 пока не записан.
+
+**Статус на момент записи (HEAD rdex `402648d`, после написания R14).**
+Пункты 1–4 уже в рабочем `main` rdex — фасад версии 7 (FACADE2:
+`MappedSection`, `ImageMemory`, `MemoryRegionRef`, `rebuild_*` с их типами,
+`iat_range_from_memory`) и 8 (`MappedSection` `#[non_exhaustive]`); пункт 6 —
+`FunctionMap::of_parsed` (`0fc968d`). `refs/facts/published` — всё ещё версия
+6, поэтому VectRE их не называет и пин `FACTS_VERSION` не ставит (пин 6 не
+собирается против живого `../remu64` с версией 8). После публикации:
+пин, переход `pe.rs`/`directories.rs`/`minidump.rs` на эти пути, P2c.
