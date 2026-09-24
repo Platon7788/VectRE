@@ -46,7 +46,9 @@ fn main() -> anyhow::Result<()> {
 /// Крейт фаззинга — `crates/vect-image/fuzz` (свой воркспейс). Семена
 /// `image_open` — `corpus/build/*.exe`: копируются в рабочий корпус
 /// `fuzz/corpus/image_open` (он в `.gitignore`) при первом запуске, в
-/// репозитории вторых копий нет.
+/// репозитории вторых копий нет. Семена `minidump_open` — маленькие дампы
+/// `fuzz/seeds/minidump_open/*.dmp` (их сверяет с фикстурами
+/// `minidump_test`), копируются так же.
 fn fuzz(args: &[String]) -> anyhow::Result<()> {
     let target = args.first().map(String::as_str).unwrap_or("image_open");
     anyhow::ensure!(
@@ -61,10 +63,14 @@ fn fuzz(args: &[String]) -> anyhow::Result<()> {
     let dir = root.join("crates").join("vect-image").join("fuzz");
     let work = dir.join("corpus").join(target);
     std::fs::create_dir_all(&work)?;
-    if target == "image_open" && std::fs::read_dir(&work)?.next().is_none() {
-        for entry in std::fs::read_dir(root.join("corpus").join("build"))? {
+    if std::fs::read_dir(&work)?.next().is_none() {
+        let (seeds, ext) = match target {
+            "image_open" => (root.join("corpus").join("build"), "exe"),
+            _ => (dir.join("seeds").join(target), "dmp"),
+        };
+        for entry in std::fs::read_dir(&seeds)? {
             let path = entry?.path();
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
                 std::fs::copy(&path, work.join(path.file_name().expect("a file name")))?;
             }
         }

@@ -307,6 +307,90 @@ fn a_hostile_export_count_in_a_dump_module_is_refused_by_name_not_allocated() {
     assert!(diag.iter().any(|d| d.starts_with("export directory of ")), "{diag:?}");
 }
 
+/// Семена `cargo xtask fuzz minidump_open` — дампы этого файла, закоммиченные
+/// в `crates/vect-image/fuzz/seeds/minidump_open/` (без них libFuzzer
+/// начинал с пустого корпуса и почти не выходил за заголовок: cov 531).
+fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let mapped = |pe: Vec<u8>| rdex::pe_image::PeImage::load(&pe).expect("PE").image().to_vec();
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let with_pdata = mapped(
+        pe_fixture::x64()
+            .with_pdata(vec![
+                pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 },
+                pe_fixture::RuntimeFunction { begin_rva: 0x1020, end_rva: 0x1080 },
+            ])
+            .build(),
+    );
+    let with_exports = mapped(
+        pe_fixture::x64()
+            .with_exports(vec![
+                pe_fixture::Export::code("parse_header", 0x1000),
+                pe_fixture::Export::code("free_header", 0x1040),
+            ])
+            .build(),
+    );
+    vec![
+        (
+            "one_range",
+            minidump_with_mapped_bytes(
+                PAYLOAD_ADDR,
+                PAYLOAD,
+                MODULE_BASE,
+                MODULE_SIZE,
+                MODULE_NAME,
+            ),
+        ),
+        (
+            "heap_and_module",
+            minidump_with_ranges(
+                &[(0x1000, PAYLOAD), (PAYLOAD_ADDR, PAYLOAD)],
+                MODULE_BASE,
+                MODULE_SIZE,
+                MODULE_NAME,
+            ),
+        ),
+        (
+            "module_with_pdata",
+            minidump_with_mapped_bytes(
+                base,
+                &with_pdata,
+                base,
+                pe_fixture::SIZE_OF_IMAGE,
+                r"C:\mapped.exe",
+            ),
+        ),
+        (
+            "module_with_exports",
+            minidump_with_mapped_bytes(
+                base,
+                &with_exports,
+                base,
+                pe_fixture::SIZE_OF_IMAGE,
+                r"C:\mapped.dll",
+            ),
+        ),
+    ]
+}
+
+/// Закоммиченные семена совпадают с фикстурами и открываются. Пересоздать:
+/// `VECT_WRITE_FUZZ_SEEDS=1 cargo test -p vect-image --test minidump_test fuzz_seeds`.
+#[test]
+fn the_minidump_fuzz_seeds_match_the_fixtures_and_open() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/minidump_open");
+    let write = std::env::var_os("VECT_WRITE_FUZZ_SEEDS").is_some();
+    for (name, bytes) in fuzz_seeds() {
+        let path = dir.join(format!("{name}.dmp"));
+        if write {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let committed = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(committed == bytes, "{} differs from its fixture", path.display());
+        let image = Image::open_path(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!image.sections().is_empty(), "{name}");
+    }
+}
+
 /// Compact minidump: SystemInfo + MemoryList + ModuleList. Not rdex's CONTEXT builder.
 fn minidump_with_mapped_bytes(
     addr: u64,
