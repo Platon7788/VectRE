@@ -535,13 +535,13 @@ impl ActiveHost {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let ctx = self.egui_ctx.clone();
         let locale = self.app.locale();
-        let mut chrome_action: Option<ChromeAction> = None;
         let ui_start = Instant::now();
-        let mut full_output = match catch_unwind(AssertUnwindSafe(|| {
-            ctx.run_ui(raw_input, |ui| {
+        let (mut full_output, chrome_action) = match catch_unwind(AssertUnwindSafe(|| {
+            run_frame(&ctx, raw_input, |ui| {
                 puffin::profile_scope!("ui");
-                chrome_action = self.app.ui(ui);
+                let action = self.app.ui(ui);
                 self.diag.show(ui.ctx(), &vect_theme::NXT_DARK, locale);
+                action
             })
         })) {
             Ok(output) => output,
@@ -659,6 +659,37 @@ impl ActiveHost {
         self.schedule_next(repaint_after);
         Ok(())
     }
+}
+
+/// Один кадр egui с действием chrome, собранным со **всех** проходов.
+///
+/// `Context::run_ui` зовёт замыкание ещё раз, если проход попросил
+/// `request_discard` (egui-modal при смене раскладки футера, `Grid`,
+/// `Resize`), и события ввода достаются только первому проходу. Действие
+/// клика (подтверждённый выход, начало перетаскивания) случается в первом
+/// проходе; второй, без событий, отвечает `None`. Прежде действие брали из
+/// последнего прохода — и «Выйти» в диалоге выхода терялось: диалог
+/// закрывался, окно оставалось (баг владельца на Engine.dll).
+fn run_frame(
+    ctx: &egui::Context,
+    raw_input: egui::RawInput,
+    mut pass: impl FnMut(&mut egui::Ui) -> Option<ChromeAction>,
+) -> (egui::FullOutput, Option<ChromeAction>) {
+    let mut action: Option<ChromeAction> = None;
+    let output = ctx.run_ui(raw_input, |ui| action = merge_pass_action(action, pass(ui)));
+    (output, action)
+}
+
+/// Действие кадра после ещё одного прохода: подтверждённый выход не
+/// отменяется ничем; иначе — действие последнего прохода, что его дал.
+fn merge_pass_action(
+    earlier: Option<ChromeAction>,
+    this_pass: Option<ChromeAction>,
+) -> Option<ChromeAction> {
+    if earlier == Some(ChromeAction::ConfirmedExit) {
+        return earlier;
+    }
+    this_pass.or(earlier)
 }
 
 /// Duration → milliseconds, for the diagnostics HUD.
@@ -823,6 +854,89 @@ mod tests {
     #[test]
     fn ms_converts_a_frame_budget() {
         assert!((ms(Duration::from_micros(16_667)) - 16.667).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_confirmed_exit_outlives_later_passes_and_a_drag_is_kept() {
+        use ChromeAction::*;
+        assert_eq!(merge_pass_action(Some(ConfirmedExit), None), Some(ConfirmedExit));
+        assert_eq!(merge_pass_action(Some(ConfirmedExit), Some(BeginDrag)), Some(ConfirmedExit));
+        assert_eq!(merge_pass_action(Some(BeginDrag), None), Some(BeginDrag));
+        assert_eq!(merge_pass_action(None, Some(ConfirmedExit)), Some(ConfirmedExit));
+        assert_eq!(merge_pass_action(None, None), None);
+    }
+
+    /// Баг владельца: ✕ → «Выйти из VectRE?» → «Выйти» — и ничего. Кадр с
+    /// кликом прогонялся вторым проходом (`request_discard`: egui-modal,
+    /// `Grid`, `Resize`), второй проход без событий отвечал `None`, и
+    /// событийный цикл брал его — `ConfirmedExit` терялся, а флаг выхода
+    /// App уже был снят. Здесь каждый кадр просит второй проход, как кадр
+    /// владельца с идущим discovery; клик по «Выйти» — через тот же
+    /// `run_frame`, что у `paint`. Дальше — `App::shutdown`, как в `exiting`.
+    #[test]
+    fn clicking_exit_in_the_confirm_exits_even_when_the_frame_is_rerun() {
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        let mut app = App::new(|| {});
+        let screen = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1200.0, 800.0));
+        let t0 = Instant::now();
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(t0.elapsed().as_secs_f64()),
+                ..Default::default()
+            };
+            let mut passes = 0;
+            let (mut out, action) = run_frame(&ctx, input, |ui| {
+                passes += 1;
+                let action = app.ui(ui);
+                if passes == 1 {
+                    ui.ctx().request_discard("test: a widget changed its layout");
+                }
+                action
+            });
+            assert_eq!(passes, 2, "the frame is rerun");
+            let shapes = std::mem::take(&mut out.shapes);
+            out.drop_without_applying_deltas();
+            (action, shapes)
+        };
+
+        // Сплэш держится `SPLASH_HOLD` реального времени.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.take_entered_main() {
+            assert!(Instant::now() < deadline, "the splash never ended");
+            let _ = frame(&mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.request_exit(), ExitDecision::PendingConfirmation);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = frame(&mut app, vec![]).1;
+        }
+        let exit = crate::i18n::Locale::Ru.t(crate::i18n::Key::ConfirmExitCta);
+        let pos = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == exit => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("the exit button is painted");
+        let modifiers = egui::Modifiers::default();
+        let button = egui::PointerButton::Primary;
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let press = egui::Event::PointerButton { pos, button, pressed: true, modifiers };
+        assert_eq!(frame(&mut app, vec![press]).0, None, "nothing fires on press");
+        let release = egui::Event::PointerButton { pos, button, pressed: false, modifiers };
+        assert_eq!(frame(&mut app, vec![release]).0, Some(ChromeAction::ConfirmedExit));
+
+        let t = Instant::now();
+        app.shutdown();
+        assert!(t.elapsed() < Duration::from_secs(2), "shutdown took {:?}", t.elapsed());
     }
 
     #[test]
