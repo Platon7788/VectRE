@@ -694,6 +694,38 @@ Discovery (`vect_analysis::discover_functions_cancellable(code, dis, seeds, chec
 вызывает «invented function» в `corpus_gate`, если ошибиться с таблицей
 доверия. `Hit` `#[non_exhaustive]` — `match` с `_ =>`.
 
+### 7.5 Итоги P7.0 (2026-09-24, rdex `0f426e9`, `FACTS_VERSION` 6)
+
+`crates/vect-db/tests/function_map_parity.rs`, два `#[ignore]`-теста.
+
+**Корпус (84 exe, правда — PDB всех модулей).** Начал в обоих 4883; только
+у карты 47 (из них в PDB 3 — все три `DirectCall` на lua-x64-O2, из пяти
+промахов `corpus_gate` там); только у VectRE 4977 (в PDB 3791 — x86, где
+у карты нет `.pdata`-обхода `DirectCall`). По родам карты: `Pdata` 2821/2821
+в PDB и у нас; `DirectCall` 3794 (в PDB 2778, у нас 3789); `ImportThunk`
+1058 (в PDB 0 — PDB thunk-ов не держит, у нас 1014); `ExceptionHandler` 59
+(в PDB 17 — остальное импортные обработчики). `candidates()` 415, в PDB 331,
+все найдены нами. Время: `FunctionMap::of_file` 27,6 мс на весь корпус
+против 235,5 мс `vect_db::open + functions`. Guard CF / TLS / C++ EH в
+корпусе нет — строки 1, 2, 6 он не решает.
+
+**System32 (kernelbase, combase, user32, shell32; PDB нет).** Обоих 56 304;
+только у карты 48; только у VectRE 882. Наши `seed_entries` против начал
+карты: `GuardCf` 27 174/27 174; `Other` (C++ funclets) 1137/1137;
+`ScopeFilter`/`ScopeHandler`/`PointerTable` — все в карте;
+**`GuardEhContinuation` 587 — у нас все стали функциями, в карте ни
+одного** (587 из 882 «только у VectRE»). Карта: `Seed(CxxFunclet)` 1148 —
+все найдены и нами (через проверку кода); `DelayLoadStub` 2238,
+`RelocatedPointer` 21 641, `VtableSlot` 2. Время карты 22–207 мс против
+100–1015 мс нашего открытия с обнаружением.
+
+**Решения по §7.2.** Строка 1 — прав rdex: 587 точек возобновления EH
+сеются у нас доверенными и становятся функциями; в P7.3 `GuardEhContinuation`
+(и `GuardLongJumpTarget`, в выборке их нет) убрать из доверенных. Строка 2 —
+`SeparatedSegment` отдельно не виден; решать по `corpus_gate`/C++-выборке в
+P7.3. Строка 6 — CxxFunclet оставить проверяемым: доверие не нужно, все
+1148 и так находятся. P7.3 в этой ветке не делается (только замер).
+
 ---
 
 ## 8. Порядок коммитов
