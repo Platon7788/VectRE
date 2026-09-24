@@ -144,3 +144,46 @@ fn a_hex_needle_longer_than_the_halo_is_found_across_a_page_boundary() {
     let hits = hex_search(&db, img, SearchMode::Hex, &needle.join(""));
     assert!(hits.contains(&at), "{hits:x?}");
 }
+
+#[path = "helpers/pe_fixture.rs"]
+mod pe_fixture;
+
+/// fuzz `slow-unit` (image_open): `.pdata`, где каждая запись тянется до
+/// конца `.text`. Образ отдаёт записи как объявлены, а запрос
+/// `function_bounds` — предел обхода: запись кончается на начале следующей,
+/// и CFG функции не проходит код соседей (иначе обнаружение и каждый `cfg`
+/// квадратичны: 45 с в release на 196-КБ `.text` из NOP).
+#[test]
+fn overlapping_pdata_entries_bound_each_walk_by_the_next_start() {
+    use vect_db::queries::{Function, cfg, function_bounds, functions};
+    const N: u32 = 40;
+    const STEP: u32 = 8;
+    let text_end = pe_fixture::TEXT_RVA + 0x200;
+    let mut text = vec![0x90; 0x200];
+    text[0x1FF] = 0xC3;
+    let entries: Vec<pe_fixture::RuntimeFunction> = (0..N)
+        .map(|i| pe_fixture::RuntimeFunction {
+            begin_rva: pe_fixture::TEXT_RVA + i * STEP,
+            end_rva: text_end,
+        })
+        .collect();
+    let file = pe_fixture::x64().with_text(text).with_pdata(entries).build();
+    let (db, img) = open(&file).unwrap();
+    let base = img.parsed(&db).base();
+    let declared = img.parsed(&db).function_bounds_slice();
+    assert!(declared.iter().all(|b| b.end == base + u64::from(text_end)), "image keeps them as is");
+
+    let bounds = function_bounds(&db, img);
+    assert_eq!(bounds.len(), N as usize);
+    for (i, &(s, e)) in bounds.iter().enumerate() {
+        let next =
+            if i + 1 < N as usize { s + u64::from(STEP) } else { base + u64::from(text_end) };
+        assert_eq!(e, next, "entry {i} at {s:#x}");
+    }
+    let found = functions(&db, img);
+    assert!(found.len() >= N as usize, "{found:x?}");
+    let first = base + u64::from(pe_fixture::TEXT_RVA);
+    let graph = cfg(&db, img, Function::new(&db, first));
+    let last_end = graph.blocks().map(|(_, b)| b.end).max().unwrap();
+    assert!(last_end <= first + u64::from(STEP), "walked past the next entry: {last_end:#x}");
+}

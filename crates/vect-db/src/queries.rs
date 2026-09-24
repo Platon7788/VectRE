@@ -50,11 +50,18 @@ pub fn disassembler(bits: u32) -> Disassembler {
     Disassembler::new(bits).expect("a parsed image is 32- or 64-bit")
 }
 
-/// Границы функций из `.pdata`: `(start, end)` по возрастанию, как их отдаёт
-/// образ. У 32-битного образа `.pdata` нет — список пуст.
+/// Границы функций из `.pdata`: `(start, end)` в порядке образа. У
+/// 32-битного образа `.pdata` нет — список пуст.
+///
+/// Запись, заходящая за начало следующей, кончается на нём
+/// ([`vect_analysis::clamp_overlapping_bounds`]): это предел обхода и в
+/// обнаружении, и в [`cfg`]. На корректной `.pdata` — те же пары, что у
+/// `Image::function_bounds` (он отдаёт записи как объявлены).
 #[salsa::tracked(returns(ref))]
 pub fn function_bounds(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
-    img.parsed(db).function_bounds_slice().iter().map(|b| (b.start, b.end)).collect()
+    let declared: Vec<(u64, u64)> =
+        img.parsed(db).function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
+    vect_analysis::clamp_overlapping_bounds(&declared)
 }
 
 /// Память образа для оракула 2: секции как сегменты машины, один раз на

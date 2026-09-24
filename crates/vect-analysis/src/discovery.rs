@@ -525,6 +525,33 @@ fn starts_with_prologue(code: &dyn CodeSource, addr: u64, bits: u32) -> bool {
     }
 }
 
+/// Границы `.pdata` для анализа: запись, чей конец заходит за начало
+/// следующей (по адресу) записи, кончается там, где та начинается. Порядок
+/// и число записей — как на входе.
+///
+/// Корректная `.pdata` отсортирована и не перекрывается (PE spec) — на
+/// ней это тождество. Враждебная (fuzz `slow-unit`, `image_open`: 1064
+/// записи, каждая до конца `.text`) иначе делает предел CFG каждой функции
+/// концом секции: обнаружение и каждый `cfg` проходят один и тот же код
+/// сотни раз — квадрат от размера (45,4 с в release на 196-КБ `.text` из
+/// NOP, 164 мс после усечения). Начало каждой записи остаётся
+/// началом функции; усекается только предел её обхода.
+pub fn clamp_overlapping_bounds(bounds: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut starts: Vec<u64> = bounds.iter().map(|&(s, _)| s).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    bounds
+        .iter()
+        .map(|&(s, e)| {
+            let i = starts.partition_point(|&x| x <= s);
+            match starts.get(i) {
+                Some(&next) if next < e => (s, next),
+                _ => (s, e),
+            }
+        })
+        .collect()
+}
+
 /// Диапазоны `.pdata` с индексами для трёх вопросов обнаружения (ANA-1):
 /// конец записи, начинающейся ровно здесь; начало ближайшей записи после
 /// адреса; лежит ли адрес внутри какой-нибудь записи. Ответы — те же, что у
@@ -1067,6 +1094,32 @@ fn push_ret_target(d: &Insn, recent: &[Option<Insn>; 2]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_well_formed_pdata_is_not_clamped() {
+        let table = [(0x1000, 0x1020), (0x1020, 0x1080), (0x1100, 0x1200)];
+        assert_eq!(clamp_overlapping_bounds(&table), table.to_vec());
+        assert!(clamp_overlapping_bounds(&[]).is_empty());
+    }
+
+    /// fuzz `slow-unit`: каждая запись тянется до конца `.text` — предел
+    /// обхода каждой становится началом следующей; порядок входа (у дампа
+    /// модули не по адресу) и записи с одним началом сохраняются.
+    #[test]
+    fn an_entry_overlapping_the_next_ends_where_the_next_begins() {
+        let table = [(0x1000, 0x9000), (0x1001, 0x9000), (0x1001, 0x1002), (0x8000, 0x9000)];
+        assert_eq!(
+            clamp_overlapping_bounds(&table),
+            vec![(0x1000, 0x1001), (0x1001, 0x8000), (0x1001, 0x1002), (0x8000, 0x9000)]
+        );
+        let unsorted = [(0x5000, 0x6000), (0x1000, 0x5800)];
+        assert_eq!(clamp_overlapping_bounds(&unsorted), vec![(0x5000, 0x6000), (0x1000, 0x5000)]);
+        // Сумма пределов не больше самого диапазона: обход линеен.
+        let hostile: Vec<(u64, u64)> = (0..1000).map(|i| (0x1000 + i, 0x40000)).collect();
+        let clamped = clamp_overlapping_bounds(&hostile);
+        let total: u64 = clamped.iter().map(|&(s, e)| e - s).sum();
+        assert_eq!(total, 0x40000 - 0x1000);
+    }
 
     /// Код исполняем, данные — нет; читаются оба.
     struct Memory {
