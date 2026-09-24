@@ -240,3 +240,157 @@ fn function_map_against_our_discovery_on_system_images() {
     eprintln!("\nboth {both}; map only {map_only}; VectRE only {ours_only}");
     eprintln!("candidates: {} ({} found by VectRE)", candidates.n, candidates.in_other);
 }
+
+/// Таблица доверия P7.3 (§7.3 плана), **только замер**: обнаружение VectRE
+/// (`discover_functions_checked`, тот же обход) с семенами и границами из
+/// карты вместо `Image::seed_entries`/`.pdata` — против того, что находит
+/// `functions()` сегодня. Конвейер не меняется.
+///
+/// Доверенные: `Pdata`, `Seed(EntryPoint|DllMain|Export|TlsCallback|
+/// GuardCfFunction|SeHandler|ScopeFilter|ScopeHandler|ExceptionHandler)`,
+/// `DirectCall`, `ImportThunk`, `DelayLoadStub`. Проверяемые:
+/// `Seed(CxxFunclet)`, `VtableSlot`, `RelocatedPointer`, `candidates()`, плюс
+/// наши `PointerTable` (расхождение 3) и `ScopeFilter`/`ScopeHandler` с
+/// именами IMG-3 (расхождение 5). Границы — `extent` и `fragments`.
+/// `GuardEhContinuation`/`GuardLongJumpTarget` не сеются (строка 1).
+#[test]
+#[ignore = "R7 stage 3 measurement only; run explicitly in release"]
+fn discovery_seeded_from_the_function_map_against_todays_functions() {
+    use vect_analysis::discover_functions_checked;
+    use vect_db::PageSource;
+    use vect_db::queries::disassembler;
+    use vect_image::SeedKind;
+
+    const TRUSTED: &[&str] = &[
+        "Pdata",
+        "DirectCall",
+        "ImportThunk",
+        "DelayLoadStub",
+        "Seed(EntryPoint)",
+        "Seed(DllMain)",
+        "Seed(Export)",
+        "Seed(TlsCallback)",
+        "Seed(GuardCfFunction)",
+        "Seed(SeHandler)",
+        "Seed(ScopeFilter)",
+        "Seed(ScopeHandler)",
+        "Seed(ExceptionHandler)",
+    ];
+    let mut inputs: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = corpus_pairs()
+        .into_iter()
+        .map(|(exe, pdb)| {
+            let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&exe).unwrap(), Some(std::fs::read(&pdb).unwrap()))
+        })
+        .collect();
+    for path in [
+        r"C:\Windows\System32\kernelbase.dll",
+        r"C:\Windows\System32\combase.dll",
+        r"C:\Windows\System32\user32.dll",
+        r"C:\Windows\System32\shell32.dll",
+    ] {
+        if let Ok(file) = std::fs::read(path) {
+            inputs.push((path.to_owned(), file, None));
+        }
+    }
+    let (mut corpus_today, mut corpus_map) = ((0usize, 0usize, 0usize), (0usize, 0usize, 0usize));
+    for (name, file, pdb) in inputs {
+        let (db, img) = vect_db::open(&file).unwrap();
+        let today: BTreeSet<u64> = functions(&db, img).iter().copied().collect();
+        let map = FunctionMap::of_file(&file).expect("map");
+        let image = img.parsed(&db);
+        let base = image.base();
+        let va = |rva: u32| base + u64::from(rva);
+
+        let mut seeds: Vec<u64> = Vec::new();
+        let mut checked: Vec<u64> = Vec::new();
+        let mut bounds: Vec<(u64, u64)> = Vec::new();
+        for f in map.functions() {
+            let kinds: BTreeSet<String> = f.evidence.iter().map(evidence_kind).collect();
+            if kinds.iter().any(|k| TRUSTED.contains(&k.as_str())) {
+                seeds.push(va(f.start));
+            } else if !kinds.is_empty() {
+                checked.push(va(f.start));
+            }
+            if let Some(e) = &f.extent {
+                bounds.push((va(e.start), va(e.end)));
+            }
+            bounds.extend(f.fragments.iter().map(|r| (va(r.start), va(r.end))));
+        }
+        checked.extend(map.candidates().iter().map(|c| va(c.start)));
+        for s in image.seed_entries() {
+            match s.kind {
+                SeedKind::PointerTable => checked.push(s.addr),
+                SeedKind::ScopeFilter | SeedKind::ScopeHandler => seeds.push(s.addr),
+                _ => {}
+            }
+        }
+        // Как `queries::functions`: проверяемый адрес сеется, но проходит
+        // проверку кода, только если его не назвал доверенный источник.
+        seeds.sort_unstable();
+        seeds.dedup();
+        checked.sort_unstable();
+        checked.dedup();
+        checked.retain(|a| seeds.binary_search(a).is_err());
+        let mut all_seeds = seeds.clone();
+        all_seeds.extend(&checked);
+        bounds.sort_unstable();
+        bounds.dedup();
+        let bounds = vect_analysis::clamp_overlapping_bounds(&bounds);
+        let dis = disassembler(image.bits());
+        let via_map: BTreeSet<u64> = discover_functions_checked(
+            &PageSource::new(&db, img),
+            &dis,
+            &all_seeds,
+            &checked,
+            &bounds,
+        )
+        .into_iter()
+        .collect();
+
+        let (gained, lost) =
+            (via_map.difference(&today).count(), today.difference(&via_map).count());
+        let gained_sample: Vec<String> = via_map
+            .difference(&today)
+            .take(3)
+            .map(|&a| {
+                let d = dis.decode_at(image.bytes_at(a, 16).unwrap_or(&[]), a);
+                format!("{a:#x} `{}`", d.text)
+            })
+            .collect();
+        match pdb {
+            Some(pdb) => {
+                let truth: BTreeSet<u64> =
+                    pdb_functions(&pdb, base).unwrap().iter().map(|f| f.addr).collect();
+                let hit = |s: &BTreeSet<u64>| s.intersection(&truth).count();
+                let beyond = |s: &BTreeSet<u64>| s.difference(&truth).count();
+                corpus_today.0 += hit(&today);
+                corpus_today.1 += beyond(&today);
+                corpus_map.0 += hit(&via_map);
+                corpus_map.1 += beyond(&via_map);
+                corpus_today.2 += truth.len();
+                corpus_map.2 += truth.len();
+                if gained + lost > 0 {
+                    eprintln!(
+                        "{name}: today {} (PDB hit {}, beyond {}), via map {} (PDB hit {}, beyond {}); +{gained} -{lost} {gained_sample:?}",
+                        today.len(),
+                        hit(&today),
+                        beyond(&today),
+                        via_map.len(),
+                        hit(&via_map),
+                        beyond(&via_map)
+                    );
+                }
+            }
+            None => eprintln!(
+                "{name}: today {}, via map {}; +{gained} -{lost} {gained_sample:?}",
+                today.len(),
+                via_map.len()
+            ),
+        }
+    }
+    eprintln!(
+        "corpus total: today PDB hit {}/{} beyond {}; via map PDB hit {}/{} beyond {}",
+        corpus_today.0, corpus_today.2, corpus_today.1, corpus_map.0, corpus_map.2, corpus_map.1
+    );
+}

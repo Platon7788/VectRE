@@ -726,6 +726,21 @@ Discovery (`vect_analysis::discover_functions_cancellable(code, dis, seeds, chec
 P7.3. Строка 6 — CxxFunclet оставить проверяемым: доверие не нужно, все
 1148 и так находятся. P7.3 в этой ветке не делается (только замер).
 
+**Замер P7.3 (не переключение).** Тест
+`discovery_seeded_from_the_function_map_against_todays_functions`: тот же
+обход VectRE, но семена и границы — из карты по таблице доверия §7.3
+(`GuardEhContinuation`/`GuardLongJumpTarget` не сеются; наши
+`PointerTable` — проверяемые, наши scope-семена с IMG-3 — доверенные).
+Корпус: PDB-попаданий 7663/7832 против сегодняшних 7660 (+3 — те же
+`DirectCall` на lua-x64-O2), «сверх PDB» 2244 против 2200: +1 на каждый
+x64 exe — thunk импорта `jmp [IAT]` (`Seed(ExceptionHandler)` у карты;
+`corpus_gate` такой адрес объясняет), на lua-x64-O2 +3 thunk-а. Потерь на
+корпусе нет. System32: kernelbase −121/+20, combase −105/+17, user32
+−90/+11, shell32 −258/+1 — потери (574) почти ровно 587 семян
+`GuardEhContinuation`, которые карта началами не считает. Вывод: таблица
+доверия безопасна на корпусе; переключение — отдельным решением, с
+`corpus_gate`/`structure_gate`/`frame_gate`/`high_gate`/`incremental_gate`.
+
 ---
 
 ## 8. Порядок коммитов
