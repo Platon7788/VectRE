@@ -249,6 +249,13 @@ pub enum Key {
     SearchRun,
     SearchEmpty,
     SearchInRange,
+    SearchButtonTip,
+    SearchMatchCase,
+    SearchWhole,
+    SearchNoFunction,
+    SearchOf,
+    SearchLimitReached,
+    ColSection,
     SampleOfferTitle,
     SampleOfferBody,
     SampleOfferAuto,
@@ -557,6 +564,13 @@ impl Key {
         Self::SearchRun,
         Self::SearchEmpty,
         Self::SearchInRange,
+        Self::SearchButtonTip,
+        Self::SearchMatchCase,
+        Self::SearchWhole,
+        Self::SearchNoFunction,
+        Self::SearchOf,
+        Self::SearchLimitReached,
+        Self::ColSection,
         Self::SampleOfferTitle,
         Self::SampleOfferBody,
         Self::SampleOfferAuto,
@@ -900,6 +914,16 @@ impl Key {
             Self::SearchRun => ("Искать", "Search"),
             Self::SearchEmpty => ("Нет результатов", "No results"),
             Self::SearchInRange => ("Только в текущей функции", "Current function only"),
+            Self::SearchButtonTip => ("Поиск (Ctrl+F)", "Search (Ctrl+F)"),
+            Self::SearchMatchCase => ("Учитывать регистр", "Match case"),
+            Self::SearchWhole => ("Целиком", "Whole string"),
+            Self::SearchNoFunction => ("Нет текущей функции", "No current function"),
+            Self::SearchOf => ("из", "of"),
+            Self::SearchLimitReached => (
+                "показаны первые находки: достигнут предел",
+                "showing the first hits: limit reached",
+            ),
+            Self::ColSection => ("СЕКЦИЯ", "SECTION"),
             Self::SampleOfferTitle => ("Образ открыт", "Sample opened"),
             Self::SampleOfferBody => (
                 "Запустить автоанализ после загрузки функций, чтобы заполнить карту статуса?",
@@ -1136,7 +1160,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 263);
+        assert_eq!(Key::ALL.len(), 270);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

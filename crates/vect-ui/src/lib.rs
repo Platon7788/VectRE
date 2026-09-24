@@ -34,6 +34,7 @@ mod project_hub;
 mod project_writer;
 mod sample_probe;
 mod sample_tabs;
+mod search_window;
 mod settings;
 mod shell;
 mod sound;

@@ -386,7 +386,9 @@ fn click_search_hit_selects_containing_function_and_listing() {
     let hit = SearchHit {
         addr: base + 0x2010,
         rva: 0x2010,
-        preview: "xor eax, eax".into(),
+        kind: vect_db::HitKind::Insn,
+        section: ".text".into(),
+        text: "xor eax, eax".into(),
         func_rva: Some(0x2000),
     };
     view.select_search_hit(&hit);

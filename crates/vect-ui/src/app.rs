@@ -14,8 +14,6 @@ use egui_extras::{Column, TableBuilder};
 use egui_tiles::{Behavior, SimplificationOptions, TileId, Tree, UiResponse};
 use vect_project::{FunctionIndex, FunctionIndexRow, ImageKind};
 
-use vect_db::SearchMode;
-
 use crate::analysis::AnalysisState;
 use crate::chrome::{self, ChromeAction};
 use crate::confirm::{self, ConfirmChoice, ConfirmKind, ConfirmState};
@@ -97,7 +95,7 @@ const EXPORTS_WINDOW: WindowSpec = WindowSpec::fixed([100.0, 90.0], CATALOG_SIZE
 const TYPES_WINDOW: WindowSpec =
     WindowSpec::sized([90.0, 60.0], [920.0, 520.0], [480.0, 280.0], [1600.0, 1000.0]).collapsible();
 const SEARCH_WINDOW: WindowSpec =
-    WindowSpec::sized([160.0, 120.0], [560.0, 400.0], [400.0, 280.0], [900.0, 700.0]);
+    WindowSpec::sized([160.0, 120.0], [760.0, 480.0], [480.0, 300.0], [1400.0, 1000.0]);
 const RENAME_WINDOW: WindowSpec = WindowSpec::fixed([320.0, 220.0], [380.0, 112.0]);
 /// Карточка «Образ открыт» (`egui-modal`); высота — по фактам образа.
 const SAMPLE_OFFER_WIDTH: f32 = 500.0;
@@ -127,8 +125,6 @@ pub(crate) enum ExitDecision {
     Immediate,
     PendingConfirmation,
 }
-
-type SearchKey = (u64, SearchMode, String, Option<u64>);
 
 /// Autoanalyze of one image: the queue of light snapshots, an honest
 /// counter for its strip and the tab dot, and its own pause. Jobs sent to
@@ -298,7 +294,8 @@ pub struct App {
     /// `Msg::ImageClosed`. Ленивая пересборка через
     /// [`Self::names_arc`].
     names_arc_cache: HashMap<u64, Arc<BTreeMap<u64, String>>>,
-    search_in_range: bool,
+    /// Окно поиска: поля, флаги и поиски образов ([`crate::search_window`]).
+    search_state: crate::search_window::SearchState,
     /// Global activity — project open, sample probe — not tied to a tab.
     analysis: AnalysisState,
     /// Activity per image: functions discovery, autoanalyze, search. The
@@ -313,12 +310,8 @@ pub struct App {
     tiles: Tree<Pane>,
     persisted_tiles: Tree<Pane>,
     tiles_dirty_at: Option<Instant>,
-    search_mode: SearchMode,
-    search_query: String,
-    search_seq: u64,
     /// Bumped on each interactive Snapshot request; stale Msg dropped.
     snapshot_gen: u64,
-    last_search: Option<SearchKey>,
     error: Option<String>,
     toasts: ToastState,
     /// Звуковые сигналы; устройство открывается при первом из них.
@@ -424,7 +417,7 @@ impl App {
             manual_reload: false,
             settings_dirty_at: None,
             names_arc_cache: HashMap::new(),
-            search_in_range: false,
+            search_state: crate::search_window::SearchState::default(),
             analysis: AnalysisState::default(),
             image_analysis: HashMap::new(),
             confirm: ConfirmState::default(),
@@ -434,11 +427,7 @@ impl App {
             persisted_tiles: tiles.clone(),
             tiles,
             tiles_dirty_at: None,
-            search_mode: SearchMode::Name,
-            search_query: String::new(),
-            search_seq: 0,
             snapshot_gen: 0,
-            last_search: None,
             error: None,
             toasts: ToastState::default(),
             sound: Sound::new(),
@@ -1629,12 +1618,10 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut run = false;
-        // Переход листинга к находке — после окна, по той же причине.
-        let mut goto: Option<u64> = None;
-        // Границы текущей функции — до окна: замыкание держит `&mut
-        // self.search_open` и поля `self` по отдельности, метод не позвать.
-        let range = self.search_range_bounds();
+        let image = self.view.current_tab();
+        let bits = self.va_bits();
+        let mut out = crate::search_window::BodyOut::default();
+        let state = &mut self.search_state;
         tool_window(
             "vect_search_v1",
             locale.t(Key::SearchTitle),
@@ -1643,115 +1630,17 @@ impl App {
             SEARCH_WINDOW,
         )
         .show(&ctx, |ui| {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("search_modal_mode")
-                    .selected_text(search_mode_label(locale, self.search_mode))
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for mode in SearchMode::ALL {
-                            ui.selectable_value(
-                                &mut self.search_mode,
-                                mode,
-                                search_mode_label(locale, mode),
-                            );
-                        }
-                    });
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .desired_width(220.0)
-                        .hint_text(locale.t(Key::SearchHint)),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    run = true;
-                }
-                if ui.button(locale.t(Key::SearchRun)).clicked() {
-                    run = true;
-                }
-            });
-            ui.add_space(6.0);
-            ui.checkbox(&mut self.search_in_range, locale.t(Key::SearchInRange));
-            ui.add_space(8.0);
-            let mut clicked_hit: Option<crate::view::SearchHit> = None;
-            // UI-V-16 (аудит 2026-09-23): один `show_rows` без вложенной
-            // прокрутки и без потолка в 400 находок; без фильтра по диапазону
-            // — ни одной копии списка за кадр.
-            match self.view.search() {
-                None => {
-                    ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                }
-                Some(LoadState::Loading) => {
-                    ui.label(RichText::new(locale.t(Key::StateComputing)).color(muted()));
-                }
-                Some(LoadState::Failed(err)) => {
-                    ui.label(RichText::new(err).color(danger()));
-                }
-                Some(LoadState::Ready(hits)) => {
-                    let in_range: Option<Vec<usize>> = match (self.search_in_range, range) {
-                        (true, Some((lo, hi))) => Some(
-                            hits.iter()
-                                .enumerate()
-                                .filter(|(_, hit)| hit.addr >= lo && hit.addr < hi)
-                                .map(|(i, _)| i)
-                                .collect(),
-                        ),
-                        _ => None,
-                    };
-                    let total = in_range.as_ref().map_or(hits.len(), Vec::len);
-                    if total == 0 {
-                        ui.label(RichText::new(locale.t(Key::SearchEmpty)).color(muted()));
-                    } else {
-                        egui::ScrollArea::vertical().auto_shrink([false, true]).show_rows(
-                            ui,
-                            18.0,
-                            total,
-                            |ui, row_range| {
-                                for i in row_range {
-                                    let at = in_range.as_ref().map_or(i, |idx| idx[i]);
-                                    let Some(hit) = hits.get(at) else {
-                                        continue;
-                                    };
-                                    let label = format!("{:#x}  {}", hit.addr, hit.preview);
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(label).monospace().size(12.0),
-                                            )
-                                            .sense(Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        clicked_hit = Some(hit.clone());
-                                    }
-                                }
-                            },
-                        );
-                    }
-                }
-            }
-            if let Some(hit) = clicked_hit {
-                let _ = self.view.select_search_hit(&hit);
-                goto = Some(hit.addr);
-            }
+            out = crate::search_window::body(ui, locale, state, image, bits);
         });
-        if run {
-            self.request_search();
+        // Переход листинга к находке и запуск — после окна: замыкание держит
+        // `&mut self.search_open` и `self.search_state`.
+        if out.run || out.changed {
+            self.run_search(out.run);
         }
-        if let Some(addr) = goto {
-            self.listing_goto(addr);
+        if let Some(hit) = out.goto {
+            let _ = self.view.select_search_hit(&hit);
+            self.listing_goto(hit.addr);
         }
-    }
-
-    /// Address range of the current function for "search in selection/range".
-    fn search_range_bounds(&self) -> Option<(u64, u64)> {
-        let row = self.view.current_row()?;
-        let image_id = self.view.current_tab()?;
-        let LoadState::Ready(rows) = self.view.functions_of(image_id)? else {
-            return None;
-        };
-        let idx = self.view.row_index(image_id, row.rva)?;
-        let lo = row.addr;
-        let hi = rows.get(idx + 1).map(|r| r.addr).unwrap_or(lo.saturating_add(0x10000));
-        Some((lo, hi))
     }
 
     /// Current analysis: Functions + image tabs + listing/graph/C/hex + xrefs.
@@ -2921,7 +2810,12 @@ impl App {
         let enabled = self.view.current_tab().is_some();
         let loc = self.locale();
         crate::shell::chrome_row(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Ряд ровно в высоту чипа: над и под ним — поля `chrome_row` (по
+            // 4 px), все чипы и иконки одной высоты стоят по его центру.
+            let row = egui::vec2(ui.available_width(), crate::shell::CHIP_H);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(row, layout, |ui| {
+                ui.set_height(crate::shell::CHIP_H);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if crate::shell::tool_chip_icon(
                     ui,
@@ -3065,6 +2959,16 @@ impl App {
                         reload_tip,
                     ) {
                         self.reload_project_overlay();
+                    }
+                    // Поиск — то же, что Ctrl+F: открыть окно поиска.
+                    if crate::shell::tool_chip_icon(
+                        ui,
+                        ICON_SEARCH,
+                        self.search_open,
+                        true,
+                        loc.t(Key::SearchButtonTip),
+                    ) {
+                        self.search_open = true;
                     }
                 });
             });
@@ -3622,17 +3526,15 @@ impl App {
                     self.autoanalyze_settle(image_id);
                 }
             }
+            // Находки — своему образу, не только текущей вкладке; чужой `seq`
+            // (отменённый или устаревший поиск) не принимается.
             Msg::Search { image_id, seq, hits } => {
                 self.finish_if_search(image_id);
-                if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
-                    self.view.set_search(hits);
-                }
+                self.search_state.finish(image_id, seq, Ok(hits));
             }
             Msg::SearchFailed { image_id, seq, err } => {
                 self.finish_if_search(image_id);
-                if seq == self.search_seq && self.view.current_tab() == Some(image_id) {
-                    self.view.set_search_failed(err);
-                }
+                self.search_state.finish(image_id, seq, Err(err));
             }
             Msg::Superseded { image_id, rva } => {
                 // The job behind this slot is gone; forget the slot so the next
@@ -3841,11 +3743,10 @@ impl App {
         }
     }
 
-    /// Открытие файла / проекта меняет текущую вкладку: без сброса last/seq
-    /// тот же query не шлёт Job и принимает in-flight находки прошлого файла.
+    /// Открытие файла / проекта, смена имён: задания в полёте отменены, их
+    /// ответы устарели, а тот же запрос уйдёт заново.
     fn invalidate_search(&mut self) {
-        self.last_search = None;
-        self.search_seq = self.search_seq.saturating_add(1);
+        self.search_state.invalidate();
     }
 
     fn request_missing(&mut self) {
@@ -4003,6 +3904,7 @@ impl App {
     ///
     /// Новое поле «на образ» в `App` обязано чиститься здесь.
     fn forget_image(&mut self, image_id: u64) {
+        self.search_state.forget(image_id);
         if let Some(epoch) = self.image_epoch.remove(&image_id) {
             self.worker.send_tagged(epoch, Job::CloseImage { image_id });
         } else if self.analysis_unlocked.contains(&image_id) {
@@ -4306,48 +4208,47 @@ impl App {
         }
     }
 
+    /// Поиск по полям окна для текущей вкладки, если его ключ (режим,
+    /// строка, функция, флаги) сменился: выбор другой функции при `insn` или
+    /// «только в текущей функции» ищет заново сам.
     fn request_search(&mut self) {
-        let query = self.search_query.trim().to_string();
-        if query.is_empty() {
-            // Avoid clearing every frame when already empty (was thrashing UI).
-            if self.view.search().is_some() {
-                self.view.clear_search();
-                self.last_search = None;
-            }
-            return;
-        }
+        self.run_search(false);
+    }
+
+    /// `force` — «Искать» / Enter: повторить и тот же запрос. Прежний поиск
+    /// образа отменяется ([`crate::search_window::SearchState::plan`]).
+    fn run_search(&mut self, force: bool) {
+        use crate::search_window::Plan;
         let Some(image_id) = self.view.current_tab() else {
             return;
         };
         if !matches!(self.view.functions_of(image_id), Some(LoadState::Ready(_))) {
             return;
         }
-        let insn_addr = self.view.current_row().map(|r| r.addr);
-        let addr = (self.search_mode == SearchMode::Insn).then_some(insn_addr).flatten();
-        if !search_should_send(self.last_search.as_ref(), image_id, self.search_mode, &query, addr)
-        {
-            return;
+        let current = self.view.current_row().map(|r| r.addr);
+        match self.search_state.plan(image_id, current, force) {
+            Plan::Keep | Plan::Cleared => {}
+            Plan::NoFunction => {
+                let msg = self.locale().t(Key::SearchNoFunction);
+                if let Some(entry) = self.search_state.images.get_mut(&image_id) {
+                    entry.state = Some(LoadState::Failed(msg.to_owned()));
+                }
+            }
+            Plan::Send { seq, key, options } => {
+                let overlay = self.view.overlay_of_image(image_id);
+                let names = self.names_arc(image_id);
+                self.send_job(Job::Search {
+                    image_id,
+                    seq,
+                    mode: key.mode,
+                    query: key.query,
+                    addr: key.addr,
+                    options,
+                    overlay,
+                    names,
+                });
+            }
         }
-        let key = (image_id, self.search_mode, query.clone(), addr);
-        if self.search_mode == SearchMode::Insn && addr.is_none() {
-            self.last_search = Some(key);
-            self.view.set_search(Vec::new());
-            return;
-        }
-        self.last_search = Some(key);
-        self.search_seq = self.search_seq.saturating_add(1);
-        self.view.set_search_loading();
-        let overlay = self.view.overlay_of_image(image_id);
-        let names = self.names_arc(image_id);
-        self.send_job(Job::Search {
-            image_id,
-            seq: self.search_seq,
-            mode: self.search_mode,
-            query,
-            addr,
-            overlay,
-            names,
-        });
     }
 }
 
@@ -4898,26 +4799,6 @@ fn displayed_to_body_line(index: usize, header_lines: u32) -> Option<u32> {
     displayed.checked_sub(header_lines).filter(|&line| line >= 1)
 }
 
-/// Пустой query не шлём. Тот же (image, mode, query, addr) — нет; last=None после open — да.
-fn search_should_send(
-    last: Option<&SearchKey>,
-    image_id: u64,
-    mode: SearchMode,
-    query: &str,
-    addr: Option<u64>,
-) -> bool {
-    let query = query.trim();
-    if query.is_empty() {
-        return false;
-    }
-    match last {
-        None => true,
-        Some((id, last_mode, last_query, last_addr)) => {
-            *id != image_id || *last_mode != mode || last_query != query || *last_addr != addr
-        }
-    }
-}
-
 /// Образ, о котором сообщение воркера, — для сообщений, создающих или
 /// меняющих состояние образа. `None` для общих: открытие, добавление /
 /// удаление в проекте, закрытие у воркера.
@@ -5071,17 +4952,6 @@ impl App {
 fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     let pdb = image.with_extension("pdb");
     pdb.is_file().then_some(pdb)
-}
-
-fn search_mode_label(loc: Locale, mode: SearchMode) -> &'static str {
-    loc.t(match mode {
-        SearchMode::Name => Key::SearchModeName,
-        SearchMode::String => Key::SearchModeString,
-        SearchMode::Insn => Key::SearchModeInsn,
-        SearchMode::Hex => Key::SearchModeHex,
-        SearchMode::Pattern => Key::SearchModePattern,
-        SearchMode::Comment => Key::SearchModeComment,
-    })
 }
 
 #[cfg(test)]
@@ -6811,6 +6681,123 @@ mod tests {
         painted_texts(shapes).iter().filter(|t| t.as_str() == text).count()
     }
 
+    /// Кадр одной полосы инструментов: её прямоугольник, коробки чипов
+    /// (обведённые `CHIP_H`-прямоугольники) и чернила подписей: у текста —
+    /// квад первого глифа (заглавная, по ней мерим высоту заглавных), у
+    /// иконки Material (частная зона Unicode) — чернила всего глифа.
+    fn tool_strip_geometry(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> (egui::Rect, Vec<egui::Rect>, Vec<(String, egui::Rect)>) {
+        let mut strip = egui::Rect::NOTHING;
+        let out = ctx.run_ui(screen_input(), |ui| {
+            strip = ui.scope(|ui| app.paint_tools_strip(ui)).response.rect;
+        });
+        let mut chips = Vec::new();
+        let mut inks = Vec::new();
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width > 0.0
+                        && (r.rect.height() - crate::shell::CHIP_H).abs() < 0.01 =>
+                {
+                    chips.push(r.rect);
+                }
+                egui::Shape::Text(t) => {
+                    let text = t.galley.text().to_owned();
+                    let icon = text.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+                    let ink = if icon {
+                        t.galley.mesh_bounds.translate(t.pos.to_vec2())
+                    } else {
+                        let row = &t.galley.rows[0];
+                        let g = &row.glyphs[0];
+                        let top = t.pos.y + row.pos.y + (g.pos.y + g.uv_rect.offset.y).round();
+                        let left = t.pos.x + row.pos.x + g.pos.x + g.uv_rect.offset.x;
+                        egui::Rect::from_min_size(egui::pos2(left, top), g.uv_rect.size)
+                    };
+                    inks.push((text, ink));
+                }
+                _ => {}
+            }
+        }
+        out.drop_without_applying_deltas();
+        (strip, chips, inks)
+    }
+
+    #[test]
+    fn tool_strip_chips_sit_centred_in_the_strip_and_their_labels_in_the_chips() {
+        // Владелец (скриншот 2026-09-24): подписи чипов не по центру кнопок,
+        // кнопки — не по центру полосы; справа — иконки. Мерим: равные поля
+        // сверху и снизу у каждой коробки; у текста — заглавная буква по
+        // центру коробки (±0.5 px), у иконки — её чернила по центру.
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let _ = tool_strip_geometry(&mut app, &ctx);
+        let (strip, chips, inks) = tool_strip_geometry(&mut app, &ctx);
+        // 2 стрелки + 8 текстовых + пауза, сохранить, перечитать, поиск.
+        assert_eq!(chips.len(), 14, "chips: {chips:?}");
+        for chip in &chips {
+            let (top, bottom) = (chip.top() - strip.top(), strip.bottom() - chip.bottom());
+            assert!((top - bottom).abs() <= 0.5, "chip {chip:?} in {strip:?}: {top} vs {bottom}");
+            assert!(top >= 2.0, "the chip has air above it: {top}");
+        }
+        let labels =
+            ["Граф", "C", "Hex", "Перекрёстки", "Импорты", "Экспорты", "Локальные типы", "Отладка"];
+        let mut seen = 0;
+        for (text, ink) in &inks {
+            let Some(chip) = chips.iter().find(|c| c.contains(ink.center())) else {
+                continue;
+            };
+            seen += 1;
+            let dy = ink.center().y - chip.center().y;
+            assert!(dy.abs() <= 0.5, "{text:?}: ink {ink:?} off the chip centre {chip:?} by {dy}");
+            let icon = !labels.contains(&text.as_str());
+            if icon {
+                let dx = ink.center().x - chip.center().x;
+                assert!(dx.abs() <= 0.5, "{text:?}: icon off horizontally by {dx}");
+            }
+        }
+        for l in labels {
+            assert!(inks.iter().any(|(t, _)| t == l), "{l:?} painted: {inks:?}");
+        }
+        assert_eq!(seen, 14, "one label per chip: {inks:?}");
+        // Одна базовая линия у всех подписей-текстов.
+        let baselines: Vec<f32> = inks
+            .iter()
+            .filter(|(t, _)| labels.contains(&t.as_str()))
+            .map(|(_, ink)| ink.bottom())
+            .collect();
+        let (lo, hi) =
+            baselines.iter().fold((f32::MAX, f32::MIN), |(a, b), &y| (a.min(y), b.max(y)));
+        assert!(hi - lo <= 1.0, "labels share one baseline: {baselines:?}");
+    }
+
+    #[test]
+    fn the_strip_search_button_opens_the_search_window_like_ctrl_f() {
+        let mut app = shell_app();
+        let ctx = shell_ctx();
+        let (_, chips, inks) = tool_strip_geometry(&mut app, &ctx);
+        let icon = ICON_SEARCH.codepoint;
+        let ink = inks.iter().find(|(t, _)| t == icon).map(|(_, r)| *r).expect("magnifier painted");
+        let chip = *chips.iter().find(|c| c.contains(ink.center())).expect("in a chip");
+        assert!(!app.search_open);
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos: chip.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in
+            [vec![egui::Event::PointerMoved(chip.center())], vec![click(true)], vec![click(false)]]
+        {
+            let input = egui::RawInput { events, ..screen_input() };
+            ctx.run_ui(input, |ui| app.paint_tools_strip(ui)).drop_without_applying_deltas();
+        }
+        assert!(app.search_open, "the magnifier opens the search window");
+        assert_eq!(Locale::Ru.t(Key::SearchButtonTip), "Поиск (Ctrl+F)");
+        assert_eq!(Locale::En.t(Key::SearchButtonTip), "Search (Ctrl+F)");
+    }
+
     /// Все окна `App` с иконкой заголовка: `(заголовок, глиф)`. Граф и C
     /// носят в заголовке текущую функцию (`shell_app` выбирает `main`).
     fn tool_window_titles(app: &App) -> Vec<(String, &'static str)> {
@@ -7312,87 +7299,88 @@ mod tests {
         }
     }
 
-    fn hit(preview: &str) -> crate::view::SearchHit {
+    fn hit(text: &str) -> crate::view::SearchHit {
         crate::view::SearchHit {
             addr: 0x1400_1000,
             rva: 0x1000,
-            preview: preview.into(),
+            kind: vect_db::HitKind::Ascii,
+            section: ".rdata".into(),
+            text: text.into(),
             func_rva: Some(0x1000),
         }
     }
 
-    #[test]
-    fn search_should_send_same_scratch_query_after_last_cleared() {
-        let id = crate::SCRATCH_IMAGE_ID;
-        let key = (id, SearchMode::String, "hello".into(), None);
-        assert!(!search_should_send(Some(&key), id, SearchMode::String, "hello", None));
-        assert!(search_should_send(None, id, SearchMode::String, "hello", None));
-        assert!(!search_should_send(None, id, SearchMode::String, "  ", None));
+    fn search_seq_of(app: &App, image_id: u64) -> u64 {
+        app.search_state.images.get(&image_id).map_or(0, |e| e.seq)
     }
 
     #[test]
-    fn opening_another_scratch_drops_stale_hits_and_resends_same_query() {
+    fn search_results_are_kept_per_image_and_stale_answers_are_dropped() {
+        use vect_db::SearchMode;
         let id = crate::SCRATCH_IMAGE_ID;
         let mut app = App::new(|| {});
-        app.search_query = "hello".into();
-        app.search_mode = SearchMode::String;
+        app.search_state.query = "hello".into();
+        app.search_state.mode = SearchMode::String;
 
         app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
         app.view.set_functions(id, vec![main_row()], None);
         app.request_search();
-        let seq_first = app.search_seq;
+        let seq_first = search_seq_of(&app, id);
         assert!(seq_first > 0);
         app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
-        match app.view.search() {
-            Some(LoadState::Ready(hits)) => assert_eq!(hits[0].preview, "from a.exe"),
+        match app.search_state.state_of(id) {
+            Some(LoadState::Ready(hits)) => assert_eq!(hits[0].text, "from a.exe"),
             other => panic!("{other:?}"),
         }
-        assert!(!search_should_send(
-            app.last_search.as_ref(),
-            id,
-            SearchMode::String,
-            "hello",
-            None
-        ));
+        // Тот же запрос — без нового задания.
+        app.request_search();
+        assert_eq!(search_seq_of(&app, id), seq_first);
 
         // A second sample opens as its own tab; the search box now targets it.
         let b = crate::SCRATCH_ID_BASE | 2;
         app.handle_msg(Msg::OpenedScratch { image: scratch_tab_id("b.exe", b) });
         assert_eq!(app.view.current_tab(), Some(b));
-        assert!(app.view.search().is_none(), "hits of a.exe must not remain");
-        assert!(app.last_search.is_none());
-        let seq_after_open = app.search_seq;
-        assert!(seq_after_open > seq_first, "open bumps seq so in-flight a.exe hits are stale");
-
-        app.handle_msg(Msg::Search { image_id: id, seq: seq_first, hits: vec![hit("from a.exe")] });
-        assert!(app.view.search().is_none(), "stale seq ignored");
-
+        assert!(app.search_state.state_of(b).is_none(), "b has no hits of its own yet");
         app.view.set_functions(b, vec![main_row()], None);
-        assert!(search_should_send(app.last_search.as_ref(), b, SearchMode::String, "hello", None));
         app.request_search();
-        assert!(app.search_seq > seq_after_open);
-        assert_eq!(app.last_search, Some((b, SearchMode::String, "hello".into(), None)));
-        match app.view.search() {
-            Some(LoadState::Loading) => {}
-            other => panic!("second open must request search, got {other:?}"),
-        }
+        let seq_b = search_seq_of(&app, b);
+        assert!(seq_b > seq_first);
+        assert!(matches!(app.search_state.state_of(b), Some(LoadState::Loading)));
+        // Ответ для b со старым `seq` не принимается.
+        app.handle_msg(Msg::Search { image_id: b, seq: seq_first, hits: vec![hit("stale")] });
+        assert!(matches!(app.search_state.state_of(b), Some(LoadState::Loading)));
+        app.handle_msg(Msg::Search { image_id: b, seq: seq_b, hits: vec![hit("from b.exe")] });
 
-        // Back on a.exe the same query is asked again for that tab.
+        // Back on a.exe: its hits are still there (kept per image); the open
+        // of b invalidated keys, so the same query is asked again.
         assert!(app.view.select_tab(id));
+        match app.search_state.state_of(id) {
+            Some(LoadState::Ready(hits)) => assert_eq!(hits[0].text, "from a.exe"),
+            other => panic!("{other:?}"),
+        }
         app.request_search();
-        assert_eq!(app.last_search, Some((id, SearchMode::String, "hello".into(), None)));
+        assert!(search_seq_of(&app, id) > seq_b, "re-sent after invalidation");
     }
 
     #[test]
-    fn open_failed_and_opened_project_bump_search_seq() {
+    fn open_failed_and_opened_project_invalidate_the_search_and_cancel_it() {
+        use vect_db::SearchMode;
+        let id = crate::SCRATCH_IMAGE_ID;
         let mut app = App::new(|| {});
-        app.search_seq = 3;
-        app.last_search = Some((1, SearchMode::Name, "x".into(), None));
+        app.search_state.query = "x".into();
+        app.search_state.mode = SearchMode::Name;
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
+        app.view.set_functions(id, vec![main_row()], None);
+        app.request_search();
+        let seq = search_seq_of(&app, id);
         app.handle_msg(Msg::OpenFailed { err: "nope".into() });
-        assert_eq!(app.search_seq, 4);
-        assert!(app.last_search.is_none());
+        assert!(app.search_state.key_of(id).is_none());
+        app.handle_msg(Msg::Search { image_id: id, seq, hits: vec![hit("late")] });
+        assert!(
+            !matches!(app.search_state.state_of(id), Some(LoadState::Ready(_))),
+            "an answer of a cancelled search is dropped"
+        );
 
-        app.last_search = Some((1, SearchMode::Name, "x".into(), None));
         app.handle_msg(Msg::OpenedProject {
             path: PathBuf::from("foo.vectre"),
             images: vec![scratch_tab("foo.exe")],
@@ -7400,9 +7388,27 @@ mod tests {
             comments: BTreeMap::new(),
             user_functions: BTreeMap::new(),
         });
-        assert_eq!(app.search_seq, 5);
-        assert!(app.last_search.is_none());
-        assert!(app.view.search().is_none());
+        assert!(app.search_state.key_of(id).is_none());
+    }
+
+    #[test]
+    fn insn_search_follows_the_selected_function_and_needs_one() {
+        use vect_db::SearchMode;
+        let id = crate::SCRATCH_IMAGE_ID;
+        let mut app = App::new(|| {});
+        app.search_state.query = "mov".into();
+        app.search_state.mode = SearchMode::Insn;
+        app.handle_msg(Msg::OpenedScratch { image: scratch_tab("a.exe") });
+        app.view.set_functions(id, vec![main_row()], None);
+        app.run_search(true);
+        match app.search_state.state_of(id) {
+            Some(LoadState::Failed(msg)) if msg == app.locale().t(Key::SearchNoFunction) => {}
+            Some(LoadState::Loading) => {
+                let key = app.search_state.key_of(id).expect("key");
+                assert_eq!(key.addr, app.view.current_row().map(|r| r.addr));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

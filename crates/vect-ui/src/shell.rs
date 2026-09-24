@@ -7,7 +7,7 @@
 //! заголовком внутри, грип-точки на разделителях, текстовый чип инструмента
 //! и счётчик «[всего/проанализировано]» для заголовка Функций.
 
-use egui::{Color32, CornerRadius, InnerResponse, Margin, RichText, Sense, Stroke, Ui};
+use egui::{Color32, CornerRadius, InnerResponse, Margin, Sense, Stroke, Ui};
 
 use crate::theme::{accent, chrome_bg, hair, ink, ink_dim, muted};
 
@@ -157,6 +157,64 @@ pub(crate) fn tool_chip(ui: &mut Ui, label: &str, on: bool, enabled: bool, tip: 
     tool_chip_resp(ui, label, on, enabled, tip).clicked()
 }
 
+/// Кегль подписи текстового чипа.
+const CHIP_TEXT_SIZE: f32 = 11.0;
+/// Кегль иконки Material в чипе.
+const CHIP_ICON_SIZE: f32 = 13.0;
+/// Ширина чипа с иконкой.
+pub const CHIP_ICON_W: f32 = CHIP_H + 6.0;
+
+/// Цвет подписи/иконки чипа по состоянию.
+fn chip_fg(on: bool, enabled: bool) -> Color32 {
+    if enabled { if on { Color32::WHITE } else { ink_dim() } } else { muted() }
+}
+
+/// Коробка чипа ровно `width × CHIP_H`: заливка, обводка внутрь, подсказка.
+/// Своя, а не `egui::Button`: у кнопки egui подпись ставится по коробке
+/// галеи (от верха строки шрифта до низа descender'а), и буквы визуально
+/// «съезжают» вверх, а высота кнопки зависит от кегля — у иконок и текста
+/// она разная.
+fn chip_box(
+    ui: &mut Ui,
+    width: f32,
+    on: bool,
+    enabled: bool,
+    tip: &str,
+    label: &str,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, CHIP_H), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        let hot = enabled && (resp.hovered() || resp.has_focus());
+        let fill = if on { accent() } else { chrome_bg() };
+        let stroke = Stroke::new(1.0, if on || hot { accent() } else { hair() });
+        ui.painter().rect(rect, CornerRadius::same(3), fill, stroke, egui::StrokeKind::Inside);
+    }
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+/// Верх галеи подписи так, чтобы **высота заглавных** шрифта (чернила `H`
+/// от вершины до базовой линии) стояла по центру `rect` по вертикали. По
+/// метрике шрифта, а не по буквам подписи: у «Перекрёстки» и «Hex» одна
+/// базовая линия, выносные элементы и диакритика в расчёт не входят.
+/// Округлено до пикселя, как сам тесселятор округляет позицию текста.
+pub(crate) fn cap_centered_top(ui: &Ui, font: &egui::FontId, center_y: f32) -> f32 {
+    let reference = ui.painter().layout_no_wrap("H".to_owned(), font.clone(), Color32::WHITE);
+    // Чернила `H` в координатах галеи: квад глифа тесселятора.
+    let ink_center = reference
+        .rows
+        .first()
+        .and_then(|row| {
+            let g = row.glyphs.first()?;
+            let top = row.pos.y + (g.pos.y + g.uv_rect.offset.y).round();
+            Some(top + 0.5 * g.uv_rect.size.y)
+        })
+        .unwrap_or(0.5 * reference.size().y);
+    let ppp = ui.ctx().pixels_per_point();
+    ((center_y - ink_center) * ppp).round() / ppp
+}
+
 pub(crate) fn tool_chip_resp(
     ui: &mut Ui,
     label: &str,
@@ -164,19 +222,20 @@ pub(crate) fn tool_chip_resp(
     enabled: bool,
     tip: &str,
 ) -> egui::Response {
-    let text = RichText::new(label).size(11.0).color(if enabled {
-        if on { Color32::WHITE } else { ink_dim() }
-    } else {
-        muted()
-    });
-    let fill = if on { accent() } else { chrome_bg() };
-    let stroke = Stroke::new(1.0, if on { accent() } else { hair() });
-    let button = egui::Button::new(text)
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(3))
-        .min_size(egui::vec2(0.0, CHIP_H));
-    ui.add_enabled(enabled, button).on_hover_text(tip)
+    let font = egui::FontId::proportional(CHIP_TEXT_SIZE);
+    let fg = chip_fg(on, enabled);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), fg);
+    let width = galley.size().x + 2.0 * ui.spacing().button_padding.x.max(4.0);
+    let resp = chip_box(ui, width.ceil(), on, enabled, tip, label);
+    let rect = resp.rect;
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x - 0.5 * galley.size().x;
+        let y = cap_centered_top(ui, &font, rect.center().y);
+        let ppp = ui.ctx().pixels_per_point();
+        let x = (x * ppp).round() / ppp;
+        ui.painter().galley(egui::pos2(x, y), galley, fg);
+    }
+    resp
 }
 
 /// Чип с иконкой Material той же высоты, что текстовые чипы, — стрелки
@@ -191,6 +250,8 @@ pub(crate) fn tool_chip_icon(
     tool_chip_icon_resp(ui, icon, on, enabled, tip).clicked()
 }
 
+/// Иконка — по центру своих **чернил** (у глифа Material они и есть
+/// значок), а не по коробке строки шрифта иконок.
 pub(crate) fn tool_chip_icon_resp(
     ui: &mut Ui,
     icon: egui_material_icons::MaterialIcon,
@@ -198,17 +259,23 @@ pub(crate) fn tool_chip_icon_resp(
     enabled: bool,
     tip: &str,
 ) -> egui::Response {
-    let fg = if enabled { if on { Color32::WHITE } else { ink_dim() } } else { muted() };
-    let text =
-        RichText::new(icon.codepoint).font(egui::FontId::new(13.0, icon.font_family())).color(fg);
-    let fill = if on { accent() } else { chrome_bg() };
-    let stroke = Stroke::new(1.0, if on { accent() } else { hair() });
-    let button = egui::Button::new(text)
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(3))
-        .min_size(egui::vec2(CHIP_H + 6.0, CHIP_H));
-    ui.add_enabled(enabled, button).on_hover_text(tip)
+    let fg = chip_fg(on, enabled);
+    let font = egui::FontId::new(CHIP_ICON_SIZE, icon.font_family());
+    let galley = ui.painter().layout_no_wrap(icon.codepoint.to_owned(), font, fg);
+    let resp = chip_box(ui, CHIP_ICON_W, on, enabled, tip, tip);
+    let rect = resp.rect;
+    if ui.is_rect_visible(rect) {
+        let ink = galley.mesh_bounds;
+        let ink = if ink.is_positive() { ink } else { galley.rect };
+        let ppp = ui.ctx().pixels_per_point();
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let pos = egui::pos2(
+            snap(rect.center().x - ink.center().x),
+            snap(rect.center().y - ink.center().y),
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
 }
 
 #[cfg(test)]

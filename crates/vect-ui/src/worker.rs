@@ -26,7 +26,7 @@ use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     CallGraph, Database, FoundString, ImageInput, Listing, SearchMode, SearchQuery, StringKind,
     abi_of, call_graph, decompile_with_names, frame, listing, open_path_with_pdb,
-    search as search_db, set_user_seeds, signature, strings as strings_of,
+    search_with as search_db, set_user_seeds, signature, strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
@@ -174,6 +174,9 @@ pub enum Job {
         mode: SearchMode,
         query: String,
         addr: Option<u64>,
+        /// Регистр, «целиком», функция-область, предел и флаг отмены —
+        /// окно поиска поднимает его, запуская следующий поиск.
+        options: vect_db::SearchOptions,
         overlay: BTreeMap<u64, String>,
         /// См. `Job::Snapshot::names`. Overlay остаётся owned — он
         /// уникален на поиск (сохранённые пользователем имена) и
@@ -1524,12 +1527,12 @@ fn handle_job(
             };
             Msg::Xrefs { image_id, addr, to, from }
         }
-        Job::Search { image_id, seq, mode, query, addr, overlay, names } => {
+        Job::Search { image_id, seq, mode, query, addr, options, overlay, names } => {
             let task = AnalysisTask::Search { image_id };
             let _ =
                 emit_progress(msgs, &wake, task, AnalysisPhase::Search, Some(0.3), query.clone());
             let out = match slot_for(opened, image_id, msgs.epoch) {
-                Some(slot) => search_of(&slot, mode, &query, addr, &overlay, &names),
+                Some(slot) => search_of(&slot, mode, &query, addr, &options, &overlay, &names),
                 None => Err("image is not loaded".into()),
             };
             match out {
@@ -3509,21 +3512,14 @@ fn search_of(
     mode: SearchMode,
     query: &str,
     addr: Option<u64>,
+    options: &vect_db::SearchOptions,
     overlay: &BTreeMap<u64, String>,
     names: &BTreeMap<u64, String>,
 ) -> Result<Vec<SearchHit>, String> {
     let q = SearchQuery { mode, query, insn_addr: addr, names, overlay };
-    let hits = search_db(&slot.db, slot.img, &q).map_err(|e| e.to_string())?;
-    let base = slot.img.parsed(&slot.db).base();
-    Ok(hits
-        .into_iter()
-        .map(|h| SearchHit {
-            addr: h.addr,
-            rva: rva_of(h.addr, base),
-            preview: h.preview,
-            func_rva: h.func.map(|a| rva_of(a, base)),
-        })
-        .collect())
+    let hits = search_db(&slot.db, slot.img, &q, options).map_err(|e| e.to_string())?;
+    let image = slot.img.parsed(&slot.db);
+    Ok(crate::search_window::rows_of(hits, image.base(), image.sections()))
 }
 
 fn hex_rows(listing: &Listing) -> Vec<HexRow> {
@@ -4726,19 +4722,21 @@ mod tests {
             mode: SearchMode::String,
             query: "hello, world".into(),
             addr: None,
+            options: Default::default(),
             overlay: BTreeMap::new(),
             names: Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect()),
         });
         let Msg::Search { hits, .. } = recv_reply(&worker).expect("search") else {
             panic!("Search");
         };
-        let hit = hits.iter().find(|h| h.preview.contains("hello, world")).expect("string hit");
+        let hit = hits.iter().find(|h| h.text.contains("hello, world")).expect("string hit");
         worker.send(Job::Search {
             image_id: SCRATCH_IMAGE_ID,
             seq: 2,
             mode: SearchMode::Hex,
             query: "68656c6c6f2c20776f726c64".into(),
             addr: None,
+            options: Default::default(),
             overlay: BTreeMap::new(),
             names: Arc::new(BTreeMap::new()),
         });
@@ -4805,6 +4803,7 @@ mod tests {
             mode: SearchMode::Name,
             query: "a".into(),
             addr: None,
+            options: Default::default(),
             overlay: BTreeMap::new(),
             names: Arc::new(BTreeMap::new()),
         };

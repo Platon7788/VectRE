@@ -224,12 +224,17 @@ pub struct HexRow {
     pub ascii: String,
 }
 
-/// Находка поиска: адрес, preview, содержащая функция (RVA), если есть.
+/// Находка поиска: адрес, вид, секция, полный текст, содержащая функция
+/// (RVA), если есть. Строка таблицы окна поиска
+/// ([`crate::search_window`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub addr: u64,
     pub rva: u64,
-    pub preview: String,
+    pub kind: vect_db::HitKind,
+    /// Имя секции (у дампа — модуля региона); общий `Arc` на секцию.
+    pub section: std::sync::Arc<str>,
+    pub text: String,
     pub func_rva: Option<u64>,
 }
 
@@ -486,7 +491,6 @@ pub struct ViewState {
     slot_open: HashSet<u64>,
     highlighted_listing_addrs: Vec<u64>,
     highlighted_c_lines: Vec<u32>,
-    search: Option<LoadState<Vec<SearchHit>>>,
     imports: BTreeMap<u64, LoadState<Vec<ImportRow>>>,
     exports: BTreeMap<u64, LoadState<Vec<ExportRow>>>,
     types: BTreeMap<u64, LoadState<Vec<TypeRow>>>,
@@ -744,7 +748,6 @@ impl ViewState {
             self.clear_sync();
         }
         self.current_tab = Some(id);
-        self.search = None;
         self.status = None;
     }
 
@@ -774,7 +777,6 @@ impl ViewState {
         self.images.extend(scratch);
         self.current_tab = self.images.first().map(|img| img.image_id);
         self.clear_sync();
-        self.search = None;
         self.status = None;
     }
 
@@ -890,7 +892,6 @@ impl ViewState {
         if self.current_tab == Some(image_id) {
             self.current_tab = self.images.first().map(|img| img.image_id);
         }
-        self.search = None;
     }
 
     /// Комментарий листинга по VA: пустой (после `trim`) текст снимает его.
@@ -955,7 +956,6 @@ impl ViewState {
         if select {
             self.current_tab = Some(id);
         }
-        self.search = None;
         self.status = None;
     }
 
@@ -965,7 +965,6 @@ impl ViewState {
         }
         if self.current_tab != Some(image_id) {
             self.clear_sync();
-            self.search = None;
         }
         self.current_tab = Some(image_id);
         self.status = None;
@@ -1797,26 +1796,6 @@ impl ViewState {
             return None;
         };
         rows.iter().find(|row| symbol_matches(&row.name, symbol)).map(|row| (image_id, row.rva))
-    }
-
-    pub fn set_search_loading(&mut self) {
-        self.search = Some(LoadState::Loading);
-    }
-
-    pub fn set_search(&mut self, hits: Vec<SearchHit>) {
-        self.search = Some(LoadState::Ready(hits));
-    }
-
-    pub fn set_search_failed(&mut self, err: impl Into<String>) {
-        self.search = Some(LoadState::Failed(err.into()));
-    }
-
-    pub fn clear_search(&mut self) {
-        self.search = None;
-    }
-
-    pub fn search(&self) -> Option<&LoadState<Vec<SearchHit>>> {
-        self.search.as_ref()
     }
 
     pub fn highlighted_listing_addrs(&self) -> &[u64] {
