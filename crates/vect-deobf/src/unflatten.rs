@@ -24,6 +24,7 @@ use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
 use vect_ir::{BlockId, OpCode, SsaFunc};
 
 use crate::high_util::{self, Defs, Peel, Work};
+use crate::validate::{self, Cmp, Verdict};
 
 /// Малое состояние CFF: шесть `case` плюс запас.
 const MAX_STATE: u64 = 32;
@@ -63,36 +64,163 @@ pub(crate) fn apply(
     };
     let addr = plan.addr;
     let proof = plan.proof.clone();
+    let shape = plan.shape.clone();
     let before = check.map(|_| high.clone());
     rewrite(high, plan);
     spend_blocks(high, meter)?;
+    let mut how = None;
     if let (Some(bits), Some(before), Some(code)) = (check, before, code) {
-        meter.spend_ops(crate::validate::SAMPLES as u64)?;
-        if !crate::validate::agrees(&before, high, ssa, bits, code, &proof, ssa.end) {
+        // Бюджет кончился посреди сверки — непроверенная перепись не
+        // остаётся.
+        let verdict = match verify(&before, high, ssa, bits, code, &proof, shape.as_ref(), meter) {
+            Ok(v) => v,
+            Err(e) => {
+                *high = before;
+                return Err(e);
+            }
+        };
+        if let Verdict::Disagrees(at) = &verdict {
             *high = before;
             return Ok(vec![Diagnostic {
                 kind: DiagnosticKind::Flattening,
                 addr,
                 message: format!(
-                    "flattening {}, not rewritten: the rewrite disagrees with the original on \
-                     sample inputs",
+                    "flattening {}, not rewritten: the rewrite disagrees with the original {at}",
                     crate::SUSPECTED
                 ),
             }]);
         }
+        how = Some(verdict.how());
     }
     Ok(vec![Diagnostic {
         kind: DiagnosticKind::Flattening,
         addr,
-        message: "flattening recovered".to_owned(),
+        message: match how {
+            Some(how) => format!("flattening recovered ({how})"),
+            None => "flattening recovered".to_owned(),
+        },
     }])
+}
+
+/// Сверка переписи (DEOBF-3): выборка по всей функции, затем перебор всех
+/// состояний диспетчера из доказанной таблицы. Для состояния `s` исходный
+/// High начинает с `s` (константа начальной записи слота заменена на `s`),
+/// переписанный — с руки, которую для `s` выбрала перепись (вход
+/// перенаправлен туда, начальная запись та же); две пробы:
+/// 1. все руки — стражи ([`validate::sentinel`]): диспетчер исходного
+///    обязан прийти ровно в эту руку;
+/// 2. рука цела, прочие — стражи: её действие и следующее состояние (в
+///    какую руку поток уходит дальше) обязаны совпасть. Только для рук,
+///    живых после переписи: мёртвые ей не нужны.
+///
+/// Так ловится и то, что выборка пропустит: состояние, в которое исходный
+/// High попадает лишь на редких входах, или начальное состояние, которое на
+/// деле задаёт не найденная запись.
+#[allow(clippy::too_many_arguments)]
+fn verify(
+    before: &HighFunc,
+    after: &HighFunc,
+    ssa: &SsaFunc,
+    bits: u32,
+    code: &dyn CodeSource,
+    proof: &[validate::Range],
+    shape: Option<&Shape>,
+    meter: &mut Meter,
+) -> Result<Verdict, Exhausted> {
+    let image = validate::image_of(code, proof);
+    if !validate::sampled(before, after, ssa, bits, &image, ssa.end, meter)? {
+        return Ok(Verdict::Disagrees("on sample inputs".to_owned()));
+    }
+    let Some(shape) = shape else {
+        return Ok(Verdict::Sampled(
+            "the chain starts in the entry block, no state can be forced".to_owned(),
+        ));
+    };
+    let n = shape.by_state.len();
+    if n > validate::MAX_STATES {
+        return Ok(Verdict::Sampled(format!(
+            "{n} dispatcher states, over the budget of {}",
+            validate::MAX_STATES
+        )));
+    }
+    let mid: Vec<u64> =
+        shape.arms.iter().filter_map(|&arm| before.block(arm).map(|b| b.start)).collect();
+    for &(s, arm) in &shape.by_state {
+        let live = after.block(arm).is_some_and(|b| !b.stmts.is_empty());
+        let keeps: &[Option<BlockId>] = if live { &[None, Some(arm)] } else { &[None] };
+        for &keep in keeps {
+            let (Some(b), Some(a)) =
+                (force(before, shape, s, None, keep), force(after, shape, s, Some(arm), keep))
+            else {
+                return Ok(Verdict::Sampled(format!("dispatcher state {s} cannot be forced")));
+            };
+            match validate::probe(&b, &a, ssa, bits, &image, ssa.end, &mid, meter)? {
+                Cmp::Same => {}
+                Cmp::Differ => {
+                    return Ok(Verdict::Disagrees(format!("from dispatcher state {s}")));
+                }
+                Cmp::BothFail => {
+                    return Ok(Verdict::Sampled(format!(
+                        "the probe from dispatcher state {s} does not run on either side"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(Verdict::Proven { n, of: "dispatcher states" })
+}
+
+/// Проба: копия `high`, где начальная запись слота состояния пишет `s`,
+/// вход (если `redirect`) ведёт в руку `redirect`, а все руки, кроме
+/// `keep`, — стражи.
+fn force(
+    high: &HighFunc,
+    shape: &Shape,
+    s: u64,
+    redirect: Option<BlockId>,
+    keep: Option<BlockId>,
+) -> Option<HighFunc> {
+    let mut h = high.clone();
+    validate::set_frame_store(&mut h, shape.init.0, shape.init.1, s)?;
+    if let Some(to) = redirect {
+        let b = h.blocks.iter_mut().find(|b| b.id == shape.redirect)?;
+        let i =
+            b.stmts.iter().rposition(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))?;
+        match &mut b.stmts[i] {
+            Stmt::Branch { cond: None, leave: None, taken, .. } => *taken = to,
+            _ => return None,
+        }
+        b.succs = vec![to];
+    }
+    for &arm in &shape.arms {
+        if Some(arm) != keep {
+            validate::sentinel(&mut h, arm);
+        }
+    }
+    Some(h)
+}
+
+/// Что нужно перебору состояний ([`verify`]).
+#[derive(Clone)]
+struct Shape {
+    /// Начальная запись слота состояния: блок и номер оператора (те же в
+    /// High до и после переписи: перепись меняет только терминаторы).
+    init: (BlockId, usize),
+    /// Руки диспетчера.
+    arms: Vec<BlockId>,
+    /// Состояние → рука по таблице: начальное и все, что пишут руки.
+    by_state: Vec<(u64, BlockId)>,
+    /// Блок, чей переход перепись направила в первую руку.
+    redirect: BlockId,
 }
 
 struct Plan {
     gotos: Vec<(BlockId, BlockId)>,
     addr: u64,
     /// Байты образа, на которых стоит доказательство: записи таблицы.
-    proof: Vec<crate::validate::Range>,
+    proof: Vec<validate::Range>,
+    /// `None` — вход сам первая рука: состояние не навязать, только выборка.
+    shape: Option<Shape>,
 }
 
 enum Detect {
@@ -133,7 +261,7 @@ fn detect(
     let Some(state_off) = state_slot(high, defs, &cases) else {
         return Detect::None;
     };
-    let Some(init) = entry_state(high, defs, disp_id, &cases, state_off) else {
+    let Some((init, init_at)) = entry_state(high, defs, disp_id, &cases, state_off) else {
         return Detect::None;
     };
     let mut next: FxHashMap<BlockId, u64> = FxHashMap::default();
@@ -189,7 +317,15 @@ fn detect(
     // запись того состояния, в котором он сейчас.
     let max = states.last().copied().unwrap_or(0);
     let proof = vec![(table, max.saturating_add(1).saturating_mul(4))];
-    Detect::Plan(Plan { gotos, addr, proof })
+    let mut by: Vec<(u64, BlockId)> = by_state.into_iter().collect();
+    by.sort_unstable_by_key(|&(s, _)| s);
+    let shape = (from != first && !cases.contains(&from)).then(|| Shape {
+        init: init_at,
+        arms: cases.clone(),
+        by_state: by,
+        redirect: from,
+    });
+    Detect::Plan(Plan { gotos, addr, proof, shape })
 }
 
 /// Единственный путь из `id` — через блоки без операторов, кроме
@@ -351,14 +487,25 @@ fn const_u64(high: &HighFunc, defs: &Defs, id: ExprId) -> Option<u64> {
 }
 
 fn last_state_store(high: &HighFunc, defs: &Defs, id: BlockId, off: i64) -> Option<u64> {
+    last_state_store_at(high, defs, id, off).map(|(c, _)| c)
+}
+
+/// Последняя константная запись слота `off` в блоке: значение и номер
+/// оператора.
+fn last_state_store_at(
+    high: &HighFunc,
+    defs: &Defs,
+    id: BlockId,
+    off: i64,
+) -> Option<(u64, usize)> {
     let b = high_util::block(high, defs, id)?;
     let mut last = None;
-    for s in &b.stmts {
+    for (i, s) in b.stmts.iter().enumerate() {
         if let Some((o, Some(c))) = frame_store(high, defs, s)
             && o == off
             && c <= MAX_STATE
         {
-            last = Some(c);
+            last = Some((c, i));
         }
     }
     last
@@ -370,15 +517,15 @@ fn entry_state(
     disp: BlockId,
     cases: &[BlockId],
     off: i64,
-) -> Option<u64> {
+) -> Option<(u64, (BlockId, usize))> {
     let mut skip: FxHashSet<BlockId> = cases.iter().copied().collect();
     skip.insert(disp);
     let mut cur = high.entry?;
     let mut seen = FxHashSet::default();
     let mut last = None;
     while seen.insert(cur) && !skip.contains(&cur) {
-        if let Some(c) = last_state_store(high, defs, cur, off) {
-            last = Some(c);
+        if let Some((c, i)) = last_state_store_at(high, defs, cur, off) {
+            last = Some((c, (cur, i)));
         }
         let succs = high_util::block(high, defs, cur).map(|b| b.succs.as_slice()).unwrap_or(&[]);
         if succs.iter().any(|s| skip.contains(s)) {

@@ -20,6 +20,7 @@ use vect_decomp::{Diagnostic, DiagnosticKind, Exhausted, Meter};
 use vect_ir::{BlockId, OpCode, SsaFunc};
 
 use crate::high_util::{self, Defs, Peel, Work};
+use crate::validate::{self, Cmp, Verdict};
 
 /// Шесть `case` корпуса; больше — не цель G.
 const MAX_OPS: usize = 6;
@@ -91,26 +92,154 @@ pub(crate) fn apply(
     let addr = plan.addr;
     rewrite(high, expr);
     spend_blocks(high, meter)?;
+    let mut how = None;
     if let (Some(bits), Some(before)) = (check, before) {
-        meter.spend_ops(crate::validate::SAMPLES as u64)?;
-        if !crate::validate::agrees(&before, high, ssa, bits, code, &plan.proof, plan.exit) {
+        // Бюджет кончился посреди сверки — непроверенная перепись не
+        // остаётся.
+        let verdict = match verify(&before, high, ssa, bits, code, &plan, meter) {
+            Ok(v) => v,
+            Err(e) => {
+                *high = before;
+                return Err(e);
+            }
+        };
+        if let Verdict::Disagrees(at) = &verdict {
             *high = before;
             return Ok(vec![Diagnostic {
                 kind: DiagnosticKind::VmDispatcher,
                 addr,
                 message: format!(
-                    "vm dispatcher {}, not rewritten: the rewrite disagrees with the original \
-                     on sample inputs",
+                    "vm dispatcher {}, not rewritten: the rewrite disagrees with the original {at}",
                     crate::SUSPECTED
                 ),
             }]);
         }
+        how = Some(verdict.how());
     }
     Ok(vec![Diagnostic {
         kind: DiagnosticKind::VmDispatcher,
         addr,
-        message: "vm dispatcher recovered".to_owned(),
+        message: match how {
+            Some(how) => format!("vm dispatcher recovered ({how})"),
+            None => "vm dispatcher recovered".to_owned(),
+        },
     }])
+}
+
+/// Сверка переписи VM (DEOBF-3): выборка по всей функции, затем перебор
+/// всех шагов байткода. Состояние диспетчера VM — место в байткоде; байткод
+/// из доказательства, ветвлений в нём нет, так что шаги, которые пройдёт
+/// диспетчер, известны все. Для шага `k` (кроме последнего `Ret` — его
+/// покрывает сама перепись в выборке) байткод пробы — настоящий до конца
+/// шага `k` и `Ret` за ним: исходный High исполняет его своими хендлерами,
+/// переписанный — выражение, которое [`interpret`] строит по тем же
+/// байтам. Совпасть обязана вершина стека после каждого шага, а не только
+/// итог: ошибка хендлера, которую поздний шаг случайно гасит, тоже видна.
+fn verify(
+    before: &HighFunc,
+    after: &HighFunc,
+    ssa: &SsaFunc,
+    bits: u32,
+    code: &dyn CodeSource,
+    plan: &Plan,
+    meter: &mut Meter,
+) -> Result<Verdict, Exhausted> {
+    let image = validate::image_of(code, &plan.proof);
+    if !validate::sampled(before, after, ssa, bits, &image, plan.exit, meter)? {
+        return Ok(Verdict::Disagrees("on sample inputs".to_owned()));
+    }
+    let Some(steps) = trace(code, plan) else {
+        return Ok(Verdict::Sampled("the bytecode cannot be traced".to_owned()));
+    };
+    let n = steps.len();
+    if n > validate::MAX_STATES {
+        return Ok(Verdict::Sampled(format!(
+            "{n} bytecode steps, over the budget of {}",
+            validate::MAX_STATES
+        )));
+    }
+    let ret_op = plan.ops.iter().filter(|(_, k)| **k == Kind::Ret).map(|(op, _)| *op).min();
+    let Some(ret_op) = ret_op.and_then(|op| u8::try_from(op).ok()) else {
+        return Ok(Verdict::Sampled("no ret opcode to end a probe".to_owned()));
+    };
+    for (k, &(end, kind)) in steps.iter().enumerate() {
+        if kind == Kind::Ret {
+            continue;
+        }
+        let Some(prefix) = code.bytes_at(plan.base, end as usize) else {
+            return Ok(Verdict::Sampled(format!("bytecode step {k} cannot be read")));
+        };
+        let mut bytes = prefix.to_vec();
+        bytes.push(ret_op);
+        let patched = Patched { inner: code, base: plan.base, bytes };
+        let image_k = validate::image_of(&patched, &plan.proof);
+        let mut probe = before.clone();
+        let Some(expr) = interpret(&mut probe, &patched, plan, meter)? else {
+            return Ok(Verdict::Sampled(format!("bytecode step {k} cannot be interpreted")));
+        };
+        rewrite(&mut probe, expr);
+        match validate::probe(before, &probe, ssa, bits, &image_k, plan.exit, &[], meter)? {
+            Cmp::Same => {}
+            Cmp::Differ => {
+                return Ok(Verdict::Disagrees(format!("after bytecode step {k}")));
+            }
+            Cmp::BothFail => {
+                return Ok(Verdict::Sampled(format!(
+                    "the probe after bytecode step {k} does not run on either side"
+                )));
+            }
+        }
+    }
+    Ok(Verdict::Proven { n, of: "bytecode steps" })
+}
+
+/// Шаги байткода от начала до первого `Ret`: где кончается каждый (pc
+/// после него) и что он. `None` — байт не читается, опкод не разобран или
+/// `Ret` нет за [`MAX_STEPS`] шагов (тогда и [`interpret`] отказал бы).
+fn trace(code: &dyn CodeSource, plan: &Plan) -> Option<Vec<(u64, Kind)>> {
+    let mut pc = 0u64;
+    let mut out = Vec::new();
+    for _ in 0..MAX_STEPS {
+        let op = read_u8(code, plan.base.saturating_add(pc))?;
+        pc += 1;
+        let kind = *plan.ops.get(&u64::from(op))?;
+        if kind == Kind::Push {
+            read_u8(code, plan.base.saturating_add(pc))?;
+            pc += 1;
+        }
+        out.push((pc, kind));
+        if kind == Kind::Ret {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Образ, в котором байткод с `base` заменён байтами пробы; дальше и
+/// вне — прежний образ.
+struct Patched<'a> {
+    inner: &'a dyn CodeSource,
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl CodeSource for Patched<'_> {
+    fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let end = self.base.saturating_add(self.bytes.len() as u64);
+        let last = addr.saturating_add(len as u64);
+        if addr >= self.base && last <= end {
+            let off = (addr - self.base) as usize;
+            return Some(&self.bytes[off..off + len]);
+        }
+        if last <= self.base || addr >= end {
+            return self.inner.bytes_at(addr, len);
+        }
+        None
+    }
+
+    fn is_executable(&self, addr: u64) -> bool {
+        self.inner.is_executable(addr)
+    }
 }
 
 struct Plan {

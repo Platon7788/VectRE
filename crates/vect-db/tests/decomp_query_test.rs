@@ -891,18 +891,21 @@ fn trap_flatten_decompile_is_3x_plus_1() {
         let text = &d.value.text;
         assert!(!text.contains("switch"), "{} trap_flatten: диспетчер жив:\n{text}", t.arch);
         assert!(d.done, "{} trap_flatten: done=false {:?}", t.arch, d.diagnostics);
+        // DEOBF-3: перепись доказана перебором всех шести состояний
+        // диспетчера, а не выборкой входов.
+        let diag = d.diagnostics.iter().find(|diag| {
+            diag.kind == DiagnosticKind::Flattening && diag.message.contains("recovered")
+        });
         assert!(
-            d.diagnostics.iter().any(|diag| {
-                diag.kind == DiagnosticKind::Flattening && diag.message.contains("recovered")
-            }),
-            "{} trap_flatten: нет Flattening recovered: {:?}",
+            diag.is_some_and(|diag| diag.message.contains("proven for all 6 dispatcher states")),
+            "{} trap_flatten: нет Flattening recovered перебором: {:?}",
             t.arch,
             d.diagnostics
         );
         let has_loop = text.contains("for (") || text.contains("while (") || text.contains("do {");
         assert!(!has_loop, "{} trap_flatten: цикл диспетчера жив:\n{text}", t.arch);
         assert_no_unused_c_locals(t.arch, "trap_flatten", text);
-        eprintln!("{} trap_flatten: done={} bytes={} recovered", t.arch, d.done, text.len());
+        eprintln!("{} trap_flatten: done={} bytes={} {:?}", t.arch, d.done, text.len(), diag);
     });
 }
 
@@ -914,14 +917,18 @@ fn trap_vm_decompile_is_x_plus_2_times_3() {
         let text = &d.value.text;
         assert!(!text.contains("switch"), "{} trap_vm: диспетчер жив:\n{text}", t.arch);
         assert!(d.done, "{} trap_vm: done=false {:?}", t.arch, d.diagnostics);
+        // DEOBF-3: перепись доказана на каждом из пяти шагов байткода
+        // (`PUSH 2, ADD, PUSH 3, MUL, RET`), а не только выборкой входов.
+        let diag = d.diagnostics.iter().find(|diag| {
+            diag.kind == DiagnosticKind::VmDispatcher && diag.message.contains("recovered")
+        });
         assert!(
-            d.diagnostics.iter().any(|diag| {
-                diag.kind == DiagnosticKind::VmDispatcher && diag.message.contains("recovered")
-            }),
-            "{} trap_vm: нет VmDispatcher recovered: {:?}",
+            diag.is_some_and(|diag| diag.message.contains("proven for all 5 bytecode steps")),
+            "{} trap_vm: нет VmDispatcher recovered перебором: {:?}",
             t.arch,
             d.diagnostics
         );
+        eprintln!("{} trap_vm: {:?}", t.arch, diag);
         let has_loop = text.contains("for (") || text.contains("while (") || text.contains("do {");
         assert!(!has_loop, "{} trap_vm: цикл диспетчера жив:\n{text}", t.arch);
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();

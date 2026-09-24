@@ -36,8 +36,9 @@ pub fn deobf(
 }
 
 /// [`deobf`]; с `check = Some(bits)` перепись CFF/VM принимается, только
-/// если High до и после сходятся под `eval_high` на выборке состояний
-/// (DEOBF-3), иначе откат и «suspected».
+/// если High до и после сходятся под `eval_high` на выборке входов и на
+/// переборе всех состояний диспетчера (DEOBF-3, [`validate`]), иначе откат
+/// и «suspected».
 fn deobf_with(
     high: &mut HighFunc,
     ssa: &SsaFunc,
