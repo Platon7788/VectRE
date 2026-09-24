@@ -290,6 +290,125 @@ mod tests {
         assert!(out.is_empty(), "another address: its own entry or nothing");
     }
 
+    /// Y верхних граней всех галлей-адресов кадра (`[сегмент:]hex`), по
+    /// возрастанию. Шейпы могут лежать во вложенных `Shape::Vec`.
+    fn address_rows(out: &egui::FullOutput) -> Vec<(f32, String)> {
+        fn walk(s: &egui::Shape, acc: &mut Vec<(f32, String)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, acc)),
+                egui::Shape::Text(t) => {
+                    let text = t.galley.text();
+                    let hex = text.rsplit(':').next().unwrap_or(text);
+                    if hex.len() == 16 && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        acc.push((t.pos.y, text.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut acc);
+        }
+        acc.sort_by(|a, b| a.0.total_cmp(&b.0));
+        acc
+    }
+
+    /// Регрессия (скриншот владельца, дамп ~1 ГБ, «Window.dll 110D6000»):
+    /// переход далеко в документ из десятков миллионов строк рисовал по
+    /// 2–8 строк на одном Y с пустыми полосами между группами. Каждая
+    /// видимая строка обязана стоять на своём Y с шагом ровно `row_h` —
+    /// и до прихода чанка (заглушки), и после.
+    ///
+    /// Причина — в `egui-listing`, не в документе: `ListingState::scroll_row`
+    /// и Y строки (`Geometry::row_y`: `line as f32 * row_h - scroll_y`)
+    /// считаются в f32 в координатах всего документа. На строке ≈ 69 M
+    /// `line * 18` ≈ 1.25e9 px, шаг f32 там 128 px — строки ложатся группами
+    /// по 7–8 на один Y, между группами пусто. Чанки не лечат: индекс строки
+    /// остаётся тем же. Снять `ignore`, когда крейт переведёт геометрию на
+    /// целый индекс верхней строки + дробный остаток (отчёт 2026-09-24 в
+    /// `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`).
+    #[test]
+    #[ignore = "egui-listing: f32 row geometry past ~1M lines (VECTRE-FEEDBACK 2026-09-24)"]
+    fn a_far_jump_into_a_huge_document_paints_one_line_per_row() {
+        // 264 МБ кода до цели: ≈ 69 M строк оценки (4 байта/строка) —
+        // индекс строки за пределом точного целого в f32 (2^24).
+        let mut d = ListingDoc::new(
+            vec![
+                DocSection {
+                    name: "big".into(),
+                    start: 0x0080_0000,
+                    end: 0x1100_0000,
+                    executable: true,
+                },
+                DocSection {
+                    name: "Window.dll".into(),
+                    start: 0x110D_6000,
+                    end: 0x110D_C000,
+                    executable: true,
+                },
+            ],
+            "computing".into(),
+        );
+        let target = 0x110D_6000u64;
+        assert!(d.line_of_addr(target).unwrap() > 1 << 26, "the jump lands past 2^26 lines");
+        let cache = BTreeMap::new();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut state = egui_listing::ListingState::new();
+        state.goto_address(target);
+        let frame = |d: &ListingDoc, state: &mut egui_listing::ListingState| {
+            let src = DocSource { doc: d, functions: &[], progress: None, xrefs: &cache };
+            let mut out = ctx.run_ui(input(), |ui| {
+                crate::listing_pane::show(ui, 1, 64, &src, state);
+            });
+            // Текстур нет — дельты атласа применять некуда.
+            out.textures_delta.clear();
+            out
+        };
+        let row_h = crate::listing_pane::config(64).row_height(crate::listing_pane::FONT_SIZE);
+        let check = |out: &egui::FullOutput, when: &str| {
+            let rows = address_rows(out);
+            assert!(rows.len() > 10, "{when}: too few rows painted: {}", rows.len());
+            for w in rows.windows(2) {
+                let dy = w[1].0 - w[0].0;
+                assert!(
+                    (dy - row_h).abs() < 0.5,
+                    "{when}: rows {:?} and {:?} are {dy}px apart, want {row_h}",
+                    w[0],
+                    w[1]
+                );
+            }
+        };
+        // Кадр перехода + кадр, где виджет уже стоит на цели (заглушки).
+        let _ = frame(&d, &mut state);
+        let out = frame(&d, &mut state);
+        check(&out, "pending chunk");
+        // Приходит чанк цели: 1024 инструкции по 4 байта.
+        let lines = (0..1024u64)
+            .map(|i| {
+                let mut l = Line::default();
+                LineBuilder::new(&mut l)
+                    .kind(LineKind::Instruction)
+                    .address(target + i * 4)
+                    .segment("Window.dll")
+                    .bytes(&[0, 0, 0, 0])
+                    .mnemonic("add");
+                l
+            })
+            .collect();
+        d.insert_chunk(target, lines, Vec::new());
+        let _ = frame(&d, &mut state);
+        let out = frame(&d, &mut state);
+        check(&out, "chunk arrived");
+    }
+
     #[test]
     fn resolve_symbol_knows_names_offsets_and_addresses() {
         let d = doc();
