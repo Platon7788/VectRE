@@ -718,6 +718,7 @@ impl App {
         let typing = ctx.egui_wants_keyboard_input();
         let mut accepted = false;
         let out = Modal::new("vect_project_hub_v1")
+            .theme(crate::theme::modal_theme())
             .title(locale.t(Key::ProjectTitle))
             .width(project_hub::WIDTH)
             .max_width(project_hub::WIDTH)
@@ -1374,6 +1375,7 @@ impl App {
         };
 
         let out = Modal::new("vect_sample_offer_v1")
+            .theme(crate::theme::modal_theme())
             .title(locale.t(Key::SampleOfferTitle))
             .icon(ModalIcon::Info)
             .width(SAMPLE_OFFER_WIDTH)
@@ -4127,15 +4129,30 @@ impl App {
                 self.view.images().iter().map(|img| img.image_id).filter(|id| Some(*id) != current),
             )
             .collect();
-        for image_id in order {
+        for &image_id in &order {
             if self.autoanalyze_inflight.len() >= max_inflight {
-                return;
+                break;
             }
-            self.kick_autoanalyze_of(image_id, max_inflight);
+            if self.kick_autoanalyze_of(image_id, max_inflight) {
+                self.report_autoanalyze_progress(image_id);
+            }
+        }
+        // Прогон образа кончается и здесь, а не только на его собственном
+        // ответе: функция, которую уже снял интерактивный full-снимок,
+        // уходит из очереди на kick по ответу **другого** образа (окно было
+        // занято, когда пришёл сам full). Без этого полоса образа навсегда
+        // оставалась «autoanalyze N-1 / N», без автосохранения и сигнала
+        // (флейк `two_real_samples_analyze_side_by_side_without_a_project`
+        // под нагрузкой).
+        for image_id in order {
+            self.autoanalyze_settle(image_id);
         }
     }
 
-    fn kick_autoanalyze_of(&mut self, image_id: u64, max_inflight: usize) {
+    /// Подать задания образа в окно in-flight. `true` — из очереди ушли
+    /// функции, у которых уже есть full-снимок: они засчитаны в `done`, и
+    /// полосе нужен новый счётчик.
+    fn kick_autoanalyze_of(&mut self, image_id: u64, max_inflight: usize) -> bool {
         // Автоанализ текущей вкладки воркер берёт раньше остальных вкладок:
         // задание само говорит, фоновое оно или нет.
         let background = self.view.current_tab() != Some(image_id);
@@ -4149,20 +4166,25 @@ impl App {
         let open_gen = self.image_open_gen.get(&image_id).copied().unwrap_or(0);
         let epoch = self.epoch_of(image_id);
         let Some(state) = self.autoanalyze.get_mut(&image_id) else {
-            return;
+            return false;
         };
         if state.paused {
-            return;
+            return false;
         }
+        let mut retired = false;
         let mut i = 0;
         while i < state.queue.len() {
             if self.autoanalyze_inflight.len() >= max_inflight {
-                return;
+                return retired;
             }
             let (addr, rva) = state.queue[i];
             match self.view.snapshot_state(image_id, rva) {
                 Some(LoadState::Ready(s)) if !s.light => {
+                    // Проанализирована (интерактивным full-снимком) — это
+                    // сделанная работа прогона, а не пропавшая.
                     state.queue.remove(i);
+                    state.done = (state.done + 1).min(state.total);
+                    retired = true;
                     continue;
                 }
                 Some(LoadState::Loading) => {
@@ -4195,6 +4217,7 @@ impl App {
                 }
             }
         }
+        retired
     }
 
     /// Ответ воркера на задание автоанализа (снимок, отказ или обгон):
@@ -5265,6 +5288,49 @@ mod tests {
         assert_eq!(app.autoanalyze[&a].done, 1);
     }
 
+    /// The flake of `two_real_samples_analyze_side_by_side_without_a_project`
+    /// under load: the last queued function of B got an interactive full
+    /// snapshot while A's jobs filled the in-flight window. The kick that
+    /// later retired it from B's queue ran on A's reply, so B's run ended
+    /// without its settle — B's strip stayed «autoanalyze 0 / 1» forever, no
+    /// autosave, no completion cue.
+    #[test]
+    fn a_run_retired_by_a_full_snapshot_under_a_full_window_still_finishes() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let a = crate::SCRATCH_IMAGE_ID;
+        let b = crate::SCRATCH_ID_BASE | 2;
+        app.analysis_unlocked.extend([a, b]);
+        app.view.add_scratch(scratch_tab("a.exe"));
+        app.view.add_scratch(scratch_tab_id("b.exe", b));
+        app.view.set_functions(a, six_rows(), None);
+        app.view.set_functions(b, six_rows()[..1].to_vec(), None);
+        app.enqueue_autoanalyze(a);
+        app.enqueue_autoanalyze(b);
+        assert_eq!((inflight_of(&app, b), queued_of(&app, b)), (0, 1), "no slot free for B");
+        assert!(app.image_analysis.get(&b).is_some_and(AnalysisState::is_busy));
+
+        // The user's click on B's only function: its full snapshot arrives
+        // while A still holds the whole window.
+        app.view.set_snapshot_loading(b, 0x1000);
+        let full = crate::view::FunctionSnapshot { light: false, ..light_snapshot() };
+        app.handle_msg(Msg::Snapshot { image_id: b, rva: 0x1000, snap: full, open_gen: 0 });
+        // A slot frees: that kick retires B's queued function (already full).
+        app.handle_msg(Msg::Snapshot {
+            image_id: a,
+            rva: 0x1000,
+            snap: light_snapshot(),
+            open_gen: 0,
+        });
+        assert!(!app.aa_active(b), "B has nothing left");
+        assert!(
+            !app.image_analysis.get(&b).is_some_and(AnalysisState::is_busy),
+            "B's run is over, its strip must be too: {:?}",
+            app.image_analysis.get(&b).and_then(|s| s.current.as_ref()).map(|c| &c.detail)
+        );
+        assert_eq!(app.autoanalyze[&b].done, app.autoanalyze[&b].total, "1 / 1, not 0 / 1");
+    }
+
     #[test]
     fn kick_autoanalyze_serves_the_current_tab_first_and_pauses_per_image() {
         let mut app = App::new(|| {});
@@ -5935,6 +6001,11 @@ mod tests {
         let b = open(&mut app, &second);
         assert_ne!(a, b);
         assert_eq!(app.view.images().len(), 2, "both samples stay open");
+        // The run of an image is over when nothing of it is queued or in
+        // flight; at that moment its strip must be off, its counter full and
+        // every function analyzed. A run retired by a kick on the *other*
+        // image's reply used to miss its settle and stay «N-1 / N» (see
+        // `a_run_retired_by_a_full_snapshot_under_a_full_window_still_finishes`).
         pump(&mut app, &|app| !app.aa_active(a) && !app.aa_active(b));
         for id in [a, b] {
             let LoadState::Ready(rows) = app.view.functions_of(id).cloned().unwrap() else {
@@ -5942,7 +6013,13 @@ mod tests {
             };
             assert!(!rows.is_empty());
             assert_eq!(app.analyzed_count(id), rows.len(), "Functions [N/N] for {id:#x}");
-            assert!(!app.image_analysis.get(&id).is_some_and(AnalysisState::is_busy));
+            assert!(
+                !app.image_analysis.get(&id).is_some_and(AnalysisState::is_busy),
+                "strip of {id:#x} still busy: {:?}",
+                app.image_analysis.get(&id).and_then(|s| s.current.as_ref()).map(|c| &c.detail)
+            );
+            let aa = &app.autoanalyze[&id];
+            assert_eq!(aa.done, aa.total, "autoanalyze counter of {id:#x}");
         }
         assert!(app.view.select_tab(a));
         assert!(app.view.current_rva().is_some(), "each tab keeps its own position");
