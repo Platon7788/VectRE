@@ -48,6 +48,23 @@ use crate::view::{
     ListingInsn, LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
 
+/// Stack of every vect-ui background thread that runs analysis: the pool
+/// workers and the project writer.
+///
+/// Rust's default for spawned threads is 2 MiB (or `RUST_MIN_STACK`). The
+/// decompiler, structurer and printer recurse over expression and region
+/// nesting; a deep-but-legal function (512 nested levels) takes ~1.3 MB in a
+/// debug build, uncomfortably close to that default, and a stack overflow is
+/// an abort of the whole app, not a caught panic. 8 MiB matches the Linux
+/// main-thread default and gives headroom several times over. It is address
+/// space, committed only as touched, so eight idle workers cost nothing.
+pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// `thread::Builder` for an analysis thread: named, [`WORKER_STACK_SIZE`].
+pub(crate) fn analysis_thread(name: impl Into<String>) -> thread::Builder {
+    thread::Builder::new().name(name.into()).stack_size(WORKER_STACK_SIZE)
+}
+
 pub struct Worker {
     jobs: Arc<JobInbox>,
     msgs: Receiver<(u64, Msg)>,
@@ -902,8 +919,7 @@ impl Worker {
             let opened = Arc::clone(&opened);
             let wake = Arc::clone(&waker);
             let project = project.clone();
-            let handle = thread::Builder::new()
-                .name(format!("vect-ui-worker-{i}"))
+            let handle = analysis_thread(format!("vect-ui-worker-{i}"))
                 .spawn(move || run_one(jobs, opened, msgs, project, move || wake()))
                 .unwrap_or_else(|e| panic!("vect-ui worker thread {i}: {e}"));
             threads.push(handle);
@@ -4715,6 +4731,22 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["open", "probe", "snap"], "got {kinds:?}");
+    }
+
+    /// An analysis thread holds 4 MiB of live stack — twice Rust's 2 MiB
+    /// default, which would abort the test process on overflow.
+    #[test]
+    fn analysis_threads_get_the_large_stack() {
+        const _: () = assert!(WORKER_STACK_SIZE >= 8 * 1024 * 1024);
+        // 64 × 64 KiB frames; the array is touched through a reference so
+        // a debug build does not add by-value copies of it.
+        fn burn(depth: usize) -> u8 {
+            let mut frame = [depth as u8; 64 * 1024];
+            std::hint::black_box(&mut frame);
+            if depth == 0 { frame[0] } else { burn(depth - 1).wrapping_add(frame[frame.len() - 1]) }
+        }
+        let out = analysis_thread("vect-ui-stack-test").spawn(|| burn(64)).unwrap().join();
+        assert!(out.is_ok());
     }
 
     #[test]

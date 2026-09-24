@@ -182,8 +182,9 @@ impl ProjectWriter {
         let (tx, rx) = mpsc::channel();
         let own: OwnStamp = Arc::new(Mutex::new(None));
         let session = Session::new(opener, Arc::clone(&own));
-        let thread = thread::Builder::new()
-            .name("vect-ui-project-writer".into())
+        // Same stack as the pool (`WORKER_STACK_SIZE`): the writer serializes
+        // the project state the pool produced.
+        let thread = crate::worker::analysis_thread("vect-ui-project-writer")
             .spawn(move || run(rx, session))
             .map_err(|e| tracing::error!(%e, "project writer thread not started"))
             .ok();
