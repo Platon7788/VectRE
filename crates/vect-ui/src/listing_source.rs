@@ -41,16 +41,23 @@ impl DocSource<'_> {
         self.doc.sections().iter().any(|s| (s.start..s.end).contains(&addr)).then_some(addr)
     }
 
-    /// Имя функции (точно, с учётом регистра) или `sub_XXXX`/`loc_XXXX` по
-    /// адресу внутри секций.
+    /// Имя функции (точно, с учётом регистра) или автоимя IDA с адресом —
+    /// `sub_`/`loc_` кода, `off_`/`unk_`/`dword_`/… данных, `asc_` строки
+    /// — по адресу внутри секций.
     fn symbol_addr(&self, name: &str) -> Option<u64> {
         if let Some(row) = self.functions.iter().find(|r| r.name == name) {
             return Some(row.addr);
         }
-        let hex = name.strip_prefix("sub_").or_else(|| name.strip_prefix("loc_"))?;
+        let hex = AUTO_NAME_PREFIXES.iter().find_map(|p| name.strip_prefix(p))?;
         u64::from_str_radix(hex, 16).ok().and_then(|a| self.in_sections(a))
     }
 }
+
+/// Префиксы автоимён листинга, за которыми — адрес hex.
+const AUTO_NAME_PREFIXES: [&str; 12] = [
+    "sub_", "loc_", "off_", "unk_", "byte_", "word_", "dword_", "qword_", "tbyte_", "xmmword_",
+    "ymmword_", "asc_",
+];
 
 /// Число из строки `Ctrl+G`: `0x…`, `…h`, голый hex.
 fn parse_hex(text: &str) -> Option<u64> {
@@ -420,6 +427,8 @@ mod tests {
         assert_eq!(src.resolve_symbol("main + 10h"), Some(0x1_4000_1010));
         assert_eq!(src.resolve_symbol("sub_140001040"), Some(0x1_4000_1040));
         assert_eq!(src.resolve_symbol("sub_140001050"), Some(0x1_4000_1050), "sub_ by address");
+        assert_eq!(src.resolve_symbol("dword_140003010"), Some(0x1_4000_3010), "data auto-name");
+        assert_eq!(src.resolve_symbol("off_140009000"), None, "auto-name outside sections");
         assert_eq!(src.resolve_symbol("0x140001000"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("140001000h"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("140002000"), Some(0x1_4000_2000), "bare hex");

@@ -55,6 +55,9 @@ pub(crate) struct NameCtx<'a> {
     /// Ранее решение принималось по `function.range`; замена на явный
     /// labels-set убирает рассинхрон и делает `function` полем-мусором.
     pub labels: &'a std::collections::BTreeSet<u64>,
+    /// Данные образа: имена строк/импортов/данных для операндов и
+    /// подсказки `; "text"`. `None` — голые адреса (срез функции для окон).
+    pub data: Option<&'a crate::data_items::DataIndex<'a>>,
 }
 
 impl NameCtx<'_> {
@@ -309,8 +312,22 @@ pub(crate) fn instruction(d: &Decoded, bytes: &[u8], segment: &str, ctx: &NameCt
     for t in rest {
         operand(&mut b, t, d, ctx);
     }
+    if let Some(hint) = ctx.data.and_then(|data| reference_hint(d, data)) {
+        b.comment(&hint);
+    }
     drop(b);
     line
+}
+
+/// Подсказка к инструкции по адресу, который она берёт или читает:
+/// текст строки, класс RTTI. Цель перехода/вызова подсказки не даёт —
+/// её имя уже в операнде.
+fn reference_hint(d: &Decoded, data: &crate::data_items::DataIndex<'_>) -> Option<String> {
+    [d.value_ref, d.mem_ref]
+        .into_iter()
+        .flatten()
+        .filter(|&r| d.target != Some(r))
+        .find_map(|r| data.hint_of(r))
 }
 
 fn operand(b: &mut LineBuilder<'_>, t: &Tok, d: &Decoded, ctx: &NameCtx<'_>) {
@@ -360,6 +377,8 @@ fn address(b: &mut LineBuilder<'_>, text: &str, v: u64, ctx: &NameCtx<'_>) {
         // ссылаться. См. поле `NameCtx::labels`: без этой проверки
         // fallback-путь эмитил `label_ref` без парной BlockLabel-строки.
         b.label_ref(&format!("loc_{v:X}"), SymbolId(v), v);
+    } else if let Some(target) = ctx.data.and_then(|data| data.data_name(v)) {
+        target_token(b, &target, v);
     } else {
         b.address_ref(text, v);
     }
@@ -401,30 +420,61 @@ pub(crate) fn data_row(addr: u64, bytes: &[u8], segment: &str) -> Line {
     line
 }
 
-/// Строка данных для найденной строки (`vect_db::strings`): `aName db
-/// 'text',0` (ASCII) или `aName dw 'text',0` (UTF-16). Байты — сырое
-/// содержимое (включая терминатор, если он поместился в чанк). Мнемоника
-/// `db`/`dw` — как IDA; имя `aName` — идентифицирующая метка, генерируется
-/// вызывающим (обычно `a` + PascalCase из первых слов).
-pub(crate) fn string_row(
+/// Ширина колонки метки у строки данных с меткой: `aHello          db …`
+/// — директива после метки встаёт в одну колонку у коротких имён, как в
+/// IDA.
+pub(crate) const DATA_LABEL_WIDTH: usize = 16;
+
+/// Директива по ширине элемента: `db`/`dw`/`dd`/`dq`.
+pub(crate) fn directive_of(width: usize) -> &'static str {
+    match width {
+        1 => "db",
+        2 => "dw",
+        4 => "dd",
+        _ => "dq",
+    }
+}
+
+/// Начало строки данных: вид, адрес, сегмент, байты и директива. С меткой
+/// — метка (редактируемый символ адреса, открывает блок), отступ до
+/// [`DATA_LABEL_WIDTH`] и директива токеном класса мнемоники; без метки —
+/// директива в колонке мнемоники, как у инструкции.
+fn data_head(
+    b: &mut LineBuilder<'_>,
     addr: u64,
-    name: &str,
-    is_utf16: bool,
-    text: &str,
-    bytes: &[u8],
     segment: &str,
-) -> Line {
-    let mut line = Line::default();
-    let mut b = LineBuilder::new(&mut line);
-    b.kind(LineKind::Data)
-        .address(addr)
-        .segment(segment)
-        .block_start()
-        .bytes(bytes)
-        .label(name, SymbolId(addr))
-        .punct(" ")
-        .mnemonic(if is_utf16 { "dw" } else { "db" })
-        .punct(" ");
+    bytes: &[u8],
+    label: Option<&str>,
+    directive: &str,
+) {
+    b.kind(LineKind::Data).address(addr).segment(segment).bytes(bytes);
+    match label {
+        Some(name) => {
+            let pad = DATA_LABEL_WIDTH.saturating_sub(name.chars().count()).max(1);
+            b.block_start()
+                .label(name, SymbolId(addr))
+                .punct(&" ".repeat(pad))
+                .token(Token::new(directive, TokenClass::Mnemonic))
+                .space();
+        }
+        None => {
+            b.mnemonic(directive);
+        }
+    }
+}
+
+/// Директива строки данных — у строки без метки она в колонке мнемоники,
+/// у строки с меткой — токеном после метки.
+#[cfg(test)]
+pub(crate) fn data_directive(line: &Line) -> &str {
+    if let Some(m) = &line.mnemonic {
+        return m.text.as_str();
+    }
+    line.operands.iter().find(|t| t.class == TokenClass::Mnemonic).map_or("", |t| t.text.as_str())
+}
+
+/// Строковый литерал NASM/IDA: `'text'`, `'` и `\` экранированы.
+fn string_literal(text: &str) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('\'');
     for c in text.chars() {
@@ -435,38 +485,236 @@ pub(crate) fn string_row(
         }
     }
     lit.push('\'');
-    b.immediate(&lit);
-    b.punct(",");
-    b.immediate("0");
+    lit
+}
+
+/// Кусок найденной строки (`vect_db::strings`) одной строкой листинга:
+/// `aName db 'text',0` (ASCII) или `aName du 'text',0` (UTF-16LE). `label`
+/// — у начала строки; у продолжения из прошлого чанка метки нет.
+/// `terminated` — кусок кончается нулём (`,0`); строку, разрезанную
+/// концом чанка, продолжит следующий. `bytes` — ровно байты куска.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn string_row(
+    addr: u64,
+    label: Option<&str>,
+    utf16: bool,
+    text: &str,
+    terminated: bool,
+    bytes: &[u8],
+    segment: &str,
+    comment: Option<&str>,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    data_head(&mut b, addr, segment, bytes, label, if utf16 { "du" } else { "db" });
+    b.token(Token::new(&string_literal(text), TokenClass::String));
+    if terminated {
+        b.punct(",").immediate("0");
+    }
+    if let Some(c) = comment {
+        b.comment(c);
+    }
     drop(b);
     line
 }
 
-/// Строка данных для указателя в исполняемое/данные: `aXX dq offset name` /
-/// `dd offset name`. Ширина — размер указателя образа (`ptr` = bits/8).
-/// `target_addr` — цель для навигации (символьная ссылка), `target_name` —
-/// её текстовое представление (`sub_XXXX`, имя функции, `aString`,
-/// `unk_XXXX`).
+/// Указатель: `[off_X] dd offset name` / `dq offset name`. Ширина — размер
+/// указателя образа. Цель — ссылкой по адресу; класс токена по виду цели
+/// (функция, метка, строка, данные).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pointer_row(
     addr: u64,
+    label: Option<&str>,
     width: usize,
     target_addr: u64,
-    target_name: &str,
+    target: &crate::data_items::TargetName,
+    segment: &str,
+    bytes: &[u8],
+    comment: Option<&str>,
+) -> Line {
+    pointer_like_row(
+        addr,
+        label,
+        directive_of(width),
+        "offset",
+        target_addr,
+        target,
+        segment,
+        bytes,
+        comment,
+    )
+}
+
+/// Слот таблицы RVA (x64 `switch`): `dd rva loc_X`.
+pub(crate) fn rva_row(
+    addr: u64,
+    target_addr: u64,
+    target: &crate::data_items::TargetName,
     segment: &str,
     bytes: &[u8],
 ) -> Line {
+    pointer_like_row(addr, None, "dd", "rva", target_addr, target, segment, bytes, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pointer_like_row(
+    addr: u64,
+    label: Option<&str>,
+    directive: &str,
+    keyword: &str,
+    target_addr: u64,
+    target: &crate::data_items::TargetName,
+    segment: &str,
+    bytes: &[u8],
+    comment: Option<&str>,
+) -> Line {
     let mut line = Line::default();
     let mut b = LineBuilder::new(&mut line);
-    let directive = if width == 8 { "dq" } else { "dd" };
-    b.kind(LineKind::Data)
-        .address(addr)
-        .segment(segment)
-        .bytes(bytes)
-        .mnemonic(directive)
-        .punct(" ")
-        .keyword("offset ")
-        .symbol_ref(target_name, SymbolId(target_addr), Some(target_addr));
+    data_head(&mut b, addr, segment, bytes, label, directive);
+    b.keyword(keyword).space();
+    target_token(&mut b, target, target_addr);
+    if let Some(c) = comment {
+        b.comment(c);
+    }
     drop(b);
+    line
+}
+
+/// Токен имени цели по её виду.
+fn target_token(b: &mut LineBuilder<'_>, target: &crate::data_items::TargetName, addr: u64) {
+    use crate::data_items::TargetName;
+    match target {
+        TargetName::Function(n) => {
+            b.symbol_ref(n, SymbolId(addr), Some(addr));
+        }
+        TargetName::Label(n) => {
+            b.label_ref(n, SymbolId(addr), addr);
+        }
+        TargetName::Str(n) => {
+            b.string_ref(n, addr);
+        }
+        // Имя импорта и данных — ссылка по адресу, но не переименование
+        // функции: `N` на нём не должен звать `rename_function`.
+        TargetName::Import(n) | TargetName::Data(n) => {
+            b.token(
+                Token::new(n, TokenClass::Symbol)
+                    .with_link(egui_listing::LinkTarget::Address(addr))
+                    .with_symbol(SymbolId(addr)),
+            );
+        }
+    }
+}
+
+/// Данные известной ширины со ссылкой кода: `dword_X dd 1234h`.
+pub(crate) fn value_row(
+    addr: u64,
+    label: Option<&str>,
+    width: usize,
+    value: u64,
+    segment: &str,
+    bytes: &[u8],
+    comment: Option<&str>,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    data_head(&mut b, addr, segment, bytes, label, directive_of(width));
+    b.immediate(&hex_value(value));
+    if let Some(c) = comment {
+        b.comment(c);
+    }
+    drop(b);
+    line
+}
+
+/// Число как в листинге IDA: `0`, `9`, `0Ah`, `0FFh`, `12345678h`.
+fn hex_value(v: u64) -> String {
+    if v < 10 {
+        return v.to_string();
+    }
+    let h = format!("{v:X}h");
+    if h.starts_with(|c: char| c.is_ascii_alphabetic()) { format!("0{h}") } else { h }
+}
+
+/// Слот IAT: `MessageBoxW dd 0` с комментарием `user32.dll!MessageBoxW`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_row(
+    addr: u64,
+    name: &str,
+    full: &str,
+    width: usize,
+    value: u64,
+    segment: &str,
+    bytes: &[u8],
+    xref: Option<&str>,
+) -> Line {
+    let comment = match xref {
+        Some(x) => format!("{full} · {x}"),
+        None => full.to_owned(),
+    };
+    value_row(addr, Some(name), width, value, segment, bytes, Some(&comment))
+}
+
+/// Повтор одного байта: `db 200h dup(0)`; с `align` — выравнивание
+/// заполнителем до границы (`align 10h`), как IDA между функциями.
+pub(crate) fn fill_row(
+    addr: u64,
+    fill: u8,
+    bytes: &[u8],
+    align: Option<u64>,
+    segment: &str,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    // Байты — все: у каждой строки данных `bytes` — ровно то, что она
+    // покрывает (колонку байтов виджет сам обрезает до `bytes_max`).
+    b.kind(LineKind::Data).address(addr).segment(segment).bytes(bytes);
+    match align {
+        Some(a) => {
+            b.mnemonic("align").immediate(&hex_value(a));
+        }
+        None => {
+            b.mnemonic("db")
+                .immediate(&hex_value(bytes.len() as u64))
+                .keyword(" dup")
+                .punct("(")
+                .immediate(&hex_value(u64::from(fill)))
+                .punct(")");
+        }
+    }
+    drop(b);
+    line
+}
+
+/// Байты без типа с меткой (на них ссылается код): `unk_X db 48h, 83h`.
+/// Комментарий — переданный (`DATA XREF: …`), без него — ASCII байтов.
+pub(crate) fn labelled_bytes_row(
+    addr: u64,
+    label: &str,
+    bytes: &[u8],
+    segment: &str,
+    comment: Option<&str>,
+) -> Line {
+    let mut line = data_row(addr, bytes, segment);
+    let ops = std::mem::take(&mut line.operands);
+    let ascii = line.comment.take();
+    line.mnemonic = None;
+    {
+        let mut b = LineBuilder::new(&mut line);
+        data_head(&mut b, addr, segment, bytes, Some(label), "db");
+        for t in ops {
+            b.token(t);
+        }
+        match comment {
+            Some(c) => {
+                b.comment(c);
+            }
+            None => {
+                if let Some(a) = &ascii {
+                    b.comment(&a.text);
+                }
+            }
+        }
+    }
     line
 }
 
@@ -572,7 +820,13 @@ mod tests {
         let names: BTreeMap<u64, String> = [(0x1_4000_1105u64, "busy".to_string())].into();
         let text = text();
         let empty_labels = std::collections::BTreeSet::new();
-        let ctx = NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels };
+        let ctx = NameCtx {
+            names: &names,
+            sections: &text,
+            funcs: &[],
+            labels: &empty_labels,
+            data: None,
+        };
         let l = instruction(&d, &[0xE8, 0, 1, 0, 0], ".text", &ctx);
         assert_eq!(l.kind, LineKind::Instruction);
         assert_eq!(&l.bytes[..], &[0xE8, 0, 1, 0, 0]);
@@ -595,7 +849,8 @@ mod tests {
         // Цель JZ 0x1_4000_1007 — в labels-set: сборщик планирует BlockLabel;
         // line_build имеет право эмитить label_ref.
         let labels = std::collections::BTreeSet::from([0x1_4000_1007u64]);
-        let inside = NameCtx { names: &names, sections: &text, funcs: &[], labels: &labels };
+        let inside =
+            NameCtx { names: &names, sections: &text, funcs: &[], labels: &labels, data: None };
         let l = instruction(&jz, &[0x74, 0x05], ".text", &inside);
         assert_eq!(l.mnemonic_str(), "je");
         let kinds: Vec<(TokenClass, &str)> =
@@ -612,7 +867,13 @@ mod tests {
 
         // Цель вне function.range И вне labels — address_ref.
         let empty_labels = std::collections::BTreeSet::new();
-        let outside = NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels };
+        let outside = NameCtx {
+            names: &names,
+            sections: &text,
+            funcs: &[],
+            labels: &empty_labels,
+            data: None,
+        };
         let l = instruction(&jz, &[0x74, 0x05], ".text", &outside);
         assert_eq!(l.operands[2].class, TokenClass::Address);
         assert_eq!(l.operands[2].text, "0000000140001007h");
@@ -628,6 +889,7 @@ mod tests {
             sections: &[],
             funcs: &[],
             labels: &std::collections::BTreeSet::new(),
+            data: None,
         };
         let d = dis.decode_at(&[0x48, 0x89, 0x44, 0x24, 0x28], 0x1000); // mov [rsp+28h],rax
         let l = instruction(&d, &[0x48, 0x89, 0x44, 0x24, 0x28], ".text", &ctx);
@@ -670,6 +932,7 @@ mod tests {
             sections: &[],
             funcs: &[],
             labels: &std::collections::BTreeSet::new(),
+            data: None,
         };
         let l = instruction(&d, &code, ".text", &ctx);
         assert_eq!(text_of(&l), "mov rax,main");
@@ -688,7 +951,13 @@ mod tests {
         let d = dis.decode_at(&code, 0x1_4000_2000);
         let text = text();
         let empty_labels = std::collections::BTreeSet::new();
-        let ctx = NameCtx { names: &names, sections: &text, funcs: &[], labels: &empty_labels };
+        let ctx = NameCtx {
+            names: &names,
+            sections: &text,
+            funcs: &[],
+            labels: &empty_labels,
+            data: None,
+        };
         let l = instruction(&d, &code, ".text", &ctx);
         let t = l.operands.last().unwrap();
         assert_eq!(t.class, TokenClass::Address);
@@ -710,8 +979,13 @@ mod tests {
         // метка, как у переходов. Раньше решение принимал `function.range`,
         // теперь — явный labels-set (см. `NameCtx::labels`).
         let labels_with_target = std::collections::BTreeSet::from([0x1_4000_2040u64]);
-        let ctx_with_label =
-            NameCtx { names: &names, sections: &text, funcs: &[], labels: &labels_with_target };
+        let ctx_with_label = NameCtx {
+            names: &names,
+            sections: &text,
+            funcs: &[],
+            labels: &labels_with_target,
+            data: None,
+        };
         let near = [0x48, 0xB9, 0x40, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00];
         let d = dis.decode_at(&near, 0x1_4000_2000);
         let l = instruction(&d, &near, ".text", &ctx_with_label);

@@ -51,22 +51,24 @@ struct ChunkSpan {
     first_line: usize,
     lines: u32,
     /// UI-V-5: состав чанка для оценки высоты, посчитанный один раз в
-    /// [`ListingDoc::new`] — байты исполняемых кусков (чанк пересекает не
-    /// больше двух секций подряд, третий кусок складывается во второй) и
-    /// строки данных. Раньше оценка каждого чанка обходила все секции на
+    /// [`ListingDoc::new`] — байты исполняемых кусков и кусков данных (чанк
+    /// пересекает не больше двух секций подряд, третий кусок складывается
+    /// во второй). Раньше оценка каждого чанка обходила все секции на
     /// каждом пересчёте индекса.
     exec_bytes: [u32; 2],
-    data_lines: u32,
+    data_bytes: [u32; 2],
 }
 
 impl ChunkSpan {
-    /// Строк несчитанного чанка при средней длине инструкции `avg`.
-    fn estimate(&self, avg_insn_len: u64) -> u32 {
-        let avg = avg_insn_len.max(1);
-        let mut lines = u64::from(self.data_lines);
-        for b in self.exec_bytes {
-            if b > 0 {
-                lines += u64::from(b).div_ceil(avg);
+    /// Строк несчитанного чанка при средней длине строки кода `avg_insn`
+    /// и строки данных `avg_data`.
+    fn estimate(&self, avg_insn_len: u64, avg_data_len: u64) -> u32 {
+        let mut lines = 0u64;
+        for (bytes, avg) in [(self.exec_bytes, avg_insn_len), (self.data_bytes, avg_data_len)] {
+            for b in bytes {
+                if b > 0 {
+                    lines += u64::from(b).div_ceil(avg.max(1));
+                }
             }
         }
         u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
@@ -109,6 +111,12 @@ pub struct ListingDoc {
     /// их строк — знаменатель и числитель средней длины.
     exec_bytes: u64,
     exec_lines: u64,
+    /// То же для секций данных: средняя длина строки данных (`db` по 16,
+    /// указатели по 4/8, строки — сколько в них символов) —
+    /// `data_bytes / data_lines`, старт — [`DATA_BYTES_PER_LINE`].
+    avg_data_len: u64,
+    data_bytes: u64,
+    data_lines: u64,
     /// Заглушка несчитанного чанка (без адреса — он подставляется по чанку).
     pending: Line,
     version: u64,
@@ -140,6 +148,9 @@ impl ListingDoc {
             avg_insn_len: AVG_INSN_LEN,
             exec_bytes: 0,
             exec_lines: 0,
+            avg_data_len: DATA_BYTES_PER_LINE,
+            data_bytes: 0,
+            data_lines: 0,
             pending,
             version: 1,
             generation: 0,
@@ -210,6 +221,9 @@ impl ListingDoc {
         self.avg_insn_len = AVG_INSN_LEN;
         self.exec_bytes = 0;
         self.exec_lines = 0;
+        self.avg_data_len = DATA_BYTES_PER_LINE;
+        self.data_bytes = 0;
+        self.data_lines = 0;
         self.recount();
     }
 
@@ -254,7 +268,7 @@ impl ListingDoc {
             .collect();
         let line_count = lines.len().max(1) as u32;
         self.known_lines.insert(key, line_count);
-        let avg_before = self.avg_insn_len;
+        let avg_before = (self.avg_insn_len, self.avg_data_len);
         self.calibrate_from_chunk(key, &lines);
         self.chunks.insert(key, Chunk { lines, headers, arrows });
         self.lru.retain(|k| *k != key);
@@ -269,38 +283,53 @@ impl ListingDoc {
         // Новая средняя длина меняет оценку всех несчитанных чанков —
         // полный пересчёт; иначе изменилась длина одной записи — хвост.
         match self.span_of_key(key) {
-            Some(i) if self.avg_insn_len == avg_before => self.recount_from(i),
+            Some(i) if (self.avg_insn_len, self.avg_data_len) == avg_before => {
+                self.recount_from(i);
+            }
             _ => self.recount(),
         }
     }
 
-    /// Обновить скользящее среднее длины исполняемой инструкции по данным
-    /// нового чанка исполняемой секции. Учитываются только `Instruction`-
-    /// строки — заголовки функций, метки блоков и комментарии высоту дают,
-    /// но байт не тратят и оценку не портят.
+    /// Обновить скользящие средние длины строки по новому чанку: в
+    /// исполняемой секции — инструкции и строки данных между функциями
+    /// (строки, таблицы, `align`), в секции данных — строки данных.
+    /// Заголовки, метки и комментарии высоту дают, но байт не тратят и
+    /// оценку не портят. Строки длиннее [`CALIBRATE_MAX_BYTES`] (`db 1000h
+    /// dup(0)`, длинная строка) не считаются: одна такая уводила бы среднее
+    /// в тысячи байт, и соседние чанки оценивались бы в одну строку.
     fn calibrate_from_chunk(&mut self, key: u64, lines: &[Line]) {
         let executable = self
             .sections
             .iter()
             .find(|s| (s.start..s.end).contains(&key))
             .is_some_and(|s| s.executable);
-        if !executable {
-            return;
-        }
-        let insn_bytes: u64 = lines
+        let counted = |l: &&Line| {
+            let n = l.bytes.len() as u64;
+            n > 0
+                && n <= CALIBRATE_MAX_BYTES
+                && match l.kind {
+                    LineKind::Instruction => executable,
+                    LineKind::Data => true,
+                    _ => false,
+                }
+        };
+        let (bytes, n) = lines
             .iter()
-            .filter(|l| l.kind == LineKind::Instruction)
-            .map(|l| l.bytes.len() as u64)
-            .sum();
-        let insn_lines: u64 =
-            lines.iter().filter(|l| l.kind == LineKind::Instruction).count() as u64;
-        if insn_lines == 0 || insn_bytes == 0 {
+            .filter(counted)
+            .fold((0u64, 0u64), |(b, n), l| (b + l.bytes.len() as u64, n + 1));
+        if n == 0 {
             return;
         }
-        self.exec_bytes += insn_bytes;
-        self.exec_lines += insn_lines;
-        // Скользящая средняя всегда ≥ 1 байт/инструкция.
-        self.avg_insn_len = (self.exec_bytes / self.exec_lines).max(1);
+        // Скользящие средние всегда ≥ 1 байт на строку.
+        if executable {
+            self.exec_bytes += bytes;
+            self.exec_lines += n;
+            self.avg_insn_len = (self.exec_bytes / self.exec_lines).max(1);
+        } else {
+            self.data_bytes += bytes;
+            self.data_lines += n;
+            self.avg_data_len = (self.data_bytes / self.data_lines).max(1);
+        }
     }
 
     /// Поколение документа: растёт на каждый сброс чанков. Запрос чанка
@@ -524,7 +553,7 @@ impl ListingDoc {
             } else if let Some(&known) = self.known_lines.get(&span.key) {
                 known
             } else {
-                span.estimate(self.avg_insn_len)
+                span.estimate(self.avg_insn_len, self.avg_data_len)
             };
             span.first_line = acc;
             acc += span.lines as usize;
@@ -557,7 +586,7 @@ impl ListingDoc {
             .iter()
             .find(|s| (s.start..s.end).contains(&addr))
             .is_some_and(|s| s.executable);
-        if exec { self.avg_insn_len } else { DATA_BYTES_PER_LINE }
+        if exec { self.avg_insn_len } else { self.avg_data_len }
     }
 
     /// Доля адреса в адресном пространстве документа (0..=1) для скроллбара:
@@ -609,8 +638,12 @@ impl ListingDoc {
 /// инструкцию держат оценку в пределах четверти от факта, а это разница
 /// между «бегунок почти не дрогнул» и «дно уехало».
 const AVG_INSN_LEN: u64 = 4;
-/// Байт в строке данных — столько кладёт в строку `db` воркер.
+/// Байт в строке данных — столько кладёт в строку `db` воркер; старт
+/// калибровки секций данных.
 const DATA_BYTES_PER_LINE: u64 = 16;
+/// Строки длиннее этого калибровку не двигают (см.
+/// [`ListingDoc::calibrate_from_chunk`]).
+const CALIBRATE_MAX_BYTES: u64 = 64;
 
 /// Сколько строк займёт ещё не посчитанный чанк `key` при текущей
 /// калиброванной средней длине инструкции `avg_insn_len`.
@@ -623,7 +656,7 @@ const DATA_BYTES_PER_LINE: u64 = 16;
 /// образа за пару чанков (x64 обычно ≈ 3.5, x86 ≈ 2.7), и прокрутка на
 /// пришедшем чанке двигается на проценты, а не на десятки строк.
 #[cfg(test)]
-fn estimated_lines(sections: &[DocSection], key: u64, avg_insn_len: u64) -> u32 {
+fn estimated_lines(sections: &[DocSection], key: u64, avg_insn_len: u64, avg_data_len: u64) -> u32 {
     let hi = key.saturating_add(CHUNK);
     let mut lines = 0u64;
     for s in sections {
@@ -632,7 +665,7 @@ fn estimated_lines(sections: &[DocSection], key: u64, avg_insn_len: u64) -> u32 
         if a >= b {
             continue;
         }
-        let per_line = if s.executable { avg_insn_len.max(1) } else { DATA_BYTES_PER_LINE };
+        let per_line = if s.executable { avg_insn_len.max(1) } else { avg_data_len.max(1) };
         lines += (b - a).div_ceil(per_line);
     }
     u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
@@ -655,21 +688,16 @@ fn build_index(sections: &[DocSection]) -> Vec<ChunkSpan> {
                     first_line: 0,
                     lines: 1,
                     exec_bytes: [0, 0],
-                    data_lines: 0,
+                    data_bytes: [0, 0],
                 });
             }
             if let Some(span) = index.last_mut() {
                 let bytes = u32::try_from(b - a).unwrap_or(u32::MAX);
-                if s.executable {
-                    if span.exec_bytes[0] == 0 {
-                        span.exec_bytes[0] = bytes;
-                    } else {
-                        span.exec_bytes[1] = span.exec_bytes[1].saturating_add(bytes);
-                    }
+                let slot = if s.executable { &mut span.exec_bytes } else { &mut span.data_bytes };
+                if slot[0] == 0 {
+                    slot[0] = bytes;
                 } else {
-                    let lines = u64::from(bytes).div_ceil(DATA_BYTES_PER_LINE);
-                    span.data_lines =
-                        span.data_lines.saturating_add(u32::try_from(lines).unwrap_or(u32::MAX));
+                    slot[1] = slot[1].saturating_add(bytes);
                 }
             }
             if hi <= key {
@@ -705,11 +733,11 @@ mod tests {
         }
         let got: Vec<u64> = doc.index.iter().map(|s| s.key).collect();
         assert_eq!(got, keys, "same chunks in the same order");
-        for avg in [1u64, 3, 4, 7] {
+        for (avg, avg_data) in [(1u64, 16u64), (3, 5), (4, 16), (7, 1)] {
             for span in &doc.index {
                 assert_eq!(
-                    span.estimate(avg),
-                    estimated_lines(&sections, span.key, avg),
+                    span.estimate(avg, avg_data),
+                    estimated_lines(&sections, span.key, avg, avg_data),
                     "chunk {:#x} avg {avg}",
                     span.key
                 );

@@ -24,8 +24,8 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
-    CallGraph, Database, FoundString, ImageInput, Listing, SearchMode, SearchQuery, StringKind,
-    abi_of, call_graph, decompile_with_names, frame, listing, open_path_with_pdb,
+    CallGraph, Database, ImageInput, Listing, SearchMode, SearchQuery, StringKind, abi_of,
+    call_graph, data_refs, decompile_with_names, frame, listing, open_path_with_pdb,
     search_with as search_db, set_user_seeds, signature, strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
@@ -33,10 +33,14 @@ use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
 use vect_print::decompile_text;
 use vect_project::{ImageKind, Project};
 
-use egui_listing::{Line, LineKind, Xref, XrefKind};
+#[cfg(test)]
+use egui_listing::LineKind;
+use egui_listing::{Line, Xref, XrefKind};
 use vect_disasm::Flow;
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
+use crate::chunk_build::{ChunkCtx, walk_chunk};
+use crate::data_items::DataIndex;
 use crate::line_build::{self, NameCtx, hex_bytes};
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
 use crate::project_writer::{ProjectWriter, Session, WriterHandle};
@@ -2039,112 +2043,6 @@ fn enclosing_function(funcs: &[u64], names: &BTreeMap<u64, String>, addr: u64) -
     (name, addr.saturating_sub(start))
 }
 
-/// Линейная развёртка чанка до окончания discovery (D3): секции, точка
-/// входа, декодированные инструкции и данные — но без `functions_of` (он
-/// заблокировался бы на весь discovery в другом воркере), без заголовков
-/// функций, без label'ов из соседних чанков. Комментарии образа
-/// применяются как есть — пользователь мог оставить их до открытия.
-fn build_chunk_linear(
-    slot: &Opened,
-    key: u64,
-    comments: &BTreeMap<u64, String>,
-) -> (Vec<Line>, Vec<ChunkArrow>) {
-    let parsed = slot.img.parsed(&slot.db);
-    let sections = doc_sections(parsed);
-    let doc = ListingDoc::new(sections.clone(), String::new());
-    let Some((start, end)) = doc.chunk_range(key) else {
-        return (Vec::new(), Vec::new());
-    };
-    let entry = parsed.entry_point();
-    let dis = vect_db::queries::disassembler(slot.bits);
-    let names: BTreeMap<u64, String> = BTreeMap::new();
-    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
-    let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
-
-    let mut lines: Vec<Line> = Vec::new();
-    let mut arrows: Vec<ChunkArrow> = Vec::new();
-    let mut at = start;
-    // B5: баннер документа доступен и до конца discovery — читается из
-    // parsed-образа, не из salsa-запросов discovery.
-    let first_section_start = sections.iter().map(|s| s.start).min();
-    if first_section_start.is_some_and(|s| ListingDoc::chunk_key(s) == key) {
-        lines.extend(banner_lines(slot));
-    }
-    while at < end {
-        for s in &sections {
-            if s.start == at {
-                lines.extend(line_build::section_banner(s));
-            }
-        }
-        if entry == Some(at) {
-            lines.push(line_build::function_header(at, "start", segment_of(at), true));
-        }
-        // Стоп до ближайшей границы: следующая секция, entry, конец чанка.
-        let mut stop = end;
-        if let Some(s) = sections.iter().map(|s| s.start).filter(|&x| x > at).min() {
-            stop = stop.min(s);
-        }
-        if let Some(e) = entry.filter(|&e| e > at) {
-            stop = stop.min(e);
-        }
-        let executable = section_of(at).is_some_and(|s| s.executable);
-        let want = usize::try_from(stop - at).unwrap_or(usize::MAX);
-        if executable {
-            let Some(bytes) = parsed
-                .bytes_at(at, want.min(dis.max_insn_len()))
-                .or_else(|| parsed.bytes_at(at, 1))
-            else {
-                lines.push(line_build::gap(at, stop, segment_of(at)));
-                at = stop;
-                continue;
-            };
-            let d = dis.decode_at(bytes, at);
-            let len = usize::from(d.len).clamp(1, bytes.len());
-            if at.saturating_add(len as u64) > stop {
-                let n = want.min(bytes.len());
-                lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
-                at = stop;
-            } else {
-                // Линейная развёртка (D3): discovery ещё не закончилась,
-                // списка функций нет — `funcs: &[]`. Прыжки внутри
-                // предполагаемой функции пойдут как label_ref.
-                let empty_labels = std::collections::BTreeSet::new();
-                let ctx = NameCtx {
-                    names: &names,
-                    sections: &sections,
-                    funcs: &[],
-                    labels: &empty_labels,
-                };
-                lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
-                arrows.extend(line_build::arrow_of(&d));
-                at = at.saturating_add(len as u64);
-            }
-        } else {
-            let n = want.min(16);
-            match parsed.bytes_at(at, n) {
-                Some(bytes) => {
-                    lines.push(line_build::data_row(at, bytes, segment_of(at)));
-                    at = at.saturating_add(n as u64);
-                }
-                None => {
-                    lines.push(line_build::gap(at, stop, segment_of(at)));
-                    at = stop;
-                }
-            }
-        }
-    }
-    if !comments.is_empty() {
-        for l in &mut lines {
-            if matches!(l.kind, LineKind::Instruction | LineKind::Data)
-                && let Some(text) = l.address.and_then(|a| comments.get(&a))
-            {
-                line_build::set_comment(l, text);
-            }
-        }
-    }
-    (lines, arrows)
-}
-
 /// Секции образа как их видит непрерывный листинг.
 pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
     image
@@ -2159,123 +2057,144 @@ pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
         .collect()
 }
 
-/// Строки чанка `key` (spec §2): инструкции функций, начинающихся в чанке
-/// (и последней перед ним — она может заходить внутрь), линейная развёртка
-/// непокрытого кода, `db`-строки данных, разделители секций, точка входа,
-/// заголовки функций; страниц нет — строка-комментарий о дыре. Каждый байт
-/// `[start, end)` принадлежит ровно одной строке `Instruction`/`Data`/дыры.
-/// Вторым — переходы инструкций чанка (стрелки), парами адресов.
+/// Строки чанка `key` (spec §2) и его переходы (стрелки) парами адресов.
+/// Обход и классификация байтов — [`crate::chunk_build::walk_chunk`]; здесь
+/// — что знает анализ.
 ///
+/// **До конца discovery** (D3, `functions_final = false`) `functions_of`
+/// заблокировался бы в salsa на всё её время: функций, заголовков (кроме
+/// точки входа), меток и ссылок кода нет — только факты о байтах (строки,
+/// импорты, набивка) и линейная развёртка кода.
+///
+/// **После** — инструкции CFG функций, начинающихся в чанке (и последней
+/// перед ним — она может заходить внутрь), заголовки функций, метки
+/// `loc_X:` целей переходов и таблиц `switch` внутри своей функции (строка
+/// метки нужна и цели прыжка из соседнего чанка — источники берутся из
+/// всех инструкций этих функций), ссылки кода на данные (`data_refs`).
 /// Инструкции известных функций декодируются заново по байтам из запроса
-/// `listing` (тот же декодер, те же байты — тот же текст): запросу нужны
-/// токены и цель перехода, а не только текст.
-///
-/// Перед инструкцией — целью перехода внутри своей функции — строка-метка
-/// `loc_XXXX:` (у `label_ref` есть определение, как в IDA). Источники
-/// переходов берутся из всех инструкций рассматриваемых функций, не только
-/// из чанка: цель в этом чанке, прыжок — из соседнего.
+/// `listing` (тот же декодер, те же байты — тот же текст): нужны токены.
 fn build_chunk(
     slot: &Opened,
     key: u64,
     names: &BTreeMap<u64, String>,
     comments: &BTreeMap<u64, String>,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
-    // D3: пока discovery в другом потоке, `functions_of` бы заблокировался
-    // в salsa на всё её время — линейная развёртка не зовёт его и не рисует
-    // заголовков функций, кроме entry.
-    if !slot.functions_final.load(Ordering::Relaxed) {
-        return build_chunk_linear(slot, key, comments);
-    }
     let parsed = slot.img.parsed(&slot.db);
     let sections = doc_sections(parsed);
     let doc = ListingDoc::new(sections.clone(), String::new());
     let Some((start, end)) = doc.chunk_range(key) else {
         return (Vec::new(), Vec::new());
     };
-    let entry = parsed.entry_point();
     let dis = vect_db::queries::disassembler(slot.bits);
+    let full = slot.functions_final.load(Ordering::Relaxed);
 
     // D1-F1 (аудит 2026-09-23): `functions_of` — `#[tracked(returns(ref))]`,
-    // отдаёт уже отсортированный `Vec<u64>` (`discovery.rs:158-160`). Клон
-    // + `sort_unstable` на 28k-функциональном образе — 224 КБ + повторная
-    // сортировка на КАЖДЫЙ `build_chunk`, а таких вызовов десятки за кадр
-    // прокрутки. Берём срез.
-    let funcs: &[u64] = functions_of(&slot.db, slot.img).as_slice();
+    // уже отсортированный `Vec<u64>`: срез, без клона и сортировки.
+    let funcs: &[u64] = if full { functions_of(&slot.db, slot.img).as_slice() } else { &[] };
     debug_assert!(
         funcs.windows(2).all(|w| w[0] < w[1]),
         "functions_of должен возвращать отсортированный уникальный Vec"
     );
+    let (owned, code_labels) = owned_and_labels(slot, funcs, names, start, end, &dis);
+    let labels: std::collections::BTreeSet<u64> = code_labels.range(start..end).copied().collect();
+
+    let refs = full.then(|| data_refs(&slot.db, slot.img));
+    let data = DataIndex {
+        image: parsed,
+        sections: &sections,
+        strings: strings_of(&slot.db, slot.img),
+        string_labels: vect_db::string_labels(&slot.db, slot.img),
+        imports: import_labels(slot),
+        refs,
+        funcs,
+        names,
+        code_labels: &code_labels,
+        ptr: (slot.bits / 8) as usize,
+    };
+    let ctx = ChunkCtx {
+        image: parsed,
+        sections: &sections,
+        dis: &dis,
+        names: data.names,
+        funcs,
+        owned: &owned,
+        labels: &labels,
+        data: &data,
+        comments,
+    };
+    // B5: баннер документа — над первой строкой первого чанка первой
+    // секции; читается из разобранного образа, доступен и до discovery.
+    let prefix = if sections
+        .iter()
+        .map(|s| s.start)
+        .min()
+        .is_some_and(|s| ListingDoc::chunk_key(s) == key)
+    {
+        banner_lines(slot)
+    } else {
+        Vec::new()
+    };
+    let graph = full.then(|| call_graph(&slot.db, slot.img));
+    let mut headers = |at: u64, segment: &str, is_entry: bool| -> Vec<Line> {
+        match graph {
+            Some(graph) if funcs.binary_search(&at).is_ok() => {
+                let name = names.get(&at).cloned().unwrap_or_else(|| format!("sub_{at:X}"));
+                function_header_lines(slot, at, &name, segment, is_entry, funcs, names, graph)
+            }
+            _ if is_entry => vec![line_build::function_header(at, "start", segment, true)],
+            _ => Vec::new(),
+        }
+    };
+    walk_chunk(&ctx, start, end, prefix, &mut headers)
+}
+
+/// Инструкции CFG функций, лежащие в `[start, end)` (по адресу, без
+/// повторов), и метки внутри этих функций: цели прямых переходов и
+/// преемники косвенного `jmp` (таблица `switch`), кроме начал функций и
+/// именованных адресов. Функции — начинающиеся в чанке и последняя перед
+/// ним.
+fn owned_and_labels(
+    slot: &Opened,
+    funcs: &[u64],
+    names: &BTreeMap<u64, String>,
+    start: u64,
+    end: u64,
+    dis: &vect_disasm::Disassembler,
+) -> (Vec<(u64, Vec<u8>)>, std::collections::BTreeSet<u64>) {
+    let mut owned: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut labels = std::collections::BTreeSet::new();
+    if funcs.is_empty() {
+        return (owned, labels);
+    }
+    let parsed = slot.img.parsed(&slot.db);
     let first = funcs.partition_point(|&a| a < start);
     let mut consider: Vec<u64> = Vec::new();
     if first > 0 {
         consider.push(funcs[first - 1]);
     }
     consider.extend(funcs[first..].iter().take_while(|&&a| a < end).copied());
-    // Салса-запрос — memoized, дёшево читать много раз в одном чанке; строим
-    // один раз и передаём в `function_header_lines` для CODE XREF.
-    let graph = call_graph(&slot.db, slot.img);
-    // B4: строки образа для аннотации `.rdata`/`.rodata`. Salsa хранит один
-    // отсортированный Vec на образ; берём срез по адресам чанка.
-    let all_strings = strings_of(&slot.db, slot.img);
-    let strs_first = all_strings.partition_point(|s| s.addr < start);
-    let strs_last = all_strings.partition_point(|s| s.addr < end);
-    let strings_in_chunk: BTreeMap<u64, &FoundString> =
-        all_strings[strs_first..strs_last].iter().map(|s| (s.addr, s)).collect();
-    // Имя строки для метки: `a` + первое печатное слово, максимум 20 символов.
-    let string_label = |s: &FoundString| -> String {
-        let mut out = String::from("a");
-        for c in s.text.chars() {
-            if out.len() >= 20 {
-                break;
-            }
-            if c.is_ascii_alphanumeric() {
-                if out.len() == 1 {
-                    out.extend(c.to_uppercase());
-                } else {
-                    out.push(c);
-                }
-            } else if !out.ends_with(|ch: char| ch.is_ascii_uppercase()) {
-                // Пробел / знак → следующий символ в PascalCase.
-                out.push('_');
-            }
-        }
-        if out.trim_end_matches('_').len() <= 1 {
-            format!("aStr_{:X}", s.addr)
-        } else {
-            out.trim_end_matches('_').to_string()
-        }
-    };
-    // Индекс строк для навигации указателя `dq offset aString`.
-    let all_strings_index: BTreeMap<u64, &FoundString> =
-        all_strings.iter().map(|s| (s.addr, s)).collect();
-    let ptr = (slot.bits / 8) as usize;
-
-    let section_of = |addr: u64| sections.iter().find(|s| (s.start..s.end).contains(&addr));
-    let segment_of = |addr: u64| section_of(addr).map_or("", |s| s.name.as_str());
-    let func_name =
-        |addr: u64| names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
     // Функция, в которой стоит адрес: от её начала до начала следующей или
     // конца секции; функция из другой секции адресом не владеет.
     let function_of = |addr: u64| -> Option<std::ops::Range<u64>> {
         let i = funcs.partition_point(|&a| a <= addr).checked_sub(1)?;
         let f_start = funcs[i];
-        let sec = section_of(f_start)?;
+        let sec = parsed.sections().iter().find(|s| (s.start..s.end).contains(&f_start))?;
         if !(sec.start..sec.end).contains(&addr) {
             return None;
         }
         let f_end = funcs.get(i + 1).copied().unwrap_or(sec.end).min(sec.end);
         Some(f_start..f_end)
     };
-
-    // Инструкции известных функций в диапазоне чанка, по адресу, и цели
-    // переходов внутри функции, попадающие в чанк, — по всем инструкциям
-    // этих функций (строка-метка нужна и цели прыжка из соседнего чанка).
-    let mut owned: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut labels: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let labelable = |t: u64, from: u64, range: &Option<std::ops::Range<u64>>| {
+        !names.contains_key(&t)
+            && funcs.binary_search(&t).is_err()
+            && range.as_ref().is_some_and(|r| r.contains(&t) && r.contains(&from))
+    };
     for &f in &consider {
         let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
         let range = function_of(f);
         for b in &l.blocks {
+            let mut last_flow = None;
             for i in &b.insns {
                 if i.addr >= start && i.addr < end {
                     owned.push((i.addr, i.bytes.clone()));
@@ -2283,244 +2202,26 @@ fn build_chunk(
                 let d = dis.decode_at(&i.bytes, i.addr);
                 if let Some(t) = d.target
                     && matches!(d.flow, Flow::Jump | Flow::CondJump)
-                    && t >= start
-                    && t < end
-                    && !names.contains_key(&t)
-                    && funcs.binary_search(&t).is_err()
-                    && range.as_ref().is_some_and(|r| r.contains(&t) && r.contains(&i.addr))
+                    && labelable(t, i.addr, &range)
                 {
                     labels.insert(t);
+                }
+                last_flow = Some((d.flow, i.addr));
+            }
+            // Таблица `switch`: преемники косвенного перехода — метки,
+            // на них указывают слоты `dd offset loc_X`.
+            if let Some((Flow::IndirectJump, from)) = last_flow {
+                for &s in &b.succs {
+                    if labelable(s, from, &range) {
+                        labels.insert(s);
+                    }
                 }
             }
         }
     }
     owned.sort_by_key(|o| o.0);
     owned.dedup_by_key(|o| o.0);
-
-    let mut lines = Vec::new();
-    let mut arrows = Vec::new();
-    let mut at = start;
-    let mut oi = 0usize;
-    let mut fi = first;
-    // B5: баннер документа — над первой строкой первого чанка первой секции.
-    // Считаем принадлежность по адресу: `chunk_key(section.start) == key`.
-    let first_section_start = sections.iter().map(|s| s.start).min();
-    if first_section_start.is_some_and(|s| ListingDoc::chunk_key(s) == key) {
-        lines.extend(banner_lines(slot));
-    }
-    while at < end {
-        // Метки, стоящие ровно на `at`: секция, точка входа, функция.
-        for s in &sections {
-            if s.start == at {
-                lines.extend(line_build::section_banner(s));
-            }
-        }
-        while fi < funcs.len() && funcs[fi] < at {
-            fi += 1;
-        }
-        let is_entry = entry == Some(at);
-        if fi < funcs.len() && funcs[fi] == at {
-            lines.extend(function_header_lines(
-                slot,
-                at,
-                &func_name(at),
-                segment_of(at),
-                is_entry,
-                funcs,
-                names,
-                graph,
-            ));
-        } else if is_entry {
-            lines.push(line_build::function_header(at, "start", segment_of(at), true));
-        }
-
-        while oi < owned.len() && owned[oi].0 < at {
-            oi += 1;
-        }
-        if oi < owned.len() && owned[oi].0 == at {
-            if labels.contains(&at) {
-                lines.push(line_build::block_label(at, segment_of(at)));
-            }
-            let (_, bytes) = &owned[oi];
-            let d = dis.decode_at(bytes, at);
-            let ctx = NameCtx { names, sections: &sections, funcs, labels: &labels };
-            lines.push(line_build::instruction(&d, bytes, segment_of(at), &ctx));
-            arrows.extend(line_build::arrow_of(&d));
-            at = at.saturating_add((bytes.len() as u64).max(1)).min(end);
-            oi += 1;
-            continue;
-        }
-
-        // Промежуток до ближайшей границы: следующая известная инструкция,
-        // начало секции, точка входа, начало функции или конец чанка.
-        let mut stop = end.min(owned.get(oi).map(|o| o.0).unwrap_or(end));
-        if let Some(s) = sections.iter().map(|s| s.start).filter(|&x| x > at).min() {
-            stop = stop.min(s);
-        }
-        if let Some(e) = entry.filter(|&e| e > at) {
-            stop = stop.min(e);
-        }
-        if fi < funcs.len() && funcs[fi] > at {
-            stop = stop.min(funcs[fi]);
-        }
-        let executable = section_of(at).is_some_and(|s| s.executable);
-        let want = usize::try_from(stop - at).unwrap_or(usize::MAX);
-        if executable {
-            let Some(bytes) = parsed
-                .bytes_at(at, want.min(dis.max_insn_len()))
-                .or_else(|| parsed.bytes_at(at, 1))
-            else {
-                lines.push(line_build::gap(at, stop, segment_of(at)));
-                at = stop;
-                continue;
-            };
-            let d = dis.decode_at(bytes, at);
-            let len = usize::from(d.len).clamp(1, bytes.len());
-            if at.saturating_add(len as u64) > stop {
-                // Инструкция вылезла за границу — это не инструкция, а байты.
-                let n = want.min(bytes.len());
-                lines.push(line_build::data_row(at, &bytes[..n], segment_of(at)));
-                at = stop;
-            } else {
-                let ctx = NameCtx { names, sections: &sections, funcs, labels: &labels };
-                lines.push(line_build::instruction(&d, &bytes[..len], segment_of(at), &ctx));
-                arrows.extend(line_build::arrow_of(&d));
-                at = at.saturating_add(len as u64);
-            }
-        } else {
-            // B4: типизированные строки данных. Порядок: (1) найденная строка;
-            // (2) выровненный указатель на функцию / строку / данные внутри
-            // образа; (3) `.pdata`-запись RUNTIME_FUNCTION (x64, 12 байт);
-            // (4) fallback — 16 байт hex как раньше.
-            let sec = section_of(at);
-            let sec_name = sec.map_or("", |s| s.name.as_str());
-
-            // (1) String
-            if let Some(s) = strings_in_chunk.get(&at) {
-                let is_utf16 = matches!(s.kind, StringKind::Utf16);
-                let unit = if is_utf16 { 2 } else { 1 };
-                let terminated = s.text.chars().count() * unit + unit;
-                let n = terminated.min((stop - at) as usize);
-                if let Some(bytes) = parsed.bytes_at(at, n) {
-                    lines.push(line_build::string_row(
-                        at,
-                        &string_label(s),
-                        is_utf16,
-                        &s.text,
-                        bytes,
-                        sec_name,
-                    ));
-                    at = at.saturating_add(n as u64);
-                    continue;
-                }
-            }
-
-            // (2) Aligned pointer with a known target
-            if at.is_multiple_of(ptr as u64)
-                && (stop - at) >= ptr as u64
-                && let Some(bytes) = parsed.bytes_at(at, ptr)
-            {
-                let value = if ptr == 8 {
-                    u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]))
-                } else {
-                    u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])) as u64
-                };
-                if value != 0 && sections.iter().any(|s| (s.start..s.end).contains(&value)) {
-                    let (target_name, hit) = if let Some(name) = names.get(&value) {
-                        (name.clone(), true)
-                    } else if funcs.binary_search(&value).is_ok() {
-                        (format!("sub_{value:X}"), true)
-                    } else if let Some(s) = all_strings_index.get(&value) {
-                        (string_label(s), true)
-                    } else {
-                        (String::new(), false)
-                    };
-                    if hit {
-                        lines.push(line_build::pointer_row(
-                            at,
-                            ptr,
-                            value,
-                            &target_name,
-                            sec_name,
-                            bytes,
-                        ));
-                        at = at.saturating_add(ptr as u64);
-                        continue;
-                    }
-                }
-            }
-
-            // (3) RUNTIME_FUNCTION в .pdata: 12 байт с {begin, end, unwind}.
-            if sec.is_some_and(|s| s.name == ".pdata")
-                && let Some(sec_start) = sec.map(|s| s.start)
-                && (at - sec_start).is_multiple_of(12)
-                && (stop - at) >= 12
-                && let Some(bytes) = parsed.bytes_at(at, 12)
-            {
-                let begin_rva = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
-                let end_rva = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
-                let unwind_rva = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
-                let base = parsed.base();
-                let begin = base.saturating_add(u64::from(begin_rva));
-                let end = base.saturating_add(u64::from(end_rva));
-                let unwind_addr = base.saturating_add(u64::from(unwind_rva));
-                if end > begin && sections.iter().any(|s| (s.start..s.end).contains(&begin)) {
-                    let begin_name =
-                        names.get(&begin).cloned().unwrap_or_else(|| format!("sub_{begin:X}"));
-                    lines.push(line_build::runtime_function_row(
-                        at,
-                        begin,
-                        &begin_name,
-                        end,
-                        unwind_addr,
-                        sec_name,
-                        bytes,
-                    ));
-                    at = at.saturating_add(12);
-                    continue;
-                }
-            }
-
-            // (4) Fallback: 16 байт hex + ASCII (существующее поведение).
-            let n = want.min(16);
-            match parsed.bytes_at(at, n) {
-                Some(bytes) => {
-                    lines.push(line_build::data_row(at, bytes, sec_name));
-                    at = at.saturating_add(n as u64);
-                }
-                None => {
-                    lines.push(line_build::gap(at, stop, sec_name));
-                    at = stop;
-                }
-            }
-        }
-    }
-    // Цели переходов внутри чанка открывают базовые блоки (striping) — если
-    // перед инструкцией стоит метка, блок открывает она.
-    let targets: std::collections::BTreeSet<u64> = arrows.iter().map(|a| a.to).collect();
-    for i in 0..lines.len() {
-        let l = &lines[i];
-        if l.kind != LineKind::Instruction || !l.address.is_some_and(|a| targets.contains(&a)) {
-            continue;
-        }
-        let labelled = i > 0
-            && lines[i - 1].kind == LineKind::BlockLabel
-            && lines[i - 1].address == lines[i].address;
-        if !labelled {
-            lines[i].block_start = true;
-        }
-    }
-    // Пользовательские комментарии — на строку инструкции/данных по адресу.
-    if !comments.is_empty() {
-        for l in &mut lines {
-            if matches!(l.kind, LineKind::Instruction | LineKind::Data)
-                && let Some(text) = l.address.and_then(|a| comments.get(&a))
-            {
-                line_build::set_comment(l, text);
-            }
-        }
-    }
-    (lines, arrows)
+    (owned, labels)
 }
 
 /// Перекрёстные ссылки адреса для панели `X`: «на адрес» — места вызовов
@@ -3450,7 +3151,7 @@ fn attach_cfg_lines(
     let labels: std::collections::BTreeSet<u64> =
         cfg.iter().map(|b| b.start).filter(|&s| s != fn_addr).collect();
     let funcs = [fn_addr];
-    let ctx = NameCtx { names, sections: &sections, funcs: &funcs, labels: &labels };
+    let ctx = NameCtx { names, sections: &sections, funcs: &funcs, labels: &labels, data: None };
     let raw = listing.blocks.iter().flat_map(|b| b.insns.iter());
     for (insn, i) in insns.iter_mut().zip(raw) {
         debug_assert_eq!(insn.addr, i.addr);
@@ -4221,9 +3922,9 @@ mod tests {
         let data: Vec<&Line> = lines.iter().filter(|l| l.kind == LineKind::Data).collect();
         assert!(!data.is_empty());
         for l in &data {
-            let mnem = l.mnemonic_str();
+            let mnem = line_build::data_directive(l);
             assert!(
-                matches!(mnem, "db" | "dw" | "dq" | "dd" | "RUNTIME_FUNCTION"),
+                matches!(mnem, "db" | "dw" | "du" | "dq" | "dd" | "align" | "RUNTIME_FUNCTION"),
                 "unknown data mnemonic {mnem:?}: {l:?}"
             );
         }
@@ -4305,10 +4006,13 @@ mod tests {
             })
             .map_or(lines.len(), |i| hdr + 1 + i);
         let body = &lines[hdr + 1..body_end];
-        assert!(
-            body.iter().all(|l| matches!(l.kind, LineKind::Instruction | LineKind::BlockLabel)),
-            "main is code and block labels"
-        );
+        // Набивка `int3` между блоками — `align 10h`, как в IDA, а не код.
+        let not_code: Vec<&Line> = body
+            .iter()
+            .filter(|l| !matches!(l.kind, LineKind::Instruction | LineKind::BlockLabel))
+            .filter(|l| !(l.kind == LineKind::Data && l.mnemonic_str() == "align"))
+            .collect();
+        assert!(not_code.is_empty(), "main is code, block labels and alignment: {not_code:#?}");
         // Каждая метка стоит ровно перед инструкцией того же адреса, открывает
         // блок (инструкция за ней — нет) и на неё есть `label_ref`; каждый
         // `label_ref` внутри чанка имеет свою строку-метку.
@@ -4401,7 +4105,14 @@ mod tests {
             let addr = l.address.unwrap();
             let d = dis.decode_at(&l.bytes, addr);
             assert_eq!(usize::from(d.len), l.bytes.len(), "{}", code_text(l));
-            if l.operands.iter().all(|t| t.class != TokenClass::Label) {
+            // Имена данных (строка, слот импорта, `dword_X`) — не из карты
+            // функций: такие строки оракул имён не сверяет.
+            let data_named = l.operands.iter().any(|t| {
+                t.class == TokenClass::String
+                    || (t.class == TokenClass::Symbol
+                        && t.editable == egui_listing::EditableRole::None)
+            });
+            if !data_named && l.operands.iter().all(|t| t.class != TokenClass::Label) {
                 assert_eq!(code_text(l), name_targets(&d.text, &names), "at {addr:#x}");
             }
         }
@@ -4451,7 +4162,13 @@ mod tests {
         let line = |bytes: &[u8], addr: u64| {
             let d = dis.decode_at(bytes, addr);
             let empty_labels = std::collections::BTreeSet::new();
-            let ctx = NameCtx { names: &names, sections: &[], funcs: &[], labels: &empty_labels };
+            let ctx = NameCtx {
+                names: &names,
+                sections: &[],
+                funcs: &[],
+                labels: &empty_labels,
+                data: None,
+            };
             let l = line_build::instruction(&d, &bytes[..usize::from(d.len)], ".text", &ctx);
             (d.text, code_text(&l))
         };
@@ -5055,7 +4772,9 @@ mod tests {
 
         let string_lines: Vec<&Line> = lines
             .iter()
-            .filter(|l| l.kind == LineKind::Data && matches!(l.mnemonic_str(), "db" | "dw"))
+            .filter(|l| {
+                l.kind == LineKind::Data && matches!(line_build::data_directive(l), "db" | "du")
+            })
             .filter(|l| l.label_token().is_some_and(|t| t.text.starts_with('a')))
             .collect();
         assert!(
@@ -5329,6 +5048,33 @@ mod tests {
             ratio >= 1.5,
             "pool did not show parallel speedup: serial={serial:?}, parallel={parallel:?}, ratio={ratio:.2}"
         );
+    }
+}
+
+/// Слот образа для тестов обхода чанка (`chunk_build`): открыть файл,
+/// досчитать discovery, собрать чанк — без воркера и сообщений.
+#[cfg(test)]
+pub(crate) struct ChunkProbe(Opened);
+
+#[cfg(test)]
+impl ChunkProbe {
+    pub(crate) fn open(path: &Path) -> Self {
+        Self(open_slot(path, None, Arc::from(Vec::<u64>::new())).expect("open the sample"))
+    }
+
+    /// Discovery до конца и флаг D3 — как после `Msg::Functions`.
+    pub(crate) fn finish_discovery(&self) -> Vec<u64> {
+        let funcs = functions_of(&self.0.db, self.0.img).clone();
+        self.0.functions_final.store(true, Ordering::Relaxed);
+        funcs
+    }
+
+    pub(crate) fn sections(&self) -> Vec<DocSection> {
+        doc_sections(self.0.img.parsed(&self.0.db))
+    }
+
+    pub(crate) fn chunk(&self, key: u64) -> (Vec<Line>, Vec<ChunkArrow>) {
+        build_chunk(&self.0, key, &BTreeMap::new(), &BTreeMap::new())
     }
 }
 

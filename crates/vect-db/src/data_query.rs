@@ -166,6 +166,38 @@ pub fn string_label(text: &str, addr: u64) -> String {
     if out.len() == 1 { format!("asc_{addr:X}") } else { out }
 }
 
+/// Имена строк образа — по одному на запись [`crate::strings`], в том же
+/// порядке, и все разные, как у IDA: первая строка с именем `aFoo` — `aFoo`,
+/// следующие по адресу — `aFoo_0`, `aFoo_1`, … Имя без суффикса, совпавшее
+/// с чужим суффиксным, тоже получает суффикс — дубликатов нет вовсе.
+#[salsa::tracked(returns(ref))]
+pub fn string_labels(db: &dyn Db, img: ImageInput) -> Vec<String> {
+    unique_labels(crate::strings(db, img).iter().map(|s| string_label(&s.text, s.addr)))
+}
+
+fn unique_labels(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for base in names {
+        let name = if taken.contains(&base) {
+            let n = next.entry(base.clone()).or_insert(0);
+            loop {
+                let cand = format!("{base}_{n}");
+                *n += 1;
+                if !taken.contains(&cand) {
+                    break cand;
+                }
+            }
+        } else {
+            base
+        };
+        taken.insert(name.clone());
+        out.push(name);
+    }
+    out
+}
+
 /// Префикс имени данных по ширине доступа, как у IDA: `byte_`, `word_`,
 /// `dword_`, `qword_`, `xmmword_`; иначе `unk_`.
 pub fn sized_prefix(size: u8) -> &'static str {
@@ -215,6 +247,15 @@ mod tests {
         assert_eq!(string_label("kernel32.dll", 0), "aKernel32Dll");
         assert_eq!(string_label("%s\n", 0), "aS");
         assert_eq!(string_label("!!!!", 0x1234), "asc_1234");
+    }
+
+    #[test]
+    fn string_labels_are_unique_with_ida_suffixes() {
+        let names = ["aFoo", "aFoo", "aFoo_0", "aBar", "aFoo"].map(String::from);
+        assert_eq!(
+            unique_labels(names.into_iter()),
+            ["aFoo", "aFoo_0", "aFoo_0_0", "aBar", "aFoo_1"].map(String::from)
+        );
     }
 
     #[test]
