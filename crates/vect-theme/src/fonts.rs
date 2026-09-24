@@ -1,5 +1,5 @@
-//! Embedded UI fonts (Noto family, SIL Open Font License) plus **system-loaded
-//! fallbacks** for CJK / symbols / emoji.
+//! Embedded UI fonts (Noto family, SIL Open Font License) plus **system
+//! fallbacks** loaded in the background.
 //!
 //! egui's stock faces (`Ubuntu-Light` / `Hack`) are thin on non-Latin coverage
 //! and look dated next to a modern shell. We install Noto as the primary
@@ -10,35 +10,51 @@
 //! - **Noto Sans Mono** — listing, hex, console
 //! - **Noto Sans SemiBold** — optional `FontFamily::Name("ui-strong")` for titles
 //!
-//! Bundled Noto does **not** carry CJK glyphs or emoji (that would add ~15 MB
-//! per face). Instead we probe the host for standard fallbacks at startup:
-//! Segoe UI Symbol / Emoji and Yu Gothic on Windows; Apple's CJK / Emoji on
-//! macOS; Noto CJK / Emoji at their typical Linux paths. What we find joins
-//! the family tail so a modern shell can render katakana, box-drawing and
-//! emoji glyphs without shipping a heavy font pack.
+//! # One mechanism (THM-2)
+//!
+//! [`install`] touches **embedded fonts only** — zero file reads — so the
+//! first frame never waits on the disk. Everything else comes from the host
+//! through one declarative table, [`SYSTEM_FALLBACKS`]: one row per script or
+//! purpose (symbols, emoji, CJK, Hangul, Hebrew, Devanagari, Thai…), each
+//! with per-OS candidate paths, first readable-and-parsable candidate wins.
+//! [`spawn_fallback_fonts`] reads the table on a background thread and hands
+//! every found face to egui in one burst of `Context::add_font` calls, then
+//! asks for one repaint. Adding a script is adding a row.
+//!
+//! Resulting fallback order for `Proportional` (and likewise `Monospace`):
+//!
+//! 1. Noto Sans (Mono), Noto Sans Arabic — embedded, from [`install`];
+//! 2. egui's built-ins — `Ubuntu-Light`/`Hack`, `NotoEmoji-Regular`,
+//!    `emoji-icon-font` (from `FontDefinitions::default()`);
+//! 3. Material icons (`egui_material_icons::initialize`, called after
+//!    [`install`]);
+//! 4. system fallbacks in table order (and `bundled-cjk`, if built with it).
+//!
+//! **Emoji.** epaint rasterizes outlines only (no COLR/CPAL layers, no
+//! sbix/CBDT bitmaps). Segoe UI Emoji ships monochrome `glyf` outlines under
+//! its colour layers, and epaint renders them (checked: non-empty glyph rects
+//! for 😀🚀🦀🧠🪐🫠); it adds ~290 emoji of Unicode 9+ (U+1F900–1F9FF,
+//! U+1FA70–1FAFF, part of U+1F6xx) that neither egui's built-in NotoEmoji nor
+//! Segoe UI Symbol map — without it those draw as the replacement box. So it
+//! stays, but only in the background loader. Apple Color Emoji (sbix) and
+//! Noto Color Emoji (CBDT) are bitmap-only: epaint would map the code point
+//! and draw nothing, so they are **not** candidates — the monochrome
+//! `NotoEmoji-Regular` of the distro is.
 //!
 //! **Linux CJK note.** The probe list is broad — Noto CJK first, then WenQuanYi
 //! Micro Hei / Zen Hei, VLGothic, IPA Gothic, Sazanami Gothic, AR PL UMing.
-//! Any of them makes CJK strings render (imported symbol name from a PDB,
-//! utf-16 string in `.rdata`, user comment). If none are installed and the
-//! distribution needs bundled coverage, build with the `bundled-cjk` feature
-//! and `VECTRE_CJK_FONT_PATH=/abs/path/to/font.ttf` — a compact face (Sarasa
-//! Gothic Regular ≈ 5 MB, or a subsetted Noto Sans CJK) gets included at
-//! compile time and joins the fallback tail (system fonts still win when
-//! present).
+//! If none are installed and the distribution needs bundled coverage, build
+//! with the `bundled-cjk` feature and `VECTRE_CJK_FONT_PATH=/abs/path/to/font.ttf`
+//! — the face gets included at compile time and joins the very end of the
+//! tail (system fonts still win when present).
 //!
 //! Call [`install`] once at startup **before** `egui_material_icons::initialize`,
-//! so icon glyphs stay a lowest-priority Proportional fallback and never steal
-//! Cyrillic / Latin codepoints.
-//!
-//! **CJK is lazy (THM-2).** The CJK collections are tens of megabytes; [`install`]
-//! registers only Noto and the small symbol / emoji faces. The app then calls
-//! [`spawn_cjk_fallback`], which reads the CJK faces on a background thread and
-//! appends them to the family tails (after the icons) when ready.
+//! so icon glyphs stay a lower-priority fallback and never steal Cyrillic /
+//! Latin codepoints; call [`spawn_fallback_fonts`] after both.
 
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{FontData, FontDefinitions, FontFamily};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const NOTO_SANS: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
@@ -62,8 +78,15 @@ const CJK_BUNDLED: &[u8] = include_bytes!(env!(
 /// Named family for emphasized UI labels (modal titles, section headers).
 pub const UI_STRONG: &str = "ui-strong";
 
-/// Install Noto as the app's primary fonts. Safe to call once per `Context`.
+/// Install the embedded fonts as the app's primary faces. Reads no files.
+/// Safe to call more than once per `Context`.
 pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(embedded_definitions());
+}
+
+/// egui's defaults with Noto spliced in front: Noto, then Arabic, then the
+/// built-ins (Ubuntu/Hack, NotoEmoji, emoji-icon-font) as the tail.
+fn embedded_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
     fonts.font_data.insert("NotoSans".to_owned(), Arc::new(FontData::from_static(NOTO_SANS)));
@@ -77,60 +100,172 @@ pub fn install(ctx: &egui::Context) {
         .font_data
         .insert("NotoSansMono".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_MONO)));
 
-    // Register any system fallbacks we can read, and remember their family
-    // lists — we splice them in after our own faces below.
-    let SystemFallbacks { prop_tail, mono_tail } = load_system_fallbacks(&mut fonts);
-
-    // Try Noto Sans first; Arabic file covers scripts the LGC cut lacks;
-    // system CJK/symbols/emoji join at the tail so ASCII shape stays ours.
     {
         let prop = fonts.families.entry(FontFamily::Proportional).or_default();
         prop.insert(0, "NotoSansArabic".to_owned());
         prop.insert(0, "NotoSans".to_owned());
-        prop.extend(prop_tail);
     }
-    {
-        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
-        mono.insert(0, "NotoSansMono".to_owned());
-        // Monospace also benefits from CJK/symbols coverage — box-drawing
-        // in the listing and console glyphs both live there.
-        mono.extend(mono_tail);
-    }
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "NotoSansMono".to_owned());
 
     fonts.families.insert(
         FontFamily::Name(UI_STRONG.into()),
         vec!["NotoSansSemiBold".to_owned(), "NotoSans".to_owned(), "NotoSansArabic".to_owned()],
     );
-
-    ctx.set_fonts(fonts);
+    fonts
 }
 
-/// Names of the system faces we registered, in the order they should join
-/// each family's fallback tail (most-specific first).
-struct SystemFallbacks {
-    prop_tail: Vec<String>,
-    mono_tail: Vec<String>,
+/// One row of the fallback table: a script or purpose and where each OS
+/// keeps a face for it. The first candidate that exists **and** parses wins;
+/// the rest of the row is not read (no point holding two 15 MB CJK faces for
+/// the same script).
+#[derive(Debug, Clone, Copy)]
+pub struct SystemFallback {
+    /// `font_data` key the face is registered under. Unique in the table.
+    pub slot: &'static str,
+    /// What the row is for (documentation / diagnostics).
+    pub purpose: &'static str,
+    /// File names under `%SystemRoot%\Fonts`.
+    pub windows: &'static [&'static str],
+    /// Absolute paths.
+    pub macos: &'static [&'static str],
+    /// Absolute paths (Debian/Ubuntu, Arch and Fedora layouts).
+    pub linux: &'static [&'static str],
 }
 
-/// Best-effort read of one system font file into `fonts` under `name`, with
-/// the given TTC index (0 for a plain `.ttf`). Returns `Some(name)` on
-/// success so the caller can splice it into a family list. Any I/O or parse
-/// failure is silent — a missing fallback is not a crash.
-///
-/// THM-1: the bytes are parsed here with `skrifa` — the parser epaint uses —
-/// before egui sees them. epaint's `FontFace::new` **panics** on a file it
-/// cannot parse (`Error parsing … TTF/OTF font file`), and it does so at
-/// startup, so one truncated or replaced system font would stop the app from
-/// opening at all.
-fn try_register(
-    fonts: &mut FontDefinitions,
-    name: &str,
-    path: &Path,
-    ttc_index: u32,
-) -> Option<String> {
-    let data = read_font(path, ttc_index)?;
-    fonts.font_data.insert(name.to_owned(), Arc::new(data));
-    Some(name.to_owned())
+/// The fallback table, in priority order (earlier rows win a code point two
+/// rows both map). Face index 0 of a `.ttc` is used throughout.
+pub const SYSTEM_FALLBACKS: &[SystemFallback] = &[
+    SystemFallback {
+        slot: "SysSymbol",
+        purpose: "arrows, box-drawing, math, misc symbols, dingbats",
+        windows: &["seguisym.ttf"],
+        macos: &["/System/Library/Fonts/Apple Symbols.ttf"],
+        linux: &[
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        ],
+    },
+    SystemFallback {
+        slot: "SysEmoji",
+        purpose: "emoji newer than egui's built-in NotoEmoji (monochrome outlines only)",
+        // Segoe UI Emoji: COLR over monochrome glyf — epaint draws the glyf.
+        windows: &["seguiemj.ttf"],
+        // Apple Color Emoji is sbix (bitmaps only) — nothing epaint can draw.
+        macos: &[],
+        // Monochrome Noto Emoji; Noto *Color* Emoji is CBDT bitmaps — skipped.
+        linux: &[
+            "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+            "/usr/share/fonts/noto/NotoEmoji-Regular.ttf",
+            "/usr/share/fonts/google-noto-emoji/NotoEmoji-Regular.ttf",
+        ],
+    },
+    SystemFallback {
+        slot: "SysCjkJp",
+        purpose: "CJK: Japanese kana + kanji, CJK punctuation",
+        windows: &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"],
+        macos: &[
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ],
+        // Первое найденное CJK-семейство покрывает и японский, и китайский.
+        // Пакеты: fonts-noto-cjk, fonts-wqy-microhei/zenhei, fonts-vlgothic,
+        // fonts-ipafont-gothic, fonts-sazanami-gothic, fonts-arphic-uming.
+        linux: &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
+            "/usr/share/fonts/vlgothic/VL-Gothic-Regular.ttf",
+            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+            "/usr/share/fonts/truetype/sazanami/sazanami-gothic.ttf",
+            "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+            "/usr/share/fonts/arphic/uming.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+        ],
+    },
+    SystemFallback {
+        slot: "SysCjkSc",
+        purpose: "CJK: Simplified Chinese ideographs beyond the Japanese face",
+        windows: &["msyh.ttc", "simsun.ttc"],
+        macos: &["/System/Library/Fonts/PingFang.ttc"],
+        linux: &[],
+    },
+    SystemFallback {
+        slot: "SysHangul",
+        purpose: "Korean Hangul",
+        windows: &["malgun.ttf"],
+        macos: &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
+        // Noto Sans CJK (SysCjkJp) already carries Hangul.
+        linux: &[
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+            "/usr/share/fonts/nanum/NanumGothic.ttf",
+        ],
+    },
+    SystemFallback {
+        slot: "SysHebrew",
+        purpose: "Hebrew",
+        windows: &["segoeui.ttf", "arial.ttf"],
+        macos: &["/System/Library/Fonts/ArialHB.ttc"],
+        linux: &[
+            "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+    },
+    SystemFallback {
+        slot: "SysIndic",
+        purpose: "Devanagari and other Indic scripts",
+        windows: &["Nirmala.ttc", "Nirmala.ttf", "mangal.ttf"],
+        macos: &["/System/Library/Fonts/Kohinoor.ttc"],
+        linux: &[
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        ],
+    },
+    SystemFallback {
+        slot: "SysThai",
+        purpose: "Thai",
+        windows: &["LeelawUI.ttf", "tahoma.ttf"],
+        macos: &["/System/Library/Fonts/Thonburi.ttc"],
+        linux: &[
+            "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+        ],
+    },
+];
+
+impl SystemFallback {
+    /// Candidate paths for the OS we run on, in probe order.
+    pub fn candidates(&self) -> Vec<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            let dir = windows_fonts_dir();
+            self.windows.iter().map(|f| dir.join(f)).collect()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.macos.iter().map(PathBuf::from).collect()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            self.linux.iter().map(PathBuf::from).collect()
+        }
+    }
 }
 
 /// Whether epaint will accept `bytes` as face `index`: the same
@@ -142,68 +277,19 @@ fn is_parsable_font(bytes: &[u8], index: u32) -> bool {
 /// `%SystemRoot%\Fonts` (THM-2): Windows is not always on `C:`. Falls back to
 /// `%WINDIR%`, then to `C:\Windows`.
 #[cfg(target_os = "windows")]
-fn windows_fonts_dir() -> std::path::PathBuf {
+fn windows_fonts_dir() -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .filter(|r| !r.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("C:/Windows"));
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:/Windows"));
     root.join("Fonts")
 }
 
-/// Probe standard system font paths for symbol and emoji coverage. CJK is
-/// not here: it joins later, after these, from [`spawn_cjk_fallback`].
-fn load_system_fallbacks(fonts: &mut FontDefinitions) -> SystemFallbacks {
-    let mut prop_tail: Vec<String> = Vec::new();
-    let mut mono_tail: Vec<String> = Vec::new();
-
-    #[cfg(target_os = "windows")]
-    {
-        let win_fonts = windows_fonts_dir();
-        // Segoe UI Symbol — arrows, box-drawing, mathematical, misc symbols.
-        if let Some(n) = try_register(fonts, "SysSymbol", &win_fonts.join("seguisym.ttf"), 0) {
-            prop_tail.push(n.clone());
-            mono_tail.push(n);
-        }
-        // Segoe UI Emoji — colour emoji glyphs (falls back to monochrome
-        // outlines under egui, but shapes render).
-        if let Some(n) = try_register(fonts, "SysEmoji", &win_fonts.join("seguiemj.ttf"), 0) {
-            prop_tail.push(n.clone());
-            mono_tail.push(n);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let sys = Path::new("/System/Library/Fonts");
-        if let Some(n) = try_register(fonts, "SysEmoji", &sys.join("Apple Color Emoji.ttc"), 0) {
-            prop_tail.push(n.clone());
-            mono_tail.push(n);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // Порядок: symbols (мало) → emoji (мало); CJK — позже и в фоне
-        // ([`spawn_cjk_fallback`]). Каждая пара — «внутренний slot-name,
-        // абсолютный путь». Пропуски — молчаливые: отсутствие пакета не
-        // ошибка.
-        for (name, path) in [
-            ("SysSymbol", "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"),
-            ("SysEmoji", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
-        ] {
-            if let Some(n) = try_register(fonts, name, Path::new(path), 0) {
-                prop_tail.push(n.clone());
-                mono_tail.push(n);
-            }
-        }
-    }
-
-    SystemFallbacks { prop_tail, mono_tail }
-}
-
-/// Прочитать `path` и проверить лицо `ttc_index` тем же парсером, что у
-/// epaint (THM-1). `None` — файла нет или он не шрифт.
+/// Read `path` and check face `ttc_index` with the parser epaint uses
+/// (THM-1): epaint's `FontFace::new` **panics** on a file it cannot parse,
+/// so one truncated or replaced system font would otherwise crash the app.
+/// `None` — no such file, or not a font.
 fn read_font(path: &Path, ttc_index: u32) -> Option<FontData> {
     let bytes = std::fs::read(path).ok()?;
     if !is_parsable_font(&bytes, ttc_index) {
@@ -214,106 +300,69 @@ fn read_font(path: &Path, ttc_index: u32) -> Option<FontData> {
     Some(data)
 }
 
-/// CJK-хвост: `(slot-name, данные)` в порядке приоритета. Большие файлы
-/// (Yu Gothic ≈ 14 МБ, YaHei ≈ 20 МБ) — поэтому читаются не на старте, а в
-/// [`spawn_cjk_fallback`] (THM-2).
-fn load_cjk_fallbacks() -> Vec<(&'static str, FontData)> {
-    let mut out: Vec<(&'static str, FontData)> = Vec::new();
+/// Resolve rows `(slot, candidates)` to faces: per row, the first candidate
+/// that reads and parses; rows with none are dropped. Output keeps row order.
+fn load_rows<I>(rows: I) -> Vec<(&'static str, FontData)>
+where
+    I: IntoIterator<Item = (&'static str, Vec<PathBuf>)>,
+{
+    rows.into_iter()
+        .filter_map(|(slot, paths)| {
+            paths.iter().find_map(|p| read_font(p, 0)).map(|data| (slot, data))
+        })
+        .collect()
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        let win_fonts = windows_fonts_dir();
-        // Yu Gothic Medium (index 0 of the TTC) — Japanese kana + kanji,
-        // covers the CJK box-drawing / punctuation blocks Noto Latin lacks.
-        if let Some(d) = read_font(&win_fonts.join("YuGothM.ttc"), 0) {
-            out.push(("SysCjkJp", d));
-        }
-        // Microsoft YaHei (index 0) — Simplified Chinese; broadens CJK
-        // coverage beyond what YuGothic ships.
-        if let Some(d) = read_font(&win_fonts.join("msyh.ttc"), 0) {
-            out.push(("SysCjkSc", d));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let sys = Path::new("/System/Library/Fonts");
-        if let Some(d) = read_font(&sys.join("ヒラギノ角ゴシック W3.ttc"), 0)
-            .or_else(|| read_font(&sys.join("Hiragino Sans GB.ttc"), 0))
-        {
-            out.push(("SysCjkJp", d));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // CJK-семейства: первое найденное побеждает, чтобы не тащить в
-        // память несколько 15-мегабайтных `.ttc`.
-        //
-        // Список — с наиболее популярных пакетов Debian/Ubuntu, Arch
-        // и Fedora: `fonts-noto-cjk`, `fonts-wqy-microhei`,
-        // `fonts-wqy-zenhei`, `fonts-vlgothic`, `fonts-ipafont-gothic`,
-        // `fonts-sazanami-gothic`, `fonts-arphic-uming`.
-        const LINUX_CJK: &[&str] = &[
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf",
-            "/usr/share/fonts/vlgothic/VL-Gothic-Regular.ttf",
-            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-            "/usr/share/fonts/truetype/sazanami/sazanami-gothic.ttf",
-            "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-            "/usr/share/fonts/arphic/uming.ttc",
-            "/usr/share/fonts/truetype/arphic/uming.ttc",
-        ];
-        for path in LINUX_CJK {
-            if let Some(d) = read_font(Path::new(path), 0) {
-                out.push(("SysCjk", d));
-                // Одного CJK-семейства достаточно; следующие только
-                // раздувают RAM без пользы для покрытия.
-                break;
-            }
-        }
-    }
-
-    // Bundled-cjk (feature-gated): в самый хвост, чтобы system-fonts из
-    // probe выше — при их наличии — всегда побеждали (у них качество лучше,
-    // версии свежее, subset шире).
+/// Every system fallback this host has, in [`SYSTEM_FALLBACKS`] order, then
+/// the `bundled-cjk` face (if built with it). Blocking file I/O — tens of MB
+/// on a CJK-capable Windows — so it runs in [`spawn_fallback_fonts`].
+pub fn load_system_fallbacks() -> Vec<(&'static str, FontData)> {
+    #[allow(unused_mut)]
+    let mut out = load_rows(SYSTEM_FALLBACKS.iter().map(|row| (row.slot, row.candidates())));
+    // Bundled-cjk: в самый хвост, чтобы системные шрифты при их наличии
+    // побеждали (качество лучше, версии свежее, subset шире).
     #[cfg(feature = "bundled-cjk")]
     out.push(("BundledCjk", FontData::from_static(CJK_BUNDLED)));
-
     out
 }
 
-/// Подгрузить CJK-хвост в фоне и добавить его в `ctx`, когда прочитан
-/// (THM-2: десятки мегабайт системных `.ttc` на старте каждого запуска).
+/// Append `faces` to the tails of `Proportional` and `Monospace` (box-drawing
+/// in the listing and console glyphs live in Monospace too), in order.
 ///
-/// Зовётся после [`install`] (и после `egui_material_icons::initialize`):
-/// лица встают в конец `Proportional` и `Monospace` — за Noto, системными
-/// symbol/emoji и иконками. `Context::add_font` пересобирает шрифты в начале
-/// следующего прохода, так что разложенный до этого текст с CJK
-/// переразмечается, а не остаётся квадратиками. До прихода шрифтов CJK
-/// рисуется заменителем — это первые кадры старта.
-pub fn spawn_cjk_fallback(ctx: &egui::Context) -> std::io::Result<std::thread::JoinHandle<()>> {
+/// All inserts are queued back to back and egui applies its queue at the start
+/// of the next pass, rebuilding the font set once. (`add_font` takes the
+/// context lock per call, so a pass that starts in the middle of the burst
+/// sees part of it and the rest lands one pass later — same order, one extra
+/// rebuild; harmless.) Names already registered are skipped by egui.
+fn add_fallbacks(ctx: &egui::Context, faces: Vec<(&'static str, FontData)>) {
+    for (name, data) in faces {
+        ctx.add_font(FontInsert::new(
+            name,
+            data,
+            [FontFamily::Proportional, FontFamily::Monospace]
+                .into_iter()
+                .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
+                .collect(),
+        ));
+    }
+}
+
+/// Read the system fallbacks on a background thread and append them to the
+/// family tails when ready, with a single repaint (THM-2). Call after
+/// [`install`] and `egui_material_icons::initialize`, and after the repaint
+/// callback is set, so the finished load wakes the event loop.
+///
+/// Text laid out with a missing script before the faces arrive is re-laid
+/// out on the rebuild — the first frames show replacement boxes, never a
+/// stall. A thread that fails to start just means no system fallbacks.
+pub fn spawn_fallback_fonts(ctx: &egui::Context) -> std::io::Result<std::thread::JoinHandle<()>> {
     let ctx = ctx.clone();
-    std::thread::Builder::new().name("vectre-cjk-fonts".to_owned()).spawn(move || {
-        let fonts = load_cjk_fallbacks();
-        if fonts.is_empty() {
+    std::thread::Builder::new().name("vectre-fallback-fonts".to_owned()).spawn(move || {
+        let faces = load_system_fallbacks();
+        if faces.is_empty() {
             return;
         }
-        for (name, data) in fonts {
-            ctx.add_font(FontInsert::new(
-                name,
-                data,
-                [FontFamily::Proportional, FontFamily::Monospace]
-                    .into_iter()
-                    .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
-                    .collect(),
-            ));
-        }
+        add_fallbacks(&ctx, faces);
         ctx.request_repaint();
     })
 }
@@ -321,88 +370,188 @@ pub fn spawn_cjk_fallback(ctx: &egui::Context) -> std::io::Result<std::thread::J
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
-    fn definitions_with_noto() -> FontDefinitions {
-        let mut fonts = FontDefinitions::default();
-        fonts.font_data.insert("NotoSans".to_owned(), Arc::new(FontData::from_static(NOTO_SANS)));
-        fonts
-            .font_data
-            .insert("NotoSansArabic".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_ARABIC)));
-        fonts
-            .font_data
-            .insert("NotoSansMono".to_owned(), Arc::new(FontData::from_static(NOTO_SANS_MONO)));
-        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
-        prop.insert(0, "NotoSansArabic".to_owned());
-        prop.insert(0, "NotoSans".to_owned());
-        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
-        mono.insert(0, "NotoSansMono".to_owned());
-        fonts
+    fn run_pass(ctx: &egui::Context) {
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+    }
+
+    fn family(ctx: &egui::Context, family: FontFamily) -> Vec<String> {
+        ctx.fonts(|f| f.definitions().families[&family].clone())
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vect-theme-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn noto_is_proportional_and_monospace_primary() {
-        let fonts = definitions_with_noto();
+        let fonts = embedded_definitions();
         let prop = &fonts.families[&FontFamily::Proportional];
-        assert_eq!(prop[0], "NotoSans");
-        assert_eq!(prop[1], "NotoSansArabic");
+        assert_eq!(prop[..2], ["NotoSans", "NotoSansArabic"]);
+        // egui's built-ins stay as the tail, emoji included.
+        assert!(prop.iter().any(|n| n == "NotoEmoji-Regular"), "{prop:?}");
         let mono = &fonts.families[&FontFamily::Monospace];
         assert_eq!(mono[0], "NotoSansMono");
     }
 
-    /// THM-1: a system "font" that epaint cannot parse is skipped, not
-    /// handed to egui (where `set_fonts` would panic at startup).
+    /// THM-2: startup installs embedded faces only — no system slot is in
+    /// the definitions before the background load.
     #[test]
-    fn an_unparsable_font_file_is_skipped_and_a_valid_one_registered() {
-        let dir = std::env::temp_dir().join(format!("vect-theme-fonts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let junk = dir.join("junk.ttf");
+    fn install_registers_no_system_face() {
+        let fonts = embedded_definitions();
+        for row in SYSTEM_FALLBACKS {
+            assert!(!fonts.font_data.contains_key(row.slot), "{} at startup", row.slot);
+        }
+        assert!(fonts.font_data.values().all(|d| matches!(d.font, std::borrow::Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn fallback_table_is_well_formed() {
+        let builtin = embedded_definitions();
+        let mut slots = HashSet::new();
+        for row in SYSTEM_FALLBACKS {
+            assert!(slots.insert(row.slot), "duplicate slot {}", row.slot);
+            assert!(!builtin.font_data.contains_key(row.slot), "{} shadows a built-in", row.slot);
+            assert!(!row.windows.is_empty(), "{}: no Windows candidate", row.slot);
+            for p in row.macos.iter().chain(row.linux) {
+                assert!(p.starts_with('/'), "{}: {p} is not absolute", row.slot);
+            }
+            for f in row.windows {
+                assert!(!f.contains(['/', '\\']), "{}: {f} is not a bare file name", row.slot);
+            }
+        }
+        // The scripts the table promises.
+        for slot in ["SysSymbol", "SysEmoji", "SysCjkJp", "SysHebrew", "SysIndic", "SysThai"] {
+            assert!(slots.contains(slot), "{slot} missing");
+        }
+        // Symbols before emoji before CJK (old behaviour kept).
+        let pos = |s: &str| SYSTEM_FALLBACKS.iter().position(|r| r.slot == s).unwrap();
+        assert!(pos("SysSymbol") < pos("SysEmoji") && pos("SysEmoji") < pos("SysCjkJp"));
+    }
+
+    /// Missing and unparsable candidates are skipped without panicking; the
+    /// first good candidate of a row wins; row order is kept; a row with
+    /// nothing usable is dropped.
+    #[test]
+    fn loader_skips_bad_candidates_and_keeps_row_order() {
+        let dir = TempDir::new("fallback-rows");
+        let junk = dir.0.join("junk.ttf");
         std::fs::write(&junk, b"<html>this is not a font file</html>").unwrap();
-        let good = dir.join("good.ttf");
+        let sans = dir.0.join("sans.ttf");
+        std::fs::write(&sans, NOTO_SANS).unwrap();
+        let mono = dir.0.join("mono.ttf");
+        std::fs::write(&mono, NOTO_SANS_MONO).unwrap();
+        let missing = dir.0.join("missing.ttf");
+
+        let got = load_rows([
+            ("B", vec![missing.clone(), junk.clone(), mono.clone(), sans.clone()]),
+            ("Nothing", vec![missing.clone(), junk.clone()]),
+            ("Empty", vec![]),
+            ("A", vec![sans.clone()]),
+        ]);
+        let names: Vec<&str> = got.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["B", "A"]);
+        assert_eq!(&*got[0].1.font, NOTO_SANS_MONO, "first parsable candidate wins");
+        assert_eq!(&*got[1].1.font, NOTO_SANS);
+    }
+
+    /// THM-1: a valid font asked for a TTC face it does not have is refused.
+    #[test]
+    fn a_missing_ttc_face_is_refused() {
+        let dir = TempDir::new("ttc-index");
+        let good = dir.0.join("good.ttf");
         std::fs::write(&good, NOTO_SANS).unwrap();
-
-        let mut fonts = definitions_with_noto();
-        assert_eq!(try_register(&mut fonts, "Junk", &junk, 0), None);
-        assert!(!fonts.font_data.contains_key("Junk"));
-        // A valid .ttf asked for a TTC face it does not have — also refused.
-        assert_eq!(try_register(&mut fonts, "BadIndex", &good, 7), None);
-        assert_eq!(try_register(&mut fonts, "Good", &good, 0).as_deref(), Some("Good"));
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("Good".to_owned());
-
-        // egui accepts what was registered without panicking.
-        let ctx = egui::Context::default();
-        ctx.set_fonts(fonts);
-        let mut out = ctx.run_ui(Default::default(), |_| {});
-        out.textures_delta.clear();
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_font(&good, 7).is_none());
+        assert!(read_font(&good, 0).is_some());
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_fonts_dir_ends_in_fonts() {
+    fn windows_candidates_live_in_the_fonts_dir() {
         assert!(windows_fonts_dir().ends_with("Fonts"));
+        for row in SYSTEM_FALLBACKS {
+            for p in row.candidates() {
+                assert!(p.parent().unwrap().ends_with("Fonts"), "{p:?}");
+            }
+        }
     }
 
-    /// THM-2: `install` does not read the CJK collections; the background
-    /// load adds them to the end of both families on the next pass.
+    /// Order after the whole startup sequence: Noto, Arabic, egui built-ins,
+    /// icons (stand-in `Icons`), then the loaded fallbacks in table order.
     #[test]
-    fn cjk_joins_the_family_tails_after_the_background_load() {
+    fn fallbacks_join_after_builtins_and_icons_in_order() {
+        let dir = TempDir::new("fallback-order");
+        let sans = dir.0.join("sans.ttf");
+        std::fs::write(&sans, NOTO_SANS).unwrap();
+
         let ctx = egui::Context::default();
         install(&ctx);
-        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
-        let names = |ctx: &egui::Context, family: FontFamily| {
-            ctx.fonts(|f| f.definitions().families[&family].clone())
-        };
-        let before = names(&ctx, FontFamily::Proportional);
-        assert!(!before.iter().any(|n| n.starts_with("SysCjk")), "{before:?}");
+        add_fallbacks(&ctx, vec![("Icons", FontData::from_static(NOTO_SANS_MONO))]);
+        run_pass(&ctx);
+        let faces = load_rows([
+            ("SysOne", vec![sans.clone()]),
+            ("SysMissing", vec![dir.0.join("nope.ttf")]),
+            ("SysTwo", vec![sans.clone()]),
+        ]);
+        add_fallbacks(&ctx, faces);
+        run_pass(&ctx);
 
-        let expected: Vec<&str> = load_cjk_fallbacks().into_iter().map(|(n, _)| n).collect();
-        spawn_cjk_fallback(&ctx).expect("spawn").join().expect("no panic");
-        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            let after = names(&ctx, family.clone());
+        let prop = family(&ctx, FontFamily::Proportional);
+        assert_eq!(
+            prop,
+            [
+                "NotoSans",
+                "NotoSansArabic",
+                "Ubuntu-Light",
+                "NotoEmoji-Regular",
+                "emoji-icon-font",
+                "Icons",
+                "SysOne",
+                "SysTwo"
+            ]
+        );
+        let mono = family(&ctx, FontFamily::Monospace);
+        assert_eq!(mono[0], "NotoSansMono");
+        assert_eq!(mono[mono.len() - 3..], ["Icons", "SysOne", "SysTwo"]);
+    }
+
+    /// The real loader on this host: whatever it finds lands at the end of
+    /// both families, in table order, and the pass after it does not panic.
+    #[test]
+    fn background_load_appends_system_faces_in_table_order() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        run_pass(&ctx);
+        let before = family(&ctx, FontFamily::Proportional);
+        assert!(!before.iter().any(|n| n.starts_with("Sys")), "{before:?}");
+
+        let expected: Vec<&str> = load_system_fallbacks().into_iter().map(|(n, _)| n).collect();
+        let table: Vec<&str> = SYSTEM_FALLBACKS.iter().map(|r| r.slot).collect();
+        let mut in_table = expected.iter().filter(|n| table.contains(n));
+        assert!(table.iter().filter(|s| expected.contains(s)).all(|s| in_table.next() == Some(s)));
+
+        spawn_fallback_fonts(&ctx).expect("spawn").join().expect("no panic");
+        ctx.run_ui(Default::default(), |ui| {
+            ui.label("カタカナ 汉字 한글 עברית देवनागरी ไทย ⇒ ┼ 😀 🦀");
+        })
+        .textures_delta
+        .clear();
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            let after = family(&ctx, fam.clone());
             let tail: Vec<&str> =
                 after[after.len() - expected.len()..].iter().map(String::as_str).collect();
-            assert_eq!(tail, expected, "{family:?}: {after:?}");
+            assert_eq!(tail, expected, "{fam:?}: {after:?}");
         }
     }
 
@@ -411,5 +560,6 @@ mod tests {
         let ctx = egui::Context::default();
         install(&ctx);
         install(&ctx);
+        run_pass(&ctx);
     }
 }
