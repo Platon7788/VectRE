@@ -3,3 +3,5 @@ corpus/
 artifacts/
 coverage/
 Cargo.lock
+# Seeds are committed despite the root *.dmp rule (see minidump_test).
+!seeds/minidump_open/*.dmp
