@@ -57,7 +57,9 @@ fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
             "{unc}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
         )
     );
-    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    // Отказ по тексту пути — мгновенный; SMB-рукопожатие с NTLM заняло бы
+    // секунды. Предел с запасом на нагруженную машину (200 мс флапали).
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     for bad in [r"\\.\pipe\vectre-nope", r"\\?\UNC\localhost\c$\x.exe", "//localhost/c$/x.exe"] {
         let e = ws.open(Path::new(bad)).unwrap_err().to_string();
         assert!(e.contains("сетевые пути и устройства не открываются"), "{bad}: {e}");
@@ -69,7 +71,7 @@ fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
         let ws = Workspace::new();
         let _ = tx.send(ws.open(Path::new("CON")).map(|(id, _)| id).map_err(|e| e.to_string()));
     });
-    let con = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("open(CON) hangs");
+    let con = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("open(CON) hangs");
     let e = con.expect_err("CON opened as an image");
     assert!(e.contains("сетевые пути и устройства не открываются"), "{e}");
 
@@ -374,7 +376,7 @@ async fn a_dropped_read_still_records_what_it_reexecuted() {
             break;
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < std::time::Duration::from_secs(120),
             "the dropped read's recomputation never reached the ledger: {since:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -289,6 +289,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Предел ожидания в тестах писателя — страховка от зависания, не
+    /// мера скорости: под нагрузкой (параллельные гейты) секундные
+    /// пределы давали ложные падения. Ожидания кончаются по событию.
+    const BOUND: Duration = Duration::from_secs(120);
+
     fn tmp_project(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "vect-ui-writer-{tag}-{}-{}.vectre",
@@ -320,7 +325,7 @@ mod tests {
         for t in threads {
             assert!(t.join().expect("thread").is_ok(), "no call fails on the redb lock");
         }
-        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(writer.shutdown(BOUND));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -331,12 +336,12 @@ mod tests {
         let h = writer.handle();
         h.call(path.clone(), |p| p.images()).expect("read");
         // Писатель отпускает файл сразу после пачки (ответ уходит чуть
-        // раньше): «другой процесс» открывает его сам, подождав не больше
-        // одного `HOLD_MAX`.
-        let other = open_with_retry(&path, Project::open, HOLD_MAX * 4);
+        // раньше): «другой процесс» открывает его сам, повторяя, пока
+        // писатель не отпустит (держи он файл в простое — предел истечёт).
+        let other = open_with_retry(&path, Project::open, BOUND);
         assert!(other.is_ok(), "the writer must not hold the lock while idle");
         drop(other);
-        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(writer.shutdown(BOUND));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -353,7 +358,7 @@ mod tests {
         let got = h.call(path.clone(), |p| p.images().map(|v| v.len()));
         release.join().expect("release");
         assert_eq!(got, Ok(0), "the call waits for the other holder instead of failing");
-        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(writer.shutdown(BOUND));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -372,7 +377,7 @@ mod tests {
                 }
             });
         }
-        assert!(writer.shutdown(Duration::from_secs(10)));
+        assert!(writer.shutdown(BOUND));
         assert_eq!(done.load(Ordering::Relaxed), 20, "queued writes are not lost at exit");
         assert!(!h.submit(|_| {}), "a stopped writer refuses new work");
         let _ = std::fs::remove_file(&path);
@@ -396,7 +401,7 @@ mod tests {
         h.submit(synced.clone());
         h.call(path.clone(), |p| p.user_functions()).expect("read");
         // Пачка закончилась — ждём, пока писатель отпустит файл.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + BOUND;
         while !h.is_own_echo(&path) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -415,12 +420,12 @@ mod tests {
         assert!(!h.is_own_echo(&path), "the foreign change is still pending a reload");
         // Reload перечитал проект — дальше снова узнаём своё эхо.
         h.submit(synced);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + BOUND;
         while !h.is_own_echo(&path) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(h.is_own_echo(&path), "after the reload our own batches are echo again");
-        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(writer.shutdown(BOUND));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -431,7 +436,7 @@ mod tests {
         let h = writer.handle();
         h.submit(|_| panic!("boom"));
         assert!(h.call(path.clone(), |p| p.images()).is_ok());
-        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(writer.shutdown(BOUND));
         let _ = std::fs::remove_file(&path);
     }
 }

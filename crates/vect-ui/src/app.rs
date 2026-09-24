@@ -7193,14 +7193,16 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         });
         app.queue_open(PathBuf::from("no-such-vect-ui-app-open.exe"));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && app.toasts.is_empty() {
+        // Предел — страховка от зависания, не мера скорости (под нагрузкой
+        // 2 с не хватало). `wake` пул зовёт *после* отправки ответа, так что
+        // ждём и его, а не проверяем счётчик сразу после тоста.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while app.toasts.is_empty() || wakes.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "no OpenFailed toast / wake from the worker");
             app.poll_worker();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(!app.toasts.is_empty(), "OpenFailed surfaces as toast");
         assert!(app.error.is_none(), "no sticky error banner");
-        assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
     }
 
     fn scratch_tab(name: &str) -> crate::view::ImageTab {

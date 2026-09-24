@@ -960,9 +960,12 @@ impl Worker {
         self.opened.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&image_id)
     }
 
+    /// Блокирующее ожидание ответа (тесты): спим на канале, а не опросом
+    /// со `sleep` — под нагрузкой опрос с коротким пределом давал ложные
+    /// падения. `None` — предел истёк или пул закрыт.
     #[cfg(test)]
-    pub fn try_recv(&self) -> Option<Msg> {
-        self.try_recv_tagged().map(|(_, msg)| msg)
+    pub fn recv_tagged_within(&self, bound: Duration) -> Option<(u64, Msg)> {
+        self.msgs.recv_timeout(bound).ok()
     }
 
     /// Ответ вместе с эпохой задания, которое его породило.
@@ -3628,7 +3631,7 @@ mod tests {
     use crate::line_build::code_text;
     use egui_listing::{LinkTarget, SymbolId, TokenClass};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -3701,13 +3704,12 @@ mod tests {
     }
 
     /// First message that is not `Progress` and satisfies `want`.
-    fn recv_until(worker: &Worker, timeout: Duration, want: impl Fn(&Msg) -> bool) -> Option<Msg> {
-        let deadline = Instant::now() + timeout;
+    fn recv_until(worker: &Worker, want: impl Fn(&Msg) -> bool) -> Option<Msg> {
+        let deadline = Instant::now() + REPLY_BOUND;
         loop {
-            match recv_timeout(worker, deadline.saturating_duration_since(Instant::now())) {
-                Some(msg) if want(&msg) => return Some(msg),
-                Some(_) => continue,
-                None => return None,
+            let (_, msg) = recv_tagged(worker, deadline)?;
+            if want(&msg) {
+                return Some(msg);
             }
         }
     }
@@ -3731,14 +3733,12 @@ mod tests {
             overlay: BTreeMap::new(),
             project: None,
         });
-        recv_until(&worker, Duration::from_secs(30), |m| matches!(m, Msg::Functions { .. }))
-            .expect("functions");
+        recv_until(&worker, |m| matches!(m, Msg::Functions { .. })).expect("functions");
         assert!(worker.is_open(id), "LoadFunctions keeps the image open for snapshots and chunks");
 
         worker.send(Job::CloseImage { image_id: id });
         let closed =
-            recv_until(&worker, Duration::from_secs(10), |m| matches!(m, Msg::ImageClosed { .. }))
-                .expect("ImageClosed");
+            recv_until(&worker, |m| matches!(m, Msg::ImageClosed { .. })).expect("ImageClosed");
         assert!(matches!(closed, Msg::ImageClosed { image_id } if image_id == id));
         assert!(!worker.is_open(id), "the slot (salsa db + image) is released");
 
@@ -3749,7 +3749,7 @@ mod tests {
             comments: Arc::new(BTreeMap::new()),
             generation: 0,
         });
-        let reply = recv_timeout(&worker, Duration::from_secs(10)).expect("chunk reply");
+        let reply = recv_reply(&worker).expect("chunk reply");
         assert!(
             matches!(&reply, Msg::ListingChunkFailed { err, .. } if err == "image is not loaded"),
             "a closed image answers like one never opened"
@@ -3822,12 +3822,11 @@ mod tests {
             project: None,
         };
         let next = |epoch: u64, want: &dyn Fn(&Msg) -> bool| -> Msg {
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let deadline = Instant::now() + REPLY_BOUND;
             loop {
-                match worker.try_recv_tagged() {
+                match recv_tagged(&worker, deadline) {
                     Some((e, msg)) if e == epoch && want(&msg) => return msg,
                     Some(_) => {}
-                    None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
                     None => panic!("no reply for epoch {epoch}"),
                 }
             }
@@ -3998,9 +3997,7 @@ mod tests {
         let worker = Worker::spawn(|| {});
         let done = |op: ProjectFileOp| {
             worker.send(Job::ProjectFile { op: op.clone() });
-            match recv_until(&worker, Duration::from_secs(10), |m| {
-                matches!(m, Msg::ProjectFileDone { .. })
-            }) {
+            match recv_until(&worker, |m| matches!(m, Msg::ProjectFileDone { .. })) {
                 Some(Msg::ProjectFileDone { op: got, result }) => {
                     assert_eq!(got, op);
                     result
@@ -4018,29 +4015,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn recv_timeout(worker: &Worker, timeout: Duration) -> Option<Msg> {
-        let deadline = Instant::now() + timeout;
+    /// Предел ожидания ответа пула в тестах. Не мера скорости: только
+    /// страховка от зависания. Под полной загрузкой машины (параллельные
+    /// `cargo test` + release-гейты) ответ на создание `.vectre` занимал
+    /// больше прежних 10 с — отсюда щедрый общий предел вместо
+    /// подобранного на глаз для каждого вызова.
+    const REPLY_BOUND: Duration = Duration::from_secs(600);
+
+    /// Следующий ответ с эпохой, блокирующим ожиданием на канале.
+    fn recv_tagged(worker: &Worker, deadline: Instant) -> Option<(u64, Msg)> {
+        worker.recv_tagged_within(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Первый ответ, не являющийся промежуточным (см. ниже).
+    fn recv_reply(worker: &Worker) -> Option<Msg> {
+        let deadline = Instant::now() + REPLY_BOUND;
         loop {
-            if let Some(msg) = worker.try_recv() {
-                // `Progress` — heartbeat полосы; `FunctionsPartial` —
-                // промежуточные пачки строк во время naming'а (после
-                // понижения `PARTIAL_EVERY` до 64 они прилетают на любом
-                // тестовом бинаре с 64+ функциями до финального
-                // `Msg::Functions`); `Opened` — D3-маркер, что слот в
-                // карте воркера (шлётся до финального `Msg::Functions`).
-                // Тесту важен финальный ответ.
-                if matches!(
-                    msg,
-                    Msg::Progress { .. } | Msg::FunctionsPartial { .. } | Msg::Opened { .. }
-                ) {
-                    continue;
-                }
-                return Some(msg);
+            let (_, msg) = recv_tagged(worker, deadline)?;
+            // `Progress` — heartbeat полосы; `FunctionsPartial` —
+            // промежуточные пачки строк во время naming'а (после
+            // понижения `PARTIAL_EVERY` до 64 они прилетают на любом
+            // тестовом бинаре с 64+ функциями до финального
+            // `Msg::Functions`); `Opened` — D3-маркер, что слот в
+            // карте воркера (шлётся до финального `Msg::Functions`).
+            // Тесту важен финальный ответ.
+            if matches!(
+                msg,
+                Msg::Progress { .. } | Msg::FunctionsPartial { .. } | Msg::Opened { .. }
+            ) {
+                continue;
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(5));
+            return Some(msg);
         }
     }
 
@@ -4118,9 +4123,7 @@ mod tests {
             overlay: BTreeMap::new(),
             project: None,
         });
-        let Msg::Functions { rows, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
-        else {
+        let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
         };
         let names: Arc<BTreeMap<u64, String>> =
@@ -4136,9 +4139,7 @@ mod tests {
             comments: Arc::new(BTreeMap::new()),
             generation: 0,
         });
-        let Msg::ListingChunk { lines, key: got, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
-        else {
+        let Msg::ListingChunk { lines, key: got, .. } = recv_reply(&worker).expect("chunk") else {
             panic!("ListingChunk");
         };
         assert_eq!(got, key);
@@ -4204,9 +4205,7 @@ mod tests {
             comments: Arc::new(BTreeMap::new()),
             generation: 0,
         });
-        let Msg::ListingChunk { lines, arrows, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("chunk")
-        else {
+        let Msg::ListingChunk { lines, arrows, .. } = recv_reply(&worker).expect("chunk") else {
             panic!("ListingChunk");
         };
         let (start, end) = doc.chunk_range(key).unwrap();
@@ -4249,7 +4248,7 @@ mod tests {
         });
         // lua-x64 has hundreds of functions: `FunctionsPartial` comes first.
         let Some(Msg::Functions { rows, .. }) =
-            recv_until(&worker, Duration::from_secs(120), |m| matches!(m, Msg::Functions { .. }))
+            recv_until(&worker, |m| matches!(m, Msg::Functions { .. }))
         else {
             panic!("LoadFunctions");
         };
@@ -4265,9 +4264,7 @@ mod tests {
             comments: Arc::new(comments),
             generation: 0,
         });
-        let Msg::ListingChunk { lines, arrows, .. } =
-            recv_timeout(&worker, Duration::from_secs(60)).expect("chunk")
-        else {
+        let Msg::ListingChunk { lines, arrows, .. } = recv_reply(&worker).expect("chunk") else {
             panic!("ListingChunk");
         };
 
@@ -4414,12 +4411,10 @@ mod tests {
         };
         let call_at = call_line.address.unwrap();
         worker.send(Job::Xrefs { image_id: SCRATCH_IMAGE_ID, addr: callee, names: names.clone() });
-        let Msg::Xrefs { addr, to, .. } = recv_until(
-            &worker,
-            Duration::from_secs(60),
-            |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == callee),
-        )
-        .expect("xrefs reply") else {
+        let Msg::Xrefs { addr, to, .. } =
+            recv_until(&worker, |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == callee))
+                .expect("xrefs reply")
+        else {
             panic!("Xrefs");
         };
         assert_eq!(addr, callee);
@@ -4430,12 +4425,10 @@ mod tests {
         assert_eq!(from_main.label, format!("main+{:X}", call_at - main.addr).as_str());
 
         worker.send(Job::Xrefs { image_id: SCRATCH_IMAGE_ID, addr: call_at, names: names.clone() });
-        let Msg::Xrefs { from, .. } = recv_until(
-            &worker,
-            Duration::from_secs(60),
-            |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == call_at),
-        )
-        .expect("xrefs reply") else {
+        let Msg::Xrefs { from, .. } =
+            recv_until(&worker, |m| matches!(m, Msg::Xrefs { addr, .. } if *addr == call_at))
+                .expect("xrefs reply")
+        else {
             panic!("Xrefs");
         };
         assert_eq!(from.len(), 1, "one call target: {from:?}");
@@ -4482,7 +4475,7 @@ mod tests {
             comments: Arc::new(BTreeMap::new()),
             generation: 0,
         });
-        let msg = recv_timeout(&worker, Duration::from_secs(5)).expect("reply");
+        let msg = recv_reply(&worker).expect("reply");
         assert!(
             matches!(msg, Msg::ListingChunkFailed { image_id: 77, key: 0x1000, .. }),
             "a chunk failure must not masquerade as a functions failure"
@@ -4530,9 +4523,7 @@ mod tests {
             overlay: BTreeMap::new(),
             project: Some(project.clone()),
         });
-        let Msg::Functions { rows, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
-        else {
+        let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
         };
         assert_eq!(rows.len(), 1, "served from the cache");
@@ -4548,7 +4539,7 @@ mod tests {
             generation: 0,
             open_gen: 0,
         });
-        let msg = recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot reply");
+        let msg = recv_reply(&worker).expect("snapshot reply");
         assert!(
             matches!(msg, Msg::Snapshot { .. }),
             "the image must be open at the worker after a cached load"
@@ -4558,15 +4549,16 @@ mod tests {
 
     #[test]
     fn job_completion_wakes_parked_loop() {
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let count = wakes.clone();
+        // `wake` зовётся *после* отправки ответа (`run_one`): проверка
+        // счётчика сразу после `recv` гонялась с пулом. Ждём сам вызов.
+        let (woke_tx, woke_rx) = mpsc::channel();
         let worker = Worker::spawn(move || {
-            count.fetch_add(1, Ordering::Relaxed);
+            let _ = woke_tx.send(());
         });
         worker.send(Job::Open { path: PathBuf::from("no-such-vect-ui-wake-test.exe") });
-        let msg = recv_timeout(&worker, Duration::from_secs(2)).expect("worker Msg");
+        let msg = recv_reply(&worker).expect("worker Msg");
         assert!(matches!(msg, Msg::OpenFailed { .. }));
-        assert!(wakes.load(Ordering::Relaxed) >= 1, "wake after Msg");
+        assert!(woke_rx.recv_timeout(REPLY_BOUND).is_ok(), "wake after Msg");
     }
 
     #[test]
@@ -4622,9 +4614,7 @@ mod tests {
             overlay: BTreeMap::new(),
             project: None,
         });
-        let Msg::Functions { rows, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
-        else {
+        let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
         };
         let row =
@@ -4641,9 +4631,7 @@ mod tests {
             generation: 0,
             open_gen: 0,
         });
-        let Msg::Snapshot { snap, .. } =
-            recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
-        else {
+        let Msg::Snapshot { snap, .. } = recv_reply(&worker).expect("snapshot") else {
             panic!("Snapshot");
         };
         assert!(
@@ -4669,9 +4657,7 @@ mod tests {
             overlay: BTreeMap::new(),
             project: None,
         });
-        let Msg::Functions { rows, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
-        else {
+        let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
         };
         let busy = rows.iter().find(|r| r.name == "busy").expect("busy");
@@ -4687,9 +4673,7 @@ mod tests {
             generation: 0,
             open_gen: 0,
         });
-        let Msg::Snapshot { snap, .. } =
-            recv_timeout(&worker, Duration::from_secs(60)).expect("snapshot")
-        else {
+        let Msg::Snapshot { snap, .. } = recv_reply(&worker).expect("snapshot") else {
             panic!("Snapshot");
         };
         assert!(
@@ -4722,9 +4706,7 @@ mod tests {
             overlay: BTreeMap::new(),
             project: None,
         });
-        let Msg::Functions { rows, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("functions")
-        else {
+        let Msg::Functions { rows, .. } = recv_reply(&worker).expect("functions") else {
             panic!("LoadFunctions");
         };
         worker.send(Job::Search {
@@ -4736,9 +4718,7 @@ mod tests {
             overlay: BTreeMap::new(),
             names: Arc::new(rows.iter().map(|r| (r.addr, r.name.clone())).collect()),
         });
-        let Msg::Search { hits, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("search")
-        else {
+        let Msg::Search { hits, .. } = recv_reply(&worker).expect("search") else {
             panic!("Search");
         };
         let hit = hits.iter().find(|h| h.preview.contains("hello, world")).expect("string hit");
@@ -4751,9 +4731,7 @@ mod tests {
             overlay: BTreeMap::new(),
             names: Arc::new(BTreeMap::new()),
         });
-        let Msg::Search { hits, .. } =
-            recv_timeout(&worker, Duration::from_secs(30)).expect("hex search")
-        else {
+        let Msg::Search { hits, .. } = recv_reply(&worker).expect("hex search") else {
             panic!("hex Search");
         };
         assert!(hits.iter().any(|h| h.addr == hit.addr), "hex {hits:?} missing {:#x}", hit.addr);
@@ -4802,18 +4780,7 @@ mod tests {
             pdb: None,
         });
         worker.send(Job::Open { path: PathBuf::from("no-such-pool-open.exe") });
-        let mut got = 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while got < 2 && Instant::now() < deadline {
-            if let Some(msg) = worker.try_recv() {
-                if matches!(msg, Msg::Progress { .. }) {
-                    continue;
-                }
-                got += 1;
-            } else {
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
+        let got = (0..2).filter_map(|_| recv_reply(&worker)).count();
         assert_eq!(got, 2, "pool should complete both jobs");
     }
 
@@ -4916,7 +4883,7 @@ mod tests {
             path: path.clone(),
             pdb: Some(path.with_extension("pdb")),
         });
-        match recv_timeout(&worker, Duration::from_secs(20)).expect("catalog") {
+        match recv_reply(&worker).expect("catalog") {
             Msg::Catalog { imports, exports, types, .. } => {
                 assert!(
                     !imports.is_empty() || !exports.is_empty(),
@@ -4994,14 +4961,11 @@ mod tests {
             project: None,
         });
         // Ждём Msg::Functions, чтобы слот был в карте воркера.
-        let _ =
-            recv_until(&worker, Duration::from_secs(60), |m| matches!(m, Msg::Functions { .. }))
-                .expect("functions");
+        let _ = recv_until(&worker, |m| matches!(m, Msg::Functions { .. })).expect("functions");
         worker.send(Job::LoadStrings { image_id: SCRATCH_IMAGE_ID });
-        let msg = recv_until(&worker, Duration::from_secs(60), |m| {
-            matches!(m, Msg::Strings { .. } | Msg::StringsFailed { .. })
-        })
-        .expect("strings");
+        let msg =
+            recv_until(&worker, |m| matches!(m, Msg::Strings { .. } | Msg::StringsFailed { .. }))
+                .expect("strings");
         let Msg::Strings { rows, .. } = msg else {
             panic!("StringsFailed вместо Strings");
         };
@@ -5275,10 +5239,7 @@ mod tests {
             project: None,
         });
         let Msg::Functions { rows, .. } =
-            recv_until(&worker_sample, Duration::from_secs(120), |m| {
-                matches!(m, Msg::Functions { .. })
-            })
-            .expect("functions")
+            recv_until(&worker_sample, |m| matches!(m, Msg::Functions { .. })).expect("functions")
         else {
             panic!("Functions");
         };
@@ -5317,10 +5278,8 @@ mod tests {
         });
         // LoadFunctions прогревает discovery, но не сигнатуры/декомпайл —
         // ровно то же, что до D1 делал первый LoadFunctions в UI.
-        let _ = recv_until(&worker_parallel, Duration::from_secs(120), |m| {
-            matches!(m, Msg::Functions { .. })
-        })
-        .expect("parallel LoadFunctions");
+        let _ = recv_until(&worker_parallel, |m| matches!(m, Msg::Functions { .. }))
+            .expect("parallel LoadFunctions");
         let parallel_start = Instant::now();
         for (addr, rva) in &sample {
             worker_parallel.send(Job::Snapshot {
@@ -5338,7 +5297,7 @@ mod tests {
         }
         let mut done = 0;
         while done < sample.len() {
-            match recv_until(&worker_parallel, Duration::from_secs(600), |m| {
+            match recv_until(&worker_parallel, |m| {
                 matches!(m, Msg::Snapshot { .. } | Msg::Failed { .. } | Msg::Superseded { .. })
             }) {
                 Some(Msg::Snapshot { .. }) | Some(Msg::Superseded { .. }) => done += 1,
