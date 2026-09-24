@@ -5,6 +5,17 @@
 
 #![forbid(unsafe_code)]
 
+// Пин фасада rdex (R11, план rdex-интеграции §2.3): одно место на весь
+// workspace — `vect-db`, `vect-ui` и остальные зависят от `vect-image`,
+// так что сломанный пин останавливает и их. Номер двигается на каждое
+// добавление/удаление в `rdex::facts` и на каждую объявленную поломку.
+// Как поднять: прочитать новые блоки `../remu64/rdex/facts.recorded` и
+// строки `docs/VECTRE-HANDOFF.md` §0 за этот номер, поправить наш код под
+// `~`/`-`, прогнать `rdex_parity` и `corpus_gate`, и только потом сменить
+// число — из коммита не дальше `refs/facts/published` у remu64
+// (`git -C ../remu64 merge-base --is-ancestor HEAD refs/facts/published`).
+const _: () = assert!(rdex::facts::FACTS_VERSION == 8);
+
 mod directories;
 mod exports;
 mod imports;
