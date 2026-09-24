@@ -12,6 +12,9 @@ publish.workspace      = true
 vect-decomp.workspace     = true
 vect-ir.workspace         = true
 vect-analysis.workspace   = true
+# DEOBF-3: перепись CFF/VM сверяется исполнением (eval_high на машине
+# интерпретатора, состояния — генератор оракулов).
+vect-vir-interp.workspace = true
 rustc-hash.workspace      = true
 smallvec.workspace        = true
 

@@ -30,10 +30,15 @@ const MAX_STATE: u64 = 32;
 
 /// Сшить диспетчер flattening. [`Meter::tick`] — один проход;
 /// [`Meter::spend_ops`] — узлы доказательств и число блоков.
+///
+/// `check` — разрядность образа: перепись сверяется исполнением
+/// ([`crate::validate`]) и откатывается в «suspected», если High до и после
+/// расходятся. `None` — без сверки (разрядность неизвестна вызывающему).
 pub(crate) fn apply(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
+    check: Option<u32>,
     meter: &mut Meter,
 ) -> Result<Vec<Diagnostic>, Exhausted> {
     meter.tick()?;
@@ -57,8 +62,25 @@ pub(crate) fn apply(
         Detect::Plan(plan) => plan,
     };
     let addr = plan.addr;
+    let proof = plan.proof.clone();
+    let before = check.map(|_| high.clone());
     rewrite(high, plan);
     spend_blocks(high, meter)?;
+    if let (Some(bits), Some(before), Some(code)) = (check, before, code) {
+        meter.spend_ops(crate::validate::SAMPLES as u64)?;
+        if !crate::validate::agrees(&before, high, ssa, bits, code, &proof, ssa.end) {
+            *high = before;
+            return Ok(vec![Diagnostic {
+                kind: DiagnosticKind::Flattening,
+                addr,
+                message: format!(
+                    "flattening {}, not rewritten: the rewrite disagrees with the original on \
+                     sample inputs",
+                    crate::SUSPECTED
+                ),
+            }]);
+        }
+    }
     Ok(vec![Diagnostic {
         kind: DiagnosticKind::Flattening,
         addr,
@@ -69,6 +91,8 @@ pub(crate) fn apply(
 struct Plan {
     gotos: Vec<(BlockId, BlockId)>,
     addr: u64,
+    /// Байты образа, на которых стоит доказательство: записи таблицы.
+    proof: Vec<crate::validate::Range>,
 }
 
 enum Detect {
@@ -130,7 +154,9 @@ fn detect(
     }
     states.sort_unstable();
     states.dedup();
-    let Some(by_state) = table_map(high, defs, &cases, disp_i, state_off, &states, code, w) else {
+    let Some((by_state, table)) =
+        table_map(high, defs, &cases, disp_i, state_off, &states, code, w)
+    else {
         return Detect::Suspected { addr, why: "state-to-case table not proven" };
     };
     let Some(chain) = walk_chain(init, &by_state, &next, &exits) else {
@@ -159,7 +185,11 @@ fn detect(
     if dispatcher_still_live(high, defs, disp_id, &gotos) {
         return Detect::None;
     }
-    Detect::Plan(Plan { gotos, addr })
+    // Записи таблицы для каждого состояния `0..=max`: исходный High читает
+    // запись того состояния, в котором он сейчас.
+    let max = states.last().copied().unwrap_or(0);
+    let proof = vec![(table, max.saturating_add(1).saturating_mul(4))];
+    Detect::Plan(Plan { gotos, addr, proof })
 }
 
 /// Единственный путь из `id` — через блоки без операторов, кроме
@@ -376,7 +406,7 @@ fn table_map(
     states: &[u64],
     code: Option<&dyn CodeSource>,
     w: &mut Work,
-) -> Option<FxHashMap<u64, BlockId>> {
+) -> Option<(FxHashMap<u64, BlockId>, u64)> {
     let code = code?;
     let disp = &high.blocks[disp_i];
     let Stmt::Return { val: Some(v), .. } = disp.stmts.last()? else {
@@ -406,7 +436,7 @@ fn table_map(
         }
         map.insert(s, id);
     }
-    Some(map)
+    Some((map, table))
 }
 
 /// Индекс таблицы — значение слота состояния (чтение слота кадра или

@@ -10,6 +10,7 @@ mod indirect;
 mod mba;
 mod opaque;
 mod unflatten;
+mod validate;
 mod vm;
 
 use vect_analysis::CodeSource;
@@ -22,10 +23,26 @@ use vect_ir::SsaFunc;
 /// прогон байткода в выражение.
 /// Исчерпание [`Meter`] останавливает следующие шаги, уже сделанное не
 /// откатывается.
+///
+/// Без сверки переписи CFF/VM исполнением — разрядность образа тут не
+/// известна; сверяет [`run`].
 pub fn deobf(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
+    meter: &mut Meter,
+) -> Vec<Diagnostic> {
+    deobf_with(high, ssa, code, None, meter)
+}
+
+/// [`deobf`]; с `check = Some(bits)` перепись CFF/VM принимается, только
+/// если High до и после сходятся под `eval_high` на выборке состояний
+/// (DEOBF-3), иначе откат и «suspected».
+fn deobf_with(
+    high: &mut HighFunc,
+    ssa: &SsaFunc,
+    code: Option<&dyn CodeSource>,
+    check: Option<u32>,
     meter: &mut Meter,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
@@ -60,7 +77,7 @@ pub fn deobf(
         diags.push(budget_diag(high, e));
         return diags;
     }
-    match unflatten::apply(high, ssa, code, meter) {
+    match unflatten::apply(high, ssa, code, check, meter) {
         Ok(ds) => diags.extend(ds),
         Err(e) => {
             diags.push(budget_diag(high, e));
@@ -71,7 +88,7 @@ pub fn deobf(
         diags.push(budget_diag(high, e));
         return diags;
     }
-    match vm::apply(high, ssa, code, meter) {
+    match vm::apply(high, ssa, code, check, meter) {
         Ok(ds) => diags.extend(ds),
         Err(e) => diags.push(budget_diag(high, e)),
     }
@@ -92,13 +109,16 @@ pub struct DeobfOutcome {
 /// доказательства» — неполный ответ, а не молчание (DEC-11, DEOBF-3).
 /// `meter` — собственный счётчик деобфускатора: делить его с `simplify`
 /// нельзя, e-graph исчерпывает общий бюджет, и деобфускация тихо не шла.
+/// `bits` — разрядность образа (32/64): по ней машина сверки переписи
+/// CFF/VM (DEOBF-3) моделирует вызовы и регистр возврата.
 pub fn run(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
+    bits: u32,
     meter: &mut Meter,
 ) -> DeobfOutcome {
-    let diagnostics = deobf(high, ssa, code, meter);
+    let diagnostics = deobf_with(high, ssa, code, Some(bits), meter);
     let done = !diagnostics.iter().any(|d| {
         d.kind == DiagnosticKind::BudgetExhausted
             || (matches!(d.kind, DiagnosticKind::Flattening | DiagnosticKind::VmDispatcher)

@@ -160,7 +160,8 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
     let pages = PageSource::new(db, img);
     // Свой счётчик: e-graph `simplify` исчерпывал общий, и deobf молча не шёл.
     let mut deobf_meter = Meter::new(budget);
-    let extra = vect_deobf::run(&mut p.value, ssa, Some(&pages), &mut deobf_meter);
+    let bits = img.parsed(db).bits();
+    let extra = vect_deobf::run(&mut p.value, ssa, Some(&pages), bits, &mut deobf_meter);
     if !extra.done {
         p.done = false;
     }

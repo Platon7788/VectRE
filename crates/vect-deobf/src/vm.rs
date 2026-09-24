@@ -40,10 +40,13 @@ enum Kind {
 
 /// Пробить диспетчер VM. [`Meter::tick`] — один проход; [`Meter::spend_ops`]
 /// — шаги интерпретатора и блоки.
+/// `check` — разрядность образа: перепись сверяется исполнением
+/// ([`crate::validate`]), как у [`crate::unflatten`].
 pub(crate) fn apply(
     high: &mut HighFunc,
     ssa: &SsaFunc,
     code: Option<&dyn CodeSource>,
+    check: Option<u32>,
     meter: &mut Meter,
 ) -> Result<Vec<Diagnostic>, Exhausted> {
     meter.tick()?;
@@ -71,6 +74,10 @@ pub(crate) fn apply(
         }
         Detect::Plan(plan) => plan,
     };
+    // Снимок до `interpret`: он заводит в `high` выражения и, быть может,
+    // переменную `a0` — откат несогласной переписи обязан убрать и их.
+    // (Отказы `interpret` ниже их оставляют, как и раньше: вывод тот же.)
+    let before = check.map(|_| high.clone());
     let Some(expr) = interpret(high, code, &plan, meter)? else {
         spend_blocks(high, meter)?;
         return Ok(Vec::new());
@@ -84,6 +91,21 @@ pub(crate) fn apply(
     let addr = plan.addr;
     rewrite(high, expr);
     spend_blocks(high, meter)?;
+    if let (Some(bits), Some(before)) = (check, before) {
+        meter.spend_ops(crate::validate::SAMPLES as u64)?;
+        if !crate::validate::agrees(&before, high, ssa, bits, code, &plan.proof, plan.exit) {
+            *high = before;
+            return Ok(vec![Diagnostic {
+                kind: DiagnosticKind::VmDispatcher,
+                addr,
+                message: format!(
+                    "vm dispatcher {}, not rewritten: the rewrite disagrees with the original \
+                     on sample inputs",
+                    crate::SUSPECTED
+                ),
+            }]);
+        }
+    }
     Ok(vec![Diagnostic {
         kind: DiagnosticKind::VmDispatcher,
         addr,
@@ -95,6 +117,12 @@ struct Plan {
     addr: u64,
     base: u64,
     ops: FxHashMap<u64, Kind>,
+    /// Байты образа, на которых стоит доказательство: байткод (не дальше
+    /// [`MAX_STEPS`] шагов по два байта) и таблица опкодов.
+    proof: Vec<crate::validate::Range>,
+    /// Где остановить исходный High при сверке: начало эпилога, в который
+    /// уходит хендлер `Ret`, или конец функции (см. [`crate::validate::agrees`]).
+    exit: u64,
 }
 
 enum Detect {
@@ -159,7 +187,7 @@ fn detect(
     if code.bytes_at(base, 1).is_none() {
         return Detect::None;
     }
-    let Some(by_op) = opcode_map(high, defs, &cases, disp_i, base, code, w) else {
+    let Some((by_op, table)) = opcode_map(high, defs, &cases, disp_i, base, code, w) else {
         return Detect::Suspected { addr };
     };
     if by_op.len() < 3 {
@@ -168,16 +196,25 @@ fn detect(
     let mut ops = FxHashMap::default();
     let mut by_op: Vec<(u64, BlockId)> = by_op.into_iter().collect();
     by_op.sort_unstable_by_key(|(op, _)| *op);
+    let mut exit = ssa.end;
     for (op, id) in by_op {
         let Some(kind) = classify(high, defs, id, w) else {
             continue;
         };
+        if kind == Kind::Ret
+            && let Some(Stmt::Branch { cond: None, taken, leave: None, .. }) =
+                high_util::block(high, defs, id).and_then(|b| b.stmts.last())
+            && let Some(epilogue) = high_util::block(high, defs, *taken)
+        {
+            exit = epilogue.start;
+        }
         ops.insert(op, kind);
     }
     if !ops.values().any(|k| *k == Kind::Push) || !ops.values().any(|k| *k == Kind::Ret) {
         return Detect::None;
     }
-    Detect::Plan(Plan { addr, base, ops })
+    let proof = vec![(base, 2 * MAX_STEPS as u64), (table, 4 * cases.len() as u64)];
+    Detect::Plan(Plan { addr, base, ops, proof, exit })
 }
 
 fn interpret(
@@ -490,7 +527,7 @@ fn opcode_map(
     base: u64,
     code: &dyn CodeSource,
     w: &mut Work,
-) -> Option<FxHashMap<u64, BlockId>> {
+) -> Option<(FxHashMap<u64, BlockId>, u64)> {
     let disp = &high.blocks[disp_i];
     let Stmt::Return { val: Some(v), .. } = disp.stmts.last()? else {
         return None;
@@ -527,7 +564,7 @@ fn opcode_map(
         }
         map.insert(i as u64, id);
     }
-    (map.len() == cases.len()).then_some(map)
+    (map.len() == cases.len()).then_some((map, table))
 }
 
 fn jump_load(high: &HighFunc, defs: &Defs, val: ExprId) -> Option<(ExprId, Option<u64>)> {
