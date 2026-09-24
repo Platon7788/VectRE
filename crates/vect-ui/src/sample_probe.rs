@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rdex::PeInspect;
+use rdex::facts::PeInspect;
 use vect_project::ImageKind;
 
 /// VERSIONINFO strings when the PE resource is present and readable.

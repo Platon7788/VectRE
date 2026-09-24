@@ -3660,7 +3660,7 @@ mod tests {
 
         // Реальный crash-dump: exception + threads + handles + unloaded.
         let meta = vect_image::DumpMeta {
-            exception: Some(rdex::ExceptionRecord {
+            exception: Some(rdex::facts::ExceptionRecord {
                 thread_id: 42,
                 code: 0xC000_0005,
                 flags: 0x1, // noncontinuable

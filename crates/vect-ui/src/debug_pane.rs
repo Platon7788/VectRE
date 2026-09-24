@@ -116,7 +116,7 @@ fn crash_summary_banner(
 
 /// `module!func+off` для faulting-адреса — если есть модуль и
 /// функция. Иначе fallback на голый адрес.
-fn crash_location(summary: &rdex::CrashSummary, symbols: &SymbolIndex) -> String {
+fn crash_location(summary: &rdex::facts::CrashSummary, symbols: &SymbolIndex) -> String {
     let module_name = summary
         .faulting_module
         .as_ref()
@@ -350,7 +350,7 @@ fn thread_row(
 /// `module+off` для листовой (без RUNTIME_FUNCTION), либо
 /// `<no module>+VA` для кода вне любого модуля. WinDbg-подобный
 /// формат: аналитик читает как `~*k`.
-fn frame_symbol(frame: &rdex::Frame, symbols: &SymbolIndex) -> String {
+fn frame_symbol(frame: &rdex::facts::Frame, symbols: &SymbolIndex) -> String {
     let Some(module) = &frame.module else {
         return format!("<no module>+{:#x}", frame.rip);
     };
