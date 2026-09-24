@@ -18,6 +18,19 @@ pub fn export_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
     img.parsed(db).exports_slice().iter().map(|e| (e.addr, e.name.clone())).collect()
 }
 
+/// Адрес ячейки IAT (обычной и отложенной) → имя импорта (DEC-4): печать C
+/// называет косвенный вызов через ячейку именем импорта. Импорт по ординалу
+/// имени в файле не несёт — его в карте нет.
+#[salsa::tracked(returns(ref))]
+pub fn import_slot_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
+    img.parsed(db)
+        .imports_slice()
+        .iter()
+        .filter_map(|i| Some((i.iat_addr, i.name.clone()?)))
+        .filter(|(_, n)| !n.is_empty())
+        .collect()
+}
+
 /// VA → имя функции из sidecar PDB. Нет PDB или он битый — пустая карта
 /// (битый PDB честно диагностирует [`crate::types`]; для имён он просто
 /// молчит, как молчал и раньше).

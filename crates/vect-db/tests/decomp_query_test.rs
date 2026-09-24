@@ -1047,3 +1047,25 @@ fn trap_flatten_eval_high_matches_ssa_live_out_eax_on_eight_states() {
 fn trap_vm_eval_high_matches_ssa_live_out_eax_on_eight_states() {
     Traps::each(|t| pin_live_out_eax(t, "trap_vm"));
 }
+
+/// DEC-4: `call [IAT]` печатается именем импорта. `cond-x64-Od.exe`: CRT
+/// зовёт `GetModuleHandleW` через ячейку IAT; в тексте `decompile` нет ни
+/// одного косвенного вызова через ячейку из `import_slot_names`.
+#[test]
+fn an_indirect_call_through_the_iat_is_printed_by_import_name() {
+    let t = open_corpus("cond-x64-Od.exe");
+    let slots = vect_db::import_slot_names(&t.db, t.img);
+    assert!(slots.values().any(|n| n == "GetModuleHandleW"), "{slots:?}");
+    let mut named = 0;
+    for &addr in functions(&t.db, t.img).iter() {
+        let text = &decompile(&t.db, t.img, Function::new(&t.db, addr)).value.text;
+        if text.contains("GetModuleHandleW(") {
+            named += 1;
+        }
+        for slot in slots.keys() {
+            let raw = format!("((void (*)())(*(uint64_t *)({slot})))");
+            assert!(!text.contains(&raw), "{addr:#x}: {raw}\n{text}");
+        }
+    }
+    assert!(named > 0, "no function prints GetModuleHandleW(...)");
+}

@@ -139,7 +139,9 @@ pub use decomp_query::{
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
-pub use names_query::{export_names, fold_names, folded_function_name, pdb_names};
+pub use names_query::{
+    export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
+};
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use search::{MAX_HITS, SearchError, SearchHit, SearchMode, SearchQuery, search};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул

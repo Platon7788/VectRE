@@ -354,7 +354,18 @@ pub fn decompile_with_names<'db>(
     let sig = signature(db, img, f);
     let t = types(db, img, f);
     let bits = img.parsed(db).bits();
-    let emitted = emit_c_named(&h.value, &st.value, &sig.value, entry, bits, Some(&t.value), names);
+    // DEC-4: имена ячеек IAT — из образа, всегда (не overlay, не аргумент).
+    let imports = crate::names_query::import_slot_names(db, img);
+    let emitted = emit_c_named(
+        &h.value,
+        &st.value,
+        &sig.value,
+        entry,
+        bits,
+        Some(&t.value),
+        names,
+        Some(imports),
+    );
     let mut diagnostics = st.diagnostics.clone();
     if !t.diagnostics.is_empty() {
         diagnostics.extend(t.diagnostics.iter().cloned());

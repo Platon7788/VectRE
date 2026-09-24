@@ -423,6 +423,69 @@ fn an_indirect_call_is_a_leaf_not_an_opaque_region() {
     assert!(c.text.contains("((void (*)())(*(uint64_t *)(5368717312)))(a0);"), "{}", c.text);
 }
 
+/// DEC-4: `call [slot]` через ячейку IAT — имя импорта из карты `imports`
+/// `emit_c_named`, и прямо (`Load` в цели), и через переменную с
+/// единственным определением (`v = *(slot); call v`). Само чтение в
+/// переменную печатается как было; адрес не из карты — прежняя форма.
+#[test]
+fn an_indirect_call_through_an_iat_slot_prints_the_import_name() {
+    let mut h = HighFunc::empty();
+    let a0 =
+        h.intern_var("a0".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Param { index: 0 });
+    let v1 = h.intern_var("v1".into(), TypeHint::Unknown { size: 8 }, VarOrigin::Scratch);
+    let arg = h.intern(ExprKind::Var(a0));
+    let load = |h: &mut HighFunc, addr: u64| {
+        let slot = h.intern(ExprKind::Const { value: addr, size: 8 });
+        h.intern(ExprKind::Load {
+            addr: slot,
+            size: 8,
+            class: vect_decomp::AliasClass::Global { addr },
+        })
+    };
+    let direct = load(&mut h, 0x1_4000_2000);
+    let via_var_src = load(&mut h, 0x1_4000_2008);
+    let other = load(&mut h, 0x1_4000_3000);
+    let via_var = h.intern(ExprKind::Var(v1));
+    let id = BlockId::after([]);
+    h.entry = Some(id);
+    let call = |target, addr| Stmt::Call {
+        target: vect_decomp::CallTarget::Indirect(target),
+        args: vec![arg],
+        ret: None,
+        addr,
+    };
+    h.blocks.push(HighBlock {
+        id,
+        start: 0x1000,
+        end: 0x1020,
+        succs: vec![],
+        preds: vec![],
+        stmts: vec![
+            call(direct, 0x1000),
+            Stmt::Assign { dst: v1, src: via_var_src, addr: 0x1004 },
+            call(via_var, 0x1008),
+            call(other, 0x100c),
+            Stmt::Return { val: None, addr: 0x1010 },
+        ],
+    });
+    let p = build_structure(&h, None, None, budget());
+    let abi = Abi::for_bits(64);
+    let imports: std::collections::BTreeMap<u64, String> =
+        [(0x1_4000_2000, "CreateFileW".to_owned()), (0x1_4000_2008, "CloseHandle".to_owned())]
+            .into();
+    let sig = Signature::bottom(&abi);
+    let c = vect_decomp::emit_c_named(&h, &p.value, &sig, 0x1000, 64, None, None, Some(&imports));
+    assert!(c.text.contains("    CreateFileW(a0);"), "{}", c.text);
+    assert!(c.text.contains("v1 = *(uint64_t *)(5368717320);"), "{}", c.text);
+    assert!(c.text.contains("    CloseHandle(a0);"), "{}", c.text);
+    assert!(c.text.contains("((void (*)())(*(uint64_t *)(5368721408)))(a0);"), "{}", c.text);
+
+    // Без карты — прежний текст.
+    let plain = emit_c(&h, &p.value, &sig, 0x1000, 64, None);
+    assert!(!plain.text.contains("CreateFileW"), "{}", plain.text);
+    assert!(plain.text.contains("((void (*)())(v1))(a0);"), "{}", plain.text);
+}
+
 /// DEC-16: функция без единой ненулевой константы (`L: jmp L`) — `while (1)`
 /// с настоящей истиной, а не чужое условие вместо неё: `build_high` кладёт
 /// `Const 1` в арену.

@@ -73,11 +73,18 @@ pub fn emit_c(
     bits: u32,
     types: Option<&TypeStore>,
 ) -> Decompiled {
-    emit_c_named(high, st, sig, addr, bits, types, None)
+    emit_c_named(high, st, sig, addr, bits, types, None, None)
 }
 
 /// То же, что [`emit_c`], с опциональной картой имён (overlay ?? export ?? pdb).
 /// Нет ключа — `sub_{addr:X}`. Карту в salsa не кладут: её передаёт CLI/MCP.
+///
+/// `imports` — адрес ячейки IAT → имя импорта (DEC-4): косвенный вызов,
+/// цель которого — чтение указательной ширины по константному адресу из
+/// этой карты (прямо или через переменную с единственным определением),
+/// печатается именем, `CreateFileW(…)`, а не `((void (*)())(v8))(…)`.
+/// Само чтение (`v8 = *(uint64_t *)(slot);`) остаётся как было.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_c_named(
     high: &HighFunc,
     st: &Structured,
@@ -86,9 +93,14 @@ pub fn emit_c_named(
     bits: u32,
     types: Option<&TypeStore>,
     names: Option<&BTreeMap<u64, String>>,
+    imports: Option<&BTreeMap<u64, String>>,
 ) -> Decompiled {
     let mut p = Printer::new(Abi::for_bits(bits), types, names);
     p.func_addr = addr;
+    if let Some(imports) = imports.filter(|m| !m.is_empty()) {
+        p.imports = Some(imports);
+        p.single_defs = single_defs(high);
+    }
     p.write("#include <stdint.h>\n");
     if bits == 32 {
         p.write(
@@ -118,6 +130,34 @@ pub fn emit_c_named(
     emit_region(&mut p, high, st, root, 1);
     p.write("}\n");
     p.finish()
+}
+
+/// Не-φ переменные, у которых во всей функции ровно одно `Assign`, → его
+/// источник. Опора имени импорта у косвенного вызова через переменную.
+fn single_defs(high: &HighFunc) -> HashMap<VarId, ExprId> {
+    let mut defs: HashMap<VarId, Option<ExprId>> = HashMap::new();
+    for b in &high.blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { dst, src, .. } => {
+                    defs.entry(*dst).and_modify(|d| *d = None).or_insert(Some(*src));
+                }
+                // Результат вызова — тоже определение.
+                Stmt::Call { ret: Some(v), .. } => {
+                    defs.insert(*v, None);
+                }
+                _ => {}
+            }
+        }
+    }
+    defs.into_iter()
+        .filter(|(v, _)| !high.phi.get(v.index()).copied().unwrap_or(false))
+        // Параметр определён ещё и на входе.
+        .filter(|(v, _)| {
+            !matches!(high.vars.get(v.index()).map(|x| x.origin), Some(VarOrigin::Param { .. }))
+        })
+        .filter_map(|(v, d)| Some((v, d?)))
+        .collect()
 }
 
 /// Срез арены: структуры параметров этой функции и их поля, не весь TPI.
@@ -966,9 +1006,13 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
                     // — обычный оператор листа (DEC-4): приведение целиком в
                     // скобках, иначе C вызвал бы само число и привёл результат.
                     CallTarget::Indirect(e) => {
-                        p.write("((void (*)())(");
-                        emit_expr(p, high, *e);
-                        p.write("))");
+                        if let Some(name) = p.import_name(high, *e) {
+                            p.write(name);
+                        } else {
+                            p.write("((void (*)())(");
+                            emit_expr(p, high, *e);
+                            p.write("))");
+                        }
                     }
                 }
                 p.write("(");
@@ -1745,6 +1789,11 @@ struct Printer<'a> {
     used_vars: HashSet<VarId>,
     types: Option<&'a TypeStore>,
     names: Option<&'a BTreeMap<u64, String>>,
+    /// Ячейка IAT → имя импорта ([`emit_c_named`]); `None` — не печатать.
+    imports: Option<&'a BTreeMap<u64, String>>,
+    /// Не-φ переменная с ровно одним `Assign` → его источник (только при
+    /// `imports`).
+    single_defs: HashMap<VarId, ExprId>,
     param_ty: HashMap<usize, TypeId>,
     param_alias: crate::infer::ParamAliases,
     /// Вложенность текущего [`emit_expr`] и число узлов выражения верхнего
@@ -1794,6 +1843,8 @@ impl<'a> Printer<'a> {
             used_vars: HashSet::new(),
             types,
             names,
+            imports: None,
+            single_defs: HashMap::new(),
             param_ty: HashMap::new(),
             param_alias: crate::infer::ParamAliases::default(),
             expr_depth: 0,
@@ -1806,6 +1857,25 @@ impl<'a> Printer<'a> {
 
     fn func_name(&self, addr: u64) -> String {
         self.names.and_then(|m| m.get(&addr)).cloned().unwrap_or_else(|| format!("sub_{addr:X}"))
+    }
+
+    /// Имя импорта, если цель косвенного вызова — чтение указательной
+    /// ширины по константному адресу ячейки IAT: прямо (`call [slot]`,
+    /// свёрнутое в выражение) или через переменную с единственным
+    /// определением (`v = *(slot); call v`). Иначе `None`.
+    fn import_name(&self, high: &HighFunc, target: ExprId) -> Option<&'a str> {
+        let imports = self.imports?;
+        let ptr = self.abi.ptr;
+        let mut e = target;
+        if let ExprKind::Var(v) = high.expr(e) {
+            e = *self.single_defs.get(v)?;
+        }
+        let ExprKind::Load { addr, size, .. } = high.expr(e) else { return None };
+        if *size != ptr {
+            return None;
+        }
+        let ExprKind::Const { value, .. } = high.expr(*addr) else { return None };
+        imports.get(value).map(String::as_str)
     }
 
     fn write(&mut self, s: &str) {
