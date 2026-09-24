@@ -62,7 +62,12 @@ pub fn layout_bands(sections: &[NavSection], width: u32) -> Vec<Band> {
         // `available` (+ разделители).
         let x1 = (cum.round() as u32).min(available) + DIVIDER_PX * k as u32;
         let x1 = x1.max(x0).min(width);
-        bands.push(Band { section: i, x0, x1 });
+        // Секций больше, чем пикселей (дамп с тысячами регионов): хвост
+        // получает `x0 == x1` на правом краю. Пустая полоса — не полоса:
+        // у её секции нет колонки, `column_of` ответит `None`.
+        if x1 > x0 {
+            bands.push(Band { section: i, x0, x1 });
+        }
         x0 = (x1 + DIVIDER_PX).min(width);
     }
     bands
@@ -110,7 +115,9 @@ impl NavMap {
         let off = (addr - s.start) as u128;
         let len = (s.end - s.start) as u128;
         let col = band.x0 as u128 + off * px / len;
-        Some((col as u32).min(band.x1.saturating_sub(1)).max(band.x0))
+        let col = (col as u32).min(band.x1.saturating_sub(1)).max(band.x0);
+        // Инвариант модуля: колонка всегда внутри `[0, width)`.
+        (col < self.width).then_some(col)
     }
 
     /// Имя секции и первый адрес диапазона колонки `x`, или `None`, если
@@ -132,8 +139,9 @@ impl NavMap {
     ) -> Vec<MapStatus> {
         let mut out = vec![MapStatus::Empty; self.width as usize];
         for (addr, status) in functions {
-            let Some(col) = self.column_of(addr) else { continue };
-            let slot = &mut out[col as usize];
+            let Some(slot) = self.column_of(addr).and_then(|col| out.get_mut(col as usize)) else {
+                continue;
+            };
             *slot = worst(*slot, status);
         }
         out
@@ -256,6 +264,34 @@ mod tests {
         NavSection { name: name.into(), start, end }
     }
 
+    /// Crash 2026-09-24 (`navmap.rs:136`, «len 1491, index 1491»): у дампа
+    /// регионов больше, чем пикселей навигатора, разделители съедают всю
+    /// ширину, и хвостовые полосы получались нулевыми с `x0 == x1 == width`.
+    /// `column_of` для адреса такой секции возвращал `width` — индекс за
+    /// концом `statuses`.
+    #[test]
+    fn more_sections_than_pixels_never_yield_a_column_past_the_width() {
+        let width = 1491;
+        let sections: Vec<NavSection> = (0..4000u64)
+            .map(|i| {
+                sec(&format!("r{i}"), 0x1000_0000 + i * 0x2000, 0x1000_0000 + i * 0x2000 + 0x1000)
+            })
+            .collect();
+        let map = NavMap::new(sections.clone(), width);
+        for b in map.bands() {
+            assert!(b.x0 < b.x1 && b.x1 <= width, "empty or overflowing band: {b:?}");
+        }
+        for s in &sections {
+            for addr in [s.start, s.end - 1] {
+                if let Some(col) = map.column_of(addr) {
+                    assert!(col < width, "{} -> column {col} (width {width})", s.name);
+                }
+            }
+        }
+        let statuses = map.column_statuses(sections.iter().map(|s| (s.start, MapStatus::Ready)));
+        assert_eq!(statuses.len(), width as usize);
+    }
+
     #[test]
     fn bands_never_run_past_the_width_however_lopsided_the_sections() {
         // .text маленький, .aaz1 гигантский и далеко — раньше это уезжало за край.
@@ -299,12 +335,15 @@ mod tests {
     #[test]
     fn bands_never_exceed_the_width_even_when_sections_outnumber_pixels() {
         // 40 секций в 60 px: минимум в 24 px невозможен — он ужимается, а
-        // последняя полоса кончается ровно на `width`, не за ним.
+        // последняя полоса кончается не дальше `width`. Секции, которым не
+        // досталось ни пикселя, полосы не получают (пустая полоса давала
+        // колонку `== width`, crash 2026-09-24).
         let secs: Vec<NavSection> =
             (0..40u64).map(|i| sec(&format!("s{i}"), i * 0x100, i * 0x100 + 0x80)).collect();
         let bands = layout_bands(&secs, 60);
-        assert_eq!(bands.len(), 40);
-        assert!(bands.iter().all(|b| b.x0 <= b.x1 && b.x1 <= 60), "{bands:?}");
+        assert!(!bands.is_empty() && bands.len() <= 40, "{bands:?}");
+        assert_eq!(bands[0].x0, 0);
+        assert!(bands.iter().all(|b| b.x0 < b.x1 && b.x1 <= 60), "{bands:?}");
         for w in bands.windows(2) {
             assert!(w[0].x1 <= w[1].x0, "bands overlap: {w:?}");
         }
