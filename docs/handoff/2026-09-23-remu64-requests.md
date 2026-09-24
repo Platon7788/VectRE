@@ -249,3 +249,58 @@ module.functions` → `Unit::decode`) декодируют диапазон **к
 
 Макро-замер (`profile_open` на полном `.dump /ma`) не сделан: на машине нет
 полного дампа. Просьб к rdex по R5 нет.
+
+---
+
+## R14. Пробелы фасада `rdex::facts` после интеграции R11/R2/R4/R7 (2026-09-24)
+
+VectRE называет rdex только через `rdex::facts` (ограда
+`crates/vect-image/tests/rdex_facade_only.rs`, коммит P1a; пин
+`FACTS_VERSION` — вместе с R1). Сверено с `refs/facts/published` = `2d83fe3`
+(версия 6) и HEAD `0f426e9`. Ниже — то, от чего наш код зависит «на один
+метод» или что нужно следующим шагам, но чего в фасаде нет. Все — просьба
+о реэкспорте (additive, новая версия фасада), не о новом коде, кроме п. 6.
+
+**R11 follow-up (типы, которые наш код держит, не называя):**
+
+1. `pe_image::MappedSection` — элементы `PeImage::sections()`; мы читаем
+   `rva`, `mapped_size`, `name`, `characteristics` (`vect-image/src/pe.rs`).
+2. `pe_image::ImageMemory` — ответ `PeImage::as_memory()`; уходит как
+   `&dyn MemoryTrait` в `chain_parent` (`directories.rs`).
+3. `remu64::memory::MemoryRegionRef` — ответ `MemoryTrait::find_region`
+   (поля `address`, `data`; горячий путь `DumpImage::bytes_at`). Фасад уже
+   реэкспортирует `MemoryTrait`, а его метод отдаёт этот тип.
+4. Для P2c (именование слотов дескрипторов без таблицы имён, `PE0120`):
+   `pe_imports_rebuild::{rebuild_imports_from_memory_typed, ExportsOf,
+   RebuiltImports, PeImportsRebuildError}` (+ `iat_range_from_memory`, если
+   это предполагаемый вход для `iat`). Сейчас VectRE пишет по модулю одну
+   строку «N descriptors without a name table, M IAT slots unnamed» и ждёт
+   этого, чтобы назвать слоты по экспортам модулей дампа.
+5. (один шаг, не срочно) `pe_image::ImageSource` — если начнём различать
+   `File`/`Dump` у `PeImage`.
+
+**R7 follow-up:**
+
+6. `FunctionMap` из `ParsedImage` (STATUS row 35 «Not shared yet»):
+   `FunctionMap::of_parsed(&ParsedImage, Option<&TypeInfo>)` или аналог —
+   чтобы карта при открытии (наш P7.4) не читала `.pdata`, экспорты и
+   импорты второй раз после `ParsedImage`.
+7. `HandlerNames` карты без delay-импортов (расхождение 5 HANDOFF §0 R7):
+   у вас записан follow-up — подтвердите приоритет. До него VectRE держит
+   свой `scope_seeds` с именами из delay-IAT (IMG-3) и объединяет.
+
+**Замер P7.0 для сведения** (`crates/vect-db/tests/function_map_parity.rs`,
+итоги — `docs/superpowers/plans/2026-09-24-rdex-integration.md` §7.5): на
+kernelbase/combase/user32/shell32 587 наших `GuardEhContinuation`-семян — все
+функции у нас и ни одного начала в карте; принимаем вашу сторону (точка
+возобновления, не начало) и уберём их из доверенных в P7.3. На корпусе
+карта находит 3 процедуры PDB, которых нет у нашего обнаружения
+(lua-x64-O2, `DirectCall`).
+
+**R13** (перекрытые записи `.pdata` в `pointer_tables`) остаётся открытым:
+VectRE обходит его у себя (`disjoint_functions`), а с 2026-09-24 и в
+пределе обхода обнаружения (`clamp_overlapping_bounds`: на варианте
+fuzz-входа с `.text` из NOP — 45,4 с → 164 мс). Внутри rdex вызывающие
+без такого фильтра (`pointer_tables_from_parsed` с полной таблицей и
+дверь с пустым срезом) по-прежнему открыты этому входу; в
+`VECTRE-REQUESTS-STATUS.md` R13 пока не записан.
