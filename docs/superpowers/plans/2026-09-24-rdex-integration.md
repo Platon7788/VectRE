@@ -803,3 +803,26 @@ kernelbase recall 5972/6008 до и после, сверх PDB 241 → 120, «т
 
 R3 (загрузка PE без чтения файла), R6, R8, R9, R10 — в очереди rdex;
 item 46 (`CowMemory`) — не наш путь (§6).
+
+## R8 (отмена) — готовность к интеграции (2026-09-24)
+
+Статус у rdex: реализация в ветке `wr8` (fix round 1, на ревью), **в `main`
+remu64 ещё не слита**; VectRE берёт `../remu64` с `main` (живой path-dep,
+без пина) — до слияния подключать нечего. API (HANDOFF §7 на `wr8`):
+`rdex::cancel::{CancelProbe = Arc<dyn Fn() -> bool + Send + Sync>,
+probe_from_flag(Arc<AtomicBool>), Cancelled, is_cancelled, ReadOptions}`,
+в фасаде с версии 9; у каждого долгого читателя дверь `_with(.., options)`,
+например `FunctionMap::of_with(&PeImage, Option<&TypeInfo>,
+&FunctionMapOptions) -> Result<FunctionMap, Cancelled>`. Контракт: без пробы
+результат тот же; отмена — отказ, не частичный результат; липкая; освобождение
+памяти отменённого вызова — на потоке `rdex-cancel-reaper`, не нашем.
+
+Когда `wr8` будет в `main` (и `refs/facts/published` на версии ≥ 9):
+1. `FACTS_VERSION == 9` (vect-image), сборка и `rdex_parity` зелёные.
+2. `function_map` (P7.1) → `FunctionMap::of_with` с пробой от флага эпохи
+   вкладки (`probe_from_flag(epoch_cancel.clone())`), `Cancelled` → salsa
+   `Cancelled::Local`, как `with_discovery_cancel`; тест: закрытие вкладки
+   во время построения карты → < 100 мс, мемо не записано.
+3. P7.4: карта как salsa-вход и отпечаток в штампе индекса функций.
+4. Длинные двери дампа (сканы, перестройка импортов) — через `_with`
+   с той же пробой; трек больших дампов BD-4/BD-6.
