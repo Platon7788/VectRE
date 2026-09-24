@@ -70,6 +70,64 @@ fn the_map_from_the_images_own_directories_is_the_files_map() {
     }
 }
 
+/// R7 расхождение 1: точки возобновления (`GuardEHContinuationTable`,
+/// `GuardLongJumpTargetTable`) — не начала функций, и `functions()` их не
+/// сеет. И как семена обхода они не нужны: тот же обход, засеянный ими
+/// дополнительно, находит **ровно** эти адреса сверх сегодняшнего — ни
+/// одной функции, до которой можно дойти только из кода возобновления.
+#[test]
+fn resume_points_are_not_seeded_and_hide_no_code() {
+    use std::collections::BTreeSet;
+    use vect_analysis::discover_functions_checked;
+    use vect_db::PageSource;
+    use vect_db::queries::{disassembler, function_bounds, functions};
+    use vect_image::SeedKind;
+    let mut checked_images = 0;
+    for path in [r"C:\Windows\System32\user32.dll", r"C:\Windows\System32\kernelbase.dll"] {
+        let Ok(file) = std::fs::read(path) else {
+            eprintln!("skipping {path}: not present");
+            continue;
+        };
+        let (db, img) = open(&file).unwrap();
+        let image = img.parsed(&db);
+        let resume: BTreeSet<u64> = image
+            .seed_entries()
+            .iter()
+            .filter(|s| {
+                matches!(s.kind, SeedKind::GuardEhContinuation | SeedKind::GuardLongJumpTarget)
+            })
+            .map(|s| s.addr)
+            .collect();
+        if resume.is_empty() {
+            eprintln!("skipping {path}: no resume-point table");
+            continue;
+        }
+        assert!(resume.iter().all(|s| {
+            !image.seed_entries().iter().any(|e| e.addr == *s && e.kind.starts_a_function())
+        }));
+        let today: BTreeSet<u64> = functions(&db, img).iter().copied().collect();
+        // Семена сегодняшнего обхода — сами найденные функции (обход от них
+        // идемпотентен), плюс точки возобновления.
+        let mut seeds: Vec<u64> = today.iter().copied().collect();
+        seeds.extend(&resume);
+        let with_resume: BTreeSet<u64> = discover_functions_checked(
+            &PageSource::new(&db, img),
+            &disassembler(image.bits()),
+            &seeds,
+            &[],
+            function_bounds(&db, img),
+        )
+        .into_iter()
+        .collect();
+        let extra: BTreeSet<u64> = with_resume.difference(&today).copied().collect();
+        let expected: BTreeSet<u64> = resume.difference(&today).copied().collect();
+        assert!(!expected.is_empty(), "{path}: resume points were function starts before");
+        assert_eq!(extra, expected, "{path}: code reachable only from a resume point");
+        checked_images += 1;
+    }
+    eprintln!("{checked_images} images checked");
+}
+
 /// P7.2: имена карты rdex только **добавляются** — адрес, у которого
 /// overlay/экспорт/PDB давали имя, печатается как прежде; меняется лишь
 /// `sub_…`. Корпус с PDB и DLL без PDB (здесь экспортов и thunk-ов много).

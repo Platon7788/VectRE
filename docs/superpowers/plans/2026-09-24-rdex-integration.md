@@ -751,6 +751,29 @@ x64 exe — thunk импорта `jmp [IAT]` (`Seed(ExceptionHandler)` у кар
 доверия безопасна на корпусе; переключение — отдельным решением, с
 `corpus_gate`/`structure_gate`/`frame_gate`/`high_gate`/`incremental_gate`.
 
+**Поправки семян по §7.2 (2026-09-24, rdex `9567af0`, `FACTS_VERSION` 8).**
+Без переключения на карту (P7.3 не сделан): `SeedKind::starts_a_function`
+— `GuardEhContinuation`, `GuardLongJumpTarget` и новый
+`CxxSeparatedSegment` (раньше `Other`) остаются в `seed_entries`, но
+`queries::functions` началами их не сеет (строки 1, 2); `.pdata`-начало в
+`int3`-заполнителе сеется после заполнителя, запись из одного заполнителя
+не сеется (строка 4; правило rdex `pdata_start` повторено в
+`queries::pdata_start` — в фасаде его нет). Замер (`functions()` до →
+после; все потерянные адреса — ровно семена EH-continuation/longjmp, ни
+одной функции, достижимой только из кода возобновления, не потеряно —
+значит, как семена обхода они CFG не нужны): kernelbase 6213 → 6092
+(−121), ntdll 4799 → 4628 (−171), shell32 32 040 → 31 782 (−258), mshtml
+74 258 → 74 144 (−114), user32 x64 3003 → 2913 (−90), combase 15 930 →
+15 825 (−105), user32 x86 3210 → 3210. Против PDB (публичные символы
+Microsoft) и Ghidra 12.1 (`cargo xtask compare-ghidra --json`):
+kernelbase recall 5972/6008 до и после, сверх PDB 241 → 120, «только у
+нас» против Ghidra 180 → 59, общих с Ghidra 6033 → 6033; user32 x64 recall
+2895/2915 до и после, сверх PDB 108 → 18, «только у нас» 98 → 8, общих
+2905 → 2905. `corpus_gate` — все строки те же (в корпусе нет ни Guard EH,
+ни `int3` в начале `.pdata`, ни отделённых сегментов). На System32
+`SeparatedSegment` и `int3`-начал нет (карта: 0 сдвинутых) — строки 2 и 4
+проверены только юнит-тестами (`queries::tests`, случаи задачи PAD rdex).
+
 ---
 
 ## 8. Порядок коммитов

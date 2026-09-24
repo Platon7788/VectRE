@@ -54,7 +54,10 @@ impl Direct {
         // фрагментов-цепочек. `discover_functions` больше не сеет из
         // bounds сам — сеем здесь, чтобы `functions()` и прямой прогон
         // строили одно и то же множество.
-        seeds.extend(image.seed_entries().iter().map(|s| s.addr));
+        // Точки возобновления (EH-continuation, longjmp) — не начала (R7).
+        seeds.extend(
+            image.seed_entries().iter().filter(|s| s.kind.starts_a_function()).map(|s| s.addr),
+        );
         seeds.extend(
             image.function_bounds_slice().iter().filter(|b| b.parent.is_none()).map(|b| b.start),
         );

@@ -23,9 +23,9 @@
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::facts::{
-    Diagnostics, EntryKind, HandlerNames, ParsedImage, PeRuntimeFunction, Seed, Severity,
-    TableShape, cxx_seeds_from_parsed, entry_points_with_diagnostics, pointer_tables_from_parsed,
-    scope_seeds_from_parsed,
+    CxxFuncletKind, Diagnostics, EntryKind, HandlerNames, ParsedImage, PeRuntimeFunction, Seed,
+    Severity, TableShape, cxx_seeds_from_parsed, entry_points_with_diagnostics,
+    pointer_tables_from_parsed, scope_seeds_from_parsed,
 };
 
 use crate::directories::{PeDirectories, Read};
@@ -52,10 +52,34 @@ pub enum SeedKind {
     /// закрывающий типичные vtable-кластеры, где `data_pointer_seeds`
     /// не срабатывает из-за нетипичного пролога у метода.
     PointerTable,
+    /// Начало отделённого сегмента C++ EH-функции v4
+    /// (`SepIPtoStateMapEntry4::addrStartRVA`) — фрагмент, который POGO/BBT
+    /// вынес со своей записью `.pdata`: продолжение funclet-а, а не начало
+    /// функции (rdex R7, расхождение 2: карта его началом не считает).
+    CxxSeparatedSegment,
     Other,
 }
 
 impl SeedKind {
+    /// Семя этого рода — начало функции. Нет у точек возобновления
+    /// (R7, расхождения 1 и 2; план rdex-интеграции §7.5):
+    /// `GuardEHContinuationTable` (адрес, куда управление возвращается
+    /// после `catch`) и `GuardLongJumpTargetTable` (адрес возврата
+    /// `setjmp`) — точки **внутри** функции; отделённый сегмент C++ EH —
+    /// продолжение funclet-а. Засеянные началами, они резали функцию на
+    /// месте возобновления: на System32 (kernelbase, combase, user32,
+    /// shell32) 587 ложных функций. Таблицы остаются фактом образа
+    /// ([`crate::Image::seed_entries`]); обнаружение их началами не сеет.
+    #[must_use]
+    pub fn starts_a_function(self) -> bool {
+        !matches!(
+            self,
+            SeedKind::GuardEhContinuation
+                | SeedKind::GuardLongJumpTarget
+                | SeedKind::CxxSeparatedSegment
+        )
+    }
+
     /// Семя этого рода — эвристика, а не таблица загрузчика (ANA-5):
     /// слот таблицы указателей (`rdex::pointer_tables` узнаёт форму, но не
     /// гарантирует, что каждый слот — начало функции) и `Other` (будущие
@@ -190,6 +214,9 @@ fn seed_kind_of(kind: EntryKind) -> Option<SeedKind> {
         EntryKind::SeHandler => SeedKind::SeHandler,
         EntryKind::ScopeFilter => SeedKind::ScopeFilter,
         EntryKind::ScopeHandler => SeedKind::ScopeHandler,
+        EntryKind::CxxFunclet { kind: CxxFuncletKind::SeparatedSegment } => {
+            SeedKind::CxxSeparatedSegment
+        }
         // EntryPoint/DllMain/Export уже сеются через
         // `image.entry_point()` и `image.exports_slice()`; IAT-slot — данные,
         // не код.
