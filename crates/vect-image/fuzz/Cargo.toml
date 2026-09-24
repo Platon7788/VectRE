@@ -18,8 +18,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# Path-dep на крейт основного воркспейса: его `*.workspace = true` (rdex,
-# remu64 из `../remu64`) разрешаются по корневому `Cargo.toml` VectRE.
+# Path-dep на крейт основного воркспейса: его `*.workspace = true` (rdex из
+# `../remu64`; remu64 — только через него) разрешаются по корневому
+# `Cargo.toml` VectRE.
 vect-image = { path = ".." }
 
 [workspace]

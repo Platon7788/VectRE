@@ -209,7 +209,7 @@ fn a_module_with_captured_headers_gets_its_pdata_from_memory() {
             pe_fixture::RuntimeFunction { begin_rva: 0x1020, end_rva: 0x1080 },
         ])
         .build();
-    let mapped = rdex::pe_image::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = minidump_with_mapped_bytes(
         base,
@@ -259,7 +259,7 @@ fn dump_of_module_with_exports(patch: impl FnOnce(&mut [u8])) -> DumpFile {
         ])
         .build();
     let mut mapped =
-        rdex::pe_image::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+        rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
     patch(&mut mapped);
     let base = pe_fixture::PREFERRED_BASE_64;
     let dump = minidump_with_mapped_bytes(
@@ -311,7 +311,7 @@ fn a_hostile_export_count_in_a_dump_module_is_refused_by_name_not_allocated() {
 /// в `crates/vect-image/fuzz/seeds/minidump_open/` (без них libFuzzer
 /// начинал с пустого корпуса и почти не выходил за заголовок: cov 531).
 fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
-    let mapped = |pe: Vec<u8>| rdex::pe_image::PeImage::load(&pe).expect("PE").image().to_vec();
+    let mapped = |pe: Vec<u8>| rdex::facts::PeImage::load(&pe).expect("PE").image().to_vec();
     let base = pe_fixture::PREFERRED_BASE_64;
     let with_pdata = mapped(
         pe_fixture::x64()

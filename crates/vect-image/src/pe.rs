@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rdex::pe_image::{PeImage, PeLoadError};
+use rdex::facts::{MAX_IMAGE_SIZE, PeImage, PeLoadError};
 
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
@@ -82,7 +82,7 @@ const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 /// дважды `rdex::limits::MAX_IMAGE_SIZE` (1 GiB) — образ больше этого rdex
 /// всё равно отвергнет, а запас сверху — на оверлей и сертификаты, которые
 /// лежат в файле за секциями.
-pub const MAX_PE_FILE_SIZE: u64 = 2 * rdex::limits::MAX_IMAGE_SIZE;
+pub const MAX_PE_FILE_SIZE: u64 = 2 * MAX_IMAGE_SIZE;
 
 /// Отказ по имени для файла больше [`MAX_PE_FILE_SIZE`] — до чтения.
 fn check_pe_file_size(len: u64) -> Result<(), ImageError> {

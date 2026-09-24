@@ -22,11 +22,10 @@
 //! `image.exports()`; IAT-slot `GuardAddressTakenIatEntry` — данные,
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
-use rdex::diagnostics::Severity;
-use rdex::pe_exception::{HandlerNames, PeRuntimeFunction};
-use rdex::pe_image::PeImage;
-use rdex::pe_seeds::{EntryKind, cxx_seeds, entry_points_with_diagnostics, scope_seeds};
-use rdex::pointer_tables::{TableShape, pointer_tables_with_diagnostics};
+use rdex::facts::{
+    Diagnostics, EntryKind, HandlerNames, PeImage, PeRuntimeFunction, Seed, Severity, TableShape,
+    cxx_seeds, entry_points_with_diagnostics, pointer_tables_with_diagnostics, scope_seeds,
+};
 
 use crate::directories::{PeDirectories, Read};
 
@@ -173,7 +172,7 @@ pub(crate) fn seeds_of_pe(pe: &PeImage, dirs: &PeDirectories) -> Read<SeedEntry>
 /// `EntryKind` → `SeedKind`. Non-code kinds and duplicates by (va,kind)
 /// that rdex may still emit are dropped silently — rdex already dedupes
 /// its own output, so this is defensive.
-fn append_seeds(items: &mut Vec<SeedEntry>, seeds: Vec<rdex::pe_seeds::Seed>) {
+fn append_seeds(items: &mut Vec<SeedEntry>, seeds: Vec<Seed>) {
     for s in seeds {
         let Some(kind) = seed_kind_of(s.kind) else { continue };
         items.push(SeedEntry { addr: s.va, kind });
@@ -205,7 +204,7 @@ fn seed_kind_of(kind: EntryKind) -> Option<SeedKind> {
     })
 }
 
-fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &rdex::Diagnostics) {
+fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &Diagnostics) {
     for entry in &diagnostics.entries {
         // `Note` — телеметрия (PE0064-scan-summary и пр.); в отказы UI
         // не поднимаем, чтобы не спамить баннер каждого образа.

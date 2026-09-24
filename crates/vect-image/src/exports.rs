@@ -7,8 +7,7 @@
 //! на враждебном `0xFFFFFFFF` это были гигабайтные резервы и 10⁸ пустых
 //! итераций. Экспорты PE-файла читает rdex (`directories`).
 
-use rdex::pe_exports::{PeExportTarget, read_pe_exports_from_memory};
-use remu64::memory::MemoryTrait;
+use rdex::facts::{MemoryTrait, PeExportTarget, read_pe_exports_from_memory};
 
 use crate::directories::{ExportedSymbol, Read};
 

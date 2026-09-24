@@ -5,14 +5,11 @@
 //! него за каждой директорией стоит host-оракул, у копии парсера здесь его
 //! не было бы (handoff §2).
 
-use rdex::pe_exception::{
-    PeRuntimeFunction, chain_parent, read_pe_exception_directory,
-    read_pe_exception_directory_from_memory,
+use rdex::facts::{
+    MemoryTrait, PeExport, PeExportTarget, PeImage, PeImport, PeRuntimeFunction, chain_parent,
+    read_pe_delay_imports, read_pe_exception_directory, read_pe_exception_directory_from_memory,
+    read_pe_exports, read_pe_imports,
 };
-use rdex::pe_exports::{PeExport, PeExportTarget, read_pe_exports};
-use rdex::pe_image::PeImage;
-use rdex::pe_imports::{PeImport, read_pe_delay_imports, read_pe_imports};
-use remu64::memory::MemoryTrait;
 
 /// Экспортированный символ: имя (или `ord_N`, если в Name Pointer Table
 /// записи нет), адрес и ординал (`Base` + индекс в AddressOfFunctions).

@@ -1,4 +1,4 @@
-use rdex::pe_imports::{ImportName, PeImport};
+use rdex::facts::{ImportName, PeImport};
 
 use crate::Image;
 use crate::directories::{PeDirectories, Read};

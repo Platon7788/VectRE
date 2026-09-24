@@ -9,17 +9,16 @@
 
 use std::path::Path;
 
-use rdex::minidump_loader::MinidumpLoader;
-use rdex::minidump_streams::MiscInfo;
-use rdex::process_trait::{HandleEntry, ProcessArchitecture, ProcessTrait, VmMemory};
-use rdex::{CrashSummary, ExceptionRecord, Frame};
-use remu64::Permission;
-use remu64::memory::MemoryTrait;
+use rdex::facts::{
+    CrashSummary, ExceptionRecord, Frame, HandleEntry, HiddenEvidence as RdexHiddenEvidence,
+    HiddenModule, LdrList as RdexLdrList, MemoryTrait, MinidumpLoader, MiscInfo, Permission,
+    ProcessArchitecture, ProcessTrait, VmMemory, mapped_headers,
+};
 
 use crate::pe::{ImageError, Module, Section};
 
 /// Один из трёх списков модулей в `PEB_LDR_DATA`. Копия
-/// `rdex::LdrList`, не завязанная на non-exhaustive: если rdex добавит
+/// `RdexLdrList`, не завязанная на non-exhaustive: если rdex добавит
 /// четвёртый список — VectRE не сломается, а покажет как `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LdrList {
@@ -255,21 +254,17 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
 /// подварианта evidence, где оно есть; для memory-shape evidence'ов
 /// (PeHeader / ImageRegion) имени нет — писатель дампа тогда сам не
 /// знает, что это за модуль, только memory-shape.
-fn hidden_module_from_rdex(m: rdex::HiddenModule) -> HiddenModuleInfo {
+fn hidden_module_from_rdex(m: HiddenModule) -> HiddenModuleInfo {
     let (name, evidence) = match m.evidence {
-        rdex::HiddenEvidence::InLdrNotInList { name } => {
-            (Some(name), HiddenEvidence::InLdrNotInList)
-        }
-        rdex::HiddenEvidence::InListNotInLdr { name } => {
-            (Some(name), HiddenEvidence::InListNotInLdr)
-        }
-        rdex::HiddenEvidence::UnlinkedFromLdrList { which, name } => {
+        RdexHiddenEvidence::InLdrNotInList { name } => (Some(name), HiddenEvidence::InLdrNotInList),
+        RdexHiddenEvidence::InListNotInLdr { name } => (Some(name), HiddenEvidence::InListNotInLdr),
+        RdexHiddenEvidence::UnlinkedFromLdrList { which, name } => {
             (Some(name), HiddenEvidence::UnlinkedFromLdrList { which: ldr_list_from_rdex(which) })
         }
-        rdex::HiddenEvidence::PeHeaderInRegionNotInList { section_count } => {
+        RdexHiddenEvidence::PeHeaderInRegionNotInList { section_count } => {
             (None, HiddenEvidence::PeHeaderInRegionNotInList { section_count })
         }
-        rdex::HiddenEvidence::ImageRegionNotInList { section_count, .. } => {
+        RdexHiddenEvidence::ImageRegionNotInList { section_count, .. } => {
             (None, HiddenEvidence::ImageRegionNotInList { section_count })
         }
         // rdex-enum помечен `#[non_exhaustive]` — новый вариант в rdex
@@ -280,11 +275,11 @@ fn hidden_module_from_rdex(m: rdex::HiddenModule) -> HiddenModuleInfo {
     HiddenModuleInfo { base: m.base, size: m.size, name, evidence }
 }
 
-fn ldr_list_from_rdex(which: rdex::LdrList) -> LdrList {
+fn ldr_list_from_rdex(which: RdexLdrList) -> LdrList {
     match which {
-        rdex::LdrList::InLoadOrder => LdrList::InLoadOrder,
-        rdex::LdrList::InMemoryOrder => LdrList::InMemoryOrder,
-        rdex::LdrList::InInitializationOrder => LdrList::InInitializationOrder,
+        RdexLdrList::InLoadOrder => LdrList::InLoadOrder,
+        RdexLdrList::InMemoryOrder => LdrList::InMemoryOrder,
+        RdexLdrList::InInitializationOrder => LdrList::InInitializationOrder,
     }
 }
 
@@ -376,7 +371,7 @@ impl DumpImage {
     /// `rdex::pe_image::mapped_headers` (handoff §1.4, item 2): своего
     /// обхода заголовков здесь больше нет.
     fn mapped_entry_point(&self, base: u64) -> Option<u64> {
-        let headers = rdex::pe_image::mapped_headers(self.memory(), base).ok()?;
+        let headers = mapped_headers(self.memory(), base).ok()?;
         (headers.entry_rva != 0).then(|| base.checked_add(u64::from(headers.entry_rva)))?
     }
 }
