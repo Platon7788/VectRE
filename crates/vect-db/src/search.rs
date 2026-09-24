@@ -4,17 +4,28 @@
 //! [`strings`]; `insn` — [`listing`] **одной** функции, не всех; `hex` /
 //! `pattern` сканируют код из страниц (патчи видны, как у `find_bytes`) и
 //! данные из образа. `comment` — только overlay-имена,
-//! комментариев D нет. `name` — функции, overlay и каталог `exports()`
-//! (форвардеры образ уже отбросил).
+//! комментариев D нет. `name` — функции, overlay, каталог `exports()`
+//! (форвардеры образ уже отбросил) и импорты (ячейки IAT).
+//!
+//! Правила сравнения ([`SearchOptions`]): по умолчанию без учёта регистра
+//! (Unicode — `to_lowercase`, у ASCII-текста без аллокаций) и по
+//! подстроке; `whole` — совпадение со всей строкой/именем/текстом
+//! инструкции. Находки — по возрастанию адреса, без повторов адреса; у
+//! строк ещё и без повторов **байт**: совпадение, байты которого уже
+//! отданы находкой по соседней строке другого вида (ASCII-run, хвост
+//! которого — начало UTF-16 run), второй раз не отдаётся.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::queries::{Function, functions};
+use crate::queries::{Function, cfg, functions};
 use crate::{Db, ImageInput, StringKind, listing, strings};
 
-/// Сколько находок отдаём; дальше не сканируем.
+/// Сколько находок отдаём по умолчанию (CLI, MCP); дальше не сканируем.
+/// Окно поиска UI задаёт свой предел ([`SearchOptions::limit`]).
 pub const MAX_HITS: usize = 500;
 /// Длиннее шаблон/hex не принимаем.
 pub const MAX_NEEDLE: usize = 64;
@@ -44,6 +55,12 @@ impl SearchMode {
             Self::Comment => "comment",
         }
     }
+
+    /// Режим сравнивает текст (регистр и «целиком» к нему применимы), а не
+    /// байты.
+    pub fn is_textual(self) -> bool {
+        !matches!(self, Self::Hex | Self::Pattern)
+    }
 }
 
 impl fmt::Display for SearchMode {
@@ -70,12 +87,55 @@ impl FromStr for SearchMode {
     }
 }
 
+/// Что нашлось: имя функции, overlay-метка, экспорт, импорт, строка
+/// (ASCII / UTF-16LE), инструкция, байты, комментарий.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HitKind {
+    Function,
+    Label,
+    Export,
+    Import,
+    Ascii,
+    Utf16,
+    Insn,
+    Bytes,
+    Comment,
+}
+
+impl HitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Function => "func",
+            Self::Label => "label",
+            Self::Export => "export",
+            Self::Import => "import",
+            Self::Ascii => "ascii",
+            Self::Utf16 => "utf16",
+            Self::Insn => "insn",
+            Self::Bytes => "bytes",
+            Self::Comment => "comment",
+        }
+    }
+}
+
+impl fmt::Display for HitKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Находка: адрес и короткий preview. `func` — вход содержащей функции, если есть.
+///
+/// `preview` — строка вывода CLI/MCP (у строк с видом впереди, не длиннее
+/// 80 символов); `text` — полный текст находки без вида (строка, имя,
+/// инструкция, байты) — для таблицы и её подсказки.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub addr: u64,
     pub preview: String,
     pub func: Option<u64>,
+    pub kind: HitKind,
+    pub text: String,
 }
 
 /// Вход поиска, кроме образа.
@@ -90,6 +150,40 @@ pub struct SearchQuery<'a> {
     pub overlay: &'a BTreeMap<u64, String>,
 }
 
+/// Правила поиска сверх режима и строки. `Default` — как у CLI/MCP: без
+/// регистра, подстрока, весь образ, [`MAX_HITS`] находок, без отмены.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    /// Учитывать регистр (текстовые режимы).
+    pub case_sensitive: bool,
+    /// Совпадение со всем текстом, а не подстрока (текстовые режимы).
+    pub whole: bool,
+    /// Только внутри функции с этим входом — по её **протяжённости**
+    /// (блоки CFG), а не «до начала следующей функции по адресу»: хвост,
+    /// вынесенный компилятором за чужую функцию, — её, чужие байты между
+    /// её кусками — нет.
+    pub scope: Option<u64>,
+    /// Предел находок; `None` — [`MAX_HITS`].
+    pub limit: Option<usize>,
+    /// Поднятый флаг прерывает поиск с [`SearchError::Cancelled`]: окно
+    /// поиска поднимает его, когда запускает следующий.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl SearchOptions {
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(MAX_HITS)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn check(&self) -> Result<(), SearchError> {
+        if self.cancelled() { Err(SearchError::Cancelled) } else { Ok(()) }
+    }
+}
+
 /// Почему запрос не поиск.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SearchError {
@@ -99,69 +193,191 @@ pub enum SearchError {
     NeedAddr,
     #[error("{addr:#x} is not a function")]
     NeedFunction { addr: u64 },
+    #[error("search cancelled")]
+    Cancelled,
 }
 
-/// Находки по `q`. Пустой `query` — пустой список, не ошибка.
+/// Находки по `q` с правилами по умолчанию ([`SearchOptions::default`]).
+/// Пустой `query` — пустой список, не ошибка.
 pub fn search(
     db: &dyn Db,
     img: ImageInput,
     q: &SearchQuery<'_>,
 ) -> Result<Vec<SearchHit>, SearchError> {
+    search_with(db, img, q, &SearchOptions::default())
+}
+
+/// Находки по `q` по правилам `opts`: по возрастанию адреса, без повторов
+/// адреса, не больше `opts.limit` (первые по адресу).
+pub fn search_with(
+    db: &dyn Db,
+    img: ImageInput,
+    q: &SearchQuery<'_>,
+    opts: &SearchOptions,
+) -> Result<Vec<SearchHit>, SearchError> {
     let query = q.query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    match q.mode {
-        SearchMode::Name => Ok(search_name(db, img, query, q.names, q.overlay)),
-        SearchMode::String => Ok(search_string(db, img, query)),
-        SearchMode::Insn => search_insn(db, img, query, q.insn_addr),
-        SearchMode::Hex => search_hex(db, img, query),
-        SearchMode::Pattern => search_pattern(db, img, query),
-        SearchMode::Comment => Ok(search_comment(db, img, query, q.overlay)),
+    opts.check()?;
+    let extent = match opts.scope {
+        Some(entry) => Some(function_extent(db, img, entry)?),
+        None => None,
+    };
+    let m = Matcher::new(query, opts);
+    let mut hits = match q.mode {
+        SearchMode::Name => search_name(db, img, &m, q.names, q.overlay, opts)?,
+        SearchMode::String => search_string(db, img, &m, opts, extent.as_ref())?,
+        SearchMode::Insn => search_insn(db, img, &m, q.insn_addr.or(opts.scope), opts)?,
+        SearchMode::Hex => search_hex(db, img, query, opts, extent.as_ref())?,
+        SearchMode::Pattern => search_pattern(db, img, query, opts, extent.as_ref())?,
+        SearchMode::Comment => search_comment(db, img, &m, q.overlay),
+    };
+    opts.check()?;
+    if let Some(extent) = &extent {
+        hits.retain(|h| extent.contains(h.addr));
+        let entry = opts.scope.unwrap_or_default();
+        for h in &mut hits {
+            h.func = Some(entry);
+        }
+    }
+    // Порядок — по адресу; среди равных адресов остаётся первая по порядку
+    // сбора (у имён: функция, overlay, экспорт, импорт).
+    hits.sort_by_key(|h| h.addr);
+    hits.dedup_by_key(|h| h.addr);
+    hits.truncate(opts.limit());
+    Ok(hits)
+}
+
+/// Байты функции: полуоткрытые диапазоны её блоков CFG, по возрастанию,
+/// слитые.
+struct Extent(Vec<(u64, u64)>);
+
+impl Extent {
+    fn contains(&self, addr: u64) -> bool {
+        let i = self.0.partition_point(|&(s, _)| s <= addr);
+        i > 0 && addr < self.0[i - 1].1
+    }
+}
+
+fn function_extent(db: &dyn Db, img: ImageInput, entry: u64) -> Result<Extent, SearchError> {
+    if functions(db, img).binary_search(&entry).is_err() {
+        return Err(SearchError::NeedFunction { addr: entry });
+    }
+    let graph = cfg(db, img, Function::new(db, entry));
+    let mut ranges: Vec<(u64, u64)> = graph.blocks().map(|(_, b)| (b.start, b.end)).collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    Ok(Extent(merged))
+}
+
+/// Сравнение текста по правилам поиска.
+struct Matcher {
+    /// Игла: как набрана при `case`, иначе в нижнем регистре.
+    needle: String,
+    case: bool,
+    whole: bool,
+}
+
+impl Matcher {
+    fn new(query: &str, opts: &SearchOptions) -> Self {
+        let case = opts.case_sensitive;
+        let needle = if case { query.to_owned() } else { query.to_lowercase() };
+        Self { needle, case, whole: opts.whole }
+    }
+
+    fn is_match(&self, hay: &str) -> bool {
+        self.find(hay).is_some()
+    }
+
+    /// Совпадение в `hay`: `(смещение, длина)` в байтах `hay`. У ASCII-текста
+    /// (строки образа — только печатный ASCII) смещение точное; у прочего
+    /// текста без учёта регистра — весь `hay` (свёртка Unicode меняет длины).
+    fn find(&self, hay: &str) -> Option<(usize, usize)> {
+        let n = self.needle.as_str();
+        if self.case {
+            return if self.whole {
+                (hay == n).then_some((0, hay.len()))
+            } else {
+                hay.find(n).map(|i| (i, n.len()))
+            };
+        }
+        if hay.is_ascii() && n.is_ascii() {
+            let (h, nb) = (hay.as_bytes(), n.as_bytes());
+            return if self.whole {
+                h.eq_ignore_ascii_case(nb).then_some((0, h.len()))
+            } else if nb.len() > h.len() {
+                None
+            } else {
+                h.windows(nb.len()).position(|w| w.eq_ignore_ascii_case(nb)).map(|i| (i, nb.len()))
+            };
+        }
+        let folded = hay.to_lowercase();
+        let hit = if self.whole { folded == n } else { folded.contains(n) };
+        hit.then_some((0, hay.len()))
     }
 }
 
 fn search_name(
     db: &dyn Db,
     img: ImageInput,
-    query: &str,
+    m: &Matcher,
     names: &BTreeMap<u64, String>,
     overlay: &BTreeMap<u64, String>,
-) -> Vec<SearchHit> {
-    let needle = query.to_ascii_lowercase();
+    opts: &SearchOptions,
+) -> Result<Vec<SearchHit>, SearchError> {
     let parsed = img.parsed(db);
     let base = parsed.base();
     let found = functions(db, img);
     let mut hits = Vec::new();
-    let mut seen = BTreeSet::new();
-    for &addr in found {
+    for (i, &addr) in found.iter().enumerate() {
+        if i % 4096 == 0 {
+            opts.check()?;
+        }
         let name = names.get(&addr).cloned().unwrap_or_else(|| format!("sub_{addr:X}"));
-        if name.to_ascii_lowercase().contains(&needle) {
-            push_hit(&mut hits, addr, &name, Some(addr), &mut seen);
+        if m.is_match(&name) {
+            hits.push(hit(addr, HitKind::Function, name, Some(addr)));
         }
     }
     for (&rva, name) in overlay {
-        if !name.to_ascii_lowercase().contains(&needle) {
-            continue;
+        if m.is_match(name) {
+            let addr = rva.saturating_add(base);
+            hits.push(hit(addr, HitKind::Label, name.clone(), containing_in(found, parsed, addr)));
         }
-        let addr = rva.saturating_add(base);
-        push_hit(&mut hits, addr, name, Some(addr), &mut seen);
     }
-    // `functions` уже по возрастанию.
-    let starts: &[u64] = found;
+    opts.check()?;
     for e in parsed.exports_slice() {
         let label = export_search_label(e);
-        let preview = if label.to_ascii_lowercase().contains(&needle) {
+        let text = if m.is_match(&label) {
             label
-        } else if e.name.to_ascii_lowercase().contains(&needle) {
+        } else if m.is_match(&e.name) {
             e.name.clone()
         } else {
             continue;
         };
-        let func = containing_in(starts, parsed, e.addr);
-        push_hit(&mut hits, e.addr, &preview, func, &mut seen);
+        let func = containing_in(found, parsed, e.addr);
+        hits.push(hit(e.addr, HitKind::Export, text, func));
     }
-    hits
+    // Импорт находится по имени (`CreateFileW`, `Ord12`) и по полному
+    // `dll!имя`; адрес — ячейка IAT.
+    for imp in parsed.imports_slice() {
+        let sym = match (&imp.name, imp.ordinal) {
+            (Some(name), _) => name.clone(),
+            (None, Some(ord)) => format!("Ord{ord}"),
+            (None, None) => continue,
+        };
+        let full = format!("{}!{sym}", imp.dll);
+        if m.is_match(&sym) || m.is_match(&full) {
+            hits.push(hit(imp.iat_addr, HitKind::Import, full, None));
+        }
+    }
+    Ok(hits)
 }
 
 /// Имя для поиска: именованный экспорт как в каталоге, безымянный — `Ord{n}`.
@@ -177,120 +393,195 @@ fn export_search_label(e: &vect_image::ExportedSymbol) -> String {
 fn search_comment(
     db: &dyn Db,
     img: ImageInput,
-    query: &str,
+    m: &Matcher,
     overlay: &BTreeMap<u64, String>,
 ) -> Vec<SearchHit> {
-    let needle = query.to_ascii_lowercase();
     let base = img.parsed(db).base();
-    let mut hits = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (&rva, name) in overlay {
-        if name.to_ascii_lowercase().contains(&needle) {
+    overlay
+        .iter()
+        .filter(|(_, name)| m.is_match(name))
+        .map(|(&rva, name)| {
             let addr = rva.saturating_add(base);
-            push_hit(&mut hits, addr, name, Some(addr), &mut seen);
-        }
-    }
-    hits
+            hit(addr, HitKind::Comment, name.clone(), Some(addr))
+        })
+        .collect()
 }
 
-fn search_string(db: &dyn Db, img: ImageInput, query: &str) -> Vec<SearchHit> {
-    let needle = query.to_ascii_lowercase();
-    let mut hits = Vec::new();
-    for s in strings(db, img) {
-        if s.text.to_ascii_lowercase().contains(&needle) {
-            let kind = match s.kind {
-                StringKind::Ascii => "ascii",
-                StringKind::Utf16 => "utf16",
-            };
-            hits.push(SearchHit {
-                addr: s.addr,
-                preview: preview(&format!("{kind}  {}", s.text)),
-                func: containing_function(db, img, s.addr),
-            });
-            if hits.len() >= MAX_HITS {
-                break;
-            }
-        }
-    }
-    hits
-}
-
-fn search_insn(
+/// Строки по всем секциям образа — и исполняемым: у упакованных и
+/// защищённых образов строки часто лежат в секции кода.
+fn search_string(
     db: &dyn Db,
     img: ImageInput,
-    query: &str,
-    insn_addr: Option<u64>,
+    m: &Matcher,
+    opts: &SearchOptions,
+    extent: Option<&Extent>,
 ) -> Result<Vec<SearchHit>, SearchError> {
-    let addr = insn_addr.ok_or(SearchError::NeedAddr)?;
-    if functions(db, img).binary_search(&addr).is_err() {
-        return Err(SearchError::NeedFunction { addr });
-    }
-    let needle = query.to_ascii_lowercase();
-    let listing = listing(db, img, Function::new(db, addr));
+    let limit = opts.limit();
+    let parsed = img.parsed(db);
+    let starts = functions(db, img);
     let mut hits = Vec::new();
-    for block in &listing.blocks {
-        for insn in &block.insns {
-            if insn.text.to_ascii_lowercase().contains(&needle) {
-                hits.push(SearchHit {
-                    addr: insn.addr,
-                    preview: preview(&insn.text),
-                    func: Some(addr),
-                });
-                if hits.len() >= MAX_HITS {
-                    return Ok(hits);
-                }
-            }
+    // Байты уже отданных совпадений: начало → конец, не пересекаются.
+    let mut taken: BTreeMap<u64, u64> = BTreeMap::new();
+    for (i, s) in strings(db, img).iter().enumerate() {
+        if i % 4096 == 0 {
+            opts.check()?;
+        }
+        let Some((off, len)) = m.find(&s.text) else {
+            continue;
+        };
+        let (kind, width) = match s.kind {
+            StringKind::Ascii => (HitKind::Ascii, 1),
+            StringKind::Utf16 => (HitKind::Utf16, 2),
+        };
+        let lo = s.addr + (off as u64) * width;
+        let hi = lo + (len as u64) * width;
+        if extent.is_some_and(|e| !e.contains(s.addr)) {
+            continue;
+        }
+        if overlaps(&taken, lo, hi) {
+            continue;
+        }
+        taken.insert(lo, hi);
+        let preview = preview(&format!("{kind}  {}", s.text));
+        hits.push(SearchHit {
+            addr: s.addr,
+            preview,
+            func: containing_in(starts, parsed, s.addr),
+            kind,
+            text: s.text.clone(),
+        });
+        if hits.len() >= limit {
+            break;
         }
     }
     Ok(hits)
 }
 
-fn search_hex(db: &dyn Db, img: ImageInput, query: &str) -> Result<Vec<SearchHit>, SearchError> {
+/// Пересекает ли `[lo, hi)` какой-нибудь из непересекающихся диапазонов.
+fn overlaps(taken: &BTreeMap<u64, u64>, lo: u64, hi: u64) -> bool {
+    let before = taken.range(..=lo).next_back().is_some_and(|(_, &end)| end > lo);
+    let after = taken.range(lo..hi).next().is_some();
+    before || after
+}
+
+fn search_insn(
+    db: &dyn Db,
+    img: ImageInput,
+    m: &Matcher,
+    insn_addr: Option<u64>,
+    opts: &SearchOptions,
+) -> Result<Vec<SearchHit>, SearchError> {
+    let addr = insn_addr.ok_or(SearchError::NeedAddr)?;
+    if functions(db, img).binary_search(&addr).is_err() {
+        return Err(SearchError::NeedFunction { addr });
+    }
+    let listing = listing(db, img, Function::new(db, addr));
+    let mut hits = Vec::new();
+    for block in &listing.blocks {
+        opts.check()?;
+        for insn in &block.insns {
+            if m.is_match(&insn.text) {
+                hits.push(hit(insn.addr, HitKind::Insn, insn.text.clone(), Some(addr)));
+            }
+        }
+    }
+    // Порядок и предел — в `search_with`, как у всех режимов.
+    Ok(hits)
+}
+
+fn search_hex(
+    db: &dyn Db,
+    img: ImageInput,
+    query: &str,
+    opts: &SearchOptions,
+    extent: Option<&Extent>,
+) -> Result<Vec<SearchHit>, SearchError> {
     let needle = parse_hex_query(query)?;
-    Ok(byte_hits(db, img, needle.len(), |w| w == needle.as_slice()))
+    byte_hits(db, img, needle.len(), opts, extent, |w| w == needle.as_slice())
 }
 
 fn search_pattern(
     db: &dyn Db,
     img: ImageInput,
     query: &str,
+    opts: &SearchOptions,
+    extent: Option<&Extent>,
 ) -> Result<Vec<SearchHit>, SearchError> {
     let pat = parse_pattern_query(query)?;
-    Ok(byte_hits(db, img, pat.len(), |w| pat.iter().zip(w).all(|(p, b)| p.is_none_or(|p| p == *b))))
+    byte_hits(db, img, pat.len(), opts, extent, |w| {
+        pat.iter().zip(w).all(|(p, b)| p.is_none_or(|p| p == *b))
+    })
 }
 
 /// Находки окна из `n` байт по всему образу, по возрастанию адреса, не
-/// больше [`MAX_HITS`]: код — **из страниц** (с патчами, как у
+/// больше предела: код — **из страниц** (с патчами, как у
 /// [`find_bytes`](crate::find_bytes)), данные — из образа (их не патчат).
+/// Секции, которые перекрываются (защищённые образы), не дают повторов.
+/// С `extent` — только окна, начатые в байтах функции (тоже из страниц):
+/// предел считается уже внутри функции, а не по всему образу.
 fn byte_hits(
     db: &dyn Db,
     img: ImageInput,
     n: usize,
+    opts: &SearchOptions,
+    extent: Option<&Extent>,
     pred: impl Fn(&[u8]) -> bool,
-) -> Vec<SearchHit> {
-    let mut at = crate::find::scan_code(db, img, n, MAX_HITS, &pred);
-    at.extend(scan_data(img.parsed(db), n, &pred));
-    at.sort_unstable();
-    at.truncate(MAX_HITS);
+) -> Result<Vec<SearchHit>, SearchError> {
+    use vect_analysis::CodeSource as _;
+    let limit = opts.limit();
     let src = crate::PageSource::new(db, img);
+    if let Some(extent) = extent {
+        let mut at = Vec::new();
+        'ranges: for &(start, end) in &extent.0 {
+            opts.check()?;
+            for addr in start..end {
+                if src.bytes_at(addr, n).is_some_and(&pred) {
+                    at.push(addr);
+                    if at.len() >= limit {
+                        break 'ranges;
+                    }
+                }
+            }
+        }
+        return Ok(byte_hits_at(db, img, &src, n, at));
+    }
+    // Отмена внутри `scan_code`: после флага каждое окно — «находка», предел
+    // набирается сразу и обход кончается; результат ниже выбрасывается.
+    let code_pred = |w: &[u8]| opts.cancelled() || pred(w);
+    let mut at = crate::find::scan_code(db, img, n, limit, code_pred);
+    opts.check()?;
+    at.extend(scan_data(img.parsed(db), n, limit, opts, &pred)?);
+    at.sort_unstable();
+    at.dedup();
+    at.truncate(limit);
+    Ok(byte_hits_at(db, img, &src, n, at))
+}
+
+fn byte_hits_at(
+    db: &dyn Db,
+    img: ImageInput,
+    src: &crate::PageSource<'_>,
+    n: usize,
+    at: Vec<u64>,
+) -> Vec<SearchHit> {
+    let parsed = img.parsed(db);
+    let starts = functions(db, img);
     at.into_iter()
-        .map(|addr| SearchHit {
-            preview: hex_preview(&src, addr, n),
-            func: containing_function(db, img, addr),
-            addr,
+        .map(|addr| {
+            let text = hex_preview(src, addr, n);
+            SearchHit {
+                preview: text.clone(),
+                func: containing_in(starts, parsed, addr),
+                addr,
+                kind: HitKind::Bytes,
+                text,
+            }
         })
         .collect()
 }
 
-/// Функции отсортированы (`discover_functions` сортирует) — двоичный поиск
-/// по срезу, без копии и сортировки на каждую находку.
-fn containing_function(db: &dyn Db, img: ImageInput, addr: u64) -> Option<u64> {
-    let starts = functions(db, img);
-    debug_assert!(starts.is_sorted(), "functions() must be sorted");
-    containing_in(starts, img.parsed(db), addr)
-}
-
 fn containing_in(starts: &[u64], image: &vect_image::Image, addr: u64) -> Option<u64> {
+    debug_assert!(starts.is_sorted(), "functions() must be sorted");
     if !image.is_executable(addr) {
         return None;
     }
@@ -298,16 +589,23 @@ fn containing_in(starts: &[u64], image: &vect_image::Image, addr: u64) -> Option
     (i > 0).then(|| starts[i - 1])
 }
 
-/// Неисполняемые секции образа по адресу; не больше [`MAX_HITS`] находок.
-fn scan_data(image: &vect_image::Image, n: usize, pred: impl Fn(&[u8]) -> bool) -> Vec<u64> {
+/// Неисполняемые секции образа по адресу; не больше `limit` находок.
+fn scan_data(
+    image: &vect_image::Image,
+    n: usize,
+    limit: usize,
+    opts: &SearchOptions,
+    pred: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<u64>, SearchError> {
     let mut hits = Vec::new();
     if n == 0 {
-        return hits;
+        return Ok(hits);
     }
     let mut sections: Vec<(u64, u64)> =
         image.sections().iter().filter(|s| !s.executable).map(|s| (s.start, s.end)).collect();
     sections.sort_unstable();
     for (start, end) in sections {
+        opts.check()?;
         let Ok(len) = usize::try_from(end.saturating_sub(start)) else {
             continue;
         };
@@ -318,15 +616,18 @@ fn scan_data(image: &vect_image::Image, n: usize, pred: impl Fn(&[u8]) -> bool) 
             continue;
         };
         for off in 0..=bytes.len() - n {
+            if off % (1 << 20) == 0 {
+                opts.check()?;
+            }
             if pred(&bytes[off..off + n]) {
                 hits.push(start + off as u64);
-                if hits.len() >= MAX_HITS {
-                    return hits;
+                if hits.len() >= limit {
+                    return Ok(hits);
                 }
             }
         }
     }
-    hits
+    Ok(hits)
 }
 
 /// Байты находки для превью — через [`PageSource`](crate::PageSource):
@@ -427,17 +728,8 @@ fn compact_hex(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase()
 }
 
-fn push_hit(
-    hits: &mut Vec<SearchHit>,
-    addr: u64,
-    text: &str,
-    func: Option<u64>,
-    seen: &mut BTreeSet<u64>,
-) {
-    if hits.len() >= MAX_HITS || !seen.insert(addr) {
-        return;
-    }
-    hits.push(SearchHit { addr, preview: preview(text), func });
+fn hit(addr: u64, kind: HitKind, text: String, func: Option<u64>) -> SearchHit {
+    SearchHit { addr, preview: preview(&text), func, kind, text }
 }
 
 fn preview(s: &str) -> String {

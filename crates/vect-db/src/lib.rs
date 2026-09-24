@@ -151,7 +151,10 @@ pub use names_query::{
     rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
-pub use search::{MAX_HITS, SearchError, SearchHit, SearchMode, SearchQuery, search};
+pub use search::{
+    HitKind, MAX_HITS, SearchError, SearchHit, SearchMode, SearchOptions, SearchQuery, search,
+    search_with,
+};
 // Прогресс discovery для UI-heartbeat (`vect-ui`): чтобы `vect-ui` не тянул
 // `vect-analysis` напрямую, реэкспортируем через тот же слой, что даёт
 // `functions_of` и `PageSource`.
