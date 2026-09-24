@@ -1,5 +1,5 @@
-//! Имена функций образа из его собственных источников — экспорты и sidecar
-//! PDB — запросами **по образу**.
+//! Имена функций образа из его собственных источников — экспорты, sidecar
+//! PDB и карта функций rdex — запросами **по образу**.
 //!
 //! Раньше CLI и MCP разбирали PDB целиком на каждый вызов `functions` /
 //! `xrefs` / `search` / `decompile`. Здесь разбор — один раз на базу: оба
@@ -9,6 +9,8 @@
 //! salsa): `vect_print::fold_names` поверх этих двух карт.
 
 use std::collections::BTreeMap;
+
+use rdex::facts::NameSource;
 
 use crate::{Db, ImageInput};
 
@@ -45,13 +47,67 @@ pub fn pdb_names(db: &dyn Db, img: ImageInput) -> BTreeMap<u64, String> {
     }
 }
 
+/// Имена из карты функций rdex ([`crate::function_map`], R7 P7.2), которых
+/// у VectRE нет своим источником: заголовок (`start` / `DllEntryPoint`),
+/// TLS (`TlsCallback_N`), thunk импорта, RTTI (слот vtable), load config.
+/// Экспорты (`ExportTable`) не берутся — их даёт [`export_names`] (наше
+/// `ord_N` против их `#N` — договор зеркала); синтетика (`Address`) — это
+/// наш `sub_`. Метод .NET (`ClrMetadata`) объявлен компилятором, как
+/// экспорт, и идёт в карту [`RdexNames::declared`]. С каждой функции карты —
+/// первое по рангу rdex имя допустимого источника (главное, потом
+/// псевдонимы). У дампа карты нет — карты имён пусты.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RdexNames {
+    /// VA → rdex-производное имя (слот между PDB и `sub_`).
+    pub derived: BTreeMap<u64, String>,
+    /// VA → имя метода из метаданных .NET (слот экспорта).
+    pub declared: BTreeMap<u64, String>,
+}
+
+#[salsa::tracked(returns(ref))]
+pub fn rdex_names(db: &dyn Db, img: ImageInput) -> RdexNames {
+    let mut out = RdexNames::default();
+    let Some(map) = crate::function_map(db, img) else {
+        return out;
+    };
+    let base = img.parsed(db).base();
+    for f in map.functions() {
+        let va = base.saturating_add(u64::from(f.start));
+        let names =
+            std::iter::once((&f.name, f.source)).chain(f.aliases.iter().map(|(n, s)| (n, *s)));
+        for (name, source) in names {
+            let slot = match source {
+                NameSource::EntryPoint
+                | NameSource::TlsDirectory
+                | NameSource::ImportDirectory
+                | NameSource::Rtti
+                | NameSource::LoadConfig => &mut out.derived,
+                NameSource::ClrMetadata => &mut out.declared,
+                // ExportTable, Address, DataDirectory и будущие источники
+                // (`#[non_exhaustive]`) — не наши слоты.
+                _ => continue,
+            };
+            let rendered = name.render(va);
+            if !rendered.is_empty() {
+                slot.entry(va).or_insert(rendered);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Имя функции по старшинству: overlay проекта ?? экспорт ?? PDB ??
-/// `sub_{ADDR}`. Пустое имя источника — как его отсутствие.
+/// rdex (карта функций, R7) ?? `sub_{ADDR}`. Пустое имя источника — как
+/// его отсутствие. Порядок overlay/export/pdb прежний; rdex только
+/// заменяет `sub_` (переход на порядок O5 архитектурного разбора —
+/// отдельное решение).
 pub fn folded_function_name(
     addr: u64,
     overlay: Option<&str>,
     export: Option<&str>,
     pdb: Option<&str>,
+    rdex: Option<&str>,
 ) -> String {
     if let Some(n) = overlay.filter(|s| !s.is_empty()) {
         return n.to_owned();
@@ -60,6 +116,9 @@ pub fn folded_function_name(
         return n.to_owned();
     }
     if let Some(n) = pdb.filter(|s| !s.is_empty()) {
+        return n.to_owned();
+    }
+    if let Some(n) = rdex.filter(|s| !s.is_empty()) {
         return n.to_owned();
     }
     format!("sub_{addr:X}")
@@ -80,6 +139,7 @@ pub fn fold_names(
     let base = img.parsed(db).base();
     let exports = export_names(db, img);
     let pdb = pdb_names(db, img);
+    let rdex = rdex_names(db, img);
     let mut addrs: Vec<u64> = found.to_vec();
     addrs.extend(overlay.keys().map(|&rva| rva.saturating_add(base)));
     addrs.sort_unstable();
@@ -91,8 +151,9 @@ pub fn fold_names(
             let name = folded_function_name(
                 addr,
                 overlay.get(&rva).map(String::as_str),
-                exports.get(&addr).map(String::as_str),
+                exports.get(&addr).or_else(|| rdex.declared.get(&addr)).map(String::as_str),
                 pdb.get(&addr).map(String::as_str),
+                rdex.derived.get(&addr).map(String::as_str),
             );
             (addr, name)
         })

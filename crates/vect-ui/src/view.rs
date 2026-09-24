@@ -246,7 +246,7 @@ impl FunctionRow {
         // Без образа — по адресам, как `App::va_bits` без пробы: за
         // `u32::MAX` только 64-битный образ.
         let bits = if addr.max(image_base) > u64::from(u32::MAX) { 64 } else { 32 };
-        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb), bits }
+        Self { addr, rva, name: folded_function_name(addr, overlay, export, pdb, None), bits }
     }
 
     /// Разрядность образа из его заголовков (см. поле `bits`).

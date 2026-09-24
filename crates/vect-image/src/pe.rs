@@ -514,6 +514,15 @@ impl Image {
         }
     }
 
+    /// Разобранный PE-файл — вход читателей rdex, которым нужен весь образ
+    /// (`FunctionMap::of`, R7). У дампа `None`: у него нет одного файла.
+    pub fn pe(&self) -> Option<&PeImage> {
+        match &self.inner {
+            Inner::Pe(pe) => Some(pe),
+            Inner::Dump(_) => None,
+        }
+    }
+
     /// Образ — minidump, а не PE-файл.
     fn is_dump(&self) -> bool {
         matches!(self.inner, Inner::Dump(_))

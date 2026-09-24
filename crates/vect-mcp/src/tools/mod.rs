@@ -547,7 +547,7 @@ fn xref_print(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<vect_print::X
             name: names
                 .get(&addr)
                 .cloned()
-                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None, None)),
         })
         .collect()
 }
@@ -560,7 +560,7 @@ fn xref_out(addrs: &[u64], names: &BTreeMap<u64, String>) -> Vec<XrefOut> {
             name: names
                 .get(&addr)
                 .cloned()
-                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None, None)),
         })
         .collect()
 }
@@ -967,7 +967,7 @@ impl VectServer {
                         .iter()
                         .map(|&addr| {
                             let name = names.get(&addr).cloned().unwrap_or_else(|| {
-                                vect_print::folded_function_name(addr, None, None, None)
+                                vect_print::folded_function_name(addr, None, None, None, None)
                             });
                             (addr, name)
                         })

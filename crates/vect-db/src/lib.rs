@@ -121,6 +121,7 @@
 mod calls_query;
 mod census_query;
 mod decomp_query;
+mod facts_query;
 mod find;
 mod image_query;
 mod listing_query;
@@ -136,11 +137,13 @@ pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, funct
 pub use decomp_query::{
     abi_of, cap_cycle, decompile, decompile_with_names, frame, high, signature, structure, types,
 };
+pub use facts_query::function_map;
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
 pub use names_query::{
-    export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
+    RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
+    rdex_names,
 };
 pub use pages::{HALO, PAGE, Page, PageBytes, PageMap, PageSource, PatchError, patch};
 pub use search::{MAX_HITS, SearchError, SearchHit, SearchMode, SearchQuery, search};

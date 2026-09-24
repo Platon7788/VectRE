@@ -3373,7 +3373,7 @@ fn xref_rows(addrs: &[u64], base: u64, names: &BTreeMap<u64, String>) -> Vec<Xre
             name: names
                 .get(&addr)
                 .cloned()
-                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None)),
+                .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None, None)),
         })
         .collect()
 }

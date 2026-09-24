@@ -27,6 +27,8 @@ vect-types.workspace    = true
 rustc-hash.workspace    = true
 # Имена функций из sidecar PDB — запрос `pdb_names` (один разбор на базу).
 vect-symbols.workspace  = true
+# Факты rdex как запросы (R7): `function_map` — через фасад `rdex::facts`.
+rdex.workspace          = true
 
 [dev-dependencies]
 # Тест листинга сверяет его с текстом `vect_print::vir`: `vect-print` зависит
@@ -36,8 +38,6 @@ vect-print.workspace = true
 # Оракул 3: `cl /c /Od /TC` → COFF → `remu64::Engine`. Не DLL, не rdex-процесс.
 object.workspace = true
 remu64.workspace = true
-# R7 стадия 0: `rdex::facts::FunctionMap` против наших семян (`function_map_parity`).
-rdex.workspace = true
 
 [lints]
 workspace = true

@@ -381,7 +381,7 @@ fn name_of(names: &BTreeMap<u64, String>, addr: u64) -> String {
     names
         .get(&addr)
         .cloned()
-        .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None))
+        .unwrap_or_else(|| vect_print::folded_function_name(addr, None, None, None, None))
 }
 
 fn project_new(path: &str) -> Result<()> {
