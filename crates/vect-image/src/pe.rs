@@ -66,8 +66,9 @@ pub struct Image {
     /// PE — заполняется в `open_pe` через [`crate::seeds::seeds_of_pe`];
     /// дамп — пусто.
     seeds: Vec<SeedEntry>,
-    /// Импорты (обычные и отложенные), по возрастанию `iat_addr`; прочитаны
-    /// один раз в `open_pe` (IMG-5). У дампа пусто.
+    /// Импорты (обычные и отложенные), по возрастанию `iat_addr`. PE —
+    /// прочитаны один раз в `open_pe` (IMG-5); дамп — каждого модуля с
+    /// захваченными заголовками, с `importer` (R2).
     imports: Vec<crate::imports::Import>,
     diagnostics: Vec<String>,
     /// Метаданные писателя дампа (`CommentStreamA/W`, `MiscInfoStream`).
@@ -75,6 +76,10 @@ pub struct Image {
     /// пропускает соответствующие строки баннера.
     dump_meta: Option<crate::minidump::DumpMeta>,
 }
+
+/// Что читается по модулям дампа: экспорты, `.pdata`, импорты, диагностика.
+type DumpDirectories =
+    (Vec<ExportedSymbol>, Vec<FunctionBounds>, Vec<crate::imports::Import>, Vec<String>);
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
@@ -211,25 +216,28 @@ impl Image {
             diagnostics: Vec::new(),
             dump_meta: Some(meta),
         };
-        let (exports, bounds, diagnostics) = image.dump_directories();
+        let (exports, bounds, imports, diagnostics) = image.dump_directories();
         image.exports = exports;
         image.bounds = bounds;
+        image.imports = imports;
         image.diagnostics = diagnostics;
         Ok(image)
     }
 
-    /// Экспорты и `.pdata` каждого модуля дампа, у которого захвачена
-    /// заголовочная страница — оба через rdex. Модуль без неё пропускается
+    /// Экспорты, `.pdata` и импорты каждого модуля дампа, у которого
+    /// захвачена заголовочная страница — все через rdex. Модуль без неё пропускается
     /// молча: `MiniDumpNormal` страниц модулей не пишет вовсе, и сотня «does
     /// not begin with MZ» была бы шумом. В диагностику попадает только
     /// директория, которая есть и отвергнута. Экспорты — по возрастанию
-    /// ординала (как у PE).
-    fn dump_directories(&self) -> (Vec<ExportedSymbol>, Vec<FunctionBounds>, Vec<String>) {
+    /// ординала (как у PE); импорты — по возрастанию `iat_addr` (слоты разных
+    /// модулей не пересекаются: не пересекаются сами модули).
+    fn dump_directories(&self) -> DumpDirectories {
         let Inner::Dump(dump) = &self.inner else {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         };
         let mut exports = Vec::new();
         let mut bounds = Vec::new();
+        let mut imports = Vec::new();
         let mut diagnostics = Vec::new();
         for m in &self.modules {
             if self.bytes_at(m.base, 2) != Some(b"MZ") {
@@ -241,9 +249,13 @@ impl Image {
             let read = directories::bounds_of_dump_module(dump.memory(), &m.name, m.base);
             bounds.extend(read.items);
             diagnostics.extend(read.refused);
+            let read = crate::imports::imports_of_dump_module(dump.memory(), &m.name, m.base);
+            imports.extend(read.items);
+            diagnostics.extend(read.refused);
         }
         exports.sort_by_key(|s: &ExportedSymbol| s.ordinal);
-        (exports, bounds, diagnostics)
+        imports.sort_by_key(|i: &crate::imports::Import| i.iat_addr);
+        (exports, bounds, imports, diagnostics)
     }
 
     /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`

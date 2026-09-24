@@ -499,3 +499,101 @@ fn put32(f: &mut [u8], at: usize, v: u32) {
 fn put64(f: &mut [u8], at: usize, v: u64) {
     f[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
+
+// ── R2: импорты модулей дампа ────────────────────────────────────────────────
+
+/// Файл с диска, отображённый в дамп одним диапазоном по своей базе, — и
+/// тот же файл, открытый как PE.
+fn file_and_its_dump(path: &str) -> Option<(Image, Image, String)> {
+    let file = std::fs::read(path).ok()?;
+    let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
+    let base = pe.base();
+    let mapped = pe.image().to_vec();
+    let size = u32::try_from(mapped.len()).expect("image under 4 GiB");
+    let dump = DumpFile::write(&minidump_with_mapped_bytes(base, &mapped, base, size, path));
+    let from_dump = Image::open_path(&dump.0).expect("rdex must accept this dump");
+    let from_file = Image::open(&file).expect("the same file as a PE");
+    let name = path.rsplit(['/', '\\']).next().unwrap().to_owned();
+    Some((from_file, from_dump, name))
+}
+
+/// Модуль дампа отвечает теми же импортами (обычными и отложенными), что и
+/// его файл, открытый с диска, — плюс `importer`, имя модуля.
+#[test]
+fn a_dump_module_imports_match_the_same_file_opened_from_disk() {
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/build/calls-x64-Od.exe")
+        .to_string_lossy()
+        .into_owned();
+    let candidates = [
+        corpus.as_str(),
+        r"C:\Windows\System32\shell32.dll",
+        r"C:\Windows\System32\user32.dll",
+        r"C:\Windows\System32\mmc.exe",
+    ];
+    let (mut checked, mut with_delay) = (0, 0);
+    for path in candidates {
+        let Some((from_file, from_dump, name)) = file_and_its_dump(path) else {
+            eprintln!("skipping {path}: not present");
+            continue;
+        };
+        let want = from_file.imports();
+        assert!(!want.is_empty(), "{path}: the file imports something");
+        let got = from_dump.imports();
+        assert!(got.iter().all(|i| i.importer.as_deref() == Some(name.as_str())), "{path}");
+        let stripped: Vec<_> =
+            got.into_iter().map(|i| vect_image::Import { importer: None, ..i }).collect();
+        assert_eq!(stripped, want, "{path}: dump module imports differ from the file's");
+        let diag = from_dump.diagnostics();
+        assert!(!diag.iter().any(|d| d.contains("import")), "{path}: {diag:?}");
+        checked += 1;
+        with_delay += usize::from(want.iter().any(|i| i.delay));
+    }
+    assert!(checked > 0, "no candidate present on this host");
+    eprintln!("checked {checked} images, {with_delay} with delay-load imports");
+}
+
+/// Каталог импорта модуля дампа смотрит в код: «дескрипторы» не кончаются
+/// нулевым и называют что попало. Отказ rdex — строка с именем модуля,
+/// образ открыт, быстро.
+#[test]
+fn a_hostile_import_directory_in_a_dump_module_is_refused_by_name() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/build/calls-x64-Od.exe");
+    let Ok(file) = std::fs::read(&path) else {
+        eprintln!("skipping {}: not present", path.display());
+        return;
+    };
+    let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
+    let base = pe.base();
+    let mut mapped = pe.image().to_vec();
+    let nt = u32::from_le_bytes(mapped[0x3C..0x40].try_into().unwrap()) as usize;
+    let import_dir = nt + 4 + 20 + 0x70 + 8; // PE32+: DataDirectory[1]
+    let text = pe.sections().iter().find(|s| s.name == ".text").expect(".text").rva;
+    mapped[import_dir..import_dir + 4].copy_from_slice(&text.to_le_bytes());
+    mapped[import_dir + 4..import_dir + 8].copy_from_slice(&0x10_0000u32.to_le_bytes());
+    let size = u32::try_from(mapped.len()).unwrap();
+    let dump =
+        DumpFile::write(&minidump_with_mapped_bytes(base, &mapped, base, size, r"C:\hostile.exe"));
+    let started = std::time::Instant::now();
+    let image = Image::open_path(&dump.0).expect("an import table must not close the dump");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    let diag = image.diagnostics();
+    assert!(diag.iter().any(|d| d.contains(r"import directory of C:\hostile.exe at ")), "{diag:?}");
+}
+
+/// Модуль без захваченной заголовочной страницы — не шум: ни строки про
+/// импорт, ни импортов.
+#[test]
+fn a_dump_module_without_captured_headers_has_no_import_line() {
+    let dump = DumpFile::write(&minidump_with_mapped_bytes(
+        PAYLOAD_ADDR,
+        PAYLOAD,
+        MODULE_BASE,
+        MODULE_SIZE,
+        MODULE_NAME,
+    ));
+    let image = Image::open_path(&dump.0).expect("rdex must accept this dump");
+    assert!(image.imports().is_empty());
+    assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
+}

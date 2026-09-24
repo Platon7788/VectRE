@@ -362,7 +362,7 @@ fn module_at<'a>(by_base: &[&'a Module], addr: u64) -> Option<&'a Module> {
     by_base[first..=i].iter().copied().find(|m| addr < m.base.saturating_add(m.size))
 }
 
-fn file_name_of(path: &str) -> &str {
+pub(crate) fn file_name_of(path: &str) -> &str {
     path.rsplit_once(['/', '\\']).map(|(_, name)| name).unwrap_or(path)
 }
 
