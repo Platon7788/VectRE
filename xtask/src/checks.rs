@@ -165,7 +165,12 @@ const CHECK: &[Step] = &[
             "xrefs_cli_test",
         ],
     ),
-    Step { name: "deny", args: &["deny", "check", "--hide-inclusion-graph"], advisory: true, needs: Some("deny") },
+    Step {
+        name: "deny",
+        args: &["deny", "check", "--hide-inclusion-graph"],
+        advisory: true,
+        needs: Some("deny"),
+    },
 ];
 
 /// Тяжёлые ворота, в release — как их гоняют журналы стадий.
@@ -220,7 +225,9 @@ fn remu64_status(root: &Path) {
     let dirty: Vec<&str> = lines.collect();
     println!("remu64: {head}");
     if head.contains("behind") {
-        eprintln!("warning: ../remu64 is behind its upstream — pull it yourself before trusting oracle gates");
+        eprintln!(
+            "warning: ../remu64 is behind its upstream — pull it yourself before trusting oracle gates"
+        );
     }
     if !head.starts_with("## main") {
         eprintln!("warning: ../remu64 is not on main");

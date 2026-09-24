@@ -57,9 +57,8 @@ fn validate(schema: &Value, value: &Value, root: &Value, at: &str, errors: &mut 
         return;
     };
     if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
-        let target = r
-            .strip_prefix("#/")
-            .and_then(|p| p.split('/').try_fold(root, |v, seg| v.get(seg)));
+        let target =
+            r.strip_prefix("#/").and_then(|p| p.split('/').try_fold(root, |v, seg| v.get(seg)));
         match target {
             Some(t) => validate(t, value, root, at, errors),
             None => errors.push(format!("{at}: unresolved $ref {r}")),
@@ -175,7 +174,11 @@ async fn checked(
     let schema = schemas.get(tool).unwrap_or_else(|| panic!("{tool}: no output schema"));
     let mut errors = Vec::new();
     validate(schema, &structured, schema, "$", &mut errors);
-    assert!(errors.is_empty(), "{tool} {args}: answer does not fit its schema:\n{}", errors.join("\n"));
+    assert!(
+        errors.is_empty(),
+        "{tool} {args}: answer does not fit its schema:\n{}",
+        errors.join("\n")
+    );
     seen.insert(tool);
     structured
 }
@@ -261,8 +264,8 @@ async fn exercise(
 
     // Проект: сохранить открытые образы в новый `.vectre`, открыть его,
     // записать имя и комментарий, закрыть.
-    let vectre = std::env::temp_dir()
-        .join(format!("vect-mcp-contract-{}-{tag}.vectre", std::process::id()));
+    let vectre =
+        std::env::temp_dir().join(format!("vect-mcp-contract-{}-{tag}.vectre", std::process::id()));
     let _ = std::fs::remove_file(&vectre);
     let _guard = Guard(vectre.clone());
     let project = json!({ "path": vectre.display().to_string() });
@@ -287,14 +290,9 @@ async fn exercise(
     checked(live, schemas, seen, "project_close", json!({})).await;
 
     // Патч теми же байтами: журнал растёт, код не меняется.
-    let patched = checked(
-        live,
-        schemas,
-        seen,
-        "patch",
-        json!({ "image": image, "addr": main, "hex": hex }),
-    )
-    .await;
+    let patched =
+        checked(live, schemas, seen, "patch", json!({ "image": image, "addr": main, "hex": hex }))
+            .await;
     assert_eq!(patched["applied"], 4, "{patched}");
     let log = checked(live, schemas, seen, "patches", img.clone()).await;
     assert_eq!(log["patches"].as_array().unwrap().len(), 1, "{log}");
@@ -314,7 +312,8 @@ async fn every_tool_answers_a_corpus_image_within_its_output_schema() {
     let schemas: Map<String, Value> = tools
         .iter()
         .map(|t| {
-            let schema = t.output_schema.as_ref().unwrap_or_else(|| panic!("{}: no schema", t.name));
+            let schema =
+                t.output_schema.as_ref().unwrap_or_else(|| panic!("{}: no schema", t.name));
             (t.name.to_string(), Value::Object((**schema).clone()))
         })
         .collect();

@@ -263,9 +263,10 @@ fn install_panic_hook() {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("Box<dyn Any>");
-        let location = info
-            .location()
-            .map_or_else(|| "<unknown>".into(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let location = info.location().map_or_else(
+            || "<unknown>".into(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("<unnamed>");
         let backtrace = std::backtrace::Backtrace::force_capture();
