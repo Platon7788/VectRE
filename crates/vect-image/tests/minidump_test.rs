@@ -597,3 +597,45 @@ fn a_dump_module_without_captured_headers_has_no_import_line() {
     assert!(image.imports().is_empty());
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
 }
+
+// ── R4: секции дампа — его захваченные регионы ───────────────────────────────
+
+/// Секции дампа — ровно регионы `captured_regions()` (начало, конец, EXEC),
+/// и права каждого региона — те же, что прежний источник
+/// (`create_memory().permissions(start)`): старый и новый код отвечают
+/// одинаково. Диапазоны в дампе — вразнобой и встык.
+#[test]
+fn sections_of_a_dump_are_exactly_its_captured_regions_with_their_permissions() {
+    use rdex::facts::{MemoryTrait as _, MinidumpLoader, Permission, ProcessTrait as _};
+    let dump = minidump_with_ranges(
+        &[
+            (PAYLOAD_ADDR + 0x3000, PAYLOAD),
+            (0x1000, PAYLOAD),
+            (PAYLOAD_ADDR, &[0xCC; 0x40]),
+            (PAYLOAD_ADDR + 0x40, PAYLOAD),
+        ],
+        MODULE_BASE,
+        MODULE_SIZE,
+        MODULE_NAME,
+    );
+    let file = DumpFile::write(&dump);
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    let loader = MinidumpLoader::load(&file.0).expect("the same dump through rdex");
+    let memory = loader.create_memory().expect("memory");
+    let regions: Vec<(u64, u64, bool)> = loader
+        .captured_regions()
+        .map(|r| {
+            let old = memory.permissions(r.start()).ok().map(|p| p.bits());
+            assert_eq!(Some(r.permissions().bits()), old, "{:#x}", r.start());
+            (r.start(), r.end(), r.permissions().contains(Permission::EXEC))
+        })
+        .collect();
+    let mut sections: Vec<(u64, u64, bool)> =
+        image.sections().iter().map(|s| (s.start, s.end, s.executable)).collect();
+    sections.sort_unstable();
+    assert_eq!(sections, regions);
+    assert_eq!(image.end(), regions.last().unwrap().1);
+    let meta = image.dump_meta().expect("a dump");
+    assert_eq!(meta.guessed_protection.regions, regions.len(), "no memory-info stream here");
+    assert!(meta.guessed_protection.no_info_stream);
+}

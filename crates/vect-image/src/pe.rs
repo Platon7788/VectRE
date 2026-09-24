@@ -502,41 +502,9 @@ impl Image {
         }
     }
 
-    /// Непрерывные куски отображённых байтов внутри `[start, end)`, по
-    /// возрастанию адреса. У PE — один кусок (или ни одного за краем
-    /// образа); у дампа — по куску на регион памяти, дырки пропускаются.
-    pub(crate) fn contiguous_chunks(&self, start: u64, end: u64) -> Vec<(u64, &[u8])> {
-        let mut out = Vec::new();
-        match &self.inner {
-            Inner::Pe(_) => {
-                if let Ok(len) = usize::try_from(end.saturating_sub(start))
-                    && let Some(bytes) = self.bytes_at(start, len)
-                {
-                    out.push((start, bytes));
-                }
-            }
-            Inner::Dump(d) => {
-                let mut at = start;
-                while at < end {
-                    let Some((region_base, data)) = d.region_at(at) else { break };
-                    let region_end = region_base.saturating_add(data.len() as u64);
-                    let upto = region_end.min(end);
-                    if upto <= at {
-                        break;
-                    }
-                    let (Ok(off), Ok(len)) =
-                        (usize::try_from(at - region_base), usize::try_from(upto - at))
-                    else {
-                        break;
-                    };
-                    if let Some(bytes) = data.get(off..off.saturating_add(len)) {
-                        out.push((at, bytes));
-                    }
-                    at = upto;
-                }
-            }
-        }
-        out
+    /// Образ — minidump, а не PE-файл.
+    fn is_dump(&self) -> bool {
+        matches!(self.inner, Inner::Dump(_))
     }
 
     pub fn is_executable(&self, addr: u64) -> bool {
@@ -612,17 +580,28 @@ impl From<&Image> for vect_analysis::oracle2::ImageMap {
             if start >= end {
                 continue;
             }
-            // IMG-8: у дампа диапазон секции может лежать в нескольких
-            // регионах памяти rdex (или с дыркой внутри) — `bytes_at` на весь
-            // диапазон тогда `None`, и прежний `expect` ронял процесс. Кладём
-            // сегментом каждый непрерывный кусок; дырка — не сегмент.
-            for (base, bytes) in image.contiguous_chunks(start, end) {
-                segments.push(vect_vir_interp::Segment {
-                    base,
-                    bytes: std::sync::Arc::from(bytes),
-                    writable: !s.executable && s.name != ".rdata",
-                });
-            }
+            // R4: секция дампа — ровно один захваченный регион rdex, секция PE
+            // — внутри образа; оба читаются одним `bytes_at`. (IMG-8 резал
+            // секцию дампа по регионам: до контракта R4 регион мог быть
+            // другим.) `None` у дампа — нарушение контракта rdex: ловим в
+            // debug здесь и только здесь — вход прошёл загрузчик rdex, а
+            // `never_panics` карту из мутированного PE не строит.
+            let Some(bytes) =
+                usize::try_from(end - start).ok().and_then(|len| image.bytes_at(start, len))
+            else {
+                debug_assert!(
+                    !image.is_dump(),
+                    "section {:?} [{start:#x}, {end:#x}) is not one captured region",
+                    s.name
+                );
+                floor = end;
+                continue;
+            };
+            segments.push(vect_vir_interp::Segment {
+                base: start,
+                bytes: std::sync::Arc::from(bytes),
+                writable: !s.executable && s.name != ".rdata",
+            });
             floor = end;
         }
         vect_analysis::oracle2::ImageMap::from_segments(segments)

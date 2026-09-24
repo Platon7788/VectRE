@@ -15,6 +15,6 @@ mod seeds;
 
 pub use directories::{ExportedSymbol, FunctionBounds};
 pub use imports::Import;
-pub use minidump::{DumpMeta, HiddenEvidence, HiddenModuleInfo, LdrList};
+pub use minidump::{DumpMeta, GuessedProtection, HiddenEvidence, HiddenModuleInfo, LdrList};
 pub use pe::{Image, ImageError, Module, Section};
 pub use seeds::{SeedEntry, SeedKind};

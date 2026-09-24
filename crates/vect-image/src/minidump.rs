@@ -10,9 +10,10 @@
 use std::path::Path;
 
 use rdex::facts::{
-    CrashSummary, ExceptionRecord, Frame, HandleEntry, HiddenEvidence as RdexHiddenEvidence,
-    HiddenModule, LdrList as RdexLdrList, MemoryTrait, MinidumpLoader, MiscInfo, Permission,
-    ProcessArchitecture, ProcessTrait, VmMemory, mapped_headers,
+    CapturedRegion, CrashSummary, ExceptionRecord, Frame, HandleEntry,
+    HiddenEvidence as RdexHiddenEvidence, HiddenModule, LdrList as RdexLdrList, MemoryTrait,
+    MinidumpLoader, MiscInfo, Permission, ProcessArchitecture, ProcessTrait, ProtectionSource,
+    VmMemory, mapped_headers,
 };
 
 use crate::pe::{ImageError, Module, Section};
@@ -131,6 +132,23 @@ pub struct DumpMeta {
     /// без private memory) или rdex отказал целиком — тогда UI
     /// покажет пустую секцию без ошибки, ошибка пойдёт в лог.
     pub hidden_modules: Vec<HiddenModuleInfo>,
+    /// R4: сколько захваченных регионов получили права догадкой (нет
+    /// записи `MemoryInfoListStream` с защитой — `ProtectionSource::is_guess`)
+    /// и сколько из них мы считаем исполняемыми. Не диагностика: у дампа без
+    /// memory-info stream (синтетика тестов, часть писателей) догадка — все
+    /// регионы; баннер UI решает, как это показать.
+    pub guessed_protection: GuessedProtection,
+}
+
+/// Права регионов дампа, взятые догадкой, а не из `MemoryInfoListStream`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuessedProtection {
+    /// Регионов с угаданными правами.
+    pub regions: usize,
+    /// Из них исполняемых (по угаданным правам).
+    pub executable: usize,
+    /// В дампе нет `MemoryInfoListStream` вовсе: угаданы права всех регионов.
+    pub no_info_stream: bool,
 }
 
 /// Сколько кадров тянуть на нить в `thread_stacks_all`. WinDbg по
@@ -169,12 +187,6 @@ impl DumpImage {
         &*self.memory
     }
 
-    /// Регион памяти rdex, содержащий `addr`: его база и байты.
-    pub(crate) fn region_at(&self, addr: u64) -> Option<(u64, &[u8])> {
-        let region = self.memory.find_region(addr)?;
-        Some((region.address, region.data))
-    }
-
     /// `len` байт по `addr`, если `[addr, addr + len)` лежит внутри **одного**
     /// захваченного диапазона. Регион `MinidumpMemory` — это один диапазон
     /// дампа, так что дырка между страницами — `None`.
@@ -197,8 +209,9 @@ pub(crate) fn open_path(
 ) -> Result<(DumpImage, Vec<Section>, Vec<Module>, DumpMeta), ImageError> {
     let loader = MinidumpLoader::load(path)
         .map_err(|e| ImageError::NotAMinidump(format!("{}: {e:#}", path.display())))?;
-    let (dump, sections, modules) = from_loader(&loader)?;
-    let meta = meta_from_loader(&loader);
+    let (dump, sections, modules, guessed) = from_loader(&loader)?;
+    let mut meta = meta_from_loader(&loader);
+    meta.guessed_protection = guessed;
     Ok((dump, sections, modules, meta))
 }
 
@@ -247,6 +260,8 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
         call_stacks,
         crash_summary,
         hidden_modules,
+        // Заполняет `open_path` из того же прохода, что строит секции.
+        guessed_protection: GuessedProtection::default(),
     }
 }
 
@@ -285,7 +300,7 @@ fn ldr_list_from_rdex(which: RdexLdrList) -> LdrList {
 
 fn from_loader(
     loader: &MinidumpLoader<'static>,
-) -> Result<(DumpImage, Vec<Section>, Vec<Module>), ImageError> {
+) -> Result<(DumpImage, Vec<Section>, Vec<Module>, GuessedProtection), ImageError> {
     let bits = match loader.get_architecture() {
         ProcessArchitecture::X86 => 32,
         ProcessArchitecture::X64 => 64,
@@ -306,20 +321,29 @@ fn from_loader(
         .create_memory()
         .map_err(|e| ImageError::NotAMinidump(format!("mapping the dump's memory: {e:#}")))?;
 
-    let mut ranges = loader.captured_ranges();
-    ranges.sort_unstable();
+    // R4: регион на каждый непустой дескриптор памяти — не слитые и не
+    // разрезанные, по возрастанию, не пересекаются; каждый — ровно один
+    // регион `create_memory()` с теми же концами, байтами и правами. Наша
+    // секция дампа == один регион: сортировка, пропуск пустых и второй
+    // поиск региона ради прав больше не нужны. Вид строится заново на
+    // каждый вызов — зовём один раз.
+    let regions: Vec<CapturedRegion<'_>> = loader.captured_regions().collect();
     // IMG-10: модуль диапазона — двоичным поиском по базам, а не обходом
     // всех модулей на каждый диапазон (у полного дампа — десятки тысяч
     // диапазонов на сотни модулей).
     let by_base = modules_by_base(&modules);
     let mut named: Vec<Section> = Vec::with_capacity(modules.len() * 4);
-    let mut anon: Vec<Section> = Vec::with_capacity(ranges.len());
-    for &(start, end) in &ranges {
-        if end <= start {
-            continue;
+    let mut anon: Vec<Section> = Vec::with_capacity(regions.len());
+    let mut guessed = GuessedProtection::default();
+    for region in &regions {
+        let (start, end) = (region.start(), region.end());
+        let executable = region.permissions().contains(Permission::EXEC);
+        let source = region.protection_source();
+        if source.is_guess() {
+            guessed.regions += 1;
+            guessed.executable += usize::from(executable);
         }
-        let executable =
-            memory.permissions(start).map(|p| p.contains(Permission::EXEC)).unwrap_or(false);
+        guessed.no_info_stream |= matches!(source, ProtectionSource::NoInfoStream);
         let name = module_at(&by_base, start)
             .map(|m| file_name_of(&m.name).to_string())
             .unwrap_or_default();
@@ -335,12 +359,15 @@ fn from_loader(
     let mut sections = named;
     sections.append(&mut anon);
 
-    let base = modules.first().map(|m| m.base).or_else(|| ranges.first().map(|r| r.0)).unwrap_or(0);
-    let end = ranges.iter().map(|r| r.1).max().unwrap_or(base);
+    let base =
+        modules.first().map(|m| m.base).or_else(|| regions.first().map(|r| r.start())).unwrap_or(0);
+    // По возрастанию и без пересечений: конец последнего — конец образа.
+    let end = regions.last().map_or(base, |r| r.end());
+    drop(regions);
 
     let mut dump = DumpImage { memory, bits, base, end, entry_point: None };
     dump.entry_point = modules.first().and_then(|m| dump.mapped_entry_point(m.base));
-    Ok((dump, sections, modules))
+    Ok((dump, sections, modules, guessed))
 }
 
 /// Модули ненулевого размера по возрастанию базы; при равных базах — в
