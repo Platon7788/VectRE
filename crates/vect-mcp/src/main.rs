@@ -38,8 +38,28 @@ struct Cli {
     stdio: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Стек каждого потока рантайма — рабочих и блокирующих (`spawn_blocking`).
+///
+/// Запросы декомпилятора рекурсивны (salsa-запрос зовёт запрос вызываемых,
+/// печать и построение дерева спускаются по вложенности); в debug-сборке
+/// самая глубокая цепочка корпуса съедает ~1,3 МБ, а стек потока по
+/// умолчанию — 2 МиБ у tokio и 1 МиБ у главного потока Windows. 8 МиБ —
+/// запас в разы, а резервируется он виртуально: физически занятые страницы
+/// растут только с глубиной.
+const THREAD_STACK: usize = 8 << 20;
+
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()
+        .context("building the tokio runtime")?;
+    // Корневое будущее — тоже на рабочем потоке (с его стеком), а не на
+    // главном потоке процесса, которому `block_on` отдал бы его.
+    runtime.block_on(async { tokio::spawn(serve()).await.context("server task")? })
+}
+
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
@@ -110,9 +130,10 @@ fn install_panic_hook() {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("Box<dyn Any>");
-        let location = info
-            .location()
-            .map_or_else(|| "<unknown>".into(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let location = info.location().map_or_else(
+            || "<unknown>".into(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("<unnamed>");
         let backtrace = std::backtrace::Backtrace::force_capture();
