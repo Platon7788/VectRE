@@ -120,6 +120,7 @@
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
 mod calls_query;
 mod census_query;
+mod data_query;
 mod decomp_query;
 mod facts_query;
 mod find;
@@ -134,6 +135,10 @@ mod ssa_census_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
+pub use data_query::{
+    DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,
+    sized_prefix, string_label,
+};
 pub use decomp_query::{
     abi_of, cap_cycle, decompile, decompile_with_names, frame, high, signature, structure, types,
 };

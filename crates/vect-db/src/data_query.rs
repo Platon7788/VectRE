@@ -1,0 +1,246 @@
+//! Ссылки кода на данные — запросом, и имена данных по правилам IDA.
+//!
+//! [`function_data_refs`] — запрос по функции: каждый адрес образа, который
+//! инструкция её CFG берёт как значение (`push offset s`, `lea rcx, [g]`,
+//! `mov eax, 401000h`) или по которому обращается к памяти (`mov eax,
+//! [g]`, `call [iat]`, `jmp [table+ecx*4]`). Байты — через [`PageSource`],
+//! как у [`crate::listing`] и [`crate::direct_calls`]: после патча
+//! пересчитываются только тронутые функции. [`data_refs`] — свёртка по
+//! `functions` (как [`crate::call_graph`]), отсортированная по цели: листинг
+//! спрашивает «кто ссылается на этот адрес» и «где следующая цель после
+//! этого» двоичным поиском.
+//!
+//! Что лежит по адресу (строка, указатель, таблица) — решает потребитель,
+//! у которого есть байты; здесь только факт ссылки и ширина доступа.
+//! Граница с rdex: rdex говорит, что за байты в файле (RTTI, заголовки);
+//! «на это место ссылается код программы» — программный вывод, он здесь.
+
+use vect_analysis::CodeSource;
+
+use crate::queries::{Function, cfg, disassembler, functions};
+use crate::{Db, ImageInput, PageSource};
+
+/// Как инструкция ссылается на адрес.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DataRefKind {
+    /// Адрес взят как значение: `push offset s`, `lea`, `mov r, imm`.
+    Offset,
+    /// Обращение к памяти по адресу: чтение, запись, `call [iat]`.
+    Access,
+}
+
+/// Одна ссылка: куда, откуда, как и какой ширины доступ (`0` — не
+/// известна или это [`DataRefKind::Offset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DataRef {
+    pub to: u64,
+    pub from: u64,
+    pub kind: DataRefKind,
+    pub size: u8,
+}
+
+/// Ссылки функции `f` на адреса внутри секций образа — по `(to, from)`,
+/// без дублей. Цель перехода/вызова сюда не входит (это граф вызовов и
+/// CFG); `push` адреса функции — входит: это значение, а не переход.
+#[salsa::tracked(returns(ref))]
+pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<DataRef> {
+    let image = img.parsed(db);
+    let dis = disassembler(image.bits());
+    let src = PageSource::new(db, img);
+    let graph = cfg(db, img, f);
+    let in_image = |a: u64| image.sections().iter().any(|s| (s.start..s.end).contains(&a));
+    let mut out = Vec::new();
+    for (_, block) in graph.blocks() {
+        let mut at = block.start;
+        while at < block.end {
+            let Some(bytes) = src.bytes_at(at, dis.max_insn_len()) else { break };
+            let i = dis.decode_insn(bytes, at);
+            if let Some(v) = i.value_ref
+                && i.target != Some(v)
+                && in_image(v)
+            {
+                out.push(DataRef { to: v, from: at, kind: DataRefKind::Offset, size: 0 });
+            }
+            if let Some(m) = i.mem_ref
+                && in_image(m)
+            {
+                out.push(DataRef { to: m, from: at, kind: DataRefKind::Access, size: i.mem_size });
+            }
+            let next = i.next_addr();
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Все ссылки кода образа на данные, по `(to, from)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DataRefs {
+    refs: Vec<DataRef>,
+}
+
+impl DataRefs {
+    /// Собрать из готового списка (тесты, дампы без discovery).
+    pub fn from_refs(mut refs: Vec<DataRef>) -> Self {
+        refs.sort_unstable();
+        refs.dedup();
+        Self { refs }
+    }
+
+    /// Все ссылки по возрастанию цели.
+    pub fn all(&self) -> &[DataRef] {
+        &self.refs
+    }
+
+    /// Ссылки на ровно этот адрес.
+    pub fn to(&self, addr: u64) -> &[DataRef] {
+        let lo = self.refs.partition_point(|r| r.to < addr);
+        let hi = self.refs.partition_point(|r| r.to <= addr);
+        &self.refs[lo..hi]
+    }
+
+    /// Есть ли ссылка на адрес.
+    pub fn is_target(&self, addr: u64) -> bool {
+        !self.to(addr).is_empty()
+    }
+
+    /// Ближайшая цель строго после `addr` и строго до `before`.
+    pub fn next_target(&self, addr: u64, before: u64) -> Option<u64> {
+        let i = self.refs.partition_point(|r| r.to <= addr);
+        self.refs.get(i).map(|r| r.to).filter(|&t| t < before)
+    }
+
+    /// Наибольшая ширина доступа к адресу (`0` — только `offset` или не
+    /// известна).
+    pub fn access_size(&self, addr: u64) -> u8 {
+        self.to(addr)
+            .iter()
+            .filter(|r| r.kind == DataRefKind::Access)
+            .map(|r| r.size)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Свёртка [`function_data_refs`] по `functions`.
+#[salsa::tracked(returns(ref))]
+pub fn data_refs(db: &dyn Db, img: ImageInput) -> DataRefs {
+    let mut refs = Vec::new();
+    for &f in functions(db, img) {
+        refs.extend_from_slice(function_data_refs(db, img, Function::new(db, f)));
+    }
+    DataRefs::from_refs(refs)
+}
+
+/// Наибольшая длина имени строки — как у IDA по умолчанию
+/// (`aGetprocaddress`, `aCclientsocketO`).
+pub const STRING_LABEL_MAX: usize = 15;
+
+/// Имя строки по правилу IDA: `a` + слова текста (буквы и цифры) — каждое с
+/// заглавной, остальное строчными, — не длиннее [`STRING_LABEL_MAX`].
+/// `"Hello, world"` → `aHelloWorld`, `"CClientSocket::OnUserConnect"` →
+/// `aCclientsocketO`. Текст без букв и цифр — `asc_<addr>`.
+pub fn string_label(text: &str, addr: u64) -> String {
+    let mut out = String::from("a");
+    let mut word_start = true;
+    for c in text.chars() {
+        if out.len() >= STRING_LABEL_MAX {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            if word_start {
+                out.push(c.to_ascii_uppercase());
+            } else {
+                out.push(c.to_ascii_lowercase());
+            }
+            word_start = false;
+        } else {
+            word_start = true;
+        }
+    }
+    if out.len() == 1 { format!("asc_{addr:X}") } else { out }
+}
+
+/// Префикс имени данных по ширине доступа, как у IDA: `byte_`, `word_`,
+/// `dword_`, `qword_`, `xmmword_`; иначе `unk_`.
+pub fn sized_prefix(size: u8) -> &'static str {
+    match size {
+        1 => "byte_",
+        2 => "word_",
+        4 => "dword_",
+        8 => "qword_",
+        10 => "tbyte_",
+        16 => "xmmword_",
+        32 => "ymmword_",
+        _ => "unk_",
+    }
+}
+
+/// Самое длинное имя, которое стоит отдавать демангеру: длиннее — не имя,
+/// а мусор, похожий на имя (строки дампа).
+const DEMANGLE_MAX: usize = 1024;
+
+/// Имя MSVC / Itanium / Rust в читаемом виде (`.?AVCClientSocket@@` →
+/// `class CClientSocket`, `?f@@YAXH@Z` → `void __cdecl f(int)`) — через
+/// демангеры rdex (их ограничения глубины и стека). `None` — не имя или
+/// демангер отказал.
+pub fn demangle(name: &str) -> Option<String> {
+    if name.len() > DEMANGLE_MAX {
+        return None;
+    }
+    let mangled = name.starts_with('?')
+        || name.starts_with(".?A")
+        || name.starts_with("_Z")
+        || name.starts_with("_R");
+    if !mangled {
+        return None;
+    }
+    rdex::demangle::any(name).ok().map(|d| d.name).filter(|d| !d.is_empty() && d != name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_labels_follow_the_ida_rule() {
+        assert_eq!(string_label("CClientSocket::OnUserConnect", 0), "aCclientsocketO");
+        assert_eq!(string_label("Hello, world", 0), "aHelloWorld");
+        assert_eq!(string_label("GetProcAddress", 0), "aGetprocaddress");
+        assert_eq!(string_label("kernel32.dll", 0), "aKernel32Dll");
+        assert_eq!(string_label("%s\n", 0), "aS");
+        assert_eq!(string_label("!!!!", 0x1234), "asc_1234");
+    }
+
+    #[test]
+    fn refs_answer_by_target_and_next_target() {
+        let r = |to, from, kind, size| DataRef { to, from, kind, size };
+        let refs = DataRefs::from_refs(vec![
+            r(0x30, 1, DataRefKind::Access, 4),
+            r(0x10, 2, DataRefKind::Offset, 0),
+            r(0x30, 3, DataRefKind::Access, 8),
+            r(0x10, 2, DataRefKind::Offset, 0),
+        ]);
+        assert_eq!(refs.all().len(), 3, "duplicates collapse");
+        assert_eq!(refs.to(0x30).len(), 2);
+        assert!(refs.to(0x20).is_empty());
+        assert_eq!(refs.next_target(0x10, 0x100), Some(0x30));
+        assert_eq!(refs.next_target(0x10, 0x30), None, "the bound is exclusive");
+        assert_eq!(refs.next_target(0, 0x100), Some(0x10));
+        assert_eq!(refs.access_size(0x30), 8);
+        assert_eq!(refs.access_size(0x10), 0);
+    }
+
+    #[test]
+    fn demangle_reads_rtti_and_symbols_and_refuses_plain_text() {
+        assert_eq!(demangle(".?AVCClientSocket@@").as_deref(), Some("class CClientSocket"));
+        assert!(demangle("?f@@YAXH@Z").is_some_and(|d| d.contains("f(int)")));
+        assert_eq!(demangle("UObject"), None);
+        assert_eq!(demangle("?"), None);
+    }
+}

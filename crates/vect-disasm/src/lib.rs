@@ -149,6 +149,11 @@ pub struct Insn {
     pub mem_ref: Option<u64>,
     /// См. [`Decoded::indexed_disp`].
     pub indexed_disp: Option<u64>,
+    /// Ширина доступа по [`mem_ref`](Self::mem_ref) в байтах (`dword [g]` —
+    /// 4, `movsd xmm0, [g]` — 8); `0`, когда `mem_ref` нет или ширина не
+    /// определена. Листинг называет по ней данные (`dword_X`, `qword_X`),
+    /// как IDA.
+    pub mem_size: u8,
     /// См. [`Decoded::odd`].
     pub odd: bool,
     /// `push` без префиксов `rep`/`repne`/`lock` — инструкция, чей текст
@@ -184,6 +189,7 @@ impl Insn {
             value_ref: None,
             mem_ref: None,
             indexed_disp: None,
+            mem_size: 0,
             odd: false,
             is_push: false,
             op0: None,
@@ -397,6 +403,11 @@ impl Disassembler {
             value_ref,
             mem_ref,
             indexed_disp,
+            mem_size: if mem_ref.is_some() {
+                u8::try_from(insn.memory_size().size()).unwrap_or(0)
+            } else {
+                0
+            },
             odd: odd_instruction(&insn, bytes),
             is_push,
             op0,
