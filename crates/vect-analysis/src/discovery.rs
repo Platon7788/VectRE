@@ -754,10 +754,17 @@ const MAX_NON_POINTER_RUN: usize = 8;
 /// `-2`, … до `-0x10000`), а прочее неотображённое — как любой
 /// не-указатель (счётчик [`MAX_NON_POINTER_RUN`]). Где живёт образ, говорит
 /// адрес самой таблицы (`anchor`): он в образе.
+///
+/// x86 — то же правило при любом `anchor`: процесс `/LARGEADDRESSAWARE`
+/// (на 64-битной Windows — до `0xFFFE_FFFF`) держит модули и кучу выше
+/// `0x8000_0000`, пока сам exe сидит на `0x40_0000`, — указатель таблицы в
+/// такую DLL или на такой объект в образе не отображён, но и концом не
+/// является. Маленькие отрицательные (`0xFFFF_0000..`) выше любого
+/// пользовательского адреса, они остаются концом.
 fn is_sentinel_word(value: u64, ptr: usize, anchor: u64) -> bool {
     let bits = ptr * 8;
     let high = |v: u64| v >> (bits - 1) == 1;
-    if high(anchor) {
+    if bits == 32 || high(anchor) {
         let all_ones = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
         value >= all_ones - 0xFFFF && value <= all_ones
     } else {
@@ -1208,10 +1215,41 @@ mod tests {
         let mut out = Vec::new();
         pointer_table(&mem, &dis, 8, KDATA, &mut walked, &mut out);
         assert_eq!(out, vec![f(0), f(1)], "{out:x?}");
-        // Образ в нижней половине — правило прежнее: старший бит — конец.
-        assert!(is_sentinel_word(0x8000_0000, 4, 0x40_3000));
+        // x64 в нижней половине — правило прежнее: старший бит — конец.
+        assert!(is_sentinel_word(0x8000_0000_0000_0000, 8, 0x1_4000_3000));
+        // x86: и над 0x8000_0000, и под ним — конец только `-1..-0x10000`.
+        assert!(!is_sentinel_word(0x8000_0000, 4, 0x40_3000));
         assert!(!is_sentinel_word(0x8000_0000, 4, 0x8040_3000));
         assert!(is_sentinel_word(0xFFFF_FFFE, 4, 0x8040_3000));
+        assert!(is_sentinel_word(0xFFFF_FFFE, 4, 0x40_3000));
+    }
+
+    /// ANA-10: x86-exe на `0x40_0000` в процессе `/LARGEADDRESSAWARE`;
+    /// таблица указывает и в свой код, и в DLL выше `0x8000_0000` (в образе
+    /// её нет). Обход идёт дальше такого слота, а `-2` — по-прежнему конец.
+    #[test]
+    fn a_large_address_aware_x86_table_goes_past_a_pointer_above_two_gigabytes() {
+        const CODE32: u64 = 0x40_1000;
+        const DATA32: u64 = 0x40_3000;
+        const HIGH_DLL: u64 = 0x9234_5678;
+        // entry: mov eax, DATA32; ret; затем f, g, h: mov eax,7; ret.
+        let mut code = vec![0xB8];
+        code.extend_from_slice(&(DATA32 as u32).to_le_bytes());
+        code.push(0xC3);
+        let f = |k: u64| CODE32 + 6 + k * 6;
+        for _ in 0..3 {
+            code.extend_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]);
+        }
+        let mut data = Vec::new();
+        for v in [f(0), HIGH_DLL, f(1), 0xFFFF_FFFE, f(2)] {
+            data.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        let mem = Memory { code: (CODE32, code), data: (DATA32, data) };
+        let dis = Disassembler::new(32).expect("valid bitness");
+        let mut walked = FxHashSet::default();
+        let mut out = Vec::new();
+        pointer_table(&mem, &dis, 4, DATA32, &mut walked, &mut out);
+        assert_eq!(out, vec![f(0), f(1)], "{out:x?}");
     }
 
     #[test]
