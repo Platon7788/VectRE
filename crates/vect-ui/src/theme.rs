@@ -157,10 +157,48 @@ pub fn tab_theme() -> egui_tabs::TabTheme {
     t
 }
 
+/// Тема модалок `egui-modal` (подтверждения, хаб проекта, предложение
+/// анализа) — мост `egui_theme_kit::widgets::modal_theme` как есть: карточка
+/// `ground`, основное действие `cta`, опасное — `danger` палитры, а не
+/// умолчание крейта (чистый красный `from_visuals`).
+#[must_use]
+pub fn modal_theme() -> &'static egui_modal::ModalTheme {
+    static THEME: std::sync::LazyLock<egui_modal::ModalTheme> =
+        std::sync::LazyLock::new(|| egui_theme_kit::widgets::modal_theme(palette()));
+    &THEME
+}
+
+/// Тема инструментальных окон `egui-window` — мост
+/// `egui_theme_kit::widgets::window_theme` как есть: тело `surface`,
+/// заголовок `well`, рамка `hair`. Статическая: `WindowPanel::theme` берёт
+/// ссылку на время жизни панели.
+#[must_use]
+pub fn window_theme() -> &'static egui_window::WindowTheme {
+    static THEME: std::sync::LazyLock<egui_window::WindowTheme> =
+        std::sync::LazyLock::new(|| egui_theme_kit::widgets::window_theme(palette()));
+    &THEME
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vect_theme::NXT_DARK;
+
+    #[test]
+    fn modal_and_window_themes_are_the_night_rider_bridges() {
+        let m = modal_theme();
+        let p = palette();
+        assert_eq!(m.danger, p.danger.to_color32(), "danger — палитры, не чистый красный");
+        assert_ne!(m.danger, Color32::from_rgb(0xFF, 0, 0));
+        assert_eq!(m.primary, p.cta.to_color32());
+        assert_eq!(m.card_fill, ground());
+        assert_eq!(m.title_color, ink());
+        let w = window_theme();
+        assert_eq!(w.body_bg, Some(surface()));
+        assert_eq!(w.title_bg, Some(chrome_bg()));
+        assert_eq!(w.border, Some(hair()));
+        assert_eq!(w.text, Some(ink()));
+    }
 
     #[test]
     fn aliases_come_from_night_rider_via_nxt_dark() {

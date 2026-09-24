@@ -73,6 +73,7 @@ pub fn show(
     // Значение замыкания — «Не сохранять» нажата: она `.plain()`, крейт сам
     // модалку по ней не закрывает.
     let out = Modal::new("vect_confirm_dialog")
+        .theme(crate::theme::modal_theme())
         .title(title)
         .icon(ModalIcon::Question)
         .width(WIDTH)

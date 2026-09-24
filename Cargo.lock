@@ -1136,12 +1136,14 @@ dependencies = [
  "egui",
  "egui-graph",
  "egui-listing",
+ "egui-modal",
  "egui-tabs",
  "egui-theme",
  "egui-theme-dark-outlet",
  "egui-theme-day-rider",
  "egui-theme-night-rider",
  "egui-vtable",
+ "egui-window",
 ]
 
 [[package]]

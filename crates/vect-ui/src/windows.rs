@@ -79,6 +79,7 @@ pub(crate) fn tool_window<'a>(
                 TITLE_TEXT_SIZE,
                 FontFamily::Name(vect_theme::UI_STRONG.into()),
             ))
+            .theme(crate::theme::window_theme())
             .open(open)
             .draggable(true)
             .closable(true)
