@@ -977,7 +977,8 @@ fn assert_no_unused_c_locals(arch: &str, func: &str, text: &str) {
 /// G closeout 2′: eval_high recovered live_out EAX/RAX (слот 0), 8 состояний.
 /// Полный GPR сравнивать нельзя: эпилог. `run_ssa` на `trap_flatten` × x64
 /// следует за `BranchInd` по дугам CFG; `ret` даёт `Left`/`Exit` с EAX =
-/// `3x+1`, High recovered совпадает. x86 flatten — cdecl, `x` в кадре.
+/// `3x+1`, High recovered совпадает. x86 — cdecl: `x` в `[esp+4]`, и
+/// `a0` переписи VM читается оттуда же (по сигнатуре, не из ecx).
 fn pin_live_out_eax(t: &Traps, func: &str) {
     let f = t.function(func);
     let h = high(&t.db, t.img, f);
@@ -993,21 +994,22 @@ fn pin_live_out_eax(t: &Traps, func: &str) {
         let ss = m_ssa.run_ssa(ssa, ssa.entry_addr, ssa.end, oracle2::FUEL);
         assert!(hs.is_ok(), "{} {func} #{i}: High={hs:?}", t.arch);
         assert!(ss.is_ok(), "{} {func} #{i}: SSA={ss:?}", t.arch);
-        let x = st.gp[1] as u32;
+        // `int x` — первый параметр по соглашению: Win64 — rcx, x86 cdecl —
+        // `[esp + 4]` (не ecx: `eval_high` читает `a0` по сигнатуре).
+        let x = if bits == 64 {
+            st.gp[1] as u32
+        } else {
+            let probe = seed_machine(st, bits, Some(image));
+            let esp = probe.read(&Varnode::reg(0x20, 4)).expect("esp");
+            probe.read(&Varnode::ram(esp.wrapping_add(4) & 0xFFFF_FFFF, 4)).expect("[esp+4]") as u32
+        };
         let want = match func {
             "trap_flatten" => x.wrapping_mul(3).wrapping_add(1),
             "trap_vm" => x.wrapping_add(2).wrapping_mul(3),
             _ => unreachable!(),
         };
         let high_eax = m_high.read(&eax).expect("eax") as u32;
-        // x86 flatten: `int x` cdecl в кадре, не ecx. VM x86 заводит Param 0.
-        if bits == 64 || func == "trap_vm" {
-            assert_eq!(
-                high_eax, want,
-                "{} {func} #{i} High EAX {high_eax:#x} want {want:#x}",
-                t.arch
-            );
-        }
+        assert_eq!(high_eax, want, "{} {func} #{i} High EAX {high_eax:#x} want {want:#x}", t.arch);
         if bits == 64 {
             let high_rax = m_high.read(&rax).expect("rax") as u32;
             assert_eq!(

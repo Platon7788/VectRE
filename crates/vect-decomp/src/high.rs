@@ -161,6 +161,13 @@ pub struct HighFunc {
     pub phi: Vec<bool>,
     pub blocks: Vec<HighBlock>,
     pub entry: Option<BlockId>,
+    /// Где на входе лежит каждый названный параметр (`VarOrigin::Param {
+    /// index }`) — регистр или слот относительно SP на входе, из сигнатуры,
+    /// по которой построен High. [`crate::eval_high`] читает `a{i}` отсюда:
+    /// cdecl/stdcall x86 — со стека, fastcall/thiscall — из `ecx`/`edx`,
+    /// Win64 — из регистра позиции. Пусто у High, собранного руками;
+    /// тогда `eval_high` берёт соглашение по умолчанию для разрядности.
+    pub params: Vec<(usize, ParamLoc)>,
 }
 
 impl HighFunc {
@@ -174,6 +181,7 @@ impl HighFunc {
             phi: Vec::new(),
             blocks: Vec::new(),
             entry: None,
+            params: Vec::new(),
         }
     }
 
@@ -386,6 +394,12 @@ pub fn build_high(
         phi: b.phi,
         blocks: b.blocks,
         entry: Some(ssa.entry),
+        params: self_sig
+            .params
+            .iter()
+            .filter(|p| param_named(p.confidence))
+            .map(|p| (p.index, p.loc))
+            .collect(),
     };
     if b.diagnostics.is_empty() {
         Partial::complete(high)

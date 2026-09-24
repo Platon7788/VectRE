@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use vect_analysis::CodeSource;
-use vect_analysis::oracle2::{ImageMap, STACK, seed_machine};
+use vect_analysis::oracle2::{ImageMap, seed_machine};
 use vect_decomp::{HighFunc, eval_high};
 use vect_ir::{SsaFunc, Varnode};
 use vect_vir_interp::Segment;
@@ -56,9 +56,6 @@ pub(crate) fn agrees(
     for st in states().iter().take(SAMPLES) {
         let mut a = seed_machine(st, bits, Some(&image));
         let mut b = seed_machine(st, bits, Some(&image));
-        if bits == 32 && !(first_param_in_ecx(&mut a) && first_param_in_ecx(&mut b)) {
-            return false;
-        }
         let (Ok(sa), Ok(sb)) = (
             eval_high(&mut a, before, ssa.entry_addr, exit_before),
             eval_high(&mut b, after, ssa.entry_addr, ssa.end),
@@ -87,16 +84,6 @@ pub(crate) fn agrees(
         }
     }
     true
-}
-
-/// x86: первый параметр — один и тот же и в `[esp + 4]` (cdecl/stdcall, так
-/// его читает исходный код), и в `ecx` (так `eval_high` связывает `Param 0`
-/// на 32 битах — модель fastcall). Перепись VM называет вход `a0` — «первый
-/// параметр», — и без этого сверка сравнивала бы `(x+2)*3` исходника с
-/// `(ecx+2)*3` переписи, то есть соглашение о вызове, а не перепись.
-fn first_param_in_ecx(m: &mut vect_vir_interp::Machine) -> bool {
-    let Ok(x) = m.read(&Varnode::ram(STACK + 4, 4)) else { return false };
-    m.write(&Varnode::reg(8, 4), x).is_ok()
 }
 
 /// Сегменты из байтов доказательства: диапазоны сливаются, каждый читается

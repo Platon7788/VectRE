@@ -19,6 +19,7 @@ use crate::abi::Abi;
 use crate::high::{
     CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarId, VarOrigin,
 };
+use crate::signature::ParamLoc;
 
 /// Смещение временных, через которые значения выражений проходят в `step_op`.
 /// Как у `run_ssa`: заведомо выше временных лифтера.
@@ -56,6 +57,9 @@ pub(crate) struct Eval<'a> {
     by_start: FxHashMap<u64, BlockId>,
     next_temp: u64,
     spent: usize,
+    /// SP на входе (снят [`Eval::seed_slots`]): от него стоят стековые
+    /// параметры ([`ParamLoc::Stack`]).
+    entry_sp: Option<u64>,
 }
 
 impl<'a> Eval<'a> {
@@ -88,17 +92,21 @@ impl<'a> Eval<'a> {
             by_start,
             next_temp: 0,
             spent: 0,
+            entry_sp: None,
         }
     }
 
     /// Param и прочие не-φ со слотом — как Entry в run_ssa: снять до
     /// первой записи. φ заполняет `refresh_unassigned` с предшественника.
     pub(crate) fn seed_slots(&mut self) -> Result<(), InterpError> {
+        let abi = Abi::for_bits(self.machine.bits());
+        self.entry_sp = Some(self.machine.read(&abi.sp)? & addr_mask(abi.bits));
         for i in 0..self.high.vars.len() {
             if self.assigned[i] || self.high.phi.get(i) == Some(&true) {
                 continue;
             }
-            if let Some(vn) = self.slot(self.high.vars[i].id) {
+            let id = self.high.vars[i].id;
+            if let Some(vn) = self.slot(id).or_else(|| self.stack_param(id)) {
                 self.vals[i] = Some(self.machine.read_wide(&vn)?);
             }
         }
@@ -471,7 +479,7 @@ impl<'a> Eval<'a> {
         if let Some(v) = self.vals.get(id.index()).copied().flatten() {
             return Ok(v);
         }
-        if let Some(vn) = self.slot(id) {
+        if let Some(vn) = self.slot(id).or_else(|| self.stack_param(id)) {
             let v = self.machine.read_wide(&vn)?;
             if let Some(slot) = self.vals.get_mut(id.index()) {
                 *slot = Some(v);
@@ -495,22 +503,44 @@ impl<'a> Eval<'a> {
         let var = self.high.vars.get(id.index())?;
         match var.origin {
             VarOrigin::LiveOut { slot } => Some(Varnode::reg(slot, var_size(&var.hint))),
-            VarOrigin::Param { index } => {
-                let abi = Abi::for_bits(self.machine.bits());
-                let size = var_size(&var.hint);
-                // xmm-параметр — 16 байт слота (`float_args`), не int_args:
-                // иначе a1 читается из rdx, а SSA — из xmm1.
-                let regs = if size >= 16 {
-                    abi.float_args
-                } else if abi.bits == 64 {
-                    abi.int_args
-                } else {
-                    abi.fastcall_args
-                };
-                regs.get(index).copied()
-            }
+            VarOrigin::Param { index } => match self.param_loc(index, var_size(&var.hint))? {
+                ParamLoc::Reg(vn) => Some(vn),
+                ParamLoc::Stack { .. } => None,
+            },
             VarOrigin::Frame { .. } | VarOrigin::Scratch => None,
         }
+    }
+
+    /// Где лежит параметр `index` на входе: по сигнатуре, по которой
+    /// построен High ([`HighFunc::params`]). У High без неё (собран руками,
+    /// параметр заведён деобфускатором) — соглашение по умолчанию: Win64 —
+    /// регистр позиции (xmm, если слот 16-байтный: иначе a1 читается из
+    /// rdx, а SSA — из xmm1); x86 — cdecl, `[esp + 4 * (index + 1)]`.
+    /// Раньше x86 читал `a{i}` из `ecx`/`edx` (модель fastcall) при любой
+    /// сигнатуре, а `define` писал стековый параметр сквозь в `ecx`.
+    fn param_loc(&self, index: usize, size: u16) -> Option<ParamLoc> {
+        if let Some(&(_, loc)) = self.high.params.iter().find(|(i, _)| *i == index) {
+            return Some(loc);
+        }
+        let abi = Abi::for_bits(self.machine.bits());
+        if abi.bits != 64 {
+            let slot = i64::from(abi.ptr) * (i64::try_from(index).ok()? + 1);
+            return Some(ParamLoc::Stack { offset: slot });
+        }
+        let regs = if size >= 16 { abi.float_args } else { abi.int_args };
+        regs.get(index).copied().map(ParamLoc::Reg)
+    }
+
+    /// Ячейка стекового параметра: `[SP на входе + offset]` шириной
+    /// переменной. `None` — не параметр, не стековый или SP ещё не снят.
+    fn stack_param(&self, id: VarId) -> Option<Varnode> {
+        let var = self.high.vars.get(id.index())?;
+        let VarOrigin::Param { index } = var.origin else { return None };
+        let size = var_size(&var.hint);
+        let ParamLoc::Stack { offset } = self.param_loc(index, size)? else { return None };
+        let bits = self.machine.bits();
+        let addr = self.entry_sp?.wrapping_add_signed(offset) & addr_mask(bits);
+        Some(Varnode::ram(addr, size))
     }
 
     fn alloc(&mut self, size: u16) -> Varnode {
@@ -533,6 +563,11 @@ enum Dest {
 
 fn is_control(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Branch { .. } | Stmt::Call { .. } | Stmt::Return { .. })
+}
+
+/// Маска адреса разрядности: на x86 `esp + 4` считается в 32 битах.
+fn addr_mask(bits: u32) -> u64 {
+    if bits == 64 { u64::MAX } else { 0xFFFF_FFFF }
 }
 
 fn var_size(hint: &TypeHint) -> u16 {
