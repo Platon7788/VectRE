@@ -398,6 +398,16 @@ ImportNote::iat_range(&self) -> Option<(u32, u32)>                            //
 а не свой обход; но в фасаде его нет → P2c ждёт добавления в фасад. До
 тех пор — только строка диагностики (P2a).
 
+**Сделано (FACTS_VERSION 8, FACADE2):** `imports_of_dump_module` на каждую
+`NoNameTable` зовёт `rebuild_imports_from_memory_typed(memory, base,
+note.iat_range(), modules, exports_of)` (`exports_of` — экспорты модуля
+дампа по базе, читаются по требованию); отказ чтения delay-директории —
+`rebuild_delay_imports_from_memory_typed`. Строка на модуль:
+`"{name}: N import descriptors without a name table (PE0120), S IAT slots:
+K named by address through the dump's module exports, S-K unnamed"`.
+AdenLand `child_overlay.dmp`: `Core.dll`, `Engine.dll`, `NWindow.dll` — по
+одному слоту, все три названы (`user32.dll!MessageBoxW`).
+
 ### 4.5 Тесты
 
 - `crates/vect-image/tests/minidump_test.rs` (+):

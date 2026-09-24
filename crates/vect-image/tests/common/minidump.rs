@@ -50,11 +50,22 @@ pub fn minidump_with_ranges(
     module_size: u32,
     module_name: &str,
 ) -> Vec<u8> {
-    let mut name = Vec::new();
-    let units: Vec<u16> = module_name.encode_utf16().collect();
-    name.extend_from_slice(&((units.len() * 2) as u32).to_le_bytes());
-    for u in units {
-        name.extend_from_slice(&u.to_le_bytes());
+    minidump_with_modules(ranges, &[(module_base, module_size, module_name)])
+}
+
+/// То же, что [`minidump_with_ranges`], но модулей несколько: `(база,
+/// размер, имя)` — по записи `MINIDUMP_MODULE` (108 байт) на каждый, имена
+/// (`MINIDUMP_STRING`) подряд за списком.
+pub fn minidump_with_modules(ranges: &[(u64, &[u8])], modules: &[(u64, u32, &str)]) -> Vec<u8> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for (_, _, module_name) in modules {
+        let mut name = Vec::new();
+        let units: Vec<u16> = module_name.encode_utf16().collect();
+        name.extend_from_slice(&((units.len() * 2) as u32).to_le_bytes());
+        for u in units {
+            name.extend_from_slice(&u.to_le_bytes());
+        }
+        names.push(name);
     }
 
     let stream_count = 3u32;
@@ -68,10 +79,11 @@ pub fn minidump_with_ranges(
     let mem_rva = sys_rva + sys_size;
     let mem_size = 4 + 16 * ranges.len() as u32;
     let mod_rva = mem_rva + mem_size;
-    let mod_size = 4 + 108;
+    let mod_size = 4 + 108 * modules.len() as u32;
     let name_rva = mod_rva + mod_size;
+    let names_len: usize = names.iter().map(Vec::len).sum();
 
-    let mut f = vec![0u8; name_rva as usize + name.len()];
+    let mut f = vec![0u8; name_rva as usize + names_len];
     put32(&mut f, 0, MDMP);
     put32(&mut f, 4, MDMP_VERSION);
     put32(&mut f, 8, stream_count);
@@ -108,13 +120,16 @@ pub fn minidump_with_ranges(
     put32(&mut f, sys_rva as usize + 16, 22631);
     put32(&mut f, sys_rva as usize + 20, 2);
 
-    put32(&mut f, mod_rva as usize, 1);
-    let m = mod_rva as usize + 4;
-    put64(&mut f, m, module_base);
-    put32(&mut f, m + 8, module_size);
-    put32(&mut f, m + 20, name_rva);
-
-    f[name_rva as usize..name_rva as usize + name.len()].copy_from_slice(&name);
+    put32(&mut f, mod_rva as usize, modules.len() as u32);
+    let mut at = name_rva as usize;
+    for (i, ((module_base, module_size, _), name)) in modules.iter().zip(&names).enumerate() {
+        let m = mod_rva as usize + 4 + i * 108;
+        put64(&mut f, m, *module_base);
+        put32(&mut f, m + 8, *module_size);
+        put32(&mut f, m + 20, at as u32);
+        f[at..at + name.len()].copy_from_slice(name);
+        at += name.len();
+    }
     f
 }
 

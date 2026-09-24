@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rdex::facts::{MAX_IMAGE_SIZE, PeImage, PeLoadError};
+use rdex::facts::{MAX_IMAGE_SIZE, ModuleInfo, PeImage, PeLoadError, read_pe_exports_from_memory};
 
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
@@ -239,6 +239,23 @@ impl Image {
         let mut bounds = Vec::new();
         let mut imports = Vec::new();
         let mut diagnostics = Vec::new();
+        // P2c: слоты IAT без таблицы имён rdex называет по адресу через
+        // экспорты модулей дампа. Экспорты читаются по требованию — только
+        // модуля, в который смотрит такой слот (таких слотов в дампе единицы).
+        let modules: Vec<ModuleInfo> = self
+            .modules
+            .iter()
+            .map(|m| ModuleInfo {
+                name: m.name.clone(),
+                base_address: m.base,
+                size: m.size,
+                path: Some(m.name.clone()),
+            })
+            .collect();
+        let exports_of =
+            |module_base: u64| read_pe_exports_from_memory(dump.memory(), module_base).ok();
+        let dump_exports =
+            crate::imports::DumpExports { modules: &modules, exports_of: &exports_of };
         for m in &self.modules {
             if self.bytes_at(m.base, 2) != Some(b"MZ") {
                 continue;
@@ -249,7 +266,12 @@ impl Image {
             let read = directories::bounds_of_dump_module(dump.memory(), &m.name, m.base);
             bounds.extend(read.items);
             diagnostics.extend(read.refused);
-            let read = crate::imports::imports_of_dump_module(dump.memory(), &m.name, m.base);
+            let read = crate::imports::imports_of_dump_module(
+                dump.memory(),
+                &m.name,
+                m.base,
+                &dump_exports,
+            );
             imports.extend(read.items);
             diagnostics.extend(read.refused);
         }

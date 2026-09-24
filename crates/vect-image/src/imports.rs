@@ -1,6 +1,7 @@
 use rdex::facts::{
-    ImportName, ImportNote, MemoryTrait, PeImport, read_pe_delay_imports_from_memory_typed,
-    read_pe_imports_from_memory_with_notes_typed,
+    ExportsOf, ImportName, ImportNote, MemoryTrait, ModuleInfo, PeImport,
+    read_pe_delay_imports_from_memory_typed, read_pe_imports_from_memory_with_notes_typed,
+    rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory_typed,
 };
 
 use crate::directories::{PeDirectories, Read};
@@ -72,17 +73,34 @@ fn import_of(base: u64, i: &PeImport, delay: bool, importer: Option<&str>) -> Op
     })
 }
 
+/// Модули дампа для переименования слотов по адресу (P2c): список модулей
+/// и их экспорты по базе — то, чем rdex (`rebuild_imports_from_memory`)
+/// называет слот, в котором лежит адрес экспорта.
+pub(crate) struct DumpExports<'a> {
+    pub modules: &'a [ModuleInfo],
+    pub exports_of: &'a ExportsOf<'a>,
+}
+
 /// Импорты одного модуля дампа, чья заголовочная страница захвачена (R2):
 /// обычные и отложенные, через rdex по отображённым заголовкам. `importer`
 /// — имя файла модуля. Отказ каждой директории — своя строка с именем и
-/// базой модуля (как у экспортов и `.pdata` дампа). Дескрипторы без
-/// таблицы имён (`PE0120`: rdex не именует слоты из привязанной IAT) —
-/// **одна** строка на модуль, не по строке на дескриптор: сторонних
-/// модулей в полном дампе десятки.
+/// базой модуля (как у экспортов и `.pdata` дампа).
+///
+/// Дескриптор без таблицы имён (`PE0120`: в памяти его IAT уже
+/// перезаписана адресами, имён в ней нет) — P2c: его слоты rdex
+/// восстанавливает по адресу через экспорты модулей дампа
+/// (`rebuild_imports_from_memory_typed` по `ImportNote::iat_range`); слот,
+/// адрес которого ничей экспорт, остаётся безымянным. Итог — **одна**
+/// строка на модуль (сколько слотов названо, сколько нет), не по строке на
+/// дескриптор: сторонних модулей в полном дампе десятки. Отложенные
+/// импорты, которые rdex прочитать отказался, — та же сборка по адресу
+/// (`rebuild_delay_imports_from_memory_typed`), и строка отказа говорит,
+/// сколько слотов она назвала.
 pub(crate) fn imports_of_dump_module(
     memory: &dyn MemoryTrait,
     name: &str,
     base: u64,
+    dump: &DumpExports<'_>,
 ) -> Read<Import> {
     let importer = file_name_of(name);
     let mut refused = Vec::new();
@@ -90,29 +108,80 @@ pub(crate) fn imports_of_dump_module(
     match read_pe_imports_from_memory_with_notes_typed(memory, base) {
         Ok((raw, notes)) => {
             out.extend(raw.iter().filter_map(|i| import_of(base, i, false, Some(importer))));
-            let (mut descriptors, mut slots) = (0usize, 0u64);
+            let (mut descriptors, mut slots, mut named) = (0usize, 0u64, 0u64);
+            let mut rebuild_refused: Vec<String> = Vec::new();
             for note in &notes {
                 match note {
                     ImportNote::NoNameTable { slots: n, .. } => {
                         descriptors += 1;
                         slots += u64::from(*n);
+                        let Some(iat) = note.iat_range() else { continue };
+                        match rebuild_imports_from_memory_typed(
+                            memory,
+                            base,
+                            iat,
+                            dump.modules,
+                            dump.exports_of,
+                        ) {
+                            Ok(rebuilt) => {
+                                named += rebuilt.imports.len() as u64;
+                                out.extend(
+                                    rebuilt
+                                        .imports
+                                        .iter()
+                                        .filter_map(|i| import_of(base, i, false, Some(importer))),
+                                );
+                            }
+                            Err(e) => rebuild_refused.push(e.to_string()),
+                        }
                     }
                     // `#[non_exhaustive]`: заметка нового рода — своей строкой.
                     other => refused.push(format!("{name}: {other}")),
                 }
             }
             if descriptors > 0 {
-                refused.push(format!(
+                let unnamed = slots.saturating_sub(named);
+                let mut line = format!(
                     "{name}: {descriptors} import descriptors without a name table (PE0120), \
-                     {slots} IAT slots unnamed"
-                ));
+                     {slots} IAT slots: {named} named by address through the dump's module \
+                     exports, {unnamed} unnamed"
+                );
+                if !rebuild_refused.is_empty() {
+                    line.push_str(&format!(" (rebuild refused: {})", rebuild_refused.join("; ")));
+                }
+                refused.push(line);
             }
         }
         Err(e) => refused.push(format!("import directory of {name} at {base:#x}: {e}")),
     }
     match read_pe_delay_imports_from_memory_typed(memory, base) {
         Ok(raw) => out.extend(raw.iter().filter_map(|i| import_of(base, i, true, Some(importer)))),
-        Err(e) => refused.push(format!("delay-load import directory of {name} at {base:#x}: {e}")),
+        Err(e) => {
+            let mut line = format!("delay-load import directory of {name} at {base:#x}: {e}");
+            match rebuild_delay_imports_from_memory_typed(
+                memory,
+                base,
+                dump.modules,
+                dump.exports_of,
+            ) {
+                Ok(rebuilt) => {
+                    line.push_str(&format!(
+                        "; rebuilt by address through the dump's module exports: {} slots named, \
+                         {} unnamed",
+                        rebuilt.imports.len(),
+                        rebuilt.unresolved.len()
+                    ));
+                    out.extend(
+                        rebuilt
+                            .imports
+                            .iter()
+                            .filter_map(|i| import_of(base, i, true, Some(importer))),
+                    );
+                }
+                Err(e) => line.push_str(&format!("; rebuild refused: {e}")),
+            }
+            refused.push(line);
+        }
     }
     let refused = (!refused.is_empty()).then(|| refused.join("; "));
     Read { items: out, refused }

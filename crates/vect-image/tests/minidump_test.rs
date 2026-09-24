@@ -475,6 +475,80 @@ fn a_dump_module_without_captured_headers_has_no_import_line() {
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
 }
 
+/// P2c: дескриптор импорта без таблицы имён (`OriginalFirstThunk = 0`, как
+/// у `Core.dll`/`Engine.dll`/`NWindow.dll` AdenLand в `child_overlay.dmp`).
+/// В памяти его IAT — уже адреса, и имена слотам даёт rdex по адресу через
+/// экспорты других модулей дампа. Два слота указывают на экспорты
+/// соседнего модуля — названы; остальные держат то, что в файле (RVA
+/// hint/name, ничей не адрес), — безымянные. Строка диагностики говорит,
+/// сколько тех и других.
+#[test]
+fn unnamed_iat_slots_of_a_dump_module_are_named_through_the_other_modules_exports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/build/calls-x64-Od.exe");
+    let Ok(file) = std::fs::read(&path) else {
+        eprintln!("skipping {}: not present", path.display());
+        return;
+    };
+    let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
+    let base = pe.base();
+    let mut mapped = pe.image().to_vec();
+    let get32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let nt = get32(&mapped, 0x3C) as usize;
+    let import_rva = get32(&mapped, nt + 4 + 20 + 0x70 + 8) as usize; // PE32+: DataDirectory[1]
+    let first_thunk = get32(&mapped, import_rva + 16) as usize;
+    // Слоты первого дескриптора до терминатора: столько rdex и насчитает.
+    let slots = (0..)
+        .take_while(|i| mapped[first_thunk + i * 8..first_thunk + i * 8 + 8] != [0u8; 8])
+        .count();
+    assert!(slots >= 3, "the first descriptor of calls-x64-Od imports a few functions");
+    mapped[import_rva..import_rva + 4].copy_from_slice(&0u32.to_le_bytes()); // OriginalFirstThunk
+
+    // Соседний модуль с двумя экспортами, по своей базе.
+    let lib_base = 0x7FF0_0000_0000u64;
+    let lib = rdex::facts::PeImage::load(
+        &pe_fixture::x64()
+            .with_base(lib_base)
+            .with_exports(vec![
+                pe_fixture::Export::code("parse_header", 0x1000),
+                pe_fixture::Export::code("free_header", 0x1040),
+            ])
+            .build(),
+    )
+    .expect("fixture is a PE")
+    .image()
+    .to_vec();
+    mapped[first_thunk..first_thunk + 8].copy_from_slice(&(lib_base + 0x1040).to_le_bytes());
+    mapped[first_thunk + 8..first_thunk + 16].copy_from_slice(&(lib_base + 0x1000).to_le_bytes());
+
+    let size = u32::try_from(mapped.len()).unwrap();
+    let dump = DumpFile::write(&minidump_with_modules(
+        &[(base, &mapped), (lib_base, &lib)],
+        &[
+            (base, size, r"C:\game\Core.dll"),
+            (lib_base, pe_fixture::SIZE_OF_IMAGE, r"C:\game\lib.dll"),
+        ],
+    ));
+    let image = Image::open_path(&dump.0).expect("rdex must accept this dump");
+    let named: Vec<(u64, Option<&str>)> = image
+        .imports_slice()
+        .iter()
+        .filter(|i| {
+            i.importer.as_deref() == Some("Core.dll") && i.iat_addr < base + first_thunk as u64 + 16
+        })
+        .filter(|i| i.iat_addr >= base + first_thunk as u64)
+        .map(|i| (i.iat_addr, i.name.as_deref()))
+        .collect();
+    let slot = base + first_thunk as u64;
+    assert_eq!(named, vec![(slot, Some("free_header")), (slot + 8, Some("parse_header"))]);
+    let line = format!(
+        r"C:\game\Core.dll: 1 import descriptors without a name table (PE0120), {slots} IAT slots: 2 named by address through the dump's module exports, {} unnamed",
+        slots - 2
+    );
+    let diag = image.diagnostics();
+    assert!(diag.iter().any(|d| d.contains(&line)), "want {line:?} in {diag:?}");
+}
+
 // ── R4: секции дампа — его захваченные регионы ───────────────────────────────
 
 /// Секции дампа — ровно регионы `captured_regions()` (начало, конец, EXEC),
