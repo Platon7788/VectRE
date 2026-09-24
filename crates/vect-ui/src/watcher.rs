@@ -231,9 +231,16 @@ mod tests {
     /// fire дольше `max_delay`.
     #[test]
     fn a_continuous_stream_still_fires_after_the_max_delay() {
+        // Флейк под нагрузкой: часы шли с запуска потока-кормильца, и его
+        // запоздалый старт (2,2 с на загруженной машине) засчитывался
+        // debounce'у. Теперь проверка — по самому потоку событий: без
+        // потолка fire ждал бы тишины, то есть конца кормильца (≈ 5 с
+        // событий каждые 10 мс); с потолком он приходит, пока кормилец ещё
+        // шлёт. Первое событие — до старта, от него и считается `max_delay`.
         let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
         let feeder = thread::spawn(move || {
-            for _ in 0..60 {
+            for _ in 0..500 {
                 if tx.send(()).is_err() {
                     return;
                 }
@@ -243,7 +250,7 @@ mod tests {
         let start = Instant::now();
         assert!(debounce_next_capped(&rx, Duration::from_millis(50), Duration::from_millis(120)));
         let took = start.elapsed();
-        assert!(took < Duration::from_millis(400), "fired after {took:?} despite the cap");
+        assert!(!feeder.is_finished(), "fired only after the stream ended ({took:?}): no cap");
         drop(rx);
         let _ = feeder.join();
     }

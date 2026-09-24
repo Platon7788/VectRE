@@ -119,17 +119,29 @@ fn report_panic(info: &PanicHookInfo<'_>) {
     let _ = writeln!(std::io::stderr(), "{body}");
 }
 
+/// Записать отчёт в свой файл. Имя — секунда UTC, но файл создаётся только
+/// новым (`create_new`): вторая паника в ту же секунду (поток пула и
+/// UI-поток, или тесты процесса, у которых хук стоит) получает `-1`, `-2`…
+/// Раньше `fs::write` перезаписывал отчёт первой — и тест
+/// `write_panic_file_lands_under_logs_dir` под нагрузкой читал чужое тело.
 fn write_panic_file(body: &str) -> Option<PathBuf> {
+    use std::io::ErrorKind;
     let dir = logs::default_logs_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
     let (y, mo, d, h, mi, s) = unix_civil_utc();
-    let path = dir.join(panic_log_name(y, mo, d, h, mi, s));
-    match std::fs::write(&path, body) {
-        Ok(()) => Some(path),
-        Err(_) => None,
+    let name = panic_log_name(y, mo, d, h, mi, s);
+    let stem = name.trim_end_matches(".log");
+    for n in 0..1000u32 {
+        let path = if n == 0 { dir.join(&name) } else { dir.join(format!("{stem}-{n}.log")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => return f.write_all(body.as_bytes()).ok().map(|()| path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
+    None
 }
 
 fn push_ring_line(payload: &str, path: Option<&PathBuf>) {
@@ -251,5 +263,16 @@ mod tests {
         let body = std::fs::read_to_string(&path).expect("read");
         assert!(body.contains("unit-test panic body"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn two_panics_in_one_second_keep_both_reports() {
+        let a = write_panic_file("first report\n").expect("first");
+        let b = write_panic_file("second report\n").expect("second");
+        assert_ne!(a, b, "the second report must not overwrite the first");
+        assert!(std::fs::read_to_string(&a).expect("read a").contains("first report"));
+        assert!(std::fs::read_to_string(&b).expect("read b").contains("second report"));
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
     }
 }
