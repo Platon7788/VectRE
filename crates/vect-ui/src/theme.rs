@@ -61,6 +61,12 @@ pub fn muted() -> Color32 {
     NXT_DARK.muted.to_color32()
 }
 
+/// Зелёный «успех» палитры (тег типа образа на активной вкладке).
+#[must_use]
+pub fn ok() -> Color32 {
+    NXT_DARK.ok.to_color32()
+}
+
 #[must_use]
 pub fn warn() -> Color32 {
     NXT_DARK.warn.to_color32()

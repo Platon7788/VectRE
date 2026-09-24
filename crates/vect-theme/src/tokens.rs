@@ -45,6 +45,9 @@ pub struct Tokens {
     pub muted: Rgba8,
 
     pub accent: Rgba8,
+    /// Text / caret on the selection fill (`accent` α60). Pack token, AA
+    /// contrast (≥ 4.5:1) on it — the accent itself was ~2:1 there.
+    pub selection_ink: Rgba8,
     pub cta: Rgba8,
     pub cta_ink: Rgba8,
 
@@ -87,6 +90,12 @@ pub const NXT_DARK: Tokens = {
         muted: Rgba8(p.muted.0, p.muted.1, p.muted.2, p.muted.3),
 
         accent: Rgba8(p.accent.0, p.accent.1, p.accent.2, p.accent.3),
+        selection_ink: Rgba8(
+            p.selection_ink.0,
+            p.selection_ink.1,
+            p.selection_ink.2,
+            p.selection_ink.3,
+        ),
         cta: Rgba8(p.cta.0, p.cta.1, p.cta.2, p.cta.3),
         cta_ink: Rgba8(p.cta_ink.0, p.cta_ink.1, p.cta_ink.2, p.cta_ink.3),
 
@@ -143,6 +152,7 @@ mod tests {
             (t.ink_dim, p.ink_dim),
             (t.muted, p.muted),
             (t.accent, p.accent),
+            (t.selection_ink, p.selection_ink),
             (t.cta, p.cta),
             (t.cta_ink, p.cta_ink),
             (t.ok, p.ok),

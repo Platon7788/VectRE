@@ -96,6 +96,13 @@ pub(crate) fn imports_pane(
     }
     let tables = tables.entry(id).or_default();
     let needle = normalize_filter(filter);
+    // Сортировка — внешняя (`sort_external` у всех колонок): клик по
+    // заголовку меняет `state.sort` дерева, арену пересобирает `ensure` в
+    // нужном порядке. Ключ хранится в `tables.imports` (умолчание — IAT ↑),
+    // дерево лишь показывает стрелку.
+    if tables.imports_tree.state.sort() != tables.imports.sort() {
+        tables.imports_tree.state.set_sort(tables.imports.sort());
+    }
     tables.imports_tree.ensure(rows, version, &needle, tables.imports.sort(), cx.bits, loc);
     catalog_filter(ui, loc, filter, tables.imports_tree.shown(), rows.len());
     if tables.imports_tree.arena.is_empty() {
@@ -121,6 +128,9 @@ pub(crate) fn imports_pane(
     if let Some(id) = events.toggled_expand {
         tables.imports_tree.record_expand(id);
     }
+    if events.sort_changed {
+        tables.imports.set_sort(tables.imports_tree.state.sort());
+    }
     // Активация (Enter / клик / двойной клик) по узлу: `Import` — переход
     // к IAT-слоту; `Library` — вручную свернуть/развернуть (клик по имени,
     // не по треугольнику).
@@ -139,12 +149,11 @@ pub(crate) fn imports_pane(
 /// Конфиг дерева Импортов: тот же ряд 20 px, что у таблиц; клавиатурная
 /// навигация и Ctrl+C оставлены дефолтными. Меню скрытия колонок нам не
 /// нужно (все `hideable=false` в [`import_columns`]).
-#[allow(clippy::field_reassign_with_default)] // TreeConfig — non_exhaustive
+#[allow(clippy::field_reassign_with_default)] // row_h + borders + selection поверх default
 fn tree_config() -> TreeConfig {
     let mut c = TreeConfig::default();
     c.row_h = crate::vtable::VT_ROW_H;
-    c.borders_outer = false;
-    c.borders_inner_h = true;
+    c.borders = egui_vtree::Borders { outer: false, inner_h: true, inner_v: false };
     c.selection = egui_vtable::Selection::Single;
     c
 }

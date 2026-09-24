@@ -63,7 +63,7 @@ impl WindowSpec {
 /// следующего кадра окно не рисуется — вызывающий ничего не проверяет.
 pub(crate) fn tool_window<'a>(
     id: &'static str,
-    title: &str,
+    title: &'a str,
     icon: MaterialIcon,
     open: &'a mut bool,
     spec: WindowSpec,

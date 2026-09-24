@@ -38,7 +38,9 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     v.extreme_bg_color = t.surface.to_color32();
     v.faint_bg_color = t.surface.to_color32();
     v.selection.bg_fill = t.accent.alpha(60).to_color32();
-    v.selection.stroke = Stroke::new(1.0, t.accent.to_color32());
+    // Text on the selection: the pack's `selection_ink` (AA on the fill),
+    // not the accent (~2:1 on its own translucent fill).
+    v.selection.stroke = Stroke::new(1.0, t.selection_ink.to_color32());
     v.hyperlink_color = t.accent.to_color32();
 
     let radius = CornerRadius::same(t.corner as u8);

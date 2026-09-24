@@ -328,12 +328,6 @@ pub struct ImageTables {
     /// подводится при смене, не каждый кадр (иначе стрелки в таблице не
     /// работали бы).
     pub synced_pos: Option<u64>,
-    /// D1-F4 (аудит 2026-09-23): кэш `shown` для панели Функций.
-    /// `(filter, rows_version) → shown_count`. Раньше при активном
-    /// фильтре `rows.iter().filter(|r| r.matches(...)).count()`
-    /// пробегал 28k строк **каждый кадр** — теперь пересчитывается
-    /// только при смене фильтра или списка функций.
-    pub function_filter_shown: Option<(String, u64, usize)>,
     /// Функция, под которую уже подведено выделение Функций
     /// (`replace_selection` + `scroll_to_row` — только при смене выбора).
     pub synced_rva: Option<u64>,
@@ -405,7 +399,6 @@ impl Default for ImageTables {
             strings: sorted_by(crate::catalog_rows::STR_COL_ADDR),
             imports_tree: ImportsTree::default(),
             synced_pos: None,
-            function_filter_shown: None,
             synced_rva: None,
             selected_type: None,
             synced_type: None,

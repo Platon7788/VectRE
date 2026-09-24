@@ -1081,6 +1081,7 @@ name = "egui-modal"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-mods-core",
  "emath",
  "epaint",
 ]
@@ -1090,8 +1091,6 @@ name = "egui-mods-core"
 version = "0.1.0"
 dependencies = [
  "egui",
- "emath",
- "epaint",
  "smol_str 0.3.6",
 ]
 
@@ -1101,6 +1100,7 @@ version = "0.1.0"
 dependencies = [
  "egui",
  "egui-modal",
+ "egui-mods-core",
  "emath",
  "epaint",
 ]
@@ -1114,6 +1114,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-theme-dark-outlet"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-theme",
+]
+
+[[package]]
+name = "egui-theme-day-rider"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-theme",
+]
+
+[[package]]
 name = "egui-theme-kit"
 version = "0.1.0"
 dependencies = [
@@ -1122,6 +1138,8 @@ dependencies = [
  "egui-listing",
  "egui-tabs",
  "egui-theme",
+ "egui-theme-dark-outlet",
+ "egui-theme-day-rider",
  "egui-theme-night-rider",
  "egui-vtable",
 ]
@@ -1180,6 +1198,7 @@ name = "egui-window"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "egui-mods-core",
  "emath",
  "epaint",
 ]

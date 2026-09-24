@@ -7,22 +7,28 @@
 //! новый образ, обновить имя/подсказку/статус, удалить закрытый, выставить
 //! активную) и (2) переводит [`TabAction`] виджета в события уровня App —
 //! `Activate`/`CloseRequested`/`Reordered`. `defer_close = true` в
-//! конфиге — крестик не удаляет вкладку сразу, а даёт `CloseRequested`;
-//! своё подтверждение открывает App через [`ConfirmKind`][crate::confirm].
+//! конфиге — крестик (и средняя кнопка) не удаляет вкладку сразу, а даёт
+//! `CloseRequested`; своё подтверждение открывает App через
+//! [`ConfirmKind`][crate::confirm].
 
 use std::collections::{HashMap, HashSet};
 
-use egui::Ui;
-use egui_tabs::{TabAction, TabControl, TabControlConfig, TabId, TabItem, TabStatus, TabTheme};
+use egui::{Color32, Ui};
+use egui_tabs::{
+    Badge, TabAction, TabControl, TabControlConfig, TabId, TabItem, TabStatus, TabTheme,
+};
 use vect_project::ImageKind;
 
 use crate::view::ImageTab;
 
-/// Разделитель между именем файла и типовым тегом «PE»/«DMP» в
-/// [`SampleTabItem::display_title`]. Тонкий средний dot (U+00B7),
-/// а не обычная точка — не путается с `. .bin` / `. .exe`, глазом
-/// читается как «имя · тип».
-const KIND_SEP: &str = " · ";
+/// Тег типа образа в бейдже вкладки: «PE» / «DMP».
+#[must_use]
+pub fn kind_tag(kind: ImageKind) -> &'static str {
+    match kind {
+        ImageKind::Pe => "PE",
+        ImageKind::Minidump => "DMP",
+    }
+}
 
 /// Данные одного образа в полосе вкладок. `TabId` виджета — свой
 /// автоинкремент; настоящий ключ — [`Self::image_id`].
@@ -37,34 +43,14 @@ pub struct SampleTabItem {
     /// показывает точку-статус после имени. Для активной вкладки прогресс
     /// показывает навигатор, а не полоса — поэтому здесь всегда `None`.
     pub busy: Option<(usize, usize)>,
-    /// Пред-собранный display-title: `"{name} · PE"` / `"{name} · DMP"`.
-    /// `TabItem::title` возвращает `&str`, значит формат нужно хранить
-    /// как поле. Пересобирается в `sync` при смене `name` / `kind`.
-    ///
-    /// Ранее тип отображался через `Badge` (round-rect «pill» с
-    /// hardcoded-белым текстом), но пилюля рядом с именем зажимала
-    /// расширение файла и рисовалась «кружочком». Инлайн `· PE` даёт
-    /// явный зазор и одинаковую метрику для всех вкладок; за отдельный
-    /// цвет для «PE» просим `egui-tabs` через VECTRE-FEEDBACK
-    /// (нужен `Badge.text_color` + `Badge.fill: Color32` c alpha,
-    /// либо `title_spans: Vec<(String, Color32)>`).
-    pub display_title: String,
-}
-
-/// Собрать `display_title` из имени и типа. Отдельная функция —
-/// чтобы sync и тесты собирали одну и ту же строку.
-#[must_use]
-pub fn display_title_of(name: &str, kind: ImageKind) -> String {
-    let tag = match kind {
-        ImageKind::Pe => "PE",
-        ImageKind::Minidump => "DMP",
-    };
-    format!("{name}{KIND_SEP}{tag}")
+    /// Вкладка — активная (из `sync`): тег типа зелёным (`ok`), у
+    /// остальных — muted.
+    pub active: bool,
 }
 
 impl TabItem for SampleTabItem {
     fn title(&self) -> &str {
-        &self.display_title
+        &self.name
     }
 
     fn tooltip(&self) -> Option<&str> {
@@ -78,16 +64,17 @@ impl TabItem for SampleTabItem {
             // а закрывать грязную вкладку — можно, только со своим confirm.
             TabStatus::Warning
         } else {
+            // Явно: без точки (зелёной «Active» у нас не было и нет).
             TabStatus::None
         }
     }
 
-    // `badge()` больше не переопределяем — трейт-дефолт `None`.
-    // Ранее тут был `Badge::label("pe", ...)` — round-rect «pill» с
-    // hardcoded-белым текстом и без alpha; результат сжимал расширение
-    // файла в `L2.bin` до `L2.bi` и рисовался «кружочком» на pe-hover.
-    // Теперь тип встроен в `display_title`. Feedback owner'у egui-tabs
-    // — за возможностью выделить «PE» цветом в самом виджете.
+    /// Тип образа — мягкий тег (T5): полупрозрачная тёмная пилюля, текст —
+    /// зелёный (`ok` палитры) на активной вкладке и muted на прочих.
+    fn badge(&self) -> Option<Badge> {
+        let text = if self.active { crate::theme::ok() } else { crate::theme::muted() };
+        Some(Badge::styled(kind_tag(self.kind), Color32::from_black_alpha(80), text))
+    }
 
     fn text_color(&self) -> Option<[u8; 3]> {
         // Не unlocked (`analysis_unlocked` в App) — образ ждёт «Открыть»
@@ -96,14 +83,14 @@ impl TabItem for SampleTabItem {
     }
 }
 
-/// События виджета, которые App разбирает после [`SampleTabs::render`].
-/// Не более одного события за кадр — гарантия [`TabControl::render`].
-#[derive(Debug, Clone)]
+/// События виджета, которые App разбирает после [`SampleTabs::render`], в
+/// порядке возникновения за кадр (`TabControl::show`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SampleTabEvent {
     /// Клик по имени/бейджу вкладки.
     Activate(u64),
-    /// Крестик нажат (`defer_close` перевёл `Closed` в `CloseRequested`);
-    /// App открывает `ConfirmKind::CloseTab`/`CloseTabDirty`.
+    /// Крестик или средняя кнопка (`defer_close` перевёл закрытие в
+    /// `CloseRequested`); App открывает `ConfirmKind::CloseTab`/`CloseTabDirty`.
     CloseRequested(u64),
     /// Drag-reorder применён виджетом; порядок `image_id` уже новый.
     Reordered(Vec<u64>),
@@ -142,14 +129,22 @@ impl Default for SampleTabs {
             overflow_dropdown: true,
             drag_reorder: true,
             closable: true,
-            // Title теперь несёт `имя · PE` / `имя · DMP` — при
-            // виджет-дефолте 240 px длинное имя (например `L2.bin`)
-            // + разделитель + тег зажимало расширение. 320 px даёт
-            // запас под ~28 символов имени в 13pt proportional +
-            // разделитель + тег + крестик.
+            // Крестик — у каждой вкладки, как было до волны egui-tabs
+            // 23.09 (новое умолчание прячет его у неактивных без наведения).
+            close_on_hover_only: false,
+            // Средняя кнопка закрывает — через `defer_close`, то есть тем же
+            // `CloseRequested` и нашим подтверждением.
+            middle_click_close: true,
+            // Warning-точка фонового автоанализа не пульсирует: пульс держит
+            // перерисовку ≈30 Гц всё время прогона (минуты на больших
+            // образах) ради одной точки.
+            pulse_status: false,
+            animate_open: true,
+            // Имя + бейдж-тег «PE»/«DMP» + крестик: при виджет-дефолте
+            // 240 px длинное имя зажималось. 320 px — запас под ~28
+            // символов имени в 13pt proportional.
             tab_max_width: 320.0,
-            // Минимум чуть шире: даже пустое имя оставит место для
-            // тега `· PE` без прыжков ширины при typing.
+            // Минимум чуть шире: даже пустое имя оставит место для тега.
             tab_min_width: 96.0,
             ..Default::default()
         };
@@ -225,24 +220,25 @@ impl SampleTabs {
         for img in images {
             let unlocked_v = unlocked.contains(&img.image_id);
             let busy_v = busy(img.image_id);
+            let active_v = current == Some(img.image_id);
             if let Some(&tid) = self.by_iid.get(&img.image_id) {
                 let tip_changed = self
                     .tip_src
                     .get(&img.image_id)
                     .is_none_or(|(proj, path)| proj.as_deref() != project_tip || *path != img.path);
                 if let Some(it) = self.ctl.get_mut(tid) {
-                    if it.name != img.name || it.kind != img.kind {
-                        // `name` или `kind` сменились (rename файла в проекте) —
-                        // заголовок заново; иначе без аллокаций на кадр.
+                    if it.name != img.name {
+                        // Имя сменилось (rename файла в проекте) — иначе без
+                        // аллокаций на кадр.
                         it.name.clone_from(&img.name);
-                        it.kind = img.kind;
-                        it.display_title = display_title_of(&it.name, it.kind);
                     }
+                    it.kind = img.kind;
                     if tip_changed {
                         it.tooltip = tooltip_of(img);
                     }
                     it.unlocked = unlocked_v;
                     it.busy = busy_v;
+                    it.active = active_v;
                 }
                 if tip_changed {
                     self.tip_src
@@ -252,7 +248,6 @@ impl SampleTabs {
                 let tooltip = tooltip_of(img);
                 self.tip_src
                     .insert(img.image_id, (project_tip.map(str::to_owned), img.path.clone()));
-                let display_title = display_title_of(&img.name, img.kind);
                 let tid = self.ctl.add(SampleTabItem {
                     image_id: img.image_id,
                     name: img.name.clone(),
@@ -260,7 +255,7 @@ impl SampleTabs {
                     tooltip,
                     unlocked: unlocked_v,
                     busy: busy_v,
-                    display_title,
+                    active: active_v,
                 });
                 self.by_iid.insert(img.image_id, tid);
             }
@@ -275,31 +270,35 @@ impl SampleTabs {
         }
     }
 
-    /// Отрисовать полосу и вернуть максимум одно событие за кадр.
-    pub fn render(&mut self, ui: &mut Ui) -> Option<SampleTabEvent> {
-        let action = self.ctl.render(ui)?;
-        match action {
-            TabAction::Activated(tid) => {
-                self.ctl.get(tid).map(|t| SampleTabEvent::Activate(t.image_id))
-            }
-            TabAction::CloseRequested(tid) => {
-                self.ctl.get(tid).map(|t| SampleTabEvent::CloseRequested(t.image_id))
-            }
-            TabAction::Reordered(_) => {
+    /// Отрисовать полосу и вернуть события кадра в порядке возникновения.
+    ///
+    /// `TabControl::show`, а не `render`: `render` отдаёт одно «самое
+    /// значимое» действие, и `Activated` в кадре с `CloseRequested` или
+    /// `Reordered` терялся бы. Вкладку виджет сам не закрывает
+    /// (`defer_close`), так что `Closed` здесь не бывает.
+    pub fn render(&mut self, ui: &mut Ui) -> Vec<SampleTabEvent> {
+        let resp = self.ctl.show(ui);
+        self.events_of(resp.actions())
+    }
+
+    fn events_of(&self, actions: &[TabAction]) -> Vec<SampleTabEvent> {
+        let iid = |tid: TabId| self.ctl.get(tid).map(|t| t.image_id);
+        actions
+            .iter()
+            .filter_map(|a| match *a {
+                TabAction::Activated(tid) => iid(tid).map(SampleTabEvent::Activate),
+                TabAction::CloseRequested(tid) => iid(tid).map(SampleTabEvent::CloseRequested),
                 // Виджет гарантирует: `order()` уже отражает новый порядок.
                 // Собираем `image_id`-ы, чтобы App пересобрал `view.images`
-                // одним `reorder_images`. Аллокация одна на событие.
-                let order: Vec<u64> = self
-                    .ctl
-                    .order()
-                    .filter_map(|tid| self.ctl.get(tid).map(|t| t.image_id))
-                    .collect();
-                Some(SampleTabEvent::Reordered(order))
-            }
-            // AddRequested виджет отдаёт только с `show_add_button = true` — у нас
-            // выключено; DoubleClicked нам сейчас не нужен — вернёт None.
-            _ => None,
-        }
+                // одним `reorder_images`.
+                TabAction::Reordered(_) => {
+                    Some(SampleTabEvent::Reordered(self.ctl.order().filter_map(iid).collect()))
+                }
+                // AddRequested — только с `show_add_button` (выключен);
+                // DoubleClicked нам не нужен.
+                _ => None,
+            })
+            .collect()
     }
 
     /// Удалить вкладку из виджета — App зовёт после того, как своё
@@ -319,26 +318,73 @@ mod tests {
     use super::*;
     use egui_tabs::TabItem;
 
-    #[test]
-    fn display_title_uses_middot_and_uppercase_kind_tag() {
-        assert_eq!(display_title_of("L2.bin", ImageKind::Pe), "L2.bin · PE");
-        assert_eq!(display_title_of("crash.dmp", ImageKind::Minidump), "crash.dmp · DMP");
-        // Пустое имя — не паникуем, тег виден.
-        assert_eq!(display_title_of("", ImageKind::Pe), " · PE");
-    }
-
-    #[test]
-    fn sample_tab_item_returns_display_title_not_raw_name_and_no_badge() {
-        let it = SampleTabItem {
+    fn item(kind: ImageKind, active: bool) -> SampleTabItem {
+        SampleTabItem {
             image_id: 1,
             name: "L2.bin".into(),
-            kind: ImageKind::Pe,
+            kind,
             tooltip: "/tmp/L2.bin".into(),
             unlocked: true,
             busy: None,
-            display_title: display_title_of("L2.bin", ImageKind::Pe),
-        };
-        assert_eq!(it.title(), "L2.bin · PE", "title carries the kind tag inline");
-        assert!(it.badge().is_none(), "no pill/circle badge — tag is inline in title");
+            active,
+        }
+    }
+
+    /// T5: заголовок — чистое имя, тип — мягкий тег-бейдж: тёмная
+    /// полупрозрачная пилюля, текст — зелёный у активной, muted у прочих.
+    #[test]
+    fn the_kind_is_a_soft_badge_next_to_the_plain_name() {
+        let it = item(ImageKind::Pe, true);
+        assert_eq!(it.title(), "L2.bin");
+        let b = it.badge().expect("kind badge");
+        assert_eq!(b.text, "PE");
+        assert_eq!(b.fill, Color32::from_black_alpha(80));
+        assert_eq!(b.text_color, crate::theme::ok());
+        let b = item(ImageKind::Minidump, false).badge().expect("kind badge");
+        assert_eq!(b.text, "DMP");
+        assert_eq!(b.text_color, crate::theme::muted());
+        // Без автоанализа точки нет; идёт — тёплая Warning.
+        assert_eq!(it.status(), TabStatus::None);
+        let busy = SampleTabItem { busy: Some((1, 2)), ..item(ImageKind::Pe, false) };
+        assert_eq!(busy.status(), TabStatus::Warning);
+    }
+
+    /// Все действия кадра доходят до App по порядку — не одно «главное».
+    #[test]
+    fn every_action_of_a_frame_becomes_an_event_in_order() {
+        let mut tabs = SampleTabs::default();
+        let images: Vec<ImageTab> = [7u64, 9]
+            .into_iter()
+            .map(|image_id| {
+                let name = format!("s{image_id}.bin");
+                ImageTab::from_path(image_id, std::path::Path::new(&name), ImageKind::Pe)
+            })
+            .collect();
+        tabs.sync(&images, Some(7), None, &HashSet::new(), |_| None);
+        let t7 = tabs.by_iid[&7];
+        let t9 = tabs.by_iid[&9];
+        let got = tabs.events_of(&[
+            TabAction::CloseRequested(t9),
+            TabAction::Activated(t7),
+            TabAction::Reordered(t9),
+        ]);
+        assert_eq!(
+            got,
+            [
+                SampleTabEvent::CloseRequested(9),
+                SampleTabEvent::Activate(7),
+                SampleTabEvent::Reordered(vec![7, 9]),
+            ]
+        );
+    }
+
+    /// Прежний UX полосы задан явно, не умолчаниями egui-tabs.
+    #[test]
+    fn strip_config_keeps_the_vectre_behaviour() {
+        let c = &SampleTabs::default().ctl.config;
+        assert!(c.defer_close && !c.confirm_close);
+        assert!(!c.close_on_hover_only, "cross on every tab");
+        assert!(c.middle_click_close, "middle click → CloseRequested → our confirm");
+        assert!(!c.pulse_status, "no 30 Hz repaint for the autoanalysis dot");
     }
 }

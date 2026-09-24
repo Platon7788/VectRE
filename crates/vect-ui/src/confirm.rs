@@ -1,9 +1,11 @@
 //! Подтверждения — выход из приложения и закрытие вкладки образа — на
 //! [`egui_modal::Modal`]: карточка с подложкой, иконка «?», Esc — Отмена.
 //!
-//! Выход и закрытие вкладки — [`ButtonKind::Danger`]: только явный клик,
-//! Enter их не жмёт. У «грязной» вкладки основное действие — «Сохранить»
-//! (его Enter и жмёт), «Не сохранять» — красная, тоже только кликом.
+//! Выход и закрытие вкладки — [`ButtonKind::Danger`]: только явный клик.
+//! Начальный фокус у такой модалки — на «Отмене» (умолчание egui-modal,
+//! `InitialFocus::Auto`), так что Enter/Space отменяют. У «грязной» вкладки
+//! основное действие — «Сохранить» (его Enter и жмёт), «Не сохранять» —
+//! красная, тоже только кликом.
 
 use egui::RichText;
 use egui_modal::{ButtonKind, Modal, ModalIcon};
@@ -168,7 +170,12 @@ mod tests {
         };
         let mut chosen = None;
         let mut out = ctx.run_ui(input, |_ui| {
-            chosen = show(ctx, state, Locale::Ru);
+            // egui может прогнать кадр вторым проходом (модалка при
+            // закрытии просит `request_discard`): выбор — из прохода, где он
+            // случился, следующий проход его не затирает.
+            if let Some(c) = show(ctx, state, Locale::Ru) {
+                chosen = Some(c);
+            }
         });
         let shapes = std::mem::take(&mut out.shapes);
         out.drop_without_applying_deltas();
@@ -271,8 +278,9 @@ mod tests {
 
     #[test]
     fn enter_neither_exits_nor_closes_a_tab() {
-        // Выход и закрытие вкладки — `ButtonKind::Danger`: только явный клик,
-        // Enter их не жмёт, и диалог остаётся открытым.
+        // Выход и закрытие вкладки — `ButtonKind::Danger`: только явный клик.
+        // Начальный фокус egui-modal у Danger-primary — на «Отмене», поэтому
+        // Enter отменяет: диалог закрыт, ничего не выбрано.
         for kind in [ConfirmKind::ExitApp, ConfirmKind::CloseTab { image_id: 3 }] {
             let ctx = ctx();
             let mut s = ConfirmState::default();
@@ -280,7 +288,7 @@ mod tests {
             let _ = frame(&ctx, &mut s, vec![], 0.0);
             let (chosen, _) = frame(&ctx, &mut s, vec![key(egui::Key::Enter)], 1.0);
             assert!(chosen.is_none(), "{kind:?}");
-            assert!(s.open, "{kind:?}: still open after Enter");
+            assert!(!s.open && s.kind.is_none(), "{kind:?}: Enter cancels");
         }
     }
 

@@ -45,7 +45,7 @@ use egui_material_icons::icons::{
     ICON_SEARCH, ICON_SETTINGS, ICON_TAG, ICON_TERMINAL, ICON_UPLOAD,
 };
 use egui_modal::{ButtonKind, Modal, ModalIcon};
-use egui_vtable::{TableEvents, TableRow, virtual_table};
+use egui_vtable::{TableEvents, virtual_table};
 
 const SPLASH_HOLD: Duration = Duration::from_millis(400);
 const TILES_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -2740,27 +2740,13 @@ impl App {
                     tables.functions.set_filter(&filter);
                     tables.synced_rva = None;
                 }
-                // D1-F4 (аудит 2026-09-23): раньше `rows.iter().filter(...).count()`
-                // на 28k строках бежал каждый кадр при активном фильтре.
-                // Кэшируем `(filter, rows_version) → shown` в `ImageTables`
-                // — пересчёт только при смене одного из двух ключей.
-                // Комментарий выше сохраняем: индекс виджета обновляется
-                // на кадр позже, поэтому в момент смены фильтра
-                // `if shown == 0` показывает таблицу пустой на один
-                // кадр вместо state_line.
-                let shown = if filter.is_empty() {
-                    rows.len()
-                } else if tables
-                    .function_filter_shown
-                    .as_ref()
-                    .is_some_and(|(f, v, _)| f == &filter && *v == rows_version)
-                {
-                    tables.function_filter_shown.as_ref().unwrap().2
-                } else {
-                    let count = rows.iter().filter(|r| r.matches(&filter)).count();
-                    tables.function_filter_shown = Some((filter.clone(), rows_version, count));
-                    count
-                };
+                // UI-V-17: «N из M» — индекс самого виджета
+                // (`TableState::filtered_len`): тот же фильтр, та же сортировка,
+                // те же `rows`/версия/колонки, что уйдут в `virtual_table` этого
+                // кадра, поэтому второго прохода по строкам нет (и O(1) при
+                // неизменном ключе), и нет кадра «пусто» после смены фильтра.
+                let cols = crate::vtable::function_columns(loc, bits);
+                let shown = tables.functions.filtered_len(rows, rows_version, &cols);
                 // Поиск — над таблицей: таблица забирает всю высоту блока.
                 // `shown / total` — только подсказкой поля при активном фильтре.
                 let field = crate::vtable::filter_bar(
@@ -2789,7 +2775,6 @@ impl App {
                     // A8 и A11). Ключ индекса — версия списка: снимки её не
                     // трогают, и автоанализ таблицу не пересортировывает.
                     let theme = crate::theme::table_theme();
-                    let cols = crate::vtable::function_columns(loc, bits);
                     events = Some((
                         image_id,
                         virtual_table(
@@ -3249,19 +3234,20 @@ impl App {
                 });
                 return;
             }
-            match self.sample_tabs.render(ui) {
-                Some(SampleTabEvent::Activate(iid)) => self.activate_sample(iid),
-                Some(SampleTabEvent::CloseRequested(iid)) => {
-                    if self.dirty_tabs.contains(&iid) {
-                        self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });
-                    } else {
-                        self.confirm.open(ConfirmKind::CloseTab { image_id: iid });
+            for event in self.sample_tabs.render(ui) {
+                match event {
+                    SampleTabEvent::Activate(iid) => self.activate_sample(iid),
+                    SampleTabEvent::CloseRequested(iid) => {
+                        if self.dirty_tabs.contains(&iid) {
+                            self.confirm.open(ConfirmKind::CloseTabDirty { image_id: iid });
+                        } else {
+                            self.confirm.open(ConfirmKind::CloseTab { image_id: iid });
+                        }
+                    }
+                    SampleTabEvent::Reordered(order) => {
+                        self.view.reorder_images(&order);
                     }
                 }
-                Some(SampleTabEvent::Reordered(order)) => {
-                    self.view.reorder_images(&order);
-                }
-                None => {}
             }
         });
     }
@@ -6834,13 +6820,24 @@ mod tests {
     ) -> Vec<egui::epaint::ClippedShape> {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::default(),
-            }],
+            // Нажатие и отпускание в одном кадре: иначе egui считает
+            // следующее нажатие той же клавиши автоповтором (клавиша «зажата»).
+            events: vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
             ..Default::default()
         };
         shapes_of(ctx.run_ui(input, |ui| {
