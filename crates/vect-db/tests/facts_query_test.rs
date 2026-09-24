@@ -32,6 +32,44 @@ fn the_function_map_query_is_the_files_map_and_survives_a_patch() {
     assert!(Arc::ptr_eq(&first, &after), "a code patch must not rebuild the map");
 }
 
+/// Карта из директорий, которые `open_pe` уже прочитал (`Image::parsed` →
+/// `FunctionMap::of_parsed`), — та же, что rdex строит сам по файлу
+/// (`FunctionMap::of`): те же факты и тот же отпечаток; контекст ничего не
+/// отбросил. Корпус (x64 и x86) и System32/SysWOW64.
+#[test]
+fn the_map_from_the_images_own_directories_is_the_files_map() {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["calls-x64-Od.exe", "lua-x64-O2.exe", "lua-x86-O2.exe", "traps-x64-Od.exe"] {
+        if let Some(file) = corpus(name) {
+            files.push((name.to_owned(), file));
+        }
+    }
+    for path in [
+        r"C:\Windows\System32\kernelbase.dll",
+        r"C:\Windows\System32\ntdll.dll",
+        r"C:\Windows\System32\shell32.dll",
+        r"C:\Windows\System32\user32.dll",
+        r"C:\Windows\SysWOW64\user32.dll",
+    ] {
+        match std::fs::read(path) {
+            Ok(file) => files.push((path.to_owned(), file)),
+            Err(_) => eprintln!("skipping {path}: not present"),
+        }
+    }
+    assert!(!files.is_empty(), "nothing to check on this host");
+    for (name, file) in files {
+        let image = vect_image::Image::open(&file).unwrap();
+        let parsed = image.parsed().expect("a PE has its directories");
+        let shared = FunctionMap::of_parsed(&parsed, None);
+        assert!(parsed.discarded().is_empty(), "{name}: {:?}", parsed.discarded());
+        let direct = FunctionMap::of(image.pe().unwrap(), None);
+        assert_eq!(shared.fingerprint(), direct.fingerprint(), "{name}");
+        assert!(shared == direct, "{name}: the same facts");
+        let (db, img) = open(&file).unwrap();
+        assert_eq!(function_map(&db, img).as_deref(), Some(&direct), "{name}: the query");
+    }
+}
+
 /// P7.2: имена карты rdex только **добавляются** — адрес, у которого
 /// overlay/экспорт/PDB давали имя, печатается как прежде; меняется лишь
 /// `sub_…`. Корпус с PDB и DLL без PDB (здесь экспортов и thunk-ов много).

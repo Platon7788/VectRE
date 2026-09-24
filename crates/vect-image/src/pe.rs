@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use rdex::facts::{MAX_IMAGE_SIZE, ModuleInfo, PeImage, PeLoadError, read_pe_exports_from_memory};
+use rdex::facts::{
+    MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage, PeLoadError, read_pe_exports_from_memory,
+};
 
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
@@ -75,6 +77,11 @@ pub struct Image {
     /// Заполняется в [`open_minidump_path`]; для PE — [`None`], и UI
     /// пропускает соответствующие строки баннера.
     dump_meta: Option<crate::minidump::DumpMeta>,
+    /// Директории PE, прочитанные в `open_pe` один раз (IMG-5, R1), — как
+    /// их отдал rdex, с отказами. Держатся ради [`Image::parsed`]: карта
+    /// функций rdex (`FunctionMap::of_parsed`, R7) строится из них, не
+    /// читая файл второй раз. У дампа `None`.
+    pe_directories: Option<Box<directories::PeDirectories>>,
 }
 
 /// Что читается по модулям дампа: экспорты, `.pdata`, импорты, диагностика.
@@ -215,6 +222,7 @@ impl Image {
             imports: Vec::new(),
             diagnostics: Vec::new(),
             dump_meta: Some(meta),
+            pe_directories: None,
         };
         let (exports, bounds, imports, diagnostics) = image.dump_directories();
         image.exports = exports;
@@ -444,6 +452,7 @@ impl Image {
             imports: imports.items,
             diagnostics,
             dump_meta: None,
+            pe_directories: Some(Box::new(dirs)),
         })
     }
 
@@ -536,13 +545,31 @@ impl Image {
         }
     }
 
-    /// Разобранный PE-файл — вход читателей rdex, которым нужен весь образ
-    /// (`FunctionMap::of`, R7). У дампа `None`: у него нет одного файла.
+    /// Разобранный PE-файл — вход читателей rdex, которым нужен весь образ.
+    /// Карте функций (R7) — [`parsed`](Self::parsed): там же и директории.
+    /// У дампа `None`: у него нет одного файла.
     pub fn pe(&self) -> Option<&PeImage> {
         match &self.inner {
             Inner::Pe(pe) => Some(pe),
             Inner::Dump(_) => None,
         }
+    }
+
+    /// Контекст rdex над уже прочитанными директориями PE (`.pdata`,
+    /// экспорты, импорты с заметками, отложенные импорты) — вход
+    /// `FunctionMap::of_parsed` (R7, FACADE2 B1): карта строится без
+    /// второго чтения директорий. Отказ директории не подменяется пустой
+    /// таблицей (контекст прочтёт её сам и даст тот же отказ). У дампа
+    /// `None`.
+    pub fn parsed(&self) -> Option<ParsedImage<'_>> {
+        let (Inner::Pe(pe), Some(dirs)) = (&self.inner, &self.pe_directories) else {
+            return None;
+        };
+        let mut parsed = dirs.parsed(pe);
+        if let Ok(delay) = &dirs.delay_imports {
+            parsed = parsed.with_delay_imports(&delay[..]);
+        }
+        Some(parsed)
     }
 
     /// Образ — minidump, а не PE-файл.

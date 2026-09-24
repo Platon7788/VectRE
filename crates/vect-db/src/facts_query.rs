@@ -21,7 +21,12 @@ use crate::{Db, ImageInput};
 
 /// Карта функций rdex для PE-файла; `None` у дампа (карта строится по
 /// файлу, `of_mapped_memory` для модулей дампа — P7.4).
+///
+/// Одно чтение: `FunctionMap::of_parsed` берёт `.pdata`, экспорты, импорты
+/// с заметками и отложенные импорты из директорий, которые `open_pe` уже
+/// прочитал ([`vect_image::Image::parsed`]); rdex обещает ту же карту
+/// (`==` и отпечаток), что `FunctionMap::of` (FACADE2 B1).
 #[salsa::tracked(returns(ref))]
 pub fn function_map(db: &dyn Db, img: ImageInput) -> Option<Arc<FunctionMap>> {
-    img.parsed(db).pe().map(|pe| Arc::new(FunctionMap::of(pe, None)))
+    img.parsed(db).parsed().map(|parsed| Arc::new(FunctionMap::of_parsed(&parsed, None)))
 }
