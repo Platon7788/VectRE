@@ -813,7 +813,8 @@ pub fn compare_ghidra(args: &[String]) -> anyhow::Result<()> {
     // Что из «только у нас» — начала диапазонов `.pdata` (на x64 —
     // фрагменты с `UNW_FLAG_CHAININFO`, которые `function_bounds` считает
     // функциями; известная неточность B0, журнал задачи 5).
-    let pdata_starts: BTreeSet<u64> = image.function_bounds().iter().map(|b| b.start).collect();
+    let pdata_starts: BTreeSet<u64> =
+        image.function_bounds_slice().iter().map(|b| b.start).collect();
     let explain_ours_only = |c: &Comparison| {
         let pdata = c.ours_only.iter().filter(|a| pdata_starts.contains(a)).count();
         if !c.ours_only.is_empty() {

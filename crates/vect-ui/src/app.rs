@@ -7050,6 +7050,7 @@ mod tests {
                 name: "GetProcAddress".into(),
                 library: "KERNEL32.dll".into(),
                 delay: false,
+                importer: None,
             }],
             vec![crate::view::ExportRow {
                 name: "DriverEntry".into(),

@@ -312,6 +312,10 @@ pub struct ImportOut {
     pub ordinal: Option<u16>,
     /// Адрес ячейки IAT.
     pub iat_addr: u64,
+    /// Модуль дампа, чья это таблица импорта (R2); у PE поля нет — ответы
+    /// PE байт-в-байт прежние.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importer: Option<String>,
 }
 
 /// Ответ `imports`.

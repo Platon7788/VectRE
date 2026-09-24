@@ -3,7 +3,6 @@ use rdex::facts::{
     read_pe_imports_from_memory_with_notes_typed,
 };
 
-use crate::Image;
 use crate::directories::{PeDirectories, Read};
 use crate::minidump::file_name_of;
 
@@ -31,25 +30,6 @@ pub struct Import {
     /// У PE `None`: импортёр один, сам образ. Без него импорты сотни
     /// модулей дампа слились бы в одну группу `KERNEL32.dll`.
     pub importer: Option<String>,
-}
-
-impl Image {
-    /// Импорты образа — обычные и отложенные (`delay`) — по возрастанию
-    /// `iat_addr`.
-    ///
-    /// Над `rdex::pe_imports::read_pe_imports` и `read_pe_delay_imports`,
-    /// прочитанными один раз при открытии. Образ без директории импорта —
-    /// пустой список, не ошибка; таблица, которую rdex не смог прочитать, —
-    /// тоже пустой список (для этой директории), а причина — строкой в
-    /// [`diagnostics`](Image::diagnostics) (IMG-9): открывать образ из-за
-    /// директории, которая коду не нужна, не отказываемся, но и молча
-    /// «импортов нет» не говорим. У minidump — импорты каждого модуля, чья
-    /// заголовочная страница захвачена (rdex читает их по отображённым
-    /// заголовкам), с [`Import::importer`]; модуль без захваченной таблицы
-    /// импорта назван строкой в диагностике.
-    pub fn imports(&self) -> Vec<Import> {
-        self.imports_slice().to_vec()
-    }
 }
 
 /// Импорты PE-файла из уже прочитанных директорий: обычные и отложенные,

@@ -787,7 +787,7 @@ impl VectServer {
 
     #[tool(
         name = "imports",
-        description = "Импорты образа: DLL, имя или ординал, адрес ячейки IAT",
+        description = "Импорты образа: DLL, имя или ординал, адрес ячейки IAT; у дампа — ещё модуль-импортёр",
         output_schema = schema_for_type::<ImportsOut>()
     )]
     async fn imports(
@@ -806,6 +806,7 @@ impl VectServer {
                         name: i.name.clone(),
                         ordinal: i.ordinal,
                         iat_addr: i.iat_addr,
+                        importer: i.importer.clone(),
                     })
                     .collect();
                 let mut text = format!("{path}: {} imports\n", imports.len());
@@ -815,7 +816,9 @@ impl VectServer {
                         (None, Some(o)) => format!("#{o}"),
                         (None, None) => "?".to_owned(),
                     };
-                    let _ = writeln!(text, "  {:#018x}  {}!{what}", i.iat_addr, i.dll);
+                    // У дампа — чей это слот: `{importer}: {dll}!{what}`.
+                    let who = i.importer.as_deref().map(|m| format!("{m}: ")).unwrap_or_default();
+                    let _ = writeln!(text, "  {:#018x}  {who}{}!{what}", i.iat_addr, i.dll);
                 }
                 (text, ImportsOut { imports })
             })

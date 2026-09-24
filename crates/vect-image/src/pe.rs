@@ -258,35 +258,31 @@ impl Image {
         (exports, bounds, imports, diagnostics)
     }
 
-    /// Экспорты образа по возрастанию ординала. PE — через `rdex::read_pe_exports`
+    /// Экспорты образа по возрастанию ординала. PE — через rdex
     /// (форвардеры пропущены, слот с RVA 0 — дыра); модули дампа — по их
     /// отображённым заголовкам. Отказ rdex — в [`diagnostics`](Self::diagnostics).
-    ///
-    /// Копия — ради старых вызывающих; без копии — [`exports_slice`](Self::exports_slice).
-    pub fn exports(&self) -> Vec<ExportedSymbol> {
-        self.exports.clone()
-    }
-
-    /// Экспорты без копии (IMG-11): у DLL их тысячи, а вызывающие
-    /// спрашивают на каждый запрос.
+    /// Без копии (IMG-11): у DLL их тысячи, а вызывающие спрашивают на
+    /// каждый запрос; прежний копирующий `exports()` удалён.
     pub fn exports_slice(&self) -> &[ExportedSymbol] {
         &self.exports
     }
 
-    /// Границы функций из директории исключений (x64 `.pdata`); у x86 пусто.
-    /// Копия — ради старых вызывающих; без копии —
-    /// [`function_bounds_slice`](Self::function_bounds_slice).
-    pub fn function_bounds(&self) -> Vec<FunctionBounds> {
-        self.bounds.clone()
-    }
-
-    /// Границы функций без копии (IMG-11): у больших x64-образов — десятки
+    /// Границы функций из директории исключений (x64 `.pdata`) как объявлены;
+    /// у x86 пусто. Без копии (IMG-11): у больших x64-образов — десятки
     /// тысяч записей.
     pub fn function_bounds_slice(&self) -> &[FunctionBounds] {
         &self.bounds
     }
 
-    /// Импорты без копии — см. [`imports`](Self::imports).
+    /// Импорты образа — обычные и отложенные (`delay`) — по возрастанию
+    /// `iat_addr`, без копии (IMG-11).
+    ///
+    /// PE: прочитаны один раз при открытии. Образ без директории импорта —
+    /// пустой список, не ошибка; таблица, которую rdex не смог прочитать, —
+    /// тоже пустой список (для этой директории), а причина — строкой в
+    /// [`diagnostics`](Self::diagnostics) (IMG-9). Minidump: импорты каждого
+    /// модуля, чья заголовочная страница захвачена, с
+    /// [`Import::importer`](crate::Import::importer) (R2).
     pub fn imports_slice(&self) -> &[crate::imports::Import] {
         &self.imports
     }

@@ -187,7 +187,7 @@ fn a_module_with_captured_headers_gets_its_pdata_from_memory() {
     let file = DumpFile::write(&dump);
     let image = Image::open_path(&file.0).expect("rdex must accept this dump");
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
     assert_eq!(bounds, vec![(base + 0x1000, base + 0x1020), (base + 0x1020, base + 0x1080)]);
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
     assert_eq!(image.entry_point(), Some(base + 0x1000));
@@ -244,7 +244,7 @@ fn a_dump_module_exports_are_read_through_rdex() {
     let image = Image::open_path(&file.0).expect("rdex must accept this dump");
     let base = pe_fixture::PREFERRED_BASE_64;
     let got: Vec<(String, u64, u16)> =
-        image.exports().iter().map(|e| (e.name.clone(), e.addr, e.ordinal)).collect();
+        image.exports_slice().iter().map(|e| (e.name.clone(), e.addr, e.ordinal)).collect();
     assert_eq!(
         got,
         vec![
@@ -268,7 +268,7 @@ fn a_hostile_export_count_in_a_dump_module_is_refused_by_name_not_allocated() {
     let started = std::time::Instant::now();
     let image = Image::open_path(&file.0).expect("an export table must not close the dump");
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
-    assert!(image.exports().is_empty());
+    assert!(image.exports_slice().is_empty());
     let diag = image.diagnostics();
     assert!(diag.iter().any(|d| d.starts_with("export directory of ")), "{diag:?}");
 }
@@ -414,12 +414,12 @@ fn a_dump_module_imports_match_the_same_file_opened_from_disk() {
             eprintln!("skipping {path}: not present");
             continue;
         };
-        let want = from_file.imports();
+        let want = from_file.imports_slice();
         assert!(!want.is_empty(), "{path}: the file imports something");
-        let got = from_dump.imports();
+        let got = from_dump.imports_slice();
         assert!(got.iter().all(|i| i.importer.as_deref() == Some(name.as_str())), "{path}");
         let stripped: Vec<_> =
-            got.into_iter().map(|i| vect_image::Import { importer: None, ..i }).collect();
+            got.iter().map(|i| vect_image::Import { importer: None, ..i.clone() }).collect();
         assert_eq!(stripped, want, "{path}: dump module imports differ from the file's");
         let diag = from_dump.diagnostics();
         assert!(!diag.iter().any(|d| d.contains("import")), "{path}: {diag:?}");
@@ -471,7 +471,7 @@ fn a_dump_module_without_captured_headers_has_no_import_line() {
         MODULE_NAME,
     ));
     let image = Image::open_path(&dump.0).expect("rdex must accept this dump");
-    assert!(image.imports().is_empty());
+    assert!(image.imports_slice().is_empty());
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
 }
 

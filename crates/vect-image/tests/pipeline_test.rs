@@ -77,7 +77,7 @@ fn a_32_bit_image_yields_its_exact_call_graph() {
     let dis = Disassembler::new(image.bits()).expect("32");
 
     // Затравки: адреса экспортов и точка входа. `.pdata` на x86 нет.
-    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
+    let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
 
     let functions = discover_functions(&image, &dis, &seeds, &[]);
@@ -120,14 +120,14 @@ fn an_ordinal_only_export_is_a_function_seed() {
         pe_fixture::x86().with_text(text).with_exports(vec![Export::code("", orphan_rva)]).build();
 
     let image = Image::open(&file).expect("valid fixture");
-    let exports = image.exports();
+    let exports = image.exports_slice();
     assert_eq!(exports.len(), 1, "the nameless AddressOfFunctions slot is dropped");
     assert_eq!(exports[0].addr, orphan);
     assert_eq!(exports[0].ordinal, 1, "Base=1, index=0");
     assert_eq!(exports[0].name, "ord_1");
 
     let dis = Disassembler::new(image.bits()).expect("32");
-    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
+    let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
     let functions = discover_functions(&image, &dis, &seeds, &[]);
     assert!(

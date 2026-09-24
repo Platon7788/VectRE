@@ -321,6 +321,7 @@ fn build_arena(
             needle.is_empty()
                 || filter_matches(&r.name, needle)
                 || filter_matches(&r.library, needle)
+                || r.importer.as_deref().is_some_and(|m| filter_matches(m, needle))
                 || hex_matches(r.iat_addr, needle)
                 || r.ordinal.is_some_and(|o| o.to_string().contains(needle))
                 || (r.delay && delay_tags.iter().any(|t| filter_matches(t, needle)))
@@ -336,13 +337,15 @@ fn build_arena(
         })
     });
     // Группируем по DLL, сохраняя порядок первого вхождения (после
-    // сортировки импортов).
+    // сортировки импортов). У дампа — по паре (модуль-импортёр, DLL): иначе
+    // `KERNEL32.dll` сотни модулей слились бы в одну группу (R2). У PE
+    // импортёра нет, и подпись группы — имя DLL, как прежде.
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for i in idxs {
-        let lib = src[i].library.as_str();
-        match groups.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(lib)) {
+        let label = import_group_label(&src[i]);
+        match groups.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(&label)) {
             Some((_, items)) => items.push(i),
-            None => groups.push((lib.to_owned(), vec![i])),
+            None => groups.push((label, vec![i])),
         }
     }
     // Сортируем группы: по IAT — по первому слоту в направлении, иначе — по имени.
@@ -368,7 +371,7 @@ fn build_arena(
             let _ = arena.add_child(
                 root,
                 ImportNode::Import {
-                    library: lib.clone(),
+                    library: r.library.clone(),
                     iat_addr: r.iat_addr,
                     ordinal: r.ordinal,
                     name: r.name.clone(),
@@ -385,6 +388,15 @@ fn build_arena(
         let _ = arena.set_expanded(root, !collapsed.contains(&lib));
     }
     (arena, shown)
+}
+
+/// Подпись группы импортов: `{importer} → {library}` у дампа, `library`
+/// у PE.
+fn import_group_label(r: &crate::view::ImportRow) -> String {
+    match &r.importer {
+        Some(importer) => format!("{importer} \u{2192} {}", r.library),
+        None => r.library.clone(),
+    }
 }
 
 /// Ключ пересборки арены: то, от чего зависит её содержимое (кроме
@@ -659,6 +671,7 @@ mod tests {
             name: name.into(),
             library: lib.into(),
             delay: false,
+            importer: None,
         }
     }
 
@@ -677,6 +690,35 @@ mod tests {
         assert_eq!(tree_summary(&tree), ["KERNEL32.dll(1)+", "ntdll.dll(2)+"]);
         assert_eq!(child_names(&tree, 1), ["A", "C"]);
         assert_eq!(tree.shown(), 3);
+    }
+
+    /// R2: у дампа одна DLL у двух модулей — две группы «модуль → DLL»; у
+    /// PE (`importer: None`) подпись прежняя.
+    #[test]
+    fn dump_imports_group_by_importer_and_library() {
+        let from = |addr, name: &str, importer: &str| crate::view::ImportRow {
+            importer: Some(importer.into()),
+            ..imp_row(addr, name, "KERNEL32.dll", None)
+        };
+        let rows = vec![
+            from(0x10, "A", "app.exe"),
+            from(0x20, "B", "helper.dll"),
+            from(0x30, "C", "app.exe"),
+            imp_row(0x40, "D", "ntdll.dll", None),
+        ];
+        let mut tree = crate::catalog_rows::ImportsTree::default();
+        tree.ensure(&rows, 1, "", None, 64, Locale::Ru);
+        assert_eq!(
+            tree_summary(&tree),
+            [
+                "app.exe \u{2192} KERNEL32.dll(2)+",
+                "helper.dll \u{2192} KERNEL32.dll(1)+",
+                "ntdll.dll(1)+"
+            ]
+        );
+        // Фильтр по имени модуля-импортёра.
+        tree.ensure(&rows, 1, "helper", None, 64, Locale::Ru);
+        assert_eq!(tree_summary(&tree), ["helper.dll \u{2192} KERNEL32.dll(1)+"]);
     }
 
     #[test]

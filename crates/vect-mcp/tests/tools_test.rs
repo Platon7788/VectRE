@@ -409,7 +409,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
         "{dll}"
     );
     assert!(text(&got).contains("!GetProcAddress\n"));
-    assert_eq!(imports.as_array().unwrap().len(), img.imports().len());
+    assert_eq!(imports.as_array().unwrap().len(), img.imports_slice().len());
 
     // `find_bytes` по первым четырём байтам точки входа находит её.
     let pattern = img
@@ -457,7 +457,7 @@ async fn bytes_strings_imports_find_bytes_and_headers_match_the_image() {
     let got = call(&live, "exports", serde_json::json!({ "image": image })).await;
     let exports = got.structured_content.unwrap()["exports"].clone();
     let expect: Vec<serde_json::Value> = img
-        .exports()
+        .exports_slice()
         .iter()
         .map(|e| serde_json::json!({ "name": e.name, "addr": e.addr, "ordinal": e.ordinal }))
         .collect();

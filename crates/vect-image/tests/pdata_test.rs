@@ -14,7 +14,7 @@ fn reads_function_bounds_from_the_exception_directory() {
     let image = Image::open(&file).expect("valid fixture");
     let base = image.base();
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
     assert_eq!(bounds, vec![(base + 0x1000, base + 0x1020), (base + 0x1020, base + 0x1080)]);
     assert!(image.diagnostics().is_empty(), "{:?}", image.diagnostics());
 }
@@ -25,13 +25,16 @@ fn an_image_without_an_exception_directory_yields_nothing() {
     // 32-битного мира: функции там ищет спуск.
     let file = pe_fixture::x86().build();
     let image = Image::open(&file).expect("valid fixture");
-    assert!(image.function_bounds().is_empty());
+    assert!(image.function_bounds_slice().is_empty());
 
     let file = pe_fixture::x86()
         .with_pdata(vec![RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
         .build();
     let image = Image::open(&file).expect("valid fixture");
-    assert!(image.function_bounds().is_empty(), "PE32 has no .pdata even if a directory says so");
+    assert!(
+        image.function_bounds_slice().is_empty(),
+        "PE32 has no .pdata even if a directory says so"
+    );
     assert!(image.diagnostics().is_empty());
 }
 
@@ -45,7 +48,7 @@ fn an_entry_whose_end_is_not_past_its_begin_is_dropped() {
         .build();
     let image = Image::open(&file).expect("valid fixture");
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
     assert_eq!(bounds, vec![(image.base() + 0x1020, image.base() + 0x1080)]);
 }
 
@@ -77,7 +80,7 @@ fn a_table_that_is_not_sorted_is_refused_into_diagnostics_not_read_wrong() {
         .build();
     let image = Image::open(&file).expect("the image itself is fine");
     assert!(
-        image.function_bounds().is_empty(),
+        image.function_bounds_slice().is_empty(),
         "a table RtlLookupFunctionEntry cannot search is no table"
     );
     let diag = image.diagnostics();
@@ -94,7 +97,7 @@ fn a_size_that_is_not_whole_entries_is_refused_into_diagnostics() {
     let at = pe_fixture::exception_directory_size_offset();
     file[at..at + 4].copy_from_slice(&16u32.to_le_bytes()); // 12 + 4: не кратно 12, внутри образа
     let image = Image::open(&file).expect("the image itself is fine");
-    assert!(image.function_bounds().is_empty());
+    assert!(image.function_bounds_slice().is_empty());
     let diag = image.diagnostics();
     assert_eq!(diag.len(), 1, "{diag:?}");
     assert!(diag[0].contains("not a multiple of the 12-byte"), "{diag:?}");

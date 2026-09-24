@@ -14,7 +14,7 @@ fn reads_named_exports_with_their_addresses() {
     let image = Image::open(&file).expect("valid fixture");
     let base = image.base();
 
-    let exports = image.exports();
+    let exports = image.exports_slice();
     assert_eq!(exports.len(), 2);
     assert_eq!(exports[0].name, "parse_header");
     assert_eq!(exports[0].addr, base + 0x1000);
@@ -29,7 +29,7 @@ fn reads_named_exports_with_their_addresses() {
 fn an_image_without_an_export_directory_yields_nothing() {
     let file = pe_fixture::x64().build();
     let image = Image::open(&file).expect("valid fixture");
-    assert!(image.exports().is_empty());
+    assert!(image.exports_slice().is_empty());
     assert!(image.diagnostics().is_empty());
 }
 
@@ -42,7 +42,7 @@ fn an_ordinal_only_slot_is_named_ord_n_and_exports_are_sorted_by_ordinal() {
         .build();
     let image = Image::open(&file).expect("valid fixture");
     let names: Vec<(String, u16)> =
-        image.exports().iter().map(|e| (e.name.clone(), e.ordinal)).collect();
+        image.exports_slice().iter().map(|e| (e.name.clone(), e.ordinal)).collect();
     assert_eq!(names, vec![("ord_1".to_string(), 1), ("named".to_string(), 2)]);
 }
 
@@ -58,7 +58,7 @@ fn a_forwarder_is_skipped_and_the_rest_are_kept() {
     let image = Image::open(&file).expect("valid fixture");
     let base = image.base();
     let got: Vec<(String, u64, u16)> =
-        image.exports().iter().map(|e| (e.name.clone(), e.addr, e.ordinal)).collect();
+        image.exports_slice().iter().map(|e| (e.name.clone(), e.addr, e.ordinal)).collect();
     assert_eq!(
         got,
         vec![("real".to_string(), base + 0x1000, 1), ("also_real".to_string(), base + 0x1040, 3)],
@@ -73,7 +73,7 @@ fn a_zero_address_slot_is_a_hole_not_an_export() {
         .with_exports(vec![Export::code("real", 0x1000), Export::code("hole", 0)])
         .build();
     let image = Image::open(&file).expect("valid fixture");
-    let names: Vec<String> = image.exports().iter().map(|e| e.name.clone()).collect();
+    let names: Vec<String> = image.exports_slice().iter().map(|e| e.name.clone()).collect();
     assert_eq!(names, vec!["real".to_string()]);
 }
 
@@ -84,7 +84,7 @@ fn an_export_directory_too_small_to_be_one_is_named_in_diagnostics_not_fatal() {
     file[at..at + 4].copy_from_slice(&16u32.to_le_bytes());
     let image =
         Image::open(&file).expect("a directory the code does not need must not close the image");
-    assert!(image.exports().is_empty());
+    assert!(image.exports_slice().is_empty());
     let diag = image.diagnostics();
     // C3 добавил чтение семян загрузчика (`rdex::pe_seeds`), которое
     // тоже проходит через директорию экспортов; на битой директории

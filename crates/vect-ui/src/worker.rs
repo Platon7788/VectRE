@@ -513,8 +513,8 @@ struct Opened {
     /// (например, после rename → `doc.clear_chunks()`) не пересчитывают.
     digest: Arc<OnceLock<String>>,
     /// Карта VA IAT-слота → `Dll!Name` для аннотации операндов
-    /// листинга. `parsed().imports()` возвращает fresh `Vec` при каждом
-    /// вызове, а `import_labels` строил из него `BTreeMap` заново на
+    /// листинга. `parsed().imports()` возвращал fresh `Vec` при каждом
+    /// вызове (метода больше нет — `imports_slice`), а `import_labels` строил из него `BTreeMap` заново на
     /// каждый snapshot — на 28k заданий автоанализа это 63 × 28k =
     /// 1.8M бесполезных String-аллокаций (F3, аудит autoanalyze).
     /// `Arc<OnceLock>` — тот же паттерн, что у `digest`: все клоны
@@ -3566,25 +3566,27 @@ struct Catalog {
 fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Catalog, String> {
     let shown = path.display().to_string();
     let image = vect_image::Image::open_path(path).map_err(|e| format!("parsing {shown}: {e}"))?;
+    // IMG-11: срезы образа, без промежуточной копии всего списка.
     let imports: Vec<ImportRow> = image
-        .imports()
-        .into_iter()
+        .imports_slice()
+        .iter()
         .map(|i| ImportRow {
             iat_addr: i.iat_addr,
             ordinal: i.ordinal,
-            name: i.name.unwrap_or_else(|| {
+            name: i.name.clone().unwrap_or_else(|| {
                 i.ordinal.map(|o| format!("ord_{o}")).unwrap_or_else(|| "ord_?".into())
             }),
-            library: i.dll,
+            library: i.dll.clone(),
             delay: i.delay,
+            importer: i.importer.clone(),
         })
         .collect();
     let entry = image.entry_point();
     let mut exports: Vec<ExportRow> = image
-        .exports()
-        .into_iter()
+        .exports_slice()
+        .iter()
         .map(|e| ExportRow {
-            name: e.name,
+            name: e.name.clone(),
             addr: e.addr,
             ordinal: e.ordinal,
             is_entry: entry == Some(e.addr),

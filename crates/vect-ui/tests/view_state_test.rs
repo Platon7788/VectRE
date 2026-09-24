@@ -519,6 +519,7 @@ fn catalog_is_per_image_and_a_new_scratch_tab_has_none_yet() {
             name: "GetProcAddress".into(),
             library: "KERNEL32.dll".into(),
             delay: false,
+            importer: None,
         }],
         vec![ExportRow {
             name: "DriverEntry".into(),

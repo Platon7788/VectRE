@@ -51,7 +51,7 @@ fn run(exe: &Path) -> Result<()> {
     let ptr = (bits / 8) as usize;
 
     let ours: BTreeSet<u64> = functions(&db, img).iter().copied().collect();
-    let bounds = image.function_bounds();
+    let bounds = image.function_bounds_slice();
     let pdata: usize = bounds.len();
     // C4 гарантирует: фрагменты (`parent.is_some()`) — не функции, их не
     // должно быть в `ours`; отсутствие таких же «настоящих» стартов — сигнал.

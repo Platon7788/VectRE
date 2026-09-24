@@ -32,7 +32,7 @@ pub const MIN_LEN: usize = 4;
 /// Импорты образа по возрастанию адреса IAT — `Image::imports`.
 #[salsa::tracked(returns(ref))]
 pub fn imports(db: &dyn Db, img: ImageInput) -> Vec<Import> {
-    img.parsed(db).imports()
+    img.parsed(db).imports_slice().to_vec()
 }
 
 /// Строки образа по всем секциям, по возрастанию адреса.

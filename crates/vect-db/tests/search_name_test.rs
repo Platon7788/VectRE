@@ -40,7 +40,7 @@ fn search_name_ordinal_only_export_is_ordn() {
         .build();
     let image = vect_image::Image::open(&file).expect("image");
     let va = image.base() + u64::from(pe_fixture::TEXT_RVA);
-    assert_eq!(image.exports()[0].name, "ord_1");
+    assert_eq!(image.exports_slice()[0].name, "ord_1");
     let hits = name_hits(&file, "Ord1");
     let hit = hits.iter().find(|h| h.addr == va).expect("Ord1 hit");
     assert_eq!(hit.preview, "Ord1");

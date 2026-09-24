@@ -31,7 +31,7 @@ fn every_function_of_a_real_image_lifts_without_panic() {
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let lifter = X86Lifter::new(image.bits());
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
 
     let mut complete = 0;
     for &(start, end) in &bounds {
@@ -54,7 +54,7 @@ fn every_complete_function_of_a_real_image_builds_and_validates() {
     let lifter = X86Lifter::new(image.bits());
     let layout = lifter.layout();
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
 
     let mut built = 0;
     // Точка входа внутри цикла (прежний отказ R4) с B0, задачи 4, строится
@@ -106,7 +106,7 @@ fn every_complete_function_survives_the_passes_and_validates() {
     let lifter = X86Lifter::new(image.bits());
     let layout = lifter.layout();
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
 
     let mut passed = 0;
     let mut total = FlagMetrics { low_flag_ops: 0, ssa_flag_ops: 0, ssa_flag_reads: 0 };
@@ -183,7 +183,7 @@ fn the_image_is_what_a_real_function_reads_not_invented_bytes() {
     let lifter = X86Lifter::new(image.bits());
     let layout = lifter.layout();
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
     let all = states::states();
     let used = &all[..4];
 
@@ -239,7 +239,8 @@ fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_do
     let image = Image::open(&file).expect("valid PE");
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let lifter = X86Lifter::new(image.bits());
-    let limit = image.function_bounds().iter().find(|b| b.start == ENTRY_IN_A_LOOP).map(|b| b.end);
+    let limit =
+        image.function_bounds_slice().iter().find(|b| b.start == ENTRY_IN_A_LOOP).map(|b| b.end);
     assert!(limit.is_some(), "{ENTRY_IN_A_LOOP:#x} — функция wintrust64 по .pdata");
 
     let cfg = recover_cfg(&image, &dis, ENTRY_IN_A_LOOP, limit);
@@ -296,7 +297,7 @@ fn the_entry_function_of_a_real_image_renders_as_ssa() {
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let lifter = X86Lifter::new(image.bits());
     let entry = image.entry_point().expect("у exe есть точка входа");
-    let limit = image.function_bounds().iter().find(|b| b.start == entry).map(|b| b.end);
+    let limit = image.function_bounds_slice().iter().find(|b| b.start == entry).map(|b| b.end);
 
     let cfg = recover_cfg(&image, &dis, entry, limit);
     let lifted = lift_function(&image, &dis, &cfg, &lifter);
@@ -324,7 +325,7 @@ fn a_function_with_an_intrinsic_renders_its_name_not_only_the_number() {
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let lifter = X86Lifter::new(image.bits());
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
 
     // Первая функция образа, в чьей SSA после проходов остался интринсик:
     // номер без имени человеку ничего не говорит, и подкоманда обязана

@@ -28,14 +28,16 @@ fn check(path: &str) -> bool {
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
 
     let bounds: Vec<(u64, u64)> =
-        image.function_bounds().iter().map(|b| (b.start, b.end)).collect();
-    let mut seeds: Vec<u64> = image.exports().iter().map(|e| e.addr).collect();
+        image.function_bounds_slice().iter().map(|b| (b.start, b.end)).collect();
+    let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
     // C4: `discover_functions` больше не авто-сеет из `bounds`, чтобы
     // фрагменты-цепочки (`UNW_FLAG_CHAININFO`) не становились отдельными
     // функциями. Здесь фильтрация не нужна — тест берёт всё, что видит
     // компилятор.
-    seeds.extend(image.function_bounds().iter().filter(|b| b.parent.is_none()).map(|b| b.start));
+    seeds.extend(
+        image.function_bounds_slice().iter().filter(|b| b.parent.is_none()).map(|b| b.start),
+    );
 
     let functions = discover_functions(&image, &dis, &seeds, &bounds);
     assert!(
@@ -88,7 +90,7 @@ fn cfg_through_the_database_prints_what_the_direct_path_printed() {
     let image = Image::open(&file).expect("valid PE");
     let dis = Disassembler::new(image.bits()).expect("32 or 64");
     let entry = image.entry_point().expect("у exe есть точка входа");
-    let limit = image.function_bounds().iter().find(|b| b.start == entry).map(|b| b.end);
+    let limit = image.function_bounds_slice().iter().find(|b| b.start == entry).map(|b| b.end);
     let direct = vect_print::cfg(entry, &recover_cfg(&image, &dis, entry, limit));
 
     let (db, img) = vect_db::open(&file).expect("valid PE");

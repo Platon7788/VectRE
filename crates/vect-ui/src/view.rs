@@ -164,6 +164,9 @@ pub struct ImportRow {
     pub library: String,
     /// Отложенный импорт (`/DELAYLOAD`, `Import::delay`) — в дереве с меткой.
     pub delay: bool,
+    /// Модуль дампа, чья это таблица импорта (`Import::importer`, R2); у PE
+    /// `None`. Дерево группирует по паре (импортёр, библиотека).
+    pub importer: Option<String>,
 }
 
 /// One PE export. `is_entry` marks the image entry point (`[main entry]`).

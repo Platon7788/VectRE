@@ -54,7 +54,7 @@ fn is_explained(
         .any(|f| f.addr < d.addr && d.addr < f.addr.saturating_add(u64::from(f.len)));
     thunk
         || (called.contains(&d.addr) && inside_a_procedure)
-        || image.function_bounds().iter().any(|b| b.start == d.addr)
+        || image.function_bounds_slice().iter().any(|b| b.start == d.addr)
 }
 
 struct Recall {

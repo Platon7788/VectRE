@@ -19,7 +19,7 @@
 //! Копии парсера здесь нет: только отображение `EntryKind` →
 //! [`SeedKind`] и фильтр «не сеем то, что уже сеется отдельно»
 //! (EntryPoint/DllMain и экспорты — их берёт `image.entry_point()` /
-//! `image.exports()`; IAT-slot `GuardAddressTakenIatEntry` — данные,
+//! `image.exports_slice()`; IAT-slot `GuardAddressTakenIatEntry` — данные,
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::facts::{
@@ -191,7 +191,7 @@ fn seed_kind_of(kind: EntryKind) -> Option<SeedKind> {
         EntryKind::ScopeFilter => SeedKind::ScopeFilter,
         EntryKind::ScopeHandler => SeedKind::ScopeHandler,
         // EntryPoint/DllMain/Export уже сеются через
-        // `image.entry_point()` и `image.exports()`; IAT-slot — данные,
+        // `image.entry_point()` и `image.exports_slice()`; IAT-slot — данные,
         // не код.
         EntryKind::EntryPoint
         | EntryKind::DllMain

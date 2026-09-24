@@ -51,7 +51,7 @@ fn main() -> Result<()> {
     let parsed = img.parsed(&db);
     let bits = parsed.bits();
     let n_sections = parsed.sections().len();
-    let n_exports = parsed.exports().len();
+    let n_exports = parsed.exports_slice().len();
     println!(
         "PE parse         : {:>10.1} ms  ({}-bit, {} sections, {} exports)",
         parse_ms, bits, n_sections, n_exports
@@ -90,8 +90,8 @@ fn main() -> Result<()> {
 
     // ─── catalog (imports/exports/types) ──────────────────────────────
     let t = Instant::now();
-    let n_imports = parsed.imports().len();
-    let n_exports = parsed.exports().len();
+    let n_imports = parsed.imports_slice().len();
+    let n_exports = parsed.exports_slice().len();
     let catalog_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(
         "catalog imp+exp  : {:>10.1} ms  ({} imports, {} exports)",

@@ -17,7 +17,7 @@ fn check(path: &str) {
     }
     let file = std::fs::read(path).unwrap();
     let image = Image::open(&file).unwrap();
-    let imports = image.imports();
+    let imports = image.imports_slice();
     // На Windows 11 `GetProcAddress` импортируется из API-набора
     // `api-ms-win-core-libraryloader-l1-2-0.dll`, а не из `KERNEL32.dll`;
     // регистр DLL — как в образе, сравнение без учёта регистра.
@@ -32,7 +32,7 @@ fn check(path: &str) {
     // Адреса IAT уникальны, внутри образа и по возрастанию.
     let mut seen = HashSet::new();
     let width = usize::try_from(image.bits() / 8).unwrap();
-    for i in &imports {
+    for i in imports {
         assert!(seen.insert(i.iat_addr), "{path}: duplicate IAT slot {:#x}", i.iat_addr);
         assert!(image.bytes_at(i.iat_addr, width).is_some(), "{path}: {:#x} outside", i.iat_addr);
     }
@@ -53,7 +53,7 @@ fn notepad32_imports_get_proc_address_from_kernel32_or_its_api_set() {
 fn an_image_without_an_import_directory_imports_nothing() {
     let file = pe_fixture::x64().build();
     let image = Image::open(&file).expect("valid fixture");
-    assert!(image.imports().is_empty());
+    assert!(image.imports_slice().is_empty());
 }
 
 /// IMG-3: отложенные импорты (`/DELAYLOAD`) — в том же списке, с `delay`.
@@ -71,7 +71,7 @@ fn delay_load_imports_are_listed_and_flagged() {
     for path in candidates {
         let Ok(file) = std::fs::read(path) else { continue };
         let image = Image::open(&file).unwrap();
-        let imports = image.imports();
+        let imports = image.imports_slice();
         let delayed: Vec<_> = imports.iter().filter(|i| i.delay).collect();
         if delayed.is_empty() {
             continue;
@@ -111,7 +111,7 @@ fn an_unreadable_import_directory_is_named_in_diagnostics() {
         pe_fixture::write32(&mut file, at + field, 0x7FFF_0000);
     }
     let image = Image::open(&file).expect("an import table must not close the image");
-    assert!(image.imports().is_empty());
+    assert!(image.imports_slice().is_empty());
     let diag = image.diagnostics();
     assert!(diag.iter().any(|d| d.starts_with("import directory: ")), "{diag:?}");
 }

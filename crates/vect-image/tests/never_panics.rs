@@ -84,8 +84,8 @@ proptest! {
         let Ok(image) = Image::open(&file) else {
             return Ok(());
         };
-        let _ = image.function_bounds();
-        let _ = image.exports();
+        let _ = image.function_bounds_slice();
+        let _ = image.exports_slice();
         let _ = image.sections();
 
         // Обход всего адресного пространства образа шагом в страницу, включая
@@ -131,8 +131,8 @@ proptest! {
         let opened = Image::open_path(&path);
         let _ = std::fs::remove_file(&path);
         if let Ok(image) = opened {
-            let _ = image.function_bounds();
-            let _ = image.exports();
+            let _ = image.function_bounds_slice();
+            let _ = image.exports_slice();
             let _ = image.sections();
             let _ = image.bytes_at(image.base(), 16);
         }

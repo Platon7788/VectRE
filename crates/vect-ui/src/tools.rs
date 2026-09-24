@@ -436,6 +436,7 @@ mod tests {
             name: name.into(),
             library: lib.into(),
             delay: false,
+            importer: None,
         }
     }
 
