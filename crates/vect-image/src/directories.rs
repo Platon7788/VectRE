@@ -122,11 +122,20 @@ pub(crate) fn exports_of_pe(
 /// (POGO/BBT переезд). Discovery не сеет фрагменты, но `Owner` их
 /// диапазоны видит — иначе `tail_jumps` в перекладной блок принял бы
 /// его за хвостовой вызов новой функции.
+///
+/// `handler` — у первичной записи есть обработчик исключений
+/// (`UNW_FLAG_EHANDLER`/`UHANDLER`; пока без различения голой проверки
+/// `/GS`, см. `has_handler`): `__try`/`catch` в функции, и управление может
+/// вернуться в неё из обработчика, мимо дуг CFG. Неясный ответ
+/// (UNWIND_INFO не читается) — `true`:
+/// читатель (`noreturn` в `vect-analysis`) по нему только отказывается от
+/// вывода. У фрагмента — `false`: обработчик у родителя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionBounds {
     pub start: u64,
     pub end: u64,
     pub parent: Option<u64>,
+    pub handler: bool,
 }
 
 /// `.pdata` PE-файла. rdex гарантирует кратность 12 и сортировку по `begin`,
@@ -185,9 +194,37 @@ fn bounds_from_table(
                 .ok()
                 .flatten()
                 .and_then(|pi| base.checked_add(u64::from(table[pi].begin)));
-            Some(FunctionBounds { start, end, parent })
+            let handler = parent.is_none() && has_handler(memory, base, f);
+            Some(FunctionBounds { start, end, parent, handler })
         })
         .collect()
+}
+
+/// См. [`FunctionBounds::handler`]: у первичной записи поднят
+/// `UNW_FLAG_EHANDLER` или `UNW_FLAG_UHANDLER`.
+///
+/// **Временно — байт заголовка здесь.** Читатель UNWIND_INFO
+/// (`read_unwind_info`) и опознание обработчика по форме кода
+/// (`identify_handler_by_code`: голая проверка `/GS` — не `__try`) есть в
+/// rdex, но не в фасаде `rdex::facts`, а ограда `rdex_facade_only` мимо
+/// фасада не пускает. До реэкспорта (просьба к rdex: оба читателя и
+/// `HandlerKind` в фасад) читается один байт — `Version | Flags << 3`, флаги
+/// в старших пяти битах (формат PE, не эвристика), — и без различения `/GS`:
+/// функция с одной проверкой куки тоже считается «с обработчиком». Ошибка
+/// в эту сторону безопасна — её `noreturn` лишь не выводится. RVA с битом
+/// `RUNTIME_FUNCTION_INDIRECT` и непрочитанный байт — «с обработчиком».
+fn has_handler(memory: &dyn MemoryTrait, base: u64, f: &PeRuntimeFunction) -> bool {
+    const INDIRECT: u32 = 1;
+    const EHANDLER_OR_UHANDLER: u8 = 0b11;
+    if f.unwind_info & INDIRECT != 0 {
+        return true;
+    }
+    let Some(at) = base.checked_add(u64::from(f.unwind_info)) else { return true };
+    let mut header = [0u8; 1];
+    if memory.read(at, &mut header).is_err() {
+        return true;
+    }
+    (header[0] >> 3) & EHANDLER_OR_UHANDLER != 0
 }
 
 #[cfg(test)]

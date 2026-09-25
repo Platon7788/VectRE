@@ -44,6 +44,10 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], addr: u64, 
             match name(&e) {
                 "cfg" => reran.cfg.push(entry),
                 "functions" | "function_bounds" => {}
+                // `cfg` спрашивает `is_noreturn` своих вызываемых: неподвижная
+                // точка над образом пересчитывается на патче (и откатывается
+                // по дате, если набор не изменился).
+                "noreturn_functions" | "handler_ranges" | "is_noreturn" => {}
                 other => panic!("{other} re-executed for {entry:#x} on the way to cfg"),
             }
         }

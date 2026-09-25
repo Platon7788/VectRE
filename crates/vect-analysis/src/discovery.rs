@@ -4,6 +4,7 @@ use vect_ir::Cfg;
 
 use crate::CodeSource;
 use crate::cfg_recovery::recover_cfg_until;
+use crate::noreturn::AllReturn;
 
 /// Найти начала функций образа.
 ///
@@ -163,7 +164,8 @@ impl Cancel<'_> {
         entry: u64,
         limit: Option<u64>,
     ) -> Result<Cfg, DiscoveryCancelled> {
-        recover_cfg_until(code, dis, entry, limit, &|| self.raised()).ok_or(DiscoveryCancelled)
+        recover_cfg_until(code, dis, entry, limit, &AllReturn, &|| self.raised())
+            .ok_or(DiscoveryCancelled)
     }
 
     /// [`sane_function`] с опросом флага внутри спуска.
@@ -921,7 +923,7 @@ fn sane_function(
 ) -> Option<bool> {
     #[cfg(test)]
     SANE_FUNCTION_CALLS.with(|c| c.set(c.get() + 1));
-    let cfg = recover_cfg_until(code, dis, addr, None, stop)?;
+    let cfg = recover_cfg_until(code, dis, addr, None, &AllReturn, stop)?;
     let mut ranges: Vec<(u64, u64)> = cfg.blocks().map(|(_, b)| (b.start, b.end)).collect();
     if ranges.is_empty() {
         return Some(false);
@@ -992,7 +994,7 @@ fn for_each_insn(
 
 /// Каждая инструкция одного блока, по порядку. Без текста
 /// (`Disassembler::decode_insn`, ANA-2): здесь его никто не читает.
-fn for_each_block_insn(
+pub(crate) fn for_each_block_insn(
     code: &dyn CodeSource,
     dis: &Disassembler,
     block: &vect_ir::BasicBlock,

@@ -6,6 +6,7 @@ use vect_ir::{BlockId, Cfg, CfgBuilder};
 
 use crate::CodeSource;
 use crate::discovery::{Bounds, Owner, is_image_base, jump_table, rva_table};
+use crate::noreturn::{AllReturn, CallExits};
 
 /// Восстановить CFG функции, начинающейся в `entry`, рекурсивным спуском.
 ///
@@ -37,7 +38,21 @@ pub fn recover_cfg(
     entry: u64,
     limit: Option<u64>,
 ) -> Cfg {
-    recover_cfg_until(code, dis, entry, limit, &|| false)
+    recover_cfg_with(code, dis, entry, limit, &AllReturn)
+}
+
+/// [`recover_cfg`] с моделью вызовов, которые не возвращаются: блок
+/// кончается на таком вызове, дуги на следующую инструкцию нет, и байты за
+/// ним спуск из этого вызова не читает — это набивка, данные или соседняя
+/// функция (см. [`crate::noreturn`]). Достижимы они только чужой дугой.
+pub fn recover_cfg_with(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    entry: u64,
+    limit: Option<u64>,
+    exits: &dyn CallExits,
+) -> Cfg {
+    recover_cfg_until(code, dis, entry, limit, exits, &|| false)
         .unwrap_or_else(|| CfgBuilder::new(entry).build())
 }
 
@@ -54,12 +69,28 @@ pub(crate) fn recover_cfg_until(
     dis: &Disassembler,
     entry: u64,
     limit: Option<u64>,
+    exits: &dyn CallExits,
     stop: &dyn Fn() -> bool,
 ) -> Option<Cfg> {
+    recover_cfg_and_insns(code, dis, entry, limit, exits, stop).map(|(cfg, _)| cfg)
+}
+
+/// [`recover_cfg_until`] вместе с декодированными инструкциями спуска —
+/// по адресу, те самые, по которым нарезаны блоки. Тому, кто следом
+/// проходит инструкции блоков (`noreturn::summarize`), не нужно
+/// декодировать их второй раз.
+pub(crate) fn recover_cfg_and_insns(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    entry: u64,
+    limit: Option<u64>,
+    exits: &dyn CallExits,
+    stop: &dyn Fn() -> bool,
+) -> Option<(Cfg, BTreeMap<u64, Insn>)> {
     let within = |addr: u64| code.is_executable(addr) && limit.is_none_or(|l| addr < l);
 
     if !within(entry) {
-        return Some(CfgBuilder::new(entry).build());
+        return Some((CfgBuilder::new(entry).build(), BTreeMap::new()));
     }
 
     // ── Проход 1: линейный спуск, сбор лидеров ───────────────────────────────
@@ -138,6 +169,9 @@ pub(crate) fn recover_cfg_until(
                     }
                 }
 
+                if ends_in_noreturn_call(&d, exits) {
+                    break;
+                }
                 let next = d.next_addr();
                 if d.flow.terminates_block() {
                     // Блок кончился. У условного перехода поток продолжается и на
@@ -232,6 +266,9 @@ pub(crate) fn recover_cfg_until(
                     }
                 }
             }
+            if ends_in_noreturn_call(&insn, exits) {
+                break next;
+            }
             if insn.flow.terminates_block() {
                 if insn.flow.falls_through() && leaders.contains(&next) {
                     edges.push((start, next));
@@ -256,7 +293,13 @@ pub(crate) fn recover_cfg_until(
         }
     }
 
-    Some(builder.build())
+    drop((seen, leaders, tables, sorted, id_of));
+    Some((builder.build(), insns))
+}
+
+/// Вызов, после которого поток не продолжается: блок кончается на нём.
+fn ends_in_noreturn_call(insn: &Insn, exits: &dyn CallExits) -> bool {
+    matches!(insn.flow, Flow::Call | Flow::IndirectCall) && exits.never_returns(insn)
 }
 
 /// [`table_targets`] с памятью: ответ для `jmp` пересчитывается, только

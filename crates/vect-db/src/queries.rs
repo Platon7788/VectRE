@@ -19,10 +19,12 @@
 use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
-    LiftedFunc, SsaBuildError, build_ssa_with_purges, discover_functions_cancellable,
-    lift_function, recover_cfg, run_passes, stack_purge as purge_of,
+    CallExits, ExitSummary, LiftedFunc, NoReturnTargets, SsaBuildError, SummaryOf,
+    build_ssa_with_purges, direct_callee, discover_functions_cancellable, is_noreturn_import,
+    lift_function, recover_cfg_with, run_passes, slot_of, solve_noreturn, stack_purge as purge_of,
+    summarize,
 };
-use vect_disasm::Disassembler;
+use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, OpCode, Space, SsaFunc};
 use vect_lift::x86::X86Lifter;
 
@@ -263,14 +265,188 @@ pub fn bounds_by_start(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
     v
 }
 
+/// Конец функции с началом `entry` по `.pdata`, если он там есть.
+fn limit_of(db: &dyn Db, img: ImageInput, entry: u64) -> Option<u64> {
+    let by_start = bounds_by_start(db, img);
+    by_start.binary_search_by_key(&entry, |&(b, _)| b).ok().map(|i| by_start[i].1)
+}
+
 /// CFG функции `f`; предел — её конец по `.pdata`, если он там есть.
+///
+/// Вызов, который не возвращается (импорт из [`noreturn_slots`] или
+/// цель, для которой [`is_noreturn`]), кончает блок без дуги на следующую
+/// инструкцию. Зависимость межпроцедурная, но узкая: CFG читает
+/// [`is_noreturn`] только своих прямых вызываемых, и смена факта у чужой
+/// функции его не пересчитывает.
 #[salsa::tracked(returns(ref))]
 pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     let entry = f.entry(db);
-    let by_start = bounds_by_start(db, img);
-    let limit = by_start.binary_search_by_key(&entry, |&(b, _)| b).ok().map(|i| by_start[i].1);
+    let limit = limit_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
-    recover_cfg(&PageSource::new(db, img), &dis, entry, limit)
+    let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
+    recover_cfg_with(&PageSource::new(db, img), &dis, entry, limit, &exits)
+}
+
+/// Адреса вызовов, на которых [`cfg`] функции `f` кончил блок, потому что
+/// они не возвращаются, — по возрастанию. Кадр (`analyze_frame_with`) по
+/// ним отличает функцию, которая не возвращается, от обрыва CFG.
+#[salsa::tracked(returns(ref))]
+pub fn noreturn_calls<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Vec<u64> {
+    use vect_analysis::CodeSource as _;
+    let g = cfg(db, img, f);
+    let dis = disassembler(img.parsed(db).bits());
+    let code = PageSource::new(db, img);
+    let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
+    let mut out = Vec::new();
+    for (_, b) in g.blocks().filter(|(_, b)| b.succs.is_empty()) {
+        let mut addr = b.start;
+        let mut last: Option<Insn> = None;
+        while addr < b.end {
+            let want = dis.max_insn_len().min(usize::try_from(b.end - addr).unwrap_or(usize::MAX));
+            let Some(bytes) = (1..=want).rev().find_map(|n| code.bytes_at(addr, n)) else {
+                break;
+            };
+            let d = dis.decode_insn(bytes, addr);
+            addr = d.next_addr();
+            last = Some(d);
+        }
+        if let Some(d) = last
+            && matches!(d.flow, Flow::Call | Flow::IndirectCall)
+            && exits.never_returns(&d)
+        {
+            out.push(d.addr);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// [`CallExits`] над базой: прямой вызов — [`is_noreturn`] цели, вызов или
+/// переход через ячейку — [`noreturn_slots`].
+struct DbExits<'a> {
+    db: &'a dyn Db,
+    img: ImageInput,
+    slots: &'a [u64],
+}
+
+impl CallExits for DbExits<'_> {
+    fn never_returns(&self, insn: &Insn) -> bool {
+        match insn.flow {
+            Flow::Call => direct_callee(insn)
+                .is_some_and(|t| is_noreturn(self.db, self.img, Function::new(self.db, t))),
+            Flow::IndirectCall | Flow::IndirectJump => {
+                slot_of(insn).is_some_and(|s| self.slots.binary_search(&s).is_ok())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Ячейки IAT импортов, которые не возвращаются
+/// ([`vect_analysis::is_noreturn_import`]), по возрастанию.
+#[salsa::tracked(returns(ref))]
+pub fn noreturn_slots(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    let mut slots: Vec<u64> = img
+        .parsed(db)
+        .imports_slice()
+        .iter()
+        .filter(|i| i.name.as_deref().is_some_and(is_noreturn_import))
+        .map(|i| i.iat_addr)
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+/// Сводка выходов функции с началом `entry` для [`noreturn_functions`]:
+/// CFG, где режутся только вызовы noreturn-импортов (локальные вызовы —
+/// переменные неподвижной точки, здесь они «возвращаются»), сжатый
+/// [`vect_analysis::summarize`]. Не запрос: сводки живут только внутри
+/// [`noreturn_functions`] — на дампе в сотни тысяч функций мемо каждой
+/// стоило бы памяти, а пересчёт их всех на патче — того же прохода, что уже
+/// делает обнаружение.
+fn exit_summary_of(db: &dyn Db, img: ImageInput, entry: u64, slots: &[u64]) -> ExitSummary {
+    let limit = limit_of(db, img, entry);
+    let dis = disassembler(img.parsed(db).bits());
+    let exits = NoReturnTargets { functions: &[], slots };
+    summarize(&PageSource::new(db, img), &dis, entry, limit, &exits)
+}
+
+/// Диапазоны `.pdata` функций с обработчиком исключений
+/// (`FunctionBounds::handler`), по возрастанию: первичные записи и
+/// фрагменты (`UNW_FLAG_CHAININFO`) родителя с обработчиком — фрагмент
+/// исполняется под его кадром.
+#[salsa::tracked(returns(ref))]
+pub fn handler_ranges(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
+    let bounds = img.parsed(db).function_bounds_slice();
+    let with_handler: FxHashMap<u64, bool> =
+        bounds.iter().filter(|b| b.parent.is_none()).map(|b| (b.start, b.handler)).collect();
+    let mut out: Vec<(u64, u64)> = bounds
+        .iter()
+        .filter(|b| match b.parent {
+            None => b.handler,
+            // Родитель без записи — не знаем: как с обработчиком.
+            Some(p) => with_handler.get(&p).copied().unwrap_or(true),
+        })
+        .map(|b| (b.start, b.end))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Начала найденных функций ([`functions`]), которые не возвращаются, по
+/// возрастанию — **один** запрос на образ: сводки выходов всех функций и
+/// фрагментов `.pdata` ([`exit_summary_of`]) и наименьшая неподвижная
+/// точка «возвращается» по графу вызовов ([`vect_analysis::solve_noreturn`]:
+/// рабочий список, без рекурсии — глубина цепочки вызовов стека не
+/// тратит; дамп в 10^5–10^6 функций не переполняет его, как переполняла
+/// рекурсия запросов по функции).
+///
+/// Двухфазно, без курицы и яйца: сводка строится на CFG, где локальные
+/// вызовы проваливаются (фаза 1), точка решается над сводками (фаза 2), и
+/// только потом [`cfg`] режет блоки по ответу ([`is_noreturn`], фаза 3).
+///
+/// Функция с обработчиком исключений ([`handler_ranges`], x64) и функция,
+/// ставящая кадр SEH x86 (`fs:[0]` своё или помощника-пролога, которого
+/// зовёт), возвращается всегда: `catch`/`__except` возвращают управление
+/// мимо дуг CFG.
+#[salsa::tracked(returns(ref))]
+pub fn noreturn_functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    let found = functions(db, img);
+    let slots = noreturn_slots(db, img);
+    let ranges = handler_ranges(db, img);
+    let has_handler = |entry: u64| {
+        let i = ranges.partition_point(|&(s, _)| s <= entry);
+        i.checked_sub(1).is_some_and(|i| entry < ranges[i].1)
+    };
+    // Фрагменты `.pdata` — тоже узлы: функция уходит в них переходом или
+    // проваливанием за свой предел, и возвращается ли она, решает фрагмент.
+    // В ответ фрагменты не попадают.
+    let fragments = img
+        .parsed(db)
+        .function_bounds_slice()
+        .iter()
+        .filter(|b| b.parent.is_some() && found.binary_search(&b.start).is_err())
+        .map(|b| b.start);
+    let nodes: Vec<u64> = found.iter().copied().chain(fragments).collect();
+    let summaries: Vec<ExitSummary> =
+        nodes.iter().map(|&e| exit_summary_of(db, img, e, slots)).collect();
+    let items: Vec<SummaryOf<'_>> = nodes
+        .iter()
+        .zip(&summaries)
+        .map(|(&entry, summary)| SummaryOf { entry, summary, handler: has_handler(entry) })
+        .collect();
+    let mut out = solve_noreturn(&items);
+    out.retain(|e| found.binary_search(e).is_ok());
+    out
+}
+
+/// Не возвращается ли `f` — ответ [`noreturn_functions`] для одной
+/// функции. Отдельный запрос ради узкой зависимости [`cfg`]: когда набор
+/// меняется, пересчитываются только CFG тех, чей вызываемый сменил ответ.
+#[salsa::tracked(returns(copy))]
+pub fn is_noreturn<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> bool {
+    noreturn_functions(db, img).binary_search(&f.entry(db)).is_ok()
 }
 
 /// VIR-Low функции `f`: подъём каждого блока её CFG.

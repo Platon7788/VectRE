@@ -95,14 +95,20 @@ fn reexecuted_after(db: &mut Database, img: ImageInput, all: &[u64], patched: (u
     // Сначала `cfg`/`vir_low` каждой функции отдельно: с задачи 3b (B1)
     // `vir_ssa_raw(f)` через `call_purges(f)` → `stack_purge(g)` → `vir_low(g)`
     // тянет и подъём её вызываемых, и запись о `cfg(g)`/`vir_low(g)` легла
-    // бы на `f`, а не на `g`. У `cfg` и `vir_low` чужих зависимостей нет —
-    // их пересчёты по функциям читаются честно только так.
+    // бы на `f`, а не на `g`. Чужая зависимость `cfg` одна — `is_noreturn`
+    // вызываемых (неподвижная точка над образом, `cfg` при этом
+    // пересчитывается, только если ответ сменился); их пересчёты по
+    // функциям читаются честно только так.
     for &entry in all {
         vir_low(db, img, Function::new(db, entry));
         for e in db.take_executed() {
             match name(&e) {
                 "cfg" => reran.cfg.push(entry),
                 "vir_low" => reran.vir_low.push(entry),
+                // `cfg` спрашивает `is_noreturn` своих вызываемых: неподвижная
+                // точка над образом пересчитывается на патче (и откатывается
+                // по дате, если набор не изменился).
+                "noreturn_functions" | "handler_ranges" | "is_noreturn" | "functions" => {}
                 other => panic!("{other} re-executed for {entry:#x} on the way to vir_low"),
             }
         }

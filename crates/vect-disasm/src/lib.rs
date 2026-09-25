@@ -173,6 +173,21 @@ pub enum Op0 {
     Mem { base: u32, index: u32, scale: u32, disp: u64, segment: u32, size: u32 },
 }
 
+impl Op0 {
+    /// `fs:[0]` — голова цепочки SEH x86 (`mov fs:[0], esp`, `push fs:[0]`):
+    /// инструкция с таким первым операндом ставит или снимает кадр
+    /// обработчика исключений.
+    pub fn is_fs_zero(&self) -> bool {
+        matches!(
+            *self,
+            Op0::Mem { base, index, disp: 0, segment, .. }
+                if base == Register::None as u32
+                    && index == Register::None as u32
+                    && segment == Register::FS as u32
+        )
+    }
+}
+
 impl Insn {
     /// Адрес следующей инструкции — см. [`Decoded::next_addr`].
     pub fn next_addr(&self) -> u64 {

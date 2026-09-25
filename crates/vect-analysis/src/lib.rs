@@ -59,13 +59,14 @@ mod cfg_recovery;
 mod code_source;
 mod discovery;
 mod lift_function;
+mod noreturn;
 pub mod oracle2;
 mod passes;
 mod purge;
 mod ssa_build;
 mod ssa_metrics;
 
-pub use cfg_recovery::recover_cfg;
+pub use cfg_recovery::{recover_cfg, recover_cfg_with};
 pub use code_source::CodeSource;
 pub use discovery::{
     DiscoveryCancelled, DiscoveryProgress, clamp_overlapping_bounds, clear_cancel, clear_progress,
@@ -73,6 +74,10 @@ pub use discovery::{
     discover_functions_checked, discovery_stage, install_cancel, install_progress,
 };
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
+pub use noreturn::{
+    AllReturn, CallExits, ExitSummary, NoReturnTargets, SummaryOf, direct_callee, exit_summary,
+    is_noreturn_import, slot_of, solve_noreturn, summarize,
+};
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use purge::stack_purge;
 pub use ssa_build::{SsaBuildError, build_ssa, build_ssa_with_purges};
