@@ -13,9 +13,10 @@ use rdex::facts::{
     CapturedRegion, CrashSummary, ExceptionRecord, Frame, HandleEntry,
     HiddenEvidence as RdexHiddenEvidence, HiddenModule, LdrList as RdexLdrList, MemoryTrait,
     MinidumpLoader, MiscInfo, Permission, ProcessArchitecture, ProcessTrait, ProtectionSource,
-    VmMemory, mapped_headers,
+    VmMemory, is_cancelled, mapped_headers,
 };
 
+use crate::cancel::{Cancel, Cancelled};
 use crate::pe::{ImageError, Module, Section};
 
 /// Один из трёх списков модулей в `PEB_LDR_DATA`. Копия
@@ -204,13 +205,18 @@ impl DumpImage {
 
 /// Открыть дамп по пути через [`MinidumpLoader`]. Возвращает и метаданные
 /// потоков `Comment*` / `MiscInfo` (нет потоков — [`DumpMeta::default`]).
+/// R8: проба `cancel` — между шагами и в поиске скрытых модулей
+/// (`hidden_modules_with`, обход каждой захваченной страницы).
 pub(crate) fn open_path(
     path: &Path,
+    cancel: &Cancel,
 ) -> Result<(DumpImage, Vec<Section>, Vec<Module>, DumpMeta), ImageError> {
     let loader = MinidumpLoader::load(path)
         .map_err(|e| ImageError::NotAMinidump(format!("{}: {e:#}", path.display())))?;
+    cancel.check()?;
     let (dump, sections, modules, guessed) = from_loader(&loader)?;
-    let mut meta = meta_from_loader(&loader);
+    cancel.check()?;
+    let mut meta = meta_from_loader(&loader, cancel)?;
     meta.guessed_protection = guessed;
     Ok((dump, sections, modules, meta))
 }
@@ -218,7 +224,10 @@ pub(crate) fn open_path(
 /// Прочитать три инфо-потока писателя дампа. Битые/усечённые тексты
 /// молча выбрасываются (dump не perverted тем, что кто-то прислал
 /// корявый UTF-16), MiscInfo — то, что rdex смог разобрать.
-fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
+fn meta_from_loader(
+    loader: &MinidumpLoader<'static>,
+    cancel: &Cancel,
+) -> Result<DumpMeta, Cancelled> {
     let (a, w) = loader.comments();
     let unloaded_modules = loader
         .unloaded_modules()
@@ -231,6 +240,7 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
     // с 4-10 нитями это 50-200 мс; ARM64-дампы отсечены выше
     // (`from_loader` возвращает ошибку до `meta_from_loader`).
     let call_stacks = loader.thread_stacks_all(STACK_FRAMES_CAP);
+    cancel.check()?;
     let crash_summary = loader.crash_summary();
     // T8: hidden modules идут через `_with_diagnostics`-вариант —
     // дамп без `PEB.Ldr` (частый `MiniDumpNormal`) или без
@@ -244,11 +254,13 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
     // (`PE0074` / `75` / `80`), эти сигнальные строки уже уходят в
     // общий баннер `Image::diagnostics()`. Тихо кладём пустой список
     // — UI покажет «Hidden modules · 0», а не сломается.
-    let hidden_modules = loader
-        .hidden_modules_with_diagnostics()
-        .map(|(mods, _diag)| mods.into_iter().map(hidden_module_from_rdex).collect())
-        .unwrap_or_default();
-    DumpMeta {
+    // R8: отмена — не «пустой список», а отказ всего открытия.
+    let hidden_modules = match loader.hidden_modules_with(&cancel.read_options()) {
+        Ok((mods, _diag)) => mods.into_iter().map(hidden_module_from_rdex).collect(),
+        Err(e) if is_cancelled(&e) => return Err(Cancelled),
+        Err(_) => Vec::new(),
+    };
+    Ok(DumpMeta {
         comment_a: a.and_then(|r| r.ok()),
         comment_w: w.and_then(|r| r.ok()),
         misc_info: loader.misc_info(),
@@ -262,7 +274,7 @@ fn meta_from_loader(loader: &MinidumpLoader<'static>) -> DumpMeta {
         hidden_modules,
         // Заполняет `open_path` из того же прохода, что строит секции.
         guessed_protection: GuessedProtection::default(),
-    }
+    })
 }
 
 /// rdex `HiddenModule` → наш `HiddenModuleInfo`. Имя вытаскивается из

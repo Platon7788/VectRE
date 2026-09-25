@@ -72,6 +72,7 @@ pub use discovery::{
     DiscoveryCancelled, DiscoveryProgress, clamp_overlapping_bounds, clear_cancel, clear_progress,
     direct_call_targets, discover_functions, discover_functions_cancellable,
     discover_functions_checked, discovery_stage, install_cancel, install_progress,
+    installed_cancel,
 };
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use noreturn::{

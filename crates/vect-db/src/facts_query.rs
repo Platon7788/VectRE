@@ -7,11 +7,14 @@
 //!
 //! Запрос, а не поле входа: `parsed` неизменяем (`Durability::HIGH`),
 //! патчи живут в страницах и на факты файла не влияют, а ленивость
-//! избавляет открытие от сборки карты (десятки–сотни мс на System32), пока
-//! у неё нет потребителя в UI. Отмены у сборки нет (R8 в очереди rdex) —
-//! поэтому UI запрос не зовёт; зовут тесты и CLI/MCP-пути, где ожидание
-//! допустимо. `Eq` карты («те же факты», без диагностики) позволяет salsa
-//! сохранить старое значение, если пересчёт дал то же.
+//! избавляет открытие от сборки карты (0,5 с на mshtml.dll, 8,6 с на
+//! msedge.dll), пока у неё нет потребителя в UI. Сборка отменяема (R8):
+//! дверь `of_parsed_with` спрашивает пробу базы (`crate::cancel`) — флаг
+//! задания (закрытая вкладка), локальную отмену salsa, ожидающую запись
+//! (патч в другом клоне), — и отказ становится отменой salsa: memo нет,
+//! следующий вызов строит карту заново. `Eq` карты («те же факты», без
+//! диагностики) позволяет salsa сохранить старое значение, если пересчёт
+//! дал то же.
 
 use std::sync::Arc;
 
@@ -22,11 +25,69 @@ use crate::{Db, ImageInput};
 /// Карта функций rdex для PE-файла; `None` у дампа (карта строится по
 /// файлу, `of_mapped_memory` для модулей дампа — P7.4).
 ///
-/// Одно чтение: `FunctionMap::of_parsed` берёт `.pdata`, экспорты, импорты
-/// с заметками и отложенные импорты из директорий, которые `open_pe` уже
-/// прочитал ([`vect_image::Image::parsed`]); rdex обещает ту же карту
-/// (`==` и отпечаток), что `FunctionMap::of` (FACADE2 B1).
+/// Одно чтение: `FunctionMap::of_parsed_with` берёт `.pdata`, экспорты,
+/// импорты с заметками и отложенные импорты из директорий, которые
+/// `open_pe` уже прочитал ([`vect_image::Image::function_map`]); rdex
+/// обещает ту же карту (`==` и отпечаток), что `FunctionMap::of`
+/// (FACADE2 B1), и без пробы — ту же, что дверь без опций (R8).
 #[salsa::tracked(returns(ref))]
 pub fn function_map(db: &dyn Db, img: ImageInput) -> Option<Arc<FunctionMap>> {
-    img.parsed(db).parsed().map(|parsed| Arc::new(FunctionMap::of_parsed(&parsed, None)))
+    crate::cancel::rdex(db, |cancel| img.parsed(db).function_map(cancel)).map(Arc::new)
+}
+
+/// Версия формата [`discovery_facts`]: меняется — все сохранённые индексы
+/// функций считаются устаревшими.
+const DISCOVERY_FACTS_FORMAT: &str = "discovery-facts/1";
+
+/// Отпечаток фактов rdex, из которых `queries::functions` и свёртка имён
+/// строят список функций образа (P7.4, план rdex-интеграции §7.3): точка
+/// входа, семена таблиц загрузчика и таблиц указателей
+/// (`Image::seed_entries`), границы `.pdata`, экспорты, импорты (модель
+/// noreturn читает их имена), и `FACTS_VERSION`. Входит в штамп
+/// сохранённого индекса функций (`vect_project::FunctionIndex::facts`):
+/// обновление rdex, которое меняет эти факты при том же файле, само
+/// делает индекс устаревшим.
+///
+/// Не запрос и не карта rdex: факты уже прочитаны открытием, хеш — доли
+/// миллисекунды на System32; строить `FunctionMap` (секунды на большом
+/// образе) ради штампа, пока обнаружение её не потребляет (P7.3), незачем.
+/// Когда P7.3 переключит семена на карту, сюда войдёт
+/// `FunctionMap::fingerprint` вместо `seed_entries`.
+#[must_use]
+pub fn discovery_facts(db: &dyn Db, img: ImageInput) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    struct Hasher(sha2::Sha256);
+    impl std::fmt::Write for Hasher {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+    let image = img.parsed(db);
+    let mut h = Hasher(sha2::Sha256::new());
+    // `Debug` — полная и однозначная запись полей; поле, добавленное в
+    // структуру, меняет отпечаток — индекс пересчитается один раз, что
+    // безопаснее, чем пропустить новый факт.
+    let _ = write!(
+        h,
+        "{DISCOVERY_FACTS_FORMAT}\nfacts {}\nbits {}\nbase {:#x}\nentry {:?}\nseeds {:?}\nbounds {:?}\nexports {:?}\nimports {:?}",
+        rdex::facts::FACTS_VERSION,
+        image.bits(),
+        image.base(),
+        image.entry_point(),
+        image.seed_entries(),
+        image.function_bounds_slice(),
+        image.exports_slice(),
+        image.imports_slice(),
+    );
+    let digest = h.0.finalize();
+    let mut out = String::with_capacity(DISCOVERY_FACTS_FORMAT.len() + 65);
+    out.push_str(DISCOVERY_FACTS_FORMAT);
+    out.push(':');
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

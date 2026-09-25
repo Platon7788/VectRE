@@ -732,6 +732,14 @@ pub fn install_cancel(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     DISCOVERY_CANCEL.with(|slot| *slot.borrow_mut() = Some(flag));
 }
 
+/// Флаг отмены, поставленный на этот поток [`install_cancel`], если есть.
+/// Им же останавливаются долгие двери rdex в запросах `vect-db` (R8):
+/// флаг — отмена задания (вкладки) целиком, не только обхода.
+#[must_use]
+pub fn installed_cancel() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    DISCOVERY_CANCEL.with(|slot| slot.borrow().clone())
+}
+
 /// Снять флаг отмены — обход на этом потоке больше не прерывается.
 pub fn clear_cancel() {
     DISCOVERY_CANCEL.with(|slot| *slot.borrow_mut() = None);

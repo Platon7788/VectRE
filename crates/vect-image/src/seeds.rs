@@ -23,11 +23,13 @@
 //! не код). Соответствует C3 / C6 ida-parity плана.
 
 use rdex::facts::{
-    CxxFuncletKind, Diagnostics, EntryKind, HandlerNames, ParsedImage, PeRuntimeFunction, Seed,
-    Severity, TableShape, cxx_seeds_from_parsed, entry_points_with_diagnostics,
-    pointer_tables_from_parsed, scope_seeds_from_parsed,
+    CxxFuncletKind, Diagnostics, EntryKind, HandlerNames, ParsedImage, PeRuntimeFunction,
+    PointerTablesError, Seed, Severity, TableShape, cxx_seeds_from_parsed_with,
+    entry_points_with_diagnostics, is_cancelled, pointer_tables_from_parsed_with,
+    scope_seeds_from_parsed_with,
 };
 
+use crate::cancel::{Cancel, Cancelled};
 use crate::directories::{PeDirectories, Read};
 
 /// Откуда семя пришло. Отражает подмножество `rdex::pe_seeds::EntryKind` —
@@ -116,7 +118,16 @@ pub struct SeedEntry {
 /// `HandlerNames` строится один раз на образ (`resolve` каждого scope-
 /// table вызывает его через closure). Отказ любого из трёх источников —
 /// строка в `refused`, диагностика склеивается в одну строку.
-pub(crate) fn seeds_of_pe(parsed: &ParsedImage<'_>, dirs: &PeDirectories) -> Read<SeedEntry> {
+///
+/// R8: scope- и C++-семена идут через `_with`-двери rdex с пробой `cancel`;
+/// поднятая проба — [`Cancelled`], без частичного списка. Таблицы
+/// загрузчика (`entry_points_with_diagnostics`) двери с отменой не имеют —
+/// они короткие; проба спрашивается сразу после них.
+pub(crate) fn seeds_of_pe(
+    parsed: &ParsedImage<'_>,
+    dirs: &PeDirectories,
+    cancel: &Cancel,
+) -> Result<Read<SeedEntry>, Cancelled> {
     let pe = parsed.image();
     let mut items: Vec<SeedEntry> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
@@ -128,6 +139,7 @@ pub(crate) fn seeds_of_pe(parsed: &ParsedImage<'_>, dirs: &PeDirectories) -> Rea
         }
         Err(e) => refused.push(format!("seeds: {e:#}")),
     }
+    cancel.check()?;
     // 2) Scope handlers + 3) C++ funclets. Оба resolver'а идут через
     // одну и ту же `HandlerNames`: imports/exports читаются по разу.
     // Отказ читателя импортов/экспортов — просто короткая строка в
@@ -176,13 +188,22 @@ pub(crate) fn seeds_of_pe(parsed: &ParsedImage<'_>, dirs: &PeDirectories) -> Rea
         // seed'ы обхода: тихо пропускаем такой источник. Успешные
         // seeds — сливаем в общий пул, notes-диагностика — в общий
         // refused как обычно.
-        if let Ok((seeds, diagnostics)) = scope_seeds_from_parsed(parsed, &resolve) {
-            append_seeds(&mut items, seeds);
-            append_diagnostic_lines(&mut refused, &diagnostics);
+        let options = cancel.read_options();
+        match scope_seeds_from_parsed_with(parsed, &resolve, &options) {
+            Ok((seeds, diagnostics)) => {
+                append_seeds(&mut items, seeds);
+                append_diagnostic_lines(&mut refused, &diagnostics);
+            }
+            Err(e) if is_cancelled(&e) => return Err(Cancelled),
+            Err(_) => {}
         }
-        if let Ok((seeds, diagnostics)) = cxx_seeds_from_parsed(parsed, &resolve) {
-            append_seeds(&mut items, seeds);
-            append_diagnostic_lines(&mut refused, &diagnostics);
+        match cxx_seeds_from_parsed_with(parsed, &resolve, &options) {
+            Ok((seeds, diagnostics)) => {
+                append_seeds(&mut items, seeds);
+                append_diagnostic_lines(&mut refused, &diagnostics);
+            }
+            Err(e) if is_cancelled(&e) => return Err(Cancelled),
+            Err(_) => {}
         }
     }
     // Стабильная сортировка (IMG-4): из семян с одним адресом остаётся
@@ -191,7 +212,7 @@ pub(crate) fn seeds_of_pe(parsed: &ParsedImage<'_>, dirs: &PeDirectories) -> Rea
     items.sort_by_key(|s| s.addr);
     items.dedup_by_key(|s| s.addr);
     let refused = (!refused.is_empty()).then(|| refused.join("; "));
-    Read { items, refused }
+    Ok(Read { items, refused })
 }
 
 /// Push each rdex [`Seed`] into `items` as a [`SeedEntry`], mapping
@@ -259,10 +280,15 @@ fn append_diagnostic_lines(refused: &mut Vec<String>, diagnostics: &Diagnostics)
 ///
 /// Дедуп по адресу делает вызывающий (`open_pe` сливает и сортирует все
 /// семена в один вектор).
+///
+/// R8: самая долгая дверь открытия PE (0,7 с на mshtml.dll, 11 с на
+/// msedge.dll по замеру rdex) — `pointer_tables_from_parsed_with` с пробой
+/// `cancel`; отмена — [`Cancelled`], не пустой список.
 pub(crate) fn pointer_table_seeds_of_pe(
     parsed: &ParsedImage<'_>,
     dirs: &PeDirectories,
-) -> Read<SeedEntry> {
+    cancel: &Cancel,
+) -> Result<Read<SeedEntry>, Cancelled> {
     // `pointer_tables` требует список функций (`.pdata`) для sanity: любой
     // slot, попадающий в известную функцию, идёт в seeds как есть; slot
     // между функциями — тоже (это ровно те vtable-методы, что нам нужны).
@@ -272,15 +298,21 @@ pub(crate) fn pointer_table_seeds_of_pe(
         // без exception directory вовсе) — `pointer_tables` без
         // функций-опоры даёт слишком широкие результаты и роняет
         // PE0065 в diagnostics. Тихо пусто.
-        _ => return Read { items: Vec::new(), refused: None },
+        _ => return Ok(Read { items: Vec::new(), refused: None }),
     };
     let (functions, overlapping) = disjoint_functions(functions);
-    let (tables, diagnostics) = match pointer_tables_from_parsed(parsed, None, &functions) {
-        Ok(pair) => pair,
-        Err(e) => {
-            return Read { items: Vec::new(), refused: Some(format!("pointer_tables: {e:?}")) };
-        }
-    };
+    let options = cancel.table_options();
+    let (tables, diagnostics) =
+        match pointer_tables_from_parsed_with(parsed, None, &functions, None, &options) {
+            Ok(pair) => pair,
+            Err(PointerTablesError::Cancelled) => return Err(Cancelled),
+            Err(e) => {
+                return Ok(Read {
+                    items: Vec::new(),
+                    refused: Some(format!("pointer_tables: {e:?}")),
+                });
+            }
+        };
     let mut items: Vec<SeedEntry> = Vec::new();
     for t in &tables {
         // Только shape-ы, где каждый slot гарантированно — начало
@@ -334,7 +366,7 @@ pub(crate) fn pointer_table_seeds_of_pe(
             .map(|e| e.to_string()),
     );
     let refused = if loud.is_empty() { None } else { Some(loud.join("; ")) };
-    Read { items, refused }
+    Ok(Read { items, refused })
 }
 
 /// Записи `.pdata`, которые не перекрываются: rdex декодирует код каждой
@@ -423,7 +455,8 @@ mod tests {
         let bytes = std::fs::read(&corpus).expect("read fptr-x64-Od.exe");
         let pe = rdex::facts::PeImage::load(&bytes).expect("parse PE");
         let dirs = PeDirectories::read(&pe);
-        let read = pointer_table_seeds_of_pe(&dirs.parsed(&pe), &dirs);
+        let read = pointer_table_seeds_of_pe(&dirs.parsed(&pe), &dirs, &Cancel::none())
+            .expect("no probe, no cancel");
         assert!(
             read.refused.is_none(),
             "pointer_table_seeds refused on fptr-x64-Od: {:?}",

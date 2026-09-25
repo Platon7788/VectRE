@@ -119,6 +119,7 @@
 // Не `census`/`ssa_census`: `#[salsa::tracked]` заводит под именем запроса
 // и тип, и модуль с тем же именем рядом с `pub use` не уживается (E0255).
 mod calls_query;
+mod cancel;
 mod census_query;
 mod data_query;
 mod decomp_query;
@@ -136,6 +137,7 @@ mod ssa_census_query;
 mod summary_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
+pub use cancel::{job_cancel, unwind_cancelled};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
 pub use data_query::{
     DataRef, DataRefKind, DataRefs, STRING_LABEL_MAX, data_refs, demangle, function_data_refs,
@@ -144,7 +146,7 @@ pub use data_query::{
 pub use decomp_query::{
     abi_of, cap_cycle, decompile, decompile_with_names, frame, high, signature, structure, types,
 };
-pub use facts_query::function_map;
+pub use facts_query::{discovery_facts, function_map};
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
@@ -215,6 +217,11 @@ pub trait Db: salsa::Database {
     /// станет в стадии D. Сегодня [`PageSource`] берёт `img` только ради
     /// `is_executable`, а байты — отсюда, какой бы `img` ни был передан.
     fn pages(&self) -> &PageMap;
+
+    /// Проба отмены для долгой двери rdex из запроса (R8, модуль `cancel`):
+    /// флаг задания потока, локальная отмена salsa, ожидающая запись.
+    /// Раскручивает запрос сразу, если ревизия уже отменена.
+    fn rdex_cancel(&self) -> vect_image::Cancel;
 }
 
 /// Единственная реализация [`Db`]. `Clone` — снимок для другого потока:
@@ -232,6 +239,9 @@ pub struct Database {
     pages: Arc<PageMap>,
     /// Телеметрия исполнений — общая для всех клонов (см. [`Telemetry`]).
     telemetry: Arc<Telemetry>,
+    /// Счётчик записей, ждущих отмены клонов (R8, [`cancel::Writes`]) —
+    /// общий для всех клонов; его видит проба дверей rdex.
+    writes: Arc<cancel::Writes>,
 }
 
 /// Сколько записей держит каждый буфер телеметрии, пока его не забрали.
@@ -281,6 +291,10 @@ impl salsa::Database for Database {}
 impl Db for Database {
     fn pages(&self) -> &PageMap {
         &self.pages
+    }
+
+    fn rdex_cancel(&self) -> vect_image::Cancel {
+        cancel::probe_for(self, &self.writes)
     }
 }
 
@@ -362,6 +376,14 @@ pub enum OpenError {
     SectionOutsideImage(u64),
 }
 
+impl OpenError {
+    /// Открытие остановила проба отмены ([`open_path_with`]), а не образ.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, OpenError::NotAPe(vect_image::ImageError::Cancelled))
+    }
+}
+
 /// Байты sidecar `{path}.pdb`, если файл читается. Нет файла — `None`,
 /// не ошибка: [`types`] тогда выводит по High.
 pub fn sidecar_pdb(path: impl AsRef<Path>) -> Option<Vec<u8>> {
@@ -399,7 +421,19 @@ pub fn open_path_with_pdb(
     path: &Path,
     pdb: Option<&[u8]>,
 ) -> Result<(Database, ImageInput), OpenError> {
-    build_database(Arc::new(Image::open_path(path)?), pdb)
+    open_path_with(path, pdb, &vect_image::Cancel::none())
+}
+
+/// [`open_path_with_pdb`], которое можно остановить (R8): разбор образа
+/// идёт с пробой `cancel` ([`Image::open_path_with`]; обычно
+/// [`job_cancel`] — флаг задания потока). Отмена —
+/// [`OpenError::is_cancelled`]; базы нет.
+pub fn open_path_with(
+    path: &Path,
+    pdb: Option<&[u8]>,
+    cancel: &vect_image::Cancel,
+) -> Result<(Database, ImageInput), OpenError> {
+    build_database(Arc::new(Image::open_path_with(path, cancel)?), pdb)
 }
 
 /// B9b: обновить `user_seeds` образа — обёртка над salsa-сеттером, чтобы
@@ -418,9 +452,14 @@ fn build_database(
     pdb: Option<&[u8]>,
 ) -> Result<(Database, ImageInput), OpenError> {
     let telemetry: Arc<Telemetry> = Default::default();
+    let writes: Arc<cancel::Writes> = Default::default();
     let storage = salsa::Storage::new(Some(Box::new({
         let telemetry = telemetry.clone();
+        let writes = writes.clone();
         move |event: salsa::Event| match event.kind {
+            // R8: пишущий клон поднял флаг ревизии и ждёт остальных —
+            // двери rdex в их запросах должны остановиться (`cancel`).
+            salsa::EventKind::DidSetCancellationFlag => writes.bump(),
             // `Debug` ключа печатает `имя(Id(n))`: salsa подключает базу
             // к потоку на время исполнения запроса, и имя ингредиента
             // доступно. Без подключённой базы печатались бы голые индексы.
@@ -435,7 +474,7 @@ fn build_database(
             _ => {}
         }
     })));
-    let mut db = Database { storage, pages: Arc::new(PageMap::default()), telemetry };
+    let mut db = Database { storage, pages: Arc::new(PageMap::default()), telemetry, writes };
     // Одна копия: срез → `Arc<[u8]>` (не `to_vec` и ещё раз в `Arc`).
     let pdb = pdb.map(Arc::<[u8]>::from);
     // B9b: пустой user_seeds на старт — реальные P-семена придут через

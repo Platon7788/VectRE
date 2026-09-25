@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     CallGraph, Database, ImageInput, Listing, SearchMode, SearchQuery, StringKind, abi_of,
-    call_graph, data_refs, decompile_with_names, frame, listing, open_path_with_pdb,
-    search_with as search_db, set_user_seeds, signature, strings as strings_of,
+    call_graph, data_refs, decompile_with_names, frame, listing, search_with as search_db,
+    set_user_seeds, signature, strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
@@ -354,13 +354,16 @@ pub enum Msg {
     /// (`None` для PE и кэш-пути открытия, у которого нет разобранного
     /// образа под рукой). UI держит его в `App::dump_meta` и рисует из
     /// него окно «Debug context» (exception / threads / handles /
-    /// unloaded modules).
+    /// unloaded modules). В `Box` — чтобы вариант не раздувал весь `Msg`.
     Opened {
         image_id: u64,
         bits: u32,
         base: u64,
         entry: Option<u64>,
-        dump_meta: Option<vect_image::DumpMeta>,
+        dump_meta: Option<Box<vect_image::DumpMeta>>,
+        /// P7.4: отпечаток фактов rdex образа (`vect_db::discovery_facts`) —
+        /// штамп индекса функций, который App сохранит в `.vectre`.
+        facts: String,
     },
     Functions {
         image_id: u64,
@@ -1334,14 +1337,15 @@ fn handle_job(
                 // Единственный клон DumpMeta за открытие: UI держит его
                 // в `App::dump_meta`, воркер после `Msg::Opened` его
                 // больше не читает. Для PE-образа возвращается None.
-                let dump_meta = slot.img.parsed(&slot.db).dump_meta().cloned();
+                let dump_meta = slot.img.parsed(&slot.db).dump_meta().cloned().map(Box::new);
+                let facts = vect_db::discovery_facts(&slot.db, slot.img);
                 let mut slot = slot.clone();
                 slot.epoch = epoch;
                 if !insert_slot(opened, jobs, image_id, slot) {
                     slot_refused.set(true);
                     return;
                 }
-                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry, dump_meta });
+                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry, dump_meta, facts });
                 wake();
             };
             // UI-C-5 (аудит 2026-09-23): только новые строки с прошлой
@@ -1365,14 +1369,43 @@ fn handle_job(
                 Some(project_path) => try_load_function_index(project_io, project_path, image_id),
                 None => Ok(None),
             };
-            let out = if let Ok(Some(cached)) = cached {
-                // Кэш экономит discovery, но не открытие: без `Opened`
-                // у воркера каждый снимок/чанк/поиск отвечал бы
-                // «image is not loaded» (8a9bb21).
-                let mut slot = match open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)) {
-                    Ok(s) => s,
-                    Err(err) => return Msg::Failed { image_id, rva: None, err },
-                };
+            // Кэш экономит discovery, но не открытие: без `Opened` у
+            // воркера каждый снимок/чанк/поиск отвечал бы «image is not
+            // loaded» (8a9bb21). P7.4: индекс годен, только если факты rdex
+            // свежеоткрытого образа — те, из которых он посчитан
+            // (`discovery_facts`); иначе (обновление rdex при том же файле,
+            // индекс до P7.4) — полное обнаружение на том же слоте (образ
+            // второй раз не разбирается).
+            enum Cached {
+                Fresh(vect_project::FunctionIndex, Opened, String),
+                Stale(Opened),
+                Absent,
+            }
+            let cached = match cached {
+                Ok(Some(cached)) => {
+                    let slot = match open_slot(&path, pdb.as_deref(), Arc::clone(&user_seeds)) {
+                        Ok(s) => s,
+                        Err(err) => return Msg::Failed { image_id, rva: None, err },
+                    };
+                    let facts = vect_db::discovery_facts(&slot.db, slot.img);
+                    if cached.facts == facts {
+                        Cached::Fresh(cached, slot, facts)
+                    } else {
+                        tracing::info!(
+                            image_id,
+                            "saved function index is stale (rdex facts changed)"
+                        );
+                        Cached::Stale(slot)
+                    }
+                }
+                _ => Cached::Absent,
+            };
+            let (cached, reopened) = match cached {
+                Cached::Fresh(index, slot, facts) => (Some((index, slot, facts)), None),
+                Cached::Stale(slot) => (None, Some(slot)),
+                Cached::Absent => (None, None),
+            };
+            let out = if let Some((cached, mut slot, facts)) = cached {
                 slot.epoch = epoch;
                 // Кэш = список функций уже финальный: клон в карте и
                 // локальный клон делят Arc<AtomicBool>; поднимаем один
@@ -1393,6 +1426,7 @@ fn handle_job(
                     // образ на самом деле минидамп, — но кэш
                     // отрабатывает только для .exe/.dll.
                     dump_meta: None,
+                    facts,
                 });
                 let _ = emit_progress(
                     msgs,
@@ -1419,6 +1453,7 @@ fn handle_job(
                     pdb.as_deref(),
                     &overlay,
                     Arc::clone(&user_seeds),
+                    reopened,
                     task,
                     msgs,
                     &mut report,
@@ -2921,6 +2956,7 @@ fn load_functions<F, P, O>(
     pdb: Option<&std::path::Path>,
     overlay: &BTreeMap<u64, String>,
     user_seeds: Arc<[u64]>,
+    opened: Option<Opened>,
     task: AnalysisTask,
     msgs: &Out,
     report: &mut F,
@@ -2933,53 +2969,30 @@ where
     P: FnMut(&[FunctionRow]),
     O: FnOnce(&Opened, u64, Option<u64>),
 {
-    let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
-    let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
-    report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
-    let pdb_bytes = match pdb {
-        Some(p) => std::fs::read(p).ok(),
-        None => vect_db::sidecar_pdb(path),
+    // P7.4: кэш-путь уже открыл образ, чтобы сверить отпечаток фактов, и
+    // отдаёт слот сюда, когда индекс устарел, — второй раз не разбираем.
+    let slot = match opened {
+        Some(slot) => slot,
+        None => {
+            let file_size = std::fs::metadata(path).map(|m| m.len()).ok();
+            let size_bit = file_size.map(format_bytes_short).unwrap_or_else(|| "…".to_string());
+            report(AnalysisPhase::Reading, Some(0.08), format!("read · {size_bit}"));
+            report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
+            open_slot(path, pdb, user_seeds)?
+        }
     };
-    let shown = path.display().to_string();
-    report(AnalysisPhase::Parsing, Some(0.18), format!("PE headers · {size_bit}"));
-    let (mut db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
-        .map_err(|e| format!("parsing {shown}: {e}"))?;
-    // UI телеметрию запросов не читает — не копим её на каждом исполнении.
-    db.set_telemetry(false);
-    // B9b: подкладываем пользовательские seed'ы ДО первого `functions_of`.
-    // В `.vectre` они хранятся как RVA (стабильны при rebase образа), а
-    // discovery ждёт VA — конвертим по свежеразобранной `base` образа.
-    // Salsa storage-input LOW; сеттер сохраняет прежнюю длительность.
-    if !user_seeds.is_empty() {
-        let base = img.parsed(&db).base();
-        let seeds_va: Arc<[u64]> = user_seeds.iter().map(|rva| base.saturating_add(*rva)).collect();
-        set_user_seeds(&mut db, img, seeds_va);
-    }
-    let parsed = img.parsed(&db);
+    let parsed = slot.img.parsed(&slot.db);
     for d in parsed.diagnostics() {
         // Тост + консоль: образ открыт, но не как лежит — аналитик должен это видеть.
-        tracing::warn!(image = %shown, "{d}");
+        tracing::warn!(image = %slot.path, "{d}");
     }
     let bits = parsed.bits();
     let base = parsed.base();
     let entry = parsed.entry_point();
     let n_sections = parsed.sections().len();
     let entry_bit = entry.map(|e| format!(", entry {e:X}")).unwrap_or_default();
-    // Слот со свежим `functions_final=false`: линейная развёртка (D3) уже
-    // может собирать чанки, пока salsa считает discovery.
-    let slot = Opened {
-        db,
-        img,
-        path: shown,
-        bits,
-        functions_final: Arc::new(AtomicBool::new(false)),
-        digest: Arc::new(OnceLock::new()),
-        imports_map: Arc::new(OnceLock::new()),
-        banner: Arc::new(OnceLock::new()),
-        doc_sections: Arc::new(OnceLock::new()),
-        merged_names: Arc::new(Mutex::new(None)),
-        epoch: 0,
-    };
+    // Слот со свежим `functions_final=false` (`open_slot`): линейная
+    // развёртка (D3) уже может собирать чанки, пока salsa считает discovery.
     on_slot_open(&slot, base, entry);
     // UI-C-14: вкладку закрыли (или слот отдан вкладке новее) — discovery
     // на минуты не запускаем.
@@ -3049,6 +3062,34 @@ where
     Ok(Loaded { rows, bits, base, entry })
 }
 
+/// R8: открыть базу образа в задании. Разбор (таблицы указателей, семена
+/// EH, скрытые модули и директории модулей дампа — секунды на большом
+/// образе) идёт с флагом отмены задания на потоке ([`run_cancellable`]):
+/// закрытая вкладка или остановленный пул прерывают его, и отмена уходит
+/// раскруткой `salsa::Cancelled` — тем же путём, что отмена запроса
+/// («image closed while loading»), а не строкой ошибки разбора.
+fn open_job_db(
+    path: &std::path::Path,
+    pdb: Option<&[u8]>,
+) -> Result<(Database, ImageInput), String> {
+    match vect_db::open_path_with(path, pdb, &vect_db::job_cancel()) {
+        Ok(opened) => Ok(opened),
+        Err(e) if e.is_cancelled() => vect_db::unwind_cancelled(),
+        Err(e) => Err(format!("parsing {}: {e}", path.display())),
+    }
+}
+
+/// [`open_job_db`] без базы: разобранный образ для задания, которому
+/// запросы не нужны (каталог, проба образца).
+pub(crate) fn open_job_image(
+    path: &std::path::Path,
+) -> Result<vect_image::Image, vect_image::ImageError> {
+    match vect_image::Image::open_path_with(path, &vect_db::job_cancel()) {
+        Err(vect_image::ImageError::Cancelled) => vect_db::unwind_cancelled(),
+        other => other,
+    }
+}
+
 /// Открыть образ базой без discovery — для пути с кэшированным индексом.
 /// `user_seeds` — B9b «Make function here» из `.vectre`; закладываем ДО
 /// возврата, чтобы будущие `functions_of` (например, из `Job::MakeFunction`
@@ -3063,8 +3104,7 @@ fn open_slot(
         Some(p) => std::fs::read(p).ok(),
         None => vect_db::sidecar_pdb(path),
     };
-    let (mut db, img) = open_path_with_pdb(path, pdb_bytes.as_deref())
-        .map_err(|e| format!("parsing {shown}: {e}"))?;
+    let (mut db, img) = open_job_db(path, pdb_bytes.as_deref())?;
     // UI телеметрию запросов не читает (см. load_functions).
     db.set_telemetry(false);
     // B9b (см. load_functions): RVA → VA конвертация по свежей base.
@@ -3422,8 +3462,7 @@ struct Catalog {
 }
 
 fn load_catalog(path: &std::path::Path, pdb: Option<&std::path::Path>) -> Result<Catalog, String> {
-    let shown = path.display().to_string();
-    let image = vect_image::Image::open_path(path).map_err(|e| format!("parsing {shown}: {e}"))?;
+    let image = open_job_image(path).map_err(|e| format!("parsing {}: {e}", path.display()))?;
     // IMG-11: срезы образа, без промежуточной копии всего списка.
     let imports: Vec<ImportRow> = image
         .imports_slice()
@@ -3664,6 +3703,146 @@ mod tests {
         assert!(inbox.cancel_flag(5).is_some_and(|f| f.load(Ordering::Relaxed)));
         assert!(inbox.cancel_flag(6).is_some_and(|f| !f.load(Ordering::Relaxed)));
         assert!(inbox.cancel_flag(0).is_none());
+    }
+
+    /// R8: задание закрытой эпохи не строит карт rdex и не разбирает образ —
+    /// `layout_near` (карта модуля с RTTI) и открытие (`open_job_db`, таблицы
+    /// указателей) раскручиваются отменой, ответ — «закрыт», memo нет:
+    /// следующий вызов на той же базе даёт полную раскладку.
+    #[test]
+    fn a_closed_epoch_stops_rdex_builds_and_the_open_without_a_memo() {
+        let Some(path) = lua_path() else { return };
+        let (db, img) = vect_db::open_path(&path).expect("open");
+        let base = img.parsed(&db).base();
+        let (tx, _rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        let fail = PanicFallback::Failed { image_id: 1, rva: None };
+        inbox.push_tagged(5, Job::CloseImage { image_id: 1 });
+        let err_of = |msg: &Msg| match msg {
+            Msg::Failed { err, .. } => Some(err.clone()),
+            _ => None,
+        };
+        let closed = |msg: &Msg| err_of(msg).as_deref() == Some("image closed while loading");
+
+        let msg = run_cancellable(&inbox, 5, &fail, || {
+            let n = vect_db::layout_near(&db, img, base).map_or(0, |l| l.all().len());
+            Msg::Failed { image_id: 1, rva: None, err: format!("finished: {n}") }
+        });
+        assert!(closed(&msg), "layout of a closed tab: {:?}", err_of(&msg));
+        let msg = run_cancellable(&inbox, 5, &fail, || match open_job_db(&path, None) {
+            Ok(_) => Msg::Failed { image_id: 1, rva: None, err: "opened".into() },
+            Err(err) => Msg::Failed { image_id: 1, rva: None, err },
+        });
+        assert!(closed(&msg), "open of a closed tab: {:?}", err_of(&msg));
+
+        let (fresh_db, fresh_img) = vect_db::open_path(&path).expect("open");
+        assert_eq!(
+            vect_db::layout_near(&db, img, base),
+            vect_db::layout_near(&fresh_db, fresh_img, base),
+            "no memo of the cancelled build"
+        );
+        // Живая эпоха — всё как без отмены.
+        let msg = run_cancellable(&inbox, 6, &fail, || match open_job_db(&path, None) {
+            Ok(_) => Msg::Failed { image_id: 1, rva: None, err: "opened".into() },
+            Err(err) => Msg::Failed { image_id: 1, rva: None, err },
+        });
+        assert_eq!(err_of(&msg).as_deref(), Some("opened"));
+    }
+
+    /// R8 сквозь пул, замер (release): вкладку большого образа
+    /// (`mshtml.dll`) закрыли посреди открытия (таблицы указателей rdex —
+    /// ~1 с) — ответ «закрыт» приходит за доли секунды после `CloseImage`,
+    /// а не после конца разбора; пул свободен (следующее задание отвечает).
+    /// `cargo test --release -p vect-ui --lib -- --ignored --nocapture closing_a_big_tab`
+    #[test]
+    #[ignore = "latency measurement on System32 mshtml.dll; run in release"]
+    fn closing_a_big_tab_mid_open_frees_the_worker_within_the_bound() {
+        let path = PathBuf::from(r"C:\Windows\System32\mshtml.dll");
+        if !path.is_file() {
+            eprintln!("skipping: {} is not present", path.display());
+            return;
+        }
+        let t = Instant::now();
+        drop(vect_db::open_path(&path).expect("open"));
+        let full_open = t.elapsed();
+
+        let worker = Worker::spawn(|| {});
+        let id = SCRATCH_IMAGE_ID;
+        worker.send_tagged(
+            9,
+            Job::LoadFunctions {
+                image_id: id,
+                path: path.clone(),
+                pdb: None,
+                overlay: BTreeMap::new(),
+                project: None,
+            },
+        );
+        std::thread::sleep(full_open / 3);
+        let closed_at = Instant::now();
+        worker.send_tagged(9, Job::CloseImage { image_id: id });
+        let deadline = Instant::now() + REPLY_BOUND;
+        let latency = loop {
+            match recv_tagged(&worker, deadline) {
+                Some((9, Msg::Failed { err, .. })) => {
+                    assert_eq!(err, "image closed while loading");
+                    break closed_at.elapsed();
+                }
+                Some((9, Msg::Functions { .. })) => panic!("a closed tab got its functions"),
+                Some(_) => {}
+                None => panic!("no reply"),
+            }
+        };
+        eprintln!(
+            "mshtml.dll: full open {:.1} ms; closed at {:.1} ms into it, the job ended {:.1} ms later",
+            full_open.as_secs_f64() * 1e3,
+            (full_open / 3).as_secs_f64() * 1e3,
+            latency.as_secs_f64() * 1e3
+        );
+        assert!(latency < Duration::from_millis(400), "{latency:?} (full open {full_open:?})");
+        assert!(!worker.is_open(id), "the closed epoch leaves no slot");
+    }
+
+    /// R8, выход посреди открытия большого образа (release): `shutdown`
+    /// поднимает флаги заданий, долгая дверь rdex (таблицы указателей)
+    /// останавливается, пул присоединяется — не отсоединяется по
+    /// [`POOL_EXIT_WAIT`], как было, пока разбор не видел флага.
+    /// `cargo test --release -p vect-ui --lib -- --ignored --nocapture exiting_mid_open`
+    #[test]
+    #[ignore = "latency measurement on System32 mshtml.dll; run in release"]
+    fn exiting_mid_open_of_a_big_image_joins_the_pool_within_the_bound() {
+        let path = PathBuf::from(r"C:\Windows\System32\mshtml.dll");
+        if !path.is_file() {
+            eprintln!("skipping: {} is not present", path.display());
+            return;
+        }
+        let t = Instant::now();
+        drop(vect_db::open_path(&path).expect("open"));
+        let full_open = t.elapsed();
+
+        let mut worker = Worker::spawn(|| {});
+        worker.send_tagged(
+            9,
+            Job::LoadFunctions {
+                image_id: SCRATCH_IMAGE_ID,
+                path: path.clone(),
+                pdb: None,
+                overlay: BTreeMap::new(),
+                project: None,
+            },
+        );
+        std::thread::sleep(full_open / 3);
+        let t = Instant::now();
+        let joined = worker.shutdown(Duration::from_secs(5));
+        let took = t.elapsed();
+        eprintln!(
+            "mshtml.dll: full open {:.1} ms; exit at {:.1} ms into it took {:.1} ms",
+            full_open.as_secs_f64() * 1e3,
+            (full_open / 3).as_secs_f64() * 1e3,
+            took.as_secs_f64() * 1e3
+        );
+        assert!(joined, "every pool thread ended (took {took:?})");
+        assert!(took < Duration::from_millis(400), "{took:?} (full open {full_open:?})");
     }
 
     /// UI-C-14 сквозь пул: вкладку закрыли, пока шла discovery, — задание
@@ -4375,6 +4554,7 @@ mod tests {
         let _ = std::fs::remove_file(&project);
         let p = vect_project::Project::create(&project).expect("create project");
         let image_id = p.add_image(&path, None).expect("add image");
+        let (db, img) = vect_db::open_path(&path).expect("open");
         p.set_function_index(
             image_id,
             &vect_project::FunctionIndex {
@@ -4386,12 +4566,13 @@ mod tests {
                     addr: 0x1_4000_1000,
                     name: "busy".into(),
                 }],
+                facts: vect_db::discovery_facts(&db, img),
             },
         )
         .expect("save index");
         drop(p);
 
-        let worker = Worker::spawn(|| {});
+        let mut worker = Worker::spawn(|| {});
         worker.send(Job::LoadFunctions {
             image_id,
             path: path.clone(),
@@ -4420,6 +4601,33 @@ mod tests {
             matches!(msg, Msg::Snapshot { .. }),
             "the image must be open at the worker after a cached load"
         );
+        // Не `drop`: писатель и пул держат `.vectre`, пока не присоединены.
+        assert!(worker.shutdown(Duration::from_secs(5)), "the worker let go of the project");
+
+        // P7.4: индекс с другим отпечатком фактов rdex (обновление rdex при
+        // том же файле; запись до P7.4 — пустой) не отдаётся — полное
+        // обнаружение.
+        let p = vect_project::Project::open(&project).expect("reopen project");
+        let mut stale = p.function_index(image_id).expect("read").expect("saved");
+        stale.facts = "discovery-facts/1:older-rdex".into();
+        p.set_function_index(image_id, &stale).expect("save stale index");
+        drop(p);
+        let worker = Worker::spawn(|| {});
+        worker.send(Job::LoadFunctions {
+            image_id,
+            path: path.clone(),
+            pdb: None,
+            overlay: BTreeMap::new(),
+            project: Some(project.clone()),
+        });
+        let rows = loop {
+            match recv_reply(&worker).expect("functions") {
+                Msg::Functions { rows, .. } => break rows,
+                Msg::Failed { err, .. } => panic!("LoadFunctions: {err}"),
+                _ => {}
+            }
+        };
+        assert_eq!(rows.len(), functions_of(&db, img).len(), "rediscovered, not the stale index");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4728,7 +4936,13 @@ mod tests {
         inbox.push(Job::PersistFunctionIndex {
             project: PathBuf::from("p.vectre"),
             image_id: 1,
-            index: vect_project::FunctionIndex { bits: 64, base: 0, entry: None, rows: vec![] },
+            index: vect_project::FunctionIndex {
+                bits: 64,
+                base: 0,
+                entry: None,
+                rows: vec![],
+                facts: String::new(),
+            },
         });
         inbox.push(full_snapshot(0x30, 7));
         let mut q = inbox.q.lock().expect("inbox");

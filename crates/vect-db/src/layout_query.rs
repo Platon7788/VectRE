@@ -18,10 +18,11 @@ use crate::data_query::{DataRef, DataRefKind, DataRefs};
 use crate::{Db, ImageInput};
 
 /// Слоты-указатели по base relocations, по возрастанию адреса (см.
-/// [`vect_image::PointerRelocations`]).
+/// [`vect_image::PointerRelocations`]). У дампа — модуль за модулем из
+/// захваченных страниц; отменяемо (R8, `crate::cancel`).
 #[salsa::tracked(returns(ref))]
 pub fn pointer_relocations(db: &dyn Db, img: ImageInput) -> vect_image::PointerRelocations {
-    img.parsed(db).pointer_relocations()
+    crate::cancel::rdex(db, |cancel| img.parsed(db).pointer_relocations(cancel))
 }
 
 /// Секция в индексе [`section_index`].
@@ -234,7 +235,10 @@ fn layout_kind(kind: DataKind, symbol: &str) -> Option<LayoutKind> {
 #[salsa::tracked(returns(ref))]
 pub fn module_layout<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) -> LayoutItems {
     let base = m.base(db);
-    let Some(map) = img.parsed(db).module_type_map(base) else {
+    // R8: сборка карты с RTTI — секунды на большом модуле; отменяема
+    // (`crate::cancel`), отказ — отмена запроса без memo.
+    let Some(map) = crate::cancel::rdex(db, |cancel| img.parsed(db).module_type_map(base, cancel))
+    else {
         return LayoutItems::default();
     };
     let at = |rva: u32| map.base().saturating_add(u64::from(rva));

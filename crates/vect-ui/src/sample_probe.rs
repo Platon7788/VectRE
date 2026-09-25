@@ -91,7 +91,8 @@ fn probe_minidump(
     // "not a usable minidump" for every real cdb-produced dump — the
     // reason Grok's 2026-09-22 minidump gap-list saw
     // `sample probe: not a usable minidump` on his sleeper.exe .dmp.
-    let image = vect_image::Image::open_path(path).map_err(|e| e.to_string())?;
+    // R8: с флагом отмены задания — закрытая вкладка останавливает разбор.
+    let image = crate::worker::open_job_image(path).map_err(|e| e.to_string())?;
     let modules = image.modules();
     Ok(SampleProbe {
         path: path.to_path_buf(),

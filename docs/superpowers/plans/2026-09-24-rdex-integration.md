@@ -826,3 +826,138 @@ probe_from_flag(Arc<AtomicBool>), Cancelled, is_cancelled, ReadOptions}`,
 3. P7.4: карта как salsa-вход и отпечаток в штампе индекса функций.
 4. Длинные двери дампа (сканы, перестройка импортов) — через `_with`
    с той же пробой; трек больших дампов BD-4/BD-6.
+
+### R8 — сделано (2026-09-25, `stage-quality-hardening`, rdex `d06115e`, v9)
+
+**Где VectRE зовёт долгие двери rdex и чем они теперь останавливаются.**
+Всё — через фасад (`rdex_facade_only` зелёный, `rdex_gap.rs` не тронут).
+
+| место | дверь rdex | проба |
+|---|---|---|
+| `vect_image::Image::open_path_with` / `open_bytes_with` → `seeds_of_pe` | `scope_seeds_from_parsed_with`, `cxx_seeds_from_parsed_with` | `vect_image::Cancel` (новый тип, `Option<CancelProbe>`) |
+| то же → `pointer_table_seeds_of_pe` | `pointer_tables_from_parsed_with` (самая долгая дверь открытия) | то же |
+| открытие дампа (`minidump::open_path`) | `MinidumpLoader::hidden_modules_with` + проба между шагами | то же |
+| `Image::dump_directories` (модули дампа) | наш цикл: проба перед каждым модулем | то же |
+| `Image::pointer_relocations(&Cancel)` у дампа | `PeImage::from_mapped_memory_with` + проба перед модулем | то же |
+| `Image::module_type_map(base, &Cancel)` (листинг UI: `layout_near`) | `of_with_type_recovery_with`, `from_mapped_memory_with` | то же |
+| `Image::function_map(&Cancel)` (новый; `vect_db::function_map`) | `FunctionMap::of_parsed_with` | то же |
+
+Не отменяемы (двери нет, коротко): `entry_points_with_diagnostics`,
+`PeImage::load`, `PeDirectories::read`, `thread_stacks_all` (50–200 мс на
+дамп), `rebuild_imports_from_memory*` (по модулю); после каждого — проба.
+
+**Проба в запросах** (`vect-db/src/cancel.rs`, метод `Db::rdex_cancel`):
+флаг задания потока (`with_discovery_cancel` — эпоха вкладки UI, закрытие
+пула), локальная отмена salsa (`cancellation_token`) и **ожидающая запись**:
+salsa держит флаг ревизии у себя, владеющей пробе он не виден, поэтому
+событие `DidSetCancellationFlag` (пишущий поток, после флага и до ожидания
+клонов) двигает общий счётчик `Writes`, а проба сравнивает его со своим
+снимком (порядок «счётчик → `unwind_if_revision_cancelled`» закрывает
+гонку). Отказ rdex → `unwind_if_revision_cancelled` (`PendingWrite`), иначе
+`salsa::Cancelled::Local`: memo нет, `catch_cancelled` даёт `None`. Запросы:
+`function_map`, `module_layout`, `pointer_relocations`. Открытие вне базы:
+`vect_db::open_path_with(path, pdb, &job_cancel())`, отказ —
+`OpenError::is_cancelled`; UI (`open_job_db` / `open_job_image` в
+`worker.rs`: `LoadFunctions`, кэш-путь, `LoadCatalog`, `ProbeSample`)
+превращает его в `vect_db::unwind_cancelled()` — тот же путь, что отмена
+запроса («image closed while loading»). MCP: патч (`ImageSlot::patch`)
+больше не ждёт конца сборки карты в чужом снимке — проба видит запись.
+
+**Замеры** (release, этот хост под нагрузкой; `rdex_cancel_test`
+`--ignored`, флаг через треть полной сборки, mshtml.dll System32):
+
+| что | до R8 (закрытие ждёт конца) | после: от флага до возврата |
+|---|---|---|
+| открытие (`open_path_with`) | 687 / 1995 мс (два прогона) | 3.7 / 29.7 мс |
+| `function_map` | 478 / 1389 мс | 17.6 мс |
+| `module_layout` (карта с RTTI) | 578 / 1418 мс | 11.1 / 19.4 мс |
+| вкладка через пул (`LoadFunctions` → `CloseImage`) | полное открытие | 3.6 мс (2026-09-26, открытие 644 мс, закрыта на 215 мс) |
+| выход (`Worker::shutdown`) посреди открытия | до `POOL_EXIT_WAIT` 750 мс, поток отсоединялся | 5.1 мс, пул присоединён (открытие 830 мс, выход на 277 мс) |
+
+Повтор 2026-09-26 (`rdex_cancel_test --ignored`, release, mshtml.dll):
+открытие 577 мс → отмена за 4.6 мс; `function_map` 407 → 2.1 мс;
+`module_layout` 484 → 3.9 мс.
+
+**Тесты.** `vect-image/tests/cancel_test.rs` (контракт 1 — молчащая проба
+даёт тот же образ; стоп на любом вопросе — отказ или полный образ, не часть;
+карта с RTTI и `function_map` — отказ, не «карта без типов»; дамп),
+`vect-db/tests/rdex_cancel_test.rs` (memo отказа нет; открытие под
+поднятым флагом; ожидающая запись поднимает пробу живого снимка; замер —
+`#[ignore]`), `vect-ui` `worker.rs`
+(`a_closed_epoch_stops_rdex_builds_and_the_open_without_a_memo`, замер через
+пул — `#[ignore]`).
+
+**BD-11 (вытеснение salsa).** Вытеснение требует `&mut Database`, то есть
+отмены всех снимков; до R8 снимок в сборке карты держал запись секунды
+(до 10 с на msedge.dll), теперь — миллисекунды: счётчик `Writes` видит и
+запись-вытеснение. Остаётся (BD-11): точка вытеснения — тот же путь, что
+патч (`&mut` под замком слота), и повтор отменённых чтений (`catch_cancelled`
++ новый снимок) у UI, как у MCP `with_db`.
+
+### P7.4 — статус (2026-09-25)
+
+Сделано — **отпечаток в штампе индекса функций**, но не карты, а фактов,
+из которых индекс считается сегодня: `vect_db::discovery_facts(db, img)` —
+SHA-256 над `FACTS_VERSION`, разрядностью, базой, входом,
+`seed_entries`, `.pdata`-границами, экспортами и импортами (доли мс).
+`FunctionIndex::facts` (`#[serde(default)]`: запись до P7.4 — пусто, не
+совпадёт); UI получает отпечаток в `Msg::Opened`, сохраняет с индексом, а
+кэш-путь `LoadFunctions` сверяет его со свежим образом и при расхождении
+делает полное обнаружение. Дыра, которую это закрывает: обновление rdex,
+поменявшее семена при том же файле (как v8 — `GuardEhContinuation`),
+раньше отдавало старый индекс.
+
+Не сделано, и почему:
+1. **Карта как поле `ImageInput`, строящаяся при открытии.** Потребителя в
+   обнаружении нет (P7.3 не переключён), а сборка при открытии — +0,5 с на
+   mshtml.dll и +8,6 с на msedge.dll к каждому открытию ради одних имён
+   CLI/MCP. Ленивый отменяемый запрос `function_map` даёт то же (memo,
+   backdate по `Eq`) без этой цены. Шаги, когда P7.3 будет готов:
+   (a) `open_pe` строит карту `Image::function_map(&cancel)` вместо
+   `seeds_of_pe`/`pointer_table_seeds_of_pe` (кроме расхождений 3 и 5
+   §7.2); (b) `ImageInput` получает `#[returns(ref)] function_map:
+   Option<Arc<FunctionMap>>` c `Durability::HIGH`, запрос `function_map`
+   становится чтением поля; (c) `discovery_facts` берёт
+   `FunctionMap::fingerprint` вместо `seed_entries`, `DISCOVERY_FACTS_FORMAT`
+   → `/2`.
+2. **Карты модулей дампа** (`of_mapped_memory_with` на модуль с
+   заголовками): отмена теперь есть, но семян дампа обнаружение не ждёт
+   (`seed_entries` дампа пуст) — это P7.3 для дампов и трек BD; дверь та же
+   проба `Cancel`, цикл по модулям — как `dump_directories`.
+3. Штамп не ловит смену **своего** кода обнаружения VectRE (модель
+   noreturn и т.п.) — это не факты rdex; нужен номер версии обнаружения в
+   `DISCOVERY_FACTS_FORMAT` при каждой смене поведения `functions`
+   (отдельное решение, до этого шага так было и раньше).
+4. MCP `tasks/cancel` не доходит до пробы: `with_db` проверяет токен
+   запроса только между попытками; мост `CancellationToken` → флаг
+   `with_discovery_cancel` в `spawn_blocking` — следующий шаг MCP.
+
+### R8 — итог (2026-09-26): закрыт
+
+Доведено после остановки на «cached branch restructure»:
+- кэш-путь `LoadFunctions`: устаревший индекс (отпечаток фактов не тот)
+  больше не открывает образ второй раз — уже открытый слот уходит в
+  `load_functions(.., Some(slot), ..)`, разбор один на задание;
+- `Msg::Opened::dump_meta` — `Option<Box<DumpMeta>>` (строка `facts`
+  перевела вариант за порог `clippy::large_enum_variant`);
+- замеры UI (`vect-ui` `--ignored`, release): закрытие вкладки 3.6 мс,
+  выход 5.1 мс посреди разбора mshtml.dll (тест
+  `exiting_mid_open_of_a_big_image_joins_the_pool_within_the_bound`);
+- тест UI без `Msg::Opened` не сохраняет индекс (нет штампа фактов —
+  `a_function_index_without_rdex_facts_is_not_persisted`).
+
+Статус пунктов раздела:
+1. Пин фасада — `FACTS_VERSION == 11` (блоки 10–11 с локального `main`
+   remu64, публикации ещё нет — сверить при `refs/facts/published`).
+2. `_with`-двери через фасад, отказ = отмена salsa без memo — **сделано**
+   (таблица выше).
+3. P7.4 — **частично**: отпечаток фактов в штампе индекса — сделано; карта
+   как salsa-вход — **отложено** (причины — «P7.4 — статус», п. 1: нет
+   потребителя до P7.3, +0,5…8,6 с к каждому открытию).
+4. Длинные двери дампа — открытие, директории модулей, релокации, карты
+   модулей — сделано; `rebuild_imports_from_memory*` и
+   `thread_stacks_all` двери `_with` у rdex не имеют (коротки; проба после
+   каждого). Просьбы к rdex не нужны, пока BD-4/BD-6 не покажут их на
+   дампах ≥ 1 ГБ.
+5. `rdex_gap` → `rdex::facts::any` (R18 закрыт блоком 10) — отдельный
+   коммит вслед за R8.

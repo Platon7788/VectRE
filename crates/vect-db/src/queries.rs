@@ -235,6 +235,11 @@ fn pdata_start(code: &[u8], rva: u64, len: u64, bits: u32) -> Option<u64> {
 /// список не запоминается, [`crate::catch_cancelled`] вокруг вызова даёт
 /// `None`, а следующий вызов без поднятого флага считает список заново и
 /// целиком. Флаг снимается с потока и при выходе раскруткой.
+///
+/// R8: тот же флаг — отмена задания целиком, не только обхода: его видят
+/// долгие двери rdex в запросах ([`crate::function_map`],
+/// [`crate::module_layout`], [`crate::pointer_relocations`] — модуль
+/// `cancel`) и открытие образа через [`crate::job_cancel`].
 pub fn with_discovery_cancel<T>(
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     f: impl FnOnce() -> T,

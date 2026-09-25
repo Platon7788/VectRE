@@ -196,6 +196,9 @@ pub struct App {
     /// / unloaded — приходит одним `Msg::Opened` вслед за открытием.
     /// Для PE — записи нет; `show_debug` смотрит на её наличие.
     dump_meta: HashMap<u64, vect_image::DumpMeta>,
+    /// P7.4: отпечаток фактов rdex открытого образа (`vect_db::discovery_facts`,
+    /// из `Msg::Opened`) — штамп сохраняемого индекса функций.
+    index_facts: HashMap<u64, String>,
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
@@ -388,6 +391,7 @@ impl App {
             analysis_unlocked: HashSet::new(),
             sample_sections: HashMap::new(),
             dump_meta: HashMap::new(),
+            index_facts: HashMap::new(),
             nav_cache: NavCache::default(),
             analyzed_cache: None,
             rename: None,
@@ -2623,7 +2627,13 @@ impl App {
             return false;
         };
         let entry = self.view.entry_of(image_id);
+        // P7.4: без отпечатка фактов (слот не открывался в этой сессии)
+        // индекс не сохраняем — прочитать его всё равно было бы нечем сверить.
+        let Some(facts) = self.index_facts.get(&image_id).filter(|f| !f.is_empty()).cloned() else {
+            return false;
+        };
         let index = FunctionIndex {
+            facts,
             bits: img.bits,
             base: img.base,
             entry,
@@ -3531,7 +3541,8 @@ impl App {
                     }
                 }
             }
-            Msg::Opened { image_id, bits, base, entry, dump_meta } => {
+            Msg::Opened { image_id, bits, base, entry, dump_meta, facts } => {
+                self.index_facts.insert(image_id, facts);
                 // D3: слот воркера открыт — линейная развёртка листинга уже
                 // может строить чанки. Discovery ещё считается; финальный
                 // `Msg::Functions` очистит документ и попросит чанки заново
@@ -3546,7 +3557,7 @@ impl App {
                 // Имена данных для `Ctrl+G` листинга — у воркера, по слоту.
                 self.send_job(Job::DataNames { image_id });
                 if let Some(meta) = dump_meta {
-                    self.dump_meta.insert(image_id, meta);
+                    self.dump_meta.insert(image_id, *meta);
                 }
                 // D2-B3: новый физический прогон — все light-снимки прошлого
                 // (in-flight из закрытой сессии того же файла) больше
@@ -4032,6 +4043,7 @@ impl App {
         self.analysis_unlocked.remove(&image_id);
         self.sample_sections.remove(&image_id);
         self.dump_meta.remove(&image_id);
+        self.index_facts.remove(&image_id);
         self.docs.remove(&image_id);
         self.doc_requested.retain(|(img, _)| *img != image_id);
         self.data_names.remove(&image_id);
@@ -4077,6 +4089,7 @@ impl App {
         ids.extend(self.pending_autoanalyze.iter().copied());
         ids.extend(self.sample_sections.keys().copied());
         ids.extend(self.dump_meta.keys().copied());
+        ids.extend(self.index_facts.keys().copied());
         ids.extend(self.docs.keys().copied());
         ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
         ids.extend(self.xrefs.keys().copied());
@@ -5681,6 +5694,7 @@ mod tests {
             base: 0x1400_0000,
             entry: None,
             dump_meta: None,
+            facts: String::new(),
         });
         app.handle_msg(Msg::Functions {
             image_id: 1,
@@ -5774,6 +5788,15 @@ mod tests {
         app.handle_msg(opened_project(&path, BTreeMap::new()));
         app.view.push_image_ex(project_tab(1, "a.exe"), true);
         app.analysis_unlocked.insert(1);
+        // P7.4: индекс сохраняется со штампом фактов из `Msg::Opened`.
+        app.handle_msg(Msg::Opened {
+            image_id: 1,
+            bits: 64,
+            base: 0x1400_0000,
+            entry: None,
+            dump_meta: None,
+            facts: "discovery-facts/1:test".into(),
+        });
         app.handle_msg(Msg::Functions {
             image_id: 1,
             bits: 64,
@@ -5782,6 +5805,15 @@ mod tests {
             rows: six_rows(),
         });
         app
+    }
+
+    /// P7.4: список функций без штампа фактов rdex (слот этой сессии не
+    /// присылал `Msg::Opened`) не сохраняется — его нечем было бы сверить.
+    #[test]
+    fn a_function_index_without_rdex_facts_is_not_persisted() {
+        let mut app = app_with_project_image();
+        app.index_facts.remove(&1);
+        assert!(!app.persist_function_index(1));
     }
 
     /// UI-C-10: «грязная» вкладка чистится только по `Ok` писателя; ошибка

@@ -1,9 +1,11 @@
 use std::path::Path;
 
 use rdex::facts::{
-    MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage, PeLoadError, read_pe_exports_from_memory,
+    FunctionMap, MAX_IMAGE_SIZE, ModuleInfo, ParsedImage, PeImage, PeLoadError, is_cancelled,
+    read_pe_exports_from_memory,
 };
 
+use crate::cancel::{Cancel, Cancelled};
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
 use crate::seeds::{self, SeedEntry};
@@ -18,6 +20,16 @@ pub enum ImageError {
     NotAPe(String),
     #[error("not a usable minidump: {0}")]
     NotAMinidump(String),
+    /// Открытие остановила проба [`Cancel`] (R8: вкладку закрыли, пул
+    /// остановлен) — не отказ образа: тот же файл без пробы откроется.
+    #[error("opening was cancelled")]
+    Cancelled,
+}
+
+impl From<Cancelled> for ImageError {
+    fn from(_: Cancelled) -> Self {
+        ImageError::Cancelled
+    }
 }
 
 /// Одна секция образа в адресах, а не в RVA.
@@ -198,6 +210,16 @@ impl Image {
     /// отображается, не копируется. Иначе — PE: файл читается целиком и
     /// разбирается `PeImage::load`, как из байтов.
     pub fn open_path(path: &Path) -> Result<Self, ImageError> {
+        Self::open_path_with(path, &Cancel::none())
+    }
+
+    /// [`open_path`](Self::open_path), которое можно остановить (R8):
+    /// долгие двери rdex (таблицы указателей, семена scope/C++ EH, скрытые
+    /// модули дампа) идут с пробой `cancel`, а обход модулей дампа
+    /// спрашивает её между модулями. Поднятая проба —
+    /// [`ImageError::Cancelled`], образа нет. Без пробы — то же, что
+    /// `open_path`, байт в байт (`rdex_parity`).
+    pub fn open_path_with(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
         let mut magic = [0u8; 4];
         let sniff = std::fs::File::open(path).and_then(|mut f| {
             use std::io::Read as _;
@@ -207,7 +229,7 @@ impl Image {
             return Err(ImageError::NotAPe(format!("reading {}: {e}", path.display())));
         }
         if &magic == MINIDUMP_MAGIC {
-            return Self::open_minidump_path(path);
+            return Self::open_minidump_path(path, cancel);
         }
         // IMG-12: размер — до чтения. PE читается целиком в память, и
         // многогигабайтный файл (или устройство/символьная ссылка на него)
@@ -221,24 +243,30 @@ impl Image {
         })?;
         let file = std::fs::read(path)
             .map_err(|e| ImageError::NotAPe(format!("reading {}: {e}", path.display())))?;
-        Self::open_pe(&file)
+        Self::open_pe(&file, cancel)
     }
 
     /// То же, что [`open`](Self::open): байты, не путь. Дамп из байтов не
     /// открывается — rdex отображает файл, а копировать дамп в память ради
     /// разбора значило бы ровно то, от чего эта стадия ушла.
     pub fn open_bytes(file: &[u8]) -> Result<Self, ImageError> {
+        Self::open_bytes_with(file, &Cancel::none())
+    }
+
+    /// [`open_bytes`](Self::open_bytes) с пробой отмены — как
+    /// [`open_path_with`](Self::open_path_with).
+    pub fn open_bytes_with(file: &[u8], cancel: &Cancel) -> Result<Self, ImageError> {
         if file.starts_with(MINIDUMP_MAGIC) {
             return Err(ImageError::NotAMinidump(
                 "a minidump is opened by path (Image::open_path): rdex maps the file, it does not copy it"
                     .into(),
             ));
         }
-        Self::open_pe(file)
+        Self::open_pe(file, cancel)
     }
 
-    fn open_minidump_path(path: &Path) -> Result<Self, ImageError> {
-        let (dump, sections, modules, meta) = minidump::open_path(path)?;
+    fn open_minidump_path(path: &Path, cancel: &Cancel) -> Result<Self, ImageError> {
+        let (dump, sections, modules, meta) = minidump::open_path(path, cancel)?;
         let mut image = Self {
             inner: Inner::Dump(dump),
             exec: exec_ranges(&sections),
@@ -255,7 +283,7 @@ impl Image {
             dump_meta: Some(meta),
             pe_directories: None,
         };
-        let (exports, bounds, imports, diagnostics) = image.dump_directories();
+        let (exports, bounds, imports, diagnostics) = image.dump_directories(cancel)?;
         image.exports = exports;
         image.bounds = bounds;
         image.imports = imports;
@@ -270,9 +298,12 @@ impl Image {
     /// директория, которая есть и отвергнута. Экспорты — по возрастанию
     /// ординала (как у PE); импорты — по возрастанию `iat_addr` (слоты разных
     /// модулей не пересекаются: не пересекаются сами модули).
-    fn dump_directories(&self) -> DumpDirectories {
+    ///
+    /// R8: модулей у дампа сотни, и каждый — три чтения rdex; проба
+    /// `cancel` спрашивается перед каждым модулем.
+    fn dump_directories(&self, cancel: &Cancel) -> Result<DumpDirectories, Cancelled> {
         let Inner::Dump(dump) = &self.inner else {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         };
         let mut exports = Vec::new();
         let mut bounds = Vec::new();
@@ -296,6 +327,7 @@ impl Image {
         let dump_exports =
             crate::imports::DumpExports { modules: &modules, exports_of: &exports_of };
         for m in &self.modules {
+            cancel.check()?;
             if self.bytes_at(m.base, 2) != Some(b"MZ") {
                 continue;
             }
@@ -316,7 +348,7 @@ impl Image {
         }
         exports.sort_by_key(|s: &ExportedSymbol| s.ordinal);
         imports.sort_by_key(|i: &crate::imports::Import| i.iat_addr);
-        (exports, bounds, imports, diagnostics)
+        Ok((exports, bounds, imports, diagnostics))
     }
 
     /// Экспорты образа по возрастанию ординала. PE — через rdex
@@ -376,7 +408,7 @@ impl Image {
         &self.diagnostics
     }
 
-    fn open_pe(file: &[u8]) -> Result<Self, ImageError> {
+    fn open_pe(file: &[u8], cancel: &Cancel) -> Result<Self, ImageError> {
         let mut diagnostics = Vec::new();
         let pe = match PeImage::load(file) {
             Ok(pe) => pe,
@@ -445,6 +477,7 @@ impl Image {
         let modules = vec![Module { name: String::new(), base, size }];
         // IMG-5: каждая директория — один раз; читатели ниже делят результат.
         let dirs = directories::PeDirectories::read(&pe);
+        cancel.check()?;
         let exports = directories::exports_of_pe(&pe, &dirs.exports);
         let bounds = directories::bounds_of_pe(&pe, &dirs.pdata);
         // R1: читатели семян rdex берут директории из `dirs`, не читая их
@@ -452,8 +485,8 @@ impl Image {
         // ниже `pe` переезжает в `Inner::Pe`.
         let (seeds, ptr_seeds) = {
             let parsed = dirs.parsed(&pe);
-            let seeds = seeds::seeds_of_pe(&parsed, &dirs);
-            let ptr_seeds = seeds::pointer_table_seeds_of_pe(&parsed, &dirs);
+            let seeds = seeds::seeds_of_pe(&parsed, &dirs, cancel)?;
+            let ptr_seeds = seeds::pointer_table_seeds_of_pe(&parsed, &dirs, cancel)?;
             // Не `debug_assert!`: `never_panics` и fuzz `image_open` идут в
             // debug, и на враждебном входе rdex вправе отбросить таблицу.
             // Строка диагностики; `rdex_parity` и корпус требуют её отсутствия.
@@ -659,6 +692,15 @@ impl Image {
         Some(parsed)
     }
 
+    /// Карта функций rdex PE-файла (R7) над уже прочитанными директориями
+    /// ([`parsed`](Self::parsed)): `FunctionMap::of_parsed_with` с пробой
+    /// `cancel` (R8: 0,5 с на mshtml.dll, 8,6 с на msedge.dll). `Ok(None)` —
+    /// дамп (карты модулей дампа — P7.4); отмена — `Err(Cancelled)`.
+    pub fn function_map(&self, cancel: &Cancel) -> Result<Option<FunctionMap>, Cancelled> {
+        let Some(parsed) = self.parsed() else { return Ok(None) };
+        Ok(Some(FunctionMap::of_parsed_with(&parsed, None, &cancel.map_options())?))
+    }
+
     /// Образ — minidump, а не PE-файл.
     fn is_dump(&self) -> bool {
         matches!(self.inner, Inner::Dump(_))
@@ -672,7 +714,15 @@ impl Image {
     /// — там релокации стоят внутри инструкций. Считается на каждый вызов
     /// (у большого дампа — миллионы записей): кэш — у вызывающего
     /// (`vect_db::pointer_relocations`).
-    pub fn pointer_relocations(&self) -> crate::PointerRelocations {
+    ///
+    /// R8: у дампа модуль читается из захваченных страниц
+    /// (`PeImage::from_mapped_memory_with`, копия `SizeOfImage` — треть
+    /// гигабайта на msedge.dll) с пробой `cancel`, и она же спрашивается
+    /// перед каждым модулем. Отмена — [`Cancelled`], не неполный список.
+    pub fn pointer_relocations(
+        &self,
+        cancel: &Cancel,
+    ) -> Result<crate::PointerRelocations, Cancelled> {
         let mut out = crate::PointerRelocations::default();
         let mut read = |base: u64, pe: &PeImage, what: &str| {
             let dir = pe.data_directory(crate::relocs::DIR_BASERELOC);
@@ -708,17 +758,23 @@ impl Image {
         match &self.inner {
             Inner::Pe(pe) => read(self.base(), pe, "image"),
             Inner::Dump(d) => {
+                let options = cancel.read_options();
                 for m in &self.modules {
+                    cancel.check()?;
                     // Страницы модуля как образ: таблица секций и
                     // директория — по его заголовкам (rdex).
-                    let Ok(pe) = PeImage::from_mapped_memory(d.memory(), m.base) else { continue };
+                    let pe = match PeImage::from_mapped_memory_with(d.memory(), m.base, &options) {
+                        Ok(pe) => pe,
+                        Err(e) if is_cancelled(&e) => return Err(Cancelled),
+                        Err(_) => continue,
+                    };
                     read(m.base, &pe, &m.name);
                 }
             }
         }
         out.sites.sort_unstable();
         out.sites.dedup();
-        out
+        Ok(out)
     }
 
     /// Карта функций rdex модуля с базой `module_base` вместе с его RTTI
@@ -727,14 +783,37 @@ impl Image {
     /// файл (база — его); дамп — модуль, прочитанный из захваченных
     /// страниц (`PeImage::from_mapped_memory`). `None` — нет такого модуля
     /// или rdex не принял его заголовки. Дорого (копия `SizeOfImage` у
-    /// дампа, скан секций): кэш — у вызывающего (`vect_db::module_rtti`).
-    pub fn module_type_map(&self, module_base: u64) -> Option<rdex::facts::FunctionMap> {
+    /// дампа, скан секций): кэш — у вызывающего (`vect_db::module_layout`).
+    ///
+    /// R8: самый долгий читатель, которого зовёт листинг UI (0,6 с на
+    /// mshtml.dll, 9,6 с на msedge.dll по замеру rdex), — через
+    /// `of_with_type_recovery_with` и `from_mapped_memory_with` с пробой
+    /// `cancel`. Отмена — `Err(Cancelled)`; никогда не «карта без vtable-ов»
+    /// и не `None` (которое значит «модуля нет»).
+    pub fn module_type_map(
+        &self,
+        module_base: u64,
+        cancel: &Cancel,
+    ) -> Result<Option<FunctionMap>, Cancelled> {
+        let options = cancel.map_options();
         match &self.inner {
-            Inner::Pe(pe) => (module_base == self.base())
-                .then(|| rdex::facts::FunctionMap::of_with_type_recovery(pe)),
+            Inner::Pe(pe) => {
+                if module_base != self.base() {
+                    return Ok(None);
+                }
+                Ok(Some(FunctionMap::of_with_type_recovery_with(pe, &options)?))
+            }
             Inner::Dump(d) => {
-                let pe = PeImage::from_mapped_memory(d.memory(), module_base).ok()?;
-                Some(rdex::facts::FunctionMap::of_with_type_recovery(&pe))
+                let pe = match PeImage::from_mapped_memory_with(
+                    d.memory(),
+                    module_base,
+                    &cancel.read_options(),
+                ) {
+                    Ok(pe) => pe,
+                    Err(e) if is_cancelled(&e) => return Err(Cancelled),
+                    Err(_) => return Ok(None),
+                };
+                Ok(Some(FunctionMap::of_with_type_recovery_with(&pe, &options)?))
             }
         }
     }

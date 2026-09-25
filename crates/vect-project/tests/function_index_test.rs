@@ -39,6 +39,7 @@ fn sample_index() -> FunctionIndex {
             FunctionIndexRow { rva: 0x1000, addr: 0x140001000, name: "entry".into() },
             FunctionIndexRow { rva: 0x2000, addr: 0x140002000, name: "foo::bar".into() },
         ],
+        facts: "discovery-facts/1:test".into(),
     }
 }
 

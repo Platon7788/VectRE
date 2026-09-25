@@ -1,0 +1,108 @@
+//! Отмена долгих дверей rdex внутри запросов (rdex R8, план
+//! rdex-интеграции, раздел «R8 (отмена)»).
+//!
+//! Запрос, который зовёт долгого читателя rdex ([`crate::function_map`],
+//! [`crate::module_layout`], [`crate::pointer_relocations`]), не спрашивает
+//! salsa ни разу за секунды сборки — значит, и отмена salsa до него не
+//! доходит, пока rdex не кончит. Здесь — одна проба ([`vect_image::Cancel`])
+//! из трёх источников отмены, которую rdex спрашивает сам (каждые единицы
+//! миллисекунд, контракт rdex — не дольше 100 мс собственного времени
+//! потока):
+//!
+//! 1. **флаг задания на потоке** — [`crate::queries::with_discovery_cancel`]
+//!    (UI: эпоха вкладки, `JobInbox::close` при выходе);
+//! 2. **локальная отмена salsa** — `salsa::Database::cancellation_token`
+//!    этого клона базы;
+//! 3. **ожидающая запись** — другой клон зовёт сеттер (патч, `user_seeds`):
+//!    salsa поднимает флаг ревизии и ждёт, пока все остальные клоны
+//!    отпустят базу. Флаг ревизии salsa владеющей пробе не виден, поэтому
+//!    событие `DidSetCancellationFlag` (оно приходит на пишущем потоке,
+//!    после флага и до ожидания) двигает счётчик [`Writes`], а проба
+//!    сравнивает его с тем, что видела при создании.
+//!
+//! Отказ rdex (`Cancelled`) становится отменой salsa — раскруткой с
+//! `salsa::Cancelled` в грузе ([`rdex`]): memo не пишется, следующий вызов
+//! считает заново, [`crate::catch_cancelled`] у вызывающего даёт `None` —
+//! как у отменённого обхода (`queries::functions`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vect_image::{Cancel, Cancelled};
+
+use crate::Db;
+
+/// Счётчик записей, которые ждали отмены других клонов: +1 на каждое
+/// событие salsa `DidSetCancellationFlag`. Общий у всех клонов базы.
+#[derive(Default)]
+pub(crate) struct Writes(AtomicU64);
+
+impl Writes {
+    /// Событие `DidSetCancellationFlag`: salsa уже подняла флаг ревизии
+    /// (`Release`), теперь — счётчик. `Release` здесь и `Acquire` в
+    /// [`Self::seen`] дают: кто увидел новое значение счётчика, увидит и
+    /// флаг ревизии.
+    pub(crate) fn bump(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn seen(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Проба для двери rdex, вызванной из запроса на базе `db` (см. модульный
+/// комментарий). Строится на потоке запроса: флаг задания — этого потока.
+///
+/// Порядок важен: сначала счётчик записей, потом проверка флага ревизии
+/// salsa (`unwind_if_revision_cancelled`). Запись, чей флаг проверка не
+/// увидела, подняла счётчик позже — проба её заметит; запись, чей счётчик
+/// уже учтён, подняла флаг раньше — проверка раскрутит запрос сразу.
+pub(crate) fn probe_for(db: &dyn Db, writes: &Arc<Writes>) -> Cancel {
+    let writes = Arc::clone(writes);
+    let seen = writes.seen();
+    db.unwind_if_revision_cancelled();
+    let token = db.cancellation_token();
+    let job = vect_analysis::installed_cancel();
+    Cancel::with_probe(Arc::new(move || {
+        job.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || token.is_cancelled()
+            || writes.seen() != seen
+    }))
+}
+
+/// Позвать дверь rdex `f` с пробой базы `db`; её отказ — отмена запроса в
+/// понятиях salsa: сначала `unwind_if_revision_cancelled` (ожидающая
+/// запись — `Cancelled::PendingWrite`, как у самой salsa), иначе
+/// `Cancelled::Local`. Частичного результата нет, memo не пишется.
+pub(crate) fn rdex<T>(db: &dyn Db, f: impl FnOnce(&Cancel) -> Result<T, Cancelled>) -> T {
+    let cancel = db.rdex_cancel();
+    match f(&cancel) {
+        Ok(value) => value,
+        Err(Cancelled) => {
+            db.unwind_if_revision_cancelled();
+            unwind_cancelled()
+        }
+    }
+}
+
+/// Раскрутка с `salsa::Cancelled::Local` в грузе — то, что
+/// [`crate::catch_cancelled`] ловит как отмену. Для вызывающего вне
+/// запроса, у которого долгое чтение (открытие образа с
+/// [`job_cancel`]) вернуло отказ: отмена задания обрабатывается одним
+/// путём, как отмена запроса.
+pub fn unwind_cancelled() -> ! {
+    std::panic::resume_unwind(Box::new(salsa::Cancelled::Local))
+}
+
+/// Проба флага задания этого потока
+/// ([`crate::queries::with_discovery_cancel`]) — для долгих чтений вне
+/// базы, прежде всего открытия образа ([`crate::open_path_with`]). Флага
+/// нет — [`Cancel::none`].
+#[must_use]
+pub fn job_cancel() -> Cancel {
+    match vect_analysis::installed_cancel() {
+        Some(flag) => Cancel::with_probe(rdex::facts::probe_from_flag(flag)),
+        None => Cancel::none(),
+    }
+}
