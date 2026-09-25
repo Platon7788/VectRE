@@ -214,7 +214,7 @@ impl<'a> Eval<'a> {
             }
             let dest = match taken {
                 Some(id) => id,
-                None => match self.resolve(end, exit)? {
+                None => match self.fall_off(bi, end, exit)? {
                     Dest::Block(b) => b,
                     Dest::Stop(s) => return Ok(Some(s)),
                 },
@@ -312,7 +312,7 @@ impl<'a> Eval<'a> {
             }
             let dest = match taken {
                 Some(id) => Dest::Block(id),
-                None => self.resolve(end, exit)?,
+                None => self.fall_off(bi, end, exit)?,
             };
             let from = self.high.blocks[bi].start;
             cur = match dest {
@@ -359,6 +359,16 @@ impl<'a> Eval<'a> {
         } else {
             Ok(Dest::Stop(Stop::Left(target)))
         }
+    }
+
+    /// Проваливание за конец блока `bi`: блок без преемников (вызов, который
+    /// не возвращается) дальше не идёт — уход на `end`, как у
+    /// `Machine::run`/`run_ssa`; иначе — блок, начинающийся на `end`.
+    fn fall_off(&self, bi: usize, end: u64, exit: u64) -> Result<Dest, InterpError> {
+        if self.high.blocks[bi].succs.is_empty() {
+            return Ok(Dest::Stop(if end == exit { Stop::Exit } else { Stop::Left(end) }));
+        }
+        self.resolve(end, exit)
     }
 
     fn resolve(&self, addr: u64, exit: u64) -> Result<Dest, InterpError> {

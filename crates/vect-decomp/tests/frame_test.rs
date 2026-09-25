@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::{STACK, seed_machine};
 use vect_decomp::DiagnosticKind;
 use vect_decomp::abi::{Abi, RBX};
-use vect_decomp::frame::{Rel, SlotKind, StackArg, analyze_frame, check_frame};
+use vect_decomp::frame::{Rel, SlotKind, StackArg, analyze_frame, analyze_frame_with, check_frame};
 use vect_ir::OpCode;
 use vect_vir_interp::states::states;
 
@@ -343,9 +343,11 @@ fn a_shifted_sp_at_ret_is_named_not_silent() {
     );
 }
 
-/// Функция без `Return` (`top: jmp top`) — `purge` нет, и об этом сказано.
+/// Функция из одного вечного цикла (`top: jmp top`, `die` из `conv.c`) не
+/// возвращается: выхода нет, балансировать нечего — кадр сбалансирован по
+/// пустоте, `purge` нет, диагностики нет.
 #[test]
-fn a_function_without_a_return_says_so() {
+fn a_function_that_only_loops_is_balanced_by_having_no_exit() {
     let ssa = build(64, |a| {
         let mut top = a.create_label();
         a.set_label(&mut top)?;
@@ -353,13 +355,38 @@ fn a_function_without_a_return_says_so() {
     });
     let p = analyze_frame(&ssa, &Abi::for_bits(64), budget());
     assert_eq!(p.value.purge, None);
-    assert!(!p.value.balanced);
-    assert!(!p.done);
+    assert!(p.value.balanced);
+    assert!(p.done, "{:?}", p.diagnostics);
+}
+
+/// Блок без преемников, кончающийся вызовом: если CFG кончил его на этом
+/// вызове, потому что тот не возвращается (`analyze_frame_with`), — выхода
+/// нет законно; если про вызов ничего не известно (обрыв CFG на границе
+/// `.pdata`), — «нет выхода», как прежде.
+#[test]
+fn a_block_ending_in_a_call_is_an_exit_only_when_the_call_is_known_not_to_return() {
+    let ssa = build(64, |a| {
+        a.sub(rsp, 0x28)?;
+        a.call(0x1_4000_9000u64)
+    });
+    let call = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find(|op| op.code == OpCode::Call)
+        .expect("a call")
+        .addr;
+    let unknown = analyze_frame(&ssa, &Abi::for_bits(64), budget());
+    assert!(!unknown.value.balanced);
     assert!(
-        p.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced),
+        unknown.diagnostics.iter().any(|d| d.kind == DiagnosticKind::FrameUnbalanced),
         "{:?}",
-        p.diagnostics
+        unknown.diagnostics
     );
+    let known = analyze_frame_with(&ssa, &Abi::for_bits(64), &[call], budget());
+    assert!(known.value.balanced);
+    assert!(known.done, "{:?}", known.diagnostics);
+    assert_eq!(known.value.purge, None);
 }
 
 /// Цикл с push без pop на одном из путей: φ по SP расходится → Top → Unbalanced.

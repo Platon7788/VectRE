@@ -652,9 +652,15 @@ impl Machine {
         // следующую операцию арены, `Some(end)` — она последняя в блоке, и
         // дальше конец блока разбирается как цель.
         let mut fall: Vec<Option<u64>> = vec![None; ops.len()];
+        // Блок без преемников, чья последняя операция не переход (вызов,
+        // который не возвращается: `recover_cfg` кончил на нём блок), дальше
+        // не идёт: проваливание — уход на `end`, даже если там начинается
+        // другой блок функции (упакованные выходы с ошибкой MSVC /O2).
+        let mut dead_end: Vec<bool> = vec![false; ops.len()];
         for b in blocks {
             if !b.ops.is_empty() {
                 fall[b.ops.end - 1] = Some(b.end);
+                dead_end[b.ops.end - 1] = b.succs.is_empty();
             }
         }
 
@@ -749,6 +755,9 @@ impl Machine {
             let target = match taken {
                 Some(target) => target,
                 None => match fall[pc] {
+                    Some(end) if dead_end[pc] => {
+                        return Ok(if end == exit { Stop::Exit } else { Stop::Left(end) });
+                    }
                     Some(end) => end,
                     None => {
                         pc += 1;

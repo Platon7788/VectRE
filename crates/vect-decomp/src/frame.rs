@@ -109,7 +109,11 @@
 //!    None` — только если `returns` пуст) **и** все `tails` — `Known(0)`,
 //!    и хоть один выход есть. Функция без `Return` и без хвостов —
 //!    `purge = None`, `balanced = false`, и об этом сказано диагностикой:
-//!    `done = false` без причины нарушил бы контракт крейта. Функция только
+//!    `done = false` без причины нарушил бы контракт крейта. Исключение —
+//!    функция, которая не возвращается ([`analyze_frame_with`]): нет
+//!    `BranchInd`, и каждый блок без преемников кончается вызовом, который
+//!    не возвращается (или таких блоков нет — вечный цикл). Выхода нет, и
+//!    балансировать нечего: `balanced = true` без диагностики. Функция только
 //!    с хвостами — `purge = None`, но `balanced` может быть `true`.
 //! 5. **`Call`/`CallInd`.** `Store` с `addr == op.addr` перед вызовом —
 //!    адрес возврата: `rel(адрес) = Known(x)` → `sp = Some(x + ptr)` (SP до
@@ -350,6 +354,25 @@ pub struct FrameMismatch {
 /// Кадр функции по её SSA. Всегда отвечает: бюджет, потеря SP и
 /// несбалансированный выход — диагностики, не отказ.
 pub fn analyze_frame(ssa: &SsaFunc, abi: &Abi, budget: Budget) -> Partial<Frame> {
+    analyze_frame_with(ssa, abi, &[], budget)
+}
+
+/// [`analyze_frame`], которому известны вызовы, что не возвращаются:
+/// `noreturn_calls` — адреса инструкций `call`, на которых CFG кончил блок
+/// без преемника (по возрастанию; `vect-analysis::noreturn`). Функция, у
+/// которой нет ни `Return`, ни хвоста, ни косвенного перехода, а каждый
+/// блок без преемников кончается таким вызовом (или блоков без преемников
+/// нет вовсе — вечный цикл, `die` из `conv.c`), не возвращается: выхода,
+/// который надо сбалансировать, у неё нет, и кадр сбалансирован по
+/// пустоте — без диагностики «нет выхода», `purge = None`. Блок, кончившийся
+/// вызовом, которого в списке нет (граница `.pdata` посреди функции), —
+/// по-прежнему «нет выхода».
+pub fn analyze_frame_with(
+    ssa: &SsaFunc,
+    abi: &Abi,
+    noreturn_calls: &[u64],
+    budget: Budget,
+) -> Partial<Frame> {
     let mut meter = Meter::new(budget);
     let mut diagnostics = Vec::new();
     let mut rel = initial(ssa, abi);
@@ -363,7 +386,8 @@ pub fn analyze_frame(ssa: &SsaFunc, abi: &Abi, budget: Budget) -> Partial<Frame>
     }
     let defs = definitions(ssa);
     let mut calls = call_sites(ssa, abi, &rel, &defs);
-    let Exits { returns, tails, purge, balanced } = exits(ssa, abi, &rel, &defs, &mut diagnostics);
+    let Exits { returns, tails, purge, balanced } =
+        exits(ssa, abi, &rel, &defs, noreturn_calls, &mut diagnostics);
     let Slots { slots, owners } = slots(ssa, abi, &rel, &defs, &calls, &mut diagnostics);
     for (i, c) in calls.iter_mut().enumerate() {
         c.stack_args = stack_args(&slots, &owners, i, c, abi);
@@ -781,6 +805,7 @@ fn exits(
     abi: &Abi,
     rel: &[Rel],
     defs: &[Option<(usize, usize)>],
+    noreturn_calls: &[u64],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Exits {
     let ptr = i64::from(abi.ptr);
@@ -864,7 +889,9 @@ fn exits(
             }
         }
     }
-    if returns.is_empty() && tails.is_empty() {
+    let exitless = returns.is_empty() && tails.is_empty();
+    let never_returns = exitless && never_leaves(ssa, noreturn_calls);
+    if exitless && !never_returns {
         diag(ssa.entry_addr, "в функции нет выхода: ни Return, ни хвостового перехода".into());
     }
     // `purge == None` при непустых `returns` — ни у одного шаг не известен,
@@ -874,8 +901,27 @@ fn exits(
         None => returns.is_empty(),
     };
     let tails_ok = tails.iter().all(|&(_, sp)| sp == Rel::Known(0));
-    let balanced = (!returns.is_empty() || !tails.is_empty()) && returns_ok && tails_ok;
+    let balanced = never_returns || (!exitless && returns_ok && tails_ok);
     Exits { returns, tails, purge, balanced }
+}
+
+/// Управление из функции не уходит: нет `BranchInd` (его цель не видна —
+/// может быть и выходом), и каждый блок без преемников кончается вызовом из
+/// `noreturn_calls` (последняя **инструкция** блока: за `Call` построитель
+/// кладёт ещё сдвиг SP того же адреса).
+fn never_leaves(ssa: &SsaFunc, noreturn_calls: &[u64]) -> bool {
+    ssa.blocks.iter().all(|b| {
+        !b.ops.iter().any(|op| op.code == OpCode::BranchInd)
+            && (!b.succs.is_empty()
+                || b.ops.last().is_some_and(|last| {
+                    noreturn_calls.binary_search(&last.addr).is_ok()
+                        && b.ops
+                            .iter()
+                            .rev()
+                            .take_while(|op| op.addr == last.addr)
+                            .any(|op| matches!(op.code, OpCode::Call | OpCode::CallInd))
+                }))
+    })
 }
 
 /// Уводит ли `Branch`/`CBranch` из функции: цель — константа не из начал

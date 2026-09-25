@@ -47,7 +47,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use vect_decomp::abi::Abi;
-use vect_decomp::frame::{Frame, analyze_frame};
+use vect_decomp::frame::{Frame, analyze_frame_with};
 use vect_decomp::high::{HighFunc, build_high};
 use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
 use vect_decomp::{
@@ -98,7 +98,12 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
             );
         }
     };
-    analyze_frame(ssa, &abi_of(db, img), Budget::deterministic(Profile::Default))
+    analyze_frame_with(
+        ssa,
+        &abi_of(db, img),
+        crate::queries::noreturn_calls(db, img, f),
+        Budget::deterministic(Profile::Default),
+    )
 }
 
 /// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура

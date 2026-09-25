@@ -75,6 +75,14 @@ pub fn deopt_cmp_tree(high: &HighFunc) -> HighFunc {
     high.clone()
 }
 
+/// Есть ли в CFG High неприводимый цикл (у цикла больше одного входа) — по
+/// тому же Havlak, что у построителя. Ворота структуры сверяют по нему
+/// класс именного остатка: `goto` в приводимом графе — предел построителя,
+/// а не неприводимость.
+pub fn has_irreducible_loop(high: &HighFunc) -> bool {
+    havlak(high, &Overlay::new(high)).iter().any(|l| l.irreducible)
+}
+
 /// Построить дерево регионов из High. Пустой High — пустое дерево, `done`.
 pub fn build_structure(
     high: &HighFunc,
@@ -559,6 +567,10 @@ struct Builder<'a> {
     loops: Vec<Loop>,
     innermost: FxHashMap<BlockId, usize>,
     ipdom: FxHashMap<BlockId, BlockId>,
+    /// Блоки, из которых нет пути к выходу функции: каждый их путь кончается
+    /// тупиком ([`is_dead_end`] — вызов, который не возвращается). У
+    /// функции без выхода — все блоки.
+    doomed: FxHashSet<BlockId>,
     meter: Meter,
     st: Structured,
     by_id: FxHashMap<BlockId, usize>,
@@ -606,13 +618,14 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let ipdom = postdoms(high, &overlay);
+        let (ipdom, doomed) = postdoms(high, &overlay);
         Builder {
             high,
             overlay,
             loops,
             innermost,
             ipdom,
+            doomed,
             meter: Meter::new(budget),
             st: Structured::empty(),
             by_id,
@@ -815,6 +828,16 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // Выходы в обречённые блоки (проверка с ошибкой: `error()` не
+        // возвращается) — не продолжение за циклом, когда живой выход ровно
+        // один: он и `after`, а обречённые руки строятся на месте
+        // ([`Self::loop_break`], `enclosing_goto`). Живых больше одного —
+        // правило прежнее: выхода, общего всем, всё равно нет.
+        let live: Vec<BlockId> =
+            outs.iter().copied().filter(|s| !self.doomed.contains(s)).collect();
+        if live.len() == 1 && live.len() < outs.len() {
+            return Some(live[0]);
+        }
         let hs: Vec<BlockId> =
             self.overlay.succs(header).iter().copied().filter(|s| !self.in_loop(li, *s)).collect();
         if hs.len() == 1 {
@@ -827,6 +850,38 @@ impl<'a> Builder<'a> {
             return Some(e);
         }
         self.ipdom.get(&header).copied().filter(|j| !self.in_loop(li, *j))
+    }
+
+    /// Latch: the in-loop predecessor of the header (the header itself for a
+    /// one-block loop) — the same choice as [`Self::latch_exit`].
+    fn latch_of(&self, li: usize) -> BlockId {
+        let header = self.loops[li].header;
+        self.overlay.preds(header).iter().copied().find(|&p| self.in_loop(li, p)).unwrap_or(header)
+    }
+
+    /// Exit of the loop condition at `node`: `break` to `after` — unless the
+    /// condition leaves to a doomed block (a call that never returns) and
+    /// `after` is another, live exit ([`Self::loop_after`] skips doomed
+    /// exits). Then `break` would skip the doomed code; the doomed block is
+    /// built in place instead — it never comes back, so it needs no `break`.
+    fn loop_break(
+        &mut self,
+        node: BlockId,
+        li: usize,
+        stop: &FxHashSet<BlockId>,
+        after: Option<BlockId>,
+        ctx: LoopCtx,
+    ) -> RegionId {
+        let outs: Vec<BlockId> =
+            self.overlay.succs(node).iter().copied().filter(|&s| !self.in_loop(li, s)).collect();
+        if let [e] = outs.as_slice()
+            && Some(*e) != after
+            && self.doomed.contains(e)
+        {
+            let e = *e;
+            return self.arm(e, stop, Some(ctx));
+        }
+        self.intern(Region::Break)
     }
 
     /// Cond-false target of the latch, even when other nodes `Return`/`leave`
@@ -1045,7 +1100,7 @@ impl<'a> Builder<'a> {
                 let body_r = self.structure_from(body, &body_stop, Some(ctx));
                 let hleaf = self.leaf_always(header);
                 let ktrue = self.ktrue().unwrap_or(cond);
-                let brk = self.intern(Region::Break);
+                let brk = self.loop_break(header, li, stop, after, ctx);
                 let iff = if inverted {
                     self.intern(Region::If { cond, then: brk, els: Some(body_r) })
                 } else {
@@ -1061,9 +1116,10 @@ impl<'a> Builder<'a> {
                 // Preheader skip + latch-cond is a rotated while (spec §2.2:
                 // sum_to → While). True do-while (count_down) has no skip.
                 let rotated = self.has_skip_preheader(li);
+                let latch = self.latch_of(li);
                 if inverted {
                     let ktrue = self.ktrue().unwrap_or(cond);
-                    let brk = self.intern(Region::Break);
+                    let brk = self.loop_break(latch, li, stop, after, ctx);
                     let iff = self.intern(Region::If { cond, then: brk, els: None });
                     let inner = self.seq([body_r, iff]);
                     if rotated {
@@ -1073,7 +1129,7 @@ impl<'a> Builder<'a> {
                     }
                 } else if rotated {
                     let ktrue = self.ktrue().unwrap_or(cond);
-                    let brk = self.intern(Region::Break);
+                    let brk = self.loop_break(latch, li, stop, after, ctx);
                     let nop = self.intern(Region::Seq(Vec::new()));
                     let iff = self.intern(Region::If { cond, then: nop, els: Some(brk) });
                     let inner = self.seq([body_r, iff]);
@@ -1382,6 +1438,17 @@ impl<'a> Builder<'a> {
         // Side exit already structured (utf8_decode B5→B6 vs loop `after`
         // B16): resume at that block, not the header's outside succ.
         if self.seen.contains(&target) {
+            // Обречённый блок (дальше только вызов, который не
+            // возвращается) уже построен: его регион не продолжается, и
+            // повторить его на этом пути — то же, что было в исходнике
+            // (`error(...)` в двух местах, слитые компилятором в один хвост),
+            // без `goto`.
+            if self.doomed.contains(&target)
+                && let Some(&rid) = self.st.labels.get(&Self::label(target))
+                && self_contained(&self.st, rid)
+            {
+                return rid;
+            }
             return self.intern(Region::Goto(Self::label(target)));
         }
         if target == self.outermost_after(ctx).unwrap_or(target) {
@@ -1721,6 +1788,14 @@ impl<'a> Builder<'a> {
         }
         let table = shape.chain.get(1).copied().unwrap_or(id);
         let mut cases: Vec<(SwitchArm, RegionId)> = Vec::new();
+        // Arms whose body falls into the default body (no join after the
+        // switch: the default is a dead end — a call that never returns —
+        // and the arm shares it). `break` there would skip the default's
+        // code; the default region is appended to them once it is built.
+        let mut into_default: Vec<usize> = Vec::new();
+        let default_body = shape
+            .default
+            .filter(|&d| Some(d) != shape.join && shape.cases.iter().all(|&(_, b)| b != d));
         if jump_table {
             for (arm, body) in &shape.cases {
                 let dest = self.block(*body).start;
@@ -1732,7 +1807,7 @@ impl<'a> Builder<'a> {
         } else {
             // Own body (no dispatch prefix). Fall-through is baked into the
             // matched arm so eval does not re-run later `sub`/`cmp` prefixes.
-            let mut prepared: Vec<(SwitchArm, RegionId, bool)> = Vec::new();
+            let mut prepared: Vec<(SwitchArm, RegionId, bool, bool)> = Vec::new();
             for (i, (arm, body)) in shape.cases.iter().enumerate() {
                 let next = shape.cases.get(i + 1).map(|(_, b)| *b);
                 let mut body_stop = arm_stop.clone();
@@ -1741,18 +1816,31 @@ impl<'a> Builder<'a> {
                 // `arm` on a Return in `stop` already inlined the tail; baking
                 // the next case would run that leaf twice.
                 let falls = self.falls_to_next(*body, next) && !region_stops(&self.st, r);
-                let r = if falls { r } else { self.maybe_break(r, *body, next, shape.join) };
-                prepared.push((arm.clone(), r, falls));
+                let to_default = !falls
+                    && default_body.is_some()
+                    && self.unique_succ(*body) == default_body
+                    && !region_stops(&self.st, r);
+                let r = if falls || to_default {
+                    r
+                } else {
+                    self.maybe_break(r, *body, next, shape.join)
+                };
+                prepared.push((arm.clone(), r, falls, to_default));
             }
             for i in 0..prepared.len() {
                 let mut bodies = vec![prepared[i].1];
+                let mut last = i;
                 if prepared[i].2 {
-                    for succ in prepared.iter().skip(i + 1) {
+                    for (k, succ) in prepared.iter().enumerate().skip(i + 1) {
                         bodies.push(succ.1);
+                        last = k;
                         if !succ.2 {
                             break;
                         }
                     }
+                }
+                if prepared[last].3 {
+                    into_default.push(i);
                 }
                 let r = self.seq(bodies);
                 let prefix = shape.prefixes.get(i).cloned().unwrap_or_default();
@@ -1800,6 +1888,12 @@ impl<'a> Builder<'a> {
             }
             None => None,
         };
+        if let Some(dr) = default {
+            for i in into_default {
+                let (arm, r) = cases[i].clone();
+                cases[i] = (arm, self.seq([r, dr]));
+            }
+        }
         let arms_stop = cases.iter().all(|(_, r)| region_exits_fn(&self.st, *r))
             && default.as_ref().is_none_or(|d| region_exits_fn(&self.st, *d));
         let dispatch = self.dispatcher_kind(&shape, ctx.is_some(), arms_stop);
@@ -2275,17 +2369,38 @@ fn assigned_const(high: &HighFunc, defs: &VarDefs, v: VarId, depth: u32) -> bool
     false
 }
 
-fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
+/// Тупик: блок без преемников и без оператора выхода (`Return`, хвостовой
+/// `Branch`) — он кончается вызовом, который не возвращается (CFG режет на
+/// нём блок), или ловушкой. Управление из функции через него не уходит.
+fn is_dead_end(high: &HighFunc, overlay: &Overlay, id: BlockId) -> bool {
+    overlay.succs(id).is_empty()
+        && high.block(id).is_some_and(|b| !b.stmts.iter().any(is_terminator))
+}
+
+/// Непосредственные постдоминаторы. Выход — виртуальный узел, в который ведут
+/// блоки выхода; тупики ([`is_dead_end`]) в него **не** ведут: путь через
+/// `error(); /* не возвращается */` не доходит до выхода, и развилка `if
+/// (bad) error(); rest` сходится на `rest`, а не на выходе (иначе каждая
+/// проверка с ошибкой — `goto`; так же постдоминаторы строят IDA и
+/// Ghidra).
+fn postdoms(
+    high: &HighFunc,
+    overlay: &Overlay,
+) -> (FxHashMap<BlockId, BlockId>, FxHashSet<BlockId>) {
     let mut g: DiGraph<Option<BlockId>, ()> = DiGraph::new();
     let mut nx = FxHashMap::default();
     for b in &high.blocks {
         nx.insert(b.id, g.add_node(Some(b.id)));
     }
     let vexit = g.add_node(None);
+    let mut exits = false;
     for b in &high.blocks {
         let ss = overlay.succs(b.id);
         if ss.is_empty() {
-            g.add_edge(nx[&b.id], vexit, ());
+            if !is_dead_end(high, overlay, b.id) {
+                g.add_edge(nx[&b.id], vexit, ());
+                exits = true;
+            }
         } else {
             for &s in ss {
                 if let Some(&t) = nx.get(&s) {
@@ -2298,10 +2413,21 @@ fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
     // Ни одного выхода (в `vexit` не ведёт ни одно ребро): постдоминаторов
     // нет. `g.neighbors(vexit)` здесь проверять бессмысленно — у `vexit`
     // только входящие рёбра (DEC-22).
-    if high.blocks.iter().all(|b| !overlay.succs(b.id).is_empty()) {
-        return out;
+    if !exits {
+        // Функция не возвращается: обречён каждый блок.
+        return (out, high.blocks.iter().map(|b| b.id).collect());
     }
     let pdoms = simple_fast(Reversed(&g), vexit);
+    // Обратная достижимость от выхода: чего она не коснулась — обречено.
+    let mut alive: FxHashSet<petgraph::graph::NodeIndex> = FxHashSet::default();
+    let mut stack = vec![vexit];
+    while let Some(n) = stack.pop() {
+        if alive.insert(n) {
+            stack.extend(g.neighbors_directed(n, petgraph::Direction::Incoming));
+        }
+    }
+    let doomed: FxHashSet<BlockId> =
+        high.blocks.iter().map(|b| b.id).filter(|id| !alive.contains(&nx[id])).collect();
     for b in &high.blocks {
         let Some(&n) = nx.get(&b.id) else { continue };
         if let Some(d) = pdoms.immediate_dominator(n)
@@ -2311,7 +2437,7 @@ fn postdoms(high: &HighFunc, overlay: &Overlay) -> FxHashMap<BlockId, BlockId> {
             out.insert(b.id, id);
         }
     }
-    out
+    (out, doomed)
 }
 
 const MAX_SWITCH_SLOTS: usize = 1024;
@@ -2613,6 +2739,26 @@ fn arm_from_vals(vals: &[i64]) -> SwitchArm {
         }
         xs => SwitchArm::Cluster(xs.to_vec()),
     }
+}
+
+/// Регион не передаёт управление за свои пределы: ни `Break`/`Continue`
+/// (они значили бы свой цикл там, где регион построен), ни `goto`, ни
+/// `Return`, ни непрозрачного куска. Такой регион — последовательность
+/// листьев и ветвлений — можно повторить в другом месте дерева.
+fn self_contained(st: &Structured, root: RegionId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match st.region(id) {
+            Region::Seq(xs) => stack.extend(xs.iter().copied()),
+            Region::Leaf(_) => {}
+            Region::If { then, els, .. } => {
+                stack.push(*then);
+                stack.extend(*els);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Последний не-`Seq` регион цепочки `Seq[…, Seq[…, x]]` — петлёй, не

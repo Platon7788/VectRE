@@ -212,7 +212,12 @@ impl Machine {
                 Some(t) => resolve(t),
                 // Проваливание: следующая инструкция — блок, начинающийся на
                 // `end`. Именно по адресу, а не «единственный преемник»: у
-                // невзятого `CBranch` преемников два.
+                // невзятого `CBranch` преемников два. Блок без преемников
+                // (вызов, который не возвращается) дальше не идёт: `end` —
+                // уход, даже если там начинается другой блок (как `run`).
+                None if block.succs.is_empty() => {
+                    Target::Stop(if block.end == exit { Stop::Exit } else { Stop::Left(block.end) })
+                }
                 None => resolve(block.end),
             };
             cur = match target {

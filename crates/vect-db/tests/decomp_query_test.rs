@@ -384,10 +384,10 @@ fn the_three_x86_conventions_of_conv_are_read_off_the_stack_purge() {
 /// четырёхбайтовым куском, а не `ptr`.
 ///
 /// `die` помечена `__declspec(noreturn)`, и обе разрядности отвечают
-/// `noreturn == true`. При этом `done == false`: у функции нет ни `Return`,
-/// ни хвостового перехода (тело кончается `jmp $`), и кадр честно говорит
-/// «в функции нет выхода». Это и есть форма, по которой `noreturn` выводится
-/// сегодня, — утверждается фактическое, а не желаемое.
+/// `noreturn == true`. Тело кончается `jmp $`: ни `Return`, ни хвоста, ни
+/// блока, из которого поток ушёл бы, — выхода нет, балансировать нечего, и
+/// кадр сбалансирован по пустоте (`analyze_frame_with`), так что сигнатура
+/// `done`.
 #[test]
 fn mixed_int_and_double_parameters_land_in_the_right_files_on_win64() {
     let c = open_corpus("conv-x64-Od.exe");
@@ -414,7 +414,7 @@ fn mixed_int_and_double_parameters_land_in_the_right_files_on_win64() {
 
     let die = c.sig("die");
     assert!(die.value.noreturn, "die: {:?}", die.value);
-    assert!(!die.done, "die: у функции нет выхода — кадр не сбалансирован");
+    assert!(die.done, "die: выхода нет — и балансировать нечего: {:?}", die.diagnostics);
     assert_eq!(die.value.ret, None);
     // То же на x86 — `noreturn` от разрядности не зависит.
     assert!(open_corpus("conv-x86-Od.exe").sig("die").value.noreturn);

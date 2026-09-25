@@ -270,6 +270,10 @@ fn goto_into_nested_seq_runs_sibling_after() {
     let skip = push_assign(&mut high, &mut cfg, eax, e_skip, THEN, ELSE);
     let cleanup = push_assign(&mut high, &mut cfg, eax, e_one, ELSE, EXIT);
     let sibling = push_assign(&mut high, &mut cfg, eax, e_two, EXIT, EXIT + 0x10);
+    // `cleanup` проваливается в `sibling` — дуга CFG. Лист без преемников
+    // дальше не идёт (вызов, который не возвращается), и без неё сосед
+    // не исполнился бы.
+    high.blocks.iter_mut().find(|b| b.id == cleanup).expect("cleanup").succs = vec![sibling];
 
     let mut tree = Structured::empty();
     let skip = tree.intern(Region::Leaf(skip));

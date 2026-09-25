@@ -442,6 +442,16 @@ impl Walker<'_, '_> {
     fn eval_leaf(&mut self, block: BlockId) -> Result<Flow, InterpError> {
         self.cur = Some(block);
         self.ev.exec_leaf(block)?;
+        // Блок без преемников и без управляющего оператора кончается
+        // вызовом, который не возвращается: дальше поток не идёт — уход на
+        // его `end`, как у High (`fall_off`).
+        if let Some(b) = self.high_block(block)
+            && b.succs.is_empty()
+            && !b.stmts.iter().any(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }))
+        {
+            let end = b.end;
+            return Ok(Flow::Stop(if end == self.exit { Stop::Exit } else { Stop::Left(end) }));
+        }
         Ok(Flow::Fall)
     }
 

@@ -36,7 +36,9 @@ pub use abi::{Abi, Convention};
 pub use budget::{Budget, Exhausted, Meter, Profile};
 pub use c_print::{Decompiled, Span, emit_c, emit_c_named, types_for_func};
 pub use diagnostic::{Diagnostic, DiagnosticKind};
-pub use frame::{CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, check_frame};
+pub use frame::{
+    CallSite, Frame, Rel, Slot, SlotKind, StackArg, analyze_frame, analyze_frame_with, check_frame,
+};
 pub use high::{
     AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
     VarOrigin, build_high,
@@ -50,7 +52,8 @@ pub use signature::{
 };
 pub use structure::{Label, Region, RegionId, Structured, SwitchArm};
 pub use structure_build::{
-    build_structure, deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, stmt_coverage,
+    build_structure, deopt_cmp_tree, deopt_jump_thread, deopt_tail_merge, has_irreducible_loop,
+    stmt_coverage,
 };
 pub use structure_eval::eval_structure;
 

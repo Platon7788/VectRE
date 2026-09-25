@@ -85,21 +85,23 @@ const STATES: usize = 8;
 /// (`luaG_opinterror`). `read_long_string` сменила «нет выхода» на Lost
 /// по тем же `lexerror`. Net 46 → 47; лишняя относительно старого
 /// потолка — `read_string`. Потолок 47, чтобы 48-я краснела.
+///
+/// Модель `noreturn` (`vect-analysis::noreturn`) закрыла причину 2 и
+/// шестую: CFG кончает блок на вызове того, что не возвращается (импорт
+/// `longjmp`/`exit`/… или функция, выведенная неподвижной точкой), и
+/// функция без выхода, чьи блоки без преемников все кончаются таким
+/// вызовом или вечным циклом, сбалансирована по пустоте. `conv-*` `die` —
+/// 1 → 0; `lua-x64-O2` 154 → 133 (остаток — `.pdata`-фрагменты),
+/// `lua-x86-O2` 71 → 17, `lua-x86-Od` 47 → 1.
 const UNBALANCED_CEILING: &[(&str, usize)] = &[
     ("arrays-x64-O2.exe", 2),
-    ("conv-x64-O1.exe", 1),
-    ("conv-x64-O2.exe", 1),
-    ("conv-x64-Od.exe", 1),
-    ("conv-x86-O1.exe", 1),
-    ("conv-x86-O2.exe", 1),
-    ("conv-x86-Od.exe", 1),
     ("fptr-x64-O1.exe", 2),
     ("fptr-x64-O2.exe", 2),
     ("goto-x64-O2.exe", 1),
-    ("lua-x64-O2.exe", 154),
+    ("lua-x64-O2.exe", 133),
     ("lua-x64-Od.exe", 1),
-    ("lua-x86-O2.exe", 71),
-    ("lua-x86-Od.exe", 47),
+    ("lua-x86-O2.exe", 17),
+    ("lua-x86-Od.exe", 1),
     ("recursion-x64-O2.exe", 1),
 ];
 
