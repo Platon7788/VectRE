@@ -187,6 +187,9 @@ const GATES: &[Step] = &[
     // Без MSVC ворота печатают «MSVC не найден» и выходят зелёными.
     step("oracle3_gate", &["test", "-p", "vect-db", "--release", "--test", "oracle3_gate"]),
     step("incremental_gate", &["test", "-p", "vect-db", "--release", "--test", "incremental_gate"]),
+    // Модель памяти (docs/architecture/2026-09-25-memory-model.md): наклон
+    // L1 на блок CFG и плато L2 на образах System32 трёх масштабов.
+    step("memory_gate", &["test", "-p", "vect-db", "--release", "--test", "memory_gate"]),
     step("mirror_test", &["test", "-p", "vect-mcp", "--release", "--test", "mirror_test"]),
     step("ssa_census_test", &["test", "-p", "vect-cli", "--release", "--test", "ssa_census_test"]),
 ];

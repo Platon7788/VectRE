@@ -38,6 +38,8 @@ vect-print.workspace = true
 # Оракул 3: `cl /c /Od /TC` → COFF → `remu64::Engine`. Не DLL, не rdex-процесс.
 object.workspace = true
 remu64.workspace = true
+# Ворота памяти автоанализа (`memory_gate`): частные байты процесса.
+sysinfo.workspace = true
 
 [lints]
 workspace = true
