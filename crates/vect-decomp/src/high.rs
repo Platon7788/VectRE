@@ -1098,7 +1098,7 @@ pub(crate) const MAX_FOLD_DEPTH: u32 = 64;
 fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {
     let n = ssa.values.len();
     let mut can_fold = vec![false; n];
-    let mut folded_mem = vec![None; n];
+    let mut folded_mem: Vec<Option<MemAccess>> = vec![None; n];
     // Глубина дерева значения, если его свернуть: 1 + глубина самого
     // глубокого свёрнутого входа. Несвёрнутый вход — лист `Var`.
     let mut depth = vec![1u32; n];
@@ -1117,20 +1117,17 @@ fn decide_fold(ssa: &SsaFunc, frame: &Frame, uses: &[UseSite]) -> Vec<bool> {
             if ub != bi || uo <= oi {
                 continue;
             }
-            let mut mc = if op.code == OpCode::Load {
-                Some(alias_of(frame, op.inputs.first()))
-            } else {
-                None
-            };
+            let mut mc =
+                if op.code == OpCode::Load { Some(access_of(ssa, frame, op)) } else { None };
             for inp in &op.inputs {
                 if let Operand::Value(v) = inp
                     && can_fold[v.index()]
                 {
-                    mc = join_class(mc, folded_mem[v.index()]);
+                    mc = join_access(mc, folded_mem[v.index()]);
                 }
             }
-            if let Some(class) = mc
-                && mem_barrier(&block.ops, frame, oi, uo, class)
+            if let Some(acc) = mc
+                && mem_barrier(ssa, &block.ops, frame, oi, uo, acc)
             {
                 continue;
             }
@@ -1287,23 +1284,88 @@ fn stored_at(ssa: &SsaFunc, frame: &Frame, bi: usize, oi: usize, offset: i64) ->
     None
 }
 
-fn aliases(a: AliasClass, b: AliasClass) -> bool {
-    a == b || a == AliasClass::Unknown || b == AliasClass::Unknown
+/// Доступ к памяти для барьера свёртки (DQ-25): класс псевдонима и
+/// полуинтервал байт `[lo, hi)`. Ширина `0` (неизвестна) — `hi == lo`,
+/// такой доступ пересекается с любым того же класса.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemAccess {
+    Frame { lo: i64, hi: i64 },
+    Global { lo: u64, hi: u64 },
+    Unknown,
 }
 
-fn join_class(a: Option<AliasClass>, b: Option<AliasClass>) -> Option<AliasClass> {
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(x), Some(y)) if x == y => Some(x),
-        _ => Some(AliasClass::Unknown),
+/// Доступ операции `Load`/`Store`: база — класс [`alias_of`], ширина —
+/// выход `Load` или значение `Store`.
+fn access_of(ssa: &SsaFunc, frame: &Frame, op: &SsaOp) -> MemAccess {
+    let size = match op.code {
+        OpCode::Load => op.output.map_or(0, |o| ssa.values[o.index()].size),
+        OpCode::Store => match op.inputs.get(1) {
+            Some(Operand::Value(v)) => ssa.values[v.index()].size,
+            Some(Operand::Const { size, .. }) => *size,
+            None => 0,
+        },
+        _ => 0,
+    };
+    match alias_of(frame, op.inputs.first()) {
+        AliasClass::Frame { offset } => {
+            MemAccess::Frame { lo: offset, hi: offset.saturating_add(i64::from(size)) }
+        }
+        AliasClass::Global { addr } => {
+            MemAccess::Global { lo: addr, hi: addr.saturating_add(u64::from(size)) }
+        }
+        AliasClass::Unknown => MemAccess::Unknown,
     }
 }
 
-fn mem_barrier(ops: &[SsaOp], frame: &Frame, from: usize, to: usize, class: AliasClass) -> bool {
+/// Пересекаются ли два доступа. Раньше сравнивались только смещения:
+/// 8-байтовая запись в `SP-16` и 4-байтовое чтение `SP-12` считались
+/// независимыми, и чтение переезжало через запись.
+fn aliases(a: MemAccess, b: MemAccess) -> bool {
+    fn overlap<T: Ord + Copy>(alo: T, ahi: T, blo: T, bhi: T) -> bool {
+        // Неизвестная ширина (пустой интервал) — пересечение.
+        alo == ahi || blo == bhi || (alo < bhi && blo < ahi)
+    }
+    match (a, b) {
+        (MemAccess::Unknown, _) | (_, MemAccess::Unknown) => true,
+        (MemAccess::Frame { lo: al, hi: ah }, MemAccess::Frame { lo: bl, hi: bh }) => {
+            overlap(al, ah, bl, bh)
+        }
+        (MemAccess::Global { lo: al, hi: ah }, MemAccess::Global { lo: bl, hi: bh }) => {
+            overlap(al, ah, bl, bh)
+        }
+        // Кадр и глобал не пересекаются (как и до DQ-25).
+        _ => false,
+    }
+}
+
+/// Доступы свёрнутого дерева: один класс — оболочка интервалов, разные —
+/// `Unknown`.
+fn join_access(a: Option<MemAccess>, b: Option<MemAccess>) -> Option<MemAccess> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(MemAccess::Frame { lo: al, hi: ah }), Some(MemAccess::Frame { lo: bl, hi: bh })) => {
+            Some(MemAccess::Frame { lo: al.min(bl), hi: ah.max(bh) })
+        }
+        (
+            Some(MemAccess::Global { lo: al, hi: ah }),
+            Some(MemAccess::Global { lo: bl, hi: bh }),
+        ) => Some(MemAccess::Global { lo: al.min(bl), hi: ah.max(bh) }),
+        _ => Some(MemAccess::Unknown),
+    }
+}
+
+fn mem_barrier(
+    ssa: &SsaFunc,
+    ops: &[SsaOp],
+    frame: &Frame,
+    from: usize,
+    to: usize,
+    acc: MemAccess,
+) -> bool {
     for op in &ops[from + 1..to] {
         match op.code {
             OpCode::Call | OpCode::CallInd => return true,
-            OpCode::Store | OpCode::Load if aliases(class, alias_of(frame, op.inputs.first())) => {
+            OpCode::Store | OpCode::Load if aliases(acc, access_of(ssa, frame, op)) => {
                 return true;
             }
             _ => {}
