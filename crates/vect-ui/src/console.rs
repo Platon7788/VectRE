@@ -432,6 +432,9 @@ pub fn show(
         auto_scroll_on_append: true,
         snap_scroll: true,
         columns_menu_title: locale.t(Key::ConsoleColumnsMenu),
+        // Крейт живой: новые поля (перетаскивание строк и т. п.) берут
+        // свои значения по умолчанию, а не ломают сборку.
+        ..Default::default()
     };
     let theme = table_theme();
     let cols = log_columns(locale);
