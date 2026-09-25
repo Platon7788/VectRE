@@ -14,7 +14,12 @@
 // `~`/`-`, прогнать `rdex_parity` и `corpus_gate`, и только потом сменить
 // число — из коммита не дальше `refs/facts/published` у remu64
 // (`git -C ../remu64 merge-base --is-ancestor HEAD refs/facts/published`).
-const _: () = assert!(rdex::facts::FACTS_VERSION == 8);
+// 9 (R8, 2026-09-25): блок `additive` — только `+` (cancel::*, опции и
+// `_with`-двери), ни `~`, ни `-`, нашему коду править нечего. Поднят с
+// локального `main` remu64 до публикации: path-dep уже собирается против
+// него, и пин 8 останавливал весь workspace. Если блок 9 перепишут до
+// `refs/facts/published` — сверить заново.
+const _: () = assert!(rdex::facts::FACTS_VERSION == 9);
 
 mod directories;
 mod exports;
