@@ -168,6 +168,31 @@ pub struct HighFunc {
     /// Win64 — из регистра позиции. Пусто у High, собранного руками;
     /// тогда `eval_high` берёт соглашение по умолчанию для разрядности.
     pub params: Vec<(usize, ParamLoc)>,
+    /// Блок SSA, в котором стоит φ каждой φ-переменной (`phi[v] == true`).
+    /// Смысл φ — значение её слота на входе **этого** блока; выход из SSA
+    /// ([`crate::out_of_ssa`]) ставит по нему `P = M` на входе блока. У
+    /// High, собранного руками, записи может не быть — такая φ копий не
+    /// получает, и её чтение C называет диагностикой выхода из SSA.
+    pub phi_blocks: Vec<(VarId, BlockId)>,
+    /// Переменные, держащие значение регистрового слота на входе функции
+    /// (SSA `Origin::Entry`): пара (переменная, смещение слота). Параметры
+    /// сюда тоже входят. Выход из SSA берёт отсюда вход φ, по которому слот
+    /// с начала функции не писали.
+    pub entry_values: Vec<(VarId, u64)>,
+    /// Аргументы φ из SSA: (φ-переменная, блок-предшественник, переменная
+    /// аргумента). Точнее модели «последняя запись слота»: копия, которую
+    /// протяжка копий убрала (`mov rbx, rax; call f; mov rax, rbx`), слот
+    /// в High не пишет, а аргумент φ её помнит. Есть только у φ, все
+    /// аргументы которых — переменные High с определением (присваивание,
+    /// φ, вход, результат вызова). Выход из SSA ставит по ним копии на
+    /// входящих рёбрах. Пусто у High, собранного руками; деобфускатор,
+    /// меняющий CFG, очищает ([`Self::drop_ssa_provenance`]).
+    pub phi_args: Vec<(VarId, BlockId, VarId)>,
+    /// Значение регистра на выходе блока с `Return` из SSA
+    /// (`live_out_candidates`): (блок, смещение слота, переменная). Выход из
+    /// SSA берёт отсюда значение `return`. Условия и очистка — как у
+    /// [`Self::phi_args`].
+    pub ret_values: Vec<(BlockId, u64, VarId)>,
 }
 
 impl HighFunc {
@@ -182,7 +207,19 @@ impl HighFunc {
             blocks: Vec::new(),
             entry: None,
             params: Vec::new(),
+            phi_blocks: Vec::new(),
+            entry_values: Vec::new(),
+            phi_args: Vec::new(),
+            ret_values: Vec::new(),
         }
+    }
+
+    /// Забыть связь с SSA (аргументы φ и значения возврата), когда CFG или
+    /// определения переписаны не по SSA (деобфускатор): выход из SSA тогда
+    /// берёт модель «последняя запись слота».
+    pub fn drop_ssa_provenance(&mut self) {
+        self.phi_args.clear();
+        self.ret_values.clear();
     }
 
     /// Выражение по идентификатору.
@@ -226,6 +263,9 @@ impl HighFunc {
     /// операторов (деревья выражений), плюс параметры. SP/FP не трогаем, если
     /// они ещё встречаются в этих деревьях.
     pub fn keep_reachable_vars(&mut self) {
+        // Зовётся после переписи (recovered rewrite), а она меняет CFG:
+        // аргументы φ по рёбрам SSA ей больше не соответствуют.
+        self.drop_ssa_provenance();
         let mut used = HashSet::new();
         let mut walked = HashSet::new();
         for b in &self.blocks {
@@ -268,6 +308,11 @@ impl HighFunc {
         }
         self.vars = new_vars;
         self.phi = new_phi;
+        let remap = |v: VarId| map.get(v.index()).copied().flatten();
+        self.phi_blocks =
+            self.phi_blocks.iter().filter_map(|&(v, b)| Some((remap(v)?, b))).collect();
+        self.entry_values =
+            self.entry_values.iter().filter_map(|&(v, s)| Some((remap(v)?, s))).collect();
     }
 }
 
@@ -388,6 +433,8 @@ pub fn build_high(
     // чтобы первая ненулевая константа функции (её и печатают) не сдвинулась
     // (DEC-16: раньше без неё условием цикла становилось чужое `cond`).
     b.intern(ExprKind::Const { value: 1, size: 1 });
+    let (phi_blocks, entry_values) = var_provenance(ssa, &b.var_of);
+    let (phi_args, ret_values) = ssa_edges(ssa, &b.var_of, &b.blocks);
     let high = HighFunc {
         exprs: b.exprs,
         vars: b.vars,
@@ -400,12 +447,107 @@ pub fn build_high(
             .filter(|p| param_named(p.confidence))
             .map(|p| (p.index, p.loc))
             .collect(),
+        phi_blocks,
+        entry_values,
+        phi_args,
+        ret_values,
     };
     if b.diagnostics.is_empty() {
         Partial::complete(high)
     } else {
         Partial { value: high, done: false, diagnostics: b.diagnostics }
     }
+}
+
+/// Блоки φ-переменных и переменные значений регистров на входе.
+type Provenance = (Vec<(VarId, BlockId)>, Vec<(VarId, u64)>);
+
+/// Блоки φ-переменных и переменные значений регистров на входе — по SSA,
+/// для выхода из SSA ([`HighFunc::phi_blocks`], [`HighFunc::entry_values`]).
+fn var_provenance(ssa: &SsaFunc, var_of: &[Option<VarId>]) -> Provenance {
+    let mut phi_blocks = Vec::new();
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            if let Some(v) = var_of.get(phi.output.index()).copied().flatten() {
+                phi_blocks.push((v, b.id));
+            }
+        }
+    }
+    let mut entry_values = Vec::new();
+    for (i, def) in ssa.values.iter().enumerate() {
+        if def.origin != Origin::Entry {
+            continue;
+        }
+        let Location::Slot(vn) = def.location else { continue };
+        if vn.space != Space::Register {
+            continue;
+        }
+        if let Some(v) = var_of.get(i).copied().flatten() {
+            entry_values.push((v, vn.offset));
+        }
+    }
+    (phi_blocks, entry_values)
+}
+
+/// Аргументы φ и значения регистров у `Return`.
+type SsaEdges = (Vec<(VarId, BlockId, VarId)>, Vec<(BlockId, u64, VarId)>);
+
+/// Аргументы φ по рёбрам и значения регистров GPR/xmm на выходе блоков с
+/// `Return` — из SSA, переменными High ([`HighFunc::phi_args`],
+/// [`HighFunc::ret_values`]). Переменная годится, если у неё есть
+/// определение в High: присваивание (оператор или результат вызова), либо
+/// она сама — φ, вход или значение после вызова (их определяет машина). φ,
+/// у которой хоть один аргумент не годится, не пишется вовсе: выход из SSA
+/// переведёт её по модели слота.
+fn ssa_edges(ssa: &SsaFunc, var_of: &[Option<VarId>], blocks: &[HighBlock]) -> SsaEdges {
+    let mut assigned: HashSet<VarId> = HashSet::new();
+    for b in blocks {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { dst, .. } => {
+                    assigned.insert(*dst);
+                }
+                Stmt::Call { ret: Some(r), .. } => {
+                    assigned.insert(*r);
+                }
+                _ => {}
+            }
+        }
+    }
+    let var = |v: ValueId| -> Option<VarId> {
+        let id = var_of.get(v.index()).copied().flatten()?;
+        let by_machine = matches!(
+            ssa.values[v.index()].origin,
+            Origin::Phi | Origin::Entry | Origin::Call { .. }
+        );
+        (by_machine || assigned.contains(&id)).then_some(id)
+    };
+    let mut phi_args = Vec::new();
+    for b in &ssa.blocks {
+        for phi in &b.phis {
+            let Some(p) = var_of.get(phi.output.index()).copied().flatten() else { continue };
+            let args: Option<Vec<(BlockId, VarId)>> =
+                phi.args.iter().map(|&(pred, a)| Some((pred, var(a)?))).collect();
+            if let Some(args) = args {
+                phi_args.extend(args.into_iter().map(|(pred, a)| (p, pred, a)));
+            }
+        }
+    }
+    let mut ret_values = Vec::new();
+    for b in &ssa.blocks {
+        if !b.ops.iter().any(|op| op.code == OpCode::Return) {
+            continue;
+        }
+        for &(vn, v) in &b.live_out_candidates {
+            if vn.space != Space::Register || !is_gp_or_xmm(vn.offset) {
+                continue;
+            }
+            if let Some(x) = var(v) {
+                ret_values.push((b.id, vn.offset, x));
+            }
+        }
+    }
+    (phi_args, ret_values)
 }
 
 // ── Построение ───────────────────────────────────────────────────────────

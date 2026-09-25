@@ -266,8 +266,10 @@ fn sp_liveout_used_in_expr_is_declared() {
         confidence: Confidence::Confirmed,
     });
     let d = emit_c(&h, &st, &sig, 0x1_4000_1000, 64, None);
-    assert!(d.text.contains("uint64_t v50 = 0;"), "{}", d.text);
-    assert!(d.text.contains("v50"), "{}", d.text);
+    // Объявлена (иначе cl C2065), но не `= 0`: нуль маскировал чтение
+    // неопределённого значения (DQ-1).
+    assert!(d.text.contains("uint64_t v50;"), "{}", d.text);
+    assert!(!d.text.contains("= 0;"), "{}", d.text);
 }
 
 #[test]

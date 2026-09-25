@@ -10,20 +10,27 @@
 //! С [`TypeStore`]: объявление `struct point { … }` один раз, параметр
 //! `struct point *a0`, доступ `a0->x` при совпадении смещения. PDB побеждает
 //! вывод `T_N`. Без типов — как B4.
+//!
+//! φ-переменные High печать не видит: до печати [`out_of_ssa`] переводит
+//! их в обычные переменные с копиями у определений и сливает копии по
+//! интерференции (DQ-1; устройство — в документации модуля). Значение
+//! `return` — переменная возврата блока из того же перевода, не «последнее
+//! напечатанное присваивание `rax`». Объявления не инициализируются: чтение
+//! неопределённого значения — диагностика выхода из SSA, а не `= 0`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use vect_ir::{BlockId, OpCode};
+use vect_ir::{BlockId, OpCode, Varnode};
 
 use vect_types::{Field, Type, TypeId, TypeStore};
 
 use crate::abi::Abi;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::high::{
-    AliasClass, CallTarget, ExprId, ExprKind, HighBlock, HighFunc, Stmt, TypeHint, Var, VarId,
-    VarOrigin,
+    AliasClass, CallTarget, ExprId, ExprKind, HighFunc, Stmt, TypeHint, Var, VarId, VarOrigin,
 };
-use crate::signature::Signature;
+use crate::out_of_ssa;
+use crate::signature::{Signature, ValueKind};
 use crate::structure::{Region, RegionId, Structured, SwitchArm};
 
 /// Покрытие фрагмента напечатанного C: строка и колонки в байтах UTF-8.
@@ -95,8 +102,16 @@ pub fn emit_c_named(
     names: Option<&BTreeMap<u64, String>>,
     imports: Option<&BTreeMap<u64, String>>,
 ) -> Decompiled {
-    let mut p = Printer::new(Abi::for_bits(bits), types, names);
+    let abi = Abi::for_bits(bits);
+    let lowered = out_of_ssa::out_of_ssa(high, st, &abi, ret_slot(sig, &abi), addr);
+    let orig = high;
+    let high = &lowered.high;
+    let mut p = Printer::new(abi, types, names);
     p.func_addr = addr;
+    p.diagnostics.extend(lowered.diagnostics.iter().cloned());
+    p.returns = lowered.returns.clone();
+    p.void_returns = lowered.void_returns.clone();
+    p.ret_blocks = out_of_ssa::return_blocks(st);
     if let Some(imports) = imports.filter(|m| !m.is_empty()) {
         p.imports = Some(imports);
         p.single_defs = single_defs(high);
@@ -119,17 +134,41 @@ pub fn emit_c_named(
         p.write(&format!("void {}(void);\n", opaque_name(opaque)));
     }
     if let Some(store) = types {
-        p.param_alias = crate::infer::param_aliases(high);
-        p.param_ty = bind_params(high, store, &p.param_alias);
+        // Типы параметров — по High до выхода из SSA: слияние может
+        // переименовать псевдоним параметра, а подбор структуры тот же, что
+        // у [`types_for_func`].
+        p.param_alias = crate::infer::param_aliases(orig);
+        p.param_ty = bind_params(orig, store, &p.param_alias);
         emit_struct_defs(&mut p);
     }
     p.used_vars = reachable_print_vars(high, st, &p.abi);
+    for s in &lowered.prologue {
+        mark_stmt_print_vars(high, s, &p.abi, &mut p.used_vars);
+    }
+    for v in lowered.returns.values() {
+        p.used_vars.insert(*v);
+    }
     emit_header(&mut p, high, sig, addr);
     emit_locals(&mut p, high);
     emit_frame_slots(&mut p, high, st, sig);
+    for s in &lowered.prologue {
+        if let Stmt::Assign { dst, src, addr } = s {
+            emit_assign(&mut p, high, *dst, *src, *addr, 1);
+        }
+    }
     emit_region(&mut p, high, st, root, 1);
     p.write("}\n");
     p.finish()
+}
+
+/// Слот возврата по сигнатуре: `rax`/`eax` для целого, `xmm0` для
+/// вещественного на x64; `void` — `None`.
+fn ret_slot(sig: &Signature, abi: &Abi) -> Option<Varnode> {
+    let r = sig.ret?;
+    match r.kind {
+        ValueKind::Int => Some(abi.ret_int),
+        ValueKind::Float => abi.ret_float,
+    }
 }
 
 /// Не-φ переменные, у которых во всей функции ровно одно `Assign`, → его
@@ -574,9 +613,6 @@ fn emit_locals(p: &mut Printer, high: &HighFunc) {
         p.write(&c_type(v.hint, &p.abi));
         p.write(" ");
         p.write(&name);
-        if matches!(v.origin, VarOrigin::LiveOut { .. }) {
-            p.write(" = 0");
-        }
         p.write(";\n");
     }
 }
@@ -635,11 +671,9 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.write(")");
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
-            let saved = p.last_live.clone();
             emit_region(p, high, st, then, indent + 1);
             p.indent(indent);
             if let Some(els) = els {
-                p.last_live = saved;
                 p.write("} else {\n");
                 emit_region(p, high, st, els, indent + 1);
                 p.indent(indent);
@@ -655,20 +689,14 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.write(")");
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
-            let prev = p.loop_body.replace(body);
-            emit_loop_entry_phis(p, high, indent + 1);
             emit_region(p, high, st, body, indent + 1);
-            p.loop_body = prev;
             p.indent(indent);
             p.write("}\n");
         }
         Region::DoWhile { cond, body } => {
             p.indent(indent);
             p.write("do {\n");
-            let prev = p.loop_body.replace(body);
-            emit_loop_entry_phis(p, high, indent + 1);
             emit_region(p, high, st, body, indent + 1);
-            p.loop_body = prev;
             p.indent(indent);
             let line = p.line;
             let col_start = p.col;
@@ -695,14 +723,14 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             p.write(")");
             p.push_span(line, col_start, Vec::new(), Some(cond));
             p.write(" {\n");
-            let prev = p.loop_body.replace(body);
-            emit_loop_entry_phis(p, high, indent + 1);
             emit_region(p, high, st, body, indent + 1);
-            p.loop_body = prev;
             p.indent(indent);
             p.write("}\n");
         }
-        Region::Switch { val, ref cases, default, dispatch: _ } => {
+        Region::Switch { val, ref cases, default, dispatch } => {
+            if let Some(d) = dispatch {
+                emit_dispatch_copies(p, high, d, indent);
+            }
             emit_switch(p, high, st, val, cases, default, indent);
         }
         Region::Break => emit_simple(p, indent, "break;", None),
@@ -712,9 +740,16 @@ fn emit_region(p: &mut Printer, high: &HighFunc, st: &Structured, id: RegionId, 
             let line = p.line;
             let col_start = p.col;
             p.write("return");
-            if let Some(v) = p.ret_var {
+            // Значение возврата — переменная блока из выхода из SSA: блок —
+            // лист перед `Return` в `Seq`, иначе последний напечатанный лист.
+            // Без неё (сигнатура без возврата, дерево собрано руками) — как
+            // раньше, выражение региона.
+            let block = p.ret_blocks.get(&id).copied().or(p.cur_leaf);
+            if let Some(v) = block.and_then(|b| p.returns.get(&b)).copied() {
                 p.write(" ");
                 p.write(&var_c_name(&high.vars[v.index()]));
+            } else if block.is_some_and(|b| p.void_returns.contains(&b)) {
+                // Регистр возврата не пишется ни на одном пути: значения нет.
             } else if let Some(e) = val {
                 p.write(" ");
                 emit_expr(p, high, e);
@@ -822,67 +857,6 @@ fn emit_arm_labels(p: &mut Printer, arm: &SwitchArm, indent: u32) {
     }
 }
 
-fn emit_loop_entry_phis(p: &mut Printer, high: &HighFunc, indent: u32) {
-    let last = p.last_live.clone();
-    for v in &high.vars {
-        let VarOrigin::LiveOut { slot } = v.origin else { continue };
-        if is_sp_fp_var(v, &p.abi) {
-            continue;
-        }
-        if !p.used_vars.contains(&v.id) {
-            continue;
-        }
-        let Some(&src) = last.get(&slot) else { continue };
-        if src == v.id {
-            continue;
-        }
-        p.indent(indent);
-        p.write(&var_c_name(v));
-        p.write(" = ");
-        p.write(&var_c_name(&high.vars[src.index()]));
-        p.write(";\n");
-    }
-}
-
-fn emit_leaf_phis(p: &mut Printer, high: &HighFunc, block: &HighBlock, indent: u32) {
-    let mut last: HashMap<u64, VarId> = HashMap::new();
-    for stmt in &block.stmts {
-        if let Stmt::Assign { dst, src, .. } = stmt {
-            let v = &high.vars[dst.index()];
-            if is_sp_fp_var(v, &p.abi) || expr_is_sp_fp(high, *src, &p.abi) {
-                continue;
-            }
-            if let VarOrigin::LiveOut { slot } = v.origin {
-                last.insert(slot, *dst);
-            }
-        }
-    }
-    if last.is_empty() {
-        return;
-    }
-    for v in &high.vars {
-        let VarOrigin::LiveOut { slot } = v.origin else { continue };
-        if is_sp_fp_var(v, &p.abi) {
-            continue;
-        }
-        if !p.used_vars.contains(&v.id) {
-            continue;
-        }
-        let Some(&src) = last.get(&slot) else { continue };
-        if src == v.id {
-            continue;
-        }
-        p.indent(indent);
-        p.write(&var_c_name(v));
-        p.write(" = ");
-        p.write(&var_c_name(&high.vars[src.index()]));
-        p.write(";\n");
-    }
-    for (slot, src) in last {
-        p.last_live.insert(slot, src);
-    }
-}
-
 fn emit_labels(p: &mut Printer, st: &Structured, id: RegionId, indent: u32) {
     // Обратная карта меток — один раз на функцию: раньше каждый регион
     // перебирал все метки (DEC-14).
@@ -911,60 +885,10 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
     let Some(block) = high.block(bid) else {
         return;
     };
+    p.cur_leaf = Some(bid);
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Assign { dst, src, addr } => {
-                let var = &high.vars[dst.index()];
-                if is_sp_fp_var(var, &p.abi) || expr_is_sp_fp(high, *src, &p.abi) {
-                    continue;
-                }
-                let src_alt = if matches!(var.origin, VarOrigin::LiveOut { slot } if slot == p.abi.ret_int.offset)
-                {
-                    match high.expr(*src) {
-                        ExprKind::Var(_)
-                        | ExprKind::Op {
-                            code:
-                                OpCode::Copy
-                                | OpCode::IntZExt
-                                | OpCode::IntSExt
-                                | OpCode::SubPiece
-                                | OpCode::Piece,
-                            ..
-                        } => inner_var(high, *src).and_then(|id| {
-                            if p.last_src.contains_key(&id) {
-                                return None;
-                            }
-                            match high.vars[id.index()].origin {
-                                VarOrigin::LiveOut { slot } => p.last_live.get(&slot).copied(),
-                                _ => None,
-                            }
-                        }),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let VarOrigin::LiveOut { slot } = var.origin {
-                    p.last_live.insert(slot, *dst);
-                    if slot == p.abi.ret_int.offset {
-                        p.ret_var = Some(*dst);
-                    }
-                }
-                p.last_src.insert(*dst, *src);
-                p.indent(indent);
-                let line = p.line;
-                let col_start = p.col;
-                p.write(&var_c_name(var));
-                p.write(" = ");
-                if let Some(alt) = src_alt {
-                    p.write(&var_c_name(&high.vars[alt.index()]));
-                } else {
-                    emit_expr(p, high, *src);
-                }
-                p.write(";");
-                p.push_span(line, col_start, vec![*addr], Some(*src));
-                p.write("\n");
-            }
+            Stmt::Assign { dst, src, addr } => emit_assign(p, high, *dst, *src, *addr, indent),
             Stmt::Store { addr, val, size, class, addr_insn, .. } => {
                 if expr_is_sp_fp(high, *val, &p.abi) {
                     continue;
@@ -1029,9 +953,51 @@ fn emit_leaf(p: &mut Printer, high: &HighFunc, bid: BlockId, indent: u32) {
             Stmt::Branch { .. } | Stmt::Return { .. } => {}
         }
     }
-    if p.loop_body.is_some() {
-        emit_leaf_phis(p, high, block, indent);
+}
+
+/// Блок таблицы `switch` сам не печатается (адрес таблицы образа — не C).
+/// Копии выхода из SSA в нём (вход φ рук — значение, определённое здесь)
+/// печатаются перед `switch` вместе с присваиваниями блока, которые эти
+/// копии читают: блок исполняется ровно перед рукой.
+fn emit_dispatch_copies(p: &mut Printer, high: &HighFunc, d: BlockId, indent: u32) {
+    let Some(block) = high.block(d) else { return };
+    let mut needed: HashSet<VarId> = HashSet::new();
+    let mut keep = vec![false; block.stmts.len()];
+    for (i, s) in block.stmts.iter().enumerate().rev() {
+        let Stmt::Assign { dst, src, .. } = s else { continue };
+        let copy = matches!(high.expr(*src), ExprKind::Var(_));
+        if !copy && !needed.contains(dst) {
+            continue;
+        }
+        keep[i] = true;
+        let mut used = HashSet::new();
+        mark_expr_print_vars(high, *src, &p.abi, &mut used);
+        needed.extend(used);
     }
+    for (i, s) in block.stmts.iter().enumerate() {
+        if let (true, Stmt::Assign { dst, src, addr }) = (keep[i], s) {
+            emit_assign(p, high, *dst, *src, *addr, indent);
+        }
+    }
+}
+
+/// `dst = src;`. Присваивания SP/FP (и значения из них) не печатаются:
+/// кадр печатается именами слотов.
+fn emit_assign(p: &mut Printer, high: &HighFunc, dst: VarId, src: ExprId, addr: u64, indent: u32) {
+    let var = &high.vars[dst.index()];
+    if is_sp_fp_var(var, &p.abi) || expr_is_sp_fp(high, src, &p.abi) {
+        return;
+    }
+    p.last_src.insert(dst, src);
+    p.indent(indent);
+    let line = p.line;
+    let col_start = p.col;
+    p.write(&var_c_name(var));
+    p.write(" = ");
+    emit_expr(p, high, src);
+    p.write(";");
+    p.push_span(line, col_start, vec![addr], Some(src));
+    p.write("\n");
 }
 
 /// Предел вложенности печати выражения: печать рекурсивна по дереву, а
@@ -1416,23 +1382,6 @@ fn is_sp_fp_id(high: &HighFunc, id: VarId, abi: &Abi) -> bool {
 /// не должна вешать печать.
 const MAX_CHAIN: usize = 4096;
 
-fn inner_var(high: &HighFunc, id: ExprId) -> Option<VarId> {
-    let mut e = id;
-    for _ in 0..MAX_CHAIN {
-        e = match high.expr(e) {
-            ExprKind::Var(v) => return Some(*v),
-            ExprKind::Op { code: OpCode::Piece, args, .. } => *args.get(1).or(args.first())?,
-            ExprKind::Op {
-                code: OpCode::Copy | OpCode::IntZExt | OpCode::IntSExt | OpCode::SubPiece,
-                args,
-                ..
-            } => *args.first()?,
-            _ => return None,
-        };
-    }
-    None
-}
-
 fn as_const(high: &HighFunc, id: ExprId) -> Option<u64> {
     let mut e = id;
     for _ in 0..MAX_CHAIN {
@@ -1603,7 +1552,16 @@ fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<
                     mark_expr_print_vars(high, e, abi, &mut used);
                 }
             }
-            Region::Switch { val, .. } => mark_expr_print_vars(high, val, abi, &mut used),
+            Region::Switch { val, dispatch, .. } => {
+                mark_expr_print_vars(high, val, abi, &mut used);
+                // Присваивания блока таблицы, которые печать может вывести
+                // перед `switch` ([`emit_dispatch_copies`]).
+                if let Some(b) = dispatch.and_then(|d| high.block(d)) {
+                    for s in b.stmts.iter().filter(|s| matches!(s, Stmt::Assign { .. })) {
+                        mark_stmt_print_vars(high, s, abi, &mut used);
+                    }
+                }
+            }
             Region::Return { val: Some(e) } => mark_expr_print_vars(high, e, abi, &mut used),
             Region::Leaf(bid) => {
                 if let Some(b) = high.block(bid) {
@@ -1626,14 +1584,19 @@ fn reachable_print_vars(high: &HighFunc, st: &Structured, abi: &Abi) -> HashSet<
 fn mark_stmt_print_vars(high: &HighFunc, s: &Stmt, abi: &Abi, used: &mut HashSet<VarId>) {
     match s {
         Stmt::Assign { dst, src, .. } => {
-            // Assign на SP/FP (или из них) печать пропускает — dst не объявляем,
-            // если имя больше нигде не живёт. SP/FP в деревьях — mark_expr.
+            // Assign на SP/FP (или из них) печать пропускает целиком — ни dst,
+            // ни переменные источника (`v4 = rsp - 24`) не объявляем, если
+            // имя больше нигде не живёт. SP/FP в деревьях — mark_expr.
             if !(is_sp_fp_id(high, *dst, abi) || expr_is_sp_fp(high, *src, abi)) {
                 used.insert(*dst);
+                mark_expr_print_vars(high, *src, abi, used);
             }
-            mark_expr_print_vars(high, *src, abi, used);
         }
         Stmt::Store { addr, val, class, .. } => {
+            // Запись значения из SP/FP печать тоже пропускает.
+            if expr_is_sp_fp(high, *val, abi) {
+                return;
+            }
             if frame_slot(high, *addr, *class, abi).is_none() {
                 mark_expr_print_vars(high, *addr, abi, used);
             }
@@ -1656,6 +1619,12 @@ fn mark_stmt_print_vars(high: &HighFunc, s: &Stmt, abi: &Abi, used: &mut HashSet
     }
 }
 
+/// Переменные, которые печать выведет в тексте выражения `id` — ровно по
+/// правилам [`emit_piece`] и [`emit_subpiece`]: у `piece` печатается только
+/// младшая половина; на 32 битах `subpiece` старше слова — произведение
+/// (`__vect_umulh` по операндам) или знаковое расширение, иначе `0`. Лишняя
+/// отметка — объявление без чтения (без `= 0` оно видно); недостающая —
+/// C2065, поэтому правила те же, что у печати.
 fn mark_expr_print_vars(high: &HighFunc, id: ExprId, abi: &Abi, used: &mut HashSet<VarId>) {
     let mut stack = vec![id];
     let mut seen = HashSet::new();
@@ -1667,6 +1636,30 @@ fn mark_expr_print_vars(high: &HighFunc, id: ExprId, abi: &Abi, used: &mut HashS
             ExprKind::Const { .. } => {}
             ExprKind::Var(v) => {
                 used.insert(v);
+            }
+            ExprKind::Op { code: OpCode::Piece, ref args, .. } => {
+                stack.extend(args.get(1).or(args.first()).copied());
+            }
+            ExprKind::Op { code: OpCode::SubPiece, ref args, .. }
+                if abi.bits == 32
+                    && args
+                        .get(1)
+                        .and_then(|&k| as_const(high, k))
+                        .is_some_and(|b| b.saturating_mul(8) >= 32) =>
+            {
+                // Произведение через переменную печать берёт из последнего
+                // присваивания этой переменной — его операнды отмечены там.
+                if let Some(&a) = args.first() {
+                    match high.expr(a) {
+                        ExprKind::Op { code: OpCode::IntMult, args: m, .. } => {
+                            stack.extend(m.iter().copied());
+                        }
+                        ExprKind::Op { code: OpCode::IntSExt, args: m, .. } => {
+                            stack.extend(m.first().copied());
+                        }
+                        _ => {}
+                    }
+                }
             }
             ExprKind::Op { ref args, .. } => stack.extend(args.iter().copied()),
             ExprKind::Load { addr, class, .. } => {
@@ -1781,9 +1774,17 @@ struct Printer<'a> {
     line: u32,
     col: u32,
     abi: Abi,
-    ret_var: Option<VarId>,
-    loop_body: Option<RegionId>,
-    last_live: HashMap<u64, VarId>,
+    /// Последний напечатанный лист — блок для `Return`, если он не стоит
+    /// прямо за листом в `Seq`.
+    cur_leaf: Option<BlockId>,
+    /// Значение возврата блока с `Return` ([`out_of_ssa::OutOfSsa::returns`]).
+    returns: rustc_hash::FxHashMap<BlockId, VarId>,
+    /// `Return`-регион → блок листа перед ним.
+    ret_blocks: rustc_hash::FxHashMap<RegionId, BlockId>,
+    /// Блоки, чей `Return` значения не несёт ([`out_of_ssa::OutOfSsa::void_returns`]).
+    void_returns: rustc_hash::FxHashSet<BlockId>,
+    /// Заглушка выражения уже названа диагностикой.
+    elided_noted: bool,
     last_src: HashMap<VarId, ExprId>,
     emitted_labels: HashSet<u32>,
     used_vars: HashSet<VarId>,
@@ -1812,7 +1813,8 @@ impl<'a> Printer<'a> {
     /// диагностика на функцию — текст неполон, `done` снимается.
     fn elide_expr(&mut self) {
         self.write("0 /* выражение за пределом печати */");
-        if self.diagnostics.is_empty() {
+        if !self.elided_noted {
+            self.elided_noted = true;
             self.diagnostics.push(Diagnostic {
                 kind: DiagnosticKind::BudgetExhausted,
                 addr: self.func_addr,
@@ -1835,9 +1837,11 @@ impl<'a> Printer<'a> {
             line: 1,
             col: 1,
             abi,
-            ret_var: None,
-            loop_body: None,
-            last_live: HashMap::new(),
+            cur_leaf: None,
+            returns: rustc_hash::FxHashMap::default(),
+            ret_blocks: rustc_hash::FxHashMap::default(),
+            void_returns: rustc_hash::FxHashSet::default(),
+            elided_noted: false,
             last_src: HashMap::new(),
             emitted_labels: HashSet::new(),
             used_vars: HashSet::new(),

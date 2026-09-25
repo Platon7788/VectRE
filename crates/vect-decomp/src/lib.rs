@@ -27,6 +27,7 @@ pub mod high;
 mod high_eval;
 mod high_simplify;
 mod infer;
+pub mod out_of_ssa;
 pub mod signature;
 pub mod structure;
 mod structure_build;
