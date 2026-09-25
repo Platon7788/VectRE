@@ -111,7 +111,11 @@ fn report_panic(info: &PanicHookInfo<'_>) {
     let path = write_panic_file(&body);
     push_ring_line(&payload, path.as_ref());
 
-    #[cfg(all(windows, not(debug_assertions)))]
+    // Тестовая сборка окна не показывает: хук ставят тесты `install`, и
+    // тест, который нарочно паникует в задаче (`project_writer`
+    // `a_panicking_task_does_not_kill_the_writer`), под `--release` открывал
+    // «VectRE crashed» и держал прогон до клика. Файл и кольцо — как всегда.
+    #[cfg(all(windows, not(debug_assertions), not(test)))]
     if !is_caught() {
         show_windows_box(&payload, path.as_ref());
     }
@@ -159,7 +163,7 @@ fn push_ring_line(payload: &str, path: Option<&PathBuf>) {
     });
 }
 
-#[cfg(all(windows, not(debug_assertions)))]
+#[cfg(all(windows, not(debug_assertions), not(test)))]
 fn show_windows_box(payload: &str, path: Option<&PathBuf>) {
     let mut msg = format!("VectRE crashed.\n\n{payload}\n");
     if let Some(p) = path {
