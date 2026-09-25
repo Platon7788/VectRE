@@ -41,7 +41,7 @@ use egui_vtable::{Align, ColumnDef, Selection, TableConfig, TableState, virtual_
 use egui_vtree::{NodeId, TreeArena, TreeConfig, TreeState, virtual_tree};
 use vect_theme::Tokens;
 
-pub(crate) use exec::Reply;
+pub(crate) use exec::{Claim, is_hub_tag};
 use exec::{Exec, Next};
 pub(crate) use model::same_path;
 pub(crate) use model::{Action, Effect, FreeEntry};
@@ -63,6 +63,10 @@ pub(crate) const WIDTH: f32 = 1040.0;
 const LIST_H: f32 = 360.0;
 /// Сдвиг указателя, после которого нажатие на строке — перетаскивание.
 const DRAG_START: f32 = 6.0;
+
+/// Сколько списков семплов проектов читается разом, пока фильтр ищет по
+/// всем проектам.
+const FILTER_PEEKS: usize = 4;
 
 const DLG_OPEN: &str = "hub.open_project";
 const DLG_ADD_TO_PROJECT: &str = "hub.add_to_project";
@@ -396,7 +400,7 @@ impl ProjectModalState {
     pub fn exec_next(&mut self) -> Option<ExecNext> {
         let exec = self.exec.as_mut()?;
         Some(match exec.next() {
-            Next::Send(action) => ExecNext::Send(action),
+            Next::Send { tag, action } => ExecNext::Send { tag, action },
             Next::Effects(effects) => ExecNext::Effects(effects),
             Next::Wait => ExecNext::Wait,
             Next::Done => {
@@ -411,18 +415,34 @@ impl ProjectModalState {
         })
     }
 
-    /// Предложить ответ писателя исполнителю. `Some(эффекты)` — ответ наш.
-    pub fn exec_reply(&mut self, reply: Reply<'_>) -> Option<Vec<Effect>> {
-        self.exec.as_mut()?.reply(reply)
+    /// Итог задания с меткой `tag` (см. [`exec`]). `Some` — это шаг в
+    /// полёте: его действие, успех и эффекты.
+    pub fn exec_reply(&mut self, tag: u64, outcome: Result<(), &str>) -> Option<Claim> {
+        self.exec.as_mut()?.reply(tag, outcome)
     }
 
-    /// Шаг в полёте — удаление образа из проекта `project`?
+    /// Поиск по всем проектам ещё читает их списки: `(прочитано, всего)`.
     #[must_use]
-    pub fn inflight_remove_project(&self) -> Option<&Path> {
-        match self.exec.as_ref()?.inflight()? {
-            Action::Remove { project, .. } => Some(project),
-            _ => None,
+    pub fn filter_progress(&self) -> Option<(usize, usize)> {
+        if self.filter.trim().is_empty() {
+            return None;
         }
+        let total = self.projects.len();
+        let done = self
+            .projects
+            .iter()
+            .filter(|p| {
+                matches!(self.peeks.get(*p), Some(SamplesPeek::Ready(_) | SamplesPeek::Failed(_)))
+            })
+            .count();
+        (done < total).then_some((done, total))
+    }
+
+    /// Тесты: метка шага в полёте.
+    #[cfg(test)]
+    #[must_use]
+    pub fn inflight_tag(&self) -> Option<u64> {
+        self.exec.as_ref()?.inflight_tag()
     }
 
     /// Эффекты на реестр свободных; остальные возвращаются App.
@@ -498,7 +518,7 @@ impl ProjectModalState {
 /// Шаг исполнения для App.
 #[derive(Debug)]
 pub enum ExecNext {
-    Send(Action),
+    Send { tag: u64, action: Action },
     Effects(Vec<Effect>),
     Wait,
     Done { focus: Option<Focus>, errors: Vec<String> },
@@ -751,6 +771,24 @@ fn prepare(
     );
     for p in to_peek {
         state.want_peek(&p);
+    }
+    // Фильтр ищет по семплам *всех* проектов: непрочитанные читаются в
+    // фоне — писателем `.vectre` (единственный владелец файлов проектов,
+    // UI-C-2), не больше `FILTER_PEEKS` разом, чтобы запись пользователя
+    // не ждала за сотней чтений. Дерево раскрывает предков совпадений само.
+    if !state.filter.trim().is_empty() {
+        let in_flight = state.peeks.values().filter(|p| matches!(p, SamplesPeek::Loading)).count()
+            + state.peek_wanted.len();
+        let unread: Vec<PathBuf> = state
+            .projects
+            .iter()
+            .filter(|p| !state.peeks.contains_key(*p) && !state.peek_wanted.contains(p))
+            .take(FILTER_PEEKS.saturating_sub(in_flight))
+            .cloned()
+            .collect();
+        for p in unread {
+            state.want_peek(&p);
+        }
     }
     for p in state.projects.clone() {
         state.prober.want(ctx, &p, false);
@@ -2025,6 +2063,15 @@ fn status_line(ui: &mut Ui, tokens: &Tokens, locale: Locale, state: &ProjectModa
             ui.add(egui::Label::new(RichText::new(&status.text).size(12.0).color(color)).wrap());
             return;
         }
+        if let Some((done, total)) = state.filter_progress() {
+            ui.add(egui::Spinner::new().size(12.0));
+            let text = locale
+                .t(Key::HubFilterLoading)
+                .replace("{done}", &done.to_string())
+                .replace("{total}", &total.to_string());
+            ui.label(RichText::new(text).size(11.5).color(tokens.ink_dim.to_color32()));
+            return;
+        }
         let n = state.tree.selection_len() + state.free_state.selection_len();
         let mut text = locale.t(Key::HubHint).to_owned();
         if n > 1 {
@@ -2174,6 +2221,50 @@ mod tests {
         assert!(matches!(state.confirm, Some(Confirm::Discard)));
         state.on_closed();
         assert_eq!(state.pending(), 0);
+    }
+
+    #[test]
+    fn a_filter_reads_every_project_a_few_at_a_time_and_finds_collapsed_matches() {
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let mut settings = Settings::default();
+        settings.application.projects_dir =
+            std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
+        let path = |i: usize| PathBuf::from(format!("C:/p/P{i}.vectre"));
+        settings.application.recent_projects =
+            (0..10).map(|i| path(i).display().to_string()).collect();
+        let view = ViewState::new();
+        let unlocked = HashSet::new();
+        let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+        let mut state = ProjectModalState::default();
+        let _ = frame(&ctx, &mut state, &env);
+        assert!(state.peek_wanted.is_empty(), "collapsed projects are not read without a filter");
+
+        state.filter = "needle".into();
+        state.tree.set_filter("needle");
+        let _ = frame(&ctx, &mut state, &env);
+        assert_eq!(state.peek_wanted.len(), FILTER_PEEKS, "a few at a time");
+        let first = state.take_peek_wanted();
+        let _ = frame(&ctx, &mut state, &env);
+        assert!(state.peek_wanted.is_empty(), "no more while the first batch is in flight");
+
+        let tab = |id, name: &str| {
+            ImageTab::from_path_with_hash(
+                id,
+                &PathBuf::from(format!("C:/bin/{name}")),
+                vect_project::ImageKind::Pe,
+                [1; 32],
+            )
+        };
+        state.set_peek(first[0].clone(), SamplesPeek::Ready(vec![tab(1, "needle.dll")]));
+        state.set_peek(first[1].clone(), SamplesPeek::Ready(vec![tab(1, "other.dll")]));
+        let _ = frame(&ctx, &mut state, &env);
+        assert_eq!(state.peek_wanted.len(), 2, "answered reads make room for the next");
+        assert_eq!(state.filter_progress(), Some((2, 10)));
+        // The match sits in a collapsed project; the filtered tree shows it
+        // with its project.
+        let cols = tree_columns(Locale::Ru);
+        assert_eq!(state.tree.filtered_len(&state.arena, &cols), 2);
     }
 
     #[test]

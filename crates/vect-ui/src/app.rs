@@ -798,15 +798,15 @@ impl App {
         }
     }
 
-    /// Шаги плана хаба: по одному действию писателю `.vectre`; ответы
-    /// забирает [`Self::hub_claim`] из обработки сообщений воркера.
+    /// Шаги плана хаба: по одному действию писателю `.vectre`, каждое со
+    /// своей меткой; ответ с этой меткой разбирает [`Self::on_hub_reply`].
     fn drive_hub(&mut self) {
         loop {
             match self.project_modal.exec_next() {
                 None | Some(ExecNext::Wait) => return,
                 Some(ExecNext::Effects(effects)) => self.apply_hub_effects(effects),
-                Some(ExecNext::Send(action)) => {
-                    self.send_hub_action(action);
+                Some(ExecNext::Send { tag, action }) => {
+                    self.send_hub_action(tag, action);
                     return;
                 }
                 Some(ExecNext::Done { focus, errors }) => {
@@ -823,8 +823,10 @@ impl App {
         }
     }
 
-    fn send_hub_action(&mut self, action: project_hub::Action) {
-        match action {
+    /// Действие шага — писателю с меткой шага вместо эпохи вкладки:
+    /// писатель вернёт её с ответом (см. `project_hub::exec`).
+    fn send_hub_action(&mut self, tag: u64, action: project_hub::Action) {
+        let job = match action {
             project_hub::Action::File(op) => {
                 if let ProjectFileOp::Delete(path) = &op
                     && self.view.project_path().is_some_and(|c| project_hub::same_path(c, path))
@@ -834,23 +836,74 @@ impl App {
                     self.dirty_tabs.clear();
                     self.close_workspace_project();
                 }
-                self.send_job(Job::ProjectFile { op });
+                Job::ProjectFile { op }
             }
-            project_hub::Action::Add { project, path } => self.queue_add_image(project, path),
+            project_hub::Action::Add { project, path } => Job::AddImage { project, path },
             project_hub::Action::Remove { project, image_id } => {
-                self.send_job(Job::RemoveImage { project, image_id });
+                Job::RemoveImage { project, image_id }
             }
+        };
+        self.worker.send_tagged(tag, job);
+    }
+
+    /// Ответ воркера с его меткой: метка шага хаба — [`Self::on_hub_reply`],
+    /// остальное — обычный разбор.
+    fn handle_tagged(&mut self, epoch: u64, msg: Msg) {
+        if project_hub::is_hub_tag(epoch) {
+            self.on_hub_reply(epoch, msg);
+        } else {
+            self.handle_msg(msg);
         }
     }
 
-    /// Ответ писателя — шагу плана хаба? Тогда его эффекты применены.
-    fn hub_claim(&mut self, reply: project_hub::Reply<'_>) -> bool {
-        match self.project_modal.exec_reply(reply) {
-            Some(effects) => {
-                self.apply_hub_effects(effects);
-                true
+    /// Итог задания шага хаба — по метке, без догадок: успех / ошибка
+    /// именно этого шага. Ошибка — в строку состояния хаба, не тостом.
+    fn on_hub_reply(&mut self, tag: u64, msg: Msg) {
+        let outcome: Result<(), &str> = match &msg {
+            Msg::ProjectFileDone { result, .. } => {
+                result.as_ref().map(|_| ()).map_err(String::as_str)
             }
-            None => false,
+            Msg::AddedImage { .. } | Msg::RemovedImage { .. } => Ok(()),
+            Msg::OpenFailed { err } => Err(err.as_str()),
+            // Ход задания (Progress), тост паники — как у любого задания.
+            _ => {
+                self.handle_msg(msg);
+                return;
+            }
+        };
+        let claim = self.project_modal.exec_reply(tag, outcome);
+        match msg {
+            Msg::ProjectFileDone { op, result } => {
+                if result.is_ok() {
+                    self.on_project_file_done(op, result);
+                }
+            }
+            Msg::AddedImage { .. } | Msg::OpenFailed { .. } => {
+                self.analysis.finish();
+                self.project_modal.forget_peeks();
+            }
+            Msg::RemovedImage { image_id } => {
+                self.analysis.finish();
+                // Id образа — нумерация *его* проекта: вкладку закрываем,
+                // только если это проект рабочей области.
+                let here = claim.as_ref().is_some_and(|c| match &c.action {
+                    project_hub::Action::Remove { project, .. } => self
+                        .view
+                        .project_path()
+                        .is_some_and(|cur| project_hub::same_path(cur, project)),
+                    _ => false,
+                });
+                if here {
+                    self.drop_removed_image(image_id);
+                } else {
+                    self.project_modal.forget_peeks();
+                }
+            }
+            _ => {}
+        }
+        match claim {
+            Some(claim) => self.apply_hub_effects(claim.effects),
+            None => tracing::debug!(tag, "stale hub step reply ignored"),
         }
     }
 
@@ -900,16 +953,21 @@ impl App {
         }
     }
 
+    /// UI-V-1 / UI-X-2: образ ушёл из проекта рабочей области — вкладка,
+    /// все кэши и проектные аннотации (overlay, комментарии) вместе с ним.
+    fn drop_removed_image(&mut self, image_id: u64) {
+        self.view.remove_image_tab(image_id);
+        self.view.drop_image_annotations(image_id);
+        self.forget_image(image_id);
+        self.project_modal.forget_peeks();
+        self.invalidate_search();
+    }
+
     /// Итог файловой операции над `.vectre` (создание, переименование,
     /// удаление) — выполнена писателем проекта, не UI-потоком.
     fn on_project_file_done(&mut self, op: ProjectFileOp, result: Result<(), String>) {
-        let reply = result.as_ref().map(|_| ()).map_err(String::as_str);
-        let claimed = self.hub_claim(project_hub::Reply::File(&op, reply));
         if let Err(err) = result {
-            // Ошибку шага хаба показывает сам хаб (строка состояния).
-            if !claimed {
-                self.toasts.push_error(err);
-            }
+            self.toasts.push_error(err);
             return;
         }
         match op {
@@ -3227,31 +3285,31 @@ impl App {
                 tracing::debug!(epoch, "worker reply of a forgotten tab epoch dropped");
                 continue;
             }
-            batch.push(msg);
+            batch.push((epoch, msg));
         }
         if batch.is_empty() {
             return;
         }
         use std::collections::HashMap;
         let mut progress: HashMap<crate::analysis::AnalysisTask, usize> = HashMap::new();
-        for (i, msg) in batch.iter().enumerate() {
+        for (i, (_, msg)) in batch.iter().enumerate() {
             if let Msg::Progress { task, .. } = msg {
                 progress.insert(*task, i);
             }
         }
         let mut skip = std::collections::HashSet::new();
-        for (i, msg) in batch.iter().enumerate() {
+        for (i, (_, msg)) in batch.iter().enumerate() {
             if let Msg::Progress { task, .. } = msg
                 && progress.get(task).copied() != Some(i)
             {
                 skip.insert(i);
             }
         }
-        for (i, msg) in batch.into_iter().enumerate() {
+        for (i, (epoch, msg)) in batch.into_iter().enumerate() {
             if skip.contains(&i) {
                 continue;
             }
-            self.handle_msg(msg);
+            self.handle_tagged(epoch, msg);
         }
     }
 
@@ -3423,7 +3481,6 @@ impl App {
                 }
             }
             Msg::AddedImage { image } => {
-                let _ = self.hub_claim(project_hub::Reply::Added(&image.path));
                 self.analysis.finish();
                 self.error = None;
                 tracing::info!(
@@ -3435,37 +3492,12 @@ impl App {
                 self.project_modal.forget_peeks();
             }
             Msg::RemovedImage { image_id } => {
-                // Шаг хаба убрал образ из *другого* проекта: id — чужой
-                // нумерации, вкладки рабочей области он не касается.
-                let hub_project =
-                    self.project_modal.inflight_remove_project().map(Path::to_path_buf);
-                let claimed = self.hub_claim(project_hub::Reply::Removed(image_id));
                 self.analysis.finish();
                 self.error = None;
-                let elsewhere = claimed
-                    && hub_project.is_some_and(|p| {
-                        !self.view.project_path().is_some_and(|c| project_hub::same_path(c, &p))
-                    });
-                if elsewhere {
-                    self.project_modal.forget_peeks();
-                    return;
-                }
-                // UI-V-1 / UI-X-2: образ ушёл из проекта — вкладка, все кэши
-                // и проектные аннотации (overlay, комментарии) вместе с ним.
-                self.view.remove_image_tab(image_id);
-                self.view.drop_image_annotations(image_id);
-                self.forget_image(image_id);
-                self.project_modal.forget_peeks();
-                self.invalidate_search();
+                self.drop_removed_image(image_id);
             }
             Msg::OpenFailed { err } => {
                 self.analysis.finish();
-                // Неудачный шаг хаба (добавить / убрать образ) — ошибка в
-                // строке состояния хаба, не тост.
-                if self.hub_claim(project_hub::Reply::Failed(&err)) {
-                    tracing::warn!(%err, "hub step failed");
-                    return;
-                }
                 tracing::error!(%err, "open failed");
                 self.toasts.push_error(err);
                 self.error = None;
@@ -5889,7 +5921,8 @@ mod tests {
         app.project_modal.exec_for_test(vec![(remove_other, false)]);
         app.drive_hub();
         assert!(app.project_modal.is_busy());
-        app.handle_msg(Msg::RemovedImage { image_id: 1 });
+        let tag = app.project_modal.inflight_tag().expect("a step in flight");
+        app.handle_tagged(tag, Msg::RemovedImage { image_id: 1 });
         assert!(has_tab(&app), "image #1 of another project is not the open tab #1");
         app.drive_hub();
         assert!(!app.project_open, "all steps done — the hub closes");
@@ -5899,12 +5932,18 @@ mod tests {
         let remove_cur = project_hub::Action::Remove { project: cur.clone(), image_id: 1 };
         app.project_modal.exec_for_test(vec![(add, false), (remove_cur, true)]);
         app.drive_hub();
-        app.handle_msg(Msg::OpenFailed { err: "not a PE".into() });
+        let tag = app.project_modal.inflight_tag().expect("the add in flight");
+        // Someone else's failure (a scratch open, tab epoch 0) arriving
+        // meanwhile is not this step's: it toasts, the step still waits.
+        app.handle_tagged(0, Msg::OpenFailed { err: "other.exe: not a PE".into() });
+        assert!(app.project_modal.is_busy(), "the untagged failure is not the hub's");
+        assert_eq!(app.toasts.len(), 1);
+        app.handle_tagged(tag, Msg::OpenFailed { err: "not a PE".into() });
         app.drive_hub();
         assert!(!app.project_modal.is_busy(), "the gated removal is skipped");
         assert!(has_tab(&app), "the sample stays in its project");
         assert!(app.project_open, "an error keeps the hub open");
-        assert!(app.toasts.is_empty(), "the error is shown by the hub, not as a toast");
+        assert_eq!(app.toasts.len(), 1, "the step's error is shown by the hub, not as a toast");
     }
 
     #[test]

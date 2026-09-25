@@ -212,6 +212,7 @@ pub enum Key {
     HubCancel,
     HubFreeSamples,
     HubFilterHint,
+    HubFilterLoading,
     HubColName,
     HubColFormat,
     HubColHash,
@@ -582,6 +583,7 @@ impl Key {
         Self::HubCancel,
         Self::HubFreeSamples,
         Self::HubFilterHint,
+        Self::HubFilterLoading,
         Self::HubColName,
         Self::HubColFormat,
         Self::HubColHash,
@@ -966,6 +968,10 @@ impl Key {
             Self::HubCancel => ("Отмена", "Cancel"),
             Self::HubFreeSamples => ("Свободные семплы", "Free samples"),
             Self::HubFilterHint => ("Фильтр: имя, путь, хэш…", "Filter: name, path, hash…"),
+            Self::HubFilterLoading => (
+                "Поиск по всем проектам: прочитано {done} из {total}",
+                "Searching all projects: {done} of {total} read",
+            ),
             Self::HubColName => ("Имя", "Name"),
             Self::HubColFormat => ("Формат", "Format"),
             Self::HubColHash => ("Хэш", "Hash"),
@@ -1375,7 +1381,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 326);
+        assert_eq!(Key::ALL.len(), 327);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
