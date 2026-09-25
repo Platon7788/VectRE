@@ -235,9 +235,8 @@ const DEMANGLE_MAX: usize = 1024;
 
 /// Имя MSVC / Itanium / Rust в читаемом виде (`.?AVCClientSocket@@` →
 /// `class CClientSocket`, `?f@@YAXH@Z` → `void __cdecl f(int)`) — через
-/// демангеры rdex (их ограничения глубины и стека) через единственный
-/// разрешённый обход фасада [`vect_image::rdex_gap`] (просьба R18).
-/// `None` — не имя или демангер отказал.
+/// демангер rdex `rdex::facts::any` (его ограничения длины, глубины и
+/// стека; в фасаде с блока 10, R18). `None` — не имя или демангер отказал.
 pub fn demangle(name: &str) -> Option<String> {
     if name.len() > DEMANGLE_MAX {
         return None;
@@ -249,7 +248,7 @@ pub fn demangle(name: &str) -> Option<String> {
     if !mangled {
         return None;
     }
-    vect_image::rdex_gap::demangle(name).filter(|d| !d.is_empty() && d != name)
+    rdex::facts::any(name).ok().map(|d| d.name).filter(|d| !d.is_empty() && d != name)
 }
 
 #[cfg(test)]

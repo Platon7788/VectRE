@@ -20,12 +20,11 @@
 // него, и пин 8 останавливал весь workspace. Блок 9 опубликован
 // (`refs/facts/published` = d06115e, 2026-09-25).
 // 10 (FACADE3, additive) и 11 (breaking: `demangle::Demangled`
-// `#[non_exhaustive]` — мы его не строим и не разбираем, `rdex_gap` читает
-// `.name`): нашему коду править нечего. Подняты с локального `main` remu64
-// (da122f5) до публикации — path-dep уже собирается против него; если
-// блоки 10–11 перепишут до `refs/facts/published` — сверить заново.
-// Переход `rdex_gap` на `rdex::facts::demangle` (R18 закрыт блоком 10) —
-// отдельный шаг, не этот пин.
+// `#[non_exhaustive]` — мы его не строим и не разбираем, `vect_db::demangle`
+// читает `.name`): нашему коду править нечего. Подняты с локального `main`
+// remu64 (da122f5) до публикации — path-dep уже собирается против него;
+// если блоки 10–11 перепишут до `refs/facts/published` — сверить заново.
+// Блок 10 закрыл R18 (демангл в фасаде): переходник `rdex_gap` удалён.
 const _: () = assert!(rdex::facts::FACTS_VERSION == 11);
 
 mod cancel;
@@ -34,7 +33,6 @@ mod exports;
 mod imports;
 mod minidump;
 mod pe;
-pub mod rdex_gap;
 mod relocs;
 mod seeds;
 
