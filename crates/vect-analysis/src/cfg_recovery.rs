@@ -127,6 +127,7 @@ pub(crate) fn recover_cfg_and_insns(
                 let d = dis.decode_insn(bytes, addr);
                 insns.insert(addr, d);
                 if insns.len().is_multiple_of(STOP_CHECK_EVERY) && stop() {
+                    drop_elsewhere((insns, seen, leaders, tables, queue, jmps));
                     return None;
                 }
                 if image_base.is_none()
@@ -223,10 +224,19 @@ pub(crate) fn recover_cfg_and_insns(
     // Дуги накапливаются по адресам и проставляются после, когда все блоки уже
     // получили идентификаторы.
     let mut edges: Vec<(u64, u64)> = Vec::new();
+    // Отмена опрашивается и здесь: блок линейного кода в миллионы
+    // инструкций нарезается секундами, и без опроса отмена ждала бы конца.
+    let mut cut = 0usize;
+    let mut cancelled = false;
 
-    for &start in &sorted {
+    'blocks: for &start in &sorted {
         let mut addr = start;
         let end = loop {
+            cut += 1;
+            if cut.is_multiple_of(STOP_CHECK_EVERY) && stop() {
+                cancelled = true;
+                break 'blocks;
+            }
             let Some(insn) = insns.get(&addr).copied() else {
                 break addr;
             };
@@ -286,6 +296,10 @@ pub(crate) fn recover_cfg_and_insns(
 
         id_of.insert(start, builder.add_block(start, end));
     }
+    if cancelled {
+        drop_elsewhere((insns, seen, leaders, tables, sorted, builder, id_of, edges));
+        return None;
+    }
 
     for (from, to) in edges {
         if let (Some(&f), Some(&t)) = (id_of.get(&from), id_of.get(&to)) {
@@ -295,6 +309,17 @@ pub(crate) fn recover_cfg_and_insns(
 
     drop((seen, leaders, tables, sorted, id_of));
     Some((builder.build(), insns))
+}
+
+/// Освободить промежуточные структуры прерванного спуска на отдельном
+/// потоке. Карта инструкций и множества растут с пройденным: на десятках
+/// миллионов инструкций их освобождение — сотни миллисекунд, и отмена,
+/// которая должна быть мгновенной, ждала бы их на потоке пула. Отменённый
+/// ответ никому не нужен — пусть его память освобождает кто-то другой.
+fn drop_elsewhere<T: Send + 'static>(garbage: T) {
+    // Поток не создался (исчерпаны ресурсы) — замыкание с грузом
+    // освобождается здесь же: медленнее, но верно.
+    let _ = std::thread::Builder::new().name("cfg-drop".into()).spawn(move || drop(garbage));
 }
 
 /// Вызов, после которого поток не продолжается: блок кончается на нём.
@@ -391,4 +416,69 @@ fn window(code: &dyn CodeSource, addr: u64, limit: Option<u64>, max_len: usize) 
     // У последней инструкции образа полных 15 байт может не быть — сужаем окно,
     // пока что-то не отдастся.
     (1..=want).rev().find_map(|n| code.bytes_at(addr, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Линейный код: `n` раз `nop`, затем `ret`.
+    struct Sled(Vec<u8>);
+
+    const BASE: u64 = 0x40_0000;
+
+    impl CodeSource for Sled {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            let off = usize::try_from(addr.checked_sub(BASE)?).ok()?;
+            self.0.get(off..off.checked_add(len)?)
+        }
+
+        fn is_executable(&self, addr: u64) -> bool {
+            addr >= BASE && addr < BASE + self.0.len() as u64
+        }
+    }
+
+    /// Сколько проходит от первого `true` у `stop` до возврата спуска, если
+    /// `stop` поднимается на `raise_at`-м опросе.
+    fn cancel_latency(code: &Sled, raise_at: usize) -> Duration {
+        let dis = Disassembler::new(32).expect("x86");
+        let polls = Cell::new(0usize);
+        let raised: Cell<Option<Instant>> = Cell::new(None);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            if polls.get() >= raise_at {
+                if raised.get().is_none() {
+                    raised.set(Some(Instant::now()));
+                }
+                return true;
+            }
+            false
+        };
+        let out = recover_cfg_until(code, &dis, BASE, None, &AllReturn, &stop);
+        let done = Instant::now();
+        assert!(out.is_none(), "raised at poll {raise_at} of {}", polls.get());
+        done - raised.get().expect("stop was raised")
+    }
+
+    /// Задержка отмены не зависит от того, сколько спуск успел пройти: и в
+    /// начале первого прохода, и в конце второго (нарезка блоков, где
+    /// раньше опроса не было) ответ — почти сразу; память пройденного
+    /// освобождается не на этом потоке.
+    #[test]
+    fn cancellation_latency_does_not_grow_with_progress() {
+        const N: usize = 2_000_000;
+        let mut bytes = vec![0x90u8; N];
+        bytes.push(0xC3);
+        let code = Sled(bytes);
+        let polls_per_pass = N / STOP_CHECK_EVERY;
+        let early = cancel_latency(&code, 2);
+        let late_pass1 = cancel_latency(&code, polls_per_pass - 1);
+        let late_pass2 = cancel_latency(&code, 2 * polls_per_pass - 2);
+        for (what, d) in [("early", early), ("end of pass 1", late_pass1), ("pass 2", late_pass2)] {
+            assert!(d < Duration::from_millis(50), "{what}: cancel took {d:?}");
+        }
+    }
 }
