@@ -21,6 +21,7 @@ mod exports;
 mod imports;
 mod minidump;
 mod pe;
+pub mod rdex_gap;
 mod relocs;
 mod seeds;
 

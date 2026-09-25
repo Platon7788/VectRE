@@ -263,6 +263,71 @@ pub fn layout_near(db: &dyn Db, img: ImageInput, addr: u64) -> Option<&LayoutIte
     Some(module_layout(db, img, ModuleBase::new(db, base)))
 }
 
+/// Ссылки полей-RVA модуля с базой `m` (x64): поля структур RTTI —
+/// `pTypeDescriptor`/`pClassDescriptor`/`pSelf` у COL, `pBaseClassArray` у
+/// CHD, элементы BCA, `pTypeDescriptor`/`pClassDescriptor` у BCD — и у PE
+/// поле `UnwindInfoAddress` записей `.pdata`. Начало и конец функции в
+/// `.pdata` — не ссылки на данные: это код (функции у него свои `CODE
+/// XREF`), а метка данных на начале фрагмента превратила бы его в `db`.
+/// [`DataRefKind::Rva`], `from` — поле. Цель — адрес внутри секций. У x86
+/// поля RTTI — абсолютные адреса с релокациями ([`data_pointer_refs`]).
+/// Ссылки внутри модуля — поэтому по модулю, как [`module_layout`].
+#[salsa::tracked(returns(ref))]
+pub fn module_rva_refs<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>) -> DataRefs {
+    let image = img.parsed(db);
+    if image.bits() != 64 {
+        return DataRefs::default();
+    }
+    let base = m.base(db);
+    let index = section_index(db, img);
+    let rd = |at: u64| {
+        image.bytes_at(at, 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+    };
+    let mut refs = Vec::new();
+    let mut field = |from: u64| {
+        if let Some(rva) = rd(from).filter(|&r| r != 0) {
+            let to = base.saturating_add(rva);
+            if section_at(index, to).is_some() {
+                refs.push(DataRef { to, from, kind: DataRefKind::Rva, size: 4 });
+            }
+        }
+    };
+    for item in module_layout(db, img, m).all() {
+        let at = item.start;
+        match item.kind {
+            LayoutKind::CompleteObjectLocator => {
+                [12, 16, 20].into_iter().for_each(|o| field(at + o))
+            }
+            LayoutKind::ClassHierarchyDescriptor => field(at + 12),
+            LayoutKind::BaseClassDescriptor => [0, 24].into_iter().for_each(|o| field(at + o)),
+            LayoutKind::BaseClassArray => {
+                let end = item.end.unwrap_or(at + 4);
+                (at..end).step_by(4).for_each(&mut field);
+            }
+            _ => {}
+        }
+    }
+    if image.modules().len() == 1 && base == image.base() {
+        for s in image.sections().iter().filter(|s| s.name == ".pdata") {
+            for at in (s.start..s.end.saturating_sub(11)).step_by(12) {
+                if rd(at) == Some(0) && rd(at + 4) == Some(0) {
+                    break;
+                }
+                if rd(at + 8).is_some_and(|u| u & 1 == 0) {
+                    field(at + 8);
+                }
+            }
+        }
+    }
+    DataRefs::from_refs(refs)
+}
+
+/// [`module_rva_refs`] модуля, которому принадлежит `addr`.
+pub fn rva_refs_near(db: &dyn Db, img: ImageInput, addr: u64) -> Option<&DataRefs> {
+    let base = module_base_of(img.parsed(db), addr)?;
+    Some(module_rva_refs(db, img, ModuleBase::new(db, base)))
+}
+
 /// База модуля, содержащего `addr`.
 pub fn module_base_of(image: &vect_image::Image, addr: u64) -> Option<u64> {
     image

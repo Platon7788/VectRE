@@ -57,6 +57,8 @@ pub(crate) struct DataIndex<'a> {
     /// Ссылки данных на данные по релокациям (`vect_db::data_pointer_refs`)
     /// — факт о байтах, есть и до discovery.
     pub ptr_refs: &'a DataRefs,
+    /// Поля-RVA x64 модуля чанка (`vect_db::rva_refs_near`: RTTI, `.pdata`).
+    pub rva_refs: Option<&'a DataRefs>,
     /// Слоты-указатели по релокациям (`vect_db::pointer_relocations`), по
     /// возрастанию.
     pub relocs: &'a [u64],
@@ -145,13 +147,15 @@ impl DataIndex<'_> {
 
     /// Ссылается ли на адрес код или слот данных.
     fn referenced(&self, addr: u64) -> bool {
-        self.ptr_refs.is_target(addr) || self.refs.is_some_and(|r| r.is_target(addr))
+        self.ptr_refs.is_target(addr)
+            || self.refs.is_some_and(|r| r.is_target(addr))
+            || self.rva_refs.is_some_and(|r| r.is_target(addr))
     }
 
     /// Ссылки на ровно этот адрес — кода и данных, по адресу источника.
     pub fn refs_to(&self, addr: u64) -> Vec<DataRef> {
         let mut out: Vec<DataRef> = self.ptr_refs.to(addr).to_vec();
-        if let Some(r) = self.refs {
+        for r in [self.refs, self.rva_refs].into_iter().flatten() {
             out.extend_from_slice(r.to(addr));
         }
         out.sort_by_key(|r| (r.from, r.kind));
@@ -211,12 +215,11 @@ impl DataIndex<'_> {
 
     /// Ближайшая цель ссылки (кода или данных) в `(after, before)`.
     pub fn next_ref_target(&self, after: u64, before: u64) -> Option<u64> {
-        let a = self.refs.and_then(|r| r.next_target(after, before));
-        let b = self.ptr_refs.next_target(after, before);
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.refs, Some(self.ptr_refs), self.rva_refs]
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.next_target(after, before))
+            .min()
     }
 
     /// Слот-указатель по релокации.
@@ -414,7 +417,7 @@ impl DataIndex<'_> {
         for (i, r) in refs.iter().take(shown).enumerate() {
             let dir = if r.from < addr { '\u{2191}' } else { '\u{2193}' };
             let kind = match r.kind {
-                DataRefKind::Offset | DataRefKind::Pointer => 'o',
+                DataRefKind::Offset | DataRefKind::Pointer | DataRefKind::Rva => 'o',
                 DataRefKind::Access => 'r',
             };
             let mut line = if i == 0 { String::from("DATA XREF: ") } else { String::new() };
@@ -443,7 +446,7 @@ impl DataIndex<'_> {
     /// его имя (если слот сам назван) или `сегмент:адрес`, как у IDA.
     fn where_is(&self, r: &DataRef) -> String {
         let addr = r.from;
-        if r.kind == DataRefKind::Pointer {
+        if matches!(r.kind, DataRefKind::Pointer | DataRefKind::Rva) {
             if let Some(n) = self.item_label(addr) {
                 return n;
             }

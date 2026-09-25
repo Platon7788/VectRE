@@ -590,3 +590,42 @@ fn sections_of_a_dump_are_exactly_its_captured_regions_with_their_permissions() 
     assert_eq!(meta.guessed_protection.regions, regions.len(), "no memory-info stream here");
     assert!(meta.guessed_protection.no_info_stream);
 }
+
+/// Регион модуля дампа без `MemoryInfoListStream` (права угаданы: всё
+/// исполняемо) листинг режет по таблице секций модуля: `.text` — код,
+/// заголовки, `.pdata`, `.edata` — данные. Анализ (`sections`) не меняется.
+#[test]
+fn listing_sections_of_a_dump_module_follow_its_section_table() {
+    let pe_file = pe_fixture::x64()
+        .with_pdata(vec![pe_fixture::RuntimeFunction { begin_rva: 0x1000, end_rva: 0x1020 }])
+        .build();
+    let mapped = rdex::facts::PeImage::load(&pe_file).expect("fixture is a PE").image().to_vec();
+    let base = pe_fixture::PREFERRED_BASE_64;
+    let dump = minidump_with_mapped_bytes(
+        base,
+        &mapped,
+        base,
+        pe_fixture::SIZE_OF_IMAGE,
+        r"C:\mapped.exe",
+    );
+    let file = DumpFile::write(&dump);
+    let image = Image::open_path(&file.0).expect("rdex must accept this dump");
+    assert!(
+        image.sections().iter().all(|s| s.executable),
+        "no memory info stream: the dump guesses every range executable"
+    );
+    let pieces: Vec<(u64, u64, bool)> = image
+        .listing_sections()
+        .iter()
+        .map(|s| (s.start - base, s.end - base, s.executable))
+        .collect();
+    let text = u64::from(pe_fixture::TEXT_RVA);
+    let pdata = u64::from(pe_fixture::PDATA_RVA);
+    let edata = u64::from(pe_fixture::EDATA_RVA);
+    let end = u64::from(pe_fixture::SIZE_OF_IMAGE);
+    assert_eq!(
+        pieces,
+        vec![(0, text, false), (text, pdata, true), (pdata, edata, false), (edata, end, false)]
+    );
+    assert!(image.listing_sections().iter().all(|s| s.name == "mapped.exe"));
+}

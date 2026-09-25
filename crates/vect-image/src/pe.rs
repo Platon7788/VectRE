@@ -147,6 +147,37 @@ fn exec_ranges(sections: &[Section]) -> Vec<(u64, u64)> {
     out
 }
 
+/// Секция модуля дампа: `(начало, конец, исполняемая)`.
+type SectionSpan = (u64, u64, bool);
+
+/// Секции модуля дампа с базой `base` по его таблице секций в захваченной
+/// памяти: `(начало, конец, исполняемая)`. Заголовки проверяет rdex
+/// (`mapped_headers`); таблица — `SizeOfOptionalHeader` байт за
+/// опциональным заголовком, по 40 байт на секцию. `None` — заголовков нет
+/// или таблица не захвачена.
+fn module_section_spans(image: &Image, d: &DumpImage, base: u64) -> Option<Vec<SectionSpan>> {
+    let h = rdex::facts::mapped_headers(d.memory(), base).ok()?;
+    let opt = base.checked_add(u64::from(h.optional_header_rva))?;
+    let opt_size = image.bytes_at(opt.checked_sub(4)?, 2)?;
+    let opt_size = u64::from(u16::from_le_bytes([opt_size[0], opt_size[1]]));
+    let n = usize::from(h.section_count);
+    let table = image.bytes_at(opt.checked_add(opt_size)?, n.checked_mul(40)?)?;
+    let rd = |e: &[u8], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+    let mut spans: Vec<SectionSpan> = table
+        .as_chunks::<40>()
+        .0
+        .iter()
+        .filter_map(|e| {
+            let size = rd(e, 8).max(rd(e, 16));
+            let start = base.checked_add(u64::from(rd(e, 12)))?;
+            let end = start.checked_add(u64::from(size).next_multiple_of(0x1000))?;
+            (size != 0).then_some((start, end, rd(e, 36) & IMAGE_SCN_MEM_EXECUTE != 0))
+        })
+        .collect();
+    spans.sort_unstable();
+    Some(spans)
+}
+
 /// Сигнатура minidump: little-endian `MDMP`.
 const MINIDUMP_MAGIC: &[u8; 4] = b"MDMP";
 
@@ -502,6 +533,62 @@ impl Image {
 
     pub fn sections(&self) -> &[Section] {
         &self.sections
+    }
+
+    /// Секции для листинга и навигатора: у PE — [`Self::sections`]; у дампа
+    /// регион модуля режется по таблице секций модуля (его заголовки в
+    /// захваченной памяти), и исполняемость куска — по `Characteristics`
+    /// секции, а не по правам страниц: у дампа без `MemoryInfoListStream`
+    /// права угаданы (исполняемо всё), и `.rdata` модуля иначе читается
+    /// как код. Кусок региона внутри модуля, но вне его секций (заголовки,
+    /// зазоры), — данные; регион вне модулей — как есть. Анализ
+    /// (discovery, [`Self::is_executable`]) этим не пользуется. По
+    /// возрастанию адреса.
+    pub fn listing_sections(&self) -> Vec<Section> {
+        let Inner::Dump(d) = &self.inner else {
+            return self.sections.clone();
+        };
+        // Модули с прочитанной таблицей секций: (база, конец, [(начало,
+        // конец, исполняемая)]) по возрастанию базы.
+        let mut tables: Vec<(u64, u64, Vec<SectionSpan>)> = self
+            .modules
+            .iter()
+            .filter(|m| m.size > 0)
+            .filter_map(|m| {
+                let spans = module_section_spans(self, d, m.base)?;
+                Some((m.base, m.base.saturating_add(m.size), spans))
+            })
+            .collect();
+        tables.sort_by_key(|t| t.0);
+        let mut out = Vec::with_capacity(self.sections.len());
+        for s in &self.sections {
+            let i = tables.partition_point(|t| t.0 <= s.start);
+            let Some((_, me, spans)) = i.checked_sub(1).map(|i| &tables[i]) else {
+                out.push(s.clone());
+                continue;
+            };
+            if s.start >= *me {
+                out.push(s.clone());
+                continue;
+            }
+            // Режем [s.start, s.end) по границам секций модуля и его концу.
+            let mut at = s.start;
+            while at < s.end {
+                let (stop, exec) = if at >= *me {
+                    (s.end, s.executable)
+                } else if let Some(&(_, e, x)) = spans.iter().find(|x| x.0 <= at && at < x.1) {
+                    (e.min(s.end), x)
+                } else {
+                    let next = spans.iter().map(|x| x.0).filter(|&a| a > at).min().unwrap_or(*me);
+                    (next.min(*me).min(s.end), false)
+                };
+                let stop = stop.max(at + 1);
+                out.push(Section { name: s.name.clone(), start: at, end: stop, executable: exec });
+                at = stop;
+            }
+        }
+        out.sort_by_key(|s| s.start);
+        out
     }
 
     /// Модули: сам PE (один) или список из minidump.

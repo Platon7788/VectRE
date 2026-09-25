@@ -384,3 +384,17 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 `data_refs_test::relocated_slots_in_data_become_data_to_data_references`,
 `vect-ui` `chunk_build::tests::msvc_rtti_vftables_and_unwind_info_render_as_named_structures`
 — те же ответы после перехода на реэкспорт.
+
+## R18. Демангл в фасаде `rdex::facts` (2026-09-25)
+
+**Что.** Реэкспорт `demangle::{any, Demangled, DemangleError}` в
+`rdex::facts` (additive). R10 уже сделал `rdex::demangle` единственным
+деманглом обеих сторон, но в фасад он не вошёл.
+
+**Зачем.** Листинг VectRE деманглит имена RTTI и строк-имён
+(`.?AVFoo@@` → `class Foo`, `const Foo::`vftable'`), `vect_db::demangle`.
+До реэкспорта вызов идёт через единственный разрешённый обход фасада —
+`crates/vect-image/src/rdex_gap.rs`: ограда `rdex_facade_only` пропускает
+там путь мимо `rdex::facts` только в строке с номером поданной просьбы и не
+больше двух таких строк. С реэкспортом строка переходит на `rdex::facts`, а
+переходник пустеет.

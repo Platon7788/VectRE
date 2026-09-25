@@ -112,8 +112,10 @@ fn probe_minidump(
         // PE-спека ограничивает `.NumberOfSections` 16-битным полем, а на
         // практике сотни секций — редкость; полный список не создаёт
         // проблем.
+        // Регионы модулей — по их таблице секций (`Image::listing_sections`):
+        // навигатор и документ листинга видят те же куски, что воркер.
         sections: image
-            .sections()
+            .listing_sections()
             .iter()
             .map(|s| SectionInfo {
                 name: s.name.clone(),

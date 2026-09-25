@@ -2083,10 +2083,11 @@ fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
 
 /// Секции образа как их видит непрерывный листинг — по возрастанию начала
 /// (у дампа `Image::sections` держит модули впереди, а поиск секции по
-/// адресу везде двоичный).
+/// адресу везде двоичный); регионы модулей дампа — по таблице секций модуля
+/// (`Image::listing_sections`: права страниц дампа бывают угаданы).
 pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
     let mut out: Vec<DocSection> = image
-        .sections()
+        .listing_sections()
         .iter()
         .filter(|s| s.end > s.start)
         .map(|s| DocSection {
@@ -2218,6 +2219,7 @@ fn build_chunk(
         ptr_refs: vect_db::data_pointer_refs(&slot.db, slot.img),
         relocs: &vect_db::pointer_relocations(&slot.db, slot.img).sites,
         layout: vect_db::layout_near(&slot.db, slot.img, start),
+        rva_refs: vect_db::rva_refs_near(&slot.db, slot.img, start),
         unwind: vect_db::unwind_infos(&slot.db, slot.img),
         funcs,
         names,
@@ -2392,14 +2394,19 @@ fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xre
         sites_in(funcs[i], &mut to);
     }
     // Ссылки на адрес как на данные: инструкции (`push offset`, `mov
-    // eax,[g]`) и слоты данных (`dd offset g`).
-    let data =
-        [Some(data_refs(&slot.db, slot.img)), Some(vect_db::data_pointer_refs(&slot.db, slot.img))];
+    // eax,[g]`), слоты данных (`dd offset g`) и поля-RVA (`dd rva g`).
+    let data = [
+        Some(data_refs(&slot.db, slot.img)),
+        Some(vect_db::data_pointer_refs(&slot.db, slot.img)),
+        vect_db::rva_refs_near(&slot.db, slot.img, addr),
+    ];
     for r in data.into_iter().flatten().flat_map(|refs| refs.to(addr)) {
         let (kind, label) = match r.kind {
             vect_db::DataRefKind::Access => (XrefKind::Read, label_at(r.from)),
             vect_db::DataRefKind::Offset => (XrefKind::Offset, label_at(r.from)),
-            vect_db::DataRefKind::Pointer => (XrefKind::Offset, format!("{:X}", r.from)),
+            vect_db::DataRefKind::Pointer | vect_db::DataRefKind::Rva => {
+                (XrefKind::Offset, format!("{:X}", r.from))
+            }
         };
         to.push(Xref { addr: r.from, kind, label: label.into() });
     }

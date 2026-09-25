@@ -148,7 +148,8 @@ pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
 pub use layout_query::{
     LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, data_pointer_refs, layout_near,
-    module_base_of, module_layout, pointer_relocations, section_at, section_index, unwind_infos,
+    module_base_of, module_layout, module_rva_refs, pointer_relocations, rva_refs_near, section_at,
+    section_index, unwind_infos,
 };
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
 pub use names_query::{

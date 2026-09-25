@@ -1519,6 +1519,17 @@ mod tests {
         assert_eq!(comment(at(&lines, col, LineKind::Data)), "signature");
         let td = at(&lines, col + 12, LineKind::Data);
         assert!(code_text(td).starts_with("dd rva ??_R0"), "{}", code_text(td));
+        // Пункт 3: поле-RVA — ссылка: у дескриптора `DATA XREF` на это поле.
+        let target = td
+            .operands
+            .iter()
+            .find_map(|t| match t.link {
+                Some(egui_listing::LinkTarget::Address(a)) => Some(a),
+                _ => None,
+            })
+            .expect("the field links its target");
+        let xrefs = comments_at(&lines_of(target), target).join("\n");
+        assert!(xrefs.contains(&format!("{:X} ", col + 12)), "{xrefs}");
 
         let (td, _) = find(LayoutKind::TypeDescriptor);
         let lines = lines_of(td);
@@ -1532,6 +1543,8 @@ mod tests {
         let header = at(&lines, u, LineKind::BlockLabel);
         assert_eq!(code_text(header).split_whitespace().nth(1), Some("UNWIND_INFO"));
         assert!(comment(at(&lines, u, LineKind::Data)).starts_with("version 1"));
+        let xrefs = comments_at(&lines, u).join("\n");
+        assert!(xrefs.contains("DATA XREF: .pdata:"), "the .pdata entry refers to it: {xrefs}");
     }
 }
 

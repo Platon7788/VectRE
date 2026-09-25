@@ -30,6 +30,9 @@ pub enum DataRefKind {
     /// Слот данных держит адрес (`off_X dd offset aHello`): `from` — слот,
     /// не инструкция ([`crate::data_pointer_refs`]).
     Pointer,
+    /// Поле структуры держит 32-битный RVA от базы модуля (`dd rva …`: поля
+    /// RTTI x64, записи `.pdata`): `from` — поле ([`crate::module_rva_refs`]).
+    Rva,
 }
 
 /// Одна ссылка: куда, откуда, как и какой ширины доступ (`0` — не
@@ -232,8 +235,9 @@ const DEMANGLE_MAX: usize = 1024;
 
 /// Имя MSVC / Itanium / Rust в читаемом виде (`.?AVCClientSocket@@` →
 /// `class CClientSocket`, `?f@@YAXH@Z` → `void __cdecl f(int)`) — через
-/// демангеры rdex (их ограничения глубины и стека). `None` — не имя или
-/// демангер отказал.
+/// демангеры rdex (их ограничения глубины и стека) через единственный
+/// разрешённый обход фасада [`vect_image::rdex_gap`] (просьба R18).
+/// `None` — не имя или демангер отказал.
 pub fn demangle(name: &str) -> Option<String> {
     if name.len() > DEMANGLE_MAX {
         return None;
@@ -245,7 +249,7 @@ pub fn demangle(name: &str) -> Option<String> {
     if !mangled {
         return None;
     }
-    rdex::demangle::any(name).ok().map(|d| d.name).filter(|d| !d.is_empty() && d != name)
+    vect_image::rdex_gap::demangle(name).filter(|d| !d.is_empty() && d != name)
 }
 
 #[cfg(test)]
