@@ -10,10 +10,11 @@
 //! «lost copy» (φ жива после цикла, пока следующее значение уже посчитано),
 //! перенос нескольких значений через цикл и цикл из трёх копий.
 //!
-//! Красные до DQ-1 помечены `#[ignore = "DQ-2 red …"]` с причиной. Зелёные
-//! уже сейчас (`lost copy`, сумма, `luaS_hash@x86`) совпадают лишь потому,
-//! что вход φ с пути от начала функции равен нулю, а печать объявляет
-//! переменные `= 0`; они остаются регрессией.
+//! До DQ-1 красными были `luaO_ceillog2` (x64, x86), `luaS_hash@x64`, swap
+//! и цикл из трёх копий; `lost copy`, сумма и `luaS_hash@x86` совпадали лишь
+//! потому, что вход φ с пути от начала функции равен нулю, а печать
+//! объявляла переменные `= 0`. После DQ-1 зелёные все, плюс 64-битные
+//! варианты ловушек (настоящие копии, которые протяжка копий убирает).
 //!
 //! Харнесс — оракул 3 (`oracle3/mod.rs`): `decompile` → `cl /c /Od` → COFF →
 //! `remu64`, против той же функции образа в `remu64`. Сравнивается EAX.
@@ -132,7 +133,6 @@ fn hash_inputs() -> Vec<Args> {
 }
 
 #[test]
-#[ignore = "DQ-2 red until DQ-1: φ из входа в then-ветке не присвоена (v22), C ≠ образ на 2/5/100/256"]
 fn luao_ceillog2_x64_o2_recompiled_c_matches_the_image() {
     if no_cl(64) {
         return;
@@ -142,7 +142,6 @@ fn luao_ceillog2_x64_o2_recompiled_c_matches_the_image() {
 }
 
 #[test]
-#[ignore = "DQ-2 red until DQ-1: в then-ветке читаются неприсвоенные φ (v32/v40)"]
 fn luao_ceillog2_x86_o2_recompiled_c_matches_the_image() {
     if no_cl(32) {
         return;
@@ -152,7 +151,6 @@ fn luao_ceillog2_x86_o2_recompiled_c_matches_the_image() {
 }
 
 #[test]
-#[ignore = "DQ-2 red until DQ-1: счётчик-φ (l) не получает a1 на входе цикла, C падает"]
 fn luas_hash_x64_o2_recompiled_c_matches_the_image() {
     if no_cl(64) {
         return;
@@ -239,8 +237,57 @@ const ROTATE3: &[u8] = &[
     0xE9, 0x01, 0x75, 0xF0, 0x6B, 0xC0, 0x64, 0x6B, 0xD2, 0x0A, 0x01, 0xD0, 0x44, 0x01, 0xC0, 0xC3,
 ];
 
+/// 64-битные варианты: `mov r64, r64` — настоящие копии, протяжка копий их
+/// убирает, и φ ссылаются друг на друга напрямую (у 32-битных `mov` есть
+/// `zext`, и High сохраняет временную машины). Ловушки выхода из SSA — здесь.
+const SWAP64: &[u8] = &[
+    0xB8, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x02, 0x00, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x0E, 0x49, 0x89,
+    0xC0, 0x48, 0x89, 0xD0, 0x4C, 0x89, 0xC2, 0x83, 0xE9, 0x01, 0x75, 0xF2, 0xC1, 0xE0, 0x04, 0x01,
+    0xD0, 0xC3,
+];
+
+/// `xor eax, eax ; L: mov rdx, rax ; add rax, 1 ; cmp rax, rcx ; jb L ;
+/// mov rax, rdx ; ret`.
+const LOST_COPY64: &[u8] = &[
+    0x31, 0xC0, 0x48, 0x89, 0xC2, 0x48, 0x05, 0x01, 0x00, 0x00, 0x00, 0x48, 0x39, 0xC8, 0x72, 0xF2,
+    0x48, 0x89, 0xD0, 0xC3,
+];
+
+const ROTATE3_64: &[u8] = &[
+    0xB8, 0x01, 0x00, 0x00, 0x00, 0xBA, 0x02, 0x00, 0x00, 0x00, 0x41, 0xB8, 0x03, 0x00, 0x00, 0x00,
+    0x85, 0xC9, 0x74, 0x11, 0x49, 0x89, 0xC1, 0x48, 0x89, 0xD0, 0x4C, 0x89, 0xC2, 0x4D, 0x89, 0xC8,
+    0x83, 0xE9, 0x01, 0x75, 0xEF, 0x6B, 0xC0, 0x64, 0x6B, 0xD2, 0x0A, 0x01, 0xD0, 0x44, 0x01, 0xC0,
+    0xC3,
+];
+
 #[test]
-#[ignore = "DQ-2 red until DQ-1: swap-φ печатаются рассылкой «последнего значения слота»"]
+fn phi_swap_of_true_copies_recompiled_c_matches_the_machine_code() {
+    if no_cl(64) {
+        return;
+    }
+    let (pe, addr) = synthetic(SWAP64);
+    assert_recompiled_matches(&pe, addr, 64, &small_n(), "swap64");
+}
+
+#[test]
+fn lost_copy_of_true_copies_recompiled_c_matches_the_machine_code() {
+    if no_cl(64) {
+        return;
+    }
+    let (pe, addr) = synthetic(LOST_COPY64);
+    assert_recompiled_matches(&pe, addr, 64, &small_n(), "lost copy64");
+}
+
+#[test]
+fn rotation_of_true_copies_recompiled_c_matches_the_machine_code() {
+    if no_cl(64) {
+        return;
+    }
+    let (pe, addr) = synthetic(ROTATE3_64);
+    assert_recompiled_matches(&pe, addr, 64, &small_n(), "rotate3_64");
+}
+
+#[test]
 fn phi_swap_recompiled_c_matches_the_machine_code() {
     if no_cl(64) {
         return;
@@ -268,7 +315,6 @@ fn loop_carried_sum_recompiled_c_matches_the_machine_code() {
 }
 
 #[test]
-#[ignore = "DQ-2 red until DQ-1: параллельная копия с циклом длины 3"]
 fn copy_rotation_of_three_recompiled_c_matches_the_machine_code() {
     if no_cl(64) {
         return;

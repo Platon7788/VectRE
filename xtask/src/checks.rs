@@ -180,6 +180,8 @@ const GATES: &[Step] = &[
     step("oracle_mode32", &["test", "-p", "vect-lift", "--release", "--test", "oracle_mode32"]),
     step("structure_gate", &["test", "-p", "vect-db", "--release", "--test", "structure_gate"]),
     step("high_gate", &["test", "-p", "vect-db", "--release", "--test", "high_gate"]),
+    // O4-lite (DQ-1): модель напечатанного C после выхода из SSA против SSA.
+    step("out_of_ssa_gate", &["test", "-p", "vect-db", "--release", "--test", "out_of_ssa_gate"]),
     step("frame_gate", &["test", "-p", "vect-db", "--release", "--test", "frame_gate"]),
     step("signature_gate", &["test", "-p", "vect-db", "--release", "--test", "signature_gate"]),
     // Без MSVC ворота печатают «MSVC не найден» и выходят зелёными.

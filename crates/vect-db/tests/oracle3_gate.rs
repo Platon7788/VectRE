@@ -193,41 +193,25 @@ const LOOPS: &[&str] =
 const SWITCH: &[&str] = &["dense", "sparse", "fall", "ranges", "chained"];
 const GOTO: &[&str] = &["with_cleanup", "find_pair", "retry"];
 
-/// `fall` @ O1/O2: dest-тела пекут fall-through, но φ `r` не протянут
-/// (`v29|2`/`v33|4` → EAX=4, PE case 0 = 7). Od — золото 3=0.
-/// Dump `fall@switch-x64-O1.exe`.
-const SWITCH_FALL_OPT_WHY: &str =
-    "fall O1/O2: baked dests use stale φ (v29|2 → EAX=4) not chained r+=; Od is 3=0 gold";
+// `fall` @ O1/O2 был именным пропуском («dest-тела читают устаревшую φ»):
+// с выходом из SSA (DQ-1) — 3=0 на 32 состояниях, пропуска нет.
 
-/// x86 Od/O2 `ranges`: двухэтажная таблица (байт-индекс + dest). Руки 0..3 —
+/// x86 O2 `ranges`: двухэтажная таблица (байт-индекс + dest). Руки 0..3 —
 /// dest-таблица 1:1, не кластеры `0..3 → 1`; слоты ≥4 читают `.rdata` как код
-/// (`*(uint8_t*)(x+4198992)`, unmapped). Dump `ranges@switch-x86-Od.exe`.
-/// x86 O1 — 3=0.
-const SWITCH_X86_RANGES_WHY: &str = "ranges@switch-x86-Od/O2: two-level table; cases 0..3 are dest-table not clusters, slots>=4 load .rdata";
+/// (`*(uint8_t*)(x+4198992)`, unmapped). x86 O1 и (после DQ-1) Od — 3=0.
+const SWITCH_X86_RANGES_WHY: &str = "ranges@switch-x86-O2: two-level table; cases 0..3 are dest-table not clusters, slots>=4 load .rdata";
 
 /// G Task 3: C называет четыре цели, но это чужие функции; obj без их тел.
 const TRAP_INDIRECT_WHY: &str = "trap_indirect: C зовёт четыре цели; obj без их тел, 3 не гоняется";
 
-/// goto.c @ O1/O2: C компилируется, 3 не 0 (φ/лист vs PE). Od — золото 3=0.
-/// Безымянный skip — fail.
-const GOTO_OPT_WHY: &str =
-    "goto.c O1/O2: register-φ / opt-level leaf mismatch vs PE; Od is 3=0 gold";
+/// goto.c x64 O2 `find_pair`: `leave` без Const-адреса в High
+/// (`IndirectUnresolved`) — в C `__opaque_`, объект не исполним. Остальные
+/// goto.c O1/O2 были именным пропуском «register-φ vs PE»; с выходом из SSA
+/// (DQ-1) — 3=0 на 32 состояниях. Безымянный skip — fail.
+const GOTO_OPT_WHY: &str = "goto.c x64 O2 find_pair: IndirectUnresolved leave → __opaque_ in C";
 
 /// Именной leftover оракула 3 на `goto.c` O1/O2. Od сюда не входит.
-const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[
-    ("goto-x64-O1.exe", "with_cleanup", GOTO_OPT_WHY),
-    ("goto-x64-O1.exe", "find_pair", GOTO_OPT_WHY),
-    ("goto-x64-O1.exe", "retry", GOTO_OPT_WHY),
-    ("goto-x64-O2.exe", "with_cleanup", GOTO_OPT_WHY),
-    ("goto-x64-O2.exe", "find_pair", GOTO_OPT_WHY),
-    ("goto-x64-O2.exe", "retry", GOTO_OPT_WHY),
-    ("goto-x86-O1.exe", "with_cleanup", GOTO_OPT_WHY),
-    ("goto-x86-O1.exe", "find_pair", GOTO_OPT_WHY),
-    ("goto-x86-O1.exe", "retry", GOTO_OPT_WHY),
-    ("goto-x86-O2.exe", "with_cleanup", GOTO_OPT_WHY),
-    ("goto-x86-O2.exe", "find_pair", GOTO_OPT_WHY),
-    ("goto-x86-O2.exe", "retry", GOTO_OPT_WHY),
-];
+const NAMED_GOTO_OPT: &[(&str, &str, &str)] = &[("goto-x64-O2.exe", "find_pair", GOTO_OPT_WHY)];
 
 /// `done == false` на конструкторе — именной why. Безымянный — fail.
 const NAMED_DONE_FALSE: &[(&str, &str, &str)] =
@@ -381,13 +365,8 @@ fn bits_of(bin: &str) -> u32 {
 /// Именной skip оракула 3 (не 3=0). Безымянный — fail.
 fn named_oracle3_skip_3(bin: &str, func: &str) -> Option<&'static str> {
     let f = func.trim_start_matches('_');
-    if bin.starts_with("switch-") && SWITCH.contains(&f) {
-        if f == "fall" && !bin.contains("-Od") {
-            return Some(SWITCH_FALL_OPT_WHY);
-        }
-        if f == "ranges" && bin.contains("-x86-") && !bin.contains("-O1") {
-            return Some(SWITCH_X86_RANGES_WHY);
-        }
+    if bin.starts_with("switch-") && f == "ranges" && bin.contains("-x86-") && bin.contains("-O2") {
+        return Some(SWITCH_X86_RANGES_WHY);
     }
     if bin.starts_with("traps-") && f == "trap_indirect" {
         return Some(TRAP_INDIRECT_WHY);
@@ -485,7 +464,7 @@ fn oracle3_constructor(bin: &str, func: &str) -> (usize, usize, usize) {
 fn leftover_lists_are_copied_not_expanded() {
     assert_eq!(LEFTOVER_HIGH.len(), 11);
     assert_eq!(NAMED_2PP.len(), 4);
-    assert_eq!(NAMED_GOTO_OPT.len(), 12);
+    assert_eq!(NAMED_GOTO_OPT.len(), 1);
     assert!(NAMED_GOTO_OPT.iter().all(|(b, ..)| !b.contains("-Od")));
     assert!(NAMED_DONE_FALSE.iter().all(|(b, f, _)| named_oracle3_skip_3(b, f).is_some()));
 }
@@ -495,9 +474,7 @@ fn oracle3_skip_3_is_named_not_silent() {
     for bin in ctor_bins("switch", true) {
         for &func in SWITCH {
             let skip = named_oracle3_skip_3(&bin, func);
-            if func == "fall" && !bin.contains("-Od") {
-                assert_eq!(skip, Some(SWITCH_FALL_OPT_WHY), "{func}@{bin}");
-            } else if func == "ranges" && bin.contains("-x86-") && !bin.contains("-O1") {
+            if func == "ranges" && bin.contains("-x86-") && bin.contains("-O2") {
                 assert_eq!(skip, Some(SWITCH_X86_RANGES_WHY), "{func}@{bin}");
             } else {
                 assert_eq!(skip, None, "{func}@{bin}: не leftover");
@@ -507,10 +484,10 @@ fn oracle3_skip_3_is_named_not_silent() {
     for bin in ctor_bins("goto", true) {
         for &func in GOTO {
             let skip = named_oracle3_skip_3(&bin, func);
-            if bin.contains("-Od") {
-                assert_eq!(skip, None, "{func}@{bin}: Od не leftover");
-            } else {
+            if bin == "goto-x64-O2.exe" && func == "find_pair" {
                 assert_eq!(skip, Some(GOTO_OPT_WHY), "{func}@{bin}");
+            } else {
+                assert_eq!(skip, None, "{func}@{bin}: не leftover (DQ-1)");
             }
         }
     }
