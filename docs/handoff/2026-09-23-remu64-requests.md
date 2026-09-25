@@ -353,3 +353,34 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 **Проверка.** Корпус: свои образы под UPX и простым XOR/LZ-стабом с известным
 оригиналом — снимок после распаковки совпадает с оригиналом по секциям кода,
 импорты восстановлены полностью, OEP = точка входа оригинала.
+
+## R17. Релокации и восстановление типов в фасаде `rdex::facts` (2026-09-25)
+
+**Что.** Реэкспорт в `rdex::facts` (additive, новая версия фасада):
+1. `pe_relocations::{relocation_blocks_of, RelocationSource, RelocationBlock}`
+   и константы `IMAGE_REL_BASED_*` — обход цепочки base relocations по
+   байтам директории (не только по `PeImage`: у модуля дампа директория
+   читается из захваченных страниц).
+2. `rtti::{recover_types_typed, recover_types_from_memory_typed, PeRttiError}`
+   (и то, что их сигнатуры называют) — восстановление типов без сборки
+   всей карты функций.
+
+**Зачем.** Листинг VectRE (IDA-паритет, `quality-hardening`) показывает
+указатели в данных по релокациям (`dd offset unk_X` даже там, где цель ещё
+ничем не названа) и структуры RTTI/vftable именами rdex. Ограда
+`crates/vect-image/tests/rdex_facade_only.rs` не пускает пути мимо фасада,
+поэтому сейчас:
+- обход цепочки — временная копия правила загрузчика в
+  `vect-image/src/relocs.rs::pointer_sites` (блок `< 8` или длиннее остатка —
+  отказ, `(SizeOfBlock - 8) / 2` записей, потолок `1 << 20` блоков); с (1)
+  копия удаляется;
+- RTTI — через `FunctionMap::of_with_type_recovery` (`data()`: `??_7`,
+  `??_R0..4` с экстентами), то есть с полной сборкой карты функций модуля; у
+  дампа — `PeImage::from_mapped_memory` + та же карта, лениво по модулю
+  (замер: `Engine.dll` дампа 1,3 ГБ — 0,55–0,67 с, 9429 структур). С (2)
+  карта не строится ради одних типов.
+
+**Проверка.** `vect-image` `relocs::tests`, `vect-db`
+`data_refs_test::relocated_slots_in_data_become_data_to_data_references`,
+`vect-ui` `chunk_build::tests::msvc_rtti_vftables_and_unwind_info_render_as_named_structures`
+— те же ответы после перехода на реэкспорт.
