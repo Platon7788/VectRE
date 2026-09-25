@@ -125,6 +125,7 @@ mod decomp_query;
 mod facts_query;
 mod find;
 mod image_query;
+mod layout_query;
 mod listing_query;
 mod names_query;
 pub mod oracle;
@@ -145,6 +146,10 @@ pub use decomp_query::{
 pub use facts_query::function_map;
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
 pub use image_query::{FoundString, Import, MIN_LEN, StringKind, imports, strings};
+pub use layout_query::{
+    LayoutItem, LayoutItems, LayoutKind, ModuleBase, SectionSpan, data_pointer_refs, layout_near,
+    module_base_of, module_layout, pointer_relocations, section_at, section_index, unwind_infos,
+};
 pub use listing_query::{Insn, Listing, ListingBlock, listing};
 pub use names_query::{
     RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,

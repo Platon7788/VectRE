@@ -177,10 +177,19 @@ impl ListingDoc {
     /// Диапазон адресов чанка `key` внутри секций: `[start, end)` или `None`,
     /// если чанк не пересекает ни одну секцию.
     pub fn chunk_range(&self, key: u64) -> Option<(u64, u64)> {
+        Self::range_of_chunk(&self.sections, key)
+    }
+
+    /// [`Self::chunk_range`] над секциями, отсортированными по началу и не
+    /// пересекающимися, — без документа (воркер собирает чанк, не строя
+    /// индекс всех чанков образа). Двоичный поиск: у дампа секций 10^5.
+    pub fn range_of_chunk(sections: &[DocSection], key: u64) -> Option<(u64, u64)> {
         let hi = key.saturating_add(CHUNK);
+        // Концы отсортированных непересекающихся секций тоже по возрастанию.
+        let first = sections.partition_point(|s| s.end <= key);
         let mut lo_hit = None;
         let mut hi_hit = None;
-        for s in &self.sections {
+        for s in sections[first..].iter().take_while(|s| s.start < hi) {
             let a = s.start.max(key);
             let b = s.end.min(hi);
             if a < b {
@@ -234,7 +243,13 @@ impl ListingDoc {
     /// нового чанка от воркера. Возвращает `true`, если строка адреса нашлась
     /// в посчитанном чанке; иначе только бампит версию.
     pub fn patch_line_comment(&mut self, addr: u64, text: &str) -> bool {
-        let patched = self.chunks.get_mut(&Self::chunk_key(addr)).is_some_and(|chunk| {
+        // Строка элемента, нарисованного целиком прошлым чанком (строка за
+        // его концом), живёт там.
+        let key = self
+            .span_of_key(Self::chunk_key(addr))
+            .filter(|&si| self.overflow_line(si, addr).is_some())
+            .map_or(Self::chunk_key(addr), |si| self.index[si - 1].key);
+        let patched = self.chunks.get_mut(&key).is_some_and(|chunk| {
             let Some(i) = chunk.lines.iter().position(|l| {
                 l.address == Some(addr)
                     && matches!(
@@ -408,7 +423,27 @@ impl ListingDoc {
             let local = (local as usize).min(span.lines.saturating_sub(1) as usize);
             return Some(span.first_line + local);
         };
+        if let Some(line) = self.overflow_line(si, addr) {
+            return Some(line);
+        }
         Some(span.first_line + Self::local_line_of_addr(&chunk.lines, addr))
+    }
+
+    /// Адрес раньше первой строки своего (посчитанного) чанка: его покрыл
+    /// элемент, начатый в прошлом чанке и нарисованный там целиком (строка
+    /// за границей чанка, `chunk_build::lead_in`). Строка — та, что его
+    /// покрывает в прошлом чанке, если он посчитан.
+    fn overflow_line(&self, si: usize, addr: u64) -> Option<usize> {
+        let chunk = self.chunks.get(&self.index[si].key)?;
+        let first = chunk.lines.iter().find_map(|l| l.address)?;
+        if addr >= first {
+            return None;
+        }
+        let prev = self.index[si.checked_sub(1)?];
+        let lines = &self.chunks.get(&prev.key)?.lines;
+        let i = lines.partition_point(|l| l.address.unwrap_or(0) <= addr).checked_sub(1)?;
+        let a = lines[i].address?;
+        Some(prev.first_line + lines.partition_point(|l| l.address.unwrap_or(0) < a))
     }
 
     /// Строка адреса только в посчитанном чанке; для стрелок — метка блока
@@ -418,6 +453,9 @@ impl ListingDoc {
         let si = self.span_of_key(Self::chunk_key(addr))?;
         let span = self.index[si];
         let chunk = self.chunks.get(&span.key)?;
+        if let Some(line) = self.overflow_line(si, addr) {
+            return Some(line);
+        }
         let mut i = Self::local_line_of_addr(&chunk.lines, addr);
         while i + 1 < chunk.lines.len()
             && chunk.lines[i].address == Some(addr)

@@ -27,6 +27,9 @@ pub enum DataRefKind {
     Offset,
     /// Обращение к памяти по адресу: чтение, запись, `call [iat]`.
     Access,
+    /// Слот данных держит адрес (`off_X dd offset aHello`): `from` — слот,
+    /// не инструкция ([`crate::data_pointer_refs`]).
+    Pointer,
 }
 
 /// Одна ссылка: куда, откуда, как и какой ширины доступ (`0` — не
@@ -127,13 +130,23 @@ impl DataRefs {
     }
 }
 
-/// Свёртка [`function_data_refs`] по `functions`.
+/// Свёртка [`function_data_refs`] по `functions`; у образа без единой
+/// релокации — и слоты данных, указывающие на функции и строки
+/// ([`crate::layout_query::fallback_pointer_refs`]; с релокациями такие
+/// ссылки — [`crate::data_pointer_refs`], от discovery не зависящие).
 #[salsa::tracked(returns(ref))]
 pub fn data_refs(db: &dyn Db, img: ImageInput) -> DataRefs {
+    let funcs = functions(db, img);
     let mut refs = Vec::new();
-    for &f in functions(db, img) {
+    for &f in funcs {
         refs.extend_from_slice(function_data_refs(db, img, Function::new(db, f)));
     }
+    refs.extend(crate::layout_query::fallback_pointer_refs(
+        db,
+        img,
+        funcs,
+        crate::strings(db, img),
+    ));
     DataRefs::from_refs(refs)
 }
 

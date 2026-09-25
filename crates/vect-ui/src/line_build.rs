@@ -34,8 +34,9 @@ use crate::listing_doc::{ChunkArrow, DocSection};
 pub(crate) struct NameCtx<'a> {
     /// Имя по адресу начала функции (карта из `Functions` + overlay).
     pub names: &'a BTreeMap<u64, String>,
-    /// Секции образа: широкое hex-число, попадающее в секцию (`[rel
-    /// 140031100h]`, `mov rcx, 140031100h`), — ссылка по адресу, а не число.
+    /// Секции образа по возрастанию начала: широкое hex-число, попадающее
+    /// в секцию (`[rel 140031100h]`, `mov rcx, 140031100h`), — ссылка по
+    /// адресу, а не число.
     pub sections: &'a [DocSection],
     /// Отсортированный список стартов ВСЕХ функций образа. Прыжок на
     /// другую функцию, чьё имя пока `None`, оформляется как `sub_XXXX`
@@ -62,7 +63,7 @@ pub(crate) struct NameCtx<'a> {
 
 impl NameCtx<'_> {
     fn in_sections(&self, addr: u64) -> bool {
-        self.sections.iter().any(|s| (s.start..s.end).contains(&addr))
+        crate::data_items::section_in(self.sections, addr).is_some()
     }
 }
 
@@ -754,15 +755,122 @@ pub(crate) fn runtime_function_row(
 /// Метка базового блока `loc_XXXX:` перед инструкцией — целью перехода
 /// внутри функции (IDA-style: у `label_ref` есть строка-определение).
 /// Полосу блока открывает метка, а не инструкция за ней.
+#[cfg(test)]
 pub(crate) fn block_label(addr: u64, segment: &str) -> Line {
+    named_block_label(addr, &format!("loc_{addr:X}"), segment)
+}
+
+/// [`block_label`] с данным именем (пользовательское, `loc_X` цели ссылки
+/// на середину функции).
+pub(crate) fn named_block_label(addr: u64, name: &str, segment: &str) -> Line {
     let mut line = Line::default();
     LineBuilder::new(&mut line)
         .kind(LineKind::BlockLabel)
         .address(addr)
         .segment(segment)
         .block_start()
-        .block_label(&format!("loc_{addr:X}"), SymbolId(addr))
+        .block_label(name, SymbolId(addr))
         .punct(":");
+    line
+}
+
+/// Заголовок структуры данных: `??_R4Foo@@6B@ RTTICompleteObjectLocator`
+/// — имя (символ адреса, как у метки данных) и тип; поля — строками
+/// `dd`/`db` ниже. Вид — `BlockLabel`: переход на имя встаёт сюда, полоса
+/// блока открывается здесь.
+pub(crate) fn struct_header(
+    addr: u64,
+    name: &str,
+    type_name: &str,
+    segment: &str,
+    comment: Option<&str>,
+) -> Line {
+    let mut line = Line::default();
+    let mut b = LineBuilder::new(&mut line);
+    let pad = DATA_LABEL_WIDTH.saturating_sub(name.chars().count()).max(1);
+    b.kind(LineKind::BlockLabel)
+        .address(addr)
+        .segment(segment)
+        .block_start()
+        .label(name, SymbolId(addr))
+        .punct(&" ".repeat(pad))
+        .keyword(type_name);
+    if let Some(c) = comment {
+        b.comment(c);
+    }
+    drop(b);
+    line
+}
+
+/// Продолжение комментария строки на следующей строке с тем же адресом —
+/// в колонке комментариев, как у IDA (`; sub_X+10h ↑o`). Код-часть — один
+/// пробел: у строки без кода виджет ставит `;` в колонку 0.
+pub(crate) fn comment_continuation(addr: u64, segment: &str, text: &str) -> Line {
+    let mut line = Line::default();
+    LineBuilder::new(&mut line)
+        .kind(LineKind::Comment)
+        .address(addr)
+        .segment(segment)
+        .plain(" ")
+        .comment(text);
+    line
+}
+
+/// Поле структуры: `dd 1`/`db 5` с именем поля в комментарии.
+pub(crate) fn field_row(
+    addr: u64,
+    width: usize,
+    value: u64,
+    segment: &str,
+    bytes: &[u8],
+    field: &str,
+) -> Line {
+    value_row(addr, None, width, value, segment, bytes, Some(field))
+}
+
+/// Поле-ссылка структуры: `dd offset ??_R0…` (`rva` — `dd rva …` на x64)
+/// с именем поля в комментарии; цель без имени — голым адресом.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ref_field_row(
+    addr: u64,
+    rva: bool,
+    width: usize,
+    target_addr: u64,
+    target: Option<&crate::data_items::TargetName>,
+    segment: &str,
+    bytes: &[u8],
+    field: &str,
+) -> Line {
+    let fallback;
+    let target = match target {
+        Some(t) => t,
+        None => {
+            fallback = crate::data_items::TargetName::Data(hex_value(target_addr));
+            &fallback
+        }
+    };
+    pointer_like_row(
+        addr,
+        None,
+        directive_of(width),
+        if rva { "rva" } else { "offset" },
+        target_addr,
+        target,
+        segment,
+        bytes,
+        Some(field),
+    )
+}
+
+/// Чанк целиком занят элементом, начатым в прошлом чанке (длинная строка):
+/// строка-заглушка с адресом начала чанка, чтобы у чанка была строка.
+pub(crate) fn continued(addr: u64, segment: &str) -> Line {
+    let mut line = Line::default();
+    LineBuilder::new(&mut line)
+        .kind(LineKind::Comment)
+        .address(addr)
+        .segment(segment)
+        .comment("… continued from above");
     line
 }
 

@@ -577,6 +577,81 @@ impl Image {
         matches!(self.inner, Inner::Dump(_))
     }
 
+    /// Слоты-указатели **в данных** образа по base relocations
+    /// ([`crate::PointerRelocations`]): PE — его директория; дамп — каждого
+    /// модуля с захваченными заголовками и директорией. Слоты в исполняемых
+    /// секциях модуля (по его таблице секций, не по правам страниц: у дампа
+    /// без `MemoryInfoListStream` права угаданы и исполняемо всё) отброшены
+    /// — там релокации стоят внутри инструкций. Считается на каждый вызов
+    /// (у большого дампа — миллионы записей): кэш — у вызывающего
+    /// (`vect_db::pointer_relocations`).
+    pub fn pointer_relocations(&self) -> crate::PointerRelocations {
+        let mut out = crate::PointerRelocations::default();
+        let mut read = |base: u64, pe: &PeImage, what: &str| {
+            let dir = pe.data_directory(crate::relocs::DIR_BASERELOC);
+            let Some((rva, size)) = dir.filter(|&(rva, size)| rva != 0 && size != 0) else {
+                return;
+            };
+            let Some(bytes) =
+                pe.image().get(rva as usize..(rva as usize).saturating_add(size as usize))
+            else {
+                out.refused.push(format!(
+                    "{what}: relocation directory at RVA {rva:#x} ({size:#x} bytes) is not mapped"
+                ));
+                return;
+            };
+            let bits = if pe.is_64_bit() { 64 } else { 32 };
+            let mut sites = Vec::new();
+            if let Err(e) = crate::relocs::pointer_sites(base, bytes, bits, &mut sites) {
+                out.refused.push(format!("{what}: {e}"));
+            }
+            let code: Vec<(u64, u64)> = pe
+                .sections()
+                .iter()
+                .filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0)
+                .map(|s| {
+                    let start = base.saturating_add(u64::from(s.rva));
+                    (start, start.saturating_add(u64::from(s.mapped_size)))
+                })
+                .collect();
+            out.sites.extend(
+                sites.into_iter().filter(|&a| !code.iter().any(|r| (r.0..r.1).contains(&a))),
+            );
+        };
+        match &self.inner {
+            Inner::Pe(pe) => read(self.base(), pe, "image"),
+            Inner::Dump(d) => {
+                for m in &self.modules {
+                    // Страницы модуля как образ: таблица секций и
+                    // директория — по его заголовкам (rdex).
+                    let Ok(pe) = PeImage::from_mapped_memory(d.memory(), m.base) else { continue };
+                    read(m.base, &pe, &m.name);
+                }
+            }
+        }
+        out.sites.sort_unstable();
+        out.sites.dedup();
+        out
+    }
+
+    /// Карта функций rdex модуля с базой `module_base` вместе с его RTTI
+    /// (`FunctionMap::of_with_type_recovery`): её `data()` — vftable'ы
+    /// (`??_7`) и объекты RTTI (`??_R0`..`??_R4`) с экстентами. PE — сам
+    /// файл (база — его); дамп — модуль, прочитанный из захваченных
+    /// страниц (`PeImage::from_mapped_memory`). `None` — нет такого модуля
+    /// или rdex не принял его заголовки. Дорого (копия `SizeOfImage` у
+    /// дампа, скан секций): кэш — у вызывающего (`vect_db::module_rtti`).
+    pub fn module_type_map(&self, module_base: u64) -> Option<rdex::facts::FunctionMap> {
+        match &self.inner {
+            Inner::Pe(pe) => (module_base == self.base())
+                .then(|| rdex::facts::FunctionMap::of_with_type_recovery(pe)),
+            Inner::Dump(d) => {
+                let pe = PeImage::from_mapped_memory(d.memory(), module_base).ok()?;
+                Some(rdex::facts::FunctionMap::of_with_type_recovery(&pe))
+            }
+        }
+    }
+
     pub fn is_executable(&self, addr: u64) -> bool {
         // Последний диапазон, начинающийся не позже `addr`, — единственный
         // кандидат: диапазоны не пересекаются.

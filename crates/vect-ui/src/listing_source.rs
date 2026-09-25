@@ -24,6 +24,31 @@ pub(crate) struct Xrefs {
 /// Кэш перекрёстных ссылок образа по адресу.
 pub(crate) type XrefCache = BTreeMap<u64, Xrefs>;
 
+/// Имена данных образа, которые не выводятся из адреса: метки строк
+/// (`aHelloWorld`, `aHello_0`) и имена структур rdex (`??_7Foo@@6B@`) — для
+/// `Ctrl+G`. Автоимена с адресом (`dword_X`, `off_X`, `loc_X`) сюда не
+/// входят: их адрес — в самом имени. Считает воркер (`Job::DataNames`) из
+/// тех же запросов, что и листинг, — имя в строке и имя в `Ctrl+G` одно.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct DataNames {
+    /// По имени (точно, с регистром), для двоичного поиска.
+    by_name: Vec<(Box<str>, u64)>,
+}
+
+impl DataNames {
+    pub(crate) fn new(mut pairs: Vec<(Box<str>, u64)>) -> Self {
+        pairs.sort_unstable();
+        pairs.dedup_by(|a, b| a.0 == b.0);
+        Self { by_name: pairs }
+    }
+
+    /// Адрес имени.
+    pub(crate) fn lookup(&self, name: &str) -> Option<u64> {
+        let i = self.by_name.binary_search_by(|(n, _)| (**n).cmp(name)).ok()?;
+        Some(self.by_name[i].1)
+    }
+}
+
 /// Источник строк листинга одного образа на один кадр.
 pub(crate) struct DocSource<'a> {
     pub doc: &'a ListingDoc,
@@ -33,6 +58,8 @@ pub(crate) struct DocSource<'a> {
     pub progress: Option<(u64, u64)>,
     /// Ответы воркера на `Job::Xrefs` для этого образа.
     pub xrefs: &'a XrefCache,
+    /// Имена строк и структур для `Ctrl+G`; `None` — воркер ещё не ответил.
+    pub data_names: Option<&'a DataNames>,
 }
 
 impl DocSource<'_> {
@@ -41,12 +68,16 @@ impl DocSource<'_> {
         self.doc.sections().iter().any(|s| (s.start..s.end).contains(&addr)).then_some(addr)
     }
 
-    /// Имя функции (точно, с учётом регистра) или автоимя IDA с адресом —
-    /// `sub_`/`loc_` кода, `off_`/`unk_`/`dword_`/… данных, `asc_` строки
-    /// — по адресу внутри секций.
+    /// Имя функции (точно, с учётом регистра), метка строки или структуры
+    /// ([`DataNames`]) или автоимя IDA с адресом — `sub_`/`loc_` кода,
+    /// `off_`/`unk_`/`dword_`/… данных, `asc_` строки, `unwind_` — по адресу
+    /// внутри секций.
     fn symbol_addr(&self, name: &str) -> Option<u64> {
         if let Some(row) = self.functions.iter().find(|r| r.name == name) {
             return Some(row.addr);
+        }
+        if let Some(a) = self.data_names.and_then(|d| d.lookup(name)) {
+            return Some(a);
         }
         let hex = AUTO_NAME_PREFIXES.iter().find_map(|p| name.strip_prefix(p))?;
         u64::from_str_radix(hex, 16).ok().and_then(|a| self.in_sections(a))
@@ -54,9 +85,9 @@ impl DocSource<'_> {
 }
 
 /// Префиксы автоимён листинга, за которыми — адрес hex.
-const AUTO_NAME_PREFIXES: [&str; 12] = [
+const AUTO_NAME_PREFIXES: [&str; 13] = [
     "sub_", "loc_", "off_", "unk_", "byte_", "word_", "dword_", "qword_", "tbyte_", "xmmword_",
-    "ymmword_", "asc_",
+    "ymmword_", "asc_", "unwind_",
 ];
 
 /// Число из строки `Ctrl+G`: `0x…`, `…h`, голый hex.
@@ -210,7 +241,8 @@ mod tests {
     fn build_line_reproduces_the_stored_line_field_for_field() {
         let d = doc();
         let cache = BTreeMap::new();
-        let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+        let src =
+            DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache, data_names: None };
         let mut out = Line::default();
         // Мусор в скретче: builder чистит его сам.
         LineBuilder::new(&mut out).mnemonic("junk").register("rax");
@@ -241,7 +273,13 @@ mod tests {
     fn the_source_delegates_count_version_lookup_header_arrows_and_progress() {
         let d = doc();
         let cache = BTreeMap::new();
-        let src = DocSource { doc: &d, functions: &[], progress: Some((3, 10)), xrefs: &cache };
+        let src = DocSource {
+            doc: &d,
+            functions: &[],
+            progress: Some((3, 10)),
+            xrefs: &cache,
+            data_names: None,
+        };
         // 3 посчитанные строки + оценки несчитанных чанков `.text` и `.data`.
         // Обе секции фикстуры исполняемые — оценка обеих по калиброванной
         // средней инструкции (после первого чанка с байтами `[0xE8,4×?]`+
@@ -266,7 +304,13 @@ mod tests {
         let mut cache = BTreeMap::new();
         let mut out = vec![Xref { addr: 1, kind: XrefKind::Read, label: "stale".into() }];
         {
-            let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+            let src = DocSource {
+                doc: &d,
+                functions: &[],
+                progress: None,
+                xrefs: &cache,
+                data_names: None,
+            };
             src.xrefs_to(0x1_4000_1000, &mut out);
             assert!(out.is_empty(), "nothing cached: the panel opens empty and fills later");
             src.xrefs_from(0x1_4000_1000, &mut out);
@@ -283,7 +327,8 @@ mod tests {
                 }],
             },
         );
-        let src = DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache };
+        let src =
+            DocSource { doc: &d, functions: &[], progress: None, xrefs: &cache, data_names: None };
         src.xrefs_to(0x1_4000_1000, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -370,7 +415,13 @@ mod tests {
         let mut state = egui_listing::ListingState::new();
         state.goto_address(target);
         let frame = |d: &ListingDoc, state: &mut egui_listing::ListingState| {
-            let src = DocSource { doc: d, functions: &[], progress: None, xrefs: &cache };
+            let src = DocSource {
+                doc: d,
+                functions: &[],
+                progress: None,
+                xrefs: &cache,
+                data_names: None,
+            };
             let mut out = ctx.run_ui(input(), |ui| {
                 crate::listing_pane::show(ui, 1, 64, &src, state);
             });
@@ -420,7 +471,13 @@ mod tests {
         let d = doc();
         let functions = [row("main", 0x1_4000_1000), row("sub_140001040", 0x1_4000_1040)];
         let cache = BTreeMap::new();
-        let src = DocSource { doc: &d, functions: &functions, progress: None, xrefs: &cache };
+        let src = DocSource {
+            doc: &d,
+            functions: &functions,
+            progress: None,
+            xrefs: &cache,
+            data_names: None,
+        };
         assert_eq!(src.resolve_symbol("main"), Some(0x1_4000_1000));
         assert_eq!(src.resolve_symbol("main+0x10"), Some(0x1_4000_1010));
         assert_eq!(src.resolve_symbol("main+10"), Some(0x1_4000_1010), "offset is hex");

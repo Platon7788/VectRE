@@ -1,8 +1,9 @@
 //! Что лежит по адресу вне инструкций функций — для листинга: строки,
-//! указатели, слоты импортов, данные, на которые ссылается код, и имена
-//! для всего этого по правилам IDA (`aHelloWorld`, `off_X`, `dword_X`,
-//! `unk_X`), а также подсказки для комментариев инструкций (`; "text"`,
-//! класс RTTI).
+//! указатели, слоты импортов, данные, на которые ссылается код или другие
+//! данные, структуры RTTI и vftable'ы, `UNWIND_INFO`, и имена для всего
+//! этого по правилам IDA (`aHelloWorld`, `off_X`, `dword_X`, `unk_X`,
+//! `??_7Foo@@6B@`), а также подсказки для комментариев инструкций
+//! (`; "text"`, класс RTTI).
 //!
 //! Источник строк — тот же запрос `vect_db::strings`, что у окна «Поиск»
 //! и «Строки»: что нашёл поиск, то листинг и показывает. В исполняемых
@@ -13,12 +14,19 @@
 //! (инструкции CFG функций), всегда главнее: эти правила касаются только
 //! промежутков между инструкциями функций.
 //!
+//! **Имя адреса — функция глобальных фактов**, не того, какой чанк его
+//! рисует: операнд `offset unk_X` в одном чанке и строка `unk_X` в другом
+//! получают имя из одного и того же [`DataIndex::data_name`]. Всякий адрес,
+//! который называет ссылка (кода — `vect_db::data_refs`, данных —
+//! `vect_db::data_pointer_refs`), получает в своём чанке строку с этим
+//! именем (метка данных или `loc_X:` перед инструкцией).
+//!
 //! Здесь только модель — без egui и без salsa; строки листинга собирают
-//! `worker::build_chunk` и `line_build`.
+//! `chunk_build` и `line_build`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vect_db::{DataRefKind, DataRefs, FoundString, StringKind};
+use vect_db::{DataRef, DataRefKind, DataRefs, FoundString, LayoutItems, LayoutKind, StringKind};
 use vect_image::Image;
 
 use crate::listing_doc::DocSection;
@@ -28,12 +36,14 @@ use crate::listing_doc::DocSection;
 const EXEC_ASCII_MIN: usize = 8;
 /// Длина текста подсказки `; "…"` до обрезки.
 const HINT_MAX_CHARS: usize = 80;
-/// Сколько ссылок перечислять в `DATA XREF:` до «…».
-const XREF_SHOWN: usize = 2;
+/// Сколько ссылок `DATA XREF:` показывать строками (IDA: по строке на
+/// ссылку, у последней показанной — ` ...`, если есть ещё).
+pub(crate) const XREF_LINES: usize = 8;
 
 /// Всё, что листингу нужно знать о данных образа для одного чанка.
 pub(crate) struct DataIndex<'a> {
     pub image: &'a Image,
+    /// Секции по возрастанию начала (поиск — двоичный: у дампа их 10^5).
     pub sections: &'a [DocSection],
     /// `vect_db::strings`, по возрастанию адреса.
     pub strings: &'a [FoundString],
@@ -42,8 +52,18 @@ pub(crate) struct DataIndex<'a> {
     /// Слот IAT → `dll!name` (как `worker::import_labels`).
     pub imports: &'a BTreeMap<u64, String>,
     /// Ссылки кода на данные (`vect_db::data_refs`); `None` до конца
-    /// discovery — тогда и меток `dword_`/`off_` нет.
+    /// discovery — тогда и меток `dword_`/`off_` по коду нет.
     pub refs: Option<&'a DataRefs>,
+    /// Ссылки данных на данные по релокациям (`vect_db::data_pointer_refs`)
+    /// — факт о байтах, есть и до discovery.
+    pub ptr_refs: &'a DataRefs,
+    /// Слоты-указатели по релокациям (`vect_db::pointer_relocations`), по
+    /// возрастанию.
+    pub relocs: &'a [u64],
+    /// vftable'ы и структуры RTTI модуля чанка (`vect_db::layout_near`).
+    pub layout: Option<&'a LayoutItems>,
+    /// `UNWIND_INFO` x64 (`vect_db::unwind_infos`), по возрастанию.
+    pub unwind: &'a [u64],
     /// Функции (отсортированы) и их имена — для `DATA XREF: f+10h` и имён
     /// целей указателей.
     pub funcs: &'a [u64],
@@ -51,6 +71,9 @@ pub(crate) struct DataIndex<'a> {
     /// Цели переходов/таблиц внутри функций, у которых есть строка
     /// `loc_X:` (или будет в своём чанке).
     pub code_labels: &'a BTreeSet<u64>,
+    /// Начало инструкции CFG какой-нибудь функции (не только чанка):
+    /// ссылка туда — `loc_X`, и чанк цели ставит перед ней метку.
+    pub code_at: &'a dyn Fn(u64) -> bool,
     /// Ширина указателя образа в байтах.
     pub ptr: usize,
 }
@@ -66,20 +89,26 @@ pub(crate) enum TargetName {
     Str(String),
     /// Слот импорта (`MessageBoxW`).
     Import(String),
-    /// Данные (`off_X`, `dword_X`, `unk_X`).
+    /// Данные (`off_X`, `dword_X`, `unk_X`, `??_7Foo@@6B@`).
     Data(String),
+}
+
+/// Секция, содержащая `addr`, в отсортированном по началу срезе.
+pub(crate) fn section_in(sections: &[DocSection], addr: u64) -> Option<&DocSection> {
+    let i = sections.partition_point(|s| s.start <= addr).checked_sub(1)?;
+    sections.get(i).filter(|s| addr < s.end)
 }
 
 impl DataIndex<'_> {
     pub fn section_of(&self, addr: u64) -> Option<&DocSection> {
-        self.sections.iter().find(|s| (s.start..s.end).contains(&addr))
+        section_in(self.sections, addr)
     }
 
     pub fn in_sections(&self, addr: u64) -> bool {
         self.section_of(addr).is_some()
     }
 
-    fn executable(&self, addr: u64) -> bool {
+    pub fn executable(&self, addr: u64) -> bool {
         self.section_of(addr).is_some_and(|s| s.executable)
     }
 
@@ -114,8 +143,20 @@ impl DataIndex<'_> {
         Self::text_bytes(s) + if self.terminated(s) { Self::unit(s) } else { 0 }
     }
 
+    /// Ссылается ли на адрес код или слот данных.
     fn referenced(&self, addr: u64) -> bool {
-        self.refs.is_some_and(|r| r.is_target(addr))
+        self.ptr_refs.is_target(addr) || self.refs.is_some_and(|r| r.is_target(addr))
+    }
+
+    /// Ссылки на ровно этот адрес — кода и данных, по адресу источника.
+    pub fn refs_to(&self, addr: u64) -> Vec<DataRef> {
+        let mut out: Vec<DataRef> = self.ptr_refs.to(addr).to_vec();
+        if let Some(r) = self.refs {
+            out.extend_from_slice(r.to(addr));
+        }
+        out.sort_by_key(|r| (r.from, r.kind));
+        out.dedup_by_key(|r| r.from);
+        out
     }
 
     /// Показывает ли листинг строку `s` строкой (правила — в модульном
@@ -168,9 +209,24 @@ impl DataIndex<'_> {
             .map(|s| s.addr)
     }
 
-    /// Ближайшая цель ссылки кода в `(after, before)`.
+    /// Ближайшая цель ссылки (кода или данных) в `(after, before)`.
     pub fn next_ref_target(&self, after: u64, before: u64) -> Option<u64> {
-        self.refs.and_then(|r| r.next_target(after, before))
+        let a = self.refs.and_then(|r| r.next_target(after, before));
+        let b = self.ptr_refs.next_target(after, before);
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Слот-указатель по релокации.
+    pub fn is_reloc(&self, addr: u64) -> bool {
+        self.relocs.binary_search(&addr).is_ok()
+    }
+
+    /// Начало `UNWIND_INFO`.
+    pub fn is_unwind(&self, addr: u64) -> bool {
+        self.unwind.binary_search(&addr).is_ok()
     }
 
     /// Слот импорта по адресу: короткое имя (`MessageBoxW`) и полное
@@ -189,9 +245,8 @@ impl DataIndex<'_> {
         self.funcs.binary_search(&addr).is_ok().then(|| format!("sub_{addr:X}"))
     }
 
-    /// Похоже ли значение слота на указатель, который листинг покажет
-    /// `offset`: цель — функция, метка, строка, слот импорта или данные, на
-    /// которые ссылается код.
+    /// Имя цели указателя или операнда-адреса: функция, метка кода или
+    /// [`Self::data_name`]. `None` — адрес ничем не назван.
     pub fn pointer_target(&self, value: u64) -> Option<TargetName> {
         if value == 0 || !self.in_sections(value) {
             return None;
@@ -199,17 +254,24 @@ impl DataIndex<'_> {
         if let Some(n) = self.function_name(value) {
             return Some(TargetName::Function(n));
         }
-        if self.code_labels.contains(&value) {
-            return Some(TargetName::Label(format!("loc_{value:X}")));
-        }
         self.data_name(value)
     }
 
-    /// Имя данных по адресу для операнда инструкции или цели указателя:
-    /// слот импорта, строка (или смещение в ней), данные со ссылкой кода.
+    /// Имя данных (или кода внутри функции) по адресу: пользовательское,
+    /// метка `loc_X`, слот импорта, структура rdex (`??_R4Foo@@6B@`),
+    /// строка (или смещение в ней), `unwind_X`, данные со ссылкой.
     pub fn data_name(&self, addr: u64) -> Option<TargetName> {
+        if let Some(n) = self.names.get(&addr) {
+            return Some(TargetName::Data(n.clone()));
+        }
+        if self.code_labels.contains(&addr) || (self.executable(addr) && (self.code_at)(addr)) {
+            return Some(TargetName::Label(format!("loc_{addr:X}")));
+        }
         if let Some((short, _)) = self.import_at(addr) {
             return Some(TargetName::Import(short.to_owned()));
+        }
+        if let Some(item) = self.layout.and_then(|l| l.at(addr)) {
+            return Some(TargetName::Data(item.symbol.clone()));
         }
         if let Some(s) = self.string_at(addr) {
             return Some(TargetName::Str(self.string_name(s)));
@@ -217,15 +279,18 @@ impl DataIndex<'_> {
         if let Some((s, off)) = self.string_containing(addr) {
             return Some(TargetName::Str(format!("{}+{off:X}h", self.string_name(s))));
         }
+        if self.is_unwind(addr) {
+            return Some(TargetName::Data(format!("unwind_{addr:X}")));
+        }
         if self.referenced(addr) {
             return Some(TargetName::Data(self.data_label(addr)));
         }
         None
     }
 
-    /// Метка данных, на которые ссылается код (не строки и не импорта):
-    /// `off_X` — если там указатель ширины образа внутрь секций, иначе по
-    /// ширине доступа (`dword_X`), иначе `unk_X`.
+    /// Метка адреса, на который ссылаются (не строки, не импорта, не
+    /// структуры rdex): `off_X` — если там указатель ширины образа внутрь
+    /// секций, иначе по ширине доступа кода (`dword_X`), иначе `unk_X`.
     pub fn data_label(&self, addr: u64) -> String {
         let size = self.refs.map_or(0, |r| r.access_size(addr));
         if (size == 0 || usize::from(size) == self.ptr)
@@ -235,6 +300,19 @@ impl DataIndex<'_> {
             return format!("off_{addr:X}");
         }
         format!("{}{addr:X}", vect_db::sized_prefix(size))
+    }
+
+    /// Имя, под которым строка данных на `addr` видна в листинге (метка
+    /// её строки) — то же, что [`Self::data_name`] даёт ссылке на неё.
+    pub fn item_label(&self, addr: u64) -> Option<String> {
+        match self.data_name(addr)? {
+            TargetName::Str(n) | TargetName::Data(n) | TargetName::Import(n)
+                if !n.contains('+') =>
+            {
+                Some(n)
+            }
+            _ => None,
+        }
     }
 
     /// Ширина доступа кода к адресу, если она — ширина директивы
@@ -259,6 +337,9 @@ impl DataIndex<'_> {
         if let Some(s) = self.string_at(addr) {
             return string_hint(s);
         }
+        if let Some(d) = self.layout_comment(addr) {
+            return Some(d);
+        }
         if let Some(class) = self.rtti_type_at(addr) {
             return Some(format!("{class} RTTI Type Descriptor"));
         }
@@ -275,6 +356,15 @@ impl DataIndex<'_> {
         None
     }
 
+    /// Демангл имени структуры rdex на `addr` (`const Foo::`vftable'`).
+    pub fn layout_comment(&self, addr: u64) -> Option<String> {
+        let item = self.layout?.at(addr)?;
+        Some(vect_db::demangle(&item.symbol).unwrap_or_else(|| match item.kind {
+            LayoutKind::VTable => "vftable".to_owned(),
+            _ => item.symbol.clone(),
+        }))
+    }
+
     /// `TypeDescriptor` MSVC по адресу: `{pVFTable, spare, name[]}`, имя
     /// — `.?AV…@@` через два указателя. Демангл — rdex.
     pub fn rtti_type_at(&self, addr: u64) -> Option<String> {
@@ -289,56 +379,77 @@ impl DataIndex<'_> {
         vect_db::demangle(&s.text)
     }
 
-    /// Комментарий строки данных: демангл имени (для строк-имён) и
-    /// `DATA XREF: f+10h ↑o` по первым ссылкам кода.
-    pub fn item_comment(&self, addr: u64, text: Option<&str>) -> Option<String> {
-        let mut parts: Vec<String> = Vec::new();
+    /// Комментарий строки данных — по строке листинга на часть, как у
+    /// IDA: демангл имени (строки-имени, структуры rdex, класса
+    /// дескриптора), затем `DATA XREF: …` — первая ссылка в той же строке,
+    /// остальные по одной ниже, не больше [`XREF_LINES`], у последней
+    /// показанной ` ...`, если есть ещё. Первый элемент идёт в комментарий
+    /// самой строки, прочие — строками-продолжениями.
+    pub fn item_comments(&self, addr: u64, text: Option<&str>) -> Vec<String> {
+        let mut head: Vec<String> = Vec::new();
         if let Some(t) = text
             && let Some(d) = vect_db::demangle(t)
         {
-            parts.push(d);
+            head.push(d);
         }
-        if let Some(class) = self.rtti_type_at(addr) {
-            parts.push(format!("{class} RTTI Type Descriptor"));
+        if let Some(d) = self.layout_comment(addr) {
+            head.push(d);
+        } else if let Some(class) = self.rtti_type_at(addr) {
+            head.push(format!("{class} RTTI Type Descriptor"));
         }
-        if let Some(x) = self.xref_text(addr) {
-            parts.push(x);
+        let mut out = Vec::new();
+        if !head.is_empty() {
+            out.push(head.join(" · "));
         }
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        out.extend(self.xref_lines(addr));
+        out
     }
 
-    /// `DATA XREF: sub_X+1Ah ↑o, main+4h ↓r (+3)`.
-    pub fn xref_text(&self, addr: u64) -> Option<String> {
-        let refs = self.refs?.to(addr);
-        if refs.is_empty() {
-            return None;
-        }
-        let mut out = String::from("DATA XREF: ");
-        for (i, r) in refs.iter().take(XREF_SHOWN).enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
+    /// `DATA XREF: sub_X+1Ah ↑o`, затем `main+4h ↓r`, … (по строке на
+    /// ссылку, см. [`Self::item_comments`]).
+    pub fn xref_lines(&self, addr: u64) -> Vec<String> {
+        let refs = self.refs_to(addr);
+        let shown = refs.len().min(XREF_LINES);
+        let mut out = Vec::with_capacity(shown);
+        for (i, r) in refs.iter().take(shown).enumerate() {
             let dir = if r.from < addr { '\u{2191}' } else { '\u{2193}' };
             let kind = match r.kind {
-                DataRefKind::Offset => 'o',
+                DataRefKind::Offset | DataRefKind::Pointer => 'o',
                 DataRefKind::Access => 'r',
             };
+            let mut line = if i == 0 { String::from("DATA XREF: ") } else { String::new() };
             let _ = std::fmt::Write::write_fmt(
-                &mut out,
-                format_args!("{} {dir}{kind}", self.where_is(r.from)),
+                &mut line,
+                format_args!("{} {dir}{kind}", self.where_is(r)),
             );
+            if i + 1 == shown && refs.len() > shown {
+                line.push_str(" ...");
+            }
+            out.push(line);
         }
-        if refs.len() > XREF_SHOWN {
-            let _ = std::fmt::Write::write_fmt(
-                &mut out,
-                format_args!(" (+{})", refs.len() - XREF_SHOWN),
-            );
-        }
-        Some(out)
+        out
     }
 
-    /// `имя+смещение` для адреса кода.
-    fn where_is(&self, addr: u64) -> String {
+    /// Первая строка [`Self::xref_lines`] одной строкой — для строк, где
+    /// продолжений нет (слот импорта).
+    pub fn xref_text(&self, addr: u64) -> Option<String> {
+        let lines = self.xref_lines(addr);
+        let more = lines.len().saturating_sub(1);
+        let first = lines.into_iter().next()?;
+        Some(if more > 0 { format!("{} (+{more})", first.trim_end_matches(" ...")) } else { first })
+    }
+
+    /// Источник ссылки: инструкция — `имя+смещение` функции; слот данных —
+    /// его имя (если слот сам назван) или `сегмент:адрес`, как у IDA.
+    fn where_is(&self, r: &DataRef) -> String {
+        let addr = r.from;
+        if r.kind == DataRefKind::Pointer {
+            if let Some(n) = self.item_label(addr) {
+                return n;
+            }
+            let seg = self.section_of(addr).map_or("", |s| s.name.as_str());
+            return format!("{seg}:{addr:X}");
+        }
         let i = self.funcs.partition_point(|&a| a <= addr);
         match i.checked_sub(1).map(|i| self.funcs[i]) {
             Some(f) => {
@@ -386,5 +497,20 @@ mod tests {
         let q = quote(&long);
         assert!(q.ends_with("…\""), "{q}");
         assert_eq!(q.chars().count(), HINT_MAX_CHARS + 3);
+    }
+
+    #[test]
+    fn section_in_is_a_binary_search() {
+        let s = |name: &str, start, end| DocSection {
+            name: name.into(),
+            start,
+            end,
+            executable: false,
+        };
+        let secs = [s("a", 0x1000, 0x2000), s("b", 0x3000, 0x4000)];
+        assert_eq!(section_in(&secs, 0x1FFF).map(|s| s.name.as_str()), Some("a"));
+        assert!(section_in(&secs, 0x2000).is_none());
+        assert_eq!(section_in(&secs, 0x3000).map(|s| s.name.as_str()), Some("b"));
+        assert!(section_in(&secs, 0x4000).is_none());
     }
 }

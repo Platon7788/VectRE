@@ -211,6 +211,8 @@ pub struct App {
     /// Перекрёстные ссылки по адресу на образ — ответы воркера на `X` в
     /// листинге, и адреса, по которым ответ ещё в пути.
     pub(crate) xrefs: HashMap<u64, XrefCache>,
+    /// Имена данных образа для `Ctrl+G` листинга (`Msg::DataNames`).
+    pub(crate) data_names: HashMap<u64, std::sync::Arc<crate::listing_source::DataNames>>,
     pub(crate) xrefs_requested: HashSet<(u64, u64)>,
     /// Tabs with unsaved function-index / edits.
     dirty_tabs: HashSet<u64>,
@@ -392,6 +394,7 @@ impl App {
             docs: HashMap::new(),
             doc_requested: HashSet::new(),
             xrefs: HashMap::new(),
+            data_names: HashMap::new(),
             xrefs_requested: HashSet::new(),
             dirty_tabs: HashSet::new(),
             function_filter: String::new(),
@@ -2879,6 +2882,7 @@ impl App {
             functions,
             progress,
             xrefs: image_id.and_then(|id| self.xrefs.get(&id)),
+            data_names: image_id.and_then(|id| self.data_names.get(&id)).map(|n| &**n),
             listing,
             cfg_graph,
             cfg_config,
@@ -3539,6 +3543,8 @@ impl App {
                 self.view.set_image_meta(image_id, bits, base);
                 self.view.set_image_entry(image_id, entry);
                 self.view.mark_slot_open(image_id);
+                // Имена данных для `Ctrl+G` листинга — у воркера, по слоту.
+                self.send_job(Job::DataNames { image_id });
                 if let Some(meta) = dump_meta {
                     self.dump_meta.insert(image_id, meta);
                 }
@@ -3672,6 +3678,9 @@ impl App {
             }
             Msg::Strings { image_id, rows } => {
                 self.view.set_strings(image_id, rows);
+            }
+            Msg::DataNames { image_id, names } => {
+                self.data_names.insert(image_id, names);
             }
             Msg::StringsFailed { image_id, err } => {
                 self.view.set_strings_failed(image_id, err);
@@ -4025,6 +4034,7 @@ impl App {
         self.dump_meta.remove(&image_id);
         self.docs.remove(&image_id);
         self.doc_requested.retain(|(img, _)| *img != image_id);
+        self.data_names.remove(&image_id);
         self.xrefs.remove(&image_id);
         self.xrefs_requested.retain(|(img, _)| *img != image_id);
         self.dirty_tabs.remove(&image_id);
@@ -4381,6 +4391,8 @@ struct PaneBehavior<'a> {
     functions: &'a [FunctionRow],
     progress: Option<(u64, u64)>,
     xrefs: Option<&'a XrefCache>,
+    /// Имена данных для `Ctrl+G` (`Msg::DataNames`).
+    data_names: Option<&'a crate::listing_source::DataNames>,
     listing: Option<&'a mut egui_listing::ListingState>,
     /// Состояние `egui-graph` панели CFG — своё у образа. Flow-xrefs
     /// живут в отдельном tool-окне и берут своё состояние прямо из
@@ -4460,6 +4472,7 @@ impl Behavior<Pane> for PaneBehavior<'_> {
                                 functions: self.functions,
                                 progress: self.progress,
                                 xrefs: self.xrefs.unwrap_or(&empty),
+                                data_names: self.data_names,
                             };
                             self.listing_out = Some(crate::listing_pane::show(
                                 ui,
@@ -4906,6 +4919,7 @@ fn job_image(job: &Job) -> Option<u64> {
         | Job::Search { image_id, .. }
         | Job::LoadCatalog { image_id, .. }
         | Job::LoadStrings { image_id }
+        | Job::DataNames { image_id }
         | Job::ListingChunk { image_id, .. }
         | Job::Xrefs { image_id, .. }
         | Job::VerifySampleChecksum { image_id, .. } => Some(*image_id),
@@ -4939,6 +4953,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::CatalogFailed { image_id, .. }
         | Msg::Strings { image_id, .. }
         | Msg::StringsFailed { image_id, .. }
+        | Msg::DataNames { image_id, .. }
         | Msg::CommentSet { image_id, .. }
         | Msg::UserFunctionAdded { image_id, .. }
         | Msg::ListingChunk { image_id, .. }

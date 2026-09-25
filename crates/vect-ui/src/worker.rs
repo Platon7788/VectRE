@@ -39,7 +39,7 @@ use egui_listing::{Line, Xref, XrefKind};
 use vect_disasm::Flow;
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
-use crate::chunk_build::{ChunkCtx, walk_chunk};
+use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
 use crate::line_build::{self, NameCtx, hex_bytes};
 use crate::listing_doc::{ChunkArrow, DocSection, ListingDoc};
@@ -197,6 +197,11 @@ pub enum Job {
     /// его `strings_of` (salsa memo), чтобы кэш пришёлся тому же образу, что
     /// и `build_chunk` (аннотация строк в `.rdata`).
     LoadStrings {
+        image_id: u64,
+    },
+    /// Имена данных образа для `Ctrl+G` листинга: метки строк (`aHello`) и
+    /// структуры rdex (`??_7Foo@@6B@`). Ответ — `Msg::DataNames`.
+    DataNames {
         image_id: u64,
     },
     /// Имя функции в `.vectre` (overlay + журнал ops). Без проекта не шлётся.
@@ -445,6 +450,11 @@ pub enum Msg {
         image_id: u64,
         err: String,
     },
+    /// Ответ на [`Job::DataNames`] (образ не открыт или паника — пусто).
+    DataNames {
+        image_id: u64,
+        names: Arc<crate::listing_source::DataNames>,
+    },
     /// Чанк непрерывного листинга. Пустой `lines` — чанк вне секций.
     /// `arrows` — переходы инструкций чанка парами адресов; в номера строк
     /// их переводит документ.
@@ -537,6 +547,9 @@ struct Opened {
     /// сборка `Vec<Line>` с обёрткой `header_meta_wrapped` — сотни
     /// формат-вызовов. Теперь всё это один раз.
     banner: Arc<OnceLock<Vec<Line>>>,
+    /// Секции листинга по возрастанию начала — один раз на слот: у дампа
+    /// их 10^5, а чанк раньше собирал их (и индекс документа) заново.
+    doc_sections: Arc<OnceLock<Vec<DocSection>>>,
     /// UI-C-19 (аудит 2026-09-23): карта имён App, дополненная метками
     /// IAT-слотов, — для декомпиляции full-снимков. Раньше каждый full-снимок
     /// клонировал 28k-записную карту целиком. Держим и исходный `Arc`: пока
@@ -676,6 +689,7 @@ pub fn job_priority(job: &Job) -> JobPriority {
         Job::Search { .. }
         | Job::LoadCatalog { .. }
         | Job::LoadStrings { .. }
+        | Job::DataNames { .. }
         | Job::VerifySampleChecksum { .. }
         | Job::ProbeSample { .. } => JobPriority::Mid,
         Job::ListingChunk { .. }
@@ -1504,6 +1518,12 @@ fn handle_job(
             }
             None => Msg::StringsFailed { image_id, err: "image is not loaded".into() },
         },
+        Job::DataNames { image_id } => {
+            let names = slot_for(opened, image_id, msgs.epoch)
+                .map(|slot| data_names(&slot))
+                .unwrap_or_default();
+            Msg::DataNames { image_id, names: Arc::new(names) }
+        }
         Job::ListingChunk { image_id, key, names, comments, generation } => {
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
@@ -1571,6 +1591,7 @@ fn handle_job(
 #[derive(Clone)]
 enum PanicFallback {
     ImageClosed { image_id: u64 },
+    DataNames { image_id: u64 },
     ListingChunkFailed { image_id: u64, key: u64 },
     Xrefs { image_id: u64, addr: u64 },
     Renamed { image_id: u64, rva: u64 },
@@ -2043,18 +2064,101 @@ fn enclosing_function(funcs: &[u64], names: &BTreeMap<u64, String>, addr: u64) -
     (name, addr.saturating_sub(start))
 }
 
-/// Секции образа как их видит непрерывный листинг.
+/// Имена данных образа для `Ctrl+G`: метки строк — те же, что рисует
+/// листинг (`vect_db::string_labels`), и имена структур rdex образа PE
+/// (у дампа структуры считаются по модулю лениво — в имена не входят).
+fn data_names(slot: &Opened) -> crate::listing_source::DataNames {
+    let strings = strings_of(&slot.db, slot.img);
+    let labels = vect_db::string_labels(&slot.db, slot.img);
+    let mut pairs: Vec<(Box<str>, u64)> =
+        labels.iter().zip(strings.iter()).map(|(l, s)| (l.as_str().into(), s.addr)).collect();
+    let parsed = slot.img.parsed(&slot.db);
+    if parsed.modules().len() == 1
+        && let Some(layout) = vect_db::layout_near(&slot.db, slot.img, parsed.base())
+    {
+        pairs.extend(layout.all().iter().map(|x| (x.symbol.as_str().into(), x.start)));
+    }
+    crate::listing_source::DataNames::new(pairs)
+}
+
+/// Секции образа как их видит непрерывный листинг — по возрастанию начала
+/// (у дампа `Image::sections` держит модули впереди, а поиск секции по
+/// адресу везде двоичный).
 pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
-    image
+    let mut out: Vec<DocSection> = image
         .sections()
         .iter()
+        .filter(|s| s.end > s.start)
         .map(|s| DocSection {
             name: s.name.clone(),
             start: s.start,
             end: s.end,
             executable: s.executable,
         })
-        .collect()
+        .collect();
+    out.sort_by_key(|s| s.start);
+    out
+}
+
+/// [`doc_sections`] слота — один раз на слот.
+fn slot_sections(slot: &Opened) -> &[DocSection] {
+    slot.doc_sections.get_or_init(|| doc_sections(slot.img.parsed(&slot.db)))
+}
+
+/// Сколько байт до чанка смотрит окно инструкций функций.
+const LOOKBACK: u64 = 2 * crate::listing_doc::CHUNK;
+
+/// Инструкция CFG, пересекающая границу чанков `boundary` (начало строго
+/// раньше, конец строго позже), — `(начало, конец)`. Функции — последняя
+/// с началом раньше `boundary - LOOKBACK` и все с началом в
+/// `[boundary - LOOKBACK, boundary)`: набор зависит только от границы, и
+/// оба чанка по её сторонам получают один ответ (без этого функции,
+/// перемешанные с чужими, давали чанку-соседу инструкцию, которой другой
+/// не видел, — байты рисовались дважды). Из нескольких — с меньшим адресом.
+fn crossing_insn(slot: &Opened, funcs: &[u64], boundary: u64) -> Option<(u64, u64)> {
+    let from = boundary.saturating_sub(LOOKBACK);
+    let first = funcs.partition_point(|&a| a < from);
+    let last = funcs.partition_point(|&a| a < boundary);
+    // Инструкции у границы: самая длинная x86 — 15 байт, так что всё, что
+    // может перекрыть последние байты до границы, начинается не раньше 32.
+    let near = boundary.saturating_sub(32);
+    let mut insns: Vec<(u64, u64)> = Vec::new();
+    for &f in &funcs[first.saturating_sub(1)..last] {
+        let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+        for b in &l.blocks {
+            let i = b.insns.partition_point(|i| i.addr < near);
+            insns.extend(
+                b.insns[i..]
+                    .iter()
+                    .take_while(|i| i.addr < boundary)
+                    .map(|i| (i.addr, i.addr.saturating_add((i.bytes.len() as u64).max(1)))),
+            );
+        }
+    }
+    insns.sort_unstable();
+    insns.dedup_by_key(|x| x.0);
+    // Как обход чанка: инструкция, начатая внутри предыдущей, не рисуется.
+    let mut reached_end = 0u64;
+    let mut crossing = None;
+    for (a, e) in insns {
+        if a < reached_end {
+            continue;
+        }
+        reached_end = e;
+        crossing = (e > boundary).then_some((a, e));
+    }
+    crossing
+}
+
+/// Начало инструкции CFG функции, в которой по правилу «ближайшая функция
+/// с началом не выше» лежит `addr`. Правило глобальное, не от чанка: имя
+/// `loc_X` у ссылки и метка у цели в чужом чанке сходятся.
+fn is_code_insn(slot: &Opened, funcs: &[u64], addr: u64) -> bool {
+    let Some(f) = funcs.partition_point(|&a| a <= addr).checked_sub(1).map(|i| funcs[i]) else {
+        return false;
+    };
+    let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+    l.blocks.iter().any(|b| b.insns.binary_search_by_key(&addr, |i| i.addr).is_ok())
 }
 
 /// Строки чанка `key` (spec §2) и его переходы (стрелки) парами адресов.
@@ -2064,13 +2168,12 @@ pub(crate) fn doc_sections(image: &vect_image::Image) -> Vec<DocSection> {
 /// **До конца discovery** (D3, `functions_final = false`) `functions_of`
 /// заблокировался бы в salsa на всё её время: функций, заголовков (кроме
 /// точки входа), меток и ссылок кода нет — только факты о байтах (строки,
-/// импорты, набивка) и линейная развёртка кода.
+/// импорты, релокации, структуры rdex, набивка) и линейная развёртка кода.
 ///
-/// **После** — инструкции CFG функций, начинающихся в чанке (и последней
-/// перед ним — она может заходить внутрь), заголовки функций, метки
-/// `loc_X:` целей переходов и таблиц `switch` внутри своей функции (строка
-/// метки нужна и цели прыжка из соседнего чанка — источники берутся из
-/// всех инструкций этих функций), ссылки кода на данные (`data_refs`).
+/// **После** — инструкции CFG функций окна `[start - CHUNK, end + CHUNK)`
+/// (края чанка решаются по соседям, см. `chunk_build::lead_in`), заголовки
+/// функций, метки `loc_X:` целей переходов и таблиц `switch` внутри своей
+/// функции, ссылки кода на данные (`data_refs`).
 /// Инструкции известных функций декодируются заново по байтам из запроса
 /// `listing` (тот же декодер, те же байты — тот же текст): нужны токены.
 fn build_chunk(
@@ -2080,9 +2183,8 @@ fn build_chunk(
     comments: &BTreeMap<u64, String>,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
     let parsed = slot.img.parsed(&slot.db);
-    let sections = doc_sections(parsed);
-    let doc = ListingDoc::new(sections.clone(), String::new());
-    let Some((start, end)) = doc.chunk_range(key) else {
+    let sections = slot_sections(slot);
+    let Some((start, end)) = ListingDoc::range_of_chunk(sections, key) else {
         return (Vec::new(), Vec::new());
     };
     let dis = vect_db::queries::disassembler(slot.bits);
@@ -2095,25 +2197,37 @@ fn build_chunk(
         funcs.windows(2).all(|w| w[0] < w[1]),
         "functions_of должен возвращать отсортированный уникальный Vec"
     );
-    let (owned, code_labels) = owned_and_labels(slot, funcs, names, start, end, &dis);
+    // Окно инструкций: чанк, `LOOKBACK` до него и `OVERFLOW` после (края
+    // строк и структур, см. `chunk_build::lead_in`).
+    let window = (start.saturating_sub(LOOKBACK), end.saturating_add(OVERFLOW));
+    // Инструкция на общей границе с соседом — одним правилом с обеих сторон.
+    let lead_insn = crossing_insn(slot, funcs, start);
+    let tail_insn = crossing_insn(slot, funcs, end);
+    let (owned, code_labels) = owned_and_labels(slot, funcs, names, window.0, window.1, &dis);
     let labels: std::collections::BTreeSet<u64> = code_labels.range(start..end).copied().collect();
 
     let refs = full.then(|| data_refs(&slot.db, slot.img));
+    let code_at = |addr: u64| full && is_code_insn(slot, funcs, addr);
     let data = DataIndex {
         image: parsed,
-        sections: &sections,
+        sections,
         strings: strings_of(&slot.db, slot.img),
         string_labels: vect_db::string_labels(&slot.db, slot.img),
         imports: import_labels(slot),
         refs,
+        ptr_refs: vect_db::data_pointer_refs(&slot.db, slot.img),
+        relocs: &vect_db::pointer_relocations(&slot.db, slot.img).sites,
+        layout: vect_db::layout_near(&slot.db, slot.img, start),
+        unwind: vect_db::unwind_infos(&slot.db, slot.img),
         funcs,
         names,
         code_labels: &code_labels,
+        code_at: &code_at,
         ptr: (slot.bits / 8) as usize,
     };
     let ctx = ChunkCtx {
         image: parsed,
-        sections: &sections,
+        sections,
         dis: &dis,
         names: data.names,
         funcs,
@@ -2121,15 +2235,13 @@ fn build_chunk(
         labels: &labels,
         data: &data,
         comments,
+        dim_gaps: full,
+        lead_insn,
+        tail_insn,
     };
     // B5: баннер документа — над первой строкой первого чанка первой
     // секции; читается из разобранного образа, доступен и до discovery.
-    let prefix = if sections
-        .iter()
-        .map(|s| s.start)
-        .min()
-        .is_some_and(|s| ListingDoc::chunk_key(s) == key)
-    {
+    let prefix = if sections.first().is_some_and(|s| ListingDoc::chunk_key(s.start) == key) {
         banner_lines(slot)
     } else {
         Vec::new()
@@ -2279,6 +2391,18 @@ fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xre
     } else if let Some(i) = funcs.partition_point(|&a| a <= addr).checked_sub(1) {
         sites_in(funcs[i], &mut to);
     }
+    // Ссылки на адрес как на данные: инструкции (`push offset`, `mov
+    // eax,[g]`) и слоты данных (`dd offset g`).
+    let data =
+        [Some(data_refs(&slot.db, slot.img)), Some(vect_db::data_pointer_refs(&slot.db, slot.img))];
+    for r in data.into_iter().flatten().flat_map(|refs| refs.to(addr)) {
+        let (kind, label) = match r.kind {
+            vect_db::DataRefKind::Access => (XrefKind::Read, label_at(r.from)),
+            vect_db::DataRefKind::Offset => (XrefKind::Offset, label_at(r.from)),
+            vect_db::DataRefKind::Pointer => (XrefKind::Offset, format!("{:X}", r.from)),
+        };
+        to.push(Xref { addr: r.from, kind, label: label.into() });
+    }
     to.sort_by_key(|x| x.addr);
     to.dedup_by_key(|x| x.addr);
 
@@ -2323,6 +2447,7 @@ fn panic_fallback(job: &Job) -> PanicFallback {
         }
         Job::LoadCatalog { image_id, .. } => PanicFallback::CatalogFailed { image_id: *image_id },
         Job::LoadStrings { image_id } => PanicFallback::StringsFailed { image_id: *image_id },
+        Job::DataNames { image_id } => PanicFallback::DataNames { image_id: *image_id },
         Job::ListingChunk { image_id, key, .. } => {
             PanicFallback::ListingChunkFailed { image_id: *image_id, key: *key }
         }
@@ -2348,6 +2473,10 @@ impl PanicFallback {
     fn into_msg(self, err: String) -> Msg {
         match self {
             Self::ImageClosed { image_id } => Msg::ImageClosed { image_id },
+            Self::DataNames { image_id } => {
+                tracing::warn!(image_id, %err, "data names not computed");
+                Msg::DataNames { image_id, names: Arc::default() }
+            }
             Self::ListingChunkFailed { image_id, key } => {
                 Msg::ListingChunkFailed { image_id, key, err }
             }
@@ -2821,6 +2950,7 @@ where
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
+        doc_sections: Arc::new(OnceLock::new()),
         merged_names: Arc::new(Mutex::new(None)),
         epoch: 0,
     };
@@ -2929,6 +3059,7 @@ fn open_slot(
         digest: Arc::new(OnceLock::new()),
         imports_map: Arc::new(OnceLock::new()),
         banner: Arc::new(OnceLock::new()),
+        doc_sections: Arc::new(OnceLock::new()),
         merged_names: Arc::new(Mutex::new(None)),
         epoch: 0,
     })
@@ -3146,19 +3277,17 @@ fn attach_cfg_lines(
     imports: &BTreeMap<u64, String>,
     insns: &mut [ListingInsn],
 ) {
-    let sections = doc_sections(slot.img.parsed(&slot.db));
+    let sections = slot_sections(slot);
     let dis = vect_db::queries::disassembler(slot.bits);
     let labels: std::collections::BTreeSet<u64> =
         cfg.iter().map(|b| b.start).filter(|&s| s != fn_addr).collect();
     let funcs = [fn_addr];
-    let ctx = NameCtx { names, sections: &sections, funcs: &funcs, labels: &labels, data: None };
+    let ctx = NameCtx { names, sections, funcs: &funcs, labels: &labels, data: None };
     let raw = listing.blocks.iter().flat_map(|b| b.insns.iter());
     for (insn, i) in insns.iter_mut().zip(raw) {
         debug_assert_eq!(insn.addr, i.addr);
-        let segment = sections
-            .iter()
-            .find(|s| (s.start..s.end).contains(&i.addr))
-            .map_or("", |s| s.name.as_str());
+        let segment =
+            crate::data_items::section_in(sections, i.addr).map_or("", |s| s.name.as_str());
         let d = dis.decode_at(&i.bytes, i.addr);
         let mut line = line_build::instruction(&d, &i.bytes, segment, &ctx);
         if let Some(tok) =
@@ -3931,9 +4060,9 @@ mod tests {
         assert!(
             lines.iter().all(|l| matches!(
                 l.kind,
-                LineKind::Data | LineKind::Separator | LineKind::Comment
+                LineKind::Data | LineKind::Separator | LineKind::Comment | LineKind::BlockLabel
             )),
-            "no code in .rdata: {lines:?}"
+            "no code in .rdata (structure headers such as UNWIND_INFO are labels): {lines:?}"
         );
     }
 
@@ -5075,6 +5204,37 @@ impl ChunkProbe {
 
     pub(crate) fn chunk(&self, key: u64) -> (Vec<Line>, Vec<ChunkArrow>) {
         build_chunk(&self.0, key, &BTreeMap::new(), &BTreeMap::new())
+    }
+
+    /// Структуры rdex модуля адреса: `(начало, вид, символ)`.
+    pub(crate) fn layout_at(&self, addr: u64) -> Vec<(u64, vect_db::LayoutKind, String)> {
+        vect_db::layout_near(&self.0.db, self.0.img, addr).map_or_else(Vec::new, |l| {
+            l.all().iter().map(|x| (x.start, x.kind, x.symbol.clone())).collect()
+        })
+    }
+
+    /// `UNWIND_INFO` образа.
+    pub(crate) fn unwind_infos(&self) -> Vec<u64> {
+        vect_db::unwind_infos(&self.0.db, self.0.img).clone()
+    }
+
+    /// Инструкция CFG на границе чанков (`crossing_insn`).
+    pub(crate) fn crossing(&self, boundary: u64) -> Option<(u64, u64)> {
+        let funcs = functions_of(&self.0.db, self.0.img);
+        crossing_insn(&self.0, funcs, boundary)
+    }
+
+    /// Число ссылок кода на данные (`data_refs`: CFG всех функций).
+    pub(crate) fn code_refs(&self) -> usize {
+        data_refs(&self.0.db, self.0.img).all().len()
+    }
+
+    /// Число слотов-указателей по релокациям и ссылок «данные → данные».
+    pub(crate) fn pointer_counts(&self) -> (usize, usize) {
+        (
+            vect_db::pointer_relocations(&self.0.db, self.0.img).sites.len(),
+            vect_db::data_pointer_refs(&self.0.db, self.0.img).all().len(),
+        )
     }
 }
 
