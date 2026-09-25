@@ -23,6 +23,11 @@ use vect_project::ImageKind;
 /// нескольких десятков функций подряд) целиком помещается; при этом
 /// после автоанализа целого 28k-образа мы не таскаем в RAM снимки,
 /// которые никто больше не откроет за сессию.
+///
+/// С 2026-09-25 light-снимок — только статус, без листинга и hex (модель
+/// памяти, `docs/architecture/2026-09-25-memory-model.md`): до этого на
+/// обфусцированном образе снимки весили мегабайты каждый, и 2000 из них —
+/// гигабайты. LRU остаётся: запись всё ещё ~0,4 КиБ, а функций бывает 10^6.
 pub const SNAPSHOTS_LIGHT_CAP: usize = 2000;
 
 /// Компактный статус функции для навигатора. Живёт в
@@ -353,7 +358,11 @@ pub struct FunctionSnapshot {
     /// Disassembly of the next function by VA (MVP neighbor context).
     pub listing_next: Vec<ListingInsn>,
     pub listing_next_name: String,
-    /// Autoanalyze / map probe: listing+CFG only, upgrade on select.
+    /// Autoanalyze / map probe: a status report only — every presentation
+    /// field is empty (the worker warmed the function's CFG in the database,
+    /// layer L1 of `docs/architecture/2026-09-25-memory-model.md`). Selecting
+    /// the function asks for the full snapshot; panels show «computing» until
+    /// it arrives.
     pub light: bool,
     pub c: String,
     /// Сколько ведущих строк в `c` не входят в `Decompiled.text` (заголовок CLI).

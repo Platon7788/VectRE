@@ -2109,6 +2109,17 @@ fn slot_sections(slot: &Opened) -> &[DocSection] {
 /// Сколько байт до чанка смотрит окно инструкций функций.
 const LOOKBACK: u64 = 2 * crate::listing_doc::CHUNK;
 
+/// Инструкции CFG функции `f` в адресах `range` — для сборки чанка.
+///
+/// Листинг не мемоизируется базой (`vect_db::listing` — вычисление по
+/// запросу, модель памяти `docs/architecture/2026-09-25-memory-model.md`):
+/// сборке нужны инструкции у границы чанка и в его окне, а не вся функция —
+/// в обфусцированном коде одна функция покрывает десятки тысяч инструкций.
+/// `listing_in` разбирает только блоки, задевающие `range`.
+fn listing_near(slot: &Opened, f: u64, range: std::ops::Range<u64>) -> vect_db::Listing {
+    vect_db::listing_in(&slot.db, slot.img, Function::new(&slot.db, f), range)
+}
+
 /// Инструкция CFG, пересекающая границу чанков `boundary` (начало строго
 /// раньше, конец строго позже), — `(начало, конец)`. Функции — последняя
 /// с началом раньше `boundary - LOOKBACK` и все с началом в
@@ -2125,7 +2136,7 @@ fn crossing_insn(slot: &Opened, funcs: &[u64], boundary: u64) -> Option<(u64, u6
     let near = boundary.saturating_sub(32);
     let mut insns: Vec<(u64, u64)> = Vec::new();
     for &f in &funcs[first.saturating_sub(1)..last] {
-        let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+        let l = listing_near(slot, f, near..boundary);
         for b in &l.blocks {
             let i = b.insns.partition_point(|i| i.addr < near);
             insns.extend(
@@ -2158,7 +2169,7 @@ fn is_code_insn(slot: &Opened, funcs: &[u64], addr: u64) -> bool {
     let Some(f) = funcs.partition_point(|&a| a <= addr).checked_sub(1).map(|i| funcs[i]) else {
         return false;
     };
-    let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
+    let l = listing_near(slot, f, addr..addr.saturating_add(1));
     l.blocks.iter().any(|b| b.insns.binary_search_by_key(&addr, |i| i.addr).is_ok())
 }
 
@@ -2305,15 +2316,23 @@ fn owned_and_labels(
             && range.as_ref().is_some_and(|r| r.contains(&t) && r.contains(&from))
     };
     for &f in &consider {
-        let l = listing(&slot.db, slot.img, Function::new(&slot.db, f));
         let range = function_of(f);
+        // Нужны инструкции окна (`owned`) и своей области функции (метки:
+        // `from` и цель — в ней); остальное тело функции не разбираем.
+        // Переход, кончающий блок вне этих адресов, меток не даёт и так:
+        // его `from` не в области.
+        let need = match &range {
+            Some(r) => start.min(r.start)..end.max(r.end),
+            None => start..end,
+        };
+        let l = listing_near(slot, f, need);
         for b in &l.blocks {
             let mut last_flow = None;
             for i in &b.insns {
                 if i.addr >= start && i.addr < end {
                     owned.push((i.addr, i.bytes.clone()));
                 }
-                let d = dis.decode_at(&i.bytes, i.addr);
+                let d = dis.decode_insn(&i.bytes, i.addr);
                 if let Some(t) = d.target
                     && matches!(d.flow, Flow::Jump | Flow::CondJump)
                     && labelable(t, i.addr, &range)
@@ -3095,8 +3114,19 @@ where
     F: FnMut(AnalysisPhase, Option<f32>, String),
 {
     let f = Function::new(&slot.db, addr);
+    if light {
+        // Автоанализ — прогрев L1 (CFG функции в базе), а не снимок для
+        // показа: ни листинга, ни hex, ни текста. Их строили на каждую
+        // функцию, и снимок с ними жил в кэше `ViewState` — на
+        // обфусцированном образе это гигабайты (модель памяти,
+        // `docs/architecture/2026-09-25-memory-model.md`). Клик по функции
+        // просит полный снимок — он и строит представление.
+        report(AnalysisPhase::Cfg, Some(0.78), format!("cfg 0x{addr:X}"));
+        let _summary = vect_db::function_summary(&slot.db, slot.img, f);
+        return Ok(FunctionSnapshot { light: true, ..FunctionSnapshot::default() });
+    }
     report(AnalysisPhase::Listing, Some(0.65), format!("listing 0x{addr:X}"));
-    let listing = listing(&slot.db, slot.img, f);
+    let listing = &listing(&slot.db, slot.img, f);
     let listing_text = listing_text(addr, listing);
     let imports = import_labels(slot);
     let mut listing_insns = listing_insns(listing, imports, slot.bits);
@@ -3116,44 +3146,31 @@ where
         })
         .collect();
     let base = slot.img.parsed(&slot.db).base();
-    // Stage G: deobf-диагностики из уже мемо-кэшированного `high()`.
-    // Считаем только у full-снимков — у light autoanalyze их не строит,
-    // а `high()` (даже с бюджетом) стоит миллисекунды на функцию, и на
-    // 15k-функциональном образе прогон стоил бы минуты чистой работы
-    // без пользы: navigator тем временем всё равно покажет Ready.
-    // Full-снимок при клике по функции подсветит Suspicious сразу.
-    let suspicious_kinds =
-        if light { 0 } else { suspicious_kinds_from_high(&slot.db, slot.img, f) };
-    let (c, c_header_lines, spans, xrefs_from, xrefs_to) = if light {
-        // Light-путь `names` не читает — избегаем клона 28k-entry карты
-        // (F2 аудита: 28k × O(28k) String-клонов на прогоне autoanalyze).
-        report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
-        (String::new(), 0, Vec::new(), Vec::new(), Vec::new())
-    } else {
-        // Full-путь: карта с именами IAT-слотов, чтобы декомпилер
-        // подставил `Dll!Name` вместо голого адреса, — собрана один раз
-        // на карту имён App (UI-C-19), не клоном на каждый снимок.
-        let names = merged_names(slot, names);
-        // Тело узлов CFG — токенами листинга (light-снимки autoanalyze
-        // граф не показывают — им строки не нужны).
-        attach_cfg_lines(slot, addr, listing, &cfg, &names, imports, &mut listing_insns);
-        report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
-        let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
-        let c = decompile_text(&slot.path, slot.bits, addr, &printed);
-        let spans = printed
-            .value
-            .spans
-            .iter()
-            .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
-            .collect();
-        report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
-        let graph = call_graph(&slot.db, slot.img);
-        let xrefs_from =
-            xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
-        let xrefs_to =
-            xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
-        (c, 1, spans, xrefs_from, xrefs_to)
-    };
+    // Stage G: deobf-диагностики из `high()` — только у полного снимка
+    // (клик по функции); автоанализ их не строит (см. выше).
+    let suspicious_kinds = suspicious_kinds_from_high(&slot.db, slot.img, f);
+    // Карта с именами IAT-слотов, чтобы декомпилер подставил `Dll!Name`
+    // вместо голого адреса, — собрана один раз на карту имён App (UI-C-19),
+    // не клоном на каждый снимок.
+    let names = merged_names(slot, names);
+    // Тело узлов CFG — токенами листинга.
+    attach_cfg_lines(slot, addr, listing, &cfg, &names, imports, &mut listing_insns);
+    report(AnalysisPhase::Decompile, Some(0.90), format!("decompile 0x{addr:X}"));
+    let printed = decompile_with_names(&slot.db, slot.img, f, Some(&names));
+    let c = decompile_text(&slot.path, slot.bits, addr, &printed);
+    let spans = printed
+        .value
+        .spans
+        .iter()
+        .map(|s| CSpan { line: s.line, addrs: s.addrs.clone() })
+        .collect();
+    report(AnalysisPhase::Xrefs, Some(0.96), format!("xrefs 0x{addr:X}"));
+    let graph = call_graph(&slot.db, slot.img);
+    let xrefs_from =
+        xref_rows(graph.callers.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+    let xrefs_to =
+        xref_rows(graph.callees.get(&addr).map(Vec::as_slice).unwrap_or(&[]), base, &names);
+    let c_header_lines = 1;
     Ok(FunctionSnapshot {
         listing: listing_text,
         listing_insns,
@@ -3161,7 +3178,7 @@ where
         listing_prev_name,
         listing_next,
         listing_next_name,
-        light,
+        light: false,
         c,
         c_header_lines,
         spans,
@@ -3209,8 +3226,7 @@ fn neighbor_listing(
         return (Vec::new(), String::new());
     };
     let f = Function::new(&slot.db, addr);
-    let listing = listing(&slot.db, slot.img, f);
-    let insns = listing_insns(listing, imports, slot.bits);
+    let insns = listing_insns(&listing(&slot.db, slot.img, f), imports, slot.bits);
     let name = names.get(&addr).cloned().unwrap_or_else(|| format!("{addr:#x}"));
     (insns, name)
 }

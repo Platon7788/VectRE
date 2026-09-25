@@ -4638,6 +4638,11 @@ fn hex_pane(
         None | Some(LoadState::Loading) => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
+        // Light-снимок автоанализа — только статус (L1), без представления:
+        // полный снимок уже запрошен кликом.
+        Some(LoadState::Ready(snap)) if snap.light => {
+            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
+        }
         Some(LoadState::Failed(err)) => {
             ui.label(RichText::new(err).color(danger()));
         }
@@ -4796,6 +4801,10 @@ fn cfg_graph_pane(
             ui.label(RichText::new(loc.t(Key::SampleLockedHint)).color(muted()));
         }
         None | Some(LoadState::Loading) => {
+            ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
+        }
+        // Light-снимок автоанализа — без CFG для показа; ждём полный.
+        Some(LoadState::Ready(snap)) if snap.light => {
             ui.label(RichText::new(loc.t(Key::StateComputing)).color(muted()));
         }
         Some(LoadState::Failed(err)) => {
@@ -5004,10 +5013,23 @@ fn autoanalyze_detail(done: usize, total: usize) -> String {
 ///
 /// В тестовой сборке — константа `4`, чтобы регрессии на очередь
 /// автоанализа проверялись детерминированно, независимо от машины
-/// CI. Продовое значение — `available_parallelism().clamp(4, 8)`.
+/// CI.
+///
+/// 2026-09-25 (модель памяти, `docs/architecture/2026-09-25-memory-model.md`):
+/// окно — не число ядер, а глубина конвейера. Нагрузку CPU ограничивает
+/// пул воркера (`available_parallelism().clamp(2, 8)` потоков), а окно
+/// должно лишь держать каждый поток занятым, пока ответ идёт через кадр UI
+/// и обратно: с окном «= потокам» пул простаивал до следующего кадра после
+/// каждого задания (на кадре 16–80 мс — 100–400 функций/с при миллисекундах
+/// работы на функцию). Light-задание теперь дёшево и по памяти (только CFG,
+/// ответ — статус), так что `PIPELINE_DEPTH` заданий на поток в очереди
+/// ничего не стоят; интерактивные задания идут из очереди High раньше.
 #[cfg(not(test))]
 pub(crate) fn autoanalyze_max_inflight() -> usize {
-    std::thread::available_parallelism().map_or(4, std::num::NonZero::get).clamp(4, 8)
+    const PIPELINE_DEPTH: usize = 4;
+    let threads =
+        std::thread::available_parallelism().map_or(4, std::num::NonZero::get).clamp(2, 8);
+    threads * PIPELINE_DEPTH
 }
 
 /// Тестовый форс: детерминированный `4` — тесты на конкретные числа
@@ -5061,6 +5083,10 @@ fn sidecar_pdb_path(image: &Path) -> Option<PathBuf> {
     let pdb = image.with_extension("pdb");
     pdb.is_file().then_some(pdb)
 }
+
+#[cfg(test)]
+#[path = "app_autoanalyze_memory.rs"]
+mod autoanalyze_memory;
 
 #[cfg(test)]
 mod tests {

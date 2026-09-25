@@ -133,6 +133,7 @@ mod pages;
 pub mod queries;
 mod search;
 mod ssa_census_query;
+mod summary_query;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use census_query::{BlockCensus, Census, FunctionCensus, Tally, census, function_census};
@@ -151,7 +152,7 @@ pub use layout_query::{
     module_base_of, module_layout, module_rva_refs, pointer_relocations, rva_refs_near, section_at,
     section_index, unwind_infos,
 };
-pub use listing_query::{Insn, Listing, ListingBlock, listing};
+pub use listing_query::{Insn, Listing, ListingBlock, listing, listing_in};
 pub use names_query::{
     RdexNames, export_names, fold_names, folded_function_name, import_slot_names, pdb_names,
     rdex_names,
@@ -168,6 +169,7 @@ pub use ssa_census_query::{
     Comparison, SsaCensus, SsaVerdict, call_merge_liveness_holds, clamp_states, max_states,
     render_ssa, ssa_census, ssa_verdict,
 };
+pub use summary_query::{FunctionSummary, function_summary};
 pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
 
 use std::path::Path;
