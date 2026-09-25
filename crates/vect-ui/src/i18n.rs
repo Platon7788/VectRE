@@ -78,6 +78,15 @@ impl Locale {
         }
     }
 
+    /// `{n} sample(s)` / `{n} семпл(а|ов)` — хаб проекта.
+    #[must_use]
+    pub fn samples_count(self, n: usize) -> String {
+        match self {
+            Self::En => format!("{n} {}", if n == 1 { "sample" } else { "samples" }),
+            Self::Ru => format!("{n} {}", ru_plural(n, "семпл", "семпла", "семплов")),
+        }
+    }
+
     /// `{n} entry/entries` / `{n} запис(ь|и|ей)`.
     #[must_use]
     pub fn console_entries(self, n: usize) -> String {
@@ -199,28 +208,85 @@ pub enum Key {
     SettingsMcpCopyCmd,
     SettingsMcpHint,
     HubProjects,
-    HubClose,
-    HubDelete,
-    HubDeleteConfirm,
-    HubConfirmYes,
-    HubRename,
-    HubRenameApply,
-    HubNoProject,
-    HubSamples,
-    HubSamplesNeedProject,
-    HubAddSample,
-    HubSamplesEmpty,
-    HubRemoveSample,
-    HubRemoveConfirm,
-    HubAddSamples,
     HubAccept,
     HubCancel,
-    HubSampleIdle,
-    HubSampleDblOpen,
+    HubFreeSamples,
+    HubFilterHint,
+    HubColName,
+    HubColFormat,
+    HubColHash,
+    HubColSize,
+    HubColState,
+    HubColDir,
+    HubColumns,
+    HubNewProject,
+    HubOpenExisting,
+    HubAddToProjectTip,
+    HubRenameTip,
+    HubRemoveTip,
+    HubForgetProject,
+    HubCloseWorkspace,
+    HubRefresh,
+    HubAddFree,
+    HubAttachTo,
+    HubAttachNoTarget,
+    HubForgetFree,
+    HubMenuOpen,
+    HubMoveTo,
+    HubAttachMenu,
+    HubDetach,
+    HubDeleteProject,
+    HubCopyPath,
+    HubNoPending,
+    HubPendingN,
+    HubPendingTip,
+    HubUndo,
+    HubUndoAll,
+    HubAcceptN,
+    HubStCurrent,
+    HubStNew,
+    HubStRenamed,
+    HubStMissing,
+    HubStUnreadable,
+    HubStLoading,
+    HubStAdded,
+    HubStMovedFrom,
+    HubStOpen,
+    HubEmptyProject,
+    HubProjectsEmpty,
+    HubFreeEmpty,
+    HubDropInto,
+    HubDropFree,
+    HubDropNowhere,
+    HubErrExists,
+    HubErrName,
+    HubErrDuplicate,
+    HubErrNotLoaded,
+    HubErrAlreadyFree,
+    HubErrIsCurrent,
+    HubErrUnavailable,
+    HubPlanDropped,
+    HubHint,
+    HubSelected,
+    HubApplying,
+    HubOpCreate,
+    HubOpRename,
+    HubOpDelete,
+    HubOpForget,
+    HubOpAttach,
+    HubOpMove,
+    HubOpDetach,
+    HubOpAddFree,
+    HubOpForgetFree,
+    HubConfirmApplyTitle,
+    HubConfirmDelete,
+    HubConfirmAnnotations,
+    HubConfirmApply,
+    HubConfirmDiscardTitle,
+    HubConfirmDiscardBody,
+    HubConfirmDiscard,
     HubSampleUnlocked,
     HubSampleAnalyzed,
-    HubCurrentMark,
-    HubSamplesPreviewHint,
     CloseTabTitle,
     CloseTabBody,
     CloseTabDirtyBody,
@@ -398,8 +464,6 @@ pub enum Key {
     SeedsUnreadable,
     /// Toast (UI-C-10): «Сохранить» до конца загрузки функций — сохранять нечего.
     SaveNotReady,
-    /// Хаб проекта: список образов читается писателем проекта (UI-X-1).
-    HubSamplesLoading,
     /// Статус (UI-C-13): `X` до конца discovery — входящие перекрёстки ждут финального списка функций.
     StatusXrefsWaitDiscovery,
     /// Подсказка библиотеки в Импортах (UI-V-20).
@@ -514,28 +578,85 @@ impl Key {
         Self::SettingsMcpCopyCmd,
         Self::SettingsMcpHint,
         Self::HubProjects,
-        Self::HubClose,
-        Self::HubDelete,
-        Self::HubDeleteConfirm,
-        Self::HubConfirmYes,
-        Self::HubRename,
-        Self::HubRenameApply,
-        Self::HubNoProject,
-        Self::HubSamples,
-        Self::HubSamplesNeedProject,
-        Self::HubAddSample,
-        Self::HubSamplesEmpty,
-        Self::HubRemoveSample,
-        Self::HubRemoveConfirm,
-        Self::HubAddSamples,
         Self::HubAccept,
         Self::HubCancel,
-        Self::HubSampleIdle,
-        Self::HubSampleDblOpen,
+        Self::HubFreeSamples,
+        Self::HubFilterHint,
+        Self::HubColName,
+        Self::HubColFormat,
+        Self::HubColHash,
+        Self::HubColSize,
+        Self::HubColState,
+        Self::HubColDir,
+        Self::HubColumns,
+        Self::HubNewProject,
+        Self::HubOpenExisting,
+        Self::HubAddToProjectTip,
+        Self::HubRenameTip,
+        Self::HubRemoveTip,
+        Self::HubForgetProject,
+        Self::HubCloseWorkspace,
+        Self::HubRefresh,
+        Self::HubAddFree,
+        Self::HubAttachTo,
+        Self::HubAttachNoTarget,
+        Self::HubForgetFree,
+        Self::HubMenuOpen,
+        Self::HubMoveTo,
+        Self::HubAttachMenu,
+        Self::HubDetach,
+        Self::HubDeleteProject,
+        Self::HubCopyPath,
+        Self::HubNoPending,
+        Self::HubPendingN,
+        Self::HubPendingTip,
+        Self::HubUndo,
+        Self::HubUndoAll,
+        Self::HubAcceptN,
+        Self::HubStCurrent,
+        Self::HubStNew,
+        Self::HubStRenamed,
+        Self::HubStMissing,
+        Self::HubStUnreadable,
+        Self::HubStLoading,
+        Self::HubStAdded,
+        Self::HubStMovedFrom,
+        Self::HubStOpen,
+        Self::HubEmptyProject,
+        Self::HubProjectsEmpty,
+        Self::HubFreeEmpty,
+        Self::HubDropInto,
+        Self::HubDropFree,
+        Self::HubDropNowhere,
+        Self::HubErrExists,
+        Self::HubErrName,
+        Self::HubErrDuplicate,
+        Self::HubErrNotLoaded,
+        Self::HubErrAlreadyFree,
+        Self::HubErrIsCurrent,
+        Self::HubErrUnavailable,
+        Self::HubPlanDropped,
+        Self::HubHint,
+        Self::HubSelected,
+        Self::HubApplying,
+        Self::HubOpCreate,
+        Self::HubOpRename,
+        Self::HubOpDelete,
+        Self::HubOpForget,
+        Self::HubOpAttach,
+        Self::HubOpMove,
+        Self::HubOpDetach,
+        Self::HubOpAddFree,
+        Self::HubOpForgetFree,
+        Self::HubConfirmApplyTitle,
+        Self::HubConfirmDelete,
+        Self::HubConfirmAnnotations,
+        Self::HubConfirmApply,
+        Self::HubConfirmDiscardTitle,
+        Self::HubConfirmDiscardBody,
+        Self::HubConfirmDiscard,
         Self::HubSampleUnlocked,
         Self::HubSampleAnalyzed,
-        Self::HubCurrentMark,
-        Self::HubSamplesPreviewHint,
         Self::CloseTabTitle,
         Self::CloseTabBody,
         Self::CloseTabDirtyBody,
@@ -681,7 +802,6 @@ impl Key {
         Self::MakeFunctionNotCode,
         Self::SeedsUnreadable,
         Self::SaveNotReady,
-        Self::HubSamplesLoading,
         Self::StatusXrefsWaitDiscovery,
         Self::ImportTipLibrary,
         Self::ImportTipGoto,
@@ -842,43 +962,143 @@ impl Key {
                 "Server is the separate vectre-mcp process. The GUI does not spawn it yet; copy the URL or mcp.json into Cursor/Claude.",
             ),
             Self::HubProjects => ("Проекты", "Projects"),
-            Self::HubClose => ("Закрыть", "Close"),
-            Self::HubDelete => ("Удалить файл…", "Delete file…"),
-            Self::HubDeleteConfirm => (
-                "Удалить .vectre с диска? Это необратимо.",
-                "Delete the .vectre from disk? This cannot be undone.",
-            ),
-            Self::HubConfirmYes => ("Да", "Yes"),
-            Self::HubRename => ("Переименовать", "Rename"),
-            Self::HubRenameApply => ("OK", "OK"),
-            Self::HubNoProject => (
-                "Проект не открыт — выберите недавний или создайте новый.",
-                "No project open — pick a recent one or create new.",
-            ),
-            Self::HubSamples => ("Семплы", "Samples"),
-            Self::HubSamplesNeedProject => {
-                ("Откройте проект, чтобы управлять семплами.", "Open a project to manage samples.")
-            }
-            Self::HubAddSample => ("Добавить семпл…", "Add sample…"),
-            Self::HubSamplesEmpty => (
-                "В проекте пока нет образов — добавьте или перетащите файл.",
-                "No images in the project yet — add one or drop a file.",
-            ),
-            Self::HubRemoveSample => ("Удалить", "Remove"),
-            Self::HubRemoveConfirm => (
-                "Убрать семпл из проекта? Файл на диске останется.",
-                "Remove the sample from the project? The file on disk stays.",
-            ),
-            Self::HubAddSamples => ("Добавить несколько…", "Add multiple…"),
             Self::HubAccept => ("Принять", "Accept"),
             Self::HubCancel => ("Отмена", "Cancel"),
-            Self::HubSampleIdle => ("в проекте", "in project"),
-            Self::HubSampleDblOpen => {
-                ("Двойной клик — открыть в анализе", "Double-click to open in analysis")
+            Self::HubFreeSamples => ("Свободные семплы", "Free samples"),
+            Self::HubFilterHint => ("Фильтр: имя, путь, хэш…", "Filter: name, path, hash…"),
+            Self::HubColName => ("Имя", "Name"),
+            Self::HubColFormat => ("Формат", "Format"),
+            Self::HubColHash => ("Хэш", "Hash"),
+            Self::HubColSize => ("Размер", "Size"),
+            Self::HubColState => ("Состояние", "State"),
+            Self::HubColDir => ("Каталог", "Folder"),
+            Self::HubColumns => ("Колонки", "Columns"),
+            Self::HubNewProject => ("Новый проект (Ctrl+N)", "New project (Ctrl+N)"),
+            Self::HubOpenExisting => {
+                ("Добавить существующий проект… (Ctrl+O)", "Add existing project… (Ctrl+O)")
             }
+            Self::HubAddToProjectTip => {
+                ("Добавить семплы в проект… (Ins)", "Add samples to project… (Ins)")
+            }
+            Self::HubRenameTip => ("Переименовать (F2)", "Rename (F2)"),
+            Self::HubRemoveTip => (
+                "Удалить проект / убрать семпл из проекта (Del)",
+                "Delete project / remove sample from project (Del)",
+            ),
+            Self::HubForgetProject => {
+                ("Убрать из списка (файл остаётся)", "Remove from list (file is kept)")
+            }
+            Self::HubCloseWorkspace => (
+                "Закрыть текущий проект в рабочей области",
+                "Close the current project in the workspace",
+            ),
+            Self::HubRefresh => ("Обновить (F5)", "Refresh (F5)"),
+            Self::HubAddFree => {
+                ("Добавить файлы в свободные… (Ins)", "Add files to free samples… (Ins)")
+            }
+            Self::HubAttachTo => {
+                ("Добавить выбранные в проект «{name}»", "Add selected to project “{name}”")
+            }
+            Self::HubAttachNoTarget => ("Выберите проект слева", "Select a project on the left"),
+            Self::HubForgetFree => ("Убрать из списка (Del)", "Remove from list (Del)"),
+            Self::HubMenuOpen => ("Открыть", "Open"),
+            Self::HubMoveTo => ("Перенести в проект", "Move to project"),
+            Self::HubAttachMenu => ("Добавить в проект", "Add to project"),
+            Self::HubDetach => ("Убрать в свободные", "Move to free samples"),
+            Self::HubDeleteProject => ("Удалить проект…", "Delete project…"),
+            Self::HubCopyPath => ("Копировать путь", "Copy path"),
+            Self::HubNoPending => ("Нет изменений", "No changes"),
+            Self::HubPendingN => ("Изменений: {n}", "Changes: {n}"),
+            Self::HubPendingTip => (
+                "Изменения применятся по «Принять»; «Отмена» их отбросит",
+                "Changes apply on Accept; Cancel discards them",
+            ),
+            Self::HubUndo => ("Отменить это изменение", "Undo this change"),
+            Self::HubUndoAll => ("Отменить все изменения", "Undo all changes"),
+            Self::HubAcceptN => ("Принять ({n})", "Accept ({n})"),
+            Self::HubStCurrent => ("текущий", "current"),
+            Self::HubStNew => ("новый", "new"),
+            Self::HubStRenamed => ("было: {name}", "was: {name}"),
+            Self::HubStMissing => ("файл не найден", "file not found"),
+            Self::HubStUnreadable => ("не читается", "unreadable"),
+            Self::HubStLoading => ("загрузка…", "loading…"),
+            Self::HubStAdded => ("+ добавится", "+ to be added"),
+            Self::HubStMovedFrom => ("← из {name}", "← from {name}"),
+            Self::HubStOpen => ("открыт", "open"),
+            Self::HubEmptyProject => {
+                ("пусто — перетащите сюда семплы", "empty — drag samples here")
+            }
+            Self::HubProjectsEmpty => (
+                "Проектов нет. Создайте новый (Ctrl+N) или добавьте существующий (Ctrl+O).",
+                "No projects. Create one (Ctrl+N) or add an existing one (Ctrl+O).",
+            ),
+            Self::HubFreeEmpty => (
+                "Свободных семплов нет. Добавьте файлы кнопкой сверху или перетащите семпл из проекта.",
+                "No free samples. Add files with the button above or drag a sample out of a project.",
+            ),
+            Self::HubDropInto => ("{n} → «{name}»", "{n} → “{name}”"),
+            Self::HubDropFree => ("{n} → свободные", "{n} → free samples"),
+            Self::HubDropNowhere => ("{n} — сюда нельзя", "{n} — cannot drop here"),
+            Self::HubErrExists => {
+                ("Проект с таким именем уже есть", "A project with this name already exists")
+            }
+            Self::HubErrName => ("Недопустимое имя проекта", "Invalid project name"),
+            Self::HubErrDuplicate => {
+                ("Семпл уже в этом проекте", "The sample is already in this project")
+            }
+            Self::HubErrNotLoaded => (
+                "Семплы проекта ещё не прочитаны — раскройте проект",
+                "The project's samples are not loaded yet — expand the project",
+            ),
+            Self::HubErrAlreadyFree => {
+                ("Файл уже в списке свободных", "The file is already a free sample")
+            }
+            Self::HubErrIsCurrent => (
+                "Открытый проект нельзя убрать из списка",
+                "The open project cannot be removed from the list",
+            ),
+            Self::HubErrUnavailable => ("Действие недоступно", "Action unavailable"),
+            Self::HubPlanDropped => (
+                "Часть изменений снята: проекты изменились на диске",
+                "Some changes were dropped: projects changed on disk",
+            ),
+            Self::HubHint => (
+                "Перетаскивайте семплы между проектами и свободными · Del — убрать · F2 — переименовать · Enter — открыть",
+                "Drag samples between projects and free samples · Del removes · F2 renames · Enter opens",
+            ),
+            Self::HubSelected => ("Выбрано: {n}", "Selected: {n}"),
+            Self::HubApplying => ("Применение: {done}/{total}", "Applying: {done}/{total}"),
+            Self::HubOpCreate => ("Создать проект «{name}»", "Create project “{name}”"),
+            Self::HubOpRename => ("Переименовать «{from}» → «{to}»", "Rename “{from}” → “{to}”"),
+            Self::HubOpDelete => ("Удалить проект «{name}»", "Delete project “{name}”"),
+            Self::HubOpForget => ("Убрать из списка «{name}»", "Remove “{name}” from the list"),
+            Self::HubOpAttach => ("{sample} → «{to}»", "{sample} → “{to}”"),
+            Self::HubOpMove => ("{sample}: «{from}» → «{to}»", "{sample}: “{from}” → “{to}”"),
+            Self::HubOpDetach => {
+                ("{sample}: из «{from}» в свободные", "{sample}: “{from}” → free samples")
+            }
+            Self::HubOpAddFree => ("{sample} → свободные", "{sample} → free samples"),
+            Self::HubOpForgetFree => {
+                ("{sample}: убрать из свободных", "{sample}: remove from free samples")
+            }
+            Self::HubConfirmApplyTitle => ("Применить изменения?", "Apply changes?"),
+            Self::HubConfirmDelete => (
+                "Файл проекта «{name}» будет удалён с диска.",
+                "Project file “{name}” will be deleted from disk.",
+            ),
+            Self::HubConfirmAnnotations => (
+                "Семплов уходит из проектов: {n}. Их имена функций, комментарии и индекс в прежнем проекте будут потеряны.",
+                "Samples leaving projects: {n}. Their function names, comments and index in the old project will be lost.",
+            ),
+            Self::HubConfirmApply => ("Применить", "Apply"),
+            Self::HubConfirmDiscardTitle => ("Отбросить изменения?", "Discard changes?"),
+            Self::HubConfirmDiscardBody => (
+                "Неприменённых изменений: {n}. Они будут потеряны.",
+                "Unapplied changes: {n}. They will be lost.",
+            ),
+            Self::HubConfirmDiscard => ("Отбросить", "Discard"),
             Self::HubSampleUnlocked => ("анализ открыт", "analysis open"),
             Self::HubSampleAnalyzed => ("функции найдены", "functions ready"),
-            Self::HubCurrentMark => ("текущий", "current"),
             Self::CloseTabTitle => ("Закрыть вкладку", "Close tab"),
             Self::CloseTabBody => ("Закрыть эту вкладку семпла?", "Close this sample tab?"),
             Self::CloseTabDirtyBody => (
@@ -891,10 +1111,6 @@ impl Key {
             Self::FunctionsFilterHint => ("имя или RVA…", "name or RVA…"),
             Self::FunctionsLoading => ("поиск функций…", "finding functions…"),
             Self::ColStart => ("Старт", "Start"),
-            Self::HubSamplesPreviewHint => (
-                "Превью семплов. Принять откроет этот проект в workspace.",
-                "Sample preview. Accept opens this project in the workspace.",
-            ),
             Self::AnalysisBusy => ("Анализ", "Analyzing"),
             Self::AnalysisIdle => ("Нет активного анализа", "No analysis running"),
             Self::AnalysisPhaseReading => ("Чтение", "Reading"),
@@ -1091,7 +1307,6 @@ impl Key {
                 "Функции ещё загружаются — сохранять пока нечего",
                 "Functions are still loading — nothing to save yet",
             ),
-            Self::HubSamplesLoading => ("Чтение проекта…", "Reading the project…"),
             Self::StatusXrefsWaitDiscovery => (
                 "Перекрёстные ссылки — после поиска функций",
                 "Cross-references are available once function discovery finishes",
@@ -1160,7 +1375,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 270);
+        assert_eq!(Key::ALL.len(), 326);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

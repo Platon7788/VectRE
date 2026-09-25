@@ -1,0 +1,2206 @@
+//! Project Hub — управление проектами и семплами.
+//!
+//! Слева — дерево `egui-vtree`: проекты (текущий подсвечен и раскрыт),
+//! под ними их семплы с форматом, хэшем, размером и состоянием. Справа —
+//! таблица `egui-vtable` свободных семплов (не в проекте). Сверху общий
+//! фильтр и счётчик отложенных изменений.
+//!
+//! **Правки отложенные**: создание, переименование, удаление проекта,
+//! добавление, перенос и удаление семплов копятся в плане
+//! ([`model::Plan`]) и видны в дереве/таблице сразу (зелёным), но файлы
+//! не меняются до «Принять». «Отмена» (Esc) забывает план — с
+//! подтверждением, если он не пуст; «Принять» исполняет его по шагу через
+//! писателя `.vectre` ([`exec::Exec`]) и, если всё удалось, открывает
+//! выбранное (проект, семпл проекта или свободный семпл). Разрушительные
+//! правки (удаление файла проекта, потеря аннотаций семпла при переносе
+//! или удалении из проекта) подтверждаются перед исполнением.
+//!
+//! Действия: перетаскивание семплов дерево ↔ таблица и между проектами,
+//! контекстное меню, кнопки панелей, клавиши (Del, F2, Enter, Ctrl+N,
+//! Ctrl+O, Ins, Ctrl+Z, F5). Файлы с диска — через системный диалог или
+//! перетаскиванием из проводника на панель.
+
+mod exec;
+mod model;
+mod probe;
+mod registry;
+mod rows;
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, TextEdit, Ui, Vec2};
+use egui_material_icons::MaterialIcon;
+use egui_material_icons::icons::{
+    ICON_CLOSE, ICON_CREATE_NEW_FOLDER, ICON_DELETE, ICON_DRIVE_FILE_MOVE, ICON_EDIT,
+    ICON_FOLDER_OPEN, ICON_LIBRARY_ADD, ICON_NOTE_ADD, ICON_PLAYLIST_REMOVE, ICON_REFRESH,
+    ICON_SEARCH, ICON_UNDO,
+};
+use egui_vtable::{Align, ColumnDef, Selection, TableConfig, TableState, virtual_table};
+use egui_vtree::{NodeId, TreeArena, TreeConfig, TreeState, virtual_tree};
+use vect_theme::Tokens;
+
+pub(crate) use exec::Reply;
+use exec::{Exec, Next};
+pub(crate) use model::same_path;
+pub(crate) use model::{Action, Effect, FreeEntry};
+use model::{Base, Op, Plan, Reject, SampleMeta, Src, View, path_key};
+use probe::Prober;
+use registry::FreeRegistry;
+use rows::{BuildCtx, FreeRow, Palette, TreeRow, TreeWhat, WorkState};
+
+use crate::i18n::{Key, Locale};
+use crate::settings::model::Settings;
+use crate::view::{ImageTab, LoadState, ViewState};
+
+/// Ширина карточки хаба.
+pub(crate) const WIDTH: f32 = 1040.0;
+/// Высота дерева и таблицы. Отведена заранее, а не взята из
+/// `available_height`: в карточке `egui-modal` (авто-высота, якорь по
+/// центру) та зависит от прошлого кадра, и список, заполняющий её, растил
+/// бы карточку кадр за кадром.
+const LIST_H: f32 = 360.0;
+/// Сдвиг указателя, после которого нажатие на строке — перетаскивание.
+const DRAG_START: f32 = 6.0;
+
+const DLG_OPEN: &str = "hub.open_project";
+const DLG_ADD_TO_PROJECT: &str = "hub.add_to_project";
+const DLG_ADD_FREE: &str = "hub.add_free";
+
+/// Состояние списка образов одного проекта (читает писатель `.vectre`).
+#[derive(Debug, Clone)]
+pub enum SamplesPeek {
+    Loading,
+    Ready(Vec<ImageTab>),
+    Failed(String),
+}
+
+/// Что открыть после «Принять».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Focus {
+    Project(PathBuf),
+    Sample { project: PathBuf, image_id: u64 },
+    Free(PathBuf),
+}
+
+/// Что хаб просит у App в этом кадре.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HubRequest {
+    #[default]
+    None,
+    /// Принять: исполнить план и открыть выбранное.
+    Accept(Option<Focus>),
+    /// Существующий `.vectre` добавлен в список (в недавние проекты).
+    RememberProject(PathBuf),
+    /// Закрыть проект рабочей области (файлы не меняются).
+    CloseWorkspaceProject,
+}
+
+/// Итог подтверждения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Apply(Option<Focus>),
+    Discard,
+}
+
+#[derive(Debug, Clone)]
+enum Confirm {
+    Apply(Option<Focus>),
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Pane {
+    #[default]
+    Tree,
+    Free,
+}
+
+/// Что тащат.
+#[derive(Debug, Clone)]
+enum Item {
+    Stored { project: PathBuf, image_id: u64, meta: SampleMeta },
+    Pending { seq: model::Seq },
+    Free { meta: SampleMeta },
+}
+
+/// Куда кладут.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Project(PathBuf),
+    Free,
+}
+
+#[derive(Debug, Clone)]
+struct Drag {
+    from: Pane,
+    /// Строка, на которой нажали (ключ строки).
+    origin_key: u64,
+    origin: Pos2,
+    items: Option<Vec<Item>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Menu {
+    pane: Pane,
+    pos: Pos2,
+    fresh: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Status {
+    text: String,
+    error: bool,
+}
+
+/// Состояние хаба между кадрами.
+pub struct ProjectModalState {
+    /// Образы проектов, прочитанные писателем `.vectre`.
+    peeks: HashMap<PathBuf, SamplesPeek>,
+    peek_wanted: Vec<PathBuf>,
+    peeks_gen: u64,
+    plan: Plan,
+    registry: FreeRegistry,
+    prober: Prober,
+    /// Известные проекты этого кадра (текущий, недавние, каталог).
+    projects: Vec<PathBuf>,
+    filter: String,
+    tree: TreeState,
+    arena: TreeArena<TreeRow>,
+    free_state: TableState,
+    free_rows: Vec<FreeRow>,
+    rows_version: u64,
+    built: Option<u64>,
+    /// Ключ базы, на которой план последний раз проверялся.
+    base_seen: Option<u64>,
+    view: View,
+    /// Раскрытые проекты ([`path_key`]); `None` в начале — раскрыть текущий.
+    expanded: HashSet<String>,
+    expanded_gen: u64,
+    pane: Pane,
+    menu: Option<Menu>,
+    drag: Option<Drag>,
+    status: Option<Status>,
+    exec: Option<Exec>,
+    accept_focus: Option<Option<Focus>>,
+    confirm: Option<Confirm>,
+    /// После пересборки: открыть редактор имени этого проекта.
+    edit_after_build: Option<PathBuf>,
+    /// После пересборки: выделить строку с этим ключом.
+    select_after_build: Option<u64>,
+    add_target: Option<PathBuf>,
+    os_drops: Vec<PathBuf>,
+    /// Хаб только что открыт: выделить текущий проект, пересканировать.
+    fresh: bool,
+    /// Узел дерева под указателем в этом кадре (цель перетаскивания).
+    tree_hover: Option<NodeId>,
+    /// Откуда открывать диалог выбора семплов.
+    samples_dir: PathBuf,
+}
+
+impl Default for ProjectModalState {
+    fn default() -> Self {
+        Self::with_registry(None)
+    }
+}
+
+impl std::fmt::Debug for ProjectModalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectModalState")
+            .field("peeks", &self.peeks.len())
+            .field("plan", &self.plan.len())
+            .field("free", &self.registry.entries().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProjectModalState {
+    /// Хаб с реестром свободных семплов из `path` (`None` — без диска).
+    #[must_use]
+    pub fn with_registry(path: Option<PathBuf>) -> Self {
+        Self {
+            peeks: HashMap::new(),
+            peek_wanted: Vec::new(),
+            peeks_gen: 0,
+            plan: Plan::default(),
+            registry: FreeRegistry::load(path),
+            prober: Prober::default(),
+            projects: Vec::new(),
+            filter: String::new(),
+            tree: TreeState::new(),
+            arena: TreeArena::new(),
+            free_state: TableState::new(),
+            free_rows: Vec::new(),
+            rows_version: 0,
+            built: None,
+            base_seen: None,
+            view: View::default(),
+            expanded: HashSet::new(),
+            expanded_gen: 0,
+            pane: Pane::Tree,
+            menu: None,
+            drag: None,
+            status: None,
+            exec: None,
+            accept_focus: None,
+            confirm: None,
+            edit_after_build: None,
+            select_after_build: None,
+            add_target: None,
+            os_drops: Vec::new(),
+            fresh: true,
+            tree_hover: None,
+            samples_dir: PathBuf::new(),
+        }
+    }
+
+    /// Реестр рядом с `VectRE.app` (в тестах — без диска).
+    #[must_use]
+    pub fn for_app() -> Self {
+        Self::with_registry(if cfg!(test) { None } else { FreeRegistry::default_path() })
+    }
+
+    /// Список образов проектов изменился — перечитать при показе.
+    pub fn forget_peeks(&mut self) {
+        self.peeks.clear();
+        self.peeks_gen += 1;
+    }
+
+    #[must_use]
+    pub fn peek(&self, path: &Path) -> Option<&SamplesPeek> {
+        self.peeks.get(path)
+    }
+
+    pub fn set_peek(&mut self, path: PathBuf, peek: SamplesPeek) {
+        self.peeks.insert(path, peek);
+        self.peeks_gen += 1;
+    }
+
+    /// Запросы кадра: App шлёт `Job::PeekProjectImages` и помечает Loading.
+    pub fn take_peek_wanted(&mut self) -> Vec<PathBuf> {
+        let wanted = std::mem::take(&mut self.peek_wanted);
+        for path in &wanted {
+            self.peeks.insert(path.clone(), SamplesPeek::Loading);
+        }
+        if !wanted.is_empty() {
+            self.peeks_gen += 1;
+        }
+        wanted
+    }
+
+    fn want_peek(&mut self, path: &Path) {
+        if !self.peeks.contains_key(path) && !self.peek_wanted.iter().any(|p| p == path) {
+            self.peek_wanted.push(path.to_path_buf());
+        }
+    }
+
+    /// Число отложенных правок.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.plan.len()
+    }
+
+    /// Идёт исполнение плана.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.exec.is_some()
+    }
+
+    /// Хаб закрыт: забыть отложенное и мгновенное, но не кэши.
+    pub fn on_closed(&mut self) {
+        self.plan.clear();
+        self.menu = None;
+        self.drag = None;
+        self.confirm = None;
+        self.status = None;
+        self.accept_focus = None;
+        self.edit_after_build = None;
+        self.select_after_build = None;
+        self.tree.stop_editing();
+        self.fresh = true;
+    }
+
+    /// Файлы, брошенные из проводника, пока хаб открыт.
+    pub fn drop_files(&mut self, paths: Vec<PathBuf>) {
+        self.os_drops.extend(paths);
+    }
+
+    /// Семпл открыт без проекта — он свободный.
+    pub fn note_scratch(&mut self, image: &ImageTab) {
+        let meta = SampleMeta {
+            path: image.path.clone(),
+            kind: Some(image.kind),
+            sha256: image.has_stored_hash().then_some(image.sha256),
+        };
+        if self.registry.add(FreeEntry { meta, added: model::unix_now() }) {
+            self.save_registry();
+        }
+    }
+
+    fn save_registry(&mut self) {
+        if let Err(e) = self.registry.save() {
+            tracing::warn!(%e, "free-sample registry not saved");
+            self.status = Some(Status { text: e.to_string(), error: true });
+        }
+    }
+
+    /// «Принять»: план пуст — сразу открыть выбранное; разрушительный —
+    /// сначала подтверждение. `Some(focus)` — исполнять можно сейчас.
+    pub fn request_accept(&mut self, focus: Option<Focus>) -> Option<Option<Focus>> {
+        if !self.plan.is_empty() && self.plan.is_destructive() {
+            self.confirm = Some(Confirm::Apply(focus));
+            return None;
+        }
+        Some(focus)
+    }
+
+    /// «Отмена»: `true` — закрывать; `false` — план не пуст, спросили.
+    pub fn request_cancel(&mut self) -> bool {
+        if self.plan.is_empty() {
+            return true;
+        }
+        self.confirm = Some(Confirm::Discard);
+        false
+    }
+
+    /// Выбранное сейчас (для «Принять» из футера / Enter).
+    #[must_use]
+    pub fn focus(&self) -> Option<Focus> {
+        match self.pane {
+            Pane::Tree => {
+                let id = self.tree.cursor().filter(|id| self.tree.is_selected(*id))?;
+                self.arena.get(id).map(|n| focus_of(&n.data().what))
+            }
+            Pane::Free => {
+                let i = self.free_state.cursor().filter(|i| self.free_state.is_selected(*i))?;
+                self.free_rows.get(i).map(|r| Focus::Free(r.meta.path.clone()))
+            }
+        }
+    }
+
+    /// Начать исполнение плана. `false` — план пуст.
+    pub fn start(&mut self, current: Option<&Path>, focus: Option<Focus>) -> bool {
+        if self.plan.is_empty() {
+            return false;
+        }
+        let steps = self.with_base(current, |plan, base| plan.compile(base));
+        self.plan.clear();
+        self.exec = Some(Exec::new(steps));
+        self.accept_focus = Some(focus);
+        self.status = None;
+        true
+    }
+
+    /// Следующий шаг исполнения (App отправляет действие / применяет эффекты).
+    pub fn exec_next(&mut self) -> Option<ExecNext> {
+        let exec = self.exec.as_mut()?;
+        Some(match exec.next() {
+            Next::Send(action) => ExecNext::Send(action),
+            Next::Effects(effects) => ExecNext::Effects(effects),
+            Next::Wait => ExecNext::Wait,
+            Next::Done => {
+                let errors = self.exec.take().map(Exec::into_errors).unwrap_or_default();
+                let focus = self.accept_focus.take().flatten();
+                self.forget_peeks();
+                if !errors.is_empty() {
+                    self.status = Some(Status { text: errors.join("\n"), error: true });
+                }
+                ExecNext::Done { focus, errors }
+            }
+        })
+    }
+
+    /// Предложить ответ писателя исполнителю. `Some(эффекты)` — ответ наш.
+    pub fn exec_reply(&mut self, reply: Reply<'_>) -> Option<Vec<Effect>> {
+        self.exec.as_mut()?.reply(reply)
+    }
+
+    /// Шаг в полёте — удаление образа из проекта `project`?
+    #[must_use]
+    pub fn inflight_remove_project(&self) -> Option<&Path> {
+        match self.exec.as_ref()?.inflight()? {
+            Action::Remove { project, .. } => Some(project),
+            _ => None,
+        }
+    }
+
+    /// Эффекты на реестр свободных; остальные возвращаются App.
+    pub fn apply_effects(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        let mut rest = Vec::new();
+        let mut changed = false;
+        for e in effects {
+            match e {
+                Effect::FreeAdd(entry) => changed |= self.registry.add(entry),
+                Effect::FreeRemove(path) => changed |= self.registry.remove(&path),
+                other => rest.push(other),
+            }
+        }
+        if changed {
+            self.save_registry();
+        }
+        rest
+    }
+
+    /// Тесты: начать исполнение готовых шагов `(действие, за воротами)`.
+    #[cfg(test)]
+    pub fn exec_for_test(&mut self, steps: Vec<(Action, bool)>) {
+        let steps = steps
+            .into_iter()
+            .map(|(action, gated)| model::Step {
+                action: Some(action),
+                gated,
+                on_ok: Vec::new(),
+                label: "step".into(),
+            })
+            .collect();
+        self.exec = Some(Exec::new(steps));
+        self.accept_focus = Some(None);
+    }
+
+    /// Тесты: отложить «добавить в свободные».
+    #[cfg(test)]
+    pub fn stage_free_for_test(&mut self, path: PathBuf) {
+        self.stage(None, Locale::En, vec![Op::AddFree(SampleMeta::of_path(path))]);
+    }
+
+    fn with_base<R>(
+        &mut self,
+        current: Option<&Path>,
+        f: impl FnOnce(&mut Plan, &Base<'_>) -> R,
+    ) -> R {
+        let wanted = &self.peek_wanted;
+        let loading = |p: &Path| wanted.iter().any(|w| w == p);
+        let base = Base {
+            projects: &self.projects,
+            current,
+            peeks: &self.peeks,
+            free: self.registry.entries(),
+            loading: &loading,
+        };
+        f(&mut self.plan, &base)
+    }
+
+    /// Принять пачку правок; первая причина отказа — в строку состояния.
+    fn stage(&mut self, current: Option<&Path>, locale: Locale, ops: Vec<Op>) {
+        if ops.is_empty() {
+            return;
+        }
+        let out = self.with_base(current, |plan, base| plan.push_many(base, ops));
+        self.report(locale, out.iter().filter_map(|r| r.err()).next());
+    }
+
+    fn report(&mut self, locale: Locale, err: Option<Reject>) {
+        self.status = err.map(|e| Status { text: locale.t(reject_key(e)).to_owned(), error: true });
+    }
+}
+
+/// Шаг исполнения для App.
+#[derive(Debug)]
+pub enum ExecNext {
+    Send(Action),
+    Effects(Vec<Effect>),
+    Wait,
+    Done { focus: Option<Focus>, errors: Vec<String> },
+}
+
+/// Внешний мир хаба на кадр.
+pub(crate) struct HubEnv<'a> {
+    pub settings: &'a Settings,
+    pub view: &'a ViewState,
+    pub unlocked: &'a HashSet<u64>,
+}
+
+fn focus_of(what: &TreeWhat) -> Focus {
+    match what {
+        TreeWhat::Project { path, .. } | TreeWhat::Note { project: path } => {
+            Focus::Project(path.clone())
+        }
+        TreeWhat::Sample { project, image_id: Some(id), pending: None, .. } => {
+            Focus::Sample { project: project.clone(), image_id: *id }
+        }
+        TreeWhat::Sample { project, .. } => Focus::Project(project.clone()),
+    }
+}
+
+fn reject_key(e: Reject) -> Key {
+    match e {
+        Reject::ProjectExists => Key::HubErrExists,
+        Reject::NotLoaded => Key::HubErrNotLoaded,
+        Reject::AlreadyInProject => Key::HubErrDuplicate,
+        Reject::AlreadyFree => Key::HubErrAlreadyFree,
+        Reject::IsCurrent => Key::HubErrIsCurrent,
+        Reject::BadName => Key::HubErrName,
+        Reject::NoProject | Reject::NoSample | Reject::NotFree | Reject::SameProject => {
+            Key::HubErrUnavailable
+        }
+    }
+}
+
+/// Нарисовать хаб. Возвращает просьбу к App.
+pub(crate) fn show(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    locale: Locale,
+    env: &HubEnv<'_>,
+    state: &mut ProjectModalState,
+) -> HubRequest {
+    let ctx = ui.ctx().clone();
+    let current = env.view.project_path().map(Path::to_path_buf);
+    let current = current.as_deref();
+    let mut req = HubRequest::None;
+    let busy = state.is_busy();
+
+    prepare(&ctx, env, state, current, locale, &mut req);
+
+    // Фильтр и отложенные изменения.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            RichText::new(ICON_SEARCH.codepoint)
+                .font(FontId::new(15.0, ICON_SEARCH.font_family()))
+                .color(tokens.muted.to_color32()),
+        );
+        let w = (ui.available_width() - 180.0).max(160.0);
+        let edit = ui.add(
+            TextEdit::singleline(&mut state.filter)
+                .desired_width(w)
+                .hint_text(locale.t(Key::HubFilterHint)),
+        );
+        if edit.changed() {
+            let f = state.filter.clone();
+            state.tree.set_filter(&f);
+            state.free_state.set_filter(&f);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pending_button(ui, tokens, locale, state, current);
+        });
+    });
+    ui.add_space(6.0);
+
+    let full = ui.available_width();
+    let gap = 12.0;
+    let left_w = ((full - gap) * 0.58).floor();
+    let right_w = full - gap - left_w;
+    let mut tree_rect = Rect::NOTHING;
+    let mut free_rect = Rect::NOTHING;
+    let mut tree_ev = None;
+    let mut free_ev = None;
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, LIST_H + 60.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(left_w);
+                projects_header(ui, tokens, locale, env, state, current, busy, &mut req);
+                let (rect, ev) = list_frame(ui, tokens, left_w, |ui| {
+                    let cols = tree_columns(locale);
+                    let cfg = TreeConfig {
+                        selection: Selection::Multi,
+                        text_editable: !busy,
+                        keyboard_nav: true,
+                        row_h: 22.0,
+                        columns_menu_title: locale.t(Key::HubColumns),
+                        ..Default::default()
+                    };
+                    let theme = crate::theme::table_theme();
+                    virtual_tree(
+                        ui,
+                        egui::Id::new("vect_hub_tree"),
+                        &mut state.arena,
+                        &cols,
+                        &cfg,
+                        &theme,
+                        &mut state.tree,
+                    )
+                });
+                tree_rect = rect;
+                tree_ev = Some(ev);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, LIST_H + 60.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right_w);
+                free_header(ui, tokens, locale, state, current, busy);
+                let (rect, ev) = list_frame(ui, tokens, right_w, |ui| {
+                    let cols = free_columns(locale);
+                    let cfg = TableConfig {
+                        selection: Selection::Multi,
+                        row_h: 22.0,
+                        borders: egui_vtable::Borders {
+                            outer: true,
+                            inner_h: false,
+                            inner_v: false,
+                        },
+                        columns_menu_title: locale.t(Key::HubColumns),
+                        ..Default::default()
+                    };
+                    let theme = crate::theme::table_theme();
+                    virtual_table(
+                        ui,
+                        egui::Id::new("vect_hub_free"),
+                        &state.free_rows,
+                        state.rows_version,
+                        &cols,
+                        &cfg,
+                        &theme,
+                        &mut state.free_state,
+                    )
+                });
+                free_rect = rect;
+                free_ev = Some(ev);
+            },
+        );
+    });
+
+    if let Some(ev) = tree_ev {
+        state.tree_hover = ev.hovered.map(|(n, _)| n);
+        on_tree_events(&ev, state, current, locale, &mut req);
+        empty_hint(ui, tokens, tree_rect, state.arena.is_empty(), locale.t(Key::HubProjectsEmpty));
+        if !busy {
+            drag_input(&ctx, state, Pane::Tree, tree_rect, ev.hovered.map(|(n, _)| n.to_u64()));
+        }
+    }
+    if let Some(ev) = free_ev {
+        on_free_events(&ev, state, &mut req);
+        empty_hint(ui, tokens, free_rect, state.free_rows.is_empty(), locale.t(Key::HubFreeEmpty));
+        if !busy {
+            let key = ev.hovered.and_then(|(i, _)| state.free_rows.get(i)).map(|r| r.key);
+            drag_input(&ctx, state, Pane::Free, free_rect, key);
+        }
+    }
+    if !busy {
+        drag_feedback(&ctx, tokens, locale, state, tree_rect, free_rect, current);
+        context_menu(ui, tokens, locale, env, state, current, &mut req);
+        keyboard(&ctx, env, state, current, locale);
+    }
+    status_line(ui, tokens, locale, state);
+    req
+}
+
+/// Всё, что готовится до рисования: пробы, диалоги, брошенные файлы,
+/// список проектов, пересборка строк.
+fn prepare(
+    ctx: &egui::Context,
+    env: &HubEnv<'_>,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+    req: &mut HubRequest,
+) {
+    // Пробы файлов: хэши свободных семплов — в реестр.
+    let got = state.prober.poll();
+    let mut learned = false;
+    for (path, stat) in got {
+        learned |= state.registry.learn(&path, stat.kind, stat.sha256);
+    }
+    if learned {
+        state.save_registry();
+    }
+
+    state.samples_dir = env.settings.resolved_artifacts_dir();
+    // Проекты: текущий, недавние, каталог проектов.
+    let dir = env.settings.resolved_projects_dir();
+    if state.fresh {
+        state.prober.reset();
+        state.forget_peeks();
+    }
+    state.prober.want_scan(ctx, &dir);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut projects: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if seen.insert(path_key(&p)) {
+            projects.push(p);
+        }
+    };
+    if let Some(c) = current {
+        push(c.to_path_buf());
+    }
+    for p in &env.settings.application.recent_projects {
+        push(PathBuf::from(p));
+    }
+    if let Some(found) = state.prober.scanned(&dir) {
+        for p in found {
+            push(p.clone());
+        }
+    }
+    state.projects = projects;
+    if state.fresh {
+        state.expanded.clear();
+        if let Some(c) = current {
+            state.expanded.insert(path_key(c));
+        }
+        state.expanded_gen += 1;
+    }
+    // Раскрытые проекты должны быть прочитаны. Раскрытие помнится по пути
+    // в дереве (у переименованного в плане — новый), читается файл на
+    // диске (старый путь).
+    let mut to_peek: Vec<PathBuf> =
+        state.projects.iter().filter(|p| state.expanded.contains(&path_key(p))).cloned().collect();
+    to_peek.extend(
+        state
+            .view
+            .projects
+            .iter()
+            .filter(|p| !p.new && p.was.is_some() && state.expanded.contains(&path_key(&p.path)))
+            .map(|p| p.disk_path().to_path_buf()),
+    );
+    for p in to_peek {
+        state.want_peek(&p);
+    }
+    for p in state.projects.clone() {
+        state.prober.want(ctx, &p, false);
+    }
+
+    // Диалоги.
+    if let Some(Some(path)) = crate::dialogs::take_one(DLG_OPEN) {
+        state.expanded.insert(path_key(&path));
+        state.expanded_gen += 1;
+        state.select_after_build = Some(rows::project_key(&path));
+        *req = HubRequest::RememberProject(path);
+    }
+    if let Some(paths) = crate::dialogs::take(DLG_ADD_TO_PROJECT)
+        && let Some(to) = state.add_target.take()
+    {
+        let ops = paths
+            .into_iter()
+            .map(|p| Op::Attach { src: Src::File, meta: SampleMeta::of_path(p), to: to.clone() })
+            .collect();
+        state.stage(current, locale, ops);
+    }
+    if let Some(paths) = crate::dialogs::take(DLG_ADD_FREE) {
+        let ops = paths.into_iter().map(|p| Op::AddFree(SampleMeta::of_path(p))).collect();
+        state.stage(current, locale, ops);
+    }
+    // Брошенные из проводника: на проект под указателем (с прошлого
+    // кадра — выделенный) или в свободные.
+    if !state.os_drops.is_empty() {
+        let paths = std::mem::take(&mut state.os_drops);
+        let target = match state.pane {
+            Pane::Tree => state.focus().map(|f| match f {
+                Focus::Project(p) | Focus::Sample { project: p, .. } => p,
+                Focus::Free(_) => PathBuf::new(),
+            }),
+            Pane::Free => None,
+        }
+        .filter(|p| !p.as_os_str().is_empty());
+        let ops = paths
+            .into_iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("vectre"))
+            .map(|p| match &target {
+                Some(to) => {
+                    Op::Attach { src: Src::File, meta: SampleMeta::of_path(p), to: to.clone() }
+                }
+                None => Op::AddFree(SampleMeta::of_path(p)),
+            })
+            .collect();
+        state.stage(current, locale, ops);
+    }
+
+    // База сменилась под планом — снять невозможные правки.
+    let base_key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.peeks_gen.hash(&mut h);
+        state.registry.version().hash(&mut h);
+        state.projects.hash(&mut h);
+        current.hash(&mut h);
+        h.finish()
+    };
+    if state.base_seen != Some(base_key) {
+        state.base_seen = Some(base_key);
+        let dropped = state.with_base(current, |plan, base| plan.normalize(base));
+        if dropped > 0 {
+            state.status =
+                Some(Status { text: locale.t(Key::HubPlanDropped).to_owned(), error: true });
+        }
+    }
+
+    rebuild(ctx, env, state, current, locale);
+    state.fresh = false;
+}
+
+/// Пересобрать строки, если что-то из входов изменилось.
+fn rebuild(
+    ctx: &egui::Context,
+    env: &HubEnv<'_>,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+) {
+    let work_fp = (env.unlocked.len(), env.view.images().len(), env.view.current_tab());
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.plan.version().hash(&mut h);
+        state.peeks_gen.hash(&mut h);
+        state.registry.version().hash(&mut h);
+        state.prober.version().hash(&mut h);
+        state.projects.hash(&mut h);
+        state.expanded_gen.hash(&mut h);
+        locale.code().hash(&mut h);
+        current.hash(&mut h);
+        work_fp.hash(&mut h);
+        h.finish()
+    };
+    if state.built == Some(key) {
+        return;
+    }
+    state.built = Some(key);
+    state.view = state.with_base(current, |plan, base| plan.project(base));
+
+    // Пробы для всех видимых семплов (один раз на путь; свободным — с хэшем).
+    for p in &state.view.projects {
+        if let model::SamplesView::Ready(samples) = &p.samples {
+            for s in samples {
+                state.prober.want(ctx, &s.meta.path, false);
+            }
+        }
+    }
+    for f in &state.view.free {
+        state.prober.want(ctx, &f.meta.path, f.meta.sha256.is_none());
+    }
+
+    let view = env.view;
+    let unlocked = env.unlocked;
+    let work = |id: u64| -> Option<WorkState> {
+        if matches!(view.functions_of(id), Some(LoadState::Ready(_))) {
+            Some(WorkState::Analyzed)
+        } else if unlocked.contains(&id) {
+            Some(WorkState::Unlocked)
+        } else if view.images().iter().any(|i| i.image_id == id) {
+            Some(WorkState::Open)
+        } else {
+            None
+        }
+    };
+    let expanded_set = &state.expanded;
+    let expanded = |p: &Path| expanded_set.contains(&path_key(p));
+    let palette = Palette {
+        accent: crate::theme::accent(),
+        ok: crate::theme::ok(),
+        warn: crate::theme::warn(),
+        danger: crate::theme::danger(),
+    };
+    let cx = BuildCtx { locale, palette, prober: &state.prober, work: &work, expanded: &expanded };
+    let arena = rows::build_tree(&state.view, &cx);
+    let free_rows = rows::build_free(&state.view, &cx);
+
+    // Перенос выделения через пересборку — по ключам строк.
+    let old: HashMap<NodeId, u64> =
+        rows::keys_of(&state.arena).into_iter().map(|(k, id)| (id, k)).collect();
+    let new_ids = rows::keys_of(&arena);
+    state.arena = arena;
+    let _ = state.tree.remap_selection(|id| old.get(&id).and_then(|k| new_ids.get(k)).copied());
+    state.free_rows = free_rows;
+    state.rows_version += 1;
+
+    // Строка может появиться не в этой пересборке (проект, добавленный в
+    // недавние, придёт в список кадром позже) — ждём её, а не теряем.
+    if let Some(key) = state.select_after_build {
+        if let Some(&id) = new_ids.get(&key) {
+            state.tree.select(id);
+            state.tree.scroll_to(id);
+            state.free_state.clear_selection();
+            state.pane = Pane::Tree;
+            state.select_after_build = None;
+        } else if let Some(i) = state.free_rows.iter().position(|r| r.key == key) {
+            state.free_state.select(i);
+            state.free_state.scroll_to_row(i);
+            state.tree.clear_selection();
+            state.pane = Pane::Free;
+            state.select_after_build = None;
+        }
+    }
+    if let Some(path) = state.edit_after_build.clone()
+        && let Some(&id) = new_ids.get(&rows::project_key(&path))
+    {
+        state.edit_after_build = None;
+        state.tree.select(id);
+        state.tree.scroll_to(id);
+        state.tree.start_editing(id, rows::COL_NAME, model::project_label(&path));
+        state.free_state.clear_selection();
+        state.pane = Pane::Tree;
+    }
+    if state.tree.selection_len() == 0
+        && state.free_state.selection_len() == 0
+        && let Some(c) = current
+        && let Some(&id) = new_ids.get(&rows::project_key(c))
+    {
+        state.tree.select(id);
+        state.tree.scroll_to(id);
+    }
+}
+
+fn tree_columns(locale: Locale) -> Vec<ColumnDef> {
+    vec![
+        ColumnDef::new(locale.t(Key::HubColName)).stretch(1.0).min(120.0).hideable(false),
+        ColumnDef::new(locale.t(Key::HubColFormat)).chars(6),
+        ColumnDef::new(locale.t(Key::HubColHash)).chars(9).mono(true),
+        ColumnDef::new(locale.t(Key::HubColSize)).chars(9).align(Align::Right),
+        ColumnDef::new(locale.t(Key::HubColState)).stretch(0.8).min(80.0),
+    ]
+}
+
+fn free_columns(locale: Locale) -> Vec<ColumnDef> {
+    vec![
+        ColumnDef::new(locale.t(Key::HubColName)).stretch(1.0).min(110.0).hideable(false),
+        ColumnDef::new(locale.t(Key::HubColFormat)).chars(6),
+        ColumnDef::new(locale.t(Key::HubColHash)).chars(9).mono(true),
+        ColumnDef::new(locale.t(Key::HubColSize)).chars(9).align(Align::Right),
+        ColumnDef::new(locale.t(Key::HubColDir)).stretch(0.9).min(80.0),
+    ]
+}
+
+/// Рамка списка ровно в `LIST_H`; возвращает прямоугольник виджета.
+fn list_frame<R>(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (Rect, R) {
+    let _ = tokens;
+    let inner = ui.allocate_ui(Vec2::new(width, LIST_H), |ui| {
+        ui.set_min_size(Vec2::new(width, LIST_H));
+        add(ui)
+    });
+    (inner.response.rect, inner.inner)
+}
+
+fn pane_title(ui: &mut Ui, tokens: &Tokens, title: &str) {
+    ui.label(RichText::new(title).size(12.0).color(tokens.ink_dim.to_color32()).strong());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn projects_header(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    locale: Locale,
+    env: &HubEnv<'_>,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    busy: bool,
+    req: &mut HubRequest,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        pane_title(
+            ui,
+            tokens,
+            &format!("{} · {}", locale.t(Key::HubProjects), state.view.projects.len()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let sel = tree_targets(state);
+            let on = !busy;
+            let accent = tokens.accent.to_color32();
+            let muted = tokens.ink_dim.to_color32();
+            let danger = tokens.danger.to_color32();
+            if icon_btn(ui, ICON_REFRESH, muted, locale.t(Key::HubRefresh), on).clicked() {
+                refresh(state);
+            }
+            if icon_btn(
+                ui,
+                ICON_CLOSE,
+                muted,
+                locale.t(Key::HubCloseWorkspace),
+                on && current.is_some(),
+            )
+            .clicked()
+            {
+                *req = HubRequest::CloseWorkspaceProject;
+            }
+            let forget_tip = locale.t(Key::HubForgetProject);
+            let can_forget = on && sel.forgettable(&env.settings.resolved_projects_dir());
+            if icon_btn(ui, ICON_PLAYLIST_REMOVE, muted, forget_tip, can_forget).clicked() {
+                forget_projects(state, current, locale, env);
+            }
+            if icon_btn(ui, ICON_DELETE, danger, locale.t(Key::HubRemoveTip), on && sel.any)
+                .clicked()
+            {
+                remove_selected(state, current, locale, Pane::Tree);
+            }
+            if icon_btn(
+                ui,
+                ICON_EDIT,
+                muted,
+                locale.t(Key::HubRenameTip),
+                on && sel.single_project.is_some(),
+            )
+            .clicked()
+                && let Some(id) = sel.single_project
+            {
+                start_rename(state, id);
+            }
+            let add_tip = locale.t(Key::HubAddToProjectTip);
+            let target = sel.target_project.clone().or_else(|| current.map(Path::to_path_buf));
+            if icon_btn(ui, ICON_NOTE_ADD, accent, add_tip, on && target.is_some()).clicked()
+                && let Some(to) = target
+            {
+                add_files_dialog(ui.ctx(), state, to);
+            }
+            if icon_btn(ui, ICON_FOLDER_OPEN, accent, locale.t(Key::HubOpenExisting), on).clicked()
+            {
+                open_dialog(ui.ctx(), env.settings);
+            }
+            if icon_btn(ui, ICON_CREATE_NEW_FOLDER, accent, locale.t(Key::HubNewProject), on)
+                .clicked()
+            {
+                new_project(state, env, current, locale);
+            }
+        });
+    });
+    ui.add_space(2.0);
+}
+
+fn free_header(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    locale: Locale,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    busy: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        pane_title(
+            ui,
+            tokens,
+            &format!("{} · {}", locale.t(Key::HubFreeSamples), state.view.free.len()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let on = !busy;
+            let has_sel = state.free_state.selection_len() > 0;
+            let accent = tokens.accent.to_color32();
+            let danger = tokens.danger.to_color32();
+            if icon_btn(ui, ICON_DELETE, danger, locale.t(Key::HubForgetFree), on && has_sel)
+                .clicked()
+            {
+                remove_selected(state, current, locale, Pane::Free);
+            }
+            let target =
+                tree_targets(state).target_project.or_else(|| current.map(Path::to_path_buf));
+            let tip = match &target {
+                Some(t) => locale.t(Key::HubAttachTo).replace("{name}", &model::project_label(t)),
+                None => locale.t(Key::HubAttachNoTarget).to_owned(),
+            };
+            if icon_btn(ui, ICON_DRIVE_FILE_MOVE, accent, &tip, on && has_sel && target.is_some())
+                .clicked()
+                && let Some(to) = target
+            {
+                let items = free_items(state);
+                move_items(state, current, locale, items, &Target::Project(to));
+            }
+            if icon_btn(ui, ICON_LIBRARY_ADD, accent, locale.t(Key::HubAddFree), on).clicked() {
+                spawn_files(ui.ctx(), DLG_ADD_FREE, &state.samples_dir);
+            }
+        });
+    });
+    ui.add_space(2.0);
+}
+
+/// Что выделено в дереве — для доступности кнопок.
+struct TreeSel {
+    any: bool,
+    single_project: Option<NodeId>,
+    /// Проект, куда добавлять (выделенный проект или родитель семпла).
+    target_project: Option<PathBuf>,
+    /// Выделенные проекты вне каталога проектов (их можно убрать из списка).
+    forget: Vec<(PathBuf, bool)>,
+}
+
+impl TreeSel {
+    fn forgettable(&self, dir: &Path) -> bool {
+        !self.forget.is_empty()
+            && self
+                .forget
+                .iter()
+                .all(|(p, current)| !current && !p.parent().is_some_and(|d| same_path(d, dir)))
+    }
+}
+
+fn tree_targets(state: &ProjectModalState) -> TreeSel {
+    let mut sel =
+        TreeSel { any: false, single_project: None, target_project: None, forget: Vec::new() };
+    let mut projects = 0;
+    for id in state.tree.selected() {
+        let Some(node) = state.arena.get(id) else { continue };
+        match &node.data().what {
+            TreeWhat::Project { path, current, new, .. } => {
+                sel.any = true;
+                projects += 1;
+                sel.single_project = Some(id);
+                if !new {
+                    sel.forget.push((path.clone(), *current));
+                } else {
+                    sel.forget.push((path.clone(), true));
+                }
+            }
+            TreeWhat::Sample { .. } => sel.any = true,
+            TreeWhat::Note { .. } => {}
+        }
+    }
+    if projects != 1 || state.tree.selection_len() != 1 {
+        sel.single_project = None;
+    }
+    let cursor = state.tree.cursor().filter(|id| state.tree.is_selected(*id));
+    sel.target_project =
+        cursor.and_then(|id| state.arena.get(id)).map(|n| n.data().what.project().to_path_buf());
+    sel
+}
+
+fn pending_button(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    locale: Locale,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+) {
+    let n = state.plan.len();
+    let text = if n == 0 {
+        locale.t(Key::HubNoPending).to_owned()
+    } else {
+        locale.t(Key::HubPendingN).replace("{n}", &n.to_string())
+    };
+    let color = if n == 0 { tokens.muted.to_color32() } else { tokens.ok.to_color32() };
+    let resp = ui.add_enabled(
+        n > 0 && !state.is_busy(),
+        egui::Button::new(RichText::new(text).size(12.0).color(color)).frame(n > 0),
+    );
+    let resp = resp.on_hover_text(locale.t(Key::HubPendingTip));
+    let mut undo: Option<model::Seq> = None;
+    let mut undo_all = false;
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
+        |ui| {
+            ui.set_min_width(360.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (seq, op) in state.plan.ops() {
+                    ui.horizontal(|ui| {
+                        if icon_btn(
+                            ui,
+                            ICON_UNDO,
+                            tokens.ink_dim.to_color32(),
+                            locale.t(Key::HubUndo),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            undo = Some(*seq);
+                        }
+                        let tone = if op.is_destructive() {
+                            tokens.warn.to_color32()
+                        } else {
+                            tokens.ink.to_color32()
+                        };
+                        ui.label(RichText::new(describe(op, locale)).size(12.0).color(tone));
+                    });
+                }
+            });
+            ui.separator();
+            if ui.button(locale.t(Key::HubUndoAll)).clicked() {
+                undo_all = true;
+                ui.close();
+            }
+        },
+    );
+    if let Some(seq) = undo {
+        let _ = state.with_base(current, |plan, base| plan.undo(base, seq));
+    }
+    if undo_all {
+        state.plan.clear();
+    }
+}
+
+/// Правка словами — для списка изменений.
+fn describe(op: &Op, locale: Locale) -> String {
+    let t = |k: Key| locale.t(k);
+    let pl = |p: &Path| model::project_label(p);
+    match op {
+        Op::CreateProject(p) => t(Key::HubOpCreate).replace("{name}", &pl(p)),
+        Op::RenameProject { from, to } => {
+            t(Key::HubOpRename).replace("{from}", &pl(from)).replace("{to}", &pl(to))
+        }
+        Op::DeleteProject(p) => t(Key::HubOpDelete).replace("{name}", &pl(p)),
+        Op::ForgetProject(p) => t(Key::HubOpForget).replace("{name}", &pl(p)),
+        Op::Attach { src: Src::Stored { project, .. }, meta, to } => t(Key::HubOpMove)
+            .replace("{sample}", &meta.name())
+            .replace("{from}", &pl(project))
+            .replace("{to}", &pl(to)),
+        Op::Attach { meta, to, .. } => {
+            t(Key::HubOpAttach).replace("{sample}", &meta.name()).replace("{to}", &pl(to))
+        }
+        Op::Detach { project, meta, .. } => {
+            t(Key::HubOpDetach).replace("{sample}", &meta.name()).replace("{from}", &pl(project))
+        }
+        Op::AddFree(meta) => t(Key::HubOpAddFree).replace("{sample}", &meta.name()),
+        Op::ForgetFree(p) => t(Key::HubOpForgetFree).replace("{sample}", &model::file_label(p)),
+    }
+}
+
+fn on_tree_events(
+    ev: &egui_vtree::TreeEvents,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+    req: &mut HubRequest,
+) {
+    if ev.clicked.is_some() || ev.selection_changed || ev.context.is_some() {
+        state.pane = Pane::Tree;
+        if ev.clicked.is_some() {
+            state.free_state.clear_selection();
+        }
+    }
+    if let Some(id) = ev.toggled_expand
+        && let Some(node) = state.arena.get(id)
+        && let TreeWhat::Project { path, .. } = &node.data().what
+    {
+        let key = path_key(path);
+        if node.expanded() {
+            state.expanded.insert(key);
+        } else {
+            state.expanded.remove(&key);
+        }
+        state.expanded_gen += 1;
+    }
+    if let Some((id, col, text)) = &ev.cell_edit_committed
+        && *col == rows::COL_NAME
+        && let Some(TreeWhat::Project { path, .. }) =
+            state.arena.get(*id).map(|n| n.data().what.clone())
+    {
+        rename(state, current, locale, &path, text);
+    }
+    let activated = ev.activated.or(ev.double_clicked);
+    if let Some(id) = activated
+        && !state.tree.is_editing()
+        && let Some(node) = state.arena.get(id)
+    {
+        *req = HubRequest::Accept(Some(focus_of(&node.data().what)));
+    }
+    if let Some((_, pos)) = ev.context {
+        state.menu = Some(Menu { pane: Pane::Tree, pos, fresh: true });
+    }
+}
+
+fn on_free_events(
+    ev: &egui_vtable::TableEvents,
+    state: &mut ProjectModalState,
+    req: &mut HubRequest,
+) {
+    if ev.clicked.is_some() || ev.selection_changed || ev.context.is_some() {
+        state.pane = Pane::Free;
+        if ev.clicked.is_some() {
+            state.tree.clear_selection();
+        }
+    }
+    if let Some(i) = ev.activated.or(ev.double_clicked)
+        && let Some(row) = state.free_rows.get(i)
+    {
+        *req = HubRequest::Accept(Some(Focus::Free(row.meta.path.clone())));
+    }
+    if let Some((i, pos)) = ev.context {
+        if !state.free_state.is_selected(i) {
+            state.free_state.select(i);
+        }
+        state.menu = Some(Menu { pane: Pane::Free, pos, fresh: true });
+    }
+}
+
+fn empty_hint(ui: &Ui, tokens: &Tokens, rect: Rect, empty: bool, text: &str) {
+    if !empty || !rect.is_positive() {
+        return;
+    }
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(12.0),
+        tokens.muted.to_color32(),
+        rect.width() - 40.0,
+    );
+    let pos = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(pos, galley, tokens.muted.to_color32());
+}
+
+/// Выделенные семплы дерева как перетаскиваемые элементы.
+fn tree_items(state: &ProjectModalState) -> Vec<Item> {
+    state
+        .tree
+        .selected()
+        .filter_map(|id| state.arena.get(id))
+        .filter_map(|n| match &n.data().what {
+            TreeWhat::Sample { project, image_id: Some(id), pending: None, meta } => {
+                Some(Item::Stored { project: project.clone(), image_id: *id, meta: meta.clone() })
+            }
+            TreeWhat::Sample { pending: Some(seq), .. } => Some(Item::Pending { seq: *seq }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn free_items(state: &ProjectModalState) -> Vec<Item> {
+    state
+        .free_state
+        .selected()
+        .filter_map(|i| state.free_rows.get(i))
+        .map(|r| Item::Free { meta: r.meta.clone() })
+        .collect()
+}
+
+/// Разложить перенос элементов в правки плана.
+fn move_items(
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+    items: Vec<Item>,
+    target: &Target,
+) {
+    let mut ops = Vec::new();
+    let mut first_err = None;
+    for item in items {
+        match (item, target) {
+            (Item::Stored { project, image_id, meta }, Target::Project(to)) => {
+                if !same_path(&project, to) {
+                    ops.push(Op::Attach {
+                        src: Src::Stored { project, image_id },
+                        meta,
+                        to: to.clone(),
+                    });
+                }
+            }
+            (Item::Stored { project, image_id, meta }, Target::Free) => {
+                ops.push(Op::Detach { project, image_id, meta });
+            }
+            (Item::Pending { seq, .. }, Target::Project(to)) => {
+                let r = state.with_base(current, |plan, base| plan.retarget(base, seq, to));
+                if let Err(e) = r
+                    && e != Reject::SameProject
+                {
+                    first_err.get_or_insert(e);
+                }
+            }
+            (Item::Pending { seq, .. }, Target::Free) => {
+                if let Err(e) = state.with_base(current, |plan, base| plan.unattach(base, seq)) {
+                    first_err.get_or_insert(e);
+                }
+            }
+            (Item::Free { meta }, Target::Project(to)) => {
+                ops.push(Op::Attach { src: Src::Free, meta, to: to.clone() });
+            }
+            (Item::Free { .. }, Target::Free) => {}
+        }
+    }
+    if ops.is_empty() {
+        state.report(locale, first_err);
+    } else {
+        state.stage(current, locale, ops);
+        if state.status.is_none() {
+            state.report(locale, first_err);
+        }
+    }
+}
+
+/// Del: проект — удалить файл, семпл — убрать из проекта, свободный —
+/// убрать из списка. Новые (ещё не созданные) — отменить их правку.
+fn remove_selected(
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+    pane: Pane,
+) {
+    match pane {
+        Pane::Tree => {
+            let mut ops = Vec::new();
+            let mut undo = Vec::new();
+            let mut samples = Vec::new();
+            for id in state.tree.selected().collect::<Vec<_>>() {
+                let Some(node) = state.arena.get(id) else { continue };
+                match &node.data().what {
+                    TreeWhat::Project { path, new: true, .. } => {
+                        if let Some(seq) = create_seq(&state.plan, path) {
+                            undo.push(seq);
+                        }
+                    }
+                    TreeWhat::Project { path, .. } => ops.push(Op::DeleteProject(path.clone())),
+                    TreeWhat::Sample { .. } => {}
+                    TreeWhat::Note { .. } => {}
+                }
+            }
+            samples.extend(tree_items(state));
+            // Семплы удаляемых проектов уходят с проектом.
+            samples.retain(|it| match it {
+                Item::Stored { project, .. } => !ops
+                    .iter()
+                    .any(|op| matches!(op, Op::DeleteProject(p) if same_path(p, project))),
+                _ => true,
+            });
+            move_items(state, current, locale, samples, &Target::Free);
+            for seq in undo {
+                let _ = state.with_base(current, |plan, base| plan.undo(base, seq));
+            }
+            state.stage(current, locale, ops);
+        }
+        Pane::Free => {
+            let mut ops = Vec::new();
+            for i in state.free_state.selected().collect::<Vec<_>>() {
+                let Some(row) = state.free_rows.get(i) else { continue };
+                // Только что добавленный в свободные — отменить добавление.
+                let add_seq = row.pending.filter(|seq| {
+                    state.plan.ops().iter().any(|(s, op)| s == seq && matches!(op, Op::AddFree(_)))
+                });
+                match add_seq {
+                    Some(seq) => {
+                        let _ = state.with_base(current, |plan, base| plan.undo(base, seq));
+                    }
+                    None => ops.push(Op::ForgetFree(row.meta.path.clone())),
+                }
+            }
+            state.free_state.clear_selection();
+            state.stage(current, locale, ops);
+        }
+    }
+}
+
+fn create_seq(plan: &Plan, path: &Path) -> Option<model::Seq> {
+    plan.ops()
+        .iter()
+        .find(|(_, op)| matches!(op, Op::CreateProject(p) if same_path(p, path)))
+        .map(|(s, _)| *s)
+}
+
+fn forget_projects(
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+    env: &HubEnv<'_>,
+) {
+    let sel = tree_targets(state);
+    if !sel.forgettable(&env.settings.resolved_projects_dir()) {
+        return;
+    }
+    let ops = sel.forget.into_iter().map(|(p, _)| Op::ForgetProject(p)).collect();
+    state.stage(current, locale, ops);
+}
+
+fn start_rename(state: &mut ProjectModalState, id: NodeId) {
+    if let Some(node) = state.arena.get(id)
+        && let TreeWhat::Project { path, .. } = &node.data().what
+    {
+        let name = model::project_label(path);
+        state.tree.select(id);
+        state.tree.start_editing(id, rows::COL_NAME, name);
+    }
+}
+
+fn rename(
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+    from: &Path,
+    text: &str,
+) {
+    let file = match model::project_file_name(text) {
+        Ok(f) => f,
+        Err(_) => {
+            state.report(locale, Some(Reject::BadName));
+            return;
+        }
+    };
+    let to = from.with_file_name(file);
+    if same_path(&to, from) {
+        return;
+    }
+    // Файл с таким именем уже на диске — отказ сразу, а не на «Принять».
+    let on_disk = to.exists() && !same_path(&to, from);
+    if on_disk {
+        state.report(locale, Some(Reject::ProjectExists));
+        return;
+    }
+    let r = state.with_base(current, |plan, base| plan.rename(base, from, to.clone()));
+    match r {
+        Ok(()) => {
+            let key = path_key(from);
+            if state.expanded.remove(&key) {
+                state.expanded.insert(path_key(&to));
+                state.expanded_gen += 1;
+            }
+            state.select_after_build = Some(rows::project_key(&to));
+            state.status = None;
+        }
+        Err(e) => state.report(locale, Some(e)),
+    }
+}
+
+fn new_project(
+    state: &mut ProjectModalState,
+    env: &HubEnv<'_>,
+    current: Option<&Path>,
+    locale: Locale,
+) {
+    let dir = env.settings.resolved_projects_dir();
+    let path = model::unique_project_path(&dir, &state.view, &|p: &Path| p.exists());
+    let r = state.with_base(current, |plan, base| plan.push(base, Op::CreateProject(path.clone())));
+    match r {
+        Ok(_) => {
+            state.expanded.insert(path_key(&path));
+            state.expanded_gen += 1;
+            state.edit_after_build = Some(path);
+            state.status = None;
+        }
+        Err(e) => state.report(locale, Some(e)),
+    }
+}
+
+fn refresh(state: &mut ProjectModalState) {
+    state.prober.reset();
+    state.forget_peeks();
+    state.status = None;
+}
+
+fn open_dialog(ctx: &egui::Context, settings: &Settings) {
+    let start = settings.resolved_projects_dir();
+    let mut dialog =
+        rfd::FileDialog::new().set_title("VectRE").add_filter("VectRE project", &["vectre"]);
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    }
+    crate::dialogs::spawn(ctx, DLG_OPEN, crate::dialogs::Kind::File, dialog);
+}
+
+fn add_files_dialog(ctx: &egui::Context, state: &mut ProjectModalState, to: PathBuf) {
+    state.add_target = Some(to);
+    spawn_files(ctx, DLG_ADD_TO_PROJECT, &state.samples_dir);
+}
+
+/// Системный диалог выбора нескольких файлов (на своём потоке).
+fn spawn_files(ctx: &egui::Context, key: &str, start: &Path) {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("VectRE")
+        .add_filter(
+            "PE / minidump",
+            &["exe", "dll", "sys", "ocx", "cpl", "drv", "efi", "dmp", "mdmp"],
+        )
+        .add_filter("*", &["*"]);
+    if start.exists() {
+        dialog = dialog.set_directory(start);
+    }
+    crate::dialogs::spawn(ctx, key, crate::dialogs::Kind::Files, dialog);
+}
+
+/// Нажатие на строке → перетаскивание после сдвига на [`DRAG_START`].
+fn drag_input(
+    ctx: &egui::Context,
+    state: &mut ProjectModalState,
+    pane: Pane,
+    rect: Rect,
+    hovered: Option<u64>,
+) {
+    let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
+    if pressed
+        && let (Some(key), Some(pos)) = (hovered, pos)
+        && rect.contains(pos)
+    {
+        // Только семплы: проект и заметку не тащат.
+        let draggable = match pane {
+            Pane::Tree => rows::keys_of(&state.arena)
+                .get(&key)
+                .and_then(|id| state.arena.get(*id))
+                .is_some_and(|n| matches!(n.data().what, TreeWhat::Sample { .. })),
+            Pane::Free => true,
+        };
+        if draggable {
+            state.drag = Some(Drag { from: pane, origin_key: key, origin: pos, items: None });
+        }
+    }
+}
+
+/// Перетаскивание: начать после сдвига, подсказка у указателя, сброс.
+fn drag_feedback(
+    ctx: &egui::Context,
+    tokens: &Tokens,
+    locale: Locale,
+    state: &mut ProjectModalState,
+    tree_rect: Rect,
+    free_rect: Rect,
+    current: Option<&Path>,
+) {
+    let Some(drag) = state.drag.clone() else {
+        return;
+    };
+    let (down, released, pos, esc) = ctx.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.latest_pos(),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    let Some(pos) = pos else {
+        return;
+    };
+    if esc {
+        state.drag = None;
+        return;
+    }
+    let mut items = drag.items.clone();
+    if items.is_none() && down && pos.distance(drag.origin) >= DRAG_START {
+        items = Some(start_items(state, &drag));
+        if let Some(d) = state.drag.as_mut() {
+            d.items.clone_from(&items);
+        }
+    }
+    let Some(items) = items else {
+        if released || !down {
+            state.drag = None;
+        }
+        return;
+    };
+    // Цель под указателем.
+    let target = if tree_rect.contains(pos) {
+        hovered_project(state).map(Target::Project)
+    } else if free_rect.contains(pos) {
+        Some(Target::Free)
+    } else {
+        None
+    };
+    let target = target.filter(|t| !(drag.from == Pane::Free && *t == Target::Free));
+    // Рамка цели и подсказка.
+    let painter =
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("vect_hub_dnd")));
+    let accent = tokens.accent.to_color32();
+    match &target {
+        Some(Target::Free) => {
+            painter.rect_stroke(
+                free_rect.shrink(1.0),
+                4.0,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        Some(Target::Project(_)) => {
+            painter.rect_stroke(
+                tree_rect.shrink(1.0),
+                4.0,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        None => {}
+    }
+    let label = match &target {
+        Some(Target::Project(p)) => locale
+            .t(Key::HubDropInto)
+            .replace("{n}", &items.len().to_string())
+            .replace("{name}", &model::project_label(p)),
+        Some(Target::Free) => locale.t(Key::HubDropFree).replace("{n}", &items.len().to_string()),
+        None => locale.t(Key::HubDropNowhere).replace("{n}", &items.len().to_string()),
+    };
+    let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), tokens.ink.to_color32());
+    let at = pos + Vec2::new(14.0, 10.0);
+    let bg = Rect::from_min_size(at, galley.size() + Vec2::new(12.0, 6.0));
+    painter.rect_filled(bg, 4.0, tokens.surface.to_color32());
+    painter.rect_stroke(
+        bg,
+        4.0,
+        egui::Stroke::new(1.0, tokens.hair.to_color32()),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(at + Vec2::new(6.0, 3.0), galley, tokens.ink.to_color32());
+    ctx.set_cursor_icon(if target.is_some() {
+        egui::CursorIcon::Grabbing
+    } else {
+        egui::CursorIcon::NoDrop
+    });
+    ctx.request_repaint();
+
+    if released || !down {
+        state.drag = None;
+        if let Some(target) = target {
+            move_items(state, current, locale, items, &target);
+        }
+    }
+}
+
+fn start_items(state: &ProjectModalState, drag: &Drag) -> Vec<Item> {
+    match drag.from {
+        Pane::Tree => {
+            let ids = rows::keys_of(&state.arena);
+            let origin = ids.get(&drag.origin_key).copied();
+            if origin.is_some_and(|id| state.tree.is_selected(id)) {
+                tree_items(state)
+            } else {
+                origin
+                    .and_then(|id| state.arena.get(id))
+                    .and_then(|n| match &n.data().what {
+                        TreeWhat::Sample { project, image_id: Some(id), pending: None, meta } => {
+                            Some(Item::Stored {
+                                project: project.clone(),
+                                image_id: *id,
+                                meta: meta.clone(),
+                            })
+                        }
+                        TreeWhat::Sample { pending: Some(seq), .. } => {
+                            Some(Item::Pending { seq: *seq })
+                        }
+                        _ => None,
+                    })
+                    .into_iter()
+                    .collect()
+            }
+        }
+        Pane::Free => {
+            let origin = state.free_rows.iter().position(|r| r.key == drag.origin_key);
+            if origin.is_some_and(|i| state.free_state.is_selected(i)) {
+                free_items(state)
+            } else {
+                origin
+                    .and_then(|i| state.free_rows.get(i))
+                    .map(|r| Item::Free { meta: r.meta.clone() })
+                    .into_iter()
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Проект строки дерева под указателем (строка — из `hovered` виджета
+/// в этом кадре: проект сам или родитель семпла).
+fn hovered_project(state: &ProjectModalState) -> Option<PathBuf> {
+    let id = state.tree_hover?;
+    state.arena.get(id).map(|n| n.data().what.project().to_path_buf())
+}
+
+/// Команда контекстного меню.
+enum MenuCmd {
+    Open(Focus),
+    AddFiles(PathBuf),
+    Rename(NodeId),
+    Remove(Pane),
+    Forget,
+    MoveTo(Target),
+    Copy(String),
+}
+
+#[allow(clippy::too_many_lines)]
+fn context_menu(
+    ui: &Ui,
+    tokens: &Tokens,
+    locale: Locale,
+    env: &HubEnv<'_>,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    req: &mut HubRequest,
+) {
+    let Some(menu) = state.menu.as_mut() else {
+        return;
+    };
+    let set = std::mem::take(&mut menu.fresh).then_some(egui::SetOpenCommand::Bool(true));
+    let pane = menu.pane;
+    let pos = menu.pos;
+    let t = |k: Key| locale.t(k);
+    let dir = env.settings.resolved_projects_dir();
+    let sel = tree_targets(state);
+    // Цели «перенести в»: загруженные проекты проекции.
+    let targets: Vec<(PathBuf, bool)> = state
+        .view
+        .projects
+        .iter()
+        .map(|p| (p.path.clone(), matches!(p.samples, model::SamplesView::Ready(_))))
+        .collect();
+    let cursor_what = match pane {
+        Pane::Tree => state
+            .tree
+            .cursor()
+            .filter(|id| state.tree.is_selected(*id))
+            .and_then(|id| state.arena.get(id).map(|n| (id, n.data().what.clone()))),
+        Pane::Free => None,
+    };
+    let free_cursor = match pane {
+        Pane::Free => state
+            .free_state
+            .cursor()
+            .and_then(|i| state.free_rows.get(i))
+            .map(|r| r.meta.path.clone()),
+        Pane::Tree => None,
+    };
+    let danger = tokens.danger.to_color32();
+    let item = |ui: &mut Ui, text: &str, key: &str, enabled: bool| {
+        ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(key)).clicked()
+    };
+    let move_menu = |ui: &mut Ui, title: &str, own: Option<&Path>| -> Option<MenuCmd> {
+        let mut out = None;
+        ui.menu_button(title, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (path, loaded) in &targets {
+                    if own.is_some_and(|o| same_path(o, path)) {
+                        continue;
+                    }
+                    if ui
+                        .add_enabled(*loaded, egui::Button::new(model::project_label(path)))
+                        .clicked()
+                    {
+                        out = Some(MenuCmd::MoveTo(Target::Project(path.clone())));
+                    }
+                }
+            });
+        });
+        out
+    };
+    let mut cmd: Option<MenuCmd> = None;
+    let shown = egui::Popup::new(
+        egui::Id::new("vect_hub_menu"),
+        ui.ctx().clone(),
+        egui::PopupAnchor::Position(pos),
+        ui.layer_id(),
+    )
+    .kind(egui::PopupKind::Menu)
+    .layout(egui::Layout::top_down_justified(egui::Align::Min))
+    .style(egui::containers::menu::menu_style)
+    .open_memory(set)
+    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+    .show(|ui| {
+        ui.set_min_width(220.0);
+        match (&cursor_what, &free_cursor) {
+            (Some((id, TreeWhat::Project { path, new, missing, .. })), _) => {
+                if item(ui, t(Key::HubMenuOpen), "Enter", !new && !missing) {
+                    cmd = Some(MenuCmd::Open(Focus::Project(path.clone())));
+                }
+                if item(ui, t(Key::HubAddToProjectTip), "Ins", true) {
+                    cmd = Some(MenuCmd::AddFiles(path.clone()));
+                }
+                if item(ui, t(Key::HubRenameTip), "F2", sel.single_project.is_some()) {
+                    cmd = Some(MenuCmd::Rename(*id));
+                }
+                ui.separator();
+                if item(ui, t(Key::HubForgetProject), "", sel.forgettable(&dir)) {
+                    cmd = Some(MenuCmd::Forget);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(t(Key::HubDeleteProject)).color(danger))
+                            .shortcut_text("Del"),
+                    )
+                    .clicked()
+                {
+                    cmd = Some(MenuCmd::Remove(Pane::Tree));
+                }
+                ui.separator();
+                if item(ui, t(Key::HubCopyPath), "", true) {
+                    cmd = Some(MenuCmd::Copy(path.display().to_string()));
+                }
+            }
+            (Some((_, TreeWhat::Sample { project, meta, .. })), _) => {
+                if item(ui, t(Key::HubMenuOpen), "Enter", true)
+                    && let Some((_, what)) = &cursor_what
+                {
+                    cmd = Some(MenuCmd::Open(focus_of(what)));
+                }
+                if let Some(c) = move_menu(ui, t(Key::HubMoveTo), Some(project)) {
+                    cmd = Some(c);
+                }
+                if item(ui, t(Key::HubDetach), "Del", true) {
+                    cmd = Some(MenuCmd::MoveTo(Target::Free));
+                }
+                ui.separator();
+                if item(ui, t(Key::HubCopyPath), "", true) {
+                    cmd = Some(MenuCmd::Copy(meta.path.display().to_string()));
+                }
+            }
+            (Some((_, TreeWhat::Note { project })), _) => {
+                if item(ui, t(Key::HubAddToProjectTip), "Ins", true) {
+                    cmd = Some(MenuCmd::AddFiles(project.clone()));
+                }
+            }
+            (None, Some(path)) => {
+                if item(ui, t(Key::HubMenuOpen), "Enter", true) {
+                    cmd = Some(MenuCmd::Open(Focus::Free(path.clone())));
+                }
+                if let Some(c) = move_menu(ui, t(Key::HubAttachMenu), None) {
+                    cmd = Some(c);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(t(Key::HubForgetFree)).color(danger))
+                            .shortcut_text("Del"),
+                    )
+                    .clicked()
+                {
+                    cmd = Some(MenuCmd::Remove(Pane::Free));
+                }
+                ui.separator();
+                if item(ui, t(Key::HubCopyPath), "", true) {
+                    cmd = Some(MenuCmd::Copy(path.display().to_string()));
+                }
+            }
+            (None, None) => {
+                ui.close();
+            }
+        }
+        if cmd.is_some() {
+            ui.close();
+        }
+    });
+    if shown.is_none() {
+        state.menu = None;
+    }
+    let Some(cmd) = cmd else {
+        return;
+    };
+    state.menu = None;
+    match cmd {
+        MenuCmd::Open(focus) => *req = HubRequest::Accept(Some(focus)),
+        MenuCmd::AddFiles(to) => add_files_dialog(ui.ctx(), state, to),
+        MenuCmd::Rename(id) => start_rename(state, id),
+        MenuCmd::Remove(pane) => remove_selected(state, current, locale, pane),
+        MenuCmd::Forget => forget_projects(state, current, locale, env),
+        MenuCmd::MoveTo(target) => {
+            let items = match pane {
+                Pane::Tree => tree_items(state),
+                Pane::Free => free_items(state),
+            };
+            move_items(state, current, locale, items, &target);
+        }
+        MenuCmd::Copy(text) => ui.ctx().copy_text(text),
+    }
+}
+
+/// Клавиши хаба (не когда печатают в поле, не при открытом меню).
+fn keyboard(
+    ctx: &egui::Context,
+    env: &HubEnv<'_>,
+    state: &mut ProjectModalState,
+    current: Option<&Path>,
+    locale: Locale,
+) {
+    if ctx.egui_wants_keyboard_input() || state.menu.is_some() || state.confirm.is_some() {
+        return;
+    }
+    let none = egui::Modifiers::NONE;
+    let cmd = egui::Modifiers::COMMAND;
+    let take = |mods, key| ctx.input_mut(|i| i.consume_key(mods, key));
+    if take(none, egui::Key::Delete) {
+        remove_selected(state, current, locale, state.pane);
+    } else if take(cmd, egui::Key::N) {
+        new_project(state, env, current, locale);
+    } else if take(cmd, egui::Key::O) {
+        open_dialog(ctx, env.settings);
+    } else if take(none, egui::Key::Insert) {
+        match state.pane {
+            Pane::Tree => {
+                let to =
+                    tree_targets(state).target_project.or_else(|| current.map(Path::to_path_buf));
+                if let Some(to) = to {
+                    add_files_dialog(ctx, state, to);
+                }
+            }
+            Pane::Free => spawn_files(ctx, DLG_ADD_FREE, &state.samples_dir),
+        }
+    } else if take(cmd, egui::Key::Z) {
+        let _ = state.with_base(current, |plan, base| plan.undo_last(base));
+    } else if take(none, egui::Key::F5) {
+        refresh(state);
+    }
+}
+
+fn status_line(ui: &mut Ui, tokens: &Tokens, locale: Locale, state: &ProjectModalState) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.set_min_height(18.0);
+        if let Some(exec) = &state.exec {
+            let (done, total) = exec.progress();
+            ui.add(egui::Spinner::new().size(12.0));
+            ui.label(
+                RichText::new(
+                    locale
+                        .t(Key::HubApplying)
+                        .replace("{done}", &done.to_string())
+                        .replace("{total}", &total.to_string()),
+                )
+                .size(12.0)
+                .color(tokens.ink_dim.to_color32()),
+            );
+            return;
+        }
+        if let Some(status) = &state.status {
+            let color =
+                if status.error { tokens.warn.to_color32() } else { tokens.ink_dim.to_color32() };
+            ui.add(egui::Label::new(RichText::new(&status.text).size(12.0).color(color)).wrap());
+            return;
+        }
+        let n = state.tree.selection_len() + state.free_state.selection_len();
+        let mut text = locale.t(Key::HubHint).to_owned();
+        if n > 1 {
+            text =
+                format!("{} · {text}", locale.t(Key::HubSelected).replace("{n}", &n.to_string()));
+        }
+        ui.add(
+            egui::Label::new(RichText::new(text).size(11.5).color(tokens.muted.to_color32()))
+                .truncate(),
+        );
+    });
+}
+
+/// Подтверждения хаба (применить разрушительный план, отбросить план)
+/// — модалка поверх хаба.
+pub(crate) fn show_confirm(
+    ctx: &egui::Context,
+    state: &mut ProjectModalState,
+    locale: Locale,
+) -> Option<ConfirmOutcome> {
+    let confirm = state.confirm.clone()?;
+    let t = |k: Key| locale.t(k);
+    let (title, lines, cta): (&str, Vec<String>, &str) = match &confirm {
+        Confirm::Apply(_) => {
+            let mut lines = Vec::new();
+            let mut annotated = 0usize;
+            for (_, op) in state.plan.ops() {
+                match op {
+                    Op::DeleteProject(p) => {
+                        lines.push(
+                            t(Key::HubConfirmDelete).replace("{name}", &model::project_label(p)),
+                        );
+                    }
+                    Op::Detach { .. } | Op::Attach { src: Src::Stored { .. }, .. } => {
+                        annotated += 1
+                    }
+                    _ => {}
+                }
+            }
+            if annotated > 0 {
+                lines.push(t(Key::HubConfirmAnnotations).replace("{n}", &annotated.to_string()));
+            }
+            (t(Key::HubConfirmApplyTitle), lines, t(Key::HubConfirmApply))
+        }
+        Confirm::Discard => (
+            t(Key::HubConfirmDiscardTitle),
+            vec![t(Key::HubConfirmDiscardBody).replace("{n}", &state.plan.len().to_string())],
+            t(Key::HubConfirmDiscard),
+        ),
+    };
+    let mut open = true;
+    let out = egui_modal::Modal::new("vect_hub_confirm")
+        .theme(crate::theme::modal_theme())
+        .title(title)
+        .icon(egui_modal::ModalIcon::Warning)
+        .width(460.0)
+        .open(&mut open)
+        .show(ctx, |ui, m| {
+            for line in &lines {
+                ui.label(RichText::new(line).size(13.0).color(crate::theme::ink_dim()));
+            }
+            ui.add_space(8.0);
+            m.footer(
+                ui,
+                |ui, s| {
+                    let _ = s
+                        .button(ui, t(Key::ConfirmCancel), egui_modal::ButtonKind::Default)
+                        .cancel();
+                },
+                |ui, s| {
+                    let _ = s.button(ui, cta, egui_modal::ButtonKind::Danger).primary();
+                },
+            );
+        });
+    if out.clicked_primary {
+        state.confirm = None;
+        return Some(match confirm {
+            Confirm::Apply(focus) => ConfirmOutcome::Apply(focus),
+            Confirm::Discard => ConfirmOutcome::Discard,
+        });
+    }
+    if !open {
+        state.confirm = None;
+    }
+    None
+}
+
+fn icon_btn(
+    ui: &mut Ui,
+    icon: MaterialIcon,
+    color: egui::Color32,
+    tip: &str,
+    enabled: bool,
+) -> egui::Response {
+    let size = Vec2::splat(24.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover = enabled && resp.hovered();
+    let painter = ui.painter_at(rect);
+    if hover {
+        painter.rect_filled(rect.shrink(1.0), 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let tint = if enabled { color } else { color.gamma_multiply(0.35) };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon.codepoint,
+        FontId::new(16.0, icon.font_family()),
+        tint,
+    );
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, state: &mut ProjectModalState, env: &HubEnv<'_>) -> HubRequest {
+        let mut req = HubRequest::None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            req = show(ui, &vect_theme::NXT_DARK, Locale::Ru, env, state);
+        })
+        .drop_without_applying_deltas();
+        req
+    }
+
+    #[test]
+    fn paints_without_a_window_and_shows_staged_free_samples() {
+        let ctx = egui::Context::default();
+        egui_material_icons::initialize(&ctx);
+        let settings = Settings::default();
+        let view = ViewState::new();
+        let unlocked = HashSet::new();
+        let env = HubEnv { settings: &settings, view: &view, unlocked: &unlocked };
+        let mut state = ProjectModalState::default();
+        assert_eq!(frame(&ctx, &mut state, &env), HubRequest::None);
+        assert!(state.free_rows.is_empty());
+
+        state.stage_free_for_test(PathBuf::from("C:/samples/a.exe"));
+        let _ = frame(&ctx, &mut state, &env);
+        assert_eq!(state.pending(), 1);
+        assert_eq!(state.free_rows.len(), 1, "the staged sample is listed at once");
+        assert_eq!(state.free_rows[0].pending, Some(0));
+
+        // Cancel with a plan asks first; the confirmation discards it.
+        assert!(!state.request_cancel());
+        assert!(matches!(state.confirm, Some(Confirm::Discard)));
+        state.on_closed();
+        assert_eq!(state.pending(), 0);
+    }
+
+    #[test]
+    fn accept_of_a_destructive_plan_needs_confirmation() {
+        let mut state = ProjectModalState::default();
+        state.stage_free_for_test(PathBuf::from("C:/samples/a.exe"));
+        assert_eq!(state.request_accept(None), Some(None), "adding a free sample is safe");
+        state.plan.clear();
+        state.projects = vec![PathBuf::from("C:/p/A.vectre")];
+        state.stage(None, Locale::En, vec![Op::DeleteProject(PathBuf::from("C:/p/A.vectre"))]);
+        assert_eq!(state.pending(), 1);
+        assert_eq!(state.request_accept(None), None);
+        assert!(matches!(state.confirm, Some(Confirm::Apply(None))));
+    }
+
+    #[test]
+    fn scratch_samples_join_the_free_registry_once() {
+        let mut state = ProjectModalState::default();
+        let tab = ImageTab::from_path_with_hash(
+            crate::SCRATCH_IMAGE_ID,
+            Path::new("C:/samples/solo.exe"),
+            vect_project::ImageKind::Pe,
+            [7; 32],
+        );
+        state.note_scratch(&tab);
+        state.note_scratch(&tab);
+        assert_eq!(state.registry.entries().len(), 1);
+        assert_eq!(state.registry.entries()[0].meta.sha256, Some([7; 32]));
+    }
+}

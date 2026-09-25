@@ -87,14 +87,6 @@ pub fn accent() -> Color32 {
     NXT_DARK.accent.to_color32()
 }
 
-/// Заливка выделения строк/ячеек — акцент палитры с фиксированной альфой,
-/// такой же, как у `egui::Visuals::selection.bg_fill` в
-/// [`vect_theme::style::apply`].
-#[must_use]
-pub fn selection() -> Color32 {
-    NXT_DARK.accent.alpha(60).to_color32()
-}
-
 /// Мягкий hover: тот же акцент, что и выделение, но заметно прозрачнее —
 /// не спорит с `selection` и остаётся видимым на `surface`.
 #[must_use]
@@ -218,7 +210,6 @@ mod tests {
         assert_eq!(accent(), p.accent.to_color32());
         assert_eq!(warn(), p.warn.to_color32());
         assert_eq!(danger(), p.danger.to_color32());
-        assert_eq!(selection(), p.accent.alpha(60).to_color32());
         // Стальной акцент Night Rider — обязательный признак пака.
         assert_eq!(accent(), Color32::from_rgb(0x47, 0x6B, 0xA2));
     }

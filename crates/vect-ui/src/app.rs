@@ -24,7 +24,7 @@ use crate::listing_pane::PaneOutput;
 use crate::listing_source::{DocSource, XrefCache};
 use crate::nav::{NavAction, NavItem, NavState};
 use crate::navmap::{NavCache, NavKey, NavSection};
-use crate::project_hub::{self, ProjectAction, ProjectModalState};
+use crate::project_hub::{self, ConfirmOutcome, ExecNext, HubEnv, HubRequest, ProjectModalState};
 use crate::settings::{self, Settings};
 use crate::sound::{Cue, Sound};
 use crate::status_bar::{self, StatusBar};
@@ -369,7 +369,7 @@ impl App {
             settings_open: false,
             settings_tab: settings::SettingsTab::Program,
             project_open: false,
-            project_modal: ProjectModalState::default(),
+            project_modal: ProjectModalState::for_app(),
             console_open: false,
             console_state: ConsoleState::default(),
             graph_open: false,
@@ -491,20 +491,6 @@ impl App {
     fn poll_dialogs(&mut self) {
         if let Some(Some(path)) = crate::dialogs::take_one(DLG_OPEN) {
             self.queue_open(path);
-        }
-        if let Some(Some(path)) = crate::dialogs::take_one(DLG_ADD_SAMPLE)
-            && let Some(project) = self.view.project_path().map(Path::to_path_buf)
-        {
-            tracing::info!(path = %path.display(), "hub: add sample");
-            self.queue_add_image(project, path);
-        }
-        if let Some(paths) = crate::dialogs::take(DLG_ADD_SAMPLES)
-            && let Some(project) = self.view.project_path().map(Path::to_path_buf)
-        {
-            for path in paths {
-                tracing::info!(path = %path.display(), "hub: mass-add sample");
-                self.queue_add_image(project.clone(), path);
-            }
         }
     }
 
@@ -692,19 +678,28 @@ impl App {
         }
     }
 
-    /// «Проект» — `egui_modal::Modal`: Отмена / Принять в футере крейта, Esc
-    /// — Отмена, Enter — Принять; клик по подложке хаб не закрывает.
+    /// «Проект» — `egui_modal::Modal` с хабом [`project_hub`]: Отмена /
+    /// Принять в футере крейта, Esc — Отмена (с подтверждением, если есть
+    /// отложенные правки), Enter — Принять; клик по подложке хаб не
+    /// закрывает. Пока план исполняется, карточка «занята» (крейт гасит
+    /// кнопки, Esc и Enter).
+    ///
+    /// Открыт ли хаб, решает `project_open`, а не флаг модалки: «Принять»
+    /// с планом не закрывает карточку до конца исполнения, «Отмена» с
+    /// планом — до подтверждения.
     fn show_project(&mut self, ui: &mut Ui, tokens: &vect_theme::Tokens) {
         if !self.project_open {
             return;
         }
         let ctx = ui.ctx().clone();
         let locale = self.locale();
-        let mut open = self.project_open;
-        let mut action = ProjectAction::None;
-        // Enter, пока курсор в поле имени (создать / переименовать),
-        // принадлежит полю, а не «Принять»: та — только кликом.
+        let mut open = true;
+        let mut req = HubRequest::None;
+        // Enter, пока курсор в поле (фильтр, имя проекта), принадлежит
+        // полю, а не «Принять»: та — только кликом.
         let typing = ctx.egui_wants_keyboard_input();
+        let busy = self.project_modal.is_busy();
+        let pending = self.project_modal.pending();
         let mut accepted = false;
         let out = Modal::new("vect_project_hub_v1")
             .theme(crate::theme::modal_theme())
@@ -712,20 +707,15 @@ impl App {
             .width(project_hub::WIDTH)
             .max_width(project_hub::WIDTH)
             .close_on_backdrop(false)
+            .busy(busy)
             .open(&mut open)
             .show(&ctx, |ui, m| {
-                let next = project_hub::show(
-                    ui,
-                    tokens,
-                    locale,
-                    &self.settings,
-                    &self.view,
-                    &mut self.project_modal,
-                    &self.analysis_unlocked,
-                );
-                if next != ProjectAction::None {
-                    action = next;
-                }
+                let env = HubEnv {
+                    settings: &self.settings,
+                    view: &self.view,
+                    unlocked: &self.analysis_unlocked,
+                };
+                req = project_hub::show(ui, tokens, locale, &env, &mut self.project_modal);
                 m.footer(
                     ui,
                     |ui, s| {
@@ -733,7 +723,12 @@ impl App {
                             s.button(ui, locale.t(Key::HubCancel), ButtonKind::Default).cancel();
                     },
                     |ui, s| {
-                        let accept = s.button(ui, locale.t(Key::HubAccept), ButtonKind::Primary);
+                        let label = if pending == 0 {
+                            locale.t(Key::HubAccept).to_owned()
+                        } else {
+                            locale.t(Key::HubAcceptN).replace("{n}", &pending.to_string())
+                        };
+                        let accept = s.button(ui, label, ButtonKind::Primary);
                         if typing {
                             accepted = accept.plain().clicked();
                         } else {
@@ -742,157 +737,208 @@ impl App {
                     },
                 );
             });
-        if action == ProjectAction::None {
-            if out.clicked_primary || accepted {
-                action = ProjectAction::Accept;
-            } else if out.clicked_cancel {
-                action = ProjectAction::Cancel;
-            }
-        }
         // UI-X-1: списки образов, которых хаб ещё не знает, читает писатель
         // проекта — не UI-поток на каждом кадре.
         for project in self.project_modal.take_peek_wanted() {
             self.send_job(Job::PeekProjectImages { project });
         }
-        let discard_on_close = matches!(action, ProjectAction::None);
+        if out.clicked_primary || accepted {
+            req = HubRequest::Accept(self.project_modal.focus());
+        } else if !open && !busy && self.project_modal.request_cancel() {
+            self.close_hub();
+            return;
+        }
+        match req {
+            HubRequest::None => {}
+            HubRequest::Accept(focus) => self.hub_accept(focus),
+            HubRequest::RememberProject(path) => {
+                self.settings.remember_project(&path);
+                self.save_settings();
+            }
+            HubRequest::CloseWorkspaceProject => self.close_workspace_project(),
+        }
+        if let Some(outcome) = project_hub::show_confirm(&ctx, &mut self.project_modal, locale) {
+            match outcome {
+                ConfirmOutcome::Apply(focus) => self.hub_start(focus),
+                ConfirmOutcome::Discard => self.close_hub(),
+            }
+        }
+        self.drive_hub();
+    }
+
+    fn close_hub(&mut self) {
+        self.project_open = false;
+        self.project_modal.on_closed();
+    }
+
+    /// Закрыть проект рабочей области (файлы не меняются).
+    fn close_workspace_project(&mut self) {
+        self.forget_project_state();
+        self.view.close_project();
+        self.project_watcher = None;
+        self.invalidate_search();
+    }
+
+    /// «Принять»: разрушительный план — сначала подтверждение.
+    fn hub_accept(&mut self, focus: Option<project_hub::Focus>) {
+        if self.project_modal.is_busy() {
+            return;
+        }
+        if let Some(focus) = self.project_modal.request_accept(focus) {
+            self.hub_start(focus);
+        }
+    }
+
+    /// Исполнить план; пустой — сразу открыть выбранное и закрыть хаб.
+    fn hub_start(&mut self, focus: Option<project_hub::Focus>) {
+        let current = self.view.project_path().map(Path::to_path_buf);
+        if !self.project_modal.start(current.as_deref(), focus.clone()) {
+            self.close_hub();
+            self.open_hub_focus(focus);
+        }
+    }
+
+    /// Шаги плана хаба: по одному действию писателю `.vectre`; ответы
+    /// забирает [`Self::hub_claim`] из обработки сообщений воркера.
+    fn drive_hub(&mut self) {
+        loop {
+            match self.project_modal.exec_next() {
+                None | Some(ExecNext::Wait) => return,
+                Some(ExecNext::Effects(effects)) => self.apply_hub_effects(effects),
+                Some(ExecNext::Send(action)) => {
+                    self.send_hub_action(action);
+                    return;
+                }
+                Some(ExecNext::Done { focus, errors }) => {
+                    self.invalidate_search();
+                    // С ошибками хаб остаётся открытым: они в его строке
+                    // состояния, дерево перечитано с диска.
+                    if errors.is_empty() {
+                        self.close_hub();
+                        self.open_hub_focus(focus);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn send_hub_action(&mut self, action: project_hub::Action) {
         match action {
-            ProjectAction::None => {}
-            ProjectAction::Open(path) => {
-                self.nav.selected = NavItem::Workspace;
-                self.queue_open(path);
-            }
-            // Файловые операции над `.vectre` — на писателе проекта; итог
-            // разбирает `on_project_file_done`.
-            ProjectAction::Create(path) => {
-                self.nav.selected = NavItem::Workspace;
-                self.send_job(Job::ProjectFile { op: ProjectFileOp::Create(path) });
-            }
-            ProjectAction::CloseProject => {
-                self.forget_project_state();
-                self.view.close_project();
-                self.project_watcher = None;
-                self.invalidate_search();
-                self.project_modal.rename_to.clear();
-            }
-            // UI-C-23: диалоги — на своём потоке; результат забирает
-            // `poll_dialogs` в следующих кадрах.
-            ProjectAction::AddSample => crate::dialogs::spawn(
-                &ctx,
-                DLG_ADD_SAMPLE,
-                crate::dialogs::Kind::File,
-                sample_dialog(&self.settings.resolved_artifacts_dir()),
-            ),
-            ProjectAction::AddSamples => crate::dialogs::spawn(
-                &ctx,
-                DLG_ADD_SAMPLES,
-                crate::dialogs::Kind::Files,
-                samples_dialog(&self.settings.resolved_artifacts_dir()),
-            ),
-            ProjectAction::RemoveSample(id) => {
-                if let Some(project) = self.view.project_path().map(Path::to_path_buf) {
-                    self.send_job(Job::RemoveImage { project, image_id: id });
-                }
-            }
-            ProjectAction::SelectSample(id) => {
-                self.open_project_sample(id);
-                self.nav.selected = NavItem::Workspace;
-                open = false;
-            }
-            ProjectAction::OpenAndSelect { path, sample } => {
-                let current = self.view.project_path().map(Path::to_path_buf);
-                if current.as_ref() == Some(&path) {
-                    self.open_project_sample(sample);
-                    self.nav.selected = NavItem::Workspace;
-                } else {
-                    self.nav.selected = NavItem::Workspace;
-                    self.pending_hub_sample = Some(sample);
-                    self.queue_open(path);
-                }
-                open = false;
-            }
-            ProjectAction::RenameProject { from, to } => {
-                self.send_job(Job::ProjectFile { op: ProjectFileOp::Rename { from, to } });
-            }
-            ProjectAction::DeleteProject(path) => {
-                if self.view.project_path() == Some(path.as_path()) {
+            project_hub::Action::File(op) => {
+                if let ProjectFileOp::Delete(path) = &op
+                    && self.view.project_path().is_some_and(|c| project_hub::same_path(c, path))
+                {
                     // Файл уходит — сохранять индекс некуда; образы проекта
                     // забываются до удаления, чтобы писатель его не держал.
                     self.dirty_tabs.clear();
-                    self.forget_project_state();
-                    self.view.close_project();
-                    self.project_watcher = None;
-                    self.invalidate_search();
+                    self.close_workspace_project();
                 }
-                self.send_job(Job::ProjectFile { op: ProjectFileOp::Delete(path) });
+                self.send_job(Job::ProjectFile { op });
             }
-            ProjectAction::Accept => {
-                let focus = self.project_modal.focused_project.clone();
-                let sample = self.project_modal.focused_sample;
-                self.project_modal.discard_edits();
-                if let Some(path) = focus {
-                    let current = self.view.project_path().map(Path::to_path_buf);
-                    if current.as_ref() != Some(&path) {
-                        self.nav.selected = NavItem::Workspace;
-                        self.pending_hub_sample = sample;
-                        self.queue_open(path);
-                    } else if let Some(id) = sample {
-                        self.open_project_sample(id);
-                        self.nav.selected = NavItem::Workspace;
-                    }
-                }
-                open = false;
-            }
-            ProjectAction::Cancel => {
-                self.project_modal.discard_edits();
-                self.project_modal.focused_project =
-                    self.view.project_path().map(Path::to_path_buf);
-                self.project_modal.focused_sample = None;
-                open = false;
+            project_hub::Action::Add { project, path } => self.queue_add_image(project, path),
+            project_hub::Action::Remove { project, image_id } => {
+                self.send_job(Job::RemoveImage { project, image_id });
             }
         }
-        if self.project_open && !open && discard_on_close {
-            self.project_modal.discard_edits();
-            self.project_modal.focused_project = self.view.project_path().map(Path::to_path_buf);
-            self.project_modal.focused_sample = None;
-        }
-        self.project_open = open;
     }
 
-    /// Итог файловой операции хаба над `.vectre` (создание, переименование,
+    /// Ответ писателя — шагу плана хаба? Тогда его эффекты применены.
+    fn hub_claim(&mut self, reply: project_hub::Reply<'_>) -> bool {
+        match self.project_modal.exec_reply(reply) {
+            Some(effects) => {
+                self.apply_hub_effects(effects);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn apply_hub_effects(&mut self, effects: Vec<project_hub::Effect>) {
+        for effect in self.project_modal.apply_effects(effects) {
+            match effect {
+                project_hub::Effect::RememberRecent(path) => self.settings.remember_project(&path),
+                project_hub::Effect::ForgetRecent(path) => self
+                    .settings
+                    .application
+                    .recent_projects
+                    .retain(|p| !project_hub::same_path(Path::new(p), &path)),
+                project_hub::Effect::FreeAdd(_) | project_hub::Effect::FreeRemove(_) => {}
+            }
+            self.save_settings();
+        }
+    }
+
+    /// Открыть выбранное в хабе после «Принять».
+    fn open_hub_focus(&mut self, focus: Option<project_hub::Focus>) {
+        let Some(focus) = focus else {
+            return;
+        };
+        let current = self.view.project_path().map(Path::to_path_buf);
+        let is_current =
+            |p: &Path| current.as_deref().is_some_and(|c| project_hub::same_path(c, p));
+        match focus {
+            project_hub::Focus::Project(path) => {
+                if !is_current(&path) {
+                    self.nav.selected = NavItem::Workspace;
+                    self.queue_open(path);
+                }
+            }
+            project_hub::Focus::Sample { project, image_id } => {
+                self.nav.selected = NavItem::Workspace;
+                if is_current(&project) {
+                    self.open_project_sample(image_id);
+                } else {
+                    self.pending_hub_sample = Some(image_id);
+                    self.queue_open(project);
+                }
+            }
+            project_hub::Focus::Free(path) => {
+                self.nav.selected = NavItem::Workspace;
+                self.queue_open(path);
+            }
+        }
+    }
+
+    /// Итог файловой операции над `.vectre` (создание, переименование,
     /// удаление) — выполнена писателем проекта, не UI-потоком.
     fn on_project_file_done(&mut self, op: ProjectFileOp, result: Result<(), String>) {
+        let reply = result.as_ref().map(|_| ()).map_err(String::as_str);
+        let claimed = self.hub_claim(project_hub::Reply::File(&op, reply));
         if let Err(err) = result {
-            self.toasts.push_error(err);
+            // Ошибку шага хаба показывает сам хаб (строка состояния).
+            if !claimed {
+                self.toasts.push_error(err);
+            }
             return;
         }
         match op {
             ProjectFileOp::Create(path) => {
                 self.settings.remember_project(&path);
+                self.project_modal.forget_peeks();
                 self.save_settings();
-                self.queue_open(path);
             }
             ProjectFileOp::Rename { from, to } => {
-                let old = from.to_string_lossy().into_owned();
-                self.settings.application.recent_projects.retain(|p| p != &old);
+                self.settings
+                    .application
+                    .recent_projects
+                    .retain(|p| !project_hub::same_path(Path::new(p), &from));
                 self.settings.remember_project(&to);
                 self.project_modal.forget_peeks();
-                if self.view.project_path() == Some(from.as_path()) {
+                if self.view.project_path().is_some_and(|c| project_hub::same_path(c, &from)) {
                     self.view.set_project_path_only(to.clone());
                     // Live-watcher переезжает на новый файл.
                     self.project_watcher = None;
-                    self.spawn_project_watcher(to.clone());
+                    self.spawn_project_watcher(to);
                 }
-                self.project_modal.focused_project = Some(to);
-                self.project_modal.rename_to.clear();
                 self.save_settings();
             }
             ProjectFileOp::Delete(path) => {
-                let shown = path.to_string_lossy().into_owned();
-                self.settings.application.recent_projects.retain(|p| p != &shown);
+                self.settings
+                    .application
+                    .recent_projects
+                    .retain(|p| !project_hub::same_path(Path::new(p), &path));
                 self.project_modal.forget_peeks();
-                self.project_modal.pending_delete_project = false;
-                self.project_modal.focused_project = None;
-                self.project_modal.rename_to.clear();
                 self.save_settings();
             }
         }
@@ -1515,7 +1561,7 @@ impl App {
             let Some(project) = self.view.project_path().map(Path::to_path_buf) else {
                 return;
             };
-            match self.project_modal.peeks.get(&project) {
+            match self.project_modal.peek(&project) {
                 Some(project_hub::SamplesPeek::Ready(images)) => {
                     match images.iter().find(|img| img.image_id == image_id) {
                         Some(tab) => self.view.push_image_ex(tab.clone(), true),
@@ -1535,9 +1581,7 @@ impl App {
                 }
                 None => {
                     self.pending_open_sample = Some(image_id);
-                    self.project_modal
-                        .peeks
-                        .insert(project.clone(), project_hub::SamplesPeek::Loading);
+                    self.project_modal.set_peek(project.clone(), project_hub::SamplesPeek::Loading);
                     self.send_job(Job::PeekProjectImages { project });
                     return;
                 }
@@ -1802,6 +1846,15 @@ impl App {
     fn consume_file_drops(&mut self, ui: &Ui) {
         let (hovered, dropped) =
             ui.ctx().input(|i| (i.raw.hovered_files.clone(), i.raw.dropped_files.clone()));
+        // Хаб открыт — файлы его: в выделенный проект или в свободные
+        // (отложенной правкой, как всё в хабе).
+        if self.project_open {
+            let paths: Vec<PathBuf> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
+            if !paths.is_empty() {
+                self.project_modal.drop_files(paths);
+            }
+            return;
+        }
         if !hovered.is_empty() {
             paint_drop_overlay(ui, self.locale(), self.view.project_path().is_some(), &hovered);
         }
@@ -3264,8 +3317,7 @@ impl App {
                 self.spawn_project_watcher(path.clone());
                 self.project_modal.forget_peeks();
                 self.project_modal
-                    .peeks
-                    .insert(path.clone(), project_hub::SamplesPeek::Ready(images.clone()));
+                    .set_peek(path.clone(), project_hub::SamplesPeek::Ready(images.clone()));
                 // Catalog lives in the hub / `.vectre`; workspace tabs are opt-in.
                 self.view.set_project(path, Vec::new());
                 for ((id, rva), name) in overlay {
@@ -3335,7 +3387,7 @@ impl App {
                     Ok(images) => project_hub::SamplesPeek::Ready(images),
                     Err(err) => project_hub::SamplesPeek::Failed(err),
                 };
-                self.project_modal.peeks.insert(path.clone(), peek);
+                self.project_modal.set_peek(path.clone(), peek);
                 if self.view.project_path() == Some(path.as_path())
                     && let Some(id) = self.pending_open_sample.take()
                 {
@@ -3357,6 +3409,8 @@ impl App {
                 let path = image.path.clone();
                 let digest = image.sha256;
                 let already_open = self.tab_open(id);
+                // Открыт без проекта — в хабе он среди свободных семплов.
+                self.project_modal.note_scratch(&image);
                 // Adds a tab: the samples already open keep their analysis.
                 self.view.add_scratch(image);
                 self.invalidate_search();
@@ -3369,6 +3423,7 @@ impl App {
                 }
             }
             Msg::AddedImage { image } => {
+                let _ = self.hub_claim(project_hub::Reply::Added(&image.path));
                 self.analysis.finish();
                 self.error = None;
                 tracing::info!(
@@ -3380,8 +3435,21 @@ impl App {
                 self.project_modal.forget_peeks();
             }
             Msg::RemovedImage { image_id } => {
+                // Шаг хаба убрал образ из *другого* проекта: id — чужой
+                // нумерации, вкладки рабочей области он не касается.
+                let hub_project =
+                    self.project_modal.inflight_remove_project().map(Path::to_path_buf);
+                let claimed = self.hub_claim(project_hub::Reply::Removed(image_id));
                 self.analysis.finish();
                 self.error = None;
+                let elsewhere = claimed
+                    && hub_project.is_some_and(|p| {
+                        !self.view.project_path().is_some_and(|c| project_hub::same_path(c, &p))
+                    });
+                if elsewhere {
+                    self.project_modal.forget_peeks();
+                    return;
+                }
                 // UI-V-1 / UI-X-2: образ ушёл из проекта — вкладка, все кэши
                 // и проектные аннотации (overlay, комментарии) вместе с ним.
                 self.view.remove_image_tab(image_id);
@@ -3392,6 +3460,12 @@ impl App {
             }
             Msg::OpenFailed { err } => {
                 self.analysis.finish();
+                // Неудачный шаг хаба (добавить / убрать образ) — ошибка в
+                // строке состояния хаба, не тост.
+                if self.hub_claim(project_hub::Reply::Failed(&err)) {
+                    tracing::warn!(%err, "hub step failed");
+                    return;
+                }
                 tracing::error!(%err, "open failed");
                 self.toasts.push_error(err);
                 self.error = None;
@@ -4453,8 +4527,6 @@ fn paint_drop_overlay(ui: &Ui, locale: Locale, project_open: bool, hovered: &[eg
 
 /// Ключи диалогов App в [`crate::dialogs`].
 const DLG_OPEN: &str = "app.open";
-const DLG_ADD_SAMPLE: &str = "app.add_sample";
-const DLG_ADD_SAMPLES: &str = "app.add_samples";
 
 fn vectre_dialog(start: &Path) -> rfd::FileDialog {
     let mut dialog =
@@ -4470,17 +4542,6 @@ fn sample_dialog(start: &Path) -> rfd::FileDialog {
         .set_title("VectRE")
         .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
         .add_filter("VectRE project", &["vectre"])
-        .add_filter("All", &["*"]);
-    if start.exists() {
-        dialog = dialog.set_directory(start);
-    }
-    dialog
-}
-
-fn samples_dialog(start: &Path) -> rfd::FileDialog {
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("VectRE")
-        .add_filter("Images", &["exe", "dll", "sys", "dmp", "bin"])
         .add_filter("All", &["*"]);
     if start.exists() {
         dialog = dialog.set_directory(start);
@@ -5798,10 +5859,7 @@ mod tests {
         app.project_modal.forget_peeks();
         app.open_project_sample(7);
         assert_eq!(app.pending_open_sample, Some(7), "the choice waits for the list");
-        assert!(matches!(
-            app.project_modal.peeks.get(&path),
-            Some(project_hub::SamplesPeek::Loading)
-        ));
+        assert!(matches!(app.project_modal.peek(&path), Some(project_hub::SamplesPeek::Loading)));
         assert!(app.view.images().is_empty());
         app.handle_msg(Msg::ProjectImages {
             path: path.clone(),
@@ -5809,6 +5867,44 @@ mod tests {
         });
         assert_eq!(app.view.current_tab(), Some(7), "the sample opens when the list arrives");
         assert!(app.pending_open_sample.is_none());
+    }
+
+    /// Хаб исполняет план по шагу. Образ, убранный из *другого* проекта,
+    /// не трогает вкладку текущего с тем же (малым) id; неудачное
+    /// добавление при переносе закрывает удаление из старого проекта, а
+    /// ошибка остаётся в хабе (он не закрывается), не тостом.
+    #[test]
+    fn hub_steps_touch_only_their_project_and_a_failed_move_keeps_the_sample() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let pid = std::process::id();
+        let cur = std::env::temp_dir().join(format!("vect-ui-hub-cur-{pid}.vectre"));
+        let other = std::env::temp_dir().join(format!("vect-ui-hub-other-{pid}.vectre"));
+        app.handle_msg(opened_project(&cur, BTreeMap::new()));
+        app.view.push_image_ex(project_tab(1, "mine.exe"), true);
+        let has_tab = |app: &App| app.view.images().iter().any(|i| i.image_id == 1);
+
+        app.project_open = true;
+        let remove_other = project_hub::Action::Remove { project: other.clone(), image_id: 1 };
+        app.project_modal.exec_for_test(vec![(remove_other, false)]);
+        app.drive_hub();
+        assert!(app.project_modal.is_busy());
+        app.handle_msg(Msg::RemovedImage { image_id: 1 });
+        assert!(has_tab(&app), "image #1 of another project is not the open tab #1");
+        app.drive_hub();
+        assert!(!app.project_open, "all steps done — the hub closes");
+
+        app.project_open = true;
+        let add = project_hub::Action::Add { project: other.clone(), path: "C:/x/b.exe".into() };
+        let remove_cur = project_hub::Action::Remove { project: cur.clone(), image_id: 1 };
+        app.project_modal.exec_for_test(vec![(add, false), (remove_cur, true)]);
+        app.drive_hub();
+        app.handle_msg(Msg::OpenFailed { err: "not a PE".into() });
+        app.drive_hub();
+        assert!(!app.project_modal.is_busy(), "the gated removal is skipped");
+        assert!(has_tab(&app), "the sample stays in its project");
+        assert!(app.project_open, "an error keeps the hub open");
+        assert!(app.toasts.is_empty(), "the error is shown by the hub, not as a toast");
     }
 
     #[test]
@@ -6943,25 +7039,37 @@ mod tests {
     #[test]
     fn project_hub_paints_its_footer_and_escape_cancels_it() {
         // «Проект» — `egui_modal::Modal`: заголовок `Key::ProjectTitle`, в
-        // футере Отмена / Принять; Esc — это Отмена (правки хаба сброшены).
+        // футере Отмена / Принять, панели «Проекты» и «Свободные семплы»;
+        // Esc — это Отмена. Отложенные правки Esc без вопроса не бросает.
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.project_open = true;
-        app.project_modal.show_new = true;
         let ctx = shell_ctx();
         let _ = frame(&mut app, &ctx);
         let open = painted_texts(&frame(&mut app, &ctx));
         let loc = app.locale();
-        for key in [Key::ProjectTitle, Key::HubProjects, Key::HubAccept, Key::HubCancel] {
+        for key in [Key::ProjectTitle, Key::HubAccept, Key::HubCancel] {
             let t = loc.t(key);
             assert!(open.iter().any(|p| p == t), "{t:?} painted: {open:?}");
+        }
+        for key in [Key::HubProjects, Key::HubFreeSamples] {
+            let t = loc.t(key);
+            assert!(open.iter().any(|p| p.starts_with(t)), "{t:?} pane painted: {open:?}");
         }
         assert!(app.project_open);
         assert_eq!(app.nav.selected, NavItem::Workspace);
 
         let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
         assert!(!app.project_open, "Esc closes the hub");
-        assert!(!app.project_modal.show_new, "…as Cancel: the pending edit is discarded");
+
+        app.project_open = true;
+        app.project_modal.stage_free_for_test(PathBuf::from("C:/samples/a.exe"));
+        assert_eq!(app.project_modal.pending(), 1);
+        let _ = frame(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx);
+        let _ = key_frame(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.project_open, "pending edits: Esc asks before discarding them");
+        assert_eq!(app.project_modal.pending(), 1, "…and keeps them meanwhile");
     }
 
     #[test]
@@ -6969,31 +7077,31 @@ mod tests {
         let mut app = App::new(|| {});
         app.phase = Phase::Main;
         app.project_open = true;
-        app.project_modal.show_new = true;
         let ctx = shell_ctx();
         // Первый кадр — sizing pass, якорь по центру ставит карточку по
         // размеру прошлого кадра — с третьего она стоит на месте (списки
-        // панелей — ровно `LIST_H`, см. `project_hub::list_box`), и
+        // панелей — ровно `LIST_H`, см. `project_hub::list_frame`), и
         // позиции фигур годятся для клика.
         let _ = frame(&mut app, &ctx);
         let _ = frame(&mut app, &ctx);
         let settled = frame(&mut app, &ctx);
+        let hint = app.locale().t(Key::HubFilterHint);
         let field_of = |shapes: &[egui::epaint::ClippedShape]| {
             shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == "project" => {
+                    egui::Shape::Text(t) if t.galley.text() == hint => {
                         Some(t.pos + t.galley.size() / 2.0)
                     }
                     _ => None,
                 })
-                .expect("the new-project name field is painted")
+                .expect("the filter field is painted")
         };
         let field = field_of(&settled);
         assert_eq!(field_of(&frame(&mut app, &ctx)), field, "the card does not drift");
 
-        // Клик в поле имени нового проекта («project» — его текст) даёт ему
-        // фокус; Enter теперь принадлежит полю, а не «Принять».
+        // Клик в поле фильтра даёт ему фокус; Enter теперь принадлежит
+        // полю, а не «Принять».
         let modifiers = egui::Modifiers::default();
         let button = egui::PointerButton::Primary;
         let pointer = |events: Vec<egui::Event>, t: f64| egui::RawInput {
@@ -7013,7 +7121,7 @@ mod tests {
         run_ui(&ctx, pointer(vec![release], 2.2), |ui| {
             let _ = app.ui(ui);
         });
-        assert!(ctx.text_edit_focused(), "the click focused the name field");
+        assert!(ctx.text_edit_focused(), "the click focused the filter field");
         let _ = key_frame(&mut app, &ctx, egui::Key::Enter);
         assert!(app.project_open, "Enter while editing does not accept the hub");
 
