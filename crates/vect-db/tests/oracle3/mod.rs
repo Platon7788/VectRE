@@ -126,6 +126,24 @@ pub fn run_coff(
     run_mapped(&image.sections, entry, bits, seed)
 }
 
+/// Как [`run_coff`], но рядом с объектом замаплены секции PE `pe`: печать C
+/// читает глобалы образа по абсолютным адресам (`*(uint8_t *)(5368920192 +
+/// x)` — таблица `log_2` в `luaO_ceillog2`), и без них перекомпилированная
+/// функция падает на чтении, а не расходится по значению. COFF лежит с
+/// CODE (`0x1_0000`), образ — по своей базе; пересечения нет.
+pub fn run_coff_with_pe(
+    image: &CoffImage,
+    entry: u64,
+    bits: u32,
+    seed: &State,
+    pe: &[u8],
+) -> Result<(u64, Vec<u8>), String> {
+    let img = Image::open(pe).map_err(|e| e.to_string())?;
+    let mut sections = image.sections.clone();
+    sections.extend(pe_sections(&img)?);
+    run_mapped(&sections, entry, bits, seed)
+}
+
 /// Имя, которое [`vect_decomp::emit_c`] даёт функции по VA.
 pub fn emit_c_fn_name(addr: u64) -> String {
     format!("sub_{addr:X}")
