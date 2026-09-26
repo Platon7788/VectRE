@@ -117,6 +117,8 @@
 // индексный цикл здесь читается яснее итератора с `enumerate`.
 #![allow(clippy::needless_range_loop)]
 
+use std::collections::BTreeSet;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use vect_ir::{BlockId, OpCode, Varnode};
 use vect_vir_interp::clobber;
@@ -407,7 +409,10 @@ impl<'a> Cx<'a> {
         let mut pred = vec![Vec::new(); nb + 1];
         for (i, ss) in succ.iter().enumerate() {
             for &s in ss {
-                if !pred[s].contains(&i) {
+                // Повтор ребра `i → s` — только внутри `succ[i]`, а `i` идут
+                // по порядку: хватает сравнить с последним (без обхода всех
+                // предшественников — квадратично на слиянии `switch`).
+                if pred[s].last() != Some(&i) {
                     pred[s].push(i);
                 }
             }
@@ -1395,10 +1400,7 @@ impl<'a> Cx<'a> {
             }
             let (small, big) =
                 if adj[a.index()].len() <= adj[b.index()].len() { (a, b) } else { (b, a) };
-            let interferes = adj[small.index()].iter().any(|&x| {
-                let r = self.find_ro(VarId(x));
-                r == big
-            });
+            let interferes = adj[small.index()].iter().any(|&x| self.find(VarId(x)) == big);
             if interferes {
                 continue;
             }
@@ -1408,6 +1410,13 @@ impl<'a> Cx<'a> {
             adj[big.index()].extend(moved);
             has_param[big.index()] |= has_param[small.index()];
         }
+        // Корень выбран по числу соседей, не по высоте дерева: цепочка копий
+        // `v0 = v1; v1 = v2; …` даёт дерево глубиной в длину цепочки, и
+        // `find_ro` дальше (живость, проверка) шёл бы по ней на каждой
+        // инструкции. Классы те же — только прямые ссылки на корень.
+        let roots: Vec<u32> =
+            (0..self.parent.len()).map(|i| self.find(VarId(i as u32)).0).collect();
+        self.parent = roots;
     }
 
     /// Значение переменной для ценностной интерференции: единственное
@@ -1612,25 +1621,25 @@ impl<'a> Cx<'a> {
 
         // Вход испорчен вызовом или не определён: важно, только если C его
         // читает.
-        let mut by_class: FxHashMap<(bool, &'static str), Vec<String>> = FxHashMap::default();
+        // Имена — упорядоченным множеством: входов без значения бывает
+        // много, поиск повтора по списку квадратичен.
+        let mut by_class: FxHashMap<(bool, &'static str), BTreeSet<&str>> = FxHashMap::default();
         let mut reported: FxHashSet<usize> = FxHashSet::default();
         for p in &self.poison {
             if read[p.bot.index()] == 0 || !p.report {
                 continue;
             }
             let r = self.find_ro(p.m).index();
-            let name = self.vars[p.who.index()].name.clone();
-            let list = by_class.entry((p.clobber, kind_of(r))).or_default();
-            if !list.contains(&name) {
-                list.push(name);
-            }
+            let name = self.vars[p.who.index()].name.as_str();
+            by_class.entry((p.clobber, kind_of(r))).or_default().insert(name);
             reported.insert(r);
         }
-        let mut classes: Vec<_> = by_class.into_iter().collect();
+        let mut classes: Vec<((bool, &'static str), Vec<String>)> = by_class
+            .into_iter()
+            .map(|(k, names)| (k, names.into_iter().take(8).map(str::to_owned).collect()))
+            .collect();
         classes.sort();
-        for ((clobber, why), mut names) in classes {
-            names.sort();
-            names.truncate(8);
+        for ((clobber, why), names) in classes {
             let what = if clobber {
                 "вход — регистр, испорченный вызовом"
             } else {
@@ -2014,6 +2023,12 @@ pub fn c_semantics(o: &OutOfSsa, abi: &Abi, ret: Option<Varnode>) -> Option<High
     // Напечатанный C здесь хранит устаревшее — прочитанное названо
     // диагностикой. Вставка — до прочих правок (позиции по `o.high`).
     let mut regs: FxHashMap<(u64, u16), VarId> = FxHashMap::default();
+    // Номер блока по id (первый, как у поиска по списку): блоки ниже не
+    // добавляются и не переставляются.
+    let mut block_at: FxHashMap<BlockId, usize> = FxHashMap::default();
+    for (i, b) in h.blocks.iter().enumerate() {
+        block_at.entry(b.id).or_insert(i);
+    }
     let mut sites = o.undef_sites.clone();
     sites.sort_by_key(|s| std::cmp::Reverse(s.at));
     for s in sites {
@@ -2030,7 +2045,7 @@ pub fn c_semantics(o: &OutOfSsa, abi: &Abi, ret: Option<Varnode>) -> Option<High
         match s.block {
             None => prologue.insert(s.at.min(prologue.len()), stmt),
             Some(b) => {
-                let bi = h.blocks.iter().position(|x| x.id == b)?;
+                let &bi = block_at.get(&b)?;
                 let at = s.at.min(h.blocks[bi].stmts.len());
                 h.blocks[bi].stmts.insert(at, stmt);
             }
@@ -2118,7 +2133,7 @@ pub fn c_semantics(o: &OutOfSsa, abi: &Abi, ret: Option<Varnode>) -> Option<High
             VarOrigin::LiveOut { slot: r.offset },
         );
         for (&b, &m) in &o.returns {
-            let Some(bi) = h.blocks.iter().position(|x| x.id == b) else { continue };
+            let Some(&bi) = block_at.get(&b) else { continue };
             let Some(at) = h.blocks[bi].stmts.iter().position(|s| matches!(s, Stmt::Return { .. }))
             else {
                 continue;

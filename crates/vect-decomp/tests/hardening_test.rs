@@ -12,6 +12,7 @@ use common::build;
 use iced_x86::code_asm::*;
 use smallvec::smallvec;
 use vect_decomp::high::{ExprKind, HighBlock, HighFunc, Stmt, TypeHint, VarOrigin};
+use vect_decomp::out_of_ssa::out_of_ssa;
 use vect_decomp::{
     Abi, Budget, Frame, Meter, Profile, Region, Signature, Structured, build_high, build_structure,
     emit_c, simplify,
@@ -565,7 +566,7 @@ fn var_chain(n: usize) -> (HighFunc, Structured) {
 /// пределом, как раньше.
 #[test]
 fn out_of_ssa_over_the_liveness_limit_degrades_with_a_diagnostic() {
-    use vect_decomp::out_of_ssa::{LIVENESS_BITS, out_of_ssa};
+    use vect_decomp::out_of_ssa::LIVENESS_BITS;
     let abi = Abi::for_bits(64);
     let (h, st) = var_chain(16_500);
     assert!((h.blocks.len() as u64 + 1) * h.vars.len() as u64 > LIVENESS_BITS);
@@ -579,4 +580,79 @@ fn out_of_ssa_over_the_liveness_limit_degrades_with_a_diagnostic() {
     let o = out_of_ssa(&h, &st, &abi, None, 0x10_0000);
     assert!(!o.stats.liveness_skipped, "{:?}", o.stats);
     assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
+}
+
+/// Слияние `k` рёбер в один блок с φ (`switch` на `k` рук): каждая рука
+/// пишет свой `x_i`, блок слияния возвращает `p = φ(x_1..x_k)`.
+fn fan_in(k: usize) -> (HighFunc, Structured) {
+    let mut h = HighFunc::empty();
+    let hint = TypeHint::Unknown { size: 8 };
+    let slot = Abi::for_bits(64).int_args[0].offset;
+    let p = h.intern_var("p".into(), hint, VarOrigin::LiveOut { slot });
+    h.phi[p.index()] = true;
+    let pv = h.intern(ExprKind::Var(p));
+    let mut ids = Vec::with_capacity(k + 2);
+    let mut id = BlockId::after([]);
+    for _ in 0..k + 2 {
+        ids.push(id);
+        id = id.next();
+    }
+    let (entry, join) = (ids[0], ids[k + 1]);
+    h.entry = Some(entry);
+    let mut st = Structured::empty();
+    let mut leaves = vec![st.intern(Region::Leaf(entry))];
+    h.blocks.push(HighBlock {
+        id: entry,
+        start: 0x10_0000,
+        end: 0x10_0010,
+        succs: ids[1..=k].to_vec(),
+        preds: vec![],
+        stmts: vec![],
+    });
+    for (i, &arm) in ids.iter().enumerate().take(k + 1).skip(1) {
+        let start = 0x10_0000 + 0x10 * i as u64;
+        let x = h.intern_var(format!("x{i}"), hint, VarOrigin::LiveOut { slot });
+        let c = h.intern(ExprKind::Const { value: i as u64, size: 8 });
+        h.blocks.push(HighBlock {
+            id: arm,
+            start,
+            end: start + 0x10,
+            succs: vec![join],
+            preds: vec![entry],
+            stmts: vec![
+                Stmt::Assign { dst: x, src: c, addr: start },
+                Stmt::Branch { cond: None, taken: join, fall: None, leave: None, addr: start + 8 },
+            ],
+        });
+        h.phi_args.push((p, arm, x));
+        leaves.push(st.intern(Region::Leaf(arm)));
+    }
+    let start = 0x10_0000 + 0x10 * (k + 1) as u64;
+    h.blocks.push(HighBlock {
+        id: join,
+        start,
+        end: start + 0x10,
+        succs: vec![],
+        preds: ids[1..=k].to_vec(),
+        stmts: vec![Stmt::Return { val: Some(pv), addr: start }],
+    });
+    h.phi_blocks.push((p, join));
+    leaves.push(st.intern(Region::Leaf(join)));
+    let root = st.intern(Region::Seq(leaves));
+    st.root = Some(root);
+    (h, st)
+}
+
+/// RV-E: слияние на 60 000 рёбер. Предшественники, аргументы φ по ребру —
+/// без поиска по списку (раньше квадратично: 60 000² на каждое), φ
+/// переведена копиями на рёбрах; блоков × переменных выше предела живости —
+/// ответ упрощён и назван.
+#[test]
+fn a_sixty_thousand_way_join_lowers_its_phi_by_edges() {
+    let (h, st) = fan_in(60_000);
+    let o = out_of_ssa(&h, &st, &Abi::for_bits(64), None, 0x10_0000);
+    assert_eq!(o.stats.by_edges, 1, "{:?}", o.stats);
+    assert_eq!(o.stats.copies_inserted, 60_001, "{:?}", o.stats);
+    assert!(o.stats.liveness_skipped, "{:?}", o.stats);
+    assert_eq!(o.stats.unplaced, 0, "{:?}", o.stats);
 }
