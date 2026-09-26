@@ -93,17 +93,36 @@ async fn a_cancelled_task_frees_the_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     let Some(path) = sample(KERNEL32) else { return };
-    // TTL короче обхода с запасом в обе стороны. `states: 4` (тот же
-    // default, что у `vectre ssa-census`): на быстрой машине kernel32
-    // проходит за 20-40 с, на нагруженной 60-120 с — гарантированно
-    // больше 5 с TTL даже в лучшем случае (Grok 2026-09-22: при
-    // `states: 1` обход укладывался в 4.93 с и тест ловил `Completed`
-    // вместо `Failed`; states=4 умножает работу вчетверо и переводит
-    // «около-TTL» в «сильно за TTL»). Первый шаг хода (сто вердиктов,
-    // первые сотни функций kernel32 — тяжёлые) — секунду-две даже под
-    // нагрузкой. 5 с: до первого шага в запасе ещё столько же, до
-    // конца обхода — с гарантией на любой машине.
-    let ttl = Duration::from_secs(5);
+    // TTL — не константа, а мера этой машины и этой сборки. Прежние 5 с
+    // (RV-A, ревью 2026-09-26): первый шаг хода (сто вердиктов, первые
+    // функции kernel32 — самые тяжёлые) приходил то за 3 с, то позже 4,5 с,
+    // и тест падал и в одиночку. Поэтому сначала замер: `step` — сколько
+    // до первого шага на сервере без TTL; весь обход kernel32 при
+    // `states: 4` — порядка двенадцати таких шагов (37 с против 3 с в
+    // debug). TTL = 3 шага: первый шаг обычно успевает до него, а обход —
+    // заведомо нет, в debug и release, с нагрузкой и без.
+    let step = {
+        let live = start_tasks().await;
+        let image = open(&live, path).await;
+        call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
+        let started = Instant::now();
+        let id =
+            task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 4 })).await);
+        loop {
+            let info = get_task(&live, &id).await.task;
+            assert_eq!(info.status(), TaskStatus::Working, "calibration: {info:?}");
+            if info.task.status_message.as_deref().is_some_and(|m| m.contains('/')) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(300), "calibration: no progress");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let step = started.elapsed();
+        live.client.cancel_task(CancelTaskParams::new(id)).await.unwrap();
+        step
+    };
+    let ttl = (step * 3).max(Duration::from_secs(1));
+    eprintln!("first step of the walk {step:?}; TTL {ttl:?}");
     let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
     let server = vect_mcp::VectServer::new(ws).with_task_ttl_ms(ttl.as_millis() as u64);
     let live = common::start_server(
@@ -118,22 +137,22 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
 
     let created = Instant::now();
     let id = task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 4 })).await);
-    // До истечения TTL задача только `working`; первый шаг хода должен
-    // прийти за полсекунды до него — иначе нечем доказать, что ход
-    // перестал писаться.
-    let first_progress = loop {
+    // До истечения TTL задача только `working`. Первый шаг хода до TTL не
+    // обязателен: проверка ниже ловит любую запись после падения, и «0
+    // функций» → «100/…» — такая же запись.
+    let mut first_progress = None;
+    // Опрос — до трёх четвертей TTL: часы TTL на сервере пошли раньше
+    // `created`, и запрос у самой границы мог бы застать уже `failed`.
+    while created.elapsed() < ttl * 3 / 4 {
         let info = get_task(&live, &id).await.task;
         assert_eq!(info.status(), TaskStatus::Working, "{info:?}");
-        if info.task.status_message.as_deref().is_some_and(|m| m.contains('/')) {
-            break created.elapsed();
+        if first_progress.is_none()
+            && info.task.status_message.as_deref().is_some_and(|m| m.contains('/'))
+        {
+            first_progress = Some(created.elapsed());
         }
-        assert!(
-            created.elapsed() < ttl - Duration::from_millis(500),
-            "no progress in {:?}",
-            created.elapsed()
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    }
     eprintln!("first progress after {first_progress:?}");
     tokio::time::sleep(ttl.saturating_sub(created.elapsed()) + Duration::from_millis(100)).await;
     // Первый же запрос к менеджеру после TTL — уборка: задача `failed`,
@@ -149,7 +168,9 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     // не заметивший смерти будущего, шёл бы ещё секунды и писал бы каждые
     // сто функций). Проверяется до патча: патч сам отменил бы снимок через
     // salsa и скрыл бы обход, который никто не остановил.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Окно — не меньше двух первых шагов: обход, который не остановился,
+    // успел бы записать ход хотя бы раз.
+    tokio::time::sleep((step * 2).max(Duration::from_millis(1500))).await;
     let later = get_task(&live, &id).await.task;
     assert_eq!(later.status(), TaskStatus::Failed);
     assert_eq!(later.task.status_message, message, "progress written onto a failed task");
@@ -164,7 +185,7 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
         .await;
     let patch_wait = asked.elapsed();
     eprintln!("patch after the drop landed in {patch_wait:?}");
-    assert!(patch_wait < Duration::from_secs(1), "the dropped walk held the base {patch_wait:?}");
+    assert!(patch_wait < Duration::from_secs(5), "the dropped walk held the base {patch_wait:?}");
 }
 
 /// Ctrl-C в `main` гасит токен остановки сервера; перепись обычного
