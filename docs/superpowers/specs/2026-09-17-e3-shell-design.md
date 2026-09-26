@@ -101,6 +101,9 @@ workspace, не обязательно tiles (иначе слишком мелк
 
 - F12: `diag` HUD (копия E-NxT, пороги RAM можно снизить для RE: warn 500 / bad 1500 MB).
 - F11: `puffin` + `puffin_http` + внешний viewer (не `puffin_egui` — чужой egui).
+  **Заменено 2026-09-26:** F11 — встроенное окно `egui-prof` поверх
+  `prof-core` (тот же egui 0.36), внешний вьюер — `prof-viewer` через
+  `prof-shm`; см. `docs/profiling.md`.
   Не встраивать второй egui.
 
 ## 8. Версия в статусбаре

@@ -1040,7 +1040,7 @@ Option<Cow<'_, Line>>` (`crates/vect-ui/src/listing_doc.rs:291`). Для гот�
 - [ ] **Step 1:** `frame_ms` в diag/status_bar; `tracing::info!(frame_ms=…)` в log-console.
 - [ ] **Step 2:** ручной замер на `r_clmods.dll` (при движении мыши по листингу) и на `vectre.exe`;
   числа до/после — в журнал.
-- [ ] **Step 3:** Если > 2 мс — профилирование `puffin` (у нас в deps), затем прицельные правки.
+- [ ] **Step 3:** Если > 2 мс — профилирование окном «Профайлер» (F11, `docs/profiling.md`; до 2026-09-26 — `puffin`), затем прицельные правки.
 - [ ] **Step 4:** Commit `perf(ui): frame_ms probe; listing line reads verified borrow, not clone`.
 
 ---

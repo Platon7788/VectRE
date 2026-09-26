@@ -42,6 +42,17 @@ for the architecture.
   window / modal / listing / theme-kit). Feedback goes into
   `../egui-custom-mods/docs/VECTRE-FEEDBACK.md`; do **not** edit the
   crate itself from VectRE.
+- `../useful-lib` — profiler core (`prof-core`, `prof-alloc`, `prof-shm`;
+  panel `egui-prof` lives in `../egui-custom-mods`). Same rules: live
+  path-dep, feedback into `VECTRE-FEEDBACK.md`, no edits from VectRE.
+
+## Profiling
+F11 in the GUI opens the profiler window (recording while open);
+`VECTRE_PROF=1` records from launch, `VECTRE_PROF_ALLOC=1` adds memory
+accounting (leaks / churn), `vectre --prof run.prof <cmd>` profiles a CLI
+run. New hot code: `let _prof = prof_core::profile_scope!("area::what");`
+at query / job granularity; contended locks — `prof_core::sync`. Details and
+overhead numbers: [docs/profiling.md](docs/profiling.md).
 
 ## Conventions
 Learned in this workspace — these came from real corrections, not guesses.

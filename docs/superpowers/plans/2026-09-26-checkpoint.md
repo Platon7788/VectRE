@@ -41,8 +41,12 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
    BD-11b (переходный пик клика ~1,2 ГБ), BD-11c (MCP), BD-11d
    (фрагментация) — в `2026-09-23-quality-hardening.md`, раздел BD в
    `docs/architecture/2026-09-25-memory-model.md`.
-2. **egui-prof вместо puffin** (`../egui-custom-mods/egui-prof` + `../useful-lib/prof-core`;
-   память `project-egui-prof`; `prof-alloc` — их фаза 6, ещё нет).
+2. ☑ **egui-prof вместо puffin** (сделано 2026-09-26): F11 — окно «Профайлер»
+   (`crates/vect-ui/src/profiling.rs`), зоны в `vect-db` и воркере, замки
+   пула на `prof_core::sync`, учёт памяти `prof-alloc` (выключен, флажок в
+   окне / `VECTRE_PROF_ALLOC`), `prof-shm` (`VECTRE_PROF_SHM`), `vectre
+   --prof`. Как профилировать и замеры — `docs/profiling.md`; хвосты — PR-*
+   в `2026-09-23-quality-hardening.md`.
 3. **Окно «Проект»: родное перетаскивание** — egui-custom-mods добавил
    `TableConfig::{drag_rows, accept_drops, drop_highlight, …}` и то же в
    vtree (их `74c2b16`); у нас пока самодельное с подсветкой всей панели

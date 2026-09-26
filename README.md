@@ -44,9 +44,11 @@ the invariants each stage protects.
   `rust-toolchain.toml`)
 - On Windows, MSVC toolchain (`link.exe`) — needed for the shell and for
   running the `oracle3_gate` suite that uses `cl.exe` when available
-- Sibling checkouts of `remu64` (path-dep at `../remu64`) and
-  `egui-custom-mods` (path-dep at `../egui-custom-mods`). Both are pulled
-  live from their `main` branches; no revisions are pinned.
+- Sibling checkouts of `remu64` (path-dep at `../remu64`),
+  `egui-custom-mods` (path-dep at `../egui-custom-mods`) and `useful-lib`
+  (the profiler core, `../useful-lib/prof-*`; `prof-shm` also needs
+  `../xshm`). All are pulled live from their `main` branches; no
+  revisions are pinned.
 
 ## Build
 
@@ -154,6 +156,8 @@ Honest edges, tracked in the change journals under
 - [docs/VectRE-Concept-v2.4.md](docs/VectRE-Concept-v2.4.md) — architecture
   and stage roadmap
 - [docs/mcp.md](docs/mcp.md) — MCP protocol reference
+- [docs/profiling.md](docs/profiling.md) — profiling: F11 profiler window
+  (zones, locks, memory / leaks), `vectre --prof`, external `prof-viewer`
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) — how AI collaborators
   should work in this repo
 
