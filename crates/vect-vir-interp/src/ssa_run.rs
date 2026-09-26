@@ -178,7 +178,7 @@ impl Machine {
                 let low = self.materialize(f, vals, op)?;
                 if crate::is_control(&low) {
                     if spent == fuel {
-                        return Err(InterpError::OutOfFuel { fuel });
+                        return Err(InterpError::OutOfFuel { fuel, at: Some(op.addr) });
                     }
                     spent += 1;
                 }

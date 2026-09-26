@@ -149,3 +149,27 @@ fn a_read_only_segment_refuses_writes_even_with_lazy_memory() {
     assert_eq!(m.read(&Varnode::ram(0x2000, 1)).unwrap(), 0xAA, "сегмент, а не выдумка");
     assert_eq!(m.write(&Varnode::ram(0x2000, 1), 1), Err(InterpError::ReadOnly { addr: 0x2000 }));
 }
+
+/// RV-F3: `[rcx]` при `rcx = -1` (состояние оракула «единицы») — слово через
+/// `u64::MAX`. С ленивой памятью адрес идёт по модулю 2^64, как адресная
+/// арифметика x86, и обе машины оракула 2 видят одни и те же байты; без неё
+/// (оракул 1) — прежний отказ.
+#[test]
+fn a_lazy_access_across_the_top_of_the_address_space_wraps() {
+    let top = Varnode::ram(u64::MAX - 1, 8);
+    let mut m = Machine::new(512);
+    m.set_lazy_memory(true);
+    let want = (0..8u64).fold(0u64, |w, i| {
+        w | u64::from(vect_vir_interp::clobber::synthetic_mem((u64::MAX - 1).wrapping_add(i)))
+            << (i * 8)
+    });
+    assert_eq!(m.read(&top).unwrap(), want, "байты за u64::MAX — с адреса 0");
+    m.write(&top, 0x1122_3344_5566_7788).unwrap();
+    assert_eq!(m.read(&top).unwrap(), 0x1122_3344_5566_7788);
+    assert_eq!(m.read(&Varnode::ram(0, 1)).unwrap(), 0x66, "третий байт слова лёг по адресу 0");
+    assert_eq!(m.overlay().len(), 8);
+
+    let mut strict = Machine::new(512);
+    assert_eq!(strict.read(&top), Err(InterpError::Unmapped { addr: u64::MAX - 1 }));
+    assert_eq!(strict.write(&top, 1), Err(InterpError::Unmapped { addr: u64::MAX - 1 }));
+}

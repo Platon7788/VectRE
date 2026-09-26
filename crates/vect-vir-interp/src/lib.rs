@@ -57,8 +57,14 @@ pub enum InterpError {
     /// кончают топливо на одном и том же переходе, и длинный цикл по
     /// выдуманной памяти — согласие по отказу, а не «Low не дошёл, SSA
     /// дошла». Прямая без переходов конечна и топлива не тратит.
+    ///
+    /// `at` — адрес передачи управления, на которую топлива не хватило
+    /// (`None` у исполнителей без адресов — High, дерево регионов). В текст
+    /// ошибки не входит: те сравнивают отказы текстом, а переход у них не
+    /// тот же, что у Low. Оракул 2 сверяет его сам (RV-F3): без адреса
+    /// «обе кончили топливо» было согласием, где бы каждая ни крутилась.
     #[error("ran out of fuel after {fuel} control transfers")]
-    OutOfFuel { fuel: usize },
+    OutOfFuel { fuel: usize, at: Option<u64> },
     /// Операция или φ в SSA читает значение, которого исполнение ещё не
     /// произвело. Это не свойство кода, а нарушение инвариантов SSA —
     /// `validate()` такую функцию отверг бы, — но исполнитель получает
@@ -141,6 +147,8 @@ pub struct Machine {
     /// в сегменте, читается как [`clobber::synthetic_mem`] и пишется в
     /// оверлей — вместо отказа `Unmapped`. См. [`Machine::set_lazy_memory`].
     lazy_memory: bool,
+    /// Непрозрачные интринсики: см. [`Machine::set_opaque_intrinsics`].
+    opaque_intrinsics: bool,
     /// Сколько байт аргументов снимает вызываемый — по адресу инструкции
     /// вызова (B1, задача 3b): `ret N` у stdcall и у CRT-хелперов вроде
     /// `_allmul`. См. [`Machine::set_purges`].
@@ -158,6 +166,7 @@ impl Machine {
             next: None,
             bits: 64,
             lazy_memory: false,
+            opaque_intrinsics: false,
             purges: FxHashMap::default(),
         }
     }
@@ -189,6 +198,22 @@ impl Machine {
 
     pub fn lazy_memory(&self) -> bool {
         self.lazy_memory
+    }
+
+    /// Непрозрачные интринсики (RV-F3): интринсик с выходом пишет в него
+    /// [`clobber::synthetic_intrinsic`] — детерминированную функцию номера
+    /// и значений входов, — а не отказывает `Unsupported`. Интринсик без
+    /// выхода (`int3`, `int n` — ловушки) отказывает по-прежнему: после
+    /// ловушки кода нет, и регистры, которые DCE по праву не довёл до неё,
+    /// сравнивать нечем.
+    ///
+    /// Для оракула 2 (Low ≡ SSA): настоящая семантика `addsd` или `rdtsc`
+    /// ему не нужна — нужно, чтобы обе стороны подали интринсику одни и те
+    /// же входы, и это равенство выход-хеш проверяет. Оракулу 1 (лифтер ≡
+    /// процессор) не годится, и исполнителям High/C тоже (у них модели
+    /// интринсика нет): по умолчанию выключено.
+    pub fn set_opaque_intrinsics(&mut self, opaque: bool) {
+        self.opaque_intrinsics = opaque;
     }
 
     /// Режим исполнения — 64 (по умолчанию) или 32. Нужен модели вызова:
@@ -286,6 +311,20 @@ impl Machine {
         self.segments[i].contains(addr).then(|| &self.segments[i])
     }
 
+    /// Адрес `i`-го байта доступа с началом `base`. Без ленивой памяти
+    /// доступ через `u64::MAX` — `Unmapped` (оракул 1: процессор там
+    /// отказывает). С ленивой — адрес по модулю 2^64, как адресная
+    /// арифметика x86: у оракула 2 обе стороны видят одни и те же байты, и
+    /// `[rcx]` при `rcx = -1` (состояние «единицы») — не повод бросать
+    /// сравнение на первом же обращении к памяти (RV-F3: 438 из 592
+    /// отказов переписи kernel32 были этим).
+    fn byte_addr(&self, base: u64, i: u64) -> Result<u64, InterpError> {
+        if self.lazy_memory {
+            return Ok(base.wrapping_add(i));
+        }
+        base.checked_add(i).ok_or(InterpError::Unmapped { addr: base })
+    }
+
     /// Байт по адресу: оверлей, затем сегмент, затем — с ленивой памятью —
     /// выдумка по адресу (в оверлей не кладётся), иначе `Unmapped`.
     fn read_byte(&self, addr: u64) -> Result<u8, InterpError> {
@@ -357,10 +396,7 @@ impl Machine {
             Space::Ram => {
                 let mut value = 0u128;
                 for i in 0..u64::from(vn.size) {
-                    let at = vn
-                        .offset
-                        .checked_add(i)
-                        .ok_or(InterpError::Unmapped { addr: vn.offset })?;
+                    let at = self.byte_addr(vn.offset, i)?;
                     let byte = self.read_byte(at)?;
                     // Байты за шестнадцатым проверяются на отображение, как
                     // все, но в значение не попадают: шире оно не бывает, а
@@ -423,21 +459,14 @@ impl Machine {
                 // разошлись бы состоянием, что для побайтового сравнения худший
                 // из исходов: ошибка есть, а видна она не там.
                 for i in 0..u64::from(vn.size) {
-                    let at = vn
-                        .offset
-                        .checked_add(i)
-                        .ok_or(InterpError::Unmapped { addr: vn.offset })?;
+                    let at = self.byte_addr(vn.offset, i)?;
                     self.check_writable(at)?;
                 }
                 for i in 0..u64::from(vn.size) {
-                    // Повторный `checked_add` вместо запомненного списка
-                    // адресов: цикл выше уже доказал, что ни одно сложение не
-                    // переполнится, а выделение памяти ради восьми чисел здесь
-                    // не окупается.
-                    let at = vn
-                        .offset
-                        .checked_add(i)
-                        .ok_or(InterpError::Unmapped { addr: vn.offset })?;
+                    // Повторный `byte_addr` вместо запомненного списка
+                    // адресов: цикл выше уже доказал, что он не откажет, а
+                    // выделение памяти ради восьми чисел здесь не окупается.
+                    let at = self.byte_addr(vn.offset, i)?;
                     self.ram.insert(at, if i < 16 { (value >> (i * 8)) as u8 } else { 0 });
                 }
                 Ok(())
@@ -492,7 +521,15 @@ impl Machine {
                 }
                 Ok(())
             }
-            OpCode::Intrinsic(_) => Err(InterpError::Unsupported(op.code)),
+            OpCode::Intrinsic(id) => match op.output {
+                Some(out) if self.opaque_intrinsics => {
+                    let inputs = (0..op.inputs.len())
+                        .map(|i| self.input_wide(op, i))
+                        .collect::<Result<Vec<u128>, _>>()?;
+                    self.write_wide(&out, clobber::synthetic_intrinsic(id.0, &inputs, out.size))
+                }
+                _ => Err(InterpError::Unsupported(op.code)),
+            },
             // Деление — единственная арифметика, у которой есть исход «нет
             // значения». `eval` такого исхода не знает и знать не должен:
             // его `None` значит «опкод не вычисляется». Поэтому перехват
@@ -725,7 +762,7 @@ impl Machine {
         loop {
             if is_control(ops[pc]) {
                 if spent == fuel {
-                    return Err(InterpError::OutOfFuel { fuel });
+                    return Err(InterpError::OutOfFuel { fuel, at: Some(addrs[pc]) });
                 }
                 spent += 1;
             }

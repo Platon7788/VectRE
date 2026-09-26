@@ -331,7 +331,9 @@ fn error_reason(e: &str) -> String {
         return e[..i].to_owned();
     }
     if e.starts_with("Intrinsic(") {
-        return "INTRINSIC is not modelled by this interpreter".to_owned();
+        // С RV-F3 интринсик с выходом у оракула 2 — хеш входов; отказывают
+        // только интринсики без выхода: ловушки `int3`/`int n`, дальний `jmp`.
+        return "INTRINSIC without an output (int3, int n, far jmp) is not modelled".to_owned();
     }
     e.to_owned()
 }

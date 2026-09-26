@@ -93,6 +93,30 @@ pub fn synthetic(call_addr: u64, slot: &Varnode) -> u128 {
     }
 }
 
+/// Выход непрозрачного интринсика номер `id` на входах `inputs`
+/// ([`Machine::set_opaque_intrinsics`]) шириной `size` байт: каждый байт —
+/// 0 или 1, бит раунда splitmix64 над номером, входами и позицией байта.
+///
+/// Байты 0/1, а не произвольные: выход интринсика раздаётся кусками, и
+/// младшие из них бывают флагами (`ucomisd`, `rdrand`), а флаг проходы SSA
+/// вправе считать булевым. Функция входов — вот что здесь важно: Low и SSA,
+/// подавшие интринсику разные входы, получают разные выходы.
+///
+/// [`Machine::set_opaque_intrinsics`]: crate::Machine::set_opaque_intrinsics
+pub fn synthetic_intrinsic(id: u32, inputs: &[u128], size: u16) -> u128 {
+    let mut state = u64::from(id).rotate_left(29) ^ inputs.len() as u64;
+    for &v in inputs {
+        state ^= splitmix64(&mut (state ^ v as u64));
+        state ^= splitmix64(&mut (state ^ (v >> 64) as u64));
+    }
+    let mut out = 0u128;
+    for i in 0..u32::from(size.min(16)) {
+        let bit = splitmix64(&mut (state ^ u64::from(i))) & 1;
+        out |= u128::from(bit) << (i * 8);
+    }
+    out
+}
+
 /// Байт памяти, которого машина не видела (рулинг B0-R3, [`Machine::set_lazy_memory`]):
 /// младший байт раунда splitmix64 над адресом. Детерминированно и
 /// побайтно: слово из восьми байт — восемь раундов над восемью адресами,

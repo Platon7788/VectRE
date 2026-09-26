@@ -1015,3 +1015,130 @@ fn a_fold_that_does_not_check_the_same_t_diverges_on_cmp_rol_jl() {
     let d = result.expect_err("свёртка без «одного t» обязана разойтись");
     assert!(d.what.contains("rdx"), "{d}");
 }
+
+/// RV-F3, корень 438 из 592 отказов переписи kernel32: на состоянии
+/// «единицы» (`rcx = -1`) слово `[rcx]` идёт через `u64::MAX`, и исполнитель
+/// отказывал `unmapped memory at 0xffffffffffffffff` на первом же чтении —
+/// сравнение функции кончалось, не начавшись. С ленивой памятью адрес идёт
+/// по модулю 2^64, обе стороны видят одни байты.
+#[test]
+fn a_load_and_store_through_an_all_ones_pointer_agree_instead_of_refusing() {
+    for bits in [64, 32] {
+        let o = Oracle2::new(bits);
+        if bits == 64 {
+            all_same(o.check(
+                |a| {
+                    a.mov(rax, qword_ptr(rcx))?;
+                    a.add(rax, 1i32)?;
+                    a.mov(qword_ptr(rcx + 8), rax)?;
+                    a.ret()
+                },
+                run_passes,
+            ));
+        } else {
+            all_same(o.check(
+                |a| {
+                    a.mov(eax, dword_ptr(ecx + 2))?;
+                    a.mov(dword_ptr(ecx + 6), eax)?;
+                    a.ret()
+                },
+                run_passes,
+            ));
+        }
+    }
+}
+
+/// RV-F3: интринсик с выходом (`addsd`) — хеш своих входов у обеих сторон;
+/// функция сравнивается целиком, а не «согласна по отказу» на `addsd`.
+#[test]
+fn an_sse_intrinsic_agrees_as_a_function_of_its_inputs() {
+    let o = Oracle2::new(64);
+    all_same(o.check(
+        |a| {
+            a.addsd(xmm0, xmm1)?;
+            a.mulsd(xmm0, xmm0)?;
+            a.movq(rax, xmm0)?;
+            a.ret()
+        },
+        run_passes,
+    ));
+}
+
+/// RV-F3: топливо кончается на одном и том же переходе у обеих сторон —
+/// адрес перехода входит в сравнение. Мутация: SSA называет переход цикла
+/// другим адресом, исполняется так же — это расхождение, а не «обе
+/// кончили топливо».
+#[test]
+fn running_out_of_fuel_at_different_places_is_a_divergence() {
+    let o = Oracle2::new(64);
+    let endless = |a: &mut CodeAssembler| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        a.inc(rax)?;
+        a.jmp(head)
+    };
+    let agreed = o.check(endless, none).unwrap_or_else(|d| panic!("{d}"));
+    assert!(agreed.iter().all(|a| matches!(a, Agreement::SameError(e) if e.contains("fuel"))));
+    let d = o
+        .check(endless, |ssa: &mut SsaFunc| {
+            for b in &mut ssa.blocks {
+                for op in &mut b.ops {
+                    if op.code == OpCode::Branch {
+                        op.addr += 1;
+                    }
+                }
+            }
+        })
+        .expect_err("переход назван другим адресом — стороны кончили топливо в разных местах");
+    assert_eq!(d.what, "исход", "{d}");
+}
+
+/// RV-F3, корень расхождений переписи kernel32 из плана quality-hardening
+/// («память … SSA не записано», «ran out of fuel»): `0f7d154` принимал
+/// повторный вход в блок с одним предшественником за цикл без определений,
+/// даже когда цепочка уже прошла φ заголовка, — и подставлял значение
+/// регистра на входе функции (φ(v, entry) вместо v). Исправлено `2ce7086`;
+/// откат одной его правки на HEAD возвращает 16 расхождений на kernel32.
+/// Функция — kernel32 `0x18008328c` байт в байт (сравнение 16-битных
+/// кусков двух слов, сдвигом на 48, 32, 16, 0): `eax = 1` до цикла, и на
+/// `ret` из заголовка SSA с ошибкой видела `rax` на входе.
+#[test]
+fn kernel32_word_compare_loop_keeps_eax_from_before_the_loop() {
+    let o = Oracle2::new(64);
+    for passes in [none as fn(&mut SsaFunc), |f: &mut SsaFunc| drop(run_passes(f))] {
+        all_same(o.check(
+            |a| {
+                let mut head = a.create_label();
+                let mut next = a.create_label();
+                let mut differ = a.create_label();
+                let mut out = a.create_label();
+                a.mov(eax, 1u32)?;
+                a.mov(r10, rcx)?;
+                a.mov(r9, rdx)?;
+                a.lea(ecx, dword_ptr(rax + 0x2f))?;
+                a.set_label(&mut head)?;
+                a.test(ecx, ecx)?;
+                a.js(out)?;
+                a.mov(r8, r10)?;
+                a.mov(rdx, r9)?;
+                a.shr(r8, cl)?;
+                a.shr(rdx, cl)?;
+                a.cmp(r8w, dx)?;
+                a.je(next)?;
+                a.mov(r11d, 0xffffu32)?;
+                a.cmp(r8w, r11w)?;
+                a.jne(differ)?;
+                a.set_label(&mut next)?;
+                a.sub(ecx, 0x10i32)?;
+                a.jmp(head)?;
+                a.set_label(&mut differ)?;
+                a.xor(eax, eax)?;
+                a.cmp(r8w, dx)?;
+                a.setb(al)?;
+                a.set_label(&mut out)?;
+                a.ret()
+            },
+            passes,
+        ));
+    }
+}

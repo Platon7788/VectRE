@@ -56,6 +56,13 @@ pub const STACK: u64 = DATA + 0x800;
 /// wintrust64 — 77 с; с 5 000 — 13 с, и `same` от этого не меняется:
 /// цикл, не кончившийся за пять тысяч переходов, не кончится и за
 /// двадцать. Циклам тестов (до 64 витков) запас всё равно многократный.
+///
+/// Перепроверено в RV-F3 на kernel32 (125 исчерпаний): с 200 000 переходов
+/// ни одна функция не дошла до выхода — 67 крутятся дальше (`wcslen` по
+/// ленивой памяти и т. п.), 58 уходят `ret` на выдуманный адрес (0, −1); с
+/// 20 000 — лишь 8 уходят так же. Поднимать нечего. Место исчерпания
+/// сверяется (`InterpError::OutOfFuel::at`): обе стороны обязаны кончить
+/// топливо на одном и том же переходе.
 pub const FUEL: usize = 5_000;
 
 /// Как согласились стороны на одном состоянии.
@@ -171,12 +178,20 @@ pub fn compare_one(
     let mut m_ssa = seed_machine(st, bits, image);
     m_low.set_purges(purges.clone());
     m_ssa.set_purges(purges.clone());
+    // Интринсик — хеш входов (RV-F3): Low ≡ SSA проверяется и за ним, а не
+    // до первого `addsd`. Не в `seed_machine`: её берут и ворота High/C, у
+    // исполнителей которых модели интринсика нет.
+    m_low.set_opaque_intrinsics(true);
+    m_ssa.set_opaque_intrinsics(true);
     let low = m_low.run(&lifted.ir, lifted.entry, lifted.end, FUEL);
     let ssa_stop = m_ssa.run_ssa(ssa, lifted.entry, lifted.end, FUEL);
 
     let stop = match (&low, &ssa_stop) {
         (Ok(a), Ok(b)) if a == b => *a,
-        (Err(a), Err(b)) if a.to_string() == b.to_string() => {
+        // Топливо кончается на одном и том же переходе у обеих сторон (одна
+        // передача управления на инструкцию перехода): адрес тоже обязан
+        // совпасть, иначе стороны крутились в разных местах.
+        (Err(a), Err(b)) if a.to_string() == b.to_string() && fuel_at(a) == fuel_at(b) => {
             return overlay_divergence(&m_low, &m_ssa)
                 .unwrap_or_else(|| Outcome::SameError(a.to_string()));
         }
@@ -256,8 +271,16 @@ const GP_NAMES: [&str; 16] = [
     "r14", "r15",
 ];
 
+fn fuel_at(e: &InterpError) -> Option<u64> {
+    match e {
+        InterpError::OutOfFuel { at, .. } => *at,
+        _ => None,
+    }
+}
+
 fn outcome(r: &Result<Stop, InterpError>) -> String {
     match r {
+        Err(e @ InterpError::OutOfFuel { at: Some(at), .. }) => format!("ошибка «{e}» на {at:#x}"),
         Ok(stop) => format!("{stop:?}"),
         Err(e) => format!("ошибка «{e}»"),
     }

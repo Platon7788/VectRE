@@ -121,7 +121,7 @@ impl<'a> Eval<'a> {
 
     pub(crate) fn burn(&mut self) -> Result<(), InterpError> {
         if self.spent == FUEL {
-            return Err(InterpError::OutOfFuel { fuel: FUEL });
+            return Err(InterpError::OutOfFuel { fuel: FUEL, at: None });
         }
         self.spent += 1;
         Ok(())

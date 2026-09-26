@@ -90,7 +90,10 @@ fn an_endless_loop_runs_out_of_fuel_instead_of_hanging() {
     let mut ir = FuncIr::new();
     ir.push(0x100, Op::new(OpCode::Branch, &[c(0x100, 8)]));
     let mut m = Machine::new(REGS);
-    assert_eq!(m.run(&ir, 0x100, 0x110, 50), Err(InterpError::OutOfFuel { fuel: 50 }));
+    assert_eq!(
+        m.run(&ir, 0x100, 0x110, 50),
+        Err(InterpError::OutOfFuel { fuel: 50, at: Some(0x100) })
+    );
 }
 
 #[test]
@@ -346,4 +349,36 @@ fn without_blocks_an_indirect_jump_inside_the_slice_is_a_jump() {
     let mut m = Machine::new(REGS);
     assert_eq!(m.run(&ir, 0x100, 0x113, 100).unwrap(), Stop::Exit);
     assert_eq!(m.read(&RBX).unwrap(), 1);
+}
+
+/// RV-F3: непрозрачный интринсик — выход как хеш номера и входов, байты
+/// 0/1; по умолчанию и у ловушек без выхода — прежний отказ.
+#[test]
+fn an_opaque_intrinsic_is_a_function_of_its_inputs_and_a_trap_still_refuses() {
+    let intr = |id: u32, out: Option<Varnode>, ins: &[Varnode]| match out {
+        Some(o) => Op::with_output(OpCode::Intrinsic(vect_ir::IntrinsicId(id)), o, ins),
+        None => Op::new(OpCode::Intrinsic(vect_ir::IntrinsicId(id)), ins),
+    };
+    let run = |op: &Op, r1: u64, opaque: bool| {
+        let mut m = Machine::new(REGS);
+        m.set_opaque_intrinsics(opaque);
+        m.write(&R1, r1).unwrap();
+        m.step_op(op).map(|()| m.read(&R0).unwrap())
+    };
+    let op = intr(1351, Some(R0), &[R1, c(7, 8)]);
+    assert_eq!(
+        run(&op, 1, false),
+        Err(InterpError::Unsupported(OpCode::Intrinsic(vect_ir::IntrinsicId(1351)))),
+        "по умолчанию — отказ, как у оракула 1"
+    );
+    let a = run(&op, 1, true).unwrap();
+    assert_eq!(run(&op, 1, true).unwrap(), a, "детерминированно");
+    assert_ne!(run(&op, 2, true).unwrap(), a, "другой вход — другой выход");
+    assert_ne!(run(&intr(1369, Some(R0), &[R1, c(7, 8)]), 1, true).unwrap(), a, "другой номер");
+    assert!(a.to_le_bytes().iter().all(|&b| b <= 1), "байты 0/1: {a:#x}");
+    let trap = intr(421, None, &[c(0x29, 1)]);
+    assert_eq!(
+        run(&trap, 1, true),
+        Err(InterpError::Unsupported(OpCode::Intrinsic(vect_ir::IntrinsicId(421))))
+    );
 }

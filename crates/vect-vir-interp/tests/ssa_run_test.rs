@@ -370,7 +370,10 @@ fn an_endless_loop_runs_out_of_fuel() {
     f.add_block(b);
 
     let mut m = Machine::new(REGS);
-    assert_eq!(m.run_ssa(&f, 0x100, 0x110, 10), Err(InterpError::OutOfFuel { fuel: 10 }));
+    assert_eq!(
+        m.run_ssa(&f, 0x100, 0x110, 10),
+        Err(InterpError::OutOfFuel { fuel: 10, at: Some(0x100) })
+    );
 }
 
 #[test]
@@ -528,7 +531,10 @@ fn falling_through_the_synthetic_entry_costs_no_fuel() {
     assert_eq!(m.run_ssa(&f, 0x100, 0x110, 3).expect("runs"), Stop::Exit);
     let mut m = Machine::new(REGS);
     m.write(&R0, 3).unwrap();
-    assert_eq!(m.run_ssa(&f, 0x100, 0x110, 2), Err(InterpError::OutOfFuel { fuel: 2 }));
+    assert_eq!(
+        m.run_ssa(&f, 0x100, 0x110, 2),
+        Err(InterpError::OutOfFuel { fuel: 2, at: Some(0x104) })
+    );
 }
 
 #[test]
