@@ -17,7 +17,7 @@ fn name(entry: &str) -> &str {
 #[test]
 fn the_call_graph_is_symmetric_and_folds_direct_calls() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();
@@ -51,7 +51,7 @@ fn the_call_graph_is_symmetric_and_folds_direct_calls() {
 
 #[test]
 fn direct_calls_are_sorted_and_unique() {
-    if !std::path::Path::new(NOTEPAD).exists() {
+    if !vect_image::test_input::present(NOTEPAD) {
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();
@@ -83,7 +83,7 @@ fn aimed_target(file: &[u8], plan: &[PatchPlan]) -> PatchPlan {
 #[test]
 fn a_patch_reexecutes_direct_calls_only_where_cfg_reran_and_the_graph_folds_once() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();

@@ -33,7 +33,7 @@ pub fn present_samples() -> Vec<&'static str> {
         .filter(|p| {
             let here = std::path::Path::new(p).exists();
             if !here {
-                eprintln!("skipping {p}: not present on this host");
+                vect_image::test_input::missing(format_args!("{p}: not present on this host"));
             }
             here
         })

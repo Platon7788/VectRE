@@ -20,9 +20,11 @@ pub fn corpus_dir() -> PathBuf {
 /// Все `corpus/build/*.exe` с соседним `.pdb`, по имени.
 pub fn corpus_pairs() -> Vec<(PathBuf, PathBuf)> {
     let build = corpus_dir().join("build");
-    let Ok(entries) = std::fs::read_dir(&build) else { return Vec::new() };
+    let entries: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(&build).map(|d| d.flatten().collect()).unwrap_or_default();
     let mut out: Vec<(PathBuf, PathBuf)> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .into_iter()
+        .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("exe"))
         .filter_map(|exe| {
             let pdb = exe.with_extension("pdb");
@@ -30,6 +32,12 @@ pub fn corpus_pairs() -> Vec<(PathBuf, PathBuf)> {
         })
         .collect();
     out.sort();
+    if out.is_empty() {
+        vect_image::test_input::missing(format_args!(
+            "{}: no .exe with its .pdb (`cargo xtask corpus`)",
+            build.display()
+        ));
+    }
     out
 }
 

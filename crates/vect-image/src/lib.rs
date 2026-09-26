@@ -35,6 +35,8 @@ mod minidump;
 mod pe;
 mod relocs;
 mod seeds;
+#[doc(hidden)]
+pub mod test_input;
 
 pub use cancel::{Cancel, Cancelled};
 pub use directories::{ExportedSymbol, FunctionBounds};

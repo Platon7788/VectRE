@@ -21,7 +21,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn sample(path: &'static str) -> Option<&'static str> {
     std::path::Path::new(path).exists().then_some(path).or_else(|| {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         None
     })
 }

@@ -13,7 +13,7 @@ const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 #[test]
 fn a_snapshot_answers_a_query_from_another_thread_with_the_same_result() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let (db, img) = open(&std::fs::read(NOTEPAD).unwrap()).unwrap();
@@ -37,7 +37,7 @@ fn a_snapshot_answers_a_query_from_another_thread_with_the_same_result() {
 #[test]
 fn a_snapshot_computes_what_the_original_has_not_and_the_original_sees_it() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let (db, img) = open(&std::fs::read(NOTEPAD).unwrap()).unwrap();
@@ -65,7 +65,7 @@ fn a_snapshot_computes_what_the_original_has_not_and_the_original_sees_it() {
 #[test]
 fn a_patch_cancels_a_snapshot_mid_query_and_catch_cancelled_says_so() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let (mut db, img) = open(&std::fs::read(NOTEPAD).unwrap()).unwrap();

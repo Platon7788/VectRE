@@ -3628,7 +3628,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -3669,7 +3669,7 @@ mod tests {
         if path.is_file() {
             Some(path)
         } else {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             None
         }
     }
@@ -3767,7 +3767,7 @@ mod tests {
     fn closing_a_big_tab_mid_open_frees_the_worker_within_the_bound() {
         let path = PathBuf::from(r"C:\Windows\System32\mshtml.dll");
         if !path.is_file() {
-            eprintln!("skipping: {} is not present", path.display());
+            vect_image::test_input::missing(format_args!("{} is not present", path.display()));
             return;
         }
         let t = Instant::now();
@@ -3821,7 +3821,7 @@ mod tests {
     fn exiting_mid_open_of_a_big_image_joins_the_pool_within_the_bound() {
         let path = PathBuf::from(r"C:\Windows\System32\mshtml.dll");
         if !path.is_file() {
-            eprintln!("skipping: {} is not present", path.display());
+            vect_image::test_input::missing(format_args!("{} is not present", path.display()));
             return;
         }
         let t = Instant::now();
@@ -4155,7 +4155,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let file = std::fs::read(&path).expect("read exe");
@@ -4282,7 +4282,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-O2.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -4553,7 +4553,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let dir = std::env::temp_dir().join(format!("vect-ui-cached-{}", std::process::id()));
@@ -4695,7 +4695,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/cond-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -4738,7 +4738,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -4787,7 +4787,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -4975,7 +4975,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -5024,7 +5024,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
@@ -5051,7 +5051,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let worker = Worker::spawn(|| {});
@@ -5089,7 +5089,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
@@ -5124,7 +5124,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/strings-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
@@ -5182,7 +5182,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
@@ -5247,7 +5247,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
@@ -5325,7 +5325,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/lua-x64-O2.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return;
         }
         let pdb = path.with_extension("pdb");

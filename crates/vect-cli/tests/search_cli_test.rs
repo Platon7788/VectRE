@@ -36,7 +36,7 @@ fn run(args: &[String]) -> (String, String, bool) {
 fn search_string_and_hex_find_hello_world() {
     let exe = corpus("strings-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let path = exe.display().to_string();
@@ -77,7 +77,7 @@ fn search_string_and_hex_find_hello_world() {
 fn search_name_and_insn_of_my_strlen() {
     let exe = corpus("strings-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let path = exe.display().to_string();
@@ -117,7 +117,7 @@ fn search_name_and_insn_of_my_strlen() {
 fn search_comment_does_not_invent_d_comments() {
     let exe = corpus("strings-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let (stdout, stderr, ok) = run(&[

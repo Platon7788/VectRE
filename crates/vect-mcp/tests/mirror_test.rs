@@ -443,7 +443,7 @@ async fn a_lifter_refusal_in_ssa_mirrors_the_cli_on_the_trap_corpus() {
 async fn a_former_builder_refusal_now_mirrors_the_cli_as_ssa() {
     let path = r"C:\Windows\System32\wintrust.dll";
     if !std::path::Path::new(path).exists() {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return;
     }
     let addr = 0x1800022f5u64;

@@ -29,7 +29,7 @@ const STATES: usize = 4;
 
 fn take(path: &str, states: usize) -> Option<SsaCensus> {
     if !Path::new(path).exists() {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return None;
     }
     let file = std::fs::read(path).expect("readable");

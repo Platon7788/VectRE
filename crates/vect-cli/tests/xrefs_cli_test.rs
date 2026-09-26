@@ -36,7 +36,7 @@ fn run(args: &[String]) -> (String, String, bool) {
 fn xrefs_of_busy_lists_callers_and_callees() {
     let exe = corpus("calls-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let busy = addr_of(&exe, "busy");
@@ -60,7 +60,7 @@ fn xrefs_of_busy_lists_callers_and_callees() {
 fn xrefs_of_a_non_function_is_an_error() {
     let exe = corpus("calls-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let image = vect_image::Image::open(&std::fs::read(&exe).unwrap()).unwrap();

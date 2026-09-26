@@ -50,7 +50,7 @@ impl Drop for Guard<'_> {
 async fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let pdb = exe.with_extension("pdb");
@@ -101,7 +101,7 @@ async fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
 async fn mcp_rename_tool_persists_and_is_visible_and_clearable() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let pdb = exe.with_extension("pdb");
@@ -155,7 +155,7 @@ async fn mcp_rename_tool_persists_and_is_visible_and_clearable() {
 async fn mcp_set_comment_tool_persists_and_is_clearable() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let pdb = exe.with_extension("pdb");
@@ -220,7 +220,7 @@ async fn mcp_set_comment_tool_persists_and_is_clearable() {
 async fn write_tools_refuse_without_open_project() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let live = start().await;
@@ -259,7 +259,7 @@ async fn write_tools_refuse_without_open_project() {
 async fn the_server_does_not_hold_the_project_lock_and_sees_outside_writes() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let pdb = exe.with_extension("pdb");
@@ -301,7 +301,7 @@ async fn the_server_does_not_hold_the_project_lock_and_sees_outside_writes() {
 async fn project_user_seeds_reach_the_server_function_list() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let pdb = exe.with_extension("pdb");

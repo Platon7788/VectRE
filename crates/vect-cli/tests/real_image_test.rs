@@ -20,7 +20,7 @@ const SAMPLES_32: &[&str] = &[r"C:\Windows\SysWOW64\wintrust.dll"];
 /// нашлось *ни одного*, обязан провалиться, а не молча позеленеть.
 fn check(path: &str) -> bool {
     if !Path::new(path).exists() {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return false;
     }
     let file = std::fs::read(path).expect("readable");
@@ -83,7 +83,7 @@ fn x86_system_dlls_yield_plausible_function_sets() {
 fn cfg_through_the_database_prints_what_the_direct_path_printed() {
     let path = r"C:\Windows\System32\notepad.exe";
     if !Path::new(path).exists() {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return;
     }
     let file = std::fs::read(path).expect("readable");

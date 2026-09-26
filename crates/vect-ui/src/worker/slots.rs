@@ -267,7 +267,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return None;
         }
         let mut slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("corpus");

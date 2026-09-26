@@ -20,7 +20,7 @@ const GATE: f64 = 0.99;
 
 fn take(path: &str) -> Option<Census> {
     if !Path::new(path).exists() {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return None;
     }
     let file = std::fs::read(path).expect("readable");

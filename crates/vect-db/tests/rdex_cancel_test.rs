@@ -19,7 +19,7 @@ fn corpus(name: &str) -> Option<PathBuf> {
     if p.is_file() {
         Some(p)
     } else {
-        eprintln!("skipping {}: not present", p.display());
+        vect_image::test_input::missing(format_args!("{}: not present", p.display()));
         None
     }
 }
@@ -126,7 +126,7 @@ fn mshtml() -> Option<PathBuf> {
     if p.is_file() {
         Some(p)
     } else {
-        eprintln!("skipping: {} is not present", p.display());
+        vect_image::test_input::missing(format_args!("{} is not present", p.display()));
         None
     }
 }

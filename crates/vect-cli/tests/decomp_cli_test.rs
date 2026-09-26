@@ -44,7 +44,7 @@ fn run(args: &[String]) -> (String, String, bool) {
 fn signature_of_a_two_argument_function_names_both_registers() {
     let exe = corpus("calls-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "two");
@@ -63,7 +63,7 @@ fn signature_of_a_two_argument_function_names_both_registers() {
 fn frame_of_the_same_function_is_balanced_and_names_its_return_address_slot() {
     let exe = corpus("calls-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "two");
@@ -80,7 +80,7 @@ fn frame_of_the_same_function_is_balanced_and_names_its_return_address_slot() {
 fn high_of_the_same_function_prints_trees_not_c() {
     let exe = corpus("calls-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "two");
@@ -101,7 +101,7 @@ fn high_of_the_same_function_prints_trees_not_c() {
 fn structure_of_sign_prints_if_as_a_tree_word_not_c() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "sign");
@@ -121,7 +121,7 @@ fn structure_of_sign_prints_if_as_a_tree_word_not_c() {
 fn decompile_of_sign_prints_c_if_not_tree_words() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "sign");
@@ -138,7 +138,7 @@ fn decompile_of_sign_prints_c_if_not_tree_words() {
 fn types_of_manhattan_prints_struct_point() {
     let exe = corpus("structs-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "manhattan");
@@ -154,7 +154,7 @@ fn types_of_manhattan_prints_struct_point() {
 fn deobf_of_trap_flatten_prints_recovered() {
     let exe = corpus("traps-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let addr = addr_of(&exe, "trap_flatten");
@@ -173,7 +173,7 @@ fn deobf_of_trap_flatten_prints_recovered() {
 fn an_address_that_is_not_code_is_an_error_for_both_subcommands() {
     let exe = corpus("calls-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     for sub in ["signature", "frame", "high", "structure", "decompile", "deobf", "types"] {

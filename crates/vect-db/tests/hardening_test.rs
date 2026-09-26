@@ -13,7 +13,7 @@ use vect_db::{
 fn corpus(name: &str) -> Option<Vec<u8>> {
     let p: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
     if !p.is_file() {
-        eprintln!("skipping {}: not present", p.display());
+        vect_image::test_input::missing(format_args!("{}: not present", p.display()));
         return None;
     }
     Some(std::fs::read(p).unwrap())

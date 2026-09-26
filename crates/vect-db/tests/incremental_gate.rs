@@ -32,7 +32,7 @@ fn the_stage_gate_is_zero_cache_divergence_on_every_sample() {
     let mut any = false;
     for path in SAMPLES {
         if !Path::new(path).exists() {
-            eprintln!("skipping {path}: not present on this host");
+            vect_image::test_input::missing(format_args!("{path}: not present on this host"));
             continue;
         }
         any = true;

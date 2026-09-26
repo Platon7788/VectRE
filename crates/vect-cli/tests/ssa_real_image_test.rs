@@ -23,7 +23,7 @@ const PATH: &str = r"C:\Windows\System32\notepad.exe";
 fn every_function_of_a_real_image_lifts_without_panic() {
     // Как census_test: пропускается, если образа нет на хосте.
     if !Path::new(PATH).exists() {
-        eprintln!("skipping {PATH}: not present on this host");
+        vect_image::test_input::missing(format_args!("{PATH}: not present on this host"));
         return;
     }
     let file = std::fs::read(PATH).expect("readable");
@@ -45,7 +45,7 @@ fn every_function_of_a_real_image_lifts_without_panic() {
 #[test]
 fn every_complete_function_of_a_real_image_builds_and_validates() {
     if !Path::new(PATH).exists() {
-        eprintln!("skipping {PATH}: not present on this host");
+        vect_image::test_input::missing(format_args!("{PATH}: not present on this host"));
         return;
     }
     let file = std::fs::read(PATH).expect("readable");
@@ -97,7 +97,7 @@ fn every_complete_function_of_a_real_image_builds_and_validates() {
 #[test]
 fn every_complete_function_survives_the_passes_and_validates() {
     if !Path::new(PATH).exists() {
-        eprintln!("skipping {PATH}: not present on this host");
+        vect_image::test_input::missing(format_args!("{PATH}: not present on this host"));
         return;
     }
     let file = std::fs::read(PATH).expect("readable");
@@ -169,7 +169,7 @@ fn the_image_is_what_a_real_function_reads_not_invented_bytes() {
     // картой обе стороны уходят на настоящий адрес, без неё — на выдумку.
     // Ни с картой, ни без неё ни одна функция не расходится.
     if !Path::new(PATH).exists() {
-        eprintln!("skipping {PATH}: not present on this host");
+        vect_image::test_input::missing(format_args!("{PATH}: not present on this host"));
         return;
     }
     let file = std::fs::read(PATH).expect("readable");
@@ -232,7 +232,7 @@ const ENTRY_IN_A_LOOP: u64 = 0x1800022f5;
 #[test]
 fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_door() {
     if !Path::new(WINTRUST64).exists() {
-        eprintln!("skipping {WINTRUST64}: not present on this host");
+        vect_image::test_input::missing(format_args!("{WINTRUST64}: not present on this host"));
         return;
     }
     let file = std::fs::read(WINTRUST64).expect("readable");
@@ -289,7 +289,7 @@ fn a_function_whose_entry_sits_inside_a_loop_builds_through_a_synthetic_front_do
 #[test]
 fn the_entry_function_of_a_real_image_renders_as_ssa() {
     if !Path::new(PATH).exists() {
-        eprintln!("skipping {PATH}: not present on this host");
+        vect_image::test_input::missing(format_args!("{PATH}: not present on this host"));
         return;
     }
     let file = std::fs::read(PATH).expect("readable");
@@ -317,7 +317,7 @@ fn the_entry_function_of_a_real_image_renders_as_ssa() {
 #[test]
 fn a_function_with_an_intrinsic_renders_its_name_not_only_the_number() {
     if !Path::new(PATH).exists() {
-        eprintln!("skipping {PATH}: not present on this host");
+        vect_image::test_input::missing(format_args!("{PATH}: not present on this host"));
         return;
     }
     let file = std::fs::read(PATH).expect("readable");

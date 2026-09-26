@@ -14,7 +14,7 @@ use vect_image::Image;
 fn notepad() -> Option<Vec<u8>> {
     let p = r"C:\Windows\System32\notepad.exe";
     if !std::path::Path::new(p).exists() {
-        eprintln!("skipping {p}: not present on this host");
+        vect_image::test_input::missing(format_args!("{p}: not present on this host"));
         return None;
     }
     Some(std::fs::read(p).unwrap())

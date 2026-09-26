@@ -14,7 +14,7 @@ const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
 fn notepad() -> Option<Vec<u8>> {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return None;
     }
     Some(std::fs::read(NOTEPAD).unwrap())

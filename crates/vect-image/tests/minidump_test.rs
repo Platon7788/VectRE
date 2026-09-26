@@ -411,7 +411,7 @@ fn a_dump_module_imports_match_the_same_file_opened_from_disk() {
     let (mut checked, mut with_delay) = (0, 0);
     for path in candidates {
         let Some((from_file, from_dump, name)) = file_and_its_dump(path) else {
-            eprintln!("skipping {path}: not present");
+            vect_image::test_input::missing(format_args!("{path}: not present"));
             continue;
         };
         let want = from_file.imports_slice();
@@ -438,7 +438,7 @@ fn a_hostile_import_directory_in_a_dump_module_is_refused_by_name() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../corpus/build/calls-x64-Od.exe");
     let Ok(file) = std::fs::read(&path) else {
-        eprintln!("skipping {}: not present", path.display());
+        vect_image::test_input::missing(format_args!("{}: not present", path.display()));
         return;
     };
     let pe = rdex::facts::PeImage::load(&file).expect("a real PE");
@@ -487,7 +487,7 @@ fn unnamed_iat_slots_of_a_dump_module_are_named_through_the_other_modules_export
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../corpus/build/calls-x64-Od.exe");
     let Ok(file) = std::fs::read(&path) else {
-        eprintln!("skipping {}: not present", path.display());
+        vect_image::test_input::missing(format_args!("{}: not present", path.display()));
         return;
     };
     let pe = rdex::facts::PeImage::load(&file).expect("a real PE");

@@ -29,7 +29,7 @@ const SAMPLE: usize = 50;
 fn each_image(mut check: impl FnMut(&str, Database, ImageInput)) {
     for path in IMAGES {
         if !std::path::Path::new(path).exists() {
-            eprintln!("skipping {path}: not present on this host");
+            vect_image::test_input::missing(format_args!("{path}: not present on this host"));
             continue;
         }
         let (db, img) = open(&std::fs::read(path).unwrap()).unwrap();

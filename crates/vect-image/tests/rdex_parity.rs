@@ -63,7 +63,9 @@ fn images() -> Vec<(String, PathBuf)> {
                 out.push((format!("corpus/build/{name}"), p));
             }
         }
-        Err(_) => eprintln!("skipping {}: corpus not built", corpus.display()),
+        Err(_) => {
+            vect_image::test_input::missing(format_args!("{}: corpus not built", corpus.display()))
+        }
     }
     for s in SYSTEM {
         out.push(((*s).to_owned(), PathBuf::from(s)));
@@ -156,7 +158,7 @@ fn opening_every_image_gives_the_recorded_answers() {
     let mut compared = 0usize;
     for (key, path) in images() {
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             continue;
         }
         let fp = fingerprint(&path);

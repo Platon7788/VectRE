@@ -315,7 +315,10 @@ fn high_agrees_with_ssa_on_every_complete_corpus_function() {
 
 fn time_high(path: &std::path::Path, profile: vect_decomp::Profile) {
     let Ok(file) = std::fs::read(path) else {
-        eprintln!("skipping {}: not present on this host", path.display());
+        vect_image::test_input::missing(format_args!(
+            "{}: not present on this host",
+            path.display()
+        ));
         return;
     };
     let (db, img) = vect_db::open(&file).expect("valid PE");

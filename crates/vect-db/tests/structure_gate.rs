@@ -1035,7 +1035,10 @@ fn goto_c_has_bounded_gotos_and_agrees() {
 
 fn time_structure(path: &std::path::Path) {
     let Ok(file) = std::fs::read(path) else {
-        eprintln!("skipping {}: not present on this host", path.display());
+        vect_image::test_input::missing(format_args!(
+            "{}: not present on this host",
+            path.display()
+        ));
         return;
     };
     let (db, img) = vect_db::open(&file).expect("valid PE");

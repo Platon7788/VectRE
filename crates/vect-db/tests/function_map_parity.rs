@@ -184,7 +184,7 @@ fn function_map_against_our_discovery_on_system_images() {
     let mut candidates = Row::default();
     for path in IMAGES {
         let Ok(file) = std::fs::read(path) else {
-            eprintln!("skipping {path}: not present");
+            vect_image::test_input::missing(format_args!("{path}: not present"));
             continue;
         };
         let t0 = Instant::now();

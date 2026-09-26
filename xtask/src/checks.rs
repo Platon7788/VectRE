@@ -15,6 +15,10 @@ use anyhow::bail;
 
 use crate::corpus::repo_root;
 
+/// Имя переменной строгого режима — то же, что `vect_image::test_input::STRICT_ENV`
+/// (xtask не зависит от крейтов воркспейса).
+const STRICT_ENV: &str = "VECTRE_GATES_STRICT";
+
 /// Один шаг: имя для таблицы и фильтра, аргументы `cargo`.
 struct Step {
     name: &'static str,
@@ -198,7 +202,7 @@ const GATES: &[Step] = &[
     step("out_of_ssa_gate", &["test", "-p", "vect-db", "--release", "--test", "out_of_ssa_gate"]),
     step("frame_gate", &["test", "-p", "vect-db", "--release", "--test", "frame_gate"]),
     step("signature_gate", &["test", "-p", "vect-db", "--release", "--test", "signature_gate"]),
-    // Без MSVC ворота печатают «MSVC не найден» и выходят зелёными.
+    // Без MSVC ворота падают: xtask ставит строгий режим (VECTRE_GATES_STRICT).
     step("oracle3_gate", &["test", "-p", "vect-db", "--release", "--test", "oracle3_gate"]),
     step("incremental_gate", &["test", "-p", "vect-db", "--release", "--test", "incremental_gate"]),
     // Модель памяти (docs/architecture/2026-09-25-memory-model.md): наклон
@@ -315,6 +319,11 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         }
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // Строгий режим тестов (RV-A): недостающий вход — паника, а не молчаливый
+    // «skipped» внутри PASS. Своё значение (`VECTRE_GATES_STRICT=0`) у
+    // разработчика сильнее.
+    let strict = std::env::var(STRICT_ENV).unwrap_or_else(|_| "1".into());
+    println!("{STRICT_ENV}={strict}");
     let root = repo_root();
     let mut rows: Vec<(&str, Outcome, Duration)> = Vec::new();
     for s in steps.iter().filter(|s| filter.is_empty() || filter.iter().any(|f| f == s.name)) {
@@ -329,6 +338,7 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         let started = Instant::now();
         let ok = Command::new(&cargo)
             .current_dir(&root)
+            .env(STRICT_ENV, &strict)
             .args(s.args)
             .status()
             .map(|st| st.success())

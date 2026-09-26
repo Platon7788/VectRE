@@ -8,7 +8,9 @@ use vect_db::{function_map, open, patch};
 
 fn corpus(name: &str) -> Option<Vec<u8>> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
-    std::fs::read(&p).map_err(|_| eprintln!("skipping {}: not present", p.display())).ok()
+    std::fs::read(&p)
+        .map_err(|_| vect_image::test_input::missing(format_args!("{}: not present", p.display())))
+        .ok()
 }
 
 /// Запрос отдаёт ту же карту, что `FunctionMap::of` над тем же файлом;
@@ -53,7 +55,7 @@ fn the_map_from_the_images_own_directories_is_the_files_map() {
     ] {
         match std::fs::read(path) {
             Ok(file) => files.push((path.to_owned(), file)),
-            Err(_) => eprintln!("skipping {path}: not present"),
+            Err(_) => vect_image::test_input::missing(format_args!("{path}: not present")),
         }
     }
     assert!(!files.is_empty(), "nothing to check on this host");
@@ -85,7 +87,7 @@ fn resume_points_are_not_seeded_and_hide_no_code() {
     let mut checked_images = 0;
     for path in [r"C:\Windows\System32\user32.dll", r"C:\Windows\System32\kernelbase.dll"] {
         let Ok(file) = std::fs::read(path) else {
-            eprintln!("skipping {path}: not present");
+            vect_image::test_input::missing(format_args!("{path}: not present"));
             continue;
         };
         let (db, img) = open(&file).unwrap();
@@ -193,7 +195,7 @@ fn export_names_pick_the_highest_ordinal_like_the_function_map() {
     use rdex::facts::{Name, NameSource};
     let path = r"C:\Windows\System32\ntdll.dll";
     let Ok(file) = std::fs::read(path) else {
-        eprintln!("skipping {path}: not present");
+        vect_image::test_input::missing(format_args!("{path}: not present"));
         return;
     };
     let (db, img) = open(&file).unwrap();

@@ -85,7 +85,7 @@ fn samples() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("VECTRE_MEMORY_SAMPLE") {
         out.push(PathBuf::from(p));
     }
-    out.retain(|p| p.is_file());
+    out.retain(|p| vect_image::test_input::present(p));
     out
 }
 
@@ -168,7 +168,7 @@ fn autoanalyze_memory_is_linear_in_cfg_and_listing_is_a_plateau() {
     let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let samples = samples();
     if samples.is_empty() {
-        eprintln!("skipping: no sample images on this host");
+        vect_image::test_input::missing(format_args!("no sample images on this host"));
         return;
     }
     for path in &samples {
@@ -204,7 +204,7 @@ fn click_sample() -> Option<PathBuf> {
     if path.is_file() {
         Some(path)
     } else {
-        eprintln!("skipping: {} not present", path.display());
+        vect_image::test_input::missing(format_args!("{} not present", path.display()));
         None
     }
 }

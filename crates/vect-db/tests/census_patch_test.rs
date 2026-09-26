@@ -104,7 +104,7 @@ fn aimed_target(file: &[u8], plan: &[PatchPlan]) -> PatchPlan {
 #[test]
 fn a_patch_reexecutes_the_verdicts_of_the_functions_that_read_the_page_and_the_census_only_folds() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();

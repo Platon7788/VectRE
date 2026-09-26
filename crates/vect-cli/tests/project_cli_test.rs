@@ -51,7 +51,7 @@ fn run(args: &[String]) -> (String, String, bool) {
 fn rename_sign_then_functions_and_decompile_show_the_overlay_name() {
     let exe = corpus("cond-x64-Od.exe");
     if !exe.is_file() {
-        eprintln!("skipping: {} is not built", exe.display());
+        vect_image::test_input::missing(format_args!("{} is not built", exe.display()));
         return;
     }
     let pdb = exe.with_extension("pdb");

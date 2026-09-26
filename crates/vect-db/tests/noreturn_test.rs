@@ -92,7 +92,7 @@ fn inferred_noreturn_matches_the_pdb_on_the_corpus() {
 fn packed_error_exits_of_lua_x86_o2_body_are_separate() {
     let exe = corpus_dir().join("build").join("lua-x86-O2.exe");
     let Ok(file) = std::fs::read(&exe) else {
-        eprintln!("skipping: {} not present", exe.display());
+        vect_image::test_input::missing(format_args!("{} not present", exe.display()));
         return;
     };
     let pdb = std::fs::read(exe.with_extension("pdb")).unwrap();
@@ -121,7 +121,7 @@ fn packed_error_exits_of_lua_x86_o2_body_are_separate() {
 fn system_dlls_keep_returning_exports() {
     let path = r"C:\Windows\System32\kernel32.dll";
     let Ok(file) = std::fs::read(path) else {
-        eprintln!("skipping {path}: not present");
+        vect_image::test_input::missing(format_args!("{path}: not present"));
         return;
     };
     let (db, img) = vect_db::open(&file).unwrap();

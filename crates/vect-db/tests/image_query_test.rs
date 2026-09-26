@@ -7,7 +7,7 @@ const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 #[test]
 fn imports_of_notepad64_name_get_proc_address_from_kernel32() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();
@@ -30,7 +30,7 @@ fn imports_of_notepad64_name_get_proc_address_from_kernel32() {
 #[test]
 fn strings_of_notepad64_contain_notepad_in_utf16_and_are_sorted() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();

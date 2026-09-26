@@ -22,7 +22,7 @@ fn skip_without_cl() -> bool {
     if find_msvc(64).is_some() {
         return false;
     }
-    eprintln!("MSVC не найден, oracle3 пропущен");
+    vect_image::test_input::missing(format_args!("MSVC не найден, oracle3 пропущен"));
     true
 }
 
@@ -562,7 +562,7 @@ fn sign_on_cond_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, sign x86 пропущен");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, sign x86 пропущен"));
         return;
     }
     let (completed, same_err, diverged) = oracle3_constructor("cond-x86-Od.exe", "sign");
@@ -589,7 +589,7 @@ fn dense_on_switch_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, dense x86 пропущен");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, dense x86 пропущен"));
         return;
     }
     let (completed, same_err, diverged) = oracle3_constructor("switch-x86-Od.exe", "dense");
@@ -605,7 +605,7 @@ fn switch_od_constructors_compile_and_oracle3_is_zero() {
     }
     let x86 = find_msvc(32).is_some();
     if !x86 {
-        eprintln!("MSVC x86 не найден, switch Od только x64");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, switch Od только x64"));
     }
     for bin in ["switch-x64-Od.exe", "switch-x86-Od.exe"] {
         if bin.contains("-x86-") && !x86 {
@@ -642,7 +642,9 @@ fn trap_opaque_on_traps_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, trap_opaque x86 пропущен");
+        vect_image::test_input::missing(format_args!(
+            "MSVC x86 не найден, trap_opaque x86 пропущен"
+        ));
         return;
     }
     let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_opaque");
@@ -669,7 +671,9 @@ fn trap_overlap_on_traps_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, trap_overlap x86 пропущен");
+        vect_image::test_input::missing(format_args!(
+            "MSVC x86 не найден, trap_overlap x86 пропущен"
+        ));
         return;
     }
     let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_overlap");
@@ -696,7 +700,9 @@ fn trap_flatten_on_traps_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, trap_flatten x86 пропущен");
+        vect_image::test_input::missing(format_args!(
+            "MSVC x86 не найден, trap_flatten x86 пропущен"
+        ));
         return;
     }
     let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_flatten");
@@ -723,7 +729,7 @@ fn trap_vm_on_traps_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, trap_vm x86 пропущен");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, trap_vm x86 пропущен"));
         return;
     }
     let (completed, same_err, diverged) = oracle3_constructor("traps-x86-Od.exe", "trap_vm");
@@ -740,7 +746,9 @@ fn trap_indirect_on_traps_od_is_oracle3_zero_or_named_skip() {
     }
     for (bin, bits) in [("traps-x64-Od.exe", 64u32), ("traps-x86-Od.exe", 32)] {
         if bits == 32 && find_msvc(32).is_none() {
-            eprintln!("MSVC x86 не найден, trap_indirect x86 пропущен");
+            vect_image::test_input::missing(format_args!(
+                "MSVC x86 не найден, trap_indirect x86 пропущен"
+            ));
             continue;
         }
         assert_eq!(named_oracle3_skip_3(bin, "trap_indirect"), Some(TRAP_INDIRECT_WHY));
@@ -795,7 +803,9 @@ fn original_sign_c_matches_cond_x86_od_exe_on_eight_states() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, контроль ABI x86 пропущен");
+        vect_image::test_input::missing(format_args!(
+            "MSVC x86 не найден, контроль ABI x86 пропущен"
+        ));
         return;
     }
     let src = extract_sign_c().unwrap();
@@ -854,7 +864,7 @@ fn manhattan_on_structs_x86_od_compiles_and_oracle3_is_zero() {
         return;
     }
     if find_msvc(32).is_none() {
-        eprintln!("MSVC x86 не найден, manhattan x86 пропущен");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, manhattan x86 пропущен"));
         return;
     }
     let (_completed, _same_err, diverged) = oracle3_constructor("structs-x86-Od.exe", "manhattan");
@@ -865,12 +875,14 @@ fn manhattan_on_structs_x86_od_compiles_and_oracle3_is_zero() {
 #[test]
 fn constructors_compile_and_oracle3_is_zero() {
     if skip_without_cl() {
-        eprintln!("MSVC не найден, матрица конструкторов пропущена (не зелёная)");
+        vect_image::test_input::missing(format_args!(
+            "MSVC не найден, матрица конструкторов пропущена (не зелёная)"
+        ));
         return;
     }
     let x86 = find_msvc(32).is_some();
     if !x86 {
-        eprintln!("MSVC x86 не найден, матрица только x64");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, матрица только x64"));
     }
     let mut n = 0usize;
     let mut skipped_3 = 0usize;
@@ -1065,7 +1077,7 @@ fn lua_compile_and_oracle3_rates_are_journaled() {
 fn lua_compile_and_oracle3_rates_inner() {
     let x86 = find_msvc(32).is_some();
     if !x86 {
-        eprintln!("MSVC x86 не найден, lua только x64");
+        vect_image::test_input::missing(format_args!("MSVC x86 не найден, lua только x64"));
     }
     let mut all = LuaRates::default();
     for bin in LUA_BINS {

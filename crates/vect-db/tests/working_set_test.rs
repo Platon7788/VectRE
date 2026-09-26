@@ -21,7 +21,7 @@ const CLICKS: usize = 8;
 fn open() -> Option<(Database, ImageInput)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(SAMPLE);
     if !path.is_file() {
-        eprintln!("skipping: {} not present", path.display());
+        vect_image::test_input::missing(format_args!("{} not present", path.display()));
         return None;
     }
     Some(open_path(&path).expect("the corpus sample opens"))

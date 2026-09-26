@@ -8,7 +8,7 @@ fn the_strings_corpus_references_its_strings_from_code() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../corpus/build/strings-x64-Od.exe");
     if !path.is_file() {
-        eprintln!("skipping {}: not present", path.display());
+        vect_image::test_input::missing(format_args!("{}: not present", path.display()));
         return;
     }
     let (db, img) = open_path(&path).unwrap();
@@ -42,7 +42,7 @@ fn relocated_slots_in_data_become_data_to_data_references() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
         if !path.is_file() {
-            eprintln!("skipping {}: not present", path.display());
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             continue;
         }
         let (db, img) = open_path(&path).unwrap();

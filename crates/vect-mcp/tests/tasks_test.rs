@@ -17,7 +17,7 @@ const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
 fn sample(path: &'static str) -> Option<&'static str> {
     std::path::Path::new(path).exists().then_some(path).or_else(|| {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         None
     })
 }

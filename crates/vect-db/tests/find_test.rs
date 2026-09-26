@@ -31,7 +31,7 @@ fn a_pattern_parses_hex_pairs_and_wildcards() {
 #[test]
 fn the_entry_bytes_are_found_at_the_entry_and_wildcards_find_a_superset() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();
@@ -52,7 +52,7 @@ fn the_entry_bytes_are_found_at_the_entry_and_wildcards_find_a_superset() {
 #[test]
 fn after_a_patch_the_new_bytes_are_found_and_the_old_are_not() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();
@@ -72,7 +72,7 @@ fn after_a_patch_the_new_bytes_are_found_and_the_old_are_not() {
 #[test]
 fn a_match_across_a_page_boundary_is_found_once() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();

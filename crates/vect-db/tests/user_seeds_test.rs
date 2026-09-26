@@ -16,7 +16,7 @@ const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 #[test]
 fn user_seeds_join_functions_and_only_the_first_call_recomputes() {
     if !std::path::Path::new(NOTEPAD).exists() {
-        eprintln!("skipping {NOTEPAD}: not present on this host");
+        vect_image::test_input::missing(format_args!("{NOTEPAD}: not present on this host"));
         return;
     }
     let file = std::fs::read(NOTEPAD).unwrap();

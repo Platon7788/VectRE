@@ -50,7 +50,7 @@ fn no_cl(bits: u32) -> bool {
     if find_msvc(bits).is_some() {
         return false;
     }
-    eprintln!("MSVC ({bits}-bit) не найден, DQ-2 пропущен");
+    vect_image::test_input::missing(format_args!("MSVC ({bits}-bit) не найден, DQ-2 пропущен"));
     true
 }
 

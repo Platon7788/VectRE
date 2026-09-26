@@ -142,7 +142,7 @@ fn overlapping_pdata_entries_are_not_decoded_for_pointer_tables_and_are_named() 
 fn the_parsed_context_discards_nothing_on_the_corpus() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        eprintln!("skipping {}: corpus not built", dir.display());
+        vect_image::test_input::missing(format_args!("{}: corpus not built", dir.display()));
         return;
     };
     let mut checked = 0;

@@ -17,7 +17,7 @@ fn corpus(name: &str) -> Option<PathBuf> {
     if path.is_file() {
         Some(path)
     } else {
-        eprintln!("skipping: {} is not built", path.display());
+        vect_image::test_input::missing(format_args!("{} is not built", path.display()));
         None
     }
 }

@@ -12,7 +12,7 @@ const NOTEPAD32: &str = r"C:\Windows\SysWOW64\notepad.exe";
 
 fn check(path: &str) {
     if !std::path::Path::new(path).exists() {
-        eprintln!("skipping {path}: not present on this host");
+        vect_image::test_input::missing(format_args!("{path}: not present on this host"));
         return;
     }
     let file = std::fs::read(path).unwrap();
@@ -91,7 +91,9 @@ fn delay_load_imports_are_listed_and_flagged() {
         );
     }
     if checked == 0 {
-        eprintln!("skipping: no candidate with delay-load imports on this host");
+        vect_image::test_input::missing(format_args!(
+            "no candidate with delay-load imports on this host"
+        ));
     }
 }
 
