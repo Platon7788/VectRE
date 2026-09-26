@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     CallGraph, Database, ImageInput, Listing, SearchMode, SearchQuery, StringKind, abi_of,
@@ -31,7 +30,9 @@ use vect_db::{
 use vect_decomp::abi::{Abi, Convention};
 use vect_decomp::signature::{Confidence, ParamLoc, ValueKind};
 use vect_print::decompile_text;
-use vect_project::{ImageKind, Project};
+#[cfg(test)]
+use vect_project::ImageKind;
+use vect_project::Project;
 
 #[cfg(test)]
 use egui_listing::LineKind;
@@ -101,6 +102,14 @@ pub enum Job {
         project: PathBuf,
         image_id: u64,
     },
+    /// RV-D 14: перенести образ `image_id` из проекта `from` в `to` вместе
+    /// с именами, комментариями, seed'ами и индексом функций (одна
+    /// транзакция в `to`, затем удаление из `from`).
+    MoveImage {
+        from: PathBuf,
+        image_id: u64,
+        to: PathBuf,
+    },
     /// Вкладка закрыта: забыть образ (salsa `Database` + `ImageInput`).
     /// Id теперь на файл, и без этого каждый когда-либо открытый образец
     /// сидел бы в памяти до конца сессии; `LoadFunctions` открывает заново.
@@ -125,6 +134,8 @@ pub enum Job {
         project: PathBuf,
         image_id: u64,
         index: vect_project::FunctionIndex,
+        /// Отпечаток файла и seed'ов момента анализа (`Msg::Opened::source`).
+        source: vect_project::IndexSource,
     },
     /// Re-read the project overlay (names + comments) from disk without
     /// closing images. Used when a peer writer (MCP tool in another
@@ -345,6 +356,14 @@ pub enum Msg {
     RemovedImage {
         image_id: u64,
     },
+    /// `Job::MoveImage` done: образ `image_id` проекта `from` теперь
+    /// `new_id` в `to`.
+    MovedImage {
+        from: PathBuf,
+        image_id: u64,
+        to: PathBuf,
+        new_id: u64,
+    },
     /// `Job::CloseImage` done: the worker no longer holds the image.
     ImageClosed {
         image_id: u64,
@@ -367,6 +386,10 @@ pub enum Msg {
         /// P7.4: отпечаток фактов rdex образа (`vect_db::discovery_facts`) —
         /// штамп индекса функций, который App сохранит в `.vectre`.
         facts: String,
+        /// RV-D 16: отпечаток файла и seed'ов, снятый **до** чтения образа, —
+        /// штамп индекса, который App сохранит (не отпечаток в момент
+        /// сохранения). `None` — `stat` не удался: индекс не сохраняется.
+        source: Option<vect_project::IndexSource>,
     },
     Functions {
         image_id: u64,
@@ -516,6 +539,10 @@ pub enum Msg {
     ChecksumVerified {
         image_id: u64,
         warning: Option<String>,
+        /// Хеш совпал с записью проекта, и размер/mtime файла не менялись,
+        /// пока он считался: байты с этим отпечатком — те, что в записи
+        /// (RV-D 16, [`vect_project::IndexSource::with_content`]).
+        verified: Option<vect_project::FileMeta>,
     },
 }
 
@@ -1032,8 +1059,10 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 fn is_project_job(job: &Job) -> bool {
     match job {
         Job::Open { path } => is_vectre_path(path),
-        Job::AddImage { .. }
-        | Job::RemoveImage { .. }
+        // `AddImage` — на пуле: хеш образа не держит ни файл, ни писателя
+        // (RV-D 15); запись — короткий вызов писателя.
+        Job::RemoveImage { .. }
+        | Job::MoveImage { .. }
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
         | Job::PeekProjectImages { .. }
@@ -1102,8 +1131,18 @@ impl ProjectSink {
         rx.recv().unwrap_or_else(|_| fail.into_msg("project writer dropped the job".into()))
     }
 
-    /// Прочитать из проекта на рабочем потоке (ждёт писателя).
+    /// Прочитать из проекта на рабочем потоке (ждёт писателя). Только
+    /// чтение: файл не меняется, старая схема не мигрирует.
     fn read<T: Send + 'static>(
+        &self,
+        project: &Path,
+        f: impl FnOnce(&Project) -> Result<T, vect_project::Error> + Send + 'static,
+    ) -> Result<T, String> {
+        self.writer.read(project.to_path_buf(), f)
+    }
+
+    /// Записать в проект с рабочего потока (ждёт писателя).
+    fn write<T: Send + 'static>(
         &self,
         project: &Path,
         f: impl FnOnce(&Project) -> Result<T, vect_project::Error> + Send + 'static,
@@ -1183,6 +1222,7 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
         Job::Open { .. } => zone!("job::open", category = "job"),
         Job::AddImage { .. } => zone!("job::add_image", category = "job"),
         Job::RemoveImage { .. } => zone!("job::remove_image", category = "job"),
+        Job::MoveImage { .. } => zone!("job::move_image", category = "job"),
         Job::CloseImage { .. } => zone!("job::close_image", category = "job"),
         Job::ProbeSample { .. } => zone!("job::probe_sample", category = "job"),
         Job::LoadFunctions { .. } => zone!("job::load_functions", category = "job"),
@@ -1261,8 +1301,22 @@ fn handle_job(
                 Err(err) => Msg::OpenFailed { err },
             }
         }
-        Job::AddImage { .. }
-        | Job::RemoveImage { .. }
+        Job::AddImage { project: project_path, path } => {
+            let _ = emit_progress(
+                msgs,
+                &wake,
+                AnalysisTask::Open,
+                AnalysisPhase::Reading,
+                Some(0.2),
+                path.display().to_string(),
+            );
+            match add_image_to_project(project, &project_path, &path) {
+                Ok(image) => Msg::AddedImage { image },
+                Err(err) => Msg::OpenFailed { err },
+            }
+        }
+        Job::RemoveImage { .. }
+        | Job::MoveImage { .. }
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
         | Job::PeekProjectImages { .. }
@@ -1324,6 +1378,10 @@ fn handle_job(
                 },
                 None => Arc::from(Vec::<u64>::new()),
             };
+            // RV-D 16: из чего посчитан список — снимается до чтения образа:
+            // файл, пересобранный во время или после анализа, с этим
+            // отпечатком уже не совпадёт, и сохранённый индекс устареет.
+            let source = vect_project::IndexSource::capture(&path, &user_seeds).ok();
             let slot_refused = std::cell::Cell::new(false);
             let on_slot_open = |slot: &Opened, base: u64, entry: Option<u64>| {
                 // D3: слот вставляем в карту сразу, до discovery, и тут же
@@ -1342,7 +1400,15 @@ fn handle_job(
                     slot_refused.set(true);
                     return;
                 }
-                let _ = msgs.send(Msg::Opened { image_id, bits, base, entry, dump_meta, facts });
+                let _ = msgs.send(Msg::Opened {
+                    image_id,
+                    bits,
+                    base,
+                    entry,
+                    dump_meta,
+                    facts,
+                    source: source.clone(),
+                });
                 wake();
             };
             // UI-C-5 (аудит 2026-09-23): только новые строки с прошлой
@@ -1424,6 +1490,7 @@ fn handle_job(
                     // отрабатывает только для .exe/.dll.
                     dump_meta: None,
                     facts,
+                    source: source.clone(),
                 });
                 let _ = emit_progress(
                     msgs,
@@ -1604,22 +1671,24 @@ fn handle_job(
             // D2-B1: I/O + sha256 на воркере, не на UI-потоке. Для 300 MB
             // DLL это сотни мс — секунды, ранее замораживало UI на
             // каждом `activate_sample`.
-            let warning = match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let now: [u8; 32] = Sha256::digest(&bytes).into();
-                    if now != expected {
-                        let seen_short: String =
-                            now[..4].iter().map(|b| format!("{b:02x}")).collect();
-                        Some(format!(
-                            "семпл изменился: {name} (sha {expected_short} → {seen_short})"
-                        ))
-                    } else {
-                        None
-                    }
+            // Потоково: многогигабайтный дамп целиком в память не читается.
+            let before = vect_project::FileMeta::of(&path).ok();
+            let (warning, verified) = match vect_project::hash_file(&path) {
+                Ok(now) if now != expected => {
+                    let seen_short: String = now[..4].iter().map(|b| format!("{b:02x}")).collect();
+                    let warning =
+                        format!("семпл изменился: {name} (sha {expected_short} → {seen_short})");
+                    (Some(warning), None)
                 }
-                Err(e) => Some(format!("не удалось прочитать семпл {name}: {e}")),
+                Ok(_) => {
+                    // Файл не менялся, пока считался хеш: отпечаток до —
+                    // отпечаток байтов, чей хеш совпал.
+                    let after = vect_project::FileMeta::of(&path).ok();
+                    (None, before.filter(|b| after.as_ref() == Some(b)))
+                }
+                Err(e) => (Some(format!("не удалось прочитать семпл {name}: {e}")), None),
             };
-            Msg::ChecksumVerified { image_id, warning }
+            Msg::ChecksumVerified { image_id, warning, verified }
         }
     }
 }
@@ -1679,10 +1748,10 @@ fn build_banner_lines(slot: &Opened) -> Vec<Line> {
     let seg = sections.iter().find(|s| s.start == first).map(|s| s.name.as_str()).unwrap_or("");
 
     let sha = slot.digest.get_or_init(|| {
-        std::fs::read(&slot.path)
-            .map(|bytes| {
-                // digest 0.11: `Output` (hybrid-array) has no `LowerHex`.
-                Sha256::digest(&bytes).iter().fold(String::with_capacity(64), |mut s, b| {
+        // Потоком — файл образа целиком в память не читается.
+        vect_project::hash_file(Path::new(&slot.path))
+            .map(|digest| {
+                digest.iter().fold(String::with_capacity(64), |mut s, b| {
                     let _ = write!(s, "{b:02x}");
                     s
                 })
@@ -2488,9 +2557,10 @@ fn xrefs_of(slot: &Opened, addr: u64, names: &BTreeMap<u64, String>) -> (Vec<Xre
 
 fn panic_fallback(job: &Job) -> PanicFallback {
     match job {
-        Job::Open { .. } | Job::AddImage { .. } | Job::RemoveImage { .. } => {
-            PanicFallback::OpenFailed
-        }
+        Job::Open { .. }
+        | Job::AddImage { .. }
+        | Job::RemoveImage { .. }
+        | Job::MoveImage { .. } => PanicFallback::OpenFailed,
         Job::CloseImage { image_id } => PanicFallback::ImageClosed { image_id: *image_id },
         Job::ProbeSample { image_id, .. } => PanicFallback::SampleProbed(*image_id),
         Job::LoadFunctions { image_id, .. } => {
@@ -2573,6 +2643,7 @@ impl PanicFallback {
                 Msg::ChecksumVerified {
                     image_id,
                     warning: Some(format!("не удалось проверить контрольную сумму: {err}")),
+                    verified: None,
                 }
             }
         }
@@ -2599,7 +2670,15 @@ fn try_load_function_index(
     project: &Path,
     image_id: u64,
 ) -> Result<Option<vect_project::FunctionIndex>, String> {
-    let out = io.read(project, move |p| p.function_index(image_id));
+    // RV-D 15: хеш образа (если размер/mtime сдвинулись) — на этом потоке,
+    // без открытого проекта: писатель UI и MCP в это время пишут.
+    let out =
+        io.read(project, move |p| p.function_index_candidate(image_id)).and_then(|candidate| {
+            match candidate.and_then(vect_project::IndexCandidate::check_file) {
+                Some(checked) => io.read(project, move |p| p.confirm_function_index(checked)),
+                None => Ok(None),
+            }
+        });
     if let Err(err) = &out {
         tracing::warn!(image_id, %err, "function index not read — full discovery");
     }
@@ -2635,7 +2714,7 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
             Msg::ProjectFileDone { op, result }
         }
         Job::PeekProjectImages { project } => {
-            let result = session.with(&project, |p| p.images()).map(|records| {
+            let result = session.read(&project, |p| p.images()).map(|records| {
                 records
                     .iter()
                     .map(|r| ImageTab::from_path_with_hash(r.id, &r.path, r.kind, r.sha256))
@@ -2643,32 +2722,23 @@ fn handle_project_job(session: &mut Session, job: Job, msgs: &Out, wake: &dyn Fn
             });
             Msg::ProjectImages { path: project, result }
         }
-        Job::AddImage { project, path } => {
-            let _ = emit_progress(
-                msgs,
-                &wake,
-                AnalysisTask::Open,
-                AnalysisPhase::Reading,
-                Some(0.2),
-                path.display().to_string(),
-            );
-            match add_image_to_project(session, &project, &path) {
-                Ok(image) => Msg::AddedImage { image },
-                Err(err) => Msg::OpenFailed { err },
-            }
-        }
         Job::RemoveImage { project, image_id } => {
             match remove_image_from_project(session, &project, image_id) {
                 Ok(()) => Msg::RemovedImage { image_id },
                 Err(err) => Msg::OpenFailed { err },
             }
         }
-        Job::PersistFunctionIndex { project, image_id, index } => {
+        Job::MoveImage { from, image_id, to } => match move_image(session, &from, image_id, &to) {
+            Ok(new_id) => Msg::MovedImage { from, image_id, to, new_id },
+            Err(err) => Msg::OpenFailed { err },
+        },
+        Job::PersistFunctionIndex { project, image_id, index, source } => {
             // D3-C1 / D4-D3 (аудит 2026-09-23): раньше только `warn!` в
             // журнал — ошибка сохранения индекса функций терялась. Теперь
             // `Result` едет в `Msg::FunctionIndexSaved`, App показывает
             // toast (`Msg::FunctionIndexSaved` handler + Key::IndexNotSaved).
-            let result = session.with(&project, |p| p.set_function_index(image_id, &index));
+            let result =
+                session.with(&project, |p| p.set_function_index(image_id, &index, &source));
             if let Err(err) = &result {
                 tracing::warn!(image_id, error = %err, "function index save failed");
             } else {
@@ -2727,7 +2797,7 @@ type OverlayReload = (OverlayMap, OverlayMap, UserFunctionsMap);
 /// process, a hand-edit) changed since the tab was opened. Cheap: two
 /// redb reads and no image parsing.
 fn reload_project_overlay(session: &mut Session, path: &Path) -> Result<OverlayReload, String> {
-    session.with(path, |project| {
+    session.read(path, |project| {
         let overlay = project.names()?;
         let comments = project.comments()?;
         let user_functions = project.user_functions()?;
@@ -2766,7 +2836,9 @@ fn project_file_op(op: &ProjectFileOp) -> Result<(), String> {
 }
 
 fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
-    let (records, overlay, comments, user_functions) = session.with(path, |project| {
+    // Только чтение: открыть проект старой схемы — не повод его мигрировать
+    // (это сделает первая запись, с копией `.v<N>.bak`).
+    let (records, overlay, comments, user_functions) = session.read(path, |project| {
         let records = project.images()?;
         let overlay = project.names()?;
         // B9a: комментарии проекта — сразу в состояние UI при открытии.
@@ -2784,12 +2856,11 @@ fn open_project_msg(session: &mut Session, path: &Path) -> Result<Msg, String> {
 }
 
 fn open_scratch(path: &Path) -> Result<ImageTab, String> {
-    let shown = path.display().to_string();
-    let bytes = std::fs::read(path).map_err(|e| format!("reading {shown}: {e}"))?;
-    let kind = sniff_kind_bytes(&bytes).ok_or_else(|| format!("not a PE or minidump: {shown}"))?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    // Хеш потоком: многогигабайтный дамп ради id вкладки в память не читается.
+    let prepared = vect_project::prepare_image(path, None).map_err(|e| e.to_string())?;
+    let digest = prepared.sha256();
     // Id по содержимому: тот же файл — та же вкладка, другой — своя.
-    Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, kind, digest))
+    Ok(ImageTab::from_path_with_hash(scratch_image_id(&digest), path, prepared.kind(), digest))
 }
 
 fn remove_image_from_project(
@@ -2800,13 +2871,35 @@ fn remove_image_from_project(
     session.with(project_path, |p| p.remove_image(image_id))
 }
 
+/// RV-D 14: перенос образа между проектами без потери аннотаций. Порядок
+/// безопасен при сбое на любом шаге: сначала образ со всеми аннотациями
+/// одной транзакцией ложится в `to`, и только потом уходит из `from`. Не
+/// удалось удалить из `from` — образ есть в обоих (ошибка это говорит),
+/// но ничего не потеряно.
+fn move_image(session: &mut Session, from: &Path, image_id: u64, to: &Path) -> Result<u64, String> {
+    let bundle = session.read(from, |p| p.export_image(image_id))?;
+    let new_id = session.with(to, |p| p.import_image(&bundle))?;
+    session.with(from, |p| p.remove_image(image_id)).map_err(|e| {
+        format!(
+            "{} copied to {} (#{new_id}) but not removed from {}: {e}",
+            bundle.path().display(),
+            to.display(),
+            from.display()
+        )
+    })?;
+    Ok(new_id)
+}
+
+/// Добавить образ в проект: хеш — на этом (рабочем) потоке, без открытого
+/// проекта; в писателя уходит только короткая запись.
 fn add_image_to_project(
-    session: &mut Session,
+    io: &ProjectSink,
     project_path: &Path,
     image_path: &Path,
 ) -> Result<ImageTab, String> {
-    let (id, records) = session.with(project_path, |project| {
-        let id = project.add_image(image_path, None)?;
+    let prepared = vect_project::prepare_image(image_path, None).map_err(|e| e.to_string())?;
+    let (id, records) = io.write(project_path, move |project| {
+        let id = project.add_prepared(&prepared)?;
         Ok((id, project.images()?))
     })?;
     let rec = records
@@ -2820,16 +2913,6 @@ fn add_image_to_project(
         "sample added to project (metadata only; analysis locked)"
     );
     Ok(ImageTab::from_path_with_hash(id, &rec.path, rec.kind, rec.sha256))
-}
-
-fn sniff_kind_bytes(bytes: &[u8]) -> Option<ImageKind> {
-    if bytes.starts_with(b"MDMP") {
-        Some(ImageKind::Minidump)
-    } else if bytes.starts_with(b"MZ") {
-        Some(ImageKind::Pe)
-    } else {
-        None
-    }
 }
 
 /// Только magic (до 4 байт). Не `std::fs::read` всего файла.
@@ -4560,6 +4643,62 @@ mod tests {
         );
     }
 
+    /// RV-D 14: перенос образа между проектами через писателя — имена,
+    /// комментарии и seed'ы едут в целевой проект, в исходном образа нет.
+    /// Добавление (`AddImage`, хеш на пуле) — тот же ответ, что раньше.
+    #[test]
+    fn a_moved_sample_keeps_its_names_comments_and_seeds() {
+        let dir = std::env::temp_dir().join(format!("vect-ui-move-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("a.vectre");
+        let b = dir.join("b.vectre");
+        let img = dir.join("sample.dmp");
+        for p in [&a, &b] {
+            let _ = std::fs::remove_file(p);
+        }
+        std::fs::write(&img, b"MDMP\0\0").expect("sample");
+        drop(Project::create(&b).expect("b"));
+        drop(Project::create(&a).expect("a"));
+
+        let mut worker = Worker::spawn(|| {});
+        worker.send(Job::AddImage { project: a.clone(), path: img.clone() });
+        let Some(Msg::AddedImage { image }) = recv_reply(&worker) else {
+            panic!("AddImage");
+        };
+        let id = image.image_id;
+        for job in [
+            Job::RenameFunction {
+                project: a.clone(),
+                image_id: id,
+                rva: 0x10,
+                name: "named".into(),
+            },
+            Job::SetComment { project: a.clone(), image_id: id, rva: 0x20, text: "note".into() },
+            Job::MakeFunction { project: a.clone(), image_id: id, rva: 0x30 },
+        ] {
+            worker.send(job);
+            let _ = recv_reply(&worker).expect("annotation reply");
+        }
+        worker.send(Job::MoveImage { from: a.clone(), image_id: id, to: b.clone() });
+        let Some(Msg::MovedImage { new_id, .. }) = recv_reply(&worker) else {
+            panic!("MoveImage");
+        };
+        assert!(worker.shutdown(Duration::from_secs(5)));
+
+        let src = Project::open_read(&a).expect("a");
+        assert!(src.images().expect("images").is_empty(), "gone from the source");
+        drop(src);
+        let dst = Project::open_read(&b).expect("b");
+        assert_eq!(dst.name_of(new_id, 0x10).expect("name").as_deref(), Some("named"));
+        assert_eq!(
+            dst.comments_of_image(new_id).expect("comments").get(&0x20).map(String::as_str),
+            Some("note")
+        );
+        assert_eq!(dst.user_functions_of_image(new_id).expect("seeds"), vec![0x30]);
+        drop(dst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_cached_function_index_still_opens_the_image_at_the_worker() {
         // 8a9bb21: the cached branch answered Functions from .vectre and never
@@ -4591,6 +4730,7 @@ mod tests {
                 }],
                 facts: vect_db::discovery_facts(&db, img),
             },
+            &vect_project::IndexSource::capture(&path, &[]).expect("stat"),
         )
         .expect("save index");
         drop(p);
@@ -4633,7 +4773,8 @@ mod tests {
         let p = vect_project::Project::open(&project).expect("reopen project");
         let mut stale = p.function_index(image_id).expect("read").expect("saved");
         stale.facts = "discovery-facts/1:older-rdex".into();
-        p.set_function_index(image_id, &stale).expect("save stale index");
+        let source = vect_project::IndexSource::capture(&path, &[]).expect("stat");
+        p.set_function_index(image_id, &stale, &source).expect("save stale index");
         drop(p);
         let worker = Worker::spawn(|| {});
         worker.send(Job::LoadFunctions {
@@ -4966,6 +5107,8 @@ mod tests {
                 rows: vec![],
                 facts: String::new(),
             },
+            source: vect_project::IndexSource::capture(&std::env::current_exe().expect("exe"), &[])
+                .expect("stat"),
         });
         inbox.push(full_snapshot(0x30, 7));
         let mut q = inbox.q.lock().expect("inbox");

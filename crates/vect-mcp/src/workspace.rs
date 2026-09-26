@@ -26,12 +26,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use tokio_util::sync::CancellationToken;
 use vect_db::{Database, ImageInput, OpenError, PatchError};
 use vect_image::Image;
-use vect_project::{ImageRecord, Project, canonical_path, is_share_or_device, overlay_rva};
+use vect_project::{
+    Held, ImageRecord, PEER_WAIT, Project, canonical_path, is_share_or_device, open_patiently,
+    overlay_rva, prepare_image,
+};
 
 /// Идентификатор открытого образа — `img1`, `img2`, … на время жизни
 /// сервера. Повторный `open` того же файла возвращает тот же идентификатор.
@@ -417,25 +420,18 @@ fn record_is(stored: &Path, key: &Path) -> bool {
     canonical_path(stored).is_ok_and(|c| c == key)
 }
 
-/// Сколько раз открыть `.vectre`, пока его держит другой владелец (UI),
-/// и первая пауза между попытками (дальше — вдвое): всего около 1,3 с.
-const PROJECT_OPEN_ATTEMPTS: u32 = 8;
-const PROJECT_OPEN_BACKOFF: Duration = Duration::from_millis(10);
+/// Открыть `.vectre` на запись, пока его держит другой владелец (UI):
+/// частые попытки и заявка ожидания (RV-D 4) — писатель UI уступает файл
+/// после текущего задания, а не держит его пачками, в щели между которыми
+/// повторы почти не попадали. Звать из блокирующего потока.
+fn open_project(path: &Path) -> Result<Held, vect_project::Error> {
+    open_patiently(path, false, PEER_WAIT)
+}
 
-/// `Project::open` с повтором на [`vect_project::Error::Locked`]. Звать из
-/// блокирующего потока: между попытками — `thread::sleep`.
-fn open_project(path: &Path) -> Result<Project, vect_project::Error> {
-    let mut delay = PROJECT_OPEN_BACKOFF;
-    for _ in 1..PROJECT_OPEN_ATTEMPTS {
-        match Project::open(path) {
-            Err(e) if e.is_locked() => {
-                std::thread::sleep(delay);
-                delay = delay.saturating_mul(2);
-            }
-            other => return other,
-        }
-    }
-    Project::open(path)
+/// То же на чтение: общий замок, файл не меняется — старая схема не
+/// мигрирует ради просмотра (RV-D 13).
+fn open_project_read(path: &Path) -> Result<Held, vect_project::Error> {
+    open_patiently(path, true, PEER_WAIT)
 }
 
 /// Размер и mtime `.vectre`: изменились — кто-то (UI, другой процесс)
@@ -543,9 +539,11 @@ impl Workspace {
         self.project_state().as_ref().map(|p| p.path.clone())
     }
 
-    /// Одна операция над открытым проектом: открыть `.vectre` (с повтором,
-    /// пока его держит другой владелец), `f`, закрыть. Кэш после неё
-    /// сбрасывается — `f` могла писать. Звать из блокирующего потока.
+    /// Одна операция записи над открытым проектом: открыть `.vectre` (с
+    /// повтором, пока его держит другой владелец), `f`, закрыть. Кэш после
+    /// неё сбрасывается — `f` могла писать. Звать из блокирующего потока.
+    /// Долгое (разбор, хеш образа) — **не** в `f`: пока она идёт, файл
+    /// заперт для UI.
     pub fn with_project<T>(
         &self,
         f: impl FnOnce(&Project) -> Result<T, ProjectFailure>,
@@ -557,6 +555,16 @@ impl Workspace {
         };
         self.invalidate(&path);
         out
+    }
+
+    /// Одно чтение открытого проекта (общий замок, без миграции).
+    fn read_project<T>(
+        &self,
+        f: impl FnOnce(&Project) -> Result<T, ProjectFailure>,
+    ) -> Result<T, ProjectFailure> {
+        let path = self.project_path().ok_or(ProjectFailure::NoProject)?;
+        let project = open_project_read(&path)?;
+        f(&project)
     }
 
     fn invalidate(&self, path: &Path) {
@@ -582,7 +590,7 @@ impl Workspace {
         {
             return Ok(cached);
         }
-        let fresh = open_project(&path).and_then(|p| ProjectCache::read(&p, stamp));
+        let fresh = open_project_read(&path).and_then(|p| ProjectCache::read(&p, stamp));
         match fresh {
             Ok(cache) => {
                 if let Some(p) = self.project_state().as_mut()
@@ -695,14 +703,24 @@ impl Workspace {
         if self.project_path().is_none() {
             return Ok(None);
         }
-        let id = self.with_project(|p| {
-            if let Some(rec) = p.images()?.into_iter().find(|r| record_is(&r.path, &slot.key)) {
-                return Ok(rec.id);
+        let find = |p: &Project| -> Result<Option<u64>, ProjectFailure> {
+            Ok(p.images()?.into_iter().find(|r| record_is(&r.path, &slot.key)).map(|r| r.id))
+        };
+        let id = match self.read_project(find)? {
+            Some(id) => id,
+            None => {
+                // Хеш образа — без открытого проекта (RV-D 15): многогигабайтный
+                // дамп хешируется секунды, UI за это время не должен ждать файл.
+                let sidecar = slot.key.with_extension("pdb");
+                let pdb = sidecar.is_file().then_some(sidecar.as_path());
+                let prepared = prepare_image(&slot.key, pdb)?;
+                self.with_project(|p| match find(p)? {
+                    // Кто-то записал его, пока мы хешировали.
+                    Some(id) => Ok(id),
+                    None => Ok(p.add_prepared(&prepared)?),
+                })?
             }
-            let sidecar = slot.key.with_extension("pdb");
-            let pdb = sidecar.is_file().then_some(sidecar.as_path());
-            Ok(p.add_image(&slot.key, pdb)?)
-        })?;
+        };
         self.overlay_for(slot)?;
         Ok(Some(id))
     }
@@ -761,14 +779,10 @@ impl Workspace {
         addr: u64,
         name: &str,
     ) -> Result<(), ProjectFailure> {
+        let rva = self.rva_of_record(image_id, addr)?;
         self.with_project(|p| {
-            let rec = p.image(image_id)?.ok_or_else(|| {
-                ProjectFailure::Vectre(vect_project::Error::MissingPath(format!(
-                    "image id {image_id}"
-                )))
-            })?;
-            let base = self.base_of_record(&rec)?;
-            p.rename_function(image_id, overlay_rva(addr, base), name)?;
+            Self::require_image(p, image_id)?;
+            p.rename_function(image_id, rva, name)?;
             Ok(())
         })
     }
@@ -780,15 +794,36 @@ impl Workspace {
         addr: u64,
         text: &str,
     ) -> Result<(), ProjectFailure> {
+        let rva = self.rva_of_record(image_id, addr)?;
         self.with_project(|p| {
-            let rec = p.image(image_id)?.ok_or_else(|| {
-                ProjectFailure::Vectre(vect_project::Error::MissingPath(format!(
-                    "image id {image_id}"
-                )))
-            })?;
-            let base = self.base_of_record(&rec)?;
-            p.set_comment(image_id, overlay_rva(addr, base), text)?;
+            Self::require_image(p, image_id)?;
+            p.set_comment(image_id, rva, text)?;
             Ok(())
+        })
+    }
+
+    /// RVA адреса `addr` образа `image_id` проекта. RV-D 18: запись
+    /// читается в одной короткой сессии, база (возможно, разбором файла
+    /// образа — секунды на большом дампе) — **без** открытого проекта;
+    /// запись идёт второй короткой сессией. Id образа не переиспользуется,
+    /// так что запись между сессиями не может стать другой.
+    fn rva_of_record(&self, image_id: u64, addr: u64) -> Result<u64, ProjectFailure> {
+        self.rva_of_record_with(image_id, addr, |rec| self.base_of_record(rec))
+    }
+
+    fn rva_of_record_with(
+        &self,
+        image_id: u64,
+        addr: u64,
+        base_of: impl FnOnce(&ImageRecord) -> Result<u64, ProjectFailure>,
+    ) -> Result<u64, ProjectFailure> {
+        let rec = self.read_project(|p| Self::require_image(p, image_id))?;
+        Ok(overlay_rva(addr, base_of(&rec)?))
+    }
+
+    fn require_image(p: &Project, image_id: u64) -> Result<ImageRecord, ProjectFailure> {
+        p.image(image_id)?.ok_or_else(|| {
+            ProjectFailure::Vectre(vect_project::Error::MissingPath(format!("image id {image_id}")))
         })
     }
 
@@ -827,7 +862,7 @@ impl Workspace {
         if !same {
             // Проверить, что это проект, — и отпустить.
             let stamp = stamp_of(path);
-            let cache = ProjectCache::read(&open_project(path)?, stamp)?;
+            let cache = ProjectCache::read(&*open_project_read(path)?, stamp)?;
             *self.project_state() =
                 Some(OpenProject { path: path.to_path_buf(), cache: Some(cache) });
         }
@@ -845,7 +880,8 @@ impl Workspace {
         let same = self.project_state().as_ref().is_some_and(|p| paths_eq(&p.path, path));
         if !same {
             if path.exists() {
-                drop(open_project(path)?);
+                // Проверить, что это проект, — без записи и миграции.
+                drop(open_project_read(path)?);
             } else {
                 drop(Project::create(path)?);
             }
@@ -928,7 +964,38 @@ fn paths_eq(a: &Path, b: &Path) -> bool {
 mod tests {
     use std::path::Path;
 
-    use super::record_is;
+    use vect_project::Project;
+
+    use super::{Workspace, record_is};
+
+    /// RV-D 18: база образа (разбор файла — секунды на большом дампе)
+    /// ищется, пока проект **не** открыт: писатель UI в это время свободно
+    /// открывает файл.
+    #[test]
+    fn the_image_base_is_looked_up_with_the_project_released() {
+        let dir = std::env::temp_dir();
+        let tag = format!("{}-{:?}", std::process::id(), std::thread::current().id());
+        let vectre = dir.join(format!("vect-mcp-base-{tag}.vectre"));
+        let img = dir.join(format!("vect-mcp-base-{tag}.dmp"));
+        let _ = std::fs::remove_file(&vectre);
+        std::fs::write(&img, b"MDMP  ").expect("sample");
+        let id = {
+            let project = Project::create(&vectre).expect("create");
+            project.add_image(&img, None).expect("add")
+        };
+        let ws = Workspace::new();
+        ws.project_open(&vectre).expect("project_open");
+        let rva = ws
+            .rva_of_record_with(id, 0x1010, |_| {
+                let ui = Project::open(&vectre);
+                assert!(ui.is_ok(), "the project is held while the base is read");
+                Ok(0x1000)
+            })
+            .expect("rva");
+        assert_eq!(rva, 0x10);
+        let _ = std::fs::remove_file(&vectre);
+        let _ = std::fs::remove_file(&img);
+    }
 
     #[test]
     fn a_share_or_device_path_from_a_vectre_is_never_touched() {

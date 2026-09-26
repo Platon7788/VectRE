@@ -92,15 +92,12 @@ pub enum Op {
 
 impl Op {
     /// Правка стирает данные: файл проекта или аннотации семпла в проекте
-    /// (имена, комментарии — `remove_image` чистит их каскадом).
+    /// (имена, комментарии — `remove_image` чистит их каскадом). Перенос в
+    /// другой проект (`Attach` из `Src::Stored`) аннотации везёт с собой
+    /// (RV-D 14) — не стирает.
     #[must_use]
     pub fn is_destructive(&self) -> bool {
-        matches!(
-            self,
-            Self::DeleteProject(_)
-                | Self::Detach { .. }
-                | Self::Attach { src: Src::Stored { .. }, .. }
-        )
+        matches!(self, Self::DeleteProject(_) | Self::Detach { .. })
     }
 
     /// Правка ссылается на проект `path` (как на цель или источник).
@@ -434,8 +431,20 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     File(ProjectFileOp),
-    Add { project: PathBuf, path: PathBuf },
-    Remove { project: PathBuf, image_id: u64 },
+    Add {
+        project: PathBuf,
+        path: PathBuf,
+    },
+    Remove {
+        project: PathBuf,
+        image_id: u64,
+    },
+    /// Перенести образ со всеми аннотациями (`Job::MoveImage`).
+    Move {
+        from: PathBuf,
+        image_id: u64,
+        to: PathBuf,
+    },
 }
 
 /// Шаг исполнения плана.
@@ -701,6 +710,27 @@ impl Plan {
                     on_ok: vec![Effect::ForgetRecent(p.clone())],
                     label: project_label(p),
                 }),
+                // RV-D 14: перенос из проекта — одним действием писателя,
+                // с именами, комментариями, seed'ами и индексом функций
+                // (не «добавить + убрать»: удаление из старого проекта
+                // стирало аннотации каскадом).
+                Op::Attach { src: Src::Stored { project, image_id }, meta, to } => {
+                    steps.push(Step {
+                        action: Some(Action::Move {
+                            from: project.clone(),
+                            image_id: *image_id,
+                            to: to.clone(),
+                        }),
+                        gated: false,
+                        on_ok: Vec::new(),
+                        label: format!(
+                            "{}: {} → {}",
+                            meta.name(),
+                            project_label(project),
+                            project_label(to)
+                        ),
+                    });
+                }
                 Op::Attach { src, meta, to } => {
                     let on_ok = match src {
                         Src::Free => vec![Effect::FreeRemove(meta.path.clone())],
@@ -712,17 +742,6 @@ impl Plan {
                         on_ok,
                         label: format!("{} → {}", meta.name(), project_label(to)),
                     });
-                    if let Src::Stored { project, image_id } = src {
-                        steps.push(Step {
-                            action: Some(Action::Remove {
-                                project: project.clone(),
-                                image_id: *image_id,
-                            }),
-                            gated: true,
-                            on_ok: Vec::new(),
-                            label: format!("{} ✕ {}", meta.name(), project_label(project)),
-                        });
-                    }
                 }
                 Op::Detach { project, image_id, meta } => steps.push(Step {
                     action: Some(Action::Remove { project: project.clone(), image_id: *image_id }),
@@ -956,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_adds_first_and_removes_only_behind_a_gate() {
+    fn a_move_is_one_step_that_carries_the_annotations() {
         let fx = fixture();
         let mut plan = Plan::default();
         let op = Op::Attach {
@@ -968,13 +987,10 @@ mod tests {
         let view = plan.project(&fx.base());
         assert_eq!(names(&view, "A"), ["a.dll"]);
         assert_eq!(names(&view, "B"), ["c.dll", "b.dll"]);
-        assert!(plan.is_destructive(), "the source project loses the sample's annotations");
+        assert!(!plan.is_destructive(), "the annotations move along with the sample");
         let steps = plan.compile(&fx.base());
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].action, Some(Action::Add { project: p("B"), path: f("b.dll") }));
-        assert!(!steps[0].gated);
-        assert_eq!(steps[1].action, Some(Action::Remove { project: p("A"), image_id: 2 }));
-        assert!(steps[1].gated, "no removal if the add failed");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].action, Some(Action::Move { from: p("A"), image_id: 2, to: p("B") }));
     }
 
     #[test]
