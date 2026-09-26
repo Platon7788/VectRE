@@ -1,7 +1,11 @@
 # Фаззинг разборщиков `vect-image` (ENG-3): `cargo-fuzz`, nightly.
 #
-# Запуск — `cargo xtask fuzz [image_open|minidump_open] [секунды]` из корня
-# (или `cargo +nightly fuzz run image_open` отсюда). Ворота на stable —
+# Запуск — `cargo xtask fuzz <цель> [секунды]` из корня (или
+# `cargo +nightly fuzz run <цель>` отсюда). Цели: `image_open`,
+# `minidump_open` — разбор; `image_layout`, `dump_layout` — листинг
+# (`listing_sections`, `pointer_relocations`, `module_at`), дамп — из
+# генератора множества регионов (BD-9); `db_queries` — путь `vect-db`.
+# Ворота на stable —
 # `crates/vect-image/tests/never_panics.rs`; этот крейт воротами не является.
 #
 # Собственный `[workspace]`: крейт не член воркспейса VectRE (там stable и
@@ -22,6 +26,15 @@ libfuzzer-sys = "0.4"
 # `../remu64`; remu64 — только через него) разрешаются по корневому
 # `Cargo.toml` VectRE.
 vect-image = { path = ".." }
+# Цель `db_queries`: путь `vect-db` (discovery, CFG, раскладка листинга).
+vect-db = { path = "../../vect-db" }
+
+# Общие генераторы и сверки целей (`src/lib.rs`).
+[lib]
+name = "vect_image_fuzz"
+path = "src/lib.rs"
+test = false
+doc = false
 
 [workspace]
 members = ["."]
@@ -36,6 +49,27 @@ bench = false
 [[bin]]
 name = "minidump_open"
 path = "fuzz_targets/minidump_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_layout"
+path = "fuzz_targets/image_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dump_layout"
+path = "fuzz_targets/dump_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "db_queries"
+path = "fuzz_targets/db_queries.rs"
 test = false
 doc = false
 bench = false

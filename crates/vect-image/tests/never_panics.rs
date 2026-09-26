@@ -1,7 +1,7 @@
 mod pe_fixture;
 
 use proptest::prelude::*;
-use vect_image::Image;
+use vect_image::{Cancel, Image};
 
 /// Значения, на которых ломаются разборщики: границы, знаковые переходы и
 /// потолки. Случайное число почти никогда не попадает в такое, а поле,
@@ -87,6 +87,10 @@ proptest! {
         let _ = image.function_bounds_slice();
         let _ = image.exports_slice();
         let _ = image.sections();
+        // Листинг (RV-F2): секции листинга, слоты релокаций, модуль по адресу.
+        let _ = image.listing_sections();
+        let _ = image.pointer_relocations(&Cancel::none());
+        let _ = image.module_at(image.base());
 
         // Обход всего адресного пространства образа шагом в страницу, включая
         // хвост, где диапазон заведомо выйдет за край.
@@ -135,6 +139,9 @@ proptest! {
             let _ = image.exports_slice();
             let _ = image.sections();
             let _ = image.bytes_at(image.base(), 16);
+            let _ = image.listing_sections();
+            let _ = image.pointer_relocations(&Cancel::none());
+            let _ = image.module_at(image.base());
         }
     }
 }

@@ -38,9 +38,21 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Цели `crates/vect-image/fuzz`.
+const FUZZ_TARGETS: &[&str] =
+    &["image_open", "minidump_open", "image_layout", "dump_layout", "db_queries"];
+
+/// Предел одного входа, секунды (libFuzzer `-timeout`): `db_queries` на
+/// образе до 256 КиБ в release — доли секунды.
+const FUZZ_TIMEOUT_S: u32 = 20;
+
+/// Предел памяти процесса фаззера, МиБ (`-rss_limit_mb`; у libFuzzer по
+/// умолчанию 2048): дамп генератора — до 1 МиБ данных и 20 000 регионов.
+const FUZZ_RSS_MB: u32 = 4096;
+
 /// Углублённый фаззинг `vect-image` через `cargo-fuzz`:
-/// `cargo xtask fuzz [image_open|minidump_open] [секунды]` (по умолчанию
-/// `image_open`, 60 с).
+/// `cargo xtask fuzz [цель] [секунды]` (по умолчанию `image_open`, 60 с);
+/// цели — [`FUZZ_TARGETS`].
 ///
 /// **Требует nightly и `cargo install cargo-fuzz`, и потому не является
 /// воротами.** Ворота — это `crates/vect-image/tests/never_panics.rs`,
@@ -52,12 +64,19 @@ fn main() -> anyhow::Result<()> {
 /// `fuzz/corpus/image_open` (он в `.gitignore`) при первом запуске, в
 /// репозитории вторых копий нет. Семена `minidump_open` — маленькие дампы
 /// `fuzz/seeds/minidump_open/*.dmp` (их сверяет с фикстурами
-/// `minidump_test`), копируются так же.
+/// `minidump_test`), копируются так же. `image_layout` и `db_queries`
+/// сеются бинарями корпуса (`db_queries` — теми, что меньше его потолка
+/// входа), и все три — семенем структурного генератора (его байт и
+/// псевдослучайные решения).
+///
+/// Каждому входу — предел времени ([`FUZZ_TIMEOUT_S`]) и памяти
+/// ([`FUZZ_RSS_MB`]): медленный или прожорливый вход — находка, не шум.
 fn fuzz(args: &[String]) -> anyhow::Result<()> {
     let target = args.first().map(String::as_str).unwrap_or("image_open");
     anyhow::ensure!(
-        matches!(target, "image_open" | "minidump_open"),
-        "unknown fuzz target {target:?}: image_open | minidump_open"
+        FUZZ_TARGETS.contains(&target),
+        "unknown fuzz target {target:?}: {}",
+        FUZZ_TARGETS.join(" | ")
     );
     let seconds: u64 = match args.get(1) {
         Some(s) => s.parse().map_err(|e| anyhow::anyhow!("seconds {s:?}: {e}"))?,
@@ -68,16 +87,41 @@ fn fuzz(args: &[String]) -> anyhow::Result<()> {
     let work = dir.join("corpus").join(target);
     std::fs::create_dir_all(&work)?;
     if std::fs::read_dir(&work)?.next().is_none() {
-        let (seeds, ext) = match target {
-            "image_open" => (root.join("corpus").join("build"), "exe"),
-            _ => (dir.join("seeds").join(target), "dmp"),
+        let (seeds, ext, max_len) = match target {
+            "image_open" | "image_layout" => (root.join("corpus").join("build"), "exe", u64::MAX),
+            "db_queries" => (root.join("corpus").join("build"), "exe", 256 << 10),
+            "minidump_open" => (dir.join("seeds").join(target), "dmp", u64::MAX),
+            _ => (dir.join("seeds").join(target), "", 0),
         };
-        for entry in std::fs::read_dir(&seeds)? {
+        for entry in std::fs::read_dir(&seeds).into_iter().flatten() {
             let path = entry?.path();
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                && std::fs::metadata(&path)?.len() <= max_len
+            {
                 std::fs::copy(&path, work.join(path.file_name().expect("a file name")))?;
             }
         }
+    }
+    // Вход структурного генератора — по первому байту цели (`0xA5` —
+    // модуль у `image_layout`, `0xD0` — дамп у `db_queries`; у
+    // `dump_layout` генератор — весь вход): семя — этот байт и 4 КиБ
+    // псевдослучайных решений.
+    let marker = match target {
+        "image_layout" => Some(0xA5u8),
+        "db_queries" => Some(0xD0),
+        "dump_layout" => Some(0x00),
+        _ => None,
+    };
+    if let Some(marker) = marker {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut seed = vec![marker];
+        seed.extend((0..4096).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }));
+        std::fs::write(work.join("generator-seed"), seed)?;
     }
     let mut cmd = Command::new("cargo");
     // Windows: цель собрана с ASan, и без `clang_rt.asan_dynamic-x86_64.dll`
@@ -97,7 +141,16 @@ fn fuzz(args: &[String]) -> anyhow::Result<()> {
         .current_dir(&dir)
         .args(["+nightly", "fuzz", "run", target])
         .arg(&work)
-        .args(["--", &format!("-max_total_time={seconds}")])
+        .args([
+            "--",
+            &format!("-max_total_time={seconds}"),
+            &format!("-timeout={FUZZ_TIMEOUT_S}"),
+            &format!("-rss_limit_mb={FUZZ_RSS_MB}"),
+        ])
+        // Вход `dump_layout` — решения генератора: короткий вход — мало
+        // решений (за 10 минут libFuzzer дорастил длину лишь до 43 байт),
+        // поэтому длинные входы — с первого шага.
+        .args(if target == "dump_layout" { &["-max_len=65536", "-len_control=0"][..] } else { &[] })
         .status()?;
     anyhow::ensure!(status.success(), "cargo-fuzz reported failure");
     Ok(())
