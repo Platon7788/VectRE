@@ -228,7 +228,7 @@ fn loop_carried_values_get_their_entry_input() {
 /// названо одной диагностикой `BudgetExhausted`.
 #[test]
 fn over_the_liveness_limit_copies_stay_correct_and_are_named() {
-    let tiny = OutOfSsaLimits { liveness_bits: 0 };
+    let tiny = OutOfSsaLimits { liveness_bits: 0, ..OutOfSsaLimits::default() };
     let cases: [(Asm, &str); 7] = [
         (swap, "swap"),
         (swap64, "swap64"),
@@ -267,7 +267,7 @@ fn under_the_liveness_limit_the_output_is_unchanged() {
             &abi,
             ret,
             ssa.entry_addr,
-            OutOfSsaLimits { liveness_bits: at },
+            OutOfSsaLimits { liveness_bits: at, ..OutOfSsaLimits::default() },
         );
         assert!(!d.stats.liveness_skipped && !e.stats.liveness_skipped);
         assert_eq!(d.high, e.high);
@@ -318,4 +318,39 @@ fn printed_swap_needs_only_a_temporary() {
     let copies = text.lines().filter(|l| is_var_copy(l)).count();
     assert!((3..=4).contains(&copies), "копий {copies}:\n{text}");
     assert!(text.contains("v0 = v1;") && text.contains("v1 = v7;"), "{text}");
+}
+
+/// RV-E: модель «последняя запись слота» (High без связи с SSA). Под
+/// пределом достигающих определений — тот же ответ, что без предела; выше
+/// (предел 0) — φ модели слота не переведены, это названо
+/// `BudgetExhausted`, проход не падает.
+#[test]
+fn the_slot_model_respects_the_reaching_defs_limit() {
+    for (asm, who) in [(swap64 as Asm, "swap64"), (lost_copy64, "lost copy64"), (sum, "sum")] {
+        let ssa = build(64, asm);
+        let (mut high, st, _) = pipeline(&ssa);
+        high.drop_ssa_provenance();
+        let abi = Abi::for_bits(64);
+        let ret = Some(abi.ret_int);
+        let d = out_of_ssa(&high, &st, &abi, ret, ssa.entry_addr);
+        assert!(d.stats.phis > 0 && d.stats.by_edges == 0, "{who}: {:?}", d.stats);
+        assert!(!d.stats.slot_model_skipped, "{who}");
+        let wide = OutOfSsaLimits { reaching_defs: usize::MAX, ..OutOfSsaLimits::default() };
+        let e = out_of_ssa_with(&high, &st, &abi, ret, ssa.entry_addr, wide);
+        assert_eq!(d.high, e.high, "{who}");
+        assert_eq!(d.prologue, e.prologue, "{who}");
+        assert_eq!(d.returns, e.returns, "{who}");
+        assert_eq!(d.diagnostics, e.diagnostics, "{who}");
+        assert_eq!(d.stats, e.stats, "{who}");
+
+        let none = OutOfSsaLimits { reaching_defs: 0, ..OutOfSsaLimits::default() };
+        let z = out_of_ssa_with(&high, &st, &abi, ret, ssa.entry_addr, none);
+        assert!(z.stats.slot_model_skipped, "{who}: {:?}", z.stats);
+        assert_eq!(z.stats.phis, 0, "{who}: {:?}", z.stats);
+        assert!(
+            z.diagnostics.iter().any(|x| x.kind == DiagnosticKind::BudgetExhausted),
+            "{who}: {:?}",
+            z.diagnostics
+        );
+    }
 }

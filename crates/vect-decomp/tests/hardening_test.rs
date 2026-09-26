@@ -656,3 +656,71 @@ fn a_sixty_thousand_way_join_lowers_its_phi_by_edges() {
     assert!(o.stats.liveness_skipped, "{:?}", o.stats);
     assert_eq!(o.stats.unplaced, 0, "{:?}", o.stats);
 }
+
+/// Регистр возврата пишут `k` рук, слияние φ не имеет (High без связи с
+/// SSA), за ним — `t` блоков, прозрачных для слота: у каждого на выходе все
+/// `k` определений (k × t записей). Модель слота держит память в пределе.
+fn wide_defs_then_tail(k: usize, t: usize) -> (HighFunc, Structured) {
+    let mut h = HighFunc::empty();
+    let hint = TypeHint::Unknown { size: 8 };
+    let ret = Abi::for_bits(64).ret_int.offset;
+    let scratch = h.intern_var("s".into(), hint, VarOrigin::Scratch);
+    let n = 1 + k + t;
+    let mut ids = Vec::with_capacity(n);
+    let mut id = BlockId::after([]);
+    for _ in 0..n {
+        ids.push(id);
+        id = id.next();
+    }
+    h.entry = Some(ids[0]);
+    let mut st = Structured::empty();
+    let mut leaves = Vec::with_capacity(n);
+    let join = ids[k + 1];
+    for (i, &bid) in ids.iter().enumerate() {
+        let start = 0x10_0000 + 0x10 * i as u64;
+        let c = h.intern(ExprKind::Const { value: i as u64, size: 8 });
+        let (stmts, succs) = if i == 0 {
+            (vec![], ids[1..=k].to_vec())
+        } else if i <= k {
+            let x = h.intern_var(format!("r{i}"), hint, VarOrigin::LiveOut { slot: ret });
+            let jump =
+                Stmt::Branch { cond: None, taken: join, fall: None, leave: None, addr: start };
+            (vec![Stmt::Assign { dst: x, src: c, addr: start }, jump], vec![join])
+        } else if i + 1 < n {
+            let next = ids[i + 1];
+            let jump =
+                Stmt::Branch { cond: None, taken: next, fall: None, leave: None, addr: start };
+            (vec![Stmt::Assign { dst: scratch, src: c, addr: start }, jump], vec![next])
+        } else {
+            (vec![Stmt::Return { val: None, addr: start }], vec![])
+        };
+        h.blocks.push(HighBlock { id: bid, start, end: start + 0x10, succs, preds: vec![], stmts });
+        leaves.push(st.intern(Region::Leaf(bid)));
+    }
+    let root = st.intern(Region::Seq(leaves));
+    st.root = Some(root);
+    (h, st)
+}
+
+/// RV-E: 3000 определений × 2000 прозрачных блоков = 6 млн записей > 2^22 —
+/// модель слота не строится (раньше: ~100 МБ и поиск повтора по списку на
+/// каждом блоке), возврат не переведён, это названо. Малый случай — как был.
+#[test]
+fn the_slot_model_over_the_reaching_defs_limit_degrades_with_a_diagnostic() {
+    let abi = Abi::for_bits(64);
+    let (h, st) = wide_defs_then_tail(3000, 2000);
+    let o = out_of_ssa(&h, &st, &abi, Some(abi.ret_int), 0x10_0000);
+    assert!(o.stats.slot_model_skipped, "{:?}", o.stats);
+    assert!(o.returns.is_empty());
+    assert!(
+        o.diagnostics.iter().any(|d| d.kind == vect_decomp::DiagnosticKind::BudgetExhausted
+            && d.message.contains("достигающих")),
+        "{:?}",
+        o.diagnostics
+    );
+
+    let (h, st) = wide_defs_then_tail(30, 20);
+    let o = out_of_ssa(&h, &st, &abi, Some(abi.ret_int), 0x10_0000);
+    assert!(!o.stats.slot_model_skipped, "{:?}", o.stats);
+    assert_eq!(o.returns.len(), 1);
+}

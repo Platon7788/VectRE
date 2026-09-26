@@ -219,6 +219,9 @@ pub struct OutOfSsaStats {
     /// Функция больше [`OutOfSsaLimits::liveness_bits`]: живость не
     /// считалась — ни слияния, ни удаления мёртвых, ни проверки чтений.
     pub liveness_skipped: bool,
+    /// Достигающих определений больше [`OutOfSsaLimits::reaching_defs`]:
+    /// модель «последняя запись слота» не применялась.
+    pub slot_model_skipped: bool,
 }
 
 /// Инструкция программы для анализа: оператор High или вставленная копия.
@@ -276,7 +279,16 @@ pub struct OutOfSsaLimits {
     /// чтений). Выше — ни слияния, ни удаления мёртвых, ни проверки чтений
     /// неопределённого: копии остаются как вставлены.
     pub liveness_bits: u64,
+    /// Предел записей «блок → достигающее определение слота» модели
+    /// «последняя запись слота» (все слоты вместе). Выше — φ этой модели
+    /// остаются φ (их чтение названо `check`), возврат печатается
+    /// выражением региона.
+    pub reaching_defs: usize,
 }
+
+/// Предел записей достигающих определений по умолчанию: 2^22 — 64 МиБ
+/// (запись — 16 байт).
+pub const REACHING_DEFS: usize = 1 << 22;
 
 /// Предел `блоки × переменные` по умолчанию: 2^28 бит — 32 МиБ на массив
 /// битсетов; живость держит их до четырёх сразу (gen, kill, in, out), т. е.
@@ -285,7 +297,7 @@ pub const LIVENESS_BITS: u64 = 1 << 28;
 
 impl Default for OutOfSsaLimits {
     fn default() -> Self {
-        OutOfSsaLimits { liveness_bits: LIVENESS_BITS }
+        OutOfSsaLimits { liveness_bits: LIVENESS_BITS, reaching_defs: REACHING_DEFS }
     }
 }
 
@@ -313,7 +325,7 @@ pub fn out_of_ssa_with(
     if high.blocks.is_empty() {
         return cx.finish_untouched();
     }
-    cx.lower(ret);
+    cx.lower(ret, limits);
     let bits = (cx.nb as u64 + 1).saturating_mul(cx.vars.len() as u64);
     if bits > limits.liveness_bits {
         // Плотная живость не по карману: копии остаются как вставлены —
@@ -726,7 +738,7 @@ impl<'a> Cx<'a> {
 
     // ── Перевод φ и возврата в копии ────────────────────────────────────────
 
-    fn lower(&mut self, ret: Option<Varnode>) {
+    fn lower(&mut self, ret: Option<Varnode>, limits: OutOfSsaLimits) {
         let high = self.high;
         // φ, которые переводим: слот не SP/FP и блок известен.
         let mut phis: Vec<(VarId, u32, u64)> = Vec::new();
@@ -818,20 +830,40 @@ impl<'a> Cx<'a> {
         for &(v, b, s) in &phis {
             phi_at.entry((b, s)).or_default().push(v);
         }
-        let rd = ReachingDefs::compute(self, &slots, &phi_at);
-
         // Сливающие чтения.
         let mut uses: Vec<(MergeUse, u64, Vec<Def>)> = Vec::new();
-        for &(v, b, s) in &slot_phis {
-            uses.push((MergeUse::Phi { var: v, block: b }, s, rd.at_entry(self, b as usize, s)));
-        }
-        if let Some(r) = ret {
-            for &bi in &slot_returns {
-                uses.push((
-                    MergeUse::Return { block: bi as u32 },
-                    r.offset,
-                    rd.at_exit(bi, r.offset),
-                ));
+        match ReachingDefs::compute(self, &slots, &phi_at, limits.reaching_defs) {
+            Some(rd) => {
+                for &(v, b, s) in &slot_phis {
+                    let defs = rd.at_entry(self, b as usize, s);
+                    uses.push((MergeUse::Phi { var: v, block: b }, s, defs));
+                }
+                if let Some(r) = ret {
+                    for &bi in &slot_returns {
+                        let defs = rd.at_exit(bi, r.offset);
+                        uses.push((MergeUse::Return { block: bi as u32 }, r.offset, defs));
+                    }
+                }
+            }
+            None => {
+                // Достигающих определений больше предела: φ модели слота
+                // остаются φ (без копий, вне слияния — их чтение `check`
+                // назовёт), возврат печатается выражением региона.
+                for &(v, _, _) in &slot_phis {
+                    self.fixed[v.index()] = true;
+                }
+                self.stats.slot_model_skipped = true;
+                self.diagnostics.push(Diagnostic {
+                    kind: DiagnosticKind::BudgetExhausted,
+                    addr: self.func_addr,
+                    message: format!(
+                        "выход из SSA: достигающих определений слотов больше {}: φ ({}) и \
+                         возвраты ({}) по модели «последняя запись слота» не переведены",
+                        limits.reaching_defs,
+                        slot_phis.len(),
+                        slot_returns.len()
+                    ),
+                });
             }
         }
         // Сливающие чтения одного слота с одним и тем же множеством
@@ -1904,7 +1936,15 @@ struct ReachingDefs {
 }
 
 impl ReachingDefs {
-    fn compute(cx: &Cx<'_>, slots: &[u64], phi_at: &FxHashMap<(u32, u64), Vec<VarId>>) -> Self {
+    /// `None` — записей «блок → определение» больше `limit` (по всем
+    /// слотам): у каждого прозрачного блока после слияния многих
+    /// определений — все они, и память растёт как блоки × определения.
+    fn compute(
+        cx: &Cx<'_>,
+        slots: &[u64],
+        phi_at: &FxHashMap<(u32, u64), Vec<VarId>>,
+        limit: usize,
+    ) -> Option<Self> {
         let volatile: FxHashSet<u64> =
             clobber::volatile_slots(cx.abi.bits).iter().map(|v| v.offset).collect();
         let mut entry_var: FxHashMap<u64, VarId> = FxHashMap::default();
@@ -1924,6 +1964,8 @@ impl ReachingDefs {
             o
         };
         let mut out = FxHashMap::default();
+        let mut total = 0usize;
+        let mut seen: FxHashSet<Def> = FxHashSet::default();
         for &slot in slots {
             // Последнее определение в блоке (или None — прозрачен).
             let mut last: Vec<Option<Def>> = vec![None; cx.nb + 1];
@@ -1953,19 +1995,13 @@ impl ReachingDefs {
                 for &b in &order {
                     let new = match last[b] {
                         Some(d) => vec![d],
-                        None => {
-                            let mut acc: Vec<Def> = Vec::new();
-                            for &p in &cx.pred[b] {
-                                for d in &outs[p] {
-                                    if !acc.contains(d) {
-                                        acc.push(*d);
-                                    }
-                                }
-                            }
-                            acc
-                        }
+                        None => union_of_preds(&cx.pred[b], &outs, &mut seen),
                     };
                     if new != outs[b] {
+                        total = total - outs[b].len() + new.len();
+                        if total > limit {
+                            return None;
+                        }
                         outs[b] = new;
                         changed = true;
                     }
@@ -1973,25 +2009,32 @@ impl ReachingDefs {
             }
             out.insert(slot, outs);
         }
-        ReachingDefs { out }
+        Some(ReachingDefs { out })
     }
 
     fn at_entry(&self, cx: &Cx<'_>, b: usize, slot: u64) -> Vec<Def> {
         let Some(outs) = self.out.get(&slot) else { return Vec::new() };
-        let mut acc: Vec<Def> = Vec::new();
-        for &p in &cx.pred[b] {
-            for d in &outs[p] {
-                if !acc.contains(d) {
-                    acc.push(*d);
-                }
-            }
-        }
-        acc
+        union_of_preds(&cx.pred[b], outs, &mut FxHashSet::default())
     }
 
     fn at_exit(&self, b: usize, slot: u64) -> Vec<Def> {
         self.out.get(&slot).map(|o| o[b].clone()).unwrap_or_default()
     }
+}
+
+/// Объединение определений на выходе предшественников в порядке первого
+/// появления (как прежний поиск повтора по списку, но без квадрата).
+fn union_of_preds(preds: &[usize], outs: &[Vec<Def>], seen: &mut FxHashSet<Def>) -> Vec<Def> {
+    seen.clear();
+    let mut acc: Vec<Def> = Vec::new();
+    for &p in preds {
+        for d in &outs[p] {
+            if seen.insert(*d) {
+                acc.push(*d);
+            }
+        }
+    }
+    acc
 }
 
 impl Cx<'_> {
