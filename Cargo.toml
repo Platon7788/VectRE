@@ -53,6 +53,9 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph", "tabs", "modal", "window", "prof"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
+# Headless-стенд тестов виджетов (кадры с синтетическим вводом, разбор
+# фигур кадра) — только в `[dev-dependencies]`.
+egui-test-rig = { path = "../egui-custom-mods/egui-test-rig" }
 
 # Внутренние крейты.
 vect-image    = { path = "crates/vect-image" }

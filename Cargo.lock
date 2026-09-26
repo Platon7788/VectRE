@@ -1094,6 +1094,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-test-rig"
+version = "0.1.0"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "egui-theme"
 version = "0.1.0"
 dependencies = [
@@ -5555,6 +5562,7 @@ dependencies = [
  "egui-modal",
  "egui-prof",
  "egui-tabs",
+ "egui-test-rig",
  "egui-theme-kit",
  "egui-vtable",
  "egui-vtree",

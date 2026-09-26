@@ -85,6 +85,10 @@ rodio.workspace      = true
 # UI автоматически шлёт `Job::ReloadProjectOverlay`, не ждёт Ctrl+R.
 notify.workspace     = true
 
+[dev-dependencies]
+# Хаб: перетаскивание мышью по кадрам (`project_hub` тесты).
+egui-test-rig.workspace = true
+
 [build-dependencies]
 embed-resource = "3"
 
