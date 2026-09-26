@@ -39,6 +39,8 @@ use egui_listing::{Line, Xref, XrefKind};
 use vect_disasm::Flow;
 
 use crate::analysis::{AnalysisPhase, AnalysisTask};
+
+mod slots;
 use crate::chunk_build::{ChunkCtx, OVERFLOW, walk_chunk};
 use crate::data_items::DataIndex;
 use crate::line_build::{self, NameCtx, hex_bytes};
@@ -51,6 +53,7 @@ use crate::view::{
     CSpan, CfgBlock, ExportRow, FunctionRow, FunctionSnapshot, HexRow, ImageTab, ImportRow,
     ListingInsn, LocalTypeKind, SearchHit, StrRow, TypeRow, XrefRow, rva_of, scratch_image_id,
 };
+use slots::{L2Upkeep, Slots};
 
 /// Stack of every vect-ui background thread that runs analysis: the pool
 /// workers and the project writer.
@@ -81,7 +84,7 @@ pub struct Worker {
     /// Images the pool holds open (`LoadFunctions` … `CloseImage`) — tests
     /// check that a closed tab's slot is really gone.
     #[cfg(test)]
-    opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
+    opened: Arc<Slots>,
 }
 
 pub enum Job {
@@ -566,6 +569,9 @@ struct Opened {
     /// видит, `CloseImage` снимает только свою (или более раннюю) эпоху.
     /// `0` — задание без эпохи (тесты воркера).
     epoch: u64,
+    /// BD-11: назрело ли вытеснение L2 базы (модуль `slots`) — общее у
+    /// всех клонов слота.
+    l2: Arc<L2Upkeep>,
 }
 
 /// Кэш слияния имён (см. [`Opened::merged_names`]): `(исходная, слитая)`.
@@ -592,47 +598,9 @@ fn merged_names(slot: &Opened, names: &Arc<BTreeMap<u64, String>>) -> Arc<BTreeM
 /// Слот образа для задания эпохи `epoch`: `None`, если слота нет или он
 /// открыт другой эпохой (другой вкладкой с тем же id). Эпоха `0` — без
 /// проверки.
-fn slot_for(
-    opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
-    image_id: u64,
-    epoch: u64,
-) -> Option<Opened> {
-    let slot = slot_of(opened, image_id)?;
+fn slot_for(opened: &Slots, image_id: u64, epoch: u64) -> Option<Opened> {
+    let slot = opened.get(image_id)?;
     (epoch == 0 || slot.epoch == 0 || slot.epoch == epoch).then_some(slot)
-}
-
-/// Положить слот в карту. Отказ (`false`), если его эпоха уже закрыта
-/// (`CloseImage` пришёл, пока шло открытие) или карта держит слот более
-/// поздней эпохи. Проверка и вставка — под одним замком карты, поэтому
-/// `CloseImage`, выставивший флаг до вставки, её не пропустит.
-fn insert_slot(
-    opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
-    jobs: &JobInbox,
-    image_id: u64,
-    slot: Opened,
-) -> bool {
-    let mut map = opened.lock().unwrap_or_else(PoisonError::into_inner);
-    if slot.epoch != 0 && jobs.is_cancelled(slot.epoch) {
-        return false;
-    }
-    if map.get(&image_id).is_some_and(|cur| cur.epoch > slot.epoch) {
-        return false;
-    }
-    map.insert(image_id, slot);
-    true
-}
-
-/// Снять слот ровно этой эпохи (отменённое открытие убирает за собой).
-fn remove_slot(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64, epoch: u64) {
-    let slot = {
-        let mut map = opened.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.get(&image_id).is_some_and(|s| s.epoch == epoch) {
-            map.remove(&image_id)
-        } else {
-            None
-        }
-    };
-    drop(slot);
 }
 
 /// Канал ответов задания: каждое `Msg` уходит с эпохой задания, чтобы UI
@@ -654,16 +622,6 @@ impl Out {
 /// Приёмник ответов (UI) уже закрыт.
 #[derive(Debug)]
 struct UiGone;
-
-/// Клон слота под кратким захватом мьютекса.
-///
-/// `Database` — salsa-хэндл (`Arc` внутри storage/pages), клонируется в
-/// микросекунды и даёт независимый снапшот; `ImageInput` — интернированный id.
-/// Итог: рабочий поток берёт клон, отпускает `opened.lock()` и уходит
-/// считать; параллельные воркеры делают то же и не сериализуются на карте.
-fn slot_of(opened: &Arc<Mutex<BTreeMap<u64, Opened>>>, image_id: u64) -> Option<Opened> {
-    opened.lock().unwrap_or_else(PoisonError::into_inner).get(&image_id).cloned()
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobPriority {
@@ -925,7 +883,7 @@ impl Worker {
         let (msg_tx, msg_rx) = mpsc::channel();
         let inbox = JobInbox::new(msg_tx.clone());
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
-        let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let opened: Arc<Slots> = Arc::default();
         // Mutex so wake need not be Sync (pool threads share one callback).
         let wake = Mutex::new(wake);
         let waker: Waker = Arc::new(move || {
@@ -981,7 +939,7 @@ impl Worker {
     /// The pool still holds this image (its database answers snapshots / chunks).
     #[cfg(test)]
     pub fn is_open(&self, image_id: u64) -> bool {
-        self.opened.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&image_id)
+        self.opened.contains(image_id)
     }
 
     /// Блокирующее ожидание ответа (тесты): спим на канале, а не опросом
@@ -1173,7 +1131,7 @@ fn run_project_job(session: &mut Session, job: Job, out: &Out, wake: &dyn Fn()) 
 
 fn run_one(
     jobs: Arc<JobInbox>,
-    opened: Arc<Mutex<BTreeMap<u64, Opened>>>,
+    opened: Arc<Slots>,
     msgs: Sender<(u64, Msg)>,
     project: ProjectSink,
     wake: impl Fn(),
@@ -1202,6 +1160,11 @@ fn run_one(
             break;
         }
         wake();
+        // BD-11: ответ ушёл — теперь вытеснить L2 слотов, у которых оно
+        // назрело и чью базу никто не держит (модуль `slots`).
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| opened.upkeep())) {
+            tracing::error!("L2 upkeep panicked: {}", crate::panic_hook::payload_as_str(&*payload));
+        }
     }
 }
 
@@ -1230,7 +1193,7 @@ fn run_cancellable(
 }
 
 fn handle_job(
-    opened: &Arc<Mutex<BTreeMap<u64, Opened>>>,
+    opened: &Slots,
     jobs: &JobInbox,
     project: &ProjectSink,
     job: Job,
@@ -1268,16 +1231,7 @@ fn handle_job(
             // Drop outside the lock: the database may be large. С эпохой —
             // только слот этой или более ранней эпохи: вкладка с тем же id,
             // открытая заново, держит свой (UI-V-1).
-            let epoch = msgs.epoch;
-            let slot = {
-                let mut map = opened.lock().unwrap_or_else(PoisonError::into_inner);
-                if map.get(&image_id).is_some_and(|s| epoch == 0 || s.epoch <= epoch) {
-                    map.remove(&image_id)
-                } else {
-                    None
-                }
-            };
-            drop(slot);
+            opened.remove(image_id, msgs.epoch, false);
             Msg::ImageClosed { image_id }
         }
         Job::ProbeSample { image_id, path } => {
@@ -1341,7 +1295,7 @@ fn handle_job(
                 let facts = vect_db::discovery_facts(&slot.db, slot.img);
                 let mut slot = slot.clone();
                 slot.epoch = epoch;
-                if !insert_slot(opened, jobs, image_id, slot) {
+                if !opened.insert(jobs, image_id, slot) {
                     slot_refused.set(true);
                     return;
                 }
@@ -1412,7 +1366,7 @@ fn handle_job(
                 // раз до вставки — build_chunk сразу пойдёт по полному
                 // пути.
                 slot.functions_final.store(true, Ordering::Relaxed);
-                if !insert_slot(opened, jobs, image_id, slot) {
+                if !opened.insert(jobs, image_id, slot) {
                     return closed_msg();
                 }
                 let _ = msgs.send(Msg::Opened {
@@ -1465,7 +1419,7 @@ fn handle_job(
             if should_stop() {
                 // Слот мог успеть попасть в карту до отмены: снимаем свою
                 // эпоху, чужую (более позднюю) не трогаем.
-                remove_slot(opened, image_id, epoch);
+                opened.remove(image_id, epoch, true);
                 return closed_msg();
             }
             match out {
@@ -1503,9 +1457,18 @@ fn handle_job(
                     let _ = emit_progress(msgs, &wake, task, phase, frac, detail);
                 }
             };
+            // BD-11: автоанализ уступает назревшему вытеснению L2 (`slots`).
+            if light {
+                opened.yield_to_upkeep(image_id);
+            }
             let out = match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
-                    snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report)
+                    let snap =
+                        snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report);
+                    if !light {
+                        slot.l2.mark_due();
+                    }
+                    snap
                 }
                 None => Err("image is not loaded".into()),
             };
@@ -1563,6 +1526,8 @@ fn handle_job(
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
                     let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
+                    // Заголовки функций чанка считают `signature`/`frame`.
+                    slot.l2.mark_due();
                     Msg::ListingChunk { image_id, key, lines, arrows, generation }
                 }
                 None => {
@@ -3107,6 +3072,9 @@ fn open_slot(
     let (mut db, img) = open_job_db(path, pdb_bytes.as_deref())?;
     // UI телеметрию запросов не читает (см. load_functions).
     db.set_telemetry(false);
+    // BD-11: слой L2 конвейера декомпиляции — рабочий набор; вытесняет
+    // `Slots::upkeep` между заданиями. Сейчас, пока клонов нет.
+    db.set_decomp_working_set(vect_db::INTERACTIVE_WORKING_SET);
     // B9b (см. load_functions): RVA → VA конвертация по свежей base.
     if !user_seeds.is_empty() {
         let base = img.parsed(&db).base();
@@ -3128,6 +3096,7 @@ fn open_slot(
         doc_sections: Arc::new(OnceLock::new()),
         merged_names: Arc::new(Mutex::new(None)),
         epoch: 0,
+        l2: Arc::default(),
     })
 }
 
@@ -5007,7 +4976,7 @@ mod tests {
         }
     }
 
-    /// D1: `slot_of` возвращает независимый снапшот — карта может отпустить
+    /// D1: `Slots::get` возвращает независимый снапшот — карта может отпустить
     /// запись до того, как salsa-запросы на клоне завершатся. Это то, что
     /// разрешает воркерам считать параллельно: карту держит только
     /// микросекунды на клон, а не десятки миллисекунд на весь запрос.
@@ -5020,13 +4989,14 @@ mod tests {
             return;
         }
         let slot = open_slot(&path, None, std::sync::Arc::from(Vec::<u64>::new())).expect("corpus");
-        let opened: Arc<Mutex<BTreeMap<u64, Opened>>> = Arc::new(Mutex::new(BTreeMap::new()));
-        opened.lock().expect("opened").insert(1, slot);
+        let opened = Slots::default();
+        let jobs = JobInbox::new(mpsc::channel().0);
+        assert!(opened.insert(&jobs, 1, slot));
 
-        let cloned = slot_of(&opened, 1).expect("slot");
+        let cloned = opened.get(1).expect("slot");
         // Убираем запись — исходный слот уходит; клон обязан остаться жив.
-        assert!(opened.lock().expect("opened").remove(&1).is_some());
-        assert!(opened.lock().expect("opened").is_empty());
+        opened.remove(1, 0, false);
+        assert!(!opened.contains(1));
         // Salsa-запросы на клоне отвечают и после удаления записи из карты:
         // клон делит storage через `Arc`, независимо от мьютекса.
         let parsed = cloned.img.parsed(&cloned.db);
