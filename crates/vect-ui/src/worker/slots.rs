@@ -31,9 +31,14 @@
 //! функции) держит клон секунды, и пул тогда не стоит.
 
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+// Замок карты и его условие — профилируемые (`prof_core::sync`): ожидание
+// слота в отлучке и конкуренция заданий за карту видны в виде Locks панели
+// (F11). Без записи — `std` плюс одна загрузка флага.
+use prof_core::sync::{Condvar, Mutex, MutexGuard};
 
 use super::{JobInbox, Opened};
 
@@ -81,12 +86,17 @@ struct SlotMap {
 }
 
 /// Открытые образы пула: слот на `image_id`.
-#[derive(Default)]
 pub(super) struct Slots {
     map: Mutex<SlotMap>,
     /// Слот вернулся с обслуживания — будит [`Slots::get`] и
     /// [`Slots::yield_to_upkeep`].
     returned: Condvar,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self { map: Mutex::named("worker.slots", SlotMap::default()), returned: Condvar::new() }
+    }
 }
 
 impl Slots {

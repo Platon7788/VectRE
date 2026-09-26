@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::Event;
@@ -75,7 +75,8 @@ pub struct LogRing {
 }
 
 struct Inner {
-    entries: Mutex<VecDeque<Arc<LogEntry>>>,
+    /// Профилируемый замок: пишут все потоки через `tracing`, читает UI.
+    entries: prof_core::sync::Mutex<VecDeque<Arc<LogEntry>>>,
     revision: AtomicU64,
     /// UI-C-24: будильник UI на новую запись — только пока консоль открыта.
     waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -86,7 +87,10 @@ impl LogRing {
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: Arc::new(Inner {
-                entries: Mutex::new(VecDeque::with_capacity(capacity)),
+                entries: prof_core::sync::Mutex::named(
+                    "logs.ring",
+                    VecDeque::with_capacity(capacity),
+                ),
                 revision: AtomicU64::new(0),
                 waker: OnceLock::new(),
                 wake_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -155,7 +159,9 @@ impl LogRing {
     }
 }
 
-fn lock(m: &Mutex<VecDeque<Arc<LogEntry>>>) -> std::sync::MutexGuard<'_, VecDeque<Arc<LogEntry>>> {
+fn lock(
+    m: &prof_core::sync::Mutex<VecDeque<Arc<LogEntry>>>,
+) -> prof_core::sync::MutexGuard<'_, VecDeque<Arc<LogEntry>>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 

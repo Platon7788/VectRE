@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -723,9 +723,12 @@ impl PriQueues {
 }
 
 /// Shared prioritized inbox (Phase A: 1 consumer; Phase B: N workers).
+///
+/// Замки — профилируемые (`prof_core::sync`): очередь делят UI (подача) и
+/// все потоки пула (выборка), её конкуренция видна в виде Locks (F11).
 struct JobInbox {
-    q: Mutex<PriQueues>,
-    cv: Condvar,
+    q: prof_core::sync::Mutex<PriQueues>,
+    cv: prof_core::sync::Condvar,
     /// UI-C-11 / ENG-7: пул остановлен — `pop_wait` больше не отдаёт
     /// заданий, потоки выходят из цикла.
     closed: AtomicBool,
@@ -736,14 +739,14 @@ struct JobInbox {
     /// (`LoadFunctions`: до discovery, после неё, в цикле именования; слот
     /// закрытой эпохи в карту не попадает). Эпохи уникальны за сессию,
     /// поэтому множество только растёт (u64 на закрытую вкладку).
-    cancelled: Mutex<HashSet<u64>>,
+    cancelled: prof_core::sync::Mutex<HashSet<u64>>,
     /// UI-C-14: флаги отмены discovery живых эпох ([`JobInbox::cancel_flag`]).
     /// `CloseImage` эпохи (и [`JobInbox::close`]) поднимает флаг и снимает
     /// его из карты — бегущий `functions` раскручивается с
     /// `salsa::Cancelled`, не дожидаясь конца обхода. Замок берётся только
     /// под замком `cancelled`: проверка «эпоха закрыта» и выдача флага
     /// атомарны относительно закрытия.
-    cancel_flags: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    cancel_flags: prof_core::sync::Mutex<HashMap<u64, Arc<AtomicBool>>>,
     /// Purged jobs are reported here so the UI can drop their `Loading` slot.
     msgs: Sender<(u64, Msg)>,
 }
@@ -751,12 +754,12 @@ struct JobInbox {
 impl JobInbox {
     fn new(msgs: Sender<(u64, Msg)>) -> Arc<Self> {
         Arc::new(Self {
-            q: Mutex::new(PriQueues::new()),
-            cv: Condvar::new(),
+            q: prof_core::sync::Mutex::named("worker.jobs", PriQueues::new()),
+            cv: prof_core::sync::Condvar::new(),
             closed: AtomicBool::new(false),
             latest_interactive_gen: AtomicU64::new(0),
-            cancelled: Mutex::new(HashSet::new()),
-            cancel_flags: Mutex::new(HashMap::new()),
+            cancelled: prof_core::sync::Mutex::named("worker.cancelled", HashSet::new()),
+            cancel_flags: prof_core::sync::Mutex::named("worker.cancel_flags", HashMap::new()),
             msgs,
         })
     }
