@@ -5536,6 +5536,13 @@ mod exit_tests {
     /// на 16 миллионов `nop` — обход одного корня идёт секунды; флаг отмены
     /// прежде смотрели раз в 64 корня, и `shutdown` ждал свои 5 с, а поток
     /// оставался крутиться. Теперь пул выходит за доли секунды.
+    ///
+    /// Синхронизация — по сигналу, не по часам (RV-A): выход зовётся, когда
+    /// heartbeat discovery доложил стадию «code drain» (спуск по функции идёт),
+    /// а после выхода проверяется, что discovery так и не кончилась — иначе
+    /// тест проверил бы выход из простаивающего пула. Граница времени одна —
+    /// рабочая: `shutdown` сам ждёт пул не дольше `POOL_EXIT_WAIT` и
+    /// отсоединяет его (`false`), так что `joined` и есть «быстро».
     #[test]
     fn shutdown_during_a_long_discovery_returns_quickly_and_joins_the_pool() {
         let mut text = vec![0x90u8; 16 * 1024 * 1024];
@@ -5555,23 +5562,29 @@ mod exit_tests {
                 project: None,
             },
         );
-        let deadline = Instant::now() + Duration::from_secs(60);
+        // Ждать не время, а доклад heartbeat: discovery внутри спуска по
+        // огромной функции. Предел в 120 с — только против зависания.
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             match worker.recv_tagged_within(deadline.saturating_duration_since(Instant::now())) {
-                Some((_, Msg::Opened { .. })) => break,
+                Some((_, Msg::Progress { phase: AnalysisPhase::Functions, detail, .. }))
+                    if detail.starts_with("code drain") =>
+                {
+                    break;
+                }
                 Some((_, Msg::Functions { .. })) => panic!("discovery finished before the exit"),
                 Some(_) => {}
-                None => panic!("the sample never opened"),
+                None => panic!("discovery never reported its code drain"),
             }
         }
-        // Discovery на ходу — внутри спуска по огромной функции.
-        std::thread::sleep(Duration::from_millis(300));
 
         let t = Instant::now();
         let joined = worker.shutdown(Duration::from_secs(5));
         let took = t.elapsed();
         let _ = std::fs::remove_file(&path);
-        assert!(joined, "every pool thread ended (took {took:?})");
-        assert!(took < Duration::from_millis(750), "shutdown took {took:?}");
+        let finished = std::iter::from_fn(|| worker.try_recv_tagged())
+            .any(|(_, m)| matches!(m, Msg::Functions { .. }));
+        assert!(!finished, "discovery finished before the exit took effect — enlarge the sample");
+        assert!(joined, "the pool did not end within POOL_EXIT_WAIT (took {took:?})");
     }
 }

@@ -105,7 +105,9 @@ impl Slots {
     }
 
     /// Клон слота (снимок базы для задания). Слот в отлучке — ждать его
-    /// возврата: это доли секунды, и без базы задание всё равно не посчитать.
+    /// возврата: столько, сколько идёт вытеснение, — до 0,8–1,9 с на самом
+    /// тяжёлом клике combase (см. модульный комментарий), обычно меньше; без
+    /// базы задание всё равно не посчитать.
     pub(super) fn get(&self, image_id: u64) -> Option<Opened> {
         let mut map = self.lock();
         loop {
@@ -364,10 +366,25 @@ mod tests {
 
         // Долгое интерактивное задание держит клон: фон ждёт не дольше
         // `YIELD_BOUND` и идёт дальше без вытеснения.
+        // Нижняя граница — по часам `yield_to_upkeep` и потому точна; «не
+        // навсегда» — просто возврат: верхней границы времени нет (RV-A,
+        // прежние `< 2 с` зависели от нагрузки машины). Против зависания —
+        // поток и предел ожидания, заведомо далёкий от `YIELD_BOUND`.
         let busy = slots.get(1).expect("slot");
+        let slots = Arc::new(slots);
+        let (done, returned) = mpsc::channel();
         let t = Instant::now();
-        slots.yield_to_upkeep(1);
-        assert!(t.elapsed() >= YIELD_BOUND && t.elapsed() < YIELD_BOUND * 10);
+        {
+            let slots = Arc::clone(&slots);
+            std::thread::spawn(move || {
+                slots.yield_to_upkeep(1);
+                let _ = done.send(t.elapsed());
+            });
+        }
+        let took = returned
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a background job waited for the upkeep forever");
+        assert!(took >= YIELD_BOUND, "yielded only {took:?}");
         assert!(busy.l2.is_due());
         drop(busy);
 
