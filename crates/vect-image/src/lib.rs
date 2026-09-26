@@ -33,6 +33,7 @@ mod directories;
 mod exports;
 mod imports;
 mod minidump;
+mod module_index;
 mod pe;
 mod relocs;
 mod seeds;

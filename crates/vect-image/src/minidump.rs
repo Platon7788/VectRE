@@ -17,6 +17,7 @@ use rdex::facts::{
 };
 
 use crate::cancel::{Cancel, Cancelled};
+use crate::module_index::ModuleIndex;
 use crate::pe::{ImageError, Module, Section};
 
 /// Один из трёх списков модулей в `PEB_LDR_DATA`. Копия
@@ -342,8 +343,8 @@ fn from_loader(
     let regions: Vec<CapturedRegion<'_>> = loader.captured_regions().collect();
     // IMG-10: модуль диапазона — двоичным поиском по базам, а не обходом
     // всех модулей на каждый диапазон (у полного дампа — десятки тысяч
-    // диапазонов на сотни модулей).
-    let by_base = modules_by_base(&modules);
+    // диапазонов на сотни модулей); RV-B (20): верно и при вложенных.
+    let by_base = ModuleIndex::new(&modules);
     let mut named: Vec<Section> = Vec::with_capacity(modules.len() * 4);
     let mut anon: Vec<Section> = Vec::with_capacity(regions.len());
     let mut guessed = GuessedProtection::default();
@@ -356,8 +357,9 @@ fn from_loader(
             guessed.executable += usize::from(executable);
         }
         guessed.no_info_stream |= matches!(source, ProtectionSource::NoInfoStream);
-        let name = module_at(&by_base, start)
-            .map(|m| file_name_of(&m.name).to_string())
+        let name = by_base
+            .find(&modules, start)
+            .map(|i| file_name_of(&modules[i].name).to_string())
             .unwrap_or_default();
         let bucket = if name.is_empty() { &mut anon } else { &mut named };
         bucket.push(Section { name, start, end, executable });
@@ -382,25 +384,6 @@ fn from_loader(
     Ok((dump, sections, modules, guessed))
 }
 
-/// Модули ненулевого размера по возрастанию базы; при равных базах — в
-/// порядке списка дампа.
-fn modules_by_base(modules: &[Module]) -> Vec<&Module> {
-    let mut by_base: Vec<&Module> = modules.iter().filter(|m| m.size != 0).collect();
-    by_base.sort_by_key(|m| m.base);
-    by_base
-}
-
-/// Модуль, чей `[base, base + size)` содержит `addr`: ближайший снизу по
-/// базе. Модули дампа не пересекаются; у пересекающихся (битый список)
-/// выигрывает тот, чья база ближе.
-fn module_at<'a>(by_base: &[&'a Module], addr: u64) -> Option<&'a Module> {
-    let i = by_base.partition_point(|m| m.base <= addr).checked_sub(1)?;
-    // Среди модулей с одной и той же базой — первый по списку дампа.
-    let base = by_base[i].base;
-    let first = by_base[..=i].partition_point(|m| m.base < base);
-    by_base[first..=i].iter().copied().find(|m| addr < m.base.saturating_add(m.size))
-}
-
 pub(crate) fn file_name_of(path: &str) -> &str {
     path.rsplit_once(['/', '\\']).map(|(_, name)| name).unwrap_or(path)
 }
@@ -412,34 +395,5 @@ impl DumpImage {
     fn mapped_entry_point(&self, base: u64) -> Option<u64> {
         let headers = mapped_headers(self.memory(), base).ok()?;
         (headers.entry_rva != 0).then(|| base.checked_add(u64::from(headers.entry_rva)))?
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn m(name: &str, base: u64, size: u64) -> Module {
-        Module { name: name.into(), base, size }
-    }
-
-    /// IMG-10: поиск модуля по адресу двоичным поиском отвечает так же, как
-    /// прежний линейный `find` по списку.
-    #[test]
-    fn module_at_matches_a_linear_search() {
-        let modules = vec![
-            m("c", 0x3000, 0x1000),
-            m("zero", 0x1800, 0),
-            m("a", 0x1000, 0x1000),
-            m("b", 0x2000, 0x800),
-        ];
-        let by_base = modules_by_base(&modules);
-        for addr in (0..0x5000u64).step_by(0x100) {
-            let linear = modules
-                .iter()
-                .find(|m| m.size != 0 && addr >= m.base && addr < m.base.saturating_add(m.size))
-                .map(|m| m.name.as_str());
-            assert_eq!(module_at(&by_base, addr).map(|m| m.name.as_str()), linear, "{addr:#x}");
-        }
     }
 }

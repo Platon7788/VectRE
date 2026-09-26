@@ -8,6 +8,7 @@ use rdex::facts::{
 use crate::cancel::{Cancel, Cancelled};
 use crate::directories::{self, ExportedSymbol, FunctionBounds};
 use crate::minidump::{self, DumpImage};
+use crate::module_index::ModuleIndex;
 use crate::seeds::{self, SeedEntry};
 
 /// Почему открытие образа может не состояться.
@@ -68,6 +69,9 @@ pub struct Image {
     /// `is_executable` зовут на каждую инструкцию, а секций у дампа — тысячи.
     exec: Vec<(u64, u64)>,
     modules: Vec<Module>,
+    /// Модуль по адресу (RV-B, находки 20 и 22): двоичный поиск, верный и
+    /// при вложенных модулях битого дампа.
+    module_index: ModuleIndex,
     /// Прочитано при открытии: экспорты (PE — rdex; дамп — reader по
     /// mapped-заголовкам, см. `exports.rs`), границы `.pdata`, и что
     /// пришлось обойти или что rdex отказался читать — по строке на причину,
@@ -271,6 +275,7 @@ impl Image {
             inner: Inner::Dump(dump),
             exec: exec_ranges(&sections),
             sections,
+            module_index: ModuleIndex::new(&modules),
             modules,
             exports: Vec::new(),
             bounds: Vec::new(),
@@ -509,6 +514,7 @@ impl Image {
             inner: Inner::Pe(Box::new(pe)),
             exec: exec_ranges(&sections),
             sections,
+            module_index: ModuleIndex::new(&modules),
             modules,
             exports: exports.items,
             bounds: bounds.items,
@@ -627,6 +633,14 @@ impl Image {
     /// Модули: сам PE (один) или список из minidump.
     pub fn modules(&self) -> &[Module] {
         &self.modules
+    }
+
+    /// Модуль, содержащий `addr`: из содержащих — с наибольшей базой, при
+    /// равных базах — первый по списку. Двоичный поиск (у дампа модулей
+    /// сотни, а спрашивают на каждую строку листинга); у битого дампа с
+    /// вложенными модулями адрес за концом вложенного — объемлющий модуль.
+    pub fn module_at(&self, addr: u64) -> Option<&Module> {
+        self.module_index.find(&self.modules, addr).map(|i| &self.modules[i])
     }
 
     /// Первый адрес за отображённым образом: `bytes_at(addr, len)` отвечает
