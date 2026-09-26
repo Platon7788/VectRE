@@ -105,6 +105,23 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
   (`worker.rs` shutdown 300/750 мс, `slots.rs` background 2 с). (28) устаревшие
   комментарии: facts 10–11 «не опубликованы», `GAP_FILE` в `rdex_facade_only.rs`,
   док `slots.rs` про «доли секунды».
+  **Сделано (2026-09-26):** `3248b51` (базовый `check` был красным:
+  `tasks_test` TTL-тест падал и в одиночку — первый шаг обхода 3–4,5 с при
+  отсечке 4,5 с; TTL теперь замеряется), `8bc3c46` (шесть файлов в
+  `tests-db`, все зелёные; `MEASURE` + `cargo xtask measure`; тест xtask
+  «каждый таргет в списке / каждый элемент списка существует»), `65340bc`
+  (`vect_image::test_input::{missing, present}`, xtask ставит
+  `VECTRE_GATES_STRICT=1` для check/gates/measure; все пропуски «нет входа»
+  в `crates/*/tests` и тестах `vect-ui` через него, плюс тихие
+  `calls_test` и пустой `corpus_pairs()`), `e292aef` (worker/slots по
+  сигналам; док `Slots::get`), `48493b1` (facts 10–11 опубликованы —
+  `da122f5` предок `refs/facts/published` = 793b9b1; `GAP_FILE` удалён).
+  `cargo xtask check` строгий: зелёный, 13,7 мин (до: 8,5 мин и FAIL
+  tests-mcp). Ворота строго, по одному: oracle3, structure, high, signature,
+  memory, incremental, ssa_census, mirror — PASS. Не тронуто: прочие
+  тайминговые границы обычного набора (`cfg_recovery.rs` отмена < 50 мс,
+  `event_loop.rs` выход < 2 с, `workspace_test` < 2 с, `tasks_test`
+  отмена ≤ 500 мс).
 - **RV-B — дампы и враждебный ввод.** (2) `queries.rs:108` `checked_sub(image.base())`
   теряет `.pdata`-семена модулей ниже первого; (3) `data_query.rs:57` `in_image`
   O(инструкций × секций); (11) `layout_query.rs:117` `next_multiple_of`
