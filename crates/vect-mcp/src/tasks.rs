@@ -76,21 +76,51 @@ pub const PROGRESS_EVERY: usize = 100;
 /// Куда перепись сообщает о ходе: `(сделано, всего)` раз в
 /// [`PROGRESS_EVERY`] функций и в конце. [`Progress::none`] — обычный
 /// инструмент, которому ход не нужен.
+///
+/// С фичей `test-hooks` несёт ещё засов обхода
+/// ([`crate::test_hooks::WalkGate`]); без неё поля нет вовсе.
 #[derive(Clone, Default)]
-pub struct Progress(Option<mpsc::UnboundedSender<(usize, usize)>>);
+pub struct Progress {
+    tx: Option<mpsc::UnboundedSender<(usize, usize)>>,
+    #[cfg(feature = "test-hooks")]
+    gate: Option<Arc<crate::test_hooks::WalkGate>>,
+}
 
 impl Progress {
     pub fn none() -> Self {
-        Self(None)
+        Self::default()
+    }
+
+    /// Ход обхода сервера `server`: никуда (обычный инструмент; задача
+    /// добавляет отправителя — [`Self::reporting_to`]); с `test-hooks` — и
+    /// через засов сервера.
+    pub(crate) fn of_walk(
+        #[cfg_attr(not(feature = "test-hooks"), expect(unused_variables))] server: &VectServer,
+    ) -> Self {
+        Self {
+            tx: None,
+            #[cfg(feature = "test-hooks")]
+            gate: server.walk_gate.clone(),
+        }
+    }
+
+    /// Тот же ход, но с отчётом в `tx`.
+    pub(crate) fn reporting_to(mut self, tx: mpsc::UnboundedSender<(usize, usize)>) -> Self {
+        self.tx = Some(tx);
+        self
     }
 
     /// Ещё одна функция готова.
     pub fn step(&self, done: usize, total: usize) {
-        if let Some(tx) = &self.0
+        if let Some(tx) = &self.tx
             && (done.is_multiple_of(PROGRESS_EVERY) || done == total)
         {
             // Получатель ушёл — задача уже отменена; сообщать некому.
             let _ = tx.send((done, total));
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(gate) = &self.gate {
+            gate.pass(done);
         }
     }
 }
@@ -155,6 +185,7 @@ impl VectServer {
     ) -> Task {
         let options =
             TaskOptions::default().with_ttl_ms(self.task_ttl_ms).with_status_message("0 функций");
+        let walk = Progress::of_walk(self);
         self.tasks.spawn(options, move |tctx| {
             Box::pin(async move {
                 // Токен вычисления: его видит замыкание между функциями.
@@ -179,7 +210,7 @@ impl VectServer {
                 let reporter = tokio::spawn(report(rx, tctx, progress_token, peer, ct.clone()));
 
                 let path = slot.path.clone();
-                let progress = Progress(Some(tx));
+                let progress = walk.reporting_to(tx);
                 let work = {
                     let stop = Stop::any_of([ct.clone()]);
                     slot.with_db(ct.clone(), move |db, img| {

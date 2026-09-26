@@ -16,6 +16,8 @@
 pub mod http;
 pub mod resources;
 pub mod tasks;
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;
 pub mod tools;
 pub mod workspace;
 
@@ -60,6 +62,9 @@ pub struct VectServer {
     /// который не зависит от внутренностей SDK. По умолчанию — токен, который
     /// никто не гасит.
     shutdown: CancellationToken,
+    /// Засов обходов переписи — только для тестов (фича `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    walk_gate: Option<Arc<test_hooks::WalkGate>>,
 }
 
 impl VectServer {
@@ -70,6 +75,8 @@ impl VectServer {
             tasks: TaskManager::new(),
             task_ttl_ms: Some(tasks::DEFAULT_TTL_MS),
             shutdown: CancellationToken::new(),
+            #[cfg(feature = "test-hooks")]
+            walk_gate: None,
         }
     }
 
@@ -95,6 +102,15 @@ impl VectServer {
     /// Задать TTL задач; `None` — хранить без предела.
     pub fn with_task_ttl_ms(mut self, ttl_ms: impl Into<Option<u64>>) -> Self {
         self.task_ttl_ms = ttl_ms.into();
+        self
+    }
+
+    /// Поставить засов в обходы переписи (задачи и обычные инструменты):
+    /// тест держит обход посреди работы, пока не отпустит
+    /// ([`test_hooks::WalkGate`]). Только фича `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_walk_gate(mut self, gate: Arc<test_hooks::WalkGate>) -> Self {
+        self.walk_gate = Some(gate);
         self
     }
 

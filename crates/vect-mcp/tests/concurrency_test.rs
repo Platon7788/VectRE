@@ -14,6 +14,9 @@ use vect_db::queries::{Function, cfg, functions, vir_low, vir_ssa};
 const KERNEL32: &str = r"C:\Windows\System32\kernel32.dll";
 const NOTEPAD: &str = r"C:\Windows\System32\notepad.exe";
 
+/// Предохранитель ожиданий по сигналу: граница зависания, не мера скорости.
+const HANG: Duration = Duration::from_secs(300);
+
 /// Тесты этого файла — замеры времени; друг под другом (у каждого свой
 /// сервер на восьми потоках и свой kernel32) они шумят на четверть.
 /// Поэтому по одному: бинари cargo и так гоняет по очереди.
@@ -315,6 +318,11 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
     let byte =
         u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
 
+    // RV-F2: первое чтение встаёт со снимком, пока патч не поднимет флаг
+    // записи (`test-hooks`), — патч ложится посреди чтения всегда. Прежняя
+    // проверка «патч лёг раньше, чем кончились чтения» (`landed < elapsed`)
+    // была истинна всегда: оба числа — с одних часов, второе снято позже.
+    let hold = slot.hold_next_read();
     let started = Instant::now();
     let readers = {
         let live = live.clone();
@@ -322,12 +330,11 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
         let eight = eight.clone();
         tokio::spawn(async move { ssa_parallel(&live, &image, &eight).await })
     };
-    // Читатели взяли снимки — патч ляжет под ними (RV-F1: сигнал вместо
-    // «подождать 30 мс»; предел — страховка от зависания).
-    while slot.live_snapshots() == 0 {
-        assert!(started.elapsed() < Duration::from_secs(300), "no reader took a snapshot");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let reached = {
+        let hold = hold.clone();
+        tokio::task::spawn_blocking(move || hold.wait_reached(HANG)).await.unwrap()
+    };
+    assert!(reached, "no reader took a snapshot");
     let patched = call(
         &live,
         "patch",
@@ -336,12 +343,12 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
     .await;
     let landed = started.elapsed();
     assert_eq!(patched.structured_content.unwrap()["applied"], json!(1));
-    let answers = tokio::time::timeout(Duration::from_secs(60), readers).await.unwrap().unwrap();
-    let elapsed = started.elapsed();
-    eprintln!("eight ssa under a patch: patch landed at {landed:?}, readers done at {elapsed:?}");
-    assert!(
-        landed < elapsed,
-        "the patch landed after the readers had finished — nothing was tested"
+    // Патч ждал снимки: удержанная попытка уже кончилась — отменой.
+    assert_eq!(hold.cancelled(), Some(true), "the patch did not cancel the read it landed under");
+    let answers = tokio::time::timeout(HANG, readers).await.unwrap().unwrap();
+    eprintln!(
+        "eight ssa under a patch: patch landed at {landed:?}, readers done at {:?}",
+        started.elapsed()
     );
     for ((a, r), b) in eight.iter().zip(&answers).zip(&baseline) {
         assert_eq!(r.is_error, b.is_error, "{a:#x}");

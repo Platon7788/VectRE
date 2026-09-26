@@ -202,6 +202,10 @@ pub struct ImageSlot {
     seeds: Mutex<Arc<[u64]>>,
     /// Живые снимки [`Self::with_db`] — см. [`Self::live_snapshots`].
     live: Arc<AtomicUsize>,
+    /// Взведённый засов чтения — только для тестов (фича `test-hooks`,
+    /// [`Self::hold_next_read`]).
+    #[cfg(feature = "test-hooks")]
+    read_hold: Mutex<Option<Arc<crate::test_hooks::ReadHold>>>,
 }
 
 /// Счёт живого снимка: вычитается на выходе блокирующего замыкания, и при
@@ -246,6 +250,8 @@ impl ImageSlot {
             ledger: Arc::new(Mutex::new(Ledger::default())),
             seeds: Mutex::new(Arc::from(Vec::<u64>::new())),
             live: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "test-hooks")]
+            read_hold: Mutex::new(None),
         })
     }
 
@@ -256,6 +262,16 @@ impl ImageSlot {
     /// вместо ожидания по часам.
     pub fn live_snapshots(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// Взвести засов чтения ([`crate::test_hooks::ReadHold`]): следующая
+    /// попытка [`Self::with_db`] встанет со снимком в руках, пока патч не
+    /// поднимет флаг записи. Только фича `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_next_read(&self) -> Arc<crate::test_hooks::ReadHold> {
+        let hold = crate::test_hooks::ReadHold::new();
+        *self.read_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold.clone());
+        hold
     }
 
     /// Разобранный образ: разрядность, база, точка входа, секции — без
@@ -295,12 +311,22 @@ impl ImageSlot {
             let db = self.db.clone();
             let ledger = self.ledger.clone();
             let live = self.live.clone();
+            #[cfg(feature = "test-hooks")]
+            let hold = self.read_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
             let out = tokio::task::spawn_blocking(move || {
                 let (db, img, live) = {
                     let g = db.lock().unwrap_or_else(PoisonError::into_inner);
                     (g.0.clone(), g.1, LiveSnapshot::new(&live))
                 };
+                #[cfg(feature = "test-hooks")]
+                if let Some(hold) = &hold {
+                    hold.wait_for_write(&db);
+                }
                 let out = vect_db::catch_cancelled(|| f(&db, img));
+                #[cfg(feature = "test-hooks")]
+                if let Some(hold) = &hold {
+                    hold.finish(out.is_none());
+                }
                 // Буфер общий для всех клонов: сюда попадает и то, что
                 // исполнили соседние снимки, — счётчик пересчётов от этого
                 // только честнее.

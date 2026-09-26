@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio_util::sync::CancellationToken;
 use vect_mcp::{ImageId, ReadError, Workspace};
@@ -16,10 +17,15 @@ fn notepad() -> Option<&'static str> {
     })
 }
 
-/// Ждать условие, опрашивая; предел — страховка от зависания, не мера
-/// скорости.
+/// Предел ожиданий по сигналу — страховка от зависания, не мера скорости.
+const HANG: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Сколько ответов читателей и патчей делает молот.
+const HAMMER: usize = 16;
+
+/// Ждать условие, опрашивая; предел — [`HANG`].
 async fn wait_until(cond: impl Fn() -> bool, what: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let deadline = std::time::Instant::now() + HANG;
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -231,10 +237,14 @@ async fn a_patch_outside_code_is_refused_with_the_kernel_text() {
     assert!(n > 0);
 }
 
-/// Молот: восемь читателей крутят `functions`/`vir_ssa` две секунды, пока
-/// другой поток патчит байт точки входа туда и обратно. Ни один замок не
-/// ждёт другого: всё завершается, ни паники, ни отмены; читатель, которого
-/// патчи отменяли восемь раз подряд, получает `Starved` — это законно.
+/// Молот: восемь читателей крутят `functions`/`vir_ssa`, пока другой поток
+/// патчит байт точки входа туда и обратно. Ни один замок не ждёт другого:
+/// всё завершается, ни паники, ни отмены; читатель, которого патчи отменяли
+/// восемь раз подряд, получает `Starved` — это законно.
+///
+/// RV-F2: молот идёт не «две секунды», а до счёта — [`HAMMER`] ответов и
+/// столько же патчей; предел [`HANG`] — страховка от взаимной блокировки,
+/// не мера скорости.
 #[tokio::test(flavor = "multi_thread")]
 async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
     let Some(path) = notepad() else { return };
@@ -255,10 +265,12 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
         .unwrap();
 
     let stop = CancellationToken::new();
+    let (answered, patched) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let readers: Vec<_> = (0..8usize)
         .map(|i| {
             let slot = slot.clone();
             let stop = stop.clone();
+            let answered = answered.clone();
             tokio::spawn(async move {
                 let (mut ok, mut starved) = (0usize, 0usize);
                 while !stop.is_cancelled() {
@@ -275,7 +287,10 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
                         .await
                     };
                     match r {
-                        Ok(_) => ok += 1,
+                        Ok(_) => {
+                            ok += 1;
+                            answered.fetch_add(1, Ordering::SeqCst);
+                        }
                         Err(ReadError::Starved(_)) => starved += 1,
                         Err(e) => panic!("reader {i}: {e}"),
                     }
@@ -287,6 +302,7 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
     let patcher = {
         let slot = slot.clone();
         let stop = stop.clone();
+        let patched = patched.clone();
         tokio::spawn(async move {
             let mut n = 0usize;
             while !stop.is_cancelled() {
@@ -297,13 +313,16 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
                     .unwrap()
                     .unwrap();
                 n += 1;
+                patched.fetch_add(1, Ordering::SeqCst);
             }
             n
         })
     };
 
     let run = async {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        while answered.load(Ordering::SeqCst) < HAMMER || patched.load(Ordering::SeqCst) < HAMMER {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         stop.cancel();
         let mut totals = (0usize, 0usize);
         for r in readers {
@@ -313,11 +332,11 @@ async fn readers_and_a_patch_loop_hammer_the_slot_without_deadlock() {
         }
         (totals, patcher.await.unwrap())
     };
-    let ((ok, starved), patches) = tokio::time::timeout(std::time::Duration::from_secs(60), run)
+    let ((ok, starved), patches) = tokio::time::timeout(HANG, run)
         .await
         .expect("the hammer finishes: no lock waits on another");
     eprintln!("hammer: {ok} reads ok, {starved} starved, {patches} patches");
-    assert!(ok > 0 && patches > 0);
+    assert!(ok >= HAMMER && patches >= HAMMER);
     assert_eq!(slot.patch_count(), patches);
     // Каждый патч в журнале — и последний оставил байт таким, каким он его
     // записал.

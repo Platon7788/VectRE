@@ -42,7 +42,14 @@ tracing.workspace            = true
 tracing-subscriber.workspace = true
 rand.workspace               = true
 
+[features]
+# Крючки тестов сервера (`test_hooks::WalkGate` — засов обхода переписи).
+# Включает только dev-зависимость пакета на себя: сборка `vectre-mcp` их не
+# видит — ни поля, ни ветки.
+test-hooks = []
+
 [dev-dependencies]
+vect-mcp = { path = ".", features = ["test-hooks"] }
 # Подложить в `.vectre` запись, какую UI не пишет (сетевой путь) — security-тест.
 redb.workspace = true
 # Клиент — тем же SDK: тесты говорят с сервером по HTTP, как агент.

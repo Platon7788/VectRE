@@ -1573,9 +1573,10 @@ impl VectServer {
         let path = slot.path.clone();
         let top = top.unwrap_or(DEFAULT_TOP);
         let stop = self.stop_with(&ctx.ct);
+        let walk = Progress::of_walk(self);
         let answer = slot
             .with_db(ctx.ct, move |db, img| {
-                let c = census_walk(db, img, &stop, &Progress::none())?;
+                let c = census_walk(db, img, &stop, &walk)?;
                 Some(census_out(&path, img.parsed(db).bits(), c, top, intrinsics))
             })
             .await
@@ -1598,9 +1599,10 @@ impl VectServer {
         let path = slot.path.clone();
         let states = states_arg(states)?;
         let stop = self.stop_with(&ctx.ct);
+        let walk = Progress::of_walk(self);
         let answer = slot
             .with_db(ctx.ct, move |db, img| {
-                let c = ssa_census_walk(db, img, states, &stop, &Progress::none())?;
+                let c = ssa_census_walk(db, img, states, &stop, &walk)?;
                 Some(ssa_census_out(&path, img.parsed(db).bits(), c))
             })
             .await
