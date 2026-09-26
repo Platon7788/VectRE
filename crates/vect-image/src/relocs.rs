@@ -5,7 +5,13 @@
 //! релокаций, чтобы открыть образ и назвать причину в диагностике.
 //!
 //! И второе: [`PointerRelocations`] — где в образе лежат абсолютные адреса
-//! (листингу — указатели в данных, даже если цель ещё ничем не названа).
+//! (листингу — указатели в данных, даже если цель ещё ничем не названа):
+//! цепочку обходит rdex, отсюда — только выбор слотов из её записей.
+
+use rdex::facts::{
+    IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHADJ, IMAGE_REL_BASED_HIGHLOW, RelocationSource,
+    relocation_blocks_of_typed,
+};
 
 /// `IMAGE_DIRECTORY_ENTRY_BASERELOC`.
 pub(crate) const DIR_BASERELOC: usize = 5;
@@ -49,72 +55,71 @@ pub struct PointerRelocations {
     pub refused: Vec<String>,
 }
 
-/// `IMAGE_REL_BASED_HIGHLOW` / `IMAGE_REL_BASED_DIR64`.
-const REL_HIGHLOW: u16 = 3;
-const REL_DIR64: u16 = 10;
-/// Заголовок блока `IMAGE_BASE_RELOCATION`.
-const BLOCK_HEADER: usize = 8;
-
-/// Слоты ширины `bits` из директории релокаций `dir` (её байты) модуля с
-/// базой `base` — в `out`.
+/// Слоты-указатели модуля по его base relocations — в `out`; что не так с
+/// цепочкой — строками в ответе (пусто — всё прочитано).
 ///
-/// Обход — правилом загрузчика (`LdrRelocateImageWithBias`): блок за
-/// блоком, `(SizeOfBlock - 8) / 2` записей, следующий блок — через
-/// прочитанное, счётчик — через объявленное. Блок меньше заголовка или
-/// длиннее остатка директории — отказ (загрузчик отказывает так же), но то,
-/// что прочитано до него, остаётся в `out`.
+/// Цепочку обходит rdex (`relocation_blocks_of_typed`, R17.1, блок 10
+/// фасада) — правилом загрузчика (`LdrRelocateImageWithBias`, сверено с
+/// хостом в `rdex/tests/loader_parity_oracle.rs`): блок меньше заголовка,
+/// длиннее остатка директории, хвост короче заголовка, больше
+/// `MAX_RELOCATION_BLOCKS` блоков, директория вне образа — отказ, текстом
+/// rdex; блоки до отказа остаются (дамп, сохранённый как PE, часто несёт
+/// битую цепочку, а начало её — те же блоки загрузчика). Нечётный
+/// `SizeOfBlock` (`PE1001`, `Engine.dll`) загрузчик принимает — и мы.
 ///
-/// Временная копия обхода rdex (`pe_relocations::relocation_blocks_of`).
-/// Просьба R17.1 (`docs/handoff/2026-09-23-remu64-requests.md`) закрыта
-/// блоком 10 фасада: `rdex::facts::relocation_blocks_of_typed` +
-/// `RelocationSource`. Переход ещё не сделан (RV-B сверил покрытие, не
-/// менял поведение): у rdex свои послабления с `LoadNote` и свой текст
-/// отказа — переход сверяется по `relocs_test` и листингу отдельным шагом.
+/// Из записей берётся слот ширины образа (`HIGHLOW` у PE32, `DIR64` у
+/// PE32+; прочие виды — не слот указателя этой ширины) — со своими двумя
+/// правилами, строже прежней копии обхода:
+/// - запись за `HIGHADJ` — не релокация, а младшие 16 бит его слагаемого
+///   (PE/COFF: «this base relocation occupies two slots»; загрузчик её
+///   съедает, `apply_relocations` rdex — тоже): её вид — мусор, и
+///   `HIGHLOW` там — не слот;
+/// - слот, не лежащий целиком в `SizeOfImage` модуля, — не слот этого
+///   модуля (загрузчик упал бы на записи, `apply_relocations` отказывает):
+///   у дампа он лёг бы на чужой модуль. Такие отброшены и названы числом.
 pub(crate) fn pointer_sites(
     base: u64,
-    dir: &[u8],
+    source: &dyn RelocationSource,
     bits: u32,
     out: &mut Vec<u64>,
-) -> Result<(), String> {
-    let want = if bits == 64 { REL_DIR64 } else { REL_HIGHLOW };
-    let mut at = 0usize;
-    let mut remaining = dir.len();
-    let mut blocks = 0usize;
-    while remaining != 0 {
-        if remaining < BLOCK_HEADER || at + BLOCK_HEADER > dir.len() {
-            return Err(format!(
-                "{remaining} byte(s) left after relocation block {blocks}, less than a block header"
-            ));
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let blocks = match relocation_blocks_of_typed(source) {
+        Ok((blocks, _accepted)) => blocks,
+        Err(refused) => {
+            problems.push(refused.reason.clone());
+            refused.blocks
         }
-        let page = read32(dir, at).unwrap_or(0);
-        let size = read32(dir, at + 4).unwrap_or(0) as usize;
-        if size < BLOCK_HEADER || size > remaining {
-            return Err(format!(
-                "relocation block {blocks} (page {page:#x}) declares SizeOfBlock {size:#x} with \
-                 {remaining:#x} byte(s) of the directory left"
-            ));
+    };
+    let (want, width) =
+        if bits == 64 { (IMAGE_REL_BASED_DIR64, 8) } else { (IMAGE_REL_BASED_HIGHLOW, 4) };
+    let size = source.image_bytes().len() as u64;
+    let mut outside = 0usize;
+    for block in &blocks {
+        let mut entries = block.entries.iter();
+        while let Some(&(kind, offset)) = entries.next() {
+            if kind == IMAGE_REL_BASED_HIGHADJ {
+                entries.next();
+                continue;
+            }
+            if kind != want {
+                continue;
+            }
+            let rva = u64::from(block.page_rva) + u64::from(offset);
+            if rva + width > size {
+                outside += 1;
+                continue;
+            }
+            out.push(base.saturating_add(rva));
         }
-        if blocks >= MAX_BLOCKS {
-            return Err(format!("more than {MAX_BLOCKS} relocation blocks"));
-        }
-        let count = (size - BLOCK_HEADER) / 2;
-        let entries = dir.get(at + BLOCK_HEADER..at + BLOCK_HEADER + 2 * count).unwrap_or(&[]);
-        let page = base.saturating_add(u64::from(page));
-        out.extend(entries.as_chunks::<2>().0.iter().filter_map(|&e| {
-            let raw = u16::from_le_bytes(e);
-            (raw >> 12 == want).then(|| page.saturating_add(u64::from(raw & 0xFFF)))
-        }));
-        at += BLOCK_HEADER + 2 * count;
-        remaining -= size;
-        blocks += 1;
     }
-    Ok(())
+    if outside != 0 {
+        problems.push(format!(
+            "{outside} relocation site(s) outside the image's {size:#x} bytes dropped"
+        ));
+    }
+    problems
 }
-
-/// Потолок числа блоков — как у rdex (`MAX_RELOCATION_BLOCKS`): блок
-/// покрывает страницу, больше блоков — таблица образа больше адресного
-/// пространства.
-const MAX_BLOCKS: usize = 1 << 20;
 
 fn read32(bytes: &[u8], at: usize) -> Option<u32> {
     let b = bytes.get(at..at.checked_add(4)?)?;
@@ -142,31 +147,88 @@ mod tests {
         b
     }
 
+    /// Образ `size` байт с директорией `dir` на RVA 0x100 (директория —
+    /// только её байты; обход читает только их).
+    struct Module {
+        bytes: Vec<u8>,
+        dir: Option<(u32, u32)>,
+    }
+
+    impl Module {
+        fn new(dir: &[u8], size: usize) -> Self {
+            let mut bytes = vec![0u8; size.max(0x100 + dir.len())];
+            bytes[0x100..0x100 + dir.len()].copy_from_slice(dir);
+            let dir = (!dir.is_empty()).then_some((0x100, dir.len() as u32));
+            Self { bytes, dir }
+        }
+    }
+
+    impl RelocationSource for Module {
+        fn image_bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+        fn relocation_directory(&self) -> Option<(u32, u32)> {
+            self.dir
+        }
+    }
+
+    fn sites(base: u64, dir: &[u8], size: usize, bits: u32) -> (Vec<u64>, Vec<String>) {
+        let mut out = Vec::new();
+        let problems = pointer_sites(base, &Module::new(dir, size), bits, &mut out);
+        (out, problems)
+    }
+
     #[test]
     fn pointer_sites_take_the_image_width_and_skip_padding_and_other_kinds() {
         // Второй блок — нечётной длины (10 байт, как у `Engine.dll`):
         // загрузчик его принимает.
-        let mut dir = block(0x2000, &[(REL_HIGHLOW, 0x10), (0, 0), (REL_DIR64, 0x18)]);
-        dir.extend(block(0x3000, &[(REL_HIGHLOW, 0xFFC)]));
-        let mut sites = Vec::new();
-        pointer_sites(0x1000_0000, &dir, 32, &mut sites).expect("a good chain");
-        assert_eq!(sites, vec![0x1000_2010, 0x1000_3FFC]);
-        let mut wide = Vec::new();
-        pointer_sites(0x1_4000_0000, &dir, 64, &mut wide).expect("a good chain");
-        assert_eq!(wide, vec![0x1_4000_2018]);
+        let mut dir = block(
+            0x2000,
+            &[(IMAGE_REL_BASED_HIGHLOW, 0x10), (0, 0), (IMAGE_REL_BASED_DIR64, 0x18)],
+        );
+        dir.extend(block(0x3000, &[(IMAGE_REL_BASED_HIGHLOW, 0xFFC)]));
+        assert_eq!(sites(0x1000_0000, &dir, 0x4000, 32), (vec![0x1000_2010, 0x1000_3FFC], vec![]));
+        assert_eq!(sites(0x1_4000_0000, &dir, 0x4000, 64), (vec![0x1_4000_2018], vec![]));
     }
 
     #[test]
     fn a_broken_block_is_refused_but_what_came_before_it_is_kept() {
-        let mut dir = block(0x2000, &[(REL_HIGHLOW, 0x10)]);
+        let mut dir = block(0x2000, &[(IMAGE_REL_BASED_HIGHLOW, 0x10)]);
         dir.extend(0x3000u32.to_le_bytes());
         dir.extend(4u32.to_le_bytes()); // SizeOfBlock меньше заголовка
-        let mut sites = Vec::new();
-        let err = pointer_sites(0x1000_0000, &dir, 32, &mut sites).expect_err("refused");
-        assert!(err.contains("SizeOfBlock"), "{err}");
-        assert_eq!(sites, vec![0x1000_2010]);
-        let mut none = Vec::new();
-        assert!(pointer_sites(0, &dir[..5], 32, &mut none).is_err(), "a torn header");
-        assert!(pointer_sites(0, &[], 32, &mut none).is_ok(), "no directory, no sites");
+        let (kept, problems) = sites(0x1000_0000, &dir, 0x4000, 32);
+        assert_eq!(kept, vec![0x1000_2010]);
+        assert!(matches!(&problems[..], [p] if p.contains("SizeOfBlock 0x4")), "{problems:?}");
+        let (_, torn) = sites(0, &dir[..5], 0x4000, 32);
+        assert!(matches!(&torn[..], [p] if p.contains("byte(s) left")), "a torn header: {torn:?}");
+        assert_eq!(sites(0, &[], 0x4000, 32), (vec![], vec![]), "no directory, no sites");
+    }
+
+    /// RV-F2 (R17.1): запись за `HIGHADJ` — младшие 16 бит его слагаемого,
+    /// не релокация, даже если её старшие биты читаются как `HIGHLOW`.
+    #[test]
+    fn the_entry_after_highadj_is_its_parameter_not_a_site() {
+        let dir = block(
+            0x2000,
+            &[
+                (IMAGE_REL_BASED_HIGHADJ, 0x40),
+                (IMAGE_REL_BASED_HIGHLOW, 0x234), // слагаемое 0x3234
+                (IMAGE_REL_BASED_HIGHLOW, 0x50),
+            ],
+        );
+        assert_eq!(sites(0x1000_0000, &dir, 0x4000, 32), (vec![0x1000_2050], vec![]));
+    }
+
+    /// RV-F2 (R17.1): слот, не лежащий целиком в `SizeOfImage`, — не слот
+    /// модуля (у дампа он лёг бы на соседа); отброшен и назван.
+    #[test]
+    fn a_site_past_the_image_is_dropped_and_named() {
+        let dir = block(0x3000, &[(IMAGE_REL_BASED_DIR64, 0xFF8), (IMAGE_REL_BASED_DIR64, 0xFFC)]);
+        let (kept, problems) = sites(0x1_4000_0000, &dir, 0x4000, 64);
+        assert_eq!(kept, vec![0x1_4000_3FF8]);
+        assert_eq!(problems, vec!["1 relocation site(s) outside the image's 0x4000 bytes dropped"]);
+        // Страница целиком за образом — тоже.
+        let far = block(0x8000, &[(IMAGE_REL_BASED_HIGHLOW, 0)]);
+        assert_eq!(sites(0x1000_0000, &far, 0x4000, 32).0, Vec::<u64>::new());
     }
 }

@@ -777,22 +777,10 @@ impl Image {
     ) -> Result<crate::PointerRelocations, Cancelled> {
         let mut out = crate::PointerRelocations::default();
         let mut read = |base: u64, pe: &PeImage, what: &str| {
-            let dir = pe.data_directory(crate::relocs::DIR_BASERELOC);
-            let Some((rva, size)) = dir.filter(|&(rva, size)| rva != 0 && size != 0) else {
-                return;
-            };
-            let Some(bytes) =
-                pe.image().get(rva as usize..(rva as usize).saturating_add(size as usize))
-            else {
-                out.refused.push(format!(
-                    "{what}: relocation directory at RVA {rva:#x} ({size:#x} bytes) is not mapped"
-                ));
-                return;
-            };
             let bits = if pe.is_64_bit() { 64 } else { 32 };
             let mut sites = Vec::new();
-            if let Err(e) = crate::relocs::pointer_sites(base, bytes, bits, &mut sites) {
-                out.refused.push(format!("{what}: {e}"));
+            for problem in crate::relocs::pointer_sites(base, pe, bits, &mut sites) {
+                out.refused.push(format!("{what}: {problem}"));
             }
             // RV-B (22): слитые диапазоны и двоичный поиск на слот, не обход
             // всех секций (`NumberOfSections` до 65535, слотов — миллионы).

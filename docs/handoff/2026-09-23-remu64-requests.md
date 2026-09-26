@@ -397,6 +397,19 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 с `LoadNote` — отдельный шаг со сверкой `relocs_test` и листинга. (2)
 закрыт тем же блоком (`recover_types_*`); переход — тоже отдельно.
 
+**Переход (1) сделан (2026-09-26, RV-F2).** `relocs::pointer_sites` зовёт
+`rdex::facts::relocation_blocks_of_typed` над `PeImage` модуля
+(`RelocationSource`); копия обхода удалена. Сверка: оба обхода — правило
+`LdrRelocateImageWithBias` (блок < 8, длиннее остатка, хвост < 8, потолок
+блоков — отказ; нечётный `SizeOfBlock` — принят), расхождений в поведении
+нет — на 1929 входах (84 бинаря корпуса, 150 DLL System32, 60 SysWOW64,
+1024 мутанта `fuzz/corpus/image_open`, 611 дампов `fuzz/corpus/minidump_open`)
+слоты и число отказов те же, меняется только текст отказа (теперь rdex).
+Просьбы к rdex нет. Выбор слотов из записей стал строже прежней копии
+(своё, не rdex): запись за `HIGHADJ` — слагаемое, не слот; слот вне
+`SizeOfImage` модуля отброшен и назван. `corpus_gate --nocapture` — вывод
+тот же, что до перехода.
+
 ## R18. Демангл в фасаде `rdex::facts` (2026-09-25)
 
 **Что.** Реэкспорт `demangle::{any, Demangled, DemangleError}` в
