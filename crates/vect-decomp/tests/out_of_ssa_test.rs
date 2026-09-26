@@ -8,9 +8,12 @@ mod common;
 use common::{budget, build};
 use iced_x86::code_asm::*;
 use vect_analysis::oracle2::{self, seed_machine};
+use vect_decomp::DiagnosticKind;
 use vect_decomp::abi::Abi;
 use vect_decomp::high::build_high;
-use vect_decomp::out_of_ssa::{c_semantics, out_of_ssa};
+use vect_decomp::out_of_ssa::{
+    LIVENESS_BITS, OutOfSsa, OutOfSsaLimits, c_semantics, out_of_ssa, out_of_ssa_with,
+};
 use vect_decomp::{
     Confidence, Signature, Structured, ValueKind, analyze_frame, build_structure, emit_c,
     eval_structure,
@@ -39,11 +42,17 @@ fn pipeline(ssa: &SsaFunc) -> (vect_decomp::HighFunc, Structured, Signature) {
 
 /// Модель C против SSA: EAX на n = 0..7 (RCX), остальное из состояния.
 fn c_model_matches_ssa(asm: Asm, who: &str) {
+    let o = c_model_matches_ssa_with(asm, who, OutOfSsaLimits::default());
+    assert!(o.diagnostics.is_empty(), "{who}: {:?}", o.diagnostics);
+    assert!(!o.stats.liveness_skipped, "{who}");
+}
+
+/// То же с пределами; ответ — итог выхода из SSA.
+fn c_model_matches_ssa_with(asm: Asm, who: &str, limits: OutOfSsaLimits) -> OutOfSsa {
     let ssa = build(64, asm);
     let (high, st, _) = pipeline(&ssa);
     let abi = Abi::for_bits(64);
-    let o = out_of_ssa(&high, &st, &abi, Some(abi.ret_int), ssa.entry_addr);
-    assert!(o.diagnostics.is_empty(), "{who}: {:?}", o.diagnostics);
+    let o = out_of_ssa_with(&high, &st, &abi, Some(abi.ret_int), ssa.entry_addr, limits);
     let c = c_semantics(&o, &abi, Some(abi.ret_int)).expect("пролог ставится");
     let eax_slot = Varnode::reg(0, 4);
     for n in 0..8u64 {
@@ -59,6 +68,7 @@ fn c_model_matches_ssa(asm: Asm, who: &str) {
         let y = m_c.read(&eax_slot).unwrap();
         assert_eq!(x, y, "{who} n={n}: eax SSA {x:#x}, модель C {y:#x}");
     }
+    o
 }
 
 fn swap(a: &mut CodeAssembler) -> Result<(), IcedError> {
@@ -210,6 +220,63 @@ fn a_three_cycle_of_copies_keeps_all_values() {
 #[test]
 fn loop_carried_values_get_their_entry_input() {
     c_model_matches_ssa(sum, "sum");
+}
+
+/// RV-E (10): функция выше предела `блоки × переменные` — без плотной
+/// живости: ни слияния, ни удаления мёртвых. Копии остаются как вставлены,
+/// модель C по-прежнему совпадает с SSA на всех ловушках, и упрощение
+/// названо одной диагностикой `BudgetExhausted`.
+#[test]
+fn over_the_liveness_limit_copies_stay_correct_and_are_named() {
+    let tiny = OutOfSsaLimits { liveness_bits: 0 };
+    let cases: [(Asm, &str); 7] = [
+        (swap, "swap"),
+        (swap64, "swap64"),
+        (lost_copy, "lost copy"),
+        (lost_copy64, "lost copy64"),
+        (rotate3, "rotate3"),
+        (rotate3_64, "rotate3_64"),
+        (sum, "sum"),
+    ];
+    for (asm, who) in cases {
+        let o = c_model_matches_ssa_with(asm, who, tiny);
+        assert!(o.stats.liveness_skipped && o.stats.coalescing_skipped, "{who}: {:?}", o.stats);
+        assert_eq!(o.stats.dead_removed, 0, "{who}");
+        assert!(o.stats.copies_left >= o.stats.copies_inserted, "{who}: {:?}", o.stats);
+        let kinds: Vec<_> = o.diagnostics.iter().map(|d| d.kind.clone()).collect();
+        assert_eq!(kinds, vec![DiagnosticKind::BudgetExhausted], "{who}: {:?}", o.diagnostics);
+        assert!(o.diagnostics[0].message.contains("выход из SSA"), "{who}");
+    }
+}
+
+/// Под пределом (и ровно на нём) — тот же ответ, что по умолчанию.
+#[test]
+fn under_the_liveness_limit_the_output_is_unchanged() {
+    for asm in [swap64 as Asm, lost_copy64, rotate3_64, sum] {
+        let ssa = build(64, asm);
+        let (high, st, _) = pipeline(&ssa);
+        let abi = Abi::for_bits(64);
+        let ret = Some(abi.ret_int);
+        let d = out_of_ssa(&high, &st, &abi, ret, ssa.entry_addr);
+        assert_eq!(OutOfSsaLimits::default().liveness_bits, LIVENESS_BITS);
+        // Ровно на пределе: блоки (с прологом) × переменные после вставки.
+        let at = (high.blocks.len() as u64 + 1) * d.high.vars.len() as u64;
+        let e = out_of_ssa_with(
+            &high,
+            &st,
+            &abi,
+            ret,
+            ssa.entry_addr,
+            OutOfSsaLimits { liveness_bits: at },
+        );
+        assert!(!d.stats.liveness_skipped && !e.stats.liveness_skipped);
+        assert_eq!(d.high, e.high);
+        assert_eq!(d.prologue, e.prologue);
+        assert_eq!(d.returns, e.returns);
+        assert_eq!(d.undef_sites, e.undef_sites);
+        assert_eq!(d.diagnostics, e.diagnostics);
+        assert_eq!(d.stats, e.stats);
+    }
 }
 
 fn is_var_copy(line: &str) -> bool {

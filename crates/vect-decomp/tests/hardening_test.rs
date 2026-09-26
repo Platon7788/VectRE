@@ -510,3 +510,73 @@ fn an_infinite_loop_without_constants_gets_a_true_condition() {
         p.value.expr(cond)
     );
 }
+
+/// Цепочка из `n` блоков, в каждом своя переменная: `v_i = v_{i-1} + 1`.
+fn var_chain(n: usize) -> (HighFunc, Structured) {
+    let mut h = HighFunc::empty();
+    let hint = TypeHint::Unknown { size: 8 };
+    let a0 = h.intern_var("a0".into(), hint, VarOrigin::Param { index: 0 });
+    let one = h.intern(ExprKind::Const { value: 1, size: 8 });
+    let mut ids = Vec::with_capacity(n);
+    let mut id = BlockId::after([]);
+    for _ in 0..n {
+        ids.push(id);
+        id = id.next();
+    }
+    h.entry = Some(ids[0]);
+    let mut st = Structured::empty();
+    let mut leaves = Vec::with_capacity(n);
+    let mut prev = a0;
+    for (i, &id) in ids.iter().enumerate() {
+        let start = 0x10_0000 + 0x10 * i as u64;
+        let v = h.intern_var(format!("v{i}"), hint, VarOrigin::Scratch);
+        let pv = h.intern(ExprKind::Var(prev));
+        let sum =
+            h.intern(ExprKind::Op { code: OpCode::IntAdd, args: smallvec![pv, one], size: 8 });
+        let mut stmts = vec![Stmt::Assign { dst: v, src: sum, addr: start }];
+        let succs = if i + 1 < n {
+            stmts.push(Stmt::Branch {
+                cond: None,
+                taken: ids[i + 1],
+                fall: None,
+                leave: None,
+                addr: start + 8,
+            });
+            vec![ids[i + 1]]
+        } else {
+            let last = h.intern(ExprKind::Var(v));
+            stmts.push(Stmt::Return { val: Some(last), addr: start + 8 });
+            vec![]
+        };
+        let preds = if i > 0 { vec![ids[i - 1]] } else { vec![] };
+        h.blocks.push(HighBlock { id, start, end: start + 0x10, succs, preds, stmts });
+        leaves.push(st.intern(Region::Leaf(id)));
+        prev = v;
+    }
+    let root = st.intern(Region::Seq(leaves));
+    st.root = Some(root);
+    (h, st)
+}
+
+/// RV-E (10): блоков × переменных выше предела плотной живости (16 500 ×
+/// 16 501 > 2^28 бит; каждый массив битсетов был бы ~34 МиБ, а на 50 000 ×
+/// 200 000 — 1,25 ГБ) — выход из SSA не строит живость, а отвечает копиями
+/// как есть и диагностикой `BudgetExhausted`. Цепочка на 1000 блоков — под
+/// пределом, как раньше.
+#[test]
+fn out_of_ssa_over_the_liveness_limit_degrades_with_a_diagnostic() {
+    use vect_decomp::out_of_ssa::{LIVENESS_BITS, out_of_ssa};
+    let abi = Abi::for_bits(64);
+    let (h, st) = var_chain(16_500);
+    assert!((h.blocks.len() as u64 + 1) * h.vars.len() as u64 > LIVENESS_BITS);
+    let o = on_small_stack(move || out_of_ssa(&h, &st, &Abi::for_bits(64), None, 0x10_0000));
+    assert!(o.stats.liveness_skipped && o.stats.coalescing_skipped, "{:?}", o.stats);
+    assert_eq!(o.diagnostics.len(), 1, "{:?}", o.diagnostics);
+    assert_eq!(o.diagnostics[0].kind, vect_decomp::DiagnosticKind::BudgetExhausted);
+    assert_eq!(o.high.blocks.len(), 16_500);
+
+    let (h, st) = var_chain(1000);
+    let o = out_of_ssa(&h, &st, &abi, None, 0x10_0000);
+    assert!(!o.stats.liveness_skipped, "{:?}", o.stats);
+    assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
+}

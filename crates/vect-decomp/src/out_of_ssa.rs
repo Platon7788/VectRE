@@ -214,6 +214,9 @@ pub struct OutOfSsaStats {
     pub unplaced: usize,
     /// Слияние пропущено: предел работы.
     pub coalescing_skipped: bool,
+    /// Функция больше [`OutOfSsaLimits::liveness_bits`]: живость не
+    /// считалась — ни слияния, ни удаления мёртвых, ни проверки чтений.
+    pub liveness_skipped: bool,
 }
 
 /// Инструкция программы для анализа: оператор High или вставленная копия.
@@ -261,6 +264,29 @@ enum MergeUse {
     Return { block: u32 },
 }
 
+/// Пределы размера выхода из SSA. Выше предела проход не отказывает, а
+/// упрощает: результат верен, но не оптимизирован, и это сказано
+/// диагностикой [`DiagnosticKind::BudgetExhausted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfSsaLimits {
+    /// Предел `блоки × переменные` для плотной живости (битсеты «блок →
+    /// переменные»: живость, удаление мёртвых, интерференция, проверка
+    /// чтений). Выше — ни слияния, ни удаления мёртвых, ни проверки чтений
+    /// неопределённого: копии остаются как вставлены.
+    pub liveness_bits: u64,
+}
+
+/// Предел `блоки × переменные` по умолчанию: 2^28 бит — 32 МиБ на массив
+/// битсетов; живость держит их до четырёх сразу (gen, kill, in, out), т. е.
+/// до ~128 МиБ на функцию.
+pub const LIVENESS_BITS: u64 = 1 << 28;
+
+impl Default for OutOfSsaLimits {
+    fn default() -> Self {
+        OutOfSsaLimits { liveness_bits: LIVENESS_BITS }
+    }
+}
+
 /// Выход из SSA для печати: `ret` — слот возврата (`None` — `void`).
 pub fn out_of_ssa(
     high: &HighFunc,
@@ -269,11 +295,41 @@ pub fn out_of_ssa(
     ret: Option<Varnode>,
     func_addr: u64,
 ) -> OutOfSsa {
+    out_of_ssa_with(high, st, abi, ret, func_addr, OutOfSsaLimits::default())
+}
+
+/// [`out_of_ssa`] с явными пределами.
+pub fn out_of_ssa_with(
+    high: &HighFunc,
+    st: &Structured,
+    abi: &Abi,
+    ret: Option<Varnode>,
+    func_addr: u64,
+    limits: OutOfSsaLimits,
+) -> OutOfSsa {
     let mut cx = Cx::new(high, st, abi, func_addr);
     if high.blocks.is_empty() {
         return cx.finish_untouched();
     }
     cx.lower(ret);
+    let bits = (cx.nb as u64 + 1).saturating_mul(cx.vars.len() as u64);
+    if bits > limits.liveness_bits {
+        // Плотная живость не по карману: копии остаются как вставлены —
+        // смысл тот же (слияние и удаление мёртвых только убирают лишнее).
+        cx.stats.coalescing_skipped = true;
+        cx.stats.liveness_skipped = true;
+        cx.diagnostics.push(Diagnostic {
+            kind: DiagnosticKind::BudgetExhausted,
+            addr: func_addr,
+            message: format!(
+                "выход из SSA: блоков × переменных {bits} > {}: слияние копий, удаление \
+                 мёртвых и проверка чтений неопределённого не сделаны",
+                limits.liveness_bits
+            ),
+        });
+        cx.check_placement();
+        return cx.finish();
+    }
     cx.dce();
     cx.coalesce();
     cx.drop_class_copies();
@@ -1624,6 +1680,11 @@ impl<'a> Cx<'a> {
                 ),
             });
         }
+        self.check_placement();
+    }
+
+    /// Копии вне дерева регионов и счёт оставшихся копий — без живости.
+    fn check_placement(&mut self) {
         // Копии в блоках, которых нет среди листьев дерева (`m = ⊥` не
         // печатается и не в счёт).
         let mut unplaced = 0usize;
