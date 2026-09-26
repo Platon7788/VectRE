@@ -16,6 +16,7 @@
 //! [`stack_purge`] → `vir_low(цель)`. Цикла нет и при рекурсии: Low
 //! функции не зависит ни от кого, кроме её собственных страниц и CFG.
 
+use rdex::facts::{MAX_PDATA_FILLER_RUN, PdataStart, pdata_start};
 use rustc_hash::FxHashMap;
 use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
@@ -101,18 +102,16 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     // extend теперь обязателен. R7 расхождение 4: `BeginAddress` внутри
     // `int3`-заполнителя сеется с первого байта после него, запись из одного
     // заполнителя — не сеется вовсе (`pdata_start`, правило rdex); границы
-    // остаются как объявлены.
-    seeds.extend(image.function_bounds_slice().iter().filter(|b| b.parent.is_none()).filter_map(
-        |b| {
-            let len = usize::try_from((b.end - b.start).min(PDATA_START_WINDOW)).ok()?;
-            let rva = b.start.checked_sub(image.base())?;
-            match image.bytes_at(b.start, len) {
-                Some(code) => pdata_start(code, rva, b.end - b.start, image.bits())
-                    .map(|offset| b.start + offset),
-                None => Some(b.start),
-            }
-        },
-    ));
+    // остаются как объявлены. RV-B (2): RVA записи — от базы её модуля
+    // (`Image::module_at`), не от `image.base()`: у дампа это база первого
+    // модуля списка, и записи модулей ниже него прежде молча терялись.
+    seeds.extend(
+        image
+            .function_bounds_slice()
+            .iter()
+            .filter(|b| b.parent.is_none())
+            .filter_map(|b| pdata_seed(image, b)),
+    );
     // B9b: пользовательские семена «Make function here». В исполняемых
     // секциях (defense-in-depth: битый `.vectre` не должен уронить
     // discovery на чтении данных); дедуп берёт на себя `discover_functions`.
@@ -154,79 +153,34 @@ pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     }
 }
 
-/// Сколько байт записи `.pdata` [`pdata_start`] смотрит: заполнитель у rdex
-/// — не длиннее 64 байт (`MAX_PDATA_FILLER_RUN`), а запись длиннее окна из
-/// одного заполнителя не бывает (у rdex самая длинная такая — 8 байт на
-/// Chromium x64). Окно ограничивает и цену враждебной `.pdata`.
+/// Сколько байт записи `.pdata` смотрит [`pdata_seed`]: заполнитель у rdex —
+/// не длиннее [`MAX_PDATA_FILLER_RUN`] байт, а запись длиннее окна из одного
+/// заполнителя не бывает (у rdex самая длинная такая — 8 байт на Chromium
+/// x64). Окно ограничивает и цену враждебной `.pdata`: `pdata_start` rdex
+/// без окна декодирует `nop` до конца записи.
 const PDATA_START_WINDOW: u64 = 256;
+const _: () = assert!(PDATA_START_WINDOW > MAX_PDATA_FILLER_RUN as u64);
 
-/// Потолок серии `int3` в начале записи (`MAX_PDATA_FILLER_RUN` rdex).
-const MAX_PDATA_FILLER_RUN: usize = 64;
-
-/// Выравнивание, до которого компоновщик добивает `int3` между функциями.
-const FILLER_ALIGNMENT: u64 = 16;
-
-/// Где начинается код первичной записи `.pdata` (R7, расхождение 4) —
-/// смещение от `BeginAddress`, или `None`, если запись от начала до конца —
-/// заполнитель и функции в ней нет. Правило rdex
-/// (`function_map::discovery::pdata_start`, задача PAD), в фасаде его нет —
-/// здесь та же проверка байт; тест сверяет ответ с картой rdex:
-///
-/// - первый байт не `int3` → `Some(0)`;
-/// - серия `int3` (не длиннее [`MAX_PDATA_FILLER_RUN`]) до конца записи —
-///   `None`; упёрлась в потолок — `Some(0)` (не заполнитель);
-/// - за серией только `nop`/`int3` до конца записи — `None`;
-/// - серия кончается на границе 16 байт, выровненной строже, чем
-///   `BeginAddress` (`trailing_zeros` по RVA), — начало после неё;
-///   иначе `int3` — настоящая первая инструкция (`DbgBreakPoint` ntdll:
-///   `int3; ret` по границе 16) → `Some(0)`.
-///
-/// `code` — байты записи с `BeginAddress`, не больше окна; `len` — длина
-/// записи по таблице; `rva` — RVA `BeginAddress`. Запись длиннее окна,
-/// которую окно не покрыло, считается кодом (как у rdex запись, на которую
-/// не хватило бюджета).
-fn pdata_start(code: &[u8], rva: u64, len: u64, bits: u32) -> Option<u64> {
-    const INT3: u8 = 0xCC;
-    if code.first() != Some(&INT3) {
-        return Some(0);
-    }
-    let ceiling = code.len().min(MAX_PDATA_FILLER_RUN);
-    let run = code[..ceiling].iter().take_while(|&&b| b == INT3).count();
-    if run as u64 == len {
-        return None;
-    }
-    match code.get(run) {
-        None | Some(&INT3) => return Some(0),
-        Some(_) => {}
-    }
-    if code.len() as u64 == len {
-        let mut decoder = iced_x86::Decoder::with_ip(
-            bits,
-            &code[run..],
-            rva + run as u64,
-            iced_x86::DecoderOptions::NONE,
-        );
-        let mut filler = true;
-        while decoder.can_decode() {
-            let insn = decoder.decode();
-            if insn.is_invalid()
-                || !matches!(insn.mnemonic(), iced_x86::Mnemonic::Int3 | iced_x86::Mnemonic::Nop)
-            {
-                filler = false;
-                break;
-            }
-        }
-        // Инструкция, вылезшая за конец записи, — `can_decode` кончился
-        // посреди неё: iced отдаёт её как `is_invalid`, и это «код».
-        if filler {
-            return None;
-        }
-    }
-    let at = rva + run as u64;
-    if at.is_multiple_of(FILLER_ALIGNMENT) && at.trailing_zeros() > rva.trailing_zeros() {
-        Some(run as u64)
-    } else {
-        Some(0)
+/// Семя первичной записи `.pdata` `b` (R7, расхождение 4): правило rdex
+/// `pdata_start` (фасад, R15) — начало после `int3`-заполнителя, `None` у
+/// записи из одного заполнителя. Правилу нужны RVA записи — от базы
+/// модуля, которому она принадлежит (RV-B, находка 2). Запись, которую не
+/// отнести ни к модулю, ни к 32-битному RVA, или чьих байт нет, сеется как
+/// объявлена: не теряется молча.
+fn pdata_seed(image: &vect_image::Image, b: &vect_image::FunctionBounds) -> Option<u64> {
+    let declared = Some(b.start);
+    let Some(base) = image.module_at(b.start).map(|m| m.base) else { return declared };
+    let (Ok(begin), Ok(end)) = (u32::try_from(b.start - base), u32::try_from(b.end - base)) else {
+        return declared;
+    };
+    let Ok(len) = usize::try_from((b.end - b.start).min(PDATA_START_WINDOW)) else {
+        return declared;
+    };
+    let Some(code) = image.bytes_at(b.start, len) else { return declared };
+    match pdata_start(code, begin, end, image.bits() == 64) {
+        PdataStart::AllFiller => None,
+        PdataStart::AfterFiller { start, .. } => base.checked_add(u64::from(start)).or(declared),
+        _ => declared,
     }
 }
 
@@ -550,51 +504,4 @@ pub(crate) fn set_l2_capacity(db: &mut dyn Db, functions: usize) {
     vir_low::set_lru_capacity(db, functions);
     vir_ssa_raw::set_lru_capacity(db, functions);
     vir_ssa::set_lru_capacity(db, functions);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::pdata_start;
-
-    /// Таблица случаев rdex (`function_map` тест задачи PAD): запись
-    /// `(RVA, байты)` → начало кода. `code` — все байты записи.
-    fn start(rva: u64, code: &[u8]) -> Option<u64> {
-        pdata_start(code, rva, code.len() as u64, 64)
-    }
-
-    #[test]
-    fn a_pdata_begin_in_int3_filler_moves_to_the_code_after_it() {
-        // Chromium x64: четыре `int3` до границы 16, затем `call rel32; ret`.
-        assert_eq!(start(0x101c, &[0xCC, 0xCC, 0xCC, 0xCC, 0xE8, 0x5B, 0, 0, 0, 0xC3]), Some(4));
-        // Не с `int3` — как в таблице.
-        assert_eq!(start(0x1000, &[0x48, 0x83, 0xEC, 0x28, 0xC3]), Some(0));
-    }
-
-    #[test]
-    fn an_entry_of_filler_alone_is_not_a_function() {
-        assert_eq!(start(0x1040, &[0xCC; 8]), None);
-        // Пять `int3`, `nop`, `66 90` — от начала до конца заполнитель.
-        assert_eq!(start(0x10ac, &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x90, 0x66, 0x90]), None);
-    }
-
-    #[test]
-    fn a_real_int3_first_instruction_stays() {
-        // ntdll `DbgBreakPoint`: `int3; ret` по границе 16 — серия кончается
-        // на `…1`, выровненном хуже начала.
-        assert_eq!(start(0x1090, &[0xCC, 0xC3]), Some(0));
-        // `int3; ret` по нечётному адресу: серия кончается не на границе 16.
-        assert_eq!(start(0x10c1, &[0xCC, 0xC3]), Some(0));
-        // Четыре `int3`, затем код по 8-байтной, но не 16-байтной границе.
-        assert_eq!(
-            start(
-                0x10d4,
-                &[0xCC, 0xCC, 0xCC, 0xCC, 0x48, 0x83, 0xEC, 0x28, 0xC3, 0xCC, 0xCC, 0xCC]
-            ),
-            Some(0)
-        );
-        // Серия длиннее потолка — не заполнитель.
-        let mut long = vec![0xCC; 80];
-        long.push(0xC3);
-        assert_eq!(start(0x1000, &long), Some(0));
-    }
 }

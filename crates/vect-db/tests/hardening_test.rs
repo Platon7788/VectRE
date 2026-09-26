@@ -187,3 +187,48 @@ fn overlapping_pdata_entries_bound_each_walk_by_the_next_start() {
     let last_end = graph.blocks().map(|(_, b)| b.end).max().unwrap();
     assert!(last_end <= first + u64::from(STEP), "walked past the next entry: {last_end:#x}");
 }
+
+#[path = "../../vect-image/tests/common/minidump.rs"]
+mod minidump;
+
+/// Модуль дампа — фикстура, отображённая rdex по RVA и положенная одним
+/// диапазоном по базе `base`.
+fn mapped_module(base: u64, text: Vec<u8>, pdata: Vec<pe_fixture::RuntimeFunction>) -> Vec<u8> {
+    let file = pe_fixture::x64().with_base(base).with_text(text).with_pdata(pdata).build();
+    rdex::facts::PeImage::load(&file).expect("fixture is a PE").image().to_vec()
+}
+
+/// RV-B (2): семена `.pdata` модуля дампа, лежащего ниже первого модуля
+/// списка (база дампа — база первого модуля), не теряются, и правило
+/// `int3`-заполнителя считает RVA от базы своего модуля. Прежде
+/// `checked_sub(image.base())` молча выбрасывал все записи такого модуля.
+#[test]
+fn pdata_seeds_of_a_dump_module_below_the_first_module_are_kept() {
+    let (high, low) = (0x2_0000_0000u64, 0x1_0000_0000u64);
+    let text_rva = u64::from(pe_fixture::TEXT_RVA);
+    // `ret` на +0; на +0xC — четыре `int3` до границы 16, `ret` на +0x10.
+    let mut text = vec![0xC3; 0x20];
+    text[0xC..0x10].fill(0xCC);
+    let pdata = |begin: u64, end: u64| pe_fixture::RuntimeFunction {
+        begin_rva: (text_rva + begin) as u32,
+        end_rva: (text_rva + end) as u32,
+    };
+    let first = mapped_module(high, vec![0xC3], Vec::new());
+    let below = mapped_module(low, text, vec![pdata(0, 1), pdata(0xC, 0x11)]);
+    let size = pe_fixture::SIZE_OF_IMAGE;
+    let bytes = minidump::minidump_with_modules(
+        &[(low, &below), (high, &first)],
+        &[(high, size, r"C:\app.exe"), (low, size, r"C:\below.dll")],
+    );
+    let dump = minidump::DumpFile::write(&bytes);
+    let (db, img) = vect_db::open_path(&dump.0).expect("open dump");
+    let image = img.parsed(&db);
+    assert_eq!(image.base(), high, "the dump's base is the first module's");
+    let declared: Vec<u64> = image.function_bounds_slice().iter().map(|b| b.start).collect();
+    assert_eq!(declared, vec![low + text_rva, low + text_rva + 0xC]);
+
+    let found = vect_db::queries::functions(&db, img);
+    assert!(found.contains(&(low + text_rva)), "{found:x?}");
+    assert!(found.contains(&(low + text_rva + 0x10)), "moved past the filler: {found:x?}");
+    assert!(!found.contains(&(low + text_rva + 0xC)), "filler is not a start: {found:x?}");
+}

@@ -36,8 +36,10 @@ pub fn function_map(db: &dyn Db, img: ImageInput) -> Option<Arc<FunctionMap>> {
 }
 
 /// Версия формата [`discovery_facts`]: меняется — все сохранённые индексы
-/// функций считаются устаревшими.
-const DISCOVERY_FACTS_FORMAT: &str = "discovery-facts/1";
+/// функций считаются устаревшими. Двигается и тогда, когда при тех же фактах
+/// меняется ответ обнаружения: 2 — RV-B (2), семена `.pdata` модулей дампа
+/// ниже первого модуля списка больше не теряются.
+const DISCOVERY_FACTS_FORMAT: &str = "discovery-facts/2";
 
 /// Отпечаток фактов rdex, из которых `queries::functions` и свёртка имён
 /// строят список функций образа (P7.4, план rdex-интеграции §7.3): точка
