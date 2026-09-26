@@ -3,6 +3,7 @@
 //! Runs before function discovery so the open-sample modal can show primary
 //! facts without waiting for the full functions list.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use rdex::facts::PeInspect;
@@ -57,21 +58,44 @@ pub struct SampleProbe {
     pub captured_bytes: Option<u64>,
 }
 
+/// Первое чтение заголовков: DOS-заголовок, NT-заголовки и таблица секций
+/// обычного образа. Дальше — только если таблица лежит дальше.
+const HEAD_READ: u64 = 4096;
+/// Предел заголовков пробы: таблица секций за ним — отказ пробы (полное
+/// открытие образа разберёт такой файл само).
+const HEAD_LIMIT: u64 = 16 << 20;
+/// Предел блока `VS_VERSIONINFO` (настоящие — единицы килобайт).
+const VERSION_LIMIT: u32 = 1 << 20;
+/// `IMAGE_SCN_MEM_EXECUTE`.
+const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+/// `RT_VERSION`.
+const RT_VERSION: u32 = 16;
+
 impl SampleProbe {
+    /// Факты для окна открытия — по заголовкам, без чтения образа целиком
+    /// (RV-F1: раньше `std::fs::read` всего файла ради заголовка, и
+    /// многогигабайтный дамп копировался в память, чтобы сверить магию).
+    /// PE: заголовки и таблица секций, ресурс версии — ограниченными
+    /// чтениями ([`pe_facts`]); дамп — по пути (rdex отображает файл, не
+    /// копируя).
     pub fn probe(path: &Path) -> Result<Self, String> {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("sample").to_string();
         let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         let file_size = meta.len();
-        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let read_err = |e: std::io::Error| format!("read {}: {e}", path.display());
+        let mut file = std::fs::File::open(path).map_err(read_err)?;
+        let magic = read_at(&mut file, file_size, 0, 4).map_err(read_err)?;
         let pdb = {
             let p = path.with_extension("pdb");
             p.is_file().then_some(p)
         };
-        if bytes.starts_with(b"MDMP") {
-            return probe_minidump(path, name, file_size, &bytes, pdb);
+        if magic.starts_with(b"MDMP") {
+            drop(file);
+            return probe_minidump(path, name, file_size, pdb);
         }
-        if bytes.starts_with(b"MZ") {
-            return probe_pe(path, name, file_size, &bytes, pdb);
+        if magic.starts_with(b"MZ") {
+            let facts = pe_facts(&mut file, file_size)?;
+            return Ok(probe_pe(path, name, file_size, facts, pdb));
         }
         Err(format!("not a PE or minidump: {}", path.display()))
     }
@@ -81,7 +105,6 @@ fn probe_minidump(
     path: &Path,
     name: String,
     file_size: u64,
-    _bytes: &[u8],
     pdb: Option<PathBuf>,
 ) -> Result<SampleProbe, String> {
     // Dumps go through the path-open path: rdex maps the file with mmap
@@ -132,65 +155,264 @@ fn probe_minidump(
     })
 }
 
+/// Что проба PE знает по заголовкам и ресурсу версии.
+struct PeFacts {
+    info: PeInspect,
+    sections: Vec<SectionInfo>,
+    version: VersionInfo,
+}
+
 fn probe_pe(
     path: &Path,
     name: String,
     file_size: u64,
-    bytes: &[u8],
+    facts: PeFacts,
     pdb: Option<PathBuf>,
-) -> Result<SampleProbe, String> {
-    let info = PeInspect::from_bytes(bytes).map_err(|e| e.to_string())?;
-    let bits = info.bits();
-    let base = info.preferred_base;
+) -> SampleProbe {
+    let PeFacts { info, sections, version } = facts;
     let entry_rva = info.entry_point_rva;
-    let entry = info.entry_va();
-    let version = extract_version_info(bytes);
-    Ok(SampleProbe {
+    SampleProbe {
         path: path.to_path_buf(),
         name,
         kind: ImageKind::Pe,
-        bits,
-        base,
-        entry,
+        bits: info.bits(),
+        base: info.preferred_base,
+        entry: info.entry_va(),
         entry_rva: (entry_rva != 0).then_some(entry_rva),
         size_of_image: u64::from(info.size_of_image),
         file_size,
         timestamp: (info.time_date_stamp != 0).then_some(info.time_date_stamp),
         subsystem: (info.subsystem != 0).then_some(info.subsystem),
         // D2-B2: cap `.take(32)` снят — см. `probe_minidump`.
-        sections: match vect_image::Image::open(bytes) {
-            Ok(image) => image
-                .sections()
+        sections,
+        pdb,
+        version,
+        module_count: None,
+        captured_bytes: None,
+    }
+}
+
+/// До `n` байт файла длиной `len` с `off` (меньше — у конца файла).
+fn read_at<R: Read + Seek>(r: &mut R, len: u64, off: u64, n: u64) -> std::io::Result<Vec<u8>> {
+    let n = n.min(len.saturating_sub(off));
+    let mut out = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+    r.seek(SeekFrom::Start(off))?;
+    r.by_ref().take(n).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn u16_at(b: &[u8], at: u64) -> Option<u16> {
+    let at = usize::try_from(at).ok()?;
+    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
+}
+
+fn u32_at(b: &[u8], at: u64) -> Option<u32> {
+    let at = usize::try_from(at).ok()?;
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// Сколько байт от начала файла нужно, чтобы в них вошли NT-заголовки и
+/// таблица секций, — по тому, что уже прочитано в `head`.
+fn headers_end(head: &[u8]) -> Option<u64> {
+    let nt = u64::from(u32_at(head, 0x3C)?);
+    let (Some(sections), Some(optional)) = (u16_at(head, nt + 6), u16_at(head, nt + 20)) else {
+        // COFF-заголовок ещё не прочитан: сначала — до его конца.
+        return Some(nt + 24);
+    };
+    Some(nt + 24 + u64::from(optional) + 40 * u64::from(sections))
+}
+
+/// Факты PE ограниченными чтениями: заголовки до конца таблицы секций
+/// (обычно одна страница), таблица секций и ресурс `RT_VERSION` — каталог
+/// ресурсов и один блок. Тело образа и хвост файла (оверлей) не читаются.
+fn pe_facts<R: Read + Seek>(r: &mut R, len: u64) -> Result<PeFacts, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let mut head = read_at(r, len, 0, HEAD_READ).map_err(io)?;
+    // Не больше трёх шагов: DOS → COFF → таблица секций.
+    for _ in 0..3 {
+        match headers_end(&head) {
+            Some(end) if end > head.len() as u64 && (head.len() as u64) < len.min(HEAD_LIMIT) => {
+                head = read_at(r, len, 0, end.min(HEAD_LIMIT)).map_err(io)?;
+            }
+            _ => break,
+        }
+    }
+    let info = PeInspect::from_bytes(&head).map_err(|e| e.to_string())?;
+    let table = SectionTable::read(&head);
+    let sections =
+        table.as_ref().and_then(|t| t.mapped(info.preferred_base)).unwrap_or_else(|| {
+            info.section_names
                 .iter()
-                .map(|s| SectionInfo {
-                    name: s.name.clone(),
-                    start: s.start,
-                    end: s.end,
-                    executable: s.executable,
-                })
-                .collect(),
-            Err(_) => info
-                .section_names
-                .into_iter()
                 .map(|name| SectionInfo {
                     // Fallback без разбора образа: адресов у нас нет
                     // → `executable` роли не играет (B9b проверит по
                     // диапазону, а диапазон нулевой — не пройдёт).
                     executable: name.starts_with(".text"),
-                    name,
+                    name: name.clone(),
                     start: 0,
                     end: 0,
                 })
-                .collect(),
-        },
-        pdb,
-        version,
-        module_count: None,
-        captured_bytes: None,
-    })
+                .collect()
+        });
+    let version = table
+        .as_ref()
+        .and_then(|t| t.version_block(r, len))
+        .map(|block| extract_version_info(&block))
+        .unwrap_or_default();
+    Ok(PeFacts { info, sections, version })
 }
 
-/// Best-effort UTF-16LE StringFileInfo keys inside the file.
+/// Поля заголовков PE, которые проба берёт сама: таблица секций с
+/// выравниваниями и две директории. Разбор и проверки самих заголовков —
+/// у `PeInspect`; здесь только чтение полей по их местам.
+struct SectionTable {
+    section_alignment: u32,
+    file_alignment: u32,
+    size_of_image: u32,
+    /// `(rva, size)` директорий ресурсов и CLR (`None` — слота нет).
+    resources: Option<(u32, u32)>,
+    clr: Option<(u32, u32)>,
+    rows: Vec<SectionRow>,
+}
+
+struct SectionRow {
+    name: String,
+    virtual_size: u32,
+    rva: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+    characteristics: u32,
+}
+
+impl SectionTable {
+    fn read(head: &[u8]) -> Option<Self> {
+        let nt = u64::from(u32_at(head, 0x3C)?);
+        let count = u16_at(head, nt + 6)?;
+        let optional_size = u64::from(u16_at(head, nt + 20)?);
+        let oh = nt + 24;
+        let pe64 = match u16_at(head, oh)? {
+            0x10b => false,
+            0x20b => true,
+            _ => return None,
+        };
+        let (count_at, dirs_at) = if pe64 { (oh + 108, oh + 112) } else { (oh + 92, oh + 96) };
+        let dir_count = u32_at(head, count_at)?;
+        let dir = |i: u32| -> Option<(u32, u32)> {
+            let at = dirs_at + 8 * u64::from(i);
+            (i < dir_count && at + 8 <= oh + optional_size)
+                .then(|| Some((u32_at(head, at)?, u32_at(head, at + 4)?)))
+                .flatten()
+        };
+        let table = oh + optional_size;
+        let rows = (0..u64::from(count))
+            .map(|i| {
+                let e = table + 40 * i;
+                let raw = head.get(usize::try_from(e).ok()?..usize::try_from(e + 8).ok()?)?;
+                Some(SectionRow {
+                    name: String::from_utf8_lossy(raw).trim_end_matches('\0').to_string(),
+                    virtual_size: u32_at(head, e + 8)?,
+                    rva: u32_at(head, e + 12)?,
+                    raw_size: u32_at(head, e + 16)?,
+                    raw_ptr: u32_at(head, e + 20)?,
+                    characteristics: u32_at(head, e + 36)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            section_alignment: u32_at(head, oh + 32)?,
+            file_alignment: u32_at(head, oh + 36)?,
+            size_of_image: u32_at(head, oh + 56)?,
+            resources: dir(2),
+            clr: dir(14),
+            rows,
+        })
+    }
+
+    /// Секции так, как их отобразит загрузчик (`vect_image::Image::sections`
+    /// через rdex `PeImage`): начало `база + RVA`, размер — `VirtualSize`
+    /// (ноль — `SizeOfRawData`), выровненный до `SectionAlignment`.
+    /// `None` — там, где загрузчик образ отверг бы по тем же полям
+    /// (управляемый образ, секция вне `SizeOfImage`, невыровненное начало
+    /// или сырой указатель, переполнение адреса): тогда, как и раньше,
+    /// только имена.
+    fn mapped(&self, base: u64) -> Option<Vec<SectionInfo>> {
+        if self.clr.is_some_and(|(rva, _)| rva != 0) {
+            return None;
+        }
+        base.checked_add(u64::from(self.size_of_image))?;
+        let mut out = Vec::with_capacity(self.rows.len());
+        for s in &self.rows {
+            let declared = if s.virtual_size == 0 { s.raw_size } else { s.virtual_size };
+            let mapped = declared.checked_next_multiple_of(self.section_alignment)?;
+            if u64::from(s.rva) + u64::from(mapped) > u64::from(self.size_of_image)
+                || !s.rva.is_multiple_of(self.section_alignment)
+                || (s.raw_size > 0
+                    && s.raw_ptr != 0
+                    && (self.file_alignment == 0 || !s.raw_ptr.is_multiple_of(self.file_alignment)))
+            {
+                return None;
+            }
+            let start = base.checked_add(u64::from(s.rva))?;
+            out.push(SectionInfo {
+                name: s.name.clone(),
+                start,
+                end: start.checked_add(u64::from(mapped))?,
+                executable: s.characteristics & SCN_MEM_EXECUTE != 0,
+            });
+        }
+        Some(out)
+    }
+
+    /// Смещение в файле `n` байт по RVA — внутри сырых данных секции.
+    fn file_offset(&self, rva: u32, n: u32) -> Option<u64> {
+        let end = u64::from(rva) + u64::from(n);
+        self.rows
+            .iter()
+            .find(|s| {
+                s.rva <= rva && end <= u64::from(s.rva) + u64::from(s.raw_size) && s.raw_ptr != 0
+            })
+            .map(|s| u64::from(s.raw_ptr) + u64::from(rva - s.rva))
+    }
+
+    /// Блок `VS_VERSIONINFO`: каталог ресурсов → `RT_VERSION` → первое имя
+    /// → первый язык → запись данных. Читаются только эти узлы и сам блок.
+    fn version_block<R: Read + Seek>(&self, r: &mut R, len: u64) -> Option<Vec<u8>> {
+        let (root, _) = self.resources.filter(|&(rva, _)| rva != 0)?;
+        let mut read = |rva: u32, n: u32| -> Option<Vec<u8>> {
+            let off = self.file_offset(rva, n)?;
+            let bytes = read_at(r, len, off, u64::from(n)).ok()?;
+            (bytes.len() == n as usize).then_some(bytes)
+        };
+        // Каталог: 16 байт заголовка, затем записи по 8 байт — сначала
+        // именованные, потом по номеру. `want` — номер записи или любая
+        // первая. Ответ — смещение (от корня) и флаг «подкаталог».
+        let mut entry = |dir: u32, want: Option<u32>| -> Option<(u32, bool)> {
+            let at = root.checked_add(dir)?;
+            let header = read(at, 16)?;
+            let named = u32::from(u16_at(&header, 12)?);
+            let ids = u32::from(u16_at(&header, 14)?);
+            let total = named + ids;
+            let entries = read(at.checked_add(16)?, total.checked_mul(8)?)?;
+            (0..total).find_map(|i| {
+                let id = u32_at(&entries, u64::from(i) * 8)?;
+                let to = u32_at(&entries, u64::from(i) * 8 + 4)?;
+                let matches = match want {
+                    Some(w) => i >= named && id == w,
+                    None => true,
+                };
+                matches.then_some((to & 0x7FFF_FFFF, to & 0x8000_0000 != 0))
+            })
+        };
+        let (types, true) = entry(0, Some(RT_VERSION))? else { return None };
+        let (names, true) = entry(types, None)? else { return None };
+        let (data, false) = entry(names, None)? else { return None };
+        let record = read(root.checked_add(data)?, 16)?;
+        let (rva, size) = (u32_at(&record, 0)?, u32_at(&record, 4)?);
+        read(rva, size.min(VERSION_LIMIT))
+    }
+}
+
+/// Best-effort UTF-16LE StringFileInfo keys inside the `VS_VERSIONINFO` block.
 fn extract_version_info(bytes: &[u8]) -> VersionInfo {
     VersionInfo {
         file_version: utf16_value_after(bytes, "FileVersion"),
@@ -330,5 +552,138 @@ mod tests {
         assert!(p.timestamp.is_some(), "timestamp");
         assert!(p.subsystem.is_some(), "subsystem");
         assert!(!p.sections.is_empty(), "sections");
+    }
+
+    /// Прежняя проба (до RV-F1): файл целиком в память, секции —
+    /// `vect_image::Image::open`, ключи версии — поиском по всему файлу.
+    /// Эталон для новой на настоящих образах.
+    fn whole_file_facts(bytes: &[u8]) -> (Vec<SectionInfo>, VersionInfo) {
+        let info = PeInspect::from_bytes(bytes).expect("a PE");
+        let sections = match vect_image::Image::open(bytes) {
+            Ok(image) => image
+                .sections()
+                .iter()
+                .map(|s| SectionInfo {
+                    name: s.name.clone(),
+                    start: s.start,
+                    end: s.end,
+                    executable: s.executable,
+                })
+                .collect(),
+            Err(_) => info
+                .section_names
+                .into_iter()
+                .map(|name| SectionInfo {
+                    executable: name.starts_with(".text"),
+                    name,
+                    start: 0,
+                    end: 0,
+                })
+                .collect(),
+        };
+        (sections, extract_version_info(bytes))
+    }
+
+    fn samples() -> Vec<PathBuf> {
+        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
+        vec![
+            corpus.join("cond-x64-Od.exe"),
+            corpus.join("lua-x64-O2.exe"),
+            PathBuf::from(r"C:\Windows\System32\notepad.exe"),
+            PathBuf::from(r"C:\Windows\System32\kernel32.dll"),
+            PathBuf::from(r"C:\Windows\System32\shell32.dll"),
+            PathBuf::from(r"C:\Windows\SysWOW64\kernel32.dll"),
+        ]
+    }
+
+    /// RV-F1: проба по заголовкам и блоку версии даёт то же, что прежняя по
+    /// всему файлу, — секции (адреса, права, имена) и строки версии.
+    #[test]
+    fn the_bounded_probe_matches_the_whole_file_parse_on_real_images() {
+        let mut checked = 0;
+        for path in samples() {
+            if !vect_image::test_input::present(&path) {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read");
+            let len = bytes.len() as u64;
+            let facts = pe_facts(&mut std::io::Cursor::new(&bytes), len).expect("probe");
+            let (sections, version) = whole_file_facts(&bytes);
+            assert_eq!(facts.sections, sections, "{}: sections", path.display());
+            // Версия: прежний поиск по всему файлу брал первое вхождение
+            // ключа где угодно — на kernel32 `FileVersion` = «\SystemRoot\»,
+            // `CompanyName` = «InternalName» (строки кода и соседние ключи).
+            // Теперь ключи ищутся только в блоке `RT_VERSION`: у образов
+            // Windows — настоящие строки; где прежний поиск не ошибался
+            // (корпус без ресурса, notepad), — то же, что он.
+            let v = &facts.version;
+            if path.starts_with(r"C:\Windows") {
+                assert_eq!(v.company.as_deref(), Some("Microsoft Corporation"), "{path:?}");
+                let digits = v.file_version.as_deref().and_then(|s| s.chars().next());
+                assert!(digits.is_some_and(|c| c.is_ascii_digit()), "{path:?}: {v:?}");
+                assert!(v.original_filename.is_some(), "{path:?}: {v:?}");
+            }
+            if path.ends_with("notepad.exe") || !path.starts_with(r"C:\Windows") {
+                assert_eq!(v, &version, "{}: version", path.display());
+            }
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    /// Файл `head`, дополненный нулями до `len` байт, без памяти под нули;
+    /// считает прочитанное.
+    struct Padded {
+        head: Vec<u8>,
+        len: u64,
+        pos: u64,
+        read: u64,
+    }
+
+    impl Read for Padded {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = (buf.len() as u64).min(self.len.saturating_sub(self.pos));
+            for (i, b) in buf.iter_mut().take(n as usize).enumerate() {
+                *b = usize::try_from(self.pos + i as u64)
+                    .ok()
+                    .and_then(|at| self.head.get(at))
+                    .copied()
+                    .unwrap_or(0);
+            }
+            self.pos += n;
+            self.read += n;
+            Ok(n as usize)
+        }
+    }
+
+    impl Seek for Padded {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.pos = match to {
+                SeekFrom::Start(at) => at,
+                SeekFrom::End(d) => self.len.saturating_add_signed(d),
+                SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// RV-F1: образ с оверлеем в 8 ГиБ (инсталлятор, образ с приклеенным
+    /// архивом) пробуется по заголовкам и блоку версии — прочитано не больше
+    /// 64 КиБ, факты те же, что у того же образа без хвоста.
+    #[test]
+    fn a_huge_file_is_probed_from_its_headers_and_version_block_only() {
+        let path = PathBuf::from(r"C:\Windows\System32\kernel32.dll");
+        if !vect_image::test_input::present(&path) {
+            return;
+        }
+        let head = std::fs::read(&path).expect("read");
+        let plain = pe_facts(&mut std::io::Cursor::new(&head), head.len() as u64).expect("probe");
+        assert!(plain.version.file_version.is_some(), "kernel32 has a version block");
+        let len = 8u64 << 30;
+        let mut file = Padded { head, len, pos: 0, read: 0 };
+        let facts = pe_facts(&mut file, len).expect("probe");
+        assert_eq!(facts.sections, plain.sections);
+        assert_eq!(facts.version, plain.version);
+        assert!(file.read <= 64 << 10, "read {} bytes of an {len}-byte file", file.read);
     }
 }
