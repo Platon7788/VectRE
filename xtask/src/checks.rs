@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 
 use crate::corpus::repo_root;
+use crate::disk;
 
 /// Имя переменной строгого режима — то же, что `vect_image::test_input::STRICT_ENV`
 /// (xtask не зависит от крейтов воркспейса).
@@ -325,8 +326,15 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
     let strict = std::env::var(STRICT_ENV).unwrap_or_else(|_| "1".into());
     println!("{STRICT_ENV}={strict}");
     let root = repo_root();
+    // Страж диска (RV-F1): перед каждым шагом — ниже порога чистит свой
+    // `target`, ниже минимума останавливает прогон (см. `disk.rs`).
+    let guard = disk::Guard::new(&cargo, &root)?;
     let mut rows: Vec<(&str, Outcome, Duration)> = Vec::new();
     for s in steps.iter().filter(|s| filter.is_empty() || filter.iter().any(|f| f == s.name)) {
+        if let Err(e) = guard.ensure() {
+            report(what, &rows);
+            return Err(e.context(format!("{what} stopped before step {}", s.name)));
+        }
         if let Some(sub) = s.needs
             && !has_subcommand(&cargo, sub)
         {
@@ -354,10 +362,19 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         rows.push((s.name, outcome, started.elapsed()));
     }
 
+    let failed = report(what, &rows);
+    if failed > 0 {
+        bail!("{failed} {what} step(s) failed");
+    }
+    Ok(())
+}
+
+/// Таблица «шаг — итог — время»; возвращает число проваленных шагов.
+fn report(what: &str, rows: &[(&str, Outcome, Duration)]) -> usize {
     println!("\n{what}:");
     let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(4);
     let mut failed = 0;
-    for (name, outcome, took) in &rows {
+    for (name, outcome, took) in rows {
         let status = match outcome {
             Outcome::Pass => "PASS".to_owned(),
             Outcome::Fail => {
@@ -369,10 +386,7 @@ fn run(what: &str, steps: &[Step], filter: &[String]) -> anyhow::Result<()> {
         };
         println!("  {name:<width$}  {status:<16} {:>7.1}s", took.as_secs_f64());
     }
-    if failed > 0 {
-        bail!("{failed} {what} step(s) failed");
-    }
-    Ok(())
+    failed
 }
 
 fn has_subcommand(cargo: &str, sub: &str) -> bool {

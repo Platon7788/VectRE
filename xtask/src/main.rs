@@ -3,10 +3,13 @@
 //! `xtask` — член воркспейса намеренно: `cargo clippy --workspace` и
 //! `cargo test --workspace` тогда покрывают и сам инструмент.
 
-#![forbid(unsafe_code)]
+// `unsafe` — только вызов Win32 `GetDiskFreeSpaceExW` в `disk.rs` (точечный
+// `#[allow]`); `deny`, а не `forbid`, потому что `forbid` не снимается.
+#![deny(unsafe_code)]
 
 mod checks;
 mod corpus;
+mod disk;
 mod functions_audit;
 mod ghidra;
 mod msf;

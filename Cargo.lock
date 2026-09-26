@@ -6673,6 +6673,7 @@ dependencies = [
  "vect-db",
  "vect-image",
  "vect-symbols",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

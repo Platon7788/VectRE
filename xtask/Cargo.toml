@@ -20,5 +20,13 @@ vect-analysis.workspace = true
 serde.workspace        = true
 serde_json.workspace   = true
 
-[lints]
-workspace = true
+[target.'cfg(windows)'.dependencies]
+# Страж диска (`disk.rs`): `GetDiskFreeSpaceExW`. Фичи — подмножество тех,
+# что воркспейс уже включает: объединение фич сборок `--workspace` не меняется.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# Своя таблица вместо `workspace = true`: вызов Win32 в `disk.rs` требует
+# `unsafe`, а `forbid` воркспейса не снимается локальным `#[allow]`. `deny` +
+# точечный `#[allow(unsafe_code)]`, как в `vect-ui`.
+[lints.rust]
+unsafe_code = "deny"
