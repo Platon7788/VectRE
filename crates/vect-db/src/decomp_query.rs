@@ -38,11 +38,11 @@
 //!
 //! `high`, `structure`, `types` и `decompile` — самые тяжёлые мемо базы
 //! (e-граф, дерево, арена, текст на функцию), и нужны они по одной функции
-//! за раз: у них `lru = 1024`. Salsa вытесняет лишнее на смене ревизии
-//! (патч, seed'ы), так что память UI и сервера после долгого сеанса больше
-//! не растёт с числом когда-либо открытых функций. `frame`, `signature` и
-//! всё ниже `vir_ssa` без предела: их читают соседи (вызывающие, оракулы),
-//! и вытеснение означало бы пересчёт по графу вызовов.
+//! за раз: у них `lru = 1024`, salsa вытесняет лишнее на смене ревизии
+//! (патч, seed'ы). Ревизий интерактивный хост не создаёт, поэтому слой L2
+//! целиком — эти четыре плюс `frame` и `vir_*` — вытесняется явно, до
+//! рабочего набора (BD-11, `working_set`). `signature` — L1: мала, её
+//! читают соседи, и вытеснение значило бы пересчёт по графу вызовов.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -82,7 +82,11 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 /// **доступными** в `Budget`, но сегодня их не берёт никто: CLI и MCP ходят
 /// через эти же запросы и своего бюджета не строят, так что
 /// `Exhausted::Wall` вне тестов недостижим.
-#[salsa::tracked(returns(ref))]
+///
+/// Слой L2 (BD-11): кадр — разметка SSA по `ValueId`, размером с саму SSA,
+/// и читают его вместе с ней. `lru = 0` — вытеснение спит до рабочего
+/// набора ([`crate::Database::set_decomp_working_set`]).
+#[salsa::tracked(returns(ref), lru = 0)]
 pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
@@ -591,6 +595,16 @@ fn signature_cycle<'db>(
 ) -> Partial<Signature> {
     let cap = Budget::deterministic(Profile::Default).iterations;
     cap_cycle(last, value, cycle.iteration(), cap, f.entry(db))
+}
+
+/// Рабочий набор L2 ([`crate::Database::set_decomp_working_set`]) для
+/// запросов этого модуля: `set_lru_capacity` salsa видна только здесь.
+pub(crate) fn set_l2_capacity(db: &mut dyn Db, functions: usize) {
+    frame::set_lru_capacity(db, functions);
+    high::set_lru_capacity(db, functions);
+    structure::set_lru_capacity(db, functions);
+    types::set_lru_capacity(db, functions);
+    decompile::set_lru_capacity(db, functions);
 }
 
 /// Потолок итераций fixpoint'а: до `cap` — значение итерации, на `cap` и

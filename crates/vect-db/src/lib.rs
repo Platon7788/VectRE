@@ -135,6 +135,7 @@ pub mod queries;
 mod search;
 mod ssa_census_query;
 mod summary_query;
+mod working_set;
 
 pub use calls_query::{CallGraph, call_graph, direct_calls};
 pub use cancel::{job_cancel, unwind_cancelled};
@@ -174,6 +175,7 @@ pub use ssa_census_query::{
 };
 pub use summary_query::{FunctionSummary, function_summary};
 pub use vect_analysis::{DiscoveryProgress, clear_progress, discovery_stage, install_progress};
+pub use working_set::INTERACTIVE_WORKING_SET;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -243,6 +245,10 @@ pub struct Database {
     /// Счётчик записей, ждущих отмены клонов (R8, [`cancel::Writes`]) —
     /// общий для всех клонов; его видит проба дверей rdex.
     writes: Arc<cancel::Writes>,
+    /// Ручка на каждый клон (BD-11): `strong_count` — сколько клонов базы
+    /// живо, [`Database::handles`]. Без него «можно ли вытеснять, не ожидая
+    /// и не отменяя чужих» не спросить: счётчик клонов salsa закрыт.
+    handles: Arc<()>,
 }
 
 /// Сколько записей держит каждый буфер телеметрии, пока его не забрали.
@@ -475,7 +481,13 @@ fn build_database(
             _ => {}
         }
     })));
-    let mut db = Database { storage, pages: Arc::new(PageMap::default()), telemetry, writes };
+    let mut db = Database {
+        storage,
+        pages: Arc::new(PageMap::default()),
+        telemetry,
+        writes,
+        handles: Arc::new(()),
+    };
     // Одна копия: срез → `Arc<[u8]>` (не `to_vec` и ещё раз в `Arc`).
     let pdb = pdb.map(Arc::<[u8]>::from);
     // B9b: пустой user_seeds на старт — реальные P-семена придут через

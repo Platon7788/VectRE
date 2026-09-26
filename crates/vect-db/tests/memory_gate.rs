@@ -1,4 +1,4 @@
-//! Ворота памяти автоанализа — модель памяти по слоям
+//! Ворота памяти — модель памяти по слоям
 //! (`docs/architecture/2026-09-25-memory-model.md`).
 //!
 //! Что проверяется — не потолок в мегабайтах, а форма роста:
@@ -14,21 +14,27 @@
 //!    прохода не выше, чем после первой, с допуском [`L2_SLACK_MB`] на
 //!    фрагментацию кучи. Мемоизируй листинг снова — вторая половина
 //!    добавит сотни мегабайт на крупном образе.
+//! 3. **Клики декомпиляции держат рабочий набор, а не замыкание** (BD-11).
+//!    `high` + печать C по 200 функциям с вытеснением L2 после каждого
+//!    клика, как воркер UI: остаток на функцию, до которой дошли клики, не
+//!    больше [`CLICK_KEPT_KB_PER_FN`], повтор тех же кликов — не больше
+//!    [`CLICK_SLACK_MB`]. То же без вытеснения — отчёт
+//!    `decompile_clicks_report` (opt-in, `--ignored`).
 //!
 //! Образы — из System32 (есть на любой машине разработчика) трёх масштабов;
-//! `VECTRE_MEMORY_SAMPLE=<путь>` добавляет свой (L2.exe владельца, дамп).
-//! Нет образа — он пропускается. Замер — частные байты процесса, поэтому
-//! тесты файла идут по очереди (`SERIAL`); отчёт о конвейере декомпиляции
-//! (`decompile_working_set_report`) — opt-in, `--ignored`.
+//! `VECTRE_MEMORY_SAMPLE=<путь>` добавляет свой (L2.exe владельца, дамп) и
+//! заменяет combase в воротах кликов. Нет образа — он пропускается. Замер —
+//! частные байты процесса, поэтому тесты файла идут по очереди (`SERIAL`).
 //!
-//! Замеры 2026-09-25 (release): см. таблицу в модели памяти.
+//! Замеры 2026-09-25/26 (release): см. таблицы в модели памяти.
 #![allow(clippy::print_stderr)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use vect_db::queries::{Function, functions};
-use vect_db::{function_summary, listing, open_path};
+use vect_db::{INTERACTIVE_WORKING_SET, function_summary, listing, open_path};
 
 /// Прирост частных байт на блок CFG после автоанализа. Замер: 120–320
 /// байт на блок (CFG ~75 байт на блок + рёбра зависимостей salsa на
@@ -40,6 +46,17 @@ const L1_BYTES_PER_BLOCK: f64 = 640.0;
 /// частные байты не больше чем на столько (фрагментация кучи, рабочие
 /// буферы самой большой функции).
 const L2_SLACK_MB: f64 = 64.0;
+
+/// Потолок остатка после кликов с вытеснением (BD-11), на функцию, до
+/// которой дошли клики (замыкание по графу вызовов). Замер на combase: живых
+/// данных ~5 КБ (CFG, сигнатура, пустые мемо с рёбрами), всего 22–36 КБ —
+/// остальное страницы кучи, которые держат выжившие мелкие объекты после
+/// переходного пика клика (с базой они уходят). Без вытеснения — ~190 КБ.
+const CLICK_KEPT_KB_PER_FN: f64 = 80.0;
+
+/// Допуск повторного прохода по тем же кликам: вытесненное считается
+/// заново и снова вытесняется, память не копится.
+const CLICK_SLACK_MB: f64 = 64.0;
 
 /// Частные байты — на процесс: тесты этого файла мерят по очереди.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -74,18 +91,21 @@ fn samples() -> Vec<PathBuf> {
 
 /// Сколько мемо держит каждый запрос — чтобы регрессия ворот сразу
 /// называла виновника («мемо `X` на каждую функцию»). `memory_usage`
-/// берёт базу исключительно: клонов быть не должно.
-fn print_memos(db: &mut vect_db::Database, top: usize) {
+/// берёт базу исключительно: клонов быть не должно. Вытесненное мемо (без
+/// значения, с рёбрами) тоже считается. Возвращает число мемо по имени.
+fn print_memos(db: &mut vect_db::Database, top: usize) -> HashMap<String, usize> {
     let info = (db as &mut dyn salsa::Database).memory_usage();
     let mut q: Vec<_> = info.queries.iter().collect();
     q.sort_by_key(|(name, i)| (std::cmp::Reverse(i.count()), format!("{name:?}")));
     for (name, i) in q.iter().take(top) {
         eprintln!(
-            "    memo {name:?}: {} entries, {} KB inline",
+            "    memo {name:?}: {} entries, {} KB inline, {} KB metadata (edges)",
             i.count(),
-            i.size_of_fields() / 1024
+            i.size_of_fields() / 1024,
+            i.size_of_metadata() / 1024
         );
     }
+    q.iter().map(|(name, i)| (name.to_string(), i.count())).collect()
 }
 
 struct Measured {
@@ -121,7 +141,7 @@ fn measure(path: &Path) -> Measured {
     }
     let after_second = private_mb();
     let mut db = db;
-    print_memos(&mut db, 8);
+    let _ = print_memos(&mut db, 8);
     eprintln!(
         "{}: {} fns, {blocks} blocks, L1 +{:.1} MB ({:.0} B/block, {:.0} B/fn, {:.2} ms/fn), \
          L2 half +{:.1} MB, second half +{:.1} MB ({sink} listed blocks)",
@@ -174,52 +194,167 @@ fn autoanalyze_memory_is_linear_in_cfg_and_listing_is_a_plateau() {
     }
 }
 
-/// Слой L2 конвейера декомпиляции: что остаётся в базе после `high` —
-/// «клика» по функциям — по первым `VECTRE_MEMORY_CLICKS` (200) функциям
-/// образа `VECTRE_MEMORY_SAMPLE` (по умолчанию combase.dll).
-///
-/// Отчёт, не ворота (`#[ignore]`): сегодня в UI мемо конвейера живут весь
-/// сеанс (BD-11 в плане укрепления) — `high` одной функции поднимает
-/// сигнатуры и кадры транзитивно вызываемых, и их Low/SSA остаются. Когда
-/// BD-11 сделает L2 рабочим набором, отчёт станет воротами плато, как у
-/// листинга.
-#[test]
-#[ignore = "report: cargo test -p vect-db --release --test memory_gate -- --ignored --nocapture"]
-fn decompile_working_set_report() {
-    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+/// Образ для ворот кликов: `VECTRE_MEMORY_SAMPLE` или combase.dll (15,8k
+/// функций; клики по первым 200 функциям поднимают по графу вызовов
+/// замыкание в ~9,3 тыс. функций — худший случай System32, на котором BD-11
+/// и заведён).
+fn click_sample() -> Option<PathBuf> {
     let path = std::env::var_os("VECTRE_MEMORY_SAMPLE")
         .map_or_else(|| PathBuf::from(r"C:\Windows\System32\combase.dll"), PathBuf::from);
-    if !path.is_file() {
+    if path.is_file() {
+        Some(path)
+    } else {
         eprintln!("skipping: {} not present", path.display());
-        return;
+        None
     }
-    let clicks: usize =
-        std::env::var("VECTRE_MEMORY_CLICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
-    let (db, img) = open_path(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+}
+
+/// Сколько кликов: `VECTRE_MEMORY_CLICKS` или 200.
+fn click_count() -> usize {
+    std::env::var("VECTRE_MEMORY_CLICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(200)
+}
+
+struct Clicks {
+    clicks: usize,
+    /// Функции, до которых дошли клики (мемо `vir_low` — и живые, и
+    /// вытесненные): замыкание по графу вызовов.
+    touched: usize,
+    /// Всё, что осталось после первого прохода кликов.
+    kept_mb: f64,
+    /// Прирост за второй проход по тем же функциям.
+    repeat_mb: f64,
+    /// Наибольший прирост одного клика до вытеснения — переходный пик.
+    heaviest: (f64, u64),
+    ms_per_click: f64,
+}
+
+/// Один «клик» — то, что считает полный снимок UI
+/// (`vect-ui::worker::snapshot_of`): `high` (маска подозрительного) и
+/// `decompile_with_names` (читает `high`, `structure`, `signature`,
+/// `types`).
+fn click(db: &vect_db::Database, img: vect_db::ImageInput, entry: u64) {
+    let f = Function::new(db, entry);
+    let _ = vect_db::high(db, img, f);
+    let _ = vect_db::decompile_with_names(db, img, f, None);
+}
+
+/// Клики по первым `clicks` функциям образа, дважды: второй проход по тем
+/// же функциям — это «вернулся к уже открытому». При 200 кликах второй
+/// проход переходит 256-е вытеснение — новую ревизию salsa (счётчик отмен
+/// восьмибитный): её цена тоже в замере. С `evict` — рабочий набор
+/// [`INTERACTIVE_WORKING_SET`] и [`vect_db::Database::try_evict_l2`] после
+/// каждого клика, как воркер UI между заданиями.
+fn click_pass(path: &Path, clicks: usize, evict: bool) -> Clicks {
+    let (mut db, img) = open_path(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     db.set_telemetry(false);
+    if evict {
+        db.set_decomp_working_set(INTERACTIVE_WORKING_SET);
+    }
     let found = functions(&db, img).clone();
+    let n = clicks.min(found.len());
     let base = private_mb();
     let t = Instant::now();
     let mut heaviest = (0.0f64, 0u64);
-    for &a in found.iter().take(clicks) {
-        let before = private_mb();
-        let _ = vect_db::high(&db, img, Function::new(&db, a));
-        let grown = private_mb() - before;
-        if grown > heaviest.0 {
-            heaviest = (grown, a);
+    let mut after_first = base;
+    let mut slowest_evict_ms = 0.0f64;
+    for pass in 0..2 {
+        for &a in &found[..n] {
+            let before = private_mb();
+            click(&db, img, a);
+            let grown = private_mb() - before;
+            if grown > heaviest.0 {
+                heaviest = (grown, a);
+            }
+            if evict {
+                let t = Instant::now();
+                assert!(db.try_evict_l2(), "no other handles here — eviction must not be refused");
+                slowest_evict_ms = slowest_evict_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        if pass == 0 {
+            after_first = private_mb();
         }
     }
-    let n = clicks.min(found.len()).max(1);
-    let kept = private_mb() - base;
+    let end = private_mb();
+    let ms_per_click = t.elapsed().as_secs_f64() * 1000.0 / (2 * n).max(1) as f64;
+    let counts = print_memos(&mut db, 16);
+    let touched = counts.get("vir_low").copied().unwrap_or(0);
+    drop(db);
+    let released = private_mb();
     eprintln!(
-        "{}: high() of {n} functions keeps +{kept:.0} MB ({:.2} MB/click, {:.1} ms/click); \
-         heaviest click {:#x} +{:.0} MB",
+        "{}: {n} clicks ({}): {touched} functions touched, kept +{:.0} MB ({:.1} KB per touched \
+         function), repeated clicks +{:.1} MB, {ms_per_click:.1} ms/click; heaviest click {:#x} \
+         +{:.0} MB before eviction, slowest eviction {slowest_evict_ms:.1} ms; +{:.0} MB once \
+         the database is dropped",
         path.display(),
-        kept / n as f64,
-        t.elapsed().as_secs_f64() * 1000.0 / n as f64,
+        if evict { "working set, evicted after each" } else { "no eviction" },
+        after_first - base,
+        (after_first - base) * 1024.0 / touched.max(1) as f64,
+        end - after_first,
         heaviest.1,
-        heaviest.0
+        heaviest.0,
+        released - base,
     );
-    let mut db = db;
-    print_memos(&mut db, 12);
+    Clicks {
+        clicks: n,
+        touched,
+        kept_mb: after_first - base,
+        repeat_mb: end - after_first,
+        heaviest,
+        ms_per_click,
+    }
+}
+
+/// Слой L2 конвейера декомпиляции — рабочий набор, а не весь сеанс (BD-11).
+///
+/// Без вытеснения 200 кликов по combase держат +1,75 ГБ: клик поднимает
+/// сигнатуры транзитивно вызываемых, а их Low/SSA/кадры оставались в базе —
+/// ~190 КБ на каждую из ~9,3 тыс. затронутых функций. С рабочим набором и
+/// вытеснением между кликами (как воркер UI) остаются L1 (сигнатуры, CFG,
+/// пустые мемо с рёбрами зависимостей), рабочий набор и страницы кучи,
+/// которые держат выжившие мелкие объекты после переходного пика клика.
+///
+/// Проверяется: остаток на затронутую функцию — не больше
+/// [`CLICK_KEPT_KB_PER_FN`] (без вытеснения — ~190 КБ, ворота падают:
+/// `decompile_clicks_report`); повторный проход по тем же функциям — не
+/// больше [`CLICK_SLACK_MB`] (вытеснение и пересчёт не копят память).
+#[test]
+fn decompile_clicks_keep_a_working_set() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(path) = click_sample() else { return };
+    let c = click_pass(&path, click_count(), true);
+    if c.clicks == 0 {
+        return;
+    }
+    let per_fn_kb = c.kept_mb * 1024.0 / c.touched.max(1) as f64;
+    assert!(
+        per_fn_kb <= CLICK_KEPT_KB_PER_FN,
+        "{}: {} clicks keep {:.0} MB = {per_fn_kb:.0} KB per touched function (budget \
+         {CLICK_KEPT_KB_PER_FN}) — the decompile pipeline's L2 outlives the working set \
+         (heaviest click {:#x} +{:.0} MB, {:.1} ms/click)",
+        path.display(),
+        c.clicks,
+        c.kept_mb,
+        c.heaviest.1,
+        c.heaviest.0,
+        c.ms_per_click
+    );
+    assert!(
+        c.repeat_mb <= CLICK_SLACK_MB,
+        "{}: repeating the same {} clicks grew memory by {:.1} MB (slack {CLICK_SLACK_MB}) — \
+         eviction and recomputation accumulate",
+        path.display(),
+        c.clicks,
+        c.repeat_mb
+    );
+}
+
+/// То же без вытеснения — «до» BD-11 и проверка ворот на живость. Отчёт,
+/// не ворота.
+#[test]
+#[ignore = "report: cargo test -p vect-db --release --test memory_gate -- --ignored --nocapture"]
+fn decompile_clicks_report() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(path) = click_sample() else { return };
+    let _ = click_pass(&path, click_count(), false);
 }
