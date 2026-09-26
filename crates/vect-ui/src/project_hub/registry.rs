@@ -3,9 +3,12 @@
 //!
 //! Лежит рядом с `VectRE.app` (портативно, как настройки) в
 //! `VectRE.samples.json`: `{"version":1,"samples":[{"path",…}]}`. Чтение
-//! никогда не роняет UI: нет файла — пустой реестр, битый файл — пустой
-//! реестр и предупреждение в журнал (файл не перезаписывается, пока
-//! реестр не изменится). Запись атомарная (временный файл + rename).
+//! никогда не роняет UI: нет файла — пустой реестр. Битый файл (RV-D 25)
+//! не стирается следующим сохранением: он переименовывается в
+//! `…json.corrupt-<unix-время>` и об этом говорит хаб
+//! ([`FreeRegistry::problem`]); не удалось отложить его или прочитать
+//! файл вовсе (права, диск) — реестр в этой сессии на диск не пишется.
+//! Запись атомарная (временный файл + rename).
 
 use std::path::{Path, PathBuf};
 
@@ -35,12 +38,23 @@ struct EntryV1 {
     added: u64,
 }
 
+/// Что случилось с файлом реестра при чтении (показывает хаб).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// Файл был битым и отложен под этим именем; реестр начат заново.
+    Corrupt { kept_as: PathBuf },
+    /// Файл не прочитан или битый файл не отложен: реестр на диск не
+    /// пишется, чтобы не затереть его.
+    Unreadable { error: String },
+}
+
 /// Реестр в памяти + куда он пишется (`None` — тесты, без диска).
 #[derive(Debug, Default)]
 pub struct FreeRegistry {
     path: Option<PathBuf>,
     entries: Vec<FreeEntry>,
     version: u64,
+    problem: Option<Problem>,
 }
 
 impl FreeRegistry {
@@ -50,11 +64,21 @@ impl FreeRegistry {
         crate::settings::store::path().map(|p| p.with_file_name(FILE_NAME))
     }
 
-    /// Прочитать реестр `path` (ошибки — пустой реестр).
+    /// Прочитать реестр `path` (ошибки — пустой реестр и [`Self::problem`]).
     #[must_use]
     pub fn load(path: Option<PathBuf>) -> Self {
-        let entries = path.as_deref().map(read_entries).unwrap_or_default();
-        Self { path, entries, version: 0 }
+        let (entries, problem) = match path.as_deref().map(read_entries) {
+            None => (Vec::new(), None),
+            Some(Ok(entries)) => (entries, None),
+            Some(Err(problem)) => (Vec::new(), Some(problem)),
+        };
+        Self { path, entries, version: 0, problem }
+    }
+
+    /// Файл реестра при чтении оказался битым или нечитаемым.
+    #[must_use]
+    pub fn problem(&self) -> Option<&Problem> {
+        self.problem.as_ref()
     }
 
     #[must_use]
@@ -134,24 +158,46 @@ impl FreeRegistry {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if let Some(Problem::Unreadable { error }) = &self.problem {
+            return Err(std::io::Error::other(format!(
+                "{}: not read at startup ({error}) — not overwritten",
+                path.display()
+            )));
+        }
         write_entries(path, &self.entries)
     }
 }
 
-fn read_entries(path: &Path) -> Vec<FreeEntry> {
-    let text = match std::fs::read_to_string(path) {
+fn read_entries(path: &Path) -> Result<Vec<FreeEntry>, Problem> {
+    let text = match std::fs::read(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             tracing::warn!(path = %path.display(), %e, "free-sample registry not read");
-            return Vec::new();
+            return Err(Problem::Unreadable { error: e.to_string() });
         }
     };
-    let file: FileV1 = match serde_json::from_str(&text) {
+    let file: FileV1 = match serde_json::from_slice(&text) {
         Ok(f) => f,
         Err(e) => {
-            tracing::warn!(path = %path.display(), %e, "free-sample registry is corrupt; ignored");
-            return Vec::new();
+            // Не стирать: отложить, чтобы следующее сохранение писало в
+            // чистое место, а битое можно было разобрать руками.
+            let kept_as = corrupt_path(path);
+            return match std::fs::rename(path, &kept_as) {
+                Ok(()) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        kept_as = %kept_as.display(),
+                        %e,
+                        "free-sample registry is corrupt; set aside"
+                    );
+                    Err(Problem::Corrupt { kept_as })
+                }
+                Err(re) => {
+                    tracing::warn!(path = %path.display(), %e, %re, "corrupt registry kept in place");
+                    Err(Problem::Unreadable { error: format!("{e}; not set aside: {re}") })
+                }
+            };
         }
     };
     if file.version > VERSION {
@@ -178,7 +224,22 @@ fn read_entries(path: &Path) -> Vec<FreeEntry> {
             added: e.added,
         });
     }
-    out
+    Ok(out)
+}
+
+/// `<файл>.corrupt-<unix-секунды>` (занято — с суффиксом `-N`).
+fn corrupt_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = format!("{}.corrupt-{secs}", path.display());
+    let mut candidate = PathBuf::from(&base);
+    let mut n = 1u32;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{base}-{n}"));
+        n += 1;
+    }
+    candidate
 }
 
 fn write_entries(path: &Path, entries: &[FreeEntry]) -> std::io::Result<()> {
@@ -266,7 +327,11 @@ mod tests {
     fn a_corrupt_file_reads_as_empty_and_bad_fields_are_dropped() {
         let path = temp("corrupt");
         std::fs::write(&path, "{ not json").expect("write");
-        assert!(FreeRegistry::load(Some(path.clone())).entries().is_empty());
+        let r = FreeRegistry::load(Some(path.clone()));
+        assert!(r.entries().is_empty());
+        if let Some(Problem::Corrupt { kept_as }) = r.problem() {
+            let _ = std::fs::remove_file(kept_as);
+        }
         std::fs::write(
             &path,
             r#"{"version":1,"samples":[{"path":"a.exe","kind":"elf","sha256":"zz"},{"path":""}]}"#,
@@ -277,6 +342,38 @@ mod tests {
         assert_eq!(r.entries()[0].meta.kind, None);
         assert_eq!(r.entries()[0].meta.sha256, None);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// RV-D 25: битый реестр не стирается следующим сохранением — он
+    /// отложен байт в байт, хаб знает об этом, новый реестр пишется рядом.
+    #[test]
+    fn a_corrupt_registry_is_set_aside_not_overwritten() {
+        let path = temp("set-aside");
+        std::fs::write(&path, "{ half a registry").expect("write");
+        let mut r = FreeRegistry::load(Some(path.clone()));
+        let Some(Problem::Corrupt { kept_as }) = r.problem().cloned() else {
+            panic!("the corruption is reported: {:?}", r.problem());
+        };
+        assert_eq!(std::fs::read_to_string(&kept_as).expect("kept"), "{ half a registry");
+        assert!(r.add(entry("C:/bin/new.exe", None)));
+        r.save().expect("a fresh registry is written next to the kept one");
+        assert_eq!(FreeRegistry::load(Some(path.clone())).entries().len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept_as).expect("kept"), "{ half a registry");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kept_as);
+    }
+
+    /// Нечитаемый (не битый) файл не перезаписывается вовсе.
+    #[test]
+    fn an_unreadable_registry_is_never_saved_over() {
+        let path = temp("unreadable");
+        // Каталог на месте файла: чтение падает не с NotFound.
+        std::fs::create_dir_all(&path).expect("dir");
+        let mut r = FreeRegistry::load(Some(path.clone()));
+        assert!(matches!(r.problem(), Some(Problem::Unreadable { .. })), "{:?}", r.problem());
+        r.add(entry("C:/bin/x.exe", None));
+        assert!(r.save().is_err(), "the unread file is not overwritten");
+        let _ = std::fs::remove_dir(&path);
     }
 
     #[test]

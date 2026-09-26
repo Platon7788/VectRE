@@ -1899,6 +1899,29 @@ fn status_line(ui: &mut Ui, tokens: &Tokens, locale: Locale, state: &ProjectModa
             ui.add(egui::Label::new(RichText::new(&status.text).size(12.0).color(color)).wrap());
             return;
         }
+        // RV-D 25: битый / нечитаемый реестр свободных семплов — видно, пока
+        // не появится другое сообщение.
+        if let Some(problem) = state.registry.problem() {
+            let text = match problem {
+                registry::Problem::Corrupt { kept_as } => {
+                    locale.t(Key::HubRegistryCorrupt).replace(
+                        "{file}",
+                        &kept_as.file_name().map_or_else(
+                            || kept_as.display().to_string(),
+                            |n| n.to_string_lossy().into_owned(),
+                        ),
+                    )
+                }
+                registry::Problem::Unreadable { error } => {
+                    locale.t(Key::HubRegistryUnreadable).replace("{err}", error)
+                }
+            };
+            ui.add(
+                egui::Label::new(RichText::new(text).size(12.0).color(tokens.warn.to_color32()))
+                    .wrap(),
+            );
+            return;
+        }
         if let Some((done, total)) = state.filter_progress() {
             ui.add(egui::Spinner::new().size(12.0));
             let text = locale

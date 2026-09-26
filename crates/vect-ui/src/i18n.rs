@@ -283,6 +283,8 @@ pub enum Key {
     HubOpForget,
     HubOpAttach,
     HubOpMove,
+    HubRegistryCorrupt,
+    HubRegistryUnreadable,
     HubOpDetach,
     HubOpAddFree,
     HubOpForgetFree,
@@ -661,6 +663,8 @@ impl Key {
         Self::HubOpForget,
         Self::HubOpAttach,
         Self::HubOpMove,
+        Self::HubRegistryCorrupt,
+        Self::HubRegistryUnreadable,
         Self::HubOpDetach,
         Self::HubOpAddFree,
         Self::HubOpForgetFree,
@@ -1106,6 +1110,14 @@ impl Key {
             Self::HubOpForget => ("Убрать из списка «{name}»", "Remove “{name}” from the list"),
             Self::HubOpAttach => ("{sample} → «{to}»", "{sample} → “{to}”"),
             Self::HubOpMove => ("{sample}: «{from}» → «{to}»", "{sample}: “{from}” → “{to}”"),
+            Self::HubRegistryCorrupt => (
+                "Список свободных семплов был повреждён — отложен как «{file}», список начат заново",
+                "The free-sample list was corrupt — kept as “{file}”, the list starts empty",
+            ),
+            Self::HubRegistryUnreadable => (
+                "Список свободных семплов не прочитан ({err}) — в этой сессии он не сохраняется",
+                "The free-sample list could not be read ({err}) — it is not saved this session",
+            ),
             Self::HubOpDetach => {
                 ("{sample}: из «{from}» в свободные", "{sample}: “{from}” → free samples")
             }
@@ -1407,7 +1419,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 334);
+        assert_eq!(Key::ALL.len(), 336);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");
