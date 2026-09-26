@@ -199,6 +199,12 @@ pub struct App {
     /// P7.4: отпечаток фактов rdex открытого образа (`vect_db::discovery_facts`,
     /// из `Msg::Opened`) — штамп сохраняемого индекса функций.
     index_facts: HashMap<u64, String>,
+    /// RV-D 16: отпечаток файла и seed'ов, снятый воркером до чтения образа
+    /// (`Msg::Opened::source`), — штамп сохраняемого индекса функций.
+    index_sources: HashMap<u64, vect_project::IndexSource>,
+    /// Отпечаток файла образа, чей sha256 сверен с записью проекта
+    /// (`Msg::ChecksumVerified::verified`).
+    verified_files: HashMap<u64, vect_project::FileMeta>,
     /// Навигатор текущего образа: статусы колонок считаются заново только по
     /// `NavKey` (образ, ширина, версия карты снимков), не на каждый кадр.
     nav_cache: NavCache,
@@ -392,6 +398,8 @@ impl App {
             sample_sections: HashMap::new(),
             dump_meta: HashMap::new(),
             index_facts: HashMap::new(),
+            index_sources: HashMap::new(),
+            verified_files: HashMap::new(),
             nav_cache: NavCache::default(),
             analyzed_cache: None,
             rename: None,
@@ -860,6 +868,9 @@ impl App {
             project_hub::Action::Remove { project, image_id } => {
                 Job::RemoveImage { project, image_id }
             }
+            project_hub::Action::Move { from, image_id, to } => {
+                Job::MoveImage { from, image_id, to }
+            }
         };
         self.worker.send_tagged(tag, job);
     }
@@ -881,7 +892,7 @@ impl App {
             Msg::ProjectFileDone { result, .. } => {
                 result.as_ref().map(|_| ()).map_err(String::as_str)
             }
-            Msg::AddedImage { .. } | Msg::RemovedImage { .. } => Ok(()),
+            Msg::AddedImage { .. } | Msg::RemovedImage { .. } | Msg::MovedImage { .. } => Ok(()),
             Msg::OpenFailed { err } => Err(err.as_str()),
             // Ход задания (Progress), тост паники — как у любого задания.
             _ => {
@@ -899,6 +910,10 @@ impl App {
             Msg::AddedImage { .. } | Msg::OpenFailed { .. } => {
                 self.analysis.finish();
                 self.project_modal.forget_peeks();
+            }
+            Msg::MovedImage { from, image_id, .. } => {
+                self.analysis.finish();
+                self.after_move(&from, image_id);
             }
             Msg::RemovedImage { image_id } => {
                 self.analysis.finish();
@@ -923,6 +938,16 @@ impl App {
             Some(claim) => self.apply_hub_effects(claim.effects),
             None => tracing::debug!(tag, "stale hub step reply ignored"),
         }
+    }
+
+    /// Образ `image_id` ушёл из проекта `from` в другой (RV-D 14): вкладку
+    /// закрываем, только если `from` — проект рабочей области (id — его
+    /// нумерация); просмотры хаба устарели в любом случае.
+    fn after_move(&mut self, from: &Path, image_id: u64) {
+        if self.view.project_path().is_some_and(|cur| project_hub::same_path(cur, from)) {
+            self.drop_removed_image(image_id);
+        }
+        self.project_modal.forget_peeks();
     }
 
     fn apply_hub_effects(&mut self, effects: Vec<project_hub::Effect>) {
@@ -2643,6 +2668,16 @@ impl App {
         let Some(facts) = self.index_facts.get(&image_id).filter(|f| !f.is_empty()).cloned() else {
             return false;
         };
+        // RV-D 16: штамп — с момента анализа; без него индекс не сохраняем
+        // (сохранённый с отпечатком «сейчас» мог бы описывать другой файл).
+        let Some(mut source) = self.index_sources.get(&image_id).cloned() else {
+            return false;
+        };
+        // Хеш образа сверен с записью проекта при том же размере/mtime, что
+        // и при анализе: байты анализа — те, что в записи.
+        if self.verified_files.get(&image_id) == Some(&source.file()) {
+            source = source.with_content(img.sha256);
+        }
         let index = FunctionIndex {
             facts,
             bits: img.bits,
@@ -2654,7 +2689,7 @@ impl App {
                 .collect(),
         };
         // Prefer entry from image meta if we stored it — bits/base already on ImageTab.
-        self.send_job(Job::PersistFunctionIndex { project, image_id, index });
+        self.send_job(Job::PersistFunctionIndex { project, image_id, index, source });
         true
     }
 
@@ -3521,6 +3556,18 @@ impl App {
                 self.error = None;
                 self.drop_removed_image(image_id);
             }
+            Msg::MovedImage { from, image_id, to, new_id } => {
+                self.analysis.finish();
+                self.error = None;
+                tracing::info!(
+                    image_id,
+                    new_id,
+                    from = %from.display(),
+                    to = %to.display(),
+                    "sample moved with its annotations"
+                );
+                self.after_move(&from, image_id);
+            }
             Msg::OpenFailed { err } => {
                 self.analysis.finish();
                 tracing::error!(%err, "open failed");
@@ -3552,8 +3599,12 @@ impl App {
                     }
                 }
             }
-            Msg::Opened { image_id, bits, base, entry, dump_meta, facts } => {
+            Msg::Opened { image_id, bits, base, entry, dump_meta, facts, source } => {
                 self.index_facts.insert(image_id, facts);
+                match source {
+                    Some(source) => self.index_sources.insert(image_id, source),
+                    None => self.index_sources.remove(&image_id),
+                };
                 // D3: слот воркера открыт — линейная развёртка листинга уже
                 // может строить чанки. Discovery ещё считается; финальный
                 // `Msg::Functions` очистит документ и попросит чанки заново
@@ -3738,7 +3789,11 @@ impl App {
             Msg::Xrefs { image_id, addr, to, from } => {
                 self.on_xrefs(image_id, addr, to, from);
             }
-            Msg::ChecksumVerified { image_id, warning } => {
+            Msg::ChecksumVerified { image_id, warning, verified } => {
+                match verified {
+                    Some(file) => self.verified_files.insert(image_id, file),
+                    None => self.verified_files.remove(&image_id),
+                };
                 // D2-B1: ответ на асинхронный `Job::VerifySampleChecksum`.
                 // Сообщение уже собрано на воркере (mismatch / IO-ошибка),
                 // здесь только показываем toast и держим текст.
@@ -4055,6 +4110,8 @@ impl App {
         self.sample_sections.remove(&image_id);
         self.dump_meta.remove(&image_id);
         self.index_facts.remove(&image_id);
+        self.index_sources.remove(&image_id);
+        self.verified_files.remove(&image_id);
         self.docs.remove(&image_id);
         self.doc_requested.retain(|(img, _)| *img != image_id);
         self.data_names.remove(&image_id);
@@ -4101,6 +4158,8 @@ impl App {
         ids.extend(self.sample_sections.keys().copied());
         ids.extend(self.dump_meta.keys().copied());
         ids.extend(self.index_facts.keys().copied());
+        ids.extend(self.index_sources.keys().copied());
+        ids.extend(self.verified_files.keys().copied());
         ids.extend(self.docs.keys().copied());
         ids.extend(self.doc_requested.iter().map(|&(id, _)| id));
         ids.extend(self.xrefs.keys().copied());
@@ -4959,6 +5018,7 @@ fn job_image(job: &Job) -> Option<u64> {
         Job::Open { .. }
         | Job::AddImage { .. }
         | Job::RemoveImage { .. }
+        | Job::MoveImage { .. }
         | Job::CloseImage { .. }
         | Job::PersistFunctionIndex { .. }
         | Job::ReloadProjectOverlay { .. }
@@ -5001,6 +5061,7 @@ fn msg_image(msg: &Msg) -> Option<u64> {
         | Msg::OpenFailed { .. }
         | Msg::AddedImage { .. }
         | Msg::RemovedImage { .. }
+        | Msg::MovedImage { .. }
         | Msg::ImageClosed { .. }
         | Msg::ProjectOverlayReloaded { .. }
         | Msg::ProjectOverlayFailed { .. }
@@ -5706,6 +5767,7 @@ mod tests {
             entry: None,
             dump_meta: None,
             facts: String::new(),
+            source: None,
         });
         app.handle_msg(Msg::Functions {
             image_id: 1,
@@ -5807,6 +5869,8 @@ mod tests {
             entry: None,
             dump_meta: None,
             facts: "discovery-facts/1:test".into(),
+            source: vect_project::IndexSource::capture(&std::env::current_exe().expect("exe"), &[])
+                .ok(),
         });
         app.handle_msg(Msg::Functions {
             image_id: 1,
@@ -5824,6 +5888,15 @@ mod tests {
     fn a_function_index_without_rdex_facts_is_not_persisted() {
         let mut app = app_with_project_image();
         app.index_facts.remove(&1);
+        assert!(!app.persist_function_index(1));
+    }
+
+    /// RV-D 16: без отпечатка момента анализа индекс не сохраняется —
+    /// отпечаток «сейчас» мог бы описывать уже пересобранный файл.
+    #[test]
+    fn a_function_index_without_the_analysis_stamp_is_not_persisted() {
+        let mut app = app_with_project_image();
+        app.index_sources.remove(&1);
         assert!(!app.persist_function_index(1));
     }
 
@@ -6028,6 +6101,45 @@ mod tests {
         assert!(has_tab(&app), "the sample stays in its project");
         assert!(app.project_open, "an error keeps the hub open");
         assert_eq!(app.toasts.len(), 1, "the step's error is shown by the hub, not as a toast");
+    }
+
+    /// RV-D 14: перенос — один шаг хаба; вкладка закрывается, только если
+    /// образ ушёл из проекта рабочей области.
+    #[test]
+    fn a_hub_move_closes_the_tab_only_when_the_sample_leaves_the_open_project() {
+        let mut app = App::new(|| {});
+        app.phase = Phase::Main;
+        let pid = std::process::id();
+        let cur = std::env::temp_dir().join(format!("vect-ui-hub-mv-cur-{pid}.vectre"));
+        let other = std::env::temp_dir().join(format!("vect-ui-hub-mv-other-{pid}.vectre"));
+        app.handle_msg(opened_project(&cur, BTreeMap::new()));
+        app.view.push_image_ex(project_tab(1, "mine.exe"), true);
+        let has_tab = |app: &App| app.view.images().iter().any(|i| i.image_id == 1);
+
+        app.project_open = true;
+        let into_cur =
+            project_hub::Action::Move { from: other.clone(), image_id: 1, to: cur.clone() };
+        app.project_modal.exec_for_test(vec![(into_cur, false)]);
+        app.drive_hub();
+        let tag = app.project_modal.inflight_tag().expect("the move in flight");
+        let moved =
+            Msg::MovedImage { from: other.clone(), image_id: 1, to: cur.clone(), new_id: 7 };
+        app.handle_tagged(tag, moved);
+        assert!(has_tab(&app), "#1 of another project is not the open tab #1");
+        app.drive_hub();
+
+        app.project_open = true;
+        let out_of_cur =
+            project_hub::Action::Move { from: cur.clone(), image_id: 1, to: other.clone() };
+        app.project_modal.exec_for_test(vec![(out_of_cur, false)]);
+        app.drive_hub();
+        let tag = app.project_modal.inflight_tag().expect("the move in flight");
+        let moved =
+            Msg::MovedImage { from: cur.clone(), image_id: 1, to: other.clone(), new_id: 3 };
+        app.handle_tagged(tag, moved);
+        assert!(!has_tab(&app), "the sample left the open project");
+        app.drive_hub();
+        assert!(!app.project_open, "all steps done — the hub closes");
     }
 
     #[test]

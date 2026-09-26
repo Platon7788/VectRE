@@ -1941,9 +1941,8 @@ pub(crate) fn show_confirm(
                             t(Key::HubConfirmDelete).replace("{name}", &model::project_label(p)),
                         );
                     }
-                    Op::Detach { .. } | Op::Attach { src: Src::Stored { .. }, .. } => {
-                        annotated += 1
-                    }
+                    // Перенос в другой проект аннотации не теряет (RV-D 14).
+                    Op::Detach { .. } => annotated += 1,
                     _ => {}
                 }
             }
