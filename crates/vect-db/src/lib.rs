@@ -422,6 +422,14 @@ pub fn catch_cancelled<T>(f: impl FnOnce() -> T) -> Option<T> {
     salsa::Cancelled::catch(std::panic::AssertUnwindSafe(f)).ok()
 }
 
+/// Ждёт ли запись (патч, seed'ы) снимок `db`: флаг ревизии salsa поднят, и
+/// первый же запрос на этом снимке раскрутится отменой. Не блокирует и не
+/// раскручивает сам.
+pub fn write_pending(db: &Database) -> bool {
+    use salsa::Database as _;
+    catch_cancelled(|| db.unwind_if_revision_cancelled()).is_none()
+}
+
 /// Ошибка открытия. `transparent`: текст — ровно текст `vect_image::ImageError`
 /// («not a usable PE image: …»), как печатал `vectre` до базы; своего
 /// префикса у этого слоя нет — он бы удвоил чужой.

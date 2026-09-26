@@ -58,10 +58,13 @@ fn a_snapshot_computes_what_the_original_has_not_and_the_original_sees_it() {
     assert!(db.take_executed().is_empty());
 }
 
-/// Снимок, переживший `patch` в другом клоне: salsa отменяет его запрос,
-/// `catch_cancelled` отдаёт `None` (или `Some`, если снимок успел раньше —
-/// оба исхода законны). Главное — `patch` завершился, а не завис в
+/// Снимок, переживший `patch` в другом клоне: salsa отменяет его запрос, и
+/// `catch_cancelled` отдаёт `None`; `patch` завершается, а не виснет в
 /// ожидании снимка, и следующий запрос на новой ревизии отвечает.
+///
+/// RV-F2: без «50 мс на вход в запрос» — снимок ждёт сигнала
+/// [`vect_db::write_pending`] (патч поднял флаг ревизии и ждёт снимки) и
+/// только тогда спрашивает: отмена обязательна, а не один из двух исходов.
 #[test]
 fn a_patch_cancels_a_snapshot_mid_query_and_catch_cancelled_says_so() {
     if !std::path::Path::new(NOTEPAD).exists() {
@@ -77,20 +80,16 @@ fn a_patch_cancels_a_snapshot_mid_query_and_catch_cancelled_says_so() {
     };
 
     let snap = db.clone();
+    assert!(!vect_db::write_pending(&snap), "no write yet");
     let reader = std::thread::spawn(move || {
+        while !vect_db::write_pending(&snap) {
+            std::thread::yield_now();
+        }
         vect_db::catch_cancelled(|| vect_db::ssa_census(&snap, img, 2).functions)
     });
-    // Дать снимку войти в запрос, чтобы патч застал его посреди работы.
-    std::thread::sleep(std::time::Duration::from_millis(50));
     vect_db::patch(&mut db, entry, &[byte ^ 0x01]).unwrap();
-
-    match reader.join().expect("cancellation is not a panic") {
-        None => eprintln!("the snapshot was cancelled by the patch"),
-        Some(n) => {
-            eprintln!("the snapshot finished before the patch: {n} functions");
-            assert_eq!(n, functions(&db, img).len());
-        }
-    }
-    // База жива и отвечает на новой ревизии.
+    assert_eq!(reader.join().expect("cancellation is not a panic"), None, "not cancelled");
+    // База жива и отвечает на новой ревизии; флаг опущен.
+    assert!(!vect_db::write_pending(&db));
     assert!(!functions(&db, img).is_empty());
 }
