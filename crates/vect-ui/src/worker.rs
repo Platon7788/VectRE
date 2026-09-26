@@ -1209,17 +1209,23 @@ fn job_zone(job: &Job) -> prof_core::Guard<'static> {
 /// закрытие вкладки прерывает `functions` (и всё, что его ждёт) раскруткой
 /// с `salsa::Cancelled`: memo не пишется, следующий вызов считает заново.
 /// Отмена — не паника: ответ-отказ задания (UI отбросит его по эпохе), без
-/// тоста. Задание без эпохи — как раньше.
+/// тоста. У задания без эпохи флага нет, но отмену salsa оно ловит так же.
 fn run_cancellable(
     jobs: &JobInbox,
     epoch: u64,
     fail: &PanicFallback,
     body: impl FnOnce() -> Msg,
 ) -> Msg {
-    let Some(flag) = jobs.cancel_flag(epoch) else {
-        return body();
+    // Задание без эпохи флага не получает, но отмена salsa (патч в другом
+    // клоне, ожидающая запись) доходит и до него — ловить её надо всегда,
+    // иначе она всплывает тостом «worker panicked» (RV-C 19).
+    let caught = match jobs.cancel_flag(epoch) {
+        Some(flag) => {
+            vect_db::catch_cancelled(|| vect_db::queries::with_discovery_cancel(flag, body))
+        }
+        None => vect_db::catch_cancelled(body),
     };
-    match vect_db::catch_cancelled(|| vect_db::queries::with_discovery_cancel(flag, body)) {
+    match caught {
         Some(msg) => msg,
         None if jobs.is_cancelled(epoch) => {
             tracing::debug!(epoch, "job of a closed tab cancelled");
@@ -3706,6 +3712,20 @@ mod tests {
         assert!(inbox.cancel_flag(5).is_some_and(|f| f.load(Ordering::Relaxed)));
         assert!(inbox.cancel_flag(6).is_some_and(|f| !f.load(Ordering::Relaxed)));
         assert!(inbox.cancel_flag(0).is_none());
+    }
+
+    /// RV-C 19: отмена salsa в задании без эпохи — ответ-отказ «query
+    /// cancelled», а не паника (тост «worker panicked»).
+    #[test]
+    fn a_cancelled_query_in_a_job_without_an_epoch_is_not_a_panic() {
+        let (tx, _rx) = mpsc::channel();
+        let inbox = JobInbox::new(tx);
+        let fail = PanicFallback::Failed { image_id: 1, rva: None };
+        let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            run_cancellable(&inbox, 0, &fail, || vect_db::unwind_cancelled())
+        }));
+        let msg = out.expect("a salsa cancellation escaped the job as a panic");
+        assert!(matches!(&msg, Msg::Failed { err, .. } if err == "query cancelled"));
     }
 
     /// R8: задание закрытой эпохи не строит карт rdex и не разбирает образ —
