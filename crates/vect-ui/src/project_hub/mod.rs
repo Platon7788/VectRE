@@ -703,7 +703,7 @@ pub(crate) fn show(
     if !busy {
         dnd::on_tree(&ctx, &tree_ev, state, current, locale);
         dnd::on_free(&ctx, &free_ev, state, current, locale);
-        dnd::feedback(&ctx, tokens, locale, state, &tree_ev, &free_ev, free_rect);
+        dnd::feedback(&ctx, tokens, locale, state, &tree_ev, &free_ev);
         context_menu(ui, tokens, locale, env, state, current, &mut req);
         keyboard(&ctx, env, state, current, locale);
     }
@@ -2360,6 +2360,16 @@ mod tests {
             let out = hub.drag_to(from, other);
             assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
             let _ = hub.release(other);
+            assert!(hub.ops().is_empty(), "{:?}", hub.ops());
+            // И в пустое место под ними — не цель: ни рамки цели (ни
+            // виджета, ни своей), только отметка «нельзя».
+            let (from, row) = (hub.at("loose.exe"), hub.at("loose.exe"));
+            let empty = row + Vec2::new(0.0, 120.0);
+            let out = hub.drag_to(from, empty);
+            assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
+            assert!(drop_marks(&out, target_color()).is_empty());
+            assert_eq!(drop_marks(&out, denied_color()).len(), 1);
+            let _ = hub.release(empty);
             assert!(hub.ops().is_empty(), "{:?}", hub.ops());
         }
 

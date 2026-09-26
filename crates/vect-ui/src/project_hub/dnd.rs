@@ -134,6 +134,11 @@ impl TreeNodeCtx<Rules<'_>> for TreeRow {
     fn accepts_drop(&self, rules: &Rules<'_>, p: &RowDragPayload, _: DropPosition) -> bool {
         rules.project_takes(p, self.what.project())
     }
+    /// Пустое место под деревом — не проект: цели нет (виджет рисует
+    /// отметку «нельзя» и `NoDrop`, сброса не будет).
+    fn accepts_drop_empty(_: &Rules<'_>, _: &RowDragPayload) -> bool {
+        false
+    }
 }
 
 impl TableRowCtx<Rules<'_>> for FreeRow {
@@ -156,6 +161,11 @@ impl TableRowCtx<Rules<'_>> for FreeRow {
         TableRow::hover_text(self, col)
     }
     fn accepts_drop(&self, rules: &Rules<'_>, p: &RowDragPayload, _: DropPosition) -> bool {
+        rules.free_takes(p)
+    }
+    /// Пустое место под строками свободных — те же свободные: цель, если
+    /// тащат семплы из дерева (рамку пустой зоны рисует виджет).
+    fn accepts_drop_empty(rules: &Rules<'_>, p: &RowDragPayload) -> bool {
         rules.free_takes(p)
     }
 }
@@ -289,10 +299,11 @@ fn hovered_target(
         .then_some(Target::Free)
 }
 
-/// Во время перетаскивания: подпись «N → цель» у указателя, `NoDrop` вне
-/// целей (виджет ставит `Grabbing` и над пустым местом), рамка списка
-/// свободных при сбросе в пустое место под строками — там нет строки,
-/// которую подсветил бы виджет (см. `VECTRE-FEEDBACK.md`, 2026-09-26).
+/// Во время перетаскивания: подпись «N → цель» у указателя и `NoDrop` вне
+/// целей. Пустое место под строками подсвечивает сам виджет
+/// (`accepts_drop_empty`, egui-custom-mods `07a7205`, ответ на
+/// `VECTRE-FEEDBACK.md` 2026-09-26): своя рамка списка поверх неё была бы
+/// второй.
 pub(super) fn feedback(
     ctx: &egui::Context,
     tokens: &Tokens,
@@ -300,7 +311,6 @@ pub(super) fn feedback(
     state: &ProjectModalState,
     tree: &TreeEvents,
     free: &TableEvents,
-    free_rect: Rect,
 ) {
     let Some(drag) = &state.drag else {
         return;
@@ -311,14 +321,6 @@ pub(super) fn feedback(
     let target = hovered_target(ctx, state, tree, free);
     let painter =
         ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("vect_hub_dnd")));
-    if target == Some(Target::Free) && free.drop_hover.is_none() {
-        painter.rect_stroke(
-            free_rect.shrink(1.0),
-            4.0,
-            egui::Stroke::new(1.5, crate::theme::table_theme().drop_target),
-            egui::StrokeKind::Inside,
-        );
-    }
     let n = drag.items.len().to_string();
     let label = match &target {
         Some(Target::Project(p)) => locale
