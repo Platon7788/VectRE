@@ -147,11 +147,13 @@ fn merge_seeds(seeds: Vec<SeedEntry>, pointer: Vec<SeedEntry>) -> Vec<SeedEntry>
 /// пересечение отвергает загрузчик, но множество адресов от слияния не
 /// меняется в любом случае).
 fn exec_ranges(sections: &[Section]) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = sections
-        .iter()
-        .filter(|s| s.executable && s.start < s.end)
-        .map(|s| (s.start, s.end))
-        .collect();
+    merged_ranges(sections.iter().filter(|s| s.executable).map(|s| (s.start, s.end)).collect())
+}
+
+/// Полуинтервалы `[start, end)` по возрастанию, соседние и пересекающиеся
+/// слиты, пустые выброшены: вход [`in_ranges`].
+fn merged_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(start, end)| start < end);
     ranges.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -161,6 +163,13 @@ fn exec_ranges(sections: &[Section]) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// `addr` внутри одного из [`merged_ranges`]: последний диапазон,
+/// начинающийся не позже `addr`, — единственный кандидат.
+fn in_ranges(ranges: &[(u64, u64)], addr: u64) -> bool {
+    let i = ranges.partition_point(|&(start, _)| start <= addr);
+    i.checked_sub(1).is_some_and(|i| addr < ranges[i].1)
 }
 
 /// Секция модуля дампа: `(начало, конец, исполняемая)`.
@@ -756,18 +765,19 @@ impl Image {
             if let Err(e) = crate::relocs::pointer_sites(base, bytes, bits, &mut sites) {
                 out.refused.push(format!("{what}: {e}"));
             }
-            let code: Vec<(u64, u64)> = pe
-                .sections()
-                .iter()
-                .filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0)
-                .map(|s| {
-                    let start = base.saturating_add(u64::from(s.rva));
-                    (start, start.saturating_add(u64::from(s.mapped_size)))
-                })
-                .collect();
-            out.sites.extend(
-                sites.into_iter().filter(|&a| !code.iter().any(|r| (r.0..r.1).contains(&a))),
+            // RV-B (22): слитые диапазоны и двоичный поиск на слот, не обход
+            // всех секций (`NumberOfSections` до 65535, слотов — миллионы).
+            let code = merged_ranges(
+                pe.sections()
+                    .iter()
+                    .filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0)
+                    .map(|s| {
+                        let start = base.saturating_add(u64::from(s.rva));
+                        (start, start.saturating_add(u64::from(s.mapped_size)))
+                    })
+                    .collect(),
             );
+            out.sites.extend(sites.into_iter().filter(|&a| !in_ranges(&code, a)));
         };
         match &self.inner {
             Inner::Pe(pe) => read(self.base(), pe, "image"),
@@ -833,10 +843,7 @@ impl Image {
     }
 
     pub fn is_executable(&self, addr: u64) -> bool {
-        // Последний диапазон, начинающийся не позже `addr`, — единственный
-        // кандидат: диапазоны не пересекаются.
-        let i = self.exec.partition_point(|&(start, _)| start <= addr);
-        i.checked_sub(1).is_some_and(|i| addr < self.exec[i].1)
+        in_ranges(&self.exec, addr)
     }
 }
 
@@ -975,9 +982,27 @@ mod tests {
         assert_eq!(exec, vec![(0x1000, 0x2400), (0x3000, 0x3800), (0x6000, 0x7000)]);
         for addr in (0..0x8000u64).step_by(0x80) {
             let linear = sections.iter().any(|s| s.executable && s.contains(addr));
-            let i = exec.partition_point(|&(s, _)| s <= addr);
-            let fast = i.checked_sub(1).is_some_and(|i| addr < exec[i].1);
-            assert_eq!(fast, linear, "{addr:#x}");
+            assert_eq!(in_ranges(&exec, addr), linear, "{addr:#x}");
+        }
+    }
+
+    /// RV-B (22): фильтр слотов релокаций по коду модуля — слитые
+    /// диапазоны и двоичный поиск; пересекающиеся и вложенные секции
+    /// (враждебная таблица) отвечают как линейный `any`.
+    #[test]
+    fn overlapping_code_ranges_answer_like_a_linear_scan() {
+        let raw = vec![
+            (0x1000, 0x3000),
+            (0x1800, 0x2000),
+            (0x2800, 0x4000),
+            (0x5000, 0x4000),
+            (0x6000, 0x6010),
+        ];
+        let merged = merged_ranges(raw.clone());
+        assert_eq!(merged, vec![(0x1000, 0x4000), (0x6000, 0x6010)]);
+        for addr in (0..0x7000u64).step_by(0x8) {
+            let linear = raw.iter().any(|r: &(u64, u64)| (r.0..r.1).contains(&addr));
+            assert_eq!(in_ranges(&merged, addr), linear, "{addr:#x}");
         }
     }
 

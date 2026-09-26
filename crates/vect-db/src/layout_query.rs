@@ -332,14 +332,11 @@ pub fn rva_refs_near(db: &dyn Db, img: ImageInput, addr: u64) -> Option<&DataRef
     Some(module_rva_refs(db, img, ModuleBase::new(db, base)))
 }
 
-/// База модуля, содержащего `addr`.
+/// База модуля, содержащего `addr` (из содержащих — с наибольшей базой).
+/// Двоичный поиск [`vect_image::Image::module_at`], не обход модулей: зовут
+/// на каждую строку листинга (RV-B, находка 22).
 pub fn module_base_of(image: &vect_image::Image, addr: u64) -> Option<u64> {
-    image
-        .modules()
-        .iter()
-        .filter(|m| m.size > 0 && m.base <= addr && addr - m.base < m.size)
-        .map(|m| m.base)
-        .max()
+    image.module_at(addr).map(|m| m.base)
 }
 
 /// `UNWIND_INFO` x64 — адреса из записей `.pdata` PE (`UnwindInfoAddress`
