@@ -113,6 +113,9 @@ pub(crate) fn recover_cfg_and_insns(
     let mut seen: FxHashSet<u64> = FxHashSet::default();
     // Косвенные переходы: (начало блока, адрес jmp). Таблицу вяжем к этому jmp.
     let mut jmps: Vec<(u64, u64)> = Vec::new();
+    // Инструкции, на которых спуск оборвался по нулевой заливке
+    // (`is_zero_fill`): байтов во втором проходе нет, только адреса.
+    let mut zero_fill: FxHashSet<u64> = FxHashSet::default();
 
     loop {
         while let Some(mut addr) = queue.pop() {
@@ -127,7 +130,7 @@ pub(crate) fn recover_cfg_and_insns(
                 let d = dis.decode_insn(bytes, addr);
                 insns.insert(addr, d);
                 if insns.len().is_multiple_of(STOP_CHECK_EVERY) && stop() {
-                    drop_elsewhere((insns, seen, leaders, tables, queue, jmps));
+                    drop_elsewhere((insns, seen, leaders, tables, queue, jmps, zero_fill));
                     return None;
                 }
                 if image_base.is_none()
@@ -137,7 +140,14 @@ pub(crate) fn recover_cfg_and_insns(
                     image_base = Some(v);
                 }
 
-                if d.flow == Flow::Invalid || is_zero_fill(bytes) {
+                if d.flow == Flow::Invalid {
+                    break;
+                }
+                if is_zero_fill(bytes) {
+                    // Проход 2 режет блок здесь же (RV-B, находка 23): без
+                    // отметки он шёл бы дальше — дугой проваливания на
+                    // лидера за нулями или через чужой код за ними.
+                    zero_fill.insert(addr);
                     break;
                 }
 
@@ -249,7 +259,7 @@ pub(crate) fn recover_cfg_and_insns(
                 break next;
             }
 
-            if insn.flow == Flow::Invalid {
+            if insn.flow == Flow::Invalid || zero_fill.contains(&addr) {
                 break next;
             }
             if let Some(target) = insn.target
@@ -297,7 +307,7 @@ pub(crate) fn recover_cfg_and_insns(
         id_of.insert(start, builder.add_block(start, end));
     }
     if cancelled {
-        drop_elsewhere((insns, seen, leaders, tables, sorted, builder, id_of, edges));
+        drop_elsewhere((insns, seen, leaders, tables, sorted, builder, id_of, edges, zero_fill));
         return None;
     }
 
@@ -307,7 +317,7 @@ pub(crate) fn recover_cfg_and_insns(
         }
     }
 
-    drop((seen, leaders, tables, sorted, id_of));
+    drop((seen, leaders, tables, sorted, id_of, zero_fill));
     Some((builder.build(), insns))
 }
 
@@ -461,6 +471,24 @@ mod tests {
         let done = Instant::now();
         assert!(out.is_none(), "raised at poll {raise_at} of {}", polls.get());
         done - raised.get().expect("stop was raised")
+    }
+
+    /// RV-B (23): блок, оборванный первым проходом на нулевой заливке, и во
+    /// втором кончается на ней: ни дуги проваливания на лидера сразу за
+    /// нулями, ни продолжения через него.
+    #[test]
+    fn a_block_cut_at_zero_fill_has_no_fall_through_in_pass_two() {
+        // jz +2 (→ +4); +2: `00 00` (add [eax], al); +4: ret.
+        let code = Sled(vec![0x74, 0x02, 0x00, 0x00, 0xC3]);
+        let dis = Disassembler::new(32).expect("x86");
+        let cfg = recover_cfg(&code, &dis, BASE, None);
+        let zero = cfg.block_at(BASE + 2).expect("the zero-fill block");
+        let zero = cfg.block(zero);
+        assert_eq!((zero.start, zero.end), (BASE + 2, BASE + 4));
+        assert!(zero.succs.is_empty(), "spurious fall-through: {:?}", zero.succs);
+        let ret = cfg.block_at(BASE + 4).expect("the ret block, reached by the jump");
+        let entry = cfg.block(cfg.entry().expect("entry"));
+        assert!(entry.succs.contains(&ret));
     }
 
     /// Задержка отмены не зависит от того, сколько спуск успел пройти: и в
