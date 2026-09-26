@@ -324,6 +324,11 @@ fuzz-входа с `.text` из NOP — 45,4 с → 164 мс). Внутри rdex
 сдвигаются) и вынужден держать копию в `vect-db` `queries::pdata_start`.
 С функцией в фасаде копия удаляется, правило остаётся одним на обе стороны.
 
+**Закрыто (2026-09-26).** Блок 10 фасада (FACADE3) реэкспортирует
+`pdata_start`/`PdataStart`; копия в `vect-db` удалена, семена `.pdata` идут
+через `rdex::facts::pdata_start` с окном 256 байт (RV-B, вместе с находкой 2:
+RVA — от базы своего модуля, у дампа не от первого модуля).
+
 ## R16. Распаковка эмуляцией — «распакованный образ» (2026-09-24, стратегический)
 
 **Что.** API, который запускает PE из точки входа в эмулируемой среде Windows
@@ -385,6 +390,13 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 `vect-ui` `chunk_build::tests::msvc_rtti_vftables_and_unwind_info_render_as_named_structures`
 — те же ответы после перехода на реэкспорт.
 
+**Статус (2026-09-26, RV-B).** (1) закрыт блоком 10 фасада:
+`relocation_blocks_of_typed`, `RelocationSource`, `RelocationBlock`,
+`IMAGE_REL_BASED_*`. VectRE ещё не перешёл: `relocs::pointer_sites` —
+прежняя копия; переход меняет текст отказов и принимает послабления rdex
+с `LoadNote` — отдельный шаг со сверкой `relocs_test` и листинга. (2)
+закрыт тем же блоком (`recover_types_*`); переход — тоже отдельно.
+
 ## R18. Демангл в фасаде `rdex::facts` (2026-09-25)
 
 **Что.** Реэкспорт `demangle::{any, Demangled, DemangleError}` в
@@ -403,3 +415,39 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 `any`/`Demangled`/`DemangleError`/`Flavor`; `vect_db::demangle` зовёт
 `rdex::facts::any`, `rdex_gap.rs` удалён; исключение ограды под него снято
 (RV-A, 2026-09-26).
+
+## R19. Разбор `UNWIND_INFO` и вид обработчика в фасаде (2026-09-26)
+
+**Что.** Реэкспорт в `rdex::facts` (additive): `pe_exception::{read_unwind_info,
+identify_handler_by_code, HandlerKind}` и то, что называют их сигнатуры.
+
+**Зачем.** `vect-image` `directories::has_handler` читает сам один байт
+`UNWIND_INFO` (`Version | Flags << 3`) и считает «с обработчиком» любую
+первичную запись с `UNW_FLAG_EHANDLER`/`UHANDLER` — в том числе функцию, у
+которой обработчик — голая проверка куки `/GS`. Из-за этого модель
+`noreturn` VectRE не выводит `noreturn` у таких функций (ошибка в
+безопасную сторону, но массовая на `/GS`-коде). С реэкспортом байт уходит,
+а `HandlerKind` отделяет `/GS` от `__try`/`catch`.
+
+**Проверка.** `vect-analysis` `noreturn` тесты и `vect-db` `noreturn_test` —
+те же ответы на `__try`, больше выведенных `noreturn` на `/GS`-only.
+
+## R20. Таблица секций модуля в памяти без копии образа (2026-09-26)
+
+**Что.** Дверь фасада, отдающая таблицу секций модуля, отображённого в
+памяти (`&dyn MemoryTrait` + база): `Vec<MappedSection>` (или срез
+`IMAGE_SECTION_HEADER` с проверками), по образцу `mapped_headers` —
+**без** `PeImage::from_mapped_memory` (он копирует `SizeOfImage`: треть
+гигабайта на msedge.dll).
+
+**Зачем.** `vect-image` `pe::module_section_spans` (листинг дампа режет регион
+модуля по его секциям: `.text` — код, `.rdata`/`.pdata` — данные, даже когда
+права страниц угаданы) сам читает таблицу за опциональным заголовком:
+`mapped_headers` отдаёт `optional_header_rva` и `section_count`, а
+`SizeOfOptionalHeader` и 40-байтовые записи VectRE разбирает своим кодом.
+Сейчас это единственный разбор PE-заголовков на стороне VectRE; с дверью
+он уходит. `MappedSection` уже в фасаде (блок 7).
+
+**Проверка.** `vect-image` `minidump_test::listing_sections_of_a_dump_module_follow_its_section_table`
+и `pe::tests::region_pieces_follow_the_first_section_like_the_linear_search`
+— те же куски.

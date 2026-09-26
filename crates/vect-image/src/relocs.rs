@@ -64,11 +64,12 @@ const BLOCK_HEADER: usize = 8;
 /// длиннее остатка директории — отказ (загрузчик отказывает так же), но то,
 /// что прочитано до него, остаётся в `out`.
 ///
-/// Временная копия обхода rdex (`pe_relocations::relocation_blocks_of`):
-/// его в фасаде `rdex::facts` нет, а ограда `rdex_facade_only` не
-/// пускает путь мимо фасада. Просьба — R17 в
-/// `docs/handoff/2026-09-23-remu64-requests.md`; с ней эта функция
-/// становится вызовом rdex.
+/// Временная копия обхода rdex (`pe_relocations::relocation_blocks_of`).
+/// Просьба R17.1 (`docs/handoff/2026-09-23-remu64-requests.md`) закрыта
+/// блоком 10 фасада: `rdex::facts::relocation_blocks_of_typed` +
+/// `RelocationSource`. Переход ещё не сделан (RV-B сверил покрытие, не
+/// менял поведение): у rdex свои послабления с `LoadNote` и свой текст
+/// отказа — переход сверяется по `relocs_test` и листингу отдельным шагом.
 pub(crate) fn pointer_sites(
     base: u64,
     dir: &[u8],
