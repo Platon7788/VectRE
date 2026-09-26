@@ -9,17 +9,29 @@
 //! каскадом в одной транзакции, а новый образ получает id из монотонного
 //! счётчика `meta.next_image_id` — чужие комментарии, seed'ы и кэш функций
 //! удалённого образа по наследству не переходят.
+//!
+//! **Чтение и запись.** [`Project::open_read`] — только чтение: общий
+//! замок redb, файл не меняется (ни миграции, ни заголовка при закрытии),
+//! старая схема читается как есть. [`Project::open`] — запись: файл старой
+//! схемы сначала копируется в `<файл>.v<N>.bak`, потом мигрирует.
+//!
+//! **Долгое — вне замка.** Пока `Project` жив, файл заперт для всех
+//! остальных (UI, `vectre-mcp`). Хеш образа ([`prepare_image`],
+//! [`IndexCandidate::check_file`]) считается без открытого проекта;
+//! [`Project::add_image`] и [`Project::function_index`] — удобные
+//! сочетания для CLI и тестов, где держать файл некому мешать.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use redb::{
-    Database, ReadableDatabase, ReadableTable, TableDefinition, TableError, WriteTransaction,
+    Database, DatabaseError, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition, TableError, TableHandle, WriteTransaction,
 };
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +74,9 @@ const KEY_SCHEMA: &str = "schema_version";
 const KEY_CREATED: &str = "created";
 /// Следующий id образа. Только растёт: id удалённого образа не переиспользуется.
 const KEY_NEXT_IMAGE_ID: &str = "next_image_id";
+/// Ревизия содержимого: +1 в каждой записи ([`Project::revision`]).
+/// Аддитивный ключ — сборки без него его просто не читают.
+const KEY_REVISION: &str = "revision";
 const KIND_PE: &str = "pe";
 const KIND_MINIDUMP: &str = "minidump";
 const KIND_RENAME: &str = "rename";
@@ -96,6 +111,9 @@ pub enum Error {
     NotAnImage(String),
     #[error("nothing to undo")]
     NothingToUndo,
+    /// Запись в проект, открытый [`Project::open_read`].
+    #[error(".vectre is open read-only")]
+    ReadOnly,
     /// Последняя запись журнала неизвестного вида. Undo её **снял** (иначе
     /// журнал застрял бы на ней навсегда), но ничего не откатил.
     #[error("undo: dropped unrecognised journal entry #{seq} (kind {kind:?}); nothing reverted")]
@@ -113,6 +131,13 @@ impl Error {
             redb::Error::DatabaseAlreadyOpen => Self::Locked("database already open".into()),
             redb::Error::Io(e) => Self::Io(e),
             other => Self::NotAVectre(other.to_string()),
+        }
+    }
+
+    fn locked_at(self, path: &Path) -> Self {
+        match self {
+            Self::Locked(_) => Self::Locked(path.display().to_string()),
+            other => other,
         }
     }
 }
@@ -178,15 +203,29 @@ pub struct FunctionIndex {
     pub facts: String,
 }
 
+/// Версия штампа индекса. 2 — размер/mtime/seed'ы сняты при анализе
+/// ([`IndexSource`]), не при сохранении; записи версии 1 (штамп времени
+/// сохранения) устарели все: файл, пересобранный при открытой вкладке,
+/// получал новый размер/mtime рядом со старым списком.
+const STAMP_VERSION: u32 = 2;
+
 /// Из чего посчитан сохранённый [`FunctionIndex`]: sha256 образа (из
-/// `images`), размер и mtime файла на момент записи, хеш пользовательских
-/// seed'ов. Любое расхождение при чтении — индекс устарел, `Ok(None)`.
+/// `images`), размер и mtime файла **на момент анализа**, хеш
+/// пользовательских seed'ов анализа. Любое расхождение при чтении — индекс
+/// устарел, `Ok(None)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct IndexStamp {
+    #[serde(default)]
+    v: u32,
     sha256: String,
     file_len: u64,
     file_mtime_ns: Option<u128>,
     seeds: String,
+    /// Байты анализа известны как `sha256`: тогда сдвиг размера/mtime
+    /// (копия, touch) решается хешем файла. Иначе сдвиг — сразу устарел:
+    /// файл мог быть пересобран до анализа и возвращён после.
+    #[serde(default)]
+    content_verified: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,11 +234,81 @@ struct StampedIndex {
     index: FunctionIndex,
 }
 
-/// Открытый проект: exclusive lock на файл, пока значение живо.
+/// Размер и mtime файла — дешёвый отпечаток без чтения содержимого.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileMeta {
+    pub len: u64,
+    pub mtime_ns: Option<u128>,
+}
+
+impl FileMeta {
+    /// Отпечаток файла `path` (один `stat`).
+    ///
+    /// # Errors
+    /// Нет файла / нет прав.
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self { len: meta.len(), mtime_ns: mtime_ns(&meta) })
+    }
+}
+
+/// Из чего анализ посчитал список функций (16): снимается **до** чтения
+/// образа — файл, изменённый во время или после анализа, тогда не совпадёт
+/// с этим отпечатком, и индекс честно устареет. Едет от анализа к
+/// [`Project::set_function_index`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSource {
+    file: FileMeta,
+    seeds: String,
+    content: Option<[u8; 32]>,
+}
+
+impl IndexSource {
+    /// Отпечаток файла `path` и seed'ов, с которыми его будут анализировать.
+    ///
+    /// # Errors
+    /// `stat` файла не удался.
+    pub fn capture(path: &Path, seeds: &[u64]) -> std::io::Result<Self> {
+        Ok(Self { file: FileMeta::of(path)?, seeds: seeds_hash(seeds), content: None })
+    }
+
+    /// Вызывающий ручается: байты с отпечатком [`Self::file`] хешируются в
+    /// `sha256` (проверено хешем при том же размере/mtime).
+    #[must_use]
+    pub fn with_content(mut self, sha256: [u8; 32]) -> Self {
+        self.content = Some(sha256);
+        self
+    }
+
+    #[must_use]
+    pub fn file(&self) -> FileMeta {
+        self.file
+    }
+}
+
+enum Db {
+    Write(Database),
+    Read(ReadOnlyDatabase),
+}
+
+/// Что сделала миграция при открытии на запись.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migration {
+    /// Схема файла до миграции.
+    pub from: u64,
+    /// Копия файла до миграции — откат для старой сборки.
+    pub backup: PathBuf,
+}
+
+/// Открытый проект. На запись ([`Project::open`]) — эксклюзивный замок,
+/// на чтение ([`Project::open_read`]) — общий, пока значение живо.
 pub struct Project {
-    db: Database,
+    db: Db,
     /// Каталог `.vectre` — база для относительных путей образов.
     dir: PathBuf,
+    /// Схема файла как лежит (у открытого на запись — всегда текущая).
+    schema: u64,
+    migration: Option<Migration>,
 }
 
 /// Overlay-ключ: VA минус база, если `addr >= image_base`, иначе адрес уже RVA.
@@ -294,14 +403,140 @@ impl Project {
         }
     }
 
-    /// Открыть существующий `.vectre`. Усечённый или чужой файл — ошибка;
-    /// файл держит другой владелец — [`Error::Locked`].
+    /// Открыть существующий `.vectre` на запись. Усечённый или чужой файл —
+    /// ошибка; файл держит другой владелец — [`Error::Locked`].
+    ///
+    /// Файл старой схемы мигрирует — но сначала копируется в
+    /// `<файл>.v<N>.bak` (под общим замком: никто не пишет, пока идёт
+    /// копия), см. [`Self::migration`]. Старая сборка, отказавшаяся от
+    /// файла новой схемы, открывает эту копию.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let db = Database::open(path).map_err(|e| match Error::from_redb(e) {
-            Error::Locked(_) => Error::Locked(path.display().to_string()),
-            other => other,
-        })?;
-        Self::require_schema(db, project_dir(path))
+        let dir = project_dir(path);
+        let mut backup: Option<(u64, PathBuf)> = None;
+        // Схема файла может смениться между копией и открытием на запись
+        // (другой процесс мигрировал его сам) — тогда круг заново.
+        for _ in 0..4 {
+            // Сначала — под общим замком и без единой записи: старую схему
+            // копируем ровно такой, какой нашли (открытие на запись уже
+            // переписало бы заголовок).
+            match ReadOnlyDatabase::open(path) {
+                Ok(ro) => {
+                    let version = schema_of(&ro)?;
+                    check_schema(version)?;
+                    if version != SCHEMA_VERSION && backup.as_ref().is_none_or(|b| b.0 != version) {
+                        backup = Some((version, backup_file(path, version)?));
+                    }
+                }
+                // Не закрыт чисто: открытие на запись восстановит, и снова.
+                Err(DatabaseError::RepairAborted) => {
+                    drop(Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?);
+                    continue;
+                }
+                Err(e) => return Err(Error::from_redb(e).locked_at(path)),
+            }
+            let db = Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?;
+            let version = schema_of(&db)?;
+            check_schema(version)?;
+            if version == SCHEMA_VERSION {
+                return Ok(Self {
+                    db: Db::Write(db),
+                    dir,
+                    schema: SCHEMA_VERSION,
+                    migration: None,
+                });
+            }
+            if let Some((from, bak)) = backup.take_if(|b| b.0 == version) {
+                migrate(&db, version)?;
+                let migration = Some(Migration { from, backup: bak });
+                return Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration });
+            }
+        }
+        Err(Error::NotAVectre(format!("{}: schema kept changing while migrating", path.display())))
+    }
+
+    /// Открыть `.vectre` только на чтение: общий замок (другие читатели не
+    /// мешают, писатель ждёт), файл не меняется — ни миграции, ни записи
+    /// заголовка при закрытии. Старая схема (1–3) читается как есть: её
+    /// сироты (строки удалённых образов) не видны, несштампованный индекс
+    /// функций — `None`. Запись — [`Error::ReadOnly`].
+    ///
+    /// Файл, не закрытый чисто (сбой писателя), сначала восстанавливается
+    /// открытием на запись — без миграции.
+    pub fn open_read(path: &Path) -> Result<Self, Error> {
+        let db = match ReadOnlyDatabase::open(path) {
+            Ok(db) => db,
+            Err(DatabaseError::RepairAborted) => {
+                drop(Database::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?);
+                ReadOnlyDatabase::open(path).map_err(|e| Error::from_redb(e).locked_at(path))?
+            }
+            Err(e) => return Err(Error::from_redb(e).locked_at(path)),
+        };
+        let schema = schema_of(&db)?;
+        check_schema(schema)?;
+        Ok(Self { db: Db::Read(db), dir: project_dir(path), schema, migration: None })
+    }
+
+    /// Миграция, сделанная этим открытием (схема до неё и копия файла).
+    #[must_use]
+    pub fn migration(&self) -> Option<&Migration> {
+        self.migration.as_ref()
+    }
+
+    /// Открыт ли проект только на чтение.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.db, Db::Read(_))
+    }
+
+    /// Ревизия содержимого: растёт с каждой записью через `vect-project`
+    /// (любым процессом). Файл до этого ключа — 0.
+    ///
+    /// # Errors
+    /// Ошибка чтения redb.
+    pub fn revision(&self) -> Result<u64, Error> {
+        let txn = self.read()?;
+        let meta = match txn.open_table(META) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        Ok(meta.get(KEY_REVISION).map_err(Error::from_redb)?.map_or(0, |v| v.value()))
+    }
+
+    fn read(&self) -> Result<ReadTransaction, Error> {
+        match &self.db {
+            Db::Write(db) => db.begin_read(),
+            Db::Read(db) => db.begin_read(),
+        }
+        .map_err(Error::from_redb)
+    }
+
+    /// Транзакция записи; ревизия содержимого поднимается в ней же.
+    fn write(&self) -> Result<WriteTransaction, Error> {
+        let Db::Write(db) = &self.db else {
+            return Err(Error::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(Error::from_redb)?;
+        bump_revision(&txn)?;
+        Ok(txn)
+    }
+
+    /// Живые id образов — только для старой схемы (открытой на чтение):
+    /// там строки удалённых образов остались сиротами, и их надо прятать.
+    fn live_filter(&self, txn: &ReadTransaction) -> Result<Option<BTreeSet<u64>>, Error> {
+        if self.schema >= SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let table = match txn.open_table(IMAGES) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(Some(BTreeSet::new())),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let mut ids = BTreeSet::new();
+        for entry in table.iter().map_err(Error::from_redb)? {
+            ids.insert(entry.map_err(Error::from_redb)?.0.value());
+        }
+        Ok(Some(ids))
     }
 
     fn init_empty(file: std::fs::File, dir: PathBuf) -> Result<Self, Error> {
@@ -322,54 +557,13 @@ impl Project {
         txn.open_table(OPS).map_err(Error::from_redb)?;
         txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
         txn.commit().map_err(Error::from_redb)?;
-        Ok(Self { db, dir })
-    }
-
-    fn require_schema(db: Database, dir: PathBuf) -> Result<Self, Error> {
-        let version = {
-            let txn = db.begin_read().map_err(Error::from_redb)?;
-            let meta = match txn.open_table(META) {
-                Ok(t) => t,
-                Err(TableError::TableDoesNotExist(_)) => {
-                    return Err(Error::NotAVectre("missing meta table".into()));
-                }
-                Err(e) => return Err(Error::from_redb(e)),
-            };
-            meta.get(KEY_SCHEMA)
-                .map_err(Error::from_redb)?
-                .ok_or_else(|| Error::NotAVectre("missing schema_version".into()))?
-                .value()
-        };
-        match version {
-            SCHEMA_VERSION => {}
-            SCHEMA_V3 => Self::migrate_v3_to_v4(&db)?,
-            SCHEMA_V2 => {
-                Self::migrate_v2_to_v3(&db)?;
-                Self::migrate_v3_to_v4(&db)?;
-            }
-            SCHEMA_V1 => {
-                Self::migrate_v1(&db)?;
-                Self::migrate_v2_to_v3(&db)?;
-                Self::migrate_v3_to_v4(&db)?;
-            }
-            other if other > SCHEMA_VERSION => {
-                return Err(Error::NotAVectre(format!(
-                    "schema_version {other} is newer than this VectRE understands \
-                     ({SCHEMA_VERSION}); open it with a newer build"
-                )));
-            }
-            other => {
-                return Err(Error::NotAVectre(format!(
-                    "schema_version {other}, expected {SCHEMA_VERSION}"
-                )));
-            }
-        }
-        Ok(Self { db, dir })
+        Ok(Self { db: Db::Write(db), dir, schema: SCHEMA_VERSION, migration: None })
     }
 
     /// Schema 1 `addr → name`: один образ — ключи `(id, addr)`; 2+ — не гадать.
     fn migrate_v1(db: &Database) -> Result<(), Error> {
         let txn = db.begin_write().map_err(Error::from_redb)?;
+        bump_revision(&txn)?;
         let image_ids = {
             match txn.open_table(IMAGES) {
                 Ok(table) => {
@@ -459,6 +653,7 @@ impl Project {
     /// Schema 2 → 3: additive `function_index` table; CFG/snapshots still not stored.
     fn migrate_v2_to_v3(db: &Database) -> Result<(), Error> {
         let txn = db.begin_write().map_err(Error::from_redb)?;
+        bump_revision(&txn)?;
         txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
         {
             let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
@@ -477,6 +672,7 @@ impl Project {
     /// `user_functions` заводятся явно.
     fn migrate_v3_to_v4(db: &Database) -> Result<(), Error> {
         let txn = db.begin_write().map_err(Error::from_redb)?;
+        bump_revision(&txn)?;
         let live: std::collections::BTreeSet<u64> = {
             let table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
             let mut ids = std::collections::BTreeSet::new();
@@ -515,56 +711,78 @@ impl Project {
         if p.is_absolute() || p.has_root() { p.to_path_buf() } else { self.dir.join(p) }
     }
 
-    /// Записать путь образа и optional PDB. sha256 — хеш байтов файла
-    /// (потоково, файл целиком в память не читается). Путь хранится
-    /// каноническим (см. [`canonical_path`]).
-    ///
-    /// Сетевой путь или устройство здесь не отвергается — это политика
-    /// вызывающего ([`is_share_or_device`]); UI может добавлять образы с
-    /// сетевого диска осознанно.
+    /// Записать путь образа и optional PDB: [`prepare_image`] (хеш файла)
+    /// и [`Self::add_prepared`] подряд. Хеш многогигабайтного дампа — секунды,
+    /// и всё это время проект заперт: тот, кто делит файл с другими (UI,
+    /// MCP), зовёт [`prepare_image`] до открытия проекта.
     pub fn add_image(&self, path: &Path, pdb: Option<&Path>) -> Result<u64, Error> {
-        let shown = path.display().to_string();
-        let canon =
-            canonical_path(path).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
-        let path_s = path_utf8(&canon)?.to_owned();
-        let (sha256, kind) =
-            hash_and_sniff(&canon).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
-        let kind = kind.ok_or_else(|| Error::NotAnImage(shown.clone()))?;
-        let pdb_s = match pdb {
-            Some(p) => {
-                if !p.is_file() {
-                    return Err(Error::MissingPath(p.display().to_string()));
-                }
-                let canon = canonical_path(p)
-                    .map_err(|e| Error::MissingPath(format!("{}: {e}", p.display())))?;
-                Some(path_utf8(&canon)?.to_owned())
-            }
-            None => None,
-        };
+        self.add_prepared(&prepare_image(path, pdb)?)
+    }
 
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
-        let id = {
-            let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
-            let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
-            let stored_next =
-                meta.get(KEY_NEXT_IMAGE_ID).map_err(Error::from_redb)?.map(|v| v.value());
-            // Защита от рассинхрона (ручная правка): не ниже `last + 1`.
-            let after_last = match table.last().map_err(Error::from_redb)? {
-                Some((k, _)) => k
-                    .value()
-                    .checked_add(1)
-                    .ok_or_else(|| Error::NotAVectre("image id overflow".into()))?,
-                None => 1,
-            };
-            let id = stored_next.unwrap_or(1).max(after_last);
-            let next =
-                id.checked_add(1).ok_or_else(|| Error::NotAVectre("image id overflow".into()))?;
-            meta.insert(KEY_NEXT_IMAGE_ID, next).map_err(Error::from_redb)?;
-            table
-                .insert(id, (path_s.as_str(), kind.as_str(), pdb_s.as_deref(), sha256.as_slice()))
-                .map_err(Error::from_redb)?;
-            id
+    /// Записать подготовленный образ ([`prepare_image`]) — одна короткая
+    /// транзакция, без чтения файла образа.
+    pub fn add_prepared(&self, image: &PreparedImage) -> Result<u64, Error> {
+        let txn = self.write()?;
+        let id = insert_image(&txn, &image.path, image.kind, image.pdb.as_deref(), &image.sha256)?;
+        txn.commit().map_err(Error::from_redb)?;
+        Ok(id)
+    }
+
+    /// Всё, что проект знает об образе: запись, имена, комментарии, seed'ы и
+    /// сохранённый индекс функций — для переноса в другой проект
+    /// ([`Self::import_image`]). Журнал undo не переносится: это история
+    /// правок этого проекта. Нет образа — [`Error::MissingPath`].
+    pub fn export_image(&self, image_id: u64) -> Result<ImageBundle, Error> {
+        let record = self
+            .image(image_id)?
+            .ok_or_else(|| Error::MissingPath(format!("image id {image_id}")))?;
+        let index = {
+            let txn = self.read()?;
+            match txn.open_table(FUNCTION_INDEX) {
+                Ok(t) => t.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned()),
+                Err(TableError::TableDoesNotExist(_)) => None,
+                Err(e) => return Err(Error::from_redb(e)),
+            }
         };
+        Ok(ImageBundle {
+            path: path_utf8(&record.path)?.to_owned(),
+            kind: record.kind,
+            pdb: record.pdb.as_deref().map(path_utf8).transpose()?.map(str::to_owned),
+            sha256: record.sha256,
+            names: self.names_of_image(image_id)?,
+            comments: self.comments_of_image(image_id)?,
+            seeds: self.user_functions_of_image(image_id)?,
+            index,
+        })
+    }
+
+    /// Новый образ с аннотациями `bundle` — одна транзакция: либо всё, либо
+    /// ничего. Id — новый (из счётчика этого проекта). Файл образа не
+    /// читается: запись (путь, вид, PDB, sha256) — как в исходном проекте.
+    pub fn import_image(&self, bundle: &ImageBundle) -> Result<u64, Error> {
+        let txn = self.write()?;
+        let id =
+            insert_image(&txn, &bundle.path, bundle.kind, bundle.pdb.as_deref(), &bundle.sha256)?;
+        {
+            let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
+            for (rva, name) in &bundle.names {
+                overlay.insert((id, *rva), name.as_str()).map_err(Error::from_redb)?;
+            }
+            let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
+            for (rva, text) in &bundle.comments {
+                comments.insert((id, *rva), text.as_str()).map_err(Error::from_redb)?;
+            }
+            let mut seeds = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
+            for rva in &bundle.seeds {
+                seeds.insert((id, *rva), 1u8).map_err(Error::from_redb)?;
+            }
+            // Штамп индекса — sha256 записи, размер/mtime файла и seed'ы: всё
+            // это переехало как есть, штамп остаётся верным.
+            if let Some(index) = &bundle.index {
+                let mut table = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
+                table.insert(id, index.as_str()).map_err(Error::from_redb)?;
+            }
+        }
         txn.commit().map_err(Error::from_redb)?;
         Ok(id)
     }
@@ -575,7 +793,7 @@ impl Project {
     ///
     /// Missing `image_id` → [`Error::MissingPath`].
     pub fn remove_image(&self, image_id: u64) -> Result<(), Error> {
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let txn = self.write()?;
         {
             let mut table = match txn.open_table(IMAGES) {
                 Ok(t) => t,
@@ -595,7 +813,7 @@ impl Project {
 
     /// Список образов, как лежит в redb. Потерянный файл на диске не стирает запись.
     pub fn images(&self) -> Result<Vec<ImageRecord>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let txn = self.read()?;
         let table = match txn.open_table(IMAGES) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -622,7 +840,7 @@ impl Project {
 
     /// Одна запись `images`; нет такого id — `Ok(None)`.
     pub fn image(&self, image_id: u64) -> Result<Option<ImageRecord>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        let txn = self.read()?;
         let table = match txn.open_table(IMAGES) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -646,25 +864,30 @@ impl Project {
 
     /// Сохранить индекс функций образа (после discovery / автоанализа).
     ///
-    /// Индекс штампуется тем, из чего посчитан: sha256 образа, размер и
-    /// mtime файла, хеш пользовательских seed'ов. [`Self::function_index`]
-    /// отдаёт его только при совпадении. Нет такого образа — ошибка.
-    pub fn set_function_index(&self, image_id: u64, index: &FunctionIndex) -> Result<(), Error> {
+    /// Штамп — из `source`, снятого **при анализе** ([`IndexSource::capture`]
+    /// до чтения образа), и sha256 записи образа. [`Self::function_index`]
+    /// отдаёт индекс только при совпадении. Файл образа здесь не читается.
+    /// Нет такого образа — ошибка.
+    pub fn set_function_index(
+        &self,
+        image_id: u64,
+        index: &FunctionIndex,
+        source: &IndexSource,
+    ) -> Result<(), Error> {
         let rec = self
             .image(image_id)?
             .ok_or_else(|| Error::MissingPath(format!("image id {image_id}")))?;
-        let meta = std::fs::metadata(&rec.path)
-            .map_err(|e| Error::MissingPath(format!("{}: {e}", rec.path.display())))?;
-        let seeds = self.user_functions_of_image(image_id)?;
         let stamp = IndexStamp {
+            v: STAMP_VERSION,
             sha256: hex(&rec.sha256),
-            file_len: meta.len(),
-            file_mtime_ns: mtime_ns(&meta),
-            seeds: seeds_hash(&seeds),
+            file_len: source.file.len,
+            file_mtime_ns: source.file.mtime_ns,
+            seeds: source.seeds.clone(),
+            content_verified: source.content == Some(rec.sha256),
         };
         let json = serde_json::to_string(&StampedIndex { stamp, index: index.clone() })
             .map_err(|e| Error::NotAVectre(format!("function_index encode: {e}")))?;
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let txn = self.write()?;
         {
             let mut table = txn.open_table(FUNCTION_INDEX).map_err(Error::from_redb)?;
             table.insert(image_id, json.as_str()).map_err(Error::from_redb)?;
@@ -677,45 +900,78 @@ impl Project {
     /// устарел: образ удалён, sha256 образа другой, файл на диске изменился
     /// (размер/mtime другие и хеш не сошёлся), seed'ы пользователя другие,
     /// запись старого формата без штампа.
+    ///
+    /// Сочетание [`Self::function_index_candidate`] →
+    /// [`IndexCandidate::check_file`] → [`Self::confirm_function_index`] под
+    /// одним открытием: хеш файла (если размер/mtime сдвинулись) — под
+    /// замком. Делящие файл с другими зовут эти три шага сами.
     pub fn function_index(&self, image_id: u64) -> Result<Option<FunctionIndex>, Error> {
-        let raw = {
-            let txn = self.db.begin_read().map_err(Error::from_redb)?;
-            let table = match txn.open_table(FUNCTION_INDEX) {
-                Ok(t) => t,
-                Err(TableError::TableDoesNotExist(_)) => return Ok(None),
-                Err(e) => return Err(Error::from_redb(e)),
-            };
-            let Some(guard) = table.get(image_id).map_err(Error::from_redb)? else {
-                return Ok(None);
-            };
-            guard.value().to_owned()
+        let Some(candidate) = self.function_index_candidate(image_id)? else {
+            return Ok(None);
         };
-        // Запись без штампа (schema 3) — не наша, не ошибка.
+        match candidate.check_file() {
+            Some(checked) => self.confirm_function_index(checked),
+            None => Ok(None),
+        }
+    }
+
+    /// Шаг 1 (под замком, дёшево): сохранённый индекс, чей штамп сходится
+    /// с записью образа и текущими seed'ами. Файл образа не читается.
+    pub fn function_index_candidate(&self, image_id: u64) -> Result<Option<IndexCandidate>, Error> {
+        let Some(raw) = self.function_index_raw(image_id)? else {
+            return Ok(None);
+        };
+        // Запись без штампа (schema 3) или со штампом прежней версии — не
+        // наша, не ошибка.
         let Ok(stamped) = serde_json::from_str::<StampedIndex>(&raw) else {
             return Ok(None);
         };
+        if stamped.stamp.v != STAMP_VERSION {
+            return Ok(None);
+        }
         let Some(rec) = self.image(image_id)? else {
             return Ok(None);
         };
-        let stamp = &stamped.stamp;
-        if stamp.sha256 != hex(&rec.sha256) {
+        if stamped.stamp.sha256 != hex(&rec.sha256)
+            || stamped.stamp.seeds != seeds_hash(&self.user_functions_of_image(image_id)?)
+        {
             return Ok(None);
         }
-        if stamp.seeds != seeds_hash(&self.user_functions_of_image(image_id)?) {
+        Ok(Some(IndexCandidate {
+            image_id,
+            path: rec.path,
+            raw,
+            stamp: stamped.stamp,
+            index: stamped.index,
+        }))
+    }
+
+    /// Шаг 3 (под замком, дёшево): запись индекса и seed'ы не сменились с
+    /// шага 1 — индекс годен.
+    pub fn confirm_function_index(
+        &self,
+        checked: CheckedIndex,
+    ) -> Result<Option<FunctionIndex>, Error> {
+        let CheckedIndex(candidate) = checked;
+        let still = self.function_index_raw(candidate.image_id)?.as_deref()
+            == Some(candidate.raw.as_str())
+            && self.image(candidate.image_id)?.is_some()
+            && candidate.stamp.seeds
+                == seeds_hash(&self.user_functions_of_image(candidate.image_id)?);
+        Ok(still.then_some(candidate.index))
+    }
+
+    fn function_index_raw(&self, image_id: u64) -> Result<Option<String>, Error> {
+        let txn = self.read()?;
+        if self.live_filter(&txn)?.is_some_and(|live| !live.contains(&image_id)) {
             return Ok(None);
         }
-        let Ok(meta) = std::fs::metadata(&rec.path) else {
-            return Ok(None);
+        let table = match txn.open_table(FUNCTION_INDEX) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(Error::from_redb(e)),
         };
-        let same_file = meta.len() == stamp.file_len && mtime_ns(&meta) == stamp.file_mtime_ns;
-        if !same_file {
-            // Метаданные сдвинулись (копия, touch) — решает содержимое.
-            match hash_and_sniff(&rec.path) {
-                Ok((sha, _)) if hex(&sha) == stamp.sha256 => {}
-                _ => return Ok(None),
-            }
-        }
-        Ok(Some(stamped.index))
+        Ok(table.get(image_id).map_err(Error::from_redb)?.map(|v| v.value().to_owned()))
     }
 
     /// Пользовательский комментарий строки листинга (B9a). `text.trim()`
@@ -726,7 +982,7 @@ impl Project {
     /// None — снова снять). Формат OPS: `new = ""` — маркер удаления.
     pub fn set_comment(&self, image_id: u64, rva: u64, text: &str) -> Result<(), Error> {
         let text = text.trim();
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let txn = self.write()?;
         {
             let mut comments = txn.open_table(COMMENTS).map_err(Error::from_redb)?;
             let key = (image_id, rva);
@@ -748,35 +1004,17 @@ impl Project {
     /// Все комментарии проекта: `(image_id, rva) → text`. Нет таблицы —
     /// пустая карта (совместимо с проектами до B9a).
     pub fn comments(&self) -> Result<BTreeMap<(u64, u64), String>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
-        let table = match txn.open_table(COMMENTS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
-        let mut out = BTreeMap::new();
-        for entry in table.iter().map_err(Error::from_redb)? {
-            let (k, v) = entry.map_err(Error::from_redb)?;
-            out.insert(k.value(), v.value().to_owned());
-        }
-        Ok(out)
+        self.text_rows(COMMENTS, None)
     }
 
     /// Комментарии одного образа: `rva → text`. Нет записей / нет таблицы —
     /// пустая карта. Читает только диапазон образа.
     pub fn comments_of_image(&self, image_id: u64) -> Result<BTreeMap<u64, String>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
-        let table = match txn.open_table(COMMENTS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
-        let mut out = BTreeMap::new();
-        for entry in table.range(image_range(image_id)).map_err(Error::from_redb)? {
-            let (k, v) = entry.map_err(Error::from_redb)?;
-            out.insert(k.value().1, v.value().to_owned());
-        }
-        Ok(out)
+        Ok(self
+            .text_rows(COMMENTS, Some(image_id))?
+            .into_iter()
+            .map(|((_, rva), t)| (rva, t))
+            .collect())
     }
 
     /// B9b «Make function here» (P в IDA): пометить `rva` образа началом
@@ -799,7 +1037,7 @@ impl Project {
     }
 
     fn set_user_function(&self, image_id: u64, rva: u64, present: bool) -> Result<bool, Error> {
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let txn = self.write()?;
         let changed;
         {
             let mut table = txn.open_table(USER_FUNCTIONS).map_err(Error::from_redb)?;
@@ -834,37 +1072,84 @@ impl Project {
     /// возрастанию `rva`. Нет таблицы — пустая карта (совместимо с
     /// проектами до B9b).
     pub fn user_functions(&self) -> Result<BTreeMap<u64, Vec<u64>>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
-        let table = match txn.open_table(USER_FUNCTIONS) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
         let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for entry in table.iter().map_err(Error::from_redb)? {
-            let (k, _) = entry.map_err(Error::from_redb)?;
-            let (image_id, rva) = k.value();
+        // Ключ кортежный, итерация по возрастанию (image_id, rva): `Vec<rva>`
+        // каждого образа уже отсортирован.
+        for (image_id, rva) in self.seed_rows(None)? {
             out.entry(image_id).or_default().push(rva);
         }
-        // BTreeMap-итерация уже дала (image_id, rva) по возрастанию — ключ
-        // кортежный, сортируется лексикографически. Значит `Vec<rva>`
-        // каждого image_id тоже отсортирован. Отдельного sort не нужно.
         Ok(out)
     }
 
     /// Пользовательские seed-адреса одного образа по возрастанию. Нет
     /// записей — пустой Vec. Читает только диапазон образа.
     pub fn user_functions_of_image(&self, image_id: u64) -> Result<Vec<u64>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        Ok(self.seed_rows(Some(image_id))?.into_iter().map(|(_, rva)| rva).collect())
+    }
+
+    fn seed_rows(&self, image: Option<u64>) -> Result<Vec<(u64, u64)>, Error> {
+        let txn = self.read()?;
+        let live = self.live_filter(&txn)?;
+        if let (Some(live), Some(id)) = (&live, image)
+            && !live.contains(&id)
+        {
+            return Ok(Vec::new());
+        }
         let table = match txn.open_table(USER_FUNCTIONS) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(e) => return Err(Error::from_redb(e)),
         };
+        let range = match image {
+            Some(id) => table.range(image_range(id)),
+            None => table.iter(),
+        }
+        .map_err(Error::from_redb)?;
         let mut out = Vec::new();
-        for entry in table.range(image_range(image_id)).map_err(Error::from_redb)? {
-            let (k, _) = entry.map_err(Error::from_redb)?;
-            out.push(k.value().1);
+        for entry in range {
+            let key = entry.map_err(Error::from_redb)?.0.value();
+            if live.as_ref().is_none_or(|l| l.contains(&key.0)) {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Строки `(image_id, rva) → text` таблицы: все или диапазон образа.
+    /// Старая схема (открыта на чтение): без сирот; schema 1 — overlay
+    /// `addr → name` единственного образа.
+    fn text_rows(
+        &self,
+        def: TableDefinition<(u64, u64), &str>,
+        image: Option<u64>,
+    ) -> Result<BTreeMap<(u64, u64), String>, Error> {
+        let txn = self.read()?;
+        if self.schema == SCHEMA_V1 && def.name() == OVERLAY.name() {
+            return v1_names(&txn, image);
+        }
+        let live = self.live_filter(&txn)?;
+        if let (Some(live), Some(id)) = (&live, image)
+            && !live.contains(&id)
+        {
+            return Ok(BTreeMap::new());
+        }
+        let table = match txn.open_table(def) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(Error::from_redb(e)),
+        };
+        let range = match image {
+            Some(id) => table.range(image_range(id)),
+            None => table.iter(),
+        }
+        .map_err(Error::from_redb)?;
+        let mut out = BTreeMap::new();
+        for entry in range {
+            let (k, v) = entry.map_err(Error::from_redb)?;
+            let key = k.value();
+            if live.as_ref().is_none_or(|l| l.contains(&key.0)) {
+                out.insert(key, v.value().to_owned());
+            }
         }
         Ok(out)
     }
@@ -874,7 +1159,7 @@ impl Project {
     /// undo вернёт прежнее имя).
     pub fn rename_function(&self, image_id: u64, rva: u64, name: &str) -> Result<(), Error> {
         let name = name.trim();
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let txn = self.write()?;
         {
             let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
             let key = (image_id, rva);
@@ -895,40 +1180,25 @@ impl Project {
 
     /// Вся overlay-таблица: `(image_id, rva) → name`. Нет таблицы — пустая карта.
     pub fn names(&self) -> Result<BTreeMap<(u64, u64), String>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
-        let table = match txn.open_table(OVERLAY) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
-        let mut out = BTreeMap::new();
-        for entry in table.iter().map_err(Error::from_redb)? {
-            let (k, v) = entry.map_err(Error::from_redb)?;
-            out.insert(k.value(), v.value().to_owned());
-        }
-        Ok(out)
+        self.text_rows(OVERLAY, None)
     }
 
     /// Overlay одного образа: rva → name. Нет записей / нет таблицы — пустая
     /// карта. Читает только диапазон образа.
     pub fn names_of_image(&self, image_id: u64) -> Result<BTreeMap<u64, String>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
-        let table = match txn.open_table(OVERLAY) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(BTreeMap::new()),
-            Err(e) => return Err(Error::from_redb(e)),
-        };
-        let mut out = BTreeMap::new();
-        for entry in table.range(image_range(image_id)).map_err(Error::from_redb)? {
-            let (k, v) = entry.map_err(Error::from_redb)?;
-            out.insert(k.value().1, v.value().to_owned());
-        }
-        Ok(out)
+        Ok(self
+            .text_rows(OVERLAY, Some(image_id))?
+            .into_iter()
+            .map(|((_, rva), n)| (rva, n))
+            .collect())
     }
 
     /// Имя из overlay, если задано. Нет записи / нет таблицы — None, не `sub_*`.
     pub fn name_of(&self, image_id: u64, rva: u64) -> Result<Option<String>, Error> {
-        let txn = self.db.begin_read().map_err(Error::from_redb)?;
+        if self.schema < SCHEMA_VERSION {
+            return Ok(self.names_of_image(image_id)?.remove(&rva));
+        }
+        let txn = self.read()?;
         let table = match txn.open_table(OVERLAY) {
             Ok(t) => t,
             Err(TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -942,7 +1212,7 @@ impl Project {
     /// Неизвестный вид записи (битый файл) — запись снимается, возвращается
     /// [`Error::UnknownOp`]: журнал не застревает на ней навсегда.
     pub fn undo(&self) -> Result<(), Error> {
-        let txn = self.db.begin_write().map_err(Error::from_redb)?;
+        let txn = self.write()?;
         let unknown;
         {
             let mut ops = match txn.open_table(OPS) {
@@ -1013,6 +1283,278 @@ impl Project {
     }
 }
 
+/// Сколько заявка ожидания ([`WaitNotice`]) считается живой без
+/// обновления: ждущий обновляет её на каждом повторе (каждые
+/// [`WAIT_POLL`]), упавший ждущий перестаёт мешать через это время.
+pub const WAIT_FRESH: Duration = Duration::from_millis(1500);
+/// Сколько короткоживущий участник (MCP, CLI) ждёт занятый `.vectre`:
+/// писатель UI уступает файл по заявке в пределах одного задания, так
+/// что это запас на медленный диск, не на чужие пачки.
+pub const PEER_WAIT: Duration = Duration::from_secs(3);
+/// Пауза между попытками открыть занятый файл в [`open_patiently`].
+pub const WAIT_POLL: Duration = Duration::from_millis(10);
+
+/// Файл заявки «жду `.vectre`» рядом с проектом: `<файл>.wait`.
+#[must_use]
+pub fn wait_marker_path(project: &Path) -> PathBuf {
+    let mut name = project.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    name.push(".wait");
+    project.with_file_name(name)
+}
+
+/// Кросс-процессная заявка (4): «я жду этот `.vectre`». Долгоживущий
+/// писатель (UI) видит её ([`someone_waits`]) и уступает файл — не
+/// забирает его снова сразу после своей пачки, пока заявка свежа. Без
+/// неё короткие окна между пачками писателя почти никогда не совпадали с
+/// паузами повторов ждущего (MCP получал `Locked` под автоанализом).
+///
+/// Снимается при drop (если файл заявки всё ещё наш).
+#[derive(Debug)]
+pub struct WaitNotice {
+    path: PathBuf,
+    token: String,
+}
+
+impl WaitNotice {
+    /// Подать (или перехватить) заявку на `project`.
+    #[must_use]
+    pub fn announce(project: &Path) -> Self {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let notice = Self {
+            path: wait_marker_path(project),
+            token: format!("{}:{nanos}", std::process::id()),
+        };
+        notice.refresh();
+        notice
+    }
+
+    /// Освежить заявку (mtime файла) — ждущий всё ещё здесь.
+    pub fn refresh(&self) {
+        // Не записалась (каталог только на чтение) — просто нет честности,
+        // не ошибка ожидания.
+        let _ = std::fs::write(&self.path, &self.token);
+    }
+}
+
+impl Drop for WaitNotice {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).is_ok_and(|t| t == self.token) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Кто-то ждёт `project` (свежая заявка [`WaitNotice`]). Один `stat`.
+#[must_use]
+pub fn someone_waits(project: &Path) -> bool {
+    std::fs::metadata(wait_marker_path(project))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().map_or(true, |age| age < WAIT_FRESH))
+}
+
+/// Проект, открытый [`open_patiently`], и заявка ожидания, если она
+/// понадобилась: заявка живёт, пока открыт проект, — писатель, уступивший
+/// файл, не хватает его снова, пока мы не закончили.
+pub struct Held {
+    // Порядок полей = порядок drop: сначала файл, потом заявка.
+    project: Project,
+    _notice: Option<WaitNotice>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Project;
+
+    fn deref(&self) -> &Project {
+        &self.project
+    }
+}
+
+/// Открыть `.vectre` (на запись или `read_only`), пока его держит другой
+/// владелец: частые попытки ([`WAIT_POLL`]) и заявка [`WaitNotice`] с
+/// первого `Locked` — не дольше `budget`. Блокирующий.
+///
+/// # Errors
+/// Любая ошибка открытия, кроме `Locked`; `Locked` — если бюджет вышел.
+pub fn open_patiently(path: &Path, read_only: bool, budget: Duration) -> Result<Held, Error> {
+    let open = || if read_only { Project::open_read(path) } else { Project::open(path) };
+    let deadline = std::time::Instant::now() + budget;
+    let mut notice: Option<WaitNotice> = None;
+    loop {
+        match open() {
+            Ok(project) => return Ok(Held { project, _notice: notice }),
+            Err(e) if e.is_locked() && std::time::Instant::now() < deadline => {
+                match &notice {
+                    Some(n) => n.refresh(),
+                    None => notice = Some(WaitNotice::announce(path)),
+                }
+                std::thread::sleep(WAIT_POLL);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Образ, подготовленный к записи в проект: канонический путь, вид, PDB,
+/// sha256 байтов. Готовится **без** открытого проекта ([`prepare_image`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedImage {
+    path: String,
+    kind: ImageKind,
+    pdb: Option<String>,
+    sha256: [u8; 32],
+}
+
+impl PreparedImage {
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ImageKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+}
+
+/// Проверить и захешировать образ для [`Project::add_prepared`]: sha256 —
+/// потоково (файл целиком в память не читается); путь — канонический
+/// (см. [`canonical_path`]). Проект не нужен — звать до его открытия.
+///
+/// Сетевой путь или устройство здесь не отвергается — это политика
+/// вызывающего ([`is_share_or_device`]); UI может добавлять образы с
+/// сетевого диска осознанно.
+///
+/// # Errors
+/// Нет файла, не PE / minidump, путь не UTF-8, нет PDB.
+pub fn prepare_image(path: &Path, pdb: Option<&Path>) -> Result<PreparedImage, Error> {
+    let shown = path.display().to_string();
+    let canon = canonical_path(path).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
+    let path_s = path_utf8(&canon)?.to_owned();
+    let (sha256, kind) =
+        hash_and_sniff(&canon).map_err(|e| Error::MissingPath(format!("{shown}: {e}")))?;
+    let kind = kind.ok_or_else(|| Error::NotAnImage(shown.clone()))?;
+    let pdb = match pdb {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(Error::MissingPath(p.display().to_string()));
+            }
+            let canon = canonical_path(p)
+                .map_err(|e| Error::MissingPath(format!("{}: {e}", p.display())))?;
+            Some(path_utf8(&canon)?.to_owned())
+        }
+        None => None,
+    };
+    Ok(PreparedImage { path: path_s, kind, pdb, sha256 })
+}
+
+/// sha256 файла потоком (буфер 1 МиБ) — без чтения файла в память целиком.
+///
+/// # Errors
+/// Ошибка чтения файла.
+pub fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    hash_and_sniff(path).map(|(sha, _)| sha)
+}
+
+/// Образ со всеми аннотациями проекта ([`Project::export_image`]) — для
+/// переноса в другой проект одной транзакцией ([`Project::import_image`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBundle {
+    path: String,
+    kind: ImageKind,
+    pdb: Option<String>,
+    sha256: [u8; 32],
+    pub names: BTreeMap<u64, String>,
+    pub comments: BTreeMap<u64, String>,
+    pub seeds: Vec<u64>,
+    /// Сохранённый индекс функций со штампом, как лежит.
+    index: Option<String>,
+}
+
+impl ImageBundle {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> ImageKind {
+        self.kind
+    }
+}
+
+/// Кандидат индекса функций (шаг 1 [`Project::function_index`]): штамп
+/// сошёлся с записью образа и seed'ами; осталось сверить файл на диске.
+#[derive(Debug, Clone)]
+pub struct IndexCandidate {
+    image_id: u64,
+    path: PathBuf,
+    raw: String,
+    stamp: IndexStamp,
+    index: FunctionIndex,
+}
+
+/// Кандидат, чей файл на диске совпал со штампом (шаг 2).
+#[derive(Debug, Clone)]
+pub struct CheckedIndex(IndexCandidate);
+
+impl IndexCandidate {
+    /// Шаг 2 — **без** открытого проекта: размер/mtime файла совпали со
+    /// штампом — годен; сдвинулись (копия, touch) — решает хеш содержимого,
+    /// если байты анализа известны ([`IndexSource::with_content`]); иначе
+    /// устарел. `None` — устарел.
+    #[must_use]
+    pub fn check_file(self) -> Option<CheckedIndex> {
+        let meta = FileMeta::of(&self.path).ok()?;
+        let same_file =
+            meta.len == self.stamp.file_len && meta.mtime_ns == self.stamp.file_mtime_ns;
+        if !same_file {
+            if !self.stamp.content_verified {
+                return None;
+            }
+            let sha = hash_file(&self.path).ok()?;
+            if hex(&sha) != self.stamp.sha256 {
+                return None;
+            }
+        }
+        Some(CheckedIndex(self))
+    }
+}
+
+/// Строка `images` + продвинутый `meta.next_image_id` в транзакции `txn`.
+fn insert_image(
+    txn: &WriteTransaction,
+    path: &str,
+    kind: ImageKind,
+    pdb: Option<&str>,
+    sha256: &[u8; 32],
+) -> Result<u64, Error> {
+    let mut table = txn.open_table(IMAGES).map_err(Error::from_redb)?;
+    let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
+    let stored_next = meta.get(KEY_NEXT_IMAGE_ID).map_err(Error::from_redb)?.map(|v| v.value());
+    // Защита от рассинхрона (ручная правка): не ниже `last + 1`.
+    let after_last = match table.last().map_err(Error::from_redb)? {
+        Some((k, _)) => {
+            k.value().checked_add(1).ok_or_else(|| Error::NotAVectre("image id overflow".into()))?
+        }
+        None => 1,
+    };
+    let id = stored_next.unwrap_or(1).max(after_last);
+    let next = id.checked_add(1).ok_or_else(|| Error::NotAVectre("image id overflow".into()))?;
+    meta.insert(KEY_NEXT_IMAGE_ID, next).map_err(Error::from_redb)?;
+    table.insert(id, (path, kind.as_str(), pdb, sha256.as_slice())).map_err(Error::from_redb)?;
+    Ok(id)
+}
+
 /// Все per-image таблицы: строки `image_id` прочь (в той же транзакции).
 fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
     let mut overlay = txn.open_table(OVERLAY).map_err(Error::from_redb)?;
@@ -1028,6 +1570,127 @@ fn cascade_delete(txn: &WriteTransaction, image_id: u64) -> Result<(), Error> {
     let mut ops = txn.open_table(OPS).map_err(Error::from_redb)?;
     ops.retain(|_, (_, id, _, _, _)| id != image_id).map_err(Error::from_redb)?;
     Ok(())
+}
+
+/// Overlay schema 1 (`addr → name`, один образ) в ключах `(id, addr)` —
+/// тем же правилом, что и миграция: образов не один — не гадать.
+fn v1_names(
+    txn: &ReadTransaction,
+    image: Option<u64>,
+) -> Result<BTreeMap<(u64, u64), String>, Error> {
+    let rows: Vec<(u64, String)> = match txn.open_table(OVERLAY_V1) {
+        Ok(table) => {
+            let mut rows = Vec::new();
+            for entry in table.iter().map_err(Error::from_redb)? {
+                let (k, v) = entry.map_err(Error::from_redb)?;
+                rows.push((k.value(), v.value().to_owned()));
+            }
+            rows
+        }
+        Err(TableError::TableDoesNotExist(_)) => Vec::new(),
+        Err(e) => return Err(Error::from_redb(e)),
+    };
+    if rows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ids: Vec<u64> = match txn.open_table(IMAGES) {
+        Ok(table) => {
+            let mut ids = Vec::new();
+            for entry in table.iter().map_err(Error::from_redb)? {
+                ids.push(entry.map_err(Error::from_redb)?.0.value());
+            }
+            ids
+        }
+        Err(TableError::TableDoesNotExist(_)) => Vec::new(),
+        Err(e) => return Err(Error::from_redb(e)),
+    };
+    let [id] = ids.as_slice() else {
+        return Err(Error::NotAVectre(format!(
+            "schema 1 overlay cannot be read: {} images, need exactly one",
+            ids.len()
+        )));
+    };
+    if image.is_some_and(|want| want != *id) {
+        return Ok(BTreeMap::new());
+    }
+    Ok(rows.into_iter().map(|(addr, name)| ((*id, addr), name)).collect())
+}
+
+/// `meta.schema_version` открытой базы (любого вида).
+fn schema_of(db: &impl ReadableDatabase) -> Result<u64, Error> {
+    let txn = db.begin_read().map_err(Error::from_redb)?;
+    let meta = match txn.open_table(META) {
+        Ok(t) => t,
+        Err(TableError::TableDoesNotExist(_)) => {
+            return Err(Error::NotAVectre("missing meta table".into()));
+        }
+        Err(e) => return Err(Error::from_redb(e)),
+    };
+    Ok(meta
+        .get(KEY_SCHEMA)
+        .map_err(Error::from_redb)?
+        .ok_or_else(|| Error::NotAVectre("missing schema_version".into()))?
+        .value())
+}
+
+/// Схема, которую эта сборка умеет читать (1…текущая).
+fn check_schema(version: u64) -> Result<(), Error> {
+    match version {
+        SCHEMA_V1..=SCHEMA_VERSION => Ok(()),
+        other if other > SCHEMA_VERSION => Err(Error::NotAVectre(format!(
+            "schema_version {other} is newer than this VectRE understands \
+             ({SCHEMA_VERSION}); open it with a newer build"
+        ))),
+        other => {
+            Err(Error::NotAVectre(format!("schema_version {other}, expected {SCHEMA_VERSION}")))
+        }
+    }
+}
+
+/// Миграция `version` → текущая схема (каждый шаг — своя транзакция).
+fn migrate(db: &Database, version: u64) -> Result<(), Error> {
+    if version == SCHEMA_V1 {
+        Project::migrate_v1(db)?;
+    }
+    if version <= SCHEMA_V2 {
+        Project::migrate_v2_to_v3(db)?;
+    }
+    if version <= SCHEMA_V3 {
+        Project::migrate_v3_to_v4(db)?;
+    }
+    Ok(())
+}
+
+/// +1 к ревизии содержимого в транзакции записи.
+fn bump_revision(txn: &WriteTransaction) -> Result<(), Error> {
+    let mut meta = txn.open_table(META).map_err(Error::from_redb)?;
+    let now = meta.get(KEY_REVISION).map_err(Error::from_redb)?.map_or(0, |v| v.value());
+    meta.insert(KEY_REVISION, now.wrapping_add(1)).map_err(Error::from_redb)?;
+    Ok(())
+}
+
+/// Копия `.vectre` схемы `version` перед миграцией: `<файл>.v<N>.bak`
+/// (через временный файл — прежняя копия заменяется целиком или никак).
+/// Звать под общим замком ([`ReadOnlyDatabase`]): писатель ждёт, пока
+/// идёт копия. Прежняя копия той же схемы заменяется: файл снова в старой
+/// схеме — значит, его вернули из копии, и откат — это он.
+fn backup_file(path: &Path, version: u64) -> Result<PathBuf, Error> {
+    let bak = backup_path(path, version);
+    let tmp = PathBuf::from(format!("{}.tmp", bak.display()));
+    std::fs::copy(path, &tmp).map_err(Error::Io)?;
+    if let Err(e) = std::fs::rename(&tmp, &bak) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
+    Ok(bak)
+}
+
+/// `<файл>.v<N>.bak` рядом с `.vectre`.
+#[must_use]
+pub fn backup_path(path: &Path, version: u64) -> PathBuf {
+    let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    name.push(format!(".v{version}.bak"));
+    path.with_file_name(name)
 }
 
 /// Каталог `.vectre` — абсолютный, если удаётся.
