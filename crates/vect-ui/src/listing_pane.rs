@@ -115,6 +115,7 @@ pub(crate) fn show(
     src: &DocSource<'_>,
     state: &mut ListingState,
 ) -> PaneOutput {
+    let _prof = prof_core::profile_scope!("ui::listing", category = "ui");
     let events = listing(
         ui,
         listing_id(image_id),

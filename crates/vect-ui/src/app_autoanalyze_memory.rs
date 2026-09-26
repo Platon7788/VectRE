@@ -41,6 +41,13 @@ fn autoanalyze_memory_report() {
         std::env::var("VECTRE_AA_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
     let stop_at: usize =
         std::env::var("VECTRE_AA_N").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    // Цена профайлера на этом пути: `VECTRE_PROF=1` — запись зон (окно
+    // «открыто», история в потоке приёма), плюс `VECTRE_PROF_ALLOC=…` —
+    // учёт памяти (`docs/profiling.md`). Без переменных профайлер не
+    // установлен: зоны стоят одной загрузки флага.
+    let opts = crate::profiling::Options::from_env();
+    let profiling = (opts.record_at_start || opts.alloc.is_some())
+        .then(|| crate::profiling::Profiling::install(opts));
     let m0 = private_mb();
     let t0 = Instant::now();
     let mut app = App::new(|| {});
@@ -96,4 +103,7 @@ fn autoanalyze_memory_report() {
         private_mb() - m0,
         peak - m0
     );
+    if let Some(p) = &profiling {
+        eprintln!("profiler: {}", p.summary());
+    }
 }

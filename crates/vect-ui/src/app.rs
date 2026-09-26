@@ -512,13 +512,19 @@ impl App {
     /// titlebar/resize layer raised this frame.
     #[must_use]
     pub fn ui(&mut self, ui: &mut Ui) -> Option<ChromeAction> {
-        self.poll_worker();
+        {
+            let _prof = prof_core::profile_scope!("app::poll_worker", category = "ui");
+            self.poll_worker();
+        }
         self.poll_dialogs();
         self.flush_settings(false);
         if self.settings_dirty_at.is_some() {
             ui.ctx().request_repaint_after(SETTINGS_SAVE_DEBOUNCE);
         }
-        self.request_missing();
+        {
+            let _prof = prof_core::profile_scope!("app::request_missing", category = "ui");
+            self.request_missing();
+        }
         self.paint_backdrop(ui);
         match self.phase {
             Phase::Splash => {
@@ -614,11 +620,15 @@ impl App {
             }
         }
 
-        match self.nav.selected {
-            NavItem::Workspace => self.analysis_shell(ui),
-            NavItem::Strings => self.show_strings_section(ui, tokens),
-            item => self.nav_placeholder(ui, item),
+        {
+            let _prof = prof_core::profile_scope!("app::section", category = "ui");
+            match self.nav.selected {
+                NavItem::Workspace => self.analysis_shell(ui),
+                NavItem::Strings => self.show_strings_section(ui, tokens),
+                item => self.nav_placeholder(ui, item),
+            }
         }
+        let tool_windows = prof_core::profile_scope!("app::tool_windows", category = "ui");
         self.show_settings(ui, tokens);
         self.show_project(ui, tokens);
         self.show_console(ui, tokens);
@@ -634,6 +644,7 @@ impl App {
         self.show_search(ui, tokens);
         self.show_sample_offer(ui, tokens);
         self.show_rename(ui);
+        drop(tool_windows);
         {
             let ctx = ui.ctx().clone();
             self.toasts.show(&ctx, tokens);

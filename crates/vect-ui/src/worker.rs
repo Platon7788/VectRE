@@ -1139,6 +1139,7 @@ fn run_one(
     while let Some((epoch, job)) = jobs.pop_wait() {
         let fail = panic_fallback(&job);
         let out = Out { tx: msgs.clone(), epoch };
+        let zone = job_zone(&job);
         let msg = match catch_unwind(AssertUnwindSafe(|| {
             crate::panic_hook::catching(|| {
                 run_cancellable(&jobs, epoch, &fail, || {
@@ -1156,15 +1157,48 @@ fn run_one(
                 fail.into_msg(err)
             }
         };
+        drop(zone);
         if out.send(msg).is_err() {
             break;
         }
         wake();
         // BD-11: ответ ушёл — теперь вытеснить L2 слотов, у которых оно
         // назрело и чью базу никто не держит (модуль `slots`).
+        let _upkeep = prof_core::profile_scope!("worker::upkeep", category = "worker");
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| opened.upkeep())) {
             tracing::error!("L2 upkeep panicked: {}", crate::panic_hook::payload_as_str(&*payload));
         }
+    }
+}
+
+/// Зона профайлера на задание пула — по виду задания, чтобы статистика и
+/// «найти зону» делили автоанализ, клики, чанки листинга и поиск.
+/// Выключенная запись — одна загрузка флага на задание.
+fn job_zone(job: &Job) -> prof_core::Guard<'static> {
+    use prof_core::profile_scope as zone;
+    match job {
+        Job::Open { .. } => zone!("job::open", category = "job"),
+        Job::AddImage { .. } => zone!("job::add_image", category = "job"),
+        Job::RemoveImage { .. } => zone!("job::remove_image", category = "job"),
+        Job::CloseImage { .. } => zone!("job::close_image", category = "job"),
+        Job::ProbeSample { .. } => zone!("job::probe_sample", category = "job"),
+        Job::LoadFunctions { .. } => zone!("job::load_functions", category = "job"),
+        Job::PersistFunctionIndex { .. } => zone!("job::persist_index", category = "job"),
+        Job::ReloadProjectOverlay { .. } => zone!("job::reload_overlay", category = "job"),
+        Job::ProjectFile { .. } => zone!("job::project_file", category = "job"),
+        Job::PeekProjectImages { .. } => zone!("job::peek_project", category = "job"),
+        Job::Snapshot { light: true, .. } => zone!("job::snapshot_light", category = "job"),
+        Job::Snapshot { .. } => zone!("job::snapshot", category = "job"),
+        Job::Search { .. } => zone!("job::search", category = "job"),
+        Job::LoadCatalog { .. } => zone!("job::load_catalog", category = "job"),
+        Job::LoadStrings { .. } => zone!("job::load_strings", category = "job"),
+        Job::DataNames { .. } => zone!("job::data_names", category = "job"),
+        Job::RenameFunction { .. } => zone!("job::rename", category = "job"),
+        Job::SetComment { .. } => zone!("job::comment", category = "job"),
+        Job::MakeFunction { .. } => zone!("job::make_function", category = "job"),
+        Job::ListingChunk { .. } => zone!("job::listing_chunk", category = "job"),
+        Job::Xrefs { .. } => zone!("job::xrefs", category = "job"),
+        Job::VerifySampleChecksum { .. } => zone!("job::verify_checksum", category = "job"),
     }
 }
 
@@ -2194,6 +2228,7 @@ fn build_chunk(
     names: &BTreeMap<u64, String>,
     comments: &BTreeMap<u64, String>,
 ) -> (Vec<Line>, Vec<ChunkArrow>) {
+    let _prof = prof_core::profile_scope!("worker::build_chunk", "{:#x}", key);
     let parsed = slot.img.parsed(&slot.db);
     let sections = slot_sections(slot);
     let Some((start, end)) = ListingDoc::range_of_chunk(sections, key) else {
@@ -3122,6 +3157,7 @@ fn snapshot_of<F>(
 where
     F: FnMut(AnalysisPhase, Option<f32>, String),
 {
+    let _prof = prof_core::profile_scope!("worker::snapshot_of", "{:#x}", addr);
     let f = Function::new(&slot.db, addr);
     if light {
         // Автоанализ — прогрев L1 (CFG функции в базе), а не снимок для

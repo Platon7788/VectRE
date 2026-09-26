@@ -204,6 +204,7 @@ fn block_title(block: &CfgBlock, entry_start: Option<u64>) -> String {
 /// нарисует их отдельным каналом.
 #[must_use]
 pub fn cfg_graph(snap: &FunctionSnapshot, bits: u32) -> Graph<u64> {
+    let _prof = prof_core::profile_scope!("ui::cfg_graph", category = "ui");
     let mut g = Graph::<u64>::new();
     if snap.cfg.is_empty() {
         return g;
