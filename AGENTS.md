@@ -26,7 +26,11 @@ for the architecture.
   installed); `cargo xtask gates` = every heavy gate in release, after a
   warning if `../remu64` is behind or dirty (it never pulls). Both print
   a pass/fail table; step names narrow a run
-  (`cargo xtask gates corpus_gate`). The `cargo xtask` alias lives in the
+  (`cargo xtask gates corpus_gate`). `cargo xtask measure` runs the
+  `#[ignore]` measurement files (tables, no thresholds) in release. A new
+  file under any excluded crate's `tests/` must be added to one of the
+  three lists in `xtask/src/checks.rs` — an xtask test fails otherwise.
+  The `cargo xtask` alias lives in the
   untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
 ## Layout

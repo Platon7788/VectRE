@@ -21,13 +21,14 @@ fn main() -> anyhow::Result<()> {
         Some("fuzz") => fuzz(&args[1..]),
         Some("check") => checks::check(&args[1..]),
         Some("gates") => checks::gates(&args[1..]),
+        Some("measure") => checks::measure(&args[1..]),
         Some("corpus") => corpus::corpus(&args[1..]),
         Some("traps") => traps::traps(&args[1..]),
         Some("compare-ghidra") => ghidra::compare_ghidra(&args[1..]),
         Some("functions-audit") => functions_audit::functions_audit(&args[1..]),
         other => {
             eprintln!(
-                "usage: cargo xtask <check [<step>...] | gates [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | functions-audit <exe>>\n  (got: {other:?})"
+                "usage: cargo xtask <check [<step>...] | gates [<step>...] | measure [<step>...] | fuzz [image_open|minidump_open] [<secs>] | corpus [--rebuild] [--only <name>] | traps [--rebuild] | compare-ghidra <exe> [--ghidra <dir>] [--pdb <file>] [--json <file>] [--out <dir>] [--limit <n>] [--c] [--all] | functions-audit <exe>>\n  (got: {other:?})"
             );
             std::process::exit(2);
         }

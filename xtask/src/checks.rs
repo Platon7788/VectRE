@@ -66,9 +66,13 @@ const CHECK: &[Step] = &[
             "--test",
             "census_patch_test",
             "--test",
+            "data_refs_test",
+            "--test",
             "decomp_query_test",
             "--test",
             "discovery_cancel_test",
+            "--test",
+            "facts_query_test",
             "--test",
             "find_test",
             "--test",
@@ -78,15 +82,23 @@ const CHECK: &[Step] = &[
             "--test",
             "listing_test",
             "--test",
+            "noreturn_test",
+            "--test",
             "open_path_test",
             "--test",
             "oracle_test",
+            "--test",
+            "out_of_ssa_regress",
             "--test",
             "pages_test",
             "--test",
             "patch_test",
             "--test",
             "queries_test",
+            "--test",
+            "rdex_cancel_test",
+            "--test",
+            "search_logic_test",
             "--test",
             "search_name_test",
             "--test",
@@ -196,6 +208,43 @@ const GATES: &[Step] = &[
     step("ssa_census_test", &["test", "-p", "vect-cli", "--release", "--test", "ssa_census_test"]),
 ];
 
+/// Замеры, не ворота: файлы, где каждый тест `#[ignore]` и только печатает
+/// таблицу (сверок с порогом нет). В `check`/`gates` их не гонять — там они
+/// были бы пустым «0 passed, N ignored»; `cargo xtask measure <имя>`
+/// запускает их явно, в release, с `--ignored --nocapture`.
+const MEASURE: &[Step] = &[
+    // R7 стадия 0: карта функций rdex против наших семян и PDB.
+    step(
+        "function_map_parity",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "function_map_parity",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+    // DQ-1/DQ-20: строки и копии напечатанного C на lua.
+    step(
+        "out_of_ssa_metrics",
+        &[
+            "test",
+            "-p",
+            "vect-db",
+            "--release",
+            "--test",
+            "out_of_ssa_metrics",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ],
+    ),
+];
+
 pub fn check(args: &[String]) -> anyhow::Result<()> {
     run("check", CHECK, args)
 }
@@ -203,6 +252,10 @@ pub fn check(args: &[String]) -> anyhow::Result<()> {
 pub fn gates(args: &[String]) -> anyhow::Result<()> {
     remu64_status(&repo_root());
     run("gates", GATES, args)
+}
+
+pub fn measure(args: &[String]) -> anyhow::Result<()> {
+    run("measure", MEASURE, args)
 }
 
 /// Оракулы сверяются с живым `../remu64`: отставшая или грязная копия даёт
@@ -318,4 +371,136 @@ fn has_subcommand(cargo: &str, sub: &str) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ограда списков (RV-A): каждый тест-таргет каждого крейта (`tests/*.rs`,
+    //! `tests/*/main.rs`) гоняется хоть одним шагом `check`/`gates` или
+    //! назван замером в [`MEASURE`]. Раньше списки `--test` вели руками, и
+    //! шесть файлов `vect-db` не ходили нигде.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{CHECK, GATES, MEASURE, Step};
+    use crate::corpus::repo_root;
+
+    /// Крейт → его тест-таргеты, по файлам в `tests/`.
+    fn test_targets() -> BTreeMap<String, BTreeSet<String>> {
+        let root = repo_root();
+        let mut dirs: Vec<_> = std::fs::read_dir(root.join("crates"))
+            .expect("crates/")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("Cargo.toml").is_file())
+            .collect();
+        dirs.push(root.join("xtask"));
+        let mut out = BTreeMap::new();
+        for dir in dirs {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+            assert!(
+                manifest.contains(&format!("name = \"{name}\"")),
+                "{}: package name differs from the directory",
+                dir.display()
+            );
+            assert!(
+                !manifest.contains("[[test]]") && !manifest.contains("autotests"),
+                "{name}: explicit test targets — teach this guard about them"
+            );
+            let mut targets = BTreeSet::new();
+            if let Ok(entries) = std::fs::read_dir(dir.join("tests")) {
+                for p in entries.flatten().map(|e| e.path()) {
+                    let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+                    if p.extension().is_some_and(|e| e == "rs")
+                        || (p.is_dir() && p.join("main.rs").is_file())
+                    {
+                        targets.insert(stem);
+                    }
+                }
+            }
+            out.insert(name, targets);
+        }
+        out
+    }
+
+    /// `(крейт, таргет)` каждого `-p <крейт> … --test <таргет>` шага.
+    fn named(steps: &[Step]) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        for s in steps {
+            let krate = s.args.windows(2).find(|w| w[0] == "-p").map(|w| w[1]);
+            for w in s.args.windows(2).filter(|w| w[0] == "--test") {
+                let krate = krate.unwrap_or_else(|| panic!("{}: --test without -p", s.name));
+                out.insert((krate.to_owned(), w[1].to_owned()));
+            }
+        }
+        out
+    }
+
+    /// Крейты, чьи тесты целиком идут в `cargo test --workspace` шага `tests`.
+    fn whole_crates(targets: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+        let ws = CHECK
+            .iter()
+            .find(|s| s.args.first() == Some(&"test") && s.args.contains(&"--workspace"))
+            .expect("the workspace test step");
+        let excluded: BTreeSet<&str> =
+            ws.args.windows(2).filter(|w| w[0] == "--exclude").map(|w| w[1]).collect();
+        targets.keys().filter(|k| !excluded.contains(k.as_str())).cloned().collect()
+    }
+
+    #[test]
+    fn every_test_target_is_in_some_list() {
+        let targets = test_targets();
+        assert!(targets.len() > 10, "found only {} crates", targets.len());
+        let whole = whole_crates(&targets);
+        let mut listed = named(CHECK);
+        listed.extend(named(GATES));
+        let measured = named(MEASURE);
+        let mut missing = Vec::new();
+        for (krate, files) in &targets {
+            if whole.contains(krate) {
+                continue;
+            }
+            for t in files {
+                let key = (krate.clone(), t.clone());
+                if !listed.contains(&key) && !measured.contains(&key) {
+                    missing.push(format!("{krate}: tests/{t}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "test targets in no `check`/`gates` step and not a MEASURE entry \
+             (xtask/src/checks.rs):\n  {}",
+            missing.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn every_listed_test_target_exists() {
+        let targets = test_targets();
+        let mut all = named(CHECK);
+        all.extend(named(GATES));
+        all.extend(named(MEASURE));
+        let stale: Vec<String> = all
+            .iter()
+            .filter(|(k, t)| !targets.get(k).is_some_and(|ts| ts.contains(t)))
+            .map(|(k, t)| format!("{k}: {t}"))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "listed test targets that do not exist:\n  {}",
+            stale.join("\n  ")
+        );
+    }
+
+    /// Замер не прячет ворота: в [`MEASURE`] только то, чего нет в `check`
+    /// и `gates`, и шаги с одним именем не повторяются между командами.
+    #[test]
+    fn measurements_are_not_also_gates() {
+        let mut listed = named(CHECK);
+        listed.extend(named(GATES));
+        let both: Vec<_> = named(MEASURE).intersection(&listed).cloned().collect();
+        assert!(both.is_empty(), "both measured and gated: {both:?}");
+    }
 }
