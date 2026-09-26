@@ -248,18 +248,32 @@ pub fn summarize(
     limit: Option<u64>,
     exits: &dyn CallExits,
 ) -> ExitSummary {
-    let Some((cfg, insns)) = recover_cfg_and_insns(code, dis, entry, limit, exits, &|| false)
-    else {
-        return ExitSummary::default();
-    };
-    summary_of(code, &cfg, exits, &mut |block, visit| {
+    summarize_until(code, dis, entry, limit, exits, &|| false)
+        .expect("a stop that never fires cannot stop the descent")
+}
+
+/// [`summarize`], которое можно прервать (RV-C 7): `stop` опрашивается
+/// спуском по CFG (раз в тысячи инструкций, как у
+/// [`crate::recover_cfg_until`]); `true` — `None`, сводки нет. Частичной
+/// сводки не бывает: остановленный спуск не даёт графа вовсе, а «пустая»
+/// сводка значила бы «возвращается».
+pub fn summarize_until(
+    code: &dyn CodeSource,
+    dis: &Disassembler,
+    entry: u64,
+    limit: Option<u64>,
+    exits: &dyn CallExits,
+    stop: &dyn Fn() -> bool,
+) -> Option<ExitSummary> {
+    let (cfg, insns) = recover_cfg_and_insns(code, dis, entry, limit, exits, stop)?;
+    Some(summary_of(code, &cfg, exits, &mut |block, visit| {
         let mut addr = block.start;
         while addr < block.end {
             let Some(d) = insns.get(&addr) else { break };
             visit(d);
             addr = d.next_addr();
         }
-    })
+    }))
 }
 
 /// Обход инструкций одного блока: `(блок, посетитель)`.
@@ -389,12 +403,35 @@ pub struct SummaryOf<'a> {
 /// больше раза, так что обход конечен и линеен по сумме сводок, умноженной
 /// на число смен у вызываемых.
 pub fn solve_noreturn(functions: &[SummaryOf<'_>]) -> Vec<u64> {
+    solve_noreturn_until(functions, &|| false).expect("a stop that never fires cannot stop")
+}
+
+/// Сколько шагов неподвижной точки (узлов при сборке графа, снятий с
+/// рабочего списка) между опросами `stop` в [`solve_noreturn_until`].
+const SOLVE_STOP_EVERY: usize = 4096;
+
+/// [`solve_noreturn`], которое можно прервать (RV-C 7): `stop`
+/// опрашивается раз в [`SOLVE_STOP_EVERY`] шагов; `true` — `None`, ответа
+/// нет. Недосчитанная точка — не ответ: у наименьшей точки «возвращается»
+/// все, до кого волна не дошла, числились бы `noreturn`.
+pub fn solve_noreturn_until(
+    functions: &[SummaryOf<'_>],
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<u64>> {
+    let mut steps = 0usize;
+    let mut stopped = || {
+        steps += 1;
+        steps.is_multiple_of(SOLVE_STOP_EVERY) && stop()
+    };
     let index: FxHashMap<u64, u32> =
         functions.iter().enumerate().map(|(i, f)| (f.entry, i as u32)).collect();
     let n = functions.len();
     let mut returns = vec![false; n];
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (i, f) in functions.iter().enumerate() {
+        if stopped() {
+            return None;
+        }
         let mut eh = f.handler || f.summary.seh_frame;
         let mut callees: Vec<u32> =
             f.summary.callees().iter().filter_map(|t| index.get(t).copied()).collect();
@@ -411,6 +448,9 @@ pub fn solve_noreturn(functions: &[SummaryOf<'_>]) -> Vec<u64> {
     let mut work: Vec<u32> = (0..n as u32).rev().collect();
     let mut queued = vec![true; n];
     while let Some(i) = work.pop() {
+        if stopped() {
+            return None;
+        }
         queued[i as usize] = false;
         if returns[i as usize] {
             continue;
@@ -429,5 +469,5 @@ pub fn solve_noreturn(functions: &[SummaryOf<'_>]) -> Vec<u64> {
         functions.iter().zip(&returns).filter(|(_, r)| !**r).map(|(f, _)| f.entry).collect();
     out.sort_unstable();
     out.dedup();
-    out
+    Some(out)
 }

@@ -63,8 +63,9 @@ const STOP_CHECK_EVERY: usize = 4096;
 /// [`recover_cfg`], которое можно прервать: `stop` опрашивается каждые
 /// [`STOP_CHECK_EVERY`] декодированных инструкций, `true` — `None`, графа
 /// нет. Для обнаружения функций (UI-C-14): отмена не ждёт конца обхода
-/// одной огромной функции.
-pub(crate) fn recover_cfg_until(
+/// одной огромной функции; для запроса `cfg` базы (RV-C 7) — отмена
+/// задания не ждёт спуска по функции в миллионы инструкций.
+pub fn recover_cfg_until(
     code: &dyn CodeSource,
     dis: &Disassembler,
     entry: u64,

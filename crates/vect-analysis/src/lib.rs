@@ -66,7 +66,7 @@ mod purge;
 mod ssa_build;
 mod ssa_metrics;
 
-pub use cfg_recovery::{recover_cfg, recover_cfg_with};
+pub use cfg_recovery::{recover_cfg, recover_cfg_until, recover_cfg_with};
 pub use code_source::CodeSource;
 pub use discovery::{
     DiscoveryCancelled, DiscoveryProgress, clamp_overlapping_bounds, clear_cancel, clear_progress,
@@ -77,7 +77,7 @@ pub use discovery::{
 pub use lift_function::{LiftedFunc, Refusal, lift_function};
 pub use noreturn::{
     AllReturn, CallExits, ExitSummary, NoReturnTargets, SummaryOf, direct_callee, exit_summary,
-    is_noreturn_import, slot_of, solve_noreturn, summarize,
+    is_noreturn_import, slot_of, solve_noreturn, solve_noreturn_until, summarize, summarize_until,
 };
 pub use passes::{eliminate_dead, fold_conditions, propagate_copies, run_passes};
 pub use purge::stack_purge;

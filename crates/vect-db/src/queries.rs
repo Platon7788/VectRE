@@ -22,8 +22,8 @@ use vect_analysis::oracle2::ImageMap;
 use vect_analysis::{
     CallExits, ExitSummary, LiftedFunc, NoReturnTargets, SsaBuildError, SummaryOf,
     build_ssa_with_purges, direct_callee, discover_functions_cancellable, is_noreturn_import,
-    lift_function, recover_cfg_with, run_passes, slot_of, solve_noreturn, stack_purge as purge_of,
-    summarize,
+    lift_function, recover_cfg_until, run_passes, slot_of, solve_noreturn_until,
+    stack_purge as purge_of, summarize_until,
 };
 use vect_disasm::{Disassembler, Flow, Insn};
 use vect_ir::{Cfg, OpCode, Space, SsaFunc};
@@ -238,6 +238,10 @@ fn limit_of(db: &dyn Db, img: ImageInput, entry: u64) -> Option<u64> {
 /// инструкцию. Зависимость межпроцедурная, но узкая: CFG читает
 /// [`is_noreturn`] только своих прямых вызываемых, и смена факта у чужой
 /// функции его не пересчитывает.
+///
+/// Вход и спуск опрашивают пробу базы ([`Db::rdex_cancel`], RV-C 7): функция в
+/// миллионы инструкций не держит отмену задания секунды; сработала —
+/// раскрутка с `salsa::Cancelled`, memo нет.
 #[salsa::tracked(returns(ref))]
 pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     let _prof = prof_core::profile_scope!("db::cfg", "{:#x}", f.entry(db));
@@ -245,7 +249,11 @@ pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
     let limit = limit_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
     let exits = DbExits { db, img, slots: noreturn_slots(db, img) };
-    recover_cfg_with(&PageSource::new(db, img), &dis, entry, limit, &exits)
+    let cancel = crate::cancel::poll(db);
+    recover_cfg_until(&PageSource::new(db, img), &dis, entry, limit, &exits, &|| {
+        cancel.is_cancelled()
+    })
+    .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 
 /// Адреса вызовов, на которых [`cfg`] функции `f` кончил блок, потому что
@@ -326,11 +334,20 @@ pub fn noreturn_slots(db: &dyn Db, img: ImageInput) -> Vec<u64> {
 /// [`noreturn_functions`] — на дампе в сотни тысяч функций мемо каждой
 /// стоило бы памяти, а пересчёт их всех на патче — того же прохода, что уже
 /// делает обнаружение.
-fn exit_summary_of(db: &dyn Db, img: ImageInput, entry: u64, slots: &[u64]) -> ExitSummary {
+///
+/// `stop` сработал посреди спуска — отмена запроса ([`crate::cancel::unwind`]).
+fn exit_summary_of(
+    db: &dyn Db,
+    img: ImageInput,
+    entry: u64,
+    slots: &[u64],
+    stop: &dyn Fn() -> bool,
+) -> ExitSummary {
     let limit = limit_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
     let exits = NoReturnTargets { functions: &[], slots };
-    summarize(&PageSource::new(db, img), &dis, entry, limit, &exits)
+    summarize_until(&PageSource::new(db, img), &dis, entry, limit, &exits, stop)
+        .unwrap_or_else(|| crate::cancel::unwind(db))
 }
 
 /// Диапазоны `.pdata` функций с обработчиком исключений
@@ -371,10 +388,19 @@ pub fn handler_ranges(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
 /// ставящая кадр SEH x86 (`fs:[0]` своё или помощника-пролога, которого
 /// зовёт), возвращается всегда: `catch`/`__except` возвращают управление
 /// мимо дуг CFG.
+///
+/// **Отмена (RV-C 7).** Сводки всех функций и точка на дампе в 3·10^5
+/// функций — минута. Проба базы ([`Db::rdex_cancel`]: флаг задания потока,
+/// локальная отмена salsa, ожидающая запись) опрашивается между сводками,
+/// спуском внутри сводки и шагами точки; сработала — раскрутка с
+/// `salsa::Cancelled`, memo нет. Вернуть недосчитанное нельзя: пустой ответ
+/// значит «все возвращаются» и запомнился бы как окончательный.
 #[salsa::tracked(returns(ref))]
 pub fn noreturn_functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
     let _prof = prof_core::profile_scope!("db::noreturn_functions", category = "db");
     let found = functions(db, img);
+    let cancel = db.rdex_cancel();
+    let stop = || cancel.is_cancelled();
     let slots = noreturn_slots(db, img);
     let ranges = handler_ranges(db, img);
     let has_handler = |entry: u64| {
@@ -391,14 +417,21 @@ pub fn noreturn_functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
         .filter(|b| b.parent.is_some() && found.binary_search(&b.start).is_err())
         .map(|b| b.start);
     let nodes: Vec<u64> = found.iter().copied().chain(fragments).collect();
-    let summaries: Vec<ExitSummary> =
-        nodes.iter().map(|&e| exit_summary_of(db, img, e, slots)).collect();
+    let summaries: Vec<ExitSummary> = nodes
+        .iter()
+        .map(|&e| {
+            if stop() {
+                crate::cancel::unwind(db);
+            }
+            exit_summary_of(db, img, e, slots, &stop)
+        })
+        .collect();
     let items: Vec<SummaryOf<'_>> = nodes
         .iter()
         .zip(&summaries)
         .map(|(&entry, summary)| SummaryOf { entry, summary, handler: has_handler(entry) })
         .collect();
-    let mut out = solve_noreturn(&items);
+    let mut out = solve_noreturn_until(&items, &stop).unwrap_or_else(|| crate::cancel::unwind(db));
     out.retain(|e| found.binary_search(e).is_ok());
     out
 }
@@ -415,10 +448,13 @@ pub fn is_noreturn<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> b
 ///
 /// Слой L2 (BD-11, `working_set`): `lru = 0` — вытеснение спит, пока хост
 /// не включит рабочий набор ([`crate::Database::set_decomp_working_set`]).
+///
+/// На входе опрашивает пробу отмены базы (`cancel::poll`, RV-C 7).
 #[salsa::tracked(returns(ref), lru = 0)]
 pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
     let _prof = prof_core::profile_scope!("db::vir_low", "{:#x}", f.entry(db));
     db.note_l2();
+    crate::cancel::poll(db);
     let bits = img.parsed(db).bits();
     let dis = disassembler(bits);
     lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits))

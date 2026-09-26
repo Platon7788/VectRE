@@ -5,7 +5,8 @@ use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::*;
 use vect_analysis::{
     AllReturn, CallExits, CodeSource, ExitSummary, NoReturnTargets, SummaryOf, exit_summary,
-    is_noreturn_import, recover_cfg, recover_cfg_with, solve_noreturn, summarize,
+    is_noreturn_import, recover_cfg, recover_cfg_with, solve_noreturn, solve_noreturn_until,
+    summarize, summarize_until,
 };
 use vect_disasm::Disassembler;
 
@@ -316,4 +317,48 @@ fn a_call_chain_of_a_hundred_thousand_functions_needs_no_stack() {
             .expect("no stack overflow");
         assert_eq!(solved, if last_returns { 0 } else { N });
     }
+}
+
+/// RV-C 7: сводку можно остановить посреди спуска. Функция в 10 000 `nop`
+/// — несколько опросов `stop`; сработавший опрос даёт `None` (не пустую
+/// сводку: пустая значила бы «возвращается»), не сработавший — ту же
+/// сводку, что без пробы.
+#[test]
+fn a_summary_stops_mid_descent_without_a_partial_answer() {
+    let (img, _) = assemble(|a| {
+        for _ in 0..10_000 {
+            a.nop()?;
+        }
+        a.ret()?;
+        Ok(Vec::new())
+    });
+    let polls = std::cell::Cell::new(0usize);
+    let stop_at_second = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 2
+    };
+    let stopped = summarize_until(&img, &dis(), CODE, None, &AllReturn, &stop_at_second);
+    assert_eq!(stopped, None, "a fired stop must not produce a summary");
+    assert_eq!(polls.get(), 2, "the descent polls the stop while it runs");
+
+    let whole = summarize_until(&img, &dis(), CODE, None, &AllReturn, &|| false);
+    assert_eq!(whole, Some(summarize(&img, &dis(), CODE, None, &AllReturn)));
+}
+
+/// RV-C 7: неподвижную точку можно остановить; недосчитанная точка — не
+/// ответ (`None`), не сработавшая проба — тот же ответ, что без неё.
+#[test]
+fn the_fixpoint_stops_without_a_partial_answer() {
+    let empty = ExitSummary::default();
+    let items: Vec<SummaryOf<'_>> = (0..10_000u64)
+        .map(|i| SummaryOf { entry: CODE + i, summary: &empty, handler: false })
+        .collect();
+    let polls = std::cell::Cell::new(0usize);
+    let stop_now = || {
+        polls.set(polls.get() + 1);
+        true
+    };
+    assert_eq!(solve_noreturn_until(&items, &stop_now), None);
+    assert_eq!(polls.get(), 1);
+    assert_eq!(solve_noreturn_until(&items, &|| false), Some(solve_noreturn(&items)));
 }

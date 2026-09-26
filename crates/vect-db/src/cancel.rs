@@ -79,11 +79,31 @@ pub(crate) fn rdex<T>(db: &dyn Db, f: impl FnOnce(&Cancel) -> Result<T, Cancelle
     let cancel = db.rdex_cancel();
     match f(&cancel) {
         Ok(value) => value,
-        Err(Cancelled) => {
-            db.unwind_if_revision_cancelled();
-            unwind_cancelled()
-        }
+        Err(Cancelled) => unwind(db),
     }
+}
+
+/// Проба запроса сработала — раскрутить его как отмену salsa: ожидающая
+/// запись — `Cancelled::PendingWrite`, иначе `Cancelled::Local`. Для долгих
+/// своих циклов в запросах (`noreturn_functions`, `cfg` — RV-C 7), как
+/// [`rdex`] для дверей rdex: memo не пишется, частичный ответ не
+/// запоминается как окончательный.
+pub(crate) fn unwind(db: &dyn Db) -> ! {
+    db.unwind_if_revision_cancelled();
+    unwind_cancelled()
+}
+
+/// Опрос пробы на входе запроса по функции — корня конвейера (`cfg`,
+/// `vir_low`, RV-C 7): образный цикл по функциям (`data_refs`,
+/// `call_graph`, переписи), считающий их впервые, останавливается на
+/// следующей функции, а не в конце образа. Спуск малой функции пробу
+/// иначе не опрашивает вовсе (раз в тысячи инструкций).
+pub(crate) fn poll(db: &dyn Db) -> Cancel {
+    let cancel = db.rdex_cancel();
+    if cancel.is_cancelled() {
+        unwind(db);
+    }
+    cancel
 }
 
 /// Раскрутка с `salsa::Cancelled::Local` в грузе — то, что
