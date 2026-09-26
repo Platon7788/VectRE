@@ -15,11 +15,13 @@
 //! правки (удаление файла проекта, потеря аннотаций семпла при переносе
 //! или удалении из проекта) подтверждаются перед исполнением.
 //!
-//! Действия: перетаскивание семплов дерево ↔ таблица и между проектами,
-//! контекстное меню, кнопки панелей, клавиши (Del, F2, Enter, Ctrl+N,
-//! Ctrl+O, Ins, Ctrl+Z, F5). Файлы с диска — через системный диалог или
-//! перетаскиванием из проводника на панель.
+//! Действия: перетаскивание семплов дерево ↔ таблица и между проектами
+//! (родной drag & drop виджетов, [`dnd`]), контекстное меню, кнопки
+//! панелей, клавиши (Del, F2, Enter, Ctrl+N, Ctrl+O, Ins, Ctrl+Z, F5).
+//! Файлы с диска — через системный диалог или перетаскиванием из
+//! проводника: в выделенный проект или в свободные.
 
+mod dnd;
 mod exec;
 mod model;
 mod probe;
@@ -37,8 +39,10 @@ use egui_material_icons::icons::{
     ICON_FOLDER_OPEN, ICON_LIBRARY_ADD, ICON_NOTE_ADD, ICON_PLAYLIST_REMOVE, ICON_REFRESH,
     ICON_SEARCH, ICON_UNDO,
 };
-use egui_vtable::{Align, ColumnDef, Selection, TableConfig, TableState, virtual_table};
-use egui_vtree::{NodeId, TreeArena, TreeConfig, TreeState, virtual_tree};
+use egui_vtable::{
+    Align, ColumnDef, DropPositions, Selection, TableConfig, TableState, virtual_table_with,
+};
+use egui_vtree::{NodeId, TreeArena, TreeConfig, TreeState, virtual_tree_with};
 use vect_theme::Tokens;
 
 pub(crate) use exec::{Claim, is_hub_tag};
@@ -61,9 +65,6 @@ pub(crate) const WIDTH: f32 = 1040.0;
 /// центру) та зависит от прошлого кадра, и список, заполняющий её, растил
 /// бы карточку кадр за кадром.
 const LIST_H: f32 = 360.0;
-/// Сдвиг указателя, после которого нажатие на строке — перетаскивание.
-const DRAG_START: f32 = 6.0;
-
 /// Сколько списков семплов проектов читается разом, пока фильтр ищет по
 /// всем проектам.
 const FILTER_PEEKS: usize = 4;
@@ -121,12 +122,22 @@ enum Pane {
     Free,
 }
 
-/// Что тащат.
+/// Что тащат (или переносят меню / кнопкой).
 #[derive(Debug, Clone)]
 enum Item {
-    Stored { project: PathBuf, image_id: u64, meta: SampleMeta },
-    Pending { seq: model::Seq },
-    Free { meta: SampleMeta },
+    Stored {
+        project: PathBuf,
+        image_id: u64,
+        meta: SampleMeta,
+    },
+    /// Отложенный перенос/добавление в `project`.
+    Pending {
+        project: PathBuf,
+        seq: model::Seq,
+    },
+    Free {
+        meta: SampleMeta,
+    },
 }
 
 /// Куда кладут.
@@ -134,15 +145,6 @@ enum Item {
 enum Target {
     Project(PathBuf),
     Free,
-}
-
-#[derive(Debug, Clone)]
-struct Drag {
-    from: Pane,
-    /// Строка, на которой нажали (ключ строки).
-    origin_key: u64,
-    origin: Pos2,
-    items: Option<Vec<Item>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -184,7 +186,8 @@ pub struct ProjectModalState {
     expanded_gen: u64,
     pane: Pane,
     menu: Option<Menu>,
-    drag: Option<Drag>,
+    /// Идущее перетаскивание семплов ([`dnd`]).
+    drag: Option<dnd::Drag>,
     status: Option<Status>,
     exec: Option<Exec>,
     accept_focus: Option<Option<Focus>>,
@@ -197,8 +200,6 @@ pub struct ProjectModalState {
     os_drops: Vec<PathBuf>,
     /// Хаб только что открыт: выделить текущий проект, пересканировать.
     fresh: bool,
-    /// Узел дерева под указателем в этом кадре (цель перетаскивания).
-    tree_hover: Option<NodeId>,
     /// Откуда открывать диалог выбора семплов.
     samples_dir: PathBuf,
 }
@@ -254,7 +255,6 @@ impl ProjectModalState {
             add_target: None,
             os_drops: Vec::new(),
             fresh: true,
-            tree_hover: None,
             samples_dir: PathBuf::new(),
         }
     }
@@ -571,6 +571,7 @@ pub(crate) fn show(
     let mut req = HubRequest::None;
     let busy = state.is_busy();
 
+    dnd::sync(&ctx, state);
     prepare(&ctx, env, state, current, locale, &mut req);
 
     // Фильтр и отложенные изменения.
@@ -623,13 +624,22 @@ pub(crate) fn show(
                         keyboard_nav: true,
                         row_h: 22.0,
                         columns_menu_title: locale.t(Key::HubColumns),
+                        // Двойной клик по проекту — «открыть», не раскрыть.
+                        double_click_toggles: false,
+                        drag_rows: !busy,
+                        accept_drops: !busy,
+                        // Цель — проект строки: рамка «внутрь», без линий
+                        // «между» (порядка семплов в проекте нет).
+                        drop_positions: DropPositions::INTO,
                         ..Default::default()
                     };
                     let theme = crate::theme::table_theme();
-                    virtual_tree(
+                    let rules = dnd::Rules::new(state.drag.as_ref(), &state.view);
+                    virtual_tree_with(
                         ui,
-                        egui::Id::new("vect_hub_tree"),
+                        dnd::tree_id(),
                         &mut state.arena,
+                        &rules,
                         &cols,
                         &cfg,
                         &theme,
@@ -657,13 +667,20 @@ pub(crate) fn show(
                             inner_v: false,
                         },
                         columns_menu_title: locale.t(Key::HubColumns),
+                        drag_rows: !busy,
+                        accept_drops: !busy,
+                        // Цель — весь список свободных: строка под
+                        // указателем рамкой «внутрь».
+                        drop_positions: DropPositions::INTO,
                         ..Default::default()
                     };
                     let theme = crate::theme::table_theme();
-                    virtual_table(
+                    let rules = dnd::Rules::new(state.drag.as_ref(), &state.view);
+                    virtual_table_with(
                         ui,
-                        egui::Id::new("vect_hub_free"),
+                        dnd::free_id(),
                         &state.free_rows,
+                        &rules,
                         state.rows_version,
                         &cols,
                         &cfg,
@@ -677,24 +694,16 @@ pub(crate) fn show(
         );
     });
 
-    if let Some(ev) = tree_ev {
-        state.tree_hover = ev.hovered.map(|(n, _)| n);
-        on_tree_events(&ev, state, current, locale, &mut req);
-        empty_hint(ui, tokens, tree_rect, state.arena.is_empty(), locale.t(Key::HubProjectsEmpty));
-        if !busy {
-            drag_input(&ctx, state, Pane::Tree, tree_rect, ev.hovered.map(|(n, _)| n.to_u64()));
-        }
-    }
-    if let Some(ev) = free_ev {
-        on_free_events(&ev, state, &mut req);
-        empty_hint(ui, tokens, free_rect, state.free_rows.is_empty(), locale.t(Key::HubFreeEmpty));
-        if !busy {
-            let key = ev.hovered.and_then(|(i, _)| state.free_rows.get(i)).map(|r| r.key);
-            drag_input(&ctx, state, Pane::Free, free_rect, key);
-        }
-    }
+    let tree_ev = tree_ev.unwrap_or_default();
+    let free_ev = free_ev.unwrap_or_default();
+    on_tree_events(&tree_ev, state, current, locale, &mut req);
+    empty_hint(ui, tokens, tree_rect, state.arena.is_empty(), locale.t(Key::HubProjectsEmpty));
+    on_free_events(&free_ev, state, &mut req);
+    empty_hint(ui, tokens, free_rect, state.free_rows.is_empty(), locale.t(Key::HubFreeEmpty));
     if !busy {
-        drag_feedback(&ctx, tokens, locale, state, tree_rect, free_rect, current);
+        dnd::on_tree(&ctx, &tree_ev, state, current, locale);
+        dnd::on_free(&ctx, &free_ev, state, current, locale);
+        dnd::feedback(&ctx, tokens, locale, state, &tree_ev, &free_ev, free_rect);
         context_menu(ui, tokens, locale, env, state, current, &mut req);
         keyboard(&ctx, env, state, current, locale);
     }
@@ -814,21 +823,17 @@ fn prepare(
         let ops = paths.into_iter().map(|p| Op::AddFree(SampleMeta::of_path(p))).collect();
         state.stage(current, locale, ops);
     }
-    // Брошенные из проводника: на проект под указателем (с прошлого
-    // кадра — выделенный) или в свободные.
+    // Брошенные из проводника: в выделенный проект или в свободные.
+    // Указателя над окном во время перетаскивания из проводника Windows не
+    // сообщает (winit шлёт только `HoveredFile`/`DroppedFile`), поэтому
+    // цель — выделение, а не строка под указателем; куда лягут файлы,
+    // пока их несут, пишет строка состояния.
     if !state.os_drops.is_empty() {
         let paths = std::mem::take(&mut state.os_drops);
-        let target = match state.pane {
-            Pane::Tree => state.focus().map(|f| match f {
-                Focus::Project(p) | Focus::Sample { project: p, .. } => p,
-                Focus::Free(_) => PathBuf::new(),
-            }),
-            Pane::Free => None,
-        }
-        .filter(|p| !p.as_os_str().is_empty());
+        let target = dnd::os_drop_target(state);
         let ops = paths
             .into_iter()
-            .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("vectre"))
+            .filter(|p| !dnd::is_project_file(Some(p)))
             .map(|p| match &target {
                 Some(to) => {
                     Op::Attach { src: Src::File, meta: SampleMeta::of_path(p), to: to.clone() }
@@ -884,6 +889,12 @@ fn rebuild(
         h.finish()
     };
     if state.built == Some(key) {
+        return;
+    }
+    // Идёт перетаскивание — строки не трогать: источник виджета помнит
+    // `NodeId`/индекс строки, в новой арене он указал бы на чужую.
+    // Пересборка — в первом кадре после сброса/отмены.
+    if state.drag.is_some() {
         return;
     }
     state.built = Some(key);
@@ -1364,13 +1375,7 @@ fn tree_items(state: &ProjectModalState) -> Vec<Item> {
         .tree
         .selected()
         .filter_map(|id| state.arena.get(id))
-        .filter_map(|n| match &n.data().what {
-            TreeWhat::Sample { project, image_id: Some(id), pending: None, meta } => {
-                Some(Item::Stored { project: project.clone(), image_id: *id, meta: meta.clone() })
-            }
-            TreeWhat::Sample { pending: Some(seq), .. } => Some(Item::Pending { seq: *seq }),
-            _ => None,
-        })
+        .filter_map(|n| dnd::item_of(&n.data().what))
         .collect()
 }
 
@@ -1621,189 +1626,6 @@ fn spawn_files(ctx: &egui::Context, key: &str, start: &Path) {
         dialog = dialog.set_directory(start);
     }
     crate::dialogs::spawn(ctx, key, crate::dialogs::Kind::Files, dialog);
-}
-
-/// Нажатие на строке → перетаскивание после сдвига на [`DRAG_START`].
-fn drag_input(
-    ctx: &egui::Context,
-    state: &mut ProjectModalState,
-    pane: Pane,
-    rect: Rect,
-    hovered: Option<u64>,
-) {
-    let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
-    if pressed
-        && let (Some(key), Some(pos)) = (hovered, pos)
-        && rect.contains(pos)
-    {
-        // Только семплы: проект и заметку не тащат.
-        let draggable = match pane {
-            Pane::Tree => rows::keys_of(&state.arena)
-                .get(&key)
-                .and_then(|id| state.arena.get(*id))
-                .is_some_and(|n| matches!(n.data().what, TreeWhat::Sample { .. })),
-            Pane::Free => true,
-        };
-        if draggable {
-            state.drag = Some(Drag { from: pane, origin_key: key, origin: pos, items: None });
-        }
-    }
-}
-
-/// Перетаскивание: начать после сдвига, подсказка у указателя, сброс.
-fn drag_feedback(
-    ctx: &egui::Context,
-    tokens: &Tokens,
-    locale: Locale,
-    state: &mut ProjectModalState,
-    tree_rect: Rect,
-    free_rect: Rect,
-    current: Option<&Path>,
-) {
-    let Some(drag) = state.drag.clone() else {
-        return;
-    };
-    let (down, released, pos, esc) = ctx.input(|i| {
-        (
-            i.pointer.primary_down(),
-            i.pointer.primary_released(),
-            i.pointer.latest_pos(),
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
-    let Some(pos) = pos else {
-        return;
-    };
-    if esc {
-        state.drag = None;
-        return;
-    }
-    let mut items = drag.items.clone();
-    if items.is_none() && down && pos.distance(drag.origin) >= DRAG_START {
-        items = Some(start_items(state, &drag));
-        if let Some(d) = state.drag.as_mut() {
-            d.items.clone_from(&items);
-        }
-    }
-    let Some(items) = items else {
-        if released || !down {
-            state.drag = None;
-        }
-        return;
-    };
-    // Цель под указателем.
-    let target = if tree_rect.contains(pos) {
-        hovered_project(state).map(Target::Project)
-    } else if free_rect.contains(pos) {
-        Some(Target::Free)
-    } else {
-        None
-    };
-    let target = target.filter(|t| !(drag.from == Pane::Free && *t == Target::Free));
-    // Рамка цели и подсказка.
-    let painter =
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("vect_hub_dnd")));
-    let accent = tokens.accent.to_color32();
-    match &target {
-        Some(Target::Free) => {
-            painter.rect_stroke(
-                free_rect.shrink(1.0),
-                4.0,
-                egui::Stroke::new(2.0, accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        Some(Target::Project(_)) => {
-            painter.rect_stroke(
-                tree_rect.shrink(1.0),
-                4.0,
-                egui::Stroke::new(2.0, accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        None => {}
-    }
-    let label = match &target {
-        Some(Target::Project(p)) => locale
-            .t(Key::HubDropInto)
-            .replace("{n}", &items.len().to_string())
-            .replace("{name}", &model::project_label(p)),
-        Some(Target::Free) => locale.t(Key::HubDropFree).replace("{n}", &items.len().to_string()),
-        None => locale.t(Key::HubDropNowhere).replace("{n}", &items.len().to_string()),
-    };
-    let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), tokens.ink.to_color32());
-    let at = pos + Vec2::new(14.0, 10.0);
-    let bg = Rect::from_min_size(at, galley.size() + Vec2::new(12.0, 6.0));
-    painter.rect_filled(bg, 4.0, tokens.surface.to_color32());
-    painter.rect_stroke(
-        bg,
-        4.0,
-        egui::Stroke::new(1.0, tokens.hair.to_color32()),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(at + Vec2::new(6.0, 3.0), galley, tokens.ink.to_color32());
-    ctx.set_cursor_icon(if target.is_some() {
-        egui::CursorIcon::Grabbing
-    } else {
-        egui::CursorIcon::NoDrop
-    });
-    ctx.request_repaint();
-
-    if released || !down {
-        state.drag = None;
-        if let Some(target) = target {
-            move_items(state, current, locale, items, &target);
-        }
-    }
-}
-
-fn start_items(state: &ProjectModalState, drag: &Drag) -> Vec<Item> {
-    match drag.from {
-        Pane::Tree => {
-            let ids = rows::keys_of(&state.arena);
-            let origin = ids.get(&drag.origin_key).copied();
-            if origin.is_some_and(|id| state.tree.is_selected(id)) {
-                tree_items(state)
-            } else {
-                origin
-                    .and_then(|id| state.arena.get(id))
-                    .and_then(|n| match &n.data().what {
-                        TreeWhat::Sample { project, image_id: Some(id), pending: None, meta } => {
-                            Some(Item::Stored {
-                                project: project.clone(),
-                                image_id: *id,
-                                meta: meta.clone(),
-                            })
-                        }
-                        TreeWhat::Sample { pending: Some(seq), .. } => {
-                            Some(Item::Pending { seq: *seq })
-                        }
-                        _ => None,
-                    })
-                    .into_iter()
-                    .collect()
-            }
-        }
-        Pane::Free => {
-            let origin = state.free_rows.iter().position(|r| r.key == drag.origin_key);
-            if origin.is_some_and(|i| state.free_state.is_selected(i)) {
-                free_items(state)
-            } else {
-                origin
-                    .and_then(|i| state.free_rows.get(i))
-                    .map(|r| Item::Free { meta: r.meta.clone() })
-                    .into_iter()
-                    .collect()
-            }
-        }
-    }
-}
-
-/// Проект строки дерева под указателем (строка — из `hovered` виджета
-/// в этом кадре: проект сам или родитель семпла).
-fn hovered_project(state: &ProjectModalState) -> Option<PathBuf> {
-    let id = state.tree_hover?;
-    state.arena.get(id).map(|n| n.data().what.project().to_path_buf())
 }
 
 /// Команда контекстного меню.
@@ -2057,6 +1879,20 @@ fn status_line(ui: &mut Ui, tokens: &Tokens, locale: Locale, state: &ProjectModa
             );
             return;
         }
+        // Файлы из проводника над окном: куда они лягут.
+        let files = dnd::os_hovered(ui.ctx());
+        if files > 0 {
+            let n = files.to_string();
+            let text = match dnd::os_drop_target(state) {
+                Some(p) => locale
+                    .t(Key::HubDropInto)
+                    .replace("{n}", &n)
+                    .replace("{name}", &model::project_label(&p)),
+                None => locale.t(Key::HubDropFree).replace("{n}", &n),
+            };
+            ui.label(RichText::new(text).size(12.0).color(tokens.accent.to_color32()));
+            return;
+        }
         if let Some(status) = &state.status {
             let color =
                 if status.error { tokens.warn.to_color32() } else { tokens.ink_dim.to_color32() };
@@ -2293,5 +2129,282 @@ mod tests {
         state.note_scratch(&tab);
         assert_eq!(state.registry.entries().len(), 1);
         assert_eq!(state.registry.entries()[0].meta.sha256, Some([7; 32]));
+    }
+
+    /// Перетаскивание мышью по кадрам (`egui-test-rig`): родной drag & drop
+    /// дерева и таблицы, правила хаба, подсветка цели, файлы из проводника.
+    mod dnd_ui {
+        use super::*;
+        use egui::{CursorIcon, Event, Modifiers};
+        use egui_test_rig::{FrameOutput, Rig, ev};
+
+        fn alpha() -> PathBuf {
+            PathBuf::from("C:/p/Alpha.vectre")
+        }
+        fn bravo() -> PathBuf {
+            PathBuf::from("C:/p/Bravo.vectre")
+        }
+        fn charlie() -> PathBuf {
+            PathBuf::from("C:/p/Charlie.vectre")
+        }
+
+        /// Хаб: Alpha { one.dll } и Bravo { two.dll } прочитаны и раскрыты,
+        /// Charlie свёрнут и не прочитан; в свободных — loose.exe.
+        struct Hub {
+            rig: Rig,
+            settings: Settings,
+            view: ViewState,
+            unlocked: HashSet<u64>,
+            state: ProjectModalState,
+        }
+
+        impl Hub {
+            fn new() -> Self {
+                let ctx = egui::Context::default();
+                egui_material_icons::initialize(&ctx);
+                let mut settings = Settings::default();
+                settings.application.projects_dir =
+                    std::env::temp_dir().join("vectre-hub-no-such-dir").display().to_string();
+                settings.application.recent_projects =
+                    [alpha(), bravo(), charlie()].iter().map(|p| p.display().to_string()).collect();
+                let mut hub = Self {
+                    rig: Rig::with_context(ctx, [1100.0, 560.0]).warmed_up(),
+                    settings,
+                    view: ViewState::new(),
+                    unlocked: HashSet::new(),
+                    state: ProjectModalState::default(),
+                };
+                hub.frame(vec![]);
+                let tab = |id, name: &str| {
+                    ImageTab::from_path_with_hash(
+                        id,
+                        &PathBuf::from(format!("C:/bin/{name}")),
+                        vect_project::ImageKind::Pe,
+                        [id as u8; 32],
+                    )
+                };
+                hub.state.set_peek(alpha(), SamplesPeek::Ready(vec![tab(1, "one.dll")]));
+                hub.state.set_peek(bravo(), SamplesPeek::Ready(vec![tab(2, "two.dll")]));
+                hub.state.expanded.insert(path_key(&alpha()));
+                hub.state.expanded.insert(path_key(&bravo()));
+                hub.state.expanded_gen += 1;
+                hub.state.registry.add(FreeEntry {
+                    meta: SampleMeta::of_path(PathBuf::from("C:/free/loose.exe")),
+                    added: 1,
+                });
+                hub.frame(vec![]);
+                hub
+            }
+
+            fn frame(&mut self, events: Vec<Event>) -> FrameOutput {
+                let input = self.rig.input_at(Some(self.rig.time() + 1.0 / 60.0), events);
+                self.run(input)
+            }
+
+            fn run(&mut self, input: egui::RawInput) -> FrameOutput {
+                let env =
+                    HubEnv { settings: &self.settings, view: &self.view, unlocked: &self.unlocked };
+                let state = &mut self.state;
+                self.rig.run(input, |ui| {
+                    let _ = show(ui, &vect_theme::NXT_DARK, Locale::En, &env, state);
+                })
+            }
+
+            /// Середина строки с текстом `text` (первая ячейка).
+            fn at(&mut self, text: &str) -> Pos2 {
+                let out = self.frame(vec![]);
+                let hit = out.find_text(text).unwrap_or_else(|| panic!("no row {text:?}"));
+                hit.pos + Vec2::new(8.0, hit.galley.size().y / 2.0)
+            }
+
+            /// Нажать в `from` и увести указатель к `to` (за порог egui).
+            fn drag_to(&mut self, from: Pos2, to: Pos2) -> FrameOutput {
+                self.frame(ev::press(from, Modifiers::NONE));
+                self.frame(vec![Event::PointerMoved(from + (to - from) * 0.5)]);
+                self.frame(vec![Event::PointerMoved(to)]);
+                self.frame(vec![Event::PointerMoved(to)])
+            }
+
+            fn release(&mut self, at: Pos2) -> FrameOutput {
+                let out = self.frame(ev::release(at, Modifiers::NONE));
+                self.frame(vec![]);
+                out
+            }
+
+            fn ops(&self) -> Vec<Op> {
+                self.state.plan.ops().iter().map(|(_, op)| op.clone()).collect()
+            }
+        }
+
+        /// Отметки цели сброса в кадре: рамки цвета `color` толщины
+        /// подсветки `egui-vtable`.
+        fn drop_marks(out: &FrameOutput, color: egui::Color32) -> Vec<Rect> {
+            out.rects()
+                .into_iter()
+                .filter(|r| r.stroke.color == color && r.stroke.width == 1.5)
+                .map(|r| r.rect)
+                .collect()
+        }
+
+        fn target_color() -> egui::Color32 {
+            crate::theme::table_theme().drop_target
+        }
+
+        fn denied_color() -> egui::Color32 {
+            crate::theme::table_theme().drop_denied
+        }
+
+        #[test]
+        fn free_sample_dropped_on_a_project_row_is_attached_to_it() {
+            let mut hub = Hub::new();
+            let (from, to) = (hub.at("loose.exe"), hub.at("Bravo"));
+            let out = hub.drag_to(from, to);
+            let drag = hub.state.drag.as_ref().expect("the widget started a drag");
+            assert_eq!(drag.source, dnd::free_id());
+            assert!(matches!(drag.items.as_slice(), [Item::Free { .. }]));
+            assert_eq!(out.cursor_icon(), CursorIcon::Grabbing);
+            let _ = hub.release(to);
+            assert!(hub.state.drag.is_none());
+            let ops = hub.ops();
+            assert!(
+                ops.iter().any(|op| matches!(op,
+                    Op::Attach { src: Src::Free, meta, to }
+                        if same_path(to, &bravo()) && meta.path.ends_with("loose.exe"))),
+                "{ops:?}"
+            );
+            assert!(
+                hub.state.free_rows.iter().all(|r| !r.meta.path.ends_with("loose.exe")),
+                "the attached sample leaves the free list"
+            );
+        }
+
+        #[test]
+        fn a_project_sample_dropped_on_another_project_or_on_its_sample_moves_there() {
+            let mut hub = Hub::new();
+            let (from, to) = (hub.at("one.dll"), hub.at("two.dll"));
+            let _ = hub.drag_to(from, to);
+            assert!(matches!(
+                hub.state.drag.as_ref().map(|d| d.items.as_slice()),
+                Some([Item::Stored { image_id: 1, .. }])
+            ));
+            let _ = hub.release(to);
+            let ops = hub.ops();
+            assert!(
+                matches!(ops.as_slice(), [Op::Attach { src: Src::Stored { image_id: 1, project }, to, .. }]
+                    if same_path(project, &alpha()) && same_path(to, &bravo())),
+                "a sample row stands for its project: {ops:?}"
+            );
+        }
+
+        #[test]
+        fn only_the_hovered_target_row_is_highlighted_not_the_panel() {
+            let mut hub = Hub::new();
+            let (from, to) = (hub.at("loose.exe"), hub.at("Bravo"));
+            let out = hub.drag_to(from, to);
+            let found = drop_marks(&out, target_color());
+            assert_eq!(found.len(), 1, "one target frame: {found:?}");
+            let m = found[0];
+            assert!(m.y_range().contains(to.y), "the frame sits on the hovered row: {m:?}");
+            assert!(m.height() <= 24.0, "a row, not the whole panel: {m:?}");
+            // Над другой строкой — рамка уходит за указателем.
+            let alpha_row = hub.at("Alpha");
+            let out = hub.frame(vec![Event::PointerMoved(alpha_row)]);
+            let found = drop_marks(&out, target_color());
+            assert_eq!(found.len(), 1);
+            assert!(found[0].y_range().contains(alpha_row.y) && !found[0].y_range().contains(to.y));
+            let _ = hub.release(alpha_row);
+        }
+
+        #[test]
+        fn invalid_targets_are_rejected_with_no_drop() {
+            let mut hub = Hub::new();
+            // Свой проект: семпл уже там.
+            let (from, own) = (hub.at("one.dll"), hub.at("Alpha"));
+            let out = hub.drag_to(from, own);
+            assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
+            assert!(drop_marks(&out, target_color()).is_empty());
+            let denied = drop_marks(&out, denied_color());
+            assert!(denied.len() == 1 && denied[0].y_range().contains(own.y), "{denied:?}");
+            // Непрочитанный (свёрнутый) проект — как и в меню «Перенести в».
+            let unread = hub.at("Charlie");
+            let out = hub.frame(vec![Event::PointerMoved(unread)]);
+            assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
+            let _ = hub.release(unread);
+            assert!(hub.ops().is_empty(), "nothing staged: {:?}", hub.ops());
+
+            // Свободный семпл на свободные — не цель.
+            let (from, row) = (hub.at("loose.exe"), hub.at("loose.exe"));
+            let other = row + Vec2::new(0.0, 60.0);
+            let out = hub.drag_to(from, other);
+            assert_eq!(out.cursor_icon(), CursorIcon::NoDrop);
+            let _ = hub.release(other);
+            assert!(hub.ops().is_empty(), "{:?}", hub.ops());
+        }
+
+        #[test]
+        fn a_project_sample_dropped_on_the_free_list_is_detached() {
+            let mut hub = Hub::new();
+            let (from, row) = (hub.at("two.dll"), hub.at("loose.exe"));
+            // Пустое место под строками — цель тоже (рамка списка).
+            let empty = row + Vec2::new(0.0, 120.0);
+            let out = hub.drag_to(from, empty);
+            assert_eq!(out.cursor_icon(), CursorIcon::Grabbing);
+            let found = drop_marks(&out, target_color());
+            assert!(found.len() == 1 && found[0].contains(empty), "{found:?}");
+            let _ = hub.release(empty);
+            let ops = hub.ops();
+            assert!(
+                matches!(ops.as_slice(), [Op::Detach { image_id: 2, project, .. }]
+                    if same_path(project, &bravo())),
+                "{ops:?}"
+            );
+        }
+
+        #[test]
+        fn escape_cancels_a_drag() {
+            let mut hub = Hub::new();
+            let (from, to) = (hub.at("loose.exe"), hub.at("Bravo"));
+            let _ = hub.drag_to(from, to);
+            assert!(hub.state.drag.is_some());
+            hub.frame(ev::key(egui::Key::Escape, Modifiers::NONE));
+            hub.frame(vec![]);
+            assert!(hub.state.drag.is_none());
+            let _ = hub.release(to);
+            assert!(hub.ops().is_empty(), "{:?}", hub.ops());
+        }
+
+        #[test]
+        fn os_files_go_to_the_selected_project_or_to_the_free_list() {
+            let mut hub = Hub::new();
+            let bravo_row = hub.at("Bravo");
+            hub.frame(ev::click(bravo_row, Modifiers::NONE));
+            // Пока файлы несут над окном — строка состояния говорит куда.
+            let mut input = hub.rig.input_at(Some(hub.rig.time() + 1.0 / 60.0), vec![]);
+            input.hovered_files = vec![
+                egui::HoveredFile { path: Some("C:/in/new.dll".into()), ..Default::default() },
+                egui::HoveredFile { path: Some("C:/in/other.vectre".into()), ..Default::default() },
+            ];
+            let out = hub.run(input);
+            assert!(out.has_text("1 → “Bravo”"), "{:?}", out.texts());
+
+            hub.state.drop_files(vec!["C:/in/new.dll".into(), "C:/in/other.vectre".into()]);
+            hub.frame(vec![]);
+            let ops = hub.ops();
+            assert!(
+                matches!(ops.as_slice(), [Op::Attach { src: Src::File, meta, to }]
+                    if same_path(to, &bravo()) && meta.path.ends_with("new.dll")),
+                "{ops:?}"
+            );
+
+            let free_row = hub.at("loose.exe");
+            hub.frame(ev::click(free_row, Modifiers::NONE));
+            hub.state.drop_files(vec!["C:/in/solo.exe".into()]);
+            hub.frame(vec![]);
+            assert!(
+                matches!(hub.ops().last(), Some(Op::AddFree(m)) if m.path.ends_with("solo.exe")),
+                "{:?}",
+                hub.ops()
+            );
+        }
     }
 }
