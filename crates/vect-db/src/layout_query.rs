@@ -352,34 +352,16 @@ pub fn module_base_of(image: &vect_image::Image, addr: u64) -> Option<u64> {
     image.module_at(addr).map(|m| m.base)
 }
 
-/// `UNWIND_INFO` x64 — адреса из записей `.pdata` PE (`UnwindInfoAddress`
-/// без бита `RUNTIME_FUNCTION_INDIRECT`), по возрастанию, без повторов.
-/// У x86 и у дампа (секции дампа — регионы, не секции модуля) — пусто.
+/// `UNWIND_INFO` x64 — адреса из записей `.pdata` (`UnwindInfoAddress` без
+/// бита `RUNTIME_FUNCTION_INDIRECT`), по возрастанию, без повторов. Таблица
+/// — та, что rdex прочитал из директории исключений при открытии
+/// ([`vect_image::FunctionBounds::unwind_info`]; RV-B, граница rdex 29), а
+/// не байты секции с именем `.pdata`: у PE и у каждого модуля дампа с
+/// захваченными заголовками одинаково. У x86 — пусто (`.pdata` нет).
 #[salsa::tracked(returns(ref))]
 pub fn unwind_infos(db: &dyn Db, img: ImageInput) -> Vec<u64> {
-    let image = img.parsed(db);
-    if image.bits() != 64 {
-        return Vec::new();
-    }
-    let base = image.base();
-    let mut out = Vec::new();
-    for s in image.sections().iter().filter(|s| s.name == ".pdata") {
-        let Some(bytes) =
-            usize::try_from(s.end - s.start).ok().and_then(|n| image.bytes_at(s.start, n))
-        else {
-            continue;
-        };
-        for e in bytes.as_chunks::<12>().0 {
-            let rd = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
-            let (begin, end, unwind) = (rd(0), rd(4), rd(8));
-            if begin == 0 && end == 0 {
-                break;
-            }
-            if unwind != 0 && unwind & 1 == 0 {
-                out.push(base.saturating_add(u64::from(unwind)));
-            }
-        }
-    }
+    let mut out: Vec<u64> =
+        img.parsed(db).function_bounds_slice().iter().filter_map(|b| b.unwind_info).collect();
     out.sort_unstable();
     out.dedup();
     out

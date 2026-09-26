@@ -256,3 +256,32 @@ fn a_data_region_at_the_top_of_the_address_space_does_not_overflow_the_slot_scan
     assert!(vect_db::pointer_relocations(&db, img).sites.is_empty(), "no relocations");
     let _ = vect_db::data_refs(&db, img);
 }
+
+/// Граница rdex (29): `unwind_infos` читает таблицу, которую rdex прочитал
+/// из директории исключений, а не байты секции `.pdata`. На MSVC-образах
+/// корпуса ответ тот же, что у прежнего разбора секции (эталон ниже).
+#[test]
+fn unwind_infos_from_the_rdex_table_match_the_pdata_section_scan() {
+    for name in ["calls-x64-Od.exe", "arrays-x64-O2.exe", "lua-x64-O2.exe"] {
+        let Some(file) = corpus(name) else { continue };
+        let (db, img) = open(&file).unwrap();
+        let image = img.parsed(&db);
+        let mut want = Vec::new();
+        for s in image.sections().iter().filter(|s| s.name == ".pdata") {
+            let bytes = image.bytes_at(s.start, (s.end - s.start) as usize).unwrap();
+            for e in bytes.as_chunks::<12>().0 {
+                let rd = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+                if rd(0) == 0 && rd(4) == 0 {
+                    break;
+                }
+                if rd(8) != 0 && rd(8) & 1 == 0 {
+                    want.push(image.base() + u64::from(rd(8)));
+                }
+            }
+        }
+        want.sort_unstable();
+        want.dedup();
+        assert!(!want.is_empty(), "{name}");
+        assert_eq!(vect_db::unwind_infos(&db, img), &want, "{name}");
+    }
+}

@@ -136,6 +136,11 @@ pub struct FunctionBounds {
     pub end: u64,
     pub parent: Option<u64>,
     pub handler: bool,
+    /// Адрес `UNWIND_INFO` записи (x64 `UnwindInfoAddress` от базы модуля),
+    /// `None` — поле пустое или с битом `RUNTIME_FUNCTION_INDIRECT`
+    /// (тогда это RVA другой записи `.pdata`). Листингу — метка структуры
+    /// (`vect_db::unwind_infos`), у PE и у модулей дампа одинаково.
+    pub unwind_info: Option<u64>,
 }
 
 /// `.pdata` PE-файла. rdex гарантирует кратность 12 и сортировку по `begin`,
@@ -195,7 +200,12 @@ fn bounds_from_table(
                 .flatten()
                 .and_then(|pi| base.checked_add(u64::from(table[pi].begin)));
             let handler = parent.is_none() && has_handler(memory, base, f);
-            Some(FunctionBounds { start, end, parent, handler })
+            // `UnwindInfoAddress` без бита `RUNTIME_FUNCTION_INDIRECT` (с ним
+            // поле — RVA другой записи `.pdata`, не `UNWIND_INFO`).
+            let unwind_info = (f.unwind_info != 0 && f.unwind_info & 1 == 0)
+                .then(|| base.checked_add(u64::from(f.unwind_info)))
+                .flatten();
+            Some(FunctionBounds { start, end, parent, handler, unwind_info })
         })
         .collect()
 }
