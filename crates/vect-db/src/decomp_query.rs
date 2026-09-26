@@ -49,7 +49,9 @@ use std::collections::{BTreeMap, HashMap};
 use vect_decomp::abi::Abi;
 use vect_decomp::frame::{Frame, analyze_frame_with};
 use vect_decomp::high::{HighFunc, build_high};
-use vect_decomp::signature::{CallerSite, Signature, caller_site, infer_signature};
+use vect_decomp::signature::{
+    CallerSite, Signature, caller_sites as caller_sites_at, infer_signature,
+};
 use vect_decomp::{
     Budget, Decompiled, Diagnostic, DiagnosticKind, Meter, Partial, Profile, Structured,
     build_structure, emit_c_named, infer, simplify, types_for_func,
@@ -489,18 +491,13 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
         callees.push((at, &signature(db, img, Function::new(db, target)).value));
     }
 
-    // Вызывающие: их SSA и кадр, не их сигнатура (см. рулинг в доке).
-    // Вызывающий, чья SSA не построилась, просто не даёт свидетельства.
+    // Вызывающие: их точки вызова (по их SSA и кадру), не их сигнатура (см.
+    // рулинг в доке), — через L1-мемо [`caller_sites`], не через SSA
+    // вызывающего напрямую (BD-11, там же почему).
     let mut callers: Vec<CallerSite> = Vec::new();
     for &caller in call_graph(db, img).callers.get(&entry).map_or(&[][..], Vec::as_slice) {
-        let c = Function::new(db, caller);
-        let Ok(caller_ssa) = vir_ssa(db, img, c) else { continue };
-        let caller_frame = frame(db, img, c);
-        for (at, target) in direct_calls_of(caller_ssa) {
-            if target == entry {
-                callers.extend(caller_site(caller_ssa, &caller_frame.value, &abi, at));
-            }
-        }
+        let sites = caller_sites(db, img, Function::new(db, caller));
+        callers.extend(sites.iter().filter(|(target, _)| *target == entry).map(|(_, s)| s.clone()));
     }
 
     let mut p = infer_signature(
@@ -528,6 +525,43 @@ pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
         p.diagnostics = all;
     }
     p
+}
+
+/// Точки вызова функции `f` глазами вызывающего — свидетельство, которое
+/// [`signature`] её вызываемых берёт о своих вызывающих: `(цель, точка)`
+/// для каждого прямого `call` на функцию из `functions`, в порядке блоков
+/// SSA. SSA не построилась — пусто: такой вызывающий свидетельства не даёт.
+///
+/// **Отдельный запрос ради слоёв памяти (BD-11).** Раньше `signature(g)`
+/// читал `vir_ssa`/`frame` каждого вызывающего сам — межфункциональное ребро
+/// прямо в слой L2. Вытесненное мемо L2, пересчитанное на новой ревизии,
+/// дату откатить не может (сравнить не с чем) и считается изменённым; через
+/// такое ребро один пересчитанный SSA будил сигнатуры всех вызываемых, те —
+/// SSA своих вызывающих, и после любой ревизии (патч или просто 256-е
+/// исключительное обращение к базе — счётчик отмен salsa восьмибитный)
+/// клик пересчитывал всё замыкание по графу вызовов. Этот запрос — L1: мал
+/// (десятки байт на вызов), не вытесняется, и его равный ответ откатывает
+/// дату — волна останавливается на нём.
+#[salsa::tracked(returns(ref))]
+pub fn caller_sites<'db>(
+    db: &'db dyn Db,
+    img: ImageInput,
+    f: Function<'db>,
+) -> Vec<(u64, CallerSite)> {
+    let Ok(ssa) = vir_ssa(db, img, f) else { return Vec::new() };
+    let found = functions(db, img);
+    let calls: Vec<(u64, u64)> =
+        direct_calls_of(ssa).filter(|(_, target)| found.binary_search(target).is_ok()).collect();
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let ats: Vec<u64> = calls.iter().map(|&(at, _)| at).collect();
+    let fr = frame(db, img, f);
+    calls
+        .iter()
+        .zip(caller_sites_at(ssa, &fr.value, &abi_of(db, img), &ats))
+        .filter_map(|(&(_, target), site)| site.map(|s| (target, s)))
+        .collect()
 }
 
 /// Голова цикла: `Signature::bottom` — «про эту функцию не известно ничего».

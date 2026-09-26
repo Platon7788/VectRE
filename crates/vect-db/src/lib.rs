@@ -144,7 +144,8 @@ pub use data_query::{
     sized_prefix, string_label, string_labels,
 };
 pub use decomp_query::{
-    abi_of, cap_cycle, decompile, decompile_with_names, frame, high, signature, structure, types,
+    abi_of, caller_sites, cap_cycle, decompile, decompile_with_names, frame, high, signature,
+    structure, types,
 };
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};

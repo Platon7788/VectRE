@@ -309,6 +309,19 @@ pub fn caller_site(ssa: &SsaFunc, frame: &Frame, abi: &Abi, at: u64) -> Option<C
     caller_site_in(&SiteCtx::new(ssa), ssa, frame, abi, at)
 }
 
+/// [`caller_site`] для многих точек вызова одной функции — по одному ответу
+/// на каждый адрес из `ats`, в том же порядке. Карты функции ([`SiteCtx`])
+/// считаются один раз на все точки, а не на каждую.
+pub fn caller_sites(
+    ssa: &SsaFunc,
+    frame: &Frame,
+    abi: &Abi,
+    ats: &[u64],
+) -> Vec<Option<CallerSite>> {
+    let ctx = SiteCtx::new(ssa);
+    ats.iter().map(|&at| caller_site_in(&ctx, ssa, frame, abi, at)).collect()
+}
+
 /// Карты функции, нужные [`caller_site`] и [`reaching_versions`]: вызовы
 /// по адресу, их синтезированные результаты и входные значения слотов.
 /// Считаются один раз на функцию, а не на каждый вызов (DEC-6): High
