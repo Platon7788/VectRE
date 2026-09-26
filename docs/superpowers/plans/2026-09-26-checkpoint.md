@@ -130,6 +130,36 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
   `layout_query.rs:303` `at + o` без checked; (22) линейные `module_base_of`,
   `pointer_relocations`; (23) обрезка нулевой заливки только в проходе 1
   `cfg_recovery.rs:252`.
+  **Сделано (2026-09-26):** все восемь находок подтвердились в коде.
+  `5f2fbf3` (20: `ModuleIndex` — цепочка «ближайший ниже модуль, содержащий
+  базу», `Image::module_at`), `b9c4129` (22: `module_base_of` через
+  `module_at`; фильтр кода релокаций — слитые диапазоны + `partition_point`),
+  `880aca1` (12: таблица секций модуля — непересекающиеся куски, кусок
+  региона двоичным поиском; тест против прежнего линейного и 65535 секций),
+  `0d029b3` (2: RVA записи `.pdata` — от базы её модуля, неразмещаемая
+  запись сеется как объявлена; копия `pdata_start` → фасад
+  `rdex::facts::pdata_start` (R15); `discovery-facts/2`; тест — дамп с
+  модулем ниже первого), `c67578a` (3: `in_image` → `section_at`),
+  `bbcab32` (23: проход 2 режет блок на нулевой заливке по отметке прохода
+  1; тест падает без правки), `8158320` (11, 21: `checked_next_multiple_of`,
+  поля RTTI через `checked_add`; тест-дамп с регионом данных у `u64::MAX`
+  падал «attempt to add with overflow»; фикстура `minidump_with_info`),
+  `6ec8e48` (29: `unwind_infos` из таблицы rdex — `FunctionBounds::unwind_info`;
+  корпус — тот же ответ, у модулей дампа метки появились), `3f27228`
+  (29: R15/R17 закрыты фасадом 10 — `pointer_sites` ещё копия, переход
+  отдельным шагом; новые R19 `read_unwind_info`/`HandlerKind` для
+  `has_handler`, R20 таблица секций модуля в памяти без копии образа —
+  `module_section_spans` не drop-in). Корпус: recall и «найдено сверх PDB»
+  по каждому бинарю — те же, что на `c2df29e` (`--nocapture`, diff пуст).
+  Ворота строго: corpus, incremental, memory — PASS. `cargo xtask check`:
+  fmt, clippy, tests, tests-db, tests-mcp PASS; tests-cli FAIL — не
+  собирается `../useful-lib/prof-core` (незакоммиченная работа в
+  `useful-lib`: `crate::callstack` не найден), не наш код; deny WARN
+  (wildcard path-deps useful-lib, как раньше). Fuzz-цели `vect-image`
+  (`image_open`, `minidump_open`) зовут только аксессоры `Image`, ни
+  `listing_sections`/`pointer_relocations`, ни запросы `vect-db` — эти
+  находки они поймать не могли. Диск: `target/debug/incremental` (17 ГБ)
+  удалён при нехватке места.
 - **RV-C — воркер и отмена.** (5) вытеснение L2 после каждого задания → обмотка
   `u8`-счётчика salsa каждые 256 → новая ревизия и глубокая проверка; помечать
   L2 только если L2-запросы реально шли / ограничить частоту; (6) паника в

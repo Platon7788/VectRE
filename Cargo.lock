@@ -3599,8 +3599,8 @@ dependencies = [
 name = "prof-alloc"
 version = "0.1.0"
 dependencies = [
- "loom",
  "prof-core",
+ "prof-stack",
 ]
 
 [[package]]
@@ -3612,6 +3612,7 @@ dependencies = [
  "lz4_flex",
  "prof-core-macros",
  "prof-fast",
+ "prof-stack",
  "quanta",
  "thread-id",
 ]
@@ -3639,6 +3640,13 @@ version = "0.1.0"
 dependencies = [
  "prof-core",
  "xshm",
+]
+
+[[package]]
+name = "prof-stack"
+version = "0.1.0"
+dependencies = [
+ "loom",
 ]
 
 [[package]]
