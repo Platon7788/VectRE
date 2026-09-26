@@ -54,7 +54,10 @@ pub fn function_data_refs<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db
     let dis = disassembler(image.bits());
     let src = PageSource::new(db, img);
     let graph = cfg(db, img, f);
-    let in_image = |a: u64| image.sections().iter().any(|s| (s.start..s.end).contains(&a));
+    // RV-B (3): двоичный поиск по индексу секций, не обход всех секций на
+    // каждую инструкцию (у дампа их 10^4–10^5).
+    let index = crate::layout_query::section_index(db, img);
+    let in_image = |a: u64| crate::layout_query::section_at(index, a).is_some();
     let mut out = Vec::new();
     for (_, block) in graph.blocks() {
         let mut at = block.start;
