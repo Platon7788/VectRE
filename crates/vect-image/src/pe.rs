@@ -188,7 +188,7 @@ fn module_section_spans(image: &Image, d: &DumpImage, base: u64) -> Option<Vec<S
     let n = usize::from(h.section_count);
     let table = image.bytes_at(opt.checked_add(opt_size)?, n.checked_mul(40)?)?;
     let rd = |e: &[u8], i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
-    let mut spans: Vec<SectionSpan> = table
+    let spans: Vec<SectionSpan> = table
         .as_chunks::<40>()
         .0
         .iter()
@@ -199,8 +199,44 @@ fn module_section_spans(image: &Image, d: &DumpImage, base: u64) -> Option<Vec<S
             (size != 0).then_some((start, end, rd(e, 36) & IMAGE_SCN_MEM_EXECUTE != 0))
         })
         .collect();
+    Some(disjoint_spans(spans))
+}
+
+/// Секции модуля как непересекающиеся куски по возрастанию начала: каждый
+/// адрес — за первой (по `(начало, конец, исполняемая)`) секцией, которая
+/// его содержит, как отвечал прежний линейный `find`. Таблица из файла:
+/// у враждебной секции пересекаются и вкладываются, а `NumberOfSections` —
+/// до 65535, и поиск по кускам — двоичный (RV-B, находка 12).
+fn disjoint_spans(mut spans: Vec<SectionSpan>) -> Vec<SectionSpan> {
     spans.sort_unstable();
-    Some(spans)
+    let mut out: Vec<SectionSpan> = Vec::with_capacity(spans.len());
+    let mut floor = 0u64;
+    for (start, end, exec) in spans {
+        let start = start.max(floor);
+        if start < end {
+            out.push((start, end, exec));
+            floor = end;
+        }
+    }
+    out
+}
+
+/// Кусок `[at, …)` региона `s` модуля с концом `module_end` по его
+/// [`disjoint_spans`]: конец куска и исполняемость. Внутри секции — до её
+/// конца, с её правами; в зазоре или в заголовках — данные до следующей
+/// секции; за концом модуля — остаток региона как есть.
+fn region_piece(s: &Section, module_end: u64, spans: &[SectionSpan], at: u64) -> (u64, bool) {
+    if at >= module_end {
+        return (s.end, s.executable);
+    }
+    let i = spans.partition_point(|x| x.0 <= at);
+    match i.checked_sub(1).map(|i| spans[i]).filter(|x| at < x.1) {
+        Some((_, end, exec)) => (end.min(s.end), exec),
+        None => {
+            let next = spans.get(i).map_or(module_end, |x| x.0);
+            (next.min(module_end).min(s.end), false)
+        }
+    }
 }
 
 /// Сигнатура minidump: little-endian `MDMP`.
@@ -622,14 +658,7 @@ impl Image {
             // Режем [s.start, s.end) по границам секций модуля и его концу.
             let mut at = s.start;
             while at < s.end {
-                let (stop, exec) = if at >= *me {
-                    (s.end, s.executable)
-                } else if let Some(&(_, e, x)) = spans.iter().find(|x| x.0 <= at && at < x.1) {
-                    (e.min(s.end), x)
-                } else {
-                    let next = spans.iter().map(|x| x.0).filter(|&a| a > at).min().unwrap_or(*me);
-                    (next.min(*me).min(s.end), false)
-                };
+                let (stop, exec) = region_piece(s, *me, spans, at);
                 let stop = stop.max(at + 1);
                 out.push(Section { name: s.name.clone(), start: at, end: stop, executable: exec });
                 at = stop;
@@ -1004,6 +1033,68 @@ mod tests {
             let linear = raw.iter().any(|r: &(u64, u64)| (r.0..r.1).contains(&addr));
             assert_eq!(in_ranges(&merged, addr), linear, "{addr:#x}");
         }
+    }
+
+    /// Прежняя нарезка региона (до RV-B 12): линейные `find`/`min` по
+    /// отсортированной таблице на каждый кусок.
+    fn region_piece_linear(s: &Section, me: u64, spans: &[SectionSpan], at: u64) -> (u64, bool) {
+        if at >= me {
+            (s.end, s.executable)
+        } else if let Some(&(_, e, x)) = spans.iter().find(|x| x.0 <= at && at < x.1) {
+            (e.min(s.end), x)
+        } else {
+            let next = spans.iter().map(|x| x.0).filter(|&a| a > at).min().unwrap_or(me);
+            (next.min(me).min(s.end), false)
+        }
+    }
+
+    fn cut(
+        s: &Section,
+        me: u64,
+        spans: &[SectionSpan],
+        piece: fn(&Section, u64, &[SectionSpan], u64) -> (u64, bool),
+    ) -> Vec<(u64, u64, bool)> {
+        let mut out = Vec::new();
+        let mut at = s.start;
+        while at < s.end {
+            let (stop, exec) = piece(s, me, spans, at);
+            let stop = stop.max(at + 1);
+            out.push((at, stop, exec));
+            at = stop;
+        }
+        out
+    }
+
+    /// RV-B (12): нарезка региона дампа по таблице секций модуля — двоичным
+    /// поиском по непересекающимся кускам — режет так же, как прежний
+    /// линейный поиск, и на враждебной таблице (пересечения, вложения,
+    /// равные начала; пустых `module_section_spans` не отдаёт).
+    #[test]
+    fn region_pieces_follow_the_first_section_like_the_linear_search() {
+        let mut spans: Vec<SectionSpan> = vec![
+            (0x1000, 0x3000, true),
+            (0x1000, 0x2000, false),
+            (0x1800, 0x5000, false),
+            (0x2800, 0x2900, true),
+            (0x7000, 0x8000, true),
+            (0x7800, 0x9000, false),
+            (0xB000, 0xC000, true),
+        ];
+        spans.sort_unstable();
+        let region = Section { name: "m".into(), start: 0x800, end: 0xE000, executable: true };
+        for me in [0xD000, 0xA000, 0x7400] {
+            assert_eq!(
+                cut(&region, me, &disjoint_spans(spans.clone()), region_piece),
+                cut(&region, me, &spans, region_piece_linear),
+                "module end {me:#x}"
+            );
+        }
+        // 65535 секций (`NumberOfSections` без потолка) — двоичный поиск.
+        let many: Vec<SectionSpan> = (0..0xFFFFu64)
+            .map(|i| (0x1000 + i * 0x10, 0x1000 + i * 0x10 + 8, i % 2 == 0))
+            .collect();
+        let big = Section { name: "m".into(), start: 0, end: 0x20_0000, executable: false };
+        assert_eq!(cut(&big, 0x20_0000, &disjoint_spans(many), region_piece).len(), 2 * 0xFFFF + 1);
     }
 
     /// IMG-12: файл больше потолка — отказ по имени, до чтения.
