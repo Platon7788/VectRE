@@ -132,6 +132,25 @@ use crate::structure::{Region, RegionId, Structured};
 /// тот же.
 const INTERFERENCE_WORK: u64 = 60_000_000;
 
+/// Глубина подъёма копии ребра через пустые блоки вне дерева ([`Cx::place`]):
+/// держит глубину рекурсии; глубже копия встаёт в сам пустой блок (и
+/// `check` называет её «вне дерева регионов»).
+const PLACE_DEPTH: usize = 64;
+
+/// Аргументы φ из SSA: φ → (блок-предшественник → аргумент); при повторе
+/// ребра — первый, как у прежнего поиска по списку.
+type ByPhi = FxHashMap<VarId, FxHashMap<BlockId, VarId>>;
+
+fn by_phi(high: &HighFunc) -> ByPhi {
+    let mut out: ByPhi = FxHashMap::default();
+    for &(p, pred, a) in &high.phi_args {
+        if a.index() < high.vars.len() {
+            out.entry(p).or_default().entry(pred).or_insert(a);
+        }
+    }
+    out
+}
+
 /// Итог выхода из SSA.
 #[derive(Clone, Debug)]
 pub struct OutOfSsa {
@@ -276,6 +295,8 @@ struct Cx<'a> {
     leaves: FxHashSet<usize>,
     /// Блоки внутри `Opaque`: C их не исполняет, копии там не в счёт.
     opaque: FxHashSet<usize>,
+    /// [`HighFunc::phi_blocks`] множеством: (φ, блок её φ).
+    phi_at_block: FxHashSet<(VarId, BlockId)>,
     /// Все переменные: исходные и свежие.
     vars: Vec<Var>,
     /// Код блоков (и пролога) — операторы и копии.
@@ -370,6 +391,7 @@ impl<'a> Cx<'a> {
             pred,
             leaves,
             opaque,
+            phi_at_block: high.phi_blocks.iter().copied().collect(),
             vars: high.vars.clone(),
             code: Vec::new(),
             uses,
@@ -552,25 +574,24 @@ impl<'a> Cx<'a> {
     /// аргумента). `None` — по SSA не перевести (нет аргумента у ребра —
     /// CFG переписан; аргумент — слот кадра или SP; два разных аргумента
     /// сошлись в одну точку): тогда φ идёт по модели слота.
-    fn edge_plan(
-        &self,
-        v: VarId,
-        b: usize,
-        by_phi: &FxHashMap<VarId, Vec<(BlockId, VarId)>>,
-    ) -> Option<Vec<(usize, VarId)>> {
+    fn edge_plan(&self, v: VarId, b: usize, by_phi: &ByPhi) -> Option<Vec<(usize, VarId)>> {
         let args = by_phi.get(&v)?;
         let mut plan: Vec<(usize, VarId)> = Vec::new();
+        // Уже поднятые пары (блок, аргумент) этого плана: их точки копий
+        // уже в `plan`. Без этого лестница пустых ромбов (свёрнутые
+        // непрозрачные предикаты) обходится по всем 2^n путям.
+        let mut lifted: FxHashSet<(usize, VarId)> = FxHashSet::default();
         for &p in &self.pred[b] {
             if p == self.nb {
                 return None;
             }
             let pid = self.high.blocks[p].id;
-            let &(_, a) = args.iter().find(|(pb, _)| *pb == pid)?;
+            let &a = args.get(&pid)?;
             if !self.value_var(a) && self.machine_input(a).is_none() {
                 return None;
             }
             let mut path = Vec::new();
-            self.place(p, a, by_phi, &mut plan, &mut path)?;
+            self.place(p, a, by_phi, &mut plan, &mut path, &mut lifted)?;
         }
         plan.sort_unstable_by_key(|&(s, a)| (s, a.0));
         plan.dedup();
@@ -590,23 +611,38 @@ impl<'a> Cx<'a> {
     /// схлопнутый построителем), операторов не исполняет — копия поднимается
     /// в концы его предшественников; аргумент-φ самого `p` заменяется её
     /// аргументом с того ребра.
+    ///
+    /// `lifted` — пары (пустой блок, аргумент), уже поднятые в этом плане:
+    /// их точки уже в `plan`, и повторный подъём дал бы те же (`plan` потом
+    /// сортируется и чистится от повторов) — ответ тот же, а работа линейна
+    /// по парам, не по путям. Путь `path` (не глубже [`PLACE_DEPTH`])
+    /// по-прежнему режет циклы из пустых блоков и держит глубину рекурсии.
     fn place(
         &self,
         p: usize,
         a: VarId,
-        by_phi: &FxHashMap<VarId, Vec<(BlockId, VarId)>>,
+        by_phi: &ByPhi,
         plan: &mut Vec<(usize, VarId)>,
         path: &mut Vec<usize>,
+        lifted: &mut FxHashSet<(usize, VarId)>,
     ) -> Option<()> {
         let blk = &self.high.blocks[p];
         let empty =
             blk.stmts.iter().all(|s| matches!(s, Stmt::Branch { .. } | Stmt::Return { .. }));
         let printed = self.leaves.contains(&p) || self.opaque.contains(&p);
-        if printed || !empty || self.pred[p].is_empty() || path.contains(&p) || path.len() >= 64 {
+        if printed
+            || !empty
+            || self.pred[p].is_empty()
+            || path.contains(&p)
+            || path.len() >= PLACE_DEPTH
+        {
             plan.push((p, a));
             return Some(());
         }
-        let own_phi = self.high.phi_blocks.iter().any(|&(x, bb)| x == a && bb == blk.id);
+        if !lifted.insert((p, a)) {
+            return Some(());
+        }
+        let own_phi = self.phi_at_block.contains(&(a, blk.id));
         path.push(p);
         for &pp in &self.pred[p] {
             let a2 = if !own_phi {
@@ -615,12 +651,12 @@ impl<'a> Cx<'a> {
                 return None;
             } else {
                 let ppid = self.high.blocks[pp].id;
-                by_phi.get(&a)?.iter().find(|(pb, _)| *pb == ppid)?.1
+                *by_phi.get(&a)?.get(&ppid)?
             };
             if pp == self.nb {
                 plan.push((self.nb, a2));
             } else {
-                self.place(pp, a2, by_phi, plan, path)?;
+                self.place(pp, a2, by_phi, plan, path, lifted)?;
             }
         }
         path.pop();
@@ -662,12 +698,7 @@ impl<'a> Cx<'a> {
 
         // φ по аргументам SSA: копии на входящих рёбрах (конец листа
         // предшественника, перед переходом), `P = M` на входе блока φ.
-        let mut by_phi: FxHashMap<VarId, Vec<(BlockId, VarId)>> = FxHashMap::default();
-        for &(p, pred, a) in &high.phi_args {
-            if a.index() < high.vars.len() {
-                by_phi.entry(p).or_default().push((pred, a));
-            }
-        }
+        let by_phi = by_phi(high);
         let mut slot_phis: Vec<(VarId, u32, u64)> = Vec::new();
         for &(v, b, slot) in &phis {
             let Some(plan) = self.edge_plan(v, b as usize, &by_phi) else {
@@ -2518,3 +2549,7 @@ fn bits(wi: usize, mut w: u64) -> impl Iterator<Item = usize> {
         Some(wi * 64 + t)
     })
 }
+
+#[cfg(test)]
+#[path = "out_of_ssa_tests.rs"]
+mod tests;
