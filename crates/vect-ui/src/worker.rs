@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use vect_db::queries::{Function, cfg as cfg_of, functions as functions_of};
 use vect_db::{
     CallGraph, Database, ImageInput, Listing, SearchMode, SearchQuery, StringKind, abi_of,
-    call_graph, data_refs, decompile_with_names, frame, listing, search_with as search_db,
+    call_graph, data_refs, decompile_with_names, frame_facts, listing, search_with as search_db,
     set_user_seeds, signature, strings as strings_of,
 };
 use vect_decomp::abi::{Abi, Convention};
@@ -569,8 +569,8 @@ struct Opened {
     /// видит, `CloseImage` снимает только свою (или более раннюю) эпоху.
     /// `0` — задание без эпохи (тесты воркера).
     epoch: u64,
-    /// BD-11: назрело ли вытеснение L2 базы (модуль `slots`) — общее у
-    /// всех клонов слота.
+    /// BD-11: обслуживание L2 базы (модуль `slots`; назрело ли — по счётчику
+    /// базы `l2_pending`) — общее у всех клонов слота.
     l2: Arc<L2Upkeep>,
 }
 
@@ -1500,12 +1500,7 @@ fn handle_job(
             }
             let out = match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
-                    let snap =
-                        snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report);
-                    if !light {
-                        slot.l2.mark_due();
-                    }
-                    snap
+                    snapshot_of(&slot, addr, prev_addr, next_addr, light, &names, &mut report)
                 }
                 None => Err("image is not loaded".into()),
             };
@@ -1563,8 +1558,6 @@ fn handle_job(
             match slot_for(opened, image_id, msgs.epoch) {
                 Some(slot) => {
                     let (lines, arrows) = build_chunk(&slot, key, &names, &comments);
-                    // Заголовки функций чанка считают `signature`/`frame`.
-                    slot.l2.mark_due();
                     Msg::ListingChunk { image_id, key, lines, arrows, generation }
                 }
                 None => {
@@ -2005,7 +1998,9 @@ fn function_header_lines(
 ) -> Vec<Line> {
     let f = Function::new(&slot.db, addr);
     let sig = signature(&slot.db, slot.img, f);
-    let fr = frame(&slot.db, slot.img, f);
+    // L1-итог кадра, не сам кадр (L2): заголовков в чанке бывает больше
+    // рабочего набора, и кадры вытеснялись бы на каждом показе (RV-C 5).
+    let fr = frame_facts(&slot.db, slot.img, f);
     let abi = abi_of(&slot.db, slot.img);
 
     let mut out = Vec::with_capacity(4);
@@ -2036,12 +2031,12 @@ fn function_header_lines(
         .collect();
     // `done` у Partial: `true` — кадр сошёлся целиком; `false` — что-то не
     // добралось (бюджет, обфускация — подробности в CLI `frame`).
-    let frame_word = if fr.done { "balanced" } else { "not balanced" };
+    let frame_word = if fr.balanced { "balanced" } else { "not balanced" };
     let meta_text = format!(
         "preserved: {} · frame: {frame_word} · returns: {} · tails: {}",
         if preserved_text.is_empty() { "none".to_string() } else { preserved_text.join(" ") },
-        fr.value.returns.len(),
-        fr.value.tails.len(),
+        fr.returns,
+        fr.tails,
     );
     out.extend(line_build::header_meta_wrapped(addr, segment, &meta_text));
 

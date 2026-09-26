@@ -6,8 +6,16 @@
 //! без вытеснения жили бы весь сеанс: 200 кликов по combase держали 1,75 ГБ.
 //! База слота открыта с рабочим набором
 //! ([`vect_db::Database::set_decomp_working_set`]), а вытесняет её
-//! [`Slots::upkeep`] — после каждого задания пула, если задание считало
-//! конвейер ([`Opened::l2`] назрел) и базу больше никто не держит.
+//! [`Slots::upkeep`] — после каждого задания пула, если с прошлого
+//! вытеснения исполнялся хоть один запрос L2
+//! ([`vect_db::Database::l2_pending`]) и базу больше никто не держит.
+//!
+//! **Почему по исполнению, а не по виду задания (RV-C 5).** Раньше каждый
+//! чанк листинга и полный снимок помечали L2 к вытеснению — даже когда всё
+//! уже было в мемо. Вытеснение — исключительное обращение к базе: слот
+//! уходит в отлучку, фон уступает ему до [`YIELD_BOUND`], а каждое 256-е
+//! открывает у salsa новую ревизию. Счётчик базы видит ровно исполнения
+//! L2, какое бы задание их ни вызвало.
 //!
 //! **Почему не под замком карты.** Вытеснение освобождает память
 //! замыкания клика — 0,8–1,9 с на самом тяжёлом клике combase. Под замком
@@ -29,8 +37,17 @@
 //! вытеснение, сначала ждёт его ([`Slots::yield_to_upkeep`]) — не дольше
 //! [`YIELD_BOUND`]: долгое интерактивное задание (декомпиляция огромной
 //! функции) держит клон секунды, и пул тогда не стоит.
+//!
+//! **Паника вытеснения (RV-C 6).** Слот в отлучке держит [`AwayGuard`]:
+//! что бы ни случилось между выемкой и возвратом, слот возвращается
+//! (иначе [`Slots::get`] ждал бы его вечно, и потоки пула вставали бы один
+//! за другим). База после паники вытеснения остаётся — ответы заданий от
+//! значений мемо не зависят, — но вытеснение слота выключается
+//! ([`L2Upkeep::broken`]): повтор паниковал бы после каждого задания. Слот
+//! живёт без рабочего набора, как до BD-11; ошибка — в журнал, один раз.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -52,22 +69,45 @@ pub(super) const YIELD_BOUND: Duration = Duration::from_millis(200);
 /// последний клон отпустило задание, чей поток до обслуживания ещё не дошёл.
 const YIELD_STEP: Duration = Duration::from_millis(10);
 
-/// Состояние L2 слота; общее у всех клонов слота.
+/// Состояние обслуживания L2 слота; общее у всех клонов слота.
 #[derive(Default)]
 pub(super) struct L2Upkeep {
-    /// Задание на этом слоте считало конвейер декомпиляции, а вытеснения с
-    /// тех пор не было.
-    due: AtomicBool,
+    /// Вытеснение этого слота однажды паниковало — больше не пробовать
+    /// (модульный комментарий).
+    broken: AtomicBool,
 }
 
 impl L2Upkeep {
-    /// Задание посчитало конвейер: после него вытеснить L2.
-    pub(super) fn mark_due(&self) {
-        self.due.store(true, Ordering::Release);
+    fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
     }
+}
 
-    fn is_due(&self) -> bool {
-        self.due.load(Ordering::Acquire)
+/// Назрело ли вытеснение L2 слота: с прошлого исполнялись запросы L2, и
+/// вытеснение не выключено паникой.
+fn is_due(slot: &Opened) -> bool {
+    slot.db.l2_pending() > 0 && !slot.l2.is_broken()
+}
+
+/// Слот в отлучке: вернётся в карту при `drop`, что бы ни случилось между
+/// выемкой и возвратом, — в том числе паника (RV-C 6).
+struct AwayGuard<'a> {
+    slots: &'a Slots,
+    id: u64,
+    slot: Option<Opened>,
+}
+
+impl AwayGuard<'_> {
+    fn slot(&mut self) -> &mut Opened {
+        self.slot.as_mut().expect("the slot is here until drop")
+    }
+}
+
+impl Drop for AwayGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            self.slots.give_back(self.id, slot);
+        }
     }
 }
 
@@ -148,6 +188,9 @@ impl Slots {
         }
         let old = map.open.insert(image_id, slot);
         drop(map);
+        // Задание, ждавшее слот младшей эпохи в отлучке, берёт новый сразу,
+        // а не после возврата старого.
+        self.returned.notify_all();
         drop(old);
         true
     }
@@ -178,30 +221,42 @@ impl Slots {
     /// никто не держит: вынуть из карты, вытеснить без замка, вернуть.
     /// Зовётся после каждого задания пула.
     pub(super) fn upkeep(&self) {
-        for (id, mut slot) in self.take_due() {
+        self.upkeep_with(|db| db.try_evict_l2());
+    }
+
+    /// [`Self::upkeep`] с вытеснением `evict` — тесты подставляют панику.
+    fn upkeep_with(&self, evict: impl Fn(&mut vect_db::Database) -> bool) {
+        // Все вынутые слоты — под стражами: паника на одном вернёт и
+        // остальные, ещё не обслуженные.
+        for mut away in self.take_due() {
             // Клонов нет: взяты они могли быть только из карты, а слот вынут
             // под тем же замком, где ручка была одна.
-            if slot.db.try_evict_l2() {
-                slot.l2.due.store(false, Ordering::Release);
+            let slot = away.slot();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| evict(&mut slot.db))) {
+                slot.l2.broken.store(true, Ordering::Release);
+                tracing::error!(
+                    image = %slot.path,
+                    "L2 eviction panicked, eviction is off for this image: {}",
+                    crate::panic_hook::payload_as_str(&*payload)
+                );
             }
-            self.give_back(id, slot);
         }
     }
 
     /// Вынуть в отлучку слоты с назревшим L2, чью базу никто не держит.
-    fn take_due(&self) -> Vec<(u64, Opened)> {
+    fn take_due(&self) -> Vec<AwayGuard<'_>> {
         let mut map = self.lock();
         let ready: Vec<u64> = map
             .open
             .iter()
-            .filter(|(_, s)| s.l2.is_due() && s.db.handles() == 1)
+            .filter(|(_, s)| is_due(s) && s.db.handles() == 1)
             .map(|(&id, _)| id)
             .collect();
         let mut taken = Vec::with_capacity(ready.len());
         for id in ready {
             if let Some(slot) = map.open.remove(&id) {
                 map.away.insert(id, Away { epoch: slot.epoch, dropped: false });
-                taken.push((id, slot));
+                taken.push(AwayGuard { slots: self, id, slot: Some(slot) });
             }
         }
         taken
@@ -233,7 +288,7 @@ impl Slots {
             {
                 let map = self.lock();
                 let Some(slot) = map.open.get(&image_id) else { return };
-                if !slot.l2.is_due() || !slot.functions_final.load(Ordering::Relaxed) {
+                if !is_due(slot) || !slot.functions_final.load(Ordering::Relaxed) {
                     return;
                 }
                 if slot.db.handles() != 1 {
@@ -266,14 +321,21 @@ mod tests {
     /// Слот корпуса с рабочим набором в одну функцию и телеметрией — чтобы
     /// вытеснение было видно по пересчёту `high`. Нет корпуса — `None`.
     fn corpus_slot() -> Option<Opened> {
+        let mut slot = interactive_slot()?;
+        slot.db.set_decomp_working_set(NonZeroUsize::MIN);
+        Some(slot)
+    }
+
+    /// Слот корпуса с рабочим набором UI (`INTERACTIVE_WORKING_SET`), как
+    /// его открывает пул.
+    fn interactive_slot() -> Option<Opened> {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/calls-x64-Od.exe");
         if !path.is_file() {
             vect_image::test_input::missing(format_args!("{}: not present", path.display()));
             return None;
         }
-        let mut slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("corpus");
-        slot.db.set_decomp_working_set(NonZeroUsize::MIN);
+        let slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("corpus");
         slot.db.set_telemetry(true);
         slot.functions_final.store(true, Ordering::Relaxed);
         Some(slot)
@@ -291,7 +353,7 @@ mod tests {
         for &a in &found[..2] {
             let _ = vect_db::high(&snap.db, snap.img, Function::new(&snap.db, a));
         }
-        snap.l2.mark_due();
+        assert!(snap.db.l2_pending() > 0, "high ran — L2 executed");
         let _ = snap.db.take_executed();
         found[0]
     }
@@ -312,11 +374,11 @@ mod tests {
         // Задание в полёте держит клон: вытеснение ждёт, не отменяет его.
         let busy = slots.get(1).expect("slot");
         slots.upkeep();
-        assert!(busy.l2.is_due(), "evicted under a live clone");
+        assert!(is_due(&busy), "evicted under a live clone");
         drop(busy);
 
         slots.upkeep();
-        assert!(!slots.get(1).expect("slot").l2.is_due());
+        assert!(!is_due(&slots.get(1).expect("slot")));
         assert!(high_reexecuted(&slots, first), "L2 beyond the working set was not evicted");
         assert!(slots.contains(1), "the slot came back after upkeep");
     }
@@ -326,7 +388,7 @@ mod tests {
         let Some(slot) = corpus_slot() else { return };
         let slots = Arc::new(Slots::default());
         assert!(slots.insert(&inbox(), 1, slot));
-        slots.get(1).expect("slot").l2.mark_due();
+        let _ = click_two(&slots);
         let mut away = slots.take_due();
         assert_eq!(away.len(), 1);
         assert!(slots.contains(1), "a slot on upkeep is still open");
@@ -337,8 +399,7 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(50));
         assert!(!waiter.is_finished(), "a job must wait for the slot, not see it closed");
-        let (id, slot) = away.pop().expect("slot");
-        slots.give_back(id, slot);
+        drop(away.pop().expect("slot"));
         assert!(waiter.join().expect("waiter"), "the job got the slot once it came back");
     }
 
@@ -347,14 +408,194 @@ mod tests {
         let Some(slot) = corpus_slot() else { return };
         let slots = Slots::default();
         assert!(slots.insert(&inbox(), 1, slot));
-        slots.get(1).expect("slot").l2.mark_due();
-        let (id, slot) = slots.take_due().pop().expect("slot");
+        let _ = click_two(&slots);
+        let away = slots.take_due().pop().expect("slot");
 
         slots.remove(1, 0, false);
         assert!(!slots.contains(1));
-        slots.give_back(id, slot);
+        drop(away);
         assert!(!slots.contains(1), "CloseImage while on upkeep — the slot must stay closed");
         assert!(slots.get(1).is_none());
+    }
+
+    /// RV-C 5: задания, не исполнившие ни одного запроса L2 (чанки по уже
+    /// посчитанным функциям), вытеснения не назначают: ни отлучки слота, ни
+    /// исключительных обращений к базе — значит, и ревизий salsa. Первый
+    /// чанк `calls-x64-Od` несёт 72 заголовка функций — больше рабочего
+    /// набора (64): заголовок читает L1 `frame_facts`, не кадр, иначе кадры
+    /// своих же функций вытеснялись бы на каждом показе.
+    #[test]
+    fn chunk_jobs_without_l2_work_cause_no_evictions() {
+        let Some(slot) = interactive_slot() else { return };
+        let sections = crate::worker::doc_sections(slot.img.parsed(&slot.db));
+        let text = sections.iter().find(|s| s.executable).expect("code section");
+        let key = crate::listing_doc::ListingDoc::chunk_key(text.start);
+        let slots = Slots::default();
+        assert!(slots.insert(&inbox(), 1, slot));
+        let chunk = || {
+            let snap = slots.get(1).expect("slot");
+            let (lines, _) =
+                super::super::build_chunk(&snap, key, &BTreeMap::new(), &BTreeMap::new());
+            assert!(!lines.is_empty());
+        };
+        // Первый чанк считает заголовки функций (`signature` → SSA): L2 шёл.
+        chunk();
+        assert!(is_due(&slots.get(1).expect("slot")), "the first chunk computed no L2");
+        slots.upkeep();
+        let db = slots.get(1).expect("slot").db;
+        assert_eq!(db.l2_pending(), 0);
+        let accesses = db.exclusive_accesses();
+        drop(db);
+
+        for _ in 0..300 {
+            chunk();
+            slots.upkeep();
+        }
+        let db = slots.get(1).expect("slot").db;
+        assert_eq!(db.l2_pending(), 0, "a chunk over memoized functions executed L2");
+        assert_eq!(
+            db.exclusive_accesses(),
+            accesses,
+            "chunks without L2 work still evicted (each eviction is a step to a salsa revision)"
+        );
+    }
+
+    /// Вкладку открыли заново, пока старый слот в отлучке: ждущее задание
+    /// получает новый слот сразу, а не после возврата старого.
+    #[test]
+    fn a_waiter_gets_a_slot_reopened_while_the_old_one_is_away() {
+        let (Some(old), Some(new)) = (corpus_slot(), corpus_slot()) else { return };
+        let slots = Arc::new(Slots::default());
+        assert!(slots.insert(&inbox(), 1, old));
+        let _ = click_two(&slots);
+        let away = slots.take_due().pop().expect("slot");
+        let (tx, rx) = mpsc::channel();
+        {
+            let slots = Arc::clone(&slots);
+            std::thread::spawn(move || {
+                let _ = tx.send(slots.get(1).is_some());
+            });
+        }
+        assert!(slots.insert(&inbox(), 1, new));
+        let got = rx.recv_timeout(Duration::from_secs(60));
+        drop(away);
+        assert_eq!(got, Ok(true), "the waiter slept through the reopen");
+    }
+
+    /// RV-C 6: паника вытеснения не оставляет слот в отлучке. Слот
+    /// возвращается с базой, задание его получает, а вытеснение слота
+    /// выключено — следующее обслуживание паники не повторяет.
+    #[test]
+    fn a_panicking_eviction_gives_the_slot_back_and_is_not_retried() {
+        let Some(slot) = corpus_slot() else { return };
+        let slots = Slots::default();
+        assert!(slots.insert(&inbox(), 1, slot));
+        let first = click_two(&slots);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let panicking = |_: &mut vect_db::Database| -> bool {
+            calls.fetch_add(1, Ordering::Relaxed);
+            panic!("injected eviction panic")
+        };
+        slots.upkeep_with(panicking);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(slots.contains(1), "the slot must come back after a panicking eviction");
+        let snap = slots.get(1).expect("a job gets the slot, not a wait forever");
+        assert!(snap.l2.is_broken());
+        drop(snap);
+        // L2 не вытеснен — но мемо целы и ответ прежний.
+        assert!(!high_reexecuted(&slots, first));
+
+        let _ = click_two(&slots);
+        slots.upkeep_with(panicking);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "eviction retried after it panicked");
+        slots.yield_to_upkeep(1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// RV-C 6: паника на первом из нескольких вынутых слотов возвращает и
+    /// остальные — стражи у всех, а не только у обслуживаемого.
+    #[test]
+    fn a_panic_mid_upkeep_returns_every_slot_taken() {
+        let (Some(a), Some(b)) = (corpus_slot(), corpus_slot()) else { return };
+        let slots = Slots::default();
+        assert!(slots.insert(&inbox(), 1, a));
+        assert!(slots.insert(&inbox(), 2, b));
+        for id in [1, 2] {
+            let snap = slots.get(id).expect("slot");
+            let f = functions(&snap.db, snap.img)[0];
+            let _ = vect_db::high(&snap.db, snap.img, Function::new(&snap.db, f));
+        }
+        let away = slots.take_due();
+        assert_eq!(away.len(), 2);
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _held = away;
+            panic!("injected panic while slots are away");
+        }));
+        assert!(unwound.is_err());
+        assert!(slots.get(1).is_some() && slots.get(2).is_some(), "a slot stayed away");
+    }
+
+    /// Замер (RV-C 5): прокрутка по уже посчитанным чанкам большого образа с
+    /// вытеснением L2 после каждого чанка — так, как делал пул, пока каждый
+    /// `ListingChunk` помечал L2. Каждое 256-е исключительное обращение
+    /// salsa открывает новую ревизию; печатает время чанков и выбросы.
+    /// Образ — `VECTRE_STALL_IMAGE` или combase.
+    #[test]
+    #[ignore = "release measurement: cargo test -p vect-ui --release -- --ignored eviction_stall_measure --nocapture"]
+    fn eviction_stall_measure() {
+        let path = std::env::var_os("VECTRE_STALL_IMAGE")
+            .map_or_else(|| PathBuf::from(r"C:\Windows\System32\combase.dll"), PathBuf::from);
+        if !path.is_file() {
+            vect_image::test_input::missing(format_args!("{}: not present", path.display()));
+            return;
+        }
+        let mut slot = open_slot(&path, None, Arc::from(Vec::<u64>::new())).expect("open");
+        let t = Instant::now();
+        let _ = functions(&slot.db, slot.img).len();
+        slot.functions_final.store(true, Ordering::Relaxed);
+        eprintln!("discovery {:?}", t.elapsed());
+        let sections = crate::worker::doc_sections(slot.img.parsed(&slot.db));
+        let text = sections.iter().find(|s| s.executable).expect("code section");
+        let first = crate::listing_doc::ListingDoc::chunk_key(text.start);
+        let keys: Vec<u64> = (0..32).map(|k| first + k * crate::listing_doc::CHUNK).collect();
+        let t = Instant::now();
+        for &k in &keys {
+            let _ = super::super::build_chunk(&slot, k, &BTreeMap::new(), &BTreeMap::new());
+        }
+        eprintln!("first pass over {} chunks {:?}", keys.len(), t.elapsed());
+        // (а) как пул до RV-C 5: вытеснение после каждого чанка.
+        // (б) как сейчас: только если исполнялся L2 (`l2_pending`).
+        for forced in [true, false] {
+            let mut times = Vec::new();
+            let mut evictions = 0usize;
+            for i in 0..600 {
+                let t = Instant::now();
+                let _ = super::super::build_chunk(
+                    &slot,
+                    keys[i % keys.len()],
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                );
+                times.push(t.elapsed());
+                if forced || slot.db.l2_pending() > 0 {
+                    assert!(slot.db.try_evict_l2());
+                    evictions += 1;
+                }
+            }
+            let mut sorted = times.clone();
+            sorted.sort();
+            let median = sorted[sorted.len() / 2];
+            eprintln!(
+                "{}: chunk median {median:?}, max {:?}, evictions {evictions}",
+                if forced { "evict after every chunk" } else { "evict when L2 ran" },
+                sorted[sorted.len() - 1]
+            );
+            for (i, d) in times.iter().enumerate() {
+                if *d > median * 10 {
+                    eprintln!("  stall at chunk {i}: {d:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -385,12 +626,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(60))
             .expect("a background job waited for the upkeep forever");
         assert!(took >= YIELD_BOUND, "yielded only {took:?}");
-        assert!(busy.l2.is_due());
+        assert!(is_due(&busy));
         drop(busy);
 
         // Клонов нет — фоновое задание обслуживает слот само.
         slots.yield_to_upkeep(1);
-        assert!(!slots.get(1).expect("slot").l2.is_due());
+        assert!(!is_due(&slots.get(1).expect("slot")));
         assert!(high_reexecuted(&slots, first));
     }
 }

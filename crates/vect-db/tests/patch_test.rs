@@ -218,7 +218,7 @@ fn patching_one_byte_reexecutes_ssa_only_for_the_functions_that_read_that_page()
 
     // Первый патч: `cfg` и `vir_low` читателей страницы пересчитаны и
     // откачены по дате — `vir_ssa` заново только у `f`, чей `vir_low`
-    // изменился. Уже при первом патче: байты страницы `LOW` с рождения, и
+    // изменился. Уже при первом патче: байты страницы `MEDIUM` с рождения, и
     // отказ salsa откатывать значение, ставшее менее долговечным, не срабатывает.
     let first = reexecuted_after(&mut db, img, &all, (target.addr, target.byte));
     first.assert_within(&affected, target.entry);

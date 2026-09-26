@@ -89,6 +89,7 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 #[salsa::tracked(returns(ref), lru = 0)]
 pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
     let _prof = prof_core::profile_scope!("db::frame", "{:#x}", f.entry(db));
+    db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -113,6 +114,31 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
     )
 }
 
+/// Итог кадра, который показывает заголовок функции в листинге: сошёлся ли
+/// кадр целиком, сколько выходов `ret` и хвостовых переходов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameFacts {
+    pub balanced: bool,
+    pub returns: u32,
+    pub tails: u32,
+}
+
+/// [`FrameFacts`] функции `f` — L1 (RV-C 5): десяток байт вместо кадра
+/// размером с SSA. Заголовки функций чанка листинга читают его, а не
+/// [`frame`]: чанк с заголовками больше рабочего набора
+/// ([`crate::INTERACTIVE_WORKING_SET`]) иначе вытеснял бы кадры своих же
+/// функций на каждом показе и пересчитывал их. Читает кадр только своей
+/// функции — межфункциональных рёбер через L2 нет (`working_set`).
+#[salsa::tracked(returns(copy))]
+pub fn frame_facts<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> FrameFacts {
+    let fr = frame(db, img, f);
+    FrameFacts {
+        balanced: fr.done,
+        returns: u32::try_from(fr.value.returns.len()).unwrap_or(u32::MAX),
+        tails: u32::try_from(fr.value.tails.len()).unwrap_or(u32::MAX),
+    }
+}
+
 /// VIR-High функции `f` (B2/G): SSA после проходов, кадр, сигнатура
 /// и сигнатуры прямых вызываемых — в [`build_high`], затем [`simplify`],
 /// затем [`vect_deobf::deobf`].
@@ -133,6 +159,7 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
     let _prof = prof_core::profile_scope!("db::high", "{:#x}", f.entry(db));
+    db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -198,6 +225,7 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Structured> {
     let _prof = prof_core::profile_scope!("db::structure", "{:#x}", f.entry(db));
+    db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -243,6 +271,7 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<TypeStore> {
     let _prof = prof_core::profile_scope!("db::types", "{:#x}", f.entry(db));
+    db.note_l2();
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -342,6 +371,7 @@ fn remap_type(ty: &Type, map: &HashMap<TypeId, TypeId>) -> Type {
 /// частичны.
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn decompile<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Decompiled> {
+    db.note_l2();
     decompile_with_names(db, img, f, None)
 }
 

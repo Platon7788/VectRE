@@ -112,7 +112,7 @@ pub struct PageMap {
 impl PageMap {
     /// Нарезать исполняемые секции образа на страницы и завести их в базе.
     ///
-    /// `bytes` — `LOW`: это единственный вход стадии, который меняется
+    /// `bytes` — `CHANGING`: это единственный вход стадии, который меняется
     /// ([`patch`]), а salsa не откатывает по дате значение, ставшее менее
     /// долговечным, — страница, начавшая как `HIGH`, при первом патче
     /// заставила бы всех своих читателей пересчитать всё. `start`/`end` —
@@ -146,7 +146,7 @@ impl PageMap {
                 let page = Page::builder(start, end, bytes)
                     .start_durability(salsa::Durability::HIGH)
                     .end_durability(salsa::Durability::HIGH)
-                    .bytes_durability(salsa::Durability::LOW)
+                    .bytes_durability(crate::CHANGING)
                     .new(db);
                 pages.push((start, end, start + len as u64, page));
                 start = end;
@@ -228,8 +228,8 @@ pub enum PatchError {
 /// байт делит вызывающий.
 ///
 /// Длительность здесь не трогается: сеттер salsa сохраняет длительность
-/// поля (`set_field`: `durability.unwrap_or(старая)`), а `bytes` — `LOW` с
-/// рождения ([`PageMap::build`]). Так патч — запись в `LOW`, запросы, не
+/// поля (`set_field`: `durability.unwrap_or(старая)`), а `bytes` — `CHANGING` с
+/// рождения ([`PageMap::build`]). Так патч — запись в `CHANGING`, запросы, не
 /// читавшие страниц, проходят по быстрой проверке, а читатели с равным
 /// результатом откатываются по дате уже при первом патче.
 ///

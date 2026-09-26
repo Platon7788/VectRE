@@ -418,6 +418,7 @@ pub fn is_noreturn<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> b
 #[salsa::tracked(returns(ref), lru = 0)]
 pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
     let _prof = prof_core::profile_scope!("db::vir_low", "{:#x}", f.entry(db));
+    db.note_l2();
     let bits = img.parsed(db).bits();
     let dis = disassembler(bits);
     lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits))
@@ -478,6 +479,7 @@ pub fn vir_ssa_raw<'db>(
     f: Function<'db>,
 ) -> Result<SsaFunc, SsaBuildError> {
     let _prof = prof_core::profile_scope!("db::vir_ssa_raw", "{:#x}", f.entry(db));
+    db.note_l2();
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
     build_ssa_with_purges(vir_low(db, img, f), cfg(db, img, f), &layout, call_purges(db, img, f))
 }
@@ -493,6 +495,7 @@ pub fn vir_ssa<'db>(
     f: Function<'db>,
 ) -> Result<SsaFunc, SsaBuildError> {
     let _prof = prof_core::profile_scope!("db::vir_ssa", "{:#x}", f.entry(db));
+    db.note_l2();
     let mut ssa = vir_ssa_raw(db, img, f).clone()?;
     run_passes(&mut ssa);
     Ok(ssa)

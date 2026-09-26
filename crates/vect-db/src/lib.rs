@@ -10,7 +10,7 @@
 //! никогда) и страницы кода ([`Page`], модуль `pages`) — по одной на каждые
 //! [`PAGE`] байт каждой исполняемой секции, с нахлёстом в [`HALO`] байт,
 //! чтобы ни одна инструкция не рвалась между страницами. Байты страницы —
-//! `LOW` с рождения: это единственный вход, который меняется, и меняет его
+//! `CHANGING` (`MEDIUM`) с рождения: это единственный вход, который меняется, и меняет его
 //! [`patch`]. Сеттер salsa длительность поля сохраняет, а значение, ставшее
 //! менее долговечным, по дате не откатывается, — поэтому длительность
 //! выставляется один раз в [`open`], и нигде больше.
@@ -145,8 +145,8 @@ pub use data_query::{
     sized_prefix, string_label, string_labels,
 };
 pub use decomp_query::{
-    abi_of, caller_sites, cap_cycle, decompile, decompile_with_names, frame, high, signature,
-    structure, types,
+    FrameFacts, abi_of, caller_sites, cap_cycle, decompile, decompile_with_names, frame,
+    frame_facts, high, signature, structure, types,
 };
 pub use facts_query::{discovery_facts, function_map};
 pub use find::{MAX_FIND_HITS, Pattern, PatternError, find_bytes};
@@ -183,6 +183,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use vect_image::Image;
 
+/// Длительность входов, которые меняются за сеанс: байты страниц
+/// ([`patch`]) и [`ImageInput::user_seeds`]. Выставляется при создании и
+/// больше не трогается (сеттер salsa длительность поля сохраняет).
+///
+/// **`MEDIUM`, а не `LOW` (RV-C 5).** salsa открывает ревизию не только на
+/// записи: счётчик отмен у неё `u8`, и каждое 256-е исключительное обращение
+/// к базе — вытеснение L2 ([`Database::try_evict_l2`]) в том числе —
+/// открывает новую, поднимая дату только `LOW`. Будь меняющиеся входы `LOW`,
+/// после такой ревизии каждое мемо, читавшее страницы или семена
+/// (`functions`, `cfg`, `data_refs`, …), проверялось бы глубоко, по всем
+/// зависимостям, — периодическая остановка прокрутки большого образа
+/// (combase: чанк 175 мс при медиане 10 мс). `LOW` в базе не остаётся ни у
+/// одного входа, поэтому такая ревизия ничего не меняет: мемо проверяются за
+/// O(1) по длительности. Настоящая запись (патч, семя) поднимает и `LOW`, и
+/// `MEDIUM` — для неё разницы нет.
+pub(crate) const CHANGING: salsa::Durability = salsa::Durability::MEDIUM;
+
 /// Разобранный образ — вход, а не запрос: он не меняется, и хранить его
 /// как `Arc` в поле входа дешевле, чем как результат запроса (спек §4.2).
 /// Длительность `HIGH` — выставляется в [`open`].
@@ -201,7 +218,7 @@ pub struct ImageInput {
     /// функций — даже если ни одна автосемя (`entry`, экспорты, C3
     /// таблицы загрузчика, `.pdata`) на них не указывает.
     ///
-    /// Длительность `LOW`: единственный вход, который меняется во время
+    /// Длительность `CHANGING`: единственный вход, который меняется во время
     /// сессии (кроме `Page::bytes`). Пустой `Arc<[u64]>` — умолчание для
     /// свежего PE без открытого `.vectre`. При открытии проекта воркер
     /// заполняет из `Project::user_functions_of_image`; при клике «Make
@@ -225,6 +242,12 @@ pub trait Db: salsa::Database {
     /// флаг задания потока, локальная отмена salsa, ожидающая запись.
     /// Раскручивает запрос сразу, если ревизия уже отменена.
     fn rdex_cancel(&self) -> vect_image::Cancel;
+
+    /// Запрос слоя L2 конвейера декомпиляции исполняется (BD-11,
+    /// `working_set`): его значение займёт память до следующего вытеснения.
+    /// Счётчик — [`Database::l2_pending`]; вытеснять, когда L2 не
+    /// исполнялся, нечего (RV-C 5).
+    fn note_l2(&self);
 }
 
 /// Единственная реализация [`Db`]. `Clone` — снимок для другого потока:
@@ -249,6 +272,9 @@ pub struct Database {
     /// живо, [`Database::handles`]. Без него «можно ли вытеснять, не ожидая
     /// и не отменяя чужих» не спросить: счётчик клонов salsa закрыт.
     handles: Arc<()>,
+    /// Сколько исполнений запросов L2 было с последнего вытеснения —
+    /// общее у всех клонов ([`Database::l2_pending`]).
+    l2_pending: Arc<AtomicUsize>,
 }
 
 /// Сколько записей держит каждый буфер телеметрии, пока его не забрали.
@@ -275,6 +301,9 @@ struct Telemetry {
     dropped: AtomicUsize,
     executed: Mutex<Vec<String>>,
     iterations: Mutex<Vec<(String, u32)>>,
+    /// Сколько мемо salsa признала годными (`DidValidateMemoizedValue`) —
+    /// и по быстрой проверке длительности, и по глубокой, по зависимостям.
+    validated: AtomicUsize,
 }
 
 impl Telemetry {
@@ -303,6 +332,10 @@ impl Db for Database {
     fn rdex_cancel(&self) -> vect_image::Cancel {
         cancel::probe_for(self, &self.writes)
     }
+
+    fn note_l2(&self) {
+        self.l2_pending.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Database {
@@ -320,6 +353,7 @@ impl Database {
         if !enabled {
             self.take_executed();
             self.take_iterations();
+            self.take_validated();
         }
     }
 
@@ -344,6 +378,24 @@ impl Database {
         std::mem::take(
             &mut *self.telemetry.iterations.lock().unwrap_or_else(PoisonError::into_inner),
         )
+    }
+
+    /// Отдать и обнулить число мемо, которые salsa признала годными без
+    /// пересчёта, — по быстрой проверке длительности (одно мемо на вызов) или
+    /// глубокой, по всем зависимостям (каждое проверенное мемо). После
+    /// ревизии, не тронувшей входов, вызов, глубоко перепроверяющий
+    /// discovery, даёт тысячи, быстрый — единицы.
+    pub fn take_validated(&self) -> usize {
+        self.telemetry.validated.swap(0, Ordering::Relaxed)
+    }
+
+    /// Сколько раз salsa брала исключительный доступ к базе (запись,
+    /// вытеснение, смена ёмкости `lru`) — событие `DidSetCancellationFlag`.
+    /// Каждое 256-е открывает новую ревизию (счётчик отмен salsa — `u8`),
+    /// поэтому «обращений нет» значит и «ревизий нет».
+    #[must_use]
+    pub fn exclusive_accesses(&self) -> u64 {
+        self.writes.seen()
     }
 }
 
@@ -404,7 +456,7 @@ pub fn sidecar_pdb(path: impl AsRef<Path>) -> Option<Vec<u8>> {
 /// длительность поля сохраняет: `ImageInput.parsed` — `HIGH` (образ не
 /// меняется; `function_bounds` зависит только от него и после патча даже не
 /// проверяется по зависимостям); `Page::start`/`end` — `HIGH` (адреса
-/// страниц не меняются); `Page::bytes` — `LOW`: это единственный вход, который
+/// страниц не меняются); `Page::bytes` — `CHANGING`: это единственный вход, который
 /// меняется ([`patch`]), и начни он как `HIGH`, первый патч страницы понизил
 /// бы его, а значение, ставшее менее долговечным, salsa по дате не
 /// откатывает — все читатели страницы пересчитали бы всё один раз.
@@ -446,7 +498,7 @@ pub fn open_path_with(
 
 /// B9b: обновить `user_seeds` образа — обёртка над salsa-сеттером, чтобы
 /// вызывающему (vect-ui) не тащить `salsa::Setter` в свои use-декларации.
-/// Сеттер сохраняет прежнюю LOW-длительность поля (см. `build_database`),
+/// Сеттер сохраняет прежнюю длительность поля (`CHANGING`, см. `build_database`),
 /// поэтому патчить её при каждом вызове не нужно. `db: &mut Database` —
 /// исключительная ссылка на storage; поднимается через `spawn_blocking` /
 /// `opened.lock()`, как обычный salsa-mutation в этом проекте.
@@ -475,6 +527,11 @@ fn build_database(
             salsa::EventKind::WillExecute { database_key } => {
                 telemetry.push(&telemetry.executed, || format!("{database_key:?}"));
             }
+            salsa::EventKind::DidValidateMemoizedValue { .. } => {
+                if !telemetry.disabled.load(Ordering::Relaxed) {
+                    telemetry.validated.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             salsa::EventKind::WillIterateCycle { database_key, iteration } => {
                 telemetry.push(&telemetry.iterations, || {
                     (format!("{database_key:?}"), u32::from(iteration))
@@ -489,6 +546,7 @@ fn build_database(
         telemetry,
         writes,
         handles: Arc::new(()),
+        l2_pending: Arc::default(),
     };
     // Одна копия: срез → `Arc<[u8]>` (не `to_vec` и ещё раз в `Arc`).
     let pdb = pdb.map(Arc::<[u8]>::from);
@@ -498,10 +556,10 @@ fn build_database(
     let img = ImageInput::builder(image.clone(), pdb, user_seeds)
         .parsed_durability(salsa::Durability::HIGH)
         .pdb_durability(salsa::Durability::HIGH)
-        // user_seeds — единственный меняющийся вход ImageInput; LOW —
+        // user_seeds — единственный меняющийся вход ImageInput; CHANGING —
         // так же, как `Page::bytes`, чтобы патч seed'а не понижал
         // долговечность остальных полей.
-        .user_seeds_durability(salsa::Durability::LOW)
+        .user_seeds_durability(CHANGING)
         .new(&db);
     db.pages = Arc::new(PageMap::build(&db, &image)?);
     Ok((db, img))

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use salsa::Database as _;
 use vect_db::queries::{Function, functions};
-use vect_db::{Database, ImageInput, decompile_with_names, high, open_path};
+use vect_db::{Database, ImageInput, data_refs, decompile_with_names, high, open_path};
 
 const SAMPLE: &str = "lua-x64-O2.exe";
 
@@ -85,9 +85,10 @@ fn eviction_drops_l2_keeps_l1_and_answers_stay_the_same() {
 /// и считается изменённым. Если межфункциональное ребро ведёт прямо в L2
 /// (как `signature` → `vir_ssa` вызывающих до BD-11), ревизия после
 /// вытеснения будит сигнатуры по всему графу вызовов, и клик пересчитывает
-/// всё замыкание. Ревизию даёт патч — или просто 256-е исключительное
-/// обращение к базе (счётчик отмен salsa восьмибитный), то есть 256-е
-/// вытеснение UI.
+/// всё замыкание. Ревизию, которая доходит до меняющихся входов, даёт патч
+/// (`MEDIUM`, см. `vect_db::CHANGING`); 256-е исключительное обращение
+/// (счётчик отмен salsa восьмибитный) поднимает только `LOW` — его проверяет
+/// `a_revision_opened_by_eviction_does_not_reverify_the_database`.
 #[test]
 fn a_new_revision_after_eviction_recomputes_only_the_clicked_functions() {
     let Some((mut db, img)) = open() else { return };
@@ -100,7 +101,7 @@ fn a_new_revision_after_eviction_recomputes_only_the_clicked_functions() {
     let closure = count(&executed(&db), "vir_ssa");
 
     assert!(db.try_evict_l2());
-    db.synthetic_write(salsa::Durability::LOW);
+    db.synthetic_write(salsa::Durability::MEDIUM);
     for &a in clicks {
         let _ = click(&db, img, a);
     }
@@ -119,4 +120,68 @@ fn a_new_revision_after_eviction_recomputes_only_the_clicked_functions() {
          a cross-function edge leads into L2 again: {by_name:?}",
         clicks.len()
     );
+}
+
+/// RV-C 5. salsa открывает ревизию на каждом 256-м исключительном обращении
+/// (вытеснение UI в том числе) и поднимает ею дату `LOW`. Меняющиеся входы
+/// базы — `MEDIUM`, поэтому после такой ревизии мемо годны по быстрой
+/// проверке длительности: `functions` и `data_refs` (зависят от всех
+/// страниц и CFG всех функций) проверяются одним мемо каждый, а не обходом
+/// тысяч зависимостей. Контроль — запись `MEDIUM` (как патч): та проверяет
+/// глубоко, иначе тест ничего бы не доказывал.
+#[test]
+fn a_revision_opened_by_eviction_does_not_reverify_the_database() {
+    let Some((mut db, img)) = open() else { return };
+    db.set_decomp_working_set(NonZeroUsize::MIN);
+    let reads = |db: &Database| {
+        let n = functions(db, img).len();
+        let _ = data_refs(db, img);
+        let found = functions(db, img).clone();
+        let _ = click(db, img, found[0]);
+        n
+    };
+    assert!(reads(&db) > 16);
+    let before = db.exclusive_accesses();
+    for _ in 0..300 {
+        assert!(db.try_evict_l2());
+    }
+    assert!(db.exclusive_accesses() - before >= 256, "no salsa revision was opened by evictions");
+    let _ = executed(&db);
+    let _ = db.take_validated();
+    let _ = reads(&db);
+    let shallow = db.take_validated();
+    let by_name = executed(&db);
+    assert_eq!(count(&by_name, "functions"), 0, "{by_name:?}");
+    assert_eq!(count(&by_name, "cfg"), 0, "{by_name:?}");
+
+    db.synthetic_write(salsa::Durability::MEDIUM);
+    let _ = reads(&db);
+    let deep = db.take_validated();
+    eprintln!("validated memos: after 300 evictions {shallow}, after a MEDIUM write {deep}");
+    assert!(deep > 100, "a MEDIUM write re-verified only {deep} memos — the control is void");
+    assert!(
+        shallow * 20 < deep,
+        "the revision opened by evictions re-verified {shallow} memos (a real write: {deep}) —          a changing input is `LOW` again"
+    );
+}
+
+/// RV-C 5: L2 помечается к вытеснению исполнением, а не заданием. Чтение
+/// L1 (discovery, CFG, уже посчитанные сигнатуры) счётчик не трогает.
+#[test]
+fn only_executed_l2_queries_make_eviction_due() {
+    let Some((mut db, img)) = open() else { return };
+    db.set_decomp_working_set(NonZeroUsize::MIN);
+    let found = functions(&db, img).clone();
+    let _ = data_refs(&db, img);
+    assert_eq!(db.l2_pending(), 0, "discovery and CFG are L1");
+    let _ = click(&db, img, found[0]);
+    assert!(db.l2_pending() > 0);
+    let snapshot = db.clone();
+    assert!(snapshot.l2_pending() > 0, "the counter is shared by clones");
+    drop(snapshot);
+    assert!(db.try_evict_l2());
+    assert_eq!(db.l2_pending(), 0);
+    // L1 после вытеснения цел: сигнатура — из мемо, L2 не исполняется.
+    let _ = vect_db::signature(&db, img, Function::new(&db, found[0]));
+    assert_eq!(db.l2_pending(), 0);
 }
