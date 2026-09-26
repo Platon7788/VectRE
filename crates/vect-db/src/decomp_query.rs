@@ -88,6 +88,7 @@ pub fn abi_of(db: &dyn Db, img: ImageInput) -> Abi {
 /// набора ([`crate::Database::set_decomp_working_set`]).
 #[salsa::tracked(returns(ref), lru = 0)]
 pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Frame> {
+    let _prof = prof_core::profile_scope!("db::frame", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -131,6 +132,7 @@ pub fn frame<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 /// появится) их не зовёт — ядро `egraph_nodes` само в ноль не ставит.
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<HighFunc> {
+    let _prof = prof_core::profile_scope!("db::high", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -195,6 +197,7 @@ pub fn high<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<
 /// запрос обязан быть чистой функцией от входов (рулинг R12).
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Structured> {
+    let _prof = prof_core::profile_scope!("db::structure", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -239,6 +242,7 @@ pub fn structure<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Par
 /// `Refusal`, как у [`high`].
 #[salsa::tracked(returns(ref), lru = 1024)]
 pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<TypeStore> {
+    let _prof = prof_core::profile_scope!("db::types", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -271,6 +275,7 @@ pub fn types<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial
 /// и `done`. Битый файл — `None` с `PdbTypes` по базе образа.
 #[salsa::tracked(returns(ref))]
 fn pdb_type_store(db: &dyn Db, img: ImageInput) -> Partial<Option<TypeStore>> {
+    let _prof = prof_core::profile_scope!("db::pdb_type_store", category = "db");
     let Some(bytes) = img.pdb(db) else {
         return Partial::complete(None);
     };
@@ -348,6 +353,7 @@ pub fn decompile_with_names<'db>(
     f: Function<'db>,
     names: Option<&BTreeMap<u64, String>>,
 ) -> Partial<Decompiled> {
+    let _prof = prof_core::profile_scope!("db::decompile", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     if let Some(r) = vir_low(db, img, f).refused.first() {
         return Partial::partial(
@@ -467,6 +473,7 @@ pub fn decompile_with_names<'db>(
 /// который стадия кадра не поручилась целиком.
 #[salsa::tracked(returns(ref), cycle_fn = signature_cycle, cycle_initial = signature_initial)]
 pub fn signature<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Partial<Signature> {
+    let _prof = prof_core::profile_scope!("db::signature", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     let abi = abi_of(db, img);
     // Отказ построителя SSA — честный `Refusal` с `Signature::bottom`, как у
@@ -552,6 +559,7 @@ pub fn caller_sites<'db>(
     img: ImageInput,
     f: Function<'db>,
 ) -> Vec<(u64, CallerSite)> {
+    let _prof = prof_core::profile_scope!("db::caller_sites", "{:#x}", f.entry(db));
     let Ok(ssa) = vir_ssa(db, img, f) else { return Vec::new() };
     let found = functions(db, img);
     let calls: Vec<(u64, u64)> =

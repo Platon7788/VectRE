@@ -75,6 +75,7 @@ pub fn listing_in<'db>(
     f: Function<'db>,
     range: std::ops::Range<u64>,
 ) -> Listing {
+    let _prof = prof_core::profile_scope!("db::listing_in", "{:#x}", f.entry(db));
     let dis = disassembler(img.parsed(db).bits());
     let src = PageSource::new(db, img);
     let graph = cfg(db, img, f);

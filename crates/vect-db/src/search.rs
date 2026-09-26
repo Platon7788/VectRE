@@ -215,6 +215,7 @@ pub fn search_with(
     q: &SearchQuery<'_>,
     opts: &SearchOptions,
 ) -> Result<Vec<SearchHit>, SearchError> {
+    let _prof = prof_core::profile_scope!("db::search", "{}", q.query);
     let query = q.query.trim();
     if query.is_empty() {
         return Ok(Vec::new());

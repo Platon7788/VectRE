@@ -440,6 +440,7 @@ pub fn open_path_with(
     pdb: Option<&[u8]>,
     cancel: &vect_image::Cancel,
 ) -> Result<(Database, ImageInput), OpenError> {
+    let _prof = prof_core::profile_scope!("db::open_path", "{}", path.display());
     build_database(Arc::new(Image::open_path_with(path, cancel)?), pdb)
 }
 
@@ -458,6 +459,7 @@ fn build_database(
     image: Arc<Image>,
     pdb: Option<&[u8]>,
 ) -> Result<(Database, ImageInput), OpenError> {
+    let _prof = prof_core::profile_scope!("db::build_database", category = "db");
     let telemetry: Arc<Telemetry> = Default::default();
     let writes: Arc<cancel::Writes> = Default::default();
     let storage = salsa::Storage::new(Some(Box::new({

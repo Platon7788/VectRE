@@ -80,6 +80,7 @@ pub fn image_map(db: &dyn Db, img: ImageInput) -> ImageMap {
 /// семенами, что у `vect-cli` — адреса экспортов и точка входа.
 #[salsa::tracked(returns(ref))]
 pub fn functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    let _prof = prof_core::profile_scope!("db::functions", category = "db");
     let image = img.parsed(db);
     let mut seeds: Vec<u64> = image.exports_slice().iter().map(|e| e.addr).collect();
     seeds.extend(image.entry_point());
@@ -285,6 +286,7 @@ fn limit_of(db: &dyn Db, img: ImageInput, entry: u64) -> Option<u64> {
 /// функции его не пересчитывает.
 #[salsa::tracked(returns(ref))]
 pub fn cfg<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> Cfg {
+    let _prof = prof_core::profile_scope!("db::cfg", "{:#x}", f.entry(db));
     let entry = f.entry(db);
     let limit = limit_of(db, img, entry);
     let dis = disassembler(img.parsed(db).bits());
@@ -417,6 +419,7 @@ pub fn handler_ranges(db: &dyn Db, img: ImageInput) -> Vec<(u64, u64)> {
 /// мимо дуг CFG.
 #[salsa::tracked(returns(ref))]
 pub fn noreturn_functions(db: &dyn Db, img: ImageInput) -> Vec<u64> {
+    let _prof = prof_core::profile_scope!("db::noreturn_functions", category = "db");
     let found = functions(db, img);
     let slots = noreturn_slots(db, img);
     let ranges = handler_ranges(db, img);
@@ -460,6 +463,7 @@ pub fn is_noreturn<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> b
 /// не включит рабочий набор ([`crate::Database::set_decomp_working_set`]).
 #[salsa::tracked(returns(ref), lru = 0)]
 pub fn vir_low<'db>(db: &'db dyn Db, img: ImageInput, f: Function<'db>) -> LiftedFunc {
+    let _prof = prof_core::profile_scope!("db::vir_low", "{:#x}", f.entry(db));
     let bits = img.parsed(db).bits();
     let dis = disassembler(bits);
     lift_function(&PageSource::new(db, img), &dis, cfg(db, img, f), &X86Lifter::new(bits))
@@ -519,6 +523,7 @@ pub fn vir_ssa_raw<'db>(
     img: ImageInput,
     f: Function<'db>,
 ) -> Result<SsaFunc, SsaBuildError> {
+    let _prof = prof_core::profile_scope!("db::vir_ssa_raw", "{:#x}", f.entry(db));
     let layout = X86Lifter::new(img.parsed(db).bits()).layout();
     build_ssa_with_purges(vir_low(db, img, f), cfg(db, img, f), &layout, call_purges(db, img, f))
 }
@@ -533,6 +538,7 @@ pub fn vir_ssa<'db>(
     img: ImageInput,
     f: Function<'db>,
 ) -> Result<SsaFunc, SsaBuildError> {
+    let _prof = prof_core::profile_scope!("db::vir_ssa", "{:#x}", f.entry(db));
     let mut ssa = vir_ssa_raw(db, img, f).clone()?;
     run_passes(&mut ssa);
     Ok(ssa)

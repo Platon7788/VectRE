@@ -102,6 +102,7 @@ impl Database {
         if self.handles() != 1 {
             return false;
         }
+        let _prof = prof_core::profile_scope!("db::evict_l2", category = "db");
         self.trigger_lru_eviction();
         true
     }

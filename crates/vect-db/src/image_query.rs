@@ -32,6 +32,7 @@ pub const MIN_LEN: usize = 4;
 /// Импорты образа по возрастанию адреса IAT — `Image::imports`.
 #[salsa::tracked(returns(ref))]
 pub fn imports(db: &dyn Db, img: ImageInput) -> Vec<Import> {
+    let _prof = prof_core::profile_scope!("db::imports", category = "db");
     img.parsed(db).imports_slice().to_vec()
 }
 
@@ -47,6 +48,7 @@ pub fn imports(db: &dyn Db, img: ImageInput) -> Vec<Import> {
 /// у неё нет нулей через байт. Пересечений между видами нет.
 #[salsa::tracked(returns(ref))]
 pub fn strings(db: &dyn Db, img: ImageInput) -> Vec<FoundString> {
+    let _prof = prof_core::profile_scope!("db::strings", category = "db");
     let image = img.parsed(db);
     let mut out = Vec::new();
     for section in image.sections() {
