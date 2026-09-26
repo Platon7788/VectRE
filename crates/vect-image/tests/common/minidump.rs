@@ -57,6 +57,24 @@ pub fn minidump_with_ranges(
 /// размер, имя)` — по записи `MINIDUMP_MODULE` (108 байт) на каждый, имена
 /// (`MINIDUMP_STRING`) подряд за списком.
 pub fn minidump_with_modules(ranges: &[(u64, &[u8])], modules: &[(u64, u32, &str)]) -> Vec<u8> {
+    minidump_with_info(ranges, modules, &[])
+}
+
+/// `MEMORY_INFO_LIST_STREAM`: права страниц записаны, а не угаданы.
+pub const MEMORY_INFO_LIST_STREAM: u32 = 16;
+/// `PAGE_READONLY` / `PAGE_EXECUTE_READ`.
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+
+/// То же, что [`minidump_with_modules`], и `MemoryInfoListStream` с
+/// записью `(база, размер, Protect)` (`MEM_COMMIT`, `MEM_PRIVATE`) на каждый
+/// элемент `info`; пустой `info` — поток не пишется, байты те же, что у
+/// [`minidump_with_modules`] (на них стоят семена fuzz).
+pub fn minidump_with_info(
+    ranges: &[(u64, &[u8])],
+    modules: &[(u64, u32, &str)],
+    info: &[(u64, u64, u32)],
+) -> Vec<u8> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     for (_, _, module_name) in modules {
         let mut name = Vec::new();
@@ -68,7 +86,7 @@ pub fn minidump_with_modules(ranges: &[(u64, &[u8])], modules: &[(u64, u32, &str
         names.push(name);
     }
 
-    let stream_count = 3u32;
+    let stream_count = if info.is_empty() { 3u32 } else { 4 };
     let dir_rva = 32u32;
     let body_rva = dir_rva + stream_count * 12;
 
@@ -83,7 +101,10 @@ pub fn minidump_with_modules(ranges: &[(u64, &[u8])], modules: &[(u64, u32, &str
     let name_rva = mod_rva + mod_size;
     let names_len: usize = names.iter().map(Vec::len).sum();
 
-    let mut f = vec![0u8; name_rva as usize + names_len];
+    let info_rva = name_rva + names_len as u32;
+    let info_size = if info.is_empty() { 0 } else { 16 + 48 * info.len() as u32 };
+
+    let mut f = vec![0u8; (info_rva + info_size) as usize];
     put32(&mut f, 0, MDMP);
     put32(&mut f, 4, MDMP_VERSION);
     put32(&mut f, 8, stream_count);
@@ -129,6 +150,25 @@ pub fn minidump_with_modules(ranges: &[(u64, &[u8])], modules: &[(u64, u32, &str
         put32(&mut f, m + 20, at as u32);
         f[at..at + name.len()].copy_from_slice(name);
         at += name.len();
+    }
+    if !info.is_empty() {
+        put32(&mut f, dir_rva as usize + 36, MEMORY_INFO_LIST_STREAM);
+        put32(&mut f, dir_rva as usize + 40, info_size);
+        put32(&mut f, dir_rva as usize + 44, info_rva);
+        let at = info_rva as usize;
+        put32(&mut f, at, 16);
+        put32(&mut f, at + 4, 48);
+        put64(&mut f, at + 8, info.len() as u64);
+        for (i, &(base, size, protect)) in info.iter().enumerate() {
+            let e = at + 16 + i * 48;
+            put64(&mut f, e, base);
+            put64(&mut f, e + 8, base);
+            put32(&mut f, e + 16, protect);
+            put64(&mut f, e + 24, size);
+            put32(&mut f, e + 32, 0x1000); // MEM_COMMIT
+            put32(&mut f, e + 36, protect);
+            put32(&mut f, e + 40, 0x2_0000); // MEM_PRIVATE
+        }
     }
     f
 }

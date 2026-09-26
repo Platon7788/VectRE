@@ -232,3 +232,27 @@ fn pdata_seeds_of_a_dump_module_below_the_first_module_are_kept() {
     assert!(found.contains(&(low + text_rva + 0x10)), "moved past the filler: {found:x?}");
     assert!(!found.contains(&(low + text_rva + 0xC)), "filler is not a start: {found:x?}");
 }
+
+/// RV-B (11): у образа без релокаций слоты-указатели угадываются по
+/// выровненным словам неисполняемых секций; регион дампа в последних байтах
+/// адресного пространства (начало не выровнено, до выровненного слота —
+/// переполнение `u64`) пропускается, а не роняет запрос.
+#[test]
+fn a_data_region_at_the_top_of_the_address_space_does_not_overflow_the_slot_scan() {
+    let top = u64::MAX - 6; // [top, u64::MAX): 6 байт, до кратного 8 — за 2^64
+    let code = 0x10000u64;
+    let bytes = minidump::minidump_with_info(
+        &[(code, &[0xC3][..]), (top, &[1, 2, 3, 4, 5, 6][..])],
+        &[],
+        &[(code, 1, minidump::PAGE_EXECUTE_READ), (top, 6, minidump::PAGE_READONLY)],
+    );
+    let dump = minidump::DumpFile::write(&bytes);
+    let (db, img) = vect_db::open_path(&dump.0).expect("open dump");
+    let index = vect_db::section_index(&db, img);
+    assert!(
+        index.iter().any(|s| s.start == top && !s.executable),
+        "the top region is a data section: {index:x?}"
+    );
+    assert!(vect_db::pointer_relocations(&db, img).sites.is_empty(), "no relocations");
+    let _ = vect_db::data_refs(&db, img);
+}

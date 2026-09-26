@@ -114,7 +114,9 @@ pub(crate) fn fallback_pointer_refs(
     let mut out = Vec::new();
     let mut budget = FALLBACK_SCAN_MAX;
     for sec in index.iter().filter(|s| !s.executable) {
-        let start = sec.start.next_multiple_of(ptr as u64);
+        // RV-B (11): секция у потолка адресного пространства (регион
+        // дампа) — выровненного слота в ней нет, а не переполнение.
+        let Some(start) = sec.start.checked_next_multiple_of(ptr as u64) else { continue };
         let len = sec.end.saturating_sub(start).min(budget);
         budget -= len;
         let Some(bytes) = usize::try_from(len).ok().and_then(|n| image.bytes_at(start, n)) else {
@@ -297,19 +299,7 @@ pub fn module_rva_refs<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>
         }
     };
     for item in module_layout(db, img, m).all() {
-        let at = item.start;
-        match item.kind {
-            LayoutKind::CompleteObjectLocator => {
-                [12, 16, 20].into_iter().for_each(|o| field(at + o))
-            }
-            LayoutKind::ClassHierarchyDescriptor => field(at + 12),
-            LayoutKind::BaseClassDescriptor => [0, 24].into_iter().for_each(|o| field(at + o)),
-            LayoutKind::BaseClassArray => {
-                let end = item.end.unwrap_or(at + 4);
-                (at..end).step_by(4).for_each(&mut field);
-            }
-            _ => {}
-        }
+        rtti_rva_fields(item, &mut field);
     }
     if image.modules().len() == 1 && base == image.base() {
         for s in image.sections().iter().filter(|s| s.name == ".pdata") {
@@ -324,6 +314,29 @@ pub fn module_rva_refs<'db>(db: &'db dyn Db, img: ImageInput, m: ModuleBase<'db>
         }
     }
     DataRefs::from_refs(refs)
+}
+
+/// Поля-RVA структуры RTTI x64 `item` — адреса, по одному в `field`:
+/// `pTypeDescriptor`/`pClassDescriptor`/`pSelf` у COL (+12/+16/+20),
+/// `pBaseClassArray` у CHD (+12), `pTypeDescriptor`/`pClassDescriptor` у BCD
+/// (+0/+24), элементы BCA. Адрес поля — `checked_add` (RV-B, находка 21):
+/// структура у потолка адресного пространства (модуль дампа там, где его
+/// положил писатель) не роняет запрос переполнением — поле за потолком
+/// пропускается.
+fn rtti_rva_fields(item: &LayoutItem, field: impl FnMut(u64)) {
+    let at = item.start;
+    let offsets: &[u64] = match item.kind {
+        LayoutKind::CompleteObjectLocator => &[12, 16, 20],
+        LayoutKind::ClassHierarchyDescriptor => &[12],
+        LayoutKind::BaseClassDescriptor => &[0, 24],
+        LayoutKind::BaseClassArray => {
+            let end = item.end.unwrap_or(at.saturating_add(4));
+            (at..end).step_by(4).for_each(field);
+            return;
+        }
+        _ => &[],
+    };
+    offsets.iter().filter_map(|&o| at.checked_add(o)).for_each(field);
 }
 
 /// [`module_rva_refs`] модуля, которому принадлежит `addr`.
@@ -422,6 +435,35 @@ mod tests {
         assert_eq!(l.containing(0x18).map(|x| x.symbol.as_str()), Some("a"));
         assert!(l.containing(0x10).is_none(), "the start is not inside");
         assert!(l.containing(0x35).is_none(), "no stated end: nothing is inside");
+    }
+
+    /// RV-B (21): поля RTTI структуры в последних байтах адресного
+    /// пространства — поле за потолком пропускается, а не переполняет.
+    #[test]
+    fn rtti_fields_near_the_top_of_the_address_space_do_not_overflow() {
+        let item = |start, kind, end| LayoutItem { start, end, symbol: String::new(), kind };
+        let fields = |i: &LayoutItem| {
+            let mut out = Vec::new();
+            rtti_rva_fields(i, |a| out.push(a));
+            out
+        };
+        let top = u64::MAX - 15;
+        assert_eq!(
+            fields(&item(top, LayoutKind::CompleteObjectLocator, None)),
+            vec![top + 12],
+            "+16 and +20 are past the top"
+        );
+        assert_eq!(fields(&item(top, LayoutKind::BaseClassDescriptor, None)), vec![top]);
+        assert_eq!(
+            fields(&item(u64::MAX - 3, LayoutKind::BaseClassArray, None)),
+            vec![u64::MAX - 3]
+        );
+        assert_eq!(
+            fields(&item(0x1000, LayoutKind::BaseClassArray, Some(0x100C))),
+            vec![0x1000, 0x1004, 0x1008]
+        );
+        assert_eq!(fields(&item(0x1000, LayoutKind::ClassHierarchyDescriptor, None)), vec![0x100C]);
+        assert!(fields(&item(0x1000, LayoutKind::VTable, None)).is_empty());
     }
 
     #[test]
