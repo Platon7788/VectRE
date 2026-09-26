@@ -712,12 +712,9 @@ mod tests {
             out.drop_without_applying_deltas();
             spent
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !app.take_entered_main() {
-            assert!(Instant::now() < deadline, "the splash never ended");
-            let _ = frame(&mut app, &mut p);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        app.end_splash_hold();
+        let _ = frame(&mut app, &mut p);
+        assert!(app.take_entered_main(), "the splash ended after its hold");
         let measure = |label: &str, app: &mut crate::app::App, p: &mut Profiling| {
             for _ in 0..30 {
                 let _ = frame(app, p);

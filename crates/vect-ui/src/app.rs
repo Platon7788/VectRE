@@ -475,6 +475,13 @@ impl App {
         std::mem::take(&mut self.entered_main)
     }
 
+    /// Тесты: сплэш уже отстоял `SPLASH_HOLD` — следующий кадр входит в
+    /// главный экран без ожидания реального времени.
+    #[cfg(test)]
+    pub(crate) fn end_splash_hold(&mut self) {
+        self.splash_at = Instant::now().checked_sub(SPLASH_HOLD).unwrap_or(self.splash_at);
+    }
+
     pub fn set_is_maximized(&mut self, v: bool) {
         self.is_maximized = v;
     }
@@ -3878,16 +3885,19 @@ impl App {
     /// открытого проекта уходят писателю, настройки — на диск, затем
     /// писатель дописывает очередь и пул останавливается (с таймаутом:
     /// бегущий discovery прервать нельзя, он умрёт с процессом).
-    pub(crate) fn shutdown(&mut self) {
+    /// `false` — пул не остановился за `SHUTDOWN_WAIT`.
+    pub(crate) fn shutdown(&mut self) -> bool {
         let dirty: Vec<u64> = self.dirty_tabs.iter().copied().collect();
         for image_id in dirty {
             let _ = self.persist_function_index(image_id);
         }
         self.save_settings();
         self.flush_settings(true);
-        if !self.worker.shutdown(SHUTDOWN_WAIT) {
+        let stopped = self.worker.shutdown(SHUTDOWN_WAIT);
+        if !stopped {
             tracing::warn!("worker did not stop in {SHUTDOWN_WAIT:?}; exiting anyway");
         }
+        stopped
     }
 
     /// UI-V-2 / UI-C-9 (аудит 2026-09-23): применить overlay и комментарии,

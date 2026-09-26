@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
@@ -200,6 +200,25 @@ pub struct ImageSlot {
     ledger: Arc<Mutex<Ledger>>,
     /// Пользовательские seed'ы (VA), которые сейчас стоят во входе базы.
     seeds: Mutex<Arc<[u64]>>,
+    /// Живые снимки [`Self::with_db`] — см. [`Self::live_snapshots`].
+    live: Arc<AtomicUsize>,
+}
+
+/// Счёт живого снимка: вычитается на выходе блокирующего замыкания, и при
+/// панике тоже.
+struct LiveSnapshot(Arc<AtomicUsize>);
+
+impl LiveSnapshot {
+    fn new(live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for LiveSnapshot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl fmt::Debug for ImageSlot {
@@ -226,7 +245,17 @@ impl ImageSlot {
             db: Arc::new(Mutex::new((db, img))),
             ledger: Arc::new(Mutex::new(Ledger::default())),
             seeds: Mutex::new(Arc::from(Vec::<u64>::new())),
+            live: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Сколько снимков [`Self::with_db`] живо прямо сейчас: от клона базы до
+    /// записи журнала после него. Ноль — ни один запрос не держит базу, и
+    /// [`Self::patch`] ляжет без ожидания, а [`Self::patches`] уже учёл всё
+    /// исполненное. Явный сигнал «обход отпустил снимок» для тестов отмены
+    /// вместо ожидания по часам.
+    pub fn live_snapshots(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
     }
 
     /// Разобранный образ: разрядность, база, точка входа, секции — без
@@ -265,10 +294,11 @@ impl ImageSlot {
             let f = f.clone();
             let db = self.db.clone();
             let ledger = self.ledger.clone();
+            let live = self.live.clone();
             let out = tokio::task::spawn_blocking(move || {
-                let (db, img) = {
+                let (db, img, live) = {
                     let g = db.lock().unwrap_or_else(PoisonError::into_inner);
-                    (g.0.clone(), g.1)
+                    (g.0.clone(), g.1, LiveSnapshot::new(&live))
                 };
                 let out = vect_db::catch_cancelled(|| f(&db, img));
                 // Буфер общий для всех клонов: сюда попадает и то, что
@@ -281,6 +311,7 @@ impl ImageSlot {
                 if !executed.is_empty() {
                     ledger.lock().unwrap_or_else(PoisonError::into_inner).record(executed);
                 }
+                drop(live);
                 out
             })
             .await
@@ -655,22 +686,7 @@ impl Workspace {
         &self,
         path: &Path,
     ) -> Result<(ImageId, Arc<ImageSlot>, Option<String>), OpenFailure> {
-        let shown = path.to_string_lossy().into_owned();
-        let not_a_file = || OpenFailure::NotAFile { path: shown.clone() };
-        if is_share_or_device(path) {
-            return Err(not_a_file());
-        }
-        let key = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-        // Сетевой диск (`Z:` → `\\?\UNC\…`) и ссылка на устройство видны
-        // только в канонической форме.
-        if is_share_or_device(&key) {
-            return Err(not_a_file());
-        }
-        let meta = std::fs::metadata(&key)
-            .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
-        if !meta.is_file() {
-            return Err(not_a_file());
-        }
+        let key = local_file_key(path, &canonical_path)?;
         let (id, slot) = match self.find(&key) {
             Some(found) => found,
             None => {
@@ -951,6 +967,33 @@ impl Workspace {
     }
 }
 
+/// Ключ слота для [`Workspace::open_registered`]: канонический путь
+/// обычного локального файла. Сетевой путь и устройство отвергаются по
+/// тексту **до** `canon` (тот открыл бы файл — SMB с NTLM-ответом, вечное
+/// чтение `CON`); сетевой диск (`Z:` → `\\?\UNC\…`) и ссылка на устройство
+/// видны только в канонической форме — вторая проверка после. `canon` —
+/// параметр, чтобы тест видел, что до него не дошло.
+fn local_file_key(
+    path: &Path,
+    canon: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, OpenFailure> {
+    let shown = path.to_string_lossy().into_owned();
+    let not_a_file = || OpenFailure::NotAFile { path: shown.clone() };
+    if is_share_or_device(path) {
+        return Err(not_a_file());
+    }
+    let key = canon(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_share_or_device(&key) {
+        return Err(not_a_file());
+    }
+    let meta = std::fs::metadata(&key)
+        .map_err(|source| OpenFailure::Read { path: shown.clone(), source })?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    Ok(key)
+}
+
 /// Путь `.vectre`, данный клиентом, — тот же файл? Пути клиента уже прошли
 /// [`is_share_or_device`], `canonicalize` на них безопасен.
 fn paths_eq(a: &Path, b: &Path) -> bool {
@@ -966,7 +1009,31 @@ mod tests {
 
     use vect_project::Project;
 
-    use super::{Workspace, record_is};
+    use super::{OpenFailure, Workspace, local_file_key, record_is};
+
+    /// Сетевой путь и устройство отвергаются по тексту, `canonicalize` не
+    /// зовётся вовсе (RV-F1: раньше это проверяла граница «< 2 с» в
+    /// `workspace_test`, а SMB-рукопожатие к `\\localhost` бывает и
+    /// быстрее); сетевой диск виден по канонической форме.
+    #[test]
+    fn shares_and_devices_are_refused_before_canonicalize() {
+        let never = |p: &Path| -> std::io::Result<std::path::PathBuf> {
+            panic!("canonicalize reached for {}", p.display())
+        };
+        for bad in [
+            r"\\localhost\c$\Windows\System32\notepad.exe",
+            r"\\.\pipe\vectre-nope",
+            r"\\?\UNC\localhost\c$\x.exe",
+            "//localhost/c$/x.exe",
+            "CON",
+        ] {
+            let r = local_file_key(Path::new(bad), &never);
+            assert!(matches!(r, Err(OpenFailure::NotAFile { .. })), "{bad}: {r:?}");
+        }
+        let mapped = |_: &Path| Ok(std::path::PathBuf::from(r"\\?\UNC\host\share\x.exe"));
+        let r = local_file_key(Path::new(r"Z:\x.exe"), &mapped);
+        assert!(matches!(r, Err(OpenFailure::NotAFile { .. })), "mapped drive: {r:?}");
+    }
 
     /// RV-D 18: база образа (разбор файла — секунды на большом дампе)
     /// ищется, пока проект **не** открыт: писатель UI в это время свободно

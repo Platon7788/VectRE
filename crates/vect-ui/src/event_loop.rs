@@ -168,6 +168,7 @@ impl ApplicationHandler<UserEvent> for AppHost {
             // ends here — dirty indexes and settings are written and the
             // project writer drains its queue before the process goes.
             // Best effort: after a UI panic the app state may be torn.
+            // «Пул не остановился» App уже записал в журнал сам.
             if catch_unwind(AssertUnwindSafe(|| host.app.shutdown())).is_err() {
                 tracing::error!("shutdown panicked — some state may not be saved");
             }
@@ -891,13 +892,11 @@ mod tests {
             (action, shapes)
         };
 
-        // Сплэш держится `SPLASH_HOLD` реального времени.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !app.take_entered_main() {
-            assert!(Instant::now() < deadline, "the splash never ended");
-            let _ = frame(&mut app, vec![]);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Сплэш держится `SPLASH_HOLD` реального времени — здесь он уже
+        // отстоял, первый же кадр входит в главный экран.
+        app.end_splash_hold();
+        let _ = frame(&mut app, vec![]);
+        assert!(app.take_entered_main(), "the splash ended after its hold");
         assert_eq!(app.request_exit(), ExitDecision::PendingConfirmation);
         let mut shapes = Vec::new();
         for _ in 0..3 {
@@ -921,9 +920,9 @@ mod tests {
         let release = egui::Event::PointerButton { pos, button, pressed: false, modifiers };
         assert_eq!(frame(&mut app, vec![release]).0, Some(ChromeAction::ConfirmedExit));
 
-        let t = Instant::now();
-        app.shutdown();
-        assert!(t.elapsed() < Duration::from_secs(2), "shutdown took {:?}", t.elapsed());
+        // Не граница по часам (RV-F1): выход завершился, и пул остановился
+        // сам, а не по таймауту `SHUTDOWN_WAIT`.
+        assert!(app.shutdown(), "the worker pool did not stop on exit");
     }
 
     #[test]

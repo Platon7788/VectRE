@@ -44,47 +44,102 @@ async fn get_task(live: &common::Live, id: &str) -> GetTaskResult {
     live.client.get_task(GetTaskParams::new(id.to_owned())).await.unwrap()
 }
 
+/// Предохранитель ожиданий по сигналу: не мера скорости, а граница, за
+/// которой ожидание считается зависанием.
+const HANG: Duration = Duration::from_secs(300);
+
+/// Сервер задач и его `Workspace` — тесту нужны слоты (счёт живых снимков,
+/// журнал патчей).
+async fn start_tasks_ws() -> (common::Live, std::sync::Arc<vect_mcp::Workspace>) {
+    let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
+    let live = common::start_server(
+        vect_mcp::VectServer::new(ws.clone()),
+        vect_mcp::HttpConfig { token: None, port: 0 },
+        ClientCapabilities::builder().enable_tasks().build(),
+    )
+    .await;
+    (live, ws)
+}
+
+/// Патч точки входа до обхода: с него журнал слота считает каждый
+/// исполненный `cfg`. Полный обход переписи исполняет `cfg` каждой функции
+/// (kernel32: 2631 из 2631), остановленный — только пройденных. Возвращает
+/// число функций.
+async fn arm_ledger(live: &common::Live, image: &str) -> usize {
+    let total = call(live, "functions", json!({ "image": image, "limit": 1 })).await;
+    let total = total.structured_content.unwrap()["total"].as_u64().unwrap() as usize;
+    let e = common::entry(live, image).await;
+    let byte = call(live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
+    let byte =
+        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
+    call(live, "patch", json!({ "image": image, "addr": e, "hex": format!("{:02x}", byte ^ 1) }))
+        .await;
+    total
+}
+
+/// Ждать, пока слот отпустит все снимки; сколько `cfg` исполнилось с
+/// патча [`arm_ledger`] — к этому моменту журнал уже записан.
+async fn released(slot: &vect_mcp::ImageSlot) -> usize {
+    let t = Instant::now();
+    while slot.live_snapshots() > 0 {
+        assert!(t.elapsed() < HANG, "the walk never released its snapshot");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!("snapshot released {:?} after asking", t.elapsed());
+    slot.patches()[0].reexecuted_since.cfg
+}
+
+/// Ждать первого отчёта о ходе задачи: обход идёт, снимок взят.
+async fn first_progress(live: &common::Live, id: &str) {
+    let t = Instant::now();
+    loop {
+        let info = get_task(live, id).await.task;
+        assert_eq!(info.status(), TaskStatus::Working, "{info:?}");
+        if info.task.status_message.as_deref().is_some_and(|m| m.contains('/')) {
+            return;
+        }
+        assert!(t.elapsed() < HANG, "no progress");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Отмена задачи освобождает сервер: задача `cancelled`, обход остановился
+/// посреди (исполнил `cfg` не всех функций) и отпустил снимок, сервер
+/// отвечает. RV-F1: вместо «200 мс на старт» и «отмена ≤ 500 мс / патч
+/// < 5 с» — сигналы (ход задачи, счёт живых снимков) и счёт работы обхода;
+/// задержка отмены печатается.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_task_frees_the_server() {
     let Some(path) = sample(KERNEL32) else { return };
-    let live = start_tasks().await;
+    let (live, ws) = start_tasks_ws().await;
     let image = open(&live, path).await;
+    let slot = ws.get(&vect_mcp::ImageId(image.clone())).unwrap();
+    let total = arm_ledger(&live, &image).await;
 
     let id = task_id(call_once(&live, "ssa_census", json!({ "image": image })).await);
-    let created = get_task(&live, &id).await;
-    assert_eq!(created.task.status(), TaskStatus::Working);
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    first_progress(&live, &id).await;
     let asked = Instant::now();
     live.client.cancel_task(CancelTaskParams::new(id.clone())).await.unwrap();
     let mut status = get_task(&live, &id).await.task.status();
-    while status != TaskStatus::Cancelled && asked.elapsed() < Duration::from_millis(500) {
+    while status == TaskStatus::Working {
+        assert!(asked.elapsed() < HANG, "never cancelled");
         tokio::time::sleep(Duration::from_millis(10)).await;
         status = get_task(&live, &id).await.task.status();
     }
-    let latency = asked.elapsed();
-    assert_eq!(status, TaskStatus::Cancelled, "not cancelled within {latency:?}");
-    assert!(latency <= Duration::from_millis(500), "cancellation took {latency:?}");
-    eprintln!("cancel latency: {latency:?}");
+    assert_eq!(status, TaskStatus::Cancelled);
+    eprintln!("cancel latency: {:?}", asked.elapsed());
 
-    // Сервер жив и отвечает на следующий запрос.
+    // Снимок отпущен, и не концом обхода: пройдена лишь часть функций.
+    let walked = released(&slot).await;
+    eprintln!("the walk computed the CFG of {walked} of {total} functions");
+    assert!(walked < total, "the walk went on to the end after the cancel: {walked}/{total}");
+
+    // Сервер жив и отвечает на следующий запрос; патч ложится.
     let r = call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
     assert!(r.structured_content.unwrap()["total"].as_u64().unwrap() > 1000);
-
-    // И снимок отпущен: патч, который ждёт живые снимки, ложится быстро.
     let e = common::entry(&live, &image).await;
-    let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
-    let byte =
-        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
-    let asked = Instant::now();
-    call(&live, "patch", json!({ "image": image, "addr": e, "hex": format!("{:02x}", byte ^ 1) }))
-        .await;
-    let patch_wait = asked.elapsed();
-    eprintln!("patch after cancel landed in {patch_wait:?}");
-    assert!(
-        patch_wait < Duration::from_secs(5),
-        "the cancelled snapshot held the base {patch_wait:?}"
-    );
+    call(&live, "patch", json!({ "image": image, "addr": e, "hex": "cc" })).await;
+    assert_eq!(slot.patch_count(), 2);
 }
 
 /// `TaskManager` роняет будущее задачи по TTL (или на `shutdown`): обход
@@ -124,7 +179,7 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     let ttl = (step * 3).max(Duration::from_secs(1));
     eprintln!("first step of the walk {step:?}; TTL {ttl:?}");
     let ws = std::sync::Arc::new(vect_mcp::Workspace::new());
-    let server = vect_mcp::VectServer::new(ws).with_task_ttl_ms(ttl.as_millis() as u64);
+    let server = vect_mcp::VectServer::new(ws.clone()).with_task_ttl_ms(ttl.as_millis() as u64);
     let live = common::start_server(
         server,
         vect_mcp::HttpConfig { token: None, port: 0 },
@@ -132,8 +187,10 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     )
     .await;
     let image = open(&live, path).await;
-    // Прогрев `functions`: обход шагает с первой миллисекунды.
-    call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
+    let slot = ws.get(&vect_mcp::ImageId(image.clone())).unwrap();
+    // Прогрев `functions` (обход шагает с первой миллисекунды) и патч, с
+    // которого журнал считает работу обхода.
+    let total = arm_ledger(&live, &image).await;
 
     let created = Instant::now();
     let id = task_id(call_once(&live, "ssa_census", json!({ "image": image, "states": 4 })).await);
@@ -164,28 +221,23 @@ async fn a_task_dropped_by_its_ttl_stops_its_walk_and_releases_the_snapshot() {
     let message = failed.task.status_message.clone();
     eprintln!("dropped by TTL at {message:?} after {:?}", created.elapsed());
 
-    // Ход больше не пишется: сообщение то же, что в момент падения (обход,
-    // не заметивший смерти будущего, шёл бы ещё секунды и писал бы каждые
-    // сто функций). Проверяется до патча: патч сам отменил бы снимок через
-    // salsa и скрыл бы обход, который никто не остановил.
-    // Окно — не меньше двух первых шагов: обход, который не остановился,
-    // успел бы записать ход хотя бы раз.
-    tokio::time::sleep((step * 2).max(Duration::from_millis(1500))).await;
+    // Обход остановился и отпустил снимок — не дойдя до конца (RV-F1:
+    // сигнал и счёт работы вместо «подождать два шага» и «патч < 5 с»).
+    // Проверяется до патча: патч сам отменил бы снимок через salsa и скрыл
+    // бы обход, который никто не остановил.
+    let walked = released(&slot).await;
+    eprintln!("the dropped walk computed the CFG of {walked} of {total} functions");
+    assert!(walked < total, "the walk went on to the end after the drop: {walked}/{total}");
+    // Ход больше не пишется: обход кончился, и сообщение — то же, что в
+    // момент падения.
     let later = get_task(&live, &id).await.task;
     assert_eq!(later.status(), TaskStatus::Failed);
     assert_eq!(later.task.status_message, message, "progress written onto a failed task");
 
-    // И снимок отпущен: патч, который ждёт живые снимки, ложится сразу.
+    // Базу никто не держит: патч ложится.
     let e = common::entry(&live, &image).await;
-    let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
-    let byte =
-        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
-    let asked = Instant::now();
-    call(&live, "patch", json!({ "image": image, "addr": e, "hex": format!("{:02x}", byte ^ 1) }))
-        .await;
-    let patch_wait = asked.elapsed();
-    eprintln!("patch after the drop landed in {patch_wait:?}");
-    assert!(patch_wait < Duration::from_secs(5), "the dropped walk held the base {patch_wait:?}");
+    call(&live, "patch", json!({ "image": image, "addr": e, "hex": "cc" })).await;
+    assert_eq!(slot.patch_count(), 2);
 }
 
 /// Ctrl-C в `main` гасит токен остановки сервера; перепись обычного
@@ -208,13 +260,10 @@ async fn cancelling_the_shutdown_token_stops_a_plain_census_walk() {
         .await,
     );
     let image = open(&live, path).await;
-    call(&live, "functions", json!({ "image": image, "limit": 1 })).await;
+    let slot = ws.get(&vect_mcp::ImageId(image.clone())).unwrap();
+    let total = arm_ledger(&live, &image).await;
     let e = common::entry(&live, &image).await;
-    let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
-    let byte =
-        u8::from_str_radix(byte.structured_content.unwrap()["hex"].as_str().unwrap(), 16).unwrap();
 
-    let started = Instant::now();
     let walk = {
         let live = live.clone();
         let image = image.clone();
@@ -222,30 +271,28 @@ async fn cancelling_the_shutdown_token_stops_a_plain_census_walk() {
             try_call(&live, "ssa_census", json!({ "image": image, "states": 1 })).await
         })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Обход взял снимок — теперь гасим (RV-F1: сигнал вместо «300 мс»).
+    let t = Instant::now();
+    while slot.live_snapshots() == 0 {
+        assert!(t.elapsed() < HANG, "the walk never took a snapshot");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     stop.cancel();
-    let outcome = tokio::time::timeout(Duration::from_secs(2), walk)
+    let outcome = tokio::time::timeout(HANG, walk)
         .await
-        .expect("the walk did not stop within 2 s of the shutdown token")
+        .expect("the walk did not return after the shutdown token")
         .unwrap();
-    let elapsed = started.elapsed();
-    eprintln!("plain ssa_census under shutdown returned after {elapsed:?}: {outcome:?}");
+    eprintln!("plain ssa_census under shutdown returned after {:?}: {outcome:?}", t.elapsed());
     assert!(outcome.is_err(), "a census cut by shutdown must not look like an answer");
 
     // Вернулся ответ транспорта — но остановился ли обход? Снимок отпущен,
-    // если патч (он ждёт живые снимки) ложится сразу; обход, не заметивший
-    // остановки, держал бы базу до конца — секунды.
-    let slot = ws.get(&vect_mcp::ImageId(image.clone())).unwrap();
-    let asked = Instant::now();
-    let patched = tokio::time::timeout(
-        Duration::from_secs(1),
-        tokio::task::spawn_blocking(move || slot.patch(e, &[byte ^ 1])),
-    )
-    .await
-    .expect("the walk kept its snapshot after the shutdown token")
-    .unwrap()
-    .unwrap();
-    eprintln!("patch after shutdown landed in {:?}", asked.elapsed());
+    // и обход прошёл не все функции; обход, не заметивший остановки, держал
+    // бы базу до конца и исполнил бы `cfg` каждой.
+    let walked = released(&slot).await;
+    eprintln!("the stopped walk computed the CFG of {walked} of {total} functions");
+    assert!(walked < total, "the walk went on to the end after shutdown: {walked}/{total}");
+    let patched =
+        tokio::task::spawn_blocking(move || slot.patch(e, &[0xcc])).await.unwrap().unwrap();
     assert_eq!(patched.applied, 1);
 }
 

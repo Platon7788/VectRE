@@ -330,7 +330,10 @@ pub(crate) fn recover_cfg_and_insns(
 fn drop_elsewhere<T: Send + 'static>(garbage: T) {
     // Поток не создался (исчерпаны ресурсы) — замыкание с грузом
     // освобождается здесь же: медленнее, но верно.
-    let _ = std::thread::Builder::new().name("cfg-drop".into()).spawn(move || drop(garbage));
+    let _handed_off =
+        std::thread::Builder::new().name("cfg-drop".into()).spawn(move || drop(garbage)).is_ok();
+    #[cfg(test)]
+    tests::HANDED_OFF.with(|n| n.set(n.get() + usize::from(_handed_off)));
 }
 
 /// Вызов, после которого поток не продолжается: блок кончается на нём.
@@ -432,7 +435,6 @@ fn window(code: &dyn CodeSource, addr: u64, limit: Option<u64>, max_len: usize) 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -452,26 +454,49 @@ mod tests {
         }
     }
 
-    /// Сколько проходит от первого `true` у `stop` до возврата спуска, если
-    /// `stop` поднимается на `raise_at`-м опросе.
-    fn cancel_latency(code: &Sled, raise_at: usize) -> Duration {
+    thread_local! {
+        /// Сколько раз [`drop_elsewhere`] отдал груз другому потоку (на
+        /// этом потоке теста).
+        pub(super) static HANDED_OFF: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// [`Sled`], считающий чтения байтов: работа спуска, видимая снаружи.
+    struct Counting<'a>(&'a Sled, Cell<usize>);
+
+    impl CodeSource for Counting<'_> {
+        fn bytes_at(&self, addr: u64, len: usize) -> Option<&[u8]> {
+            self.1.set(self.1.get() + 1);
+            self.0.bytes_at(addr, len)
+        }
+
+        fn is_executable(&self, addr: u64) -> bool {
+            self.0.is_executable(addr)
+        }
+    }
+
+    /// Что спуск сделал после отмены, поднятой на `raise_at`-м опросе:
+    /// `(чтений байтов после отмены, отдано ли освобождение другому потоку)`.
+    fn after_cancel(code: &Sled, raise_at: usize) -> (usize, bool) {
         let dis = Disassembler::new(32).expect("x86");
+        let code = Counting(code, Cell::new(0));
         let polls = Cell::new(0usize);
-        let raised: Cell<Option<Instant>> = Cell::new(None);
+        let reads_at_raise: Cell<Option<usize>> = Cell::new(None);
         let stop = || {
             polls.set(polls.get() + 1);
             if polls.get() >= raise_at {
-                if raised.get().is_none() {
-                    raised.set(Some(Instant::now()));
+                if reads_at_raise.get().is_none() {
+                    reads_at_raise.set(Some(code.1.get()));
                 }
                 return true;
             }
             false
         };
-        let out = recover_cfg_until(code, &dis, BASE, None, &AllReturn, &stop);
-        let done = Instant::now();
+        let handed_before = HANDED_OFF.with(Cell::get);
+        let out = recover_cfg_until(&code, &dis, BASE, None, &AllReturn, &stop);
         assert!(out.is_none(), "raised at poll {raise_at} of {}", polls.get());
-        done - raised.get().expect("stop was raised")
+        assert_eq!(polls.get(), raise_at, "stop is not polled again once it said true");
+        let reads = code.1.get() - reads_at_raise.get().expect("stop was raised");
+        (reads, HANDED_OFF.with(Cell::get) == handed_before + 1)
     }
 
     /// RV-B (23): блок, оборванный первым проходом на нулевой заливке, и во
@@ -494,8 +519,11 @@ mod tests {
 
     /// Задержка отмены не зависит от того, сколько спуск успел пройти: и в
     /// начале первого прохода, и в конце второго (нарезка блоков, где
-    /// раньше опроса не было) ответ — почти сразу; память пройденного
-    /// освобождается не на этом потоке.
+    /// раньше опроса не было) спуск опрашивает `stop` каждые
+    /// [`STOP_CHECK_EVERY`] инструкций, после `true` не читает ни байта и
+    /// отдаёт память пройденного другому потоку. Проверяется это, а не
+    /// часы (RV-F1: граница «< 50 мс» флапала бы под нагрузкой): опрос на
+    /// `2·N/K − 2`-м шаге достижим, только если второй проход опрашивает.
     #[test]
     fn cancellation_latency_does_not_grow_with_progress() {
         const N: usize = 2_000_000;
@@ -503,11 +531,14 @@ mod tests {
         bytes.push(0xC3);
         let code = Sled(bytes);
         let polls_per_pass = N / STOP_CHECK_EVERY;
-        let early = cancel_latency(&code, 2);
-        let late_pass1 = cancel_latency(&code, polls_per_pass - 1);
-        let late_pass2 = cancel_latency(&code, 2 * polls_per_pass - 2);
-        for (what, d) in [("early", early), ("end of pass 1", late_pass1), ("pass 2", late_pass2)] {
-            assert!(d < Duration::from_millis(50), "{what}: cancel took {d:?}");
+        for (what, raise_at) in [
+            ("early", 2),
+            ("end of pass 1", polls_per_pass - 1),
+            ("pass 2", 2 * polls_per_pass - 2),
+        ] {
+            let (reads, handed_off) = after_cancel(&code, raise_at);
+            assert_eq!(reads, 0, "{what}: decoding went on after cancel");
+            assert!(handed_off, "{what}: the walked state was freed on the cancelling thread");
         }
     }
 }

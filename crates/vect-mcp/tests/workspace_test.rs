@@ -16,6 +16,16 @@ fn notepad() -> Option<&'static str> {
     })
 }
 
+/// Ждать условие, опрашивая; предел — страховка от зависания, не мера
+/// скорости.
+async fn wait_until(cond: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 #[test]
 fn the_same_file_opens_once_and_ids_count_from_one() {
     let Some(path) = notepad() else { return };
@@ -49,7 +59,6 @@ fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
     // UNC-путь к локальному файлу: тот же notepad, но через `\\localhost`
     // — проверка обязана сработать по префиксу, а не после чтения.
     let unc = r"\\localhost\c$\Windows\System32\notepad.exe";
-    let started = std::time::Instant::now();
     let e = ws.open(Path::new(unc)).unwrap_err().to_string();
     assert_eq!(
         e,
@@ -57,9 +66,10 @@ fn opening_a_share_a_device_or_a_directory_is_refused_before_any_read() {
             "{unc}: сетевые пути и устройства не открываются, каталоги тоже — только обычный файл"
         )
     );
-    // Отказ по тексту пути — мгновенный; SMB-рукопожатие с NTLM заняло бы
-    // секунды. Предел с запасом на нагруженную машину (200 мс флапали).
-    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    // Что отказ случается до `canonicalize` (без SMB-рукопожатия), а не
+    // после, здесь различимо только часами — это проверяет модульный тест
+    // `shares_and_devices_are_refused_before_canonicalize` в `workspace.rs`
+    // (RV-F1).
     for bad in [r"\\.\pipe\vectre-nope", r"\\?\UNC\localhost\c$\x.exe", "//localhost/c$/x.exe"] {
         let e = ws.open(Path::new(bad)).unwrap_err().to_string();
         assert!(e.contains("сетевые пути и устройства не открываются"), "{bad}: {e}");
@@ -152,7 +162,9 @@ async fn a_patch_under_parallel_readers_completes_and_readers_answer() {
             })
         })
         .collect();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Читатели взяли снимки — патч ляжет под ними, а не до них (RV-F1:
+    // сигнал вместо «подождать 30 мс»).
+    wait_until(|| slot.live_snapshots() > 0, "no reader took a snapshot").await;
 
     let byte = slot
         .with_db(CancellationToken::new(), move |db, _| {

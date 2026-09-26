@@ -297,8 +297,18 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
     }
     drop(quiet);
 
-    let live = Arc::new(start().await);
+    // Свой `Workspace`: тесту нужен слот — счёт живых снимков.
+    let ws = Arc::new(vect_mcp::Workspace::new());
+    let live = Arc::new(
+        common::start_server(
+            vect_mcp::VectServer::new(ws.clone()),
+            vect_mcp::HttpConfig { token: None, port: 0 },
+            rmcp::model::ClientCapabilities::default(),
+        )
+        .await,
+    );
     let image = open(&live, path).await;
+    let slot = ws.get(&vect_mcp::ImageId(image.clone())).unwrap();
     assert_eq!(two_eights(&live, &image).await.1, eight);
     let e = entry(&live, &image).await;
     let byte = call(&live, "bytes", json!({ "image": image, "addr": e, "len": 1 })).await;
@@ -312,7 +322,12 @@ async fn a_patch_during_reads_lands_and_the_readers_answer() {
         let eight = eight.clone();
         tokio::spawn(async move { ssa_parallel(&live, &image, &eight).await })
     };
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Читатели взяли снимки — патч ляжет под ними (RV-F1: сигнал вместо
+    // «подождать 30 мс»; предел — страховка от зависания).
+    while slot.live_snapshots() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(300), "no reader took a snapshot");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let patched = call(
         &live,
         "patch",
