@@ -30,6 +30,11 @@ for the architecture.
   `#[ignore]` measurement files (tables, no thresholds) in release. A new
   file under any excluded crate's `tests/` must be added to one of the
   three lists in `xtask/src/checks.rs` — an xtask test fails otherwise.
+  Before every step the disk guard (`xtask/src/disk.rs`) checks free
+  space on the target volume: below `VECTRE_DISK_SOFT_GB` (25) it clears
+  this repo's `target/*/incremental` and superseded `deps` units (never
+  anything outside `target/`, never a profile another cargo is building),
+  below `VECTRE_DISK_HARD_GB` (8) it stops the run.
   The `cargo xtask` alias lives in the
   untracked `.cargo/config.toml`; without it use `cargo run -p xtask --`.
 
