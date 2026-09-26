@@ -401,4 +401,5 @@ heap flags, RDTSC/QPC-тайминги, исключения-ловушки) —
 
 **Закрыто (2026-09-26).** Блок 10 фасада (FACADE3) реэкспортирует
 `any`/`Demangled`/`DemangleError`/`Flavor`; `vect_db::demangle` зовёт
-`rdex::facts::any`, `rdex_gap.rs` удалён.
+`rdex::facts::any`, `rdex_gap.rs` удалён; исключение ограды под него снято
+(RV-A, 2026-09-26).

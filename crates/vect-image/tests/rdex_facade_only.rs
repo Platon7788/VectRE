@@ -6,12 +6,11 @@
 //! и временных `zz_*`), выбрасывает комментарии и падает на каждом `rdex::`,
 //! за которым не идёт `facts::`, — с файлом и строкой.
 //!
-//! Исключение одно и названное: `vect-image/src/rdex_gap.rs` — переходник
-//! на то, чего в фасаде ещё нет (сейчас его нет: последняя просьба, R18,
-//! закрыта блоком 10). Там путь мимо фасада допустим только в
-//! строке, где стоит номер просьбы (`// R18: …`), и эта просьба обязана быть
-//! в `docs/handoff/2026-09-23-remu64-requests.md` заголовком `## R18.`;
-//! строк таких — не больше [`GAP_MAX`].
+//! Исключений нет. Переходник мимо фасада (`vect-image/src/rdex_gap.rs`)
+//! удалён, когда блок 10 закрыл последнюю просьбу (R18); с ним ушло и
+//! исключение ограды. Нужен rdex вне фасада — просьба в
+//! `docs/handoff/2026-09-23-remu64-requests.md` и ожидание блока, а не
+//! обход (план rdex-интеграции, R11).
 //! `remu64::` (движок в оракулах) не проверяется: это не rdex.
 
 use std::path::{Path, PathBuf};
@@ -41,18 +40,6 @@ fn code_of(line: &str) -> &str {
 const NEEDLE: &str = concat!("rd", "ex", "::");
 const FACADE: &str = concat!("rd", "ex", "::", "facts::");
 
-/// Переходник на то, чего нет в фасаде (см. модульный комментарий).
-const GAP_FILE: &str = "rdex_gap.rs";
-/// Сколько строк мимо фасада в нём может быть — рост виден в ревью.
-const GAP_MAX: usize = 2;
-
-/// Номер просьбы из комментария строки: `// R18: …` → `R18`.
-fn request_of(line: &str) -> Option<String> {
-    let i = line.find("// R")? + 4;
-    let digits: String = line[i..].chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then(|| format!("R{digits}"))
-}
-
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -67,29 +54,11 @@ fn vectre_names_rdex_only_through_the_facade() {
         }
     }
     assert!(files.len() > 50, "walked only {} files under {}", files.len(), crates.display());
-    let requests =
-        std::fs::read_to_string(crates.join("../docs/handoff/2026-09-23-remu64-requests.md"))
-            .expect("the requests document");
     let mut offenders = Vec::new();
-    let mut gap_lines = 0usize;
     for file in &files {
         let Ok(text) = std::fs::read_to_string(file) else { continue };
-        let gap = file.ends_with(Path::new("vect-image").join("src").join(GAP_FILE));
         for (n, line) in text.lines().enumerate() {
             let code = code_of(line);
-            if gap && code.contains(NEEDLE) && !code.contains(FACADE) {
-                // Переходник: строка обязана назвать поданную просьбу.
-                match request_of(line) {
-                    Some(r) if requests.contains(&format!("## {r}.")) => gap_lines += 1,
-                    _ => offenders.push(format!(
-                        "{}:{}: a facade gap without a filed request: {}",
-                        file.display(),
-                        n + 1,
-                        line.trim()
-                    )),
-                }
-                continue;
-            }
             let bytes = code.as_bytes();
             let mut from = 0;
             while let Some(i) = code[from..].find(NEEDLE) {
@@ -103,8 +72,4 @@ fn vectre_names_rdex_only_through_the_facade() {
         }
     }
     assert!(offenders.is_empty(), "rdex named outside its facade:\n{}", offenders.join("\n"));
-    assert!(
-        gap_lines <= GAP_MAX,
-        "the facade gap grew to {gap_lines} lines: file requests instead"
-    );
 }

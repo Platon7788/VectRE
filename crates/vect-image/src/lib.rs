@@ -22,8 +22,9 @@
 // 10 (FACADE3, additive) и 11 (breaking: `demangle::Demangled`
 // `#[non_exhaustive]` — мы его не строим и не разбираем, `vect_db::demangle`
 // читает `.name`): нашему коду править нечего. Подняты с локального `main`
-// remu64 (da122f5) до публикации — path-dep уже собирается против него;
-// если блоки 10–11 перепишут до `refs/facts/published` — сверить заново.
+// remu64 (da122f5) до публикации; оба блока опубликованы без изменений
+// (`da122f5` — предок `refs/facts/published` = 793b9b1, где
+// `FACTS_VERSION` = 11; проверено 2026-09-26).
 // Блок 10 закрыл R18 (демангл в фасаде): переходник `rdex_gap` удалён.
 const _: () = assert!(rdex::facts::FACTS_VERSION == 11);
 
