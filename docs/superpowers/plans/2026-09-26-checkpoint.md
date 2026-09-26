@@ -88,3 +88,56 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
 `c50acaf`; пин rdex 9 `bbb27df`; консоль/vtable `ab311b8`; out-of-SSA
 `c15f791` `53d13e1` `92dd69c`; хук паники в тестах `4b2f57d`; память
 16.5 ГБ → 0.56 ГБ `c1a075c` `6623881` `f83520e`.
+
+## Ревью ветки перед merge (2026-09-26) — раунд исправлений RV
+
+Ревью только на чтение (4 агента, топ-находки перепроверены в коде): критичных
+нет, 29 находок. Правило владельца — чинить до merge, не копить долг. Пачки
+строго по одному агенту, в этом порядке (сначала честность проверок, чтобы
+остальные пачки проверялись по-настоящему):
+
+- **RV-A — проверки и гейты.** (1) xtask-списки `--test` собраны руками: вне
+  `check`/`gates` — `data_refs_test`, `facts_query_test`, `noreturn_test`,
+  `out_of_ssa_regress`, `search_logic_test`, `rdex_cancel_test` (+ измерительные
+  `function_map_parity`, `out_of_ssa_metrics`) → тест-ограда «каждый файл
+  `tests/` в каком-то списке». (17) гейты молча «skipped» без входов → PASS;
+  `VECTRE_GATES_STRICT=1` из xtask → panic. (27) тайминговые тесты
+  (`worker.rs` shutdown 300/750 мс, `slots.rs` background 2 с). (28) устаревшие
+  комментарии: facts 10–11 «не опубликованы», `GAP_FILE` в `rdex_facade_only.rs`,
+  док `slots.rs` про «доли секунды».
+- **RV-B — дампы и враждебный ввод.** (2) `queries.rs:108` `checked_sub(image.base())`
+  теряет `.pdata`-семена модулей ниже первого; (3) `data_query.rs:57` `in_image`
+  O(инструкций × секций); (11) `layout_query.rs:117` `next_multiple_of`
+  переполнение; (12) `pe.rs:609` `listing_sections` квадратичен по секциям;
+  (20) `minidump.rs:396` `module_at` при вложенных модулях; (21)
+  `layout_query.rs:303` `at + o` без checked; (22) линейные `module_base_of`,
+  `pointer_relocations`; (23) обрезка нулевой заливки только в проходе 1
+  `cfg_recovery.rs:252`.
+- **RV-C — воркер и отмена.** (5) вытеснение L2 после каждого задания → обмотка
+  `u8`-счётчика salsa каждые 256 → новая ревизия и глубокая проверка; помечать
+  L2 только если L2-запросы реально шли / ограничить частоту; (6) паника в
+  `try_evict_l2` оставляет слот «away» навсегда → drop-guard с `give_back`;
+  (7) `noreturn.rs:251` `&|| false` — не отменяется (62 с на 310k), разматывать
+  `Cancelled`, не мемоизировать `default()`; (19) задания с epoch 0 без
+  `catch_cancelled`.
+- **RV-D — файл проекта и MCP.** (4) писатель проекта морит MCP голодом после
+  `HOLD_MAX`; (13) тихая миграция v3→v4 даже при просмотре хаба; (14) перенос
+  образца между проектами теряет аннотации; (15) `function_index` хэширует
+  образ под блокировкой redb; (16) штамп индекса берётся при сохранении, не при
+  анализе; (18) MCP разбирает образ под блокировкой проекта; (25) битый реестр
+  свободных образцов стирается при следующем сохранении; (26) штамп эха
+  писателя после drop `Project`.
+- **RV-E — декомпилятор, устойчивость.** (9) `out_of_ssa.rs:593` `place()`
+  экспоненциален на лестнице ромбов; (10) битсеты живости без предела размера.
+
+После merge, в трек DQ: (8) `BranchInd` → `Stmt::Return` в out-of-SSA
+(`high.rs:989`, `out_of_ssa.rs:703`) — вероятно часть роста `done=false`;
+(24) у обречённых подграфов нет постдоминаторов (`structure_build.rs` ~2413) —
+рост `goto`. Граница rdex (29): `relocs::pointer_sites` (R17),
+`directories::has_handler`, `queries::pdata_start`, `pe::module_section_spans`,
+`layout_query::unwind_infos` — последние два перевести на
+`function_bounds_slice()`/`dirs.pdata` сразу (в RV-B), остальные — запросы.
+
+Не покрыто ревью: большая часть `app.rs`, покадровые пути UI (`listing_pane`,
+`chunk_build`, `line_build`, `navmap`, `graph`, `search_window`),
+`project_hub/mod.rs`, деобфускатор, LIFT perf, fuzz-цели, MCP вне проекта.
