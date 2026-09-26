@@ -278,7 +278,7 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
 После merge, в трек DQ: (8) `BranchInd` → `Stmt::Return` в out-of-SSA
 (`high.rs:989`, `out_of_ssa.rs:703`) — вероятно часть роста `done=false`;
 (24) у обречённых подграфов нет постдоминаторов (`structure_build.rs` ~2413) —
-рост `goto`. Граница rdex (29): `relocs::pointer_sites` (R17),
+рост `goto`. Граница rdex (29): `relocs::pointer_sites` (R17; переход — RV-F2, `c10d663`),
 `directories::has_handler`, `queries::pdata_start`, `pe::module_section_spans`,
 `layout_query::unwind_infos` — последние два перевести на
 `function_bounds_slice()`/`dirs.pdata` сразу (в RV-B), остальные — запросы.
@@ -300,11 +300,14 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
 - ☑ (RV-F1, `ed2809b`) Пропуски «по содержимому» (нет таблицы точек возобновления, секция кода
   короче страницы): тест, который ничего не проверил, — не зелёный; выбрать
   вход, где это есть, или падать под `VECTRE_GATES_STRICT`.
-- `relocs::pointer_sites` → фасад rdex (R17.1): свести расхождения (что rdex
+- ☑ (RV-F2, `c10d663`) `relocs::pointer_sites` → фасад rdex (R17.1): свести расхождения (что rdex
   принимает, а мы отвергаем) к одному поведению; локальную копию удалить.
-- Fuzz: цели `image_open`/`minidump_open` не доходят до `listing_sections`,
+- ☑ (RV-F2, `99be2a3`) Fuzz: цели `image_open`/`minidump_open` не доходят до `listing_sections`,
   `pointer_relocations`, запросов `vect-db` — добавить цели на эти пути
   (включая генератор множества регионов, BD-9).
+- ☑ (RV-F2, `2a12eca`, `a9caad0`) TTL-тест `tasks_test` (третий флейк: калибровка по первому
+  шагу, обход kernel32 под нагрузкой успевал до TTL) и прочие «откалибруй и
+  надейся» в тестах MCP — детерминированно.
 - `out_of_ssa`: `same_value_twins` O(k²) → линейно; пропуск склейки по
   `INTERFERENCE_WORK` без диагностики → честная диагностика (рост
   `done=false` — правда, а не регрессия; числа до/после в отчёт).
@@ -368,6 +371,56 @@ incremental, memory, mirror. Коммит `Cargo.lock` — вместе с R8. �
   `cargo xtask gates memory_gate` — страж отказал до шага (3,9 ГБ свободно).
   Повторить `check` (tests-mcp, tests-cli, deny) и `gates memory_gate`,
   когда на D: будет место.
+
+**Сделано RV-F2 (2026-09-26)** — тесты без часов, релокации через rdex, fuzz:
+- `a9caad0` `vect_db::write_pending` (флаг записи на снимке, без раскрутки);
+  `snapshot_test::a_patch_cancels_a_snapshot…` — без «50 мс на вход в
+  запрос» и без «оба исхода законны»: отмена обязательна.
+- `2a12eca` фича `test-hooks` у `vect-mcp` (включает только dev-зависимость
+  пакета на себя; в `vectre-mcp` ни поля, ни ветки): `WalkGate` в ходе
+  переписи (держит обход после N функций, помнит, докуда дошёл) и
+  `ImageSlot::hold_next_read` (`ReadHold`: первое чтение ждёт со снимком,
+  пока патч не поднимет флаг записи). TTL-тест: обход стоит на 200-й
+  функции, TTL `rmcp` проверяется лениво (только `tasks/get|cancel` и
+  создание) — задача к TTL заведомо `working`; `failed` + «TTL», снимок ещё
+  держится, отпуск → обход встал ровно на засове (285/2631 `cfg`), снимок
+  отпущен, ход после падения не пишется. 5 прогонов подряд и 5 под нагрузкой
+  (4 копии `tasks_test` + `cargo test` vect-db) — зелёные, счёт работы
+  одинаков (285); без `DropGuard` тест падает. Тем же засовом — отмена
+  задачи и токен остановки. `concurrency_test::a_patch_during_reads…`:
+  проверка `landed < elapsed` была истинна всегда (одни часы, второе
+  снято позже) — теперь патч доказуемо ложится под удержанное чтение и
+  отменяет его. Молот `workspace_test` — до 16 ответов и 16 патчей, не
+  «2 секунды»; пределы 60 с → страховка 300 с. Остаётся мерой по смыслу:
+  `eight_readers_share_one_cache` (параллельно ≤ 0,75× подряд — это и есть
+  проверяемое свойство).
+- `c10d663` `pointer_sites` — через `rdex::facts::relocation_blocks_of_typed`,
+  копия обхода удалена. Оба обхода — правило загрузчика; на 1929 входах
+  (корпус, 150 DLL System32 + 60 SysWOW64, 1024 + 611 входов fuzz-корпусов)
+  слоты и число отказов те же, меняется текст отказа. Просьбы к rdex нет.
+  Строже прежнего (наше): запись за `HIGHADJ` — слагаемое, не слот; слот
+  вне `SizeOfImage` модуля отброшен и назван. `corpus_gate --nocapture` —
+  вывод тот же, что до перехода.
+- `99be2a3` fuzz (cargo-fuzz + ASan на этом хосте работают): `image_layout`,
+  `dump_layout` (генератор до 20 000 регионов, BD-9), `db_queries`; сверки
+  инвариантов (`module_at` против линейного поиска и др.); `xtask fuzz` —
+  пять целей, `-timeout=20`, `-rss_limit_mb=4096`. По 10 мин (несколько
+  прогонов) — ни падения, ни утечки, ни OOM; «медленные» входы
+  `db_queries` (10 с при трёх фаззерах) — мутанты `lua-x64-O2.exe`, в
+  одиночку 2,3–3,2 с, как и само семя. `never_panics` (stable) зовёт
+  листинговые пути на каждом мутанте.
+- `9f1d171` попутно: `xtask check` упал на
+  `project_hub::tests::dnd_ui::a_project_sample_dropped_on_the_free_list_is_detached`
+  (две рамки цели) — egui-custom-mods `07a7205` (ответ на нашу заявку DnD)
+  теперь сам подсвечивает пустое место под строками. Хаб: вето
+  `accepts_drop_empty` (свободные — `free_takes`, дерево — нет), своя рамка
+  списка убрана; тест на свободный → пустое место свободных («нельзя»).
+  Не подключено из того же ответа: `TreeNode::key` («своё» после пересборки
+  посреди drag) и `drag_label` виджета вместо своей подписи — в RV-H/UI.
+- Проверка: `clippy --workspace --all-targets -D warnings` чисто; ворота
+  по одному, release — `corpus_gate`, `incremental_gate`, `mirror_test`
+  PASS; `cargo xtask check` — fmt, clippy, tests, tests-db, tests-lift,
+  tests-mcp, tests-cli, deny — все PASS.
 
 **RV-G — корректность декомпилятора (находки ревью 8, 24):**
 - (8) `BranchInd` → `Stmt::Return` (`high.rs:989`) и out-of-SSA считает такой
