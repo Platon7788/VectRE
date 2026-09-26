@@ -29,6 +29,12 @@ use vect_project::{Project, overlay_rva};
 #[derive(Parser)]
 #[command(name = "vectre", version, about = "VectRE — reverse engineering engine")]
 struct Cli {
+    /// Записать профиль прогона в файл `.prof` (prof-core): зоны запросов
+    /// базы — открытие, discovery, CFG, подъём, SSA, конвейер декомпиляции.
+    /// Смотреть — окном профайлера VectRE (F11 → «Сравнение» → загрузить
+    /// базу) или `prof` из `useful-lib/prof-cli`; см. `docs/profiling.md`.
+    #[arg(long, global = true, value_name = "FILE")]
+    prof: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -281,7 +287,38 @@ fn install_panic_hook() {
 fn main() -> Result<()> {
     init_tracing();
     install_panic_hook();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let profiler = cli.prof.as_deref().map(start_profile).transpose()?;
+    let result = run(cli.command);
+    if let Some((profiler, path)) = profiler {
+        // Слить кольца и закрыть файл (индекс и подвал); без этого файл
+        // тоже читается — до последнего целого кадра.
+        profiler.shutdown();
+        eprintln!("profile: {}", path.display());
+    }
+    result
+}
+
+/// `--prof`: профайлер процесса с записью в файл. Коллектор — фоновый:
+/// без слива кольца потоков переполнились бы на первом же образе.
+fn start_profile(path: &Path) -> Result<(prof_core::Profiler, PathBuf)> {
+    let profiler = prof_core::Profiler::builder()
+        .app_name("vectre")
+        .app_version(env!("CARGO_PKG_VERSION"))
+        .app_info(std::env::args().skip(1).collect::<Vec<_>>().join(" "))
+        .background_collector()
+        .enabled(true)
+        .build();
+    let profiler = prof_core::install(profiler)
+        .map_err(|_| anyhow::anyhow!("a profiler is already installed"))?;
+    profiler
+        .record_to_file(path)
+        .with_context(|| format!("--prof: cannot write {}", path.display()))?;
+    Ok((profiler, path.to_owned()))
+}
+
+fn run(command: Command) -> Result<()> {
+    match command {
         Command::Functions { path, project } => functions(&path, project.as_deref()),
         Command::Cfg { path, addr } => cfg(&path, addr),
         Command::Xrefs { path, addr } => xrefs(&path, addr),

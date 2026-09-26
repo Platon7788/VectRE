@@ -32,6 +32,8 @@ clap.workspace          = true
 # ENG-11/12: журнал и хук паники в stderr.
 tracing.workspace       = true
 tracing-subscriber.workspace = true
+# `--prof <FILE>`: профиль прогона в `.prof` (TSC-часы, lz4-сегменты).
+prof-core = { workspace = true, features = ["tsc", "compress"] }
 
 [dev-dependencies]
 vect-disasm.workspace   = true
