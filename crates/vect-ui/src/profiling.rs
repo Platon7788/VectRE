@@ -3,11 +3,12 @@
 //! внешний `prof-viewer` через `prof-shm`. Как профилировать —
 //! `docs/profiling.md`.
 //!
-//! **Цена, пока не смотрят.** Профайлер установлен с запуска, но запись
-//! выключена: зона (`prof_core::profile_scope!`) и блокировка
-//! `prof_core::sync` стоят одной relaxed-загрузки флага, аргументы зон не
-//! вычисляются; потоков профайлера нет — коллектор и поток приёма
-//! появляются с первым открытием окна. Обёртка аллокатора ([`ALLOC`]) без
+//! **Цена, пока не смотрят.** Профайлер ставится при первом открытии окна
+//! (см. [`Profiling::install`]); до того и при выключенной записи зона
+//! (`prof_core::profile_scope!`) и блокировка `prof_core::sync` стоят
+//! одной relaxed-загрузки флага, аргументы зон не вычисляются; потоков
+//! профайлера нет — коллектор и поток приёма появляются с первым открытием
+//! окна. Обёртка аллокатора ([`ALLOC`]) без
 //! учёта — одна загрузка того же слова на выделение.
 //!
 //! **F11** открывает окно «Профайлер» и включает запись; закрытие окна её
@@ -143,7 +144,10 @@ enum Outcome {
 
 /// Профайлер процесса и его окно (F11).
 pub(crate) struct Profiling {
-    profiler: Profiler,
+    opts: Options,
+    /// Установленный профайлер — с первого открытия окна (или с запуска по
+    /// переменным, см. [`Profiling::install`]).
+    profiler: Option<Profiler>,
     /// Панель с живой историей — с первого открытия окна.
     panel: Option<ProfPanel>,
     open: bool,
@@ -157,11 +161,15 @@ pub(crate) struct Profiling {
 }
 
 impl Profiling {
-    /// Установить профайлер процесса (запись выключена) по `opts`. Второй
-    /// вызов в процессе (тесты) берёт уже установленный.
+    /// Профайлер процесса по `opts`. Устанавливается **лениво** — при первом
+    /// открытии окна: часы TSC ядра (`quanta`) калибруются при создании до
+    /// 200 мс на потоке-создателе, и на этой машине упираются в предел —
+    /// ровно столько прибавлял запуск до первого кадра. С `VECTRE_PROF` или
+    /// `VECTRE_PROF_SHM` — сразу (запись нужна с запуска). До установки
+    /// зоны и блокировки — та же одна загрузка флага.
     pub(crate) fn install(opts: Options) -> Self {
-        // Учёт памяти — до первого включения записи: по умолчанию ядро его
-        // разрешает, а программе он нужен только по просьбе.
+        // Учёт памяти ядро по умолчанию разрешает, а программе он нужен
+        // только по просьбе; флаг — до любой записи.
         prof_alloc::set_enabled(opts.alloc.is_some());
         if let Some(a) = opts.alloc {
             ALLOC.set_callstack_depth(a.depth);
@@ -169,44 +177,66 @@ impl Profiling {
                 ALLOC.set_sample_bytes(a.sample_bytes);
             }
         }
-        let built = Profiler::builder()
-            .app_name("VectRE")
-            .app_version(env!("CARGO_PKG_VERSION"))
-            // Кольцо потока берётся с его первой записью, то есть только
-            // пока пишем. 256 КиБ ядра хватает зонам, но не учёту памяти:
-            // автоанализ kernel32 терял ~400 тыс. событий выделений за
-            // прогон (кольца пула полны между сливами); 4 МиБ — без потерь.
-            .ring_bytes(RING_BYTES)
-            .memory_budget(MEMORY_BUDGET)
-            .on_demand(opts.shm)
-            .build();
-        let profiler = match prof_core::install(built) {
-            Ok(p) => p,
-            Err(rejected) => prof_core::installed().cloned().unwrap_or(rejected),
-        };
-        Self::with_profiler(profiler, opts)
+        let mut me = Self::empty(opts, None);
+        if opts.record_at_start || opts.shm {
+            me.ensure_profiler();
+        }
+        me.set_open(opts.record_at_start);
+        me
     }
 
     /// Над данным профайлером (тесты — не установленный: макросы в него не
     /// пишут, и тесты не делят глобальное состояние).
+    #[cfg(test)]
     pub(crate) fn with_profiler(profiler: Profiler, opts: Options) -> Self {
-        #[cfg(windows)]
-        let shm = opts.shm.then(|| start_shm(&profiler)).flatten();
-        #[cfg(not(windows))]
-        if opts.shm {
-            tracing::warn!("{ENV_SHM}: prof-viewer transport is Windows-only");
-        }
-        let mut me = Self {
+        let mut me = Self::empty(opts, Some(profiler));
+        me.set_open(opts.record_at_start);
+        me
+    }
+
+    fn empty(opts: Options, profiler: Option<Profiler>) -> Self {
+        Self {
+            opts,
             profiler,
             panel: None,
             open: false,
             #[cfg(windows)]
-            shm,
+            shm: None,
             jobs: Vec::new(),
             status: None,
-        };
-        me.set_open(opts.record_at_start);
-        me
+        }
+    }
+
+    /// Установить профайлер процесса, если его ещё нет (второй в процессе —
+    /// тесты — берёт уже установленный), и транспорт во внешний вьюер.
+    fn ensure_profiler(&mut self) -> &Profiler {
+        let opts = self.opts;
+        let profiler = self.profiler.get_or_insert_with(|| {
+            let built = Profiler::builder()
+                .app_name("VectRE")
+                .app_version(env!("CARGO_PKG_VERSION"))
+                // Кольцо потока берётся с его первой записью, то есть только
+                // пока пишем. 256 КиБ ядра хватает зонам, но не учёту памяти:
+                // автоанализ kernel32 терял ~400 тыс. событий выделений за
+                // прогон (кольца пула полны между сливами); 4 МиБ — без потерь.
+                .ring_bytes(RING_BYTES)
+                .memory_budget(MEMORY_BUDGET)
+                .on_demand(opts.shm)
+                .build();
+            match prof_core::install(built) {
+                Ok(p) => p,
+                Err(rejected) => prof_core::installed().cloned().unwrap_or(rejected),
+            }
+        });
+        #[cfg(windows)]
+        if opts.shm && self.shm.is_none() {
+            self.shm = start_shm(profiler);
+        }
+        #[cfg(not(windows))]
+        if opts.shm {
+            tracing::warn!("{ENV_SHM}: prof-viewer transport is Windows-only");
+        }
+        profiler
     }
 
     #[cfg(windows)]
@@ -231,13 +261,15 @@ impl Profiling {
 
     #[cfg(test)]
     pub(crate) fn is_recording(&self) -> bool {
-        self.profiler.is_enabled_requested()
+        self.profiler.as_ref().is_some_and(Profiler::is_enabled_requested)
     }
 
     /// Итог записи для отчётов замеров (`app_autoanalyze_memory`).
     #[cfg(test)]
     pub(crate) fn summary(&self) -> String {
-        let Some(live) = self.panel.as_ref().and_then(ProfPanel::live) else {
+        let (Some(live), Some(profiler)) =
+            (self.panel.as_ref().and_then(ProfPanel::live), self.profiler.as_ref())
+        else {
             return "no history".into();
         };
         live.flush();
@@ -248,7 +280,7 @@ impl Profiling {
             capture.zone_count(),
             mem.live_count(),
             mem.live_bytes(),
-            self.profiler.recorder_stats().dropped_events,
+            profiler.recorder_stats().dropped_events,
         )
     }
 
@@ -257,7 +289,8 @@ impl Profiling {
     /// пишет, только пока есть синк (вьюер или история окна).
     fn set_open(&mut self, open: bool) {
         if open && self.panel.is_none() {
-            match LiveCollector::new(self.profiler.clone()) {
+            let profiler = self.ensure_profiler().clone();
+            match LiveCollector::new(profiler) {
                 Ok(live) => {
                     live.set_retention(HISTORY);
                     let panel = ProfPanel::new(egui::Id::new("vect_profiler_panel"))
@@ -272,7 +305,10 @@ impl Profiling {
             }
         }
         self.open = open;
-        self.profiler.set_enabled(open || self.shm_active());
+        let record = open || self.shm_active();
+        if let Some(profiler) = &self.profiler {
+            profiler.set_enabled(record);
+        }
     }
 
     /// Кадр UI для полосы кадров и анализа хитчей. Выключенная запись —
@@ -540,7 +576,11 @@ mod tests {
         assert!(p.is_open() && p.is_recording());
         {
             let slot = prof_core::LocationSlot::new();
-            let _z = p.profiler.zone(&slot, prof_core::Location::new("job", file!(), line!(), "t"));
+            let _z = p
+                .profiler
+                .as_ref()
+                .expect("profiler")
+                .zone(&slot, prof_core::Location::new("job", file!(), line!(), "t"));
         }
         let live = p.panel.as_ref().and_then(ProfPanel::live).expect("live history");
         live.flush();
@@ -549,6 +589,14 @@ mod tests {
         assert!(!p.is_open() && !p.is_recording());
         let live = p.panel.as_ref().and_then(ProfPanel::live).expect("history kept");
         assert_eq!(live.read().zone_count(), 1);
+    }
+
+    /// Без переменных запуск профайлер не ставит: калибровка часов TSC
+    /// (до 200 мс) — только при первом F11.
+    #[test]
+    fn start_up_without_variables_installs_nothing() {
+        let p = Profiling::install(Options::default());
+        assert!(p.profiler.is_none() && p.panel.is_none() && !p.is_open());
     }
 
     #[test]
@@ -622,5 +670,68 @@ mod tests {
             std::time::Duration::MAX,
             "an idle profiler window must not keep painting"
         );
+    }
+
+    /// Цена кадра UI (CPU, без GPU): пустой главный экран, профайлер
+    /// установлен и не пишет — против окна профайлера открытого и пишущего
+    /// (зоны кадра `ui` и панель). Ставит глобальный профайлер — только
+    /// отдельным прогоном:
+    /// `cargo test -p vect-ui --release --lib idle_frame_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, installs the process profiler"]
+    #[allow(clippy::print_stderr)]
+    fn idle_frame_cost_report() {
+        use std::time::{Duration, Instant};
+        let ctx = egui::Context::default();
+        vect_theme::install_fonts(&ctx);
+        egui_material_icons::initialize(&ctx);
+        vect_theme::apply(&ctx, &vect_theme::NXT_DARK);
+        let mut app = crate::app::App::new(|| {});
+        let mut p = Profiling::install(Options::default());
+        let t0 = Instant::now();
+        let frame = |app: &mut crate::app::App, p: &mut Profiling| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    egui::pos2(1600.0, 1000.0),
+                )),
+                time: Some(t0.elapsed().as_secs_f64()),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            Profiling::frame_mark();
+            let mut out = ctx.run_ui(input, |ui| {
+                {
+                    let _ui = prof_core::profile_scope!("ui", category = "ui");
+                    let _ = app.ui(ui);
+                }
+                p.show(ui.ctx(), Locale::En);
+            });
+            let spent = start.elapsed();
+            std::mem::take(&mut out.shapes);
+            out.drop_without_applying_deltas();
+            spent
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.take_entered_main() {
+            assert!(Instant::now() < deadline, "the splash never ended");
+            let _ = frame(&mut app, &mut p);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let measure = |label: &str, app: &mut crate::app::App, p: &mut Profiling| {
+            for _ in 0..30 {
+                let _ = frame(app, p);
+            }
+            let mut v: Vec<Duration> = (0..300).map(|_| frame(app, p)).collect();
+            v.sort();
+            let mean = v.iter().sum::<Duration>() / 300;
+            eprintln!("{label}: median {:?}, mean {mean:?}, p95 {:?}", v[150], v[285]);
+        };
+        measure("profiler off, window closed", &mut app, &mut p);
+        p.toggle();
+        measure("recording, window open     ", &mut app, &mut p);
+        p.toggle();
+        measure("off again, window closed   ", &mut app, &mut p);
+        eprintln!("{}", p.summary());
     }
 }
