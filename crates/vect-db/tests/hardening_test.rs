@@ -132,12 +132,17 @@ fn a_hex_needle_longer_than_the_halo_is_found_across_a_page_boundary() {
     };
     let (db, img) = open(&file).unwrap();
     let image = img.parsed(&db);
-    let text = image.sections().iter().find(|s| s.executable).unwrap();
-    let boundary = text.start + vect_db::PAGE;
-    if boundary + 32 > text.end {
-        eprintln!("skipping: first code section is shorter than a page");
-        return;
-    }
+    // Граница страницы с 20 байтами кода до и после — в любой исполняемой
+    // секции (RV-F1: раньше короткая первая секция тихо пропускала тест).
+    let boundary = image
+        .sections()
+        .iter()
+        .filter(|s| s.executable)
+        .find_map(|s| {
+            let b = s.start + vect_db::PAGE;
+            (b + 32 <= s.end).then_some(b)
+        })
+        .expect("the sample has code across a page boundary");
     let at = boundary - 20;
     let bytes = image.bytes_at(at, 40).unwrap();
     let needle: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();

@@ -316,7 +316,7 @@ mod tests {
     fn probe_corpus_pe_headers() {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build/cond-x64-Od.exe");
-        if !path.is_file() {
+        if !vect_image::test_input::present(&path) {
             return;
         }
         let p = SampleProbe::probe(&path).expect("probe");

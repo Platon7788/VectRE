@@ -1478,11 +1478,12 @@ mod tests {
     /// Пункт 6 на настоящем образе (есть на каждой Windows):
     /// `msvcp140.dll` x64 — vftable `off … dq offset sub_…` с именем класса,
     /// указатель на COL перед ним, COL/TypeDescriptor заголовком и полями,
-    /// `UNWIND_INFO` по записи `.pdata`. Нет файла — тест молчит.
+    /// `UNWIND_INFO` по записи `.pdata`. Нет файла — пропуск через
+    /// `test_input` (в строгом режиме xtask — падение).
     #[test]
     fn msvc_rtti_vftables_and_unwind_info_render_as_named_structures() {
         let path = std::path::Path::new(r"C:\Windows\System32\msvcp140.dll");
-        if !path.exists() {
+        if !vect_image::test_input::present(path) {
             return;
         }
         let probe = ChunkProbe::open(path);

@@ -578,7 +578,7 @@ mod tests {
 
     fn any_pe() -> Option<Vec<u8>> {
         let p = r"C:\Windows\System32\notepad.exe";
-        std::path::Path::new(p).exists().then(|| std::fs::read(p).unwrap())
+        vect_image::test_input::present(p).then(|| std::fs::read(p).unwrap())
     }
 
     #[test]

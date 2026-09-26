@@ -245,7 +245,7 @@ mod tests {
     fn corpus(name: &str) -> Option<Vec<u8>> {
         let p =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build").join(name);
-        std::fs::read(&p).map_err(|_| eprintln!("skipping {}: not present", p.display())).ok()
+        crate::test_input::present(&p).then(|| std::fs::read(&p).expect("read the corpus sample"))
     }
 
     /// Файловое смещение поля `Size` директории исключений PE32+.
@@ -278,10 +278,10 @@ mod tests {
     #[test]
     fn delay_imports_are_not_handed_to_the_parsed_context() {
         let path = r"C:\Windows\System32\shell32.dll";
-        let Ok(file) = std::fs::read(path) else {
-            eprintln!("skipping {path}: not present");
+        if !crate::test_input::present(path) {
             return;
-        };
+        }
+        let file = std::fs::read(path).expect("read shell32.dll");
         let pe = PeImage::load(&file).expect("shell32 loads");
         let dirs = PeDirectories::read(&pe);
         assert!(dirs.delay_imports.as_ref().is_ok_and(|d| !d.is_empty()), "shell32 delay-loads");

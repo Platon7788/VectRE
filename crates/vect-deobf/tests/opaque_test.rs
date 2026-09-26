@@ -79,14 +79,18 @@ fn run_pair(
 }
 
 fn agree_on_eight(ssa: &SsaFunc, high: &HighFunc) {
+    let mut compared = 0;
     for (i, st) in states().iter().take(STATES).enumerate() {
         let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(ssa, high, st);
         assert_eq!(ssa_stop, high_stop, "состояние #{i}: Stop SSA={ssa_stop:?} High={high_stop:?}");
         let (Ok(_), Ok(_)) = (&ssa_stop, &high_stop) else { continue };
+        compared += 1;
         let ssa_rax = m_ssa.read(&RAX).expect("rax ssa");
         let high_rax = m_high.read(&RAX).expect("rax high");
         assert_eq!(ssa_rax, high_rax, "состояние #{i}: RAX SSA {ssa_rax:#x} High {high_rax:#x}");
     }
+    // Все состояния кончились ошибкой — регистры не сверены ни разу (RV-F1).
+    assert!(compared > 0, "no state ran to the end: nothing compared");
 }
 
 fn reachable_ids(high: &HighFunc) -> FxHashMap<vect_ir::BlockId, ()> {

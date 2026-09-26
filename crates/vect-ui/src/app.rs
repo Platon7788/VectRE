@@ -6182,8 +6182,7 @@ mod tests {
         let build = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
         let first = build.join("calls-x64-Od.exe");
         let second = build.join("cond-x64-Od.exe");
-        if !first.is_file() || !second.is_file() {
-            eprintln!("skipping: corpus not built");
+        if !vect_image::test_input::present(&first) || !vect_image::test_input::present(&second) {
             return;
         }
         let mut app = App::new(|| {});

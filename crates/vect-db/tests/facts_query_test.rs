@@ -85,6 +85,7 @@ fn resume_points_are_not_seeded_and_hide_no_code() {
     use vect_db::queries::{disassembler, function_bounds, functions};
     use vect_image::SeedKind;
     let mut checked_images = 0;
+    let mut without_table = Vec::new();
     for path in [r"C:\Windows\System32\user32.dll", r"C:\Windows\System32\kernelbase.dll"] {
         let Ok(file) = std::fs::read(path) else {
             vect_image::test_input::missing(format_args!("{path}: not present"));
@@ -101,7 +102,7 @@ fn resume_points_are_not_seeded_and_hide_no_code() {
             .map(|s| s.addr)
             .collect();
         if resume.is_empty() {
-            eprintln!("skipping {path}: no resume-point table");
+            without_table.push(path);
             continue;
         }
         assert!(resume.iter().all(|s| {
@@ -127,7 +128,14 @@ fn resume_points_are_not_seeded_and_hide_no_code() {
         assert_eq!(extra, expected, "{path}: code reachable only from a resume point");
         checked_images += 1;
     }
-    eprintln!("{checked_images} images checked");
+    eprintln!("{checked_images} images checked; without a resume-point table: {without_table:?}");
+    // Образы есть, а таблицы ни в одном — тест ничего не проверил: не
+    // зелёный молча (RV-F1), а пропуск входа — в строгом режиме падение.
+    if checked_images == 0 && !without_table.is_empty() {
+        vect_image::test_input::missing(format_args!(
+            "none of {without_table:?} has a resume-point table (GuardEHContinuation/LongJump)"
+        ));
+    }
 }
 
 /// P7.2: имена карты rdex только **добавляются** — адрес, у которого

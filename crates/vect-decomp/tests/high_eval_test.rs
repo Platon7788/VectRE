@@ -234,11 +234,13 @@ fn a_param_is_not_refreshed_from_the_machine_after_a_call() {
 }
 
 fn agree_on_eight(ssa: &SsaFunc, high: &HighFunc) {
+    let mut compared = 0;
     let names = ["rax", "rcx", "rdx", "rbx", "rsp"];
     for (i, st) in states().iter().take(STATES).enumerate() {
         let (ssa_stop, high_stop, m_ssa, m_high) = run_pair(ssa, high, st);
         assert_eq!(ssa_stop, high_stop, "состояние #{i}: Stop SSA={ssa_stop:?} High={high_stop:?}");
         let (Ok(_), Ok(_)) = (&ssa_stop, &high_stop) else { continue };
+        compared += 1;
         for (g, name) in names.iter().enumerate() {
             let vn = Varnode::reg(g as u64 * 8, 8);
             let ssa_v = m_ssa.read(&vn).expect(name);
@@ -246,6 +248,8 @@ fn agree_on_eight(ssa: &SsaFunc, high: &HighFunc) {
             assert_eq!(ssa_v, high_v, "состояние #{i}: {name} SSA {ssa_v:#x} High {high_v:#x}");
         }
     }
+    // Все состояния кончились ошибкой — регистры не сверены ни разу (RV-F1).
+    assert!(compared > 0, "no state ran to the end: nothing compared");
 }
 
 const SUCC: u64 = ORIGIN + 0x10;

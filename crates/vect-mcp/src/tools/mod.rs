@@ -1872,10 +1872,10 @@ mod tests {
     #[test]
     fn a_walk_stops_on_either_token() {
         let path = r"C:\Windows\System32\notepad.exe";
-        let Ok(file) = std::fs::read(path) else {
-            eprintln!("skipping {path}: not present on this host");
+        if !vect_image::test_input::present(path) {
             return;
-        };
+        }
+        let file = std::fs::read(path).expect("read notepad.exe");
         let (db, img) = vect_db::open(&file).unwrap();
         let (request, shutdown) = (CancellationToken::new(), CancellationToken::new());
         let stop = Stop::any_of([request.clone(), shutdown.clone()]);

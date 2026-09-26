@@ -442,14 +442,13 @@ mod tests {
     /// секции образа: если хотя бы один promoted в data — регрессия
     /// shape-фильтра из commit'а с JumpTable exclusion.
     ///
-    /// `fptr-x64-Od.exe` не собран — пропускаем без падения (условие
-    /// то же, что у остальных corpus-тестов crate'а).
+    /// `fptr-x64-Od.exe` не собран — пропуск через `test_input` (в строгом
+    /// режиме xtask — падение), как у остальных corpus-тестов crate'а.
     #[test]
     fn pointer_table_seeds_are_all_executable_on_fptr_x64_od() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../corpus/build/fptr-x64-Od.exe");
-        if !corpus.is_file() {
-            eprintln!("skipping: {} is not built", corpus.display());
+        if !crate::test_input::present(&corpus) {
             return;
         }
         let bytes = std::fs::read(&corpus).expect("read fptr-x64-Od.exe");

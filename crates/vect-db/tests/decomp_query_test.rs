@@ -947,7 +947,9 @@ fn trap_vm_decompile_is_x_plus_2_times_3() {
 /// Объявление локали, имя которой больше нигде в теле не встречается — мусор
 /// кадра диспетчера после recovered rewrite.
 fn assert_no_unused_c_locals(arch: &str, func: &str, text: &str) {
-    let Some((_, rest)) = text.split_once('{') else { return };
+    let (_, rest) = text
+        .split_once('{')
+        .unwrap_or_else(|| panic!("{arch} {func}: no function body to check:\n{text}"));
     let body = rest.rsplit_once('}').map(|(b, _)| b).unwrap_or(rest);
     let mut unused = Vec::new();
     for line in body.lines() {
