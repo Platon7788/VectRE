@@ -83,8 +83,8 @@ skip = [
     # png 0.17 и miniz_oxide 0.8 ← ico 0.5 (иконка окна vect-ui).
     { crate = "png@0.17.16", reason = "ico 0.5" },
     { crate = "miniz_oxide@0.8.9", reason = "png 0.17 via ico 0.5" },
-    # itertools 0.14 ← prost-derive 0.14 (minidump 0.27, rdex) и puffin.
-    { crate = "itertools@0.14.0", reason = "prost-derive 0.14 (minidump 0.27), puffin" },
+    # itertools 0.14 ← prost-derive 0.14 (minidump 0.27, rdex).
+    { crate = "itertools@0.14.0", reason = "prost-derive 0.14 (minidump 0.27)" },
     # scroll 0.12 ← pdb2 0.10.2 (vect-symbols); minidump на 0.13.
     { crate = "scroll@0.12.0", reason = "pdb2 0.10.2" },
     # syn 2 — большая часть proc-macro апстрима; syn 3 — rmcp/async-trait.

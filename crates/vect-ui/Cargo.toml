@@ -61,8 +61,13 @@ vect-disasm.workspace = true
 tracing.workspace    = true
 tracing-subscriber.workspace = true
 sysinfo.workspace    = true
-puffin.workspace     = true
-puffin_http.workspace = true
+# Профайлер (F11, `profiling.rs`): зоны и блокировки ядра, панель, учёт
+# памяти (`#[global_allocator]` крейта — обёртка `prof-alloc`; выключенный
+# учёт стоит одной загрузки флага на выделение). Ядро — с умолчаниями (TSC,
+# lz4 для «Сохранить .prof», Chrome Trace).
+prof-core = { workspace = true, default-features = true }
+prof-alloc.workspace = true
+egui-prof.workspace  = true
 vect-print.workspace = true
 vect-project.workspace = true
 vect-image.workspace = true
@@ -84,6 +89,9 @@ notify.workspace     = true
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
+# `VECTRE_PROF_SHM=1`: запись и во внешний `prof-viewer` (разделяемая
+# память, только Windows) — замена `puffin_viewer`.
+prof-shm.workspace = true
 # tray-icon / muda need a platform backend; on Linux that is gtk, which
 # this crate does not use (`tray.rs` is a stub off Windows).
 tray-icon.workspace = true

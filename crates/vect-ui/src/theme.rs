@@ -171,6 +171,13 @@ pub fn window_theme() -> &'static egui_window::WindowTheme {
     &THEME
 }
 
+/// Тема панели профайлера `egui-prof` (F11) — мост kit без доводок: панель
+/// живёт в своём окне, её таблицы и вкладки берут те же мосты, что наши.
+#[must_use]
+pub fn prof_theme() -> egui_prof::ProfTheme {
+    egui_theme_kit::widgets::prof_theme(palette())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

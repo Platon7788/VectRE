@@ -17,11 +17,11 @@
 //! red past a hard limit. RAM warn/bad are 500 / 1500 MB (RE, lower
 //! than a typical bot-shell HUD).
 //!
-//! ## No `puffin_egui` here
+//! ## Profiler
 //!
-//! `puffin_egui` binds an older egui (0.33) and would pull a second
-//! copy in next to our 0.36. F11 starts `puffin` + `puffin_http` and
-//! the operator views the flamegraph in external `puffin_viewer`.
+//! The HUD only shows frame health. Zones, locks and memory live in the
+//! profiler window (F11, [`crate::profiling`]: `prof-core` + `egui-prof`),
+//! which repaints on its own events — the HUD does not keep it painting.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -124,9 +124,6 @@ fn level_of_fps(fps: f32) -> Level {
 
 pub struct Diagnostics {
     visible: bool,
-    /// Whether F11 has armed the puffin_http stream. The event loop
-    /// reads this to start the server and to gate `puffin::set_scopes_on`.
-    profiler_open: bool,
     /// Frame durations in ms, newest at the back.
     frames: VecDeque<f32>,
     last_frame: Instant,
@@ -177,7 +174,6 @@ impl Diagnostics {
         let now = Instant::now();
         Self {
             visible: false,
-            profiler_open: false,
             frames: VecDeque::with_capacity(FRAME_HISTORY + 1),
             last_frame: now,
             focused: true,
@@ -205,20 +201,12 @@ impl Diagnostics {
         self.visible = !self.visible;
     }
 
-    pub fn toggle_profiler(&mut self) {
-        self.profiler_open = !self.profiler_open;
-    }
-
-    #[must_use]
-    pub fn is_profiler_open(&self) -> bool {
-        self.profiler_open
-    }
-
-    /// True when the loop must keep painting continuously (either overlay
-    /// needs live frames to update).
+    /// True when the loop must keep painting continuously: the HUD needs
+    /// live frames to update. The profiler window (F11) does not — it asks
+    /// for a frame when its recording changes.
     #[must_use]
     pub fn wants_continuous(&self) -> bool {
-        self.visible || self.profiler_open
+        self.visible
     }
 
     pub fn set_focused(&mut self, focused: bool) {
@@ -767,16 +755,13 @@ mod tests {
     }
 
     #[test]
-    fn toggle_and_profiler_flag_work_without_a_window() {
+    fn toggle_works_without_a_window() {
         let mut d = Diagnostics::new();
         assert!(!d.wants_continuous());
         d.toggle();
         assert!(d.wants_continuous());
         d.toggle();
         assert!(!d.wants_continuous());
-        d.toggle_profiler();
-        assert!(d.is_profiler_open());
-        assert!(d.wants_continuous());
     }
 
     /// Тексты одного кадра HUD — и сразу отпустить `FullOutput` (см.

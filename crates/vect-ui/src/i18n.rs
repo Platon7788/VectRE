@@ -139,6 +139,13 @@ pub enum Key {
     SettingsTitle,
     ConsoleTitle,
     DiagnosticsTitle,
+    ProfilerTitle,
+    ProfilerMemory,
+    ProfilerMemoryHint,
+    ProfilerStacks,
+    ProfilerViewer,
+    ProfilerSaved,
+    ProfilerSourceCopied,
     PaneListing,
     PaneGraph,
     PaneC,
@@ -510,6 +517,13 @@ impl Key {
         Self::SettingsTitle,
         Self::ConsoleTitle,
         Self::DiagnosticsTitle,
+        Self::ProfilerTitle,
+        Self::ProfilerMemory,
+        Self::ProfilerMemoryHint,
+        Self::ProfilerStacks,
+        Self::ProfilerViewer,
+        Self::ProfilerSaved,
+        Self::ProfilerSourceCopied,
         Self::PaneListing,
         Self::PaneGraph,
         Self::PaneC,
@@ -854,6 +868,18 @@ impl Key {
             Self::SettingsTitle => ("Настройки", "Settings"),
             Self::ConsoleTitle => ("Консоль", "Console"),
             Self::DiagnosticsTitle => ("Диагностика", "Diagnostics"),
+            Self::ProfilerTitle => ("Профайлер", "Profiler"),
+            Self::ProfilerMemory => ("Учёт памяти", "Memory accounting"),
+            Self::ProfilerMemoryHint => (
+                "Каждое выделение пишется в запись (вид «Память»: утечки, churn, пики). \
+                 Замедляет программу, пока идёт запись.",
+                "Every allocation goes into the recording (Memory view: leaks, churn, peaks). \
+                 Slows the program down while recording.",
+            ),
+            Self::ProfilerStacks => ("Стеки", "Stacks"),
+            Self::ProfilerViewer => ("prof-viewer подключён", "prof-viewer connected"),
+            Self::ProfilerSaved => ("Сохранено", "Saved"),
+            Self::ProfilerSourceCopied => ("Скопировано", "Copied"),
             Self::PaneListing => ("Листинг", "Listing"),
             Self::PaneGraph => ("Граф", "Graph"),
             Self::PaneC => ("C", "C"),
@@ -1381,7 +1407,7 @@ mod tests {
 
     #[test]
     fn every_key_has_non_empty_ru_and_en() {
-        assert_eq!(Key::ALL.len(), 327);
+        assert_eq!(Key::ALL.len(), 334);
         for &key in Key::ALL {
             assert!(!key.ru().is_empty(), "{key:?} ru");
             assert!(!key.en().is_empty(), "{key:?} en");

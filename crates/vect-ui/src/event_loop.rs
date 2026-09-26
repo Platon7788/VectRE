@@ -19,6 +19,7 @@ use crate::chrome::{self, ChromeAction};
 use crate::diag::Diagnostics;
 use crate::gpu::GpuState;
 use crate::logs::{self, LogRing, RING_CAPACITY, RingBufferLayer};
+use crate::profiling::{Options as ProfOptions, Profiling};
 use crate::tray::{self, Tray, TrayAction};
 
 /// Same `.ico` the Windows resource compiler embeds in the exe.
@@ -37,19 +38,22 @@ const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 pub fn run(paths: Vec<std::path::PathBuf>) -> Result<()> {
     crate::panic_hook::install();
     init_tracing();
-    let result = run_inner(paths);
+    // До окна и воркера: `VECTRE_PROF=1` пишет и их запуск.
+    let profiling = Profiling::install(ProfOptions::from_env());
+    let result = run_inner(paths, profiling);
     if let Err(e) = &result {
         report_fatal(e);
     }
     result
 }
 
-fn run_inner(paths: Vec<std::path::PathBuf>) -> Result<()> {
+fn run_inner(paths: Vec<std::path::PathBuf>, profiling: Profiling) -> Result<()> {
     let event_loop =
         EventLoop::<UserEvent>::with_user_event().build().context("EventLoop build")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut host = AppHost { paths, proxy, inner: None, boot_error: None };
+    let mut host =
+        AppHost { paths, proxy, profiling: Some(profiling), inner: None, boot_error: None };
     event_loop.run_app(&mut host).context("run_app")?;
     match host.boot_error {
         Some(e) => Err(e),
@@ -102,6 +106,8 @@ struct AppHost {
     /// Samples / project to open at start — each queued like a drop.
     paths: Vec<std::path::PathBuf>,
     proxy: EventLoopProxy<UserEvent>,
+    /// Уходит в [`ActiveHost`] при первом `resumed`.
+    profiling: Option<Profiling>,
     inner: Option<ActiveHost>,
     /// `resumed` cannot return `Err` through `run_app`; stash it so
     /// [`run_inner`] can fail the process after the loop exits.
@@ -116,9 +122,8 @@ struct ActiveHost {
     renderer: Renderer,
     app: App,
     diag: Diagnostics,
-    /// Lives for the process after the first F11. Dropping it would
-    /// close the TCP listener; toggling F11 only gates scope collection.
-    puffin_server: Option<puffin_http::Server>,
+    /// Профайлер процесса и его окно (F11).
+    profiling: Profiling,
     tray: Tray,
     focused: bool,
     redraw_at: Option<Instant>,
@@ -139,10 +144,10 @@ const SURFACE_RETRY: Duration = Duration::from_millis(100);
 
 impl ApplicationHandler<UserEvent> for AppHost {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.inner.is_some() {
+        let Some(profiling) = self.profiling.take() else {
             return;
-        }
-        match ActiveHost::new(event_loop, self.paths.clone(), &self.proxy) {
+        };
+        match ActiveHost::new(event_loop, self.paths.clone(), &self.proxy, profiling) {
             Ok(host) => self.inner = Some(host),
             Err(e) => {
                 self.boot_error = Some(e);
@@ -196,6 +201,7 @@ impl ActiveHost {
         event_loop: &ActiveEventLoop,
         paths: Vec<std::path::PathBuf>,
         proxy: &EventLoopProxy<UserEvent>,
+        profiling: Profiling,
     ) -> Result<Self> {
         let attrs = WindowAttributes::default()
             .with_title("VectRE")
@@ -280,7 +286,7 @@ impl ActiveHost {
             renderer,
             app,
             diag,
-            puffin_server: None,
+            profiling,
             tray,
             focused: true,
             redraw_at: Some(Instant::now()),
@@ -334,10 +340,7 @@ impl ActiveHost {
             } => {
                 match code {
                     KeyCode::F12 => self.diag.toggle(),
-                    KeyCode::F11 => {
-                        self.diag.toggle_profiler();
-                        self.ensure_puffin_http();
-                    }
+                    KeyCode::F11 => self.profiling.toggle(),
                     _ => {}
                 }
                 if response.repaint || matches!(code, KeyCode::F11 | KeyCode::F12) {
@@ -472,24 +475,6 @@ impl ActiveHost {
         self.redraw_at = next_paint_deadline(base, floor, Instant::now(), self.last_paint);
     }
 
-    /// Bind `puffin_http` on first F11. Later toggles only gate scopes.
-    /// Bind failures (port in use) are warned, not fatal.
-    fn ensure_puffin_http(&mut self) {
-        if !self.diag.is_profiler_open() || self.puffin_server.is_some() {
-            return;
-        }
-        let addr = format!("127.0.0.1:{}", puffin_http::DEFAULT_PORT);
-        match puffin_http::Server::new(&addr) {
-            Ok(server) => {
-                tracing::info!(
-                    "puffin_http listening on {addr}; view with: puffin_viewer --url {addr}"
-                );
-                self.puffin_server = Some(server);
-            }
-            Err(e) => tracing::warn!("puffin_http failed to bind {addr}: {e}"),
-        }
-    }
-
     fn request_paint(&mut self) {
         let at = self.last_paint + self.frame_floor();
         self.redraw_at = Some(self.redraw_at.map_or(at, |e| e.min(at)));
@@ -521,8 +506,7 @@ impl ActiveHost {
     fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         self.last_paint = Instant::now();
 
-        puffin::GlobalProfiler::lock().new_frame();
-        puffin::set_scopes_on(self.diag.is_profiler_open());
+        Profiling::frame_mark();
 
         self.diag.tick();
         self.diag.maybe_refresh_system();
@@ -538,9 +522,12 @@ impl ActiveHost {
         let ui_start = Instant::now();
         let (mut full_output, chrome_action) = match catch_unwind(AssertUnwindSafe(|| {
             run_frame(&ctx, raw_input, |ui| {
-                puffin::profile_scope!("ui");
-                let action = self.app.ui(ui);
+                let action = {
+                    let _ui = prof_core::profile_scope!("ui", category = "ui");
+                    self.app.ui(ui)
+                };
                 self.diag.show(ui.ctx(), &vect_theme::NXT_DARK, locale);
+                self.profiling.show(ui.ctx(), locale);
                 action
             })
         })) {
@@ -574,12 +561,12 @@ impl ActiveHost {
 
         let tess_start = Instant::now();
         let paint_jobs = {
-            puffin::profile_scope!("tessellate");
+            let _tess = prof_core::profile_scope!("tessellate", category = "ui");
             self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point)
         };
         let tess_ms = ms(tess_start.elapsed());
         let gpu_start = Instant::now();
-        puffin::profile_scope!("gpu");
+        let _gpu = prof_core::profile_scope!("gpu", category = "ui");
         for (id, deltas) in &full_output.textures_delta.set {
             for delta in deltas {
                 self.renderer.update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);

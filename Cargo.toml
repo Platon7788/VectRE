@@ -50,7 +50,7 @@ egui-graph = { path = "../egui-custom-mods/egui-graph", features = ["listing"] }
 # тянуть паки, которых у нас нет в переключателе, но оставляем `canvas`
 # (тайлинговый фон) и `widgets` (мосты в `hex`/`listing`/`graph`/`vtable`/
 # `tabs`). Реестр `by_id/default_pack/for_theme` работает и с одним паком.
-egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph", "tabs", "modal", "window"] }
+egui-theme-kit = { path = "../egui-custom-mods/Theme/egui-theme-kit", default-features = false, features = ["night-rider", "canvas", "listing", "vtable", "graph", "tabs", "modal", "window", "prof"] }
 egui-theme-night-rider = { path = "../egui-custom-mods/Theme/NightRider" }
 egui-theme = { path = "../egui-custom-mods/Theme/egui-theme" }
 
@@ -94,10 +94,19 @@ tray-icon = { version = "0.25", default-features = false }
 # HUD process CPU/RSS (F12); `system` only. 0.39 is on `windows` 0.62 —
 # the same line as the rest of the graph (0.36 pulled a second, 0.61).
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
-# F11 streams scopes to an external puffin_viewer. No puffin_egui (that
-# crate's crates.io releases pin egui 0.33 and would pull a second copy).
-puffin = "0.20"
-puffin_http = "0.17"
+# Профайлер владельца (замена puffin): ядро `prof-core` в `../useful-lib`
+# (зоны, `sync::{Mutex, RwLock, Condvar}`, учёт памяти, `.prof`), панель
+# `egui-prof` в `../egui-custom-mods` (F11), обёртка аллокатора `prof-alloc`
+# и транспорт во внешний `prof-viewer` `prof-shm`. Живые path-dep, как
+# остальные крейты владельца. У ядра `default-features = false`: крейтам
+# без UI (`vect-db`) нужны только макросы (`enabled`) — без установленного
+# профайлера зона стоит одной relaxed-загрузки; остальное включает тот, кому
+# нужно (панель тянет умолчания ядра сама). Порядок профилирования —
+# `docs/profiling.md`.
+prof-core  = { path = "../useful-lib/prof-core", default-features = false, features = ["enabled"] }
+prof-alloc = { path = "../useful-lib/prof-alloc" }
+prof-shm   = { path = "../useful-lib/prof-shm" }
+egui-prof  = { path = "../egui-custom-mods/egui-prof" }
 # Звуковые сигналы UI (`sound.rs`): только вывод (cpal/WASAPI) и декодер
 # mp3 — ни записи, ни остальных кодеков, ни dither. Файлы вшиты в бинарник.
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-mp3"] }
